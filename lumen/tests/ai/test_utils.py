@@ -5,6 +5,7 @@ from unittest.mock import MagicMock, patch
 import jinja2
 import numpy as np
 import pandas as pd
+import param
 import pytest
 import yaml
 
@@ -23,10 +24,10 @@ from lumen.ai.utils import (
     apply_changes, clean_sql, collapse_indexed_columns, column_tooltips,
     content_to_text, count_tokens, describe_data, find_slug_by_table_name,
     format_msg_content, format_tool_error, fuse_messages, get_schema,
-    inline_schema_defs, mutate_user_message, parse_huggingface_url,
-    render_template, report_error, retry_llm_output, sanitize_column_names,
-    serialize_image_content, set_content_text, slug_to_table_name,
-    truncate_to_tokens,
+    inline_schema_defs, mutate_user_message, normalized_name,
+    parse_huggingface_url, render_template, report_error, retry_llm_output,
+    sanitize_column_names, serialize_image_content, set_content_text,
+    slug_to_table_name, truncate_to_tokens,
 )
 from lumen.config import SOURCE_TABLE_SEPARATOR as SEP
 
@@ -1105,3 +1106,20 @@ def test_format_tool_error_truncates():
 )
 def test_column_tooltips(sql, columns, expected):
     assert column_tooltips(sql, "duckdb", columns) == expected
+
+
+def test_normalized_name_strips_the_counter_past_99999_objects(monkeypatch):
+    from lumen.ai.agents import ChatAgent
+
+    # param counts the objects a process makes, so a long-running server passes 99999.
+    monkeypatch.setattr(param.parameterized, "object_count", 100_000)
+    agent = ChatAgent()
+    assert agent.name == "ChatAgent100000"
+    assert normalized_name(agent) == "ChatAgent"
+
+
+def test_normalized_name_keeps_a_given_name():
+    from lumen.ai.agents import ChatAgent
+
+    assert normalized_name(ChatAgent(name="Helper")) == "Helper"
+    assert normalized_name(ChatAgent(name="ChatAgent2")) == "ChatAgent2"

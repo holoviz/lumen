@@ -246,6 +246,20 @@ def test_plan_model_schema_has_no_refs():
     assert '"enum": ["SQLAgent", "MetadataLookup"]' in schema
 
 
+async def test_planner_prompt_names_each_actor_as_a_plan_step_does(llm):
+    plan_model = make_plan_model(["ChatAgent"], ["_add_one"])
+    llm.set_responses([
+        ThinkingYesNo(chain_of_thought="Simple greeting", yes=False),
+        plan_model(chain_of_thought="", title="Hello!", steps=[]),
+    ])
+    with patch.object(llm, "invoke", wraps=llm.invoke) as invoke:
+        await Planner(llm=llm, tools=[_add_one]).respond([{'role': 'user', 'content': 'Hello?'}], {})
+
+    system = invoke.call_args.kwargs["system"]
+    assert "### `_add_one`" in system and "### `ChatAgent`" in system
+    assert "FunctionTool" not in system
+
+
 async def test_planner_reasks_after_invalid_plan(llm):
     PlanModel = make_plan_model(["ChatAgent"], [])
     (StepModel,) = get_args(PlanModel.__annotations__['steps'])
