@@ -8,7 +8,7 @@ import pandas as pd
 import param
 import pytest
 
-from pydantic import BaseModel
+from pydantic import BaseModel, ValidationError
 
 from lumen.ai.agents.hvplot import hvPlotAgent
 from lumen.ai.translate import param_to_pydantic
@@ -110,3 +110,31 @@ async def test_an_axis_naming_a_missing_column_is_dropped(pipeline):
     assert extracted["y"] == "y"
     assert "by" not in extracted
     assert extracted["groupby"] == ["x"]
+
+
+# ---- Some models wrap a field's value; the spec model takes it as meant ----
+
+@pytest.fixture
+def spec_model():
+    return hvPlotAgent()._get_model("main", schema={"state": {"type": "string"}, "v": {"type": "number"}})
+
+
+@pytest.mark.parametrize("kind, z", [
+    (["polygons"], ["v"]),
+    ({"type": "text", "text": "polygons"}, {"type": "enum", "value": "v"}),
+    ({"polygons": "polygons"}, {"v": "v"}),
+])
+def test_a_wrapped_field_value_is_unwrapped(spec_model, kind, z):
+    spec = spec_model.model_validate({"chain_of_thought": "", "by": [], "groupby": [], "kind": kind, "z": z})
+    assert (spec.kind, spec.z) == ("polygons", "v")
+
+
+def test_a_list_field_keeps_its_list(spec_model):
+    spec = spec_model.model_validate({"chain_of_thought": "", "by": ["state"], "groupby": [], "kind": "bar"})
+    assert spec.by == ["state"]
+
+
+@pytest.mark.parametrize("kind", [["bar", "line", "scatter"], []])
+def test_several_values_or_none_ask_for_one(spec_model, kind):
+    with pytest.raises(ValidationError, match=f"'kind' takes one value, not a list of {len(kind)}"):
+        spec_model.model_validate({"chain_of_thought": "", "by": [], "groupby": [], "kind": kind})
