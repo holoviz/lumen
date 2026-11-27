@@ -30,6 +30,7 @@ from .access import effective_metric_access
 from .access_editor import (
     ACCESS_CSS, build_access_editor, effective_access_html, load_access_editor,
 )
+from .metrics import DBT_ORIGIN
 from .metrics_edit import (
     NOT_ADMIN_ACCESS, PREVIEW_ROWS, PREVIEW_TIMEOUT, UNSET, set_metric_access,
 )
@@ -338,7 +339,7 @@ class MetricPage(Viewer):
             note = "opens the table" if spec.get("table") else "its SQL query reads it" if len(tables) == 1 else "its SQL query reads them"
             reads.append(caption(note))
         rows.append(self._fact("Reads", *reads))
-        if status.origin == "dbt":
+        if status.origin == DBT_ORIGIN:
             detail = "dbt Semantic Layer (read-only · compiled SQL)" if self.metric and self.metric.form == "sql" else "dbt Semantic Layer (read-only)"
             rows.append(self._fact("Origin", caption(detail)))
         if status.check == "valid":
