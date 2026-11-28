@@ -15,6 +15,7 @@ Each check constructor returns a ``Check`` whose test gets the
 from __future__ import annotations
 
 import math
+import numbers
 import re
 
 from collections.abc import Callable, Iterable, Sequence
@@ -23,6 +24,8 @@ from typing import Any
 
 import pandas as pd
 import yaml
+
+from panel_flowdash.transforms import apply_transform, parse_transform
 
 from ...ai.tool_trace import ToolCall
 from ...flowdash import (
@@ -162,17 +165,33 @@ class TurnState:
         if component in DATA_COMPONENTS:
             frame = self.port(f"{name}.data")
             return frame if isinstance(frame, pd.DataFrame) else None
-        for port in self.upstream(name):
-            frame = self.data(port.split(".")[0])
+        for edge in self.edges:
+            if edge["to"].split(".")[0] != name:
+                continue
+            if edge.get("transform"):
+                try:
+                    frame = self.received(edge)
+                except Exception:
+                    frame = None
+                if isinstance(frame, pd.DataFrame):
+                    return frame
+            frame = self.data(edge["from"].split(".")[0])
             if frame is not None:
                 return frame
         return None
 
+    def received(self, edge: dict[str, Any]) -> Any:
+        """The value an edge delivers: its source port's output run through the edge's transform, as FlowDash does."""
+        return apply_transform(parse_transform(edge.get("transform")), self.port(edge["from"]))
+
     def kpi_value(self, name: str) -> Any:
-        """The number a KPI shows: its wired value, or its literal one."""
+        """The number a KPI shows: its wired value, with the edge's transform applied, or its literal one."""
         for edge in self.edges:
             if edge["to"] == f"{name}.value":
-                return self.port(edge["from"])
+                try:
+                    return self.received(edge)
+                except Exception:
+                    return None
         return (self.nodes.get(name) or {}).get("inputs", {}).get("value")
 
 
@@ -194,6 +213,11 @@ class Check:
         except Exception as exc:
             reason = f"check raised {type(exc).__name__}: {exc}"
         return reason is None, reason or ""
+
+
+def _is_number(value: Any) -> bool:
+    """A real number a KPI can show, including NumPy's, not a bool or a NaN."""
+    return isinstance(value, numbers.Real) and not isinstance(value, bool) and not math.isnan(value)
 
 
 def parse_graph(text: str) -> dict[str, Any]:
@@ -329,7 +353,7 @@ def kpis(count: int, *, top: bool = True, workstream: str = "W1") -> Check:
         unlabelled = [n for n in found if state.config(n).get("label", "KPI") in ("", "KPI")]
         if unlabelled:
             return f"KPIs without a label: {unlabelled}"
-        empty = [n for n in found if not isinstance(state.kpi_value(n), (int, float))]
+        empty = [n for n in found if not _is_number(state.kpi_value(n))]
         if empty:
             return f"KPIs without a number: {empty}"
         if top:
@@ -355,7 +379,7 @@ def kpi_values(*sqls: str | tuple[str, ...], workstream: str = "W4", scales: Seq
         for readings in sqls:
             readings = (readings,) if isinstance(readings, str) else readings
             values = [_scalar(state, sql) for sql in readings]
-            if any(isinstance(v, (int, float)) and any(_close(float(v), value * s, 0.005) for s in scales)
+            if any(_is_number(v) and any(_close(float(v), value * s, 0.005) for s in scales)
                    for v in shown for value in values):
                 continue
             if any(f is not None and len(f) == 1 and holds_value(f, value, scales) for f in frames for value in values):
