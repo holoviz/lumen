@@ -149,6 +149,7 @@ def test_a_category_and_a_number_make_bars_largest_first():
             "x": {"field": "region", "type": "nominal", "sort": "-y"},
             "y": {"field": "amount", "aggregate": "sum", "type": "quantitative"},
         },
+        "title": "Amount by region",
     }
     assert spec_settings.unknown_paths(spec, VEGA_LITE_SETTINGS) == []
 

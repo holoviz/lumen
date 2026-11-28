@@ -31,6 +31,7 @@ from ..flowdash.analysis import (
     _bounded_pipeline, build_analysis, missing_columns,
 )
 from ..flowdash.catalog import hidden_reads, turned_off
+from ..flowdash.chart_design import chart_notes, derived_title, has_title
 from ..flowdash.deckgl import (
     fit_view_state, layer_type, map_summary, position_columns,
 )
@@ -574,12 +575,29 @@ def add_chart(ctx: RunContext[FlowDashDeps], data: str, name: str, spec: dict[st
             them only when the user asks for a fixed size.
     """
     change = _taken(ctx.deps.ops, name, VIEW_ID)
+    title = None
+    if isinstance(spec, dict) and not has_title(spec) and (title := derived_title(spec)):
+        spec = {**spec, "title": title}
     target, config = place_view(ctx, VIEW_ID, data, name, {"spec": spec}, change=change)
     spec = config["spec"]
     verb = "Changed" if change else "Placed"
     placed = f"{verb} chart {target!r} ({', '.join(_marks(spec)) or 'composite'}) of {data!r}."
-    notes = selection_warnings(spec) + _chart_name_notes(ctx.deps.ops, name, data, spec)
+    notes = selection_warnings(spec) + chart_notes(spec, _chart_rows(ctx.deps.ops, data))
+    if title:
+        notes.append(f"The spec had no title, so the chart is titled {title!r} after its fields.")
+    notes += _chart_name_notes(ctx.deps.ops, name, data, spec)
     return placed + _notes(notes)
+
+
+def _chart_rows(ops, data: str | None) -> Any:
+    """The rows a chart of node ``data`` is drawn from, as a DataFrame, or None where they cannot be read."""
+    if not data:
+        return None
+    try:
+        pipeline = _graph.output(ops, data, _graph.pipeline_port(ops, data))
+        return as_pandas(fetch(pipeline, row_ceiling(ops.editor))) if isinstance(pipeline, Pipeline) else None
+    except Exception:
+        return None
 
 
 def _chart_name_notes(ops, name: str, data: str, spec: dict[str, Any]) -> list[str]:
@@ -903,7 +921,11 @@ def update_chart(ctx: RunContext[FlowDashDeps], name: str, changes: dict[str, An
     except OperationError as exc:
         raise ModelRetry(str(exc)) from exc
     target = _graph.edited(ops, name, existing)
-    notes = selection_warnings(spec) if component == VIEW_ID else []
+    notes = selection_warnings(spec) + chart_notes(spec, _chart_rows(ops, data)) if component == VIEW_ID else []
+    if component == VIEW_ID and not has_title(spec):
+        suggested = derived_title(spec)
+        example = f", e.g. {json.dumps({'title': suggested})}" if suggested else ""
+        notes.append(f"The chart has no title; give it one saying what it shows{example}.")
     layers = changed_layers(before, spec, added) if component == VIEW_ID else ""
     return (f"Changed {kind(component)} {target!r} of {data!r}{f' ({layers})' if layers else ''}: "
             f"{view_summary(component, spec)}" + _notes(notes))

@@ -18,7 +18,7 @@ from lumen.sources.duckdb import DuckDBSource
 TABLES = {
     "orders": "SELECT * FROM (VALUES (101, 'east', 30), (102, 'east', 20), (103, 'west', 40)) AS t(order_id, region, amount)",
 }
-BAR = {"mark": "bar", "encoding": {"x": {"field": "region", "type": "nominal"}, "y": {"field": "amount", "type": "quantitative"}}}
+BAR = {"mark": "bar", "title": "Amount by region", "encoding": {"x": {"field": "region", "type": "nominal"}, "y": {"field": "amount", "type": "quantitative"}}}
 
 
 @pytest.fixture

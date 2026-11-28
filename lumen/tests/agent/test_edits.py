@@ -42,7 +42,7 @@ ROLLING = (
     "SELECT month, quakes, AVG(quakes) OVER (ORDER BY month ROWS BETWEEN 2 PRECEDING AND CURRENT ROW) "
     "AS quakes_3_month_avg FROM quakes ORDER BY month"
 )
-BAR = {"mark": {"type": "bar", "tooltip": True}, "encoding": {
+BAR = {"mark": {"type": "bar", "tooltip": True}, "title": "Quakes by month", "encoding": {
     "x": {"field": "month", "type": "temporal", "title": "Month"},
     "y": {"field": "quakes", "type": "quantitative", "title": "Quakes"},
     "color": {"value": "#4c78a8"},
@@ -264,7 +264,7 @@ async def test_add_chart_with_a_taken_name_can_show_other_data(ctx, session):
     add_chart(ctx, "monthly_quakes", "quakes_chart", BAR)
 
     # The new spec charts a column only the new data has.
-    layered = {"encoding": BAR["encoding"], "layer": [
+    layered = {"title": BAR["title"], "encoding": BAR["encoding"], "layer": [
         {"mark": "bar"}, {"mark": "line", "encoding": {"y": {"field": "quakes_3_month_avg", "type": "quantitative"}}}]}
     text = add_chart(ctx, "monthly_quakes_rolling", "quakes_chart", layered)
 
