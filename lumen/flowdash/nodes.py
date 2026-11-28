@@ -2403,7 +2403,7 @@ class MetricNode(PipelineNode):
         if rows is None:
             return None
         ceiling = row_ceiling(self.editor)
-        own = default_limit(metric, metric_query(self._config(), self.parameters))
+        own = default_limit(metric, metric_query(self._config(), self.parameters), getattr(self._source, "dialect", None))
         if own is not None and own[0] < ceiling and rows >= own[0]:
             return own[0], "the metric's limit"
         if rows >= ceiling:

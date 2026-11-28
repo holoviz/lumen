@@ -1041,20 +1041,22 @@ def resolve_knobs(metric: Metric, query: Query) -> Query:
     )
 
 
-def default_limit(metric: Metric, query: Query) -> tuple[int, str | None] | None:
+def default_limit(metric: Metric, query: Query, dialect: str | None = None) -> tuple[int, str | None] | None:
     """
     The limit ``metric`` itself puts on the rows ``query`` returns, with
     the parameter that would change it: the default of a structured
     metric's ``limit`` when neither the node's config nor a ``limit``
-    parameter gives one, or the outermost LIMIT of a SQL metric's query, a
-    number (no parameter) or a parameter left at its default. None when the
-    caller chose the limit or there is none. Results stop there without the
-    caller having asked for it, so whoever reads them should be told.
+    parameter gives one, or the outermost limit of a SQL metric's query
+    (``LIMIT n``, ``FETCH FIRST n ROWS ONLY`` or T-SQL's ``TOP n``, read in
+    ``dialect``), a number (no parameter) or a parameter left at its
+    default. A limit inside a subquery is the author's and not reported.
+    None when the caller chose the limit or there is none. Results stop
+    there without the caller having asked for it, so whoever reads them
+    should be told.
     """
     given = query.parameters
     if metric.form == "sql":
-        limit = parse_expression(metric.sql).args.get("limit")
-        count = limit.expression if isinstance(limit, exp.Limit) else None
+        count = _outer_count(parse_expression(metric.sql, None if dialect == "any" else dialect))
         if isinstance(count, exp.Literal) and count.is_int:
             return int(count.name), None
         parameter = metric.parameters.get(count.name) if isinstance(count, exp.Placeholder) else None
@@ -1065,6 +1067,24 @@ def default_limit(metric: Metric, query: Query) -> tuple[int, str | None] | None
     if knob.default is None or query.limit is not None or given.get("limit") not in (None, []):
         return None
     return knob.default, "limit"
+
+
+def _outer_count(parsed: exp.Expression) -> exp.Expression | None:
+    """
+    The row count of the outermost limit of ``parsed``: sqlglot keeps
+    ``LIMIT n`` and ``TOP n`` as a ``Limit`` and ``FETCH FIRST n ROWS ONLY``
+    as a ``Fetch``, both in the query's ``limit``. ``FETCH FIRST ROW ONLY``
+    is one row; a percentage is no row count.
+    """
+    limit = parsed.args.get("limit")
+    if isinstance(limit, exp.Limit):
+        return limit.expression
+    if not isinstance(limit, exp.Fetch):
+        return None
+    options = limit.args.get("limit_options")
+    if options is not None and options.args.get("percent"):
+        return None
+    return limit.args.get("count") or exp.Literal.number(1)
 
 
 def prepare(metric: Metric, query: Query) -> tuple[Query, dict[str, Any]]:

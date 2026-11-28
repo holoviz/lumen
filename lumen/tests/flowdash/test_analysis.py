@@ -13,9 +13,9 @@ from panel_flowdash.agent import (
 
 from lumen.ai.analysis import Analysis
 from lumen.flowdash import (
-    ANALYSES_KEY, ANALYSIS_ID, COMPONENTS, TABLE_ID, VIEW_ID, AnalysisNode,
-    bind_analysis, bind_source, bound_analyses, check_analysis_config,
-    unbind_analysis,
+    AGGREGATE_ID, ANALYSES_KEY, ANALYSIS_ID, COMPONENTS, TABLE_ID, VIEW_ID,
+    AnalysisNode, bind_analysis, bind_source, bound_analyses,
+    check_analysis_config, unbind_analysis,
 )
 from lumen.flowdash.analysis import (
     analysis_choices, analysis_presets, build_analysis, run_analysis,
@@ -415,6 +415,89 @@ def test_a_chart_fed_from_a_capped_analysis_is_labelled_with_the_cap(duck):
         assert by == ops._instance("scaled")
         assert (provenance.label, provenance.kind, provenance.icon) == ("First 2 rows", "capped", "warning")
         assert "ScaleAmount analysis ran on only the first 2 rows" in provenance.detail
+    finally:
+        editor.dispose()
+
+
+def test_an_input_of_exactly_the_ceiling_may_have_more_rows(duck):
+    editor, ops = _setup(duck, [ScaleAmount])
+    try:
+        sales = _output(ops, "sales", "pipeline")
+        assert run_analysis(ScaleAmount, sales, limit=4).capped_at is None
+        exact = run_analysis(ScaleAmount, sales, limit=3)
+        assert (exact.capped_at, exact.input_has_more, len(exact.pipeline.data)) == (3, False, 3)
+        cut = run_analysis(ScaleAmount, sales, limit=2)
+        assert (cut.capped_at, cut.input_has_more, len(cut.pipeline.data)) == (2, True, 2)
+
+        ops.add_node(ANALYSIS_ID, {"analysis": "ScaleAmount"}, name="scaled")
+        ops.connect("sales.pipeline", "scaled.pipeline")
+        set_row_ceiling(editor, 3)
+        ops.set_config("scaled", {"params": {"factor": 3.0}})
+        detail = _component(ops, "scaled").__flowdash_provenance__()["detail"]
+        assert "first 3 rows of its input, which may have more," in detail
+    finally:
+        editor.dispose()
+
+
+def test_a_capped_analysis_keeps_the_label_of_its_input(duck):
+    editor, ops = _setup(duck, [ScaleAmount])
+    try:
+        ops.add_node(AGGREGATE_ID, {"by": ["category"], "columns": ["amount"], "method": "sum"}, name="totals")
+        ops.connect("sales.pipeline", "totals.pipeline")
+        ops.add_node(ANALYSIS_ID, {"analysis": "ScaleAmount"}, name="scaled")
+        ops.connect("totals.result", "scaled.pipeline")
+        spec = {"mark": "bar", "encoding": {"x": {"field": "category", "type": "nominal"},
+                                            "y": {"field": "scaled", "type": "quantitative"}}}
+        ops.add_node(VIEW_ID, {"spec": spec}, name="chart")
+        ops.connect("scaled.result", "chart.pipeline")
+        upstream, _ = editor.node_provenance(ops._instance("totals"))
+        assert upstream.label == "Ad hoc"
+
+        set_row_ceiling(editor, 1)
+        ops.set_config("scaled", {"params": {"factor": 3.0}})
+        provenance, by = editor.node_provenance(ops._instance("chart"))
+        assert by == ops._instance("scaled")
+        assert (provenance.label, provenance.kind, provenance.icon) == ("Ad hoc, first 1 rows", "capped", "warning")
+        assert provenance.detail.startswith(upstream.detail.rstrip())
+        assert provenance.detail.endswith("The ScaleAmount analysis ran on only the first 1 rows of its input, "
+                                          "which has more, so its results may leave rows out.")
+    finally:
+        editor.dispose()
+
+
+class Repeat(Analysis):
+    """Return a pipeline with each input row three times."""
+
+    columns = ["amount"]
+
+    def __call__(self, pipeline, context):
+        df = pd.concat([pipeline.data] * 3, ignore_index=True)
+        return Pipeline(source=InMemorySource(tables={"repeated": df}), table="repeated")
+
+
+def test_an_analysis_returning_more_rows_than_the_ceiling_says_its_output_is_cut(duck):
+    editor, ops = _setup(duck, [Repeat])
+    try:
+        sales = _output(ops, "sales", "pipeline")
+        result = run_analysis(Repeat, sales, limit=5)
+        assert (result.capped_at, result.output_capped_at) == (None, 5)
+        assert run_analysis(Repeat, sales, limit=9).output_capped_at is None
+
+        set_row_ceiling(editor, 5)
+        ops.add_node(ANALYSIS_ID, {"analysis": "Repeat"}, name="repeated")
+        ops.connect("sales.pipeline", "repeated.pipeline")
+        spec = {"mark": "bar", "encoding": {"x": {"field": "category", "type": "nominal"},
+                                            "y": {"field": "amount", "type": "quantitative"}}}
+        ops.add_node(VIEW_ID, {"spec": spec}, name="chart")
+        ops.connect("repeated.result", "chart.pipeline")
+        assert len(_output(ops, "repeated", "data")) == 5
+        provenance, by = editor.node_provenance(ops._instance("chart"))
+        assert by == ops._instance("repeated")
+        assert (provenance.label, provenance.kind, provenance.icon) == ("First 5 rows", "capped", "warning")
+        assert provenance.detail == ("The Repeat analysis returned more than 5 rows, of which only the first 5 "
+                                     "are passed on, so its results may leave rows out.")
+        body = _component(ops, "repeated")._body()
+        assert isinstance(body, pn.Column) and "more rows than the first 5" in body[0].object
     finally:
         editor.dispose()
 

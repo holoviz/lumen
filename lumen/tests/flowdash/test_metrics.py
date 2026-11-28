@@ -399,6 +399,22 @@ def test_default_limit_is_the_limit_the_metric_puts_on_its_rows(duck, name, quer
     assert default_limit(metrics[name], query) == expected
 
 
+@pytest.mark.parametrize("sql, dialect, expected", [
+    ("SELECT p_name FROM turbines FETCH FIRST 4 ROWS ONLY", None, (4, None)),
+    ("SELECT p_name FROM turbines ORDER BY p_name OFFSET 1 ROWS FETCH NEXT 4 ROWS ONLY", None, (4, None)),
+    ("SELECT p_name FROM turbines FETCH FIRST ROW ONLY", None, (1, None)),
+    ("SELECT p_name FROM turbines FETCH FIRST :n ROWS ONLY", None, (2, "n")),
+    ("SELECT p_name FROM turbines FETCH FIRST 10 PERCENT ROWS ONLY", None, None),
+    ("SELECT p_name FROM (SELECT p_name FROM turbines FETCH FIRST 4 ROWS ONLY) AS t", None, None),
+    ("SELECT TOP 5 p_name FROM turbines", "tsql", (5, None)),
+    ("SELECT TOP (:n) p_name FROM turbines", "tsql", (2, "n")),
+    ("SELECT p_name FROM (SELECT TOP 5 p_name FROM turbines) AS t", "tsql", None),
+])
+def test_default_limit_reads_fetch_first_and_top(duck, sql, dialect, expected):
+    metric = dataclasses.replace(metrics_for(duck)["top_projects"], sql=sql)
+    assert default_limit(metric, Query(), dialect) == expected
+
+
 def test_a_view_of_a_metric_cut_at_its_own_limit_says_so(dashboard):
     ops = dashboard
     ops.add_node(METRIC_ID, {"metric": "top_projects"}, name="top")

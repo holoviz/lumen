@@ -365,8 +365,13 @@ class AnalysisResult:
     pipeline: Pipeline | None = None
     data: pd.DataFrame | None = None
     view: Any = None
-    # The row ceiling when the input had at least that many rows, so the analysis saw only those.
+    # The row ceiling when the input reached it, so the analysis saw at most that many rows.
     capped_at: int | None = None
+    # Whether the input is known to have more rows than ``capped_at``. An input of exactly that many
+    # may still have been cut, since the nodes upstream stop at the same ceiling.
+    input_has_more: bool = False
+    # The row ceiling when the pipeline the analysis returned has more rows, so its data output is cut there.
+    output_capped_at: int | None = None
 
 
 def classify_result(raw: Any, analysis_name: str) -> AnalysisResult:
@@ -391,11 +396,18 @@ def classify_result(raw: Any, analysis_name: str) -> AnalysisResult:
 
 def _bounded_pipeline(pipeline: Pipeline, limit: int, timeout: float) -> Pipeline:
     """
-    A copy of ``pipeline`` with its rows fetched under ``limit``, so the
-    analysis shares ``fetch``'s cache and respects the host's row ceiling.
+    A copy of ``pipeline`` with its first ``limit`` rows, so the analysis
+    shares ``fetch``'s cache and respects the host's row ceiling. One row
+    past the limit is fetched, so ``_rows_past`` can tell whether the input
+    has more without a second query.
     """
-    rows = fetch(pipeline, limit, timeout)
-    return _clone(pipeline, data=rows)
+    rows = fetch(pipeline, limit + 1, timeout)
+    return _clone(pipeline, data=rows.head(limit))
+
+
+def _rows_past(pipeline: Pipeline, limit: int, timeout: float) -> int:
+    """How many rows ``pipeline`` has up to one past ``limit``."""
+    return len(fetch(pipeline, limit + 1, timeout))
 
 
 def run_analysis(
@@ -433,8 +445,11 @@ def run_analysis(
     raw = instance(bounded, context)
     if inspect.isawaitable(raw):
         raw = _run_coroutine_sync(raw, timeout=max(timeout, ANALYSIS_TIMEOUT))
-    capped = limit if len(bounded.data) >= limit else None
-    return replace(classify_result(raw, label), capped_at=capped)
+    result = classify_result(raw, label)
+    rows = _rows_past(pipeline, limit, timeout)
+    cut = result.kind == "pipeline" and _rows_past(result.pipeline, limit, timeout) > limit
+    return replace(result, capped_at=limit if rows >= limit else None, input_has_more=rows > limit,
+                   output_capped_at=limit if cut else None)
 
 
 def check_analysis_config(config: dict[str, Any], inputs: dict[str, Any]) -> Any:
@@ -612,31 +627,55 @@ class AnalysisNode(GlobalFilterTarget, LumenNode):
             body = pn.widgets.Tabulator(preview, disabled=True, sizing_mode="stretch_both")
         else:
             return pn.pane.Markdown(f"{self.analysis}: no output")
-        if result.capped_at is None:
+        notes = []
+        if result.capped_at is not None:
+            notes.append(f"Ran on the first {result.capped_at:,} rows of the input.")
+        if result.output_capped_at is not None:
+            notes.append(f"Its output has more rows than the first {result.output_capped_at:,} it passes on.")
+        if not notes:
             return body
-        note = pn.pane.Markdown(
-            f"Ran on the first {result.capped_at:,} rows of the input.", styles={"font-size": "0.85em"}, margin=(0, 10)
-        )
+        note = pn.pane.Markdown(" ".join(notes), styles={"font-size": "0.85em"}, margin=(0, 10))
         return pn.Column(note, body, sizing_mode="stretch_both")
 
     def __flowdash_provenance__(self, via: Sequence[Mapping[str, Any]] = ()) -> dict[str, str] | None:
         """
-        A "First N rows" label for the views reading the node's output when
-        the analysis ran on only the first rows of its input, which the host's
-        row ceiling cut, so a chart or number fed from it says it may leave
-        rows out. An analysis that saw every row labels nothing, and the
-        views keep the label of the nodes upstream.
+        A "first N rows" label for the views reading the node's output when
+        the host's row ceiling cut the rows the analysis ran on, or the rows
+        of the pipeline it returned, so a chart or number fed from it says
+        it may leave rows out. The label of the nodes upstream comes first,
+        as a metric node's does when its own limit cuts it. An analysis
+        that saw and passed on every row labels nothing, and the views keep
+        the label of the nodes upstream.
         """
         result = self._object
-        if self._error is not None or result is None or result.capped_at is None:
+        if self._error is not None or result is None:
             return None
-        if not reads_as_data(self.editor, via):
+        cut = result.capped_at or result.output_capped_at
+        if cut is None or not reads_as_data(self.editor, via):
             return None
-        return {
-            "label": f"First {result.capped_at:,} rows", "kind": "capped", "icon": "warning",
-            "detail": f"The {self.analysis} analysis ran on only the first {result.capped_at:,} rows of its "
-                      "input, which has more, so its results may leave rows out.",
-        }
+        reasons = []
+        if result.capped_at is not None:
+            more = "which has more" if result.input_has_more else "which may have more"
+            reasons.append(f"ran on only the first {result.capped_at:,} rows of its input, {more}")
+        if result.output_capped_at is not None:
+            reasons.append(f"returned more than {result.output_capped_at:,} rows, of which only the first "
+                           f"{result.output_capped_at:,} are passed on")
+        detail = f"The {self.analysis} analysis {' and '.join(reasons)}, so its results may leave rows out."
+        upstream = self._input_provenance()
+        if upstream is None:
+            return {"label": f"First {cut:,} rows", "kind": "capped", "icon": "warning", "detail": detail}
+        return {"label": f"{upstream.label}, first {cut:,} rows", "kind": "capped", "icon": "warning",
+                "detail": f"{upstream.detail.rstrip()} {detail}".lstrip()}
+
+    def _input_provenance(self) -> Any:
+        """The provenance of the node's input, as the dashboard resolves it upstream, if any."""
+        editor, node = self.editor, self.node_id()
+        if editor is None or node is None or not hasattr(editor, "node_provenance"):
+            return None
+        source = next((e["source"] for e in editor._dataflow_graph.edges
+                       if e["target"] == node and e["target_port"] == "pipeline"), None)
+        found = editor.node_provenance(source) if source is not None else None
+        return found[0] if found is not None else None
 
     @param.depends("_object", "_error", watch=True)
     def _provenance_changed(self):
