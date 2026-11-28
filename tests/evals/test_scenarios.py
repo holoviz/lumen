@@ -210,33 +210,46 @@ def test_a_kpi_whose_transformed_input_is_a_number_has_one():
     assert not kpi_values("SELECT 3").run(state)[0]
 
 
-@pytest.mark.parametrize("transform", [
-    [{"op": "column", "column": "name"}, {"op": "aggregate", "how": "last"}],
-    [{"op": "column", "column": "n"}],
-    [],
-    [{"op": "column", "column": "missing"}],
-], ids=["text", "column", "table", "invalid"])
-def test_a_kpi_whose_input_is_not_a_number_has_none(transform):
-    frame = pd.DataFrame({"n": [3, 7], "name": ["a", "b"]})
+LAST_N = [{"op": "column", "column": "n"}, {"op": "aggregate", "how": "last"}]
+
+
+@pytest.mark.parametrize("n, transform", [
+    ([3, 7], [{"op": "column", "column": "name"}, {"op": "aggregate", "how": "last"}]),
+    ([3, 7], [{"op": "column", "column": "n"}]),
+    ([3, 7], []),
+    ([3, 7], [{"op": "column", "column": "missing"}]),
+    ([3.0, float("nan")], LAST_N),
+    ([3.0, float("inf")], LAST_N),
+], ids=["text", "column", "table", "invalid", "nan", "inf"])
+def test_a_kpi_whose_input_is_not_a_number_has_none(n, transform):
+    frame = pd.DataFrame({"n": n, "name": ["a", "b"]})
     passed, detail = kpis(1).run(kpi_state(frame, transform))
     assert not passed and detail == "KPIs without a number: ['kpi']"
 
 
-def test_a_nan_kpi_has_no_number():
-    frame = pd.DataFrame({"n": [3, float("nan")]})
-    state = kpi_state(frame, [{"op": "column", "column": "n"}, {"op": "aggregate", "how": "last"}])
-    assert not kpis(1).run(state)[0]
+def view_state(frame, transform=None):
+    nodes = {"totals": {"component": "Lumen/sql"}, "chart": {"component": VIEW_ID}}
+    edge = {"from": "totals.data", "to": "chart.data"}
+    if transform is not None:
+        edge["transform"] = transform
+    return TurnState(prompt="x", graph={"nodes": nodes, "edges": [edge]}, before={},
+                     port={"totals.data": frame}.get)
 
 
 def test_the_rows_a_view_shows_are_its_input_after_the_edge_transform():
     frame = pd.DataFrame({"year": [2020, 2021, 2022], "mw": [1.0, 2.0, 3.0]})
-    nodes = {"totals": {"component": "Lumen/sql"}, "chart": {"component": VIEW_ID}}
-    edges = [{"from": "totals.data", "to": "chart.data", "transform": [{"op": "head", "n": 1}]}]
-    state = TurnState(prompt="x", graph={"nodes": nodes, "edges": edges}, before={},
-                      port={"totals.data": frame}.get)
-    assert state.data("chart").equals(frame.head(1))
-    state.graph["edges"] = [{"from": "totals.data", "to": "chart.data"}]
-    assert state.data("chart") is frame
+    assert view_state(frame, [{"op": "head", "n": 1}]).data("chart").equals(frame.head(1))
+    assert view_state(frame).data("chart") is frame
+    assert view_state(frame, [{"op": "column", "column": "mw"}]).data("chart") is frame
+
+
+@pytest.mark.parametrize("transform", [
+    [{"op": "column", "column": "missing"}],
+    [{"op": "no_such_op"}],
+], ids=["missing_column", "unknown_op"])
+def test_a_view_whose_edge_transform_fails_shows_no_rows(transform):
+    frame = pd.DataFrame({"year": [2020, 2021, 2022], "mw": [1.0, 2.0, 3.0]})
+    assert view_state(frame, transform).data("chart") is None
 
 
 def test_the_metrics_hold_the_reference_numbers():

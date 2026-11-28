@@ -172,7 +172,7 @@ class TurnState:
                 try:
                     frame = self.received(edge)
                 except Exception:
-                    frame = None
+                    continue
                 if isinstance(frame, pd.DataFrame):
                     return frame
             frame = self.data(edge["from"].split(".")[0])
@@ -216,8 +216,8 @@ class Check:
 
 
 def _is_number(value: Any) -> bool:
-    """A real number a KPI can show, including NumPy's, not a bool or a NaN."""
-    return isinstance(value, numbers.Real) and not isinstance(value, bool) and not math.isnan(value)
+    """A finite real number a KPI can show, including NumPy's, not a bool, a NaN or an infinity."""
+    return isinstance(value, numbers.Real) and not isinstance(value, bool) and math.isfinite(value)
 
 
 def parse_graph(text: str) -> dict[str, Any]:
