@@ -92,6 +92,11 @@ def _coerce_string_step(step: str, actors: tuple[str, ...]) -> dict[str, str] | 
     return {"actor": actor, "instruction": instruction}
 
 
+def _is_excluded(agent: Agent, excluded: set[str]) -> bool:
+    """Whether ``agent`` is, or subclasses, one of the agent classes named in ``excluded``."""
+    return any(cls.__name__ in excluded for cls in type(agent).__mro__)
+
+
 class RawStep(BaseModel):
     actor: str
     instruction: str = Field(
@@ -466,7 +471,7 @@ class Planner(Coordinator):
         agents = [
             agent for agent in agents
             if len(set(agent.input_schema.__required_keys__) - all_provides) == 0
-            and type(agent).__name__ not in excluded
+            and not _is_excluded(agent, excluded)
         ]
         tools = [tool for tool in tools if len(set(tool.input_schema.__required_keys__) - all_provides) == 0]
         llm_tools = list(_merge_prompt_tools(self.llm_tools, None, context) or [])
@@ -689,7 +694,7 @@ class Planner(Coordinator):
     ) -> Plan:
         tool_names = list(tools)
         excluded = self._excluded_actors(messages, context)
-        agent_names = [name for name, agent in agents.items() if type(agent).__name__ not in excluded]
+        agent_names = [name for name, agent in agents.items() if not _is_excluded(agent, excluded)]
         plan_model = self._get_model("main", agents=agent_names, tools=tool_names)
         follow_up_type = pre_plan_output.get("follow_up_type", "new")
         is_followup = follow_up_type in ("direct", "derived")

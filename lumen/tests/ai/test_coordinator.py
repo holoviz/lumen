@@ -1172,3 +1172,16 @@ async def test_planner_finds_appended_agents_by_type(llm):
 
     assert [task.actor for task in plan] == [sql, chat, validation]
     assert [step.actor for step in raw_plan.steps] == ["Query", "Analyst", "Checker"]
+
+
+def test_planner_keeps_a_subclassed_validation_agent_out_of_the_plan_choices(llm):
+    from lumen.ai.coordinator.planner import _is_excluded
+
+    class StrictValidation(ValidationAgent):
+        pass
+
+    planner = Planner(llm=llm, headless=True, validation_enabled=True)
+    excluded = planner._excluded_actors([{'role': 'user', 'content': 'Total?'}], {})
+
+    assert _is_excluded(StrictValidation(), excluded)
+    assert not _is_excluded(SQLAgent(), excluded)
