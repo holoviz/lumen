@@ -19,6 +19,9 @@ from ...data.sql import (  # noqa: F401
     format_exploration_result, resolve_exploration_source,
     resolve_source_table, validate_read_only_sql,
 )
+from ...data.sql_names import (
+    check_names, describe as describe_names, source_schema,
+)
 from ...filters import ConstantFilter
 from ...pipeline import Pipeline
 from ...sources.base import BaseSQLSource, QueryTimeoutError, Source
@@ -859,6 +862,11 @@ class SQLAgent(BaseLumenAgent):
                 except Exception as e:
                     step.stream(f"\n\n❌ SQL cleaning failed: {e}")
                 validate_read_only_sql(sql_query, source.dialect)
+                # On the last attempt the query runs, so the engine has the final say on its names.
+                if i < attempts - 1 and (
+                    problems := check_names(sql_query, source_schema(source, sql_query), source.dialect)
+                ):
+                    raise ValueError(describe_names(problems))
             except (ValueError, sqlglot.errors.ParseError, sqlglot.errors.TokenError) as e:
                 if i == attempts - 1:
                     raise

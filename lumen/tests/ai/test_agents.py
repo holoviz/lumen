@@ -410,6 +410,33 @@ async def test_sql_agent_validate_raises_non_read_only_sql_on_last_attempt(llm):
     assert agent.revise.await_count == 1
 
 
+async def test_sql_agent_validate_revises_a_misspelt_column_before_running_it(llm):
+    source = DuckDBSource(tables={"t": "SELECT 1 AS amount"})
+    source.get_schema("t")
+    agent = SQLAgent(llm=llm)
+    agent.revise = AsyncMock(return_value="SELECT amount FROM t")
+    source.execute_with_timeout = AsyncMock(wraps=source.execute_with_timeout)
+    step = SimpleNamespace(stream=lambda msg: None)
+
+    sql, result = await agent._validate_sql({}, "SELECT amont FROM t", "slug", source, [], step)
+
+    assert "t has no column 'amont'. Did you mean 'amount'?" in agent.revise.await_args.args[0]
+    assert source.execute_with_timeout.await_count == 1
+    assert result["amount"].tolist() == [1]
+
+
+async def test_sql_agent_validate_leaves_names_to_the_engine_on_the_last_attempt(llm):
+    source = DuckDBSource(tables={"t": "SELECT 1 AS amount"})
+    source.get_schema("t")
+    agent = SQLAgent(llm=llm)
+    agent.revise = AsyncMock(return_value="SELECT amont FROM t")
+    step = SimpleNamespace(stream=lambda msg: None)
+
+    with pytest.raises(Exception, match="Binder Error"):
+        await agent._validate_sql({}, "SELECT amont FROM t", "slug", source, [], step)
+    assert agent.revise.await_count == 1
+
+
 @pytest.mark.parametrize("backend", ["polars", "pyarrow"])
 async def test_sql_agent_summarises_the_source_frame_unconverted(llm, test_messages, backend):
     """The summary is built from the source's own frame, not a pandas copy.

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 import weakref
 
 from typing import Any
@@ -11,6 +12,7 @@ import sqlglot
 
 from panel_flowdash.agent import FlowDashDeps, OperationError
 from pydantic_ai import FunctionToolset, ModelRetry, RunContext
+from pydantic_ai.messages import ModelRequest, ToolReturnPart, UserPromptPart
 
 from ..ai.agents.sql import (
     PROMPT_OTHER_TABLES, SCHEMA_MAX_TOKENS, execute_distinct_values,
@@ -23,6 +25,7 @@ from ..data.catalog import DEGRADED_NOTE
 from ..data.sql import (
     ExplorationError, fetch_exploration_result, format_exploration_result,
 )
+from ..data.sql_names import check_names, describe, source_schema
 from ..data.stats import get_stats_store
 from ..data.utils import slug_to_table_name
 from ..flowdash import (
@@ -38,12 +41,12 @@ from ..flowdash.analysis import analysis_doc, analysis_param_summary
 from ..flowdash.catalog import hidden_reads, turned_off
 from ..flowdash.metrics import Metric
 from ..flowdash.nodes import effective_limit
-from ..flowdash.results import expand
+from ..flowdash.results import expand, results_of
 from ..flowdash.transforms import TRANSFORM_COMPONENTS
 from ..sources.base import BaseSQLSource, Source
 from ..util import as_pandas
 from . import _graph
-from .edits import escape
+from .edits import STATE_HEADER, escape
 from .facts import answer_notes, query_notes, table_notes
 
 STATS_TIMEOUT = 30
@@ -63,6 +66,12 @@ METRICS_SHOWN = 20
 METRIC_TEXT_CHARS = 160
 METRIC_FIELD_CHARS = 80
 METRIC_NAMES_CHARS = 600
+
+# The tools whose results show the model a table's name, and so count as looking at it.
+LOOKING_TOOLS = ("list_tables", "describe_table", "distinct_values")
+# Whether a query may only read tables the model has looked at, see ``looked_at``. Off until
+# measured: scripted conversations that place SQL without listing tables first trip it.
+REQUIRE_LOOKING = False
 
 # The metaset of each source, with the tables and metadata revision it covers.
 _METASETS: weakref.WeakKeyDictionary[Source, tuple[tuple[str, ...], int, Metaset]] = weakref.WeakKeyDictionary()
@@ -221,6 +230,55 @@ async def note_tables(source: Source, meta: Metaset, slugs: list[str]):
         table_notes(source, slug_to_table_name(slug), meta.get_stats(slug)) for slug in slugs
     ))
     meta.notes.update(zip(slugs, notes, strict=True))
+
+
+def looked_at(ctx: RunContext[FlowDashDeps], source: BaseSQLSource) -> set[str] | None:
+    """
+    The tables of ``source`` the model has looked at: those named in its
+    instructions, in each turn's dashboard state, in what ``LOOKING_TOOLS``
+    returned in its conversation or in the SQL of the dashboard's SQL nodes,
+    and the results of earlier SQL nodes, which it made. None when the tool runs
+    outside a conversation, e.g. called directly, or ``REQUIRE_LOOKING`` is
+    off, where no table is refused for it.
+    """
+    messages = getattr(ctx, "messages", None)
+    if not REQUIRE_LOOKING or not messages:
+        return None
+    ops = ctx.deps.ops
+    texts = [_graph.config_of(ops, name).get("sql") or "" for name in _graph.nodes(ops, SQL_ID)]
+    for message in messages:
+        if not isinstance(message, ModelRequest):
+            continue
+        texts.append(message.instructions or "")
+        for part in message.parts:
+            if isinstance(part, UserPromptPart) and isinstance(part.content, str) and part.content.startswith(STATE_HEADER):
+                texts.append(part.content)
+            # A refused call, e.g. describing a table that does not exist, lists the tables it does not describe.
+            elif (isinstance(part, ToolReturnPart) and part.tool_name in LOOKING_TOOLS
+                  and getattr(part, "outcome", "success") == "success"):
+                texts.append(part.model_response_str())
+    seen = set(results_of(source))
+    shown = "\n".join(texts).lower()
+    for table in source.get_tables():
+        name = table.lower()
+        if table not in seen and name in shown and re.search(rf"(?<!\w){re.escape(name)}(?!\w)", shown):
+            seen.add(table)
+    return seen
+
+
+def name_problems(sql: str, source: BaseSQLSource, seen: set[str] | None = None) -> str | None:
+    """
+    Why ``sql`` cannot run on ``source`` as written: columns its tables'
+    stored schemas do not have, with the nearest real name, and tables
+    outside ``seen``. Unknown tables are ``check_query``'s to refuse.
+    """
+    problems = check_names(sql, source_schema(source, sql), source.dialect, seen=seen, check_tables=False)
+    if not problems:
+        return None
+    text = describe(problems)
+    if unseen := [p.name for p in problems if p.kind == "unseen"]:
+        text += f"\nCall describe_table for {', '.join(map(repr, unseen))} first and write the query from its columns."
+    return text
 
 
 def _stats_of(source: Source):
@@ -613,6 +671,8 @@ async def run_sql(ctx: RunContext[FlowDashDeps], sql: str, source: str | None = 
             return denied
         if read := hidden_reads(cleaned, src, hidden_tables(src, context)):
             return turned_off(read)
+        if problems := name_problems(cleaned, src, looked_at(ctx, src)):
+            return problems
         root, statement = expand(cleaned, src)
     except (ValueError, sqlglot.errors.SqlglotError) as exc:
         return f"SQL parse/clean error: {format_error(exc)}"
