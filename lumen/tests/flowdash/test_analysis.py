@@ -397,6 +397,28 @@ def test_an_analysis_on_a_capped_input_says_so(duck):
         editor.dispose()
 
 
+def test_a_chart_fed_from_a_capped_analysis_is_labelled_with_the_cap(duck):
+    editor, ops = _setup(duck, [ScaleAmount])
+    try:
+        ops.add_node(ANALYSIS_ID, {"analysis": "ScaleAmount"}, name="scaled")
+        ops.connect("sales.pipeline", "scaled.pipeline")
+        spec = {"mark": "bar", "encoding": {"x": {"field": "category", "type": "nominal"},
+                                            "y": {"field": "scaled", "type": "quantitative"}}}
+        ops.add_node(VIEW_ID, {"spec": spec}, name="chart")
+        ops.connect("scaled.result", "chart.pipeline")
+        assert _component(ops, "scaled").__flowdash_provenance__() is None
+        assert editor.node_provenance(ops._instance("chart")) is None
+
+        set_row_ceiling(editor, 2)
+        ops.set_config("scaled", {"params": {"factor": 3.0}})
+        provenance, by = editor.node_provenance(ops._instance("chart"))
+        assert by == ops._instance("scaled")
+        assert (provenance.label, provenance.kind, provenance.icon) == ("First 2 rows", "capped", "warning")
+        assert "ScaleAmount analysis ran on only the first 2 rows" in provenance.detail
+    finally:
+        editor.dispose()
+
+
 def test_an_analysis_raising_another_error_shows_it_on_the_node(duck):
     editor, ops = _setup(duck, [Broken])
     try:

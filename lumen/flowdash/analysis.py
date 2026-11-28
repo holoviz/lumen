@@ -49,7 +49,7 @@ from .choices import palette_presets
 from .nodes import (
     NODE_TIMEOUT, PIPELINE_TYPE, PREVIEW_ROWS, RESULT_LIMIT,
     GlobalFilterTarget, LumenNode, _clone, _pipeline_preview, _preview_frame,
-    fetch, row_ceiling,
+    fetch, reads_as_data, refresh_provenance, row_ceiling,
 )
 
 if TYPE_CHECKING:
@@ -618,6 +618,29 @@ class AnalysisNode(GlobalFilterTarget, LumenNode):
             f"Ran on the first {result.capped_at:,} rows of the input.", styles={"font-size": "0.85em"}, margin=(0, 10)
         )
         return pn.Column(note, body, sizing_mode="stretch_both")
+
+    def __flowdash_provenance__(self, via: Sequence[Mapping[str, Any]] = ()) -> dict[str, str] | None:
+        """
+        A "First N rows" label for the views reading the node's output when
+        the analysis ran on only the first rows of its input, which the host's
+        row ceiling cut, so a chart or number fed from it says it may leave
+        rows out. An analysis that saw every row labels nothing, and the
+        views keep the label of the nodes upstream.
+        """
+        result = self._object
+        if self._error is not None or result is None or result.capped_at is None:
+            return None
+        if not reads_as_data(self.editor, via):
+            return None
+        return {
+            "label": f"First {result.capped_at:,} rows", "kind": "capped", "icon": "warning",
+            "detail": f"The {self.analysis} analysis ran on only the first {result.capped_at:,} rows of its "
+                      "input, which has more, so its results may leave rows out.",
+        }
+
+    @param.depends("_object", "_error", watch=True)
+    def _provenance_changed(self):
+        refresh_provenance(self)
 
     def _filtered_result(self) -> AnalysisResult:
         """
