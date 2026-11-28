@@ -1041,6 +1041,32 @@ def resolve_knobs(metric: Metric, query: Query) -> Query:
     )
 
 
+def default_limit(metric: Metric, query: Query) -> tuple[int, str | None] | None:
+    """
+    The limit ``metric`` itself puts on the rows ``query`` returns, with
+    the parameter that would change it: the default of a structured
+    metric's ``limit`` when neither the node's config nor a ``limit``
+    parameter gives one, or the outermost LIMIT of a SQL metric's query, a
+    number (no parameter) or a parameter left at its default. None when the
+    caller chose the limit or there is none. Results stop there without the
+    caller having asked for it, so whoever reads them should be told.
+    """
+    given = query.parameters
+    if metric.form == "sql":
+        limit = parse_expression(metric.sql).args.get("limit")
+        count = limit.expression if isinstance(limit, exp.Limit) else None
+        if isinstance(count, exp.Literal) and count.is_int:
+            return int(count.name), None
+        parameter = metric.parameters.get(count.name) if isinstance(count, exp.Placeholder) else None
+        if parameter is None or parameter.default is None or given.get(parameter.name) is not None:
+            return None
+        return parameter.default, parameter.name
+    knob = metric.knobs()["limit"]
+    if knob.default is None or query.limit is not None or given.get("limit") not in (None, []):
+        return None
+    return knob.default, "limit"
+
+
 def prepare(metric: Metric, query: Query) -> tuple[Query, dict[str, Any]]:
     """
     ``query`` with its ``limit`` and ``order_by`` resolved, checked against

@@ -76,3 +76,41 @@ def test_an_analysis_dragged_from_the_palette_shows_its_view(page):
 
     page.get_by_role("button", name="Layout").click()
     expect(page.get_by_text("Total amount: 30")).to_be_visible(timeout=10000)
+
+
+class Doubled(Analysis):
+    """Double the amounts."""
+
+    columns = ["amount"]
+
+    def __call__(self, pipeline, context):
+        return pipeline.data.assign(amount=pipeline.data["amount"] * 2)
+
+
+def test_a_chart_fed_from_a_capped_analysis_shows_the_cap(page):
+    from lumen.flowdash import VIEW_ID
+    from lumen.flowdash.nodes import set_row_ceiling
+
+    source = DuckDBSource(uri=":memory:", tables={
+        "sales": "SELECT * FROM (VALUES ('A', 10), ('B', 20), ('C', 30)) AS t(category, amount)",
+    })
+    editor = FlowDash(
+        components=COMPONENTS, notifications=False,
+        context={SOURCES_KEY: {"shop": source}, ANALYSES_KEY: [Doubled]},
+    )
+    set_row_ceiling(editor, 2)
+    ops = DashboardOps(editor)
+    ops.add_node(TABLE_ID, {"ref": "shop", "table": "sales"}, name="sales")
+    ops.add_node(ANALYSIS_ID, {"analysis": "Doubled"}, name="doubled")
+    ops.connect("sales.pipeline", "doubled.pipeline")
+    ops.add_node(VIEW_ID, {"spec": {"mark": "bar", "encoding": {
+        "x": {"field": "category", "type": "nominal"}, "y": {"field": "amount", "type": "quantitative"}}}},
+        name="amounts")
+    ops.connect("doubled.result", "amounts.pipeline")
+    page.set_viewport_size({"width": 1400, "height": 900})
+    serve_component(page, editor)
+
+    node = page.locator(".react-flow__node", has_text="amounts").first
+    expect(node).to_be_visible(timeout=20000)
+    node.click()
+    expect(page.locator(".fd-inspector-provenance")).to_contain_text("First 2 rows", timeout=10000)

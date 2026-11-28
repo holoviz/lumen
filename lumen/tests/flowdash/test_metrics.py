@@ -20,7 +20,7 @@ from lumen.flowdash import (
 from lumen.flowdash.app import build_routes
 from lumen.flowdash.choices import metric_presets
 from lumen.flowdash.metrics import (
-    MetricError, Query, aggregate, bind_sql, read_metrics,
+    MetricError, Query, aggregate, bind_sql, default_limit, read_metrics,
 )
 from lumen.flowdash.project import (
     PROJECT_FILE, ProjectError, load_project, parse_project, project_beside,
@@ -364,6 +364,58 @@ def dashboard(duck):
     ops = DashboardOps(editor)
     yield ops
     editor.dispose()
+
+
+LIMITED = """\
+metrics:
+  ranked:
+    source: data
+    table: turbines
+    measures: {mw: "SUM(t_cap)"}
+    dimensions: {name: p_name}
+    parameters:
+      limit: {type: integer, default: 2}
+  fixed:
+    source: data
+    sql: SELECT p_name FROM turbines LIMIT 3
+  unlimited:
+    source: data
+    sql: SELECT p_name FROM (SELECT p_name FROM turbines LIMIT 3)
+"""
+
+
+@pytest.mark.parametrize("name, query, expected", [
+    ("ranked", Query(["mw"], ["name"]), (2, "limit")),
+    ("ranked", Query(["mw"], ["name"], limit=3), None),
+    ("ranked", Query(["mw"], ["name"], parameters={"limit": 3}), None),
+    ("capacity", Query(["capacity_mw"], ["state"]), None),
+    ("top_projects", Query(), (2, "n")),
+    ("top_projects", Query(parameters={"n": 5}), None),
+    ("fixed", Query(), (3, None)),
+    ("unlimited", Query(), None),
+])
+def test_default_limit_is_the_limit_the_metric_puts_on_its_rows(duck, name, query, expected):
+    metrics = metrics_for(duck, PROJECT + LIMITED.removeprefix("metrics:\n"))
+    assert default_limit(metrics[name], query) == expected
+
+
+def test_a_view_of_a_metric_cut_at_its_own_limit_says_so(dashboard):
+    ops = dashboard
+    ops.add_node(METRIC_ID, {"metric": "top_projects"}, name="top")
+    ops.add_node(VIEW_ID, {"spec": {"mark": "bar", "encoding": {
+        "x": {"field": "p_name", "type": "nominal"}, "y": {"field": "capacity_kw", "type": "quantitative"}}}},
+        name="chart")
+    ops.connect("top.pipeline", "chart.pipeline")
+    assert len(output(ops, "top", "data")) == 2
+    provenance, _ = ops.editor.node_provenance(ops._instance("chart"))
+    assert (provenance.label, provenance.icon) == ("Metric: top_projects, first 2 rows", "warning")
+    assert provenance.detail == ("Projects ranked by capacity. Its results stop at the metric's limit of 2 rows, "
+                                 "so any rows past those are left out.")
+
+    ops.set_inputs("top", {"parameters": {"n": 2}})
+    assert len(output(ops, "top", "data")) == 2
+    provenance, _ = ops.editor.node_provenance(ops._instance("chart"))
+    assert (provenance.label, provenance.icon) == ("Metric: top_projects", None)
 
 
 def test_metric_node_in_a_dashboard(dashboard):

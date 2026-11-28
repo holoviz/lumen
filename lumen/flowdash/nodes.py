@@ -102,7 +102,8 @@ from .contracts import (
 from .defaults import vega_lite_default
 from .metrics import (
     METRICS_KEY, Metric, MetricError, MetricPreFilter, Query, aggregate,
-    bind_sql, coerce_dimension_values, metrics_page, prepare, table_sql,
+    bind_sql, coerce_dimension_values, default_limit, metrics_page, prepare,
+    table_sql,
 )
 from .redact import redact_spec
 from .results import (
@@ -2377,13 +2378,37 @@ class MetricNode(PipelineNode):
             aggregating_step, derived_label, describe_reading,
         )
 
-        step = aggregating_step(via, self._rows(metric))
+        rows = self._rows(metric)
+        step = aggregating_step(via, rows)
         if step is not None:
             how, column = step
-            return {"label": derived_label(how, self.metric), "kind": "derived",
-                    "detail": describe_reading(how, column, self.metric)}
-        detail = metric.description or f"The {self.metric} metric the project defines."
-        return {"label": f"Metric: {self.metric}", "detail": detail, "kind": "metric"}
+            label, kind, detail = derived_label(how, self.metric), "derived", describe_reading(how, column, self.metric)
+        else:
+            label, kind = f"Metric: {self.metric}", "metric"
+            detail = metric.description or f"The {self.metric} metric the project defines."
+        if (cut := self._cut(metric, rows)) is None:
+            return {"label": label, "detail": detail, "kind": kind}
+        limit, why = cut
+        return {"label": f"{label}, first {limit:,} rows", "kind": kind, "icon": "warning",
+                "detail": f"{detail.rstrip()} Its results stop at {why} of {limit:,} rows, so any rows "
+                          "past those are left out."}
+
+    def _cut(self, metric: Metric, rows: int | None) -> tuple[int, str] | None:
+        """
+        The row count the node's results stopped at, and why, when nobody
+        asked for it: the metric's own limit (``default_limit``) or the
+        host's row ceiling. None when they did not stop there, or stopped at
+        a limit the node's config or parameters gave.
+        """
+        if rows is None:
+            return None
+        ceiling = row_ceiling(self.editor)
+        own = default_limit(metric, metric_query(self._config(), self.parameters))
+        if own is not None and own[0] < ceiling and rows >= own[0]:
+            return own[0], "the metric's limit"
+        if rows >= ceiling:
+            return ceiling, "the app's row ceiling"
+        return None
 
     def _rows(self, metric: Metric) -> int | None:
         """How many rows the node gives: as fetched, else one for a structured metric without dimensions."""
