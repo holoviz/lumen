@@ -1,0 +1,5 @@
+dashboards.db
+.flowdash/
+uploads/*
+!uploads/descriptions.json
+__pycache__/
