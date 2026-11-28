@@ -790,6 +790,7 @@ class _Reader:
         if not isinstance(parsed, exp.Query):
             self.fail(path, "The query must be one SELECT or WITH query.")
             return
+        _parenthesize_in(parsed)
         used = placeholders(sql)
         for name in used:
             if name not in parameters and name not in declared:
@@ -1193,14 +1194,29 @@ def _drop_condition(node: exp.In, name: str, metric: Metric, selects: list[exp.S
         this=exp.Literal.number(1), expression=exp.Literal.number(1)))
 
 
+def _parenthesize_in(parsed: exp.Expression) -> exp.Expression:
+    """
+    ``parsed`` with each ``x IN :name`` written as ``x IN (:name)``. sqlglot
+    keeps the bare placeholder in the IN's ``field``, where it would bind as
+    one literal, so a list would be compared as a single string.
+    """
+    for node in parsed.find_all(exp.In):
+        if isinstance(node.args.get("field"), exp.Placeholder) and not node.expressions:
+            node.set("expressions", [node.args["field"]])
+            node.set("field", None)
+    return parsed
+
+
 def bind_sql(metric: Metric, values: Mapping[str, Any], dialect: str | None) -> str:
     """
     The query of a SQL metric with each placeholder replaced by a typed
     literal of its coerced value. A list parameter given an empty list drops
-    the condition it is in, see ``_drop_condition``.
+    the condition it is in, see ``_drop_condition``. ``x IN :name`` binds as
+    ``x IN (:name)``. A placeholder left unbound, or a list anywhere but in
+    an IN's list, raises ``MetricError`` rather than binding as one literal.
     """
     read = None if dialect == "any" else dialect
-    parsed = parse_expression(metric.sql, read)
+    parsed = _parenthesize_in(parse_expression(metric.sql, read))
     selects = outermost_selects(parsed)
     for node in list(parsed.find_all(exp.In)):
         if (name := _empty_list(node, values, metric)) is not None:
@@ -1218,6 +1234,9 @@ def bind_sql(metric: Metric, values: Mapping[str, Any], dialect: str | None) -> 
             node.set("expressions", items)
             return node
         if isinstance(node, exp.Placeholder) and node.name in metric.parameters:
+            if metric.parameters[node.name].kind == "list":
+                raise MetricError(f"List parameter {node.name!r} of metric {metric.name!r} may only be used "
+                                  f"in IN (:{node.name}).", "sql")
             value = values.get(node.name)
             if value is None:
                 return exp.Null()
@@ -1227,7 +1246,11 @@ def bind_sql(metric: Metric, values: Mapping[str, Any], dialect: str | None) -> 
             return literal(metric.parameters[node.name].kind, value, read)
         return node
 
-    return parsed.transform(replace).sql(dialect=read)
+    bound = parsed.transform(replace)
+    for node in bound.find_all(exp.Placeholder):
+        raise MetricError(f"Metric {metric.name!r} has a placeholder :{node.name} that is not one of "
+                          "its parameters, so it cannot be bound.", "sql")
+    return bound.sql(dialect=read)
 
 
 def _sample(parameter: Parameter) -> Any:

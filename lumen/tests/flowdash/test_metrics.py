@@ -1,3 +1,4 @@
+import dataclasses
 import datetime as dt
 import logging
 import re
@@ -603,6 +604,34 @@ def test_an_empty_list_leaves_the_other_items_of_its_in(duck):
     )
     metric = metrics_for(duck, text)["m"]
     assert run(metric_pipeline(metric, duck, Query(parameters={"ex": []}))) == [("Alta",)]
+
+
+@pytest.mark.parametrize("op, given, rows", [
+    ("IN", ["TX"], 3), ("IN", ["TX", "CA"], 4), ("IN", [], 5), ("NOT IN", ["TX"], 2), ("NOT IN", [], 5),
+])
+def test_a_list_in_without_parentheses_binds_as_with_them(duck, op, given, rows):
+    text = (
+        f"metrics:\n  m:\n    source: data\n    sql: SELECT p_name FROM turbines WHERE t_state {op} :ex\n"
+        "    parameters:\n      ex: {type: \"list[string]\", default: [TX]}\n"
+    )
+    metric = metrics_for(duck, text)["m"]
+    sql = bind_sql(metric, {"ex": given}, "duckdb")
+    assert "'[" not in sql and "NULL" not in sql
+    assert len(run(metric_pipeline(metric, duck, Query(parameters={"ex": given})))) == rows
+
+
+@pytest.mark.parametrize("sql, message", [
+    ("SELECT p_name FROM turbines WHERE t_state = :ex", "List parameter 'ex' of metric 'm' may only be used in IN"),
+    ("SELECT p_name FROM turbines WHERE t_state IN (:other)", "placeholder :other that is not one of its parameters"),
+])
+def test_bind_sql_refuses_a_placeholder_it_cannot_bind(duck, sql, message):
+    text = (
+        "metrics:\n  m:\n    source: data\n    sql: SELECT p_name FROM turbines WHERE t_state IN :ex\n"
+        "    parameters:\n      ex: {type: \"list[string]\", default: [TX]}\n"
+    )
+    metric = dataclasses.replace(metrics_for(duck, text)["m"], sql=sql)
+    with pytest.raises(MetricError, match=re.escape(message)):
+        bind_sql(metric, {"ex": ["TX"]}, "duckdb")
 
 
 @pytest.mark.parametrize("sql, rows", [
