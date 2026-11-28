@@ -48,8 +48,8 @@ tornado = "*"
 tqdm = "*"
 
 [pypi-dependencies]
-# Lumen's FlowDash nodes report failures with param.ReactiveError, new in param 2.5;
-# naming the pre-release keeps the conda param from pyviz/label/dev in place.
+# Lumen's FlowDash nodes report failures with param.ReactiveError, new in param 2.5.
+# pixi has no PyPI name mapping for pyviz/label/dev, so this PyPI param replaces the conda one.
 param = ">=2.5.0b5"
 
 # panel-flowdash needs Python 3.12, so test-311 runs without it.
