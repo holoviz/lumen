@@ -1032,9 +1032,18 @@ async def test_bad_image_on_vision_model_is_raised(monkeypatch, message):
     "No endpoints found that support image input",
     "Invalid content type. image_url is only supported by certain models.",
     "This model does not support image input",
+    "messages[2].content must be a string",
 ])
 def test_image_capability_errors_are_recognised(message):
     assert is_image_rejection(_bad_request(None, message))
+
+
+@pytest.mark.parametrize("message", [
+    "tools[0].function.description must be a string",
+    "response_format.type must be a string",
+])
+def test_unrelated_string_errors_are_not_image_rejections(message):
+    assert not is_image_rejection(_bad_request(None, message))
 
 
 async def test_rejection_wrapped_by_instructor_is_still_adapted(monkeypatch):
