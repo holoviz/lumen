@@ -27,7 +27,7 @@ from ..data.sql import (
 )
 from ..data.sql_names import check_names, describe, source_schema
 from ..data.stats import get_stats_store
-from ..data.utils import slug_to_table_name
+from ..data.utils import log_debug, slug_to_table_name
 from ..flowdash import (
     AGGREGATE_ID, ANALYSIS_ID, DATA_ID, FILTER_ID, METRIC_ID, QUERY_TIMEOUT,
     SELECT_ID, SORT_ID, SOURCE_ID, SQL_ID, TABLE_ID, VIEW_ID, assistant_tables,
@@ -244,6 +244,14 @@ def looked_at(ctx: RunContext[FlowDashDeps], source: BaseSQLSource) -> set[str] 
     messages = getattr(ctx, "messages", None)
     if not REQUIRE_LOOKING or not messages:
         return None
+    try:
+        return _looked_at(ctx, source, messages)
+    except Exception as exc:
+        log_debug(f"Could not tell which tables were looked at, refusing none for it: {exc!r}")
+        return None
+
+
+def _looked_at(ctx: RunContext[FlowDashDeps], source: BaseSQLSource, messages: list) -> set[str]:
     ops = ctx.deps.ops
     texts = [_graph.config_of(ops, name).get("sql") or "" for name in _graph.nodes(ops, SQL_ID)]
     for message in messages:
@@ -270,9 +278,14 @@ def name_problems(sql: str, source: BaseSQLSource, seen: set[str] | None = None)
     """
     Why ``sql`` cannot run on ``source`` as written: columns its tables'
     stored schemas do not have, with the nearest real name, and tables
-    outside ``seen``. Unknown tables are ``check_query``'s to refuse.
+    outside ``seen``. Unknown tables are ``check_query``'s to refuse. A
+    failure of the check itself refuses nothing: the query runs as before.
     """
-    problems = check_names(sql, source_schema(source, sql), source.dialect, seen=seen, check_tables=False)
+    try:
+        problems = check_names(sql, source_schema(source, sql), source.dialect, seen=seen, check_tables=False)
+    except Exception as exc:
+        log_debug(f"SQL name check failed, running the query unchecked: {exc!r}")
+        return None
     if not problems:
         return None
     text = describe(problems)

@@ -3,7 +3,6 @@ import pytest
 from lumen.data.sql_names import (
     NameProblem, check_names, describe, nearest, source_schema,
 )
-from lumen.sources.duckdb import DuckDBSource
 
 SCHEMA = {
     "orders": ["id", "customer_id", "total", "order_date", "status"],
@@ -188,6 +187,7 @@ def test_describe_lists_several_problems():
         "- orders has no column 'custmer_id'. Did you mean 'customer_id'?"
     )
     assert describe(problems[:1]) == "There is no table 'ordrs'. Did you mean 'orders'?"
+    assert describe([]) == ""
 
 
 def test_unseen_message_names_the_table():
@@ -200,6 +200,7 @@ def test_nearest():
 
 
 def test_source_schema_reads_stored_columns_only():
+    DuckDBSource = pytest.importorskip("lumen.sources.duckdb").DuckDBSource
     source = DuckDBSource(uri=":memory:", tables={"t": "SELECT 1 AS a, 2 AS b", "u": "SELECT 3 AS c"})
     assert source_schema(source) == {"t": None, "u": None}
     source.get_schema("t")
@@ -207,6 +208,7 @@ def test_source_schema_reads_stored_columns_only():
 
 
 def test_source_schema_with_a_query_only_reads_its_tables_columns():
+    DuckDBSource = pytest.importorskip("lumen.sources.duckdb").DuckDBSource
     source = DuckDBSource(uri=":memory:", tables={"t": "SELECT 1 AS a", "u": "SELECT 3 AS c"})
     source.get_schema("t")
     source.get_schema("u")
@@ -218,3 +220,43 @@ def test_a_catalog_listing_qualified_tables_matches_bare_names():
     schema = {"db.sch.orders": ["id"], "db.other.orders": ["id"], "db.sch.customers": ["id", "region"]}
     assert names("SELECT regon FROM customers", schema, dialect="snowflake") == [("column", "regon", "region")]
     assert names("SELECT anything FROM orders", schema, dialect="snowflake") == []
+
+
+PIVOTED = {"orders": ["id", "customer_id", "amount", "region"]}
+
+
+@pytest.mark.parametrize("dialect, sql", [
+    ("duckdb", """SELECT "EU", "US" FROM orders PIVOT (sum(amount) FOR region IN ('EU', 'US'))"""),
+    ("duckdb", "SELECT name, value FROM orders UNPIVOT (value FOR name IN (amount, customer_id))"),
+    ("duckdb", "PIVOT orders ON region USING sum(amount)"),
+    ("snowflake", """SELECT "'EU'" FROM orders PIVOT (sum(amount) FOR region IN ('EU', 'US'))"""),
+])
+def test_pivot_and_unpivot_columns_are_not_judged(dialect, sql):
+    assert names(sql, PIVOTED, dialect=dialect) == []
+
+
+def test_an_unaliased_cte_projection_is_not_judged():
+    sql = 'WITH t AS (SELECT region, sum(amount) FROM orders GROUP BY region) SELECT "sum(amount)" FROM t'
+    assert names(sql, PIVOTED) == []
+    sql = "WITH t AS (SELECT region, sum(amount) AS total FROM orders GROUP BY region) SELECT totl FROM t"
+    assert names(sql, PIVOTED) == [("column", "totl", "total")]
+
+
+@pytest.mark.parametrize("dialect, sql", [
+    ("duckdb", "SELECT * FROM 'penguins.csv'"),
+    ("duckdb", "SELECT * FROM 'data/orders.parquet'"),
+    ("duckdb", "SELECT table_name FROM information_schema.tables"),
+    ("postgres", "SELECT tablename FROM pg_catalog.pg_tables"),
+])
+def test_files_and_system_catalogs_are_not_tables_of_the_catalog(dialect, sql):
+    assert names(sql, dialect=dialect) == []
+    assert names(sql, dialect=dialect, seen=["orders"]) == []
+
+
+def test_a_double_quoted_string_gets_a_hint():
+    [problem] = check_names("""SELECT name FROM customers WHERE region = "EU" """, SCHEMA, "duckdb")
+    assert problem.message == (
+        "customers has no column 'EU'. Double quotes name a column; use single quotes for text: 'EU'."
+    )
+    [problem] = check_names("SELECT totl FROM orders", SCHEMA, "duckdb")
+    assert problem.hint is None

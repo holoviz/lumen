@@ -146,3 +146,25 @@ async def test_a_model_that_skips_looking_is_sent_to_describe_the_table(require_
         assert "paid" in [node["name"] for node in session.ops.nodes()]
     finally:
         session.close()
+
+
+@pytest.mark.parametrize("error", [OSError("cache unreadable"), ValueError("broken")])
+async def test_a_failing_name_check_lets_the_query_run(ctx, session, monkeypatch, require_looking, error):
+    await list_tables(ctx)
+
+    def fail(*args, **kwargs):
+        raise error
+
+    monkeypatch.setattr(type(session.source), "_get_schema_cache", fail)
+    ctx.messages = listed(("list_tables", "customers, orders"))
+    text = await run_sql(ctx, "SELECT status, COUNT(*) AS n FROM orders GROUP BY status")
+    assert "2 rows" in text and "SQL parse/clean error" not in text
+    text = await add_sql(ctx, "data", "paid_by_region", BY_REGION)
+    assert text.startswith("Placed SQL node 'paid_by_region'")
+
+
+async def test_a_failing_looked_at_refuses_nothing(ctx, session, monkeypatch, require_looking):
+    monkeypatch.setattr(data, "_looked_at", lambda *args: 1 / 0)
+    ctx.messages = listed(("describe_table", "orders"))
+    assert looked_at(ctx, session.source) is None
+    assert "1 rows" in await run_sql(ctx, BY_REGION)

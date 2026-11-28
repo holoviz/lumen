@@ -822,6 +822,15 @@ class SQLAgent(BaseLumenAgent):
     input_schema = SQLInputs
     output_schema = SQLOutputs
 
+    @staticmethod
+    def _name_problems(sql_query: str, source: BaseSQLSource) -> list:
+        """The names ``sql_query`` gets wrong; a failure of the check itself finds none."""
+        try:
+            return check_names(sql_query, source_schema(source, sql_query), source.dialect)
+        except Exception as e:
+            log_debug(f"SQL name check failed, running the query unchecked: {e!r}")
+            return []
+
     async def _validate_sql(
         self,
         context: TContext,
@@ -842,7 +851,9 @@ class SQLAgent(BaseLumenAgent):
         """
         timed_out = False
         reviewed = False
-        # The review's revision is not a failed attempt, so it adds one
+        names_refused = False
+        # The review's revision is not a failed attempt, so it adds one, as does the first name refusal,
+        # so that it does not use up the attempt the review needs.
         attempts = max_retries
         for i in range(max_retries + 1):
             if i >= attempts:
@@ -863,9 +874,10 @@ class SQLAgent(BaseLumenAgent):
                     step.stream(f"\n\n❌ SQL cleaning failed: {e}")
                 validate_read_only_sql(sql_query, source.dialect)
                 # On the last attempt the query runs, so the engine has the final say on its names.
-                if i < attempts - 1 and (
-                    problems := check_names(sql_query, source_schema(source, sql_query), source.dialect)
-                ):
+                if i < attempts - 1 and (problems := self._name_problems(sql_query, source)):
+                    if not names_refused:
+                        names_refused = True
+                        attempts += 1
                     raise ValueError(describe_names(problems))
             except (ValueError, sqlglot.errors.ParseError, sqlglot.errors.TokenError) as e:
                 if i == attempts - 1:
@@ -876,7 +888,7 @@ class SQLAgent(BaseLumenAgent):
                     max_tool_rounds=REVISE_TOOL_ROUNDS,
                 )
                 continue
-            if not reviewed and i < max_retries - 1:
+            if not reviewed and i < attempts - 1:
                 # Once, as in submit_sql: the revision is accepted as it comes back
                 reviewed = True
                 read = None if source.dialect == "any" else source.dialect

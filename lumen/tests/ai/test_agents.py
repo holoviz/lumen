@@ -434,7 +434,60 @@ async def test_sql_agent_validate_leaves_names_to_the_engine_on_the_last_attempt
 
     with pytest.raises(Exception, match="Binder Error"):
         await agent._validate_sql({}, "SELECT amont FROM t", "slug", source, [], step)
-    assert agent.revise.await_count == 1
+    # The first name refusal adds an attempt, a second one uses up a retry.
+    assert agent.revise.await_count == 2
+
+
+async def test_sql_agent_name_refusal_keeps_the_review(llm):
+    source = DuckDBSource(tables={"t": "SELECT 1 AS amount"})
+    source.get_schema("t")
+    agent = SQLAgent(llm=llm)
+    agent.revise = AsyncMock(side_effect=["SELECT amount FROM t", "SELECT amount AS total FROM t"])
+    step = SimpleNamespace(stream=lambda msg: None)
+
+    with patch("lumen.ai.agents.sql.review_sql", side_effect=[["Name it total."], []]) as review:
+        sql, result = await agent._validate_sql({}, "SELECT amont FROM t", "slug", source, [], step)
+
+    assert review.call_count == 1
+    assert agent.revise.await_args.args[0] == "Check this query before it runs: Name it total."
+    assert result["total"].tolist() == [1]
+
+
+@pytest.mark.parametrize("query", [
+    "SELECT * FROM '{csv}'",
+    "SELECT table_name FROM information_schema.tables",
+    "SELECT tablename FROM pg_catalog.pg_tables",
+])
+async def test_sql_agent_does_not_refuse_files_or_system_catalogs(llm, tmp_path, query):
+    csv = tmp_path / "penguins.csv"
+    csv.write_text("species\nAdelie\n")
+    source = DuckDBSource(tables={"penguins": "SELECT 'Adelie' AS species"})
+    source.get_schema("penguins")
+    agent = SQLAgent(llm=llm)
+    agent.revise = AsyncMock()
+    step = SimpleNamespace(stream=lambda msg: None)
+
+    await agent._validate_sql({}, query.format(csv=csv.as_posix()), "slug", source, [], step)
+
+    assert agent.revise.await_count == 0
+
+
+async def test_sql_agent_runs_the_query_when_the_name_check_fails(llm, monkeypatch):
+    source = DuckDBSource(tables={"t": "SELECT 1 AS amount"})
+    source.get_schema("t")
+
+    def fail(*args, **kwargs):
+        raise OSError("cache unreadable")
+
+    monkeypatch.setattr(source, "_get_schema_cache", fail)
+    agent = SQLAgent(llm=llm)
+    agent.revise = AsyncMock()
+    step = SimpleNamespace(stream=lambda msg: None)
+
+    sql, result = await agent._validate_sql({}, "SELECT amount FROM t", "slug", source, [], step)
+
+    assert agent.revise.await_count == 0
+    assert result["amount"].tolist() == [1]
 
 
 @pytest.mark.parametrize("backend", ["polars", "pyarrow"])
