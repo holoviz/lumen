@@ -639,7 +639,7 @@ class AnalysisNode(GlobalFilterTarget, LumenNode):
 
     def __flowdash_provenance__(self, via: Sequence[Mapping[str, Any]] = ()) -> dict[str, str] | None:
         """
-        A "first N rows" label for the views reading the node's output when
+        A "first N rows" warning for the views reading the node's output when
         the host's row ceiling cut the rows the analysis ran on, or the rows
         of the pipeline it returned, so a chart or number fed from it says
         it may leave rows out. The label of the nodes upstream comes first,
@@ -663,9 +663,10 @@ class AnalysisNode(GlobalFilterTarget, LumenNode):
         detail = f"The {self.analysis} analysis {' and '.join(reasons)}, so its results may leave rows out."
         upstream = self._input_provenance()
         if upstream is None:
-            return {"label": f"First {cut:,} rows", "kind": "capped", "icon": "warning", "detail": detail}
+            return {"label": f"First {cut:,} rows", "kind": "capped", "icon": "warning", "level": "warning",
+                    "detail": detail}
         return {"label": f"{upstream.label}, first {cut:,} rows", "kind": "capped", "icon": "warning",
-                "detail": f"{upstream.detail.rstrip()} {detail}".lstrip()}
+                "level": "warning", "detail": f"{upstream.detail.rstrip()} {detail}".lstrip()}
 
     def _input_provenance(self) -> Any:
         """The provenance of the node's input, as the dashboard resolves it upstream, if any."""

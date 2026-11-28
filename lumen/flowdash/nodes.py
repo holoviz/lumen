@@ -2389,7 +2389,7 @@ class MetricNode(PipelineNode):
         if (cut := self._cut(metric, rows)) is None:
             return {"label": label, "detail": detail, "kind": kind}
         limit, why = cut
-        return {"label": f"{label}, first {limit:,} rows", "kind": kind, "icon": "warning",
+        return {"label": f"{label}, first {limit:,} rows", "kind": kind, "icon": "warning", "level": "warning",
                 "detail": f"{detail.rstrip()} Its results stop at {why} of {limit:,} rows, so any rows "
                           "past those are left out."}
 

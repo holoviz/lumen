@@ -397,6 +397,11 @@ def test_an_analysis_on_a_capped_input_says_so(duck):
         editor.dispose()
 
 
+def _warns(provenance) -> bool:
+    """Whether FlowDash takes a provenance for a warning; before it had levels, by its icon."""
+    return getattr(provenance, "level", provenance.icon) == "warning"
+
+
 def test_a_chart_fed_from_a_capped_analysis_is_labelled_with_the_cap(duck):
     editor, ops = _setup(duck, [ScaleAmount])
     try:
@@ -414,7 +419,9 @@ def test_a_chart_fed_from_a_capped_analysis_is_labelled_with_the_cap(duck):
         provenance, by = editor.node_provenance(ops._instance("chart"))
         assert by == ops._instance("scaled")
         assert (provenance.label, provenance.kind, provenance.icon) == ("First 2 rows", "capped", "warning")
+        assert _warns(provenance)
         assert "ScaleAmount analysis ran on only the first 2 rows" in provenance.detail
+        assert _component(ops, "scaled").__flowdash_provenance__()["level"] == "warning"
     finally:
         editor.dispose()
 
@@ -458,6 +465,7 @@ def test_a_capped_analysis_keeps_the_label_of_its_input(duck):
         provenance, by = editor.node_provenance(ops._instance("chart"))
         assert by == ops._instance("scaled")
         assert (provenance.label, provenance.kind, provenance.icon) == ("Ad hoc, first 1 rows", "capped", "warning")
+        assert _warns(provenance)
         assert provenance.detail.startswith(upstream.detail.rstrip())
         assert provenance.detail.endswith("The ScaleAmount analysis ran on only the first 1 rows of its input, "
                                           "which has more, so its results may leave rows out.")
@@ -494,6 +502,7 @@ def test_an_analysis_returning_more_rows_than_the_ceiling_says_its_output_is_cut
         provenance, by = editor.node_provenance(ops._instance("chart"))
         assert by == ops._instance("repeated")
         assert (provenance.label, provenance.kind, provenance.icon) == ("First 5 rows", "capped", "warning")
+        assert _warns(provenance)
         assert provenance.detail == ("The Repeat analysis returned more than 5 rows, of which only the first 5 "
                                      "are passed on, so its results may leave rows out.")
         body = _component(ops, "repeated")._body()

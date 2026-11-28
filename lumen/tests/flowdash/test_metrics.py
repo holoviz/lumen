@@ -425,6 +425,10 @@ def test_a_view_of_a_metric_cut_at_its_own_limit_says_so(dashboard):
     assert len(output(ops, "top", "data")) == 2
     provenance, _ = ops.editor.node_provenance(ops._instance("chart"))
     assert (provenance.label, provenance.icon) == ("Metric: top_projects, first 2 rows", "warning")
+    # FlowDash takes it for a warning by its level, or by its icon before it had levels.
+    assert getattr(provenance, "level", provenance.icon) == "warning"
+    top = ops.editor._component_instances[ops._instance("top")]
+    assert top.__flowdash_provenance__()["level"] == "warning"
     assert provenance.detail == ("Projects ranked by capacity. Its results stop at the metric's limit of 2 rows, "
                                  "so any rows past those are left out.")
 
