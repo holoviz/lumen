@@ -85,10 +85,11 @@ COVERAGE_CORE = "sysmon"
 chardet = "*"
 duckdb = ">=1.2.0"
 griffe = "<2"
-instructor = ">=1.14.3"
+# instructor (PyPI) caps jiter below 0.19.
+jiter = "<0.19"
 markitdown = "!=0.1.1"
 nbformat = "*"
-openai = "*"
+openai = ">=3.50.0"
 pyarrow = "*"
 pydantic = ">=2.8.0"
 pydantic-extra-types = "*"
@@ -98,6 +99,10 @@ tabulate = "*"
 vl-convert-python = "*"
 panel-splitjs = ">=0.4.0"
 panel-graphic-walker = ">=0.6.4"
+
+[feature.ai.pypi-dependencies]
+# instructor on conda-forge (1.15) still caps openai below 3, which pydantic-ai-slim needs.
+instructor = ">=1.17.0"
 
 [feature.sql.dependencies]
 duckdb = "*"
