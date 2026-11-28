@@ -1,6 +1,7 @@
 """The assistant scenario suite: fixtures, checks, the runner and replay of the recorded baseline, offline."""
 
 import json
+import sys
 
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -696,6 +697,13 @@ ALLOWED_DIVERGENCES: dict[str, tuple[list[dict], str]] = {
         "field, so the validation error returned differs from the live one in its wording alone")),
 }
 
+# Divergences that only some platforms see, by scenario, each with why.
+PLATFORM_DIVERGENCES: dict[str, tuple[str, list[dict], str]] = {
+    "largest_projects": ("darwin", [{"request": 4, "kind": "tool_return", "tool": "add_sql"}], (
+        "the recorded query orders projects tied on capacity without a tie-breaker, and DuckDB on macOS "
+        "returns the tied rows in another order, so add_sql's sample differs in row order alone")),
+}
+
 
 def group(name: str):
     """Keep a scenario's replay tests on one xdist worker, so its cassette is replayed once."""
@@ -709,6 +717,9 @@ async def test_recorded_replay_matches_the_recording(name):
     result = await replay(name)
     assert [t.error for t in result.turns] == [None] * len(result.turns)
     expected, _ = ALLOWED_DIVERGENCES.get(name, ([], ""))
+    platform, divergences, _ = PLATFORM_DIVERGENCES.get(name, (None, [], ""))
+    if sys.platform == platform:
+        expected = expected + divergences
     assert result.divergences == expected
 
 
