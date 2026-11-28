@@ -1,4 +1,4 @@
-dashboards.db
+dashboards.db*
 .flowdash/
 uploads/*
 !uploads/descriptions.json

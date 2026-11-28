@@ -4,7 +4,7 @@ A Lumen FlowDash app for the operations team of New York's three airports (EWR, 
 
 ## The data
 
-[nycflights13](https://github.com/tidyverse/nycflights13) by Hadley Wickham, released under [CC0](https://creativecommons.org/publicdomain/zero/1.0/): on-time data for all flights that departed NYC in 2013 (from the US Bureau of Transportation Statistics), with weather, airlines, airports and planes. `prepare_data.py` rebuilt the committed files from the package's data:
+[nycflights13](https://github.com/tidyverse/nycflights13) by Hadley Wickham, released under [CC0](https://creativecommons.org/publicdomain/zero/1.0/): on-time data for all flights that departed NYC in 2013 (from the US Bureau of Transportation Statistics), with weather, airlines, airports and planes. The package's tables come from the Bureau of Transportation Statistics (flights), the Iowa Environmental Mesonet's ASOS network (weather), the FAA aircraft registry (planes) and [OpenFlights](https://openflights.org/data.php) (airports, which OpenFlights itself releases under the [ODbL](https://opendatacommons.org/licenses/odbl/1-0/)). `prepare_data.py` rebuilt the committed files from the package's data:
 
 | Source (ref) | Engine | Tables |
 | --- | --- | --- |
@@ -15,7 +15,7 @@ A Lumen FlowDash app for the operations team of New York's three airports (EWR, 
 
 ## The personas
 
-`credentials.json` holds two demo sign-ins (`ana` / `ana-demo`, `victor` / `victor-demo`), and the `permissions:` section of `flowdash.yaml` puts them in groups:
+`demo_users.json` holds two demo sign-ins (`ana` / `ana-demo`, `victor` / `victor-demo`). The passwords are throwaway ones for trying the demo on your own machine; never reuse the file for a real deployment. The the `permissions:` section of `flowdash.yaml` puts them in groups:
 
 - **Ana, analyst** (`analysts`, `ops-admins`): sees everything, edits every dashboard, and is the app's admin (Data section editing, LLM descriptions, uploads, the MCP integration).
 - **Victor, viewer** (`viewers`): sees the flights source without its `planes` registry, no `weather` source, no `fleet_age` metric and no delay-profile analysis. The *Weather and fleet* dashboard is shared with analysts only, and on *Carrier scorecard* the fleet tile is refused for him.
@@ -24,25 +24,32 @@ The rules are the `access:` entries under `catalog:` and `metrics:` in `flowdash
 
 ## Run it
 
-From this folder, in an environment with Lumen and panel-flowdash (Lumen's pixi `test-314` env works):
+From this folder, in an environment with Lumen and panel-flowdash. In a plain environment, install Lumen from the repository root with the extras the demo uses, `pip install -e ".[sql,ai-openrouter,mcp]"` (SQLAlchemy for the weather source, `openai` for the assistant, `fastmcp` for the MCP integration), or install the same packages into a conda environment. Lumen's pixi `test-314` env runs the dashboards, the Data section and the metrics, but it has no `fastmcp`, and until Lumen's pixi env pins `openai` it may need a newer `openai` (`pip install -U openai`) for the assistant to start.
+
+The assistant needs a model provider's key in the environment: `OPENROUTER_API_KEY` for the `openrouter:` model below, or another provider's key with its model.
 
 ```bash
 python seed.py                         # imports dashboards/*.yaml into dashboards.db (once)
 export FLOWDASH_MCP_STDIO_COMMANDS="python mcp_server.py"
+export OPENROUTER_API_KEY=...
 lumen serve data/flights data/weather.db --flowdash --project flowdash.yaml \
-  --basic-auth credentials.json --cookie-secret change-me \
+  --basic-auth demo_users.json --cookie-secret change-me \
   --agent-model openrouter:openai/gpt-6-luna
 ```
 
-`lumen serve` cannot register analyses, so the *Weather and fleet* dashboard's delay-profile tile only runs under `serve.py`, which serves the same app with the analysis registered and lets only analysts run it:
+If `PANEL_COOKIE_SECRET` is set in your shell, leave out `--cookie-secret`: Panel refuses to start when it is given both ways.
+
+`lumen serve` cannot register analyses, so the *Weather and fleet* dashboard's delay-profile tile only runs under `serve.py`, which serves the same app with the analysis registered and lets only analysts run it. It prints the URL to open (`http://localhost:5077/` by default; `127.0.0.1` works too):
 
 ```bash
-python serve.py --port 5077 --basic-auth credentials.json --agent-model openrouter:openai/gpt-6-luna
+python serve.py --port 5077 --basic-auth demo_users.json --agent-model openrouter:openai/gpt-6-luna
 ```
 
-Leave out `--agent-model` to run without the assistant; the dashboards, Data section and metrics do not need it. Leave out `--basic-auth` to open the app as your own account, which then gets the viewer's view, since only `ana` is an admin and an analyst. `python check.py [--as victor]` loads every dashboard headlessly with the app's sources, metrics and access rules and reports any node that fails.
+Leave out `--agent-model` to run without the assistant; the dashboards, Data section and metrics do not need it. Leave out `--basic-auth` to open the app as your own account, which then gets the viewer's view, since only `ana` is an admin and an analyst.
 
-The MCP integration needs the `fastmcp` client (`pip install "pydantic-ai-slim[mcp]"`) for its Test button and for the assistant to call its tools.
+`python check.py [--as victor]` loads every dashboard headlessly with the app's sources, metrics and access rules and reports any node that fails. It exits 1 if a dashboard has a problem; under `--as victor` the nodes his access rules refuse are listed but expected, so it exits 0.
+
+The MCP integration needs the `fastmcp` client (the `mcp` extra above, or `pip install "pydantic-ai-slim[mcp]"`) for its Test button and for the assistant to call its tools.
 
 ## The dashboards
 
