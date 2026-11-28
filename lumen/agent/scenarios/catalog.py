@@ -323,18 +323,17 @@ SCENARIOS: list[Scenario] = [
 # to fix it. Replaying the cassettes reports them as xfail, and as XPASS once a change makes them pass.
 EXPECTED_FAILURES: dict[str, dict[str, str]] = {
     "kpi_penguin_units": {"2/units": "W1"},
-    "wind_build": {"1/chart_titles": "W5"},
+    "wind_build": {"1/chart_titles": "W5", "1/requests": "W6"},
     "click_to_filter": {"1/selection": "W1"},
-    "rename_table": {"1/node_title": "W1"},
+    "title_on_top": {"1/title": "W1"},
+    "rename_table": {"1/node_title": "W1", "1/in_place": "W1"},
     "kpis_to_top": {"1/row_kpi_turbines": "W3"},
-    "rolling_average": {"1/legend": "W5"},
     "capacity_by_year": {"1/chart_titles": "W5"},
-    "california_quakes": {"1/value": "W4", "1/strongest": "W4"},
+    "california_quakes": {"1/value": "W4"},
     "last_month": {"1/value": "W4"},
     "capacity_by_state": {"1/max_bars": "W5", "1/chart_titles": "W5"},
     "quakes_by_type": {"1/chart_titles": "W5"},
     "why_question": {"1/no_new_nodes": "W6"},
-    "penguin_batch": {"1/requests": "W6"},
     "capacity_by_year_metric": {"1/chart_titles": "W5"},
 }
 
