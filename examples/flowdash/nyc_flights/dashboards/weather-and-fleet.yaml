@@ -1,0 +1,132 @@
+flowdash: 1
+title: Weather and fleet
+settings:
+  description: "Analysts only: hourly weather from the SQLite weather source, the planes registry and the delay-profile analysis."
+  controls_position: top
+  tile_cards: true
+  tile_titles: false
+groups:
+  weather: {label: Weather at the airports}
+  fleet: {label: Fleet}
+  profile: {label: Delay profile}
+nodes:
+  weather_source:
+    component: Lumen/source
+    group: weather
+    config: {ref: weather}
+    position: [0, 0]
+  daily_weather:
+    component: Lumen/sql
+    group: weather
+    config:
+      table: daily_weather
+      sql: |
+        SELECT origin, DATE(observed_at) AS day,
+               SUM(precip) AS precip_in, MIN(visib) AS min_visibility_mi, MAX(wind_speed) AS max_wind_mph
+        FROM weather
+        GROUP BY origin, DATE(observed_at)
+    position: [300, 0]
+  precip_chart:
+    component: Lumen/view
+    group: weather
+    config:
+      spec:
+        title: Daily precipitation (inches)
+        mark: {type: bar, tooltip: true}
+        encoding:
+          x: {field: day, type: temporal, title: Day}
+          y: {field: precip_in, type: quantitative, title: Precipitation (in)}
+          color: {field: origin, type: nominal, title: Airport}
+    position: [600, 0]
+  flights_source:
+    component: Lumen/source
+    config: {ref: flights}
+    position: [0, 300]
+  daily_delays:
+    component: Lumen/sql
+    group: weather
+    config:
+      table: daily_delays
+      sql: |
+        SELECT origin, flight_date AS day, AVG(dep_delay) AS avg_dep_delay,
+               AVG(CASE WHEN cancelled THEN 1.0 ELSE 0.0 END) AS cancel_rate
+        FROM flights
+        GROUP BY origin, flight_date
+    position: [300, 300]
+  delay_chart:
+    component: Lumen/view
+    group: weather
+    config:
+      spec:
+        title: Daily mean departure delay (min)
+        mark: {type: line, tooltip: true}
+        encoding:
+          x: {field: day, type: temporal, title: Day}
+          y: {field: avg_dep_delay, type: quantitative, title: Mean delay (min)}
+          color: {field: origin, type: nominal, title: Airport}
+    position: [600, 300]
+  fleet:
+    component: Lumen/metric
+    group: fleet
+    config: {metric: fleet_age}
+    position: [300, 600]
+  fleet_chart:
+    component: Lumen/view
+    group: fleet
+    config:
+      spec:
+        title: Mean departure delay by decade built
+        mark: {type: bar, tooltip: true}
+        encoding:
+          x: {field: decade_built, type: ordinal, title: Decade built}
+          y: {field: avg_dep_delay, type: quantitative, title: Mean delay (min)}
+    position: [600, 600]
+  delays:
+    component: Lumen/sql
+    group: profile
+    config:
+      table: delays
+      sql: SELECT dep_delay, COUNT(*) AS flights FROM flights GROUP BY dep_delay
+    position: [300, 900]
+  profile:
+    component: Lumen/analysis
+    group: profile
+    config:
+      analysis: delay_profile
+      params: {on_time_minutes: 15}
+    position: [600, 900]
+  profile_chart:
+    component: Lumen/view
+    group: profile
+    config:
+      spec:
+        title: Departures by delay band
+        mark: {type: bar, tooltip: true}
+        encoding:
+          x: {field: band, type: nominal, sort: {field: order}, title: null}
+          y: {field: share, type: quantitative, title: Share of departures, axis: {format: "%"}}
+    position: [900, 900]
+edges:
+  - {from: weather_source.source, to: daily_weather.source}
+  - {from: daily_weather.pipeline, to: precip_chart.pipeline}
+  - {from: flights_source.source, to: daily_delays.source}
+  - {from: daily_delays.pipeline, to: delay_chart.pipeline}
+  - {from: fleet.pipeline, to: fleet_chart.pipeline}
+  - {from: flights_source.source, to: delays.source}
+  - {from: delays.pipeline, to: profile.pipeline}
+  - {from: profile.result, to: profile_chart.pipeline}
+filters:
+  - {column: origin, label: Airport, widget: select}
+layout:
+  tiles:
+    - {node: precip_chart, width: 50, height: 320}
+    - {node: delay_chart, width: 50, height: 320}
+    - {node: fleet_chart, width: 50, height: 340}
+    - {node: profile_chart, width: 50, height: 340}
+    - {node: weather_source, visible: false}
+    - {node: daily_weather, visible: false}
+    - {node: flights_source, visible: false}
+    - {node: daily_delays, visible: false}
+    - {node: fleet, visible: false}
+    - {node: delays, visible: false}
+    - {node: profile, visible: false}

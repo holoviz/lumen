@@ -1,0 +1,127 @@
+flowdash: 1
+title: Carrier scorecard
+settings:
+  description: Which airlines leave New York on time, from the carrier_ranking metric and SQL joining flights to airlines.
+  controls_position: top
+  tile_cards: true
+  tile_titles: false
+parameters:
+  min_flights:
+    node: min_flights
+    field: default_value
+    type: integer
+    description: Leave out airlines with fewer departures than this
+groups:
+  ranking: {label: Ranking}
+  seasons: {label: Through the year}
+nodes:
+  min_flights:
+    component: Widgets/NumberInput
+    config:
+      label: At least this many departures
+      number_type: integer
+      default_value: 1000
+      step: 500
+    position: [0, 0]
+  min_flights_param:
+    component: Lumen/parameter
+    group: ranking
+    config: {parameter: min_flights}
+    position: [300, 0]
+  ranking:
+    component: Lumen/metric
+    group: ranking
+    config: {metric: carrier_ranking}
+    position: [600, 0]
+  ranking_chart:
+    component: Lumen/view
+    group: ranking
+    config:
+      spec:
+        title: On-time departure rate by airline
+        mark: {type: bar, tooltip: true}
+        encoding:
+          y: {field: airline, type: nominal, sort: -x, title: null}
+          x: {field: on_time_rate, type: quantitative, title: On time, axis: {format: "%"}}
+          color: {field: avg_dep_delay, type: quantitative, title: Mean delay (min), scale: {scheme: orangered}}
+    position: [900, 0]
+  ranking_table:
+    component: Lumen/data
+    group: ranking
+    position: [900, 200]
+  best_kpi:
+    component: Widgets/KPI
+    group: ranking
+    config: {label: Most punctual airline's on-time rate, format: ".1%", delta: none}
+    position: [900, 400]
+  source:
+    component: Lumen/source
+    config: {ref: flights}
+    position: [0, 600]
+  monthly_by_carrier:
+    component: Lumen/sql
+    group: seasons
+    config:
+      table: monthly_by_carrier
+      sql: |
+        SELECT a.name AS airline, f.month,
+               AVG(CASE WHEN f.dep_delay <= 15 THEN 1.0 ELSE 0.0 END) AS on_time_rate,
+               COUNT(*) AS flights
+        FROM flights AS f
+        JOIN airlines AS a ON f.carrier = a.carrier
+        WHERE NOT f.cancelled
+        GROUP BY a.name, f.month
+        HAVING COUNT(*) >= 100
+    position: [300, 600]
+  heatmap:
+    component: Lumen/view
+    group: seasons
+    config:
+      spec:
+        title: On-time rate by airline and month
+        mark: {type: rect, tooltip: true}
+        encoding:
+          x: {field: month, type: ordinal, title: Month}
+          y: {field: airline, type: nominal, title: null}
+          color: {field: on_time_rate, type: quantitative, title: On time, scale: {scheme: blues}, legend: {format: "%"}}
+    position: [600, 600]
+  fleet:
+    component: Lumen/metric
+    config: {metric: fleet_age}
+    position: [300, 900]
+  fleet_chart:
+    component: Lumen/view
+    config:
+      spec:
+        title: Mean departure delay by decade the aircraft was built
+        mark: {type: bar, tooltip: true}
+        encoding:
+          x: {field: decade_built, type: ordinal, title: Decade built}
+          y: {field: avg_dep_delay, type: quantitative, title: Mean delay (min)}
+    position: [600, 900]
+edges:
+  - {from: fleet.pipeline, to: fleet_chart.pipeline}
+  - {from: min_flights.selected, to: min_flights_param.value}
+  - {from: min_flights_param.parameters, to: ranking.parameters}
+  - {from: ranking.pipeline, to: ranking_chart.pipeline}
+  - {from: ranking.pipeline, to: ranking_table.pipeline}
+  - from: ranking.data
+    to: best_kpi.value
+    transform: [{op: column, column: on_time_rate}, {op: aggregate, how: max}]
+  - {from: source.source, to: monthly_by_carrier.source}
+  - {from: monthly_by_carrier.pipeline, to: heatmap.pipeline}
+filters:
+  - {column: airline, label: Airline, widget: select}
+layout:
+  tiles:
+    - {node: min_flights, area: top, width: 25, height: 90}
+    - {node: best_kpi, width: 30, height: 130}
+    - {node: ranking_chart, width: 70, height: 380}
+    - {node: ranking_table, width: 100, height: 300}
+    - {node: heatmap, width: 60, height: 420}
+    - {node: fleet_chart, width: 40, height: 420}
+    - {node: min_flights_param, visible: false}
+    - {node: ranking, visible: false}
+    - {node: source, visible: false}
+    - {node: monthly_by_carrier, visible: false}
+    - {node: fleet, visible: false}

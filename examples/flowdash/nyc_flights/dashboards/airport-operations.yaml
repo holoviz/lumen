@@ -1,0 +1,261 @@
+flowdash: 1
+title: Airport operations
+settings:
+  description: How New York's three airports ran in 2013, from the departures metric. Click an airport to see its hours.
+  controls_position: top
+  tile_cards: true
+  tile_titles: false
+groups:
+  headline: {label: Headline numbers}
+  airports: {label: Airports and hours}
+  network: {label: Where the flights go}
+nodes:
+  min_distance:
+    component: Widgets/Slider
+    config:
+      label: Minimum distance (miles)
+      number_type: integer
+      default_start: 0
+      default_end: 2500
+      step: 100
+      default_value: 0
+    position: [0, 0]
+  min_distance_param:
+    component: Lumen/parameter
+    config: {parameter: min_distance}
+    position: [300, 0]
+  totals:
+    component: Lumen/metric
+    group: headline
+    config:
+      metric: departures
+      measures: [flights, cancel_rate, avg_dep_delay, on_time_rate]
+    position: [600, 0]
+  kpi_flights:
+    component: Widgets/KPI
+    group: headline
+    config: {label: Scheduled departures, format: ",.0f", delta: none}
+    position: [900, -120]
+  kpi_on_time:
+    component: Widgets/KPI
+    group: headline
+    config:
+      label: On-time departures
+      format: ".1%"
+      delta: none
+      thresholds: [[0.75, error], [0.8, warning], [1, success]]
+    position: [900, 0]
+  kpi_delay:
+    component: Widgets/KPI
+    group: headline
+    config: {label: Mean departure delay, format: ".1f", suffix: " min", delta: none}
+    position: [900, 120]
+  kpi_cancelled:
+    component: Widgets/KPI
+    group: headline
+    config: {label: Cancelled, format: ".2%", delta: none}
+    position: [900, 240]
+  monthly:
+    component: Lumen/metric
+    config:
+      metric: departures
+      measures: [flights, on_time_rate]
+      dimensions: [date]
+      grain: month
+      order_by: [date]
+    position: [600, 420]
+  monthly_chart:
+    component: Lumen/view
+    config:
+      spec:
+        title: On-time rate by month
+        mark: {type: line, point: true, tooltip: true}
+        encoding:
+          x: {field: date, type: temporal, timeUnit: yearmonth, title: Month}
+          y: {field: on_time_rate, type: quantitative, title: On-time rate, axis: {format: "%"}}
+    position: [900, 420]
+  source:
+    component: Lumen/source
+    config: {ref: flights}
+    position: [0, 700]
+  by_origin:
+    component: Lumen/sql
+    group: airports
+    config:
+      table: by_origin
+      sql: |
+        SELECT origin, COUNT(*) AS flights,
+               AVG(CASE WHEN dep_delay <= 15 THEN 1.0 ELSE 0.0 END) AS on_time_rate
+        FROM flights
+        WHERE NOT cancelled
+        GROUP BY origin
+        ORDER BY origin
+    position: [300, 640]
+  origin_chart:
+    component: Lumen/view
+    group: airports
+    config:
+      spec:
+        title: Departures by airport (click to pick)
+        params:
+          - name: pick
+            select: {type: point, fields: [origin]}
+        mark: {type: bar, tooltip: true}
+        encoding:
+          x: {field: origin, type: nominal, title: Airport}
+          y: {field: flights, type: quantitative, title: Departures}
+          color: {field: on_time_rate, type: quantitative, title: On time, scale: {scheme: blues}}
+          opacity:
+            condition: {param: pick, value: 1}
+            value: 0.35
+    position: [600, 640]
+  hourly:
+    component: Lumen/sql
+    group: airports
+    config:
+      table: hourly
+      sql: |
+        SELECT origin, hour, COUNT(*) AS flights, AVG(dep_delay) AS avg_dep_delay
+        FROM flights
+        WHERE NOT cancelled AND hour BETWEEN 5 AND 23
+        GROUP BY origin, hour
+    position: [300, 820]
+  pick_origin:
+    component: Lumen/filter
+    group: airports
+    config: {field: origin}
+    position: [900, 760]
+  hourly_chart:
+    component: Lumen/view
+    group: airports
+    config:
+      spec:
+        title: Mean departure delay by scheduled hour
+        mark: {type: line, point: true, tooltip: true}
+        encoding:
+          x: {field: hour, type: ordinal, title: Scheduled hour}
+          y: {field: avg_dep_delay, type: quantitative, title: Mean delay (min)}
+          color: {field: origin, type: nominal, title: Airport}
+    position: [1200, 760]
+  origins:
+    component: Widgets/MultiChoice
+    group: network
+    config:
+      label: From airports
+      default_options: [EWR, JFK, LGA]
+      placeholder: All three
+    position: [0, 1000]
+  origins_param:
+    component: Lumen/parameter
+    group: network
+    config: {parameter: origins}
+    position: [300, 1000]
+  routes:
+    component: Lumen/metric
+    group: network
+    config:
+      metric: busiest_routes
+    position: [600, 1000]
+  route_map:
+    component: Lumen/deckgl
+    group: network
+    config:
+      spec:
+        initialViewState: {longitude: -92, latitude: 37, zoom: 3.2}
+        layers:
+          - "@@type": ArcLayer
+            getSourcePosition: "@@=[-73.87, 40.71]"
+            getTargetPosition: "@@=[lon, lat]"
+            getWidth: "@@=1 + flights / 3000"
+            getSourceColor: [29, 91, 143, 160]
+            getTargetColor: [230, 120, 40, 200]
+            pickable: true
+          - "@@type": ScatterplotLayer
+            getPosition: "@@=[lon, lat]"
+            radiusUnits: pixels
+            getRadius: "@@=3 + flights / 2000"
+            getFillColor: [230, 120, 40, 220]
+            pickable: true
+        tooltip:
+          text: "{airport} ({dest}): {flights} departures"
+    position: [900, 1000]
+  routes_table:
+    component: Lumen/data
+    group: network
+    position: [900, 1200]
+edges:
+  - {from: min_distance.selected, to: min_distance_param.value}
+  - {from: min_distance_param.parameters, to: totals.parameters}
+  - {from: min_distance_param.parameters, to: monthly.parameters}
+  - from: totals.data
+    to: kpi_flights.value
+    transform: [{op: column, column: flights}, {op: aggregate, how: last}]
+  - from: totals.data
+    to: kpi_on_time.value
+    transform: [{op: column, column: on_time_rate}, {op: aggregate, how: last}]
+  - from: totals.data
+    to: kpi_delay.value
+    transform: [{op: column, column: avg_dep_delay}, {op: aggregate, how: last}]
+  - from: totals.data
+    to: kpi_cancelled.value
+    transform: [{op: column, column: cancel_rate}, {op: aggregate, how: last}]
+  - {from: monthly.pipeline, to: monthly_chart.pipeline}
+  - {from: source.source, to: by_origin.source}
+  - {from: source.source, to: hourly.source}
+  - {from: by_origin.pipeline, to: origin_chart.pipeline}
+  - {from: hourly.pipeline, to: pick_origin.pipeline}
+  - {from: origin_chart.selection, to: pick_origin.selection}
+  - {from: pick_origin.filtered, to: hourly_chart.pipeline}
+  - {from: origins.selected, to: origins_param.value}
+  - {from: origins_param.parameters, to: routes.parameters}
+  - {from: routes.pipeline, to: route_map.pipeline}
+  - {from: routes.pipeline, to: routes_table.pipeline}
+filters:
+  - {column: origin, label: Airport, widget: select}
+layout:
+  tiles:
+    - {node: min_distance, area: top, width: 25, height: 90}
+    - {node: origins, area: top, width: 25, height: 90}
+    - {node: kpi_flights, width: 25, height: 130}
+    - {node: kpi_on_time, width: 25, height: 130}
+    - {node: kpi_delay, width: 25, height: 130}
+    - {node: kpi_cancelled, width: 25, height: 130}
+    - {node: monthly_chart, width: 100, height: 300}
+    - {node: origin_chart, width: 40, height: 340}
+    - {node: hourly_chart, width: 60, height: 340}
+    - {node: route_map, width: 60, height: 460}
+    - {node: routes_table, width: 40, height: 460}
+    - {node: totals, visible: false}
+    - {node: monthly, visible: false}
+    - {node: source, visible: false}
+    - {node: by_origin, visible: false}
+    - {node: hourly, visible: false}
+    - {node: pick_origin, visible: false}
+    - {node: routes, visible: false}
+    - {node: min_distance_param, visible: false}
+    - {node: origins_param, visible: false}
+report:
+  title: NYC departures in 2013
+  blocks:
+    - heading: Summary
+    - text: |
+        New York's three airports scheduled {{ totals.data.flights:,.0f }} departures in 2013.
+        {{ totals.data.on_time_rate:.1% }} of the flights that left did so within 15 minutes of
+        schedule, the mean departure delay was {{ totals.data.avg_dep_delay:.1f }} minutes and
+        {{ totals.data.cancel_rate:.2% }} of departures were cancelled.
+    - group: headline
+    - heading: Through the year
+    - node: monthly_chart
+    - heading: The airports
+    - text: |
+        {{#each by_origin.data}}
+        - **{{ .origin }}**: {{ .flights:,.0f }} departures, {{ .on_time_rate:.1% }} on time
+        {{/each}}
+    - node: hourly_chart
+    - heading: The busiest destinations
+    - text: |
+        {{#each routes.data limit=5}}
+        1. {{ .airport }} ({{ .dest }}): {{ .flights:,.0f }} departures
+        {{/each}}
+    - node: route_map
+      page_break: true
