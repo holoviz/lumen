@@ -20,7 +20,9 @@ from pydantic import (
 from pydantic.fields import FieldInfo
 
 from ..actor import _merge_prompt_tools
-from ..agents import Agent, SourceAgent, SQLAgent
+from ..agents import (
+    Agent, ChatAgent, SourceAgent, SQLAgent, ValidationAgent,
+)
 from ..config import PROMPTS_DIR
 from ..context import (
     LWW, ContextError, TContext, merge_contexts,
@@ -42,6 +44,17 @@ if TYPE_CHECKING:
 
 _URL_RE = re.compile(r"https?://|www\.", re.IGNORECASE)
 
+
+
+def _find_agent(agents: dict[str, Agent], agent_type: type[Agent]) -> tuple[str | None, Agent | None]:
+    """
+    The key and agent of type ``agent_type``, preferring an exact type over a subclass.
+    """
+    matches = [(key, agent) for key, agent in agents.items() if isinstance(agent, agent_type)]
+    for key, agent in matches:
+        if type(agent) is agent_type:
+            return key, agent
+    return matches[0] if matches else (None, None)
 
 
 def plan_retry_feedback(error: BaseException) -> str | None:
@@ -579,6 +592,9 @@ class Planner(Coordinator):
         # Update the raw_plan with merged steps
         raw_plan.steps = merged_steps
 
+        sql_key, sql_agent = _find_agent(agents, SQLAgent)
+        chat_key, chat_agent = _find_agent(agents, ChatAgent)
+        validation_key, validation_agent = _find_agent(agents, ValidationAgent)
         for step in raw_plan.steps:
             key = step.actor
             actors.append(key)
@@ -595,64 +611,64 @@ class Planner(Coordinator):
             provided |= set(subagent.output_schema.__annotations__)
             unmet_dependencies = (unmet_dependencies | requires) - provided
             has_table_lookup = any(isinstance(task.actor, MetadataLookup) for task in tasks)
-            if "table" in unmet_dependencies and not table_provided and "SQLAgent" in agents and has_table_lookup:
-                provided |= set(agents["SQLAgent"].output_schema.__annotations__)
+            if "table" in unmet_dependencies and not table_provided and sql_agent is not None and has_table_lookup:
+                provided |= set(sql_agent.output_schema.__annotations__)
                 sql_step = type(step)(
-                    actor="SQLAgent",
+                    actor=sql_key,
                     instruction="Load the table",
                     title="Loading table",
                 )
-                tasks.append(ActorTask(agents["SQLAgent"], instruction=sql_step.instruction, title=sql_step.title))
+                tasks.append(ActorTask(sql_agent, instruction=sql_step.instruction, title=sql_step.title))
                 steps.append(sql_step)
                 table_provided = True
                 unmet_dependencies -= provided
-                actors_in_graph.add("SQLAgent")
+                actors_in_graph.add(sql_key)
             tasks.append(ActorTask(subagent, instruction=step.instruction, title=step.title))
             steps.append(step)
             actors_in_graph.add(key)
 
         last_task = tasks[-1] if tasks else None
-        not_with = getattr(agents["ChatAgent"], "not_with", [])
+        not_with = getattr(chat_agent, "not_with", [])
         conflicts = [actor for actor in actors_in_graph if actor in not_with]
-        if last_task and isinstance(last_task.actor, (SourceAgent, SQLAgent, Tool)) and not conflicts:
+        if chat_agent is not None and last_task and isinstance(last_task.actor, (SourceAgent, SQLAgent, Tool)) and not conflicts:
             summarize_step = type(step)(
-                actor="ChatAgent",
+                actor=chat_key,
                 instruction="Summarize the results.",
                 title="Summarizing results",
             )
             steps.append(summarize_step)
             tasks.append(
                 ActorTask(
-                    agents["ChatAgent"],
+                    chat_agent,
                     instruction=summarize_step.instruction,
                     title=summarize_step.title,
                 )
             )
-            actors_in_graph.add("ChatAgent")
+            actors_in_graph.add(chat_key)
 
         # An empty plan has nothing to validate
         if (
             tasks and
-            "ValidationAgent" in agents and
+            validation_agent is not None and
             self.validation_enabled and
-            "ValidationAgent" not in actors_in_graph
+            validation_key not in actors_in_graph
         ):
             # Not validated: ValidationAgent is kept out of the actor enum so
             # the model cannot plan it, but the planner still appends it.
             validation_step = type(step).model_construct(
-                actor="ValidationAgent",
+                actor=validation_key,
                 instruction="Validate whether the executed plan fully answered the user's original query.",
                 title="Validating results",
             )
             steps.append(validation_step)
             tasks.append(
                 ActorTask(
-                    agents["ValidationAgent"],
+                    validation_agent,
                     instruction=validation_step.instruction,
                     title=validation_step.title
                 )
             )
-            actors_in_graph.add("ValidationAgent")
+            actors_in_graph.add(validation_key)
 
         raw_plan.steps = steps
 
