@@ -187,7 +187,9 @@ class MetricPage(Viewer):
         self._access_base: t.Any = UNSET
         if self.admin:
             self._access_summary: t.Any = cell("", stylesheets=[ACCESS_CSS], css_classes=["lumen-metric-access-text"])
-            self._access_editor: t.Any = build_access_editor(
+            # dbt metrics are not in the project file, so they only inherit
+            # access from their source and table and have no own rule to edit.
+            self._access_editor: t.Any = None if status.origin == DBT_ORIGIN else build_access_editor(
                 title=f"Access rules for {status.name}", framed=True, app=self.app, project=self.project,
                 on_save=self._save_access, on_cancel=self.close_access_editor,
             )

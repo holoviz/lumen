@@ -127,11 +127,17 @@ def test_dbt_metrics_appear_marked_and_readonly_in_app(page, tmp_path, monkeypat
     expect(dbt_row).to_be_visible()
     expect(local_row).to_have_count(0)
 
-    # Opening a dbt metric shows its definition read-only, closed with Done rather than Cancel.
     dbt_row.locator(".flowdash-metric-dbt").click()
-    expect(page.get_by_role("button", name="Done")).to_be_visible(timeout=10000)
-    expect(page.locator(".flowdash-metric-save")).to_be_hidden()
-    expect(page.locator(".flowdash-metric-preview-run")).to_be_hidden()
+    if suffix == "/data/metrics":
+        # In the Data section a metric opens its page, read-only for dbt metrics.
+        expect(page.locator(".lumen-metric-head")).to_contain_text("Read-only", timeout=10000)
+        expect(page.locator(".lumen-metric-edit")).to_have_count(0)
+        expect(page.locator(".lumen-metric-access-edit")).to_have_count(0)
+    else:
+        # In Admin it opens the drawer read-only, closed with Done rather than Cancel.
+        expect(page.get_by_role("button", name="Done")).to_be_visible(timeout=10000)
+        expect(page.locator(".flowdash-metric-save")).to_be_hidden()
+        expect(page.locator(".flowdash-metric-preview-run")).to_be_hidden()
 
 
 def test_dbt_metric_page_is_readonly_and_runs_try_it(page, tmp_path):

@@ -512,6 +512,13 @@ metrics:
     res = dbt_page.metric.run()
     assert res.error is None and res.rows == [["North", 300.0], ["South", 50.0]]
 
+    # A dbt metric has no own access rule to edit, only the inherited summary.
+    assert dbt_page.metric._access_summary is not None
+    assert dbt_page.metric._access_editor is None and dbt_page.metric._access_btn is None
+    assert not dbt_page.metric.open_access_editor()
+    local_page = DataPage(admin, project, "metrics/local_orders", admin=True, navigate=lambda _url: None)
+    assert local_page.metric._access_editor is not None and local_page.metric._access_btn is not None
+
     # 3. Individual dbt metric page (compiled SQL fallback)
     sql_page = DataPage(admin, project, "metrics/rolling_revenue", admin=True, navigate=lambda _url: None)
     sql_text = "".join(str(o.object) for o in sql_page.__panel__().select() if isinstance(getattr(o, "object", None), str))
