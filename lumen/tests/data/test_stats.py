@@ -734,11 +734,14 @@ class TestMetasetFixes:
 
     async def test_get_metaset_wait_is_bounded(self, duckdb_source, table_stats_store):
         original = table_stats_store.profiler.profile
-        release = threading.Event()
+        release, done = threading.Event(), threading.Event()
 
         def slow(*args, **kwargs):
             release.wait(10)
-            return original(*args, **kwargs)
+            try:
+                return original(*args, **kwargs)
+            finally:
+                done.set()
 
         with patch.object(table_stats_store.profiler, "profile", side_effect=slow):
             start = time.monotonic()
@@ -747,6 +750,8 @@ class TestMetasetFixes:
                 elapsed = time.monotonic() - start
             finally:
                 release.set()
+                # Let the profile finish before the fixture closes the connection
+                done.wait(10)
         # Profiling blocks until released, so only the timeout can return early;
         # the margin leaves room for a slow runner building the catalog
         assert elapsed < 5
