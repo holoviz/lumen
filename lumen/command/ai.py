@@ -355,6 +355,14 @@ class LumenAIServe(Serve):
             upload_dir=getattr(args, "upload_dir", None),
         )
         self._flowdash_apps = build_applications(routes, title="Lumen", location=True)
+        if not _flowdash_admins(project):
+            from panel_flowdash.admin.access import show_admin_link
+
+            # Printed now with the server's address; the app would print only the path on the first visit.
+            address = getattr(args, "address", None)
+            host = "localhost" if address in (None, "", "0.0.0.0", "::") else address
+            prefix = "/" + args.prefix.strip("/") if getattr(args, "prefix", None) else ""
+            show_admin_link(f"http://{host}:{args.port}{prefix}")
         # The base command would read the data files as apps; the routes above serve them.
         bokeh.command.subcommands.serve.build_single_handler_applications = (
             _ORIGINAL_BUILD_SINGLE_HANDLER_APPLICATIONS
@@ -382,6 +390,21 @@ class LumenAIServe(Serve):
                 (r"/.+/static/extensions/(.*)", MultiRootStaticHandler, dict(root=extension_dirs))
             )
         return kwargs
+
+
+def _flowdash_admins(project: Path | None) -> list[str]:
+    """The admins the FlowDash project file names; the working directory's when none is given."""
+    from panel_flowdash.admin.sections import project_admins
+    from panel_flowdash.project import (
+        PROJECT_FILE, Project, ProjectError, _parse,
+    )
+
+    path = Path(project) if project is not None else Path.cwd() / PROJECT_FILE
+    try:
+        data, positions = _parse(path.read_text(encoding="utf-8"), str(path))
+    except (OSError, UnicodeDecodeError, ProjectError):
+        return []
+    return project_admins(Project(str(path), data, positions, {}))
 
 
 def _warn_if_ollama_not_ready(endpoint: str | None, model_kwargs: dict | None) -> None:

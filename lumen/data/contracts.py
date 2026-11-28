@@ -78,7 +78,7 @@ def family(dtype: Any) -> str:
 def _is_dtype_name(name: str) -> bool:
     try:
         pd.api.types.pandas_dtype(name)
-    except TypeError:
+    except (TypeError, ValueError):
         return False
     return True
 

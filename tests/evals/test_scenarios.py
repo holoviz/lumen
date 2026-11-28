@@ -177,6 +177,81 @@ async def test_text_mark_charts_are_not_kpis():
         assert not passed and "kpi_card" in detail
 
 
+async def test_kpis_of_a_multi_column_summary_read_the_value_through_the_edge_transform():
+    summary = ("SELECT COUNT(*) AS turbines, SUM(t_cap) / 1000.0 AS capacity_mw, "
+               "COUNT(DISTINCT p_name) AS projects FROM turbines")
+    async with state_after("turbines", scripted([
+        ("add_sql", {"source": "data", "name": "totals", "sql": summary}),
+        ("add_kpi", {"data": "totals", "name": "kpi"}),
+    ])) as state:
+        names = ["kpi_turbines", "kpi_capacity_mw", "kpi_projects"]
+        wired = {e["to"].split(".")[0]: e for e in state.edges if e["to"].endswith(".value")}
+        assert sorted(wired) == sorted(names)
+        assert all(e["transform"] and isinstance(state.port(e["from"]), pd.DataFrame) for e in wired.values())
+        assert state.kpi_value("kpi_turbines") == state.reference("SELECT COUNT(*) FROM turbines").iloc[0, 0]
+        assert kpis(3).run(state) == (True, "")
+        assert kpi_values(TURBINES, PROJECTS, CAPACITY_MW).run(state) == (True, "")
+
+
+def kpi_state(frame, transform, **config):
+    nodes = {"totals": {"component": "Lumen/sql"}, "kpi": {"component": "Widgets/KPI", "config": {"label": "N", **config}}}
+    edges = [{"from": "totals.data", "to": "kpi.value", "transform": transform}]
+    return TurnState(prompt="x", graph={"nodes": nodes, "edges": edges}, before={},
+                     tiles={"kpi": Tile("top", True)}, port={"totals.data": frame}.get,
+                     reference=lambda sql: pd.DataFrame({"n": [int(sql.split()[-1])]}))
+
+
+def test_a_kpi_whose_transformed_input_is_a_number_has_one():
+    frame = pd.DataFrame({"n": [3, 7], "name": ["a", "b"]})
+    state = kpi_state(frame, [{"op": "column", "column": "n"}, {"op": "aggregate", "how": "last"}])
+    assert state.kpi_value("kpi") == 7
+    assert kpis(1).run(state) == (True, "")
+    assert kpi_values("SELECT 7").run(state) == (True, "")
+    assert not kpi_values("SELECT 3").run(state)[0]
+
+
+LAST_N = [{"op": "column", "column": "n"}, {"op": "aggregate", "how": "last"}]
+
+
+@pytest.mark.parametrize("n, transform", [
+    ([3, 7], [{"op": "column", "column": "name"}, {"op": "aggregate", "how": "last"}]),
+    ([3, 7], [{"op": "column", "column": "n"}]),
+    ([3, 7], []),
+    ([3, 7], [{"op": "column", "column": "missing"}]),
+    ([3.0, float("nan")], LAST_N),
+    ([3.0, float("inf")], LAST_N),
+], ids=["text", "column", "table", "invalid", "nan", "inf"])
+def test_a_kpi_whose_input_is_not_a_number_has_none(n, transform):
+    frame = pd.DataFrame({"n": n, "name": ["a", "b"]})
+    passed, detail = kpis(1).run(kpi_state(frame, transform))
+    assert not passed and detail == "KPIs without a number: ['kpi']"
+
+
+def view_state(frame, transform=None):
+    nodes = {"totals": {"component": "Lumen/sql"}, "chart": {"component": VIEW_ID}}
+    edge = {"from": "totals.data", "to": "chart.data"}
+    if transform is not None:
+        edge["transform"] = transform
+    return TurnState(prompt="x", graph={"nodes": nodes, "edges": [edge]}, before={},
+                     port={"totals.data": frame}.get)
+
+
+def test_the_rows_a_view_shows_are_its_input_after_the_edge_transform():
+    frame = pd.DataFrame({"year": [2020, 2021, 2022], "mw": [1.0, 2.0, 3.0]})
+    assert view_state(frame, [{"op": "head", "n": 1}]).data("chart").equals(frame.head(1))
+    assert view_state(frame).data("chart") is frame
+    assert view_state(frame, [{"op": "column", "column": "mw"}]).data("chart") is frame
+
+
+@pytest.mark.parametrize("transform", [
+    [{"op": "column", "column": "missing"}],
+    [{"op": "no_such_op"}],
+], ids=["missing_column", "unknown_op"])
+def test_a_view_whose_edge_transform_fails_shows_no_rows(transform):
+    frame = pd.DataFrame({"year": [2020, 2021, 2022], "mw": [1.0, 2.0, 3.0]})
+    assert view_state(frame, transform).data("chart") is None
+
+
 def test_the_metrics_hold_the_reference_numbers():
     """The wind project file's metrics answer the numbers scenarios with the catalog's reference queries."""
     source = fixture_source("turbines_states")
@@ -600,11 +675,25 @@ def test_recorded_cassettes_are_current():
         pytest.fail(stale_message(outdated, everything=len(outdated) == len(RECORDED)), pytrace=False)
 
 
+def test_most_recorded_replays_run():
+    """
+    Fails when more than half of the replays would skip as stale, whatever
+    panel-flowdash is installed, so the suite cannot quietly stop replaying.
+    """
+    outdated = [name for name in RECORDED if stale(name)]
+    if len(outdated) * 2 > len(RECORDED):
+        recorded = json.loads((BASELINE_DIR / "recorded.json").read_text()).get("panel_flowdash")
+        pytest.fail(
+            f"{len(outdated)} of {len(RECORDED)} scenario replays skip as stale (recorded with panel-flowdash "
+            f"{recorded}, running {panel_flowdash.__version__}). "
+            + stale_message(outdated, everything=len(outdated) == len(RECORDED)), pytrace=False)
+
+
 # Replays that send the model something other than the recording, by scenario, each with why.
 ALLOWED_DIVERGENCES: dict[str, tuple[list[dict], str]] = {
-    "rename_table": ([{"request": 2, "kind": "tool_return", "tool": "get_report"}], (
-        "panel-flowdash's get_report fences the report between markers with a random nonce, so its replayed "
-        "return differs from the recording in the nonce alone")),
+    "capacity_by_year_metric": ([{"request": 5, "kind": "tool_return", "tool": "add_chart"}], (
+        "the recorded add_chart call has invalid JSON arguments, which the cassette replays as an INVALID_JSON "
+        "field, so the validation error returned differs from the live one in its wording alone")),
 }
 
 

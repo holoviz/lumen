@@ -1,5 +1,6 @@
 import argparse
 import json
+import re
 import sys
 
 from pathlib import Path
@@ -500,3 +501,39 @@ def test_a_component_made_sensitive_later_holds_back_its_tool_from_the_next_call
 
     assert policy.requires_approval("add_analysis", {})
     assert not policy.requires_approval("add_metric", {})
+
+
+@pytest.fixture
+def admin_link_shown():
+    from panel_flowdash.admin.access import reset_admin_token
+
+    reset_admin_token()
+    yield
+    reset_admin_token()
+
+
+def invoke_serve(*argv):
+    command = LumenAIServe(argparse.ArgumentParser())
+    with patch.object(Serve, "invoke", return_value=True):
+        command.invoke(parse(*argv))
+
+
+def test_flowdash_prints_the_admin_link_with_the_servers_address(csv, capsys, admin_link_shown):
+    invoke_serve(str(csv), "--flowdash", "--port", "5123", "--prefix", "lumen")
+
+    out = capsys.readouterr().out
+    assert re.search(r"^    http://localhost:5123/lumen/admin#token=\S+$", out, re.MULTILINE), out
+
+
+def test_flowdash_prints_the_given_address(csv, capsys, admin_link_shown):
+    invoke_serve(str(csv), "--flowdash", "--address", "127.0.0.1", "--port", "5123")
+
+    assert "    http://127.0.0.1:5123/admin#token=" in capsys.readouterr().out
+
+
+def test_flowdash_with_an_admin_prints_no_admin_link(csv, capsys, admin_link_shown):
+    (csv.parent / "flowdash.yaml").write_text("general:\n  admins: [alice]\n")
+
+    invoke_serve(str(csv), "--flowdash", "--port", "5123")
+
+    assert "admin#token=" not in capsys.readouterr().out

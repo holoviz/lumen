@@ -1150,3 +1150,38 @@ async def test_planner_keeps_its_reasoning_on_the_plan(llm):
     ])
     plan = await Planner(llm=llm).respond([{'role': 'user', 'content': 'Hello?'}], {})
     assert plan.reasoning == "A greeting, so chat back."
+
+
+async def test_planner_finds_appended_agents_by_type(llm):
+    class AnalystChat(ChatAgent):
+        pass
+
+    class StrictValidation(ValidationAgent):
+        pass
+
+    chat, sql, validation = AnalystChat(), SQLAgent(), StrictValidation()
+    agents = {"Analyst": chat, "Query": sql, "Checker": validation}
+    PlanModel = make_plan_model(["Analyst", "Query"], [])
+    (StepModel,) = get_args(PlanModel.__annotations__['steps'])
+    raw_plan = PlanModel(
+        chain_of_thought="", title="Totals", steps=[StepModel(actor="Query", instruction="Sum it")]
+    )
+    planner = Planner(llm=llm, headless=True, validation_enabled=True)
+
+    plan, _ = await planner._resolve_plan(raw_plan, agents, {}, [{'role': 'user', 'content': 'Total?'}], {}, [])
+
+    assert [task.actor for task in plan] == [sql, chat, validation]
+    assert [step.actor for step in raw_plan.steps] == ["Query", "Analyst", "Checker"]
+
+
+def test_planner_keeps_a_subclassed_validation_agent_out_of_the_plan_choices(llm):
+    from lumen.ai.coordinator.planner import _is_excluded
+
+    class StrictValidation(ValidationAgent):
+        pass
+
+    planner = Planner(llm=llm, headless=True, validation_enabled=True)
+    excluded = planner._excluded_actors([{'role': 'user', 'content': 'Total?'}], {})
+
+    assert _is_excluded(StrictValidation(), excluded)
+    assert not _is_excluded(SQLAgent(), excluded)

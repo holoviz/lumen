@@ -9,7 +9,9 @@ from panel_flowdash import FlowDash
 from panel_flowdash.agent import DashboardOps, OperationError
 from panel_flowdash.parameters import ContractError
 
-from lumen.data.contracts import FULL, PARTIAL, source_schema
+from lumen.data.contracts import (
+    FULL, PARTIAL, family, source_schema,
+)
 from lumen.flowdash import COMPONENTS, VIEW_ID, bind_source
 from lumen.flowdash.contracts import (
     check, check_unrecorded, expects, source_contract, usages,
@@ -318,3 +320,19 @@ def test_a_join_reads_the_base_columns_of_both_branches():
     schema = {**SCHEMA, "customers": {k: v for k, v in SCHEMA["customers"].items() if k != "customer"}}
     problems = check(doc, "data", expects(doc, "data", SCHEMA, "duckdb"), schema, "duckdb")
     assert [p.node for p in problems] == ["names", "joined"]
+
+
+@pytest.mark.parametrize("name, expected", [
+    ("DECIMAL(4,1)", "number"),
+    ("NUMBER(38,0)", "integer"),
+    ("VARCHAR(20)", "string"),
+])
+@pytest.mark.parametrize("error", [TypeError, ValueError])
+def test_sql_type_names_have_a_family_whichever_error_pandas_raises(monkeypatch, name, expected, error):
+    # numpy 2.5 raises ValueError rather than TypeError for a name like DECIMAL(4,1).
+    def pandas_dtype(dtype):
+        raise error(dtype)
+
+    monkeypatch.setattr("pandas.api.types.pandas_dtype", pandas_dtype)
+
+    assert family(name) == expected
