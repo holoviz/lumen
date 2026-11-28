@@ -59,6 +59,7 @@ def miles(a: dict, b: dict) -> float:
 
 
 def call(name: str, args: dict) -> tuple[str, bool]:
+    args = {key: str(value) for key, value in args.items()} if isinstance(args, dict) else {}
     if name == "airport_info":
         found = airport(args.get("code", ""))
         if found is None:
@@ -90,15 +91,33 @@ def handle(message: dict) -> dict | None:
     elif method == "ping":
         result = {}
     else:
-        return {"jsonrpc": "2.0", "id": message["id"], "error": {"code": -32601, "message": f"Unknown method {method}"}}
+        return error(message["id"], -32601, f"Unknown method {method}")
     return {"jsonrpc": "2.0", "id": message["id"], "result": result}
+
+
+def error(id_: object, code: int, message: str) -> dict:
+    return {"jsonrpc": "2.0", "id": id_, "error": {"code": code, "message": message}}
+
+
+def reply_to(line: str) -> dict | None:
+    """The reply to one line, a JSON-RPC error when it cannot be read or handled, so the server keeps running."""
+    try:
+        message = json.loads(line)
+    except ValueError as exc:
+        return error(None, -32700, f"Parse error: {exc}")
+    if not isinstance(message, dict):
+        return error(None, -32600, "Invalid request: expected a JSON object.")
+    try:
+        return handle(message)
+    except Exception as exc:
+        return error(message.get("id"), -32603, f"Internal error: {exc}")
 
 
 def main() -> None:
     for line in sys.stdin:
         if not line.strip():
             continue
-        reply = handle(json.loads(line))
+        reply = reply_to(line)
         if reply is not None:
             sys.stdout.write(json.dumps(reply) + "\n")
             sys.stdout.flush()

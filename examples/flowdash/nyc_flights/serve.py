@@ -2,7 +2,9 @@
 Serve the demo with its delay-profile analysis registered, which ``lumen serve``
 has no option for. Everything else matches ``lumen serve --flowdash``:
 
-    python serve.py --port 5077 [--agent-model openrouter:openai/gpt-6-luna] [--basic-auth credentials.json]
+    python serve.py --port 5077 [--agent-model openrouter:openai/gpt-6-luna] [--basic-auth demo_users.json]
+
+then open the URL it prints. ``demo_users.json`` holds throwaway demo passwords.
 """
 import argparse
 import os
@@ -12,9 +14,11 @@ from pathlib import Path
 import panel as pn
 
 from analyses import ANALYSES
+# Internal: Bokeh has no public API for its extension static handler, which the pattern below needs.
 from bokeh.embed.bundle import extension_dirs
 from bokeh.server.views.multi_root_static_handler import MultiRootStaticHandler
 
+# Internal: Lumen has no public way yet to serve its FlowDash app with analyses registered.
 from lumen.flowdash.app import build_routes
 
 HERE = Path(__file__).parent
@@ -37,9 +41,11 @@ def main() -> None:
         auth = {"basic_auth": args.basic_auth, "cookie_secret": os.environ.get("PANEL_COOKIE_SECRET", "nyc-flights-demo")}
     # Dashboard pages live below the root, e.g. /dash/<id>, and load extension resources relative to it.
     extensions = (r"/.+/static/extensions/(.*)", MultiRootStaticHandler, {"root": extension_dirs})
+    print(f"Serving the NYC flights demo at http://localhost:{args.port}/", flush=True)  # noqa: T201
     pn.serve(
         routes, port=args.port, address="127.0.0.1", show=False, title="NYC Flight Operations",
-        location=True, extra_patterns=[extensions], **auth,
+        location=True, extra_patterns=[extensions],
+        websocket_origin=[f"localhost:{args.port}", f"127.0.0.1:{args.port}"], **auth,
     )
 
 
