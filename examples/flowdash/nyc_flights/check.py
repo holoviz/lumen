@@ -4,77 +4,97 @@ analyses, and report what validating and running it finds:
 
     python check.py [--as victor] [dashboards/airport-operations.yaml ...]
 
-It runs as the analyst ana by default; ``--as victor`` shows what the viewer
-persona's access rules leave out.
+It runs as the analyst ana, who may see everything, by default; ``--as victor``
+shows what the viewer persona's access rules leave out. It exits 1 when a
+dashboard has a problem. Under ``--as``, a node the access rules refuse is
+listed but expected, so it does not count as one.
 """
 import json
 import sys
 
 from pathlib import Path
 
+import yaml
+
 from analyses import ANALYSES
-from panel_flowdash import FlowDash
+from panel_flowdash import FlowDash, Identity
 from panel_flowdash.agent import DashboardOps
-from panel_flowdash.agent.yaml_format import parse_yaml
-from panel_flowdash.auth import Identity
 
 from lumen.flowdash import (
-    ANALYSES_KEY, CATALOG_KEY, COMPONENTS, METRICS_KEY,
+    ANALYSES_ACCESS_KEY, ANALYSES_KEY, CATALOG_KEY, COMPONENTS, METRICS_KEY,
+    SOURCES_KEY, ProjectCatalog,
 )
 from lumen.flowdash.access import IDENTITY_KEY, parse_analysis_access
-from lumen.flowdash.analysis import ANALYSES_ACCESS_KEY
+# Internal: Lumen has no public way yet to build the sources `lumen serve` puts in an app's context.
 from lumen.flowdash.app import name_sources, resolve_sources, source_refs
-from lumen.flowdash.catalog import ProjectCatalog
 from lumen.flowdash.metrics import ProjectMetrics
-from lumen.flowdash.nodes import SOURCES_KEY
 from lumen.flowdash.project import load_project
 
 HERE = Path(__file__).parent
+DATA = ["data/flights", "data/weather.db"]
+ANALYSIS_ACCESS = {"delay_profile": {"allow_groups": ["analysts"]}}
+ANALYST = "ana"
+REFUSED = "You do not have permission to access"
 
-PERSONAS = {
-    "ana": Identity("ana", groups=frozenset({"analysts", "ops-admins"})),
-    "victor": Identity("victor", groups=frozenset({"viewers"})),
-}
+
+def personas() -> dict[str, Identity]:
+    """The people of ``flowdash.yaml``'s ``permissions:`` section, with their groups."""
+    project = yaml.safe_load((HERE / "flowdash.yaml").read_text(encoding="utf-8"))
+    people = project["permissions"]["people"]
+    return {name: Identity(name, groups=frozenset(spec.get("groups", []))) for name, spec in people.items()}
 
 
-def context(user: str = "ana") -> dict:
-    sources = source_refs(resolve_sources([str(HERE / "data/flights"), str(HERE / "data/weather.db")]))
+def context(user: str = ANALYST) -> dict:
+    sources = source_refs(resolve_sources([str(HERE / path) for path in DATA]))
     name_sources(sources)
     base = {
-        SOURCES_KEY: sources, ANALYSES_KEY: ANALYSES, IDENTITY_KEY: PERSONAS[user],
-        ANALYSES_ACCESS_KEY: parse_analysis_access({"delay_profile": {"allow_groups": ["analysts"]}}, known=ANALYSES),
+        SOURCES_KEY: sources, ANALYSES_KEY: ANALYSES, IDENTITY_KEY: personas()[user],
+        ANALYSES_ACCESS_KEY: parse_analysis_access(ANALYSIS_ACCESS, known=ANALYSES),
     }
     project = load_project(str(HERE / "flowdash.yaml"), {**base, "project_dir": HERE})
     return {**base, METRICS_KEY: ProjectMetrics(project), CATALOG_KEY: ProjectCatalog(project)}
 
 
-def check(path: Path, ctx: dict) -> bool:
-    doc = parse_yaml(path.read_text(encoding="utf-8"))
+def refused(node: dict) -> bool:
+    """Whether every failed output of a node was refused by an access rule, its own or upstream."""
+    errors = [o.get("error", "") for o in node.get("outputs", {}).values() if o.get("type") == "failure"]
+    return all(REFUSED in error for error in errors or [node.get("message", "")])
+
+
+def check(path: Path, ctx: dict, expect_refusals: bool = False) -> bool:
     editor = FlowDash(components=COMPONENTS, notifications=False, inspect_outputs=True, context=dict(ctx), history=False)
     try:
-        editor.import_dashboard(doc)
+        editor.import_dashboard(path.read_text(encoding="utf-8"))
         ops = DashboardOps(editor)
         issues = ops.validate(standalone=True)
         report = ops.preview(rows=3)
     finally:
         editor.dispose()
-    print(f"== {path.name}: {report['status']}")  # noqa: T201
+    failed = {name: node for name, node in report["nodes"].items() if node.get("status") != "ok"}
+    errors = [str(i) for i in issues if getattr(i, "severity", "error") == "error"]
+    if expect_refusals:
+        problems = [e for e in errors if REFUSED not in e] + [n for n, node in failed.items() if not refused(node)]
+    else:
+        problems = errors + list(failed)
+    status = report["status"]
+    if failed and not problems:
+        status = f"ok, {len(failed)} node(s) refused by access rules as expected"
+    print(f"== {path.name}: {status}")  # noqa: T201
     for issue in issues:
         print("  issue:", issue)  # noqa: T201
-    for name, node in report["nodes"].items():
-        if node.get("status") != "ok":
-            print(f"  {name}: {json.dumps(node, default=str)[:600]}")  # noqa: T201
-    return report["status"] == "ok" and not [i for i in issues if getattr(i, "severity", "error") == "error"]
+    for name, node in failed.items():
+        print(f"  {name}: {json.dumps(node, default=str)[:600]}")  # noqa: T201
+    return not problems
 
 
-def main() -> int:
-    args = sys.argv[1:]
-    user = "ana"
+def main(argv: list[str] | None = None) -> int:
+    args = sys.argv[1:] if argv is None else list(argv)
+    user = ANALYST
     if args[:1] == ["--as"]:
         user, args = args[1], args[2:]
     ctx = context(user)
     paths = [Path(p) for p in args] or sorted((HERE / "dashboards").glob("*.yaml"))
-    return 0 if all([check(path, ctx) for path in paths]) else 1
+    return 0 if all([check(path, ctx, expect_refusals=user != ANALYST) for path in paths]) else 1
 
 
 if __name__ == "__main__":

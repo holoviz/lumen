@@ -9,9 +9,8 @@ import argparse
 
 from pathlib import Path
 
-from panel_flowdash import DashboardModel, DashboardStore
-from panel_flowdash.agent.yaml_format import dashboard_from_yaml
-from panel_flowdash.auth import Permission
+from panel_flowdash import DashboardModel, DashboardStore, Permission
+from panel_flowdash.agent import dashboard_from_yaml
 
 HERE = Path(__file__).parent
 
@@ -28,7 +27,8 @@ def seed(store: DashboardStore, owner: str, reset: bool = False) -> list[str]:
     for path in sorted((HERE / "dashboards").glob("*.yaml")):
         dashboard_id = path.stem
         existing = store.find_by_id_or_title(dashboard_id)
-        if existing is not None:
+        # The lookup falls back to titles; only a dashboard with this id is the demo's.
+        if existing is not None and existing.dashboard_id == dashboard_id:
             if not reset:
                 continue
             store.delete_dashboard(existing.user_id, existing.dashboard_id)
