@@ -17,7 +17,7 @@ from lumen.agent.headless import AgentSession
 from lumen.agent.scenarios import (
     Scenario, Turn, agent_fingerprint, cassette_path, compress, diff,
     load_cassette, recorded_fingerprints, run_scenario, scenario_agent, seed,
-    summarize, table, to_json, turn_state,
+    stale_cassette, summarize, table, to_json, turn_state,
 )
 from lumen.agent.scenarios.__main__ import main, stale_message
 from lumen.agent.scenarios.catalog import (
@@ -622,12 +622,28 @@ def test_cli_replays_cassettes_and_writes_json(tmp_path, capsys, monkeypatch):
     assert "No verdicts changed." in capsys.readouterr().out
 
 
-def test_cli_refuses_to_replay_a_stale_cassette(tmp_path, capsys, monkeypatch):
-    import lumen.agent.scenarios.__main__ as cli
+@pytest.mark.parametrize(("stamps", "is_stale"), [
+    (["now", "later"], False),
+    (["now", "now"], False),
+    (["old", "now"], True),
+    ([], True),
+])
+def test_a_cassette_is_stale_by_its_first_request(tmp_path, monkeypatch, stamps, is_stale):
+    import gzip
 
+    monkeypatch.setattr("lumen.agent.scenarios.agent_fingerprint", lambda: "now")
+    path = tmp_path / "demo.trace.jsonl.gz"
+    with gzip.open(path, "wt") as f:
+        f.write(json.dumps({"kind": "run"}) + "\n")
+        for stamp in stamps:
+            f.write(json.dumps({"metadata": {"panel_agents": {"fingerprint": stamp}}}) + "\n")
+    assert stale_cassette(path) is is_stale
+
+
+def test_cli_refuses_to_replay_a_stale_cassette(tmp_path, capsys, monkeypatch):
     for name in ("line_chart", "swap_axes"):
         (tmp_path / cassette_path(tmp_path, name).name).write_bytes(cassette_path(BASELINE_DIR, name).read_bytes())
-    monkeypatch.setattr(cli, "agent_fingerprint", lambda: "changed")
+    monkeypatch.setattr("lumen.agent.scenarios.agent_fingerprint", lambda: "changed")
     with pytest.raises(SystemExit) as exit:
         main(["--cassettes", str(tmp_path), "--scenario", "line_chart", "--scenario", "swap_axes"])
     assert exit.value.code == 1
@@ -643,7 +659,7 @@ RECORDED = sorted(path.name.split(".")[0] for path in BASELINE_DIR.glob("*.trace
 
 
 def stale(name: str) -> bool:
-    return recorded_fingerprints(cassette_path(BASELINE_DIR, name)) != {agent_fingerprint()}
+    return stale_cassette(cassette_path(BASELINE_DIR, name))
 
 
 _REPLAYS: dict[str, object] = {}
