@@ -19,7 +19,8 @@ from pydantic_ai.exceptions import (
     ModelAPIError, ModelRequestRejectedError, RetryModelRequest,
 )
 from pydantic_ai.messages import (
-    ModelMessage, ModelRequest, ModelResponse, ToolCallPart, UserPromptPart,
+    ModelMessage, ModelRequest, ModelResponse, ThinkingPart, ToolCallPart,
+    UserPromptPart,
 )
 
 from . import _graph
@@ -135,26 +136,28 @@ Use the dialect list_tables names for the source.
 # reasoning, a response sometimes ends its tool call and then streams
 # whitespace until the output limit; the cap bounds that at a few times the
 # longest legitimate response seen in the evals (about 250 tokens). A response
-# cut off by it is retried, see ``create_agent``. A host that turns reasoning
-# back on must raise or drop the cap, since reasoning tokens count against it.
-# These are the settings of models from the OpenAI and Azure providers
+# cut off by it is retried, see ``create_agent``. Reasoning tokens count against
+# the cap, so a request that may reason gets REASONING_MAX_TOKENS instead (see
+# ``ReasoningBudget``); a host passing its own settings that turn reasoning on
+# must raise or drop the cap itself. These are the settings of models from the OpenAI and Azure providers
 # (OPENAI_SYSTEMS); other providers' models get OTHER_MODEL_SETTINGS. Model
 # settings are recorded with the eval run settings, not in the agent
 # fingerprint a cassette checks.
-MODEL_SETTINGS = {"openai_reasoning_effort": "none", "max_tokens": 1000}
+MAX_TOKENS = 1000
+MODEL_SETTINGS = {"openai_reasoning_effort": "none", "max_tokens": MAX_TOKENS}
 
 # ``openai_reasoning_effort`` only reaches the OpenAI and Azure providers'
 # models, so the others turn reasoning off with pydantic-ai's provider-neutral
 # ``thinking``, including OpenAI's models through OpenRouter, which get the
 # same request this way. A model that cannot stop reasoning (e.g. Gemini Pro
-# or DeepSeek's reasoner) reasons at its lowest effort instead, and its
-# reasoning counts against ``max_tokens``. Anthropic models, directly or
+# or DeepSeek's reasoner) reasons at its lowest effort instead, under
+# REASONING_MAX_TOKENS. Anthropic models, directly or
 # through OpenRouter, cache a prompt only below explicit breakpoints, which
 # ``cache`` places after the instructions, the tool definitions and the last
 # message; models that cache by themselves or not at all ignore it. On the
 # OpenAI and Azure providers ``cache`` would change the requests to a longer,
 # priced retention, so their models keep MODEL_SETTINGS.
-OTHER_MODEL_SETTINGS = {"thinking": False, "max_tokens": 1000, "cache": True}
+OTHER_MODEL_SETTINGS = {"thinking": False, "max_tokens": MAX_TOKENS, "cache": True}
 OPENAI_SYSTEMS = frozenset({"openai", "azure"})
 
 
@@ -212,6 +215,51 @@ class ReasoningRequired(AbstractCapability[Any]):
             self.levels[key] = None
             raise RetryModelRequest()
         raise error
+
+
+# At its provider's default effort gemini-4-hydrogen reasoned up to about 3,000 tokens before
+# a response's answer in the scenarios, and under MAX_TOKENS a response spent the whole cap on
+# reasoning, which ends the run. This still bounds a response that degenerates into whitespace.
+REASONING_MAX_TOKENS = 8000
+
+
+def _may_reason(model: Any, settings: dict[str, Any]) -> bool:
+    profile = getattr(model, "profile", None) or {}
+    if _turns_reasoning_off(settings):
+        return bool(profile.get("thinking_always_enabled"))
+    if settings.get("thinking") or settings.get("openai_reasoning_effort"):
+        return True
+    return bool(profile.get("supports_thinking") and profile.get("thinking_enabled_by_default"))
+
+
+class ReasoningBudget(AbstractCapability[Any]):
+    """
+    Raises the agent's default output cap to ``REASONING_MAX_TOKENS`` on a
+    request that may reason, since reasoning tokens count against
+    ``max_tokens``: a request that turns reasoning on or leaves it to the
+    provider, one to a model that cannot turn it off, and every request to a
+    model once it has reasoned under settings that turn reasoning off. A
+    response that spends the whole cap on reasoning has no output to retry
+    and ends the run. A cap other than ``MAX_TOKENS`` is left as it is.
+    """
+
+    def __init__(self):
+        self.reasoned: set[str] = set()
+
+    async def prepare_model_request(self, ctx, request_context):
+        settings = request_context.model_settings or {}
+        if settings.get("max_tokens") != MAX_TOKENS:
+            return request_context
+        model = request_context.model
+        if _model_key(model) in self.reasoned or _may_reason(model, settings):
+            settings = {**settings, "max_tokens": REASONING_MAX_TOKENS}
+            return dataclasses.replace(request_context, model_settings=settings)
+        return request_context
+
+    async def after_model_request(self, ctx, *, request_context, response):
+        if response.usage.output_reasoning_tokens or any(isinstance(p, ThinkingPart) for p in response.parts):
+            self.reasoned.add(_model_key(request_context.model))
+        return response
 
 
 # Added for an agent that can place filter nodes and wire them, i.e. with the add_node tool.
@@ -472,7 +520,7 @@ def create_agent(model: Any = None, *, instructions: str | None = None, model_se
     capabilities = [
         ProcessHistory(stub_superseded_lookups), ProcessHistory(add_dashboard_state), guard, calls,
         *kwargs.pop("capabilities", []), KeepTileSlots(name for name in authoring.tools if name != "update_chart"),
-        CheckedConfig(), ReasoningRequired(),
+        CheckedConfig(), ReasoningRequired(), *([ReasoningBudget()] if model_settings is None else []),
     ]
     # set_config now runs the SQL it is given, so fixing a query may take a few tries, and a
     # second cut-off answer or the review after an unplaced one would otherwise end the run.
