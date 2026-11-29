@@ -26,7 +26,7 @@ from pathlib import Path
 
 from . import (
     agent_fingerprint, cassette_path, compress, diff, load_cassette,
-    recorded_fingerprints, run_scenario, table, to_json,
+    run_scenario, stale_cassette, table, to_json,
 )
 from .catalog import BY_NAME, SCENARIOS
 
@@ -72,7 +72,6 @@ async def run(args) -> tuple[list, list[str]]:
     names = args.scenario or [s.name for s in SCENARIOS]
     cassettes = Path(args.cassettes)
     results, stale = [], []
-    current = None if args.live else agent_fingerprint()
     key = api_key(args.env_file) if args.live else None
     if args.live and not key:
         sys.exit("No OpenRouter key: set OPENROUTER_API_KEY or pass --env-file.")
@@ -91,7 +90,7 @@ async def run(args) -> tuple[list, list[str]]:
             if not path.exists():
                 echo(f"{name}: no cassette at {path}", err=True)
                 continue
-            if recorded_fingerprints(path) != {current}:
+            if stale_cassette(path):
                 stale.append(name)
                 continue
             result = await run_scenario(scenario, load_cassette(path))

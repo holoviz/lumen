@@ -318,20 +318,27 @@ SCENARIOS: list[Scenario] = [
 ]
 
 
-# The checks that failed in the recorded baseline (gpt-6-luna on branch_2.0 with the assistant
-# plan's W1, W2, W3 and W4's data facts), each with the workstream of the improvement plan expected
-# to fix it. Replaying the cassettes reports them as xfail, and as XPASS once a change makes them pass.
+# The checks that failed in the recorded baseline (gpt-6-luna on branch_2.0 with panel-flowdash
+# 0.1.0rc10's agent instructions), each with the workstream of the improvement plan expected to fix
+# it. Replaying the cassettes reports them as xfail, and as XPASS once a change makes them pass.
+# The entries marked rc10 passed in the rc9 recording and first failed when the scenarios were
+# recorded again against rc10's instructions.
 EXPECTED_FAILURES: dict[str, dict[str, str]] = {
-    "kpi_turbine_row": {"1/kpi_values": "W4"},
-    "kpi_penguin_units": {"1/kpi_values": "W4", "2/units": "W1"},
+    # rc10: the total-quakes KPI reused its SQL node's name and was refused, so only two KPIs landed.
+    "kpi_quakes_row": {"1/kpis": "W1", "1/kpi_values": "W4"},
+    # rc10: the units turn set the suffixes with set_config and changed no KPI node.
+    "kpi_penguin_units": {"2/in_place": "W2"},
     "click_to_filter": {"1/selection": "W1"},
     "rename_table": {"1/node_title": "W1", "1/in_place": "W1"},
-    "kpis_to_top": {"1/row_kpi_turbines": "W3"},
-    "units_gw": {"1/numbers": "W2"},
     "california_quakes": {"1/value": "W4"},
     "last_month": {"1/value": "W4"},
+    # rc10: 15 model requests against a budget of 12.
+    "wind_build": {"1/requests": "W6"},
     "why_question": {"1/no_new_nodes": "W6"},
-    "penguin_batch": {"1/kpis": "W1", "1/requests": "W6"},
+    # rc10: the count KPI dropped rows with a missing sex, so it shows 117 rather than 120.
+    "penguin_batch": {"1/kpi_values": "W4"},
+    # rc10: add_metric's time grain failed on the project year, and the agent fell back to SQL.
+    "capacity_by_year_metric": {"1/metric": "W4"},
 }
 
 for _scenario in SCENARIOS:
