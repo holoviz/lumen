@@ -308,7 +308,12 @@ class FlowDashSubject:
 
     @property
     def settings(self) -> dict[str, Any]:
-        """The model settings of every request, recorded with the run settings."""
+        """
+        The model settings of every request, recorded with the run settings.
+        With the agent's defaults, a request that may reason goes out with
+        ``REASONING_MAX_TOKENS`` rather than the ``max_tokens`` recorded here,
+        see ``ReasoningBudget``.
+        """
         if self.model_settings is not None:
             return {"model_settings": self.model_settings}
         if self._built is not None:

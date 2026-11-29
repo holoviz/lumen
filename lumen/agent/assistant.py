@@ -19,8 +19,8 @@ from pydantic_ai.exceptions import (
     ModelAPIError, ModelRequestRejectedError, RetryModelRequest,
 )
 from pydantic_ai.messages import (
-    ModelMessage, ModelRequest, ModelResponse, ThinkingPart, ToolCallPart,
-    UserPromptPart,
+    ModelMessage, ModelRequest, ModelResponse, TextPart, ThinkingPart,
+    ToolCallPart, UserPromptPart,
 )
 
 from . import _graph
@@ -139,8 +139,8 @@ Use the dialect list_tables names for the source.
 # cut off by it is retried, see ``create_agent``. Reasoning tokens count against
 # the cap, so a request that may reason gets REASONING_MAX_TOKENS instead (see
 # ``ReasoningBudget``); a host passing its own settings that turn reasoning on
-# must raise or drop the cap itself. These are the settings of models from the OpenAI and Azure providers
-# (OPENAI_SYSTEMS); other providers' models get OTHER_MODEL_SETTINGS. Model
+# must raise or drop the cap itself. These are the settings of models from the
+# OpenAI and Azure providers (OPENAI_SYSTEMS); other providers' models get OTHER_MODEL_SETTINGS. Model
 # settings are recorded with the eval run settings, not in the agent
 # fingerprint a cassette checks.
 MAX_TOKENS = 1000
@@ -178,6 +178,11 @@ def _model_key(model: Any) -> str:
     return f"{getattr(model, 'system', '')}:{getattr(model, 'model_name', '')}"
 
 
+# Models seen reasoning under settings that turn it off, or refusing such a request. Whether a
+# model reasons does not change between agents, so every agent's ReasoningBudget shares this.
+REASONERS: set[str] = set()
+
+
 class ReasoningRequired(AbstractCapability[Any]):
     """
     Keeps reasoning low for models whose endpoint refuses a request that
@@ -210,6 +215,7 @@ class ReasoningRequired(AbstractCapability[Any]):
         refused = rejected and REASONING_REQUIRED.search(f"{getattr(error, 'body', '')} {error}")
         if refused and key not in self.levels and _turns_reasoning_off(request_context.model_settings or {}):
             self.levels[key] = "low"
+            REASONERS.add(key)
             raise RetryModelRequest()
         if refused and self.levels.get(key) == "low":
             self.levels[key] = None
@@ -232,33 +238,47 @@ def _may_reason(model: Any, settings: dict[str, Any]) -> bool:
     return bool(profile.get("supports_thinking") and profile.get("thinking_enabled_by_default"))
 
 
+def _reasoning_only(response: ModelResponse) -> bool:
+    parts = response.parts
+    return any(isinstance(p, ThinkingPart) for p in parts) and all(
+        isinstance(p, ThinkingPart) or (isinstance(p, TextPart) and not p.content) for p in parts)
+
+
 class ReasoningBudget(AbstractCapability[Any]):
     """
     Raises the agent's default output cap to ``REASONING_MAX_TOKENS`` on a
     request that may reason, since reasoning tokens count against
     ``max_tokens``: a request that turns reasoning on or leaves it to the
     provider, one to a model that cannot turn it off, and every request to a
-    model once it has reasoned under settings that turn reasoning off. A
-    response that spends the whole cap on reasoning has no output to retry
-    and ends the run. A cap other than ``MAX_TOKENS`` is left as it is.
-    """
+    model in ``REASONERS``. The cap is recognized by its value, so a host
+    passing ``max_tokens=MAX_TOKENS`` itself gets it raised too; any other cap
+    is left as it is.
 
-    def __init__(self):
-        self.reasoned: set[str] = set()
+    A model not yet known to reason can still spend the whole cap on
+    reasoning and return nothing else, which pydantic-ai would end the run
+    with as ``OutputTokenLimitExceeded``. Such a response is handed on
+    without its ``length`` finish reason, so pydantic-ai asks the model
+    again, now under ``REASONING_MAX_TOKENS``. ``RetryModelRequest`` would
+    discard the response instead, but cannot be raised for a streamed one.
+    """
 
     async def prepare_model_request(self, ctx, request_context):
         settings = request_context.model_settings or {}
         if settings.get("max_tokens") != MAX_TOKENS:
             return request_context
         model = request_context.model
-        if _model_key(model) in self.reasoned or _may_reason(model, settings):
+        if _model_key(model) in REASONERS or _may_reason(model, settings):
             settings = {**settings, "max_tokens": REASONING_MAX_TOKENS}
             return dataclasses.replace(request_context, model_settings=settings)
         return request_context
 
     async def after_model_request(self, ctx, *, request_context, response):
-        if response.usage.output_reasoning_tokens or any(isinstance(p, ThinkingPart) for p in response.parts):
-            self.reasoned.add(_model_key(request_context.model))
+        if not (response.usage.output_reasoning_tokens or any(isinstance(p, ThinkingPart) for p in response.parts)):
+            return response
+        REASONERS.add(_model_key(request_context.model))
+        capped = (request_context.model_settings or {}).get("max_tokens") == MAX_TOKENS
+        if capped and response.finish_reason == "length" and _reasoning_only(response):
+            return dataclasses.replace(response, finish_reason=None)
         return response
 
 
