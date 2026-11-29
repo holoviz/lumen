@@ -18,7 +18,7 @@ except ImportError:
     psutil = None
 
 # Collect once the process holds this many more threads than after the last collection
-THREAD_GROWTH = 100
+THREAD_GROWTH = 500
 
 _process = psutil.Process() if psutil else None
 _baseline = [0]

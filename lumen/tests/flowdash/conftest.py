@@ -1,3 +1,5 @@
+import sys
+
 from importlib.util import find_spec
 from pathlib import Path
 
@@ -8,6 +10,19 @@ if find_spec("panel_flowdash") is None:
     collect_ignore = [p.name for p in Path(__file__).parent.glob("test_*.py") if p.name != "test_import.py"]
 
 TABLES = {"sales": "SELECT * FROM (VALUES ('A', 10), ('B', 20), ('A', 5)) AS t(category, amount)"}
+
+
+@pytest.fixture(autouse=True)
+def release_selection_links():
+    """
+    Unlink the selection links a test's charts made, as the editor does when it
+    removes a node. A link keeps its chart, the dashboard and its sources alive,
+    so dashboards a test drops would otherwise hold their DuckDB threads for good.
+    """
+    yield
+    if (selection := sys.modules.get("panel_flowdash.selection")) is not None:
+        for component in list(selection._LINKS):
+            selection.release_links(component)
 
 
 @pytest.fixture
