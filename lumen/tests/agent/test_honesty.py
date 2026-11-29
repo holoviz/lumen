@@ -1,0 +1,180 @@
+import pytest
+
+pytest.importorskip("duckdb")
+
+from pydantic_ai.messages import ModelResponse, TextPart, ToolCallPart
+from pydantic_ai.models.function import FunctionModel
+
+from lumen.agent import AgentSession, assistant, honesty
+from lumen.agent.honesty import (
+    OUT_OF_REQUESTS, REPEATED, REVIEW_MARK, graph_changes,
+)
+from lumen.agent.labels import TOOL_LABELS, register_tool_labels
+from lumen.sources.duckdb import DuckDBSource
+
+from .test_agent import BAR, BY_REGION, TABLES
+
+LIST = [ToolCallPart("list_tables", {})]
+
+
+@pytest.fixture
+def review(monkeypatch):
+    monkeypatch.setattr(assistant, "REVIEW_TURNS", True)
+
+
+def script(*responses):
+    """A model answering each request with the next response, recording the messages and tools of each."""
+    requests = []
+
+    def respond(messages, info):
+        requests.append((messages[-1], info))
+        return ModelResponse(parts=list(responses[min(len(requests), len(responses)) - 1]))
+
+    return FunctionModel(respond, model_name="scripted"), requests
+
+
+async def ask(model, *prompts):
+    session = AgentSession(DuckDBSource(uri=":memory:", tables=TABLES), model)
+    try:
+        return [await session.ask(prompt) for prompt in prompts]
+    finally:
+        session.close()
+
+
+def text_of(request) -> str:
+    return "\n".join(str(getattr(part, "content", "")) for part in request.parts)
+
+
+def doc(nodes, tiles=(), title="Untitled", edges=()):
+    return {"title": title, "nodes": nodes, "edges": list(edges), "layout": {"tiles": list(tiles)}}
+
+
+def test_graph_changes_names_what_was_added_changed_moved_and_removed():
+    sql = {"component": "Lumen/sql", "config": {"sql": "SELECT 1"}}
+    chart = {"component": "Lumen/view", "config": {"spec": {"mark": "bar"}}}
+    before = doc({"a": sql, "b": chart, "gone": sql}, [{"node": "b", "width": 100}])
+    after = doc(
+        {"a": {**sql, "config": {"sql": "SELECT 2"}}, "b": chart, "c": chart, "d": sql},
+        [{"node": "b", "width": 50}, {"node": "c", "width": 50}, {"node": "d", "visible": False}],
+        title="Sales",
+    )
+    changes = graph_changes(before, after)
+    assert changes[0].startswith("added c (") and "on the grid" in changes[0] and "d (" in changes[0]
+    assert "hidden" in changes[0]
+    assert changes[1].startswith("changed a (")
+    assert changes[2].startswith("moved or resized b (")
+    assert changes[3:] == ["removed gone", "titled the dashboard 'Sales'"]
+    assert graph_changes(after, after) == []
+
+
+def test_graph_changes_counts_a_rewired_node_as_changed():
+    nodes = {"a": {"component": "Lumen/sql"}, "b": {"component": "Lumen/sql"}, "chart": {"component": "Lumen/view"}}
+    before = doc(nodes, edges=[{"from": "a.pipeline", "to": "chart.pipeline"}])
+    after = doc(nodes, edges=[{"from": "b.pipeline", "to": "chart.pipeline"}])
+    [changed] = graph_changes(before, after)
+    assert changed.startswith("changed a (") and "b (" in changed and "chart (" in changed
+
+
+async def test_a_turn_that_changed_the_dashboard_is_reviewed_once_with_its_changes(review):
+    model, requests = script(
+        LIST,
+        [ToolCallPart("add_sql", {"source": "data", "name": "paid_by_region", "sql": BY_REGION})],
+        [ToolCallPart("add_chart", {"data": "paid_by_region", "name": "paid_chart", "spec": BAR})],
+        [TextPart("Done.")],
+        [TextPart("East has 50 in paid orders.")],
+    )
+    [turn] = await ask(model, "Paid totals by region as a chart")
+    assert turn.error is None and turn.output == "East has 50 in paid orders."
+    assert len(requests) == 5
+    review_text = text_of(requests[4][0])
+    assert REVIEW_MARK in review_text
+    assert "added paid_by_region (SQL" in review_text and "paid_chart (" in review_text
+    assert not any(REVIEW_MARK in text_of(request) for request, _ in requests[:4])
+
+
+async def test_a_turn_that_changed_nothing_is_not_reviewed(review):
+    model, requests = script(LIST, [TextPart("There are two tables.")])
+    [turn] = await ask(model, "What tables are there?")
+    assert turn.output == "There are two tables." and len(requests) == 2
+
+
+async def test_the_review_is_off_without_review_turns(monkeypatch):
+    monkeypatch.setattr(assistant, "REVIEW_TURNS", False)
+    model, requests = script(
+        LIST, [ToolCallPart("add_sql", {"source": "data", "name": "paid_by_region", "sql": BY_REGION})], [TextPart("Done.")],
+    )
+    [turn] = await ask(model, "Paid totals by region")
+    assert turn.output == "Done." and len(requests) == 3
+
+
+async def test_a_repeated_error_is_named_and_the_same_call_refused_after_two_failures():
+    bad = {"source": "data", "name": "x", "sql": "SELECT nope FROM orders"}
+    model, requests = script(
+        LIST,
+        [ToolCallPart("add_sql", bad)],
+        [ToolCallPart("add_sql", {**bad, "sql": "SELECT nope  FROM orders"})],
+        [ToolCallPart("add_sql", {**bad, "sql": "SELECT nope  FROM orders"})],
+        [ToolCallPart("add_sql", {**bad, "sql": "SELECT nope  FROM orders"})],
+        [TextPart("I could not query it.")],
+    )
+    [turn] = await ask(model, "Anything")
+    assert turn.error is None and turn.output == "I could not query it."
+    first, second, third, fourth = (text_of(requests[i][0]) for i in range(2, 6))
+    assert REPEATED.strip() not in first
+    assert REPEATED.strip() in second and REPEATED.strip() in third
+    assert fourth.startswith("Refused: this call failed the same way 2 times")
+
+
+async def test_a_changed_call_with_the_same_error_still_runs():
+    calls = [ToolCallPart("add_sql", {"source": "data", "name": "x", "sql": f"SELECT nope{i} FROM orders"}) for i in range(3)]
+    model, requests = script(LIST, *([c] for c in calls), [TextPart("Done.")])
+    [turn] = await ask(model, "Anything")
+    assert turn.output == "Done."
+    assert not any("Refused: this call failed" in text_of(requests[i][0]) for i in range(2, 5))
+
+
+async def test_a_turn_stops_calling_tools_at_its_request_budget(monkeypatch):
+    monkeypatch.setattr(honesty, "REQUEST_BUDGET", 4)
+
+    def respond(messages, info):
+        seen.append(info)
+        if not info.function_tools:
+            return ModelResponse(parts=[TextPart("Out of steps.")])
+        return ModelResponse(parts=[ToolCallPart("describe_table", {"table": "orders", "columns": [f"c{len(seen)}"]})])
+
+    seen = []
+    [turn] = await ask(FunctionModel(respond), "Keep looking")
+    assert turn.error is None and turn.output == "Out of steps."
+    assert len(seen) == 4
+    assert all(info.function_tools for info in seen[:3]) and not seen[3].function_tools
+    assert OUT_OF_REQUESTS in (seen[3].instructions or "")
+    assert OUT_OF_REQUESTS not in (seen[0].instructions or "")
+
+
+def test_the_instructions_ask_for_scopes_and_limitations_in_the_answer():
+    assert "Meet every scope the request names" in assistant.INSTRUCTIONS
+    assert "never in a text node, title or caption" in assistant.INSTRUCTIONS
+
+
+def test_lumen_tools_have_step_labels():
+    from lumen.agent.authoring import authoring_toolset
+    from lumen.agent.controls import controls_toolset
+    from lumen.agent.data import data_toolset
+
+    names = {*data_toolset().tools, *authoring_toolset().tools, *controls_toolset().tools}
+    assert names == set(TOOL_LABELS)
+    for name, label in TOOL_LABELS.items():
+        for args in ({}, {"name": "sales", "table": "orders", "column": "region", "metric": "revenue",
+                          "analysis": "Shares", "label": "Revenue", "node": "sales"}):
+            text = label(args) if callable(label) else label
+            assert text and text[0].isupper() and "None" not in text, (name, text)
+    assert TOOL_LABELS["add_sql"]({"name": "sales"}) == "Query sales"
+    assert TOOL_LABELS["add_kpi"]({"name": "kpi_revenue", "label": "Revenue"}) == "Add the KPI Revenue"
+
+
+def test_lumen_step_labels_are_registered_with_flowdash():
+    from panel_flowdash.agent.chrome import TOOL_LABELS as flowdash_labels
+
+    register_tool_labels()
+    assert all(flowdash_labels[name] is label for name, label in TOOL_LABELS.items())
+    assert flowdash_labels["add_node"] is not None

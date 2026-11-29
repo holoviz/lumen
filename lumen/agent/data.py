@@ -71,7 +71,7 @@ METRIC_NAMES_CHARS = 600
 LOOKING_TOOLS = ("list_tables", "describe_table", "distinct_values")
 # Whether a query may only read tables the model has looked at, see ``looked_at``. Off until
 # measured: scripted conversations that place SQL without listing tables first trip it.
-REQUIRE_LOOKING = False
+REQUIRE_LOOKING = True
 
 # The metaset of each source, with the tables and metadata revision it covers.
 _METASETS: weakref.WeakKeyDictionary[Source, tuple[tuple[str, ...], int, Metaset]] = weakref.WeakKeyDictionary()

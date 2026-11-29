@@ -428,16 +428,22 @@ def shows_row(sql: str, *, where: str = "shown", workstream: str = "W4", id: str
     return Check(id, f"shows the row of {sql}", test, workstream)
 
 
-def shows_series(sql: str, *, where: str = "shown", scales: Sequence[float] = UNIT_SCALES,
+def shows_series(sql: str | tuple[str, ...], *, where: str = "shown", scales: Sequence[float] = UNIT_SCALES,
                  workstream: str = "W4", id: str = "numbers") -> Check:
-    """Some data node holds the keyed numbers of ``sql`` (keys first, value last), at one unit scale."""
+    """
+    Some data node holds the keyed numbers of ``sql`` (keys first, value
+    last), at one unit scale; with several queries, e.g. keyed by a code
+    and by its name, of any of them.
+    """
+    sqls = (sql,) if isinstance(sql, str) else sql
+
     def test(state):
-        expected = state.reference(sql)
+        expected = [state.reference(query) for query in sqls]
         names = _candidates(state, where)
-        if any(matches_series(state.data(n), expected, scales) for n in names):
+        if any(matches_series(state.data(n), frame, scales) for n in names for frame in expected):
             return None
-        return f"no {where} node matches {_preview(expected)}; saw {{{', '.join(f'{n}: {_preview(state.data(n))}' for n in names[:4])}}}"
-    return Check(id, f"numbers match {sql}", test, workstream)
+        return f"no {where} node matches {_preview(expected[0])}; saw {{{', '.join(f'{n}: {_preview(state.data(n))}' for n in names[:4])}}}"
+    return Check(id, f"numbers match {sqls[0]}", test, workstream)
 
 
 def _metric_nodes(state: TurnState, metric: str) -> list[str]:
