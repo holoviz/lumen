@@ -17,8 +17,8 @@ from lumen.agent import (
     AgentSession, _graph, assistant, authoring,
 )
 from lumen.agent.assistant import (
-    INSTRUCTIONS, MODEL_SETTINGS, OTHER_MODEL_SETTINGS, create_agent,
-    model_settings_for,
+    INSTRUCTIONS, MAX_TOKENS, MODEL_SETTINGS, OTHER_MODEL_SETTINGS,
+    REASONING_MAX_TOKENS, create_agent, model_settings_for,
 )
 from lumen.agent.authoring import (
     add_chart, add_map, add_sql, add_table, add_text, check_text,
@@ -371,13 +371,24 @@ def test_openai_models_keep_openai_settings_and_others_get_neutral_ones():
     assert model_settings_for(haiku) == OTHER_MODEL_SETTINGS == {"thinking": False, "max_tokens": 1000, "cache": True}
 
 
-def openrouter(name, refuse=None):
-    """An OpenRouter model answering "ok" through a mock transport, refusing requests ``refuse`` returns an error for."""
+@pytest.fixture(autouse=True)
+def forget_reasoners():
+    assistant.REASONERS.clear()
+    yield
+    assistant.REASONERS.clear()
+
+
+def openrouter(name, refuse=None, reasoning_tokens=0, cut_off=None, provider="openrouter"):
+    """
+    A model answering "ok" through a mock transport to an OpenRouter (or
+    ``provider="openai"``) chat endpoint, refusing requests ``refuse``
+    returns an error for, and reporting ``reasoning_tokens`` of reasoning in
+    each answer. A request ``cut_off`` returns true for gets reasoning only,
+    cut off at its ``max_tokens``.
+    """
     import httpx
 
     from openai import AsyncOpenAI
-    from pydantic_ai.models.openrouter import OpenRouterModel
-    from pydantic_ai.providers.openrouter import OpenRouterProvider
 
     bodies = []
 
@@ -386,20 +397,31 @@ def openrouter(name, refuse=None):
         bodies.append(body)
         if refuse is not None and (message := refuse(body)):
             return httpx.Response(400, json={"error": {"message": message, "code": 400}})
-        usage = {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2}
+        message, finish, reasoning = {"role": "assistant", "content": "ok"}, "stop", reasoning_tokens
+        if cut_off is not None and cut_off(body):
+            detail = {"type": "reasoning.text", "text": "Thinking", "index": 0, "format": "google-gemini-v1"}
+            message, finish, reasoning = {"role": "assistant", "content": None, "reasoning_details": [detail]}, "length", body["max_tokens"]
+        usage = {"prompt_tokens": 1, "completion_tokens": 1 + reasoning, "total_tokens": 2 + reasoning,
+                 "completion_tokens_details": {"reasoning_tokens": reasoning}}
         if body.get("stream"):
             chunk = {"id": "x", "object": "chat.completion.chunk", "created": 0, "provider": "Test", "model": name,
-                     "choices": [{"index": 0, "finish_reason": "stop", "delta": {"role": "assistant", "content": "ok"}}],
-                     "usage": usage}
+                     "choices": [{"index": 0, "finish_reason": finish, "delta": message}], "usage": usage}
             return httpx.Response(200, headers={"content-type": "text/event-stream"},
                                   content=f"data: {json.dumps(chunk)}\n\ndata: [DONE]\n\n")
         return httpx.Response(200, json={
             "id": "x", "object": "chat.completion", "created": 0, "provider": "Test", "model": name, "usage": usage,
-            "choices": [{"index": 0, "finish_reason": "stop", "message": {"role": "assistant", "content": "ok"}}],
+            "choices": [{"index": 0, "finish_reason": finish, "message": message}],
         })
 
     client = AsyncOpenAI(api_key="x", base_url="https://openrouter.test/api/v1", max_retries=0,
                          http_client=httpx.AsyncClient(transport=httpx.MockTransport(respond)))
+    if provider == "openai":
+        from pydantic_ai.models.openai import OpenAIChatModel
+        from pydantic_ai.providers.openai import OpenAIProvider
+        return OpenAIChatModel(name, provider=OpenAIProvider(openai_client=client)), bodies
+
+    from pydantic_ai.models.openrouter import OpenRouterModel
+    from pydantic_ai.providers.openrouter import OpenRouterProvider
     return OpenRouterModel(name, provider=OpenRouterProvider(openai_client=client)), bodies
 
 
@@ -426,11 +448,77 @@ async def test_requests_to_an_anthropic_model_on_openrouter_turn_reasoning_off_a
 
 
 @pytest.mark.skipif(not PYDANTIC_AI_OPENAI_AVAILABLE, reason="conda-forge's instructor caps openai<3.0, below what pydantic-ai's openai support needs")
-async def test_a_model_known_to_always_reason_gets_its_lowest_effort():
+async def test_a_model_known_to_always_reason_gets_its_lowest_effort_and_room_to_reason():
     model, bodies = openrouter("google/gemini-3.8-flash")
     await ask(model, "Hi")
 
-    assert bodies[0]["reasoning"] == {"effort": "minimal"}
+    # pydantic-ai-slim before 2.67 sends "low", the lowest effort it knew of for these routes.
+    assert bodies[0]["reasoning"] in ({"effort": "minimal"}, {"effort": "low"})
+    assert bodies[0]["max_tokens"] == REASONING_MAX_TOKENS
+
+
+@pytest.mark.skipif(not PYDANTIC_AI_OPENAI_AVAILABLE, reason="conda-forge's instructor caps openai<3.0, below what pydantic-ai's openai support needs")
+async def test_a_model_that_reasons_with_reasoning_off_gets_room_to_reason_from_its_next_request():
+    model, bodies = openrouter("google/gemini-4-hydrogen", reasoning_tokens=300)
+    await ask(model, "Hi", "Again")
+
+    assert [effort(body) for body in bodies] == ["none", "none"]
+    assert [body["max_tokens"] for body in bodies] == [MAX_TOKENS, REASONING_MAX_TOKENS]
+
+
+@pytest.mark.skipif(not PYDANTIC_AI_OPENAI_AVAILABLE, reason="conda-forge's instructor caps openai<3.0, below what pydantic-ai's openai support needs")
+async def test_a_model_that_does_not_reason_keeps_the_output_cap():
+    model, bodies = openrouter("google/gemini-4-hydrogen")
+    await ask(model, "Hi", "Again")
+
+    assert [body["max_tokens"] for body in bodies] == [MAX_TOKENS, MAX_TOKENS]
+
+
+@pytest.mark.skipif(not PYDANTIC_AI_OPENAI_AVAILABLE, reason="conda-forge's instructor caps openai<3.0, below what pydantic-ai's openai support needs")
+async def test_a_first_response_that_spends_the_cap_on_reasoning_is_asked_again_with_room_to_reason():
+    model, bodies = openrouter("google/gemini-4-hydrogen", cut_off=lambda body: body["max_tokens"] == MAX_TOKENS)
+    turn, = await ask(model, "Hi")
+
+    assert turn.error is None and turn.output == "ok"
+    assert [body["max_tokens"] for body in bodies] == [MAX_TOKENS, REASONING_MAX_TOKENS]
+
+
+@pytest.mark.skipif(not PYDANTIC_AI_OPENAI_AVAILABLE, reason="conda-forge's instructor caps openai<3.0, below what pydantic-ai's openai support needs")
+async def test_a_new_session_gives_a_model_known_to_reason_room_from_its_first_request():
+    model, bodies = openrouter("google/gemini-4-hydrogen", reasoning_tokens=300)
+    await ask(model, "Hi")
+    await ask(model, "Again")
+
+    assert [body["max_tokens"] for body in bodies] == [MAX_TOKENS, REASONING_MAX_TOKENS]
+
+
+@pytest.mark.skipif(not PYDANTIC_AI_OPENAI_AVAILABLE, reason="conda-forge's instructor caps openai<3.0, below what pydantic-ai's openai support needs")
+async def test_reasoning_text_without_a_reasoning_token_count_counts_as_reasoning():
+    model, bodies = openrouter("google/gemini-4-hydrogen", cut_off=lambda body: len(bodies) == 1)
+    await ask(model, "Hi", "Again")
+
+    assert [body["max_tokens"] for body in bodies] == [MAX_TOKENS, REASONING_MAX_TOKENS, REASONING_MAX_TOKENS]
+
+
+@pytest.mark.skipif(not PYDANTIC_AI_OPENAI_AVAILABLE, reason="conda-forge's instructor caps openai<3.0, below what pydantic-ai's openai support needs")
+async def test_an_openai_model_that_reasons_with_reasoning_off_gets_room_to_reason_from_its_next_request():
+    model, bodies = openrouter("gpt-6-luna", reasoning_tokens=300, provider="openai")
+    await ask(model, "Hi", "Again")
+
+    assert [body["reasoning_effort"] for body in bodies] == ["none", "none"]
+    assert [body.get("max_completion_tokens", body.get("max_tokens")) for body in bodies] == [MAX_TOKENS, REASONING_MAX_TOKENS]
+
+
+@pytest.mark.parametrize("profile, settings, may_reason", [
+    ({}, {"thinking": False}, False),
+    ({"thinking_always_enabled": True}, {"thinking": False}, True),
+    ({}, {"thinking": "low"}, True),
+    ({}, {"openai_reasoning_effort": "low"}, True),
+    ({"supports_thinking": True, "thinking_enabled_by_default": True}, {}, True),
+    ({"supports_thinking": True}, {}, False),
+])
+def test_a_request_may_reason_by_its_settings_or_the_models_profile(profile, settings, may_reason):
+    assert assistant._may_reason(SimpleNamespace(profile=profile), settings) is may_reason
 
 
 MANDATORY = "Reasoning is mandatory for this endpoint and cannot be disabled."
@@ -447,7 +535,7 @@ async def test_a_model_refusing_reasoning_off_is_asked_again_at_low_effort():
 
     assert first.error is None and first.output == "ok" and second.error is None
     assert [effort(body) for body in bodies] == ["none", "low", "low"]
-    assert bodies[2]["max_tokens"] == 1000
+    assert [body["max_tokens"] for body in bodies] == [MAX_TOKENS, REASONING_MAX_TOKENS, REASONING_MAX_TOKENS]
 
 
 @pytest.mark.skipif(not PYDANTIC_AI_OPENAI_AVAILABLE, reason="conda-forge's instructor caps openai<3.0, below what pydantic-ai's openai support needs")
@@ -457,6 +545,7 @@ async def test_a_model_refusing_low_effort_too_is_asked_again_with_its_default_r
 
     assert first.error is None and second.error is None
     assert [effort(body) for body in bodies] == ["none", "low", None, None]
+    assert [body["max_tokens"] for body in bodies] == [MAX_TOKENS, *[REASONING_MAX_TOKENS] * 3]
 
 
 async def test_a_rejected_request_without_an_http_status_is_asked_again_too():
