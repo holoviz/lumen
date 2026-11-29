@@ -1,10 +1,10 @@
 {
  "mode": "live",
  "model": "openai/gpt-6-luna",
- "commit": "7dc7595e5a56660ad96a06e380670745ab833ebb",
+ "commit": "720d5a09acee7d259cf22e4370c5349e63cca28e",
  "replayed_on": null,
  "fingerprint": "a420a9b5c3d01d0b",
- "date": "2026-11-29T11:19:17+00:00",
+ "date": "2026-11-29T13:59:14+00:00",
  "summary": {
   "scenarios": {
    "kpi_turbine_row": {
@@ -502,10 +502,10 @@
     "quality_checks": 0,
     "quality_passed": 0,
     "divergences": 0,
-    "refusals_per_turn": 1.0,
-    "requests_per_turn": 5.0,
-    "tokens_per_turn": 43995,
-    "max_requests": 5
+    "refusals_per_turn": 0.0,
+    "requests_per_turn": 4.0,
+    "tokens_per_turn": 34608,
+    "max_requests": 4
    },
    "largest_projects": {
     "turns": 1,
@@ -702,10 +702,10 @@
     "quality_checks": 1,
     "quality_passed": 1,
     "divergences": 0,
-    "refusals_per_turn": 1.0,
-    "requests_per_turn": 11.0,
-    "tokens_per_turn": 105208,
-    "max_requests": 11
+    "refusals_per_turn": 3.0,
+    "requests_per_turn": 10.0,
+    "tokens_per_turn": 95039,
+    "max_requests": 10
    },
    "mean_across_airports": {
     "turns": 1,
@@ -1004,9 +1004,9 @@
     "quality_checks": 3,
     "quality_passed": 3,
     "divergences": 0,
-    "refusals_per_turn": 0.17,
-    "requests_per_turn": 5.83,
-    "tokens_per_turn": 51607,
+    "refusals_per_turn": 0.0,
+    "requests_per_turn": 5.67,
+    "tokens_per_turn": 50043,
     "max_requests": 9
    },
    "charts": {
@@ -1084,10 +1084,10 @@
     "quality_checks": 4,
     "quality_passed": 4,
     "divergences": 0,
-    "refusals_per_turn": 0.25,
-    "requests_per_turn": 6.0,
-    "tokens_per_turn": 54809,
-    "max_requests": 11
+    "refusals_per_turn": 0.75,
+    "requests_per_turn": 5.75,
+    "tokens_per_turn": 52267,
+    "max_requests": 10
    },
    "metrics": {
     "turns": 6,
@@ -1125,9 +1125,9 @@
    "quality_checks": 27,
    "quality_passed": 25,
    "divergences": 0,
-   "refusals_per_turn": 0.2,
-   "requests_per_turn": 4.42,
-   "tokens_per_turn": 39423,
+   "refusals_per_turn": 0.22,
+   "requests_per_turn": 4.38,
+   "tokens_per_turn": 38989,
    "max_requests": 12
   }
  },
@@ -2764,15 +2764,14 @@
        "guard": false
       }
      ],
-     "requests": 5,
-     "input_tokens": 43725,
-     "output_tokens": 270,
-     "cached_tokens": 34287,
-     "refusals": 1,
+     "requests": 4,
+     "input_tokens": 34467,
+     "output_tokens": 141,
+     "cached_tokens": 25500,
+     "refusals": 0,
      "tools": [
       "list_tables",
       "add_metric",
-      "add_sql",
       "add_sql"
      ],
      "added": [
@@ -3489,34 +3488,35 @@
        "guard": false
       }
      ],
-     "requests": 11,
-     "input_tokens": 104503,
-     "output_tokens": 705,
-     "cached_tokens": 63572,
-     "refusals": 1,
+     "requests": 10,
+     "input_tokens": 94278,
+     "output_tokens": 761,
+     "cached_tokens": 44346,
+     "refusals": 3,
      "tools": [
       "list_tables",
-      "describe_table",
       "add_metric",
-      "set_config",
+      "add_metric",
+      "list_tables",
+      "describe_table",
+      "add_sql",
       "add_sql",
       "add_kpi",
       "add_kpi",
-      "add_sql",
       "add_chart",
-      "set_title"
+      "set_title",
+      "arrange_tiles"
      ],
      "added": [
-      "summer_2013_departures",
-      "summer_2013_departures_filtered",
-      "summer_2013_departures_kpis",
-      "summer_2013_mean_delay_kpi",
+      "summer_2013_departure_stats",
       "summer_2013_mean_delay_by_airport",
+      "summer_2013_flights_kpi",
+      "summer_2013_mean_delay_kpi",
       "summer_2013_delay_by_airport_chart"
      ],
      "changed": [],
      "removed": [],
-     "output": "Built **Summer 2013 Departure Delays** with KPIs for flights and mean departure delay, plus a chart of mean delay by origin airport for June\u2013August 2013. The KPI values are from a summer-filtered query; the dashboard also contains a departures metric that remains unfiltered because it has no `flight_date` input. I attempted to configure that metric, but the change failed because the input does not exist.",
+     "output": "Built the **Summer 2013 Departure Delays** dashboard with flight-count and mean-delay KPIs plus a chart of mean departure delay by airport. The calculations cover June 1 through August 31, 2013, and include non-cancelled flights with a recorded departure delay.\n\nThe agreed departures metric couldn\u2019t be used for this date range: its time filter supports exact time values rather than a period, and its grain requires a time dimension. I computed the requested figures with SQL instead.",
      "error": null,
      "model": "openai/gpt-6-luna",
      "verdict": "did",
