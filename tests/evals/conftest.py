@@ -1,3 +1,5 @@
+from lumen.tests.threads import collect_unreachable_threads  # noqa: F401
+
 try:
     import pydantic_evals  # noqa
 

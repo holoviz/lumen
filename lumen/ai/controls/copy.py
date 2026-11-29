@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import weakref
+
 import param
 
 from panel.viewable import Viewer
@@ -37,8 +39,11 @@ class CopyControls(Viewer):
             color="primary",
             icon_size="0.9em",
         )
+        # Panel keeps callbacks in a WeakKeyDictionary keyed by the button, and
+        # the editor links back to the button through the view, so a strong
+        # reference here would keep the button, view and its data alive forever
         copy_icon.js_on_click(
-            args={"code_editor": editor},
+            args={"code_editor": weakref.proxy(editor)},
             code="navigator.clipboard.writeText(code_editor.code);",
         )
         self._row = Row(copy_icon, **self.layout_kwargs)

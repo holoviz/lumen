@@ -21,7 +21,7 @@ from panel_flowdash.auth import AuthConfig, Identity
 from pydantic_ai.messages import ModelResponse, ToolCallPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 
-from lumen.agent.data import _METASETS, metaset
+from lumen.agent.data import _METASET, metaset
 from lumen.config import SOURCE_TABLE_SEPARATOR
 from lumen.data.sharing import sharing
 from lumen.data.stats import TableStatsStore, get_stats_store, set_stats_store
@@ -412,7 +412,7 @@ async def test_drawer_enrich_review_edit_save_and_assistant_metaset_sync(project
     meta_before = await metaset(source)
     slug = f"{source.name}{SOURCE_TABLE_SEPARATOR}orders"
     assert not meta_before.catalog[slug].description
-    assert source in _METASETS
+    assert getattr(source, _METASET, None) is not None
 
     admin = Session(project, admin=True, user="ana", agent_model=_fake_model())
     view = CatalogSettings(project, editable=True, app=admin)
