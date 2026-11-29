@@ -10,8 +10,6 @@ from lumen.data.stats import (
     ColumnStats, DuckDBStatsAdapter, TableStats, get_adapter, infer_references,
     render_column,
 )
-from lumen.flowdash.catalog import ColumnInfo, table_detail
-from lumen.flowdash.catalog_admin import _columns_html
 from lumen.sources.duckdb import DuckDBSource
 
 
@@ -152,6 +150,9 @@ def test_a_call_that_does_not_wait_returns_while_another_runs(shop, table_stats_
 
 
 def test_the_prompt_and_drawer_name_no_join_to_a_table_the_reader_cannot_see(shop, table_stats_store):
+    pytest.importorskip("panel_flowdash")
+    from lumen.flowdash.catalog import table_detail
+
     computed(table_stats_store, shop)
     table_stats_store.infer_references(shop, list(shop.tables))
 
@@ -238,6 +239,10 @@ def test_plural_and_compound_table_names():
 
 
 def test_inferred_references_are_marked_in_the_prompt_and_the_drawer():
+    pytest.importorskip("panel_flowdash")
+    from lumen.flowdash.catalog import ColumnInfo
+    from lumen.flowdash.catalog_admin import _columns_html
+
     col = ColumnStats("customer_id", type="INTEGER", references="customers.id", references_inferred=True)
     assert render_column(col, detail="types") == "customer_id INTEGER -> customers.id (inferred)"
     declared = ColumnStats("customer_id", type="INTEGER", references="customers.id")
