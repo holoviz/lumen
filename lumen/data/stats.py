@@ -29,6 +29,7 @@ from __future__ import annotations
 import asyncio
 import datetime as dt
 import decimal
+import functools
 import hashlib
 import json
 import math
@@ -1778,8 +1779,9 @@ def infer_references(
     column's sampled distinct values join to it. Each accepted join is
     written to the column's `references`, with `references_inferred` set;
     declared references are never replaced, and an inferred reference that
-    no longer holds is cleared. `checked` caches query results across
-    calls, keyed by the tables' fingerprints.
+    no longer holds, or whose target is not in `stats`, is cleared.
+    `checked` caches query results across calls, keyed by the tables'
+    fingerprints.
     """
     checked = {} if checked is None else checked
     budget = budget or _Budget(None)
@@ -1848,11 +1850,19 @@ def infer_references(
     for table, tstats in usable.items():
         for col in tstats.columns:
             ref = by_column.get((table, col.name))
+            # The flag is set before and cleared after the reference, so a
+            # prompt rendered meanwhile never shows an inferred join as declared.
             if ref is not None:
                 if not col.references or col.references_inferred:
-                    col.references, col.references_inferred = f"{ref.target}.{ref.target_column}", True
-            elif complete and col.references_inferred and (table, col.name) in evaluated:
-                col.references, col.references_inferred = None, False
+                    col.references_inferred = True
+                    col.references = f"{ref.target}.{ref.target_column}"
+            elif col.references_inferred and (
+                (complete and (table, col.name) in evaluated)
+                # The target's statistics were dropped, e.g. the table was refreshed or removed.
+                or not any(col.references.startswith(f"{target}.") for target in usable)
+            ):
+                col.references = None
+                col.references_inferred = False
     return accepted
 
 
@@ -2412,17 +2422,25 @@ class TableStatsStore(param.Parameterized):
             self._persist(path, stats)
         return stats
 
-    def infer_references(self, source: Source, tables: Sequence[str] = ()) -> list[InferredReference]:
+    def infer_references(
+        self, source: Source, tables: Sequence[str] = (), *, wait: bool = True
+    ) -> list[InferredReference]:
         """
         Infer joins between `tables` of `source` and its other tables whose
         statistics are cached, and write them to those statistics (see
         `infer_references`). Tables without cached statistics are skipped,
-        nothing is profiled. Runs queries, so call it off the event loop.
+        nothing is profiled. Only local engines are checked, since on a
+        remote one each check could be a billed scan. Unless `wait`, returns
+        nothing while another call for the same database runs, rather than
+        holding a thread until it is done. Runs queries, so call it off the
+        event loop.
         """
         if not hasattr(source, "execute"):
             return []
         try:
             adapter = self._adapter(source)
+            if not adapter.local:
+                return []
             identity = self._identity(source, adapter)
         except Exception:
             return []
@@ -2440,18 +2458,22 @@ class TableStatsStore(param.Parameterized):
                     stats[table] = found
             except Exception:
                 continue
-        if len(stats) < 2:
+        if not stats:
             return []
         with self._lock:
             lock = self._join_locks.setdefault(identity, threading.Lock())
             checked = self._joins.setdefault(identity, {})
             if len(checked) > 10_000:
                 checked.clear()
-        with lock:
+        if not lock.acquire(blocking=wait):
+            return []
+        try:
             return infer_references(
                 adapter, stats, timeout=self.profiler.statement_timeout,
                 checked=checked, budget=self._budget(identity),
             )
+        finally:
+            lock.release()
 
     def compute_within(self, source: Source, table: str, timeout: float) -> tuple[TableStats | None, Future | None]:
         """
@@ -2552,18 +2574,20 @@ class TableStatsStore(param.Parameterized):
         for table, future in futures.items():
             if future.done() and not future.cancelled() and (stats := future.result()) is not None:
                 ready[table] = stats
-        if ready and hasattr(source, "execute"):
-            # Joins found here reach the prompt through the same statistics.
-            try:
-                if self._adapter(source).thread_bound:
-                    self.infer_references(source, list(ready))
-                else:
-                    loop = asyncio.get_running_loop()
-                    inference = loop.run_in_executor(_PROFILE_EXECUTOR, self.infer_references, source, list(ready))
-                    left = None if timeout is None else max(0.0, timeout - (time.monotonic() - started))
-                    await asyncio.wait([inference], timeout=left)
-            except Exception as e:
-                log_debug(f"[table_stats] join inference failed: {e}")
+        # Joins found here reach the prompt through the same statistics.
+        try:
+            adapter = self._adapter(source) if ready and hasattr(source, "execute") else None
+            if adapter is not None and adapter.local and adapter.thread_bound:
+                self.infer_references(source, list(ready), wait=False)
+            elif adapter is not None and adapter.local:
+                loop = asyncio.get_running_loop()
+                inference = loop.run_in_executor(
+                    _PROFILE_EXECUTOR, functools.partial(self.infer_references, wait=False), source, list(ready),
+                )
+                left = None if timeout is None else max(0.0, timeout - (time.monotonic() - started))
+                await asyncio.wait([inference], timeout=left)
+        except Exception as e:
+            log_debug(f"[table_stats] join inference failed: {e}")
         return {table: ready[table] for table in tables if table in ready}
 
 

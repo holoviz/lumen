@@ -4,10 +4,13 @@ import pytest
 
 pytest.importorskip("duckdb")
 
+from lumen.config import SOURCE_TABLE_SEPARATOR
+from lumen.data.catalog import Metaset, TableCatalogEntry
 from lumen.data.stats import (
-    ColumnStats, TableStats, get_adapter, infer_references, render_column,
+    ColumnStats, DuckDBStatsAdapter, TableStats, get_adapter, infer_references,
+    render_column,
 )
-from lumen.flowdash.catalog import ColumnInfo
+from lumen.flowdash.catalog import ColumnInfo, table_detail
 from lumen.flowdash.catalog_admin import _columns_html
 from lumen.sources.duckdb import DuckDBSource
 
@@ -85,6 +88,20 @@ def test_an_inferred_reference_that_no_longer_holds_is_cleared(shop, table_stats
     assert (col.references, col.references_inferred) == (None, False)
 
 
+def test_an_inferred_reference_to_a_table_no_longer_cached_is_cleared(shop, table_stats_store):
+    stats = computed(table_stats_store, shop)
+    table_stats_store.infer_references(shop, list(shop.tables))
+    table_stats_store.invalidate(shop, "customers")
+    table_stats_store.infer_references(shop, ["orders"])
+    col = stats["orders"].column("customer_id")
+    assert (col.references, col.references_inferred) == (None, False)
+    assert stats["orders"].column("product_code").references == "products.code"
+    for table in ("products", "coupons", "stores"):
+        table_stats_store.invalidate(shop, table)
+    table_stats_store.infer_references(shop, ["orders"])
+    assert stats["orders"].column("product_code").references is None
+
+
 def test_checks_are_cached_across_calls(shop, table_stats_store):
     stats = computed(table_stats_store, shop)
     adapter = get_adapter(shop)
@@ -113,6 +130,50 @@ def test_ensure_infers_joins(shop, table_stats_store):
     stats = asyncio.run(run())
     assert stats["orders"].column("product_code").references == "products.code"
     assert stats["orders"].column("product_code").references_inferred
+
+
+def test_remote_engines_run_no_join_checks(shop, table_stats_store, monkeypatch):
+    stats = computed(table_stats_store, shop)
+    monkeypatch.setattr(DuckDBStatsAdapter, "local", False)
+    monkeypatch.setattr(DuckDBStatsAdapter, "execute", lambda *args, **kwargs: pytest.fail("queried a remote engine"))
+    assert table_stats_store.infer_references(shop, list(shop.tables)) == []
+    assert asyncio.run(table_stats_store.ensure(shop, list(shop.tables), timeout=30)).keys() == stats.keys()
+    assert refs(stats) == {}
+
+
+def test_a_call_that_does_not_wait_returns_while_another_runs(shop, table_stats_store):
+    stats = computed(table_stats_store, shop)
+    table_stats_store.infer_references(shop, ["orders"])
+    lock = next(iter(table_stats_store._join_locks.values()))
+    with lock:
+        assert table_stats_store.infer_references(shop, ["orders"], wait=False) == []
+    assert table_stats_store.infer_references(shop, ["orders"], wait=False)
+    assert stats["orders"].column("customer_id").references == "customers.id"
+
+
+def test_the_prompt_and_drawer_name_no_join_to_a_table_the_reader_cannot_see(shop, table_stats_store):
+    computed(table_stats_store, shop)
+    table_stats_store.infer_references(shop, list(shop.tables))
+
+    def listing(*tables):
+        catalog = {
+            f"shop{SOURCE_TABLE_SEPARATOR}{t}": TableCatalogEntry(f"shop{SOURCE_TABLE_SEPARATOR}{t}", 1.0, [], source=shop)
+            for t in tables
+        }
+        meta = Metaset(query=None, catalog=catalog)
+        meta.stats = {slug: table_stats_store.get(shop, slug_table) for slug, slug_table in zip(catalog, tables, strict=True)}
+        return meta.table_detail(f"shop{SOURCE_TABLE_SEPARATOR}orders")
+
+    assert "-> customers.id (inferred)" in listing("orders", "customers")
+    assert "customers" not in listing("orders", "products")
+    assert "-> products.code (inferred)" in listing("orders", "products")
+
+    def drawer(visible):
+        detail = table_detail(shop, "orders", include_sample=False, visible=visible)
+        return {c.name: (c.references, c.references_inferred) for c in detail.columns if c.references}
+
+    assert drawer(None) == {"customer_id": ("customers.id", True), "product_code": ("products.code", True)}
+    assert drawer({"orders", "products"}) == {"product_code": ("products.code", True)}
 
 
 @pytest.fixture

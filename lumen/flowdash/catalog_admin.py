@@ -530,10 +530,11 @@ class CatalogSettings(Viewer):
         if is_open:
             self._loading.visible = True
         self.refresh()
+        visible = self._visible_tables(source)
         result: list[TableDetail] = []
 
         def work():
-            result.append(_refresh_table(source, table))
+            result.append(_refresh_table(source, table, visible=visible))
 
         def done():
             if not result:
@@ -1267,10 +1268,11 @@ class CatalogSettings(Viewer):
         if self._on_select is not None:
             self._on_select((ref, table))
         source = row["source"]
+        visible = self._visible_tables(source)
         result: list[TableDetail] = []
 
         def work():
-            result.append(table_detail(source, table))
+            result.append(table_detail(source, table, visible=visible))
 
         def done():
             if self.selected != (ref, table) or self._opened != opened or not result:
@@ -1293,8 +1295,13 @@ class CatalogSettings(Viewer):
 
         self._schedule(work, done)
 
+    def _visible_tables(self, source: Source) -> set[str]:
+        """The tables of ``source`` this session may see, which the drawer's joins may name."""
+        return {row["table"] for row in self.rows() if row["source"] is source}
+
     def _await_stats(self, ref: str, table: str, source: Source, pending: t.Any) -> None:
         """Show the drawer's table again once statistics that took longer than the drawer waited arrive."""
+        visible = self._visible_tables(source)
         result: list[TableDetail] = []
 
         def work():
@@ -1302,7 +1309,7 @@ class CatalogSettings(Viewer):
                 pending.result()
             except Exception:
                 return
-            result.append(table_detail(source, table))
+            result.append(table_detail(source, table, visible=visible))
 
         def done():
             if result and self.selected == (ref, table) and self._detail is not None and not self._enrich_panel.visible:
