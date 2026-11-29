@@ -741,9 +741,10 @@ def test_most_recorded_replays_run():
 # Replays that send the model something other than the recording, by scenario, each with why.
 ALLOWED_DIVERGENCES: dict[str, tuple[list[dict], str]] = {}
 
-# Divergences that only some platforms see, by scenario, each with why.
+# Divergences that only some platforms see, by scenario, each with why. An entry leaves out the
+# request number, which moves whenever the scenario is recorded again.
 PLATFORM_DIVERGENCES: dict[str, tuple[str, list[dict], str]] = {
-    "largest_projects": ("darwin", [{"request": request, "kind": "tool_return", "tool": "add_sql"} for request in (4, 5)], (
+    "largest_projects": ("darwin", [{"kind": "tool_return", "tool": "add_sql"}], (
         "the recorded queries order projects tied on capacity without a tie-breaker, and DuckDB on macOS "
         "may return the tied rows in another order, so add_sql's sample differs in row order alone")),
 }
@@ -763,7 +764,8 @@ async def test_recorded_replay_matches_the_recording(name):
     expected, _ = ALLOWED_DIVERGENCES.get(name, ([], ""))
     platform, divergences, _ = PLATFORM_DIVERGENCES.get(name, (None, [], ""))
     # A platform's divergences depend on how its DuckDB breaks ties, so it may or may not see each.
-    seen = [d for d in result.divergences if sys.platform != platform or d not in divergences]
+    seen = [d for d in result.divergences
+            if sys.platform != platform or {k: v for k, v in d.items() if k != "request"} not in divergences]
     assert seen == expected
 
 
