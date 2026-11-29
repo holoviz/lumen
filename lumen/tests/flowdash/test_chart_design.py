@@ -1,6 +1,8 @@
 import pandas as pd
 import pytest
 
+pytest.importorskip("duckdb")
+
 from lumen.flowdash.chart_design import (
     NUMBER_FORMAT, OTHER, bars_drawn, chart_notes, derived_title, drawn,
     top_categories,
@@ -168,3 +170,40 @@ def test_notes_name_dates_typed_as_numbers():
     frame = pd.DataFrame({"day": ["2024-01-01", "2024-01-02"], "quakes": [1, 2]})
     spec = {"mark": "line", "encoding": {"x": {"field": "day", "type": "quantitative"}, "y": {"field": "quakes", "type": "quantitative"}}}
     assert chart_notes(spec, frame) == ["'day' holds dates but x types it quantitative; type it temporal."]
+
+
+def test_years_other_parts_of_the_spec_read_stay_numbers_without_separators():
+    x = {"field": "p_year", "type": "quantitative"}
+    y = {"field": "capacity_mw", "type": "quantitative"}
+    filtered = {"mark": "line", "transform": [{"filter": "datum.p_year >= 2000"}], "encoding": {"x": x, "y": y}}
+    spec, _ = drawn(filtered, YEARS)
+    assert spec["encoding"]["x"] == {**x, "axis": {"format": "d"}}
+    assert spec["transform"] == filtered["transform"]
+    tooltip = {"mark": "line", "encoding": {"x": x, "y": y, "tooltip": [dict(x), dict(y)]}}
+    assert drawn(tooltip, YEARS)[0]["encoding"]["x"] == {**x, "axis": {"format": "d"}}
+    layered = {"encoding": {"y": y}, "layer": [{"mark": "bar", "encoding": {"x": dict(x)}}, {"mark": "line", "encoding": {"x": dict(x)}}]}
+    spec, _ = drawn(layered, YEARS)
+    assert [layer["encoding"]["x"] for layer in spec["layer"]] == [{**x, "axis": {"format": "d"}}] * 2
+    assert "transform" not in spec
+    scaled = bar({**x, "scale": {"domain": [1999, 2001]}}, y)
+    assert drawn(scaled, YEARS)[0]["encoding"]["x"]["type"] == "quantitative"
+
+
+def test_month_numbers_a_selection_reads_stay_quantitative():
+    line = {"mark": "line", "params": [{"name": "brush", "select": {"type": "interval", "encodings": ["x"]}}],
+            "encoding": {"x": {"field": "month", "type": "quantitative"}, "y": {"field": "quakes", "type": "quantitative"}}}
+    spec, _ = drawn(line, pd.DataFrame({"month": [1, 2, 3], "quakes": [3, 4, 5]}))
+    assert spec["encoding"]["x"] == {"field": "month", "type": "quantitative"}
+
+
+def test_other_keeps_an_explicit_category_order():
+    order = [f"S{i:02d}" for i in (*range(16, -1, -1), *range(21, 16, -1))]
+    spec, _ = top_categories(bar({"field": "state", "type": "nominal", "sort": order}, {"field": "capacity_mw", "type": "quantitative"}), STATES)
+    kept = set(STATES.nlargest(TOP_CATEGORIES - 1, "capacity_mw")["state"])
+    assert spec["encoding"]["x"]["sort"] == [*(s for s in order if s in kept), OTHER]
+
+
+def test_layers_sharing_an_encoding_get_the_number_format():
+    layered = {"encoding": {"x": {"field": "state", "type": "nominal"}, "y": {"field": "capacity_mw", "type": "quantitative"}},
+               "layer": [{"mark": "bar"}, {"mark": "text"}]}
+    assert drawn(layered, STATES.head(3))[0]["config"]["numberFormat"] == NUMBER_FORMAT

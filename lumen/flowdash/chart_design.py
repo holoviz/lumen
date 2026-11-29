@@ -63,6 +63,16 @@ def _views(spec: dict[str, Any]) -> list[dict[str, Any]]:
     return views
 
 
+def _channels(spec: dict[str, Any]) -> list[dict[str, Any]]:
+    """Every channel of a spec and its layers, the entries of a tooltip list included."""
+    channels = []
+    for owner in [spec, *(layer for layer in spec.get("layer") or [] if isinstance(layer, dict))]:
+        encoding = owner.get("encoding")
+        for value in (encoding.values() if isinstance(encoding, dict) else []):
+            channels += [channel for channel in (value if isinstance(value, list) else [value]) if isinstance(channel, dict)]
+    return channels
+
+
 def _mark(view: dict[str, Any]) -> str | None:
     mark = view.get("mark")
     mark = mark.get("type") if isinstance(mark, dict) else mark
@@ -231,13 +241,12 @@ def _with_tooltip(view: dict[str, Any], spec: dict[str, Any]) -> None:
 
 def _quantities(spec: dict[str, Any], rows: Any) -> list[pd.Series]:
     columns = []
-    for view in _views(spec):
-        for channel in (view.get("encoding") or {}).values():
-            if isinstance(channel, dict) and channel.get("type") == "quantitative":
-                column = _column(rows, _field(channel))
-                if column is not None and pd.api.types.is_numeric_dtype(column) \
-                        and not pd.api.types.is_bool_dtype(column):
-                    columns.append(column)
+    for channel in (_channels(spec) if _views(spec) else []):
+        if channel.get("type") == "quantitative":
+            column = _column(rows, _field(channel))
+            if column is not None and pd.api.types.is_numeric_dtype(column) \
+                    and not pd.api.types.is_bool_dtype(column):
+                columns.append(column)
     return columns
 
 
@@ -250,15 +259,23 @@ def _number_format(spec: dict[str, Any], rows: Any) -> None:
         spec["config"] = {**config, "numberFormat": NUMBER_FORMAT}
 
 
+def _formatted_year(channel: dict[str, Any]) -> None:
+    if "axis" not in channel:
+        channel["axis"] = {"format": "d"}
+    elif isinstance(channel["axis"], dict) and "format" not in channel["axis"]:
+        channel["axis"] = {**channel["axis"], "format": "d"}
+
+
 def _years(spec: dict[str, Any], rows: Any) -> None:
     """
     Draw a year column as years: a category on bars, a date on lines and
-    points, so its ticks read 2020 and never 2,020. A chart whose selection
-    reads the field keeps it a number, only formatted, since a filter gets
-    the selected values.
+    points, so its ticks read 2020 and never 2,020. A year is drawn as a
+    date only where nothing else reads the field, since the date replaces
+    the number in the data: no transform, selection or other channel. A
+    year a selection reads, one with a scale of its own or one drawn both
+    ways in layers keeps it a number, only formatted.
     """
-    selects = bool(spec.get("params")) or any(view.get("params") for view in _views(spec))
-    converted: set[str] = set()
+    years: dict[int, tuple[dict[str, Any], str, bool]] = {}
     for view in _views(spec):
         discrete = _mark(view) in _DISCRETE_MARKS
         for name in ("x", "y"):
@@ -267,25 +284,48 @@ def _years(spec: dict[str, Any], rows: Any) -> None:
             if field is None or channel.get("type") != "quantitative" or channel.get("timeUnit") \
                     or channel.get("aggregate") or channel.get("bin") or not is_year(field, _column(rows, field)):
                 continue
-            if selects:
-                if "axis" not in channel:
-                    channel["axis"] = {"format": "d"}
-                elif isinstance(channel["axis"], dict) and "format" not in channel["axis"]:
-                    channel["axis"] = {**channel["axis"], "format": "d"}
-                continue
-            if discrete:
+            seen = years.get(id(channel))
+            years[id(channel)] = (channel, field, discrete or (seen is not None and seen[2]))
+    if not years:
+        return
+    selects = bool(spec.get("params")) or any(view.get("params") for view in _views(spec))
+    transforms = bool(spec.get("transform")) or any(view.get("transform") for view in _views(spec))
+    readers: dict[str, list[dict[str, Any]]] = {}
+    for channel in _channels(spec):
+        if isinstance(channel.get("field"), str):
+            readers.setdefault(field_column(channel["field"]), []).append(channel)
+    by_field: dict[str, list[tuple[dict[str, Any], bool]]] = {}
+    for channel, field, discrete in years.values():
+        by_field.setdefault(field, []).append((channel, discrete))
+    converted: set[str] = set()
+    for field, channels in by_field.items():
+        if selects or any("scale" in channel for channel, _ in channels):
+            mode = "number"
+        elif all(discrete for _, discrete in channels):
+            mode = "ordinal"
+        elif not transforms and not any(discrete for _, discrete in channels) \
+                and all(id(other) in years for other in readers[field]):
+            mode = "temporal"
+        else:
+            mode = "number"
+        for channel, _ in channels:
+            if mode == "ordinal":
                 channel["type"] = "ordinal"
-            else:
+            elif mode == "temporal":
                 channel.update(type="temporal", timeUnit="year")
                 converted.add(field)
+            else:
+                _formatted_year(channel)
     if converted:
         dates = [{"calculate": f"datetime(datum[{field!r}], 0, 1)".replace("'", '"'), "as": vega_field(field)}
                  for field in sorted(converted)]
-        spec["transform"] = dates + list(spec.get("transform") or [])
+        spec["transform"] = dates
 
 
 def _months(spec: dict[str, Any], rows: Any) -> None:
     """Months as the numbers 1 to 12 drawn as Jan to Dec, and month names sorted in calendar order."""
+    # An interval selection or a scale of its own needs the numbers to stay quantitative.
+    selects = bool(spec.get("params")) or any(view.get("params") for view in _views(spec))
     for view in _views(spec):
         for name in ("x", "y", "color", "column", "row"):
             channel = _channel(view, name, spec)
@@ -293,7 +333,8 @@ def _months(spec: dict[str, Any], rows: Any) -> None:
             if field is None or channel.get("timeUnit") or channel.get("aggregate"):
                 continue
             column = _column(rows, field)
-            if channel.get("type") in ("quantitative", "ordinal") and is_month_number(field, column):
+            if channel.get("type") in ("quantitative", "ordinal") and is_month_number(field, column) \
+                    and not (channel.get("type") == "quantitative" and (selects or "scale" in channel)):
                 channel["type"] = "ordinal"
                 if name in ("x", "y") and "axis" not in channel:
                     channel["axis"] = {"labelExpr": _MONTH_LABELS}
@@ -351,6 +392,10 @@ def _ordered(sort: Any, totals: pd.Series, measure: str) -> list[Any]:
     if (isinstance(sort, str) and sort.lstrip("-") in ("x", "y")) or (isinstance(sort, dict) and sort.get("field") in (None, measure)):
         descending = (isinstance(sort, str) and sort.startswith("-")) or order == "descending"
         return list(totals.sort_values(ascending=not descending, kind="stable").index)
+    if isinstance(sort, list):
+        # An explicit order, the categories it leaves out after it by name as Vega-Lite draws them.
+        listed = [name for name in dict.fromkeys(sort) if name in totals.index]
+        return listed + sorted((name for name in names if name not in listed), key=str)
     if sort == "descending":
         return sorted(names, key=str, reverse=True)
     return sorted(names, key=str)
