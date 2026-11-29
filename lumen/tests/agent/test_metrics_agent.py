@@ -11,7 +11,7 @@ from pydantic_ai.messages import ModelResponse, TextPart, ToolCallPart
 from pydantic_ai.models.function import FunctionModel
 
 from lumen.agent import AgentSession, _graph
-from lumen.agent.authoring import add_chart, add_metric
+from lumen.agent.authoring import add_chart, add_metric, add_sql
 from lumen.agent.data import list_tables
 from lumen.agent.edits import dashboard_state
 from lumen.agent.evals import node_sql, snapshot
@@ -153,6 +153,17 @@ async def test_add_metric_refuses_a_list_of_times_as_a_period():
         assert _graph.output(session.ops, "one_day", "data").values.tolist() == [[1]]
     finally:
         session.close()
+
+
+async def test_add_sql_on_a_metric_node_is_given_the_metric_query_to_build_on(ctx, session):
+    await add_metric(ctx, "capacity", "capacity_by_state", ["capacity_mw"], ["state"])
+    with pytest.raises(ModelRetry, match="'capacity_by_state' is a metric node") as refused:
+        await add_sql(ctx, "capacity_by_state", "tx_share", "SELECT 1 FROM capacity_by_state")
+    cte = str(refused.value).split("WITH capacity_by_state AS (", 1)[1].rsplit(") SELECT ... FROM", 1)[0]
+    share = ("WITH capacity_by_state AS (" + cte + ") SELECT SUM(CASE WHEN state = 'TX' THEN capacity_mw END) "
+             "/ SUM(capacity_mw) AS tx_share FROM capacity_by_state")
+    assert (await add_sql(ctx, "data", "tx_share", share)).startswith("Placed SQL node 'tx_share'")
+    assert _graph.output(session.ops, "tx_share", "data").values.tolist() == [[pytest.approx(3.5 / 7.5)]]
 
 
 async def test_add_metric_takes_sql_metric_parameters(ctx, session):
