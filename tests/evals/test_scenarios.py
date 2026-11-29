@@ -672,7 +672,7 @@ _REPLAYS: dict[str, object] = {}
 
 
 async def replay(name: str):
-    """The replay of a recorded scenario, by the agent it was recorded with, which reviews its turns."""
+    """The replay of a recorded scenario, by the agent it was recorded with, which reviewed its turns until they are recorded again."""
     if name not in _REPLAYS:
         from lumen.agent import assistant
 

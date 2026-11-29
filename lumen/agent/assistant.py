@@ -272,8 +272,10 @@ FLOWDASH_LAYOUT_TOOLS: tuple[str, ...] | None = getattr(_flowdash_tools, "LAYOUT
 # add_filter_control in the runs of the agents create_agent gives that tool.
 ROUTES_LOCAL_FILTER = "local_filter" in inspect.signature(create_flowdash_agent).parameters
 
-# Whether agents keep their turns honest with ``TurnGuard`` unless told otherwise, see ``create_agent``.
-REVIEW_TURNS = True
+# Whether agents review their turns with ``TurnGuard`` unless told otherwise, see ``create_agent``.
+# Off: in replays of the recorded scenarios the review changed no check while adding about half
+# again as many model requests.
+REVIEW_TURNS = False
 
 CUT_OFF = "Your answer was cut off at the output limit; answer again, more briefly."
 
