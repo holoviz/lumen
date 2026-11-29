@@ -124,7 +124,9 @@ def test_an_earlier_name_of_a_hidden_table_is_hidden_too(tmp_path):
     ("SELECT * FROM raw_events", ["raw_events"]),
     ('SELECT * FROM "RAW_EVENTS"', ["raw_events"]),
     ("SELECT * FROM main.raw_events", ["raw_events"]),
-    ("SELECT * FROM other.raw_events", []),
+    # Another schema's raw_events may be the hidden one under a name the source does not list, so it counts.
+    ("SELECT * FROM other.raw_events", ["raw_events"]),
+    ("SELECT * FROM other.orders", []),
     ("WITH raw_events AS (SELECT 1 AS n) SELECT * FROM raw_events", []),
     ("SELECT * FROM orders JOIN (SELECT kind FROM raw_events) r ON true", ["raw_events"]),
 ])
@@ -274,7 +276,7 @@ def test_the_drawer_shows_a_tables_columns_and_first_rows(project):
 
 
 def test_a_long_list_is_cut_short_until_searched(tmp_path, monkeypatch):
-    import lumen.flowdash.catalog_admin as catalog_admin
+    from lumen.flowdash import catalog_admin
 
     monkeypatch.setattr(catalog_admin, "ROWS_SHOWN", 2)
     source = DuckDBSource(uri=":memory:", tables={f"t{i}": f"SELECT {i} AS x" for i in range(5)}, name="many")

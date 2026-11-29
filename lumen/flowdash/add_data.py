@@ -107,6 +107,7 @@ class AddDataDialog(Viewer):
         self._filename = ""
         self._preview: Preview | None = None
         self._source: t.Any = None
+        self._read_inputs: tuple | None = None
         # Bumped per preview, so the result of one superseded while it was read is dropped.
         self._run = 0
         self._limits = pmui.Typography("", variant="body2", margin=(0, 0, 4, 0), sx={"color": "text.secondary"})
@@ -215,6 +216,8 @@ class AddDataDialog(Viewer):
             # Its content stretches, which would otherwise stretch the dashboard bar item holding it.
             sizing_mode="fixed", width=0, height=0, margin=0,
         )
+        # Closed from the browser too, with its close button or Escape.
+        self._dialog.param.watch(lambda event: None if event.new else self._forget(), "open")
         self._show_connector()
 
     # ------------------------------------------------------------------
@@ -354,8 +357,14 @@ class AddDataDialog(Viewer):
 
     def close(self):
         self._dialog.open = False
+        self._forget()
+
+    def _forget(self):
+        """Drop the file, the source read and every secret typed, including a location's password."""
         self._content = None
         self._source = None
+        self._read_inputs = None
+        self._set(self._location, "")
         for name, widgets in self._fields.items():
             connector = get_connector(name)
             for field in connector.fields if connector is not None else ():
@@ -413,6 +422,7 @@ class AddDataDialog(Viewer):
         if self.connecting:
             name = (self._ref.value_input or self._ref.value or "").strip() or None
             connector = self.connector
+            self._read_inputs = self._connect_inputs()
             if connector is not LOCATION:
                 values = self.values()
                 if problems := connector.problems(values):
@@ -464,17 +474,24 @@ class AddDataDialog(Viewer):
     # ------------------------------------------------------------------
     # Adding
 
+    def _connect_inputs(self) -> tuple[str, str, dict[str, str]]:
+        """What a connection is read from: the connector, the location and the connector's fields."""
+        return self.connector.name, (self._location.value_input or self._location.value or "").strip(), self.values()
+
     def _add(self) -> Upload | Connection:
         assistant = bool(self._assistant.value)
         if self.connecting:
             name = (self._ref.value_input or self._ref.value or "").strip() or None
+            # The source read for the preview is kept only if nothing was changed since, so the
+            # connection kept is the one read.
+            source = self._source if self._connect_inputs() == self._read_inputs else None
             if self.connector is not LOCATION:
                 return self.uploads.connect(
-                    name=name, app=self._app, assistant=assistant, source=self._source,
+                    name=name, app=self._app, assistant=assistant, source=source,
                     connector=self.connector.name, values=self.values(),
                 )
             location = (self._location.value_input or self._location.value or "").strip()
-            return self.uploads.connect(location, name, app=self._app, assistant=assistant, source=self._source)
+            return self.uploads.connect(location, name, app=self._app, assistant=assistant, source=source)
         return self.uploads.add(
             self._content, self._filename, self._name.value or None, app=self._app,
             sheet=self._sheet.value or None, assistant=assistant,

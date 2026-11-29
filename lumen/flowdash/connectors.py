@@ -11,6 +11,15 @@ store, the one the admin view stores model provider keys with, and never
 written out in plain text. ``stored_values`` and ``resolved_values`` do
 the two directions.
 
+A reference may only name a variable the server's operator allows in
+``FLOWDASH_CONNECTOR_SECRET_ENV_VARS`` (comma-separated names or glob
+patterns, by default ``FLOWDASH_CONNECTOR_*``), as panel-flowdash limits
+the references of ``mcp:`` servers, so an admin cannot send the server's
+other secrets, e.g. ``AWS_SECRET_ACCESS_KEY``, to a database of their
+choosing. Only secret fields are read from the environment; the others,
+which a source card, its tables' names and driver errors may show, are
+taken as written.
+
 ``LOCATION`` is the connector of a path, URL or connection string, as
 ``lumen serve`` takes them; ``Uploads.read_location`` reads it. Snowflake
 and BigQuery have logins that do not fit a URL. A package adds a
@@ -18,7 +27,9 @@ connector with ``register_connector``.
 """
 from __future__ import annotations
 
+import fnmatch
 import json
+import os
 import re
 import typing as t
 
@@ -29,8 +40,14 @@ from importlib.util import find_spec
 if t.TYPE_CHECKING:
     from ..sources.base import Source
 
-# The whole of a value that is a reference to an environment variable, e.g. ${SNOWFLAKE_PASSWORD}.
+# The whole of a value that is a reference to an environment variable, e.g. ${FLOWDASH_CONNECTOR_SF_PASSWORD}.
 _REFERENCE = re.compile(r"^\$\{[A-Za-z_][A-Za-z0-9_]*\}$")
+# A reference inside a location, e.g. postgresql://ana:${FLOWDASH_CONNECTOR_PG_PASSWORD}@host/db.
+_REFERENCES = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-[^}]*)?\}")
+
+SECRET_ENV_VARS_ENV = "FLOWDASH_CONNECTOR_SECRET_ENV_VARS"
+
+DEFAULT_SECRET_ENV_VARS: tuple[str, ...] = ("FLOWDASH_CONNECTOR_*",)
 
 
 class ConnectorError(ValueError):
@@ -97,6 +114,56 @@ class Connector:
         return [f"{f.label} is required." for f in self.active(values) if f.required and not values.get(f.name)]
 
 
+def allowed_env_vars(environ: Mapping[str, str] | None = None) -> tuple[str, ...]:
+    """The names or glob patterns of the environment variables a connection may reference."""
+    env = os.environ if environ is None else environ
+    if SECRET_ENV_VARS_ENV in env:
+        return tuple(item.strip() for item in env[SECRET_ENV_VARS_ENV].split(",") if item.strip())
+    return DEFAULT_SECRET_ENV_VARS
+
+
+def check_references(text: str, environ: Mapping[str, str] | None = None) -> None:
+    """Raise ``ConnectorError`` if ``text`` references an environment variable that is not allowed."""
+    patterns = allowed_env_vars(environ)
+    for name in _REFERENCES.findall(text or ""):
+        if any(fnmatch.fnmatchcase(name, pattern) for pattern in patterns):
+            continue
+        if not patterns:
+            raise ConnectorError(
+                f"${{{name}}} is not read: this server allows no environment variables in connections."
+            )
+        raise ConnectorError(
+            f"${{{name}}} is not read: connections may only reference environment variables named "
+            f"{', '.join(patterns)}. The server's operator allows others in {SECRET_ENV_VARS_ENV}."
+        )
+
+
+def expand_references(text: str, environ: Mapping[str, str] | None = None) -> str:
+    """``text`` with its ``${VARIABLE}`` references read from the environment, if each is allowed."""
+    from panel_flowdash.project import expand_env
+
+    check_references(text, environ)
+    try:
+        return expand_env(text, environ)
+    except ValueError as exc:
+        raise ConnectorError(str(exc)) from None
+
+
+def _is_reference(value: str) -> bool:
+    return bool(_REFERENCE.match(value.strip()))
+
+
+def expanded_values(
+    connector: Connector, values: Mapping[str, str], environ: Mapping[str, str] | None = None,
+) -> dict[str, str]:
+    """``values`` with each secret field written as a ``${VARIABLE}`` reference read from the environment."""
+    secret = {f.name for f in connector.fields if f.secret}
+    return {
+        key: expand_references(value.strip(), environ) if key in secret and _is_reference(value) else value
+        for key, value in values.items()
+    }
+
+
 def value_of(connector: Connector, values: Mapping[str, str], name: str) -> str:
     """The value of the field ``name``, or its default."""
     if (value := values.get(name)):
@@ -121,16 +188,18 @@ def stored_values(connector: Connector, values: Mapping[str, str]) -> tuple[dict
         value = (values.get(f.name) or "").strip() if not f.multiline else (values.get(f.name) or "")
         if not value.strip():
             continue
-        if f.secret and not _REFERENCE.match(value.strip()):
+        if f.secret and not _is_reference(value):
             secrets[f.name] = value
         else:
+            if f.secret:
+                check_references(value)
             kept[f.name] = value.strip()
     if not secrets:
         return kept, None
     if not encryption_available():
         raise ConnectorError(
             f"{INSTALL_HINT} Or write each secret as a reference to an environment variable the server has, "
-            "e.g. ${SNOWFLAKE_PASSWORD}."
+            "e.g. ${FLOWDASH_CONNECTOR_SNOWFLAKE_PASSWORD}."
         )
     try:
         return kept, encrypt_secret(json.dumps(secrets))
@@ -138,17 +207,19 @@ def stored_values(connector: Connector, values: Mapping[str, str]) -> tuple[dict
         raise ConnectorError(f"Could not store its credentials: {exc}") from None
 
 
-def resolved_values(options: Mapping[str, str], secret: Mapping[str, str] | None) -> dict[str, str]:
+def resolved_values(
+    connector: Connector, options: Mapping[str, str], secret: Mapping[str, str] | None,
+) -> dict[str, str]:
     """
     The values a connection was made with: ``options`` with the secrets
-    decrypted and every ``${VARIABLE}`` read from the environment. Raises
-    ``ConnectorError`` saying why they cannot be read, never what they are.
+    decrypted and each secret field written as a ``${VARIABLE}`` read from
+    the environment. Raises ``ConnectorError`` saying why they cannot be
+    read, never what they are.
     """
-    from panel_flowdash.project import expand_env
     from panel_flowdash.secret_store import SecretError, resolve_secret
 
     try:
-        values = {key: expand_env(value) for key, value in options.items()}
+        values = expanded_values(connector, options)
         if secret:
             decrypted = json.loads(resolve_secret(secret) or "{}")
             if not isinstance(decrypted, dict):
@@ -163,7 +234,7 @@ def masked(connector: Connector, values: Mapping[str, str]) -> dict[str, str]:
     """``values`` to fill a form in again with: references kept, secrets written out left empty."""
     return {
         f.name: values[f.name] for f in connector.fields
-        if f.name in values and (not f.secret or _REFERENCE.match(values[f.name].strip()))
+        if f.name in values and (not f.secret or _is_reference(values[f.name]))
     }
 
 
@@ -199,8 +270,8 @@ LOCATION = register_connector(Connector(
         placeholder="e.g. windfarm.duckdb, https://example.com/data.parquet or postgresql://user@host/db",
     ),),
     build=_location_only, describe=lambda values: values.get("location", ""),
-    hint="Read as lumen serve reads its data. A password is stored encrypted, or write it as ${VARIABLE} to read "
-         "it from the server's environment.",
+    hint="Read as lumen serve reads its data. A password is stored encrypted, or write it as "
+         "${FLOWDASH_CONNECTOR_...} to read it from the server's environment.",
 ))
 
 
@@ -220,6 +291,9 @@ def _snowflake(values: dict[str, str]) -> Source:
     if values.get("role"):
         params["conn_kwargs"] = {"role": values["role"]}
     if values.get("auth") == "key_pair":
+        # SnowflakeSource reads a private_key naming a file from disk, which a pasted key must never do.
+        if "-----BEGIN" not in values["private_key"]:
+            raise ConnectorError("The private key is not a PEM key; paste the contents of the .p8 key file.")
         params["authenticator"] = "SNOWFLAKE_JWT"
         params["private_key"] = values["private_key"]
         if values.get("private_key_password"):
@@ -255,8 +329,8 @@ SNOWFLAKE = register_connector(Connector(
     ),
     build=_snowflake, describe=_snowflake_location, requires=("snowflake.connector", "cryptography"),
     extra="snowflake",
-    hint="A password or private key is stored encrypted, or write it as ${VARIABLE} to read it from the server's "
-         "environment. Browser sign-in (SSO) is not offered, as the server has no browser to sign in with.",
+    hint="A password or private key is stored encrypted, or write it as ${FLOWDASH_CONNECTOR_...} to read it from "
+         "the server's environment. Browser sign-in (SSO) is not offered, as the server has no browser to sign in with.",
 ))
 
 
@@ -305,12 +379,14 @@ BIGQUERY = register_connector(Connector(
         Field("location", "Location", placeholder="e.g. US or europe-west3"),
     ),
     build=_bigquery, describe=_bigquery_location, requires=("google.cloud.bigquery",), extra="bigquery",
-    hint="The key is stored encrypted, or write it as ${VARIABLE} to read it from the server's environment.",
+    hint="The key is stored encrypted, or write it as ${FLOWDASH_CONNECTOR_...} to read it from the server's "
+         "environment.",
 ))
 
 
 __all__ = [
-    "BIGQUERY", "LOCATION", "SNOWFLAKE", "Connector", "ConnectorError", "Field",
-    "connectors", "get_connector", "masked", "register_connector", "resolved_values", "stored_values",
+    "BIGQUERY", "DEFAULT_SECRET_ENV_VARS", "LOCATION", "SECRET_ENV_VARS_ENV", "SNOWFLAKE", "Connector",
+    "ConnectorError", "Field", "allowed_env_vars", "check_references", "connectors", "expand_references",
+    "expanded_values", "get_connector", "masked", "register_connector", "resolved_values", "stored_values",
     "value_of",
 ]

@@ -11,6 +11,7 @@ the session may open, so it never names one someone could not see.
 from __future__ import annotations
 
 import logging
+import re
 import typing as t
 
 from collections.abc import Mapping, Sequence
@@ -237,6 +238,16 @@ def display_path(text: str, roots: t.Sequence[t.Any] = ()) -> str:
     return path.name
 
 
+# An absolute path in a message, e.g. a driver's "No files found that match the pattern /srv/data/x.parquet",
+# not one in a URL (https://host/a), a relative path (data/a.csv) or a division (a/b).
+_ABSOLUTE_PATH = re.compile(r"""(?<![\w.:/~\\-])(?:/|[A-Za-z]:[\\/])[^\s'"`<>|,;()\[\]]+""")
+
+
+def hide_paths(text: str) -> str:
+    """``text``, e.g. an error message, with each absolute path in it shown by its file name."""
+    return _ABSOLUTE_PATH.sub(lambda match: re.split(r"[\\/]", match.group(0).rstrip("\\/"))[-1] or "/", text)
+
+
 def data_roots(project: t.Any) -> list[t.Any]:
     """The folders a page shows files relative to: the project's and its uploads'."""
     from pathlib import Path
@@ -343,7 +354,7 @@ def source_summaries(
             connection.ref, _SCHEMES.get(scheme, scheme.capitalize() or "Source"),
             (display_path(connection.shown, roots),), 0,
             f"Added by {connection.added_by}" + (f", {_day(connection.when)}" if connection.when else ""),
-            connection=connection, problem=uploads.connection_problem(connection.ref),
+            connection=connection, problem=hide_paths(uploads.connection_problem(connection.ref) or "") or None,
         ))
     return summaries
 

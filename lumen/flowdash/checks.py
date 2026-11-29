@@ -502,7 +502,7 @@ def check_query(sql: str, source: BaseSQLSource) -> None:
             continue
         if rows.this.sql(dialect=dialect) not in functions:
             target = rows_function(rows)
-            line, column, end_column = _locate_token(sql, target, dialect=dialect, is_call=isinstance(table.this, exp.Func))
+            line, column, end_column = _locate_token(sql, target, dialect=dialect, is_call=isinstance(rows.this, exp.Func))
             raise _DiagnosticError(CheckDiagnostic(
                 f"The query calls {rows.this.sql(dialect=dialect)}; queries may only read the "
                 f"source's tables: {', '.join(sorted(_listed(source)))}.",

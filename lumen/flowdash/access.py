@@ -68,6 +68,10 @@ FILE_READERS = frozenset({
 # as ``FLATTEN`` (read as ``EXPLODE``) does. Any other, e.g. ``RESULT_SCAN`` or ``QUERY_HISTORY``, reads data
 # the source's tables do not hold.
 VALUE_TABLE_FUNCTIONS = frozenset({"explode", "flatten", "generator", "split_to_table", "strtok_split_to_table"})
+# Schemas and databases of the engine's own views, e.g. Snowflake's SNOWFLAKE.ACCOUNT_USAGE.QUERY_HISTORY, which hold
+# other people's queries and the names and statistics of every table, read as other data under access rules.
+METADATA_SCHEMAS = frozenset({"information_schema", "pg_catalog"})
+METADATA_DATABASES = {"snowflake": frozenset({"snowflake"})}
 # Characters of a table name that make DuckDB read it as a file path (``FROM 'data.csv'``).
 _PATH_CHARS = frozenset("./\\*:?")
 
@@ -916,7 +920,9 @@ def file_reads(sql: str, source: Source) -> list[str]:
 
     from sqlglot import exp
 
-    parsed = sqlglot.parse_one(sql, read=getattr(source, "dialect", None))
+    dialect = getattr(source, "dialect", None)
+    parsed = sqlglot.parse_one(sql, read=dialect)
+    databases = METADATA_DATABASES.get(str(dialect or "").lower(), frozenset())
     found: dict[str, None] = {}
     for table in parsed.find_all(exp.Table):
         if isinstance(table.this, exp.Var):
@@ -925,6 +931,8 @@ def file_reads(sql: str, source: Source) -> list[str]:
             found[_function_name(table.this)] = None
         elif _PATH_CHARS & set(table.name):
             found[table.name] = None
+        elif table.db.lower() in METADATA_SCHEMAS or (table.catalog.lower() in databases and table.db):
+            found[".".join(part.name for part in table.parts)] = None
     for rows in parsed.find_all(exp.TableFromRows):
         if (name := rows_function(rows)) not in VALUE_TABLE_FUNCTIONS:
             found[name] = None

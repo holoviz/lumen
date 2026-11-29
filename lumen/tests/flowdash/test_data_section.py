@@ -544,3 +544,14 @@ def test_a_connector_source_offers_its_fields_again_without_its_secrets(project,
     dialog = view.catalog._upload_dialog
     assert dialog.connecting and dialog._connector.value == "snowflake" and dialog._ref.value == "sales"
     assert dialog.values()["account"] == "acme" and dialog.values()["password"] == ""
+
+
+def test_an_error_shown_with_a_table_never_shows_a_server_folder():
+    from lumen.flowdash.catalog import safe_error
+    from lumen.flowdash.data import hide_paths
+
+    error = OSError('IO Error: No files found that match the pattern "/home/ana/private/plant.parquet"')
+    assert safe_error(error) == 'IO Error: No files found that match the pattern "plant.parquet"'
+    assert hide_paths(r"unable to open C:\\Users\\ana\\plant.db") == "unable to open plant.db"
+    kept = "see https://example.com/a/b.csv, data/a.csv and 1/2"
+    assert hide_paths(kept) == kept

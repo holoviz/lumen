@@ -430,7 +430,8 @@ class Connection:
         return self.location if _REFERENCE.search(self.location) else redact_secrets(self.location)
 
 
-# A reference to an environment variable in a location, e.g. the password of postgresql://ana:${PG_PASSWORD}@host/db.
+# A reference to an environment variable in a location, e.g. the password of
+# postgresql://ana:${FLOWDASH_CONNECTOR_PG_PASSWORD}@host/db; ``connectors.check_references`` says which are allowed.
 _REFERENCE = re.compile(r"\$\{[A-Za-z_][A-Za-z0-9_]*(?::-[^}]*)?\}")
 
 
@@ -457,7 +458,7 @@ def stored_location(location: str) -> tuple[str, dict[str, str] | None]:
     if not encryption_available():
         raise UploadError(
             f"{INSTALL_HINT} Or write the password as a reference to an environment variable the server "
-            "has, e.g. postgresql://user:${PG_PASSWORD}@host/db."
+            "has, e.g. postgresql://user:${FLOWDASH_CONNECTOR_PG_PASSWORD}@host/db."
         )
     try:
         return masked, encrypt_secret(location)
@@ -479,12 +480,13 @@ def resolved_location(connection: Connection) -> str:
     decrypted, and its references read from the environment. Raises
     ``UploadError`` saying why they cannot be read, never what they are.
     """
-    from panel_flowdash.project import expand_env
     from panel_flowdash.secret_store import SecretError, resolve_secret
+
+    from .connectors import expand_references
 
     try:
         location = resolve_secret(connection.secret) if connection.secret else connection.location
-        return expand_env(location)
+        return expand_references(location)
     except (SecretError, ValueError) as exc:
         raise UploadError(f"Its credentials can't be read, so it is not connected. {exc}") from None
 
@@ -911,11 +913,11 @@ class Uploads:
         if not location:
             raise UploadError("Give a file, a URL or a connection string.")
         if _REFERENCE.search(location):
-            from panel_flowdash.project import expand_env
+            from .connectors import ConnectorError, expand_references
 
             try:
-                location = expand_env(location)
-            except ValueError as exc:
+                location = expand_references(location)
+            except ConnectorError as exc:
                 raise UploadError(str(exc)) from None
         sources = resolve_sources([location])
         if len(sources) != 1:
@@ -927,10 +929,13 @@ class Uploads:
 
     @staticmethod
     def _resolved(connection: Connection) -> dict[str, str]:
-        from .connectors import ConnectorError, resolved_values
+        from .connectors import ConnectorError, get_connector, resolved_values
 
+        connector = get_connector(connection.connector)
+        if connector is None:
+            raise UploadError(f"No connector {connection.connector!r} is installed here.")
         try:
-            return resolved_values(connection.options or {}, connection.secret)
+            return resolved_values(connector, connection.options or {}, connection.secret)
         except ConnectorError as exc:
             raise UploadError(str(exc)) from None
 
@@ -971,20 +976,19 @@ class Uploads:
         from the fields ``values``, with ``${VARIABLE}`` references read from
         the environment. Queries the source, so call it off the event loop.
         """
-        from panel_flowdash.project import expand_env
-
-        from .connectors import get_connector
+        from .connectors import ConnectorError, expanded_values, get_connector
 
         if not is_admin(app):
             raise UploadError("Only admins can connect sources.")
         found = get_connector(connector)
-        label = found.name if found is not None else "source"
-        ref = self._ref(name or values.get("database") or values.get("project_id") or label, free=self._broken)
+        if found is None:
+            raise UploadError(f"No connector {connector!r} is installed here.")
+        ref = self._ref(name or values.get("database") or values.get("project_id") or found.name, free=self._broken)
         try:
-            expanded = {key: expand_env(value) for key, value in values.items()}
-        except ValueError as exc:
+            expanded = expanded_values(found, values)
+        except ConnectorError as exc:
             raise UploadError(str(exc)) from None
-        secrets = [expanded[f.name] for f in (found.fields if found else ()) if f.secret and expanded.get(f.name)]
+        secrets = [expanded[f.name] for f in found.fields if f.secret and expanded.get(f.name)]
         try:
             source = self._build(connector, expanded, ref)
             return self._preview(source, ref), source
@@ -1054,6 +1058,12 @@ class Uploads:
             if "://" not in location and Path(location).exists():
                 # A path the app was given is kept whole, so a restart elsewhere still finds it.
                 location = str(Path(location).resolve())
+            from .connectors import ConnectorError, check_references
+
+            try:
+                check_references(location)
+            except ConnectorError as exc:
+                raise UploadError(str(exc)) from None
             kept, secret = stored_location(location)
             if source is None:
                 _, source = self.read_location(location, name, app=app)
