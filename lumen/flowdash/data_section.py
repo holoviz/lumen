@@ -561,10 +561,11 @@ class DataPage(Viewer):
         )
 
     def _metrics_page(self) -> pn.Column:
-        self.metrics = self._metrics_controller(on_change=lambda _name: self.navigate(f"/{ROUTE}/metrics"))
         new = pmui.Button(label="New metric", icon="add", variant="contained", margin=0, visible=self.admin,
                           css_classes=["lumen-data-new-metric"])
-        new.on_click(lambda _event: self.metrics.open_metric(None))
+        self.metrics = self._metrics_controller(
+            on_change=lambda _name: self.navigate(f"/{ROUTE}/metrics"), new_button=new,
+        )
         heading = _heading(
             "Metrics",
             "The agreed definitions of the app's key numbers. Dashboards and the assistant use them by name instead "

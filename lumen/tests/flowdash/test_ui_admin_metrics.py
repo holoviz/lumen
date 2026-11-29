@@ -1,5 +1,5 @@
 """
-The admin view's Metrics section and the setup wizard's Key numbers step,
+The Data section's Metrics page and the setup wizard's Key numbers step,
 driven through the browser. Runs where pytest-playwright is installed.
 """
 import getpass
@@ -51,7 +51,7 @@ def stop_servers():
     state.kill_all_servers()
 
 
-def _serve(page, tmp_path, monkeypatch, suffix="/admin/metrics", metrics=FLEET, dashboards=()):
+def _serve(page, tmp_path, monkeypatch, suffix="/data/metrics", metrics=FLEET, dashboards=()):
     monkeypatch.chdir(tmp_path)
     (tmp_path / "turbines.csv").write_text(
         "p_name,t_state,p_year,p_cap,t_cap\n" + "".join(f"{n},{s},{y},{p},{c}\n" for n, s, y, p, c in ROWS)
@@ -79,9 +79,18 @@ def _yaml(page):
     return _drawer(page).locator(".flowdash-metric-yaml textarea").first
 
 
+def _menu(page, name):
+    return page.locator(f".flowdash-admin-row-{name} .flowdash-admin-metric-menu button")
+
+
+def _edit(page, name):
+    _menu(page, name).click()
+    page.get_by_role("menuitem", name="Edit").click()
+
+
 def test_an_admin_defines_a_metric_previews_and_saves_it(page, tmp_path, monkeypatch):
     _serve(page, tmp_path, monkeypatch)
-    expect(page.locator(".flowdash-admin-content")).to_contain_text("the assistant uses them instead")
+    expect(page.locator("main")).to_contain_text("Dashboards and the assistant use them by name")
     expect(page.locator(".flowdash-admin-row-fleet")).to_contain_text("Turbines and their rated capacity.")
 
     page.get_by_role("button", name="New metric").click()
@@ -112,13 +121,14 @@ def test_an_admin_defines_a_metric_previews_and_saves_it(page, tmp_path, monkeyp
 def test_an_edit_the_engine_refuses_is_shown_at_its_field_and_not_saved(page, tmp_path, monkeypatch):
     _serve(page, tmp_path, monkeypatch)
     before = (tmp_path / PROJECT_FILE).read_text()
-    page.locator(".flowdash-admin-row-fleet").get_by_text("fleet", exact=True).click()
+    _edit(page, "fleet")
     drawer = _drawer(page)
     expect(drawer).to_contain_text("Edit fleet", timeout=15000)
     _yaml(page).fill("measures:\n  turbines: COUNT(*)\n  capacity: SUM(t_capacity)\n")
     drawer.get_by_role("button", name="Save").click()
     field = drawer.locator(".flowdash-metric-yaml")
-    expect(field).to_contain_text("Line 3: Unknown column 't_capacity' in measure 'capacity'. Did you mean 't_cap'?")
+    expect(field).to_contain_text("Line 3: ")
+    expect(field).to_contain_text("Unknown column 't_capacity' in measure 'capacity'. Did you mean 't_cap'?")
     expect(drawer.get_by_role("alert").first).to_contain_text("Fix the fields marked below")
     assert (tmp_path / PROJECT_FILE).read_text() == before
 
@@ -137,8 +147,8 @@ def test_an_edit_the_engine_refuses_is_shown_at_its_field_and_not_saved(page, tm
 def test_deleting_a_metric_dashboards_use_lists_them_first(page, tmp_path, monkeypatch):
     _serve(page, tmp_path, monkeypatch, dashboards=[("Fleet overview", "fleet"), ("Other", "other")])
     row = page.locator(".flowdash-admin-row-fleet")
-    expect(row.locator(".k").filter(has_text="1").first).to_be_visible()
-    row.locator(".flowdash-admin-metric-menu button").click()
+    expect(row.locator(".used[title='Dashboards: Fleet overview']")).to_have_text("1")
+    _menu(page, "fleet").click()
     page.get_by_role("menuitem", name="Delete").click()
     dialog = page.get_by_role("dialog")
     expect(dialog).to_contain_text("Delete metric fleet?", timeout=15000)
@@ -149,7 +159,7 @@ def test_deleting_a_metric_dashboards_use_lists_them_first(page, tmp_path, monke
     expect(dialog).to_be_hidden()
     assert "fleet" in _metrics(tmp_path)
 
-    row.locator(".flowdash-admin-metric-menu button").click()
+    _menu(page, "fleet").click()
     page.get_by_role("menuitem", name="Delete").click()
     dialog.get_by_role("button", name="Delete metric").click()
     expect(row).to_have_count(0)
@@ -197,18 +207,18 @@ def test_a_skipped_key_numbers_step_writes_no_metric(page, tmp_path, monkeypatch
 
 def test_escape_closes_the_editor_and_returns_focus_to_its_row(page, tmp_path, monkeypatch):
     _serve(page, tmp_path, monkeypatch)
-    page.locator(".flowdash-admin-row-fleet").get_by_text("fleet", exact=True).click()
+    _edit(page, "fleet")
     drawer = _drawer(page)
     expect(drawer).to_contain_text("Edit fleet", timeout=15000)
     drawer.locator(".flowdash-metric-name input").focus()
     page.keyboard.press("Escape")
     expect(drawer).to_be_hidden()
-    expect(page.locator(".flowdash-admin-row-fleet .flowdash-admin-metric-menu button")).to_be_focused()
+    expect(_menu(page, "fleet")).to_be_focused()
 
 
 def test_renaming_a_metric_dashboards_use_asks_first_and_returns_focus_to_its_row(page, tmp_path, monkeypatch):
     _serve(page, tmp_path, monkeypatch, dashboards=[("Fleet overview", "fleet")])
-    page.locator(".flowdash-admin-row-fleet").get_by_text("fleet", exact=True).click()
+    _edit(page, "fleet")
     drawer = _drawer(page)
     expect(drawer).to_contain_text("Edit fleet", timeout=15000)
     drawer.locator(".flowdash-metric-name input").fill("fleet_v2")
@@ -220,14 +230,14 @@ def test_renaming_a_metric_dashboards_use_asks_first_and_returns_focus_to_its_ro
 
     dialog.get_by_role("button", name="Rename metric").click()
     expect(drawer).to_be_hidden()
-    menu = page.locator(".flowdash-admin-row-fleet-v2 .flowdash-admin-metric-menu button")
+    menu = _menu(page, "fleet-v2")
     expect(menu).to_be_focused()
     assert list(_metrics(tmp_path)) == ["fleet_v2"]
 
 
 def test_focus_returns_to_the_table_after_the_delete_dialog_closes(page, tmp_path, monkeypatch):
     _serve(page, tmp_path, monkeypatch)
-    menu = page.locator(".flowdash-admin-row-fleet .flowdash-admin-metric-menu button")
+    menu = _menu(page, "fleet")
     menu.click()
     page.get_by_role("menuitem", name="Delete").click()
     dialog = page.get_by_role("dialog")
@@ -245,14 +255,14 @@ def test_focus_returns_to_the_table_after_the_delete_dialog_closes(page, tmp_pat
 
 def test_focus_returns_to_the_row_of_a_saved_metric(page, tmp_path, monkeypatch):
     _serve(page, tmp_path, monkeypatch)
-    page.locator(".flowdash-admin-row-fleet").get_by_text("fleet", exact=True).click()
+    _edit(page, "fleet")
     drawer = _drawer(page)
     expect(drawer).to_contain_text("Edit fleet", timeout=15000)
     drawer.locator(".flowdash-metric-description input").fill("Every turbine.")
     drawer.get_by_role("button", name="Save").click()
     expect(drawer).to_be_hidden()
     expect(page.locator(".flowdash-admin-row-fleet")).to_contain_text("Every turbine.")
-    expect(page.locator(".flowdash-admin-row-fleet .flowdash-admin-metric-menu button")).to_be_focused()
+    expect(_menu(page, "fleet")).to_be_focused()
 
 
 def test_focus_stays_where_the_user_moved_it_after_a_close(page, tmp_path, monkeypatch):
@@ -260,7 +270,7 @@ def test_focus_stays_where_the_user_moved_it_after_a_close(page, tmp_path, monke
 
     monkeypatch.setattr(metrics_admin, "_FOCUS_DELAY_MS", 2000)
     _serve(page, tmp_path, monkeypatch)
-    page.locator(".flowdash-admin-row-fleet").get_by_text("fleet", exact=True).click()
+    _edit(page, "fleet")
     drawer = _drawer(page)
     expect(drawer).to_contain_text("Edit fleet", timeout=15000)
     page.keyboard.press("Escape")
@@ -270,4 +280,4 @@ def test_focus_stays_where_the_user_moved_it_after_a_close(page, tmp_path, monke
     page.keyboard.press("Shift")
     page.wait_for_timeout(2500)
     expect(new).to_be_focused()
-    expect(page.locator(".flowdash-admin-row-fleet .flowdash-admin-metric-menu button")).not_to_be_focused()
+    expect(_menu(page, "fleet")).not_to_be_focused()

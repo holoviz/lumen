@@ -632,7 +632,7 @@ class MetricsSettings(Viewer):
     def __init__(
         self, project: Project, editable: bool = True, app: t.Any = None, show_new: bool = True,
         on_open: t.Callable[[str], t.Any] | None = None, on_change: t.Callable[[str | None], t.Any] | None = None,
-        **params,
+        new_button: t.Any = None, **params,
     ):
         super().__init__(editable=editable, **params)
         self.project = project
@@ -647,10 +647,16 @@ class MetricsSettings(Viewer):
         self._alert = pmui.Alert(
             object="", severity="error", visible=False, sizing_mode="stretch_width", margin=0
         )
-        self._new = pmui.Button(
-            label="New metric", icon="add", variant="contained", margin=0,
-            disabled=not editable, visible=editable and show_new, css_classes=["flowdash-metrics-new"],
-        )
+        # A host that shows its own New metric button passes it, so focus can return to it.
+        if new_button is None:
+            new_button = pmui.Button(
+                label="New metric", icon="add", variant="contained", margin=0,
+                disabled=not editable, visible=editable and show_new, css_classes=["flowdash-metrics-new"],
+            )
+            toolbar_new = [new_button]
+        else:
+            toolbar_new = []
+        self._new = new_button
         self._new.on_click(lambda _event: self.open_metric(None))
         self._banner = pn.Column(margin=0, sizing_mode="stretch_width", visible=False,
                                  css_classes=["flowdash-metrics-banner"])
@@ -663,7 +669,7 @@ class MetricsSettings(Viewer):
             self._search,
             self._chip_row,
             self._count,
-            self._new,
+            *toolbar_new,
             margin=0,
             sizing_mode="stretch_width",
             styles={

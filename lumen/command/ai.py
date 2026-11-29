@@ -144,6 +144,17 @@ class LumenAIServe(Serve):
             """,
         )
         flowdash.add_argument(
+            "--analysis",
+            action="append",
+            metavar="MODULE[:NAME]",
+            help="""
+            With --flowdash, a Lumen Analysis dashboards and the agent may run, as
+            'module:Name' or 'path/to/file.py:Name', or a module or file alone for
+            every Analysis it defines. Repeat it for more. The project file's
+            analyses: section gives them access rules.
+            """,
+        )
+        flowdash.add_argument(
             "--agent-model",
             action="append",
             metavar="MODEL[=LABEL]",
@@ -162,8 +173,8 @@ class LumenAIServe(Serve):
         self._flowdash_apps = None
         if getattr(args, "flowdash", False):
             return self._invoke_flowdash(args, paths)
-        if any(getattr(args, name, None) for name in ("db_path", "agent_model", "project", "upload_dir")):
-            raise ValueError("--db-path, --agent-model, --upload-dir and --project only apply with --flowdash.")
+        if any(getattr(args, name, None) for name in ("db_path", "agent_model", "analysis", "project", "upload_dir")):
+            raise ValueError("--db-path, --agent-model, --analysis, --upload-dir and --project only apply with --flowdash.")
         if paths and all(Path(path).suffix.lower() in YAML_SUFFIXES for path in paths):
             # A YAML dashboard spec needs no LLM provider; let Serve.invoke route it.
             # Restore the original builder in case a prior invoke() call in this
@@ -340,8 +351,9 @@ class LumenAIServe(Serve):
             )
         from panel.io.application import build_applications
 
-        from ..flowdash.app import build_routes
-        from ..flowdash.project import project_beside
+        from ..flowdash.analysis import import_analyses
+        from ..flowdash.app import build_routes, project_title
+        from ..flowdash.project import PROJECT_FILE, project_beside
 
         data = [path for path in paths if path != "no_data"]
         # Configured as the base command configures it later, so the project file is logged now.
@@ -350,11 +362,14 @@ class LumenAIServe(Serve):
         project = getattr(args, "project", None) or project_beside(data)
         if project is not None:
             logging.getLogger("lumen.flowdash").info("Reading the project file %s", project)
+        analyses = import_analyses(args.analysis) if getattr(args, "analysis", None) else None
         routes = build_routes(
             data, db_path=args.db_path, agent_model=args.agent_model, project=project,
-            upload_dir=getattr(args, "upload_dir", None),
+            upload_dir=getattr(args, "upload_dir", None), analyses=analyses,
         )
-        self._flowdash_apps = build_applications(routes, title="Lumen", location=True)
+        self._flowdash_apps = build_applications(
+            routes, title=project_title(project or Path.cwd() / PROJECT_FILE) or "Lumen", location=True,
+        )
         if not _flowdash_admins(project):
             from panel_flowdash.admin.access import show_admin_link
 
