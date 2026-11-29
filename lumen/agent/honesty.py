@@ -20,6 +20,7 @@ from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.exceptions import ToolRetryError
 from pydantic_ai.messages import ToolReturn
 
+from .data import LOOKING_TOOLS
 from .edits import append, kind
 
 try:
@@ -35,6 +36,8 @@ except ImportError:  # panel-flowdash releases before its refused steps (#314)
 REQUEST_BUDGET = 12
 # How often the same call may fail in a turn before it is refused without running.
 SAME_ERROR_LIMIT = 2
+# The tools that only read, so their success leaves what a failed call needs as it was.
+READING_TOOLS = frozenset({*LOOKING_TOOLS, "run_sql"})
 # Runs whose dashboard and errors are remembered at once; older runs have ended.
 RUNS_REMEMBERED = 64
 # The most changes a review names, and the characters of an error compared to tell a repeat.
@@ -144,8 +147,8 @@ class TurnGuard(AbstractCapability[FlowDashDeps]):
       that against each requirement of the request before it answers;
     - a call that fails the same way as an earlier call of the same tool on
       the same target is told so, and a call made again with the same
-      arguments after failing ``SAME_ERROR_LIMIT`` times is refused without
-      running;
+      arguments after failing ``SAME_ERROR_LIMIT`` times since the last
+      successful edit is refused without running;
     - once a run has made ``REQUEST_BUDGET - 1`` model requests, its last
       request gets no tools and is told to answer, naming what it did not
       get done.
@@ -196,8 +199,11 @@ class TurnGuard(AbstractCapability[FlowDashDeps]):
             if isinstance(retry.content, str) and self._failed(run, tool_def.name, called, retry.content):
                 raise ToolRetryError(dataclasses.replace(retry, content=retry.content + REPEATED)) from exc
             raise
-        if (text := _error_text(result)) is not None and self._failed(run, tool_def.name, called, text):
-            return append(result, REPEATED)
+        if (text := _error_text(result)) is not None:
+            return append(result, REPEATED) if self._failed(run, tool_def.name, called, text) else result
+        if tool_def.name not in READING_TOOLS:
+            # The dashboard may now have what a failed call lacked, e.g. the node it reads.
+            run.calls.clear()
         return result
 
     def _failed(self, run: _Run, tool: str, args: dict[str, Any], text: str) -> bool:
@@ -214,10 +220,11 @@ class TurnGuard(AbstractCapability[FlowDashDeps]):
         """
         The message asking the model to check the run's changes against the
         request, once per run, or None when the run changed nothing, was
-        already asked, or has no requests left.
+        already asked, or has no requests left, and for a partial output
+        while it streams.
         """
         run = self._run(ctx)
-        if run.reviewed or run.before is None or self.spent(ctx):
+        if ctx.partial_output or run.reviewed or run.before is None or self.spent(ctx):
             return None
         after = _doc(ctx.deps.ops)
         changes = graph_changes(run.before, after) if after is not None else []

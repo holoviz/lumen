@@ -1,3 +1,5 @@
+from types import SimpleNamespace
+
 import pytest
 
 pytest.importorskip("duckdb")
@@ -123,6 +125,48 @@ async def test_a_repeated_error_is_named_and_the_same_call_refused_after_two_fai
     assert REPEATED.strip() not in first
     assert REPEATED.strip() in second and REPEATED.strip() in third
     assert fourth.startswith("Refused: this call failed the same way 2 times")
+
+
+async def test_a_call_with_its_arguments_in_another_order_is_the_same_call():
+    bad = {"source": "data", "name": "x", "sql": "SELECT nope FROM orders"}
+    model, requests = script(
+        LIST,
+        [ToolCallPart("add_sql", bad)],
+        [ToolCallPart("add_sql", dict(reversed(bad.items())))],
+        [ToolCallPart("add_sql", {"sql": bad["sql"], "source": "data", "name": "x"})],
+        [TextPart("I could not query it.")],
+    )
+    [turn] = await ask(model, "Anything")
+    assert turn.output == "I could not query it."
+    assert REPEATED.strip() in text_of(requests[3][0])
+    assert text_of(requests[4][0]).startswith("Refused: this call failed the same way 2 times")
+
+
+async def test_a_failed_call_runs_again_once_an_edit_has_succeeded():
+    chart = ToolCallPart("add_chart", {"data": "paid_by_region", "name": "paid_chart", "spec": BAR})
+    model, requests = script(
+        LIST,
+        [chart],
+        [chart],
+        [ToolCallPart("add_sql", {"source": "data", "name": "paid_by_region", "sql": BY_REGION})],
+        [chart],
+        [TextPart("Done.")],
+    )
+    [turn] = await ask(model, "Paid totals by region as a chart")
+    assert turn.error is None and turn.output == "Done."
+    assert REPEATED.strip() in text_of(requests[3][0])
+    assert "Refused: this call failed" not in text_of(requests[5][0])
+    assert "paid_chart" in turn.nodes
+
+
+def test_a_partial_output_is_not_reviewed():
+    guard = honesty.TurnGuard()
+    guard._runs["run"] = honesty._Run({"nodes": {}})
+    ops = SimpleNamespace(get_dashboard=lambda: "nodes: {a: {component: Lumen/sql}}")
+    ctx = SimpleNamespace(run_id="run", partial_output=True, usage=SimpleNamespace(requests=1), deps=SimpleNamespace(ops=ops))
+    assert guard.review(ctx) is None
+    assert not guard._runs["run"].reviewed
+    assert REVIEW_MARK in guard.review(SimpleNamespace(**{**vars(ctx), "partial_output": False}))
 
 
 async def test_a_changed_call_with_the_same_error_still_runs():
