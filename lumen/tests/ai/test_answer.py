@@ -27,7 +27,9 @@ from panel_material_ui import Card
 import lumen.ai.answer as answer_module
 
 from lumen.ai.actor import NullStep
-from lumen.ai.agents import ChatAgent, SQLAgent, VegaLiteAgent
+from lumen.ai.agents import (
+    AnalysisAgent, ChatAgent, SQLAgent, VegaLiteAgent,
+)
 from lumen.ai.agents.hvplot import hvPlotAgent
 from lumen.ai.agents.sql import make_sql_model
 from lumen.ai.answer import (
@@ -199,6 +201,29 @@ def test_answer_without_counted_calls_has_no_usage_line(chart_answer):
     assert chart_answer._usage_note == ""
     assert all("tokens" not in str(getattr(part, "object", "")) for part in chart_answer.__panel__())
     assert chart_answer.with_spec(chart_answer._chart_spec()[1]).usage.records == []
+
+
+@pytest.mark.parametrize("ask_fn", [ask, aask])
+async def test_planning_error_returns_a_retryable_answer(ask_fn, llm, frame_source, capsys):
+    def fail():
+        raise RuntimeError("provider down")
+
+    llm.set_responses([fail, _plan(("ChatAgent", "Explain")), "Three rows."])
+    question = "How many rows?"
+    agents = [ChatAgent(), SQLAgent()]
+    if ask_fn is aask:
+        failed = await aask(frame_source, question, llm=llm, agents=agents)
+    else:
+        failed = ask(frame_source, question, llm=llm, agents=agents)
+
+    assert failed.status == "error"
+    assert failed.error == "RuntimeError: provider down"
+    assert failed.plan is None and failed.sql is None
+    assert "Traceback" not in capsys.readouterr().err
+
+    retried = await failed.aretry() if ask_fn is aask else failed.retry()
+    assert retried.status == "success"
+    assert retried.question == question and retried.value == "Three rows."
 
 
 async def test_aask_returns_an_error_answer_when_the_plan_fails(llm, frame_source):
@@ -2113,14 +2138,20 @@ def test_the_chat_widget_starts_with_the_answers_so_far(chart_answer, frame_sour
     assert question.object == "Value by category?" and card.object is chart_answer.__panel__()
 
 
-async def test_a_failed_call_in_the_chat_widget_shows_an_error(frame_source):
-    class Failing(MockLLM):
-        async def invoke(self, *args, **kwargs):
-            raise RuntimeError("rate limited")
+async def test_a_failed_call_in_the_chat_widget_shows_an_error(llm, frame_source):
+    _chat_only(llm)
+    conversation = chat(frame_source, llm=llm, agents=[ChatAgent(), SQLAgent()])
+    first = await conversation.aask("How many rows?")
+    assert first.status == "success"
+    history, context = conversation._messages.copy(), conversation._context
 
-    conversation = chat(frame_source, llm=Failing(), agents=[ChatAgent(), SQLAgent()])
-    reply = await conversation._reply("Total value?", "User", conversation.__panel__())
-    assert reply.severity == "error" and "rate limited" in reply.object
+    with patch.object(llm, "invoke", side_effect=RuntimeError("rate limited")):
+        reply = await conversation._reply("Total value?", "User", conversation.__panel__())
+
+    first_answer, failed = conversation.answers
+    assert first_answer is first and failed.status == "error"
+    assert reply[0].severity == "error" and "rate limited" in reply[0].object
+    assert conversation._messages == history and conversation._context is context
 
 
 def test_a_chat_outside_a_kernel_is_its_answers_as_html(chart_answer, frame_source):
@@ -2210,6 +2241,41 @@ def test_a_click_on_a_vega_lite_chart_selects_its_rows_and_shows_the_ask_box(cha
     assert box[0].object == "**Selected:** category: B, value: 20"
     pane.selection.param.update(**{CLICK: []})
     assert chart_answer.selection is None and not box.visible
+
+
+def test_a_choropleth_with_a_multipolygon_selects_whole_shapes():
+    from shapely.geometry import MultiPolygon
+    if gpd is None:
+        pytest.skip("geopandas is not installed")
+    square = Polygon([(0, 0), (1, 0), (1, 1), (0, 1)])
+    islands = MultiPolygon([Polygon([(2, 0), (3, 0), (3, 1)]), Polygon([(4, 0), (5, 0), (5, 1), (4, 1)])])
+    source = read({"regions": gpd.GeoDataFrame({"name": ["mainland", "islands"], "v": [1.0, 2.0]}, geometry=[square, islands], crs="EPSG:4326")})
+    pipeline = Pipeline(source=source, table="regions")
+    view = hvPlotView(pipeline=pipeline, kind="polygons", z="v")
+    answer = Answer(question="?", status="success", pipeline=pipeline, view=view)
+    answer.__panel__()
+    answer._streams[-1].event(index=[1])
+    assert list(answer.selection["name"]) == ["islands"]
+
+
+def test_a_choropleth_split_by_category_with_a_multipolygon_selects_whole_shapes():
+    from holoviews.streams import Selection1D
+    from shapely.geometry import MultiPolygon
+    if gpd is None:
+        pytest.skip("geopandas is not installed")
+    square = Polygon([(0, 0), (1, 0), (1, 1), (0, 1)])
+    islands = MultiPolygon([Polygon([(2, 0), (3, 0), (3, 1)]), Polygon([(4, 0), (5, 0), (5, 1), (4, 1)])])
+    regions = gpd.GeoDataFrame(
+        {"name": ["mainland", "islands"], "kind": ["land", "sea"], "v": [1.0, 2.0]}, geometry=[square, islands], crs="EPSG:4326",
+    )
+    pipeline = Pipeline(source=read({"regions": regions}), table="regions")
+    view = hvPlotView(pipeline=pipeline, kind="polygons", by="kind")
+    answer = Answer(question="?", status="success", pipeline=pipeline, view=view)
+    answer.__panel__()
+    streams = [s for s in answer._streams if isinstance(s, Selection1D)]
+    assert len(streams) == 2
+    streams[1].event(index=[0])
+    assert list(answer.selection["name"]) == ["islands"] and list(answer.selection["kind"]) == ["sea"]
 
 
 def test_a_tap_on_an_hvplot_chart_selects_the_tapped_rows(frame_source):
@@ -2610,6 +2676,56 @@ def test_failed_answers_drop_exceptions_in_nested_task_groups():
     assert inner.out_context == {"sql": "SELECT 1"}
 
 
+def _named_chat_llm_setup(actor_names):
+    PlanModel = make_plan_model(list(actor_names), [])
+    (Step,) = get_args(PlanModel.__annotations__["steps"])
+    plan = PlanModel(
+        chain_of_thought="x",
+        title="t",
+        steps=[Step(actor=actor_names[0], instruction="Explain", title="Explain")],
+    )
+
+    class Named(MockLLM):
+        def __init__(self, name, **params):
+            super().__init__(**params)
+            self.who = name
+
+        async def invoke(self, messages, system="", response_model=None, **kwargs):
+            if response_model is not None and "Plan" in response_model.__name__:
+                return plan
+            return f"answered by {self.who}"
+
+    return Named
+
+
+async def test_aask_reuses_agents_across_questions_with_per_question_llm(frame_source):
+    """The same agent instances can answer with different LLMs per question."""
+    Named = _named_chat_llm_setup(["ChatAgent", "SQLAgent"])
+    agents = [ChatAgent(), SQLAgent()]
+    assert (await aask(frame_source, "How many rows?", llm=Named("A"), agents=agents)).value == "answered by A"
+    assert (await aask(frame_source, "How many rows?", llm=Named("B"), agents=agents)).value == "answered by B"
+
+
+async def test_aask_reuses_agents_concurrently_with_per_question_llm(frame_source):
+    """Concurrent questions using the same agent instances keep their own LLMs."""
+    Named = _named_chat_llm_setup(["ChatAgent", "SQLAgent"])
+    agents = [ChatAgent(), SQLAgent()]
+    answers = await asyncio.gather(
+        aask(frame_source, "How many rows?", llm=Named("A"), agents=agents),
+        aask(frame_source, "How many rows?", llm=Named("B"), agents=agents),
+    )
+    assert {answer.value for answer in answers} == {"answered by A", "answered by B"}
+
+
+async def test_aask_respects_agent_explicit_llm(frame_source):
+    """An agent given an LLM on purpose keeps it across questions."""
+    Named = _named_chat_llm_setup(["ChatAgent"])
+    pinned = Named("pinned")
+    agents = [ChatAgent(llm=pinned)]
+    assert (await aask(frame_source, "How many rows?", llm=Named("A"), agents=agents)).value == "answered by pinned"
+    assert (await aask(frame_source, "How many rows?", llm=Named("B"), agents=agents)).value == "answered by pinned"
+
+
 class KeyedLLM(MockLLM):
     """
     Answers each question by its own text, whatever order calls arrive in,
@@ -2811,6 +2927,23 @@ async def test_source_and_pipeline_ask_many_delegate(frame_source):
     assert async_many.call_args.args == (pipeline, ["q"])
 
 
+async def test_chat_leaves_the_configured_agents_untouched(frame_source):
+    Named = _named_chat_llm_setup(["ChatAgent"])
+    agent = ChatAgent()
+    configure(agents=[agent])
+    assert (await chat(frame_source, llm=Named("A")).aask("How many rows?")).value == "answered by A"
+    assert agent.llm is None
+
+
+async def test_aask_leaves_the_callers_agent_lists_alone(frame_source):
+    Named = _named_chat_llm_setup(["ChatAgent", "AnalysisAgent"])
+    analysis = AnalysisAgent(analyses=[])
+    conditions = list(analysis.conditions)
+    for _ in range(2):
+        await aask(frame_source, "How many rows?", llm=Named("A"), agents=[ChatAgent(), analysis])
+    assert analysis.conditions == conditions
+
+
 class TaggedLLM(KeyedLLM):
     """A KeyedLLM that says which model answered and records usage under it."""
 
@@ -2842,11 +2975,9 @@ async def test_compare_runs_each_llm_with_its_own_agents(frame_source):
     assert first.calls == second.calls
 
 
-async def test_compare_overrides_an_llm_an_earlier_question_left_on_the_agents(frame_source):
-    agents = [ChatAgent(), SQLAgent()]
+async def test_compare_overrides_an_llm_set_on_the_agents(frame_source):
     earlier = TaggedLLM("earlier")
-    await answer_module.aask(frame_source, QUESTIONS[0], llm=earlier, agents=agents)
-    assert agents[0].llm is earlier
+    agents = [ChatAgent(llm=earlier), SQLAgent(llm=earlier)]
     result = await answer_module.acompare(frame_source, QUESTIONS[0], [TaggedLLM("model-a"), TaggedLLM("model-b")], agents=agents)
     assert [a.value.split(":")[0] for a in result] == ["model-a", "model-b"]
 
