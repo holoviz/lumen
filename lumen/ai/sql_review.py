@@ -190,18 +190,61 @@ def _unpredicated_joins(tree: exp.Expression, tables: dict[str, TableFacts]) -> 
     return findings
 
 
+_UNIT_PRESERVING = tuple(
+    getattr(exp, name)
+    for name in ("Avg", "Min", "Max", "Median", "Quantile", "PercentileCont", "PercentileDisc")
+    if hasattr(exp, name)
+)
+_UNIT_PRESERVING_FUNCS = {"quantile_cont", "quantile_disc", "median"}
+
+
+def _unit_column(node: exp.Expression | None) -> exp.Column | None:
+    """The column whose unit `node` carries: a bare column, or a unit-preserving
+    aggregate applied directly to one, e.g. AVG(air). Anything else (arithmetic,
+    CAST, COUNT, ...) returns None, so converted values are never flagged."""
+    while isinstance(node, exp.Paren):
+        node = node.this
+    if isinstance(node, exp.Column):
+        return node
+    if isinstance(node, _UNIT_PRESERVING):
+        arg = node.this
+    elif isinstance(node, exp.Anonymous) and node.name.lower() in _UNIT_PRESERVING_FUNCS:
+        arg = node.expressions[0] if node.expressions else None
+    else:
+        return None
+    return arg if isinstance(arg, exp.Column) else None
+
+
+def _with_alias_units(tree: exp.Expression, units: dict[str, str]) -> dict[str, str]:
+    """Extend `units` with aliases that carry a unit, e.g. AVG(air) AS mean_air.
+
+    Repeats until nothing changes so chained aliases (a CTE built on another
+    CTE) resolve too."""
+    units = dict(units)
+    changed = True
+    while changed:
+        changed = False
+        for alias in tree.find_all(exp.Alias):
+            source = _unit_column(alias.this)
+            if source is not None and source.name in units and alias.alias not in units:
+                units[alias.alias] = units[source.name]
+                changed = True
+    return units
+
+
 def _unit_mismatches(tree: exp.Expression, tables: dict[str, TableFacts]) -> list[str]:
     """A Kelvin column compared with a value that looks like Celsius, or the other way round."""
     # str: a units attribute need not be a string
     units = {col: str(unit).lower() for facts in tables.values() for col, unit in facts.units.items()}
+    units = _with_alias_units(tree, units)
     findings = []
     seen = set()
     for comparison in tree.find_all(exp.GT, exp.GTE, exp.LT, exp.LTE, exp.EQ, exp.NEQ):
-        column, value = comparison.this, _number(comparison.expression)
-        if not isinstance(column, exp.Column):
+        column, value = _unit_column(comparison.this), _number(comparison.expression)
+        if column is None:
             # Written the other way round, e.g. 25 < air
-            column, value = comparison.expression, _number(comparison.this)
-        if not isinstance(column, exp.Column) or value is None or column.name not in units:
+            column, value = _unit_column(comparison.expression), _number(comparison.this)
+        if column is None or value is None or column.name not in units:
             continue
         unit = units[column.name]
         if unit in _KELVIN and -90 <= value <= 60 and column.name not in seen:
