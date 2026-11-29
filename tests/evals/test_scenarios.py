@@ -5,7 +5,6 @@ import sys
 
 from contextlib import asynccontextmanager
 from pathlib import Path
-from unittest import mock
 
 import pandas as pd
 import panel_flowdash
@@ -672,12 +671,8 @@ _REPLAYS: dict[str, object] = {}
 
 
 async def replay(name: str):
-    """The replay of a recorded scenario, by the agent it was recorded with, which reviewed its turns until they are recorded again."""
     if name not in _REPLAYS:
-        from lumen.agent import assistant
-
-        with mock.patch.object(assistant, "REVIEW_TURNS", True):
-            _REPLAYS[name] = await run_scenario(BY_NAME[name], load_cassette(cassette_path(BASELINE_DIR, name)))
+        _REPLAYS[name] = await run_scenario(BY_NAME[name], load_cassette(cassette_path(BASELINE_DIR, name)))
     return _REPLAYS[name]
 
 

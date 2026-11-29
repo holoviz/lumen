@@ -32,7 +32,7 @@ except ImportError:  # panel-flowdash releases before its refused steps (#314)
     def same_target(args, other):
         return all(args[key] == other[key] for key in TARGET_ARGS if key in args and key in other)
 
-# The most model requests a turn makes; the last one has no tools, so it answers.
+# The most model requests a turn makes; the last one may call no tools, so it answers.
 REQUEST_BUDGET = 12
 # How often the same call may fail in a turn before it is refused without running.
 SAME_ERROR_LIMIT = 2
@@ -84,19 +84,27 @@ def _place(doc: dict[str, Any], name: str) -> str:
     return {"top": "in the top bar", "sidebar": "in the sidebar"}.get(tile.get("area") or "grid", "on the grid")
 
 
-def _wiring(doc: dict[str, Any], name: str) -> list[tuple]:
-    return sorted((e.get("from"), e.get("to"), str(e.get("transform"))) for e in doc.get("edges") or []
-                  if name in (str(e.get("from", "")).split(".")[0], str(e.get("to", "")).split(".")[0]))
+def _wiring(doc: dict[str, Any], name: str, ignore: frozenset[str] = frozenset()) -> list[tuple]:
+    """The edges touching node ``name``, leaving out those to or from a node in ``ignore``."""
+    wiring = []
+    for e in doc.get("edges") or []:
+        ends = {str(e.get("from", "")).split(".")[0], str(e.get("to", "")).split(".")[0]}
+        if name in ends and not (ends - {name}) & ignore:
+            wiring.append((e.get("from"), e.get("to"), str(e.get("transform"))))
+    return sorted(wiring)
 
 
 def graph_changes(before: dict[str, Any], after: dict[str, Any]) -> list[str]:
     """
     What changed between two dashboard documents, one phrase each: nodes
     added, with their kind and where their tile is, nodes changed, removed
-    or moved, and a new title.
+    or moved, and a new title. An edge to or from an added node does not
+    count as a change of the node at its other end.
     """
     old, new = before.get("nodes") or {}, after.get("nodes") or {}
     old_tiles, new_tiles = _tiles(before), _tiles(after)
+    # A node a new chart reads from gains an edge, but the node itself is as it was.
+    fresh = frozenset(new) - frozenset(old)
     added, changed, moved = [], [], []
     for name, node in new.items():
         node = node or {}
@@ -104,7 +112,7 @@ def graph_changes(before: dict[str, Any], after: dict[str, Any]) -> list[str]:
         if name not in old:
             added.append(what)
         elif {k: v for k, v in node.items() if k != "position"} != {
-                k: v for k, v in (old[name] or {}).items() if k != "position"} or _wiring(before, name) != _wiring(after, name):
+                k: v for k, v in (old[name] or {}).items() if k != "position"} or _wiring(before, name) != _wiring(after, name, fresh):
             changed.append(what)
         elif old_tiles.get(name) != new_tiles.get(name):
             moved.append(what)
@@ -150,8 +158,8 @@ class TurnGuard(AbstractCapability[FlowDashDeps]):
       arguments after failing ``SAME_ERROR_LIMIT`` times since the last
       successful edit is refused without running;
     - once a run has made ``REQUEST_BUDGET - 1`` model requests, its last
-      request gets no tools and is told to answer, naming what it did not
-      get done.
+      request is sent with ``tool_choice="none"`` and told to answer,
+      naming what it did not get done.
     """
 
     def __init__(self, budget: int | None = None, same_errors: int | None = None):
@@ -174,8 +182,12 @@ class TurnGuard(AbstractCapability[FlowDashDeps]):
         """Whether the run has no model requests left but the one for its answer."""
         return ctx.usage.requests >= self.budget - 1
 
-    async def prepare_tools(self, ctx, tool_defs):
-        return [] if self.spent(ctx) else tool_defs
+    def get_model_settings(self):
+        # The last request keeps its tools, since providers such as Bedrock reject a request whose
+        # history holds tool calls but which offers no tools, and is told not to call them.
+        def settings(ctx):
+            return {"tool_choice": "none"} if self.spent(ctx) else {}
+        return settings
 
     def get_instructions(self):
         def budget(ctx) -> str:

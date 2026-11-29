@@ -77,6 +77,17 @@ def test_graph_changes_counts_a_rewired_node_as_changed():
     assert changed.startswith("changed a (") and "b (" in changed and "chart (" in changed
 
 
+def test_graph_changes_leaves_a_node_read_by_a_new_node_unchanged():
+    sql = {"component": "Lumen/sql", "config": {"sql": "SELECT 1"}}
+    chart = {"component": "Lumen/view", "config": {"spec": {"mark": "bar"}}}
+    before = doc({"source": sql, "old_chart": chart}, edges=[{"from": "source.pipeline", "to": "old_chart.pipeline"}])
+    after = doc({"source": sql, "old_chart": chart, "new_chart": chart},
+                edges=[{"from": "source.pipeline", "to": "old_chart.pipeline"},
+                       {"from": "source.pipeline", "to": "new_chart.pipeline"}])
+    [added] = graph_changes(before, after)
+    assert added.startswith("added new_chart (")
+
+
 async def test_a_turn_that_changed_the_dashboard_is_reviewed_once_with_its_changes(review):
     model, requests = script(
         LIST,
@@ -180,9 +191,12 @@ async def test_a_changed_call_with_the_same_error_still_runs():
 async def test_a_turn_stops_calling_tools_at_its_request_budget(monkeypatch):
     monkeypatch.setattr(honesty, "REQUEST_BUDGET", 4)
 
+    def tool_choice(info):
+        return (info.model_settings or {}).get("tool_choice")
+
     def respond(messages, info):
         seen.append(info)
-        if not info.function_tools:
+        if tool_choice(info) == "none":
             return ModelResponse(parts=[TextPart("Out of steps.")])
         return ModelResponse(parts=[ToolCallPart("describe_table", {"table": "orders", "columns": [f"c{len(seen)}"]})])
 
@@ -190,7 +204,10 @@ async def test_a_turn_stops_calling_tools_at_its_request_budget(monkeypatch):
     [turn] = await ask(FunctionModel(respond), "Keep looking")
     assert turn.error is None and turn.output == "Out of steps."
     assert len(seen) == 4
-    assert all(info.function_tools for info in seen[:3]) and not seen[3].function_tools
+    # The last request keeps its tools: a request whose history holds tool calls but which
+    # offers no tools is rejected by Bedrock.
+    assert all(info.function_tools for info in seen)
+    assert [tool_choice(info) for info in seen] == [None, None, None, "none"]
     assert OUT_OF_REQUESTS in (seen[3].instructions or "")
     assert OUT_OF_REQUESTS not in (seen[0].instructions or "")
 

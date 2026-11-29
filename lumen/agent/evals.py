@@ -251,7 +251,7 @@ def _reference_source() -> DuckDBSource:
 
 
 @functools.cache
-def agent_fingerprint(instructions: str = "", dashboard_tools: str = "data", spent: bool = False) -> str:
+def agent_fingerprint(instructions: str = "", dashboard_tools: str = "data") -> str:
     """
     The hash of the instructions and tool schemas the agent offers, as
     ``AgentRunner`` stamps it on every response it records. Neither depends
@@ -261,13 +261,9 @@ def agent_fingerprint(instructions: str = "", dashboard_tools: str = "data", spe
     e.g. a suite's, are part of it, and so is the set of ``dashboard_tools``
     given to ``create_agent``. It is computed from the first request of
     a run on a model that only captures it, in a thread of its own so it can
-    be called from a running event loop. With ``spent``, it is that of the
-    last request of a run that used up its request budget, which offers no
-    tools (see ``TurnGuard``).
+    be called from a running event loop.
     """
     from panel_agents.adapters.model_trace import fingerprint
-
-    from . import honesty
 
     captured = {}
 
@@ -284,13 +280,8 @@ def agent_fingerprint(instructions: str = "", dashboard_tools: str = "data", spe
         finally:
             session.close()
 
-    budget = honesty.REQUEST_BUDGET
-    honesty.REQUEST_BUDGET = 1 if spent else budget
-    try:
-        with ThreadPoolExecutor(1) as pool:
-            pool.submit(asyncio.run, run()).result()
-    finally:
-        honesty.REQUEST_BUDGET = budget
+    with ThreadPoolExecutor(1) as pool:
+        pool.submit(asyncio.run, run()).result()
     return fingerprint(captured["params"])
 
 
