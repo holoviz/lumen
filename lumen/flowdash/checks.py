@@ -22,6 +22,7 @@ from sqlglot.optimizer.qualify import qualify
 from sqlglot.tokens import TokenType
 
 from ..data.sql import validate_read_only_sql
+from ..data.sql_names import nearest
 from ..data.utils import ANSI_ESCAPE, format_tool_error
 from ..sources.base import BaseSQLSource, QueryTimeoutError
 from ..transforms.sql import SQLLimit
@@ -469,13 +470,18 @@ def check_query(sql: str, source: BaseSQLSource) -> None:
                 is_table=True,
                 allow_string=table.this.quoted,
             )
+            listed = sorted(_listed(source))
+            suggestion = nearest(table.name, listed)
+            hint = f"Did you mean {suggestion!r}? " if suggestion else ""
             raise _DiagnosticError(CheckDiagnostic(
                 f"The query reads {qualified.lower()!r}, which is not a table of this source. "
-                f"Its tables are: {', '.join(sorted(_listed(source)))}.",
+                f"{hint}Its tables are: {', '.join(listed)}.",
                 line=line,
                 column=column,
                 end_column=end_column,
                 field="sql",
+                # The editor replaces the marked name with it, so only a bare name gets one.
+                suggestion=suggestion if not table.db and not table.catalog else None,
             ))
         if table.this.sql(dialect=dialect) not in functions:
             target = _function_name(table.this) if isinstance(table.this, exp.Func) else table.this.sql(dialect=dialect)

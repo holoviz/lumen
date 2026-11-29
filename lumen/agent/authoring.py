@@ -44,7 +44,8 @@ from ._graph import (
     DIVIDER_ID, HEADING_ID, MARKDOWN_ID, TEXT_FIELDS,
 )
 from .data import (
-    _sources_by_name, lint, resolve_source, result_notes, source_output,
+    _sources_by_name, lint, looked_at, name_problems, resolve_source,
+    result_notes, source_output,
 )
 from .edits import (
     PATCH_DEPTH, changed_layers, depth, kind, merge_chart_layers, merge_patch,
@@ -110,13 +111,16 @@ def _marks(spec: dict[str, Any]) -> list[str]:
     return marks
 
 
-async def _test_run(src, sql: str, limit: int, context: Mapping[str, Any] | None = None) -> tuple[str, str, Any]:
+async def _test_run(
+    src, sql: str, limit: int, context: Mapping[str, Any] | None = None, seen: set[str] | None = None,
+) -> tuple[str, str, Any]:
     """
     Clean, check and run ``sql`` as a SQL node with ``limit`` rows would,
     returning the cleaned query, the statement run (on a result source, the
     expanded statement, run on the root) and its result; any problem is
     raised as ``ModelRetry`` with the engine's error. With ``context``, the
-    editor's, a query reading a table its catalog turns off is refused.
+    editor's, a query reading a table its catalog turns off is refused;
+    with ``seen``, one reading a table outside it, see ``looked_at``.
     """
     try:
         sql = clean_sql(str(sql).strip(), src.dialect, prettify=True)
@@ -128,6 +132,8 @@ async def _test_run(src, sql: str, limit: int, context: Mapping[str, Any] | None
                 raise ModelRetry(denied)
             if read := hidden_reads(sql, src, hidden_tables(src, context)):
                 raise ModelRetry(turned_off(read))
+        if problems := name_problems(sql, src, seen):
+            raise ModelRetry(problems)
         root, statement = expand(sql, src)
         statement = result_sql(root, statement, limit)
     except (ValueError, sqlglot.errors.SqlglotError) as exc:
@@ -278,7 +284,7 @@ async def add_sql(ctx: RunContext[FlowDashDeps], source: str | list[str], name: 
         return text + _sql_notes(ops, name)
     _, src = resolve_source(ctx.deps, source)
     limit = effective_limit(ops.editor, None)
-    sql, statement, frame = await _test_run(src, sql, limit, ops.editor.context)
+    sql, statement, frame = await _test_run(src, sql, limit, ops.editor.context, looked_at(ctx, src))
     port, src, placed = source_output(ctx.deps, source)
     try:
         with primed_result(src, statement, frame):
@@ -327,7 +333,7 @@ async def _change_sql(ctx: RunContext[FlowDashDeps], source: str | list[str], na
     before, wired = _graph.config_of(ops, name), _graph.feeding_all(ops, f"{name}.source")
     rows = before.get("limit")
     limit = effective_limit(ops.editor, rows if isinstance(rows, int) else None)
-    sql, statement, frame = await _test_run(src, sql, limit, ops.editor.context)
+    sql, statement, frame = await _test_run(src, sql, limit, ops.editor.context, looked_at(ctx, src))
     if upstream is None:
         port, src, placed_source = source_output(ctx.deps, source)
         ports = [port]
