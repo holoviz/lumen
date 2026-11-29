@@ -50,7 +50,7 @@ BY_REGION = (
     "SELECT c.region, SUM(o.amount) AS total FROM orders o JOIN customers c "
     "ON o.customer_id = c.customer_id WHERE o.status = 'paid' GROUP BY c.region"
 )
-BAR = {"mark": "bar", "encoding": {"x": {"field": "region", "type": "nominal"}, "y": {"field": "total", "type": "quantitative"}}}
+BAR = {"mark": "bar", "title": "Total by region", "encoding": {"x": {"field": "region", "type": "nominal"}, "y": {"field": "total", "type": "quantitative"}}}
 
 
 @pytest.fixture
@@ -761,7 +761,7 @@ def _filtered_customers(session):
     ops.connect("customers.pipeline", "by_region.pipeline")
 
 
-REGION_COUNT = {"mark": "bar", "encoding": {"x": {"field": "region", "type": "nominal"}, "y": {"aggregate": "count", "type": "quantitative"}}}
+REGION_COUNT = {"mark": "bar", "title": "Rows by region", "encoding": {"x": {"field": "region", "type": "nominal"}, "y": {"aggregate": "count", "type": "quantitative"}}}
 
 
 async def test_add_chart_charts_a_filter_node_and_checks_its_columns(ctx, session):

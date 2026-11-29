@@ -687,7 +687,7 @@ def test_view_node_preview_returns_an_evenly_sampled_chart_payload(monkeypatch):
 
     # Mutating the returned spec copy does not alter the live view.
     payload["spec"]["mark"] = "point"
-    assert node._object.spec["mark"] == "line"
+    assert node._object.spec["mark"] == {"type": "line", "tooltip": True}
 
     node._object = SimpleNamespace(spec={"mark": "bar"}, pipeline=SimpleNamespace(data=None), panel=None)
     assert node.__flowdash_preview__(output="chart")["data"] is None

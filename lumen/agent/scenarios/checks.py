@@ -31,6 +31,7 @@ from ...ai.tool_trace import ToolCall
 from ...flowdash import (
     DECKGL_ID, FILTER_ID, METRIC_ID, SQL_ID, VIEW_ID,
 )
+from ...flowdash.chart_design import bars_drawn
 from ...flowdash.table_view import TABLE_VIEW_ID
 
 KPI_ID = "Widgets/KPI"
@@ -706,8 +707,13 @@ def max_bars(limit: int = 20, *, workstream: str = "W5") -> Check:
             return "no visible bar chart"
         for n in bars:
             frame = state.data(n)
-            if frame is not None and len(frame) > limit:
-                bad[n] = len(frame)
+            if frame is None:
+                continue
+            # A bar chart of one category draws its largest ones and an "Other" bar for the rest.
+            count = bars_drawn(state.config(n).get("spec"), frame)
+            count = len(frame) if count is None else count
+            if count > limit:
+                bad[n] = count
         return f"bar charts with too many bars: {bad}" if bad else None
     return Check("max_bars", f"at most {limit} bars", test, workstream, quality=True)
 

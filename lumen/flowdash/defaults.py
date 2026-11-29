@@ -139,9 +139,18 @@ def vega_lite_default(schema: dict[str, Any] | None) -> dict[str, Any] | None:
     A Vega-Lite spec for a pipeline with ``schema``: a line of the first
     number over a date or a year, else the sum of the first number for each
     category as bars, the largest first and at most ``TOP_CATEGORIES`` of
-    them, else a scatter of two numbers, else a histogram of one. None when
-    no column is a number to measure.
+    them, else a scatter of two numbers, else a histogram of one, titled
+    after what it shows. None when no column is a number to measure.
     """
+    from .chart_design import derived_title
+
+    spec = _vega_lite_default(schema)
+    if spec is not None and (title := derived_title(spec)):
+        spec["title"] = title
+    return spec
+
+
+def _vega_lite_default(schema: dict[str, Any] | None) -> dict[str, Any] | None:
     kinds = schema_kinds(schema)
     numeric = kinds["numeric"]
     if not numeric:

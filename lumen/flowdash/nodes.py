@@ -84,6 +84,7 @@ from .access import (
     authorized_metrics, authorized_tables, can_access_metric,
     can_access_source, can_access_table, restricted_tables, sql_access_denied,
 )
+from .chart_design import drawn as drawn_chart
 from .checks import (
     CheckDiagnostic, _engine_error, _read, _unverified, check_chart,
     check_filter_config, check_query, check_source_config, check_sql_config,
@@ -2848,6 +2849,7 @@ class LumenViewNode(GlobalFilterTarget, LumenNode):
         # the view shares one query with the pipeline's other readers.
         pipeline = self._shown(self.pipeline)
         rows = self._view_rows(fetch(pipeline, row_ceiling(self.editor)), spec)
+        spec, rows = self._drawn(spec, rows)
         view_type = _view_class(self.view_type)
         view = view_type(pipeline=_clone(pipeline, data=rows), **self._view_params(spec))
         view.update()
@@ -2860,6 +2862,10 @@ class LumenViewNode(GlobalFilterTarget, LumenNode):
     def _view_rows(self, rows: Any, spec: dict[str, Any]) -> Any:
         """The rows the view is drawn with, e.g. only the columns its spec reads."""
         return rows
+
+    def _drawn(self, spec: dict[str, Any], rows: Any) -> tuple[dict[str, Any], Any]:
+        """The spec and rows the view is drawn with, e.g. with design defaults; the stored spec is kept."""
+        return spec, rows
 
     def _built(self, view: Any) -> None:
         """Called with each view the node draws, before it is shown."""
@@ -2975,6 +2981,9 @@ class ViewNode(LumenViewNode):
     def __init__(self, **params):
         self._link = None
         super().__init__(**params)
+
+    def _drawn(self, spec: dict[str, Any], rows: Any) -> tuple[dict[str, Any], Any]:
+        return drawn_chart(spec, rows)
 
     def _view_params(self, spec: dict[str, Any]) -> dict[str, Any]:
         # The spec fills the tile, so the pane keeps the sizing Vega gives a container size.

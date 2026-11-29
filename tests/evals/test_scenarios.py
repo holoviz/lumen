@@ -691,11 +691,7 @@ def test_most_recorded_replays_run():
 
 
 # Replays that send the model something other than the recording, by scenario, each with why.
-ALLOWED_DIVERGENCES: dict[str, tuple[list[dict], str]] = {
-    "capacity_by_year_metric": ([{"request": 5, "kind": "tool_return", "tool": "add_chart"}], (
-        "the recorded add_chart call has invalid JSON arguments, which the cassette replays as an INVALID_JSON "
-        "field, so the validation error returned differs from the live one in its wording alone")),
-}
+ALLOWED_DIVERGENCES: dict[str, tuple[list[dict], str]] = {}
 
 # Divergences that only some platforms see, by scenario, each with why.
 PLATFORM_DIVERGENCES: dict[str, tuple[str, list[dict], str]] = {

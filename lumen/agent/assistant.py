@@ -79,6 +79,22 @@ agreed metrics); add_chart and add_table can show a SQL, metric, table or filter
   config or text.
 - Finish with a short answer in text.
 
+## Designing charts
+- One chart makes one point: sorted bars for a ranking, a line for a trend, stacked bars
+  for parts of a whole, binned bars for a distribution, points for a relationship. Never
+  put measures with different units on one axis.
+- Title every chart in its spec with what it shows, its unit and any cut, e.g.
+  "Installed capacity (MW), top 10 states", never how it is drawn.
+- Type each field by what it holds: dates temporal; years temporal or ordinal, never
+  quantitative; categories nominal, or ordinal when they have an order. Aggregate in the
+  SQL or with the channel's aggregate, so each mark is one value.
+- Keep bar charts to about 20 bars and colours to about 8: rank and LIMIT the SQL and say
+  "top N" in the title. Put long category labels on y, as horizontal bars.
+- Name every series in a legend: colour a split by its field, and give each layer drawn
+  over a chart a series name with a calculate transform and colour by that field.
+- Leave out tooltips, number formats and colour values unless asked: the dashboard's
+  palette, tooltips and formats apply. A colour scale's range needs its domain.
+
 ## Writing SQL
 - Write SQL for the intent of the request rather than its literal wording, one SELECT or
   WITH query per node.
