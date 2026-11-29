@@ -364,26 +364,29 @@ SCENARIOS: list[Scenario] = [
 
 
 # The checks that failed in the recorded baseline (gpt-6-luna on branch_2.0 with panel-flowdash
-# 0.1.0rc10's agent instructions), each with the workstream of the improvement plan expected to fix
-# it. Replaying the cassettes reports them as xfail, and as XPASS once a change makes them pass.
-# The entries marked rc10 passed in the rc9 recording and first failed when the scenarios were
-# recorded again against rc10's instructions.
+# 0.1.0rc10, the turn guard's repeat-error and request budgets, and the turn review off), each with
+# the workstream of the improvement plan expected to fix it. Replaying the cassettes reports them as
+# xfail, and as XPASS once a change makes them pass.
 EXPECTED_FAILURES: dict[str, dict[str, str]] = {
-    # rc10: the total-quakes KPI reused its SQL node's name and was refused, so only two KPIs landed.
-    "kpi_quakes_row": {"1/kpis": "W1", "1/kpi_values": "W4"},
-    # rc10: the units turn set the suffixes with set_config and changed no KPI node.
-    "kpi_penguin_units": {"2/in_place": "W2"},
+    # The model placed one call per request and used up the 12-request budget before any chart; it
+    # passed in the three other recordings and in three reruns.
+    "wind_build": {"1/chart_visible": "W6", "1/numbers": "W6", "1/max_bars": "W6", "1/chart_titles": "W6"},
+    # The model adds a dropdown for the table rather than wiring the chart's selection to it.
     "click_to_filter": {"1/selection": "W1"},
+    # A Lumen table view has no title option, so the model finds no way to rename the table.
     "rename_table": {"1/node_title": "W1", "1/in_place": "W1"},
-    "california_quakes": {"1/value": "W4"},
+    # The places in California end in ", CA" as well, which the model's filter misses.
+    "california_quakes": {"1/value": "W4", "1/strongest": "W4"},
+    # The model reads "last month" as the month before the data's latest month, November 2025,
+    # where the check counts its latest month, December.
     "last_month": {"1/value": "W4"},
-    # rc10: 15 model requests against a budget of 12.
-    "wind_build": {"1/requests": "W6"},
+    # The model answers the why question by placing a corrected query rather than in its reply.
     "why_question": {"1/no_new_nodes": "W6"},
-    # rc10: the count KPI dropped rows with a missing sex, so it shows 117 rather than 120.
-    "penguin_batch": {"1/kpi_values": "W4"},
-    # rc10: add_metric's time grain failed on the project year, and the agent fell back to SQL.
-    "capacity_by_year_metric": {"1/metric": "W4"},
+    # The demo Y lapses the guard does not yet catch: a mean of the airports' means, a top airline
+    # picked from a handful of flights, and a metric whose inner join drops SJU.
+    "mean_across_airports": {"1/kpi_values": "W6"},
+    "top_airline_delay": {"1/kpi_values": "W6"},
+    "busiest_from_jfk": {"1/fifth": "W6", "1/answer": "W6"},
 }
 
 for _scenario in SCENARIOS:
