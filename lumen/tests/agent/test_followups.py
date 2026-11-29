@@ -90,7 +90,7 @@ async def test_add_sql_refuses_a_node_that_is_neither_a_source_nor_a_query(ctx, 
     session.add_sql("paid", PAID)
     session.ops.add_node("Lumen/view", {"spec": {"mark": "bar"}}, name="chart")
 
-    with pytest.raises(ModelRetry, match="'chart' is a Lumen/view node; pass a source or an earlier SQL node"):
+    with pytest.raises(ModelRetry, match="'chart' is a Lumen/view node; pass a source or an earlier SQL or metric node"):
         await add_sql(ctx, "chart", "other", "SELECT 1 FROM orders")
     with pytest.raises(ModelRetry, match="not a table of this source"):
         await add_sql(ctx, "data", "other", "SELECT * FROM paid")

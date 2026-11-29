@@ -598,3 +598,66 @@ def test_admin_status_is_only_asked_when_an_allowlist_needs_it():
     assert calls == []
     assert not can_access_table(hr, "salaries", context)
     assert calls == [1]
+
+
+def test_a_metric_node_s_result_opens_no_table_the_session_may_not_read():
+    _, context, _, _ = _make_context()
+    editor = FlowDash(components=COMPONENTS, notifications=False, history=False, context=dict(context))
+    bind_identity(editor, FINANCE)
+    try:
+        ops = DashboardOps(editor)
+        ops.add_node("Lumen/metric", {"metric": "headcount", "measures": ["total"]}, name="hc")
+        reads = [
+            "SELECT * FROM salaries",
+            "SELECT * FROM main.salaries",
+            'SELECT * FROM "SALARIES"',
+            "SELECT * FROM hc JOIN salaries ON true",
+            "WITH hc AS (SELECT * FROM salaries) SELECT * FROM hc",
+        ]
+        for index, sql in enumerate(reads):
+            ops.add_node("Lumen/sql", {"sql": sql}, name=f"q{index}")
+            ops.connect("hc.result", f"q{index}.source")
+            node = ops.preview()["nodes"][f"q{index}"]
+            assert node["status"] in ("invalid", "failed"), sql
+            assert "permission" in node["message"].lower(), sql
+        ops.add_node("Lumen/sql", {"sql": "SELECT total FROM hc"}, name="ok")
+        ops.connect("hc.result", "ok.source")
+        assert ops.node_output("ok.data")["total"].tolist() == [2]
+    finally:
+        editor.dispose()
+
+
+def test_a_saved_sql_node_reading_a_metric_node_s_result_opens_again():
+    _, context, _, _ = _make_context()
+    admin = Identity("root", groups=frozenset({"admins"}))
+    author = FlowDash(components=COMPONENTS, notifications=False, history=False, context=dict(context))
+    bind_identity(author, admin, admin=True)
+    try:
+        ops = DashboardOps(author)
+        ops.add_node("Lumen/metric", {"metric": "headcount", "measures": ["total"]}, name="hc")
+        ops.add_node("Lumen/sql", {"sql": "SELECT total * 10 AS n FROM hc"}, name="scaled")
+        ops.connect("hc.result", "scaled.source")
+        ops.add_node("Lumen/metric", {"metric": "payroll", "measures": ["total_pay"]}, name="pay")
+        ops.add_node("Lumen/sql", {"sql": "SELECT total_pay FROM pay"}, name="pay_sql")
+        ops.connect("pay.result", "pay_sql.source")
+        assert ops.node_output("pay_sql.data")["total_pay"].tolist() == [215000]
+        saved = author.export_dashboard()
+    finally:
+        author.dispose()
+    assert [(e["source"], e["source_port"]) for e in saved["edges"] if e["source_port"] == "result"] == [
+        ("hc", "result"), ("pay", "result"),
+    ]
+
+    editor = FlowDash(components=COMPONENTS, notifications=False, history=False, context=dict(context))
+    bind_identity(editor, FINANCE)
+    try:
+        editor.import_dashboard(saved)
+        ops = DashboardOps(editor)
+        assert ops.node_output("scaled.data")["n"].tolist() == [20]
+        nodes = ops.preview()["nodes"]
+        assert nodes["scaled"]["status"] == "ok"
+        for blocked in ("pay", "pay_sql"):
+            assert nodes[blocked]["status"] in ("invalid", "failed")
+            assert "permission to access metric 'payroll'" in nodes[blocked]["message"]
+    finally:
+        editor.dispose()

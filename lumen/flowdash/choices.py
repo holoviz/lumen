@@ -27,8 +27,8 @@ from panel_flowdash import Choices, current_dashboard, register
 from panel_flowdash.util import is_failure
 
 from ..pipeline import Pipeline
-from ..sources.base import BaseSQLSource, Source
-from ..transforms.sql import SQLDistinct, SQLFilter, SQLLimit
+from ..sources.base import Source
+from ..transforms.sql import SQLDistinct, SQLLimit
 from .checks import pipeline_columns
 
 IGNORED_REF = "ignored while a source is connected"
@@ -266,33 +266,16 @@ def _distinct_sql(pipeline: Pipeline, field: str, limit: int) -> str | None:
     """
     The statement reading at most ``limit`` distinct values of ``field`` of
     a pipeline read straight from a SQL source, over the rows its filters
-    keep but not under its row limit, or None for any other pipeline.
-
-    A field the pipeline's result lacks is read from the rows of the first
-    SQL transform whose ``input_rows(field, sql_in)`` gives a statement
-    holding it, e.g. the rows an aggregation groups; without one, None.
+    keep but not under its row limit, or None for any other pipeline; a
+    field its result lacks is read as ``input_rows_sql`` reads it.
     """
-    source = pipeline.source
-    if pipeline.pipeline is not None or pipeline.transforms or not isinstance(source, BaseSQLSource):
+    from .nodes import input_rows_sql
+
+    sql = input_rows_sql(pipeline, field)
+    if sql is None:
         return None
-    if pipeline.table in getattr(source, "table_params", {}):
-        return None
-    sql = source.get_sql_expr(pipeline.table)
-    conditions = list(pipeline._filter_query().items())
-    if conditions and getattr(source, "filter_in_sql", True):
-        sql = SQLFilter(conditions=conditions, write=source.dialect).apply(sql)
-    missing = field not in pipeline_columns(pipeline)
-    for transform in pipeline.sql_transforms:
-        input_rows = getattr(transform, "input_rows", None) if missing else None
-        if input_rows is not None and (rows := input_rows(field, sql)) is not None:
-            sql, missing = rows, False
-            break
-        if not isinstance(transform, SQLLimit):
-            sql = transform.apply(sql)
-    if missing:
-        return None
-    sql = SQLDistinct(columns=[field], write=source.dialect).apply(sql)
-    return SQLLimit(limit=limit, write=source.dialect).apply(sql)
+    sql = SQLDistinct(columns=[field], write=pipeline.source.dialect).apply(sql)
+    return SQLLimit(limit=limit, write=pipeline.source.dialect).apply(sql)
 
 
 # The values a dashboard file holds as a literal; an object column of dates offers none.
