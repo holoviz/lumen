@@ -155,11 +155,11 @@ async def test_add_metric_refuses_a_list_of_times_as_a_period():
         session.close()
 
 
-async def test_add_sql_reads_a_metric_node_by_the_metric_name(ctx, session):
+async def test_add_sql_reads_a_metric_node_by_its_name(ctx, session):
     await add_metric(ctx, "capacity", "capacity_by_state", ["capacity_mw"], ["state"])
-    assert "- capacity_by_state: table 'capacity' (3 rows); columns: state" in await list_tables(ctx)
+    assert "- capacity_by_state: table 'capacity_by_state' (3 rows); columns: state" in await list_tables(ctx)
     share = ("SELECT SUM(CASE WHEN state = 'TX' THEN capacity_mw END) / SUM(capacity_mw) AS tx_share "
-             "FROM capacity")
+             "FROM capacity_by_state")
     assert (await add_sql(ctx, "capacity_by_state", "tx_share", share)).startswith("Placed SQL node 'tx_share'")
     assert _graph.feeding(session.ops, "tx_share.source") == "capacity_by_state.result"
     assert _graph.output(session.ops, "tx_share", "data").values.tolist() == [[pytest.approx(3.5 / 7.5)]]
@@ -171,7 +171,7 @@ async def test_add_sql_reads_a_metric_node_by_the_metric_name(ctx, session):
 async def test_add_sql_joins_a_metric_node_and_a_sql_node(ctx, session):
     await add_metric(ctx, "top_projects", "top", parameters={"n": 2})
     await add_sql(ctx, "data", "states", "SELECT DISTINCT p_name, t_state FROM turbines")
-    joined = "SELECT t.p_name, s.t_state, t.kw FROM top_projects t JOIN states s USING (p_name) ORDER BY t.kw DESC"
+    joined = "SELECT t.p_name, s.t_state, t.kw FROM top t JOIN states s USING (p_name) ORDER BY t.kw DESC"
     assert (await add_sql(ctx, ["top", "states"], "top_states", joined)).startswith("Placed SQL node 'top_states'")
     assert _graph.output(session.ops, "top_states", "data").values.tolist() == [["Roscoe", "TX", 3500], ["Alta", "CA", 3000]]
 

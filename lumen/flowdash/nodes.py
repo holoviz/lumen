@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import dataclasses
 import datetime as dt
 import decimal
 import functools
@@ -614,9 +615,10 @@ def _pushed_down(pipeline: Pipeline, condition: list[tuple[str, Any]]) -> tuple[
             if isinstance(parsed, sqlglot.exp.Column) and not parsed.table:
                 plain[name] = parsed.name
         for field, value in condition:
-            if field in plain:
+            column = isinstance(field, SourceColumn)
+            if field in plain and not column:
                 before.append((plain[field], value))
-            elif field not in outputs and field in transform.columns:
+            elif (column or field not in outputs) and field in transform.columns:
                 before.append((field, value))
             else:
                 after.append((field, value))
@@ -718,6 +720,14 @@ def pipeline_sql(pipeline: Pipeline, limits: bool = True) -> str | None:
     return sql
 
 
+class SourceColumn(str):
+    """
+    A column of the table a structured metric aggregates, as a condition's
+    field, which ``_pushed_down`` filters as it is, though a dimension the
+    metric groups by may have its name.
+    """
+
+
 def input_rows_sql(pipeline: Pipeline, field: str) -> str | None:
     """
     The statement reading the rows of a pipeline read straight from a SQL
@@ -736,7 +746,7 @@ def input_rows_sql(pipeline: Pipeline, field: str) -> str | None:
     conditions = list(pipeline._filter_query().items())
     if conditions and getattr(source, "filter_in_sql", True):
         sql = SQLFilter(conditions=conditions, write=source.dialect).apply(sql)
-    missing = field not in pipeline_columns(pipeline)
+    missing = isinstance(field, SourceColumn) or field not in pipeline_columns(pipeline)
     for transform in pipeline.sql_transforms:
         input_rows = getattr(transform, "input_rows", None) if missing else None
         if input_rows is not None and (rows := input_rows(field, sql)) is not None:
@@ -930,7 +940,7 @@ def global_conditions(pipeline: Pipeline, filters: Mapping[str, Any]) -> tuple[l
         if column in types:
             field, kind = column, types[column]
         elif column in dimensions:
-            field, kind = dimensions[column]
+            field, kind = SourceColumn(dimensions[column][0]), dimensions[column][1]
         else:
             continue
         try:
@@ -982,7 +992,7 @@ def column_values(pipeline: Any, column: str, limit: int = FILTER_OPTIONS, span:
     if not isinstance(pipeline, Pipeline):
         return None
     dimension = metric_dimensions(pipeline).get(column)
-    field = column if dimension is None else dimension[0]
+    field = column if dimension is None else SourceColumn(dimension[0])
     if dimension is None and column not in pipeline_columns(pipeline):
         return None
     source = pipeline.source
@@ -2234,7 +2244,7 @@ def _metric_schema(metric: Metric, query: Query, pipeline: Pipeline, timeout: fl
 
 
 def metric_pipeline(metric: Metric, source: Source, query: Query, limit: int = RESULT_LIMIT,
-                    timeout: float = NODE_TIMEOUT) -> Pipeline:
+                    timeout: float = NODE_TIMEOUT, table: str | None = None) -> Pipeline:
     """
     A pipeline of ``metric`` for ``query`` on ``source``, capped at
     ``limit`` rows, that fetches nothing until its data is read; only the
@@ -2242,7 +2252,9 @@ def metric_pipeline(metric: Metric, source: Source, query: Query, limit: int = R
     columns. The compiled query passes ``check_query``. A filter node
     downstream filters a structured metric's rows before they are
     aggregated, and a SQL metric's tables inside its query, see
-    ``conditioned_pipeline``. Raises ``MetricError`` or ``ValueError``.
+    ``conditioned_pipeline``. Its whole result is ``result_source``'s
+    table ``table``, by default the metric's name. Raises ``MetricError``
+    or ``ValueError``.
     """
     if is_failure(source):
         raise ValueError(f"The source failed: {failure_text(source)}")
@@ -2256,12 +2268,14 @@ def metric_pipeline(metric: Metric, source: Source, query: Query, limit: int = R
             raise MetricError(f"The source {metric.source!r} has no table {metric.table!r}.")
         columns = {str(c): spec for c, spec in source.get_schema(metric.table).items() if c != "__len__"}
         values = coerce_dimension_values(metric, values, columns)
-        if query.limit is not None:
-            query.limit = min(query.limit, limit)
         transform = aggregate(metric, query, values, dialect)
         transform.columns = list(columns)
         result = transform.apply(table_sql(metric.table, read))
-        check_query(result, source)
+        if query.limit is not None and query.limit > limit:
+            query = dataclasses.replace(query, limit=limit)
+            transform = aggregate(metric, query, values, dialect)
+            transform.columns = list(columns)
+        check_query(transform.apply(table_sql(metric.table, read)), source)
         pipeline = Pipeline(
             source=source, table=metric.table, schema={}, name=metric.name,
             sql_transforms=[transform, SQLLimit(limit=limit, write=dialect)],
@@ -2273,24 +2287,24 @@ def metric_pipeline(metric: Metric, source: Source, query: Query, limit: int = R
     else:
         sql = bind_sql(metric, values, dialect)
         check_query(sql, source)
-        table = metric.name
-        while table in source.get_tables():
-            table = f"{table}_result"
+        name = metric.name
+        while name in source.get_tables():
+            name = f"{name}_result"
         kwargs = {"materialize": False} if isinstance(source, DuckDBSource) else {}
-        query_source = source.create_sql_expr_source({table: sql}, **kwargs)
+        query_source = source.create_sql_expr_source({name: sql}, **kwargs)
         prefilter = MetricPreFilter(
             conditions=[], tables=_read_tables(sql, source), write=dialect,
             boolean_literals=dialect not in NO_BOOLEAN_LITERALS,
         )
         cap = limit if query.limit is None else min(query.limit, limit)
         pipeline = Pipeline(
-            source=query_source, table=table, schema={}, name=metric.name,
+            source=query_source, table=name, schema={}, name=metric.name,
             sql_transforms=[prefilter, SQLLimit(limit=cap, write=dialect)],
         )
         result = sql if query.limit is None else SQLLimit(limit=query.limit, write=dialect).apply(sql)
     pipeline.schema = _metric_schema(metric, query, pipeline, timeout)
-    # The metric's whole result, not capped at ``limit``, for a SQL node to read by the metric's name.
-    _RESULT_SOURCES[pipeline] = [(source, _free_table(source, metric.name), result, pipeline.schema), None]
+    # The metric's whole result, not capped at ``limit``, for a SQL node to read.
+    _RESULT_SOURCES[pipeline] = [(source, _free_table(source, table or metric.name), result, pipeline.schema), None]
     return pipeline
 
 
@@ -2363,7 +2377,7 @@ def check_metric_config(config: dict[str, Any], inputs: dict[str, Any]) -> Any:
         "An app metric, a named query over a source: pick measures, dimensions and a time grain; "
         "parameters takes parameter values and dimension filters, e.g. {\"n\": 5}. A filter downstream "
         "applies before aggregation. `result` is the source plus the metric's rows as a table named "
-        "after the metric, for a SQL node."
+        "after the node, for a SQL node."
     ),
     config=["metric", "measures", "dimensions", "grain", "order_by", "limit"],
     check_config=check_metric_config,
@@ -2445,7 +2459,21 @@ class MetricNode(PipelineNode):
             raise ValueError(missing_source(metric.source, host_sources(self._context)))
         self._source = source
         query = metric_query(self._config(), self.parameters)
-        return metric_pipeline(metric, source, query, row_ceiling(self.editor))
+        return metric_pipeline(metric, source, query, row_ceiling(self.editor), table=self._result_name())
+
+    def _result_name(self) -> str | None:
+        """
+        The node's name on its dashboard, which names its result table, so
+        that two nodes of one metric a SQL node joins hold different tables,
+        the way SQL nodes the assistant places are named; None off a dashboard.
+        """
+        editor, node_id = self.editor, self.node_id()
+        if editor is None or node_id is None or not hasattr(editor, "_node_name"):
+            return None
+        try:
+            return editor._node_name(node_id)
+        except Exception:
+            return None
 
     @param.output(param.Parameter)
     @param.depends("_object", "_error")

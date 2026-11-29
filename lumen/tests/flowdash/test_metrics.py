@@ -502,25 +502,39 @@ def test_metric_node_takes_parameters_from_a_wired_dict(dashboard):
     assert output(ops, "top", "data").values.tolist() == [["Roscoe", 3500], ["Horse Hollow", 2500]]
 
 
-def test_a_sql_node_reads_a_metric_node_s_whole_result_by_the_metric_name(dashboard):
+def test_a_sql_node_reads_a_metric_node_s_whole_result_by_the_node_s_name(dashboard):
     ops = dashboard
     set_row_ceiling(ops.editor, 2)
     ops.add_node(METRIC_ID, {"metric": "capacity", "measures": ["capacity_mw"], "dimensions": ["year"]}, name="cap")
     assert len(output(ops, "cap", "data")) == 2
-    ops.add_node(SQL_ID, {"sql": "SELECT COUNT(*) AS years, SUM(capacity_mw) AS mw FROM capacity"}, name="total")
+    ops.add_node(SQL_ID, {"sql": "SELECT COUNT(*) AS years, SUM(capacity_mw) AS mw FROM cap"}, name="total")
     ops.connect("cap.result", "total.source")
     assert output(ops, "total", "data").values.tolist() == [[3, 7.0]]
     ops.set_inputs("cap", {"parameters": {"since": 2005}})
     assert output(ops, "total", "data").values.tolist() == [[2, 5.5]]
 
     ops.add_node(METRIC_ID, {"metric": "top_projects"}, name="top")
-    ops.add_node(SQL_ID, {"sql": "SELECT p_name FROM top_projects WHERE capacity_kw > 3000"}, name="big")
+    ops.add_node(SQL_ID, {"sql": "SELECT p_name FROM top WHERE capacity_kw > 3000"}, name="big")
     ops.connect("top.result", "big.source")
     assert output(ops, "big", "data")["p_name"].tolist() == ["Roscoe"]
     ops.set_inputs("top", {"parameters": {"n": 1}})
     assert output(ops, "big", "data")["p_name"].tolist() == ["Roscoe"]
     ops.set_inputs("top", {"parameters": {"states": ["CA"]}})
     assert output(ops, "big", "data")["p_name"].tolist() == []
+
+
+def test_a_sql_node_joins_two_nodes_of_one_metric(dashboard):
+    ops = dashboard
+    by_state = {"metric": "capacity", "measures": ["capacity_mw"], "dimensions": ["state"]}
+    ops.add_node(METRIC_ID, by_state, name="a")
+    ops.add_node(METRIC_ID, by_state, name="b")
+    ops.set_inputs("b", {"parameters": {"since": 2005}})
+    ops.add_node(SQL_ID, {"sql": "SELECT a.state, a.capacity_mw AS all_mw, b.capacity_mw AS recent_mw "
+                                 "FROM a LEFT JOIN b USING (state) ORDER BY a.state"}, name="joined")
+    ops.connect("a.result", "joined.source")
+    ops.connect("b.result", "joined.source")
+    assert output(ops, "joined", "data").values.tolist() == [["IA", 1.0, 1.0], ["TX", 6.0, 4.5]]
+    assert sorted(instance(ops, "joined")._input.get_tables()) == ["a", "b", "turbines"]
 
 
 def test_a_metric_result_named_like_a_table_of_its_source_is_renamed(duck):
@@ -537,6 +551,13 @@ def test_a_metric_result_keeps_the_limit_the_node_asks_for(duck):
     assert source.execute("SELECT COUNT(*) AS n FROM capacity")["n"].tolist() == [1]
     top = metric_pipeline(metrics_for(duck)["top_projects"], duck, Query(limit=1, parameters={"n": 5}), limit=3)
     assert result_source(top).execute("SELECT COUNT(*) AS n FROM top_projects")["n"].tolist() == [1]
+
+
+def test_a_metric_result_reads_every_row_its_limit_asks_for_over_the_row_ceiling(duck):
+    capacity = metrics_for(duck)["capacity"]
+    pipeline = metric_pipeline(capacity, duck, Query(["capacity_mw"], ["year"], limit=5), limit=2)
+    assert len(fetch(pipeline)) == 2
+    assert result_source(pipeline).execute("SELECT COUNT(*) AS n FROM capacity")["n"].tolist() == [3]
 
 
 KPI_SPEC = {"mark": "text", "encoding": {"text": {"field": "capacity_mw", "type": "quantitative"}}}
@@ -581,6 +602,38 @@ def test_a_global_filter_on_a_dimension_the_metric_groups_by_filters_before_it_a
     chart.__flowdash_apply_filters__({"state": Predicate("state", "in", ("IA",)),
                                       "year": Predicate("year", "in", ("2015",))})
     assert chart._object.pipeline.data.values.tolist() == [["IA", 1.0]]
+
+
+REGIONS = """\
+metrics:
+  capacity:
+    source: data
+    table: turbines
+    measures: {capacity_mw: "SUM(t_cap) / 1000.0"}
+    dimensions:
+      state: t_state
+      region: state
+"""
+
+
+def test_a_global_filter_on_a_dimension_filters_its_own_column_though_another_dimension_has_its_name():
+    regions = f"SELECT *, CASE WHEN t_state = 'TX' THEN 'south' ELSE 'north' END AS state FROM ({values_sql()})"
+    source = DuckDBSource(uri=":memory:", tables={"turbines": regions})
+    editor = FlowDash(components=COMPONENTS)
+    bind_source(editor, source)
+    editor.context[METRICS_KEY] = metrics_for(source, REGIONS)
+    ops = DashboardOps(editor)
+    try:
+        ops.add_node(METRIC_ID, {"metric": "capacity", "measures": ["capacity_mw"], "dimensions": ["state"],
+                                 "order_by": ["state"]}, name="by_state")
+        ops.add_node(VIEW_ID, {"spec": KPI_SPEC}, name="chart")
+        ops.connect("by_state.pipeline", "chart.pipeline")
+        chart = instance(ops, "chart")
+        assert chart.__flowdash_column_values__("region") == ["north", "south"]
+        assert chart.__flowdash_apply_filters__({"region": Predicate("region", "in", ("south",))}) == {}
+        assert chart._object.pipeline.data.values.tolist() == [["TX", 6.0]]
+    finally:
+        editor.dispose()
 
 
 def test_a_sql_metric_offers_no_dimensions_to_a_global_filter(dashboard):
