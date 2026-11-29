@@ -40,7 +40,7 @@ from ..flowdash.access import (
 from ..flowdash.analysis import analysis_doc, analysis_param_summary
 from ..flowdash.catalog import hidden_reads, turned_off
 from ..flowdash.metrics import Metric
-from ..flowdash.nodes import effective_limit
+from ..flowdash.nodes import effective_limit, result_table
 from ..flowdash.results import expand, results_of
 from ..flowdash.transforms import TRANSFORM_COMPONENTS
 from ..sources.base import BaseSQLSource, Source
@@ -339,7 +339,7 @@ def resolve_input(deps: FlowDashDeps, name: str | None) -> tuple[str, BaseSQLSou
 
 
 def _result_line(ops, name: str) -> str | None:
-    """A SQL node's result as a table a later query can read: its name, rows and typed columns."""
+    """A SQL or metric node's result as a table a later query can read: its name, rows and typed columns."""
     try:
         pipeline = _graph.output(ops, name, "pipeline")
         frame = _graph.output(ops, name, "data")
@@ -352,17 +352,17 @@ def _result_line(ops, name: str) -> str | None:
     rows = f"{len(frame)} rows shown, the tile's limit; a query reads every row" if len(frame) >= ceiling else f"{len(frame)} row{'s' * (len(frame) != 1)}"
     types = {column: spec.get("type", "") for column, spec in (pipeline.schema or {}).items() if isinstance(spec, dict)}
     columns = ", ".join(f"{column} {types.get(str(column), '')}".strip() for column in frame.columns)
-    return f"- {name}: table {pipeline.table!r} ({rows}); columns: {columns}"
+    return f"- {name}: table {result_table(pipeline) or pipeline.table!r} ({rows}); columns: {columns}"
 
 
 def earlier_results(ops) -> str | None:
     """
-    The results of the SQL nodes on the dashboard, most recent first, which
+    The results of the SQL and metric nodes on the dashboard, most recent first, which
     a new query reads by table name when ``add_sql`` gets the node as its
     source. Their columns come from the results, not from the catalog of
     the source's tables.
     """
-    names = [n for n in reversed(_graph.nodes(ops, SQL_ID))][:NODES_SHOWN]
+    names = [n["name"] for n in reversed(ops.nodes()) if n["component"] in (SQL_ID, METRIC_ID)][:NODES_SHOWN]
     lines = [line for name in names if (line := _result_line(ops, name)) is not None]
     if not lines:
         return None

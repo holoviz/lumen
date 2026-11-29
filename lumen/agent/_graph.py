@@ -157,23 +157,18 @@ def reading(ops: DashboardOps, output: str) -> list[str]:
 def input_port(ops: DashboardOps, name: str) -> str | None:
     """
     The output a new SQL node reading node ``name`` connects to when that is
-    an earlier SQL node: its ``result``. None for a source node, a name that
-    is no node or a name the app provides a source under, which names that
-    source; ``OperationError`` for any other node.
+    an earlier SQL or metric node: its ``result``. None for a source node, a
+    name that is no node or a name the app provides a source under, which
+    names that source; ``OperationError`` for any other node.
     """
     if name not in nodes(ops) or name in bound_sources(ops.editor):
         return None
     component = component_of(ops, name)
-    if component == "Lumen/sql":
+    if component in ("Lumen/sql", METRIC_ID):
         return f"{name}.result"
     if component == "Lumen/source":
         return None
-    if component == METRIC_ID and (sql := node_sql(ops, name)):
-        raise OperationError(
-            f"{name!r} is a metric node, which a SQL node cannot read. To compute on its rows, query the source "
-            f"with the metric's own query as a CTE: WITH {name} AS ({sql}) SELECT ... FROM {name}"
-        )
-    raise OperationError(f"{name!r} is a {component} node; pass a source or an earlier SQL node.")
+    raise OperationError(f"{name!r} is a {component} node; pass a source or an earlier SQL or metric node.")
 
 
 # The output port that carries a Lumen pipeline, by component.
