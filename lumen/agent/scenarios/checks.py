@@ -19,7 +19,7 @@ import numbers
 import re
 
 from collections.abc import Callable, Iterable, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 import pandas as pd
@@ -93,6 +93,8 @@ class TurnState:
     tiles: dict[str, Tile] = field(default_factory=dict)
     grid: list[str] = field(default_factory=list)
     """The visible grid tiles in their order on the dashboard."""
+    top: list[str] = field(default_factory=list)
+    """The visible tiles of the top bar, one row, in their order."""
     port: Callable[[str], Any] = lambda port: None
     """The current value of an output port, ``node.port``, or None when it has none."""
     reference: Callable[[str], pd.DataFrame] | None = None
@@ -428,16 +430,22 @@ def shows_row(sql: str, *, where: str = "shown", workstream: str = "W4", id: str
     return Check(id, f"shows the row of {sql}", test, workstream)
 
 
-def shows_series(sql: str, *, where: str = "shown", scales: Sequence[float] = UNIT_SCALES,
+def shows_series(sql: str | tuple[str, ...], *, where: str = "shown", scales: Sequence[float] = UNIT_SCALES,
                  workstream: str = "W4", id: str = "numbers") -> Check:
-    """Some data node holds the keyed numbers of ``sql`` (keys first, value last), at one unit scale."""
+    """
+    Some data node holds the keyed numbers of ``sql`` (keys first, value
+    last), at one unit scale; with several queries, e.g. keyed by a code
+    and by its name, of any of them.
+    """
+    sqls = (sql,) if isinstance(sql, str) else sql
+
     def test(state):
-        expected = state.reference(sql)
+        expected = [state.reference(query) for query in sqls]
         names = _candidates(state, where)
-        if any(matches_series(state.data(n), expected, scales) for n in names):
+        if any(matches_series(state.data(n), frame, scales) for n in names for frame in expected):
             return None
-        return f"no {where} node matches {_preview(expected)}; saw {{{', '.join(f'{n}: {_preview(state.data(n))}' for n in names[:4])}}}"
-    return Check(id, f"numbers match {sql}", test, workstream)
+        return f"no {where} node matches {_preview(expected[0])}; saw {{{', '.join(f'{n}: {_preview(state.data(n))}' for n in names[:4])}}}"
+    return Check(id, f"numbers match {sqls[0]}", test, workstream)
 
 
 def _metric_nodes(state: TurnState, metric: str) -> list[str]:
@@ -829,14 +837,21 @@ def no_new_nodes(*, kinds: Sequence[str] | None = None, workstream: str = "W6", 
     return Check(id, f"no new {what}", test, workstream, guard=True)
 
 
-def edited_in_place(name: str | None = None, *, kind: str = "chart", workstream: str = "W2") -> Check:
+def edited_in_place(
+    name: str | None = None, *, kind: str = "chart", workstream: str = "W2", unless_met: Check | None = None,
+) -> Check:
     """
     The turn changed the existing node ``name`` (or an existing ``kind``
     node) and placed no new node of its kind, rather than removing and
-    re-creating it.
+    re-creating it. With ``unless_met``, a turn that placed and removed
+    nothing also passes when the dashboard met that check before it began:
+    there was nothing to edit.
     """
     def test(state):
         new = state.of_kind(kind, state.added)
+        if unless_met is not None and not state.added and not state.removed:
+            if unless_met.test(replace(state, graph=state.before, added=[], changed=[])) is None:
+                return None
         if name is not None:
             if name not in state.nodes:
                 return f"{name} was removed" + (f"; placed {new} instead" if new else "")
@@ -872,11 +887,12 @@ def _rows(state: TurnState) -> list[list[str]]:
 
 def same_row(*names: str, ordered: bool = True, guard: bool = False, workstream: str = "W3") -> Check:
     """
-    The tiles ``names`` are side by side in one grid row, in this order when
-    ``ordered``; a ``guard`` when the turn is asked to keep them so.
+    The tiles ``names`` are side by side in one grid row or in the top bar,
+    in this order when ``ordered``; a ``guard`` when the turn is asked to
+    keep them so.
     """
     def test(state):
-        rows = _rows(state)
+        rows = [*([state.top] if state.top else []), *_rows(state)]
         for row in rows:
             if all(n in row for n in names):
                 order = [row.index(n) for n in names]

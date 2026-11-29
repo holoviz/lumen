@@ -308,6 +308,7 @@ def test_recorded_sessions_hold_no_credentials_or_local_paths():
 
 async def test_save_session_writes_loadable_file(tmp_path):
     model = scripted(
+        [ToolCallPart("list_tables", {})],
         [ToolCallPart("add_sql", {"source": "data", "name": "total", "sql": "SELECT SUM(amount) AS total FROM sales"})],
         [TextPart("35")],
     )

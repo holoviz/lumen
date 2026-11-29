@@ -181,6 +181,7 @@ async def test_layout_agent_answers_pending_report_question_with_lumen_tools():
         turn_id = sess.ops.ask_in_report("What is paid revenue by region?")
         calls = iter([
             [ToolCallPart("run_pending", {"turn": turn_id})],
+            [ToolCallPart("list_tables", {})],
             [ToolCallPart("add_sql", {"source": "data", "name": "paid_by_region", "sql": BY_REGION})],
             [ToolCallPart("add_chart", {"data": "paid_by_region", "name": "paid_chart", "spec": BAR})],
             [TextPart("Paid revenue is highest in the east region.")],

@@ -178,7 +178,8 @@ def add_kpi(
 
     Args:
         data: Name of the SQL, metric, table or filter node holding the number (a node name, not a source table).
-        name: Descriptive snake_case node name; with one KPI per column, each is named <name>_<column>.
+        name: Descriptive snake_case node name; with one KPI per column, or a name of the node read,
+            each is named <name>_<column>.
         column: The numeric column to show; leave out for every numeric column of a one-row node, or to count rows.
         aggregate: How to reduce the column over the node's rows; leave out when the node has one row.
             For a median or a count of distinct values, aggregate in a SQL node and show its number.
@@ -241,6 +242,9 @@ def add_kpi(
     if label and len(picked) > 1:
         raise ModelRetry("label names one KPI; leave it out for one KPI per column, or pass column.")
     names = [name] if len(picked) == 1 else [f"{name}_{col}" for col in picked]
+    if names == [data]:
+        # The KPI was given the name of the node it reads, e.g. both named after the dashboard's KPIs.
+        names = [f"{name}_{'count' if picked == [COUNT_COLUMN] else picked[0]}"]
     component = _graph.component_of(ops, data)
     if aggregate:
         helpers = [*([f"{name}_per_key"] if keys else []), f"{name}_agg", f"{name}_value"]

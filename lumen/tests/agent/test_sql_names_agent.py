@@ -93,9 +93,9 @@ def test_looked_at_reads_the_instructions_and_the_dashboard_state(session, requi
     assert looked_at(ctx, session.source) == {"orders"}
 
 
-def test_looked_at_is_off_by_default(session):
+def test_looked_at_is_on_by_default(session):
     ctx = SimpleNamespace(deps=session.deps, messages=listed(("list_tables", "orders")))
-    assert looked_at(ctx, session.source) is None
+    assert looked_at(ctx, session.source) == {"orders"}
 
 
 async def test_run_sql_refuses_a_table_not_looked_at(session, require_looking):

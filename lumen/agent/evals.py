@@ -26,12 +26,10 @@ from ..ai.evals.harness import (
 )
 from ..ai.tool_trace import ToolCall
 from ..flowdash import METRIC_ID, SQL_ID, VIEW_ID
-from ..flowdash.metrics import table_sql
-from ..pipeline import Pipeline
 from ..sources.duckdb import DuckDBSource
-from ..transforms.sql import MetricAggregate
 from ..util import as_pandas
 from . import _graph
+from ._graph import node_sql
 from .assistant import (
     MODEL_SETTINGS, OTHER_MODEL_SETTINGS, create_agent, model_settings_for,
 )
@@ -160,28 +158,6 @@ def answer_nodes(ops: Any, names: Iterable[str]) -> tuple[str | None, list[str]]
     if views:
         return _graph.upstream(ops, views[-1]), charts
     return None, charts
-
-
-def node_sql(ops: Any, name: str) -> str | None:
-    """
-    The SQL of a SQL node, or the query a metric node compiles to: over its
-    table by name for a structured metric, as a SQL node would write it.
-    """
-    config = _graph.config_of(ops, name)
-    if "sql" in config:
-        return config["sql"]
-    try:
-        pipeline = _graph.output(ops, name, "pipeline")
-    except Exception:
-        return None
-    if not isinstance(pipeline, Pipeline):
-        return None
-    structured = any(isinstance(t, MetricAggregate) for t in pipeline.sql_transforms)
-    dialect = None if pipeline.source.dialect == "any" else pipeline.source.dialect
-    sql = table_sql(pipeline.table, dialect) if structured else pipeline.source.get_sql_expr(pipeline.table)
-    for transform in pipeline.sql_transforms:
-        sql = transform.apply(sql)
-    return sql
 
 
 def reads(ops: Any, node: str | None, answers: list[str | None]) -> list[int]:

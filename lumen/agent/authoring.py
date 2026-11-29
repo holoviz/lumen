@@ -416,7 +416,7 @@ async def add_metric(
         name: Descriptive snake_case node name; a metric node of this name is changed instead.
         measures: Measures to compute; a SQL metric has none.
         dimensions: Dimensions to group by.
-        grain: Time grain of the time dimensions picked, e.g. year.
+        grain: Time grain of the time dimensions picked, e.g. year; left out when none is picked.
         parameters: Parameter values, and column dimensions to filter by with a value or a list.
         order_by: Columns to sort by; a leading - sorts descending.
         limit: Rows at most, e.g. 10 for a top 10.
@@ -427,15 +427,35 @@ async def add_metric(
         return "Refused: this app defines no metrics, so there is none to place. Compute the number with add_sql."
     if metric not in metrics:
         raise ModelRetry(f"No metric {metric!r}. The metrics are: {', '.join(metrics)}; compute anything else with add_sql.")
+    known = metrics[metric]
+    if known.form != "sql":
+        for key, value in (parameters or {}).items():
+            dimension = known.dimensions.get(key) if key not in known.parameters else None
+            if dimension is not None and dimension.time and isinstance(value, (list, tuple)):
+                raise ModelRetry(
+                    f"Filter {key!r} of metric {metric!r} is a time dimension: a list keeps only the rows at exactly "
+                    "those times, not the period between them. For a period, e.g. June to August, compute the "
+                    "number with add_sql."
+                )
+    ungrained = ""
+    if known.form == "sql" and (picked := [key for key, value in
+                                           (("measures", measures), ("dimensions", dimensions), ("grain", grain)) if value]):
+        # Its query returns its own columns, e.g. one row per group already.
+        ungrained = (f"\n\nLeft out {' and '.join(picked)}: metric {metric!r} is a SQL query, so it returns the "
+                     "columns of its query and takes only parameters.")
+        measures = dimensions = grain = None
+    if grain and known.form != "sql" and dimensions and all(
+            d in known.dimensions and not known.dimensions[d].time for d in dimensions):
+        # E.g. a year dimension holding integers: it groups by year already, and the grain has nothing to apply to.
+        ungrained = (f"\n\nLeft out grain {grain!r}: none of {', '.join(map(repr, dimensions))} is a time dimension, "
+                     "so the rows are grouped by their values.")
+        grain = None
     config = {"metric": metric, "measures": measures or [], "dimensions": dimensions or [], "grain": grain or "",
               "order_by": order_by or [], "limit": limit}
     try:
         query = metric_query(config, parameters)
         prepare(metrics[metric], query)
     except MetricError as exc:
-        if metrics[metric].form == "sql" and exc.field in ("measures", "dimensions", "grain"):
-            raise ModelRetry(f"{exc} Place it with only its metric, name and parameters: its query already "
-                             "returns its columns, e.g. one per group.") from exc
         raise ModelRetry(str(exc)) from exc
     existing = name in _graph.nodes(ops)
     if existing and _graph.component_of(ops, name) != METRIC_ID:
@@ -472,7 +492,7 @@ async def add_metric(
         capped = f" (capped at {ceiling} rows)" if len(frame) >= ceiling else ""
     verb = "Changed" if existing else "Placed"
     return (f"{verb} metric node {target!r}{capped}: {format_exploration_result(frame)}\n\nData checks:\n{lint(frame)}"
-            + _notes(answer_notes(frame)))
+            + _notes(answer_notes(frame)) + ungrained)
 
 
 async def add_analysis(

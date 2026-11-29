@@ -28,6 +28,7 @@ from lumen.agent.edits import (
     add_dashboard_state, changed_layers, dashboard_state, fenced_state,
     merge_chart, merge_chart_layers, merge_patch, name_notes, similar,
 )
+from lumen.agent.history import SUPERSEDED
 from lumen.flowdash import VIEW_ID
 from lumen.sources.duckdb import DuckDBSource
 
@@ -131,6 +132,7 @@ async def test_state_costs_less_than_listing_the_nodes(ctx, session):
 
 async def test_each_user_turn_comes_with_the_state_and_keeps_the_cached_prefix():
     model, requests = script(
+        [ToolCallPart("list_tables", {}, tool_call_id="a0")],
         [ToolCallPart("add_sql", {"source": "data", "name": "monthly_quakes", "sql": MONTHLY}, tool_call_id="a1")],
         [TextPart("Done.")],
         [TextPart("Still done.")],
@@ -146,16 +148,17 @@ async def test_each_user_turn_comes_with_the_state_and_keeps_the_cached_prefix()
         return [part.content for m in messages if isinstance(m, ModelRequest) for part in m.parts
                 if isinstance(part, UserPromptPart) and part.content.startswith(STATE_HEADER)]
 
-    first, tool_turn, second = requests
+    first, _, tool_turn, second = requests
     (prompt_parts,) = [m.parts for m in first if isinstance(m, ModelRequest)]
     assert [type(p) for p in prompt_parts] == [UserPromptPart, UserPromptPart]
     assert prompt_parts[0].content == "Quakes per month" and STATE_FENCE.match(prompt_parts[1].content)
     assert "monthly_quakes" not in prompt_parts[1].content
     # A tool result gets no state; the next turn does, and the earlier turn's block becomes a stub,
-    # so the history up to it keeps the cached prefix.
+    # so the history up to it keeps the cached prefix but for the listing the placed node superseded.
     assert states(tool_turn) == states(first)
     assert second[0].parts[0] == tool_turn[0].parts[0] and second[0].parts[1].content == STATE_STUB
-    assert second[1:len(tool_turn)] == tool_turn[1:]
+    assert second[1] == tool_turn[1] and second[2].parts[0].content == SUPERSEDED
+    assert second[3:len(tool_turn)] == tool_turn[3:]
     assert len(states(second)) == 1 and "- monthly_quakes (SQL" in states(second)[0]
     assert STATE_FENCE.match(states(second)[0])["nonce"] != STATE_FENCE.match(states(first)[0])["nonce"]
 
@@ -642,6 +645,7 @@ def test_tools_that_change_the_graph_run_alone_and_lookups_in_parallel():
 
 async def test_parallel_add_calls_in_one_response_place_every_node():
     model, requests = script(
+        [ToolCallPart("list_tables", {}, tool_call_id="l")],
         [ToolCallPart("add_sql", {"source": "data", "name": f"quakes_{i}", "sql": MONTHLY}, tool_call_id=f"s{i}")
          for i in range(4)]
         + [ToolCallPart("add_chart", {"data": "quakes_0", "name": "quakes_0_chart", "spec": BAR}, tool_call_id="c0")],

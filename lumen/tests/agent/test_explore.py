@@ -156,8 +156,8 @@ async def test_explore_cannot_change_a_node_that_replaced_its_own_mid_run():
             sessions[0].add_sql("mine", "SELECT amount FROM sales")
 
     session, requests = explore_session(
-        [ToolCallPart("add_sql", {"source": "data", "name": "mine", "sql": "SELECT category FROM sales"}, tool_call_id="a1")],
         [ToolCallPart("list_tables", {}, tool_call_id="l1")],
+        [ToolCallPart("add_sql", {"source": "data", "name": "mine", "sql": "SELECT category FROM sales"}, tool_call_id="a1")],
         [ToolCallPart("set_config", {"name": "mine", "config": {"sql": "SELECT 99 AS z FROM sales"}}, tool_call_id="s1")],
         [TextPart("Refused.")],
         before=replace_mine,

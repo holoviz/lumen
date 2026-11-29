@@ -202,13 +202,22 @@ def test_add_kpi_on_table_and_metric_nodes():
     assert "through 'total_kpi'" not in total and "Capacity mw = 8.50 MW." in total
 
 
+def test_add_kpi_named_like_the_node_it_reads_is_named_after_its_column(ctx, session):
+    session.add_sql("quake_kpis", "SELECT COUNT(*) AS total, SUM(t_cap) AS capacity FROM turbines")
+    result = add_kpi(ctx, "quake_kpis", "quake_kpis", column="total", label="Total")
+    assert "'quake_kpis_total': Total = 5." in result
+    assert instance(session.ops, "quake_kpis_total").value == 5
+    counted = add_kpi(ctx, "quake_kpis", "quake_kpis", aggregate="count")
+    assert "'quake_kpis_count'" in counted
+
+
 @pytest.mark.parametrize(("kwargs", "message"), [
     ({"data": "rows", "column": "t_state", "aggregate": "sum"}, "'t_state' holds string values; a KPI shows a number"),
     ({"data": "rows", "column": "t_cap"}, "'rows' has more than one row; pass aggregate"),
     ({"data": "rows", "column": "missing", "aggregate": "sum"}, "'rows' has no column 'missing'"),
     ({"data": "rows", "aggregate": "sum"}, "Name the column to sum"),
     ({"data": "turbines", "column": "t_cap", "aggregate": "sum"}, "'turbines' is a source table"),
-    ({"data": "rows", "name": "rows", "column": "t_cap", "aggregate": "sum"}, "'rows' is taken"),
+    ({"data": "rows", "name": "two", "column": "t_cap", "aggregate": "sum"}, "'two' is taken"),
     ({"data": "two", "label": "Both"}, "label names one KPI"),
 ])
 def test_add_kpi_refusals(ctx, session, kwargs, message):
@@ -845,6 +854,7 @@ async def test_playtest_kpis_requested_by_name_show_in_the_top_bar():
     sql = ("SELECT COUNT(*) AS total_turbines, SUM(t_cap) / 1000.0 AS capacity_mw, AVG(t_hh) AS avg_hub_height "
            "FROM turbines")
     session, _ = _layout_session(
+        ("list_tables", {}),
         ("add_sql", {"source": "data", "name": "headline", "sql": sql}),
         ("add_kpi", {"data": "headline", "name": "kpi"}),
         "Added three KPI cards in the top bar.",
@@ -865,6 +875,7 @@ async def test_playtest_project_capacity_once_per_project():
     # Playtest A s6 and B s5: SUM(p_cap) over turbine rows counted each project once per turbine; told
     # that p_cap is a project's capacity, the model takes one value per project.
     session, _ = _layout_session(
+        ("list_tables", {}),
         ("add_sql", {"source": "data", "name": "turbine_rows", "sql": "SELECT * FROM projects"}),
         ("add_kpi", {"data": "turbine_rows", "name": "capacity", "column": "p_cap", "aggregate": "sum", "unit": "MW",
                      "distinct_by": "p_name"}),
@@ -877,12 +888,13 @@ async def test_playtest_project_capacity_once_per_project():
     import duckdb
 
     expected = duckdb.sql(f"SELECT SUM(c) FROM (SELECT MAX(p_cap) AS c FROM ({PROJECTS}) GROUP BY p_name)").fetchall()[0][0]
-    assert f"Total p cap = {expected:,.0f} MW." in turn.tool_results["call-2"]
+    assert f"Total p cap = {expected:,.0f} MW." in turn.tool_results["call-3"]
 
 
 async def test_playtest_local_filter_for_one_chart():
     # Playtest A s5 and s7: "add a filter for island" and "a dropdown so I can pick the year" were impossible.
     session, _ = _layout_session(
+        ("list_tables", {}),
         ("add_sql", {"source": "data", "name": "penguin_rows", "sql": "SELECT * FROM penguins"}),
         ("add_chart", {"data": "penguin_rows", "name": "mass_by_species", "spec": {
             "mark": "bar", "encoding": {"x": {"field": "species", "type": "nominal"},
@@ -897,13 +909,14 @@ async def test_playtest_local_filter_for_one_chart():
         island = session.ops.node_config("island")
     finally:
         session.close()
-    assert "Reading 'island_filter' now: 'mass_by_species'. Unfiltered: 'penguin_table'." in turn.tool_results["call-4"]
+    assert "Reading 'island_filter' now: 'mass_by_species'. Unfiltered: 'penguin_table'." in turn.tool_results["call-5"]
     assert island["default_options"] == ["Biscoe", "Dream", "Torgersen"]
 
 
 async def test_playtest_metric_is_refused_without_metrics():
     # Playtest C s1 t2 and s3 t3: add_metric was called with invented metrics in an app that has none.
     session, _ = _layout_session(
+        ("list_tables", {}),
         ("add_metric", {"metric": "Turbines", "name": "turbines"}),
         ("add_sql", {"source": "data", "name": "turbine_count", "sql": "SELECT COUNT(*) AS turbines FROM turbines"}),
         ("add_kpi", {"data": "turbine_count", "name": "turbines_kpi", "label": "Turbines"}),
@@ -913,13 +926,14 @@ async def test_playtest_metric_is_refused_without_metrics():
         turn = await session.ask("Show the number of turbines")
     finally:
         session.close()
-    assert turn.tool_results["call-1"].startswith("Refused: this app defines no metrics")
-    assert "Turbines = 5." in turn.tool_results["call-3"]
+    assert turn.tool_results["call-2"].startswith("Refused: this app defines no metrics")
+    assert "Turbines = 5." in turn.tool_results["call-4"]
 
 
 async def test_playtest_number_formatter_retry_is_meaningful():
     # Playtest B s7: 'number' was refused and the retry, plaintext with thousandSeparator, did nothing.
     session, requests = _layout_session(
+        ("list_tables", {}),
         ("add_sql", {"source": "data", "name": "rows", "sql": "SELECT p_name, t_cap FROM turbines"}),
         ("add_table", {"data": "rows", "name": "table", "spec": {
             "formatters": {"t_cap": {"type": "plaintext", "thousandSeparator": True}}}}),
@@ -931,7 +945,7 @@ async def test_playtest_number_formatter_retry_is_meaningful():
         spec = session.ops.node_config("table")["spec"]
     finally:
         session.close()
-    assert retried(requests[2].parts[0], '{"type": "number", "decimals": 1}')
+    assert retried(requests[3].parts[0], '{"type": "number", "decimals": 1}')
     assert spec == {"formatters": {"t_cap": {"type": "number", "decimals": 0}}}
 
 

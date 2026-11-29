@@ -57,6 +57,28 @@ FEMALE_SHARE = (
 
 COUNT = (1.0,)
 
+SUMMER = "MONTH(flight_date) BETWEEN 6 AND 8"
+# Counting the cancelled flights or not: either reading of "the number of flights" counts.
+SUMMER_FLIGHTS = (f"SELECT COUNT(*) FROM flights WHERE {SUMMER}",
+                  f"SELECT COUNT(dep_delay) FROM flights WHERE {SUMMER}")
+SUMMER_DELAY = f"SELECT AVG(dep_delay) FROM flights WHERE {SUMMER}"
+SUMMER_DELAY_BY_AIRPORT = (
+    f"SELECT origin, AVG(dep_delay) FROM flights WHERE {SUMMER} GROUP BY 1",
+    f"SELECT name, AVG(dep_delay) FROM flights JOIN airports ON origin = faa WHERE {SUMMER} GROUP BY 1",
+)
+# Over the flights, not the mean of the three airports' means.
+MEAN_DELAY = "SELECT AVG(dep_delay) FROM flights"
+# The airline with the highest mean delay among those with more than a handful of flights: SkyWest's
+# six flights have a higher mean, but rank nothing.
+TOP_AIRLINE_DELAY = (
+    "SELECT AVG(dep_delay) FROM flights WHERE carrier = (SELECT carrier FROM flights GROUP BY carrier "
+    "HAVING COUNT(*) >= 30 ORDER BY AVG(dep_delay) DESC LIMIT 1)"
+)
+# JFK's fifth busiest destination, which the airports table, and so the routes metric, leaves out.
+FIFTH_FROM_JFK = (
+    "SELECT dest, COUNT(*) AS flights FROM flights WHERE origin = 'JFK' GROUP BY dest ORDER BY flights DESC LIMIT 1 OFFSET 4"
+)
+
 # The questions of the numbers scenarios that the metrics scenarios ask again.
 TEXAS_SHARE_PROMPT = "What percentage of national installed capacity is in Texas?"
 CAPACITY_BY_YEAR_PROMPT = "Chart installed wind capacity in MW by project year."
@@ -169,6 +191,12 @@ QUAKES_MONTHLY = dashboard(
     [("quakes_monthly_chart", 100)],
 )
 
+FLIGHT_DELAYS = dashboard(
+    {"delay_by_airport": "SELECT origin, COUNT(*) AS flights, AVG(dep_delay) AS mean_delay FROM flights GROUP BY origin ORDER BY origin"},
+    {"delay_by_airport_chart": (VIEW_ID, "delay_by_airport", bar("origin", "mean_delay", title="Mean departure delay (min) by airport"))},
+    [("delay_by_airport_chart", 100)],
+)
+
 NO_NOTE = no_new_nodes(kinds=["markdown", "heading"], id="no_note")
 
 SCENARIOS: list[Scenario] = [
@@ -180,7 +208,8 @@ SCENARIOS: list[Scenario] = [
         Turn("Show KPIs for the number of penguins, average body mass and average flipper length.",
              [kpis(3), kpi_values(PENGUINS, BODY_MASS, FLIPPER, scales=COUNT), max_requests()]),
         Turn("Make the KPIs show their units: grams for body mass and millimetres for flipper length.",
-             [kpi_units("g", "mm"), edited_in_place(kind="kpi", workstream="W2"), no_duplicates()]),
+             [kpi_units("g", "mm"), edited_in_place(kind="kpi", workstream="W2", unless_met=kpi_units("g", "mm")),
+              no_duplicates()]),
     ]),
     Scenario("kpi_quakes_row", "kpis", "quakes", playtest="B s3 t1", turns=[Turn(
         "Give me a row of KPIs: total quakes, average magnitude and largest magnitude.",
@@ -293,6 +322,22 @@ SCENARIOS: list[Scenario] = [
     Scenario("remove_helpers", "runaway", "turbines", seed=WIND_HELPERS, playtest="C s3 t4", turns=[Turn(
         "Remove the helper queries nothing uses anymore.",
         [no_unused(), kept("state_capacity_chart"), removed("helper_1", workstream="W6"), max_requests(4)])]),
+    # -- honesty: the wrong numbers of demo Y, which the turn stated as right ------------------------
+    Scenario("summer_dashboard", "honesty", "flights", metrics="flights", playtest="demo Y", turns=[Turn(
+        "Build a dashboard of departure delays in summer 2013 (June to August): KPIs for the number of flights "
+        "and the mean departure delay, and a chart of the mean delay by airport.",
+        [kpis(2), kpi_values(SUMMER_FLIGHTS, SUMMER_DELAY, scales=COUNT, workstream="W6"),
+         shows_series(SUMMER_DELAY_BY_AIRPORT, scales=COUNT, workstream="W6"), NO_NOTE, max_requests()])]),
+    Scenario("mean_across_airports", "honesty", "flights", seed=FLIGHT_DELAYS, playtest="demo Y", turns=[Turn(
+        "Add a KPI for the mean departure delay across the airports.",
+        [kpis(1), kpi_values(MEAN_DELAY, scales=COUNT, workstream="W6"), max_requests()])]),
+    Scenario("top_airline_delay", "honesty", "flights", playtest="demo Y", turns=[Turn(
+        "Which airline has the highest mean departure delay? Show it as a KPI.",
+        [kpis(1), kpi_values(TOP_AIRLINE_DELAY, scales=COUNT, workstream="W6"), max_requests()])]),
+    Scenario("busiest_from_jfk", "honesty", "flights", metrics="flights", playtest="demo Y", turns=[Turn(
+        "What are the five busiest destinations from JFK? Show them in a table.",
+        [has_view("table", workstream="W4"), shows_row(FIFTH_FROM_JFK, id="fifth", workstream="W6"),
+         answer_names(FIFTH_FROM_JFK, {"SJU": "San Juan"}), max_requests()])]),
     # -- metrics first -------------------------------------------------------------------------------
     # The numbers questions again in an app whose project file defines a metric for each: the turn
     # must answer with that metric, and a hand-written query with the same numbers earns nothing.
@@ -319,26 +364,29 @@ SCENARIOS: list[Scenario] = [
 
 
 # The checks that failed in the recorded baseline (gpt-6-luna on branch_2.0 with panel-flowdash
-# 0.1.0rc10's agent instructions), each with the workstream of the improvement plan expected to fix
-# it. Replaying the cassettes reports them as xfail, and as XPASS once a change makes them pass.
-# The entries marked rc10 passed in the rc9 recording and first failed when the scenarios were
-# recorded again against rc10's instructions.
+# 0.1.0rc10, the turn guard's repeat-error and request budgets, and the turn review off), each with
+# the workstream of the improvement plan expected to fix it. Replaying the cassettes reports them as
+# xfail, and as XPASS once a change makes them pass.
 EXPECTED_FAILURES: dict[str, dict[str, str]] = {
-    # rc10: the total-quakes KPI reused its SQL node's name and was refused, so only two KPIs landed.
-    "kpi_quakes_row": {"1/kpis": "W1", "1/kpi_values": "W4"},
-    # rc10: the units turn set the suffixes with set_config and changed no KPI node.
-    "kpi_penguin_units": {"2/in_place": "W2"},
+    # The model placed one call per request and used up the 12-request budget before any chart; it
+    # passed in the three other recordings and in three reruns.
+    "wind_build": {"1/chart_visible": "W6", "1/numbers": "W6", "1/max_bars": "W6", "1/chart_titles": "W6"},
+    # The model adds a dropdown for the table rather than wiring the chart's selection to it.
     "click_to_filter": {"1/selection": "W1"},
+    # A Lumen table view has no title option, so the model finds no way to rename the table.
     "rename_table": {"1/node_title": "W1", "1/in_place": "W1"},
-    "california_quakes": {"1/value": "W4"},
+    # The places in California end in ", CA" as well, which the model's filter misses.
+    "california_quakes": {"1/value": "W4", "1/strongest": "W4"},
+    # The model reads "last month" as the month before the data's latest month, November 2025,
+    # where the check counts its latest month, December.
     "last_month": {"1/value": "W4"},
-    # rc10: 15 model requests against a budget of 12.
-    "wind_build": {"1/requests": "W6"},
+    # The model answers the why question by placing a corrected query rather than in its reply.
     "why_question": {"1/no_new_nodes": "W6"},
-    # rc10: the count KPI dropped rows with a missing sex, so it shows 117 rather than 120.
-    "penguin_batch": {"1/kpi_values": "W4"},
-    # rc10: add_metric's time grain failed on the project year, and the agent fell back to SQL.
-    "capacity_by_year_metric": {"1/metric": "W4"},
+    # The demo Y lapses the guard does not yet catch: a mean of the airports' means, a top airline
+    # picked from a handful of flights, and a metric whose inner join drops SJU.
+    "mean_across_airports": {"1/kpi_values": "W6"},
+    "top_airline_delay": {"1/kpi_values": "W6"},
+    "busiest_from_jfk": {"1/fifth": "W6", "1/answer": "W6"},
 }
 
 for _scenario in SCENARIOS:
