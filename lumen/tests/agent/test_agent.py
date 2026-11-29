@@ -195,7 +195,10 @@ async def test_instructions_and_tools_stay_the_same_across_a_conversation():
 
     def respond(messages, info):
         seen.append((info.instructions, sorted(tool.name for tool in info.function_tools)))
-        if sum(isinstance(m, ModelResponse) for m in messages) == 0:
+        responses = sum(isinstance(m, ModelResponse) for m in messages)
+        if responses == 0:
+            return ModelResponse(parts=[ToolCallPart("list_tables", {})])
+        if responses == 1:
             return ModelResponse(parts=[ToolCallPart("add_sql", {"source": "data", "name": "paid_by_region", "sql": BY_REGION})])
         return ModelResponse(parts=[TextPart("Done.")])
 
@@ -206,7 +209,7 @@ async def test_instructions_and_tools_stay_the_same_across_a_conversation():
     finally:
         session.close()
 
-    assert len(seen) == 3 and len({instructions for instructions, _ in seen}) == 1
+    assert len(seen) == 4 and len({instructions for instructions, _ in seen}) == 1
     assert len({tuple(tools) for _, tools in seen}) == 1
     assert INSTRUCTIONS.strip() in seen[0][0]
     tools = seen[0][1]

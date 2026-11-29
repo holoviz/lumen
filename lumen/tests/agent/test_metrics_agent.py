@@ -114,6 +114,16 @@ async def test_add_metric_places_a_metric_node(ctx, session):
         "mark": "bar", "encoding": {"x": {"field": "state"}, "y": {"field": "capacity_mw"}}}).startswith("Placed chart")
 
 
+async def test_add_metric_leaves_out_a_grain_when_no_dimension_picked_is_a_time_one(ctx, session):
+    result = await add_metric(ctx, "capacity", "capacity_by_year", ["capacity_mw"], ["year"], grain="year",
+                              order_by=["year"])
+    assert result.startswith("Placed metric node 'capacity_by_year'")
+    assert "Left out grain 'year'" in result
+    assert _graph.config_of(session.ops, "capacity_by_year")["grain"] == ""
+    assert _graph.output(session.ops, "capacity_by_year", "data").values.tolist() == [
+        [1999, 3.0], [2001, 1.5], [2010, 2.0], [2015, 1.0]]
+
+
 async def test_add_metric_takes_sql_metric_parameters(ctx, session):
     await add_metric(ctx, "top_projects", "top", parameters={"n": 1})
     assert _graph.output(session.ops, "top", "data").values.tolist() == [["Roscoe", 3500]]

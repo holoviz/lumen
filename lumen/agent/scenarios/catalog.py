@@ -208,7 +208,8 @@ SCENARIOS: list[Scenario] = [
         Turn("Show KPIs for the number of penguins, average body mass and average flipper length.",
              [kpis(3), kpi_values(PENGUINS, BODY_MASS, FLIPPER, scales=COUNT), max_requests()]),
         Turn("Make the KPIs show their units: grams for body mass and millimetres for flipper length.",
-             [kpi_units("g", "mm"), edited_in_place(kind="kpi", workstream="W2"), no_duplicates()]),
+             [kpi_units("g", "mm"), edited_in_place(kind="kpi", workstream="W2", unless_met=kpi_units("g", "mm")),
+              no_duplicates()]),
     ]),
     Scenario("kpi_quakes_row", "kpis", "quakes", playtest="B s3 t1", turns=[Turn(
         "Give me a row of KPIs: total quakes, average magnitude and largest magnitude.",

@@ -19,7 +19,7 @@ import numbers
 import re
 
 from collections.abc import Callable, Iterable, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 import pandas as pd
@@ -835,14 +835,21 @@ def no_new_nodes(*, kinds: Sequence[str] | None = None, workstream: str = "W6", 
     return Check(id, f"no new {what}", test, workstream, guard=True)
 
 
-def edited_in_place(name: str | None = None, *, kind: str = "chart", workstream: str = "W2") -> Check:
+def edited_in_place(
+    name: str | None = None, *, kind: str = "chart", workstream: str = "W2", unless_met: Check | None = None,
+) -> Check:
     """
     The turn changed the existing node ``name`` (or an existing ``kind``
     node) and placed no new node of its kind, rather than removing and
-    re-creating it.
+    re-creating it. With ``unless_met``, a turn that placed and removed
+    nothing also passes when the dashboard met that check before it began:
+    there was nothing to edit.
     """
     def test(state):
         new = state.of_kind(kind, state.added)
+        if unless_met is not None and not state.added and not state.removed:
+            if unless_met.test(replace(state, graph=state.before, added=[], changed=[])) is None:
+                return None
         if name is not None:
             if name not in state.nodes:
                 return f"{name} was removed" + (f"; placed {new} instead" if new else "")

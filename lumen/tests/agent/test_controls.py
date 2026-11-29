@@ -202,13 +202,22 @@ def test_add_kpi_on_table_and_metric_nodes():
     assert "through 'total_kpi'" not in total and "Capacity mw = 8.50 MW." in total
 
 
+def test_add_kpi_named_like_the_node_it_reads_is_named_after_its_column(ctx, session):
+    session.add_sql("quake_kpis", "SELECT COUNT(*) AS total, SUM(t_cap) AS capacity FROM turbines")
+    result = add_kpi(ctx, "quake_kpis", "quake_kpis", column="total", label="Total")
+    assert "'quake_kpis_total': Total = 5." in result
+    assert instance(session.ops, "quake_kpis_total").value == 5
+    counted = add_kpi(ctx, "quake_kpis", "quake_kpis", aggregate="count")
+    assert "'quake_kpis_count'" in counted
+
+
 @pytest.mark.parametrize(("kwargs", "message"), [
     ({"data": "rows", "column": "t_state", "aggregate": "sum"}, "'t_state' holds string values; a KPI shows a number"),
     ({"data": "rows", "column": "t_cap"}, "'rows' has more than one row; pass aggregate"),
     ({"data": "rows", "column": "missing", "aggregate": "sum"}, "'rows' has no column 'missing'"),
     ({"data": "rows", "aggregate": "sum"}, "Name the column to sum"),
     ({"data": "turbines", "column": "t_cap", "aggregate": "sum"}, "'turbines' is a source table"),
-    ({"data": "rows", "name": "rows", "column": "t_cap", "aggregate": "sum"}, "'rows' is taken"),
+    ({"data": "rows", "name": "two", "column": "t_cap", "aggregate": "sum"}, "'two' is taken"),
     ({"data": "two", "label": "Both"}, "label names one KPI"),
 ])
 def test_add_kpi_refusals(ctx, session, kwargs, message):

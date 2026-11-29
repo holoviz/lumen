@@ -28,7 +28,7 @@ from lumen.agent.scenarios.catalog import (
 from lumen.agent.scenarios.checks import (
     PERCENT_SCALES, Tile, TurnState, adhoc_label, answer_names, before_views,
     chart_mark, charts_titled, color, declines, edited_in_place, filter_on,
-    holds_value, kpi_values, kpis, matches_series, max_requests,
+    holds_value, kpi_units, kpi_values, kpis, matches_series, max_requests,
     no_hidden_leftovers, same_height, same_row, shows_row, shows_series,
     shows_value, uses_metric, width,
 )
@@ -383,6 +383,23 @@ async def test_remove_and_recreate_is_not_an_edit_in_place():
         passed, detail = edited_in_place("state_capacity_chart").run(recreated)
         assert not passed and "state_capacity_line" in detail
         assert recreated.removed == ["state_capacity_chart"]
+
+
+def test_an_edit_of_what_already_met_the_request_counts_as_in_place():
+    def kpi(suffix):
+        return {"component": "Widgets/KPI", "config": {"label": "Mass", "suffix": suffix}}
+
+    units = kpi_units("g")
+    check = edited_in_place(kind="kpi", unless_met=units)
+    tiles = {"mass": Tile("top", True)}
+    met = TurnState(prompt="x", graph={"nodes": {"mass": kpi(" g")}}, before={"nodes": {"mass": kpi(" g")}}, tiles=tiles)
+    assert check.run(met) == (True, "")
+    assert not edited_in_place(kind="kpi").run(met)[0]
+    unmet = TurnState(prompt="x", graph={"nodes": {"mass": kpi("")}}, before={"nodes": {"mass": kpi("")}}, tiles=tiles)
+    assert not check.run(unmet)[0]
+    recreated = TurnState(prompt="x", graph={"nodes": {"mass_2": kpi(" g")}}, before={"nodes": {"mass": kpi(" g")}},
+                          added=["mass_2"], tiles={"mass_2": Tile("top", True)})
+    assert not check.run(recreated)[0]
 
 
 async def test_filter_check_reads_the_global_filter_bar():

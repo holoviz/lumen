@@ -416,7 +416,7 @@ async def add_metric(
         name: Descriptive snake_case node name; a metric node of this name is changed instead.
         measures: Measures to compute; a SQL metric has none.
         dimensions: Dimensions to group by.
-        grain: Time grain of the time dimensions picked, e.g. year.
+        grain: Time grain of the time dimensions picked, e.g. year; left out when none is picked.
         parameters: Parameter values, and column dimensions to filter by with a value or a list.
         order_by: Columns to sort by; a leading - sorts descending.
         limit: Rows at most, e.g. 10 for a top 10.
@@ -427,6 +427,14 @@ async def add_metric(
         return "Refused: this app defines no metrics, so there is none to place. Compute the number with add_sql."
     if metric not in metrics:
         raise ModelRetry(f"No metric {metric!r}. The metrics are: {', '.join(metrics)}; compute anything else with add_sql.")
+    known = metrics[metric]
+    ungrained = ""
+    if grain and known.form != "sql" and dimensions and all(
+            d in known.dimensions and not known.dimensions[d].time for d in dimensions):
+        # E.g. a year dimension holding integers: it groups by year already, and the grain has nothing to apply to.
+        ungrained = (f"\n\nLeft out grain {grain!r}: none of {', '.join(map(repr, dimensions))} is a time dimension, "
+                     "so the rows are grouped by their values.")
+        grain = None
     config = {"metric": metric, "measures": measures or [], "dimensions": dimensions or [], "grain": grain or "",
               "order_by": order_by or [], "limit": limit}
     try:
@@ -472,7 +480,7 @@ async def add_metric(
         capped = f" (capped at {ceiling} rows)" if len(frame) >= ceiling else ""
     verb = "Changed" if existing else "Placed"
     return (f"{verb} metric node {target!r}{capped}: {format_exploration_result(frame)}\n\nData checks:\n{lint(frame)}"
-            + _notes(answer_notes(frame)))
+            + _notes(answer_notes(frame)) + ungrained)
 
 
 async def add_analysis(

@@ -159,7 +159,7 @@ class TurnGuard(AbstractCapability[FlowDashDeps]):
       successful edit is refused without running;
     - once a run has made ``REQUEST_BUDGET - 1`` model requests, its last
       request is sent with ``tool_choice="none"`` and told to answer,
-      naming what it did not get done.
+      naming what it did not get done; a tool it calls anyway is refused.
     """
 
     def __init__(self, budget: int | None = None, same_errors: int | None = None):
@@ -195,6 +195,9 @@ class TurnGuard(AbstractCapability[FlowDashDeps]):
         return budget
 
     async def wrap_tool_execute(self, ctx, *, call, tool_def, args, handler):
+        if ctx.usage.requests >= self.budget:
+            # A model that called a tool on the last request despite its tool_choice.
+            raise ModelRetry(OUT_OF_REQUESTS)
         run = self._run(ctx)
         called = args if isinstance(args, dict) else {}
         same_call = (tool_def.name, _key(called))
