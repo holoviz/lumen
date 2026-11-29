@@ -191,6 +191,11 @@ def test_the_section_opens_the_page_its_path_names(project):
 # Tables
 
 
+def _deletes(catalog):
+    """Whether the open table's drawer menu offers to delete its upload."""
+    return catalog._drawer_menu.visible and any(item["action"] == "delete" for item in catalog._drawer_menu.items)
+
+
 def _switches(view):
     return [c for row in view._table._rows for c in row.select() if "flowdash-catalog-assistant" in getattr(c, "css_classes", [])]
 
@@ -243,7 +248,7 @@ def test_a_viewer_allowed_to_upload_adds_a_file_without_the_connect_tab(project)
     assert raw_section(project)["sales"] == {"tables": {"sales": {"assistant": False}}}
     catalog.open_table("sales", "sales")
     # The viewer uploaded it themself ("bo", Session's default user), so they, not just an admin, may delete it.
-    assert catalog._delete.visible and catalog.delete_upload()
+    assert _deletes(catalog) and catalog.delete_upload()
     assert "sales" not in project.context[SOURCES_KEY]
 
 
@@ -255,8 +260,33 @@ def test_a_viewer_cannot_delete_someone_elses_upload(project):
     assert uploader.catalog._upload_dialog.submit() is not None
     stranger = page(project, user="bo")
     stranger.catalog.open_table("sales", "sales")
-    assert not stranger.catalog._delete.visible and not stranger.catalog.delete_upload()
+    assert not _deletes(stranger.catalog) and not stranger.catalog.delete_upload()
     assert "sales" in project.context[SOURCES_KEY]
+
+
+def test_a_tables_row_menu_offers_what_the_session_may_do(project):
+    project.set("uploads", {"enabled": True})
+    uploader = page(project, user="ana")
+    uploader.catalog.add_data()
+    uploader.catalog._upload_dialog.choose(b"region,revenue\nNorth,1\n", "sales.csv")
+    assert uploader.catalog._upload_dialog.submit() is not None
+
+    def actions(view, ref, table):
+        return [item["action"] for item in view.catalog.table_actions(view.catalog._row(ref, table))]
+
+    admin = page(project, admin=True, user="cy")
+    assert actions(admin, "shop", "orders") == ["open", "refresh", "enrich", "describe", "access"]
+    assert actions(admin, "sales", "sales") == ["open", "refresh", "enrich", "describe", "access", "delete"]
+    stranger = page(project, user="bo")
+    assert actions(stranger, "shop", "orders") == actions(stranger, "sales", "sales") == ["open"]
+    owner = page(project, user="ana")
+    assert actions(owner, "sales", "sales") == ["open", "delete"]
+
+    # Deleting from a row asks first without opening the table's drawer.
+    owner.catalog.run("delete", "sales", "sales")
+    assert owner.catalog._confirm_dialog.open and not owner.catalog._drawer.open
+    assert owner.catalog.delete_upload()
+    assert "sales" not in project.context[SOURCES_KEY]
 
 
 def test_the_table_drawer_opens_from_the_url_and_names_what_uses_the_table(project):

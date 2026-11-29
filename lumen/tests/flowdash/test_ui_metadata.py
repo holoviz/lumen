@@ -136,12 +136,14 @@ def test_admin_refreshes_metadata_views_stats_and_enriches_with_llm(page, tmp_pa
     expect(drawer).to_contain_text("20%")
     expect(drawer).to_contain_text("paid (3)")
 
-    # 3. Explicit per-table refresh button inside the drawer works.
-    drawer.locator(".flowdash-catalog-refresh button").click()
+    # 3. Explicit per-table refresh from the drawer's menu works.
+    drawer.locator(".flowdash-catalog-drawer-menu button").click()
+    page.get_by_role("menuitem").filter(has_text="Refresh metadata").click()
     expect(drawer).to_contain_text("Exact", timeout=15000)
 
-    # 4. Admin clicks "Enrich with LLM" -> editable review panel opens, nothing persisted yet.
-    drawer.locator(".flowdash-catalog-enrich button").click()
+    # 4. Admin picks "Enrich with LLM" -> editable review panel opens, nothing persisted yet.
+    drawer.locator(".flowdash-catalog-drawer-menu button").click()
+    page.get_by_role("menuitem").filter(has_text="Enrich with LLM").click()
     review = drawer.locator(".flowdash-catalog-enrich-review")
     expect(review).to_be_visible(timeout=15000)
     table_input = review.locator(".flowdash-enrich-table-desc textarea").first
@@ -180,8 +182,6 @@ def test_viewer_sees_stats_but_not_refresh_or_llm_enrichment(page, tmp_path):
     orders_row.get_by_text("orders").click()
     drawer = page.locator(".flowdash-admin-catalog-drawer")
     expect(drawer).to_contain_text("Exact", timeout=15000)
-    expect(drawer.locator(".flowdash-catalog-refresh")).to_be_hidden()
+    expect(drawer.locator(".flowdash-catalog-drawer-menu")).to_be_hidden()
     expect(page.locator(".lumen-data-source-refresh")).to_have_count(0)
-    expect(page.locator(".flowdash-catalog-row-refresh")).to_have_count(0)
-    expect(drawer.locator(".flowdash-catalog-enrich")).to_be_hidden()
     expect(drawer.locator(".flowdash-catalog-edit-descriptions")).to_be_hidden()
