@@ -9,8 +9,8 @@ import pytest
 try:
     from lumen.ai.config import MissingContextError
     from lumen.ai.llm import (
-        DEFAULT_MAX_TOOL_ROUNDS, DUPLICATE_TOOL_CALL_NOTE, OpenAI, SubmitTool,
-        inline_schema_refs,
+        DEFAULT_MAX_TOOL_ROUNDS, DUPLICATE_TOOL_CALL_NOTE, Groq, OpenAI,
+        SubmitTool, inline_schema_refs,
     )
     from lumen.ai.tools import FunctionTool
 except ModuleNotFoundError:
@@ -355,6 +355,36 @@ async def test_text_reply_with_submit_tool_keeps_the_text_for_the_structured_cal
     assert final_messages[-2] == {"role": "assistant", "content": "The answer is 4."}
     assert final_messages[-1]["role"] == "user"
     assert "submit_answer" in final_messages[-1]["content"]
+
+
+@pytest.mark.parametrize("first_reply", ["text", "rejected"])
+async def test_structured_fallback_call_does_not_send_the_loop_tools(lookup, monkeypatch, first_reply):
+    # Groq rejects response_format together with tools (#2449), and the
+    # structured fallback only needs the response model, not the loop's tools.
+    llm = Groq(api_key="test", model_kwargs={"default": {"model": "gpt-oss-test"}})
+
+    def validate(answer):
+        if answer.value < 0:
+            raise ValueError("negative")
+
+    replies = {
+        "text": [_response(content="SELECT 1")],
+        "rejected": [_response(("submit_answer", {"value": -1})), _response(content="Done.")],
+    }[first_reply]
+    script = Script(*replies, _final)
+    monkeypatch.setattr(llm, "run_client", script)
+
+    result = await llm.invoke(
+        [{"role": "user", "content": "hi"}], response_model=Answer, tools=[lookup],
+        tool_choice="auto", submit_tool=SubmitTool("submit_answer", "Submit.", validate),
+    )
+
+    assert result == Answer(value=1)
+    *loop_requests, (_, final_kwargs) = script.requests
+    assert all("tools" in kwargs for _, kwargs in loop_requests)
+    assert final_kwargs["response_model"] is Answer
+    assert "tools" not in final_kwargs
+    assert "tool_choice" not in final_kwargs
 
 
 def test_submit_tool_spec_inlines_definitions():
