@@ -551,7 +551,8 @@ def test_queries_of_the_listed_tables_pass(cls, tables, sql):
     (_Warehouse, SF, "SELECT * FROM ANALYTICS.PUBLIC.ORDERS, TABLE(ANALYTICS.INFORMATION_SCHEMA.QUERY_HISTORY()) q",
      ["query_history"]),
     (_BigQuery, BQ, 'SELECT * FROM EXTERNAL_QUERY("conn", "SELECT 1")', ["external_query"]),
-    (_Warehouse, SF, "SELECT * FROM IDENTIFIER('ANALYTICS.PUBLIC.ORDERS')", ["identifier"]),
+    # sqlglot names the call identifier, or dynamic_identifier from 28 on.
+    (_Warehouse, SF, "SELECT * FROM IDENTIFIER('ANALYTICS.PUBLIC.ORDERS')", [{"identifier", "dynamic_identifier"}]),
     (_Warehouse, SF, "SELECT * FROM TABLE('ANALYTICS.PUBLIC.ORDERS')", ["literal"]),
     (_Warehouse, SF, "SELECT * FROM ANALYTICS.PUBLIC.ORDERS, SNOWFLAKE.ACCOUNT_USAGE.QUERY_HISTORY q",
      ["SNOWFLAKE.ACCOUNT_USAGE.QUERY_HISTORY"]),
@@ -564,7 +565,9 @@ def test_other_data_is_refused_and_counts_as_a_file_read_under_access_rules(cls,
     source = cls(tables=tables)
     with pytest.raises(ValueError, match=r"queries may only read the source.s tables|not a table of this source|reads no table"):
         check_query(sql, source)
-    assert file_reads(sql, source) == reads
+    found = file_reads(sql, source)
+    assert len(found) == len(reads)
+    assert all(read in want if isinstance(want, set) else read == want for read, want in zip(found, reads))
 
 
 @pytest.mark.parametrize(("cls", "tables", "sql", "hidden"), [
