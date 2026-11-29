@@ -1,3 +1,4 @@
+import asyncio
 import gc
 import weakref
 
@@ -18,5 +19,11 @@ async def test_a_cached_metaset_lives_and_dies_with_its_source():
 
     ref = weakref.ref(source)
     del source, first
-    gc.collect()
+    # The profiling executor's worker drops its reference to the source a
+    # moment after the last metaset call returns.
+    for _ in range(50):
+        gc.collect()
+        if ref() is None:
+            break
+        await asyncio.sleep(0.01)
     assert ref() is None

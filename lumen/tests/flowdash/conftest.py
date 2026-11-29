@@ -20,9 +20,13 @@ def release_selection_links():
     so dashboards a test drops would otherwise hold their DuckDB threads for good.
     """
     yield
-    if (selection := sys.modules.get("panel_flowdash.selection")) is not None:
-        for component in list(selection._LINKS):
-            selection.release_links(component)
+    selection = sys.modules.get("panel_flowdash.selection")
+    links = getattr(selection, "_LINKS", None)
+    release = getattr(selection, "release_links", None)
+    if links is None or release is None:
+        return
+    for component in list(links):
+        release(component)
 
 
 @pytest.fixture

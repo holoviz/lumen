@@ -202,7 +202,8 @@ class TestCopyControls:
 
             # Verify the editor reference matches the view's editor
             assert len(captured_args) > 0
-            assert captured_args[0]['code_editor'] == view._editor
+            proxy = captured_args[0]['code_editor']
+            assert any(ref is proxy for ref in weakref.getweakrefs(view._editor))
 
     def test_multiple_instances_independent(self):
         """Test that multiple CopyControls instances are independent."""
@@ -398,3 +399,17 @@ def test_copy_button_click_reads_the_rendered_editor():
     assert len(callbacks) == 1
     assert callbacks[0].args['code_editor'] is editor_model
     assert 'navigator.clipboard.writeText(code_editor.code)' in callbacks[0].code
+
+
+def test_copy_button_that_outlives_its_editor_still_renders():
+    view = EditorView()
+    row = view.controls._row
+    del view
+    gc.collect()
+    button = row.objects[0]
+    assert not Callback.registry.get(button)
+    root = Column(row).get_root(Document())
+    button_model = button._models[root.ref['id']][0]
+    assert not any(
+        isinstance(cb, CustomJS) for cbs in button_model.js_event_callbacks.values() for cb in cbs
+    )
