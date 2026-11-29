@@ -18,6 +18,7 @@ classifiers = [
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
     "Operating System :: OS Independent",
     "Intended Audience :: Science/Research",
     "Intended Audience :: Developers",
@@ -26,20 +27,24 @@ classifiers = [
     "Topic :: Software Development :: Libraries",
 ]
 dependencies = [
-    "bokeh",
+    "bokeh >=3.9.0",
     "chardet",
     "duckdb >=1.2.0",
     "lxml",
-    "griffe",
+    "griffe <2",
     "holoviews >=1.17.0",
+    "httpx",
     "hvplot >=0.11.3",
     "instructor >=1.14.3",
     "intake <2",
     "jinja2 >3.0",
+    "jsonschema",
+    "markdown-it-py",
     "markitdown",
     "narwhals >=2",
     "nbformat",
     "numpy",
+    "openai",
     "packaging",
     "pandas",
     "panel >=1.9.0",
@@ -47,13 +52,19 @@ dependencies = [
     "panel-material-ui >=0.14.0",
     "panel-splitjs >=0.4.0",
     "param >=2.2.1",
+    "pillow >=13.0.0",
+    "platformdirs",
     "pyarrow",
     "pydantic >=2.8.0",
     "pydantic-extra-types",
+    "pyyaml",
+    "requests",
     "semchunk",
-    "sqlglot[c]",
+    "sqlglot[c] >=26.26.0",
     "tabulate",
     "tiktoken",
+    "tornado",
+    "tqdm",
     "vl-convert-python",
 ]
 
@@ -65,29 +76,32 @@ HoloViz = "https://holoviz.org/"
 [project.optional-dependencies]
 tests = ['pytest', 'pytest-rerunfailures', 'pytest-asyncio', 'pytest-xdist', 'lxml', 'polars', 'pyarrow']
 dev = [
-    'lumen[tests,sql,ai-openai,xarray,geo]',
+    'lumen[tests,sql,ai-openai,xarray,geo,evals]',
     'panel>=1.9.0rc0',
 ]
 sql = ['sqlalchemy']
 ai-local = ['huggingface_hub', 'hf_xet']
 ai-openai = ['openai']
+ai-typesafe = ['typesafe-sdk']
 ai-openrouter = ['lumen[ai-openai]']
 ai-mistralai = ['mistralai']
+ai-monty = ['pydantic-monty>=1.0.0']
 ai-bedrock = ['boto3>=1.42.23']
 ai-anthropic = ['anthropic']
 ai-transformers = ['lumen[ai-local]', 'sentence_transformers>=2.7.0', 'transformers>=4.51.0']  # for embeddings
 ai-llama = ['lumen[ai-local]', 'llama-cpp-python >=0.3.15']
 ai-google = ['google-genai>=1.56.0', 'jsonref', 'opentelemetry-instrumentation-google-genai']
-ai-litellm = ['litellm']
+ai-litellm = ['litellm !=1.107.0']
 ai-ollama = ['ollama']
 chromadb = ['chromadb']
 bigquery = ['google-cloud-bigquery', 'sqlalchemy-bigquery']
-xarray = ['xarray', 'xarray-sql >=0.3.1', 'netCDF4', 'zarr']
+xarray = ['xarray', 'xarray-sql >=0.4.0', 'netCDF4', 'zarr']
 xarray-grib = ['lumen[xarray]', 'cfgrib', 'eccodes']
-geo = ['geopandas', 'geoviews']
+geo = ['datashader', 'geopandas', 'geoviews']
 snowflake = ['snowflake-connector-python', 'cryptography']
 ae5 = ['ae5-tools']
 mcp = ['fastmcp']
+evals = ['pydantic-evals >=2.60']
 
 [project.scripts]
 lumen-spec = "lumen.command:main"
@@ -136,6 +150,8 @@ filterwarnings = [
     "ignore:ArrowStringArray._data is a deprecated and will be removed in a future version, use ._pa_array instead:FutureWarning",
     "ignore::pytest.PytestUnraisableExceptionWarning", # Panel/asyncio event loop cleanup on fixture teardown
     "ignore:The 'generic' unit for NumPy timedelta is deprecated:DeprecationWarning:fastparquet",
+    "ignore:The inplace keyword in DataFrame\\..* is deprecated", # bokeh/panel table code with pandas 3.1
+    "ignore:DatetimeIndex.values returning an ndarray that drops timezone information is deprecated", # pandas 4
 ]
 
 [tool.ruff]
@@ -145,7 +161,6 @@ exclude = ["tests"]
 
 [tool.ruff.lint]
 select = [
-    "PLC0415", # import should be at the top-level of a file
     "B",   # flake8-bugbear (includes T20 for print detection)
     "E",
     "F",
@@ -171,6 +186,7 @@ ignore = [
     "E731", # Do not assign a lambda expression, use a def
     "E741", # Ambiguous variable name
     "F405", # From star imports
+    "PLC0415", # import should be at the top-level of a file
     "PLE0604", # Invalid object in `__all__`, must contain only strings
     "PLE0605", # Invalid format for `__all__`
     "PLR091", # Too many arguments/branches/statements
@@ -203,7 +219,7 @@ lines_between_types = 1
 include_trailing_comma = true
 
 [tool.pyright]
-include = ["lumen/ai"]
+include = ["lumen/ai", "lumen/data"]
 exclude = ["**/__pycache__"]
 reportMissingImports = false
 reportMissingTypeStubs = false

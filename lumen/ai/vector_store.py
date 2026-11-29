@@ -1,6 +1,7 @@
 import asyncio
 import hashlib
 import importlib
+import importlib.util
 import io
 import json
 import os
@@ -20,13 +21,19 @@ import param
 import semchunk
 
 from panel import cache as pn_cache, state as pn_state
-from tqdm.auto import tqdm
 
 from .actor import PROMPTS_DIR, LLMUser
 from .config import get_markitdown
 from .embeddings import Embeddings, NumpyEmbeddings
 from .models import YesNo
 from .utils import log_debug
+
+# tqdm.auto draws notebook widgets, which need ipywidgets; without it tqdm
+# warns on every bar, so plain text bars are the better fallback
+if importlib.util.find_spec("ipywidgets"):
+    from tqdm.auto import tqdm
+else:
+    from tqdm import tqdm
 
 
 def _metadata_value_matches_filter(metadata_value: Any, filter_value: Any) -> bool:
@@ -586,9 +593,7 @@ class VectorStore(LLMUser):
         """
         # Deferred for the same reason as get_markitdown: markitdown reaches
         # pandas through its xlsx converter and costs ~2s to import.
-        from markitdown import (  # noqa: PLC0415
-            FileConversionException, StreamInfo,
-        )
+        from markitdown import FileConversionException, StreamInfo
 
         if metadata is None:
             metadata = {}
@@ -1732,7 +1737,7 @@ class ChromaDBVectorStore(VectorStore):
 
     def __init__(self, **params):
         super().__init__(**params)
-        import chromadb  # noqa: PLC0415
+        import chromadb
 
         if self.uri is None:
             self._client = chromadb.Client()

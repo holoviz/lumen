@@ -4,15 +4,19 @@ object.
 """
 from __future__ import annotations
 
+import asyncio
+import contextvars
 import copy
 import html
+import re
 import warnings
 
+from contextlib import contextmanager
 from io import BytesIO, StringIO
 from typing import (
     IO, TYPE_CHECKING, Any, ClassVar, Literal,
 )
-from weakref import WeakKeyDictionary
+from weakref import WeakKeyDictionary, WeakSet
 
 import hvplot.pandas  # type: ignore  # noqa: F401
 import numpy as np
@@ -35,6 +39,7 @@ from panel.pane.perspective import (
     THEMES as _PERSPECTIVE_THEMES, Plugin as _PerspectivePlugin,
 )
 from panel.param import Param
+from panel.theme import DarkTheme
 from panel.util import classproperty
 from panel.viewable import Child, Viewable, Viewer
 from panel_material_ui import FileDownload
@@ -63,6 +68,34 @@ DOWNLOAD_FORMATS = ['csv', 'xlsx', 'json', 'parquet']
 # deck.gl serialises every row into the browser as JSON; beyond a few hundred
 # thousand it reliably OOMs the tab, so DeckGLView rejects larger frames.
 DECKGL_MAX_ROWS = 250_000
+
+
+_FORCE_LIGHT_THEME = contextvars.ContextVar(
+    'lumen_force_light_theme', default=False
+)
+
+_VEGA_THEME_VIEWS: WeakSet = WeakSet()
+
+
+@contextmanager
+def _force_light_theme():
+    """Render Vega-Lite charts light, whatever the dashboard theme, since an
+    exported chart has no surrounding page to contrast with."""
+    token = _FORCE_LIGHT_THEME.set(True)
+    try:
+        yield
+    finally:
+        _FORCE_LIGHT_THEME.reset(token)
+
+
+def _theme_views_changed(*events: param.parameterized.Event) -> None:
+    # A single watcher on the global config avoids pinning every VegaLiteView
+    # (and its pipeline and data) in memory for the life of the process.
+    for view in list(_VEGA_THEME_VIEWS):
+        view._on_theme_change(*events)
+
+
+pn.config.param.watch(_theme_views_changed, '_theme')
 
 
 class View(MultiTypeComponent, Viewer):
@@ -923,7 +956,6 @@ class IndicatorView(View):
         return params
 
 
-
 class Table(View):
     """
     `Table` renders data using the powerful Panel `Tabulator` component.
@@ -1080,9 +1112,59 @@ class VegaLiteView(View):
 
     spec = param.Dict()
 
+    theme = param.Selector(
+        default='auto',
+        objects=['auto', 'light', 'dark'] + [
+            name for name in pn.pane.Vega.param.theme.objects
+            if name not in ('light', 'dark')
+        ], doc="""
+        The theme to render the chart with. Defaults to 'auto', which follows
+        the active Panel theme so the chart adapts to light and dark dashboards
+        without baking colors into the exported specification. 'light' uses the
+        Vega default theme, 'dark' the Vega dark theme, and any other value is
+        passed through to the Vega pane as a named Vega theme.""")
+
     view_type = 'vegalite'
 
     _extension = 'vega'
+
+    def __init__(self, **params):
+        super().__init__(**params)
+        self._doc = pn.state.curdoc
+        self._theme_update_scheduled = False
+        _VEGA_THEME_VIEWS.add(self)
+
+    def __panel__(self):
+        # A View built outside the session learns its document on render.
+        if self._doc is None:
+            self._doc = pn.state.curdoc
+        return super().__panel__()
+
+    def _on_theme_change(self, *events: param.parameterized.Event) -> None:
+        if self.theme != 'auto' or not self._initialized:
+            return
+        curdoc = pn.state.curdoc
+        if curdoc is not self._doc:
+            # pn.config watchers fire for every session.
+            return
+        if self._theme_update_scheduled:
+            return
+        self._theme_update_scheduled = True
+        if curdoc is not None:
+            # Panel validates config.theme by setting and restoring _theme, so
+            # watchers fire before the new value lands. Defer to read it.
+            pn.state.execute(self._apply_theme_change, schedule=True)
+            return
+        try:
+            # A notebook has no session but runs an event loop.
+            asyncio.get_running_loop().call_soon(self._apply_theme_change)
+        except RuntimeError:
+            self._apply_theme_change()
+
+    def _apply_theme_change(self) -> None:
+        self._theme_update_scheduled = False
+        if self.theme == 'auto' and self._initialized:
+            self.update(invalidate_cache=False)
 
     @classmethod
     def _declares_own_data(cls, node: Any) -> bool:
@@ -1134,6 +1216,27 @@ class VegaLiteView(View):
 
         for value in node.values():
             cls._retarget_lookup_datasets(value, known, table)
+
+    @classmethod
+    def _drop_dangling_view_data(cls, node: Any, known: set[str]) -> None:
+        """
+        Drop, in place, data on a layer or concatenated view that only names a
+        dataset nobody registered, so the view inherits the table's data.
+
+        A model sometimes gives the table a name of its own on a layer, e.g.
+        ``{"name": "avg_mass_by_species"}``. Vega-Lite accepts it and then
+        draws an empty chart with no error.
+        """
+        if not isinstance(node, dict):
+            return
+        for key in ("layer", "concat", "hconcat", "vconcat"):
+            for view in node.get(key) or []:
+                if not isinstance(view, dict):
+                    continue
+                data = view.get("data")
+                if isinstance(data, dict) and data.keys() <= {"name", "format"} and data.get("name") not in known:
+                    del view["data"]
+                cls._drop_dangling_view_data(view, known)
 
     def _coerce_temporal(self, spec: Any, df: pd.DataFrame) -> Any:
         """
@@ -1197,6 +1300,53 @@ class VegaLiteView(View):
 
         return spec
 
+    @classmethod
+    def _escape_field_names(cls, spec: Any, columns: set[str]) -> Any:
+        """
+        Escape dots and brackets in fields that name a column, since Vega-Lite
+        otherwise reads "nino3.4_anom" as the nested path nino3 -> 4_anom.
+        """
+        if isinstance(spec, list):
+            return [cls._escape_field_names(item, columns) for item in spec]
+        if not isinstance(spec, dict):
+            return spec
+        spec = {key: cls._escape_field_names(value, columns) for key, value in spec.items()}
+        for key, value in spec.items():
+            if key == "field" and isinstance(value, str):
+                spec[key] = cls._escape_field(value, columns)
+            elif key in ("fold", "groupby", "fields") and isinstance(value, list):
+                spec[key] = [cls._escape_field(item, columns) for item in value]
+        return spec
+
+    @staticmethod
+    def _escape_field(field: Any, columns: set[str]) -> Any:
+        if isinstance(field, str) and field in columns:
+            return re.sub(r"([.\[\]])", r"\\\1", field)
+        return field
+
+    @staticmethod
+    def _detect_theme() -> str:
+        # A served dashboard sets its theme on the template, not on pn.config.
+        if pn.config.theme == 'dark':
+            return 'dark'
+        curdoc = pn.state.curdoc
+        template = pn.state._templates.get(curdoc) if curdoc else pn.state._template
+        return 'dark' if template and issubclass(template.theme, DarkTheme) else 'light'
+
+    def _pane_theme(self) -> str | None:
+        theme = self._detect_theme() if self.theme == 'auto' else self.theme
+        return None if theme == 'light' else theme
+
+    @staticmethod
+    def _apply_text_default(spec: dict, theme: str | None) -> dict:
+        """Vega's dark theme leaves text marks black, so default them to white
+        at render time, keeping the color out of the spec and its exports."""
+        config = spec.get('config') or {}
+        text = config.get('text') or {}
+        if theme != 'dark' or 'color' in text or 'fill' in text:
+            return spec
+        return dict(spec, config=dict(config, text=dict(text, color='#ffffff')))
+
     def _get_params(self) -> dict[str, Any]:
         df = self.get_data()
         spec_data = self.spec.get('data', {})
@@ -1206,6 +1356,7 @@ class VegaLiteView(View):
             spec["$schema"] = "https://vega.github.io/schema/vega-lite/v5.json"
 
         spec = self._coerce_temporal(spec, df)
+        spec = self._escape_field_names(spec, set(df.columns))
 
         if self._declares_own_data(spec):
             # The spec brings its own data (e.g. map boundaries), so the pipeline
@@ -1214,24 +1365,39 @@ class VegaLiteView(View):
             # Copied rather than mutated in place: self.spec is reused across
             # renders, and growing its datasets dict would leak frames.
             datasets = dict(self.spec.get('datasets', {}))
-            datasets[self.pipeline.table] = df
+            datasets[self.pipeline.table] = geometry_to_wkt(df)
             spec = copy.deepcopy({k: v for k, v in spec.items() if k != 'datasets'})
+            # A lat/lon map's basemap layer brings its own url, but the point layers
+            # beside it carry no data and would draw nothing without the table.
+            if 'data' not in spec and any('data' not in layer for layer in spec.get('layer', [])):
+                spec['data'] = {'name': self.pipeline.table}
             self._retarget_lookup_datasets(spec, set(datasets), self.pipeline.table)
+            self._drop_dangling_view_data(spec, set(datasets))
             encoded = dict(spec, datasets=datasets)
         elif is_geodataframe(df):
-            # geoshape consumes a FeatureCollection, so fields then live under
-            # properties, e.g. {"field": "properties.value"}.
-            encoded = dict(spec, data={
-                'values': geometry_to_geojson(df),
-                'format': {'type': 'json', 'property': 'features'},
-                **spec_data,
-            })
+            # geoshape consumes GeoJSON features, so fields then live under
+            # properties, e.g. {"field": "properties.value"}. Panel's Vega pane
+            # passes a list of features through untouched, but would turn a
+            # FeatureCollection in data.values into columns.
+            name = spec_data.get('name', self.pipeline.table)
+            features = geometry_to_geojson(df, clockwise=True)['features']
+            datasets = dict(self.spec.get('datasets', {}), **{name: features})
+            encoded = dict(spec, datasets=datasets, data={**spec_data, 'name': name})
         else:
+            self._drop_dangling_view_data(spec, set(spec.get('datasets', {})))
             encoded = dict(spec, data={'values': df, **spec_data})
-        return dict(object=encoded, **self.kwargs)
-
+        # Always set the theme so switching back to light clears a dark theme
+        # left on a reused pane. Exports force the light theme regardless of
+        # the dashboard the chart is displayed in.
+        theme = None if _FORCE_LIGHT_THEME.get() else self._pane_theme()
+        encoded = self._apply_text_default(encoded, theme)
+        params = dict(object=encoded, **self.kwargs)
+        params['theme'] = theme
+        return params
 
     def get_panel(self) -> pn.pane.Vega:
+        if self._doc is None:
+            self._doc = pn.state.curdoc
         spec = self._normalize_params(self._get_params())
         return pn.pane.Vega(**spec)
 
@@ -1344,7 +1510,7 @@ class AltairView(View):
     _panel_type = pn.pane.Vega
 
     def _transform_encoding(self, encoding: str, value: Any) -> Any:
-        import altair as alt  # type: ignore  # noqa: PLC0415
+        import altair as alt  # type: ignore
         if isinstance(value, dict):
             value = dict(value)
             for kw, val in value.items():
@@ -1360,7 +1526,7 @@ class AltairView(View):
         return value
 
     def _get_params(self) -> dict[str, Any]:
-        import altair as alt  # noqa: PLC0415
+        import altair as alt
         df = self.get_data()
         chart = alt.Chart(df, **self.chart)
         mark = getattr(chart, f'mark_{self.marker}')(**self.mark)
@@ -1395,7 +1561,7 @@ class YdataProfilingView(View):
         return dict(df=df, **self.kwargs)
 
     def get_panel(self) -> pn.pane.HTML:
-        from ydata_profiling import ProfileReport  # noqa: PLC0415
+        from ydata_profiling import ProfileReport
         report_html = ProfileReport(**self._get_params()).html
 
         escaped_html = html.escape(report_html)
@@ -1443,7 +1609,7 @@ class GraphicWalker(View):
         try:
             # Deferred so the view class still resolves without panel_gwalker,
             # which the core install does not pull in.
-            from panel_gwalker import GraphicWalker  # noqa: PLC0415
+            from panel_gwalker import GraphicWalker
         except Exception:
             GraphicWalker = None
         return GraphicWalker

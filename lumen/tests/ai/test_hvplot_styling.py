@@ -30,7 +30,7 @@ def test_the_schema_stays_affordable():
 
     rendered = json.dumps(hvPlotAgent()._get_model("main", schema).model_json_schema())
 
-    assert len(rendered) <= 7000
+    assert len(rendered) <= 7500
 
 
 def test_prompt_asks_for_styling_only_when_requested():

@@ -38,6 +38,7 @@ param2 = Version(param.__version__) > Version("2.0rc1")
 disallow_refs = {'allow_refs': False} if param2 else {}
 
 VARIABLE_RE = re.compile(r'\$variables\.([a-zA-Z_]\w*)')
+REF_RE = re.compile(r'\$[a-zA-Z_]\w*')
 
 
 class NumpyDumper(yaml.SafeDumper):
@@ -345,7 +346,7 @@ def get_dataframe_schema(df, columns=None):
             return _narwhals_dataframe_schema(narwhals_df, columns)
 
     if 'dask.dataframe' in sys.modules:
-        import dask.dataframe as dd  # noqa: PLC0415
+        import dask.dataframe as dd
         is_dask = isinstance(df, dd.DataFrame)
     else:
         is_dask = False
@@ -564,10 +565,15 @@ def resolve_module_reference(reference, component_type=None):
 def is_ref(value):
     """
     Whether the value is a reference.
+
+    A reference is either a standalone source reference, e.g. ``$source``
+    or ``$source.table.field``, or any string containing a variable
+    reference, e.g. ``$variables.name``. A lone ``$`` or a literal such as
+    ``$1`` is not a reference.
     """
     if not isinstance(value, str):
         return False
-    return bool(VARIABLE_RE.findall(value)) or value.startswith('$')
+    return bool(VARIABLE_RE.findall(value)) or bool(REF_RE.match(value))
 
 def extract_refs(spec, ref_type=None):
     refs = []
@@ -628,7 +634,7 @@ def catch_and_notify(message=None):
                 return func(*args, **kwargs)
             except Exception as e:
                 # Deferred: .state imports extract_refs from this module.
-                from .state import state as session_state  # noqa: PLC0415
+                from .state import state as session_state
                 if session_state.config and session_state.config.on_error:
                     state.execute(partial(state.config.on_error, e))
                 if pn.config.notifications:
@@ -731,7 +737,7 @@ def detect_file_encoding(file_obj: Path | str | io.BytesIO | io.StringIO | bytes
     # Use chardet if available, otherwise fallback; the core install does not
     # pull it in, only the ai extra does.
     try:
-        import chardet  # noqa: PLC0415
+        import chardet
         result = chardet.detect(data)
         encoding = result.get('encoding', 'latin-1')
         # Clean up common names
@@ -847,12 +853,36 @@ def geometry_to_wkt(df):
     return df
 
 
-def geometry_to_geojson(df):
+def geometry_to_geojson(df, clockwise: bool = False):
     """Return a GeoDataFrame as a GeoJSON FeatureCollection dict.
 
     Shapely geometry cannot be sent to the browser, so views that render
     geometry emit a FeatureCollection instead. ``default=str`` is required
     because to_json defers to json.dumps, which cannot encode the Timestamps
     and Decimals a SQL source yields.
+
+    ``clockwise`` winds polygons clockwise, as Vega's d3-geo expects: on its
+    sphere a counter-clockwise ring, the GeoJSON convention (RFC 7946) shapely
+    follows, encloses everything outside the shape, and the map fills solid.
+    Leave it off for consumers of plain GeoJSON, e.g. deck.gl.
     """
+    if clockwise:
+        shapely = try_import("shapely", load=False)
+        geometry = df.geometry.name
+        if Version(shapely.__version__) >= Version("2.1"):
+            oriented = shapely.orient_polygons(df.geometry.array, exterior_cw=True)
+        else:
+            # shapely before 2.1: orient each geometry, exterior ring clockwise
+            from shapely.geometry import MultiPolygon, Polygon
+            from shapely.geometry.polygon import orient
+
+            def wind(geom):
+                if isinstance(geom, Polygon):
+                    return orient(geom, sign=-1.0)
+                if isinstance(geom, MultiPolygon):
+                    return MultiPolygon([orient(part, sign=-1.0) for part in geom.geoms])
+                return geom
+
+            oriented = [wind(geom) for geom in df.geometry]
+        df = df.assign(**{geometry: oriented})
     return json.loads(df.to_json(default=str))

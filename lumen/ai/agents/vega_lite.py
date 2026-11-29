@@ -28,6 +28,7 @@ from ..editors import LumenEditor, MultiChartEditor, VegaLiteEditor
 from ..embeddings import NumpyEmbeddings, OpenAIEmbeddings
 from ..llm import Message, OpenAI
 from ..models import EscapeBaseModel, RetrySpec
+from ..sharing import shares_values, sharing
 from ..utils import (
     category_palette, get_data, get_gridded_metadata, get_schema,
     has_categorical_color, load_json, log_debug, normalize_vegalite_spec,
@@ -124,6 +125,17 @@ class AltairSpec(BaseModel):
         min_length=1,
         description="One or more chart specifications. Return several charts only when the request spans distinct metrics or relationships that should not share a single plot; otherwise return exactly one."
     )
+
+
+#: Marks layered on a chart to annotate it, e.g. a threshold line or labels
+ANNOTATION_MARKS = {"rule", "text"}
+
+#: Encoding channels that style a chart's marks, which a rule or text
+#: annotation layered over it must not inherit
+STYLE_CHANNELS = {
+    "color", "fill", "stroke", "opacity", "fillOpacity", "strokeOpacity",
+    "strokeWidth", "strokeDash", "size", "shape", "tooltip",
+}
 
 
 class VegaLiteAgent(BaseCodeAgent):
@@ -279,8 +291,7 @@ class VegaLiteAgent(BaseCodeAgent):
 
                 # If marks are different, or if update has marks like 'rule', 'text'
                 # which are typically annotations, treat as append
-                annotation_marks = {'rule', 'text'}
-                if first_update_mark != first_base_mark or first_update_mark in annotation_marks:
+                if first_update_mark != first_base_mark or first_update_mark in ANNOTATION_MARKS:
                     is_append_operation = True
 
             if is_append_operation:
@@ -318,10 +329,24 @@ class VegaLiteAgent(BaseCodeAgent):
                 else:
                     result[key] = value
 
-        # If we're merging in a 'layer', remove conflicting top-level properties
+        # A top-level mark cannot sit beside layers, but a top-level encoding
+        # can and usually holds the x and y every layer shares, e.g. a
+        # heatmap's rect and text layers; dropping it piles all cells onto one
         if "layer" in update_dict:
             result.pop("mark", None)
-            result.pop("encoding", None)
+            encoding = result.get("encoding")
+            if isinstance(encoding, dict) and result.get("layer"):
+                # A rule or text annotation must not inherit the chart's color
+                # or tooltip, so those move down into the chart's own layers.
+                # Other channels stay shared, e.g. the text a heatmap's labels show.
+                own = {k: v for k, v in encoding.items() if k in STYLE_CHANNELS}
+                if own:
+                    result["encoding"] = {k: v for k, v in encoding.items() if k not in STYLE_CHANNELS}
+                    result["layer"] = [
+                        layer if self._get_layer_mark_type(layer) in ANNOTATION_MARKS
+                        else {**layer, "encoding": {**own, **layer.get("encoding", {})}}
+                        for layer in result["layer"]
+                    ]
 
         return result
 
@@ -388,7 +413,9 @@ class VegaLiteAgent(BaseCodeAgent):
         content as a plain-text message.
         """
         fallback = messages + [{"role": "user", "content": content}]
-        if not self.llm._supports_vision:
+        # A chart image shows the data's values and labels, e.g. customer
+        # names, so masking keeps it out too
+        if not self.llm._supports_vision or not shares_values() or sharing.mask_pii:
             return fallback
         if out is None or not isinstance(out, VegaLiteEditor):
             return fallback
@@ -498,7 +525,7 @@ class VegaLiteAgent(BaseCodeAgent):
         """Generate one or more VegaLite specs via YAML (declarative mode)."""
         errors_context = self._build_errors_context(pipeline, context, errors)
         gridded = get_gridded_metadata(pipeline)
-        with self._add_step(title="Creating basic plot structure", steps_layout=self._steps_layout) as step:
+        with self._add_step(title="Creating basic plot structure", steps_layout=self._steps_layout, context_exception="raise") as step:
             response = self._stream_prompt(
                 "main",
                 messages,
@@ -554,7 +581,7 @@ class VegaLiteAgent(BaseCodeAgent):
         errors_context = self._build_errors_context(pipeline, context, errors)
         gridded = get_gridded_metadata(pipeline)
 
-        with self._add_step(title="Generating Altair code", steps_layout=self._steps_layout) as step:
+        with self._add_step(title="Generating Altair code", steps_layout=self._steps_layout, context_exception="raise") as step:
             response = self._stream_prompt(
                 "main_altair",
                 messages,
@@ -619,8 +646,10 @@ class VegaLiteAgent(BaseCodeAgent):
             # Per-encoding `axis: {format: ','}` is not sufficient: in a layered
             # spec the axes of a shared scale are merged, so a format set on one
             # layer and absent on another does not survive, and the axis falls
-            # back to a default that renders 6000 as 6e+3.
-            vega_spec = self._deep_merge_dicts({"config": {"numberFormat": ","}}, vega_spec)
+            # back to a default that renders 6000 as 6e+3. Plain ',' is no fix
+            # either: Vega pairs it with a precision of its own and gets 6e+3
+            # back, while '~r' rounds to significant digits and trims zeros.
+            vega_spec = self._deep_merge_dicts({"config": {"numberFormat": ",~r"}}, vega_spec)
         return normalize_vegalite_spec(vega_spec, editor_type=self._editor_type)
 
     def _last_user_query(self, messages: list[Message], step_title: str | None = None) -> str:

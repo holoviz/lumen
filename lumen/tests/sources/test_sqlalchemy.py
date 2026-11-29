@@ -1,5 +1,9 @@
 import datetime as dt
+import decimal
 import os
+import sqlite3
+
+from unittest.mock import PropertyMock, patch
 
 import pandas as pd
 import pytest
@@ -290,6 +294,27 @@ def test_sqlalchemy_excluded_tables(memory_source):
     assert 'test_data' not in tables
 
 
+@pytest.mark.parametrize('schema', ['information_schema', 'INFORMATION_SCHEMA'])
+def test_sqlalchemy_get_tables_skips_information_schema(memory_source, schema):
+    # PostgreSQL, MySQL and others report information_schema alongside the
+    # user schemas, attaching a database under that name mimics it in SQLite
+    with memory_source._engine.begin() as conn:
+        conn.execute(text(f"ATTACH DATABASE ':memory:' AS {schema}"))
+        conn.execute(text(f'CREATE TABLE {schema}.sql_parts (id INTEGER)'))
+        conn.execute(text('CREATE TABLE orders (id INTEGER)'))
+
+    assert memory_source.get_tables() == ['orders']
+
+
+def test_sqlalchemy_get_tables_explicit_information_schema(memory_source):
+    with memory_source._engine.begin() as conn:
+        conn.execute(text("ATTACH DATABASE ':memory:' AS information_schema"))
+        conn.execute(text('CREATE TABLE information_schema.sql_parts (id INTEGER)'))
+    memory_source.schema = 'information_schema'
+
+    assert memory_source.get_tables() == ['information_schema.sql_parts']
+
+
 def test_sqlalchemy_metadata_extraction(memory_source):
     """Test metadata extraction using SQLAlchemy inspector."""
     df = pd.DataFrame({
@@ -418,6 +443,122 @@ def test_sqlalchemy_execute(memory_source):
     assert result.iloc[0]['name'] == 'Alice'
 
 
+def test_cast_to_supported_dtypes_casts_decimal_to_float(memory_source):
+    df = pd.DataFrame({
+        'amount': [decimal.Decimal('1.50'), decimal.Decimal('2.25'), None],
+        'name': ['a', 'b', 'c'],
+        'count': [1, 2, 3],
+    })
+
+    out = memory_source._cast_to_supported_dtypes(df)
+
+    assert out['amount'].dtype.kind == 'f'
+    assert list(out['amount'][:2]) == [1.5, 2.25]
+    assert list(out['name']) == ['a', 'b', 'c']
+    assert out['count'].dtype.kind == 'i'
+
+
+def test_cast_to_supported_dtypes_finds_decimal_in_mostly_null_column(memory_source):
+    df = pd.DataFrame({'amount': [None] * 500 + [decimal.Decimal('1.5')]})
+
+    out = memory_source._cast_to_supported_dtypes(df)
+
+    assert out['amount'].dtype.kind == 'f'
+    assert out['amount'].iloc[-1] == 1.5
+
+
+def test_cast_to_supported_dtypes_keeps_non_decimal_values(memory_source):
+    df = pd.DataFrame({'mixed': [decimal.Decimal('1.5'), 'n/a', None]})
+
+    out = memory_source._cast_to_supported_dtypes(df)
+
+    assert out['mixed'].tolist() == [1.5, 'n/a', None]
+
+
+def test_cast_to_supported_dtypes_handles_repeated_column_names(memory_source):
+    df = pd.DataFrame([[decimal.Decimal('1'), decimal.Decimal('2')]], columns=['id', 'id'])
+
+    out = memory_source._cast_to_supported_dtypes(df)
+
+    assert [dtype.kind for dtype in out.dtypes] == ['f', 'f']
+    assert out.iloc[0].tolist() == [1.0, 2.0]
+
+
+def test_cast_to_supported_dtypes_converts_only_all_date_columns(memory_source):
+    df = pd.DataFrame({
+        'day': [dt.date(2020, 1, 1), None],
+        'note': [dt.date(2020, 1, 1), 'n/a'],
+    })
+
+    out = memory_source._cast_to_supported_dtypes(df)
+
+    assert out['day'].dtype.kind == 'M'
+    assert out['note'].tolist() == [dt.date(2020, 1, 1), 'n/a']
+
+
+def test_sqlalchemy_execute_casts_driver_decimals(tmp_path, monkeypatch):
+    """NUMERIC/DECIMAL columns surface as decimal.Decimal through drivers like
+    psycopg2, pyodbc and cx_Oracle, which Bokeh's ColumnDataSource cannot
+    serialize. A sqlite3 converter makes the real driver return them too."""
+    from bokeh.core.serialization import Serializer
+    from bokeh.models import ColumnDataSource
+
+    monkeypatch.setitem(sqlite3.converters, 'DECIMAL', lambda b: decimal.Decimal(b.decode()))
+    source = SQLAlchemySource(
+        url=f'sqlite:///{tmp_path / "decimal.db"}',
+        connect_args={'detect_types': sqlite3.PARSE_DECLTYPES},
+    )
+    with source._connection as connection:
+        connection.execute(text('CREATE TABLE t (amount DECIMAL(10, 2))'))
+        connection.execute(text('INSERT INTO t VALUES (1.50), (NULL), (2.25)'))
+        connection.commit()
+        raw = connection.execute(text('SELECT amount FROM t')).fetchall()
+    assert isinstance(raw[0][0], decimal.Decimal)
+
+    df = source.execute('SELECT amount FROM t')
+    source.close()
+
+    assert df['amount'].dtype.kind == 'f'
+    assert df['amount'].tolist()[::2] == [1.5, 2.25]
+    # Raises on decimal.Decimal, which is the error users hit
+    Serializer().encode(ColumnDataSource(data=df).data)
+
+
+@pytest.mark.asyncio
+async def test_sqlalchemy_execute_async_casts_decimal_to_float(memory_source):
+    """The async-driver branch of execute_async() builds its own DataFrame
+    and must cast too."""
+    class FakeAsyncResult:
+        def fetchall(self):
+            return [(decimal.Decimal('3.00'),)]
+
+        def keys(self):
+            return ['amount']
+
+    class FakeAsyncConnection:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc):
+            return False
+
+        async def execute(self, *args, **kwargs):
+            return FakeAsyncResult()
+
+    class FakeAsyncEngine:
+        def connect(self):
+            return FakeAsyncConnection()
+
+        def dispose(self):
+            pass
+
+    memory_source._driver_is_async = True
+    memory_source._engine = FakeAsyncEngine()
+
+    df = await memory_source.execute_async('SELECT amount FROM t')
+    assert not df['amount'].apply(lambda v: isinstance(v, decimal.Decimal)).any()
+
+
 def test_sqlalchemy_close():
     """Test proper resource cleanup."""
     source = SQLAlchemySource(url='sqlite:///:memory:')
@@ -487,6 +628,26 @@ async def test_sqlalchemy_async_with_sync_driver():
         # Clean up
         import os
         os.unlink(temp_db.name)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fetch", [False, True])
+async def test_sqlalchemy_async_in_memory_sqlite_sees_caller_data(memory_source, fetch):
+    """An in-memory SQLite database exists once per thread, so a query run in
+    a worker thread would find it empty."""
+    with memory_source._engine.begin() as conn:
+        conn.execute(text("CREATE TABLE t (a INTEGER)"))
+        conn.execute(text("INSERT INTO t VALUES (1), (2)"))
+
+    result = await memory_source.execute_with_timeout("SELECT count(*) AS n FROM t", 5, fetch=fetch)
+    assert result.iloc[0, 0] == 2
+    result = await memory_source.execute_async("SELECT count(*) AS n FROM t")
+    assert result.iloc[0, 0] == 2
+
+
+def test_sqlalchemy_file_sqlite_is_not_thread_bound(sqlalchemy_source, memory_source):
+    assert memory_source._thread_bound
+    assert not sqlalchemy_source._thread_bound
 
 
 def test_sqlalchemy_error_handling(memory_source):
@@ -640,3 +801,29 @@ def test_sqlalchemy_create_sql_expr_no_nested_transaction(memory_source):
 
     assert len(result) == 2
     assert list(result['id']) == [1, 2]
+
+
+def test_sqlalchemy_missing_table_sqlite(memory_source):
+    with pytest.raises(Exception) as excinfo:
+        memory_source.execute("SELECT * FROM orders")
+    assert memory_source.missing_table(excinfo.value) == "orders"
+    assert memory_source.missing_table(ValueError("no such column: id")) is None
+
+
+@pytest.mark.parametrize("dialect, message", [
+    ("postgresql", '(psycopg2.errors.UndefinedTable) relation "orders" does not exist\nLINE 1: SELECT * FROM orders'),
+    ("mysql", "(pymysql.err.ProgrammingError) (1146, \"Table 'shop.orders' doesn't exist\")"),
+])
+def test_sqlalchemy_missing_table_by_dialect(memory_source, dialect, message):
+    with patch.object(SQLAlchemySource, "dialect", new_callable=PropertyMock, return_value=dialect):
+        assert memory_source.missing_table(Exception(message)) == "orders"
+        assert memory_source.missing_table(Exception("syntax error at or near \"FORM\"")) is None
+
+
+@pytest.mark.parametrize("dialect, where", [("sqlite", '"D" = TRUE'), ("mssql", '"D" = 1'), ("oracle", '"D" IN (1, 0)')])
+def test_sqlalchemy_boolean_filter_uses_the_dialect_literals(sqlalchemy_source, dialect, where):
+    value = [True, False] if dialect == "oracle" else True
+    with patch.object(SQLAlchemySource, "dialect", new_callable=PropertyMock, return_value=dialect), \
+         patch.object(SQLAlchemySource, "fetch", return_value=pd.DataFrame()) as fetch:
+        sqlalchemy_source.get("test_sql", D=value)
+    assert where in fetch.call_args[0][0]

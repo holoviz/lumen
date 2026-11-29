@@ -11,6 +11,7 @@ from there rather than restated here.
 from __future__ import annotations
 
 import copy
+import importlib.util
 import inspect
 import logging
 import re
@@ -26,19 +27,21 @@ import param  # type: ignore
 
 from bokeh.models import NumeralTickFormatter  # type: ignore
 from griffe import Docstring, DocstringSectionKind  # type: ignore
-from holoviews import Overlay  # type: ignore
+from holoviews import Overlay, dim  # type: ignore
 from holoviews.plotting.util import process_cmap  # type: ignore
 from holoviews.streams import Pipe  # type: ignore
 from hvplot import hvPlotTabular  # type: ignore
 from hvplot.converter import HoloViewsConverter  # type: ignore
 from hvplot.ui import (  # type: ignore
-    Axes, Colormapping, Geographic, Labels, Operations, Style,
-    hvDataFrameExplorer, hvGridExplorer, hvPlotExplorer,
+    Axes, Colormapping, Controls, Labels, Style, hvDataFrameExplorer,
+    hvGridExplorer, hvPlotExplorer,
 )
 from panel.util import classproperty
 
 from ..filters.base import ParamFilter
-from ..util import is_geodataframe, try_import_xarray, widen_nullable
+from ..util import (
+    is_geodataframe, log, try_import_xarray, widen_nullable,
+)
 from .base import View
 
 # Without this, `from .hvplot import *` in the package __init__ would rebind the
@@ -107,6 +110,12 @@ BAR_KINDS = ("bar", "barh")
 # datashaded into an image server-side long before WebGL would earn its keep.
 CANVAS_BACKEND = {"plot.output_backend": "canvas"}
 
+# Every keyword hvPlot itself documents, by group (axes, colour, geo, ...)
+_HVPLOT_OPTIONS = {
+    option for name, group in vars(HoloViewsConverter).items()
+    if name.endswith('_options') and isinstance(group, list) for option in group
+}
+
 # hvPlot groups its options under headings of its own ("Data Options",
 # "Geographic Options", ...). griffe's numpy parser only treats a section as
 # parameters when it is titled "Parameters", and reads everything else as an
@@ -145,15 +154,6 @@ _SKIP_SIZING = ("responsive", "width", "height")
 # looking at a plot. Nothing in a prompt asks for them, so they would only
 # spend prompt and give the LLM more to get wrong.
 _SKIP_EXPLORER_ONLY = ("shared_axes", "rescale_discrete_levels", "symmetric")
-
-# hvPlot offers 712 colormaps and a Selector becomes an enum in the plot
-# agent's schema, which would cost more prompt than the rest of the view put
-# together. These are the ones worth naming; hvPlot stays the authority on
-# whether a name is real.
-_PREFERRED_CMAPS = (
-    "viridis", "plasma", "inferno", "magma", "cividis", "coolwarm", "RdBu_r",
-    "Blues", "Reds", "Greens", "fire", "kbc_r", "rainbow", "bmy", "gray",
-)
 
 # alpha is the one styling option hvPlot documents in neither place.
 _MISSING_DOCS = {"alpha": "Opacity of the plotted glyphs, from 0 to 1."}
@@ -260,8 +260,6 @@ def _declare_hvplot_style_params(view_type: type[View]) -> tuple[str, ...]:
             view_type.param.add_parameter(name, _as_llm_param(parameter, doc))
             skip.add(name)
             declared.append(name)
-    cmap = view_type.param.cmap
-    cmap.objects = [c for c in _PREFERRED_CMAPS if c in cmap.objects]
     return tuple(declared)
 
 
@@ -284,6 +282,14 @@ class hvPlotBaseView(View):
 
     by = param.ListSelector(doc="The column(s) to facet the plot by.")
 
+    cmap = param.ClassSelector(default=None, class_=(str, list, dict), doc="""
+        Colorcet colormap for a continuous colour: 'kbc_r' for a magnitude
+        such as a count or a rainfall total, 'fire' for heat or intensity,
+        'coolwarm' for a signed value centred on zero such as an anomaly or a
+        change, 'colorwheel' for a cyclic one such as a wind direction or an
+        hour of day. Leave unset for hvPlot's default. A list of colours
+        or a {category: colour} mapping is passed to hvPlot as it is.""")
+
     color_key = param.Dict(default=None, doc="""
         Mapping of the values in `by` to explicit colors, e.g.
         {'Irish': '#e41a1c', 'Italian': '#377eb8'}. Only meaningful with
@@ -301,12 +307,18 @@ class hvPlotBaseView(View):
     groupby = param.ListSelector(doc="The column(s) to group by.")
 
     z = param.Selector(doc="""
-        Column of z-values for gridded plot kinds (image, quadmesh, heatmap, contourf).
-        Internally mapped to hvPlot's C= for kind='heatmap' and z= for other kinds.""")
+        Column of z-values for gridded plot kinds (image, quadmesh, heatmap, contourf),
+        or the column points and map shapes are coloured by. Internally mapped to
+        hvPlot's C= for kind='heatmap', c= for points and geometry and z= for other
+        kinds.""")
 
     geo = param.Boolean(
         default=False, doc="Toggle True if the plot is on a geographic map."
     )
+
+    tiles = param.Parameter(default=None, doc="""
+        Basemap tiles under a geographic plot (geo=True), e.g. True or
+        'OSM'. Needs geoviews; without it the plot has no basemap.""")
 
     _field_params = ['x', 'y', 'by', 'groupby', 'z']
 
@@ -316,7 +328,7 @@ class hvPlotBaseView(View):
         if 'dask' in sys.modules:
             try:
                 # Deferred: registers hvPlot's dask accessor, and dask is optional.
-                import hvplot.dask  # type: ignore  # noqa: F401, PLC0415
+                import hvplot.dask  # type: ignore  # noqa: F401
             except Exception:
                 pass
         for key in ('by', 'groupby'):
@@ -460,12 +472,13 @@ class hvPlotUIView(hvPlotBaseView):
             explorer_cls = hvPlotExplorer
         if data is None:
             data = self.get_data()
-        # The explorer keeps styling, colormapping and datashading on nested
-        # controls, so a param is only forwarded if one of them claims it;
-        # anything else is rejected by hvPlotExplorer.__init__.
-        controls = (explorer_cls.param, Geographic.param, Operations.param) + tuple(
-            control.param for control in _STYLE_CONTROLS
-        )
+        # The explorer keeps most options on nested controls (axes, colormapping,
+        # geographic, ...), so a param is only forwarded if one of them claims
+        # it; anything else is rejected by hvPlotExplorer.__init__.
+        controls = (explorer_cls.param, *(
+            p.class_.param for p in explorer_cls.param.objects().values()
+            if isinstance(p, param.ClassSelector) and issubclass(p.class_, Controls)
+        ))
         # title is left out because every View renders its own above the panel,
         # and the Labels control would draw it a second time inside the plot.
         params = {
@@ -473,19 +486,34 @@ class hvPlotUIView(hvPlotBaseView):
             if any(k in control for control in controls)
             and v is not None and k not in ('name', 'title')
         }
+        # hvPlot options such as grid or frame_height have no explorer control
+        # either; dropped, so a plot spec opens in the explorer as it is. A
+        # keyword hvPlot does not know is kept, so a typo still raises.
+        kwargs = {
+            k: v for k, v in self.kwargs.items()
+            if any(k in control for control in controls) or k not in _HVPLOT_OPTIONS
+        }
         # Only completed once a control has claimed it above: hvPlot gained the
         # color_key control after this was written, and forcing the keyword in
         # regardless makes hvPlotExplorer.__init__ reject it outright on an
         # older hvPlot rather than simply coloring from the default palette.
         if 'color_key' in params:
             params['color_key'] = self._complete_color_key(data)
-        self._check_aggregator(self.kwargs)
-        return (data,), dict(params, **self.kwargs)
+        self._check_aggregator(kwargs)
+        return (data,), dict(params, **kwargs)
+
+    def _explored_dataset(self):
+        """The gridded Dataset to explore, narrowed to `z` when it names one of
+        its variables; otherwise the explorer opens on whichever comes first."""
+        gridded = self._source_dataset()
+        if gridded is not None and self.z in gridded.data_vars:
+            return gridded[[self.z]]
+        return gridded
 
     def __panel__(self):
         panel = self.get_panel()
         def ui(*events):
-            gridded = self._source_dataset()
+            gridded = self._explored_dataset()
             panel._data = gridded if gridded is not None else self.get_data()
             panel._plot()
             return panel
@@ -495,10 +523,10 @@ class hvPlotUIView(hvPlotBaseView):
         # An xarray-backed pipeline explores the compact gridded Dataset (via
         # to_dataset) with hvPlot's grid explorer, so gridded kinds like image
         # and quadmesh work; tabular data uses the dataframe explorer.
-        gridded = self._source_dataset()
+        gridded = self._explored_dataset()
         if gridded is not None:
             # Deferred: registers hvPlot's xarray accessor, and xarray is optional.
-            import hvplot.xarray  # type: ignore  # noqa: F401, PLC0415
+            import hvplot.xarray  # type: ignore  # noqa: F401
             args, kwargs = self._get_args(hvGridExplorer, gridded)
             return hvGridExplorer(*args, **kwargs)
         args, kwargs = self._get_args()
@@ -526,7 +554,13 @@ class hvPlotView(hvPlotBaseView):
         A selection expression caputirng the current selection applied
         on the plot.""")
 
+    size = param.Selector(doc="""
+        Column that sizes points, e.g. the population of each place.
+        Scaled to 4 to 24 pixels.""")
+
     view_type = 'hvplot'
+
+    _field_params = hvPlotBaseView._field_params + ['size']
 
     _ignore_kwargs = ['tables']
 
@@ -581,7 +615,7 @@ class hvPlotView(hvPlotBaseView):
         # Reached only when xarray is available (an xarray object passed
         # through, or a pivotable DataFrame). Register hvPlot's xarray accessor
         # so .hvplot works on the returned xarray object.
-        import hvplot.xarray  # type: ignore  # noqa: F401, PLC0415
+        import hvplot.xarray  # type: ignore  # noqa: F401
         if not isinstance(df, pd.DataFrame):
             return df
         return df.set_index(self._gridded_index())[self.z].to_xarray()
@@ -593,7 +627,7 @@ class hvPlotView(hvPlotBaseView):
         gridded = self._source_dataset()
         if gridded is not None:
             # Deferred: registers hvPlot's xarray accessor, and xarray is optional.
-            import hvplot.xarray  # type: ignore  # noqa: F401, PLC0415
+            import hvplot.xarray  # type: ignore  # noqa: F401
             return gridded
         if isinstance(df, pd.DataFrame):
             blocker = self._gridded_pivot_blocker(df)
@@ -622,6 +656,7 @@ class hvPlotView(hvPlotBaseView):
         x = self.x if keep(self.x) else None
         y = self.y if keep(self.y) else None
         z = self.z if keep(self.z) else None
+        size = self.size if keep(self.size) else None
         by = [column for column in self.by or [] if keep(column)]
         groupby = [column for column in self.groupby or [] if keep(column)]
         processed = {}
@@ -633,8 +668,14 @@ class hvPlotView(hvPlotBaseView):
             processed[k] = v
         if self.streaming:
             processed['stream'] = self._data_stream
+        if size is not None:
+            # Raw values, e.g. a population, would be sizes in pixels. A
+            # constant column has no range to scale over, so it gets one size.
+            constant = isinstance(df, pd.DataFrame) and df[size].nunique() <= 1
+            processed['s'] = 12 if constant else dim(size).norm() * 20 + 4
         if z is not None:
-            processed['C' if self.kind == 'heatmap' else 'z'] = z
+            # heatmap takes it as C, points are coloured by c
+            processed[{'heatmap': 'C', 'points': 'c', 'scatter': 'c'}.get(self.kind, 'z')] = z
         # Params are stripped out of kwargs by View.__init__, so anything hvPlot
         # needs has to be put back explicitly. These pass straight through; the
         # ones below carry a Lumen meaning hvPlot does not share.
@@ -645,18 +686,35 @@ class hvPlotView(hvPlotBaseView):
         })
         if self.color_key is not None:
             processed['color_key'] = self._complete_color_key(df)
+        if self.cmap is not None:
+            processed['cmap'] = self.cmap
         if self.aggregator is not None:
             self._check_aggregator(processed)
             processed['aggregator'] = self.aggregator
 
         kind = self.kind
         plot_source = df
+        if self.geo:
+            # geo=True and tiles need geoviews; without it hvPlot raises, so
+            # draw the plot on plain axes rather than not at all
+            if importlib.util.find_spec('geoviews') is not None:
+                processed['geo'] = True
+                tiles = self.tiles
+                # A spec written as JSON can carry the flag as a string
+                if isinstance(tiles, str) and tiles.lower() in ('true', 'false'):
+                    tiles = tiles.lower() == 'true'
+                if tiles:
+                    processed['tiles'] = tiles
+            else:
+                log.warning("geo=True needs geoviews; drawing %s without a map projection or tiles.", self.name)
+                processed.pop('coastline', None)
         if is_geodataframe(df):
             # hvplot infers the geometry kind (polygons/paths/points); just
             # clear a non-geometry default so it isn't forced to scatter/points
             if kind in (None, 'scatter', 'points'):
                 kind = None
-            processed['geo'] = self.geo
+            if 'z' in processed:
+                processed['c'] = processed.pop('z')
         elif kind in GRIDDED_KINDS:
             plot_source = self._gridded_plot_source(df)
         elif kind in BAR_KINDS and x is not None:

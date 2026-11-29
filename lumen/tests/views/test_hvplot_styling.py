@@ -15,7 +15,7 @@ from .test_hvplot_datashade import record_hvplot_call
 # the explorer accepts for it. Doubles as the expected set: anything missing
 # means hvPlot moved its docs and the views quietly lost an option.
 STYLE_VALUES = {
-    "alpha": 0.5, "clabel": "c", "clim": (0, 1), "cmap": "viridis",
+    "alpha": 0.5, "clabel": "c", "clim": (0, 1),
     "cnorm": "log", "color": "red", "colorbar": True, "fontscale": 1.2,
     "legend": "top_left", "logx": True, "logy": True, "rot": 45,
     "xlabel": "x", "xlim": (0, 1), "ylabel": "y", "ylim": (0, 1),
@@ -53,7 +53,7 @@ def test_style_params_do_not_shadow_the_lumen_params():
     overwrite -- x/y/by/groupby/z bind to the table schema, kind and aggregator
     to Lumen's own object lists."""
     for name in ("kind", "x", "y", "by", "groupby", "z", "geo", "datashade",
-                 "dynspread", "aggregator", "color_key", "title"):
+                 "dynspread", "aggregator", "color_key", "cmap", "title"):
         assert name not in HVPLOT_STYLE_PARAMS, name
 
 
@@ -68,7 +68,7 @@ def test_style_params_start_unset():
 def test_style_params_are_accepted_by_the_explorer(df):
     """A generated spec renders as hvplot_ui, so a param the explorer rejects
     would raise rather than style anything."""
-    hvDataFrameExplorer(df, x="x", y="y", kind="line", **STYLE_VALUES)
+    hvDataFrameExplorer(df, x="x", y="y", kind="line", cmap="viridis", **STYLE_VALUES)
 
 
 # ---- Trap A: hvPlotUIView drops params no control claims ----
@@ -123,15 +123,9 @@ def test_style_params_round_trip_through_the_spec(pipeline):
 
 # ---- The colormap choices ----
 
-def test_the_colormap_enum_stays_short():
-    """hvPlot offers 712 colormaps and every one would be spent as prompt."""
-    assert len(hvPlotBaseView.param.cmap.objects) <= 20
-
-
 def test_a_dict_colormap_is_still_accepted(pipeline, df):
     """Specs predating color_key passed the categorical mapping as cmap, and
-    hvPlot still reads a dict cmap as one. The enum steers the LLM; it must not
-    narrow what a spec may say."""
+    hvPlot still reads a dict cmap as one."""
     color_key = {"Irish": "#e41a1c", "Italian": "#377eb8"}
     view = hvPlotView(pipeline=pipeline, kind="line", x="x", y="y", cmap=color_key)
 
