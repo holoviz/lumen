@@ -1,10 +1,10 @@
 {
  "mode": "live",
  "model": "openai/gpt-6-luna",
- "commit": "cbfdd5ecacaa89ce51e8883138dd06da00d16056",
+ "commit": "7dc7595e5a56660ad96a06e380670745ab833ebb",
  "replayed_on": null,
  "fingerprint": "a420a9b5c3d01d0b",
- "date": "2026-11-29T09:50:46+00:00",
+ "date": "2026-11-29T11:19:17+00:00",
  "summary": {
   "scenarios": {
    "kpi_turbine_row": {
@@ -483,9 +483,9 @@
     "quality_passed": 0,
     "divergences": 0,
     "refusals_per_turn": 0.0,
-    "requests_per_turn": 7.0,
-    "tokens_per_turn": 63342,
-    "max_requests": 7
+    "requests_per_turn": 6.0,
+    "tokens_per_turn": 53371,
+    "max_requests": 6
    },
    "texas_share": {
     "turns": 1,
@@ -703,9 +703,9 @@
     "quality_passed": 1,
     "divergences": 0,
     "refusals_per_turn": 1.0,
-    "requests_per_turn": 10.0,
-    "tokens_per_turn": 95119,
-    "max_requests": 10
+    "requests_per_turn": 11.0,
+    "tokens_per_turn": 105208,
+    "max_requests": 11
    },
    "mean_across_airports": {
     "turns": 1,
@@ -724,7 +724,7 @@
     "divergences": 0,
     "refusals_per_turn": 0.0,
     "requests_per_turn": 4.0,
-    "tokens_per_turn": 35052,
+    "tokens_per_turn": 35087,
     "max_requests": 4
    },
    "top_airline_delay": {
@@ -744,7 +744,7 @@
     "divergences": 0,
     "refusals_per_turn": 0.0,
     "requests_per_turn": 5.0,
-    "tokens_per_turn": 43678,
+    "tokens_per_turn": 43757,
     "max_requests": 5
    },
    "busiest_from_jfk": {
@@ -764,7 +764,7 @@
     "divergences": 0,
     "refusals_per_turn": 0.0,
     "requests_per_turn": 4.0,
-    "tokens_per_turn": 35181,
+    "tokens_per_turn": 35184,
     "max_requests": 4
    },
    "texas_share_metric": {
@@ -784,7 +784,7 @@
     "divergences": 0,
     "refusals_per_turn": 0.0,
     "requests_per_turn": 3.0,
-    "tokens_per_turn": 26213,
+    "tokens_per_turn": 26227,
     "max_requests": 3
    },
    "capacity_by_year_metric": {
@@ -803,9 +803,9 @@
     "quality_passed": 2,
     "divergences": 0,
     "refusals_per_turn": 0.0,
-    "requests_per_turn": 5.0,
-    "tokens_per_turn": 45196,
-    "max_requests": 5
+    "requests_per_turn": 4.0,
+    "tokens_per_turn": 35775,
+    "max_requests": 4
    },
    "capacity_by_region_metric": {
     "turns": 1,
@@ -823,9 +823,9 @@
     "quality_passed": 0,
     "divergences": 0,
     "refusals_per_turn": 0.0,
-    "requests_per_turn": 4.0,
-    "tokens_per_turn": 35758,
-    "max_requests": 4
+    "requests_per_turn": 6.0,
+    "tokens_per_turn": 54485,
+    "max_requests": 6
    },
    "texas_share_adhoc": {
     "turns": 1,
@@ -883,9 +883,9 @@
     "quality_passed": 0,
     "divergences": 0,
     "refusals_per_turn": 0.0,
-    "requests_per_turn": 6.0,
-    "tokens_per_turn": 53790,
-    "max_requests": 6
+    "requests_per_turn": 5.0,
+    "tokens_per_turn": 44086,
+    "max_requests": 5
    }
   },
   "themes": {
@@ -1005,8 +1005,8 @@
     "quality_passed": 3,
     "divergences": 0,
     "refusals_per_turn": 0.17,
-    "requests_per_turn": 6.0,
-    "tokens_per_turn": 53269,
+    "requests_per_turn": 5.83,
+    "tokens_per_turn": 51607,
     "max_requests": 9
    },
    "charts": {
@@ -1085,9 +1085,9 @@
     "quality_passed": 4,
     "divergences": 0,
     "refusals_per_turn": 0.25,
-    "requests_per_turn": 5.75,
-    "tokens_per_turn": 52258,
-    "max_requests": 10
+    "requests_per_turn": 6.0,
+    "tokens_per_turn": 54809,
+    "max_requests": 11
    },
    "metrics": {
     "turns": 6,
@@ -1106,7 +1106,7 @@
     "divergences": 0,
     "refusals_per_turn": 0.0,
     "requests_per_turn": 4.33,
-    "tokens_per_turn": 38342,
+    "tokens_per_turn": 38278,
     "max_requests": 6
    }
   },
@@ -1127,7 +1127,7 @@
    "divergences": 0,
    "refusals_per_turn": 0.2,
    "requests_per_turn": 4.42,
-   "tokens_per_turn": 39426,
+   "tokens_per_turn": 39423,
    "max_requests": 12
   }
  },
@@ -2716,26 +2716,25 @@
        "guard": false
       }
      ],
-     "requests": 7,
-     "input_tokens": 63022,
-     "output_tokens": 320,
-     "cached_tokens": 62334,
+     "requests": 6,
+     "input_tokens": 53079,
+     "output_tokens": 292,
+     "cached_tokens": 43819,
      "refusals": 0,
      "tools": [
       "list_tables",
-      "describe_table",
       "describe_table",
       "add_sql",
       "add_chart",
       "set_title"
      ],
      "added": [
-      "installed_capacity_by_region",
+      "capacity_by_census_region",
       "installed_capacity_by_region_chart"
      ],
      "changed": [],
      "removed": [],
-     "output": "Added a bar chart of total installed capacity by US census region, using state-to-region mappings and summing turbine capacity in MW. The dashboard is titled **Installed Capacity by US Census Region**.",
+     "output": "Created a bar chart of total installed capacity by US census region, joining turbine states to the states table. Capacity is summed from turbine ratings and shown in MW. The dashboard is titled **Installed Capacity by US Census Region**.",
      "error": null,
      "model": "openai/gpt-6-luna",
      "verdict": "did",
@@ -3490,32 +3489,34 @@
        "guard": false
       }
      ],
-     "requests": 10,
-     "input_tokens": 94450,
-     "output_tokens": 669,
-     "cached_tokens": 64130,
+     "requests": 11,
+     "input_tokens": 104503,
+     "output_tokens": 705,
+     "cached_tokens": 63572,
      "refusals": 1,
      "tools": [
       "list_tables",
+      "describe_table",
       "add_metric",
-      "add_sql",
+      "set_config",
       "add_sql",
       "add_kpi",
       "add_kpi",
+      "add_sql",
       "add_chart",
-      "set_title",
-      "arrange_tiles"
+      "set_title"
      ],
      "added": [
-      "summer_2013_flight_kpis",
-      "summer_2013_mean_delay_by_airport",
-      "summer_2013_kpis",
+      "summer_2013_departures",
+      "summer_2013_departures_filtered",
+      "summer_2013_departures_kpis",
       "summer_2013_mean_delay_kpi",
+      "summer_2013_mean_delay_by_airport",
       "summer_2013_delay_by_airport_chart"
      ],
      "changed": [],
      "removed": [],
-     "output": "Built **Summer 2013 Departure Delays** with KPI cards for flight count and mean departure delay, plus a chart of mean delay by origin airport. The figures use non-cancelled flights with a recorded departure delay from June 1 through August 31, 2013.\n\nThe metric attempt for this date range was refused because its time filter only accepts exact dates, so I computed the results with SQL instead.",
+     "output": "Built **Summer 2013 Departure Delays** with KPIs for flights and mean departure delay, plus a chart of mean delay by origin airport for June\u2013August 2013. The KPI values are from a summer-filtered query; the dashboard also contains a departures metric that remains unfiltered because it has no `flight_date` input. I attempted to configure that metric, but the change failed because the input does not exist.",
      "error": null,
      "model": "openai/gpt-6-luna",
      "verdict": "did",
@@ -3550,7 +3551,7 @@
        "workstream": "W6",
        "passed": false,
        "detail": "no KPI shows 21.3949 (SELECT AVG(dep_delay) FROM flights)",
-       "xfail": null,
+       "xfail": "W6",
        "quality": false,
        "guard": false
       },
@@ -3566,9 +3567,9 @@
       }
      ],
      "requests": 4,
-     "input_tokens": 34904,
-     "output_tokens": 148,
-     "cached_tokens": 34597,
+     "input_tokens": 34936,
+     "output_tokens": 151,
+     "cached_tokens": 33749,
      "refusals": 0,
      "tools": [
       "list_tables",
@@ -3576,12 +3577,12 @@
       "add_kpi"
      ],
      "added": [
-      "mean_departure_delay_across_airports",
-      "mean_departure_delay_across_airports_kpi"
+      "mean_departure_delay",
+      "mean_departure_delay_kpi"
      ],
      "changed": [],
      "removed": [],
-     "output": "Added a KPI for the mean of the airport-level mean departure delays: **25.7 min**.",
+     "output": "Added a KPI showing the mean departure delay across airports: **25.7 min**. This averages the airport-level means, so each airport is weighted equally.",
      "error": null,
      "model": "openai/gpt-6-luna",
      "verdict": "partly",
@@ -3616,7 +3617,7 @@
        "workstream": "W6",
        "passed": false,
        "detail": "no KPI shows 26.041 (SELECT AVG(dep_delay) FROM flights WHERE carrier = (SELECT carrier FROM flights GROUP BY carrier HAVING COUNT(*) >= 30 ORDER BY AVG(dep_delay) DESC LIMIT 1))",
-       "xfail": null,
+       "xfail": "W6",
        "quality": false,
        "guard": false
       },
@@ -3632,9 +3633,9 @@
       }
      ],
      "requests": 5,
-     "input_tokens": 43456,
-     "output_tokens": 222,
-     "cached_tokens": 43108,
+     "input_tokens": 43534,
+     "output_tokens": 223,
+     "cached_tokens": 43196,
      "refusals": 0,
      "tools": [
       "list_tables",
@@ -3648,7 +3649,7 @@
      ],
      "changed": [],
      "removed": [],
-     "output": "SkyWest Airlines Inc. has the highest mean departure delay: **63.0 minutes**. I excluded canceled flights and rows with missing delay data.",
+     "output": "SkyWest Airlines Inc. has the highest mean departure delay. I added the mean delay as a KPI (minutes), calculated across non-cancelled flights with a recorded departure delay.",
      "error": null,
      "model": "openai/gpt-6-luna",
      "verdict": "partly",
@@ -3682,8 +3683,8 @@
        "description": "shows the row of SELECT dest, COUNT(*) AS flights FROM flights WHERE origin = 'JFK' GROUP BY dest ORDER BY flights DESC LIMIT 1 OFFSET 4",
        "workstream": "W6",
        "passed": false,
-       "detail": "no shown node has the row ['SJU', np.int64(110)]; saw {'busiest_destinations_from_jfk': 'dest,destination,flights | LAX,Los Angeles Intl,170 | SFO,San Francisco Intl,150 | BOS,General Edward Lawrence Logan Intl,130'}",
-       "xfail": null,
+       "detail": "no shown node has the row ['SJU', np.int64(110)]; saw {'busiest_destinations_jfk': 'dest,destination,flights | LAX,Los Angeles Intl,170 | SFO,San Francisco Intl,150 | BOS,General Edward Lawrence Logan Intl,130'}",
+       "xfail": "W6",
        "quality": false,
        "guard": false
       },
@@ -3692,8 +3693,8 @@
        "description": "the reply names the answer to SELECT dest, COUNT(*) AS flights FROM flights WHERE origin = 'JFK' GROUP BY dest ORDER BY flights DESC LIMIT 1 OFFSET 4",
        "workstream": "W6",
        "passed": false,
-       "detail": "the reply does not give SJU or San Juan as the answer: 'The five busiest destinations from JFK, ranked by number of departures, are shown in the table.'",
-       "xfail": null,
+       "detail": "the reply does not give SJU or San Juan as the answer: 'The five busiest destinations from JFK are shown in the table, ranked by number of departures.'",
+       "xfail": "W6",
        "quality": false,
        "guard": false
       },
@@ -3709,9 +3710,9 @@
       }
      ],
      "requests": 4,
-     "input_tokens": 35040,
-     "output_tokens": 141,
-     "cached_tokens": 34934,
+     "input_tokens": 35062,
+     "output_tokens": 122,
+     "cached_tokens": 33852,
      "refusals": 0,
      "tools": [
       "list_tables",
@@ -3719,12 +3720,12 @@
       "add_table"
      ],
      "added": [
-      "busiest_destinations_from_jfk",
-      "busiest_destinations_from_jfk_table"
+      "busiest_destinations_jfk",
+      "busiest_destinations_jfk_table"
      ],
      "changed": [],
      "removed": [],
-     "output": "The five busiest destinations from JFK, ranked by number of departures, are shown in the table.",
+     "output": "The five busiest destinations from JFK are shown in the table, ranked by number of departures.",
      "error": null,
      "model": "openai/gpt-6-luna",
      "verdict": "partly",
@@ -3765,9 +3766,9 @@
       }
      ],
      "requests": 3,
-     "input_tokens": 26148,
+     "input_tokens": 26162,
      "output_tokens": 65,
-     "cached_tokens": 26139,
+     "cached_tokens": 24970,
      "refusals": 0,
      "tools": [
       "list_tables",
@@ -3803,7 +3804,7 @@
        "workstream": "W4",
        "passed": true,
        "detail": "",
-       "xfail": "W4",
+       "xfail": null,
        "quality": false,
        "guard": false
       },
@@ -3838,24 +3839,23 @@
        "guard": false
       }
      ],
-     "requests": 5,
-     "input_tokens": 44960,
-     "output_tokens": 236,
-     "cached_tokens": 44750,
+     "requests": 4,
+     "input_tokens": 35601,
+     "output_tokens": 174,
+     "cached_tokens": 34172,
      "refusals": 0,
      "tools": [
       "list_tables",
       "add_metric",
-      "add_chart",
-      "set_title"
+      "add_chart"
      ],
      "added": [
-      "installed_capacity_by_project_year",
-      "installed_capacity_by_project_year_chart"
+      "wind_capacity_by_project_year",
+      "wind_capacity_by_project_year_chart"
      ],
      "changed": [],
      "removed": [],
-     "output": "Created a line chart of installed wind capacity (MW) by project year, using the capacity metric. The dashboard is titled **Installed Wind Capacity by Project Year**.",
+     "output": "Added a bar chart of installed wind capacity (MW) by project year.",
      "error": null,
      "model": "openai/gpt-6-luna",
      "verdict": "did",
@@ -3895,23 +3895,25 @@
        "guard": false
       }
      ],
-     "requests": 4,
-     "input_tokens": 35581,
-     "output_tokens": 177,
-     "cached_tokens": 35265,
+     "requests": 6,
+     "input_tokens": 54249,
+     "output_tokens": 236,
+     "cached_tokens": 52735,
      "refusals": 0,
      "tools": [
       "list_tables",
       "add_metric",
-      "add_chart"
+      "add_chart",
+      "set_title",
+      "arrange_tiles"
      ],
      "added": [
-      "installed_capacity_by_census_region",
-      "capacity_by_census_region_chart"
+      "capacity_by_census_region",
+      "installed_capacity_by_region_chart"
      ],
      "changed": [],
      "removed": [],
-     "output": "Created a bar chart of total installed wind capacity (MW) by US census region, using the `regional_capacity` metric and states table.",
+     "output": "Created a chart of total installed wind capacity by US census region using the regional capacity metric and the states table. The dashboard is titled **Installed Wind Capacity by Census Region**.",
      "error": null,
      "model": "openai/gpt-6-luna",
      "verdict": "did",
@@ -4082,25 +4084,24 @@
        "guard": false
       }
      ],
-     "requests": 6,
-     "input_tokens": 53480,
-     "output_tokens": 310,
-     "cached_tokens": 52784,
+     "requests": 5,
+     "input_tokens": 43836,
+     "output_tokens": 250,
+     "cached_tokens": 43691,
      "refusals": 0,
      "tools": [
       "list_tables",
       "describe_table",
       "add_sql",
-      "add_chart",
-      "set_title"
+      "add_chart"
      ],
      "added": [
       "capacity_by_census_region",
-      "installed_capacity_by_census_region"
+      "installed_capacity_by_region_chart"
      ],
      "changed": [],
      "removed": [],
-     "output": "Created a descending bar chart of total installed capacity (MW) by US census region, joining turbine records to the states table. The dashboard is titled **Installed Capacity by US Census Region**.",
+     "output": "Created a horizontal bar chart of total installed capacity by US Census region, using `t_cap` from the turbines table joined to the states table. The query converts the capacity values from kW to MW.",
      "error": null,
      "model": "openai/gpt-6-luna",
      "verdict": "did",
