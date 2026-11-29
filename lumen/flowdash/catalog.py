@@ -318,6 +318,12 @@ def hidden_reads(sql: str, source: Source, hidden: frozenset[str]) -> list[str]:
         match = by_name.get(qualified) or (by_name.get(name) if table.db in ("", "main") else None)
         if match is not None:
             found[match] = None
+            continue
+        # A bare or partly qualified name, e.g. ORDERS or PUBLIC.ORDERS, reads a table listed qualified,
+        # e.g. ANALYTICS.PUBLIC.ORDERS, through the connection's default database and schema.
+        for key, listed in by_name.items():
+            if key.endswith(f".{qualified}"):
+                found[listed] = None
     return list(found)
 
 

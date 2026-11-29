@@ -494,6 +494,23 @@ def check_query(sql: str, source: BaseSQLSource) -> None:
                 end_column=end_column,
                 field="sql",
             ))
+    from .access import VALUE_TABLE_FUNCTIONS, rows_function
+
+    # Snowflake's TABLE(...), e.g. TABLE(RESULT_SCAN(LAST_QUERY_ID())), holds no Table to check above.
+    for rows in parsed.find_all(exp.TableFromRows):
+        if isinstance(rows.this, exp.Func) and rows_function(rows) in VALUE_TABLE_FUNCTIONS:
+            continue
+        if rows.this.sql(dialect=dialect) not in functions:
+            target = rows_function(rows)
+            line, column, end_column = _locate_token(sql, target, dialect=dialect, is_call=isinstance(table.this, exp.Func))
+            raise _DiagnosticError(CheckDiagnostic(
+                f"The query calls {rows.this.sql(dialect=dialect)}; queries may only read the "
+                f"source's tables: {', '.join(sorted(_listed(source)))}.",
+                line=line,
+                column=column,
+                end_column=end_column,
+                field="sql",
+            ))
 
 
 def _transform_fields(spec: Any) -> set[str]:

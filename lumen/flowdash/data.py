@@ -199,6 +199,10 @@ def hidden_reads_of(spec: t.Any, context: Mapping[str, t.Any]) -> list[str]:
 # Sources
 
 
+# Schemes of URLs that name a file on the server, whose folders are not shown either.
+_FILE_SCHEMES = frozenset({"duckdb", "file", "sqlite"})
+
+
 def display_path(text: str, roots: t.Sequence[t.Any] = ()) -> str:
     """
     ``text``, a file a source reads, as a page shows it: relative to one of
@@ -211,7 +215,15 @@ def display_path(text: str, roots: t.Sequence[t.Any] = ()) -> str:
     from panel_flowdash.value_text import redact_secrets
 
     if "://" in text:
-        return redact_secrets(text)
+        scheme, rest = text.split("://", 1)
+        if scheme.split("+", 1)[0].lower() not in _FILE_SCHEMES:
+            return redact_secrets(text)
+        # sqlite:///data.db is relative and sqlite:////srv/data.db absolute: the path follows the empty host.
+        rest, mark, query = rest.partition("?")
+        if scheme.lower() != "file":
+            rest = rest[1:] if rest.startswith("/") else rest
+        shown = display_path(rest, roots) if rest and rest != ":memory:" else rest
+        return redact_secrets(f"{scheme}:///{shown}{mark}{query}")
     path = Path(text)
     # A leading "/" is absolute on POSIX but not on Windows (no drive letter), yet a
     # path built or stored with forward slashes means the same thing on both.
@@ -260,7 +272,7 @@ class SourceSummary:
 
 # How people name the databases of connection strings, by scheme.
 _SCHEMES = {
-    "duckdb": "DuckDB", "mssql": "SQL Server", "mysql": "MySQL", "oracle": "Oracle", "postgresql": "PostgreSQL",
+    "bigquery": "BigQuery", "duckdb": "DuckDB", "mssql": "SQL Server", "mysql": "MySQL", "oracle": "Oracle", "postgresql": "PostgreSQL",
     "snowflake": "Snowflake", "sqlite": "SQLite",
 }
 
@@ -271,11 +283,11 @@ def source_kind(source: t.Any) -> str:
     return name.removesuffix("Source") or name
 
 
-def _location(source: t.Any) -> str:
+def _location(source: t.Any, roots: Sequence[t.Any] = ()) -> str:
     location = getattr(source, "uri", None) or getattr(source, "url", None)
     if not isinstance(location, str) or not location or location == ":memory:":
         return ""
-    return display_path(location)
+    return display_path(location, roots)
 
 
 def _day(when: t.Any) -> str:
@@ -316,7 +328,7 @@ def source_summaries(
             origin = f"Uploaded by {upload.uploaded_by}" + (f", {_day(upload.when)}" if upload.when else "")
         else:
             kind = source_kind(source)
-            shown = tuple(dict.fromkeys(files.get(ref) or [location for location in [_location(source)] if location]))
+            shown = tuple(dict.fromkeys(files.get(ref) or [location for location in [_location(source, roots)] if location]))
             if connection is not None:
                 origin = f"Added by {connection.added_by}" + (f", {_day(connection.when)}" if connection.when else "")
             else:

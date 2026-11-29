@@ -1,0 +1,316 @@
+"""
+Connectors: the kinds of source an admin can connect from the Add data
+dialog, each declaring the fields its form asks for, which of them are
+secret and how the source is built from them.
+
+A connection keeps the fields that are not secret in the uploads
+manifest as written. Each secret field is kept as written when it is a
+``${VARIABLE}`` reference, read from the server's environment when it
+connects; the others are encrypted together with panel-flowdash's secret
+store, the one the admin view stores model provider keys with, and never
+written out in plain text. ``stored_values`` and ``resolved_values`` do
+the two directions.
+
+``LOCATION`` is the connector of a path, URL or connection string, as
+``lumen serve`` takes them; ``Uploads.read_location`` reads it. Snowflake
+and BigQuery have logins that do not fit a URL. A package adds a
+connector with ``register_connector``.
+"""
+from __future__ import annotations
+
+import json
+import re
+import typing as t
+
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass
+from importlib.util import find_spec
+
+if t.TYPE_CHECKING:
+    from ..sources.base import Source
+
+# The whole of a value that is a reference to an environment variable, e.g. ${SNOWFLAKE_PASSWORD}.
+_REFERENCE = re.compile(r"^\$\{[A-Za-z_][A-Za-z0-9_]*\}$")
+
+
+class ConnectorError(ValueError):
+    """Why a connector's fields cannot make a source, to show the admin."""
+
+
+@dataclass(frozen=True)
+class Field:
+    """One field of a connector's form."""
+
+    name: str
+    label: str
+    secret: bool = False
+    required: bool = False
+    placeholder: str = ""
+    multiline: bool = False
+    options: Mapping[str, str] | None = None
+    """For a choice, its options by label; the first is the default."""
+    when: tuple[str, str] | None = None
+    """``(field, value)``: the field is only asked for, and only used, while ``field`` has ``value``."""
+
+    @property
+    def default(self) -> str:
+        return next(iter(self.options.values())) if self.options else ""
+
+
+@dataclass(frozen=True)
+class Connector:
+    """
+    A kind of source: its fields, ``build``, which makes the source from
+    their values, and ``describe``, the location a source card shows for
+    them, which holds no secret.
+    """
+
+    name: str
+    label: str
+    fields: tuple[Field, ...]
+    build: Callable[[dict[str, str]], Source]
+    describe: Callable[[dict[str, str]], str]
+    hint: str = ""
+    requires: tuple[str, ...] = ()
+    """The modules the source needs, e.g. ``snowflake.connector``."""
+    extra: str = ""
+    """The ``lumen`` extra that installs them."""
+
+    def available(self) -> bool:
+        try:
+            return all(find_spec(module) is not None for module in self.requires)
+        except (ImportError, ValueError):
+            return False
+
+    def missing(self) -> str | None:
+        """Why the source can't be built here, or None."""
+        if self.available():
+            return None
+        extra = f" Install it with `pip install 'lumen[{self.extra}]'`." if self.extra else ""
+        return f"Connecting {self.label} needs {', '.join(self.requires)}, which this server does not have.{extra}"
+
+    def active(self, values: Mapping[str, str]) -> list[Field]:
+        """The fields that apply to ``values``: those without a ``when`` and those whose ``when`` holds."""
+        return [f for f in self.fields if f.when is None or value_of(self, values, f.when[0]) == f.when[1]]
+
+    def problems(self, values: Mapping[str, str]) -> list[str]:
+        return [f"{f.label} is required." for f in self.active(values) if f.required and not values.get(f.name)]
+
+
+def value_of(connector: Connector, values: Mapping[str, str], name: str) -> str:
+    """The value of the field ``name``, or its default."""
+    if (value := values.get(name)):
+        return value
+    return next((f.default for f in connector.fields if f.name == name), "")
+
+
+def stored_values(connector: Connector, values: Mapping[str, str]) -> tuple[dict[str, str], dict[str, str] | None]:
+    """
+    What the manifest keeps of ``values``: the fields that apply, with each
+    secret written out left out, and those secrets encrypted together.
+    Raises ``ConnectorError`` when there are secrets to keep and nothing
+    here can encrypt them.
+    """
+    from panel_flowdash.secret_store import (
+        INSTALL_HINT, SecretError, encrypt_secret, encryption_available,
+    )
+
+    kept: dict[str, str] = {}
+    secrets: dict[str, str] = {}
+    for f in connector.active(values):
+        value = (values.get(f.name) or "").strip() if not f.multiline else (values.get(f.name) or "")
+        if not value.strip():
+            continue
+        if f.secret and not _REFERENCE.match(value.strip()):
+            secrets[f.name] = value
+        else:
+            kept[f.name] = value.strip()
+    if not secrets:
+        return kept, None
+    if not encryption_available():
+        raise ConnectorError(
+            f"{INSTALL_HINT} Or write each secret as a reference to an environment variable the server has, "
+            "e.g. ${SNOWFLAKE_PASSWORD}."
+        )
+    try:
+        return kept, encrypt_secret(json.dumps(secrets))
+    except SecretError as exc:
+        raise ConnectorError(f"Could not store its credentials: {exc}") from None
+
+
+def resolved_values(options: Mapping[str, str], secret: Mapping[str, str] | None) -> dict[str, str]:
+    """
+    The values a connection was made with: ``options`` with the secrets
+    decrypted and every ``${VARIABLE}`` read from the environment. Raises
+    ``ConnectorError`` saying why they cannot be read, never what they are.
+    """
+    from panel_flowdash.project import expand_env
+    from panel_flowdash.secret_store import SecretError, resolve_secret
+
+    try:
+        values = {key: expand_env(value) for key, value in options.items()}
+        if secret:
+            decrypted = json.loads(resolve_secret(secret) or "{}")
+            if not isinstance(decrypted, dict):
+                raise ValueError("The stored credentials are not readable.")
+            values.update(decrypted)
+        return values
+    except (SecretError, ValueError) as exc:
+        raise ConnectorError(f"Its credentials can't be read, so it is not connected. {exc}") from None
+
+
+def masked(connector: Connector, values: Mapping[str, str]) -> dict[str, str]:
+    """``values`` to fill a form in again with: references kept, secrets written out left empty."""
+    return {
+        f.name: values[f.name] for f in connector.fields
+        if f.name in values and (not f.secret or _REFERENCE.match(values[f.name].strip()))
+    }
+
+
+# ---------------------------------------------------------------------------
+# The connectors
+
+_CONNECTORS: dict[str, Connector] = {}
+
+
+def register_connector(connector: Connector) -> Connector:
+    """Offer ``connector`` in the Add data dialog, replacing one of its name."""
+    _CONNECTORS[connector.name] = connector
+    return connector
+
+
+def connectors() -> dict[str, Connector]:
+    """The connectors by name, ``LOCATION`` first."""
+    return dict(_CONNECTORS)
+
+
+def get_connector(name: str) -> Connector | None:
+    return _CONNECTORS.get(name)
+
+
+def _location_only(values: dict[str, str]) -> Source:
+    raise ConnectorError("A location is read by Uploads.read_location.")
+
+
+LOCATION = register_connector(Connector(
+    name="location", label="File, URL or connection string",
+    fields=(Field(
+        "location", "File, URL or connection string", required=True,
+        placeholder="e.g. windfarm.duckdb, https://example.com/data.parquet or postgresql://user@host/db",
+    ),),
+    build=_location_only, describe=lambda values: values.get("location", ""),
+    hint="Read as lumen serve reads its data. A password is stored encrypted, or write it as ${VARIABLE} to read "
+         "it from the server's environment.",
+))
+
+
+def _split(text: str) -> list[str]:
+    return [item.strip() for item in re.split(r"[,\s]+", text or "") if item.strip()]
+
+
+def _snowflake(values: dict[str, str]) -> Source:
+    from ..sources.snowflake import SnowflakeSource
+
+    params: dict[str, t.Any] = {
+        "account": values["account"], "user": values["user"], "database": values["database"],
+    }
+    for name in ("warehouse", "schema"):
+        if values.get(name):
+            params[name] = values[name]
+    if values.get("role"):
+        params["conn_kwargs"] = {"role": values["role"]}
+    if values.get("auth") == "key_pair":
+        params["authenticator"] = "SNOWFLAKE_JWT"
+        params["private_key"] = values["private_key"]
+        if values.get("private_key_password"):
+            params["private_key_password"] = values["private_key_password"]
+    else:
+        params["authenticator"] = "snowflake"
+        params["password"] = values["password"]
+    if tables := _split(values.get("tables", "")):
+        params["tables"] = tables
+    return SnowflakeSource(**params)
+
+
+def _snowflake_location(values: dict[str, str]) -> str:
+    path = "/".join(part for part in (values.get("database"), values.get("schema")) if part)
+    return f"snowflake://{values.get('user', '')}@{values.get('account', '')}/{path}"
+
+
+SNOWFLAKE = register_connector(Connector(
+    name="snowflake", label="Snowflake",
+    fields=(
+        Field("account", "Account", required=True, placeholder="e.g. myorg-myaccount"),
+        Field("user", "User", required=True, placeholder="e.g. LUMEN_SERVICE"),
+        Field("auth", "Sign in with", options={"Password": "password", "Key pair": "key_pair"}),
+        Field("password", "Password", secret=True, required=True, when=("auth", "password")),
+        Field("private_key", "Private key (PEM)", secret=True, required=True, multiline=True,
+              placeholder="The contents of the .p8 key file", when=("auth", "key_pair")),
+        Field("private_key_password", "Private key passphrase", secret=True, when=("auth", "key_pair")),
+        Field("database", "Database", required=True, placeholder="e.g. ANALYTICS"),
+        Field("schema", "Schema", placeholder="e.g. PUBLIC"),
+        Field("warehouse", "Warehouse", placeholder="e.g. COMPUTE_WH"),
+        Field("role", "Role", placeholder="The user's default role"),
+        Field("tables", "Tables", placeholder="All tables of the database; or e.g. ORDERS, CUSTOMERS"),
+    ),
+    build=_snowflake, describe=_snowflake_location, requires=("snowflake.connector", "cryptography"),
+    extra="snowflake",
+    hint="A password or private key is stored encrypted, or write it as ${VARIABLE} to read it from the server's "
+         "environment. Browser sign-in (SSO) is not offered, as the server has no browser to sign in with.",
+))
+
+
+def _service_account(text: str) -> dict[str, t.Any]:
+    try:
+        info = json.loads(text)
+    except ValueError:
+        raise ConnectorError("The service account key is not JSON; paste the key file Google Cloud gave you.") from None
+    if not isinstance(info, dict) or info.get("type") != "service_account":
+        raise ConnectorError("That is not a service account key: its JSON has no \"type\": \"service_account\".")
+    return info
+
+
+def _bigquery(values: dict[str, str]) -> Source:
+    from ..sources.bigquery import BigQuerySource
+
+    info = _service_account(values["service_account"])
+    params: dict[str, t.Any] = {
+        "service_account_info": info, "project_id": values.get("project_id") or info.get("project_id") or "",
+    }
+    if values.get("location"):
+        params["location"] = values["location"]
+    if datasets := _split(values.get("datasets", "")):
+        params["datasets"] = datasets
+    return BigQuerySource(**params)
+
+
+def _bigquery_location(values: dict[str, str]) -> str:
+    project = values.get("project_id", "")
+    if not project and values.get("service_account"):
+        try:
+            project = json.loads(values["service_account"]).get("project_id", "")
+        except (ValueError, AttributeError):
+            project = ""
+    datasets = ",".join(_split(values.get("datasets", "")))
+    return f"bigquery://{project}" + (f"/{datasets}" if datasets else "")
+
+
+BIGQUERY = register_connector(Connector(
+    name="bigquery", label="BigQuery",
+    fields=(
+        Field("service_account", "Service account key (JSON)", secret=True, required=True, multiline=True,
+              placeholder='{"type": "service_account", "project_id": ...}'),
+        Field("project_id", "Project", placeholder="The key's project"),
+        Field("datasets", "Datasets", placeholder="All datasets; or e.g. sales, marketing"),
+        Field("location", "Location", placeholder="e.g. US or europe-west3"),
+    ),
+    build=_bigquery, describe=_bigquery_location, requires=("google.cloud.bigquery",), extra="bigquery",
+    hint="The key is stored encrypted, or write it as ${VARIABLE} to read it from the server's environment.",
+))
+
+
+__all__ = [
+    "BIGQUERY", "LOCATION", "SNOWFLAKE", "Connector", "ConnectorError", "Field",
+    "connectors", "get_connector", "masked", "register_connector", "resolved_values", "stored_values",
+    "value_of",
+]
