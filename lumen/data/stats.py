@@ -29,6 +29,7 @@ from __future__ import annotations
 import asyncio
 import datetime as dt
 import decimal
+import functools
 import hashlib
 import json
 import math
@@ -111,6 +112,8 @@ class ColumnStats:
     examples: list[Any] | None = None
     primary_key: bool = False
     references: str | None = None
+    #: Whether `references` was inferred from matching values rather than declared.
+    references_inferred: bool = False
 
 
 @dataclass
@@ -1557,6 +1560,326 @@ class TableProfiler(param.Parameterized):
 
 
 # ---------------------------------------------------------------------------
+# Inferred joins
+# ---------------------------------------------------------------------------
+
+#: Share of a column's sampled distinct values that must appear in the
+#: target column before a join is inferred.
+INFER_MIN_CONTAINMENT = 0.9
+#: Distinct values of the referencing column checked against the target.
+INFER_SAMPLE_VALUES = 200
+#: Candidate joins validated per call, so a wide catalog stays
+#: affordable. Candidates by value are only probed on local engines, where
+#: a probe is a cheap query rather than a billed scan.
+INFER_MAX_CANDIDATES = 40
+INFER_MAX_VALUE_CANDIDATES = 200
+
+_KEY_SUFFIX_RE = re.compile(r"^(.+?)_?(?:id|key|code|no|num|nr)$")
+_INTEGER_TYPE_RE = re.compile(r"INT|SERIAL|NUMBER\(\d+,\s*0\)|NUMBER$", re.IGNORECASE)
+_TABLE_EXT_RE = re.compile(r"\.(?:csv|tsv|parquet|pq|json|jsonl|ndjson|xlsx?|arrow|feather)$", re.IGNORECASE)
+
+
+@dataclass(frozen=True)
+class InferredReference:
+    """A join found by `infer_references`: `table.column` references `target.target_column`."""
+
+    table: str
+    column: str
+    target: str
+    target_column: str
+    containment: float
+
+
+def _norm(name: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "_", name.lower()).strip("_")
+
+
+def _singular(word: str) -> str:
+    if word.endswith("ies") and len(word) > 4:
+        return word[:-3] + "y"
+    if word.endswith(("ses", "xes", "ches", "shes")):
+        return word[:-2]
+    if word.endswith("s") and not word.endswith("ss") and len(word) > 2:
+        return word[:-1]
+    return word
+
+
+def _table_words(table: str) -> set[str]:
+    """Names a column may use for `table`: ``order_items`` gives ``order_items``, ``order_item`` and ``item``."""
+    base = _norm(_TABLE_EXT_RE.sub("", table.rsplit("/", 1)[-1]).split(".")[-1])
+    words = {base, _singular(base)}
+    if "_" in base:
+        last = base.rsplit("_", 1)[-1]
+        words |= {last, _singular(last)}
+    return {w for w in words if w}
+
+
+def _stem(column: str) -> str | None:
+    """The thing a key column names, ``customer`` for ``customer_id`` or ``CustomerID``."""
+    match = _KEY_SUFFIX_RE.match(_norm(column))
+    return match.group(1).rstrip("_") if match else None
+
+
+def _join_kind(col: ColumnStats) -> str | None:
+    if col.kind == "string":
+        return "string"
+    if col.kind == "numeric" and col.type and _INTEGER_TYPE_RE.search(col.type):
+        return "integer"
+    if col.kind == "numeric" and col.type is None and isinstance(col.min, int) and isinstance(col.max, int):
+        return "integer"
+    return None
+
+
+def _unique(stats: TableStats, col: ColumnStats) -> bool | None:
+    """Whether `col` holds no value twice, from the statistics; None when they cannot tell."""
+    if col.primary_key:
+        return True
+    if stats.method == EXACT and col.distinct is not None and stats.rows is not None:
+        present = stats.rows - round((col.nulls or 0) * stats.rows)
+        return col.distinct >= present
+    if col.distinct is not None and stats.sample_size and col.distinct < 0.5 * stats.sample_size * (1 - (col.nulls or 0)):
+        # Values repeat within the sample, so they repeat in the table.
+        return False
+    return None
+
+
+def _candidates(stats: dict[str, TableStats]) -> list[tuple[str, ColumnStats, str, ColumnStats, bool]]:
+    """
+    Name-based join candidates ``(table, column, target, target_column,
+    names_target)``, where `names_target` is whether the column names the
+    target table (``customer_id`` and ``customers``).
+    """
+    found = []
+    for table, tstats in stats.items():
+        for col in tstats.columns:
+            kind = _join_kind(col)
+            name = _norm(col.name)
+            # A table's own id names no other table; matching it by value
+            # would join every dense 1..N integer column.
+            if kind is None or name == "id" or (col.references and not col.references_inferred):
+                continue
+            if col.nulls is not None and col.nulls >= 1:
+                continue
+            stem = _stem(col.name)
+            suffix = name[len(stem):].strip("_") if stem else None
+            for target, ustats in stats.items():
+                if target == table:
+                    continue
+                words = _table_words(target)
+                names_target = bool(({stem, name} - {None}) & words)
+                for tcol in ustats.columns:
+                    tname = _norm(tcol.name)
+                    if _join_kind(tcol) != kind or _unique(ustats, tcol) is False:
+                        continue
+                    same = tname == name
+                    to_id = names_target and (tname in ("id", suffix) or (tcol.primary_key and _stem(tcol.name) in (None, stem)))
+                    if same or to_id:
+                        found.append((table, col, target, tcol, names_target))
+    # Columns that name their target first, then by name, so the cap keeps the likeliest.
+    found.sort(key=lambda c: (not c[4], c[0], c[1].name, c[2], c[3].name))
+    return found
+
+
+def _known_values(col: ColumnStats) -> list[str]:
+    values = [v for v, _ in col.values or ()] or list(col.examples or ())
+    return sorted({str(v) for v in values if v is not None})
+
+
+def _value_candidates(
+    stats: dict[str, TableStats], named: set[tuple[str, str, str, str]],
+) -> list[tuple[str, ColumnStats, str, ColumnStats, list[str]]]:
+    """
+    Text columns whose names say nothing about a join, e.g. ``origin`` and
+    ``faa``, paired with the text columns of other tables that may be keys,
+    with the values the statistics list for the column, which the target
+    must all hold before the join is checked.
+    """
+    found = []
+    for table, tstats in stats.items():
+        for col in tstats.columns:
+            if col.kind != "string" or (col.references and not col.references_inferred):
+                continue
+            known = _known_values(col)
+            if len(known) < 2 or _unique(tstats, col):
+                continue
+            for target, ustats in stats.items():
+                if target == table:
+                    continue
+                for tcol in ustats.columns:
+                    if (
+                        tcol.kind == "string" and _unique(ustats, tcol) is not False
+                        and (table, col.name, target, tcol.name) not in named
+                        and not (tcol.values_complete and not set(known) <= set(_known_values(tcol)))
+                    ):
+                        found.append((table, col, target, tcol, known))
+    # Targets known to be keys first.
+    found.sort(key=lambda c: (_unique(stats[c[2]], c[3]) is not True, c[0], c[1].name, c[2], c[3].name))
+    return found
+
+
+def _plausible(col: ColumnStats, tstats: TableStats, tcol: ColumnStats, ustats: TableStats) -> bool:
+    """Whether the statistics leave `col` referencing `tcol` possible."""
+    exact_target = ustats.method == EXACT or ustats.ranges_exact
+    if (
+        exact_target and _join_kind(col) == "integer"
+        and None not in (col.min, col.max, tcol.min, tcol.max)
+    ):
+        try:
+            if col.min < tcol.min or col.max > tcol.max:
+                return False
+        except TypeError:
+            pass
+    if (
+        exact_target and col.distinct is not None and tcol.distinct is not None
+        and tstats.method == EXACT and col.distinct > tcol.distinct
+    ):
+        return False
+    if col.values and col.values_complete and tcol.values and tcol.values_complete:
+        source = {str(v) for v, _ in col.values if v is not None}
+        target = {str(v) for v, _ in tcol.values if v is not None}
+        return not source or len(source & target) / len(source) >= INFER_MIN_CONTAINMENT
+    return True
+
+
+def _containment(adapter: StatsAdapter, source: tuple[str, str], target: tuple[str, str], timeout) -> float | None:
+    """
+    The share of up to `INFER_SAMPLE_VALUES` distinct values of `source`
+    found in `target`, each a ``(table, column)``, read by joining them;
+    None when no value was sampled.
+    """
+    (table, column), (ttable, tcolumn) = source, target
+    q, tq = quote_identifier(column, adapter.dialect), quote_identifier(tcolumn, adapter.dialect)
+    sample = adapter.limit(
+        f"SELECT DISTINCT {q} AS v FROM {adapter.relation(table)} WHERE {q} IS NOT NULL", INFER_SAMPLE_VALUES,
+    )
+    sql = (
+        f"SELECT COUNT(*) AS n, COUNT(u.v) AS hits FROM ({sample}) {adapter.alias('s')} "
+        f"LEFT JOIN (SELECT DISTINCT {tq} AS v FROM {adapter.relation(ttable)}) {adapter.alias('u')} ON s.v = u.v"
+    )
+    df = adapter.execute(sql, None, timeout)
+    n, hits = int(df.iloc[0, 0] or 0), int(df.iloc[0, 1] or 0)
+    return hits / n if n else None
+
+
+def _holds_all(adapter: StatsAdapter, target: tuple[str, str], values: list[str], timeout) -> bool:
+    """Whether the ``(table, column)`` `target` holds every one of `values`."""
+    table, column = target
+    q = quote_identifier(column, adapter.dialect)
+    listed = ", ".join(exp.Literal.string(v).sql(dialect=adapter.dialect) for v in values)
+    df = adapter.execute(
+        f"SELECT COUNT(DISTINCT {q}) AS n FROM {adapter.relation(table)} WHERE {q} IN ({listed})", None, timeout,
+    )
+    return int(df.iloc[0, 0] or 0) == len(values)
+
+
+def _is_unique(adapter: StatsAdapter, table: str, column: str, timeout) -> bool:
+    q = quote_identifier(column, adapter.dialect)
+    df = adapter.execute(
+        f"SELECT COUNT({q}) AS n, COUNT(DISTINCT {q}) AS d FROM {adapter.relation(table)}", None, timeout,
+    )
+    return int(df.iloc[0, 0] or 0) == int(df.iloc[0, 1] or 0)
+
+
+def infer_references(
+    adapter: StatsAdapter, stats: dict[str, TableStats], *, timeout: float | None = None,
+    checked: dict[tuple, Any] | None = None, budget: _Budget | None = None,
+) -> list[InferredReference]:
+    """
+    Joins between the tables in `stats` that no foreign key declares,
+    proposed by column name, or for text columns by the values their
+    statistics list all appearing in the target, and kept only when the
+    target column is unique and at least `INFER_MIN_CONTAINMENT` of the
+    column's sampled distinct values join to it. Each accepted join is
+    written to the column's `references`, with `references_inferred` set;
+    declared references are never replaced, and an inferred reference that
+    no longer holds, or whose target is not in `stats`, is cleared.
+    `checked` caches query results across calls, keyed by the tables'
+    fingerprints.
+    """
+    checked = {} if checked is None else checked
+    budget = budget or _Budget(None)
+
+    def version(table: str) -> tuple:
+        return (table, stats[table].fingerprint, stats[table].computed_at)
+
+    def cached(key, check, *args):
+        if key not in checked:
+            try:
+                with budget:
+                    checked[key] = check(adapter, *args, budget.timeout(timeout))
+            except (StatsBudgetExceeded, StatementTimeout):
+                raise
+            except Exception as e:
+                log_debug(f"[table_stats] join check {key!r} failed: {type(e).__name__}: {e}")
+                checked[key] = None
+        return checked[key]
+
+    usable = {t: s for t, s in stats.items() if s.columns and adapter.params(t) is None}
+    best: dict[tuple[str, str], tuple[tuple, InferredReference]] = {}
+    evaluated: set[tuple[str, str]] = set()
+    complete = True
+    named = _candidates(usable)[:INFER_MAX_CANDIDATES]
+    pairs = {(t, c.name, u, d.name) for t, c, u, d, _ in named}
+    candidates = [(*c, None) for c in named]
+    if adapter.local:
+        candidates += [
+            (table, col, target, tcol, False, known)
+            for table, col, target, tcol, known in _value_candidates(usable, pairs)[:INFER_MAX_VALUE_CANDIDATES]
+        ]
+    try:
+        for table, col, target, tcol, names_target, known in candidates:
+            evaluated.add((table, col.name))
+            tstats, ustats = usable[table], usable[target]
+            if _unique(tstats, col) and not names_target:
+                # Two keys of the same name, e.g. two tables' own ``code``.
+                continue
+            if not _plausible(col, tstats, tcol, ustats):
+                continue
+            if known is not None and not cached(
+                ("holds", version(target), tcol.name, tuple(known)),
+                _holds_all, (target, tcol.name), known,
+            ):
+                continue
+            unique = _unique(ustats, tcol)
+            if unique is None:
+                unique = cached(("unique", version(target), tcol.name), _is_unique, target, tcol.name)
+            if not unique:
+                continue
+            share = cached(
+                ("contained", version(table), col.name, version(target), tcol.name),
+                _containment, (table, col.name), (target, tcol.name),
+            )
+            if share is None or share < INFER_MIN_CONTAINMENT:
+                continue
+            ref = InferredReference(table, col.name, target, tcol.name, share)
+            rank = (names_target, known is None, tcol.primary_key, share)
+            if (current := best.get((table, col.name))) is None or rank > current[0]:
+                best[(table, col.name)] = (rank, ref)
+    except (StatsBudgetExceeded, StatementTimeout) as e:
+        log_debug(f"[table_stats] join inference stopped: {e}")
+        complete = False
+    accepted = [ref for _, ref in best.values()]
+    by_column = {(ref.table, ref.column): ref for ref in accepted}
+    for table, tstats in usable.items():
+        for col in tstats.columns:
+            ref = by_column.get((table, col.name))
+            # The flag is set before and cleared after the reference, so a
+            # prompt rendered meanwhile never shows an inferred join as declared.
+            if ref is not None:
+                if not col.references or col.references_inferred:
+                    col.references_inferred = True
+                    col.references = f"{ref.target}.{ref.target_column}"
+            elif col.references_inferred and (
+                (complete and (table, col.name) in evaluated)
+                # The target's statistics were dropped, e.g. the table was refreshed or removed.
+                or not any(col.references.startswith(f"{target}.") for target in usable)
+            ):
+                col.references = None
+                col.references_inferred = False
+    return accepted
+
+
+# ---------------------------------------------------------------------------
 # Rendering
 # ---------------------------------------------------------------------------
 
@@ -1685,7 +2008,7 @@ def render_column(
     if col.primary_key and detail != "names":
         parts.append("PK")
     if col.references and detail != "names":
-        parts.append(f"-> {col.references}")
+        parts.append(f"-> {col.references}" + (" (inferred)" if col.references_inferred else ""))
     if detail == "full" and stats is not None and stats.method != TYPES_ONLY:
         parts.extend(_column_facts(col, stats))
     line = " ".join(parts)
@@ -1847,6 +2170,9 @@ class TableStatsStore(param.Parameterized):
         self._slots: dict[str, threading.BoundedSemaphore] = {}
         self._async_slots: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
         self._ephemeral: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
+        # Join checks by database identity, keyed by the tables' versions.
+        self._joins: dict[str, dict[tuple, Any]] = {}
+        self._join_locks: dict[str, threading.Lock] = {}
         self._lock = threading.RLock()
 
     def clear(self):
@@ -1855,6 +2181,7 @@ class TableStatsStore(param.Parameterized):
             self._tasks.clear()
             self._budgets.clear()
             self._slots.clear()
+            self._joins.clear()
 
     def invalidate(
         self, source: Source, table: str | None = None, *, tables: Sequence[str] = ()
@@ -1926,6 +2253,8 @@ class TableStatsStore(param.Parameterized):
                 del self._tasks[key]
             self._budgets.pop(identity, None)
             self._slots.pop(identity, None)
+            self._joins.pop(identity, None)
+            self._join_locks.pop(identity, None)
             for slots in list(self._async_slots.values()):
                 slots.pop(identity, None)
 
@@ -2106,6 +2435,59 @@ class TableStatsStore(param.Parameterized):
             self._persist(path, stats)
         return stats
 
+    def infer_references(
+        self, source: Source, tables: Sequence[str] = (), *, wait: bool = True
+    ) -> list[InferredReference]:
+        """
+        Infer joins between `tables` of `source` and its other tables whose
+        statistics are cached, and write them to those statistics (see
+        `infer_references`). Tables without cached statistics are skipped,
+        nothing is profiled. Only local engines are checked, since on a
+        remote one each check could be a billed scan. Unless `wait`, returns
+        nothing while another call for the same database runs, rather than
+        holding a thread until it is done. Runs queries, so call it off the
+        event loop.
+        """
+        if not hasattr(source, "execute"):
+            return []
+        try:
+            adapter = self._adapter(source)
+            if not adapter.local:
+                return []
+            identity = self._identity(source, adapter)
+        except Exception:
+            return []
+        stats: dict[str, TableStats] = {}
+        for table in tables:
+            if (found := self.get(source, table)) is not None:
+                stats[table] = found
+        with self._lock:
+            peers = [(key, entry.stats) for key, entry in self._memory.items() if key[0] == identity]
+        for (_, table, definition), found in peers:
+            if table in stats:
+                continue
+            try:
+                if adapter.definition(table) == definition:
+                    stats[table] = found
+            except Exception:
+                continue
+        if not stats:
+            return []
+        with self._lock:
+            lock = self._join_locks.setdefault(identity, threading.Lock())
+            checked = self._joins.setdefault(identity, {})
+            if len(checked) > 10_000:
+                checked.clear()
+        if not lock.acquire(blocking=wait):
+            return []
+        try:
+            return infer_references(
+                adapter, stats, timeout=self.profiler.statement_timeout,
+                checked=checked, budget=self._budget(identity),
+            )
+        finally:
+            lock.release()
+
     def compute_within(self, source: Source, table: str, timeout: float) -> tuple[TableStats | None, Future | None]:
         """
         Compute (or load) statistics, waiting at most ``timeout`` seconds.
@@ -2193,6 +2575,7 @@ class TableStatsStore(param.Parameterized):
         Return statistics for `tables`, waiting at most `timeout` seconds for
         any still being computed; those keep computing in the background.
         """
+        started = time.monotonic()
         ready, futures = self._schedule(source, tables)
         # A cached table due for a recheck is served as is; waiting on the
         # recheck would queue behind background profiling for the slots.
@@ -2204,6 +2587,20 @@ class TableStatsStore(param.Parameterized):
         for table, future in futures.items():
             if future.done() and not future.cancelled() and (stats := future.result()) is not None:
                 ready[table] = stats
+        # Joins found here reach the prompt through the same statistics.
+        try:
+            adapter = self._adapter(source) if ready and hasattr(source, "execute") else None
+            if adapter is not None and adapter.local and adapter.thread_bound:
+                self.infer_references(source, list(ready), wait=False)
+            elif adapter is not None and adapter.local:
+                loop = asyncio.get_running_loop()
+                inference = loop.run_in_executor(
+                    _PROFILE_EXECUTOR, functools.partial(self.infer_references, wait=False), source, list(ready),
+                )
+                left = None if timeout is None else max(0.0, timeout - (time.monotonic() - started))
+                await asyncio.wait([inference], timeout=left)
+        except Exception as e:
+            log_debug(f"[table_stats] join inference failed: {e}")
         return {table: ready[table] for table in tables if table in ready}
 
 

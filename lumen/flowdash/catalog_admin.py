@@ -114,6 +114,8 @@ _DETAILS_CSS = """
   font-weight: 500; background: rgba(var(--mui-palette-primary-mainChannel) / 0.12);
   color: var(--mui-palette-primary-main); vertical-align: middle; }
 .k .sub { font-size: 0.75rem; margin-top: 2px; }
+.k .badge.inferred { margin-left: 4px; background: rgba(var(--mui-palette-text-primaryChannel) / 0.08);
+  color: var(--mui-palette-text-secondary); }
 """
 
 
@@ -173,7 +175,11 @@ def _columns_html(columns: Sequence[ColumnInfo]) -> str:
         if c.primary_key:
             name_html += '<span class="badge">PK</span>'
         if c.references:
-            name_html += f'<div class="sub muted">-&gt; {esc(c.references)}</div>'
+            inferred = (
+                ' <span class="badge inferred" title="Found from matching values, not declared by the database">'
+                'inferred</span>' if c.references_inferred else ""
+            )
+            name_html += f'<div class="sub muted">-&gt; {esc(c.references)}{inferred}</div>'
         type_title = f' title="{esc(c.sql_type)}"' if c.sql_type and c.sql_type.lower() != c.type.lower() else ""
         values_html = esc(c.values) if c.values else none
         if c.stats_summary and c.stats_summary != c.values:
@@ -524,10 +530,11 @@ class CatalogSettings(Viewer):
         if is_open:
             self._loading.visible = True
         self.refresh()
+        visible = self._visible_tables(source)
         result: list[TableDetail] = []
 
         def work():
-            result.append(_refresh_table(source, table))
+            result.append(_refresh_table(source, table, visible=visible))
 
         def done():
             if not result:
@@ -1261,10 +1268,11 @@ class CatalogSettings(Viewer):
         if self._on_select is not None:
             self._on_select((ref, table))
         source = row["source"]
+        visible = self._visible_tables(source)
         result: list[TableDetail] = []
 
         def work():
-            result.append(table_detail(source, table))
+            result.append(table_detail(source, table, visible=visible))
 
         def done():
             if self.selected != (ref, table) or self._opened != opened or not result:
@@ -1287,8 +1295,13 @@ class CatalogSettings(Viewer):
 
         self._schedule(work, done)
 
+    def _visible_tables(self, source: Source) -> set[str]:
+        """The tables of ``source`` this session may see, which the drawer's joins may name."""
+        return {row["table"] for row in self.rows() if row["source"] is source}
+
     def _await_stats(self, ref: str, table: str, source: Source, pending: t.Any) -> None:
         """Show the drawer's table again once statistics that took longer than the drawer waited arrive."""
+        visible = self._visible_tables(source)
         result: list[TableDetail] = []
 
         def work():
@@ -1296,7 +1309,7 @@ class CatalogSettings(Viewer):
                 pending.result()
             except Exception:
                 return
-            result.append(table_detail(source, table))
+            result.append(table_detail(source, table, visible=visible))
 
         def done():
             if result and self.selected == (ref, table) and self._detail is not None and not self._enrich_panel.visible:

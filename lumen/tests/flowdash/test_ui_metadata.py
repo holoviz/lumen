@@ -185,3 +185,38 @@ def test_viewer_sees_stats_but_not_refresh_or_llm_enrichment(page, tmp_path):
     expect(drawer.locator(".flowdash-catalog-drawer-menu")).to_be_hidden()
     expect(page.locator(".lumen-data-source-refresh")).to_have_count(0)
     expect(drawer.locator(".flowdash-catalog-edit-descriptions")).to_be_hidden()
+
+
+def test_drawer_marks_inferred_joins(page, tmp_path):
+    source = DuckDBSource(
+        uri=":memory:",
+        tables={
+            "customers": "SELECT * FROM (VALUES (1, 'Ada'), (2, 'Bo'), (3, 'Cy')) AS t(id, name)",
+            "orders": "SELECT * FROM (VALUES (10, 1, 30), (11, 2, 20), (12, 2, 40), (13, 3, 15)) AS t(order_id, customer_id, amount)",
+        },
+        name="shop",
+    )
+    path = tmp_path / PROJECT_FILE
+    path.write_text("general:\n  admins: [ana]\n")
+    project = load_project(path, {SOURCES_KEY: {"shop": source}})
+    session = _Session(project, admin=True, user="ana")
+    view = DataPage(session, project, admin=True, navigate=lambda _url: None)
+
+    page.set_viewport_size({"width": 1440, "height": 900})
+    serve_component(page, view)
+
+    orders_row = page.locator(".flowdash-admin-row-shop--orders")
+    expect(orders_row).to_contain_text("3 columns", timeout=20000)
+    drawer = page.locator(".flowdash-admin-catalog-drawer")
+    # Opening a table profiles it, so the join to it is found from orders.
+    page.locator(".flowdash-admin-row-shop--customers").get_by_text("customers").click()
+    expect(drawer).to_contain_text("Exact", timeout=15000)
+    expect(drawer.locator(".badge.inferred")).to_have_count(0)
+    page.keyboard.press("Escape")
+    expect(drawer).to_be_hidden(timeout=15000)
+    orders_row.get_by_text("orders").click()
+    expect(drawer).to_contain_text("-> customers.id", timeout=15000)
+    badge = drawer.locator(".badge.inferred")
+    expect(badge).to_have_count(1)
+    expect(badge).to_have_text("inferred")
+    expect(badge).to_have_attribute("title", "Found from matching values, not declared by the database")

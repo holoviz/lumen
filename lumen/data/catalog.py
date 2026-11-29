@@ -3,7 +3,7 @@ from __future__ import annotations
 import asyncio
 import warnings
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any
 
 import yaml
@@ -379,6 +379,7 @@ class Metaset:
             lines.append("  columns: " + ", ".join(names))
             return "\n".join(lines)
 
+        columns = [self._without_unlisted_join(table_slug, c) for c in columns]
         for label, members in self._column_groups(columns):
             col = members[0]
             description = None
@@ -388,6 +389,23 @@ class Metaset:
                 col = self._merge_series(members)
             lines.append("  " + render_column(col, stats, description, detail=detail, name=label))
         return "\n".join(lines)
+
+    def _without_unlisted_join(self, table_slug: str, col: ColumnStats) -> ColumnStats:
+        """
+        `col` without an inferred reference to a table outside this catalog,
+        which may be one the reader is not allowed to see; the inference
+        runs over every profiled table of the database.
+        """
+        if not (col.references and col.references_inferred):
+            return col
+        source, sep, _ = table_slug.rpartition(SOURCE_TABLE_SEPARATOR)
+        prefix = source + sep
+        if any(
+            slug.startswith(prefix) and col.references.startswith(slug_to_table_name(slug) + ".")
+            for slug in self.catalog
+        ):
+            return col
+        return replace(col, references=None, references_inferred=False)
 
     @staticmethod
     def _column_from_catalog(column: Column) -> ColumnStats:

@@ -323,15 +323,35 @@ def test_a_metric_reads_the_rows_holding_a_column_its_result_lacks(duck):
     ("week", ["1999-02-01", "2001-05-14", "2010-03-29", "2010-11-01", "2015-08-03"]),
     ("day", ["1999-02-01", "2001-05-17", "2010-03-30", "2010-11-02", "2015-08-09"]),
 ])
+@pytest.mark.parametrize("order_by", [["online"], []], ids=["ordered", "default-order"])
 @pytest.mark.parametrize("engine", ["duck", "lite"])
-def test_time_grains(request, engine, grain, expected):
+def test_time_grains(request, engine, grain, expected, order_by):
     source = request.getfixturevalue(engine)
     capacity = metrics_for(source)["capacity"]
     pipeline = metric_pipeline(
-        capacity, source, Query(["turbines"], ["online"], grain=grain, order_by=["online"], parameters={"since": 1990}),
+        capacity, source, Query(["turbines"], ["online"], grain=grain, order_by=order_by, parameters={"since": 1990}),
     )
     got = [str(online)[:10] for online, _ in run(pipeline)]
     assert got == expected
+    descending = metric_pipeline(
+        capacity, source, Query(["turbines"], ["online"], grain=grain, order_by=["-online"], parameters={"since": 1990}),
+    )
+    assert [str(online)[:10] for online, _ in run(descending)] == expected[::-1]
+
+
+@pytest.mark.parametrize("engine", ["duck", "lite"])
+def test_a_time_dimension_orders_the_rows_unless_order_by_is_set(request, engine):
+    source = request.getfixturevalue(engine)
+    capacity = metrics_for(source)["capacity"]
+    by_month = Query(["turbines"], ["online", "state"], grain="month", parameters={"since": 1990})
+    transform = aggregate(capacity, by_month, capacity.values(by_month.parameters), source.dialect)
+    assert transform.order_by == [["online", False]]
+    got = [str(online)[:10] for online, *_ in run(metric_pipeline(capacity, source, by_month))]
+    assert got == sorted(got)
+    by_count = dataclasses.replace(by_month, order_by=["-turbines"])
+    assert aggregate(capacity, by_count, {}, source.dialect).order_by == [["turbines", True]]
+    by_state = Query(["turbines"], ["state"])
+    assert aggregate(capacity, by_state, {}, source.dialect).order_by == []
 
 
 def test_query_fields_are_checked(duck):

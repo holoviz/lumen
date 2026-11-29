@@ -20,7 +20,7 @@ import tempfile
 import threading
 import typing as t
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
@@ -357,13 +357,17 @@ def refresh_table(
     *,
     timeout: float = SAMPLE_TIMEOUT,
     include_sample: bool = True,
+    visible: Collection[str] | None = None,
 ) -> TableDetail:
     """
     Invalidate cached schema, metadata and statistics for ``table`` and read
     them fresh from ``source``, profiling it again. Run off the event loop.
+    ``visible`` is as for ``table_detail``.
     """
     invalidate_table(source, table)
-    return table_detail(source, table, timeout=timeout, compute_stats=True, include_sample=include_sample)
+    return table_detail(
+        source, table, timeout=timeout, compute_stats=True, include_sample=include_sample, visible=visible,
+    )
 
 
 def refresh_source(
@@ -416,6 +420,10 @@ def refresh_source(
                 if info.columns is None and stats.columns:
                     info.columns = [c.name for c in stats.columns]
         infos[table] = info
+    try:
+        store.infer_references(source, names[:profile])
+    except Exception as exc:
+        logger.debug("Could not infer joins during source refresh: %s", type(exc).__name__)
     return infos, None
 
 

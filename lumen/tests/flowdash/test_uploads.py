@@ -4,6 +4,7 @@ import io
 import json
 import logging
 
+from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 
 import pytest
@@ -251,8 +252,12 @@ def test_a_manifest_entry_from_before_uploaders_were_recorded_loads_fine(tmp_pat
 
 def test_every_session_gets_an_upload_and_loses_a_deleted_one(uploads):
     sessions = [App(editor=FlowDash(components=COMPONENTS, context={SOURCES_KEY: {}})) for _ in range(2)]
-    for app in sessions:
-        uploads.attach(app)
+    # Attached outside any event loop, so changes reach them at once. Once a
+    # Playwright test has run in this process, its loop runs on this thread,
+    # and callbacks scheduled on it would never run during the test.
+    with ThreadPoolExecutor(1) as pool:
+        for app in sessions:
+            pool.submit(uploads.attach, app).result()
     uploads.add(CSV, "sales.csv", app=sessions[0])
     assert all("sales" in app._editor.context[SOURCES_KEY] for app in sessions)
     assert "Only admins" in uploads.delete("sales", app=App(user="cy"))[0].message
