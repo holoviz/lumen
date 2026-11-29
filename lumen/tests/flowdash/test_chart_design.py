@@ -1,6 +1,8 @@
 import pandas as pd
 import pytest
 
+pytest.importorskip("duckdb")
+
 from lumen.flowdash.chart_design import (
     NUMBER_FORMAT, OTHER, bars_drawn, chart_notes, derived_title, drawn,
     top_categories,
