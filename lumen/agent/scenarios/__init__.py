@@ -16,9 +16,12 @@ Run ``python -m lumen.agent.scenarios --help`` for the runner.
 """
 from __future__ import annotations
 
+import dataclasses
+import functools
 import gzip
 import json
 import os
+import re
 
 from collections.abc import Iterable
 from dataclasses import asdict, dataclass, field
@@ -273,12 +276,47 @@ def compress(trace: Path, target: Path):
         gz.write(raw.read())
 
 
-def load_cassette(path: str | os.PathLike, **kwargs) -> Any:
+# How pydantic-ai lowers an output validator's retry into a user prompt for a model without
+# native retry feedback, as the cassette's function model is: the feedback is in this fence.
+LOWERED_RETRY = re.compile(r"<pyai:retry_feedback>\n(.*)\n</pyai:retry_feedback>", re.DOTALL)
+
+
+def unlowered(message: Any) -> Any:
+    """``message`` with each output retry lowered into a user prompt as a retry again, as the recorder saw it."""
+    from pydantic_ai.messages import (
+        ModelRequest, RetryFeedbackPart, RetryInfo, UserPromptPart,
+    )
+
+    if not isinstance(message, ModelRequest):
+        return message
+    parts = []
+    for part in message.parts:
+        found = LOWERED_RETRY.search(part.content) if isinstance(part, UserPromptPart) and isinstance(part.content, str) else None
+        parts.append(RetryFeedbackPart(found.group(1), retry=RetryInfo("model_retry")) if found else part)
+    return dataclasses.replace(message, parts=parts)
+
+
+@functools.cache
+def _scenario_cassette() -> type:
     from panel_agents.adapters.cassette import Cassette
 
+    class ScenarioCassette(Cassette):
+        """
+        A cassette that compares an output retry, e.g. the turn review, with
+        the recorded one: a live model gets it as retry feedback, the
+        cassette's function model as a lowered user prompt.
+        """
+
+        def _compare_requests(self, number, messages):
+            super()._compare_requests(number, [unlowered(m) for m in messages])
+
+    return ScenarioCassette
+
+
+def load_cassette(path: str | os.PathLike, **kwargs) -> Any:
     with gzip.open(path, "rt") as f:
         records = [json.loads(line) for line in f if line.strip()]
-    return Cassette.from_trace(records, **kwargs)
+    return _scenario_cassette().from_trace(records, **kwargs)
 
 
 def recorded_fingerprints(path: str | os.PathLike) -> set[str]:

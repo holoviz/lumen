@@ -49,8 +49,13 @@ LINE = {"title": "Capacity by year", "mark": "line", "encoding": {
 
 
 def scripted(*turns):
-    """A model that makes each list of tool calls in turn, one request each, then answers ``done``."""
+    """
+    A model that lists the tables, then makes each list of tool calls in
+    turn, one request each, then answers ``done``.
+    """
     calls = [call for turn in turns for call in [*turn, None]]
+    if calls:
+        calls.insert(0, ("list_tables", {}))
 
     def respond(messages, info):
         count = sum(isinstance(message, ModelResponse) for message in messages)
@@ -136,7 +141,7 @@ async def test_capacity_must_not_sum_the_repeated_project_column(sql, expected):
         assert shows_series(CAPACITY_BY_YEAR).run(state)[0] is expected
         assert charts_titled().run(state) == (True, "")
         assert no_hidden_leftovers().run(state) == (True, "")
-        assert state.requests == 3 and state.refusals == 0
+        assert state.requests == 4 and state.refusals == 0
 
 
 async def test_answer_left_in_a_hidden_node_is_a_leftover_but_holds_the_value():
@@ -550,7 +555,7 @@ async def test_refusals_and_requests_are_counted():
         ("add_chart", {"data": "nope", "name": "x", "spec": {"mark": "bar"}}),
         ("place_tile", {"name": "nope", "width": 50}),
     ]), seed_yaml=WIND) as state:
-        assert state.requests == 3
+        assert state.requests == 4
         assert state.refusals == 2
         assert max_requests(2).run(state)[0] is False
 
@@ -573,7 +578,7 @@ async def test_run_scenario_scores_turns_and_reports(tmp_path):
     summary = summarize([result])
     assert summary["total"] == {**summary["total"], "turns": 2, "did": 1, "partly": 0, "not": 1, "goal_checks": 2,
                                 "goal_passed": 1, "guard_checks": 0, "quality_checks": 2, "divergences": 0}
-    assert summary["themes"]["numbers"]["requests_per_turn"] == 2.5
+    assert summary["themes"]["numbers"]["requests_per_turn"] == 3.0
     text = table(summary)
     assert "demo" in text and "total" in text.splitlines()[-1]
     report = to_json([result], mode="test")
@@ -599,7 +604,7 @@ async def test_recorded_cassette_replays_the_same_verdicts(tmp_path):
     replayed = await run_scenario(scenario, cassette)
     assert cassette.remaining == 0
     assert [t.verdict for t in replayed.turns] == [t.verdict for t in recorded.turns] == ["did"]
-    assert replayed.turns[0].requests == recorded.turns[0].requests == 2
+    assert replayed.turns[0].requests == recorded.turns[0].requests == 3
 
 
 def test_cli_replays_cassettes_and_writes_json(tmp_path, capsys, monkeypatch):
@@ -712,7 +717,19 @@ def test_most_recorded_replays_run():
 
 
 # Replays that send the model something other than the recording, by scenario, each with why.
-ALLOWED_DIVERGENCES: dict[str, tuple[list[dict], str]] = {}
+def _reports(*requests: int) -> list[dict]:
+    return [{"request": request, "kind": "tool_return", "tool": "get_report"} for request in requests]
+
+
+# panel-flowdash 0.1.0rc9 fences get_report's text with a random nonce, so its result differs in
+# the nonce alone on every replay; later releases fence it with a digest of the text.
+RANDOM_FENCE = "get_report's result differs in its random fence nonce alone"
+ALLOWED_DIVERGENCES: dict[str, tuple[list[dict], str]] = {
+    "make_green": (_reports(4), RANDOM_FENCE),
+    "title_on_top": (_reports(4, 5, 6), RANDOM_FENCE),
+    "two_columns": (_reports(7), RANDOM_FENCE),
+    "click_to_filter": (_reports(4, 5, 6, 7, 12), RANDOM_FENCE),
+}
 
 # Divergences that only some platforms see, by scenario, each with why.
 PLATFORM_DIVERGENCES: dict[str, tuple[str, list[dict], str]] = {
