@@ -438,6 +438,12 @@ async def add_metric(
                     "number with add_sql."
                 )
     ungrained = ""
+    if known.form == "sql" and (picked := [key for key, value in
+                                           (("measures", measures), ("dimensions", dimensions), ("grain", grain)) if value]):
+        # Its query returns its own columns, e.g. one row per group already.
+        ungrained = (f"\n\nLeft out {' and '.join(picked)}: metric {metric!r} is a SQL query, so it returns the "
+                     "columns of its query and takes only parameters.")
+        measures = dimensions = grain = None
     if grain and known.form != "sql" and dimensions and all(
             d in known.dimensions and not known.dimensions[d].time for d in dimensions):
         # E.g. a year dimension holding integers: it groups by year already, and the grain has nothing to apply to.
@@ -450,9 +456,6 @@ async def add_metric(
         query = metric_query(config, parameters)
         prepare(metrics[metric], query)
     except MetricError as exc:
-        if metrics[metric].form == "sql" and exc.field in ("measures", "dimensions", "grain"):
-            raise ModelRetry(f"{exc} Place it with only its metric, name and parameters: its query already "
-                             "returns its columns, e.g. one per group.") from exc
         raise ModelRetry(str(exc)) from exc
     existing = name in _graph.nodes(ops)
     if existing and _graph.component_of(ops, name) != METRIC_ID:

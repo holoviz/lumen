@@ -160,6 +160,13 @@ async def test_add_metric_takes_sql_metric_parameters(ctx, session):
     assert _graph.output(session.ops, "top", "data").values.tolist() == [["Roscoe", 3500]]
 
 
+async def test_add_metric_leaves_out_what_a_sql_metric_does_not_take(ctx, session):
+    result = await add_metric(ctx, "top_projects", "top", ["kw"], ["p_name"], grain="year", parameters={"n": 1})
+    assert result.startswith("Placed metric node 'top'")
+    assert "Left out measures and dimensions and grain: metric 'top_projects' is a SQL query" in result
+    assert _graph.output(session.ops, "top", "data").values.tolist() == [["Roscoe", 3500]]
+
+
 async def test_add_metric_says_when_the_metric_cut_its_rows(ctx, session):
     cut = await add_metric(ctx, "top_projects", "top")
     assert cut.startswith("Placed metric node 'top' (cut at the metric's own limit of 2 rows, there may be more; "
@@ -174,7 +181,6 @@ async def test_add_metric_says_when_the_metric_cut_its_rows(ctx, session):
     ({"metric": "capacity", "measures": ["turbines"], "parameters": {"since": "2000; DROP TABLE x"}}, "expected an integer"),
     ({"metric": "top_projects", "parameters": {"n": 100}}, r"outside the bounds \[1, 10\]"),
     ({"metric": "capacity", "measures": ["turbines"], "parameters": {"t_cap": 1}}, "has no parameter 't_cap'"),
-    ({"metric": "top_projects", "dimensions": ["p_name"]}, "has no dimensions to pick. Place it with only its metric"),
 ])
 async def test_add_metric_refuses_what_the_metric_does_not_take(ctx, session, kwargs, message):
     with pytest.raises(ModelRetry, match=message):
