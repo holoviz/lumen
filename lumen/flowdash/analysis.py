@@ -17,9 +17,12 @@ or renderable object).
 from __future__ import annotations
 
 import asyncio
+import importlib
+import importlib.util
 import inspect
 import logging
 import re
+import sys
 import weakref
 
 from collections.abc import Mapping, Sequence
@@ -27,6 +30,7 @@ from concurrent.futures import (
     ThreadPoolExecutor, TimeoutError as FutureTimeout,
 )
 from dataclasses import dataclass, replace
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
 import pandas as pd
@@ -42,7 +46,7 @@ from ..sources.base import InMemorySource
 from ..util import as_pandas, get_dataframe_schema, is_narwhals
 from .access import (
     access_denied_analysis, authorized_analyses, can_access_analysis,
-    parse_access_spec,
+    parse_access, parse_access_spec,
 )
 from .checks import CheckDiagnostic, pipeline_columns
 from .choices import palette_presets
@@ -50,6 +54,9 @@ from .nodes import (
     NODE_TIMEOUT, PIPELINE_TYPE, PREVIEW_ROWS, RESULT_LIMIT,
     GlobalFilterTarget, LumenNode, _clone, _pipeline_preview, _preview_frame,
     fetch, reads_as_data, refresh_provenance, row_ceiling,
+)
+from .project import (
+    Problem, ProjectError, ProjectSection, Section, register_section,
 )
 
 if TYPE_CHECKING:
@@ -721,3 +728,110 @@ class AnalysisNode(GlobalFilterTarget, LumenNode):
         if result.data is not None:
             return _preview_frame(result.data.head(PREVIEW_ROWS), len(result.data))
         return f"{self.analysis}: no output"
+
+
+# ---------------------------------------------------------------------------
+# Analyses named on the command line and their access rules in the project file
+
+# The project file's section of access rules for the host's analyses.
+SECTION = "analyses"
+_SECTION_EXAMPLE = "`analyses: {delay_profile: {access: {allow_groups: [analysts]}}}`"
+
+
+def _import_target(target: str) -> Any:
+    if target.endswith(".py") or "/" in target or "\\" in target:
+        path = Path(target).expanduser().resolve()
+        if not path.is_file():
+            raise ValueError(f"There is no Python file {target!r} to read analyses from.")
+        name = f"lumen_flowdash_analyses_{path.stem}_{abs(hash(str(path))):x}"
+        if name in sys.modules:
+            return sys.modules[name]
+        spec = importlib.util.spec_from_file_location(name, path)
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[name] = module
+        try:
+            spec.loader.exec_module(module)
+        except BaseException:
+            del sys.modules[name]
+            raise
+        return module
+    try:
+        return importlib.import_module(target)
+    except ModuleNotFoundError as exc:
+        if exc.name != target and not target.startswith(f"{exc.name}."):
+            raise
+        raise ValueError(f"There is no module {target!r} to read analyses from.") from exc
+
+
+def import_analyses(specs: Sequence[str]) -> dict[str, Any]:
+    """
+    The ``Analysis`` classes or instances ``specs`` name, by name, e.g. for
+    ``lumen serve --flowdash --analysis``. Each spec is ``module:Name`` or
+    ``path/to/file.py:Name``, or a module or file alone for every
+    ``Analysis`` subclass it defines. A file is read by its path, a module
+    by import.
+    """
+    base = _analysis_base()
+    analyses: dict[str, Any] = {}
+    for spec in specs:
+        target, sep, attr = spec.rpartition(":")
+        # A Windows path's drive, e.g. C:\x.py, is no attribute.
+        if not sep or not attr.isidentifier():
+            target, attr = spec, ""
+        module = _import_target(target)
+        if attr:
+            if not hasattr(module, attr):
+                raise ValueError(f"{target!r} has no {attr!r} for --analysis {spec!r}.")
+            entries = [getattr(module, attr)]
+            if not _is_analysis(entries[0]):
+                raise ValueError(f"--analysis {spec!r} names {type(entries[0]).__name__}, not a Lumen Analysis.")
+        else:
+            entries = [
+                value for value in vars(module).values()
+                if isinstance(value, type) and issubclass(value, base) and value is not base
+                and value.__module__ == module.__name__
+            ]
+            if not entries:
+                raise ValueError(f"{target!r} defines no Lumen Analysis subclass for --analysis {spec!r}.")
+        for entry in entries:
+            analyses[_entry_name(entry)] = entry
+    return analyses
+
+
+def load_section(section: Section) -> dict[str, Any]:
+    """
+    The loader of the ``analyses:`` section: each host analysis's ``access:``
+    rule, by name. The analyses themselves are given in code or on the
+    command line, never by the file, so editing it imports nothing.
+    """
+    value = section.value
+    if value is None:
+        return {}
+    if not isinstance(value, Mapping):
+        raise ProjectError([section.problem((), f"The analyses section gives each analysis its access rule, e.g. {_SECTION_EXAMPLE}.")])
+    problems: list[Problem] = []
+    rules: dict[str, Any] = {}
+    for name, spec in value.items():
+        if not isinstance(spec, Mapping):
+            problems.append(section.problem((name,), f"Analysis {name!r} takes `access:`, e.g. {_SECTION_EXAMPLE}."))
+            continue
+        for key in spec:
+            if key != "access":
+                problems.append(section.problem((name, key), f"Unknown key {key!r} of analysis {name!r}; it takes `access:`.", key=True))
+        perm, access_problems = parse_access(spec.get("access"), section, (name, "access"))
+        problems.extend(access_problems)
+        if not perm.is_empty:
+            rules[str(name)] = perm
+    if problems:
+        raise ProjectError(problems)
+    if ANALYSES_KEY in section.context:
+        known = host_analyses(section.context)
+        # Section.warn logs the warning and keeps it in the project's warnings.
+        report = section.warn
+        for name in value:
+            if str(name) not in known:
+                report((name,), f"No analysis {name!r} is registered, so its access rule does nothing.", key=True)
+    return rules
+
+
+register_section(ProjectSection(SECTION, load_section))

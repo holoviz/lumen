@@ -26,7 +26,8 @@ from ..sources.base import Source
 from ..sources.data import PROVIDED_SOURCE_NAME
 from .access import parse_analysis_access
 from .analysis import (
-    ANALYSES_ACCESS_KEY, ANALYSES_KEY, ANALYSIS_ID, host_analyses,
+    ANALYSES_ACCESS_KEY, ANALYSES_KEY, ANALYSIS_ID,
+    SECTION as ANALYSES_SECTION, host_analyses,
 )
 from .catalog import CATALOG_KEY, ProjectCatalog
 from .contracts import METRIC_ID
@@ -342,7 +343,7 @@ def build_routes(
     db_path: str | os.PathLike | None = None,
     agent_model: str | Sequence[str] | None = None,
     project: str | os.PathLike | Project | None = None,
-    title: str = "Lumen",
+    title: str | None = None,
     analyses: Mapping[str, Any] | Sequence[Any] | None = None,
     analysis_access: Mapping[str, Any] | None = None,
     upload_handlers: Mapping[str, Any] | None = None,
@@ -374,7 +375,8 @@ def build_routes(
         column before the app serves; a metric over a source that is not
         served is left out with a warning.
     title
-        The app's title.
+        The app's title. By default the project file's ``theme.title``,
+        else "Lumen".
     analyses
         Host-registered Lumen ``Analysis`` subclasses or instances (a mapping by
         name or a sequence) available to ``Lumen/analysis`` nodes and the agent.
@@ -384,7 +386,8 @@ def build_routes(
         ``allow_groups``, ``deny_users`` and ``deny_groups``. Evaluated with
         the same semantics as source, table and metric access rules. Unknown
         keys log a warning at startup and are ignored; registered analyses
-        without rules remain open.
+        without rules remain open. By default the rules of the project
+        file's ``analyses:`` section.
     upload_handlers
         Readers of further file types people may upload, by extension, e.g.
         ``{"h5ad": upload_h5ad}``, each ``handler(context, file, alias,
@@ -452,6 +455,14 @@ def build_routes(
         project = _working_project(context)
     elif not isinstance(project, Project):
         project = load_project(project, {**context, "project_dir": Path(project).resolve().parent})
+    if analysis_access is None and (rules := project.get(ANALYSES_SECTION)):
+        context[ANALYSES_ACCESS_KEY] = rules
+    if title is None:
+        # A title given in code would keep the project file's from applying, also once an admin changes it.
+        if not project_title(project):
+            params["title"] = "Lumen"
+    else:
+        params["title"] = title
     # The admin view edits this project, so what it saves is what the app reads.
     context[METRICS_KEY] = ProjectMetrics(project)
     context[CATALOG_KEY] = ProjectCatalog(project)
@@ -472,11 +483,29 @@ def build_routes(
         editor_options=editor_options,
         agent=agent,
         agent_sensitive_components=list(params.pop("agent_sensitive_components", [])),
-        title=title,
         project=project,
         **params,
     )
     return {path: _lumen_session(factory, uploads, data) for path, factory in routes.items()}
+
+
+def project_title(project: Project | str | os.PathLike | None) -> str | None:
+    """The title the project file's ``theme:`` section gives the app, if any."""
+    if project is None:
+        return None
+    if not isinstance(project, Project):
+        try:
+            data, _positions = _parse(Path(project).read_text(encoding="utf-8"), str(project))
+        except (OSError, UnicodeDecodeError, ProjectError):
+            return None
+        theme = data.get("theme") if isinstance(data, Mapping) else None
+    else:
+        try:
+            theme = project.get("theme")
+        except ProjectError:
+            return None
+    title = theme.get("title") if isinstance(theme, Mapping) else None
+    return title if isinstance(title, str) and title.strip() else None
 
 
 def _with_data_section(params: dict[str, Any]) -> bool:

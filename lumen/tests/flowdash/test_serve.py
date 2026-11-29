@@ -537,3 +537,194 @@ def test_flowdash_with_an_admin_prints_no_admin_link(csv, capsys, admin_link_sho
     invoke_serve(str(csv), "--flowdash", "--port", "5123")
 
     assert "admin#token=" not in capsys.readouterr().out
+
+
+ANALYSES_PY = '''
+import sys
+
+from pathlib import Path
+
+import param
+
+from lumen.ai.analysis import Analysis
+
+sys.path.insert(0, str(Path(__file__).parent))
+from shared_analysis import Shared as ImportedHere
+
+
+class DelayProfile(Analysis):
+    """Band the amounts."""
+
+    def __call__(self, pipeline, context):
+        return pipeline
+
+
+class Ranking(Analysis):
+    """Rank the amounts."""
+
+    def __call__(self, pipeline, context):
+        return pipeline
+
+
+NOT_AN_ANALYSIS = param.Parameterized
+'''
+
+
+@pytest.fixture
+def analyses_file(csv):
+    pytest.importorskip("lumen.ai.analysis")
+    (csv.parent / "shared_analysis.py").write_text(
+        "from lumen.ai.analysis import Analysis\n\n\nclass Shared(Analysis):\n    pass\n"
+    )
+    path = csv.parent / "my_analyses.py"
+    path.write_text(ANALYSES_PY)
+    yield path
+    sys.modules.pop("shared_analysis", None)
+    sys.modules.pop("my_analyses", None)
+
+
+def served_analyses(*argv):
+    command = LumenAIServe(argparse.ArgumentParser())
+    with patch.object(Serve, "invoke", return_value=True), \
+         patch("lumen.flowdash.app.build_routes", wraps=build_routes) as routes:
+        command.invoke(parse(*argv))
+    return routes.call_args.kwargs["analyses"], command
+
+
+def test_an_analysis_file_registers_every_analysis_it_defines(csv, analyses_file):
+    from lumen.flowdash import ANALYSES_KEY
+
+    analyses, command = served_analyses(str(csv), "--flowdash", "--analysis", str(analyses_file))
+
+    assert list(analyses) == ["DelayProfile", "Ranking"]
+    app = build_routes([str(csv)], db_path=csv.parent / "dash.db", analyses=analyses)["/"]()
+    assert set(app._editor.context[ANALYSES_KEY]) == {"DelayProfile", "Ranking"}
+
+
+def test_an_analysis_is_named_by_module_or_file_and_class(csv, analyses_file, monkeypatch):
+    monkeypatch.syspath_prepend(str(csv.parent))
+    analyses, _ = served_analyses(
+        str(csv), "--flowdash", "--analysis", "my_analyses:Ranking", "--analysis", f"{analyses_file}:DelayProfile",
+    )
+
+    assert list(analyses) == ["Ranking", "DelayProfile"]
+
+
+@pytest.mark.parametrize("spec, error", [
+    ("my_analyses.py:Missing", "has no 'Missing'"),
+    ("my_analyses.py:NOT_AN_ANALYSIS", "names ParameterizedMetaclass, not a Lumen Analysis"),
+    ("missing.py", "There is no Python file 'missing.py'"),
+    ("no_such_module_here", "There is no module 'no_such_module_here'"),
+    ("json", "'json' defines no Lumen Analysis subclass"),
+])
+def test_an_analysis_that_cannot_be_read_is_refused(csv, analyses_file, spec, error):
+    with patch.object(Serve, "invoke", return_value=True), pytest.raises(ValueError, match=re.escape(error)):
+        LumenAIServe(argparse.ArgumentParser()).invoke(parse(str(csv), "--flowdash", "--analysis", spec))
+
+
+def test_analysis_only_applies_with_flowdash(csv):
+    with pytest.raises(ValueError, match="--analysis, --upload-dir and --project only apply with --flowdash"):
+        LumenAIServe(argparse.ArgumentParser()).invoke(parse(str(csv), "--analysis", "x.py"))
+
+
+ANALYSES_ACCESS = """\
+general:
+  admins: [alice]
+analyses:
+  DelayProfile:
+    access:
+      allow_users: [bob]
+"""
+
+
+def test_the_project_files_analyses_section_restricts_who_runs_them(csv, analyses_file):
+    from panel_flowdash.auth import Identity
+
+    from lumen.flowdash import ANALYSES_KEY
+    from lumen.flowdash.access import can_access_analysis
+    from lumen.flowdash.analysis import import_analyses
+
+    project = csv.parent / "flowdash.yaml"
+    project.write_text(ANALYSES_ACCESS)
+    analyses = import_analyses([str(analyses_file)])
+    app = build_routes([str(csv)], db_path=csv.parent / "dash.db", analyses=analyses, project=project)["/"]()
+    context = app._editor.context
+
+    assert set(context[ANALYSES_KEY]) == {"DelayProfile", "Ranking"}
+    assert not can_access_analysis("DelayProfile", context, identity=Identity("carol"), admin=False)
+    assert can_access_analysis("DelayProfile", context, identity=Identity("bob"), admin=False)
+    assert can_access_analysis("Ranking", context, identity=Identity("carol"), admin=False)
+
+
+def test_analysis_access_given_in_code_wins_over_the_project_file(csv, analyses_file):
+    from panel_flowdash.auth import Identity
+
+    from lumen.flowdash.access import can_access_analysis
+    from lumen.flowdash.analysis import import_analyses
+
+    project = csv.parent / "flowdash.yaml"
+    project.write_text(ANALYSES_ACCESS)
+    app = build_routes(
+        [str(csv)], db_path=csv.parent / "dash.db", analyses=import_analyses([str(analyses_file)]),
+        analysis_access={"Ranking": {"allow_users": ["dave"]}}, project=project,
+    )["/"]()
+    context = app._editor.context
+
+    assert can_access_analysis("DelayProfile", context, identity=Identity("carol"), admin=False)
+    assert not can_access_analysis("Ranking", context, identity=Identity("carol"), admin=False)
+
+
+def test_an_analyses_section_with_problems_is_refused_where_written(csv):
+    project = csv.parent / "flowdash.yaml"
+    project.write_text("analyses:\n  DelayProfile:\n    acess: {allow_users: [bob]}\n")
+    with pytest.raises(ValueError, match=r"flowdash.yaml:3:5: Unknown key 'acess' of analysis 'DelayProfile'"):
+        build_routes([str(csv)], db_path=csv.parent / "dash.db", project=project)["/"]()
+
+
+def test_an_access_rule_for_an_unregistered_analysis_is_warned_about(csv, analyses_file, caplog):
+    from lumen.flowdash.analysis import import_analyses
+
+    project = csv.parent / "flowdash.yaml"
+    project.write_text(ANALYSES_ACCESS.replace("DelayProfile:", "Delays:"))
+    with caplog.at_level("WARNING"):
+        build_routes(
+            [str(csv)], db_path=csv.parent / "dash.db", analyses=import_analyses([str(analyses_file)]), project=project,
+        )["/"]()
+
+    assert "No analysis 'Delays' is registered" in caplog.text
+
+
+@pytest.mark.parametrize("theme, title", [("theme:\n  title: Flights\n", "Flights"), ("", "Lumen")])
+def test_the_app_takes_the_project_files_title_or_lumen(csv, theme, title):
+    project = csv.parent / "flowdash.yaml"
+    project.write_text(theme or "general: {}\n")
+    app = build_routes([str(csv)], db_path=csv.parent / "dash.db", project=project)["/"]()
+
+    assert app.title == title
+
+
+def test_a_title_given_in_code_wins_over_the_project_files(csv):
+    project = csv.parent / "flowdash.yaml"
+    project.write_text("theme:\n  title: Flights\n")
+    app = build_routes([str(csv)], db_path=csv.parent / "dash.db", project=project, title="Ops")["/"]()
+
+    assert app.title == "Ops"
+
+
+def test_lumen_serve_flowdash_takes_the_project_files_title(csv):
+    from panel.io import application
+
+    (csv.parent / "flowdash.yaml").write_text("theme:\n  title: Flights\n")
+    served = []
+
+    def routes(*args, **kwargs):
+        served.append(build_routes(*args, **kwargs))
+        return served[-1]
+
+    with patch.object(Serve, "invoke", return_value=True), \
+         patch.object(application, "build_applications", wraps=application.build_applications) as built, \
+         patch("lumen.flowdash.app.build_routes", side_effect=routes):
+        LumenAIServe(argparse.ArgumentParser()).invoke(parse(str(csv), "--flowdash"))
+
+    assert built.call_args.kwargs["title"] == "Flights"
+    assert served[0]["/"]().title == "Flights"
