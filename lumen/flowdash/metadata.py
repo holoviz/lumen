@@ -416,6 +416,10 @@ def refresh_source(
                 if info.columns is None and stats.columns:
                     info.columns = [c.name for c in stats.columns]
         infos[table] = info
+    try:
+        store.infer_references(source, names[:profile])
+    except Exception as exc:
+        logger.debug("Could not infer joins during source refresh: %s", type(exc).__name__)
     return infos, None
 
 

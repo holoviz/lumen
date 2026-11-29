@@ -1124,9 +1124,12 @@ def aggregate(metric: Metric, query: Query, values: Mapping[str, Any], dialect: 
             cond = _dimension_condition(metric.dimensions[name].column, value, read)
         if cond is not None:
             where.append(sql(cond))
+    order_by = [[key.lstrip("-"), key.startswith("-")] for key in query.order_by]
+    if not order_by:
+        # A time series reads in time order unless the query asks otherwise.
+        order_by = [[name, False] for name in query.dimensions if metric.dimensions[name].time]
     return MetricAggregate(
-        dimensions=dimensions, measures=measures, where=where,
-        order_by=[[key.lstrip("-"), key.startswith("-")] for key in query.order_by],
+        dimensions=dimensions, measures=measures, where=where, order_by=order_by,
         limit=query.limit, temporal=temporal, read=read, write=read,
     )
 

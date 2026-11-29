@@ -334,6 +334,21 @@ def test_time_grains(request, engine, grain, expected):
     assert got == expected
 
 
+@pytest.mark.parametrize("engine", ["duck", "lite"])
+def test_a_time_dimension_orders_the_rows_unless_order_by_is_set(request, engine):
+    source = request.getfixturevalue(engine)
+    capacity = metrics_for(source)["capacity"]
+    by_month = Query(["turbines"], ["online", "state"], grain="month", parameters={"since": 1990})
+    transform = aggregate(capacity, by_month, capacity.values(by_month.parameters), source.dialect)
+    assert transform.order_by == [["online", False]]
+    got = [str(online)[:10] for online, *_ in run(metric_pipeline(capacity, source, by_month))]
+    assert got == sorted(got)
+    by_count = dataclasses.replace(by_month, order_by=["-turbines"])
+    assert aggregate(capacity, by_count, {}, source.dialect).order_by == [["turbines", True]]
+    by_state = Query(["turbines"], ["state"])
+    assert aggregate(capacity, by_state, {}, source.dialect).order_by == []
+
+
 def test_query_fields_are_checked(duck):
     capacity = metrics_for(duck)["capacity"]
     with pytest.raises(MetricError, match="has no measure 'power'"):

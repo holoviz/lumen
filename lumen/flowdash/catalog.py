@@ -402,6 +402,7 @@ class ColumnInfo:
     stats_summary: str = ""
     primary_key: bool = False
     references: str = ""
+    references_inferred: bool = False
 
 
 @dataclass
@@ -635,6 +636,11 @@ def table_detail(
     except Exception as exc:
         logger.debug("Could not compute TableStatsStore stats for %r: %s", table, type(exc).__name__)
     if stats is not None and stats.columns:
+        try:
+            # Joins to the other profiled tables, which the drawer marks as inferred.
+            store.infer_references(source, [table])
+        except Exception as exc:
+            logger.debug("Could not infer joins for %r: %s", table, type(exc).__name__)
         detail.stats = stats
         detail.stats_note = _format_stats_note(stats)
     columns_meta = metadata.get("columns") if isinstance(metadata.get("columns"), Mapping) else {}
@@ -669,6 +675,7 @@ def table_detail(
             stats_summary=stats_summary,
             primary_key=bool(scol.primary_key) if scol is not None else False,
             references=str(scol.references or "") if scol is not None else "",
+            references_inferred=bool(scol.references and scol.references_inferred) if scol is not None else False,
         ))
     detail.metadata = {
         str(key): value for key, value in metadata.items()
