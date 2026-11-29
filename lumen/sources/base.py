@@ -1,6 +1,9 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import datetime
+import decimal
 import fnmatch
 import hashlib
 import json
@@ -54,7 +57,7 @@ if TYPE_CHECKING:
     from dask.dataframe import DataFrame as dDataFrame, Series as dSeries
     from panel.viewable import Viewable
 
-    from ..ai.answer import Answer, Chat
+    from ..ai.answer import Answer, Answers, Chat
     from ..ai.checks import CheckResult
     from ..ai.llm import Llm
     from ..ai.overview import Overview
@@ -713,6 +716,30 @@ class Source(MultiTypeComponent):
         from ..ai.answer import aask
         return await aask(self, question, llm=llm, agents=agents, confirm=confirm, returns=returns)
 
+    def ask_many(
+        self, questions: list[str], *, llm: Llm | None = None, agents: list | None = None,
+        returns: Any = None, concurrency: int = 4,
+    ) -> Answers:
+        """
+        Ask this source several independent questions at once and return their
+        Answers in order, at most ``concurrency`` in flight at a time.
+        """
+        # Deferred: lumen.ai pulls in the Panel UI stack, which import lumen avoids
+        from ..ai.answer import ask_many
+        return ask_many(self, questions, llm=llm, agents=agents, returns=returns, concurrency=concurrency)
+
+    async def aask_many(
+        self, questions: list[str], *, llm: Llm | None = None, agents: list | None = None,
+        returns: Any = None, concurrency: int = 4,
+    ) -> Answers:
+        """
+        Ask this source several independent questions at once and await their
+        Answers in order, at most ``concurrency`` in flight at a time.
+        """
+        # Deferred: lumen.ai pulls in the Panel UI stack, which import lumen avoids
+        from ..ai.answer import aask_many
+        return await aask_many(self, questions, llm=llm, agents=agents, returns=returns, concurrency=concurrency)
+
     def describe(self, table: str, description: str | None = None, columns: dict | None = None) -> Source:
         """
         Describe a table and its columns in your own words, for the LLM to
@@ -1289,6 +1316,33 @@ class BaseSQLSource(Source):
         for sql_transform in sql_transforms:
             sql_expr = sql_transform.apply(sql_expr)
         return type(source)(**dict(source._init_args, sql_expr=sql_expr))
+
+    def _cast_to_supported_dtypes(self, df: pd.DataFrame, sample: int = 100) -> pd.DataFrame:
+        """
+        Convert decimal.Decimal values to float, as Bokeh's ColumnDataSource
+        cannot serialize them, and date/datetime object columns to datetime64.
+
+        Each object column is checked on its first ``sample`` non-null values,
+        so a mostly-NULL column is still detected and the result does not
+        depend on a random draw. Values of any other type are kept as is.
+        """
+        df = df.copy()
+        # Positional access, as SQL results may repeat a column name
+        for i in np.flatnonzero(df.dtypes == "object"):
+            column = df.iloc[:, i]
+            values = column.dropna().head(sample)
+            if values.map(lambda v: isinstance(v, decimal.Decimal)).any():
+                df.isetitem(i, column.map(
+                    lambda v: float(v) if isinstance(v, decimal.Decimal) else v
+                ).infer_objects())
+            elif len(values) and values.map(
+                lambda v: isinstance(v, (datetime.datetime, datetime.date))
+            ).all():
+                # Mixed time zones or non-date values past the sample cannot be
+                # converted; leave the column unchanged rather than lose data
+                with contextlib.suppress(ValueError, TypeError):
+                    df.isetitem(i, pd.to_datetime(column))
+        return df
 
     def normalize_table(self, table: str) -> str:
         """
