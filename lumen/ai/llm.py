@@ -1003,10 +1003,14 @@ class Llm(param.Parameterized):
         if structured_model:
             if submit is not None:
                 messages_curr = messages_curr + self._submit_nudge(output, submit)
-            kwargs["response_model"] = structured_model
+            # The fallback only asks for the structured answer. Sending the
+            # loop's tools with it fails on providers that refuse tools next
+            # to response_format in JSON modes, such as Groq (#2449).
+            final_kwargs = {k: v for k, v in kwargs.items() if k not in ("tools", "tool_choice")}
+            final_kwargs["response_model"] = structured_model
             if max_retries is not None:
-                kwargs["max_retries"] = max_retries
-            output = await self._traced_run_client(model_spec, messages_curr, stream=stream, **kwargs)
+                final_kwargs["max_retries"] = max_retries
+            output = await self._traced_run_client(model_spec, messages_curr, stream=stream, **final_kwargs)
             output = await self._check_fallback_answer(state, output)
         return output
 
