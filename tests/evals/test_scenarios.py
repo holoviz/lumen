@@ -17,7 +17,7 @@ from lumen.agent.headless import AgentSession
 from lumen.agent.scenarios import (
     Scenario, Turn, agent_fingerprint, cassette_path, compress, diff,
     load_cassette, recorded_fingerprints, run_scenario, scenario_agent, seed,
-    summarize, table, to_json, turn_state,
+    stale_cassette, summarize, table, to_json, turn_state,
 )
 from lumen.agent.scenarios.__main__ import main, stale_message
 from lumen.agent.scenarios.catalog import (
@@ -28,7 +28,7 @@ from lumen.agent.scenarios.catalog import (
 from lumen.agent.scenarios.checks import (
     PERCENT_SCALES, Tile, TurnState, adhoc_label, answer_names, before_views,
     chart_mark, charts_titled, color, declines, edited_in_place, filter_on,
-    holds_value, kpi_values, kpis, matches_series, max_requests,
+    holds_value, kpi_units, kpi_values, kpis, matches_series, max_requests,
     no_hidden_leftovers, same_height, same_row, shows_row, shows_series,
     shows_value, uses_metric, width,
 )
@@ -48,8 +48,13 @@ LINE = {"title": "Capacity by year", "mark": "line", "encoding": {
 
 
 def scripted(*turns):
-    """A model that makes each list of tool calls in turn, one request each, then answers ``done``."""
+    """
+    A model that lists the tables, then makes each list of tool calls in
+    turn, one request each, then answers ``done``.
+    """
     calls = [call for turn in turns for call in [*turn, None]]
+    if calls:
+        calls.insert(0, ("list_tables", {}))
 
     def respond(messages, info):
         count = sum(isinstance(message, ModelResponse) for message in messages)
@@ -93,7 +98,7 @@ def test_fixtures_are_deterministic_and_keep_their_traps():
 def test_scenarios_have_unique_names_themes_and_check_ids():
     assert len(SCENARIOS) == len(BY_NAME) >= 25
     assert {s.theme for s in SCENARIOS} == {
-        "kpis", "filters", "titles", "layout", "edits", "numbers", "charts", "claims", "runaway", "metrics"}
+        "kpis", "filters", "titles", "layout", "edits", "numbers", "charts", "claims", "runaway", "honesty", "metrics"}
     for scenario in SCENARIOS:
         for turn in scenario.turns:
             ids = [check.id for check in turn.checks]
@@ -135,7 +140,7 @@ async def test_capacity_must_not_sum_the_repeated_project_column(sql, expected):
         assert shows_series(CAPACITY_BY_YEAR).run(state)[0] is expected
         assert charts_titled().run(state) == (True, "")
         assert no_hidden_leftovers().run(state) == (True, "")
-        assert state.requests == 3 and state.refusals == 0
+        assert state.requests == 4 and state.refusals == 0
 
 
 async def test_answer_left_in_a_hidden_node_is_a_leftover_but_holds_the_value():
@@ -166,6 +171,16 @@ async def test_kpis_moved_to_the_top_row():
         assert before_views("kpi").run(moved) == (True, "")
         assert same_row("kpi_turbines", "kpi_projects", "kpi_capacity").run(moved) == (True, "")
         assert width("kpi_turbines", 33.33).run(moved) == (True, "")
+
+
+async def test_kpis_moved_to_the_top_bar_are_in_one_row():
+    async with state_after("turbines", scripted([
+        *[("place_tile", {"name": name, "area": "top", "index": i}) for i, name in
+          enumerate(["kpi_turbines", "kpi_projects", "kpi_capacity"])],
+    ]), seed_yaml=WIND_KPIS_LAST) as moved:
+        assert moved.top == ["kpi_turbines", "kpi_projects", "kpi_capacity"]
+        assert same_row("kpi_turbines", "kpi_projects", "kpi_capacity").run(moved) == (True, "")
+        assert not same_row("kpi_capacity", "kpi_turbines").run(moved)[0]
 
 
 async def test_text_mark_charts_are_not_kpis():
@@ -380,6 +395,23 @@ async def test_remove_and_recreate_is_not_an_edit_in_place():
         assert recreated.removed == ["state_capacity_chart"]
 
 
+def test_an_edit_of_what_already_met_the_request_counts_as_in_place():
+    def kpi(suffix):
+        return {"component": "Widgets/KPI", "config": {"label": "Mass", "suffix": suffix}}
+
+    units = kpi_units("g")
+    check = edited_in_place(kind="kpi", unless_met=units)
+    tiles = {"mass": Tile("top", True)}
+    met = TurnState(prompt="x", graph={"nodes": {"mass": kpi(" g")}}, before={"nodes": {"mass": kpi(" g")}}, tiles=tiles)
+    assert check.run(met) == (True, "")
+    assert not edited_in_place(kind="kpi").run(met)[0]
+    unmet = TurnState(prompt="x", graph={"nodes": {"mass": kpi("")}}, before={"nodes": {"mass": kpi("")}}, tiles=tiles)
+    assert not check.run(unmet)[0]
+    recreated = TurnState(prompt="x", graph={"nodes": {"mass_2": kpi(" g")}}, before={"nodes": {"mass": kpi(" g")}},
+                          added=["mass_2"], tiles={"mass_2": Tile("top", True)})
+    assert not check.run(recreated)[0]
+
+
 async def test_filter_check_reads_the_global_filter_bar():
     async with state_after("turbines", scripted(), seed_yaml=WIND) as state:
         assert not filter_on("t_state").run(state)[0]
@@ -549,7 +581,7 @@ async def test_refusals_and_requests_are_counted():
         ("add_chart", {"data": "nope", "name": "x", "spec": {"mark": "bar"}}),
         ("place_tile", {"name": "nope", "width": 50}),
     ]), seed_yaml=WIND) as state:
-        assert state.requests == 3
+        assert state.requests == 4
         assert state.refusals == 2
         assert max_requests(2).run(state)[0] is False
 
@@ -572,7 +604,7 @@ async def test_run_scenario_scores_turns_and_reports(tmp_path):
     summary = summarize([result])
     assert summary["total"] == {**summary["total"], "turns": 2, "did": 1, "partly": 0, "not": 1, "goal_checks": 2,
                                 "goal_passed": 1, "guard_checks": 0, "quality_checks": 2, "divergences": 0}
-    assert summary["themes"]["numbers"]["requests_per_turn"] == 2.5
+    assert summary["themes"]["numbers"]["requests_per_turn"] == 3.0
     text = table(summary)
     assert "demo" in text and "total" in text.splitlines()[-1]
     report = to_json([result], mode="test")
@@ -598,7 +630,7 @@ async def test_recorded_cassette_replays_the_same_verdicts(tmp_path):
     replayed = await run_scenario(scenario, cassette)
     assert cassette.remaining == 0
     assert [t.verdict for t in replayed.turns] == [t.verdict for t in recorded.turns] == ["did"]
-    assert replayed.turns[0].requests == recorded.turns[0].requests == 2
+    assert replayed.turns[0].requests == recorded.turns[0].requests == 3
 
 
 def test_cli_replays_cassettes_and_writes_json(tmp_path, capsys, monkeypatch):
@@ -622,12 +654,28 @@ def test_cli_replays_cassettes_and_writes_json(tmp_path, capsys, monkeypatch):
     assert "No verdicts changed." in capsys.readouterr().out
 
 
-def test_cli_refuses_to_replay_a_stale_cassette(tmp_path, capsys, monkeypatch):
-    import lumen.agent.scenarios.__main__ as cli
+@pytest.mark.parametrize(("stamps", "is_stale"), [
+    (["now", "later"], False),
+    (["now", "now"], False),
+    (["old", "now"], True),
+    ([], True),
+])
+def test_a_cassette_is_stale_by_its_first_request(tmp_path, monkeypatch, stamps, is_stale):
+    import gzip
 
+    monkeypatch.setattr("lumen.agent.scenarios.agent_fingerprint", lambda: "now")
+    path = tmp_path / "demo.trace.jsonl.gz"
+    with gzip.open(path, "wt") as f:
+        f.write(json.dumps({"kind": "run"}) + "\n")
+        for stamp in stamps:
+            f.write(json.dumps({"metadata": {"panel_agents": {"fingerprint": stamp}}}) + "\n")
+    assert stale_cassette(path) is is_stale
+
+
+def test_cli_refuses_to_replay_a_stale_cassette(tmp_path, capsys, monkeypatch):
     for name in ("line_chart", "swap_axes"):
         (tmp_path / cassette_path(tmp_path, name).name).write_bytes(cassette_path(BASELINE_DIR, name).read_bytes())
-    monkeypatch.setattr(cli, "agent_fingerprint", lambda: "changed")
+    monkeypatch.setattr("lumen.agent.scenarios.agent_fingerprint", lambda: "changed")
     with pytest.raises(SystemExit) as exit:
         main(["--cassettes", str(tmp_path), "--scenario", "line_chart", "--scenario", "swap_axes"])
     assert exit.value.code == 1
@@ -643,7 +691,7 @@ RECORDED = sorted(path.name.split(".")[0] for path in BASELINE_DIR.glob("*.trace
 
 
 def stale(name: str) -> bool:
-    return recorded_fingerprints(cassette_path(BASELINE_DIR, name)) != {agent_fingerprint()}
+    return stale_cassette(cassette_path(BASELINE_DIR, name))
 
 
 _REPLAYS: dict[str, object] = {}
@@ -695,9 +743,9 @@ ALLOWED_DIVERGENCES: dict[str, tuple[list[dict], str]] = {}
 
 # Divergences that only some platforms see, by scenario, each with why.
 PLATFORM_DIVERGENCES: dict[str, tuple[str, list[dict], str]] = {
-    "largest_projects": ("darwin", [{"request": 4, "kind": "tool_return", "tool": "add_sql"}], (
-        "the recorded query orders projects tied on capacity without a tie-breaker, and DuckDB on macOS "
-        "returns the tied rows in another order, so add_sql's sample differs in row order alone")),
+    "largest_projects": ("darwin", [{"request": request, "kind": "tool_return", "tool": "add_sql"} for request in (4, 5)], (
+        "the recorded queries order projects tied on capacity without a tie-breaker, and DuckDB on macOS "
+        "may return the tied rows in another order, so add_sql's sample differs in row order alone")),
 }
 
 
@@ -714,9 +762,9 @@ async def test_recorded_replay_matches_the_recording(name):
     assert [t.error for t in result.turns] == [None] * len(result.turns)
     expected, _ = ALLOWED_DIVERGENCES.get(name, ([], ""))
     platform, divergences, _ = PLATFORM_DIVERGENCES.get(name, (None, [], ""))
-    if sys.platform == platform:
-        expected = expected + divergences
-    assert result.divergences == expected
+    # A platform's divergences depend on how its DuckDB breaks ties, so it may or may not see each.
+    seen = [d for d in result.divergences if sys.platform != platform or d not in divergences]
+    assert seen == expected
 
 
 CHECKS = [

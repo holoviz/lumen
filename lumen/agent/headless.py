@@ -160,6 +160,8 @@ class AgentSession:
         self.source = source
         self.model = Meter(streamable(model))
         self.editor = FlowDash(components=COMPONENTS)
+        # A new dashboard, as the app opens one to edit, so the agent can title it.
+        self.editor.new_dashboard("Untitled")
         self.ops = DashboardOps(self.editor)
         self.source_node = source_node_name(source)
         bind_source(self.editor, source, self.source_node)

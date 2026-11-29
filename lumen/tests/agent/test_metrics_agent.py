@@ -11,7 +11,7 @@ from pydantic_ai.messages import ModelResponse, TextPart, ToolCallPart
 from pydantic_ai.models.function import FunctionModel
 
 from lumen.agent import AgentSession, _graph
-from lumen.agent.authoring import add_chart, add_metric
+from lumen.agent.authoring import add_chart, add_metric, add_sql
 from lumen.agent.data import list_tables
 from lumen.agent.edits import dashboard_state
 from lumen.agent.evals import node_sql, snapshot
@@ -114,8 +114,67 @@ async def test_add_metric_places_a_metric_node(ctx, session):
         "mark": "bar", "encoding": {"x": {"field": "state"}, "y": {"field": "capacity_mw"}}}).startswith("Placed chart")
 
 
+async def test_add_metric_leaves_out_a_grain_when_no_dimension_picked_is_a_time_one(ctx, session):
+    result = await add_metric(ctx, "capacity", "capacity_by_year", ["capacity_mw"], ["year"], grain="year",
+                              order_by=["year"])
+    assert result.startswith("Placed metric node 'capacity_by_year'")
+    assert "Left out grain 'year'" in result
+    assert _graph.config_of(session.ops, "capacity_by_year")["grain"] == ""
+    assert _graph.output(session.ops, "capacity_by_year", "data").values.tolist() == [
+        [1999, 3.0], [2001, 1.5], [2010, 2.0], [2015, 1.0]]
+
+
+FLIGHTS = {"flights": (
+    "SELECT * FROM (VALUES (DATE '2013-06-01', 10), (DATE '2013-07-15', 20), (DATE '2013-09-01', 30)) AS t(day, delay)"
+)}
+
+FLIGHT_METRICS = """\
+metrics:
+  departures:
+    source: data
+    table: flights
+    measures:
+      flights: "COUNT(*)"
+    dimensions:
+      date: {column: day, type: time, grains: [day, month]}
+"""
+
+
+async def test_add_metric_refuses_a_list_of_times_as_a_period():
+    metrics = read_metrics(parse_project(FLIGHT_METRICS, "flowdash.yaml"))
+    session = AgentSession(DuckDBSource(uri=":memory:", tables=FLIGHTS),
+                           FunctionModel(lambda m, i: ModelResponse([TextPart("")])), metrics=metrics)
+    ctx = SimpleNamespace(deps=session.deps)
+    try:
+        with pytest.raises(ModelRetry, match="a list keeps only the rows at exactly those times"):
+            await add_metric(ctx, "departures", "summer", ["flights"], parameters={"date": ["2013-06-01", "2013-09-01"]})
+        assert "summer" not in _graph.nodes(session.ops)
+        await add_metric(ctx, "departures", "one_day", ["flights"], parameters={"date": "2013-07-15"})
+        assert _graph.output(session.ops, "one_day", "data").values.tolist() == [[1]]
+    finally:
+        session.close()
+
+
+async def test_add_sql_on_a_metric_node_is_given_the_metric_query_to_build_on(ctx, session):
+    await add_metric(ctx, "capacity", "capacity_by_state", ["capacity_mw"], ["state"])
+    with pytest.raises(ModelRetry, match="'capacity_by_state' is a metric node") as refused:
+        await add_sql(ctx, "capacity_by_state", "tx_share", "SELECT 1 FROM capacity_by_state")
+    cte = str(refused.value).split("WITH capacity_by_state AS (", 1)[1].rsplit(") SELECT ... FROM", 1)[0]
+    share = ("WITH capacity_by_state AS (" + cte + ") SELECT SUM(CASE WHEN state = 'TX' THEN capacity_mw END) "
+             "/ SUM(capacity_mw) AS tx_share FROM capacity_by_state")
+    assert (await add_sql(ctx, "data", "tx_share", share)).startswith("Placed SQL node 'tx_share'")
+    assert _graph.output(session.ops, "tx_share", "data").values.tolist() == [[pytest.approx(3.5 / 7.5)]]
+
+
 async def test_add_metric_takes_sql_metric_parameters(ctx, session):
     await add_metric(ctx, "top_projects", "top", parameters={"n": 1})
+    assert _graph.output(session.ops, "top", "data").values.tolist() == [["Roscoe", 3500]]
+
+
+async def test_add_metric_leaves_out_what_a_sql_metric_does_not_take(ctx, session):
+    result = await add_metric(ctx, "top_projects", "top", ["kw"], ["p_name"], grain="year", parameters={"n": 1})
+    assert result.startswith("Placed metric node 'top'")
+    assert "Left out measures and dimensions and grain: metric 'top_projects' is a SQL query" in result
     assert _graph.output(session.ops, "top", "data").values.tolist() == [["Roscoe", 3500]]
 
 
@@ -133,7 +192,6 @@ async def test_add_metric_says_when_the_metric_cut_its_rows(ctx, session):
     ({"metric": "capacity", "measures": ["turbines"], "parameters": {"since": "2000; DROP TABLE x"}}, "expected an integer"),
     ({"metric": "top_projects", "parameters": {"n": 100}}, r"outside the bounds \[1, 10\]"),
     ({"metric": "capacity", "measures": ["turbines"], "parameters": {"t_cap": 1}}, "has no parameter 't_cap'"),
-    ({"metric": "top_projects", "dimensions": ["p_name"]}, "has no dimensions to pick. Place it with only its metric"),
 ])
 async def test_add_metric_refuses_what_the_metric_does_not_take(ctx, session, kwargs, message):
     with pytest.raises(ModelRetry, match=message):

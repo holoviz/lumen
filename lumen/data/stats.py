@@ -41,7 +41,7 @@ import uuid
 import weakref
 
 from collections import OrderedDict
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from concurrent.futures import (
     Future, ThreadPoolExecutor, TimeoutError as FutureTimeout,
 )
@@ -1109,15 +1109,28 @@ def _bigquery_type(field) -> str:
     return f"ARRAY<{sql_type}>" if field.mode == "REPEATED" else sql_type
 
 
+#: Adapter factories by source class name, called with the source and the
+#: bytes a BigQuery-like engine may bill. Matched by name so a source class
+#: is never imported, and with it its driver, to profile another source.
+_ADAPTERS: dict[str, Callable[[Source, int | None], StatsAdapter]] = {}
+
+
+def register_stats_adapter(source_type: str, factory: Callable[[Source, int | None], StatsAdapter]) -> None:
+    """Profile sources of the class named ``source_type``, or of a subclass, with ``factory(source, max_bytes_billed)``."""
+    _ADAPTERS[source_type] = factory
+
+
+register_stats_adapter("SnowflakeSource", lambda source, _max_bytes: SnowflakeStatsAdapter(source))
+register_stats_adapter("BigQuerySource", BigQueryStatsAdapter)
+
+
 def get_adapter(source: Source, max_bytes_billed: int | None = None) -> StatsAdapter:
     from ..sources.duckdb import DuckDBSource
     if isinstance(source, DuckDBSource):
         return DuckDBStatsAdapter(source)
-    name = type(source).__name__
-    if name == "SnowflakeSource":
-        return SnowflakeStatsAdapter(source)
-    if name == "BigQuerySource":
-        return BigQueryStatsAdapter(source, max_bytes_billed)
+    for cls in type(source).__mro__:
+        if (factory := _ADAPTERS.get(cls.__name__)) is not None:
+            return factory(source, max_bytes_billed)
     if hasattr(source, "_engine") and hasattr(source, "_url"):
         return SQLAlchemyStatsAdapter(source)
     return StatsAdapter(source)

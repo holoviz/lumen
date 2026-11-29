@@ -26,6 +26,9 @@ from panel.viewable import Viewer
 from panel_flowdash.admin.kit import esc
 
 from .access import is_admin
+from .connectors import (
+    LOCATION, Connector, Field, connectors, get_connector,
+)
 from .uploads import (
     Connection, Preview, Upload, UploadError, Uploads, _slug, excel_sheets,
     extension_of,
@@ -104,6 +107,7 @@ class AddDataDialog(Viewer):
         self._filename = ""
         self._preview: Preview | None = None
         self._source: t.Any = None
+        self._read_inputs: tuple | None = None
         # Bumped per preview, so the result of one superseded while it was read is dropped.
         self._run = 0
         self._limits = pmui.Typography("", variant="body2", margin=(0, 0, 4, 0), sx={"color": "text.secondary"})
@@ -136,9 +140,13 @@ class AddDataDialog(Viewer):
             margin=0, sizing_mode="stretch_width", styles={"gap": "16px"},
         )
         # Connect a source
+        self._connector = pmui.Select(
+            label="Source type", options={c.label: name for name, c in connectors().items()}, value=LOCATION.name,
+            sizing_mode="stretch_width", margin=0, css_classes=["flowdash-connect-type"],
+        )
+        self._connector.param.watch(lambda _event: self._show_connector(), "value")
         self._location = pmui.TextInput(
-            label="File, URL or connection string",
-            placeholder="e.g. windfarm.duckdb, https://example.com/data.parquet or postgresql://user@host/db",
+            label=LOCATION.fields[0].label, placeholder=LOCATION.fields[0].placeholder,
             sizing_mode="stretch_width", margin=0, css_classes=["flowdash-connect-location"],
         )
         self._ref = pmui.TextInput(
@@ -149,14 +157,18 @@ class AddDataDialog(Viewer):
             label="Read", icon="sync", variant="outlined", margin=0, css_classes=["flowdash-connect-read"],
         )
         self._read.on_click(lambda _event: self._refresh_preview())
+        # Each connector's field widgets by field name, made the first time it is picked.
+        self._fields: dict[str, dict[str, t.Any]] = {LOCATION.name: {"location": self._location}}
+        self._form = pn.Column(margin=0, sizing_mode="stretch_width", styles={"gap": "12px"},
+                               css_classes=["flowdash-connect-form"])
+        self._hint = pmui.Typography(
+            LOCATION.hint, variant="caption", margin=0, sx={"color": "text.secondary"}, styles={"flex": "1 1 auto"},
+        )
         self._connect_pane = pn.Column(
-            pn.Row(self._location, self._ref, margin=0, sizing_mode="stretch_width", styles={"gap": "12px"}),
+            pn.Row(self._connector, self._ref, margin=0, sizing_mode="stretch_width", styles={"gap": "12px"}),
+            self._form,
             pn.Row(
-                pmui.Typography(
-                    "Read as lumen serve reads its data. A password is stored encrypted, or write it as "
-                    "${VARIABLE} to read it from the server's environment.", variant="caption", margin=0,
-                    sx={"color": "text.secondary"}, styles={"flex": "1 1 auto"},
-                ),
+                self._hint,
                 self._read, margin=0, sizing_mode="stretch_width", styles={"gap": "12px", "align-items": "center"},
             ),
             margin=0, sizing_mode="stretch_width", styles={"gap": "12px"}, visible=False,
@@ -204,6 +216,9 @@ class AddDataDialog(Viewer):
             # Its content stretches, which would otherwise stretch the dashboard bar item holding it.
             sizing_mode="fixed", width=0, height=0, margin=0,
         )
+        # Closed from the browser too, with its close button or Escape.
+        self._dialog.param.watch(lambda event: None if event.new else self._forget(), "open")
+        self._show_connector()
 
     # ------------------------------------------------------------------
     # State
@@ -211,6 +226,61 @@ class AddDataDialog(Viewer):
     @property
     def connecting(self) -> bool:
         return self._mode.value == "connect"
+
+    @property
+    def connector(self) -> Connector:
+        return get_connector(self._connector.value) or LOCATION
+
+    def _widget(self, field: Field) -> t.Any:
+        css = [f"flowdash-connect-{field.name.replace('_', '-')}"]
+        label = field.label if field.required or field.options else f"{field.label} (optional)"
+        if field.options:
+            widget = pmui.Select(label=label, options=dict(field.options), value=field.default,
+                                 sizing_mode="stretch_width", margin=0, css_classes=css)
+            widget.param.watch(lambda _event: self._sync_fields(), "value")
+            return widget
+        if field.multiline:
+            return pmui.TextAreaInput(label=label, placeholder=field.placeholder, rows=4,
+                                      sizing_mode="stretch_width", margin=0, css_classes=css)
+        cls = pmui.PasswordInput if field.secret else pmui.TextInput
+        return cls(label=label, placeholder=field.placeholder, sizing_mode="stretch_width", margin=0, css_classes=css)
+
+    def _show_connector(self):
+        """Show the picked connector's fields, its hint and, if it can't be used here, why."""
+        connector = self.connector
+        widgets = self._fields.setdefault(connector.name, {})
+        for field in connector.fields:
+            if field.name not in widgets:
+                widgets[field.name] = self._widget(field)
+        with pn.io.hold():
+            self._form[:] = [widgets[field.name] for field in connector.fields]
+            self._hint.object = connector.hint
+            self._preview, self._source = None, None
+            self._preview_pane.object = ""
+            missing = connector.missing()
+            self._read.disabled = missing is not None
+            if missing is not None:
+                self._fail(missing)
+            else:
+                self._alert.visible = False
+            self._sync_fields()
+            self._sync_submit()
+
+    def _sync_fields(self):
+        """Show only the fields that apply to the values chosen, e.g. a password or a private key."""
+        connector = self.connector
+        widgets = self._fields.get(connector.name, {})
+        active = {field.name for field in connector.active(self.values())}
+        for name, widget in widgets.items():
+            widget.visible = name in active
+
+    def values(self) -> dict[str, str]:
+        """The values of the picked connector's fields, as entered."""
+        values = {}
+        for name, widget in self._fields.get(self.connector.name, {}).items():
+            value = getattr(widget, "value_input", None) or widget.value or ""
+            values[name] = value if isinstance(value, str) else str(value)
+        return values
 
     def _sync_limits(self):
         allowed = self.uploads.allowed()
@@ -220,7 +290,8 @@ class AddDataDialog(Viewer):
         labels = [f.label for f in allowed.values()]
         types = f"{', '.join(labels[:-1])} or {labels[-1]}" if len(labels) > 1 else (labels[0] if labels else "No file types")
         self._limits.object = (
-            "A database, a database file or a data file, as lumen serve takes them." if self.connecting
+            "A database, a database file or a data file, as lumen serve takes them, or a warehouse such as "
+            "Snowflake or BigQuery." if self.connecting
             else f"{types}, up to {self.uploads.settings().max_mb} MB."
         )
 
@@ -233,6 +304,8 @@ class AddDataDialog(Viewer):
             self._alert.visible = False
             self._sync_limits()
             self._sync_submit()
+            if self.connecting:
+                self._show_connector()
         if not self.connecting and self._content is not None:
             self._refresh_preview()
 
@@ -246,11 +319,15 @@ class AddDataDialog(Viewer):
                 f"Added as the source {preview.ref}. Everyone who can open the app can read it in dashboards."
             )
 
-    def open(self, mode: str = "upload", location: str = "", name: str = ""):
+    def open(
+        self, mode: str = "upload", location: str = "", name: str = "", connector: str = "",
+        values: dict[str, str] | None = None,
+    ):
         """
         Open the dialog with nothing chosen, on uploading a file or, for an
-        admin, ``mode="connect"``, there filled in with ``location`` and
-        ``name``, e.g. to enter a source's credentials again.
+        admin, ``mode="connect"``, there filled in with ``location``, or the
+        connector ``connector`` and its field ``values``, and ``name``, e.g.
+        to enter a source's credentials again.
         """
         admin = is_admin(self._app)
         with pn.io.hold():
@@ -260,6 +337,15 @@ class AddDataDialog(Viewer):
             self._sheet.param.update(options={ALL_SHEETS: ""}, value="", visible=False)
             self._location.value = location
             self._ref.value = name
+            picked = connector if get_connector(connector) is not None else LOCATION.name
+            if self._connector.value != picked:
+                self._connector.value = picked
+            else:
+                self._show_connector()
+            if picked != LOCATION.name:
+                for field in self.connector.fields:
+                    self._set(self._fields[picked][field.name], (values or {}).get(field.name, field.default))
+                self._sync_fields()
             self._preview_pane.object = ""
             self._alert.visible = False
             self._assistant.value = True
@@ -271,8 +357,29 @@ class AddDataDialog(Viewer):
 
     def close(self):
         self._dialog.open = False
+        self._forget()
+
+    def _forget(self):
+        """Drop the file, the source read and every secret typed, including a location's password."""
         self._content = None
         self._source = None
+        self._read_inputs = None
+        self._set(self._location, "")
+        for name, widgets in self._fields.items():
+            connector = get_connector(name)
+            for field in connector.fields if connector is not None else ():
+                if field.secret:
+                    self._set(widgets[field.name], "")
+
+    @staticmethod
+    def _set(widget: t.Any, value: str):
+        """Set ``widget``'s value, and the text typed into it, so nothing typed before lingers."""
+        from panel.util import edit_readonly
+
+        widget.value = value
+        if "value_input" in widget.param:
+            with edit_readonly(widget):
+                widget.value_input = value
 
     def _fail(self, message: str):
         self._alert.param.update(object=message, visible=True)
@@ -313,12 +420,22 @@ class AddDataDialog(Viewer):
         self._alert.visible = False
         self._sync_submit()
         if self.connecting:
-            location = (self._location.value_input or self._location.value or "").strip()
-            if not location:
-                self._preview_pane.object = ""
-                return
             name = (self._ref.value_input or self._ref.value or "").strip() or None
-            work = lambda: self.uploads.read_location(location, name, app=self._app)
+            connector = self.connector
+            self._read_inputs = self._connect_inputs()
+            if connector is not LOCATION:
+                values = self.values()
+                if problems := connector.problems(values):
+                    self._preview_pane.object = ""
+                    self._fail(" ".join(problems))
+                    return
+                work = lambda: self.uploads.read_connector(connector.name, values, name, app=self._app)
+            else:
+                location = (self._location.value_input or self._location.value or "").strip()
+                if not location:
+                    self._preview_pane.object = ""
+                    return
+                work = lambda: self.uploads.read_location(location, name, app=self._app)
         else:
             if self._content is None:
                 return
@@ -357,12 +474,24 @@ class AddDataDialog(Viewer):
     # ------------------------------------------------------------------
     # Adding
 
+    def _connect_inputs(self) -> tuple[str, str, dict[str, str]]:
+        """What a connection is read from: the connector, the location and the connector's fields."""
+        return self.connector.name, (self._location.value_input or self._location.value or "").strip(), self.values()
+
     def _add(self) -> Upload | Connection:
         assistant = bool(self._assistant.value)
         if self.connecting:
-            location = (self._location.value_input or self._location.value or "").strip()
             name = (self._ref.value_input or self._ref.value or "").strip() or None
-            return self.uploads.connect(location, name, app=self._app, assistant=assistant, source=self._source)
+            # The source read for the preview is kept only if nothing was changed since, so the
+            # connection kept is the one read.
+            source = self._source if self._connect_inputs() == self._read_inputs else None
+            if self.connector is not LOCATION:
+                return self.uploads.connect(
+                    name=name, app=self._app, assistant=assistant, source=source,
+                    connector=self.connector.name, values=self.values(),
+                )
+            location = (self._location.value_input or self._location.value or "").strip()
+            return self.uploads.connect(location, name, app=self._app, assistant=assistant, source=source)
         return self.uploads.add(
             self._content, self._filename, self._name.value or None, app=self._app,
             sheet=self._sheet.value or None, assistant=assistant,

@@ -152,12 +152,78 @@ def quakes() -> pd.DataFrame:
     return frame
 
 
+AIRPORTS = [("EWR", "Newark Liberty Intl"), ("JFK", "John F Kennedy Intl"), ("LGA", "La Guardia")]
+# Departures per destination from each origin, in order. JFK's fifth busiest, SJU, is missing from
+# the airports table, so a ranking that joins it inner drops it.
+DESTINATIONS = {
+    "EWR": {"ORD": 160, "ATL": 150, "SFO": 140, "LAX": 120, "BOS": 110, "MCO": 100, "IAH": 90, "DFW": 80},
+    "JFK": {"LAX": 170, "SFO": 150, "BOS": 130, "MCO": 120, "SJU": 110, "FLL": 100, "ATL": 60, "ORD": 50},
+    "LGA": {"ATL": 70, "ORD": 60, "DFW": 40, "MIA": 30, "BOS": 20},
+}
+DEST_NAMES = {
+    "ORD": "Chicago Ohare Intl", "ATL": "Hartsfield Jackson Atlanta Intl", "SFO": "San Francisco Intl",
+    "LAX": "Los Angeles Intl", "BOS": "General Edward Lawrence Logan Intl", "MCO": "Orlando Intl",
+    "IAH": "George Bush Intercontinental", "DFW": "Dallas Fort Worth Intl", "FLL": "Fort Lauderdale Hollywood Intl",
+    "MIA": "Miami Intl",
+}
+# Mean departure delay in minutes by origin; summer flights are later.
+ORIGIN_DELAY = {"EWR": 14.0, "JFK": 11.0, "LGA": 32.0}
+CARRIERS = {"UA": ("United Air Lines Inc.", 5.0), "B6": ("JetBlue Airways", 3.0), "DL": ("Delta Air Lines Inc.", 0.0),
+            "AA": ("American Airlines Inc.", 1.0), "EV": ("ExpressJet Airlines Inc.", 8.0),
+            "OO": ("SkyWest Airlines Inc.", 0.0)}
+
+
+@functools.cache
+def flights() -> pd.DataFrame:
+    """
+    Departures from the three New York airports in 2013, like nycflights13:
+    the airports differ in volume and delay, so the mean over flights is not
+    the mean of the airports' means; summer (June to August) runs later than
+    the year; SkyWest (OO) flew six summer flights with long delays, the
+    highest mean of any airline but from too few flights to rank it. A cancelled
+    flight has no delay.
+    """
+    rng = np.random.default_rng(31)
+    rows = []
+    volume = [c for c in CARRIERS if c != "OO"]
+    for origin, destinations in DESTINATIONS.items():
+        for dest, count in destinations.items():
+            for _ in range(count):
+                day = datetime(2013, 1, 1) + timedelta(days=int(rng.integers(0, 365)))
+                summer = day.month in (6, 7, 8)
+                carrier = volume[int(rng.integers(0, len(volume)))]
+                delay = ORIGIN_DELAY[origin] + CARRIERS[carrier][1] + (12.0 if summer else 0.0) + float(rng.normal(0, 9))
+                cancelled = bool(rng.random() < 0.02)
+                rows.append({"flight_date": day.date(), "origin": origin, "dest": dest, "carrier": carrier,
+                             "dep_delay": np.nan if cancelled else round(delay), "cancelled": cancelled})
+    for i, delay in enumerate([41, 95, 58, 77, 36, 71]):
+        rows.append({"flight_date": datetime(2013, 7, 3 + 5 * i).date(), "origin": "EWR", "dest": "ORD",
+                     "carrier": "OO", "dep_delay": delay, "cancelled": False})
+    frame = pd.DataFrame(rows).sort_values(["flight_date", "origin", "dest"], ignore_index=True)
+    frame["flight_date"] = pd.to_datetime(frame["flight_date"]).astype("datetime64[us]").dt.normalize()
+    frame["dep_delay"] = frame["dep_delay"].astype(float)
+    return frame
+
+
+@functools.cache
+def airports() -> pd.DataFrame:
+    """The airports by FAA code, without the Caribbean ones (SJU), as nycflights13's airports table."""
+    names = dict(AIRPORTS) | DEST_NAMES
+    return pd.DataFrame(sorted(names.items()), columns=["faa", "name"])
+
+
+@functools.cache
+def carriers() -> pd.DataFrame:
+    return pd.DataFrame([(code, name) for code, (name, _) in CARRIERS.items()], columns=["carrier", "name"])
+
+
 # Each fixture's tables, by table name.
 FIXTURES = {
     "turbines": lambda: {"turbines": turbines()},
     "turbines_states": lambda: {"turbines": turbines(), "states": states()},
     "penguins": lambda: {"penguins": penguins()},
     "quakes": lambda: {"quakes": quakes()},
+    "flights": lambda: {"flights": flights(), "airports": airports(), "carriers": carriers()},
 }
 
 # The turbines' metrics, as a FlowDash project file declares them; the session's source node is ``data``.
@@ -196,7 +262,33 @@ WIND_METRICS = TURBINE_METRICS + f"""\
     source: data
     sql: {REGIONAL_CAPACITY_SQL}
 """
-METRICS = {"turbines": TURBINE_METRICS, "wind": WIND_METRICS}
+# The flights' metrics as demo Y's project file had them when the assistant fell into its traps:
+# the only date handle is a time dimension, and the routes ranking joins the airports inner.
+BUSIEST_ROUTES_SQL = (
+    "SELECT f.dest, a.name AS destination, COUNT(*) AS flights FROM flights AS f JOIN airports AS a ON f.dest = a.faa "
+    "WHERE f.origin = :origin GROUP BY f.dest, a.name ORDER BY flights DESC"
+)
+FLIGHT_METRICS = f"""\
+metrics:
+  departures:
+    description: Departures from the New York airports in 2013.
+    source: data
+    table: flights
+    measures:
+      flights: {{expr: "COUNT(*)", format: ",", description: Number of departures}}
+      mean_delay: {{expr: "AVG(dep_delay)", format: ",.1f", description: Mean departure delay in minutes}}
+    dimensions:
+      origin: {{column: origin, description: Origin airport code}}
+      carrier: {{column: carrier, description: Two-letter airline code}}
+      date: {{column: flight_date, type: time, grains: [day, month]}}
+  busiest_routes:
+    description: Destinations by number of departures from an origin airport.
+    source: data
+    sql: {BUSIEST_ROUTES_SQL}
+    parameters:
+      origin: {{type: string, default: JFK, description: Origin airport code}}
+"""
+METRICS = {"turbines": TURBINE_METRICS, "wind": WIND_METRICS, "flights": FLIGHT_METRICS}
 
 
 def fixture_source(name: str) -> DuckDBSource:

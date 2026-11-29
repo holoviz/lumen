@@ -246,7 +246,7 @@ def test_a_viewer_allowed_to_upload_adds_a_file_without_the_connect_tab(project)
     assert dialog._preview.tables == ["sales"] and "Added as the source sales" in dialog._note.object
     dialog._assistant.value = False
     assert dialog.submit() is not None
-    assert view.opened == ["/data"]
+    assert view.opened == [] and "sales" in [s.ref for s in view.sources]
     assert raw_section(project)["sales"] == {"tables": {"sales": {"assistant": False}}}
     catalog.open_table("sales", "sales")
     # The viewer uploaded it themself ("bo", Session's default user), so they, not just an admin, may delete it.
@@ -470,3 +470,88 @@ def test_a_file_outside_the_project_is_shown_by_its_name(project, tmp_path):
         str(o.object) for o in admin._table._rows[0].select() if isinstance(getattr(o, "object", None), str))
     viewer_text = "".join(str(o.object) for o in viewer._table._rows[0].select() if isinstance(getattr(o, "object", None), str))
     assert ">orders.parquet<" in viewer_text and "/srv/data" not in viewer_text
+
+
+def test_an_upload_shows_on_the_tables_page_at_once(project):
+    view = page(project, admin=True)
+    assert [s.ref for s in view.sources] == ["shop"]
+    uploads = project.context[UPLOADS_KEY]
+    upload = uploads.add(b"region,revenue\nNorth,1\n", "sales.csv", app=Session(project, admin=True))
+    view.catalog._on_uploaded(upload)
+    assert [s.ref for s in view.sources] == ["shop", "sales"] and view.opened == []
+    assert "sales" in _text(view)
+
+
+def test_removing_a_source_draws_the_page_again(project, monkeypatch):
+    monkeypatch.setattr(Uploads, "_open", lambda self, location, ref: DuckDBSource(
+        uri=":memory:", tables={"readings": "SELECT 1 AS kw"}, name=ref))
+    view = page(project, admin=True)
+    project.context[UPLOADS_KEY].connect("plant.db", "plant", app=Session(project, admin=True))
+    view.reload()
+    assert "plant" in [s.ref for s in view.sources]
+    view.remove_source("plant")
+    assert [s.ref for s in view.sources] == ["shop"]
+
+
+def test_a_database_file_is_shown_relative_to_the_project(project, tmp_path):
+    from lumen.flowdash.data import display_path
+
+    roots = [tmp_path]
+    assert display_path(f"sqlite:///{tmp_path}/data/plant.db", roots) == "sqlite:///data/plant.db"
+    assert display_path(f"duckdb:///{tmp_path}/w.duckdb?access_mode=read_only", roots) == (
+        "duckdb:///w.duckdb?access_mode=read_only"
+    )
+    assert display_path("sqlite:////srv/elsewhere/plant.db", roots) == "sqlite:///plant.db"
+    assert display_path("sqlite:///plant.db", roots) == "sqlite:///plant.db"
+    assert display_path("postgresql://ana:pw@db/plant", roots) == "postgresql://ana:***@db/plant"
+    database = tmp_path / "data" / "fleet.duckdb"
+    database.parent.mkdir()
+    import duckdb
+
+    duckdb.connect(str(database)).close()
+    project.context[SOURCES_KEY]["fleet"] = DuckDBSource(uri=str(database), tables=TABLES, name="fleet")
+    text = _text(page(project))
+    assert "data/fleet.duckdb" in text and str(tmp_path) not in text
+
+
+def test_a_connector_source_offers_its_fields_again_without_its_secrets(project, monkeypatch):
+    from dataclasses import replace
+
+    from panel_flowdash.secret_store import (
+        KEY_ENV, encryption_available, fernet_key,
+    )
+
+    from lumen.flowdash import connectors
+
+    if not encryption_available():
+        pytest.skip("needs cryptography")
+    monkeypatch.setenv(KEY_ENV, fernet_key())
+    monkeypatch.setattr(connectors, "_CONNECTORS", {**connectors._CONNECTORS, "snowflake": replace(
+        connectors.SNOWFLAKE, requires=(), build=lambda values: DuckDBSource(
+            uri=":memory:", tables={"orders": "SELECT 1 AS id"}))})
+    values = {"account": "acme", "user": "LUMEN", "password": "hunter2-secret", "database": "ANALYTICS"}
+    uploads = project.context[UPLOADS_KEY]
+    uploads.connect(name="sales", app=Session(project, admin=True), connector="snowflake", values=values)
+    monkeypatch.setenv(KEY_ENV, fernet_key())
+    sources = project.context[SOURCES_KEY]
+    sources.pop("sales")
+    restored = project.context[UPLOADS_KEY] = Uploads(uploads.directory, sources, project=project)
+    restored.restore()
+
+    view = page(project, admin=True)
+    assert "snowflake://LUMEN@acme/ANALYTICS" in _text(view) and "hunter2" not in _text(view)
+    view.reconnect(next(s for s in view.sources if s.ref == "sales"))
+    dialog = view.catalog._upload_dialog
+    assert dialog.connecting and dialog._connector.value == "snowflake" and dialog._ref.value == "sales"
+    assert dialog.values()["account"] == "acme" and dialog.values()["password"] == ""
+
+
+def test_an_error_shown_with_a_table_never_shows_a_server_folder():
+    from lumen.flowdash.catalog import safe_error
+    from lumen.flowdash.data import hide_paths
+
+    error = OSError('IO Error: No files found that match the pattern "/home/ana/private/plant.parquet"')
+    assert safe_error(error) == 'IO Error: No files found that match the pattern "plant.parquet"'
+    assert hide_paths(r"unable to open C:\\Users\\ana\\plant.db") == "unable to open plant.db"
+    kept = "see https://example.com/a/b.csv, data/a.csv and 1/2"
+    assert hide_paths(kept) == kept

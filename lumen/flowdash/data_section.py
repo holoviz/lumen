@@ -157,14 +157,19 @@ class DataPage(Viewer):
         navigate: t.Callable[[str], t.Any] | None = None, **params,
     ):
         super().__init__(**params)
-        from .catalog import catalog_tables, raw_section
-        from .data import metric_statuses, source_summaries
-        from .uploads import UPLOADS_KEY
-
         self.app = app
         self.project = project
         self.admin = admin
         self._navigate = navigate
+        self._path, self._search = path, search
+        self._layout = self._build(path, search)
+
+    def _build(self, path: str, search: str) -> pn.Row:
+        from .catalog import catalog_tables, raw_section
+        from .data import metric_statuses, source_summaries
+        from .uploads import UPLOADS_KEY
+
+        project = self.project
         self.context = project.context or {}
         self.uploads = self.context.get(UPLOADS_KEY)
         parts = [part for part in path.strip("/").split("/") if part]
@@ -206,7 +211,7 @@ class DataPage(Viewer):
         else:
             self.page = "tables"
             content = self._tables_page(query)
-        self._layout = pn.Row(
+        return pn.Row(
             self._nav(query.get("source")),
             pn.Column(
                 self._narrow_nav(), content, margin=0, sizing_mode="stretch_width", min_width=0,
@@ -220,6 +225,24 @@ class DataPage(Viewer):
     def navigate(self, url: str):
         if self._navigate is not None:
             self._navigate(url)
+
+    def reload(self) -> None:
+        """Draw the page again from the app's sources and project file, e.g. after a source was added."""
+        fresh = self._build(self._path, self._search)
+        with pn.io.hold():
+            self._layout.param.update(objects=fresh.objects, css_classes=fresh.css_classes)
+
+    def _changed(self, url: str) -> None:
+        """
+        Show ``url`` after the data changed: draw the page again when it is
+        the one shown, since navigating to the URL already open does nothing.
+        """
+        location = pn.state.location
+        current = f"/{(location.pathname or '').strip('/')}{location.search or ''}" if location is not None else None
+        if current is None or current.rstrip("?") == url or self._navigate is None:
+            self.reload()
+        else:
+            self.navigate(url)
 
     # ------------------------------------------------------------------
     # The nav
@@ -330,7 +353,7 @@ class DataPage(Viewer):
 
         self.catalog = CatalogSettings(
             self.project, editable=self.admin, app=self.app, show_add=False,
-            on_select=self._on_table, on_open=self.navigate, on_change=lambda: self.navigate(f"/{ROUTE}"),
+            on_select=self._on_table, on_open=self.navigate, on_change=lambda: self._changed(f"/{ROUTE}"),
         )
         self._access_dialog = build_access_dialog(app=self.app, project=self.project) if self.admin else None
         add = pmui.Button(
@@ -523,7 +546,15 @@ class DataPage(Viewer):
         dialog = self.catalog._upload_dialog
         if dialog is None or summary.connection is None:
             return
-        dialog.open("connect", location=summary.connection.shown, name=summary.ref)
+        connection = summary.connection
+        if connection.connector:
+            from .connectors import get_connector, masked
+
+            connector = get_connector(connection.connector)
+            values = masked(connector, connection.options or {}) if connector is not None else {}
+            dialog.open("connect", name=summary.ref, connector=connection.connector, values=values)
+            return
+        dialog.open("connect", location=connection.shown, name=summary.ref)
 
     def remove_source(self, ref: str) -> None:
         """Remove the source an admin connected, or ask before deleting an upload, from its card's menu."""
@@ -538,7 +569,7 @@ class DataPage(Viewer):
             return
         if hasattr(self.app, "_notify"):
             self.app._notify("success", f"Removed the source {ref}.")
-        self.navigate(f"/{ROUTE}")
+        self._changed(f"/{ROUTE}")
 
     def _on_table(self, selected: tuple[str, str] | None):
         # The URL follows the drawer, so a reload or a shared link opens it again.

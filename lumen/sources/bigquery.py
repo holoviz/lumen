@@ -42,6 +42,10 @@ class BigQuerySource(BaseSQLSource):
 
     project_id = param.String(doc="The Google Cloud's project ID.")
 
+    service_account_info = param.Dict(default=None, precedence=-1, doc="""
+       A service account key, the JSON Google Cloud gives for it read into a dict,
+       to sign in with instead of the environment's default credentials.""")
+
     tables = param.ClassSelector(class_=(list, dict), doc="""
        A list of tables or a dictionary mapping from table name to a SQL query.""")
 
@@ -128,6 +132,15 @@ class BigQuerySource(BaseSQLSource):
             This error is raised if no default credentials can be found. To prevent this in the
             future, you will need to run `gcloud init` at least once.
         """
+        if self.service_account_info:
+            from google.oauth2 import service_account
+
+            self._credentials = service_account.Credentials.from_service_account_info(
+                self.service_account_info, scopes=["https://www.googleapis.com/auth/cloud-platform"],
+            )
+            if not self.project_id:
+                self.project_id = self.service_account_info.get("project_id") or ""
+            return
         try:
             self._credentials, project_id = google.auth.default()  # pyright: ignore [reportAttributeAccessIssue]
         except DefaultCredentialsError as exc:
@@ -277,7 +290,7 @@ class BigQuerySource(BaseSQLSource):
         dataset_records = list(self._metadata_client.list_datasets())
         for dataset_record in tqdm(dataset_records):
             dataset_id = dataset_record.dataset_id
-            if dataset_id not in self.datasets or self._filter_dataset(dataset_id):
+            if (self.datasets is not None and dataset_id not in self.datasets) or self._filter_dataset(dataset_id):
                 continue
             table_records = self._metadata_client.list_tables(dataset=dataset_id)
             table_ids = [

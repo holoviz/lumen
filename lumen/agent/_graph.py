@@ -15,11 +15,14 @@ from panel_flowdash.agent import (
 )
 
 from ..flowdash import (
-    ANALYSIS_ID, COMPONENTS, LumenViewNode, bound_sources, host_analyses,
-    host_metrics,
+    ANALYSIS_ID, COMPONENTS, METRIC_ID, LumenViewNode, bound_sources,
+    host_analyses, host_metrics,
 )
 from ..flowdash.access import can_access_analysis, can_access_metric
 from ..flowdash.data import hidden_reads_of
+from ..flowdash.metrics import table_sql
+from ..pipeline import Pipeline
+from ..transforms.sql import MetricAggregate
 
 logger = logging.getLogger(__name__)
 
@@ -165,6 +168,11 @@ def input_port(ops: DashboardOps, name: str) -> str | None:
         return f"{name}.result"
     if component == "Lumen/source":
         return None
+    if component == METRIC_ID and (sql := node_sql(ops, name)):
+        raise OperationError(
+            f"{name!r} is a metric node, which a SQL node cannot read. To compute on its rows, query the source "
+            f"with the metric's own query as a CTE: WITH {name} AS ({sql}) SELECT ... FROM {name}"
+        )
     raise OperationError(f"{name!r} is a {component} node; pass a source or an earlier SQL node.")
 
 
@@ -223,3 +231,25 @@ def edited(ops: DashboardOps, name: str, before: Collection[str]) -> str:
         return placed
     earlier = copies.get(name)
     return earlier if earlier is not None and earlier in nodes(ops) else name
+
+
+def node_sql(ops: Any, name: str) -> str | None:
+    """
+    The SQL of a SQL node, or the query a metric node compiles to: over its
+    table by name for a structured metric, as a SQL node would write it.
+    """
+    config = config_of(ops, name)
+    if "sql" in config:
+        return config["sql"]
+    try:
+        pipeline = output(ops, name, "pipeline")
+    except Exception:
+        return None
+    if not isinstance(pipeline, Pipeline):
+        return None
+    structured = any(isinstance(t, MetricAggregate) for t in pipeline.sql_transforms)
+    dialect = None if pipeline.source.dialect == "any" else pipeline.source.dialect
+    sql = table_sql(pipeline.table, dialect) if structured else pipeline.source.get_sql_expr(pipeline.table)
+    for transform in pipeline.sql_transforms:
+        sql = transform.apply(sql)
+    return sql

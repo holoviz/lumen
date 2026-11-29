@@ -43,6 +43,7 @@ async def scored(model):
 
 
 FIRST = [
+    [ToolCallPart("list_tables", {})],
     [ToolCallPart("add_sql", {"source": "data", "name": "paid_orders", "sql": PAID})],
     [TextPart("Four paid orders.")],
 ]
@@ -113,6 +114,7 @@ async def test_a_join_of_two_earlier_answers_reads_both():
         "ON o.customer_id = c.customer_id WHERE o.status = 'paid' GROUP BY c.region"
     join = "SELECT t.region, n.customers, t.total FROM totals t JOIN customer_counts n ON t.region = n.region"
     model = scripted(
+        [ToolCallPart("list_tables", {})],
         [ToolCallPart("add_sql", {"source": "data", "name": "totals", "sql": by_region})],
         [TextPart("East 65, west 40.")],
         [ToolCallPart("add_sql", {"source": "data", "name": "customer_counts",

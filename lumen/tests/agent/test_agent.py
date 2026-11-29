@@ -195,7 +195,10 @@ async def test_instructions_and_tools_stay_the_same_across_a_conversation():
 
     def respond(messages, info):
         seen.append((info.instructions, sorted(tool.name for tool in info.function_tools)))
-        if sum(isinstance(m, ModelResponse) for m in messages) == 0:
+        responses = sum(isinstance(m, ModelResponse) for m in messages)
+        if responses == 0:
+            return ModelResponse(parts=[ToolCallPart("list_tables", {})])
+        if responses == 1:
             return ModelResponse(parts=[ToolCallPart("add_sql", {"source": "data", "name": "paid_by_region", "sql": BY_REGION})])
         return ModelResponse(parts=[TextPart("Done.")])
 
@@ -206,11 +209,24 @@ async def test_instructions_and_tools_stay_the_same_across_a_conversation():
     finally:
         session.close()
 
-    assert len(seen) == 3 and len({instructions for instructions, _ in seen}) == 1
+    assert len(seen) == 4 and len({instructions for instructions, _ in seen}) == 1
     assert len({tuple(tools) for _, tools in seen}) == 1
     assert INSTRUCTIONS.strip() in seen[0][0]
     tools = seen[0][1]
     assert tools == ["add_analysis", "add_chart", "add_map", "add_metric", "add_sql", "add_table", "add_text", "describe_table", "distinct_values", "list_tables", "remove_node", "run_sql", "set_config", "update_chart"]
+
+
+async def test_a_headless_session_has_a_dashboard_open_to_title():
+    model, _ = script([ToolCallPart("set_title", {"title": "Paid orders"})], [TextPart("Done.")])
+    session = AgentSession(DuckDBSource(uri=":memory:", tables=TABLES), model,
+                           agent=create_agent(model, dashboard_tools="layout"))
+    try:
+        turn = await session.ask("Call the dashboard Paid orders")
+    finally:
+        session.close()
+    assert turn.error is None
+    assert "title: Paid orders" in turn.graph
+    assert "No dashboard is open" not in " ".join(turn.tool_results.values())
 
 
 async def test_agent_cannot_point_a_source_node_at_a_source_the_app_does_not_provide():
@@ -266,6 +282,7 @@ async def test_concurrent_sessions_keep_their_own_sources():
 
 async def test_agent_retries_bad_query_and_answers_from_node():
     model, requests = script(
+        [ToolCallPart("list_tables", {}, tool_call_id="c0")],
         [ToolCallPart("add_sql", {"source": "data", "name": "paid_by_region", "sql": BY_REGION.replace("amount", "amont")}, tool_call_id="c1")],
         [ToolCallPart("add_sql", {"source": "data", "name": "paid_by_region", "sql": BY_REGION}, tool_call_id="c2")],
         [ToolCallPart("add_chart", {"data": "paid_by_region", "name": "paid_chart", "spec": BAR}, tool_call_id="c3")],
@@ -277,7 +294,7 @@ async def test_agent_retries_bad_query_and_answers_from_node():
     finally:
         session.close()
 
-    retry, placed = requests[1].parts[0], requests[2].parts[0]
+    retry, placed = requests[2].parts[0], requests[3].parts[0]
     assert isinstance(retry, RetryPromptPart) or retry.outcome == "retried"
     assert "amont" in str(retry.content)
     assert isinstance(placed, ToolReturnPart) and getattr(placed, "outcome", "success") == "success"
@@ -285,13 +302,14 @@ async def test_agent_retries_bad_query_and_answers_from_node():
     assert turn.output == "East has 50 in paid orders."
     assert turn.nodes == ["paid_by_region", "paid_chart"]
     assert turn.changed == []
-    assert len(turn.responses) == 4
-    assert sum(isinstance(m, ModelRequest) for m in turn.messages) == 4
+    assert len(turn.responses) == 5
+    assert sum(isinstance(m, ModelRequest) for m in turn.messages) == 5
     assert "WHERE\n          o.status = 'paid'" in turn.graph
 
 
 async def test_follow_up_changes_node_in_same_graph():
     model, _ = script(
+        [ToolCallPart("list_tables", {})],
         [ToolCallPart("add_sql", {"source": "data", "name": "paid_by_region", "sql": BY_REGION})],
         [TextPart("Done.")],
         [ToolCallPart("set_config", {"name": "paid_by_region", "config": {"sql": BY_REGION.replace("GROUP", "AND c.region = 'west' GROUP")}})],
@@ -314,6 +332,8 @@ async def test_failed_run_keeps_usage_of_its_responses():
 
     def fail(messages, info):
         calls.append(1)
+        if len(calls) == 1:
+            return ModelResponse(parts=[ToolCallPart("list_tables", {})])
         return ModelResponse(parts=[ToolCallPart("add_sql", {"source": "data", "name": "x", "sql": "SELECT nope FROM orders"})])
 
     session = AgentSession(DuckDBSource(uri=":memory:", tables=TABLES), FunctionModel(fail))
@@ -323,7 +343,7 @@ async def test_failed_run_keeps_usage_of_its_responses():
         session.close()
 
     assert turn.error is not None and "retries" in turn.error
-    assert len(turn.responses) == len(calls) == 4
+    assert len(turn.responses) == len(calls) == 15
     assert turn.messages == []
 
 
@@ -683,6 +703,7 @@ async def test_answer_cut_off_at_the_output_limit_is_retried():
 
 async def test_set_config_checks_and_runs_sql_and_chart_specs():
     model, requests = script(
+        [ToolCallPart("list_tables", {}, tool_call_id="a0")],
         [ToolCallPart("add_sql", {"source": "data", "name": "paid_by_region", "sql": BY_REGION}, tool_call_id="a1")],
         [ToolCallPart("add_chart", {"data": "paid_by_region", "name": "paid_chart", "spec": BAR}, tool_call_id="a2")],
         [ToolCallPart("set_config", {"name": "paid_by_region", "config": {"sql": "SELECT region, SUM(missing) FROM customers GROUP BY region"}}, tool_call_id="s1")],
@@ -702,16 +723,17 @@ async def test_set_config_checks_and_runs_sql_and_chart_specs():
         (part,) = requests[index].parts
         return part
 
-    retried = [str(returned(index).content) for index in (3, 4, 5)]
+    retried = [str(returned(index).content) for index in (4, 5, 6)]
     assert "missing" in retried[0] and "READ_TEXT" in retried[1] and "URL" in retried[2]
-    result = returned(6)
+    result = returned(7)
     assert isinstance(result, ToolReturnPart) and "Result: 2 rows" in result.model_response_str()
-    assert all(not isinstance(returned(index), ToolReturnPart) or returned(index).outcome == "retried" for index in (3, 4, 5))
+    assert all(not isinstance(returned(index), ToolReturnPart) or returned(index).outcome == "retried" for index in (4, 5, 6))
     assert "COUNT(*)" in config["sql"] and turn.error is None
 
 
 async def test_an_answer_from_run_sql_alone_is_sent_back_to_be_placed():
     model, requests = script(
+        [ToolCallPart("list_tables", {})],
         [ToolCallPart("run_sql", {"sql": "SELECT SUM(amount) AS total FROM orders"})],
         [TextPart("The total is 90.")],
         [ToolCallPart("add_sql", {"source": "data", "name": "total", "sql": "SELECT SUM(amount) AS total FROM orders"})],
@@ -722,7 +744,7 @@ async def test_an_answer_from_run_sql_alone_is_sent_back_to_be_placed():
         turn = await session.ask("What is the total amount?")
     finally:
         session.close()
-    assert "Place the query your answer is based on" in str(requests[2])
+    assert "Place the query your answer is based on" in str(requests[3])
     assert turn.nodes == ["total"] and turn.error is None
 
 
@@ -733,12 +755,13 @@ async def test_list_tables_points_at_describe_table_for_unprofiled_tables(ctx, m
 
 
 @pytest.mark.parametrize(("shape_check", "sql", "requests_made"), [
-    (True, BY_REGION, 3),
-    (True, "SELECT SUM(amount) AS total FROM orders", 2),
-    (False, BY_REGION, 2),
+    (True, BY_REGION, 4),
+    (True, "SELECT SUM(amount) AS total FROM orders", 3),
+    (False, BY_REGION, 3),
 ])
 async def test_shape_check_sends_the_answer_back_once_only_when_enabled(shape_check, sql, requests_made):
     model, requests = script(
+        [ToolCallPart("list_tables", {})],
         [ToolCallPart("add_sql", {"source": "data", "name": "result", "sql": sql})],
         [TextPart("Done.")],
         [TextPart("Done.")],
@@ -750,7 +773,7 @@ async def test_shape_check_sends_the_answer_back_once_only_when_enabled(shape_ch
     finally:
         session.close()
     assert turn.error is None and len(requests) == requests_made
-    assert ("check the result you placed" in str(requests[-1])) == (requests_made == 3)
+    assert ("check the result you placed" in str(requests[-1])) == (requests_made == 4)
 
 
 def _filtered_customers(session):
@@ -1022,7 +1045,7 @@ async def test_a_title_added_in_parallel_with_its_charts_stays_at_the_top(arrang
     calls = [ToolCallPart("add_sql", {"source": "data", "name": "paid_by_region", "sql": BY_REGION}, tool_call_id="s")]
     parallel = [ToolCallPart("add_text", {"kind": "heading", "name": "title", "text": "Paid", "size": "Title"}, tool_call_id="t")]
     parallel += [ToolCallPart("add_chart", {"data": "paid_by_region", "name": n, "spec": BAR}, tool_call_id=n) for n in ("one", "two")]
-    steps = [calls, parallel] + ([[ToolCallPart("arrange_tiles", {}, tool_call_id="a")]] if arrange else []) + [[TextPart("Done.")]]
+    steps = [[ToolCallPart("list_tables", {}, tool_call_id="l")], calls, parallel] + ([[ToolCallPart("arrange_tiles", {}, tool_call_id="a")]] if arrange else []) + [[TextPart("Done.")]]
     model, _ = script(*steps)
     session = AgentSession(DuckDBSource(uri=":memory:", tables=TABLES), model, agent=create_agent(model, dashboard_tools="layout"))
     try:
@@ -1063,6 +1086,7 @@ async def test_a_title_leads_charts_placed_in_the_same_turn(title_first):
     ]
     steps = [title, *charts] if title_first else [*charts, title]
     model, _ = script(
+        [ToolCallPart("list_tables", {}, tool_call_id="l1")],
         [ToolCallPart("add_sql", {"source": "data", "name": "paid_by_region", "sql": BY_REGION}, tool_call_id="s1")],
         *steps, [TextPart("Done.")],
     )

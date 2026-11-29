@@ -16,9 +16,12 @@ Run ``python -m lumen.agent.scenarios --help`` for the runner.
 """
 from __future__ import annotations
 
+import dataclasses
+import functools
 import gzip
 import json
 import os
+import re
 
 from collections.abc import Iterable
 from dataclasses import asdict, dataclass, field
@@ -121,8 +124,8 @@ def scenario_agent(model: Any) -> Any:
     return create_agent(model, dashboard_tools="layout")
 
 
-def tiles_of(editor: Any) -> tuple[dict[str, Tile], list[str]]:
-    """Each node's tile as the editor shows it, and the visible grid tiles in their order."""
+def tiles_of(editor: Any) -> tuple[dict[str, Tile], list[str], list[str]]:
+    """Each node's tile as the editor shows it, and the visible grid and top bar tiles in their order."""
     from panel_flowdash.ui import tile_layout
 
     entries = tile_layout._entries(editor)
@@ -135,9 +138,9 @@ def tiles_of(editor: Any) -> tuple[dict[str, Tile], list[str]]:
         shown = height if height is not None else getattr(editor, "_fill_heights", {}).get(name)
         tiles[name] = Tile(area, area is not None and entry.get("visible") is not False,
                            entry.get("width"), height, shown)
-    grid = [item["instance_id"] for item in tile_layout.area_items(editor, tile_layout.GRID, entries)
-            if tiles[item["instance_id"]].visible]
-    return tiles, grid
+    grid, top = ([item["instance_id"] for item in tile_layout.area_items(editor, area, entries)
+                  if tiles[item["instance_id"]].visible] for area in (tile_layout.GRID, tile_layout.TOP))
+    return tiles, grid, top
 
 
 def turn_state(session: Any, result: Any, before: str) -> TurnState:
@@ -145,7 +148,7 @@ def turn_state(session: Any, result: Any, before: str) -> TurnState:
     from .. import _graph
     from ..evals import tool_calls
 
-    tiles, grid = tiles_of(session.editor)
+    tiles, grid, top = tiles_of(session.editor)
 
     def port(ref: str) -> Any:
         try:
@@ -170,7 +173,7 @@ def turn_state(session: Any, result: Any, before: str) -> TurnState:
         calls=tool_calls(result.messages, result.tool_results), errors=len(set(result.tool_errors)),
         requests=len(result.responses), input_tokens=sum(u.input_tokens for u in usage),
         output_tokens=sum(u.output_tokens for u in usage), cached_tokens=sum(u.cache_read_tokens for u in usage),
-        output=result.output, error=result.error, model=next((r.model_name for r in result.responses), None), tiles=tiles, grid=grid, port=port, reference=reference,
+        output=result.output, error=result.error, model=next((r.model_name for r in result.responses), None), tiles=tiles, grid=grid, top=top, port=port, reference=reference,
         provenance=provenance,
     )
 
@@ -273,12 +276,75 @@ def compress(trace: Path, target: Path):
         gz.write(raw.read())
 
 
-def load_cassette(path: str | os.PathLike, **kwargs) -> Any:
+# How pydantic-ai lowers an output validator's retry into a user prompt for a model without
+# native retry feedback, as the cassette's function model is: the feedback is in this fence, which
+# some pydantic-ai releases, e.g. 2.65, name without the ``pyai:`` prefix.
+LOWERED_RETRY = re.compile(r"<(?:pyai:)?retry_feedback>\n(.*)\n</(?:pyai:)?retry_feedback>", re.DOTALL)
+
+
+def unlowered(message: Any) -> Any:
+    """``message`` with each output retry lowered into a user prompt as a retry again, as the recorder saw it."""
+    from pydantic_ai.messages import (
+        ModelRequest, RetryFeedbackPart, RetryInfo, UserPromptPart,
+    )
+
+    if not isinstance(message, ModelRequest):
+        return message
+    parts = []
+    for part in message.parts:
+        found = LOWERED_RETRY.search(part.content) if isinstance(part, UserPromptPart) and isinstance(part.content, str) else None
+        parts.append(RetryFeedbackPart(found.group(1), retry=RetryInfo("model_retry")) if found else part)
+    return dataclasses.replace(message, parts=parts)
+
+
+# The markers panel-flowdash fences a tool's text with, e.g. get_report's: 0.1.0rc9 draws their
+# nonce at random, later releases derive it from the text, so a replay compares them without it.
+DATA_FENCE = re.compile(r"<(/?)data-[0-9a-f]{16,64}>")
+
+
+def _unfenced_part(part: Any) -> Any:
+    from pydantic_ai.messages import ToolReturnPart
+
+    if isinstance(part, ToolReturnPart) and isinstance(part.content, str) and DATA_FENCE.search(part.content):
+        return dataclasses.replace(part, content=DATA_FENCE.sub(r"<\1data>", part.content))
+    return part
+
+
+def unfenced(message: Any) -> Any:
+    """``message`` with the nonce of each data fence in its tool returns left out."""
+    from pydantic_ai.messages import ModelRequest
+
+    if not isinstance(message, ModelRequest):
+        return message
+    return dataclasses.replace(message, parts=[_unfenced_part(part) for part in message.parts])
+
+
+@functools.cache
+def _scenario_cassette() -> type:
     from panel_agents.adapters.cassette import Cassette
 
+    class ScenarioCassette(Cassette):
+        """
+        A cassette that compares an output retry, e.g. the turn review, with
+        the recorded one: a live model gets it as retry feedback, the
+        cassette's function model as a lowered user prompt. Tool returns are
+        compared without the nonces of their data fences.
+        """
+
+        def _compare_requests(self, number, messages):
+            if not getattr(self, "_unfenced", False):
+                self._requests = [[unfenced(m) for m in requests] for requests in self._requests]
+                self._returns = {call_id: _unfenced_part(part) for call_id, part in self._returns.items()}
+                self._unfenced = True
+            super()._compare_requests(number, [unfenced(unlowered(m)) for m in messages])
+
+    return ScenarioCassette
+
+
+def load_cassette(path: str | os.PathLike, **kwargs) -> Any:
     with gzip.open(path, "rt") as f:
         records = [json.loads(line) for line in f if line.strip()]
-    return Cassette.from_trace(records, **kwargs)
+    return _scenario_cassette().from_trace(records, **kwargs)
 
 
 def recorded_fingerprints(path: str | os.PathLike) -> set[str]:
@@ -288,6 +354,21 @@ def recorded_fingerprints(path: str | os.PathLike) -> set[str]:
             for stamp in [((json.loads(line).get("metadata") or {}).get("panel_agents") or {}).get("fingerprint")]
             if stamp
         }
+
+
+def stale_cassette(path: str | os.PathLike) -> bool:
+    """
+    Whether a cassette was recorded against other agent instructions or
+    tools than the scenario agent offers now. Only the first request's
+    fingerprint is compared: panel-flowdash adds lines to the instructions
+    as a run goes (a refused step, an unsaved dashboard), so later requests
+    carry other fingerprints, and replaying the cassette checks those.
+    """
+    with gzip.open(path, "rt") as f:
+        for line in f:
+            if line.strip() and (stamp := ((json.loads(line).get("metadata") or {}).get("panel_agents") or {}).get("fingerprint")):
+                return stamp != agent_fingerprint()
+    return True
 
 
 def agent_fingerprint() -> str:
