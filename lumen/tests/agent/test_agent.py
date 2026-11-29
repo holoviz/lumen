@@ -216,6 +216,19 @@ async def test_instructions_and_tools_stay_the_same_across_a_conversation():
     assert tools == ["add_analysis", "add_chart", "add_map", "add_metric", "add_sql", "add_table", "add_text", "describe_table", "distinct_values", "list_tables", "remove_node", "run_sql", "set_config", "update_chart"]
 
 
+async def test_a_headless_session_has_a_dashboard_open_to_title():
+    model, _ = script([ToolCallPart("set_title", {"title": "Paid orders"})], [TextPart("Done.")])
+    session = AgentSession(DuckDBSource(uri=":memory:", tables=TABLES), model,
+                           agent=create_agent(model, dashboard_tools="layout"))
+    try:
+        turn = await session.ask("Call the dashboard Paid orders")
+    finally:
+        session.close()
+    assert turn.error is None
+    assert "title: Paid orders" in turn.graph
+    assert "No dashboard is open" not in " ".join(turn.tool_results.values())
+
+
 async def test_agent_cannot_point_a_source_node_at_a_source_the_app_does_not_provide():
     model, _ = script(
         [ToolCallPart("set_config", {"name": "data", "config": {"ref": "other"}})],

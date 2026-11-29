@@ -124,6 +124,37 @@ async def test_add_metric_leaves_out_a_grain_when_no_dimension_picked_is_a_time_
         [1999, 3.0], [2001, 1.5], [2010, 2.0], [2015, 1.0]]
 
 
+FLIGHTS = {"flights": (
+    "SELECT * FROM (VALUES (DATE '2013-06-01', 10), (DATE '2013-07-15', 20), (DATE '2013-09-01', 30)) AS t(day, delay)"
+)}
+
+FLIGHT_METRICS = """\
+metrics:
+  departures:
+    source: data
+    table: flights
+    measures:
+      flights: "COUNT(*)"
+    dimensions:
+      date: {column: day, type: time, grains: [day, month]}
+"""
+
+
+async def test_add_metric_refuses_a_list_of_times_as_a_period():
+    metrics = read_metrics(parse_project(FLIGHT_METRICS, "flowdash.yaml"))
+    session = AgentSession(DuckDBSource(uri=":memory:", tables=FLIGHTS),
+                           FunctionModel(lambda m, i: ModelResponse([TextPart("")])), metrics=metrics)
+    ctx = SimpleNamespace(deps=session.deps)
+    try:
+        with pytest.raises(ModelRetry, match="a list keeps only the rows at exactly those times"):
+            await add_metric(ctx, "departures", "summer", ["flights"], parameters={"date": ["2013-06-01", "2013-09-01"]})
+        assert "summer" not in _graph.nodes(session.ops)
+        await add_metric(ctx, "departures", "one_day", ["flights"], parameters={"date": "2013-07-15"})
+        assert _graph.output(session.ops, "one_day", "data").values.tolist() == [[1]]
+    finally:
+        session.close()
+
+
 async def test_add_metric_takes_sql_metric_parameters(ctx, session):
     await add_metric(ctx, "top_projects", "top", parameters={"n": 1})
     assert _graph.output(session.ops, "top", "data").values.tolist() == [["Roscoe", 3500]]

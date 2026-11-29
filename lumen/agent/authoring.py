@@ -428,6 +428,15 @@ async def add_metric(
     if metric not in metrics:
         raise ModelRetry(f"No metric {metric!r}. The metrics are: {', '.join(metrics)}; compute anything else with add_sql.")
     known = metrics[metric]
+    if known.form != "sql":
+        for key, value in (parameters or {}).items():
+            dimension = known.dimensions.get(key) if key not in known.parameters else None
+            if dimension is not None and dimension.time and isinstance(value, (list, tuple)):
+                raise ModelRetry(
+                    f"Filter {key!r} of metric {metric!r} is a time dimension: a list keeps only the rows at exactly "
+                    "those times, not the period between them. For a period, e.g. June to August, compute the "
+                    "number with add_sql."
+                )
     ungrained = ""
     if grain and known.form != "sql" and dimensions and all(
             d in known.dimensions and not known.dimensions[d].time for d in dimensions):

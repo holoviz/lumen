@@ -9,7 +9,7 @@ from pydantic_ai.models.function import FunctionModel
 
 from lumen.agent import AgentSession, assistant, honesty
 from lumen.agent.honesty import (
-    OUT_OF_REQUESTS, REPEATED, REVIEW_MARK, graph_changes,
+    LOW_ON_REQUESTS, OUT_OF_REQUESTS, REPEATED, REVIEW_MARK, graph_changes,
 )
 from lumen.agent.labels import TOOL_LABELS, register_tool_labels
 from lumen.sources.duckdb import DuckDBSource
@@ -210,6 +210,23 @@ async def test_a_turn_stops_calling_tools_at_its_request_budget(monkeypatch):
     assert [tool_choice(info) for info in seen] == [None, None, None, "none"]
     assert OUT_OF_REQUESTS in (seen[3].instructions or "")
     assert OUT_OF_REQUESTS not in (seen[0].instructions or "")
+
+
+async def test_a_turn_near_its_request_budget_is_told_to_make_its_calls_together(monkeypatch):
+    monkeypatch.setattr(honesty, "REQUEST_BUDGET", 6)
+
+    def respond(messages, info):
+        seen.append(info.instructions or "")
+        if (info.model_settings or {}).get("tool_choice") == "none":
+            return ModelResponse(parts=[TextPart("Out of steps.")])
+        return ModelResponse(parts=[ToolCallPart("describe_table", {"table": "orders", "columns": [f"c{len(seen)}"]})])
+
+    seen = []
+    await ask(FunctionModel(respond), "Keep looking")
+    assert len(seen) == 6
+    told = [next((left for left in (1, 2, 3) if LOW_ON_REQUESTS.format(left=left) in text), None) for text in seen]
+    assert told == [None, None, 3, 2, 1, None]
+    assert OUT_OF_REQUESTS in seen[5]
 
 
 def test_the_instructions_ask_for_scopes_and_limitations_in_the_answer():

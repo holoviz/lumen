@@ -93,6 +93,8 @@ class TurnState:
     tiles: dict[str, Tile] = field(default_factory=dict)
     grid: list[str] = field(default_factory=list)
     """The visible grid tiles in their order on the dashboard."""
+    top: list[str] = field(default_factory=list)
+    """The visible tiles of the top bar, one row, in their order."""
     port: Callable[[str], Any] = lambda port: None
     """The current value of an output port, ``node.port``, or None when it has none."""
     reference: Callable[[str], pd.DataFrame] | None = None
@@ -885,11 +887,12 @@ def _rows(state: TurnState) -> list[list[str]]:
 
 def same_row(*names: str, ordered: bool = True, guard: bool = False, workstream: str = "W3") -> Check:
     """
-    The tiles ``names`` are side by side in one grid row, in this order when
-    ``ordered``; a ``guard`` when the turn is asked to keep them so.
+    The tiles ``names`` are side by side in one grid row or in the top bar,
+    in this order when ``ordered``; a ``guard`` when the turn is asked to
+    keep them so.
     """
     def test(state):
-        rows = _rows(state)
+        rows = [*([state.top] if state.top else []), *_rows(state)]
         for row in rows:
             if all(n in row for n in names):
                 order = [row.index(n) for n in names]

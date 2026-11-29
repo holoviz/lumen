@@ -173,6 +173,16 @@ async def test_kpis_moved_to_the_top_row():
         assert width("kpi_turbines", 33.33).run(moved) == (True, "")
 
 
+async def test_kpis_moved_to_the_top_bar_are_in_one_row():
+    async with state_after("turbines", scripted([
+        *[("place_tile", {"name": name, "area": "top", "index": i}) for i, name in
+          enumerate(["kpi_turbines", "kpi_projects", "kpi_capacity"])],
+    ]), seed_yaml=WIND_KPIS_LAST) as moved:
+        assert moved.top == ["kpi_turbines", "kpi_projects", "kpi_capacity"]
+        assert same_row("kpi_turbines", "kpi_projects", "kpi_capacity").run(moved) == (True, "")
+        assert not same_row("kpi_capacity", "kpi_turbines").run(moved)[0]
+
+
 async def test_text_mark_charts_are_not_kpis():
     async with state_after("turbines", scripted([
         ("add_sql", {"source": "data", "name": "totals", "sql": "SELECT COUNT(*) AS turbines FROM turbines"}),

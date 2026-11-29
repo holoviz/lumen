@@ -124,8 +124,8 @@ def scenario_agent(model: Any) -> Any:
     return create_agent(model, dashboard_tools="layout")
 
 
-def tiles_of(editor: Any) -> tuple[dict[str, Tile], list[str]]:
-    """Each node's tile as the editor shows it, and the visible grid tiles in their order."""
+def tiles_of(editor: Any) -> tuple[dict[str, Tile], list[str], list[str]]:
+    """Each node's tile as the editor shows it, and the visible grid and top bar tiles in their order."""
     from panel_flowdash.ui import tile_layout
 
     entries = tile_layout._entries(editor)
@@ -138,9 +138,9 @@ def tiles_of(editor: Any) -> tuple[dict[str, Tile], list[str]]:
         shown = height if height is not None else getattr(editor, "_fill_heights", {}).get(name)
         tiles[name] = Tile(area, area is not None and entry.get("visible") is not False,
                            entry.get("width"), height, shown)
-    grid = [item["instance_id"] for item in tile_layout.area_items(editor, tile_layout.GRID, entries)
-            if tiles[item["instance_id"]].visible]
-    return tiles, grid
+    grid, top = ([item["instance_id"] for item in tile_layout.area_items(editor, area, entries)
+                  if tiles[item["instance_id"]].visible] for area in (tile_layout.GRID, tile_layout.TOP))
+    return tiles, grid, top
 
 
 def turn_state(session: Any, result: Any, before: str) -> TurnState:
@@ -148,7 +148,7 @@ def turn_state(session: Any, result: Any, before: str) -> TurnState:
     from .. import _graph
     from ..evals import tool_calls
 
-    tiles, grid = tiles_of(session.editor)
+    tiles, grid, top = tiles_of(session.editor)
 
     def port(ref: str) -> Any:
         try:
@@ -173,7 +173,7 @@ def turn_state(session: Any, result: Any, before: str) -> TurnState:
         calls=tool_calls(result.messages, result.tool_results), errors=len(set(result.tool_errors)),
         requests=len(result.responses), input_tokens=sum(u.input_tokens for u in usage),
         output_tokens=sum(u.output_tokens for u in usage), cached_tokens=sum(u.cache_read_tokens for u in usage),
-        output=result.output, error=result.error, model=next((r.model_name for r in result.responses), None), tiles=tiles, grid=grid, port=port, reference=reference,
+        output=result.output, error=result.error, model=next((r.model_name for r in result.responses), None), tiles=tiles, grid=grid, top=top, port=port, reference=reference,
         provenance=provenance,
     )
 

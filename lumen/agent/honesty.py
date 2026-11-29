@@ -34,6 +34,8 @@ except ImportError:  # panel-flowdash releases before its refused steps (#314)
 
 # The most model requests a turn makes; the last one may call no tools, so it answers.
 REQUEST_BUDGET = 12
+# How many requests before the last one a run is told that its budget runs out.
+LOW_ON_REQUESTS_AT = 3
 # How often the same call may fail in a turn before it is refused without running.
 SAME_ERROR_LIMIT = 2
 # The tools that only read, so their success leaves what a failed call needs as it was.
@@ -51,6 +53,10 @@ REPEATED = (
 STOPPED = (
     "Refused: this call failed the same way {count} times in this request, so it was not run again. "
     "Stop retrying it; try a different approach, or say in your answer what you could not do."
+)
+LOW_ON_REQUESTS = (
+    "This request has {left} model request(s) left before the one for your answer. Make the calls that remain "
+    "together in your next response rather than one at a time, so the work gets done."
 )
 OUT_OF_REQUESTS = (
     "You have used this request's budget of model requests, so no more tools run. Answer now: say what "
@@ -157,6 +163,8 @@ class TurnGuard(AbstractCapability[FlowDashDeps]):
       the same target is told so, and a call made again with the same
       arguments after failing ``SAME_ERROR_LIMIT`` times since the last
       successful edit is refused without running;
+    - a run ``LOW_ON_REQUESTS_AT`` requests short of its budget is told to
+      make the calls that remain together;
     - once a run has made ``REQUEST_BUDGET - 1`` model requests, its last
       request is sent with ``tool_choice="none"`` and told to answer,
       naming what it did not get done; a tool it calls anyway is refused.
@@ -191,7 +199,10 @@ class TurnGuard(AbstractCapability[FlowDashDeps]):
 
     def get_instructions(self):
         def budget(ctx) -> str:
-            return OUT_OF_REQUESTS if self.spent(ctx) else ""
+            if self.spent(ctx):
+                return OUT_OF_REQUESTS
+            left = self.budget - 1 - ctx.usage.requests
+            return LOW_ON_REQUESTS.format(left=left) if left <= LOW_ON_REQUESTS_AT else ""
         return budget
 
     async def wrap_tool_execute(self, ctx, *, call, tool_def, args, handler):
