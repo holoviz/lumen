@@ -277,8 +277,9 @@ def compress(trace: Path, target: Path):
 
 
 # How pydantic-ai lowers an output validator's retry into a user prompt for a model without
-# native retry feedback, as the cassette's function model is: the feedback is in this fence.
-LOWERED_RETRY = re.compile(r"<pyai:retry_feedback>\n(.*)\n</pyai:retry_feedback>", re.DOTALL)
+# native retry feedback, as the cassette's function model is: the feedback is in this fence, which
+# some pydantic-ai releases, e.g. 2.65, name without the ``pyai:`` prefix.
+LOWERED_RETRY = re.compile(r"<(?:pyai:)?retry_feedback>\n(.*)\n</(?:pyai:)?retry_feedback>", re.DOTALL)
 
 
 def unlowered(message: Any) -> Any:
@@ -296,6 +297,28 @@ def unlowered(message: Any) -> Any:
     return dataclasses.replace(message, parts=parts)
 
 
+# The markers panel-flowdash fences a tool's text with, e.g. get_report's: 0.1.0rc9 draws their
+# nonce at random, later releases derive it from the text, so a replay compares them without it.
+DATA_FENCE = re.compile(r"<(/?)data-[0-9a-f]{16,64}>")
+
+
+def _unfenced_part(part: Any) -> Any:
+    from pydantic_ai.messages import ToolReturnPart
+
+    if isinstance(part, ToolReturnPart) and isinstance(part.content, str) and DATA_FENCE.search(part.content):
+        return dataclasses.replace(part, content=DATA_FENCE.sub(r"<\1data>", part.content))
+    return part
+
+
+def unfenced(message: Any) -> Any:
+    """``message`` with the nonce of each data fence in its tool returns left out."""
+    from pydantic_ai.messages import ModelRequest
+
+    if not isinstance(message, ModelRequest):
+        return message
+    return dataclasses.replace(message, parts=[_unfenced_part(part) for part in message.parts])
+
+
 @functools.cache
 def _scenario_cassette() -> type:
     from panel_agents.adapters.cassette import Cassette
@@ -304,11 +327,16 @@ def _scenario_cassette() -> type:
         """
         A cassette that compares an output retry, e.g. the turn review, with
         the recorded one: a live model gets it as retry feedback, the
-        cassette's function model as a lowered user prompt.
+        cassette's function model as a lowered user prompt. Tool returns are
+        compared without the nonces of their data fences.
         """
 
         def _compare_requests(self, number, messages):
-            super()._compare_requests(number, [unlowered(m) for m in messages])
+            if not getattr(self, "_unfenced", False):
+                self._requests = [[unfenced(m) for m in requests] for requests in self._requests]
+                self._returns = {call_id: _unfenced_part(part) for call_id, part in self._returns.items()}
+                self._unfenced = True
+            super()._compare_requests(number, [unfenced(unlowered(m)) for m in messages])
 
     return ScenarioCassette
 

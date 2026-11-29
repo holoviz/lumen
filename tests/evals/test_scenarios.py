@@ -717,25 +717,13 @@ def test_most_recorded_replays_run():
 
 
 # Replays that send the model something other than the recording, by scenario, each with why.
-def _reports(*requests: int) -> list[dict]:
-    return [{"request": request, "kind": "tool_return", "tool": "get_report"} for request in requests]
-
-
-# panel-flowdash 0.1.0rc9 fences get_report's text with a random nonce, so its result differs in
-# the nonce alone on every replay; later releases fence it with a digest of the text.
-RANDOM_FENCE = "get_report's result differs in its random fence nonce alone"
-ALLOWED_DIVERGENCES: dict[str, tuple[list[dict], str]] = {
-    "make_green": (_reports(4), RANDOM_FENCE),
-    "title_on_top": (_reports(4, 5, 6), RANDOM_FENCE),
-    "two_columns": (_reports(7), RANDOM_FENCE),
-    "click_to_filter": (_reports(4, 5, 6, 7, 12), RANDOM_FENCE),
-}
+ALLOWED_DIVERGENCES: dict[str, tuple[list[dict], str]] = {}
 
 # Divergences that only some platforms see, by scenario, each with why.
 PLATFORM_DIVERGENCES: dict[str, tuple[str, list[dict], str]] = {
-    "largest_projects": ("darwin", [{"request": 4, "kind": "tool_return", "tool": "add_sql"}], (
-        "the recorded query orders projects tied on capacity without a tie-breaker, and DuckDB on macOS "
-        "returns the tied rows in another order, so add_sql's sample differs in row order alone")),
+    "largest_projects": ("darwin", [{"request": request, "kind": "tool_return", "tool": "add_sql"} for request in (4, 5)], (
+        "the recorded queries order projects tied on capacity without a tie-breaker, and DuckDB on macOS "
+        "may return the tied rows in another order, so add_sql's sample differs in row order alone")),
 }
 
 
@@ -752,9 +740,9 @@ async def test_recorded_replay_matches_the_recording(name):
     assert [t.error for t in result.turns] == [None] * len(result.turns)
     expected, _ = ALLOWED_DIVERGENCES.get(name, ([], ""))
     platform, divergences, _ = PLATFORM_DIVERGENCES.get(name, (None, [], ""))
-    if sys.platform == platform:
-        expected = expected + divergences
-    assert result.divergences == expected
+    # A platform's divergences depend on how its DuckDB breaks ties, so it may or may not see each.
+    seen = [d for d in result.divergences if sys.platform != platform or d not in divergences]
+    assert seen == expected
 
 
 CHECKS = [
