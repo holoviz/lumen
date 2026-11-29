@@ -218,8 +218,9 @@ class SnowflakeSource(BaseSQLSource):
         InvalidPemFormat
             If private key is not in PEM format.
         """
-        if Path(self.private_key).exists():
-            private_key = Path(self.private_key).read_bytes()
+        key = self.private_key
+        if isinstance(key, Path) or (isinstance(key, str) and "-----BEGIN" not in key and Path(key).is_file()):
+            private_key = Path(key).read_bytes()
         else:
             private_key = self._decode_secret(self.private_key)
 

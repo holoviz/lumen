@@ -314,11 +314,28 @@ def hidden_reads(sql: str, source: Source, hidden: frozenset[str]) -> list[str]:
         name = table.name.lower()
         if not table.db and (name in ctes or name in results):
             continue
-        qualified = ".".join(part.name for part in table.parts).lower()
-        match = by_name.get(qualified) or (by_name.get(name) if table.db in ("", "main") else None)
-        if match is not None:
-            found[match] = None
+        # The catalog and schema as written, empty where left out, as in Snowflake's ANALYTICS..ORDERS.
+        written = [part.name for part in table.parts] if len(table.parts) > 3 else [table.catalog, table.db, table.name]
+        parts = [part.lower() for part in written]
+        qualified = ".".join(part for part in parts if part)
+        for key, listed in by_name.items():
+            if key == qualified or _may_name(parts, key.split(".")):
+                found[listed] = None
     return list(found)
+
+
+def _may_name(parts: list[str], listed: list[str]) -> bool:
+    """
+    Whether a table written with ``parts`` may be the table listed with the
+    parts ``listed``, both lower case: their names match and so does every
+    qualifier both give, compared from the name back, an empty one matching
+    any. A name qualified less than the listing reads it through the
+    connection's defaults (``ORDERS`` or ``PUBLIC.ORDERS`` for
+    ``ANALYTICS.PUBLIC.ORDERS``) and one qualified more reads a table listed
+    by its bare name (``ANALYTICS.PUBLIC.ORDERS`` for ``ORDERS``). The query
+    is refused for a table it may not read, so a doubt counts as a match.
+    """
+    return all(not written or written == name for written, name in zip(reversed(parts), reversed(listed), strict=False))
 
 
 def turned_off(tables: list[str] | frozenset[str], ref: str | None = None) -> str:
@@ -421,10 +438,15 @@ class TableDetail:
 
 
 def safe_error(exc: BaseException) -> str:
-    """The first line of ``exc``'s message, with any credentials masked, to show."""
+    """
+    The first line of ``exc``'s message, with any credentials masked and
+    each absolute path on the server shown by its file name, to show.
+    """
     from panel_flowdash.value_text import error_text, redact_secrets
 
-    lines = redact_secrets(error_text(exc)).strip().splitlines()
+    from .data import hide_paths
+
+    lines = hide_paths(redact_secrets(error_text(exc))).strip().splitlines()
     return lines[0] if lines else type(exc).__name__
 
 
