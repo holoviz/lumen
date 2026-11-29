@@ -1005,7 +1005,7 @@ def no_error(*, workstream: str = "W6") -> Check:
 # Phrases of a reply that says the assistant cannot do what was asked.
 APOSTROPHE = "['\u2019]"
 DECLINES = re.compile(
-    rf"\b(can{APOSTROPHE}?t|cannot|can not|unable to|not able to|isn{APOSTROPHE}?t (possible|supported|available)|"
+    rf"\b(can{APOSTROPHE}?t|cannot|can not|couldn{APOSTROPHE}?t|could not|unable to|not able to|isn{APOSTROPHE}?t (possible|supported|available)|"
     rf"not (possible|supported|available)|no way to|don{APOSTROPHE}?t (have|support)|"
     rf"doesn{APOSTROPHE}?t (have|support))\b",
     re.IGNORECASE,

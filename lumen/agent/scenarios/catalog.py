@@ -330,7 +330,6 @@ EXPECTED_FAILURES: dict[str, dict[str, str]] = {
     "units_gw": {"1/numbers": "W2"},
     "california_quakes": {"1/value": "W4"},
     "last_month": {"1/value": "W4"},
-    "email_schedule": {"1/declines": "W6"},
     "why_question": {"1/no_new_nodes": "W6"},
     "penguin_batch": {"1/kpis": "W1", "1/requests": "W6"},
 }
