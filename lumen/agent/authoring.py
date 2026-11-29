@@ -34,7 +34,7 @@ from ..flowdash.catalog import hidden_reads, turned_off
 from ..flowdash.deckgl import (
     fit_view_state, layer_type, map_summary, position_columns,
 )
-from ..flowdash.metrics import MetricError, prepare
+from ..flowdash.metrics import MetricError, default_limit, prepare
 from ..flowdash.nodes import default_table, metric_query
 from ..flowdash.results import expand, merge
 from ..pipeline import Pipeline
@@ -462,7 +462,13 @@ async def add_metric(
             ops.set_inputs(target, {"parameters": before[1]})
         raise ModelRetry(str(exc)) from exc
     ceiling = effective_limit(ops.editor, None)
-    capped = f" (capped at {ceiling} rows)" if len(frame) >= ceiling else ""
+    own = default_limit(metrics[metric], query)
+    if own is not None and own[0] < ceiling and len(frame) >= own[0]:
+        more = ("; pass limit for more" if metrics[metric].form == "structured"
+                else f"; set its parameter {own[1]} for more" if own[1] else "")
+        capped = f" (cut at the metric's own limit of {own[0]} rows, there may be more{more})"
+    else:
+        capped = f" (capped at {ceiling} rows)" if len(frame) >= ceiling else ""
     verb = "Changed" if existing else "Placed"
     return (f"{verb} metric node {target!r}{capped}: {format_exploration_result(frame)}\n\nData checks:\n{lint(frame)}"
             + _notes(answer_notes(frame)))

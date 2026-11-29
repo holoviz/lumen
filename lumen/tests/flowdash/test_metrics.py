@@ -1,3 +1,4 @@
+import dataclasses
 import datetime as dt
 import logging
 import re
@@ -19,7 +20,7 @@ from lumen.flowdash import (
 from lumen.flowdash.app import build_routes
 from lumen.flowdash.choices import metric_presets
 from lumen.flowdash.metrics import (
-    MetricError, Query, aggregate, bind_sql, read_metrics,
+    MetricError, Query, aggregate, bind_sql, default_limit, read_metrics,
 )
 from lumen.flowdash.project import (
     PROJECT_FILE, ProjectError, load_project, parse_project, project_beside,
@@ -365,6 +366,78 @@ def dashboard(duck):
     editor.dispose()
 
 
+LIMITED = """\
+metrics:
+  ranked:
+    source: data
+    table: turbines
+    measures: {mw: "SUM(t_cap)"}
+    dimensions: {name: p_name}
+    parameters:
+      limit: {type: integer, default: 2}
+  fixed:
+    source: data
+    sql: SELECT p_name FROM turbines LIMIT 3
+  unlimited:
+    source: data
+    sql: SELECT p_name FROM (SELECT p_name FROM turbines LIMIT 3)
+"""
+
+
+@pytest.mark.parametrize("name, query, expected", [
+    ("ranked", Query(["mw"], ["name"]), (2, "limit")),
+    ("ranked", Query(["mw"], ["name"], limit=3), None),
+    ("ranked", Query(["mw"], ["name"], parameters={"limit": 3}), None),
+    ("capacity", Query(["capacity_mw"], ["state"]), None),
+    ("top_projects", Query(), (2, "n")),
+    ("top_projects", Query(parameters={"n": 5}), None),
+    ("fixed", Query(), (3, None)),
+    ("unlimited", Query(), None),
+])
+def test_default_limit_is_the_limit_the_metric_puts_on_its_rows(duck, name, query, expected):
+    metrics = metrics_for(duck, PROJECT + LIMITED.removeprefix("metrics:\n"))
+    assert default_limit(metrics[name], query) == expected
+
+
+@pytest.mark.parametrize("sql, dialect, expected", [
+    ("SELECT p_name FROM turbines FETCH FIRST 4 ROWS ONLY", None, (4, None)),
+    ("SELECT p_name FROM turbines ORDER BY p_name OFFSET 1 ROWS FETCH NEXT 4 ROWS ONLY", None, (4, None)),
+    ("SELECT p_name FROM turbines FETCH FIRST ROW ONLY", None, (1, None)),
+    ("SELECT p_name FROM turbines FETCH FIRST :n ROWS ONLY", None, (2, "n")),
+    ("SELECT p_name FROM turbines FETCH FIRST 10 PERCENT ROWS ONLY", None, None),
+    ("SELECT p_name FROM (SELECT p_name FROM turbines FETCH FIRST 4 ROWS ONLY) AS t", None, None),
+    ("SELECT TOP 5 p_name FROM turbines", "tsql", (5, None)),
+    ("SELECT TOP (:n) p_name FROM turbines", "tsql", (2, "n")),
+    ("SELECT p_name FROM (SELECT TOP 5 p_name FROM turbines) AS t", "tsql", None),
+])
+def test_default_limit_reads_fetch_first_and_top(duck, sql, dialect, expected):
+    metric = dataclasses.replace(metrics_for(duck)["top_projects"], sql=sql)
+    assert default_limit(metric, Query(), dialect) == expected
+
+
+def test_a_view_of_a_metric_cut_at_its_own_limit_says_so(dashboard):
+    ops = dashboard
+    ops.add_node(METRIC_ID, {"metric": "top_projects"}, name="top")
+    ops.add_node(VIEW_ID, {"spec": {"mark": "bar", "encoding": {
+        "x": {"field": "p_name", "type": "nominal"}, "y": {"field": "capacity_kw", "type": "quantitative"}}}},
+        name="chart")
+    ops.connect("top.pipeline", "chart.pipeline")
+    assert len(output(ops, "top", "data")) == 2
+    provenance, _ = ops.editor.node_provenance(ops._instance("chart"))
+    assert (provenance.label, provenance.icon) == ("Metric: top_projects, first 2 rows", "warning")
+    # FlowDash takes it for a warning by its level, or by its icon before it had levels.
+    assert getattr(provenance, "level", provenance.icon) == "warning"
+    top = ops.editor._component_instances[ops._instance("top")]
+    assert top.__flowdash_provenance__()["level"] == "warning"
+    assert provenance.detail == ("Projects ranked by capacity. Its results stop at the metric's limit of 2 rows, "
+                                 "so any rows past those are left out.")
+
+    ops.set_inputs("top", {"parameters": {"n": 2}})
+    assert len(output(ops, "top", "data")) == 2
+    provenance, _ = ops.editor.node_provenance(ops._instance("chart"))
+    assert (provenance.label, provenance.icon) == ("Metric: top_projects", None)
+
+
 def test_metric_node_in_a_dashboard(dashboard):
     ops = dashboard
     ops.add_node(METRIC_ID, {"metric": "capacity", "measures": ["capacity_mw"], "dimensions": ["state", "online"],
@@ -603,6 +676,34 @@ def test_an_empty_list_leaves_the_other_items_of_its_in(duck):
     )
     metric = metrics_for(duck, text)["m"]
     assert run(metric_pipeline(metric, duck, Query(parameters={"ex": []}))) == [("Alta",)]
+
+
+@pytest.mark.parametrize("op, given, rows", [
+    ("IN", ["TX"], 3), ("IN", ["TX", "CA"], 4), ("IN", [], 5), ("NOT IN", ["TX"], 2), ("NOT IN", [], 5),
+])
+def test_a_list_in_without_parentheses_binds_as_with_them(duck, op, given, rows):
+    text = (
+        f"metrics:\n  m:\n    source: data\n    sql: SELECT p_name FROM turbines WHERE t_state {op} :ex\n"
+        "    parameters:\n      ex: {type: \"list[string]\", default: [TX]}\n"
+    )
+    metric = metrics_for(duck, text)["m"]
+    sql = bind_sql(metric, {"ex": given}, "duckdb")
+    assert "'[" not in sql and "NULL" not in sql
+    assert len(run(metric_pipeline(metric, duck, Query(parameters={"ex": given})))) == rows
+
+
+@pytest.mark.parametrize("sql, message", [
+    ("SELECT p_name FROM turbines WHERE t_state = :ex", "List parameter 'ex' of metric 'm' may only be used in IN"),
+    ("SELECT p_name FROM turbines WHERE t_state IN (:other)", "placeholder :other that is not one of its parameters"),
+])
+def test_bind_sql_refuses_a_placeholder_it_cannot_bind(duck, sql, message):
+    text = (
+        "metrics:\n  m:\n    source: data\n    sql: SELECT p_name FROM turbines WHERE t_state IN :ex\n"
+        "    parameters:\n      ex: {type: \"list[string]\", default: [TX]}\n"
+    )
+    metric = dataclasses.replace(metrics_for(duck, text)["m"], sql=sql)
+    with pytest.raises(MetricError, match=re.escape(message)):
+        bind_sql(metric, {"ex": ["TX"]}, "duckdb")
 
 
 @pytest.mark.parametrize("sql, rows", [

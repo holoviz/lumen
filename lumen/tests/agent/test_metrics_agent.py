@@ -119,6 +119,14 @@ async def test_add_metric_takes_sql_metric_parameters(ctx, session):
     assert _graph.output(session.ops, "top", "data").values.tolist() == [["Roscoe", 3500]]
 
 
+async def test_add_metric_says_when_the_metric_cut_its_rows(ctx, session):
+    cut = await add_metric(ctx, "top_projects", "top")
+    assert cut.startswith("Placed metric node 'top' (cut at the metric's own limit of 2 rows, there may be more; "
+                          "set its parameter n for more): ")
+    chosen = await add_metric(ctx, "top_projects", "top", parameters={"n": 2})
+    assert chosen.startswith("Changed metric node 'top': ")
+
+
 @pytest.mark.parametrize("kwargs, message", [
     ({"metric": "power"}, "No metric 'power'. The metrics are: capacity, top_projects."),
     ({"metric": "capacity", "measures": ["mw"]}, "has no measure 'mw'"),
