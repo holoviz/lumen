@@ -4,7 +4,6 @@ from __future__ import annotations
 import asyncio
 import json
 import re
-import weakref
 
 from typing import Any
 
@@ -73,13 +72,15 @@ LOOKING_TOOLS = ("list_tables", "describe_table", "distinct_values")
 # measured: scripted conversations that place SQL without listing tables first trip it.
 REQUIRE_LOOKING = True
 
-# The metaset of each source, with the tables and metadata revision it covers.
-_METASETS: weakref.WeakKeyDictionary[Source, tuple[tuple[str, ...], int, Metaset]] = weakref.WeakKeyDictionary()
+# A source keeps its metaset, with the tables and metadata revision it covers, on this
+# attribute. The metaset's catalog entries hold the source, so a WeakKeyDictionary keyed
+# by the source would never drop the entry and keep every source and its connection alive.
+_METASET = "_agent_metaset"
 
 
 def invalidate_metaset(source: Source) -> None:
     """Drop the cached Metaset for ``source`` so the assistant reads fresh metadata and stats."""
-    _METASETS.pop(source, None)
+    vars(source).pop(_METASET, None)
 
 
 def _sources_by_name(deps: FlowDashDeps) -> dict[str, tuple[str | None, Source | None]]:
@@ -206,15 +207,16 @@ async def metaset(source: Source, tables: list[str] | None = None) -> Metaset:
     """
     tables_key = tuple(listed_tables(source) if tables is None else tables)
     revision = source._metadata_revision
-    cached = _METASETS.get(source)
+    cached = getattr(source, _METASET, None)
     if cached is None or cached[0] != tables_key or cached[1] != revision:
         slugs = [f"{source.name}{SOURCE_TABLE_SEPARATOR}{table}" for table in tables_key]
         # Reuse earlier catalog entries only when the source's descriptions did not change.
         prev = cached[2] if cached is not None and cached[1] == revision else None
-        _METASETS[source] = (
+        cached = (
             tables_key, revision, await get_metaset([source], slugs, prev=prev, stats_timeout=STATS_TIMEOUT),
         )
-    return _METASETS[source][2]
+        setattr(source, _METASET, cached)
+    return cached[2]
 
 
 def _turned_off(deps: FlowDashDeps, source: Source, table: str, name: str) -> str | None:

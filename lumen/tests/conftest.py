@@ -13,6 +13,7 @@ from bokeh.document import Document  # type: ignore
 from lumen.config import config
 from lumen.sources.base import FileSource, Source
 from lumen.state import state
+from lumen.tests.threads import collect_unreachable_threads  # noqa: F401
 from lumen.tests.utils import makeMixedDataFrame
 from lumen.util import try_import
 from lumen.variables.base import Variables

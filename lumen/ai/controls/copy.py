@@ -1,9 +1,19 @@
 from __future__ import annotations
 
+import weakref
+
 import param
 
+from panel.links import Callback
 from panel.viewable import Viewer
 from panel_material_ui import IconButton, Row
+
+
+def _drop_callback(callback: Callback):
+    if (source := callback.source) is not None:
+        links = Callback.registry.get(source, [])
+        if callback in links:
+            links.remove(callback)
 
 
 class CopyControls(Viewer):
@@ -37,10 +47,16 @@ class CopyControls(Viewer):
             color="primary",
             icon_size="0.9em",
         )
-        copy_icon.js_on_click(
-            args={"code_editor": editor},
+        # Panel keeps callbacks in a WeakKeyDictionary keyed by the button, and
+        # the editor links back to the button through the view, so a strong
+        # reference here would keep the button, view and its data alive forever.
+        # A button that outlives its editor drops the callback, since rendering
+        # it would dereference the dead proxy.
+        callback = copy_icon.js_on_click(
+            args={"code_editor": weakref.proxy(editor)},
             code="navigator.clipboard.writeText(code_editor.code);",
         )
+        weakref.finalize(editor, _drop_callback, callback)
         self._row = Row(copy_icon, **self.layout_kwargs)
 
     def __panel__(self):

@@ -1,7 +1,16 @@
 """Tests for copy controls."""
+import gc
+import weakref
+
 from unittest.mock import MagicMock, Mock, patch
 
 import pytest
+
+from bokeh.document import Document
+from bokeh.models import CustomJS
+from panel.links import Callback
+from panel.widgets import CodeEditor
+from panel_material_ui import Column
 
 try:
     import lumen.ai  # noqa
@@ -193,7 +202,8 @@ class TestCopyControls:
 
             # Verify the editor reference matches the view's editor
             assert len(captured_args) > 0
-            assert captured_args[0]['code_editor'] is view._editor
+            proxy = captured_args[0]['code_editor']
+            assert any(ref is proxy for ref in weakref.getweakrefs(view._editor))
 
     def test_multiple_instances_independent(self):
         """Test that multiple CopyControls instances are independent."""
@@ -354,3 +364,52 @@ title: Sales Over Time
         assert icon_button.color == "primary"
         assert icon_button.icon_size == "0.9em"
         assert icon_button.margin == (5, 0)
+
+
+class EditorView:
+    """A view that holds its controls, as LumenEditor does through its footer."""
+
+    def __init__(self):
+        self.language = "sql"
+        self._editor = CodeEditor(value="SELECT 1")
+        self.controls = CopyControls(view=self)
+
+
+def test_copy_controls_do_not_keep_the_editor_alive():
+    view = EditorView()
+    button = view.controls._row.objects[0]
+    assert button in Callback.registry
+    editor_ref, button_ref = weakref.ref(view._editor), weakref.ref(button)
+    del view, button
+    gc.collect()
+    assert editor_ref() is None
+    assert button_ref() is None
+
+
+def test_copy_button_click_reads_the_rendered_editor():
+    view = EditorView()
+    layout = Column(view._editor, view.controls)
+    root = layout.get_root(Document())
+    editor_model = view._editor._models[root.ref['id']][0]
+    button_model = view.controls._row.objects[0]._models[root.ref['id']][0]
+    callbacks = [
+        cb for cbs in button_model.js_event_callbacks.values() for cb in cbs
+        if isinstance(cb, CustomJS)
+    ]
+    assert len(callbacks) == 1
+    assert callbacks[0].args['code_editor'] is editor_model
+    assert 'navigator.clipboard.writeText(code_editor.code)' in callbacks[0].code
+
+
+def test_copy_button_that_outlives_its_editor_still_renders():
+    view = EditorView()
+    row = view.controls._row
+    del view
+    gc.collect()
+    button = row.objects[0]
+    assert not Callback.registry.get(button)
+    root = Column(row).get_root(Document())
+    button_model = button._models[root.ref['id']][0]
+    assert not any(
+        isinstance(cb, CustomJS) for cbs in button_model.js_event_callbacks.values() for cb in cbs
+    )
