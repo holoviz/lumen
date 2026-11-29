@@ -7,6 +7,8 @@ import pytest
 pytest.importorskip("duckdb")
 pytest.importorskip("panel_flowdash.admin.wizard")
 
+import panel_material_ui as pmui
+
 from bokeh.document import Document
 from panel.io.state import set_curdoc
 from panel_flowdash import MemoryDashboardStore
@@ -16,7 +18,7 @@ from panel_flowdash.dashboard_store import DashboardItem
 
 from lumen.flowdash import METRICS_KEY, SOURCES_KEY
 from lumen.flowdash.app import build_routes
-from lumen.flowdash.catalog import raw_section
+from lumen.flowdash.catalog import TableInfo, raw_section
 from lumen.flowdash.contracts import METRIC_ID
 from lumen.flowdash.data_section import (
     SECTION_ID, DataPage, data_section, data_view, redirect_moved_admin_pages,
@@ -274,19 +276,58 @@ def test_a_tables_row_menu_offers_what_the_session_may_do(project):
     def actions(view, ref, table):
         return [item["action"] for item in view.catalog.table_actions(view.catalog._row(ref, table))]
 
+    def row_menus(view):
+        return [o for o in view.catalog.__panel__().select(pmui.MenuButton) if "flowdash-catalog-row-menu" in o.css_classes]
+
     admin = page(project, admin=True, user="cy")
-    assert actions(admin, "shop", "orders") == ["open", "refresh", "enrich", "describe", "access"]
-    assert actions(admin, "sales", "sales") == ["open", "refresh", "enrich", "describe", "access", "delete"]
+    assert actions(admin, "shop", "orders") == ["refresh", "enrich", "describe", "access"]
+    assert actions(admin, "sales", "sales") == ["refresh", "enrich", "describe", "access", "delete"]
+    assert len(row_menus(admin)) == 2
+    # Clicking the row opens its drawer, so a session that may do nothing else gets no menu.
     stranger = page(project, user="bo")
-    assert actions(stranger, "shop", "orders") == actions(stranger, "sales", "sales") == ["open"]
+    assert actions(stranger, "shop", "orders") == actions(stranger, "sales", "sales") == []
+    assert row_menus(stranger) == []
     owner = page(project, user="ana")
-    assert actions(owner, "sales", "sales") == ["open", "delete"]
+    assert actions(owner, "sales", "sales") == ["delete"]
 
     # Deleting from a row asks first without opening the table's drawer.
     owner.catalog.run("delete", "sales", "sales")
     assert owner.catalog._confirm_dialog.open and not owner.catalog._drawer.open
     assert owner.catalog.delete_upload()
     assert "sales" not in project.context[SOURCES_KEY]
+
+
+def test_a_row_menu_action_runs_once_and_only_for_the_drawers_latest_open(project):
+    catalog = page(project, admin=True, user="cy").catalog
+    jobs = []
+    catalog._schedule = lambda work, done: jobs.append((work, done))
+    described = []
+    catalog.open_descriptions_editor = lambda: described.append(catalog.selected)
+
+    def finish():
+        for work, done in jobs:
+            work()
+            done()
+        jobs.clear()
+
+    # Closing the drawer and opening the table again before its columns are read drops the menu's action.
+    catalog.run("describe", "shop", "orders")
+    catalog.close_table()
+    catalog.open_table("shop", "orders")
+    finish()
+    assert described == [] and catalog._detail is not None
+
+    catalog.close_table()
+    catalog.run("describe", "shop", "orders")
+    catalog.run("describe", "shop", "orders")
+    finish()
+    assert described == [("shop", "orders")]
+
+    refreshed = []
+    catalog.refresh_table = lambda ref, table: refreshed.append((ref, table))
+    catalog._infos[("shop", "orders")] = TableInfo(loading=True)
+    catalog.run("refresh", "shop", "orders")
+    assert refreshed == []
 
 
 def test_the_table_drawer_opens_from_the_url_and_names_what_uses_the_table(project):

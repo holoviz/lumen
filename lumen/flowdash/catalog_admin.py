@@ -74,7 +74,11 @@ _CHIP_SX = {"fontSize": "0.875rem"}
 _MENU = {
     "icon": "more_vert", "label": "", "variant": "text", "color": "default", "size": "small", "icon_size": "20px",
     "margin": 0,
-    "sx": {"minWidth": 0, "& .MuiButton-endIcon": {"display": "none"}},
+    # The theme's hover for a text button of the default color is a light grey square, also in dark mode.
+    "sx": {
+        "minWidth": 0, "& .MuiButton-endIcon": {"display": "none"},
+        "&:hover": {"backgroundColor": "action.hover", "color": "var(--mui-palette-default-main)"},
+    },
 }
 
 # Panel caps a pane at its parent's height, which in the drawer's scroll area is the height it shows, so a
@@ -280,6 +284,8 @@ class CatalogSettings(Viewer):
         self._listing_errors: dict[str, str] = {}
         self.selected: tuple[str, str] | None = None
         self._deleting: str | None = None
+        # Counts the drawer's opens, so only the latest one's read shows its table and runs its follow-up action.
+        self._opened = 0
         self._alert = pmui.Alert(
             object="", severity="error", visible=False, sizing_mode="stretch_width", margin=0
         )
@@ -657,11 +663,14 @@ class CatalogSettings(Viewer):
                 )
         dashboards, metrics = self.usage()
         used = used_html(dashboards.get((ref, table), []), metrics.get((ref, table), []))
-        menu = pmui.MenuButton(
-            items=self.table_actions(row), description=f"More actions for {table}",
-            css_classes=["flowdash-catalog-row-menu"], **_MENU,
-        )
-        menu.on_click(lambda item, ref=ref, table=table: self.run(item.get("action"), ref, table))
+        if actions := self.table_actions(row):
+            menu = pmui.MenuButton(
+                items=actions, description=f"More actions for {table}", css_classes=["flowdash-catalog-row-menu"],
+                **_MENU,
+            )
+            menu.on_click(lambda item, ref=ref, table=table: self.run(item.get("action"), ref, table))
+        else:
+            menu = cell("")
         return [
             switch,
             open_drawer,
@@ -694,7 +703,7 @@ class CatalogSettings(Viewer):
         The ⋮ menu of a table's row, or with ``drawer`` of its drawer: what
         this session may do with the table that is not a button beside it.
         """
-        items = [] if drawer else [{"label": "Open details", "icon": "open_in_new", "action": "open"}]
+        items = []
         if self.editable:
             items.append({"label": "Refresh metadata", "icon": "refresh", "action": "refresh"})
             if not drawer or self._detail is not None:
@@ -713,10 +722,10 @@ class CatalogSettings(Viewer):
     def run(self, action: str | None, ref: str, table: str) -> None:
         """Carry out the ⋮ menu's ``action`` on ``table`` of the source ``ref``."""
         shown = self.selected == (ref, table) and self._drawer.open
-        if action == "open":
-            self.open_table(ref, table)
-        elif action == "refresh":
-            self.refresh_table(ref, table)
+        if action == "refresh":
+            info = self._infos.get((ref, table))
+            if info is None or not info.loading:
+                self.refresh_table(ref, table)
         elif action in ("enrich", "describe"):
             then = self.start_enrich if action == "enrich" else self.open_descriptions_editor
             if shown and self._detail is not None:
@@ -1242,6 +1251,8 @@ class CatalogSettings(Viewer):
         self.selected = (ref, table)
         self._detail = None
         self._model_known = None
+        self._opened += 1
+        opened = self._opened
         with pn.io.hold():
             self._render_head()
             self._loading.visible = True
@@ -1256,7 +1267,7 @@ class CatalogSettings(Viewer):
             result.append(table_detail(source, table))
 
         def done():
-            if self.selected != (ref, table) or not result:
+            if self.selected != (ref, table) or self._opened != opened or not result:
                 return
             detail = result[0]
             self._detail = detail
