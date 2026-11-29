@@ -185,6 +185,10 @@ def test_refresh_source_reads_and_profiles_a_capped_number_of_tables(source, mon
     assert profiled == [next(iter(infos))]
 
 
+def _menu(view):
+    return [item["action"] for item in view._drawer_menu.items] if view._drawer_menu.visible else []
+
+
 def _refresh_buttons(page):
     return [o for o in page.__panel__().select() if "lumen-data-source-refresh" in getattr(o, "css_classes", [])]
 
@@ -215,7 +219,7 @@ def test_viewers_cannot_refresh_metadata(project, source):
     page = DataPage(viewer, project, admin=False, navigate=lambda _url: None)
     assert _refresh_buttons(page) == []
     page.catalog.open_table("shop", "orders")
-    assert not page.catalog._drawer_refresh.visible
+    assert not page.catalog._drawer_menu.visible
 
     table_detail(source, "orders")
     page.refresh_source("shop")
@@ -413,7 +417,7 @@ async def test_drawer_enrich_review_edit_save_and_assistant_metaset_sync(project
     admin = Session(project, admin=True, user="ana", agent_model=_fake_model())
     view = CatalogSettings(project, editable=True, app=admin)
     view.open_table("shop", "orders")
-    assert view._enrich_btn.visible and not view._enrich_btn.disabled
+    assert "enrich" in _menu(view)
 
     # Generate draft: opens review panel, does NOT save yet.
     assert view.start_enrich()
@@ -452,7 +456,7 @@ def test_viewer_and_revoked_admin_cannot_enrich_or_save_descriptions(project, so
     viewer = Session(project, admin=False, agent_model=_fake_model())
     viewer_view = CatalogSettings(project, editable=False, app=viewer)
     viewer_view.open_table("shop", "orders")
-    assert not viewer_view._enrich_btn.visible
+    assert not viewer_view._drawer_menu.visible
     assert not viewer_view._edit_desc_btn.visible
     assert not viewer_view.start_enrich()
     assert not viewer_view.open_descriptions_editor()
@@ -484,7 +488,7 @@ def test_descriptions_editor_waits_for_the_drawer_to_load(project, source):
     view._detail = None
     view._render_head()
 
-    assert view._edit_desc_btn.disabled and view._enrich_btn.disabled
+    assert view._edit_desc_btn.disabled and "enrich" not in _menu(view)
     assert not view.open_descriptions_editor()
     assert not view.start_enrich()
     assert not view.save_descriptions()
@@ -492,17 +496,17 @@ def test_descriptions_editor_waits_for_the_drawer_to_load(project, source):
     assert source.descriptions["orders"]["columns"]["amount"] == {"description": "Order total"}
 
     view.open_table("shop", "orders")
-    assert not view._edit_desc_btn.disabled
+    assert not view._edit_desc_btn.disabled and "enrich" in _menu(view)
     assert view.open_descriptions_editor()
     assert view._enrich_col_inputs["amount"].value == "Order total"
 
 
-def test_enrich_button_disabled_without_configured_model(project, monkeypatch):
+def test_enrich_explains_a_missing_model(project, monkeypatch):
     admin = Session(project, admin=True, agent_model=None)
     view = CatalogSettings(project, editable=True, app=admin)
     view.open_table("shop", "orders")
-    assert view._enrich_btn.visible and view._enrich_btn.disabled
-    assert view._enrich_btn.description == NO_MODEL
+    enrich = next(item for item in view._drawer_menu.items if item["action"] == "enrich")
+    assert enrich["tooltip"] == NO_MODEL
     assert not view.start_enrich()
     assert NO_MODEL in view._enrich_alert.object
 

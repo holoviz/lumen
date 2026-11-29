@@ -103,6 +103,11 @@ def uploads(tmp_path, project):
     return store
 
 
+def _deletes(catalog):
+    """Whether the open table's drawer menu offers to delete its upload."""
+    return catalog._drawer_menu.visible and any(item["action"] == "delete" for item in catalog._drawer_menu.items)
+
+
 def test_lumen_registers_its_file_types():
     formats = upload_formats()
     assert {"csv", "tsv", "parquet", "json", "jsonl"} <= set(formats)
@@ -434,14 +439,14 @@ def test_the_catalog_lists_uploads_and_an_admin_deletes_one(tmp_path, project, u
     view.filter = "source:sales"
     assert [r["table"] for r in view.visible_rows()] == ["sales"]
     view.open_table("sales", "sales")
-    assert view._delete.visible and "Uploaded by" in view._details.object and "<dd>ana</dd>" in view._details.object
+    assert _deletes(view) and "Uploaded by" in view._details.object and "<dd>ana</dd>" in view._details.object
     view.ask_delete()
     assert view._confirm_dialog.open and "sales.csv" in view._confirm_text.object
     assert view.delete_upload()
     assert "sales" not in uploads.sources and "sales" not in raw_section(project)
     assert [r["table"] for r in view.rows()] == ["t"]
     view.open_table("served", "t")
-    assert not view._delete.visible
+    assert not _deletes(view)
 
 
 def test_the_catalog_upload_button_is_for_admins(project, uploads):

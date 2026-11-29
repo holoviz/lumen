@@ -530,9 +530,7 @@ class DataPage(Viewer):
         if self.uploads is None:
             return
         if self.uploads.get(ref) is not None:
-            upload = self.uploads.get(ref)
-            self.catalog.selected = (ref, upload.tables[0] if upload.tables else "")
-            self.catalog.ask_delete()
+            self.catalog.ask_delete(ref)
             return
         problems = self.uploads.disconnect(ref, app=self.app)
         if problems:

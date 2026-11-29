@@ -173,3 +173,98 @@ def test_the_data_section_hides_what_the_session_may_not_access(page, tmp_path, 
     expect(page.locator(".lumen-data-title, .lumen-metric-head").first).to_be_visible(timeout=20000)
     expect(page.locator(".lumen-metric-head")).to_have_count(0)
     expect(page.locator("body")).not_to_contain_text("Restricted readings")
+
+
+def _wide(tmp_path, monkeypatch, admins):
+    """Serve one CSV with more columns than the drawer shows at once, some with long values."""
+    monkeypatch.chdir(tmp_path)
+    names = [f"c{i:02}" for i in range(30)]
+    long = "a long value " * 12
+    rows = "".join(",".join([f"{long}{n}" if i % 7 == 0 else str(i * n) for i in range(30)]) + "\n" for n in range(12))
+    (tmp_path / "wide.csv").write_text(",".join(names) + "\n" + rows)
+    (tmp_path / PROJECT_FILE).write_text(f"general:\n  admins: [{admins}]\n")
+    return build_routes(["wide.csv"], db_path=tmp_path / "dash.db", project=tmp_path / PROJECT_FILE)
+
+
+@pytest.mark.parametrize("width", [1440, 480])
+def test_the_table_drawer_stacks_the_first_rows_below_the_columns(page, tmp_path, monkeypatch, width):
+    routes = _wide(tmp_path, monkeypatch, getpass.getuser())
+    page.set_viewport_size({"width": width, "height": 800})
+    serve_component(page, routes, suffix="/data?table=wide.wide")
+
+    drawer = page.locator(".flowdash-admin-catalog-drawer")
+    columns = drawer.locator(".flowdash-catalog-detail .k").first
+    expect(columns).to_contain_text("c29", timeout=20000)
+    first_rows = drawer.locator(".flowdash-catalog-first-rows")
+    expect(first_rows).to_contain_text("First rows (10)")
+
+    def below_the_columns(locator):
+        box, top = columns.bounding_box(), locator.bounding_box()["y"]
+        assert top >= box["y"] + box["height"], f"starts at {top}, inside the columns ({box})"
+
+    below_the_columns(first_rows)
+    first_rows.locator("button").first.click()
+    sample = first_rows.locator(".sample")
+    expect(sample).to_contain_text("a long value")
+    sample.scroll_into_view_if_needed()
+    below_the_columns(sample)
+
+
+def _menu_items(page):
+    return page.get_by_role("menuitem")
+
+
+def test_an_admin_gets_every_table_action_in_its_menus(page, tmp_path, monkeypatch):
+    routes = _wide(tmp_path, monkeypatch, getpass.getuser())
+    page.set_viewport_size({"width": 1440, "height": 900})
+    serve_component(page, routes, suffix="/data")
+
+    row = page.locator(".flowdash-admin-row-wide--wide")
+    expect(row).to_contain_text("30 columns", timeout=20000)
+    row.locator(".flowdash-catalog-row-menu button").click()
+    expect(_menu_items(page)).to_contain_text(
+        ["Refresh metadata", "Enrich with LLM", "Edit descriptions", "Edit access rules"]
+    )
+    expect(_menu_items(page)).to_have_count(4)
+    _menu_items(page).filter(has_text="Edit access rules").click()
+
+    drawer = page.locator(".flowdash-admin-catalog-drawer")
+    expect(drawer.locator(".flowdash-catalog-access-editor")).to_be_visible(timeout=15000)
+    expect(drawer).to_contain_text("c29", timeout=15000)
+    # The drawer's own buttons and switch stay out of its menu.
+    drawer.locator(".flowdash-catalog-drawer-menu button").click()
+    expect(_menu_items(page)).to_contain_text(["Refresh metadata", "Enrich with LLM"])
+    expect(_menu_items(page)).to_have_count(2)
+
+
+def test_a_viewer_only_gets_the_table_actions_they_may_take(page, tmp_path, monkeypatch):
+    routes = _wide(tmp_path, monkeypatch, "someone_else")
+    page.set_viewport_size({"width": 1440, "height": 900})
+    serve_component(page, routes, suffix="/data")
+
+    row = page.locator(".flowdash-admin-row-wide--wide")
+    expect(row).to_contain_text("30 columns", timeout=20000)
+    # Clicking the row opens its drawer, and a viewer may do nothing else with the table, so it has no menu.
+    expect(row.locator(".flowdash-catalog-row-menu")).to_have_count(0)
+    row.get_by_text("wide").first.click()
+
+    drawer = page.locator(".flowdash-admin-catalog-drawer")
+    expect(drawer).to_contain_text("c29", timeout=15000)
+    expect(page).to_have_url(re.compile(r"/data\?table=wide\.wide$"))
+    expect(drawer.locator(".flowdash-catalog-drawer-menu")).to_be_hidden()
+
+
+def test_the_table_menus_hover_without_a_light_square_in_dark_mode(page, tmp_path, monkeypatch):
+    routes = _wide(tmp_path, monkeypatch, getpass.getuser())
+    page.set_viewport_size({"width": 1440, "height": 900})
+    serve_component(page, routes, suffix="/data?table=wide.wide&theme=dark")
+
+    drawer = page.locator(".flowdash-admin-catalog-drawer")
+    expect(drawer).to_contain_text("c29", timeout=20000)
+    button = drawer.locator(".flowdash-catalog-drawer-menu button")
+    button.hover()
+    # Wait out the hover's transition. The hover is the faint tint the Close button beside it gets, not the
+    # theme's light grey square for default buttons.
+    page.wait_for_timeout(500)
+    background = button.evaluate("e => getComputedStyle(e).backgroundColor")
+    assert background.startswith("rgba(") and float(background.rstrip(")").split(",")[-1]) < 0.2, background

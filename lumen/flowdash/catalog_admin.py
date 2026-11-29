@@ -70,6 +70,21 @@ FOLD_COLUMNS = 8
 
 _CHIP_SX = {"fontSize": "0.875rem"}
 
+# A ⋮ button opening a table's menu, as the source cards and metrics have.
+_MENU = {
+    "icon": "more_vert", "label": "", "variant": "text", "color": "default", "size": "small", "icon_size": "20px",
+    "margin": 0,
+    # The theme's hover for a text button of the default color is a light grey square, also in dark mode.
+    "sx": {
+        "minWidth": 0, "& .MuiButton-endIcon": {"display": "none"},
+        "&:hover": {"backgroundColor": "action.hover", "color": "var(--mui-palette-default-main)"},
+    },
+}
+
+# Panel caps a pane at its parent's height, which in the drawer's scroll area is the height it shows, so a
+# longer schema would draw over the sections after it instead of pushing them down.
+_GROW = {"max-height": "none"}
+
 _OVERLINE_SX = {
     "color": "text.secondary",
     "fontSize": "0.75rem",
@@ -268,6 +283,9 @@ class CatalogSettings(Viewer):
         self._infos: dict[tuple[str, str], TableInfo] = {}
         self._listing_errors: dict[str, str] = {}
         self.selected: tuple[str, str] | None = None
+        self._deleting: str | None = None
+        # Counts the drawer's opens, so only the latest one's read shows its table and runs its follow-up action.
+        self._opened = 0
         self._alert = pmui.Alert(
             object="", severity="error", visible=False, sizing_mode="stretch_width", margin=0
         )
@@ -505,7 +523,6 @@ class CatalogSettings(Viewer):
         is_open = self.selected == (ref, table)
         if is_open:
             self._loading.visible = True
-            self._drawer_refresh.disabled = True
         self.refresh()
         result: list[TableDetail] = []
 
@@ -516,7 +533,6 @@ class CatalogSettings(Viewer):
             if not result:
                 if self.selected == (ref, table):
                     self._loading.visible = False
-                    self._drawer_refresh.disabled = False
                 return
             detail = result[0]
             self._infos[(ref, table)] = TableInfo(
@@ -528,7 +544,6 @@ class CatalogSettings(Viewer):
             self.refresh()
             if self.selected == (ref, table):
                 self._detail = detail
-                self._drawer_refresh.disabled = False
                 self._render_detail()
             if detail.error and not detail.columns:
                 self._show_problems([Problem(f"Could not refresh {table}: {detail.error}")])
@@ -648,15 +663,14 @@ class CatalogSettings(Viewer):
                 )
         dashboards, metrics = self.usage()
         used = used_html(dashboards.get((ref, table), []), metrics.get((ref, table), []))
-        if self.editable:
-            refresh_btn = pmui.IconButton(
-                icon="refresh", size="small", margin=0, disabled=info.loading,
-                description=f"Read schema and fetch metadata for {table}",
-                css_classes=["flowdash-catalog-row-refresh"],
+        if actions := self.table_actions(row):
+            menu = pmui.MenuButton(
+                items=actions, description=f"More actions for {table}", css_classes=["flowdash-catalog-row-menu"],
+                **_MENU,
             )
-            refresh_btn.on_click(lambda _event, ref=ref, table=table: self.refresh_table(ref, table))
+            menu.on_click(lambda item, ref=ref, table=table: self.run(item.get("action"), ref, table))
         else:
-            refresh_btn = cell("")
+            menu = cell("")
         return [
             switch,
             open_drawer,
@@ -665,7 +679,7 @@ class CatalogSettings(Viewer):
             cell(f'<div style="text-align: right">{rows_text}</div>'),
             cell(columns_text),
             cell(used, stylesheets=[_USED_CSS]),
-            refresh_btn,
+            menu,
         ]
 
     def _file_html(self, path: str | None, css: str) -> str:
@@ -683,6 +697,47 @@ class CatalogSettings(Viewer):
         if css == "code":
             return f"<code{title}>{esc(shown)}</code>"
         return f'<span class="mono"{title}>{esc(shown)}</span>'
+
+    def table_actions(self, row: dict[str, t.Any], *, drawer: bool = False) -> list[dict[str, str]]:
+        """
+        The ⋮ menu of a table's row, or with ``drawer`` of its drawer: what
+        this session may do with the table that is not a button beside it.
+        """
+        items = []
+        if self.editable:
+            items.append({"label": "Refresh metadata", "icon": "refresh", "action": "refresh"})
+            if not drawer or self._detail is not None:
+                enrich = {"label": "Enrich with LLM", "icon": "auto_awesome", "action": "enrich"}
+                if drawer and not self._has_model():
+                    enrich["tooltip"] = NO_MODEL
+                items.append(enrich)
+            if not drawer:
+                items.append({"label": "Edit descriptions", "icon": "edit", "action": "describe"})
+                if self._access_editor is not None:
+                    items.append({"label": "Edit access rules", "icon": "lock_open", "action": "access"})
+        if self.uploads is not None and self.uploads.may_delete(row["upload"], self._app):
+            items.append({"label": "Delete upload", "icon": "delete", "action": "delete"})
+        return items
+
+    def run(self, action: str | None, ref: str, table: str) -> None:
+        """Carry out the ⋮ menu's ``action`` on ``table`` of the source ``ref``."""
+        shown = self.selected == (ref, table) and self._drawer.open
+        if action == "refresh":
+            info = self._infos.get((ref, table))
+            if info is None or not info.loading:
+                self.refresh_table(ref, table)
+        elif action in ("enrich", "describe"):
+            then = self.start_enrich if action == "enrich" else self.open_descriptions_editor
+            if shown and self._detail is not None:
+                then()
+            else:
+                self.open_table(ref, table, then=then)
+        elif action == "access":
+            if not shown:
+                self.open_table(ref, table)
+            self.open_access_editor()
+        elif action == "delete":
+            self.ask_delete(ref)
 
     def set_assistant(self, ref: str, table: str, on: bool) -> bool:
         """Turn ``table`` of ``ref`` on or off for the assistant, for everyone, writing the project file at once."""
@@ -706,9 +761,9 @@ class CatalogSettings(Viewer):
         self._drawer_subtitle = caption("")
         close = pmui.IconButton(icon="close", description="Close", size="small", margin=0)
         close.on_click(lambda _event: self.close_table())
-        self._details = cell("", stylesheets=[_DETAILS_CSS])
-        self._columns = cell("", stylesheets=[_DETAILS_CSS])
-        self._sample = cell("", stylesheets=[_DETAILS_CSS])
+        self._details = cell("", stylesheets=[_DETAILS_CSS], styles=_GROW)
+        self._columns = cell("", stylesheets=[_DETAILS_CSS], styles=_GROW)
+        self._sample = cell("", stylesheets=[_DETAILS_CSS], styles=_GROW)
         self._drawer_switch = pmui.Switch(value=True, margin=0, css_classes=["flowdash-catalog-drawer-assistant"])
         self._drawer_switch.param.watch(self._on_drawer_switch, "value")
         self._switch_text = pmui.Typography("", variant="body2", margin=0)
@@ -726,16 +781,13 @@ class CatalogSettings(Viewer):
             margin=0, sizing_mode="stretch_width", styles={"gap": "16px", "align-items": "flex-start"},
             css_classes=["flowdash-catalog-used-by"],
         )
-        self._drawer_refresh = pmui.Button(
-            label="Refresh metadata", icon="refresh", variant="outlined", size="small", margin=0,
-            visible=self.editable, css_classes=["flowdash-catalog-refresh"],
+        self._drawer_menu = pmui.MenuButton(
+            items=[], visible=False, description="More actions for this table",
+            css_classes=["flowdash-catalog-drawer-menu"], **_MENU,
         )
-        self._drawer_refresh.on_click(lambda _event: self.refresh_selected())
-        self._enrich_btn = pmui.Button(
-            label="Enrich with LLM", icon="auto_awesome", variant="outlined", size="small", margin=0,
-            visible=self.editable, css_classes=["flowdash-catalog-enrich"],
+        self._drawer_menu.on_click(
+            lambda item: self.run(item.get("action"), *self.selected) if self.selected is not None else None
         )
-        self._enrich_btn.on_click(lambda _event: self.start_enrich())
         self._edit_desc_btn = pmui.Button(
             label="Edit descriptions", icon="edit", variant="text", size="small", margin=0,
             visible=self.editable, css_classes=["flowdash-catalog-edit-descriptions"],
@@ -755,8 +807,6 @@ class CatalogSettings(Viewer):
         )
         self._access_btn.on_click(lambda _event: self.open_access_editor())
         self._drawer_actions = pn.Row(
-            self._drawer_refresh,
-            self._enrich_btn,
             self._edit_desc_btn,
             self._access_btn,
             margin=0, sizing_mode="stretch_width",
@@ -775,12 +825,12 @@ class CatalogSettings(Viewer):
         )
         self._access_panel = pn.Column(
             *([self._access_editor] if self._access_editor is not None else []),
-            margin=0, sizing_mode="stretch_width", visible=False,
+            margin=0, sizing_mode="stretch_width", visible=False, styles=_GROW,
             css_classes=["flowdash-catalog-access-editor"],
         )
         self._first_rows = pmui.Card(
             self._sample, title="First rows", collapsible=True, collapsed=False, margin=0, title_variant="body1",
-            sizing_mode="stretch_width", css_classes=["flowdash-catalog-first-rows"],
+            sizing_mode="stretch_width", styles=_GROW, css_classes=["flowdash-catalog-first-rows"],
         )
         self._detail_body = pn.Column(
             pmui.Typography("Columns", variant="overline", sx=_OVERLINE_SX, margin=(12, 0, 0, 0)),
@@ -788,20 +838,16 @@ class CatalogSettings(Viewer):
             self._first_rows,
             margin=0,
             sizing_mode="stretch_width",
-            styles={"gap": "8px"},
+            styles={"gap": "8px", **_GROW},
             css_classes=["flowdash-catalog-detail"],
         )
         self._loading = pmui.LoadingSpinner(value=True, size=28, margin=(24, 0), visible=False)
         done = pmui.Button(label="Done", variant="contained", margin=0)
         done.on_click(lambda _event: self.close_table())
-        self._delete = pmui.Button(
-            label="Delete upload", icon="delete", variant="outlined", color="error", margin=0, visible=False,
-            css_classes=["flowdash-catalog-delete"],
-        )
-        self._delete.on_click(lambda _event: self.ask_delete())
         self._build_confirm()
         head = pn.Row(
             pn.Column(self._drawer_title, self._drawer_subtitle, margin=0, sizing_mode="stretch_width"),
+            self._drawer_menu,
             close,
             margin=0,
             sizing_mode="stretch_width",
@@ -828,7 +874,6 @@ class CatalogSettings(Viewer):
             },
         )
         foot = pn.Row(
-            self._delete,
             pn.layout.HSpacer(),
             done,
             margin=0,
@@ -910,7 +955,7 @@ class CatalogSettings(Viewer):
                 self._enrich_form,
                 margin=0, sizing_mode="stretch_width",
             ),
-            variant="outlined", visible=False, margin=0, sizing_mode="stretch_width",
+            variant="outlined", visible=False, margin=0, sizing_mode="stretch_width", styles=_GROW,
             sx={"p": "14px 16px", "borderRadius": "8px"},
             css_classes=["flowdash-catalog-enrich-review"],
         )
@@ -966,7 +1011,6 @@ class CatalogSettings(Viewer):
             self._enrich_regenerate.visible = has_model
             self._enrich_regenerate.disabled = False
             self._enrich_save.disabled = False
-            self._enrich_btn.disabled = not has_model
             self._enrich_form.visible = True
             self._enrich_panel.visible = True
         return True
@@ -993,7 +1037,7 @@ class CatalogSettings(Viewer):
             return False
         ref, table = self.selected
         row = self._row(ref, table)
-        if row is None or self._detail is None:
+        if row is None or self._detail is None or self._enrich_running:
             return False
         source = row["source"]
         detail = self._detail
@@ -1004,7 +1048,6 @@ class CatalogSettings(Viewer):
             self._enrich_form.visible = False
             self._enrich_spinner.visible = True
             self._enrich_panel.visible = True
-            self._enrich_btn.disabled = True
             self._enrich_regenerate.disabled = True
             self._enrich_save.disabled = True
         result: list[TableEnrichment] = []
@@ -1022,7 +1065,6 @@ class CatalogSettings(Viewer):
             self._enrich_running = False
             if self.selected != (ref, table):
                 return
-            self._enrich_btn.disabled = not self._has_model()
             self._enrich_spinner.visible = False
             if errors:
                 self._enrich_alert.param.update(object=errors[0], visible=True)
@@ -1142,11 +1184,14 @@ class CatalogSettings(Viewer):
         self.refresh()
         self._read_infos()
 
-    def ask_delete(self):
-        """Ask before deleting the upload whose table the drawer shows."""
-        upload = self.uploads.get(self.selected[0]) if self.uploads is not None and self.selected else None
+    def ask_delete(self, ref: str | None = None):
+        """Ask before deleting the upload ``ref``, by default the one whose table the drawer shows."""
+        if ref is None and self.selected is not None:
+            ref = self.selected[0]
+        upload = self.uploads.get(ref) if self.uploads is not None and ref else None
         if upload is None:
             return
+        self._deleting = ref
         tables = ", ".join(f"<code>{esc(t)}</code>" for t in upload.tables)
         self._confirm_text.object = (
             f'<div class="k">{esc(upload.filename)} and its tables {tables} are deleted for everyone. '
@@ -1155,16 +1200,18 @@ class CatalogSettings(Viewer):
         self._confirm_dialog.open = True
 
     def delete_upload(self) -> bool:
-        """Delete the upload whose table the drawer shows, for everyone."""
-        if self.uploads is None or self.selected is None:
+        """Delete the upload asked about, or the one whose table the drawer shows, for everyone."""
+        ref = self._deleting or (self.selected[0] if self.selected is not None else None)
+        self._deleting = None
+        if self.uploads is None or ref is None:
             return False
-        ref = self.selected[0]
         problems = self.uploads.delete(ref, app=self._app)
         self._confirm_dialog.open = False
         if problems:
             self._show_problems(problems)
             return False
-        self.close_table()
+        if self.selected is not None and self.selected[0] == ref:
+            self.close_table()
         for key in [key for key in self._infos if key[0] == ref]:
             del self._infos[key]
         self.refresh()
@@ -1191,8 +1238,11 @@ class CatalogSettings(Viewer):
     def _row(self, ref: str, table: str) -> dict[str, t.Any] | None:
         return next((r for r in self.rows() if r["ref"] == ref and r["table"] == table), None)
 
-    def open_table(self, ref: str, table: str):
-        """Open the drawer on ``table`` of the source ``ref`` and read its columns and first rows."""
+    def open_table(self, ref: str, table: str, *, then: t.Callable[[], t.Any] | None = None):
+        """
+        Open the drawer on ``table`` of the source ``ref`` and read its
+        columns and first rows, then call ``then``.
+        """
         row = self._row(ref, table)
         if row is None:
             return
@@ -1201,6 +1251,8 @@ class CatalogSettings(Viewer):
         self.selected = (ref, table)
         self._detail = None
         self._model_known = None
+        self._opened += 1
+        opened = self._opened
         with pn.io.hold():
             self._render_head()
             self._loading.visible = True
@@ -1215,7 +1267,7 @@ class CatalogSettings(Viewer):
             result.append(table_detail(source, table))
 
         def done():
-            if self.selected != (ref, table) or not result:
+            if self.selected != (ref, table) or self._opened != opened or not result:
                 return
             detail = result[0]
             self._detail = detail
@@ -1228,6 +1280,8 @@ class CatalogSettings(Viewer):
                 self.refresh()
             self._render_head()
             self._render_detail()
+            if then is not None:
+                then()
             if detail.stats_pending is not None:
                 self._await_stats(ref, table, source, detail.stats_pending)
 
@@ -1265,14 +1319,9 @@ class CatalogSettings(Viewer):
         self._drawer_title.object = table
         kind = "an uploaded" if row["upload"] is not None else f"a {_type_name(source)}"
         self._drawer_subtitle.object = f"Table of {ref}, {kind} source"
-        self._delete.visible = self.uploads is not None and self.uploads.may_delete(row["upload"], self._app)
-        has_model = self._has_model()
+        actions = self.table_actions(row, drawer=True)
+        self._drawer_menu.param.update(items=actions, visible=bool(actions))
         loaded = self._detail is not None
-        self._enrich_btn.param.update(
-            visible=self.editable,
-            disabled=self._enrich_running or not has_model or not loaded,
-            description="" if has_model else NO_MODEL,
-        )
         self._edit_desc_btn.param.update(visible=self.editable, disabled=not loaded)
         if self.editable:
             effective = effective_table_access(ref, source, table, self.project.context or {}, section=self.section())
