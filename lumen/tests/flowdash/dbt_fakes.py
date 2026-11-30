@@ -29,7 +29,7 @@ class _Dimension:
     label: str | None
     is_partition: bool
     expr: str | None
-    queryable_granularities: list = field(default_factory=list)
+    queryable_time_granularities: list = field(default_factory=list)
 
 
 @dataclass
@@ -39,13 +39,13 @@ class _Metric:
     type: Any
     label: str
     requires_metric_time: bool
-    queryable_granularities: list = field(default_factory=list)
+    queryable_time_granularities: list = field(default_factory=list)
     dimensions: list = field(default_factory=list)
     measures: list = field(default_factory=list)
     entities: list = field(default_factory=list)
 
 
-# Used when dbtsl is not installed: the fields every dbtsl version has, and nothing more.
+# Used when dbtsl is not installed: the fields of the dbtsl releases with custom time grains (0.11+).
 MIRRORS = {"Measure": _Measure, "Dimension": _Dimension, "Metric": _Metric}
 
 try:
@@ -57,14 +57,11 @@ except ImportError:
             "SUM", "MIN", "MAX", "COUNT_DISTINCT", "SUM_BOOLEAN", "AVERAGE", "PERCENTILE", "MEDIAN", "COUNT")}),
         DimensionType=enum.Enum("DimensionType", {k: k for k in ("CATEGORICAL", "TIME")}),
         MetricType=enum.Enum("MetricType", {k: k for k in ("SIMPLE", "RATIO", "CUMULATIVE", "DERIVED", "CONVERSION")}),
-        TimeGranularity=enum.Enum("TimeGranularity", {k: k for k in (
-            "NANOSECOND", "MICROSECOND", "MILLISECOND", "SECOND", "MINUTE", "HOUR", "DAY", "WEEK", "MONTH", "QUARTER", "YEAR")}),
     )
 
 AggregationType = models.AggregationType
 DimensionType = models.DimensionType
 MetricType = models.MetricType
-TimeGranularity = models.TimeGranularity
 
 _EMPTY: dict[str, Any] = {"description": None, "label": "", "expr": None, "is_partition": False,
                           "requires_metric_time": False, "agg_time_dimension": None}
@@ -92,7 +89,7 @@ def dimension(qualified_name: str, kind: str = "CATEGORICAL", expr: str | None =
     return _build(
         models.Dimension, name=qualified_name.rsplit("__", 1)[-1], qualified_name=qualified_name,
         type=DimensionType(kind), expr=expr, description=description,
-        queryable_granularities=[TimeGranularity(g) for g in grains],
+        queryable_time_granularities=list(grains),
     )
 
 

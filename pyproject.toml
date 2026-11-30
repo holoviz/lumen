@@ -47,7 +47,7 @@ dependencies = [
     "packaging",
     "pandas",
     "panel >=1.11.0",
-    "panel-flowdash[agent] >=0.1.0rc12",
+    "panel-flowdash[agent] >=0.1.0rc13",
     "panel-graphic-walker[kernel] >=0.6.4",
     "panel-material-ui >=0.17.0",
     "panel-splitjs >=0.4.0",
@@ -151,7 +151,7 @@ filterwarnings = [
     "ignore:The 'generic' unit for NumPy timedelta is deprecated:DeprecationWarning:fastparquet",
     "ignore:The inplace keyword in DataFrame\\..* is deprecated", # bokeh/panel table code with pandas 3.1
     "ignore:DatetimeIndex.values returning an ndarray that drops timezone information is deprecated", # pandas 4
-    "ignore:Since the introduction of custom time granularit:DeprecationWarning", # dbt-sl-sdk: TimeGranularity and Metric.queryable_granularities
+    "ignore:Since the introduction of custom time granularity, the `TimeGranularity` enum:DeprecationWarning", # dbt-sl-sdk warns on import
 ]
 
 [tool.ruff]

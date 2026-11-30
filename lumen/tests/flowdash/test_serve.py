@@ -4,6 +4,7 @@ import re
 import sys
 
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import bokeh.command.subcommands.serve as bokeh_serve
@@ -512,10 +513,16 @@ def admin_link_shown():
     reset_admin_token()
 
 
-def invoke_serve(*argv):
+def invoke_serve(*argv, ssl_certfile=None):
+    """Runs ``lumen serve`` up to the server, then hands it one bound to ``--address``/``--port``."""
     command = LumenAIServe(argparse.ArgumentParser())
+    args = parse(*argv)
     with patch.object(Serve, "invoke", return_value=True):
-        command.invoke(parse(*argv))
+        command.invoke(args)
+    with patch.object(Serve, "customize_kwargs", lambda self, args, kwargs: {**kwargs, "extra_patterns": []}):
+        command.customize_kwargs(args, {"ssl_certfile": ssl_certfile})
+    command.customize_server(SimpleNamespace(address=args.address, port=args.port))
+    return command
 
 
 def test_flowdash_prints_the_admin_link_with_the_servers_address(csv, capsys, admin_link_shown):
@@ -531,10 +538,37 @@ def test_flowdash_prints_the_given_address(csv, capsys, admin_link_shown):
     assert "    http://127.0.0.1:5123/admin#token=" in capsys.readouterr().out
 
 
+def test_flowdash_brackets_an_ipv6_address_and_links_https_with_a_certificate(csv, capsys, admin_link_shown):
+    invoke_serve(str(csv), "--flowdash", "--address", "::1", "--port", "8443", ssl_certfile="cert.pem")
+
+    assert "    https://[::1]:8443/admin#token=" in capsys.readouterr().out
+
+
+def test_flowdash_prints_the_port_a_real_server_bound(csv, capsys, admin_link_shown):
+    from bokeh.server.server import Server
+
+    command = LumenAIServe(argparse.ArgumentParser())
+    with patch.object(Serve, "invoke", return_value=True):
+        command.invoke(parse(str(csv), "--flowdash", "--port", "0"))
+    server = Server({}, port=0, address="127.0.0.1")
+    try:
+        command.customize_server(server)
+        assert server.port != 0
+        assert f"    http://127.0.0.1:{server.port}/admin#token=" in capsys.readouterr().out
+    finally:
+        server.stop()
+
+
 def test_flowdash_with_an_admin_prints_no_admin_link(csv, capsys, admin_link_shown):
     (csv.parent / "flowdash.yaml").write_text("general:\n  admins: [alice]\n")
 
     invoke_serve(str(csv), "--flowdash", "--port", "5123")
+
+    assert "admin#token=" not in capsys.readouterr().out
+
+
+def test_serving_without_flowdash_prints_no_admin_link(csv, capsys, admin_link_shown):
+    invoke_serve(str(csv), "--port", "5123")
 
     assert "admin#token=" not in capsys.readouterr().out
 

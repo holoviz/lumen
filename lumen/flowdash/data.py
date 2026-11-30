@@ -49,7 +49,7 @@ def visible_dashboards(app: t.Any) -> list[t.Any]:
         return []
     try:
         if getattr(app, "is_admin", False):
-            return list(store._all_dashboards())
+            return list(store.all_dashboards())
         identity = getattr(app, "identity", None)
         if identity is None:
             return []

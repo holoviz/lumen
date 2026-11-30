@@ -23,7 +23,8 @@ from lumen.flowdash import (
 from lumen.flowdash.data import metric_statuses, metric_tables
 from lumen.flowdash.data_section import DataPage
 from lumen.flowdash.dbt_metrics import (
-    DBT_CLIENT_KEY, DBT_ORIGIN, DbtConfig, _make_client, clear_dbt_cache,
+    DBT_CLIENT_KEY, DBT_ORIGIN, DbtConfig, _convert_grains, _make_client,
+    _queryable_grains, clear_dbt_cache,
 )
 from lumen.flowdash.metrics import (
     ProjectMetrics, Query, aggregate, bind_sql, read_metrics,
@@ -92,6 +93,38 @@ def test_fakes_have_only_fields_of_the_real_dbtsl_models():
     for name, mirror in MIRRORS.items():
         real = {f.name for f in dataclasses.fields(getattr(models, name))}
         assert {f.name for f in dataclasses.fields(mirror)} <= real, name
+
+
+def test_grains_come_from_queryable_time_granularities_without_a_deprecation_warning(warehouse, recwarn):
+    client = FakeSemanticLayer(
+        [_revenue()], {"revenue": semantic_sql("orders", "SUM(amount) AS revenue", ORDER_DIMS)},
+    )
+    metrics = read_metrics(_project(warehouse, client))
+
+    assert metrics["revenue"].dimensions["metric_time"].grains == ("year", "month")
+    assert not [w for w in recwarn if "queryable_granularities" in str(w.message)]
+
+
+def test_grains_fall_back_to_queryable_granularities_of_older_dbtsl_releases():
+    import enum
+
+    grain = enum.Enum("TimeGranularity", {"MONTH": "MONTH", "YEAR": "YEAR"})
+    old = types.SimpleNamespace(queryable_granularities=[grain.MONTH, grain.YEAR])
+    new = types.SimpleNamespace(queryable_time_granularities=["DAY"], queryable_granularities=[grain.MONTH])
+
+    assert _convert_grains(_queryable_grains(old)) == ("year", "month")
+    assert _convert_grains(_queryable_grains(new)) == ("day",)
+    assert _queryable_grains(None) is None
+
+
+def test_dbtsl_lookup_names_the_grains_of_either_dbtsl_release():
+    import enum
+
+    from lumen.ai.tools.dbtsl_lookup import _grain_names
+
+    grain = enum.Enum("TimeGranularity", {"MONTH": "MONTH"})
+    assert _grain_names(types.SimpleNamespace(queryable_time_granularities=["DAY", "fiscal_quarter"])) == ["DAY", "fiscal_quarter"]
+    assert _grain_names(types.SimpleNamespace(queryable_granularities=[grain.MONTH])) == ["MONTH"]
 
 
 # ---------------------------------------------------------------------------

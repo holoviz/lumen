@@ -270,6 +270,20 @@ def _measure_sql(measure: Any, columns: Mapping[str, Any], dialect: str | None) 
     return sql
 
 
+def _queryable_grains(dbt_obj: Any) -> Any:
+    """
+    The grains a dbt metric or dimension can be queried at: its
+    ``queryable_time_granularities`` (strings, dbt-sl-sdk 0.11 and later),
+    else the ``queryable_granularities`` enums of older releases. The new
+    name is read whenever it exists, as reading the old one warns.
+    """
+    if dbt_obj is None:
+        return None
+    if hasattr(dbt_obj, "queryable_time_granularities"):
+        return dbt_obj.queryable_time_granularities
+    return getattr(dbt_obj, "queryable_granularities", None)
+
+
 def _convert_grains(raw_grains: Any) -> tuple[str, ...]:
     allowed = {_enum_name(g).lower() for g in (raw_grains or ())}
     grains = tuple(g for g in GRAINS if g in allowed)
@@ -302,7 +316,7 @@ def _dimension(
             return None
         expr = raw_expr
     is_time = group_by == "metric_time" or _enum_name(getattr(dbt_dim, "type", None)) == "TIME"
-    grains = _convert_grains(getattr(dbt_dim, "queryable_granularities", None) or metric_grains) if is_time else ()
+    grains = _convert_grains(_queryable_grains(dbt_dim) or metric_grains) if is_time else ()
     return group_by, Dimension(
         name=group_by, expr=expr, column=column, time=is_time, grains=grains, format=None,
         description=_text(dbt_dim, "description", "label"),
@@ -360,7 +374,7 @@ class _Converter:
             return None
 
         agg_time = _text(measures[0], "agg_time_dimension") or None
-        metric_grains = getattr(dbt_metric, "queryable_granularities", None)
+        metric_grains = _queryable_grains(dbt_metric)
         candidates: dict[str, Dimension] = {}
         dbt_dims = [
             d for d in getattr(dbt_metric, "dimensions", None) or () if _text(d, "qualified_name", "name") != "metric_time"
@@ -370,7 +384,7 @@ class _Converter:
             agg_dim = next((d for d in dbt_dims if _text(d, "name") == agg_time), None)
             dbt_dims.append(SimpleNamespace(
                 name="metric_time", type="TIME", expr=_text(agg_dim, "expr") or agg_time,
-                queryable_granularities=getattr(agg_dim, "queryable_granularities", None),
+                queryable_time_granularities=_queryable_grains(agg_dim),
             ))
         for dbt_dim in dbt_dims:
             converted = _dimension(dbt_dim, metric_grains, columns, self.dialect)
