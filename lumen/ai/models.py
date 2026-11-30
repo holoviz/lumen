@@ -278,8 +278,15 @@ def model_fingerprint(model: "Llm | Model") -> str:
         return _fingerprint(model) + json.dumps(model.model_kwargs, sort_keys=True, default=str)
     return type(model).__name__ + json.dumps({
         "system": model.system, "model": model.model_name, "base_url": model.base_url,
-        "settings": model.settings,
+        "settings": _public_settings(model.settings),
     }, sort_keys=True, default=str)
+
+
+def _public_settings(settings: dict | None) -> dict | None:
+    """Model settings without credentials: headers can carry an Authorization token."""
+    if not settings:
+        return settings
+    return {k: v for k, v in settings.items() if k != "extra_headers" and not _SECRET_PARAM.search(k)}
 
 
 def _llm_from_string(provider: str, name: str) -> "Llm":
@@ -329,8 +336,7 @@ def resolve_model(model: "Llm | Model | str", backend: Backend | None = None) ->
     if isinstance(model, str):
         provider, _, name = model.partition(":")
         # A Lumen-only provider builds an Llm, which backend="agent" then converts
-        lumen = backend == "legacy" or (provider not in PYDANTIC_AI_PROVIDERS and _lumen_provider(provider))
-        model = _llm_from_string(provider, name) if lumen else _model_from_string(model)
+        model = _llm_from_string(provider, name) if builds_lumen_llm(model, backend) else _model_from_string(model)
     if _is_llm(model):
         if backend == "agent":
             model = to_pydantic_ai(model)
@@ -347,9 +353,16 @@ def resolve_model(model: "Llm | Model | str", backend: Backend | None = None) ->
     return ResolvedModel(model, kind, model_fingerprint(model), model_label(model))
 
 
-def _lumen_provider(provider: str) -> bool:
+def builds_lumen_llm(spec: str, backend: Backend | None = None) -> bool:
+    """
+    Whether a ``"provider:model"`` string builds a Lumen Llm rather than a
+    pydantic-ai model: always on the legacy backend, and otherwise for a
+    provider only Lumen knows, e.g. ``"kilo"``. Builds nothing.
+    """
     from .llm import LLM_PROVIDERS
-    return provider in LLM_PROVIDERS
+
+    provider = spec.partition(":")[0]
+    return resolve_backend(backend) == "legacy" or (provider not in PYDANTIC_AI_PROVIDERS and provider in LLM_PROVIDERS)
 
 
 def _is_pydantic_ai_model(obj: Any) -> bool:
@@ -363,7 +376,8 @@ def _is_pydantic_ai_model(obj: Any) -> bool:
 def to_pydantic_ai(llm: "Llm", model_type: str = "default") -> "Model":
     """
     Convert a Lumen Llm to the pydantic-ai model it describes, with the same
-    model name, endpoint and credentials.
+    model name, endpoint and credentials (and for OpenAI-compatible APIs
+    the same client settings, e.g. the organization).
 
     Lumen never converts an Llm by itself: call this to run an Llm on the agent backend.
 
@@ -422,19 +436,21 @@ def to_pydantic_ai(llm: "Llm", model_type: str = "default") -> "Model":
         return MistralModel(name, provider=MistralProvider(api_key=llm.api_key))
 
     from pydantic_ai.models.openai import OpenAIChatModel, OpenAIResponsesModel
+
+    # Lumen's own client carries the endpoint, key, organization and API version
+    client = llm._instantiate_client(async_client=True)
     if isinstance(llm, lumen_llm.AzureOpenAI):
         from pydantic_ai.providers.azure import AzureProvider
-        provider = AzureProvider(azure_endpoint=llm.endpoint, api_version=llm.api_version, api_key=llm.api_key)
-        return OpenAIChatModel(name, provider=provider)
+        return OpenAIChatModel(name, provider=AzureProvider(openai_client=client))
     if isinstance(llm, lumen_llm.OpenRouter):
         from pydantic_ai.providers.openrouter import OpenRouterProvider
-        provider = OpenRouterProvider(api_key=llm.api_key)
+        provider = OpenRouterProvider(openai_client=client)
     elif isinstance(llm, lumen_llm.Ollama):
         from pydantic_ai.providers.ollama import OllamaProvider
-        provider = OllamaProvider(base_url=llm.endpoint, api_key=llm.api_key)
+        provider = OllamaProvider(openai_client=client)
     else:
         # OpenAI itself and the OpenAI-compatible APIs: Groq, Kilo, AI Navigator and AI Catalyst
         from pydantic_ai.providers.openai import OpenAIProvider
-        provider = OpenAIProvider(base_url=llm.endpoint, api_key=llm.api_key)
+        provider = OpenAIProvider(openai_client=client)
     model_cls = OpenAIResponsesModel if llm.api == "responses" else OpenAIChatModel
     return model_cls(name, provider=provider)

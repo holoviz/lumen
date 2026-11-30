@@ -32,9 +32,9 @@ OPENAI_FAMILY = [
     (lambda: L.AzureOpenAI(api_key="k", endpoint="https://x.openai.azure.com"),
      "OpenAIChatModel", "azure", "gpt-5.4-mini", "https://x.openai.azure.com/openai/"),
     (lambda: L.OpenRouter(api_key="k"), "OpenAIChatModel", "openrouter", "openai/gpt-6-luna", "https://openrouter.ai/api/v1/"),
-    (lambda: L.Kilo(), "OpenAIChatModel", "openai", "kilo-auto/free", "https://api.kilo.ai/api/gateway/"),
+    (L.Kilo, "OpenAIChatModel", "openai", "kilo-auto/free", "https://api.kilo.ai/api/gateway/"),
     (lambda: L.Groq(api_key="k"), "OpenAIChatModel", "openai", "openai/gpt-oss-120b", "https://api.groq.com/openai/v1/"),
-    (lambda: L.Ollama(), "OpenAIChatModel", "ollama", "qwen3.5:9b", "http://localhost:11434/v1/"),
+    (L.Ollama, "OpenAIChatModel", "ollama", "qwen3.5:9b", "http://localhost:11434/v1/"),
     (lambda: L.AINavigator(endpoint="http://localhost:8080/v1"), "OpenAIChatModel", "openai", "server-model",
      "http://localhost:8080/v1/"),
     (lambda: L.AICatalyst(api_key="k", endpoint="https://catalyst/v1"), "OpenAIChatModel", "openai", "ai_catalyst",
@@ -51,6 +51,13 @@ def test_to_pydantic_ai_converts_the_openai_family(make, cls, system, model_name
     assert model.model_name == model_name
     if url is not None:
         assert model.base_url == url
+
+
+def test_to_pydantic_ai_keeps_the_client_settings():
+    _require("openai")
+    assert to_pydantic_ai(L.OpenAI(api_key="k", organization="org-1")).client.organization == "org-1"
+    azure = to_pydantic_ai(L.AzureOpenAI(api_key="k", endpoint="https://x.openai.azure.com", api_version="2025-01-01"))
+    assert azure.client._api_version == "2025-01-01"
 
 
 OTHER_PROVIDERS = [
@@ -87,7 +94,7 @@ def test_to_pydantic_ai_takes_the_model_of_another_model_type():
 
 
 @pytest.mark.parametrize("make", [
-    lambda: L.LlamaCpp(), lambda: L.MLX(), lambda: L.LiteLLM(), lambda: L.ClaudeCode(), lambda: L.CodexCli(),
+    L.LlamaCpp, L.MLX, L.LiteLLM, L.ClaudeCode, L.CodexCli,
     lambda: L.AzureMistralAI(api_key="k", endpoint="https://x"),
 ], ids=["LlamaCpp", "MLX", "LiteLLM", "ClaudeCode", "CodexCli", "AzureMistralAI"])
 def test_to_pydantic_ai_refuses_llms_without_a_pydantic_ai_model(make):
@@ -145,7 +152,7 @@ def test_the_legacy_backend_builds_a_lumen_llm_from_any_lumen_provider():
     assert resolved.model.model_kwargs["default"]["model"] == "gpt-x"
 
 
-def test_the_agent_backend_converts_an_llm(monkeypatch):
+def test_the_agent_backend_converts_an_llm():
     _require("openai")
     resolved = resolve_model(L.OpenAI(api_key="k"), backend="agent")
     assert resolved.kind == "agent"
@@ -199,6 +206,15 @@ def test_pydantic_ai_fingerprint_follows_the_endpoint_but_not_the_key():
     assert model_fingerprint(a) != model_fingerprint(c)
 
 
+def test_pydantic_ai_fingerprint_leaves_out_headers_and_secrets():
+    pytest.importorskip("pydantic_ai")
+    from pydantic_ai.models.test import TestModel
+
+    model = TestModel(settings={"temperature": 0.1, "extra_headers": {"Authorization": "Bearer s3cret"}})
+    fingerprint = model_fingerprint(model)
+    assert "s3cret" not in fingerprint and "temperature" in fingerprint
+
+
 def test_model_label_without_a_model_name():
     assert model_label(L.ClaudeCode()) == "claude-code"
 
@@ -210,8 +226,15 @@ def test_configure_keeps_an_llm_as_it_is():
     assert settings["backend"] is None
 
 
-def test_configure_builds_a_lumen_llm_from_a_string():
-    assert isinstance(configure(llm="kilo:kilo-auto/free")["llm"], L.Kilo)
+def test_configure_keeps_a_string_and_builds_one_lumen_llm_from_it():
+    assert configure(llm="kilo:kilo-auto/free")["llm"] == "kilo:kilo-auto/free"
+    llm = answer_module._default_llm()
+    assert isinstance(llm, L.Kilo)
+    assert answer_module._default_llm() is llm
+
+
+def test_configure_lowercases_the_backend():
+    assert configure(backend="AGENT")["backend"] == "agent"
 
 
 def test_configure_refuses_an_unknown_backend():
@@ -220,7 +243,30 @@ def test_configure_refuses_an_unknown_backend():
 
 
 def test_configure_applies_the_backend_to_the_llm_given_with_it():
-    assert isinstance(configure(llm="openai:gpt-x", backend="legacy")["llm"], L.OpenAI)
+    configure(llm="openai:gpt-x", backend="legacy")
+    assert isinstance(answer_module._default_llm(), L.OpenAI)
+
+
+def test_a_backend_set_after_the_llm_still_applies_to_it(monkeypatch):
+    # Nothing is built at configure time, so no key or pydantic-ai is needed
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    configure(llm="openai:gpt-x")
+    configure(backend="legacy")
+    llm = answer_module._default_llm()
+    assert isinstance(llm, L.OpenAI)
+    assert llm.model_kwargs["default"]["model"] == "gpt-x"
+
+
+def test_lumen_ai_backend_is_read_when_asking(monkeypatch):
+    configure(llm="openai:gpt-x")
+    monkeypatch.setenv("LUMEN_AI_BACKEND", "legacy")
+    assert isinstance(answer_module._default_llm(), L.OpenAI)
+
+
+async def test_a_pydantic_ai_string_is_not_implemented_yet():
+    configure(llm="openai:gpt-x")
+    with pytest.raises(NotImplementedError, match="agent backend"):
+        await aask(pd.DataFrame({"a": [1, 2]}), "How many rows?")
 
 
 async def test_asking_with_a_pydantic_ai_model_is_not_implemented_yet():

@@ -76,7 +76,7 @@ from .llm import (
     Llm, get_available_llm, llm_class, quiet_retries, signed_in_cli_hint,
 )
 from .models import (
-    Backend, _fingerprint, resolve_backend, resolve_model,
+    Backend, _fingerprint, builds_lumen_llm, resolve_backend, resolve_model,
 )
 from .report import ActorTask, Report, TaskGroup
 from .selection import about, ask_box, watch_clicks
@@ -204,11 +204,10 @@ def configure(
     Returns the settings now in effect.
     """
     if backend is not _UNSET:
-        if backend is not None:
-            resolve_backend(backend)
-        _settings["backend"] = backend
+        _settings["backend"] = backend if backend is None else resolve_backend(backend)
     if llm is not _UNSET:
-        _settings["llm"] = llm if llm is None else resolve_model(llm, _settings.get("backend")).model
+        # Kept as given and resolved when asking, with the backend in effect then
+        _settings["llm"] = llm
     if agents is not _UNSET:
         _settings["agents"] = agents
     if cache is not None:
@@ -308,25 +307,33 @@ def _row_cap_hit(pipeline: Pipeline | None) -> int | None:
 
 
 def _default_llm() -> Llm:
-    if _settings["llm"] is not None:
-        return _settings["llm"]
-    return _env_llm(os.environ.get("LUMEN_AI_PROVIDER"), os.environ.get("LUMEN_AI_MODEL"))
+    return _legacy_llm(_settings["llm"] or _env_llm(os.environ.get("LUMEN_AI_PROVIDER"), os.environ.get("LUMEN_AI_MODEL")))
 
 
 def _legacy_llm(llm: Llm | Model | str | None) -> Llm:
     """The LLM a question runs on, which must be on the legacy backend for now."""
-    llm = llm or _default_llm()
+    if llm is None:
+        return _default_llm()
     backend = resolve_backend(_settings.get("backend"))
     if isinstance(llm, Llm) and backend != "agent":
         return llm
-    # backend="agent" would convert the Llm, but that backend cannot answer yet
-    if isinstance(llm, Llm) or (resolved := resolve_model(llm, backend)).kind == "agent":
-        raise NotImplementedError(
-            "The agent backend, which runs pydantic-ai models, is not available yet. Pass a "
-            "Lumen LLM, e.g. lumen.ai.llm.OpenAI(), or configure(backend='legacy') to build "
-            "one from a 'provider:model' string."
-        )
-    return resolved.model
+    if isinstance(llm, str) and backend != "agent" and builds_lumen_llm(llm, backend):
+        return _llm_from_spec(llm)
+    if not isinstance(llm, Llm | str):
+        # Refuses a pydantic-ai model on the legacy backend and objects that are no model at all
+        resolve_model(llm, backend)
+    # backend="agent" would convert an Llm, but that backend cannot answer yet
+    raise NotImplementedError(
+        "The agent backend, which runs pydantic-ai models, is not available yet. Pass a "
+        "Lumen LLM, e.g. lumen.ai.llm.OpenAI(), or configure(backend='legacy') to build "
+        "one from a 'provider:model' string."
+    )
+
+
+@cache
+def _llm_from_spec(spec: str) -> Llm:
+    """The Lumen LLM a "provider:model" string names, one instance per string like _env_llm."""
+    return resolve_model(spec, "legacy").model
 
 
 # One instance for every ask, so its client and the request fixes it
