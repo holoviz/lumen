@@ -1,4 +1,3 @@
-
 import pytest
 
 TABLES = {"sales": "SELECT * FROM (VALUES ('A', 10), ('B', 20), ('A', 5)) AS t(category, amount)"}

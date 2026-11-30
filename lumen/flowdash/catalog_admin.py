@@ -405,7 +405,7 @@ class CatalogSettings(Viewer):
         """The ``catalog:`` section as the file has it now."""
         try:
             return raw_section(self.project)
-        except (ProjectError, OSError) as exc:
+        except ProjectError as exc:
             problems = exc.problems if isinstance(exc, ProjectError) else [Problem(error_text(exc))]
             self._show_problems(problems)
             return {}

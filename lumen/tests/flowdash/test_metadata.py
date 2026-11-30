@@ -102,7 +102,6 @@ class Session:
         return self.project
 
     @property
-
     def default_allow(self) -> bool:
         return False
 

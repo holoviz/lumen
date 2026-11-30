@@ -121,7 +121,6 @@ class Session:
         self.is_admin = admin
 
     @property
-
     def default_allow(self):
         return False
 

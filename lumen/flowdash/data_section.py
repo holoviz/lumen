@@ -420,7 +420,7 @@ class DataPage(Viewer):
         if self.admin:
             try:
                 section = raw_section(self.project)
-            except (ProjectError, OSError):
+            except ProjectError:
                 section = None
         cards = []
         for summary in self.sources:
@@ -518,7 +518,7 @@ class DataPage(Viewer):
             return False
         try:
             section: dict[str, t.Any] | None = raw_section(self.project)
-        except (ProjectError, OSError):
+        except ProjectError:
             section = None
         effective = effective_source_access(ref, self.context, section=section)
 

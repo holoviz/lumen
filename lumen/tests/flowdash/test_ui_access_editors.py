@@ -85,7 +85,6 @@ class _Session:
         return self.project
 
     @property
-
     def default_allow(self):
         return False
 
