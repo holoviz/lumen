@@ -32,8 +32,10 @@ from PIL import Image
 
 from ..base import Component
 from ..config import dump_yaml, load_yaml
+from ..data.sharing import shares_values
 from ..filters import WidgetFilter
 from ..pipeline import Pipeline
+from ..sources.xarray_sql import XArraySQLSource
 from ..transforms.sql import SQLLimit
 from ..util import as_pandas
 from ..views.base import (
@@ -44,6 +46,7 @@ from .config import FORMAT_ICONS, FORMAT_LABELS
 from .controls import (
     AnnotationControls, CopyControls, ExplainControls, RetryControls,
 )
+from .sql_review import CoordinateAxis, TableFacts, review_sql
 from .utils import column_tooltips, describe_data, get_frame
 
 if TYPE_CHECKING:
@@ -808,12 +811,26 @@ class SQLEditor(LumenEditor):
              if isinstance(t, SQLLimit) and t.limit),
             None
         )
+        df = await get_frame(self.component)
+        data = await describe_data(df, row_limit=row_limit)
+        source = self.component.source
+        if len(df) == 0 and self.spec and isinstance(source, XArraySQLSource) and shares_values():
+            read = None if source.dialect == "any" else source.dialect
+            facts = {}
+            for table in source.get_tables():
+                if source._dataset is None or table not in source._dataset.data_vars:
+                    continue
+                coords = {col: CoordinateAxis(**ax) for col, ax in source.column_coordinates(table).items()}
+                coord_units = {col: unit for col, unit in source.column_units(table).items() if col in coords}
+                facts[table] = TableFacts(units=coord_units, coordinates=coords)
+            if coverage_findings := review_sql(self.spec, facts, read):
+                data += dump_yaml({"grid_coverage": coverage_findings})
         return {
             "sql": self.spec,
             "pipeline": self.component,
             "table": self.component.table,
-            "source": self.component.source,
-            "data": await describe_data(self.component.data, row_limit=row_limit)
+            "source": source,
+            "data": data,
         }
 
     @classmethod

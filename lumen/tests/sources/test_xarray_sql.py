@@ -452,6 +452,54 @@ class TestSchemaMetadata:
         assert cols["lat"]["description"] == "Latitude [degrees_north]"
         assert XArraySQLSource(_dataset=ds).column_units("air") == {"air": "degK", "lat": "degrees_north"}
 
+    def test_column_coordinates_reads_axes_without_materializing_data_vars(self):
+        da = pytest.importorskip("dask.array")
+        computed = False
+
+        def fail_if_computed(block_id=None):
+            nonlocal computed
+            computed = True
+            return np.zeros((3, 4), dtype=np.float32)
+
+        lazy_data = da.map_blocks(fail_if_computed, chunks=((3,), (4,)), dtype=np.float32)
+        ds = xr.Dataset(
+            {"air": (["lat", "lon"], lazy_data)},
+            coords={
+                "lat": [75.0, 72.5, 70.0],
+                "lon": [200.0, 202.5, 205.0, 207.5],
+            },
+        )
+        source = XArraySQLSource(_dataset=ds)
+        computed = False
+        coords = source.column_coordinates("air")
+        assert not computed
+        assert coords["lat"] == {"kind": "number", "low": 70.0, "high": 75.0, "step": 2.5}
+        assert coords["lon"] == {"kind": "number", "low": 200.0, "high": 207.5, "step": 2.5}
+        assert source.column_coordinates("missing_table") == {}
+
+        # Guard branches: dask-chunked unindexed 1D coord, 2D auxiliary coord, and empty 0-length coord are skipped
+        chunked_coords = xr.Coordinates(
+            coords={
+                "z": ("z", da.from_array(np.array([1.0, 2.0, 3.0]), chunks=(2,))),
+                "y": [10.0, 20.0],
+                "x": [100.0, 110.0],
+                "xc": (["y", "x"], [[1.0, 2.0], [3.0, 4.0]]),
+                "empty_dim": np.zeros(0, dtype=np.float64),
+            },
+            indexes={},
+        )
+        ds_guards = xr.Dataset(
+            {
+                "field": (["z", "y", "x"], np.zeros((3, 2, 2))),
+                "empty_var": (["empty_dim"], np.zeros(0)),
+            },
+            coords=chunked_coords,
+        )
+        src_guards = XArraySQLSource(_dataset=ds_guards)
+        field_coords = src_guards.column_coordinates("field")
+        assert set(field_coords) == {"x", "y"}
+        assert src_guards.column_coordinates("empty_var") == {}
+
     def test_a_non_standard_calendar_is_named(self):
         cftime = pytest.importorskip("cftime")
         times = [cftime.DatetimeNoLeap(2000, 1, d) for d in (1, 2)]

@@ -460,13 +460,75 @@ class XArraySQLSource(BaseSQLSource):
 
     def column_units(self, table: str) -> dict[str, str]:
         """The CF units of a table's columns that declare them, by column name."""
-        if table not in self._dataset.data_vars:
+        if self._dataset is None or table not in self._dataset.data_vars:
             # A table derived by a query, e.g. a follow-up's result, has no variable of its own
             return {}
         var = self._dataset[table]
         units = {dim: self._dataset.coords[dim].attrs.get("units") for dim in var.dims if dim in self._dataset.coords}
         units[table] = var.attrs.get("units")
         return {column: unit for column, unit in units.items() if unit}
+
+    def column_coordinates(self, table: str) -> dict[str, dict[str, Any]]:
+        """Bounds and regular grid spacing (when proven) of a table's 1D dimension coordinates."""
+        import numpy as np
+
+        if self._dataset is None or table not in self._dataset.data_vars:
+            return {}
+        ds = self._dataset
+        var = ds[table]
+        coordinates: dict[str, dict[str, Any]] = {}
+        for dim in var.dims:
+            if dim not in ds.coords:
+                continue
+            coord = ds.coords[dim]
+            if coord.ndim != 1 or coord.size == 0 or getattr(coord, "chunks", None) is not None:
+                continue
+            if _calendar(coord) not in (None, "standard", "gregorian", "proleptic_gregorian"):
+                continue
+            arr = np.asarray(coord.values)
+            if np.issubdtype(arr.dtype, np.datetime64):
+                if np.isnat(arr).any():
+                    continue
+                arr_us = arr.astype("datetime64[us]")
+                ints = arr_us.astype("int64")
+                low_us, high_us = int(ints.min()), int(ints.max())
+                step: Any = None
+                if ints.size >= 3:
+                    diffs = np.diff(ints)
+                    if ((diffs > 0).all() or (diffs < 0).all()) and (diffs == diffs[0]).all():
+                        step = np.timedelta64(int(abs(diffs[0])), "us")
+                coordinates[dim] = {
+                    "kind": "datetime",
+                    "low": np.datetime64(low_us, "us"),
+                    "high": np.datetime64(high_us, "us"),
+                    "step": step,
+                }
+            elif arr.dtype.kind in "fiu":
+                farr = arr.astype("float64")
+                if not np.isfinite(farr).all():
+                    continue
+                low_f, high_f = float(farr.min()), float(farr.max())
+                step_f: float | None = None
+                if farr.size >= 3:
+                    diffs = np.diff(farr)
+                    if (diffs > 0).all() or (diffs < 0).all():
+                        rtol = 1e-4 if arr.dtype == np.float32 else 1e-6
+                        signed_step = (farr[-1] - farr[0]) / (farr.size - 1)
+                        step_mag = float(abs(signed_step))
+                        expected = farr[0] + np.arange(farr.size) * signed_step
+                        if (
+                            step_mag > 0
+                            and np.allclose(diffs, signed_step, rtol=rtol, atol=0.0)
+                            and float(np.max(np.abs(farr - expected))) <= max(rtol * step_mag, 1e-9)
+                        ):
+                            step_f = step_mag
+                coordinates[dim] = {
+                    "kind": "number",
+                    "low": low_f,
+                    "high": high_f,
+                    "step": step_f,
+                }
+        return coordinates
 
     def _format_aux_coords(self, var: Any) -> str:
         """Format auxiliary coordinate labels for a data variable."""

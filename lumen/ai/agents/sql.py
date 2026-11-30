@@ -38,7 +38,9 @@ from ..llm import Message, SubmitTool
 from ..models import RetrySpec
 from ..schemas import Metaset, resolve_table_slug
 from ..sharing import shares_values, sharing
-from ..sql_review import TableFacts, geographic_crs, review_sql
+from ..sql_review import (
+    CoordinateAxis, TableFacts, geographic_crs, review_sql,
+)
 from ..table_stats import get_stats_store
 from ..tool_trace import ModelCall, ToolCall
 from ..tools import FunctionTool
@@ -1312,7 +1314,10 @@ class SQLAgent(BaseLumenAgent):
                     if isinstance(props, dict) and props.get("format") == "geometry"
                 }
             units = source.column_units(table) if isinstance(source, XArraySQLSource) else {}
-            facts[table] = TableFacts(geometry=geometry, units=units)
+            coordinates = {
+                column: CoordinateAxis(**axis) for column, axis in source.column_coordinates(table).items()
+            } if isinstance(source, XArraySQLSource) and shares_values() else {}
+            facts[table] = TableFacts(geometry=geometry, units=units, coordinates=coordinates)
         return facts
 
     def _submit_sql_tool(
@@ -1366,17 +1371,21 @@ class SQLAgent(BaseLumenAgent):
                     checked["timed_out"] = True
                 raise ValueError(feedback) from None
             if not len(preview) and checked.get("empty") != sql_query:
-                # Asked once, since an empty answer is often correct and a model
-                # pushed to find rows tends to loosen the filters the user asked for.
-                checked["empty"] = sql_query
-                check_values = (
-                    "the literal values (distinct_values)" if shares_values() else "the filters against the schema"
-                )
-                raise ValueError(
-                    "The query returned no rows. If its filters match the question, submit "
-                    "it again unchanged; an empty result is a valid answer. Otherwise check "
-                    f"{check_values} and fix the filters."
-                )
+                if checked.get("review") == output.query:
+                    # The model already reviewed this exact query and submitted it unchanged.
+                    checked["empty"] = sql_query
+                else:
+                    # Asked once, since an empty answer is often correct and a model
+                    # pushed to find rows tends to loosen the filters the user asked for.
+                    checked["empty"] = sql_query
+                    check_values = (
+                        "the literal values (distinct_values)" if shares_values() else "the filters against the schema"
+                    )
+                    raise ValueError(
+                        "The query returned no rows. If its filters match the question, submit "
+                        "it again unchanged; an empty result is a valid answer. Otherwise check "
+                        f"{check_values} and fix the filters."
+                    )
             checked.update(output=output, source=source, tables=tables, sql=sql_query, preview=preview)
 
         return SubmitTool("submit_sql", SUBMIT_SQL_DESCRIPTION, check)
