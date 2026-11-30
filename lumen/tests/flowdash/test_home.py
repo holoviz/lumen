@@ -114,10 +114,64 @@ def test_add_data_opens_the_data_sections_dialog_for_someone_who_may_add(tmp_pat
             return self._offered
 
     class App:
+        def __init__(self, admin=False):
+            self.admin = admin
+
         def still_admin(self):
-            return False
+            return self.admin
 
     assert lumen_app._add_data_action(App(), None) is None
     assert lumen_app._add_data_action(App(), Uploads(False)) is None
     action = lumen_app._add_data_action(App(), Uploads(True))
     assert isinstance(action, DataAction) and action.action == "/data?add=1"
+    assert lumen_app._add_data_action(App(admin=True), Uploads(False)).action == "/data?add=1"
+    assert lumen_app._add_data_action(App(admin=True), None) is None
+
+
+def test_a_scope_refuses_queries_it_cannot_check(context):
+    energy = context[SOURCES_KEY]["energy"]
+    scope = Scope.of(["energy::fleet"], context)
+    assert scope.refuse_reads("SELECT * FROM fleet", energy) is None
+    assert "Table 'codes' is outside" in scope.refuse_reads("SELECT * FROM codes", energy)
+
+    def broken():
+        raise RuntimeError("connection lost")
+
+    energy.get_tables = broken
+    with pytest.raises(RuntimeError):
+        scope.outside(energy)
+    refusal = scope.refuse_reads("SELECT * FROM fleet", energy)
+    assert refusal.startswith("Could not check this query against this chat's data") and "connection lost" in refusal
+
+
+def test_suggestions_skip_tables_of_a_remote_source_until_described(context, monkeypatch):
+    from lumen.flowdash import home
+
+    energy = context[SOURCES_KEY]["energy"]
+    monkeypatch.setattr(home, "describes_cheaply", lambda source: False)
+    monkeypatch.setattr(energy, "get_schema", lambda *a, **k: pytest.fail("queried on the event loop"))
+    assert table_columns(energy, "fleet") is None
+    assert heuristic_questions([{"id": "energy::fleet"}], context) == []
+    monkeypatch.undo()
+    assert table_columns(energy, "fleet")["measures"] == ["capacity_mw"]
+    monkeypatch.setattr(home, "describes_cheaply", lambda source: False)
+    assert heuristic_questions([{"id": "energy::fleet"}], context)[0] == "Capacity mw over time"
+
+
+def test_changed_metadata_drops_the_remembered_columns(context):
+    from lumen.flowdash.metadata import invalidate_source
+
+    energy = context[SOURCES_KEY]["energy"]
+    table_columns(energy, "fleet")
+    invalidate_source(energy, ["fleet"])
+    assert "_home_columns" not in vars(energy)
+
+
+def test_a_source_whose_tables_cannot_be_listed_gives_no_suggestions(context, monkeypatch):
+    from lumen.flowdash import home
+
+    def broken(*args, **kwargs):
+        raise RuntimeError("no access check")
+
+    monkeypatch.setattr(home, "chip_tables", broken)
+    assert heuristic_questions([{"id": "shop"}, {"id": "energy::codes"}], context) == ["Show codes"]

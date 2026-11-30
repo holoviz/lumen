@@ -13,12 +13,12 @@ from pydantic_ai.messages import ModelResponse, TextPart
 from pydantic_ai.models.function import FunctionModel
 
 from lumen.agent import AgentSession, _graph
-from lumen.agent.authoring import add_sql
+from lumen.agent.authoring import CheckedConfig, add_sql
 from lumen.agent.data import (
     describe_table, distinct_values, list_tables, run_sql,
 )
 from lumen.flowdash import METRICS_KEY
-from lumen.flowdash.home import chip_id
+from lumen.flowdash.home import Scope, chip_id
 from lumen.flowdash.nodes import bind_source
 from lumen.flowdash.project import PROJECT_FILE, parse_project
 from lumen.sources.duckdb import DuckDBSource
@@ -112,3 +112,35 @@ async def test_a_metric_over_a_table_outside_the_scope_is_left_out(ctx, session)
     assert list(_graph.metrics(session.ops)) == ["revenue", "payroll"]
     scope(session, chip_id("data", "orders"))
     assert list(_graph.metrics(session.ops)) == ["revenue"]
+
+
+async def test_changing_a_placed_sql_nodes_query_to_read_outside_the_scope_is_refused(ctx, session):
+    await add_sql(ctx, "data", "paid", "SELECT * FROM orders WHERE status = 'paid'")
+    scope(session, chip_id("data", "orders"))
+    async def handler(args):
+        pytest.fail("the change was applied")
+
+    with pytest.raises(ModelRetry, match="Table 'salaries' is outside this chat's data"):
+        await CheckedConfig().wrap_tool_execute(
+            ctx, call=None, tool_def=SimpleNamespace(name="set_config"),
+            args={"name": "paid", "config": {"sql": "SELECT * FROM salaries"}}, handler=handler,
+        )
+
+
+async def test_a_chip_that_no_longer_resolves_allows_nothing(ctx, session):
+    scope(session, chip_id("gone", "orders"))
+    with pytest.raises(ModelRetry, match="The sources are: none"):
+        await list_tables(ctx)
+    with pytest.raises(ModelRetry, match="The sources are: none"):
+        await run_sql(ctx, "SELECT * FROM orders")
+
+
+async def test_a_query_is_refused_when_the_scope_cannot_be_checked(ctx, session, monkeypatch):
+    scope(session, chip_id("data", "orders"))
+    def broken(self, source):
+        raise RuntimeError("connection lost")
+
+    monkeypatch.setattr(Scope, "outside", broken)
+    assert "Could not check this query against this chat's data" in await run_sql(ctx, "SELECT * FROM orders")
+    with pytest.raises(ModelRetry, match="Could not check this query"):
+        await add_sql(ctx, "data", "all", "SELECT * FROM orders")

@@ -586,9 +586,8 @@ def _scoped_tables(ops, source: Source, scope=None) -> list[str]:
     return tables if scope is None else scope.filter(source, tables)
 
 
-def _out_of_scope(deps: FlowDashDeps, source: Source, table: str) -> str | None:
-    """The refusal for ``table`` of ``source`` when it is outside the chat's data, else None."""
-    scope = scope_of(deps.ops)
+def _out_of_scope(scope, source: Source, table: str) -> str | None:
+    """The refusal for ``table`` of ``source`` when it is outside the chat's data, ``scope``, else None."""
     if scope is None or scope.allows_table(source, table):
         return None
     return scope.refusal(f"Table {table!r}")
@@ -660,9 +659,10 @@ async def describe_table(
         return access_denied_tables([table], name)
     if (refusal := _turned_off(ctx.deps, src, table, name)) is not None:
         return refusal
-    if (refusal := _out_of_scope(ctx.deps, src, table)) is not None:
+    scope = scope_of(ctx.deps.ops)
+    if (refusal := _out_of_scope(scope, src, table)) is not None:
         return refusal
-    tables = _scoped_tables(ctx.deps.ops, src, scope_of(ctx.deps.ops))
+    tables = _scoped_tables(ctx.deps.ops, src, scope)
     meta = await metaset(src, tables)
     slug = f"{src.name}{SOURCE_TABLE_SEPARATOR}{table.strip()}"
     if slug not in meta.catalog:
@@ -690,11 +690,12 @@ async def distinct_values(
         return access_denied_tables([table], name)
     if (refusal := _turned_off(ctx.deps, src, table, name)) is not None:
         return refusal
-    if (refusal := _out_of_scope(ctx.deps, src, table)) is not None:
+    scope = scope_of(ctx.deps.ops)
+    if (refusal := _out_of_scope(scope, src, table)) is not None:
         return refusal
     return await execute_distinct_values(
         table, column, like, sources=_sources(src),
-        metaset=await metaset(src, _scoped_tables(ctx.deps.ops, src, scope_of(ctx.deps.ops))),
+        metaset=await metaset(src, _scoped_tables(ctx.deps.ops, src, scope)),
         timeout=QUERY_TIMEOUT,
     )
 
@@ -717,8 +718,8 @@ async def run_sql(ctx: RunContext[FlowDashDeps], sql: str, source: str | None = 
             return denied
         if read := hidden_reads(cleaned, src, hidden_tables(src, context)):
             return turned_off(read)
-        if (scope := scope_of(ctx.deps.ops)) is not None and (read := hidden_reads(cleaned, src, scope.outside(src))):
-            return scope.refusal(f"Table{'s' * (len(read) > 1)} {', '.join(map(repr, read))}", len(read) > 1)
+        if (scope := scope_of(ctx.deps.ops)) is not None and (refusal := scope.refuse_reads(cleaned, src)):
+            return refusal
         if problems := name_problems(cleaned, src, looked_at(ctx, src)):
             return problems
         root, statement = expand(cleaned, src)

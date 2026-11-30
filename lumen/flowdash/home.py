@@ -156,13 +156,34 @@ class Scope:
         return [table for table in tables if self.allows_table(source, table)]
 
     def outside(self, source: Source) -> frozenset[str]:
-        """The tables of ``source`` that are out of scope, for refusing queries that read them."""
+        """
+        The tables of ``source`` that are out of scope, for refusing queries
+        that read them. Raises what ``source.get_tables()`` raises.
+
+        Scope is enforced as a blocklist of the tables the source lists, so
+        a query reading something it does not list (a DuckDB table function,
+        a table in another schema) is not refused here. That is enough
+        because a scope only narrows what the session may access: the
+        access checks (``sql_access_denied``) still run on every query.
+        """
         root = self._root(source)
+        return frozenset(table for table in root.get_tables() if not self.allows_table(root, table))
+
+    def refuse_reads(self, sql: str, source: Source) -> str | None:
+        """
+        The refusal for ``sql`` run on ``source`` when it reads tables outside
+        the chat's data, else None. When the source's tables cannot be listed
+        the query is refused, since it cannot be checked.
+        """
+        from .catalog import hidden_reads
+
         try:
-            names = list(root.get_tables())
-        except Exception:
-            return frozenset()
-        return frozenset(table for table in names if not self.allows_table(root, table))
+            outside = self.outside(source)
+        except Exception as exc:
+            return f"Could not check this query against this chat's data ({self.describe()}): {exc}"
+        if not (read := hidden_reads(sql, source, outside)):
+            return None
+        return self.refusal(f"Table{'s' * (len(read) > 1)} {', '.join(map(repr, read))}", len(read) > 1)
 
     def describe(self) -> str:
         """The chat's data, as told to the model."""
@@ -215,15 +236,36 @@ def _is_category(name: str, column: Mapping[str, t.Any]) -> bool:
     )
 
 
-def table_columns(source: Source, table: str) -> dict[str, t.Any]:
+def forget_columns(source: Source) -> None:
+    """Drop what ``suggest_questions`` remembered of ``source``'s tables, e.g. once they changed."""
+    vars(source).pop(_COLUMNS, None)
+
+
+def describes_cheaply(source: Source) -> bool:
+    """
+    Whether reading a sample of ``source``'s tables is quick enough to do on
+    the server's event loop: a DuckDB, file or in-memory source, or a result
+    of one, but not a remote warehouse.
+    """
+    from ..sources.base import FileSource, InMemorySource
+    from ..sources.duckdb import DuckDBSource
+    from .results import is_derived, root_of
+
+    root = root_of(source) if is_derived(source) else source
+    return isinstance(root, (DuckDBSource, FileSource, InMemorySource))
+
+
+def table_columns(source: Source, table: str) -> dict[str, t.Any] | None:
     """
     What the suggestions need of ``table``: its time, measure and category
     columns and its row count, from a sample of its rows, remembered on the
-    source.
+    source. None when the source cannot describe it cheaply and has not yet.
     """
     cache = vars(source).setdefault(_COLUMNS, {})
     if table in cache:
         return cache[table]
+    if not describes_cheaply(source):
+        return None
     schema = dict(source.get_schema(table, limit=SAMPLE_ROWS))
     rows = schema.pop("__len__", None)
     found = {
@@ -266,7 +308,11 @@ def _picked_tables(
             source = lookup_source(ref, context)
             if source is None:
                 continue
-            tables = [table] if table else chip_tables(source, context, identity)
+            try:
+                tables = [table] if table else chip_tables(source, context, identity)
+            except Exception as exc:
+                logger.warning("Could not list the tables of %r for suggested questions: %s", ref, exc)
+                continue
             picked.extend((source, name) for name in tables)
         return picked
     for value in data_chips(context, identity):
@@ -292,7 +338,8 @@ def heuristic_questions(
     per_table = []
     for source, table in picked:
         try:
-            per_table.append(table_questions(table, table_columns(source, table), named))
+            if (columns := table_columns(source, table)) is not None:
+                per_table.append(table_questions(table, columns, named))
         except Exception as exc:
             logger.warning("Could not read the columns of %r for suggested questions: %s", table, exc)
     # One question from each table before a second from any, so each picked table is asked about.
@@ -316,7 +363,9 @@ def attach_home(app: t.Any, add_data: t.Any = None) -> None:
         updates["data_chips"] = lambda identity: data_chips(context, identity)
     if app.suggest_questions is None:
         # Synchronous: panel-flowdash 0.1.0rc15's Ask home does not show what an async hook returns once
-        # the page is up. The columns read are remembered on the source, so only a table's first call queries.
+        # the page is up (panel-extensions/panel-flowdash#355), so it runs on the event loop and only
+        # describes tables of local sources; see ``table_columns``. Once async hooks work, describe any
+        # table off the loop. The columns read are remembered on the source, so only a table's first call queries.
         updates["suggest_questions"] = lambda chips: heuristic_questions(chips, context, session_identity(context))
     if add_data is not None and app.add_data is None:
         updates["add_data"] = add_data

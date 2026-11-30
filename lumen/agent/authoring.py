@@ -136,8 +136,8 @@ async def _test_run(
                 raise ModelRetry(denied)
             if read := hidden_reads(sql, src, hidden_tables(src, context)):
                 raise ModelRetry(turned_off(read))
-        if scope is not None and (read := hidden_reads(sql, src, scope.outside(src))):
-            raise ModelRetry(scope.refusal(f"Table{'s' * (len(read) > 1)} {', '.join(map(repr, read))}", len(read) > 1))
+        if scope is not None and (refusal := scope.refuse_reads(sql, src)):
+            raise ModelRetry(refusal)
         if problems := name_problems(sql, src, seen):
             raise ModelRetry(problems)
         root, statement = expand(sql, src)
