@@ -19,8 +19,10 @@ from ..flowdash import (
     host_analyses, host_metrics,
 )
 from ..flowdash.access import can_access_analysis, can_access_metric
-from ..flowdash.data import hidden_reads_of
+from ..flowdash.data import hidden_reads_of, metric_tables
+from ..flowdash.home import scope_of
 from ..flowdash.metrics import table_sql
+from ..flowdash.nodes import lookup_source
 from ..pipeline import Pipeline
 from ..transforms.sql import MetricAggregate
 
@@ -53,14 +55,31 @@ def metrics(ops: DashboardOps) -> dict[str, Any]:
             logger.warning("Could not read the app's metric %r (%s).", name, type(exc).__name__)
     # A metric the session cannot access or computed from a table turned off for the assistant is left
     # out, and so is one whose check fails: these are access checks, so they fail closed.
+    # In a chat scoped to some data, so is one computed from a table outside it.
+    scope = scope_of(ops)
     allowed: dict[str, Any] = {}
     for name, metric in snapshot.items():
         try:
-            if can_access_metric(metric, ops.editor.context) and not hidden_reads_of(metric, ops.editor.context):
+            if (
+                can_access_metric(metric, ops.editor.context) and not hidden_reads_of(metric, ops.editor.context)
+                and (scope is None or _in_scope(metric, scope, ops.editor.context))
+            ):
                 allowed[name] = metric
         except Exception as exc:
             logger.warning("Could not check access to the app's metric %r (%s).", name, type(exc).__name__)
     return allowed
+
+
+def _in_scope(metric: Any, scope: Any, context: Any) -> bool:
+    """Whether every table ``metric`` is computed from is in ``scope``; one whose tables are not known is not."""
+    tables = metric_tables(metric, context)
+    if not tables:
+        return False
+    for ref, table in tables:
+        source = lookup_source(ref, context)
+        if source is None or not scope.allows_table(source, table):
+            return False
+    return True
 
 
 def analyses(ops: DashboardOps) -> dict[str, Any]:
