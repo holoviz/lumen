@@ -18,6 +18,7 @@ from bokeh.command.util import die
 from bokeh.settings import settings
 from panel.command import Serve, transform_cmds
 from panel.io.application import Application
+from tornado.process import task_id
 
 try:
     from ..ai.config import THIS_DIR
@@ -53,6 +54,9 @@ _LUMEN_AI_OPTIONS = (
 
 class LumenAIServe(Serve):
     """Extended Serve command that handles both Panel/Bokeh and Lumen AI arguments"""
+
+    _admin_link_prefix: str | None = None
+    _ssl = False
 
     def __init__(self, parser: argparse.ArgumentParser) -> None:
         super().__init__(parser=parser)
@@ -372,8 +376,12 @@ class LumenAIServe(Serve):
             routes, title=project_title(project or Path.cwd() / PROJECT_FILE) or "Lumen", location=True,
         )
         if not _flowdash_admins(project):
+            from panel_flowdash.admin.access import admin_token
+
             # Printed from customize_server, once the server is bound to its port; the app
-            # would print only the path on the first visit.
+            # would print only the path on the first visit. The token is made here, before
+            # Bokeh forks --num-procs workers, so that every worker accepts the same link.
+            admin_token()
             self._admin_link_prefix = "/" + args.prefix.strip("/") if getattr(args, "prefix", None) else ""
         # The base command would read the data files as apps; the routes above serve them.
         bokeh.command.subcommands.serve.build_single_handler_applications = (
@@ -407,12 +415,14 @@ class LumenAIServe(Serve):
 
     def customize_server(self, server):
         server = super().customize_server(server)
-        prefix = getattr(self, "_admin_link_prefix", None)
-        if prefix is not None:
+        # With --num-procs every forked worker gets here; the first one prints the link.
+        if self._admin_link_prefix is not None and not task_id():
             from panel_flowdash.admin.access import show_admin_link
             from panel_flowdash.command.serve import server_base_url
 
-            show_admin_link(server_base_url(server.address, server.port, ssl=getattr(self, "_ssl", False), prefix=prefix))
+            show_admin_link(
+                server_base_url(server.address, server.port, ssl=self._ssl, prefix=self._admin_link_prefix)
+            )
         return server
 
 

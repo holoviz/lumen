@@ -513,14 +513,18 @@ def admin_link_shown():
     reset_admin_token()
 
 
-def invoke_serve(*argv, ssl_certfile=None):
+def invoke_serve(*argv):
     """Runs ``lumen serve`` up to the server, then hands it one bound to ``--address``/``--port``."""
+    from bokeh.settings import settings as bokeh_settings
+
     command = LumenAIServe(argparse.ArgumentParser())
     args = parse(*argv)
     with patch.object(Serve, "invoke", return_value=True):
         command.invoke(args)
+    # Bokeh's invoke resolves --ssl-certfile this way before calling customize_kwargs.
+    server_kwargs = {"ssl_certfile": bokeh_settings.ssl_certfile(args.ssl_certfile)}
     with patch.object(Serve, "customize_kwargs", lambda self, args, kwargs: {**kwargs, "extra_patterns": []}):
-        command.customize_kwargs(args, {"ssl_certfile": ssl_certfile})
+        command.customize_kwargs(args, server_kwargs)
     command.customize_server(SimpleNamespace(address=args.address, port=args.port))
     return command
 
@@ -539,7 +543,7 @@ def test_flowdash_prints_the_given_address(csv, capsys, admin_link_shown):
 
 
 def test_flowdash_brackets_an_ipv6_address_and_links_https_with_a_certificate(csv, capsys, admin_link_shown):
-    invoke_serve(str(csv), "--flowdash", "--address", "::1", "--port", "8443", ssl_certfile="cert.pem")
+    invoke_serve(str(csv), "--flowdash", "--address", "::1", "--port", "8443", "--ssl-certfile", "cert.pem")
 
     assert "    https://[::1]:8443/admin#token=" in capsys.readouterr().out
 
@@ -557,6 +561,26 @@ def test_flowdash_prints_the_port_a_real_server_bound(csv, capsys, admin_link_sh
         assert f"    http://127.0.0.1:{server.port}/admin#token=" in capsys.readouterr().out
     finally:
         server.stop()
+
+
+def test_flowdash_makes_the_admin_token_before_bokeh_forks_workers(csv, admin_link_shown):
+    from panel_flowdash.admin import access
+
+    command = LumenAIServe(argparse.ArgumentParser())
+    with patch.object(Serve, "invoke", return_value=True):
+        command.invoke(parse(str(csv), "--flowdash", "--num-procs", "2"))
+
+    assert access._TOKEN is not None
+
+
+def test_flowdash_prints_the_admin_link_from_the_first_worker_only(csv, capsys, admin_link_shown):
+    with patch("lumen.command.ai.task_id", return_value=1):
+        invoke_serve(str(csv), "--flowdash", "--port", "5123", "--num-procs", "2")
+    assert "admin#token=" not in capsys.readouterr().out
+
+    with patch("lumen.command.ai.task_id", return_value=0):
+        invoke_serve(str(csv), "--flowdash", "--port", "5123", "--num-procs", "2")
+    assert "    http://localhost:5123/admin#token=" in capsys.readouterr().out
 
 
 def test_flowdash_with_an_admin_prints_no_admin_link(csv, capsys, admin_link_shown):

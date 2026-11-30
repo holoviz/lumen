@@ -21,6 +21,8 @@ def _grain_names(metric: Any) -> list[str]:
     The grains ``metric`` can be queried at, by name: its
     ``queryable_time_granularities`` (dbt-sl-sdk 0.11 and later), else the
     ``queryable_granularities`` enums of older releases, whose use now warns.
+    ``lumen.flowdash.dbt_metrics._queryable_grains`` does the same; it is
+    repeated here so that ``lumen.ai`` does not import ``lumen.flowdash``.
     """
     if hasattr(metric, "queryable_time_granularities"):
         return [str(g) for g in metric.queryable_time_granularities]
