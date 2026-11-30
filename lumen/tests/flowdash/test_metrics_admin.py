@@ -64,10 +64,10 @@ class Admin:
         self.store = store
         self.notified = []
 
-    def _still_admin(self):
+    def still_admin(self):
         return self.admin
 
-    def _notify(self, severity, message, duration=3000):
+    def notify(self, severity, message, duration=3000):
         self.notified.append((severity, message))
 
 
@@ -228,7 +228,7 @@ def test_build_routes_gives_the_admin_view_the_project_it_reads(tmp_path, monkey
     (tmp_path / "turbines.csv").write_text("p_name,t_state,p_year,p_cap,t_cap\nAlta,CA,2010,6.0,3000\n")
     (tmp_path / PROJECT_FILE).write_text(YAML)
     app = build_routes(["turbines.csv"], db_path=tmp_path / "dash.db", project=tmp_path / PROJECT_FILE)["/"]()
-    project = app._settings_project()
+    project = app.settings_project()
     assert project.path == str(tmp_path / PROJECT_FILE)
     assert save_metric(project, "capacity", CAPACITY, app=Admin()) == []
     assert list(app._editor.context[METRICS_KEY]) == ["fleet", "capacity"]
@@ -238,7 +238,7 @@ def test_without_a_project_file_the_admin_view_writes_one_in_the_working_directo
     monkeypatch.chdir(tmp_path)
     (tmp_path / "turbines.csv").write_text("p_name,t_state,p_year,p_cap,t_cap\nAlta,CA,2010,6.0,3000\n")
     app = build_routes(["turbines.csv"], db_path=tmp_path / "dash.db")["/"]()
-    project = app._settings_project()
+    project = app.settings_project()
     assert project.path == str(tmp_path / PROJECT_FILE)
     assert save_metric(project, "capacity", CAPACITY, app=Admin()) == []
     assert list(load_project(tmp_path / PROJECT_FILE).raw("metrics")) == ["capacity"]
@@ -325,7 +325,7 @@ def test_only_a_lumen_app_shows_the_metrics_admin_and_key_numbers(tmp_path, monk
         lumen_app = routes["/"]()
         # With sidebar sections the metrics are in the Data section rather than the admin view.
         assert ("metrics" in [s.name for s in admin_sections()]) == (data_section() is None)
-        steps = wizard_steps(lumen_app._settings_project(), lumen_app)
+        steps = wizard_steps(lumen_app.settings_project(), lumen_app)
         assert isinstance(steps[1], KeyNumbersStep)
         assert not any(isinstance(step, DataStep) for step in steps)
     plain = tmp_path / "plain"
@@ -334,7 +334,7 @@ def test_only_a_lumen_app_shows_the_metrics_admin_and_key_numbers(tmp_path, monk
         plain_app = FlowDashApp(registry={}, project_dir=plain, store=MemoryDashboardStore(),
                                 notifications=False, include_builtin_components=False)
         assert "metrics" not in [s.name for s in admin_sections()]
-        steps = wizard_steps(plain_app._settings_project(), plain_app)
+        steps = wizard_steps(plain_app.settings_project(), plain_app)
         assert isinstance(steps[1], DataStep)
         assert not any(isinstance(step, KeyNumbersStep) for step in steps)
 

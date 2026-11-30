@@ -33,12 +33,12 @@ PASSWORD = "hunter2-very-secret"
 
 
 class Admin:
-    _identity = Identity("ana")
+    identity = Identity("ana")
 
     def __init__(self, admin=True):
         self.admin = admin
 
-    def _still_admin(self):
+    def still_admin(self):
         return self.admin
 
 

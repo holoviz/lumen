@@ -48,12 +48,12 @@ def visible_dashboards(app: t.Any) -> list[t.Any]:
     if store is None:
         return []
     try:
-        if getattr(app, "is_admin", getattr(app, "_is_admin", False)):
+        if getattr(app, "is_admin", False):
             return list(store._all_dashboards())
-        identity = getattr(app, "_identity", None)
+        identity = getattr(app, "identity", None)
         if identity is None:
             return []
-        default_allow = app._default_allow() if hasattr(app, "_default_allow") else True
+        default_allow = getattr(app, "default_allow", True)
         return list(store.list_accessible(identity, default_allow=default_allow))
     except Exception as exc:
         logger.warning("Could not read the dashboards that use the app's data: %s", error_text(exc))

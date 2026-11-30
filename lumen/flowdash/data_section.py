@@ -27,7 +27,7 @@ import panel as pn
 import panel_material_ui as pmui
 
 from panel.viewable import Viewer
-from panel_flowdash.admin.kit import caption, cell, esc
+from panel_flowdash.admin.kit import cell, esc
 
 logger = logging.getLogger(__name__)
 
@@ -420,7 +420,7 @@ class DataPage(Viewer):
         if self.admin:
             try:
                 section = raw_section(self.project)
-            except (ProjectError, OSError):
+            except ProjectError:
                 section = None
         cards = []
         for summary in self.sources:
@@ -518,7 +518,7 @@ class DataPage(Viewer):
             return False
         try:
             section: dict[str, t.Any] | None = raw_section(self.project)
-        except (ProjectError, OSError):
+        except ProjectError:
             section = None
         effective = effective_source_access(ref, self.context, section=section)
 
@@ -530,8 +530,8 @@ class DataPage(Viewer):
                 self.catalog.refresh()
                 if self.catalog.selected is not None and self.catalog.selected[0] == ref:
                     self.catalog._render_head()
-                if hasattr(self.app, "_notify"):
-                    self.app._notify("success", f"Saved access rules for {ref}.")
+                if hasattr(self.app, "notify"):
+                    self.app.notify("success", f"Saved access rules for {ref}.")
             return problems
 
         open_access_dialog(self._access_dialog, f"Access rules: {ref}", effective, on_save, app=self.app, project=self.project)
@@ -567,8 +567,8 @@ class DataPage(Viewer):
         if problems:
             self.catalog._show_problems(problems)
             return
-        if hasattr(self.app, "_notify"):
-            self.app._notify("success", f"Removed the source {ref}.")
+        if hasattr(self.app, "notify"):
+            self.app.notify("success", f"Removed the source {ref}.")
         self._changed(f"/{ROUTE}")
 
     def _on_table(self, selected: tuple[str, str] | None):
@@ -657,27 +657,5 @@ def data_view(ctx: t.Any, path: str) -> DataPage:
     location = pn.state.location
     search = (location.search or "") if location is not None else ""
     return DataPage(
-        ctx.app, ctx.app._settings_project(), path, search, admin=ctx.is_admin, navigate=ctx.navigate,
+        ctx.app, ctx.app.settings_project(), path, search, admin=ctx.is_admin, navigate=ctx.navigate,
     )
-
-
-def redirect_moved_admin_pages(app: t.Any) -> None:
-    """
-    Have ``app``, a session's ``FlowDashApp``, open the Data page of an
-    admin view section that moved there, e.g. ``/admin/catalog`` from a
-    bookmark, instead of the admin view's first section.
-    """
-    show_admin = getattr(app, "_admin_view", None)
-    if show_admin is None:
-        return
-
-    def admin_view(pathname: str) -> t.Any:
-        target = MOVED.get(pathname.strip("/").split("/", 1)[-1]) if pathname.strip("/").count("/") == 1 else None
-        if target is None:
-            return show_admin(pathname)
-        doc = pn.state.curdoc
-        if doc is not None and doc.session_context is not None:
-            doc.add_next_tick_callback(lambda: app._navigate_url(target))
-        return caption(f"This moved to Data. Opening {target}…", margin=(24, 32))
-
-    app._admin_view = admin_view

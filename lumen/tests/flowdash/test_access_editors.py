@@ -112,7 +112,7 @@ class FakeSession:
         self.project = project
         self.is_admin = self.admin = admin
         self.store = MemoryDashboardStore()
-        self._identity = (
+        self.identity = (
             Identity(user=user, oauth_user=oauth_user, system_user=system_user, groups=frozenset(groups))
             if identity is ...
             else identity
@@ -122,16 +122,14 @@ class FakeSession:
     def still_admin(self) -> bool:
         return self.admin
 
-    def _still_admin(self) -> bool:
-        return self.admin
-
     def _authorize_admin(self, *, fresh: bool = False) -> bool:
         return self.admin
 
-    def _settings_project(self):
+    def settings_project(self):
         return self.project
 
-    def _default_allow(self):
+    @property
+    def default_allow(self):
         return False
 
     def _known_users(self):
@@ -140,7 +138,7 @@ class FakeSession:
     def _known_groups(self):
         return ["admins", "finance", "hr"]
 
-    def _notify(self, severity, message, duration=3000):
+    def notify(self, severity, message, duration=3000):
         self.notified.append((severity, message))
 
 

@@ -33,7 +33,6 @@ import threading
 
 from collections.abc import Collection, Mapping
 from dataclasses import dataclass, field
-from pathlib import Path
 from typing import Any
 
 import sqlglot
@@ -236,17 +235,10 @@ class ProjectCatalog:
 
 def raw_section(project: Project) -> dict[str, Any]:
     """The ``catalog:`` section as plain YAML data, as the project file has it now."""
-    from panel_flowdash.project import _FILE_LOCK, _parse
+    from panel_flowdash.project import current_raw_section
 
-    path = Path(project.path).resolve() if project.path else None
-    if path is not None and path.is_file():
-        with _FILE_LOCK:
-            text = path.read_text(encoding="utf-8")
-        data, _ = _parse(text, project.path)
-    else:
-        data = project.data
-    value = data.get(SECTION)
-    return copy.deepcopy(value) if isinstance(value, dict) else {}
+    value = current_raw_section(project, SECTION)
+    return value if isinstance(value, dict) else {}
 
 
 def _root(source: Source) -> Source:
@@ -747,14 +739,14 @@ def set_assistant(
     writing the project file's ``catalog:`` section and keeping the rest of
     it as the file has it now. Turning it on also clears the setting under
     an alias of the source, e.g. one written by hand. Only an admin
-    (``app._still_admin()``) may. Returns the problems that stopped it.
+    (``app.still_admin()``) may. Returns the problems that stopped it.
     """
-    from panel_flowdash.project import _FILE_LOCK
+    from panel_flowdash.project import FILE_LOCK
     from panel_flowdash.value_text import error_text
 
     from .nodes import lookup_source
 
-    with _FILE_LOCK:
+    with FILE_LOCK:
         if not is_admin(app):
             return [Problem(NOT_ADMIN)]
         try:
@@ -787,7 +779,7 @@ def set_assistant(
             return list(exc.problems)
         except OSError as exc:
             return [Problem(f"Could not write the project file: {error_text(exc)}")]
-    who = getattr(getattr(app, "_identity", None), "user", None) or "someone"
+    who = getattr(getattr(app, "identity", None), "user", None) or "someone"
     logger.info("Admin: %s turned %s table %r of %r for the assistant.", who, "on" if on else "off", table, ref)
     return []
 
@@ -804,10 +796,10 @@ def set_source_access(
     ``catalog:`` section. Re-checks live admin rights and refuses any rule that
     would lock out the saving admin. Returns the problems that stopped it.
     """
-    from panel_flowdash.project import _FILE_LOCK
+    from panel_flowdash.project import FILE_LOCK
     from panel_flowdash.value_text import error_text
 
-    with _FILE_LOCK:
+    with FILE_LOCK:
         if not is_admin(app):
             return [Problem(NOT_ADMIN_ACCESS)]
         perm, problems = normalize_access(access, section=SECTION, keys=(ref, "access"))
@@ -838,7 +830,7 @@ def set_source_access(
             return list(exc.problems)
         except OSError as exc:
             return [Problem(f"Could not write the project file: {error_text(exc)}")]
-    who = getattr(getattr(app, "_identity", None), "user", None) or "someone"
+    who = getattr(getattr(app, "identity", None), "user", None) or "someone"
     logger.info("Admin: %s updated access rules for source %r.", who, ref)
     return []
 
@@ -868,10 +860,10 @@ def set_table_access(
     refuses any rule that would lock out the saving admin. Returns the
     problems that stopped it.
     """
-    from panel_flowdash.project import _FILE_LOCK
+    from panel_flowdash.project import FILE_LOCK
     from panel_flowdash.value_text import error_text
 
-    with _FILE_LOCK:
+    with FILE_LOCK:
         if not is_admin(app):
             return [Problem(NOT_ADMIN_ACCESS)]
         perm, problems = normalize_access(access, section=SECTION, keys=(ref, "tables", table, "access"))
@@ -914,7 +906,7 @@ def set_table_access(
             return list(exc.problems)
         except OSError as exc:
             return [Problem(f"Could not write the project file: {error_text(exc)}")]
-    who = getattr(getattr(app, "_identity", None), "user", None) or "someone"
+    who = getattr(getattr(app, "identity", None), "user", None) or "someone"
     logger.info("Admin: %s updated access rules for table %r of %r.", who, table, ref)
     return []
 

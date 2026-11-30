@@ -43,26 +43,29 @@ class App:
     """The parts of a FlowDash app's session an upload uses."""
 
     def __init__(self, user="ana", groups=(), admin=False, editor=None):
-        self._identity = Identity(user=user, groups=frozenset(groups))
+        self.identity = Identity(user=user, groups=frozenset(groups))
         self.admin = admin
-        self._editor = editor
+        self.editor = editor
         self.notified = []
 
-    def _still_admin(self):
+    def still_admin(self):
         return self.admin
 
-    def _notify(self, severity, message, duration=3000):
+    # FlowDash's own admin forms ask the app this.
+    _still_admin = still_admin
+
+    def notify(self, severity, message, duration=3000):
         self.notified.append((severity, message))
 
 
 class AnonApp:
-    """A session with no real identity, e.g. ``app._identity`` never resolved: what every such session shares."""
+    """A session with no real identity, e.g. ``app.identity`` never resolved: what every such session shares."""
 
     def __init__(self, admin=False):
-        self._identity = None
+        self.identity = None
         self.admin = admin
 
-    def _still_admin(self):
+    def still_admin(self):
         return self.admin
 
 
@@ -259,11 +262,11 @@ def test_every_session_gets_an_upload_and_loses_a_deleted_one(uploads):
         for app in sessions:
             pool.submit(uploads.attach, app).result()
     uploads.add(CSV, "sales.csv", app=sessions[0])
-    assert all("sales" in app._editor.context[SOURCES_KEY] for app in sessions)
+    assert all("sales" in app.editor.context[SOURCES_KEY] for app in sessions)
     assert "Only admins" in uploads.delete("sales", app=App(user="cy"))[0].message
     # sessions[0] uploaded it (as "ana", App's default user), so it, not just an admin, may delete it.
     assert uploads.delete("sales", app=sessions[0]) == []
-    assert all("sales" not in app._editor.context[SOURCES_KEY] for app in sessions)
+    assert all("sales" not in app.editor.context[SOURCES_KEY] for app in sessions)
     assert uploads.uploads() == []
 
 
@@ -375,10 +378,10 @@ def test_a_traversal_attempt_in_an_uploaded_filename_is_kept_to_its_own_folder(t
 def test_the_add_data_button_shows_on_dashboards_for_someone_who_may_upload(project, uploads):
     app = App(editor=FlowDash(components=COMPONENTS, context={SOURCES_KEY: {}}))
     button = uploads.attach(app)
-    assert button._layout in app._editor.toolbar_extra and button._layout.visible
-    app._editor.editable = False
+    assert button._layout in app.editor.toolbar_extra and button._layout.visible
+    app.editor.editable = False
     assert button._layout.visible and "1023.95px" in button.button.stylesheets[0]
-    app._editor.editable = True
+    app.editor.editable = True
     assert button._layout.visible and "1599.95px" in button.button.stylesheets[0]
     project.set("uploads", {})
     button.sync()
@@ -419,7 +422,7 @@ def test_a_custom_handler_goes_through_the_whole_path(tmp_path, monkeypatch):
     assert context[SOURCES_KEY]["settings"].get("settings")["value"].tolist() == ["blue", "large"]
     assert "settings" in routes["/"]()._editor.context[SOURCES_KEY]
 
-    project = app._settings_project()
+    project = app.settings_project()
     with using_app(App(admin=True)):
         rows = {(r["ref"], r["table"]): r for r in CatalogSettings(project).rows()}
     assert rows[("settings", "settings")]["upload"].uploaded_by == "ana"

@@ -21,7 +21,7 @@ from lumen.flowdash.app import build_routes
 from lumen.flowdash.catalog import TableInfo, raw_section
 from lumen.flowdash.contracts import METRIC_ID
 from lumen.flowdash.data_section import (
-    SECTION_ID, DataPage, data_section, data_view, redirect_moved_admin_pages,
+    SECTION_ID, DataPage, data_section, data_view,
 )
 from lumen.flowdash.metrics import ProjectMetrics
 from lumen.flowdash.project import PROJECT_FILE, load_project
@@ -60,19 +60,20 @@ class Session:
         self.project = project
         self.is_admin = self.admin = admin
         self.store = store or MemoryDashboardStore()
-        self._identity = Identity(user)
+        self.identity = Identity(user)
         self.notified = []
 
-    def _still_admin(self):
+    def still_admin(self):
         return self.admin
 
-    def _settings_project(self):
+    def settings_project(self):
         return self.project
 
-    def _default_allow(self):
+    @property
+    def default_allow(self):
         return False
 
-    def _notify(self, severity, message, duration=3000):
+    def notify(self, severity, message, duration=3000):
         self.notified.append((severity, message))
 
 
@@ -165,19 +166,12 @@ def test_the_admin_view_keeps_them_where_the_data_section_is_not_shown(tmp_path,
 
 
 def test_the_admin_views_old_routes_lead_to_data():
-    shown = []
+    from lumen.flowdash.app import _with_moved_admin_sections
 
-    class App:
-        def _admin_view(self, pathname):
-            shown.append(pathname)
-            return "admin"
-
-    app = App()
-    redirect_moved_admin_pages(app)
-    assert app._admin_view("/admin/general") == "admin"
-    assert "moved to Data" in app._admin_view("/admin/catalog").object
-    assert "/data/metrics" in app._admin_view("/admin/metrics").object
-    assert shown == ["/admin/general"]
+    params = {"admin_section_redirects": {"metrics": "/elsewhere"}}
+    _with_moved_admin_sections(params)
+    redirects = params["admin_section_redirects"]
+    assert redirects["catalog"] == "/data" and redirects["metrics"] == "/elsewhere"
 
 
 @needs_sidebar

@@ -105,7 +105,7 @@ def _is_admin(app: t.Any) -> bool:
 
 
 def _identity_name(app: t.Any) -> str:
-    return getattr(getattr(app, "_identity", None), "user", None) or "someone"
+    return getattr(getattr(app, "identity", None), "user", None) or "someone"
 
 
 def _unlink_disk_cache(source: Source, *, schema: bool = False, metadata: bool = False) -> None:
@@ -472,7 +472,7 @@ def configured_model(app: t.Any) -> EnrichmentModel | None:
     person, monthly limits and fallbacks, model settings), or None when the
     app has no assistant or this person may not use it.
     """
-    session = getattr(app, "_agent_session", None) if app is not None else None
+    session = getattr(app, "agent_session", None) if app is not None else None
     runner = getattr(session, "runner", None)
     if runner is None:
         return None
@@ -605,7 +605,7 @@ async def enrich_table(
     if check_admin and not _is_admin(app):
         raise PermissionError(NOT_ADMIN_ENRICH)
     if model is None:
-        if app is not None and hasattr(app, "_assistant_still_allowed") and not app._assistant_still_allowed():
+        if app is not None and hasattr(app, "assistant_allowed") and not app.assistant_allowed():
             raise PermissionError(NO_ASSISTANT)
         model = configured_model(app)
     if model is None:

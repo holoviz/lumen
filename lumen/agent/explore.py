@@ -95,7 +95,7 @@ class OwnNodesOnly(AbstractCapability[FlowDashDeps]):
 def _node(ops, name) -> tuple[str, Any] | None:
     """The instance id and live component (None for a function component) of node ``name``, or None if there is none."""
     try:
-        instance = ops._instance(name) if isinstance(name, str) else None
+        instance = ops.instance_id(name) if isinstance(name, str) else None
     except OperationError:
         return None
-    return None if instance is None else (instance, ops.editor._component_instances.get(instance))
+    return None if instance is None else (instance, ops.editor.node_component(instance))

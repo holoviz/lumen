@@ -655,9 +655,9 @@ class _Admin:
 
     def __init__(self, ctx: Any):
         self._ctx = ctx
-        self._identity = None
+        self.identity = None
 
-    def _still_admin(self) -> bool:
+    def still_admin(self) -> bool:
         return self._ctx.is_admin()
 
 

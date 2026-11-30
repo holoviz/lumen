@@ -405,7 +405,7 @@ class CatalogSettings(Viewer):
         """The ``catalog:`` section as the file has it now."""
         try:
             return raw_section(self.project)
-        except (ProjectError, OSError) as exc:
+        except ProjectError as exc:
             problems = exc.problems if isinstance(exc, ProjectError) else [Problem(error_text(exc))]
             self._show_problems(problems)
             return {}
@@ -509,9 +509,9 @@ class CatalogSettings(Viewer):
                 self._show_problems([Problem(f"Could not refresh {ref}: {error}")])
             else:
                 self._listing_errors.pop(ref, None)
-                if self._app is not None and hasattr(self._app, "_notify"):
+                if self._app is not None and hasattr(self._app, "notify"):
                     n = len(infos)
-                    self._app._notify("success", f"Refreshed metadata for {ref} ({n} table{'' if n == 1 else 's'}).")
+                    self._app.notify("success", f"Refreshed metadata for {ref} ({n} table{'' if n == 1 else 's'}).")
             self.refresh()
             if self.selected is not None and self.selected[0] == ref:
                 self.open_table(*self.selected)
@@ -554,8 +554,8 @@ class CatalogSettings(Viewer):
                 self._render_detail()
             if detail.error and not detail.columns:
                 self._show_problems([Problem(f"Could not refresh {table}: {detail.error}")])
-            elif self._app is not None and hasattr(self._app, "_notify"):
-                self._app._notify("success", f"Refreshed metadata for {table}.")
+            elif self._app is not None and hasattr(self._app, "notify"):
+                self._app.notify("success", f"Refreshed metadata for {table}.")
 
         self._schedule(work, done)
 
@@ -1117,8 +1117,8 @@ class CatalogSettings(Viewer):
         self.cancel_enrich()
         self._render_detail()
         self.refresh()
-        if self._app is not None and hasattr(self._app, "_notify"):
-            self._app._notify("success", f"Saved descriptions for {table}.")
+        if self._app is not None and hasattr(self._app, "notify"):
+            self._app.notify("success", f"Saved descriptions for {table}.")
         return True
 
     def cancel_enrich(self) -> None:
@@ -1160,8 +1160,8 @@ class CatalogSettings(Viewer):
         self.close_access_editor()
         self._render_head()
         self.refresh()
-        if self._app is not None and hasattr(self._app, "_notify"):
-            self._app._notify("success", f"Saved access rules for {table}.")
+        if self._app is not None and hasattr(self._app, "notify"):
+            self._app.notify("success", f"Saved access rules for {table}.")
         return []
 
     def _build_confirm(self):
@@ -1222,8 +1222,8 @@ class CatalogSettings(Viewer):
         for key in [key for key in self._infos if key[0] == ref]:
             del self._infos[key]
         self.refresh()
-        if self._app is not None and hasattr(self._app, "_notify"):
-            self._app._notify("success", f"Deleted the upload {ref}.")
+        if self._app is not None and hasattr(self._app, "notify"):
+            self._app.notify("success", f"Deleted the upload {ref}.")
         if self._on_change is not None:
             self._on_change()
         return True

@@ -27,7 +27,7 @@ TABLES = {
 
 
 class Admin:
-    def _still_admin(self):
+    def still_admin(self):
         return True
 
 

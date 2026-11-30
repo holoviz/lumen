@@ -10,6 +10,7 @@ pytest.importorskip("duckdb")
 from panel_flowdash import FlowDash
 from panel_flowdash.agent import DashboardOps
 from panel_flowdash.ui import node_preview
+from panel_flowdash.ui.node_preview import run_off_loop
 
 from lumen.flowdash import (
     COMPONENTS, SOURCE_ID, bind_source, nodes as flowdash_nodes,
@@ -221,18 +222,29 @@ def test_source_overview_reads_each_schema_once_when_the_source_does_not_store_i
     assert overview.to_dict("records") == [{"table": "nums", "rows": 10, "columns": 1, "column names": "i"}]
 
 
-def overview_on_thread(node, name):
+class _Doc:
+    """The least of a Bokeh document ``run_off_loop`` needs to hand back a result."""
+
+    def add_next_tick_callback(self, callback):
+        callback()
+
+
+def overview_on_thread(node, off_loop):
+    """The node's preview built on FlowDash's own preview worker (``off_loop``) or on a plain thread."""
     result = []
-    worker = threading.Thread(target=lambda: result.append(node.__flowdash_preview__()), name=name)
-    worker.start()
-    worker.join(10)
+    done = threading.Event()
+    if off_loop:
+        run_off_loop(node.__flowdash_preview__, lambda value: (result.append(value), done.set()), _Doc())
+    else:
+        threading.Thread(target=lambda: (result.append(node.__flowdash_preview__()), done.set())).start()
+    assert done.wait(10)
     return result[0]
 
 
 def test_source_overview_on_flowdash_preview_worker_reads_schemas_straight_away():
     source = DuckDBSource(uri=":memory:", tables={"sales": "SELECT 1 AS amount"})
     node = instance(editor_with(source), "data")
-    overview = overview_on_thread(node, "flowdash-preview_0")
+    overview = overview_on_thread(node, off_loop=True)
     assert overview.to_dict("records") == [{"table": "sales", "rows": 1, "columns": 1, "column names": "amount"}]
 
 
@@ -240,7 +252,7 @@ def test_source_overview_on_another_thread_does_not_query(executed):
     source = DuckDBSource(uri=":memory:", tables={"sales": "SELECT 1 AS amount"})
     node = instance(editor_with(source), "data")
     executed.clear()
-    assert overview_on_thread(node, "agent-tool") == "1 table: sales"
+    assert overview_on_thread(node, off_loop=False) == "1 table: sales"
     assert executed == []
 
 
@@ -255,9 +267,9 @@ def test_source_overview_reads_a_schema_again_once_it_expires(monkeypatch):
         return original(table, limit, shuffle)
 
     monkeypatch.setattr(source, "get_schema", counted)
-    overview_on_thread(node, "flowdash-preview_0")
-    overview_on_thread(node, "flowdash-preview_0")
+    overview_on_thread(node, off_loop=True)
+    overview_on_thread(node, off_loop=True)
     assert calls == ["nums"]
     monkeypatch.setattr(flowdash_nodes, "_SCHEMA_TTL", -1)
-    overview_on_thread(node, "flowdash-preview_0")
+    overview_on_thread(node, off_loop=True)
     assert calls == ["nums", "nums"]

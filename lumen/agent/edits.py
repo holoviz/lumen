@@ -813,7 +813,7 @@ class _Slot:
 def _area_names(ops, area: str) -> list[str]:
     """The nodes of ``area`` in their order there, hidden tiles included."""
     from panel_flowdash.ui import tile_layout
-    names = {node_id: name for name, node_id in ((n, ops._instance(n)) for n in _graph.nodes(ops))}
+    names = {node_id: name for name, node_id in ((n, ops.instance_id(n)) for n in _graph.nodes(ops))}
     return [names[i["instance_id"]] for i in tile_layout.area_items(ops.editor, area) if i["instance_id"] in names]
 
 
@@ -821,8 +821,8 @@ def _slot(ops, name: str) -> _Slot | None:
     """Where node ``name``'s visible tile is, or None if it has none."""
     try:
         from panel_flowdash.ui import tile_layout
-        instance = ops._instance(name)
-        area = tile_layout.area_of(ops.editor, ops._item(instance))
+        instance = ops.instance_id(name)
+        area = tile_layout.area_of(ops.editor, ops.tile_item(instance))
         entry = tile_layout.tile_entry(ops.editor, instance)
         if area is None or entry.get("visible") is False:
             return None
@@ -837,12 +837,7 @@ def _undefer(ops, name: str) -> None:
     request ends: during a request FlowDash lays out the tiles it adds only
     then, which would move a tile laid out in the meantime among the others.
     """
-    instance = ops._instance(name)
-    editor = ops.editor
-    if (deferred := getattr(editor, "_deferred_tiles", None)) is not None:
-        deferred.discard(instance)
-    for pending in (getattr(editor, "_deferred_by_run", None) or {}).values():
-        pending.discard(instance)
+    ops.editor.keep_tile_placement(ops.instance_id(name))
 
 
 def _merged_order(old: list[str], current: list[str], removed: set[str]) -> list[str]:

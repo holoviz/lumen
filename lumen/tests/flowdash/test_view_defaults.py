@@ -32,32 +32,14 @@ TABLES = {
 
 
 @pytest.fixture
-def legacy(monkeypatch):
-    """Lumen as it runs on a panel-flowdash without ``placement_context`` and ``set_default``."""
-    from lumen.flowdash import nodes
-
-    monkeypatch.setattr(nodes, "placement_context", None)
-
-
-@pytest.fixture
-def public():
-    from lumen.flowdash import nodes
-
-    if nodes.placement_context is None:
-        pytest.skip("panel-flowdash has no placement_context")
-
-
-@pytest.fixture
 def duckdb_source():
     from lumen.sources.duckdb import DuckDBSource
 
     return DuckDBSource(uri=":memory:", tables=TABLES)
 
 
-@pytest.fixture(params=["public", "legacy"])
-def source(request, duckdb_source):
-    """A source to chart, with each of the ways a view takes its default."""
-    request.getfixturevalue(request.param)
+@pytest.fixture
+def source(duckdb_source):
     return duckdb_source
 
 
@@ -370,16 +352,7 @@ def test_the_drawn_tile_follows_a_connection_without_a_chart(source):
 
 
 
-@pytest.fixture
-def ticks(monkeypatch):
-    from lumen.flowdash import nodes
-
-    callbacks = []
-    monkeypatch.setattr(nodes, "_next_tick", callbacks.append)
-    return callbacks
-
-
-def test_a_pipeline_arriving_without_an_edit_records_the_default_right_away(duckdb_source, public):
+def test_a_pipeline_arriving_without_an_edit_records_the_default_right_away(duckdb_source):
     ops = editor_with(duckdb_source, history_coalesce=0)
     ops.add_node(VIEW_ID, {}, name="chart")
     history = ops.editor.edit_history
@@ -391,36 +364,6 @@ def test_a_pipeline_arriving_without_an_edit_records_the_default_right_away(duck
     assert node.spec and config(ops, "chart")["spec"] == node.spec
     assert len(history.versions) == before + 1
     assert history.versions[-1].metadata["op"] == "set_config"
-
-
-def test_a_pipeline_arriving_without_an_edit_records_the_default_on_the_next_tick(duckdb_source, legacy, ticks):
-    ops = editor_with(duckdb_source, history_coalesce=0)
-    ops.add_node(VIEW_ID, {}, name="chart")
-    history = ops.editor.edit_history
-    history.flush()
-    before = len(history.versions)
-    node = instance(ops, "chart")
-    node.pipeline = instance(ops, "rows")._object
-    assert node.spec and len(history.versions) == before
-    [record] = ticks
-    record()
-    history.flush()
-    assert len(history.versions) == before + 1
-    assert history.versions[-1].metadata["op"] == "set_config"
-
-
-def test_a_connection_recorded_after_the_default_needs_no_extra_edit(duckdb_source, legacy, ticks):
-    ops = editor_with(duckdb_source, history_coalesce=0)
-    ops.add_node(VIEW_ID, {}, name="chart")
-    history = ops.editor.edit_history
-    history.flush()
-    ops.connect("rows.pipeline", "chart.pipeline")
-    history.flush()
-    count = len(history.versions)
-    [record] = ticks
-    record()
-    history.flush()
-    assert len(history.versions) == count
 
 
 def test_year_like_values_are_measured_when_nothing_else_is():
@@ -436,57 +379,7 @@ def test_a_true_false_category_takes_no_top_n():
     assert spec["encoding"]["x"]["field"] == "active" and "transform" not in spec
 
 
-class _Without:
-    """An editor as a node sees it, without one private attribute, as if FlowDash had renamed it."""
-
-    def __init__(self, editor, missing):
-        self._editor, self._missing = editor, missing
-
-    def __getattr__(self, name):
-        if name == self._missing:
-            raise AttributeError(name)
-        return getattr(self._editor, name)
-
-    def __setattr__(self, name, value):
-        if name in ("_editor", "_missing"):
-            object.__setattr__(self, name, value)
-        else:
-            setattr(self._editor, name, value)
-
-
-def test_without_the_mute_flag_no_view_takes_a_default(duckdb_source, legacy, monkeypatch):
-    from lumen.flowdash import nodes
-
-    ops = editor_with(duckdb_source)
-    monkeypatch.setattr(nodes, "current_dashboard", lambda: _Without(ops.editor, "_muted"))
-    assert not ViewNode()._may_default
-
-
-@pytest.mark.parametrize("missing", ["_history", "_hydrating", "_dataflow_graph", "_node_name", "_record_edit", "code_panel"])
-def test_a_flowdash_without_a_private_attribute_still_draws_the_view(duckdb_source, legacy, ticks, missing):
-    import weakref
-
-    ops = editor_with(duckdb_source)
-    ops.add_node(VIEW_ID, {}, name="chart")
-    node = instance(ops, "chart")
-    editor = _Without(ops.editor, missing)
-    node._editor = weakref.ref(editor)
-    node.pipeline = instance(ops, "rows")._object
-    assert node.spec and isinstance(node._object, VegaLiteView)
-    for record in ticks:
-        record()
-
-    empty = editor_with(duckdb_source, table="names")
-    empty.add_node(VIEW_ID, {}, name="chart")
-    view = instance(empty, "chart")
-    stand_in = _Without(empty.editor, missing)
-    view._editor = weakref.ref(stand_in)
-    empty.connect("rows.pipeline", "chart.pipeline")
-    message, button = view._body().objects
-    assert message.object == "No chart yet" and button.visible
-
-
-def test_the_edit_spec_button_follows_the_code_panel_without_creating_it(duckdb_source, public):
+def test_the_edit_spec_button_follows_the_code_panel_without_creating_it(duckdb_source):
     ops = editor_with(duckdb_source, table="names")
     ops.add_node(VIEW_ID, {}, name="chart")
     ops.connect("rows.pipeline", "chart.pipeline")

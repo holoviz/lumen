@@ -565,12 +565,11 @@ class AggregateNode(TransformNode):
         editor, node = self.editor, self.node_id()
         if editor is None or node is None:
             return None
-        return next((e["source"] for e in editor._dataflow_graph.edges
-                     if e["target"] == node and e["target_port"] == "pipeline"), None)
+        return next((e["source"] for e in editor.node_inputs(node, "pipeline")), None)
 
     def _input_provenance(self) -> tuple[Any, str] | None:
         source, editor = self._input(), self.editor
-        if source is None or not hasattr(editor, "node_provenance"):
+        if source is None:
             return None
         return editor.node_provenance(source)
 
@@ -579,7 +578,7 @@ class AggregateNode(TransformNode):
         source = self._input()
         if source is None:
             return None
-        name = self.editor._node_name(source)
+        name = self.editor.node_name(source)
         if found is None or found[0].kind != "ad hoc" or not found[0].detail:
             return name
         how = found[0].detail.removesuffix("; no metric was used.")
@@ -592,7 +591,7 @@ class AggregateNode(TransformNode):
     def _metric_of(self, found: tuple[Any, str] | None) -> str | None:
         if found is None or found[0].kind not in ("metric", "derived"):
             return None
-        upstream = self.editor._component_instances.get(found[1])
+        upstream = self.editor.node_component(found[1])
         if isinstance(upstream, AggregateNode):
             return upstream.derived_from()
         return getattr(upstream, "metric", None) or None

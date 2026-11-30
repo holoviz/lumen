@@ -22,7 +22,6 @@ import typing as t
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
-from pathlib import Path
 
 from ruamel.yaml.scalarstring import LiteralScalarString
 
@@ -62,21 +61,10 @@ UNSET: t.Any = object()
 
 def raw_section(project: Project) -> dict[str, t.Any]:
     """The ``metrics:`` section as plain YAML data, as the project file has it now."""
-    from panel_flowdash.project import _FILE_LOCK, _parse
-    from panel_flowdash.value_text import error_text
+    from panel_flowdash.project import current_raw_section
 
-    path = Path(project.path).resolve() if project.path else None
-    if path is not None and path.is_file():
-        with _FILE_LOCK:
-            try:
-                text = path.read_text(encoding="utf-8")
-            except (OSError, UnicodeDecodeError) as exc:
-                raise ProjectError([Problem(f"Cannot read the project file: {error_text(exc)}", str(path))]) from None
-        data, _ = _parse(text, project.path)
-    else:
-        data = project.data
-    value = data.get(SECTION)
-    return copy.deepcopy(value) if isinstance(value, dict) else {}
+    value = current_raw_section(project, SECTION)
+    return value if isinstance(value, dict) else {}
 
 
 def replace_metric(current: Mapping[str, t.Any], original: str | None, name: str, spec: t.Any) -> dict[str, t.Any]:
@@ -203,7 +191,7 @@ def literal_blocks(value: t.Any) -> t.Any:
 
 
 def _who(app: t.Any) -> str:
-    return getattr(getattr(app, "_identity", None), "user", None) or "someone"
+    return getattr(getattr(app, "identity", None), "user", None) or "someone"
 
 
 def _write(project: Project, section: dict[str, t.Any]) -> list[Problem]:
@@ -227,12 +215,12 @@ def save_metric(
     ``original`` when it renames or edits one, keeping every other metric as
     the file has it now. ``base`` is the definition the editor opened, so
     a metric another admin changed or deleted since is not overwritten.
-    Only an admin (``app._still_admin()``) may save. Returns the problems
+    Only an admin (``app.still_admin()``) may save. Returns the problems
     that stopped it; none when it was written.
     """
-    from panel_flowdash.project import _FILE_LOCK
+    from panel_flowdash.project import FILE_LOCK
 
-    with _FILE_LOCK:
+    with FILE_LOCK:
         if not is_admin(app):
             return [Problem(NOT_ADMIN)]
         try:
@@ -266,9 +254,9 @@ def save_metric(
 
 def delete_metric(project: Project, name: str, *, app: t.Any, base: t.Any = UNSET) -> list[Problem]:
     """Delete metric ``name`` from the project file; only an admin may. Returns the problems that stopped it."""
-    from panel_flowdash.project import _FILE_LOCK
+    from panel_flowdash.project import FILE_LOCK
 
-    with _FILE_LOCK:
+    with FILE_LOCK:
         if not is_admin(app):
             return [Problem(NOT_ADMIN.replace("saved", "deleted"))]
         if name == DBT_KEY:
@@ -308,9 +296,9 @@ def set_metric_access(
     would lock out the saving admin. ``base`` is the metric's ``access:`` value
     when the editor opened, so another admin's concurrent edit is not overwritten.
     """
-    from panel_flowdash.project import _FILE_LOCK
+    from panel_flowdash.project import FILE_LOCK
 
-    with _FILE_LOCK:
+    with FILE_LOCK:
         if not is_admin(app):
             return [Problem(NOT_ADMIN_ACCESS)]
         perm, problems = normalize_access(access, section=SECTION, keys=(name, "access"))

@@ -20,7 +20,7 @@ import param
 from panel_flowdash.agent.models import parse_models
 from panel_flowdash.app import FlowDashApp
 from panel_flowdash.dashboard_store import DashboardStore
-from panel_flowdash.project import _parse
+from panel_flowdash.project import parse_project_data
 
 from ..sources.base import Source
 from ..sources.data import PROVIDED_SOURCE_NAME
@@ -32,8 +32,7 @@ from .analysis import (
 from .catalog import CATALOG_KEY, ProjectCatalog
 from .contracts import METRIC_ID
 from .data_section import (
-    ROUTE as DATA_ROUTE, SECTION_ID as DATA_SECTION_ID, data_section,
-    redirect_moved_admin_pages,
+    MOVED, ROUTE as DATA_ROUTE, SECTION_ID as DATA_SECTION_ID, data_section,
 )
 from .metadata import DESCRIPTIONS_KEY
 from .metrics import (
@@ -474,7 +473,7 @@ def build_routes(
     editor_options["context"] = context
     data = _with_data_section(params)
     if data:
-        _with_mcp_redirect(params)
+        _with_moved_admin_sections(params)
     routes = FlowDashApp.build_routes(
         project_dir=str(Path.cwd()),
         registry={},
@@ -495,7 +494,7 @@ def project_title(project: Project | str | os.PathLike | None) -> str | None:
         return None
     if not isinstance(project, Project):
         try:
-            data, _positions = _parse(Path(project).read_text(encoding="utf-8"), str(project))
+            data, _positions = parse_project_data(Path(project).read_text(encoding="utf-8"), str(project))
         except (OSError, UnicodeDecodeError, ProjectError):
             return None
         theme = data.get("theme") if isinstance(data, Mapping) else None
@@ -526,17 +525,19 @@ def _with_data_section(params: dict[str, Any]) -> bool:
     return True
 
 
-def _with_mcp_redirect(params: dict[str, Any]) -> None:
+def _with_moved_admin_sections(params: dict[str, Any]) -> None:
     """
-    Relocate panel-flowdash's ``/admin/mcp`` section into the Data section's
-    Integrations page when both the Data section and MCP support are active.
+    Send the admin view's sections that moved to the Data section there, e.g.
+    ``/admin/catalog`` from a bookmark, and panel-flowdash's ``/admin/mcp``
+    to its Integrations page when MCP support is active.
     """
     from .mcp import mcp_supported
 
-    if not mcp_supported():
-        return
     redirects = dict(params.get("admin_section_redirects") or {})
-    redirects.setdefault("mcp", f"/{DATA_ROUTE}/integrations")
+    for section, route in MOVED.items():
+        redirects.setdefault(section, route)
+    if mcp_supported():
+        redirects.setdefault("mcp", f"/{DATA_ROUTE}/integrations")
     params["admin_section_redirects"] = redirects
 
 
@@ -561,8 +562,6 @@ def _lumen_session(factory: Any, uploads: Uploads | None = None, data: bool = Fa
 
         attach_access(app)
         require_tool_approval(app)
-        if data:
-            redirect_moved_admin_pages(app)
         if uploads is not None:
             uploads.attach(app)
         return app
@@ -586,8 +585,7 @@ def tool_approval_rules(app: Any) -> list[Any]:
     from panel_agents import ApprovalRule
 
     def placing_needs_approval(component: str) -> bool:
-        session = app._agent_session
-        return session._approval_policy().requires_approval("add_node", {"component": component})
+        return app.agent_session.approval_policy().requires_approval("add_node", {"component": component})
 
     return [
         ApprovalRule(tool, when=lambda args, component=component: placing_needs_approval(component))
@@ -597,12 +595,12 @@ def tool_approval_rules(app: Any) -> list[Any]:
 
 def require_tool_approval(app: Any) -> None:
     """Add ``tool_approval_rules`` to ``app``'s approval rules and its agent's runners."""
-    session = getattr(app, "_agent_session", None)
+    session = app.agent_session
     if session is None:
         return
     app.agent_approval_rules = [*app.agent_approval_rules, *tool_approval_rules(app)]
     for runner in session.runners:
-        runner.approval_policy = session._approval_policy()
+        runner.approval_policy = session.approval_policy()
 
 
 def _working_project(context: Mapping[str, Any]) -> Project:
@@ -615,9 +613,7 @@ def _working_project(context: Mapping[str, Any]) -> Project:
     context = {**context, "project_dir": Path.cwd()}
     if path.is_file():
         try:
-            data, positions = _parse(path.read_text(encoding="utf-8"), str(path))
-        except (OSError, UnicodeDecodeError, ProjectError) as exc:
+            return load_project(path, context, lazy=True)
+        except ProjectError as exc:
             logger.warning("Not reading the project file %s: %s", path, exc)
-        else:
-            return Project(str(path), data, positions, context)
     return Project(str(path), context=context)

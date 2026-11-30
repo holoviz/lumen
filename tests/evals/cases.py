@@ -92,7 +92,7 @@ def metrics(inputs: Inputs) -> MetricSet | None:
     """The metrics of a fixture that has a project file."""
     if inputs.fixture != "turbine_metrics":
         return None
-    # Only the FlowDash subject reads metrics, and lumen.flowdash needs panel-flowdash (Python 3.12+).
+    # Only the FlowDash subject reads metrics.
     from lumen.flowdash.metrics import read_metrics
     from lumen.flowdash.project import parse_project
 

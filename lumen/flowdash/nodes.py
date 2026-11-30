@@ -60,10 +60,12 @@ import yaml
 
 from panel.viewable import Viewer
 from panel_flowdash import (
-    current_dashboard, current_node_id, dashboard_context, register,
-    register_port_type,
+    Choices, current_dashboard, current_node_id, dashboard_context,
+    placement_context, preview_off_loop, register, register_port_type,
+    request_filters,
 )
 from panel_flowdash.dataflow_engine import failure_text
+from panel_flowdash.report import PlaceholderHint
 from panel_flowdash.selection import (
     DEBOUNCE, EMPTY, SELECTION_TYPE, Selection, link_selection,
 )
@@ -112,29 +114,6 @@ from .results import (
     derive, expand, is_derived, merge, not_a_source, root_of,
 )
 from .view_settings import VEGA_LITE_SETTINGS, themed_spec
-
-try:
-    from panel_flowdash import Choices
-except ImportError:
-    Choices = None
-
-try:
-    from panel_flowdash import request_filters
-except ImportError:
-    # A panel-flowdash without global filters never asks the nodes for their columns.
-    request_filters = None
-
-try:
-    from panel_flowdash.report import PlaceholderHint
-except ImportError:
-    # panel-flowdash releases before report placeholder hints.
-    PlaceholderHint = None
-
-try:
-    from panel_flowdash import placement_context
-except ImportError:
-    # panel-flowdash 0.1.0rc7 and earlier, where the ``_legacy_`` helpers and ``_next_tick`` stand in for it.
-    placement_context = None
 
 SOURCE_COLOR = "#6D4C41"
 PIPELINE_COLOR = "#0072B5"
@@ -1128,8 +1107,6 @@ _OVERVIEW_TABLES = 20
 _OVERVIEW_TABLES_INLINE = 5
 # Seconds a schema read for a source's overview is remembered, so a changed table shows up again.
 _SCHEMA_TTL = 120
-# FlowDash's preview worker threads, which run the inspector's and code panel's preview hooks.
-_FLOWDASH_PREVIEW_THREAD = "flowdash-preview"
 # The schema of each table read for a source's overview, or None if it failed, with when it was
 # read, so it is read once in a while even when the source does not store schemas itself.
 _SCHEMAS_READ: weakref.WeakKeyDictionary[Source, dict[str, tuple[float, dict | None]]] = weakref.WeakKeyDictionary()
@@ -1235,7 +1212,7 @@ def _source_summary(node: LumenNode, source: Source, tables: list[str] | None = 
     if not missing:
         return overview
     if not _blocks_event_loop():
-        if not threading.current_thread().name.startswith(_FLOWDASH_PREVIEW_THREAD):
+        if not preview_off_loop():
             return overview
         _read_schemas(source, missing[:_OVERVIEW_TABLES_INLINE])
         return _source_overview(source, tables)[0]
@@ -1511,9 +1488,7 @@ def reads_as_data(editor: Any, via: Sequence[Mapping[str, Any]]) -> bool:
     """
     if not via or editor is None:
         return True
-    names = editor._node_names() if hasattr(editor, "_node_names") else {
-        node: editor._node_name(node) for node in editor._component_instances}
-    instances = {name: editor._component_instances.get(node) for node, name in names.items()}
+    instances = {name: editor.node_component(node) for node, name in editor.node_names().items()}
     for edge in via:
         name, port = edge["to"].rsplit(".", 1)
         if isinstance(instances.get(name), LumenNode) and port not in DATA_INPUTS:
@@ -1687,8 +1662,7 @@ class GlobalFilterTarget:
         if columns == self._declared:
             return
         self._declared = columns
-        if request_filters is not None:
-            request_filters(self)
+        request_filters(self)
 
 
 def _filter_widget(editor: Any, column: str) -> str | None:
@@ -1815,7 +1789,7 @@ def sql_completions(config: dict[str, Any], inputs: dict[str, Any]) -> dict[str,
         source = merge(inputs.get("source"))
     except ValueError:
         return None
-    if Choices is None or not isinstance(source, Source) or is_failure(source):
+    if not isinstance(source, Source) or is_failure(source):
         return None
     tables = authorized_tables(source)
     stored = source._get_schema_cache() or {}
@@ -1927,7 +1901,7 @@ class SQLNode(GlobalFilterTarget, LumenNode):
             from panel_flowdash.agent.yaml_format import own_name
 
             node = self.node_id()
-            edges = [e for e in self.editor._dataflow_graph.edges if e["target"] == node and e["target_port"] == "source"]
+            edges = self.editor.node_inputs(node, "source")
             return f"{own_name(edges[index]['source'])}.{edges[index]['source_port']}"
         except Exception:
             return None
@@ -2468,10 +2442,10 @@ class MetricNode(PipelineNode):
         the way SQL nodes the assistant places are named; None off a dashboard.
         """
         editor, node_id = self.editor, self.node_id()
-        if editor is None or node_id is None or not hasattr(editor, "_node_name"):
+        if editor is None or node_id is None:
             return None
         try:
-            return editor._node_name(node_id)
+            return editor.node_name(node_id)
         except Exception:
             return None
 
@@ -2741,75 +2715,6 @@ def _view_check(cls: type[LumenViewNode]) -> Any:
     return check_view
 
 
-def _next_tick(callback: Any) -> None:
-    """Call ``callback`` once the session's current event is handled; outside a session, never."""
-    doc = pn.state.curdoc
-    if doc is not None and doc.session_context is not None:
-        doc.add_next_tick_callback(callback)
-
-
-def _legacy_new_view(editor: Any) -> bool:
-    """
-    Whether a view created now is one someone added, for a panel-flowdash
-    without ``placement_context``. A dashboard is loaded, or a version
-    restored, with the canvas muted; without the flag, in a FlowDash that
-    renamed it, no view can tell a new node from a loaded one, so none
-    takes a default.
-    """
-    return editor is not None and not getattr(editor, "_muted", True)
-
-
-def _legacy_store_default(node: LumenViewNode, default: dict[str, Any]) -> None:
-    """
-    Set the spec of ``node`` to ``default`` for a panel-flowdash without
-    ``FlowDash.set_default``, as part of the edit that gave the node its
-    pipeline, which FlowDash records right after the pipeline arrives. A
-    pipeline that arrives on its own, e.g. a query run off the event loop,
-    has no such edit, so the default is then recorded as a config edit on
-    the next tick.
-    """
-    editor = node.editor
-    history = getattr(editor, "_history", None)
-    if history is None or not hasattr(editor, "_hydrating"):
-        node.spec = default
-        return
-    head = getattr(history, "_head", None)
-    # FlowDash records no version while it hydrates; the spec is still synced back and marks the dashboard unsaved.
-    hydrating, editor._hydrating = editor._hydrating, True
-    try:
-        node.spec = default
-    finally:
-        editor._hydrating = hydrating
-    node_ref, editor_ref = weakref.ref(node), weakref.ref(editor)
-
-    def record():
-        owner, view = editor_ref(), node_ref()
-        if owner is None or view is None or getattr(getattr(owner, "_history", None), "_head", None) != head:
-            return
-        graph = getattr(owner, "_dataflow_graph", None)
-        name_of, record_edit = getattr(owner, "_node_name", None), getattr(owner, "_record_edit", None)
-        if graph is None or not callable(name_of) or not callable(record_edit):
-            return
-        try:
-            node_id = view.node_id()
-            if node_id is None or graph.get_config_state(node_id) is None:
-                return
-            name = name_of(node_id)
-            record_edit(f"Changed the config of {name}", op="set_config", args={"name": name, "keys": ["spec"]})
-        except Exception:
-            logger.warning("The default spec of a Lumen view could not be recorded", exc_info=True)
-
-    _next_tick(record)
-
-
-def _legacy_code_panel_node(editor: Any) -> Any:
-    """The id of the node the code panel shows, for a panel-flowdash without ``FlowDash.code_panel_node``."""
-    try:
-        return editor.code_panel.param.instance_id
-    except Exception:
-        return None
-
-
 @functools.cache
 def _view_class(view_type: str) -> type:
     """The Lumen View class of ``view_type``, e.g. ``"vegalite"``, imported on first use."""
@@ -2865,8 +2770,6 @@ class LumenViewNode(GlobalFilterTarget, LumenNode):
 
     def __flowdash_placeholder_hint__(self) -> Any:
         """FlowDash's report placeholder hint: the view shows the rows arriving on its pipeline."""
-        if PlaceholderHint is None:
-            return None
         return PlaceholderHint(upstream="pipeline", note=self._placeholder_note)
 
     # Whether the view takes the dashboard's colour scheme, so it is drawn again when that changes.
@@ -2877,11 +2780,8 @@ class LumenViewNode(GlobalFilterTarget, LumenNode):
     _empty: ClassVar[str] = "No chart yet"
 
     def __init__(self, **params):
-        if placement_context is None:
-            self._may_default = _legacy_new_view(current_dashboard())
-        else:
-            # A view a dashboard load, an undo or a restored version brings back keeps its spec.
-            self._may_default = placement_context() == "new"
+        # A view a dashboard load, an undo or a restored version brings back keeps its spec.
+        self._may_default = placement_context() == "new"
         super().__init__(**params)
         settings = getattr(self.editor, "settings", None)
         if self.themed and settings is not None and "color_scheme" in settings.param:
@@ -2958,9 +2858,6 @@ class LumenViewNode(GlobalFilterTarget, LumenNode):
         node its pipeline, e.g. connecting it, so one undo takes back both.
         True if the spec changed; one set off the event loop changes later.
         """
-        if placement_context is None:
-            _legacy_store_default(self, default)
-            return True
         editor, node_id = self.editor, self.node_id()
         if editor is None or node_id is None:
             return False
@@ -3025,7 +2922,7 @@ class LumenViewNode(GlobalFilterTarget, LumenNode):
         if editor is None or not callable(getattr(editor, "edit_spec", None)):
             return message
         node_id = self.node_id()
-        shown = _legacy_code_panel_node(editor) if placement_context is None else editor.param.code_panel_node
+        shown = editor.param.code_panel_node
         # Hidden while the code panel shows this node, which may also be showing the view itself.
         button = pmui.Button(
             label="Edit spec", icon="data_object", variant="outlined", size="small",

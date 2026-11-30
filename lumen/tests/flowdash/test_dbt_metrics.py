@@ -352,17 +352,17 @@ def test_metric_statuses_without_project_metrics_never_asks_dbt(warehouse, tmp_p
 
 
 class _Admin:
-    _identity = Identity("ana")
+    identity = Identity("ana")
 
     def __init__(self, admin=True):
         self.admin = admin
         self.is_admin = admin
         self.store = MemoryDashboardStore()
 
-    def _still_admin(self):
+    def still_admin(self):
         return self.admin
 
-    def _notify(self, severity, message, duration=3000):
+    def notify(self, severity, message, duration=3000):
         pass
 
 

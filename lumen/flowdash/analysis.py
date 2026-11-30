@@ -678,10 +678,9 @@ class AnalysisNode(GlobalFilterTarget, LumenNode):
     def _input_provenance(self) -> Any:
         """The provenance of the node's input, as the dashboard resolves it upstream, if any."""
         editor, node = self.editor, self.node_id()
-        if editor is None or node is None or not hasattr(editor, "node_provenance"):
+        if editor is None or node is None:
             return None
-        source = next((e["source"] for e in editor._dataflow_graph.edges
-                       if e["target"] == node and e["target_port"] == "pipeline"), None)
+        source = next((e["source"] for e in editor.node_inputs(node, "pipeline")), None)
         found = editor.node_provenance(source) if source is not None else None
         return found[0] if found is not None else None
 
