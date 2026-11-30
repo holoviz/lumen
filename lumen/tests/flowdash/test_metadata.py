@@ -384,7 +384,7 @@ async def test_enrichment_follows_the_apps_model_policy(tmp_path, monkeypatch):
 
     # Over its monthly limit with no fallback, enrichment is refused as the assistant's requests are.
     ledger.add("fn:main", 5.0)
-    with pytest.raises(ValueError, match="monthly spending limit"):
+    with pytest.raises(ValueError, match="monthly limit"):
         await enrich_table(source, "orders", ref="orders", app=app)
 
 
