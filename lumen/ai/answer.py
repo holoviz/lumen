@@ -12,7 +12,6 @@ import inspect
 import json
 import logging
 import os
-import re
 import sys
 import threading
 import time
@@ -76,6 +75,9 @@ from .export import format_output, make_md_cell, make_preamble
 from .llm import (
     Llm, get_available_llm, llm_class, quiet_retries, signed_in_cli_hint,
 )
+from .models import (
+    Backend, _fingerprint, resolve_backend, resolve_model,
+)
 from .report import ActorTask, Report, TaskGroup
 from .selection import about, ask_box, watch_clicks
 from .sharing import mask_frame, sharing
@@ -86,6 +88,8 @@ from .usage import UsageCollector
 from .utils import errors_in_result, format_error
 
 if TYPE_CHECKING:
+    from pydantic_ai.models import Model
+
     from ..sources.data import DataT
 
 
@@ -149,7 +153,7 @@ async def _default_agents(source: Source) -> list:
 
 # Set through configure, and used by every question that does not pass its own
 _settings: dict[str, Any] = {
-    "agents": None, "llm": None,
+    "agents": None, "llm": None, "backend": None,
     "cache": os.environ.get("LUMEN_AI_CACHE", "").lower() in ("1", "true", "yes"),
 }
 
@@ -165,9 +169,9 @@ _UNSET: Any = object()
 
 
 def configure(
-    *, llm: Llm | None = _UNSET, agents: list | None = _UNSET, max_rows: int | None = _UNSET,
+    *, llm: Llm | Model | str | None = _UNSET, agents: list | None = _UNSET, max_rows: int | None = _UNSET,
     share: Literal["sample", "schema", "none"] | None = None, mask_pii: bool | None = None,
-    cache: bool | None = None,
+    cache: bool | None = None, backend: Backend | None = _UNSET,
 ) -> dict[str, Any]:
     """
     Set the defaults for ask, aask and chat in this session.
@@ -175,6 +179,15 @@ def configure(
     A question's own llm= or agents= still wins, and None goes back to
     the automatic choice. Without either set here, LUMEN_AI_PROVIDER (e.g. "kilo") and LUMEN_AI_MODEL pick the
     LLM, and otherwise the first provider with an API key set.
+
+    llm also takes a pydantic-ai model or a "provider:model" string, e.g.
+    "openai:gpt-5.4-mini" for pydantic-ai or "kilo:kilo-auto/free" for a
+    Lumen LLM. backend picks what answers: "auto" (the default) runs a Lumen
+    LLM on Lumen's own stack and a pydantic-ai model on the agent backend,
+    "legacy" builds a Lumen LLM from a string, and "agent" converts a Lumen
+    LLM with lumen.ai.models.to_pydantic_ai. LUMEN_AI_BACKEND sets it too;
+    None goes back to it. The agent backend is not available yet, so asking
+    a question with it raises NotImplementedError.
 
     max_rows caps the rows an answer's data holds (1,000,000 by
     default), as a LIMIT on its query; None lifts the cap.
@@ -190,8 +203,12 @@ def configure(
 
     Returns the settings now in effect.
     """
+    if backend is not _UNSET:
+        if backend is not None:
+            resolve_backend(backend)
+        _settings["backend"] = backend
     if llm is not _UNSET:
-        _settings["llm"] = llm
+        _settings["llm"] = llm if llm is None else resolve_model(llm, _settings.get("backend")).model
     if agents is not _UNSET:
         _settings["agents"] = agents
     if cache is not None:
@@ -231,28 +248,6 @@ def _prompt_version() -> str:
     for path in sorted(PROMPTS_DIR.rglob("*.jinja2")):
         sha.update(path.read_bytes())
     return sha.hexdigest()
-
-
-_SECRET_PARAM = re.compile(r"key|secret|token|password|credential", re.IGNORECASE)
-
-
-def _fingerprint(obj: param.Parameterized) -> str:
-    """
-    The plain settings of a component, e.g. an LLM's endpoint and temperature
-    or an agent's own limits, as a string. Secrets and objects such as the
-    interface or another LLM are left out.
-    """
-    values = obj.param.values()
-    settings = {
-        key: value for key, value in values.items()
-        # Private params, e.g. _ready, are state, not settings
-        if key != "name" and not key.startswith("_") and not _SECRET_PARAM.search(key)
-        and isinstance(value, (str, int, float, bool, type(None), list, dict))
-    }
-    # An agent can bring an LLM of its own, which answers in place of the Planner's
-    llm = values.get("llm")
-    own_llm = _fingerprint(llm) if isinstance(llm, Llm) else ""
-    return type(obj).__name__ + json.dumps(settings, sort_keys=True, default=str) + own_llm
 
 
 def _type_key(returns: Any) -> str:
@@ -316,6 +311,22 @@ def _default_llm() -> Llm:
     if _settings["llm"] is not None:
         return _settings["llm"]
     return _env_llm(os.environ.get("LUMEN_AI_PROVIDER"), os.environ.get("LUMEN_AI_MODEL"))
+
+
+def _legacy_llm(llm: Llm | Model | str | None) -> Llm:
+    """The LLM a question runs on, which must be on the legacy backend for now."""
+    llm = llm or _default_llm()
+    backend = resolve_backend(_settings.get("backend"))
+    if isinstance(llm, Llm) and backend != "agent":
+        return llm
+    # backend="agent" would convert the Llm, but that backend cannot answer yet
+    if isinstance(llm, Llm) or (resolved := resolve_model(llm, backend)).kind == "agent":
+        raise NotImplementedError(
+            "The agent backend, which runs pydantic-ai models, is not available yet. Pass a "
+            "Lumen LLM, e.g. lumen.ai.llm.OpenAI(), or configure(backend='legacy') to build "
+            "one from a 'provider:model' string."
+        )
+    return resolved.model
 
 
 # One instance for every ask, so its client and the request fixes it
@@ -965,7 +976,7 @@ async def _aask_messages(
 ) -> Answer:
     source, visible_slugs = _resolve(data)
     own = _own_agents(_settings["agents"] if agents is None else agents)
-    planner = await _planner(source, llm or _default_llm(), own)
+    planner = await _planner(source, _legacy_llm(llm), own)
     # A retry or a preview is asked for a fresh answer, so neither is cached.
     # Nor is data read here from a frame or a dict: each question reads its own
     # copy, so no later question could hit it and it would only hold that copy.
@@ -1091,7 +1102,7 @@ async def _ask_many(
     # Read once, so every question shares one Source and its Planner cache
     data = data if isinstance(data, Source | Pipeline) else read(data)
     # Resolved before any question starts, so a missing provider raises once
-    llm = llm or _default_llm()
+    llm = _legacy_llm(llm)
     agents = _settings["agents"] if agents is None else agents
     distinct = list(dict.fromkeys(questions))
     # _aask_messages copies the agents for each question
@@ -1275,7 +1286,7 @@ class Chat(param.Parameterized):
     ) -> Answer:
         """Answer messages from the conversation as it stood (history and its context), and record the turn."""
         agents = _own_agents(_settings["agents"]) if self._agents is None else self._agents
-        planner = await _planner(self._source, self._llm or _default_llm(), agents)
+        planner = await _planner(self._source, _legacy_llm(self._llm), agents)
         context = _fresh_context(planner, self._source, self._visible_slugs) if prior is None else dict(prior)
         answer, out_context = await _respond(planner, question, messages, context, self._data, self._agents, confirm)
         # So answer.retry() asks again within this conversation
