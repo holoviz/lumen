@@ -18,6 +18,7 @@ from bokeh.command.util import die
 from bokeh.settings import settings
 from panel.command import Serve, transform_cmds
 from panel.io.application import Application
+from tornado.process import task_id
 
 try:
     from ..ai.config import THIS_DIR
@@ -53,6 +54,9 @@ _LUMEN_AI_OPTIONS = (
 
 class LumenAIServe(Serve):
     """Extended Serve command that handles both Panel/Bokeh and Lumen AI arguments"""
+
+    _admin_link_prefix: str | None = None
+    _ssl = False
 
     def __init__(self, parser: argparse.ArgumentParser) -> None:
         super().__init__(parser=parser)
@@ -171,6 +175,7 @@ class LumenAIServe(Serve):
         """Override invoke to handle both sets of arguments"""
         paths = args.files or []
         self._flowdash_apps = None
+        self._admin_link_prefix = None
         if getattr(args, "flowdash", False):
             return self._invoke_flowdash(args, paths)
         if any(getattr(args, name, None) for name in ("db_path", "agent_model", "analysis", "project", "upload_dir")):
@@ -371,13 +376,13 @@ class LumenAIServe(Serve):
             routes, title=project_title(project or Path.cwd() / PROJECT_FILE) or "Lumen", location=True,
         )
         if not _flowdash_admins(project):
-            from panel_flowdash.admin.access import show_admin_link
+            from panel_flowdash.admin.access import admin_token
 
-            # Printed now with the server's address; the app would print only the path on the first visit.
-            address = getattr(args, "address", None)
-            host = "localhost" if address in (None, "", "0.0.0.0", "::") else address
-            prefix = "/" + args.prefix.strip("/") if getattr(args, "prefix", None) else ""
-            show_admin_link(f"http://{host}:{args.port}{prefix}")
+            # Printed from customize_server, once the server is bound to its port; the app
+            # would print only the path on the first visit. The token is made here, before
+            # Bokeh forks --num-procs workers, so that every worker accepts the same link.
+            admin_token()
+            self._admin_link_prefix = "/" + args.prefix.strip("/") if getattr(args, "prefix", None) else ""
         # The base command would read the data files as apps; the routes above serve them.
         bokeh.command.subcommands.serve.build_single_handler_applications = (
             _ORIGINAL_BUILD_SINGLE_HANDLER_APPLICATIONS
@@ -393,6 +398,8 @@ class LumenAIServe(Serve):
 
     def customize_kwargs(self, args, server_kwargs):
         kwargs = super().customize_kwargs(args, server_kwargs)
+        # Resolved by Bokeh from --ssl-certfile or BOKEH_SSL_CERTFILE.
+        self._ssl = bool(kwargs.get("ssl_certfile"))
         if getattr(self, "_flowdash_apps", None):
             from bokeh.embed.bundle import extension_dirs
             from bokeh.server.views.multi_root_static_handler import (
@@ -405,6 +412,18 @@ class LumenAIServe(Serve):
                 (r"/.+/static/extensions/(.*)", MultiRootStaticHandler, dict(root=extension_dirs))
             )
         return kwargs
+
+    def customize_server(self, server):
+        server = super().customize_server(server)
+        # With --num-procs every forked worker gets here; the first one prints the link.
+        if self._admin_link_prefix is not None and not task_id():
+            from panel_flowdash.admin.access import show_admin_link
+            from panel_flowdash.command.serve import server_base_url
+
+            show_admin_link(
+                server_base_url(server.address, server.port, ssl=self._ssl, prefix=self._admin_link_prefix)
+            )
+        return server
 
 
 def _flowdash_admins(project: Path | None) -> list[str]:

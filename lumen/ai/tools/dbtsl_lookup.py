@@ -16,6 +16,19 @@ from ..utils import process_enums, stream_details, with_timeout
 from .vector_lookup import VectorLookupTool, make_refined_query_model
 
 
+def _grain_names(metric: Any) -> list[str]:
+    """
+    The grains ``metric`` can be queried at, by name: its
+    ``queryable_time_granularities`` (dbt-sl-sdk 0.11 and later), else the
+    ``queryable_granularities`` enums of older releases, whose use now warns.
+    ``lumen.flowdash.dbt_metrics._queryable_grains`` does the same; it is
+    repeated here so that ``lumen.ai`` does not import ``lumen.flowdash``.
+    """
+    if hasattr(metric, "queryable_time_granularities"):
+        return [str(g) for g in metric.queryable_time_granularities]
+    return [g.name for g in metric.queryable_granularities]
+
+
 class DbtslLookupOutputs(ContextModel):
     dbtsl_metaset: DbtslMetaset
 
@@ -186,7 +199,7 @@ class DbtslLookup(VectorLookupTool, DbtslMixin):
                         similarity=result['similarity'],
                         description=metric_obj.description,
                         dimensions=dimension_results.get(metric_name, {}),
-                        queryable_granularities=[g.name for g in metric_obj.queryable_granularities]
+                        queryable_granularities=_grain_names(metric_obj)
                     )
 
                 # Create metaset and evaluate if metrics can answer query

@@ -167,7 +167,7 @@ def test_usage_lists_the_dashboards_reading_each_metric():
     fleet = _dashboard(store, "Fleet", "fleet", "fleet")
     both = _dashboard(store, "Both", "fleet", "capacity")
     _dashboard(store, "None")
-    usage = metric_usage(store._all_dashboards())
+    usage = metric_usage(store.all_dashboards())
     assert sorted(r.title for r in usage["fleet"]) == ["Both", "Fleet"]
     assert [r.dashboard_id for r in usage["capacity"]] == [both.dashboard_id]
     assert fleet.dashboard_id not in [r.dashboard_id for r in usage["capacity"]]
