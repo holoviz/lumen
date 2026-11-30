@@ -40,7 +40,7 @@ class Admin:
     def __init__(self, admin=True):
         self.admin = admin
 
-    def _still_admin(self):
+    def still_admin(self):
         return self.admin
 
 
@@ -177,7 +177,7 @@ def test_build_routes_gives_the_app_the_catalog_the_admin_view_writes(tmp_path, 
     context = app._editor.context
     source = context[SOURCES_KEY]["local"]
     assert assistant_tables(source, context) == ["turbines"]
-    assert set_assistant(app._settings_project(), "local", "readings", True, app=Admin()) == []
+    assert set_assistant(app.settings_project(), "local", "readings", True, app=Admin()) == []
     assert assistant_tables(source, context) == ["turbines", "readings"]
 
 

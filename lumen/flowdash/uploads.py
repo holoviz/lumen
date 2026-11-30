@@ -564,12 +564,12 @@ class _Session:
 
 
 def _identity_name(app: t.Any) -> str:
-    return getattr(getattr(app, "_identity", None), "user", None) or "someone"
+    return getattr(getattr(app, "identity", None), "user", None) or "someone"
 
 
 def _has_identity(app: t.Any) -> bool:
     """Whether app's session carries a real identity, as opposed to the "someone" every identity-less session shares."""
-    return bool(getattr(getattr(app, "_identity", None), "user", None))
+    return bool(getattr(getattr(app, "identity", None), "user", None))
 
 
 def _is_uploader(app: t.Any, upload: Upload) -> bool:
@@ -627,7 +627,7 @@ class Uploads:
             return False
         if not settings.groups or is_admin(app):
             return True
-        identity = getattr(app, "_identity", None)
+        identity = getattr(app, "identity", None)
         return identity is not None and identity.in_groups(settings.groups)
 
     def may_upload(self, app: t.Any) -> bool:
@@ -890,12 +890,12 @@ class Uploads:
 
     def _hide(self, ref: str, tables: Sequence[str]) -> None:
         """Turn ``tables`` of the new source ``ref`` off for the assistant in the project file's ``catalog:``."""
-        from panel_flowdash.project import _FILE_LOCK
+        from panel_flowdash.project import FILE_LOCK
 
         from .catalog import SECTION as CATALOG, raw_section
 
         try:
-            with _FILE_LOCK:
+            with FILE_LOCK:
                 section = raw_section(self.project)
                 section[ref] = {"tables": {table: {"assistant": False} for table in tables}}
                 self.project.set(CATALOG, section)
@@ -1264,7 +1264,7 @@ class Uploads:
         button in its dashboard bar, shown to someone ``offered`` says may
         upload.
         """
-        editor = getattr(app, "_editor", None)
+        editor = getattr(app, "editor", None)
         if editor is None:
             return None
         doc = pn.state.curdoc if getattr(pn.state.curdoc, "session_context", None) else None

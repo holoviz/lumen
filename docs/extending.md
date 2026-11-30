@@ -22,7 +22,7 @@ pixi exec --spec copier --spec ruamel.yaml -- \
   lumen-name-of-extension
 ```
 
-You'll be prompted for a few details such as extension type, project slug, and author info. Choose **Lumen** as the extension type when asked, and select `py311` or higher for the minimum Python version—Lumen requires Python 3.11+.
+You'll be prompted for a few details such as extension type, project slug, and author info. Choose **Lumen** as the extension type when asked, and select `py312` or higher for the minimum Python version, since Lumen requires Python 3.12+.
 
 From there, follow the template's [step-by-step guide](https://github.com/panel-extensions/copier-template-panel-extension#getting-started) to set up GitHub Pages docs, link to PyPI, and publish your first release with a git tag.
 

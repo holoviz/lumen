@@ -62,9 +62,9 @@ def test_the_catalog_names_uploads_and_sources_that_cannot_list_tables(context, 
             raise RuntimeError("connection refused")
 
     class Admin:
-        _identity = Identity("ana")
+        identity = Identity("ana")
 
-        def _still_admin(self):
+        def still_admin(self):
             return True
 
     context[SOURCES_KEY]["remote"] = Broken(uri=":memory:", tables={})
@@ -117,10 +117,12 @@ def test_metric_usage_and_the_tables_a_metric_reads(context):
 class Session:
     def __init__(self, store, user="bo", groups=(), admin=False):
         self.store = store
-        self._identity = Identity(user, groups=frozenset(groups))
+        self.identity = Identity(user, groups=frozenset(groups))
         self.is_admin = admin
 
-    def _default_allow(self):
+    @property
+
+    def default_allow(self):
         return False
 
 
@@ -149,9 +151,9 @@ def test_source_summaries_say_what_each_source_is_and_how_it_got_there(context, 
     uploads = context[UPLOADS_KEY] = Uploads(tmp_path / "uploads", context[SOURCES_KEY])
 
     class Admin:
-        _identity = Identity("jon")
+        identity = Identity("jon")
 
-        def _still_admin(self):
+        def still_admin(self):
             return True
 
     uploads.add(b"region,revenue\nNorth,1\n", "regional sales.csv", app=Admin())
@@ -246,12 +248,12 @@ def test_a_dashboards_metric_node_says_why_its_metric_does_not_run(context, tmp_
 
 
 class Admin:
-    _identity = Identity("ana")
+    identity = Identity("ana")
 
     def __init__(self, admin=True):
         self.admin = admin
 
-    def _still_admin(self):
+    def still_admin(self):
         return self.admin
 
 

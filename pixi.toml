@@ -10,7 +10,6 @@ install = 'python -m pip install --no-deps --disable-pip-version-check -e .'
 PYTHONIOENCODING = "utf-8"
 
 [environments]
-test-311 = ["py311", "test-core", "test", "ai", "sql", "xarray", "geo", "docx", "evals"]
 test-312 = ["py312", "flowdash", "dbt", "test-core", "test", "ai", "sql", "xarray", "geo", "docx", "evals"]
 test-313 = ["py313", "flowdash", "dbt", "test-core", "test", "ai", "sql", "xarray", "geo", "docx", "evals"]
 test-314 = ["py314", "flowdash", "test-core", "test", "ai", "sql", "xarray", "geo", "docx", "evals"]
@@ -22,7 +21,9 @@ lint = ["py312", "lint"]
 homepage = ["homepage"]
 
 [dependencies]
-bokeh = ">=3.9.0"
+# panel-flowdash comes from PyPI and needs these too. pixi only knows the PyPI names of
+# conda-forge packages, so from another channel each would be installed again from PyPI.
+bokeh = { version = ">=3.9.0", channel = "conda-forge" }
 holoviews = ">=1.17.0"
 httpx = "*"
 hvplot = "*"
@@ -35,9 +36,9 @@ narwhals = ">=2"
 numpy = "*"
 packaging = "*"
 pandas = "*"
-panel = ">=1.9.0"
-panel-material-ui = ">=0.14.0"
-param = ">=2.2.1,!=2.5.0a0"
+panel = { version = ">=1.11.0", channel = "conda-forge" }
+panel-material-ui = { version = ">=0.17.0", channel = "conda-forge" }
+param = { version = ">=2.5.0", channel = "conda-forge" }
 pillow = ">=13.0.0"
 pip = "*"
 platformdirs = "*"
@@ -47,21 +48,12 @@ sqlglot = ">=26.26.0"
 tornado = "*"
 tqdm = "*"
 
-[pypi-dependencies]
-# Lumen's FlowDash nodes report failures with param.ReactiveError, new in param 2.5.
-# pixi has no PyPI name mapping for pyviz/label/dev, so this PyPI param replaces the conda one.
-param = ">=2.5.0b5"
-
-# panel-flowdash needs Python 3.12, so test-311 runs without it.
 [feature.flowdash.pypi-dependencies]
-panel-flowdash = { version = ">=0.1.0rc10", extras = ["agent"] }
+panel-flowdash = { version = ">=0.1.0rc12", extras = ["agent"] }
 
 # dbt-sl-sdk requires Python <3.14, so test-314 runs without it.
 [feature.dbt.pypi-dependencies]
 dbt-sl-sdk = { version = ">=0.3.0", extras = ["async"] }
-
-[feature.py311.dependencies]
-python = "3.11.*"
 
 [feature.py312.dependencies]
 python = "3.12.*"

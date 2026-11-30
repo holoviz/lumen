@@ -1,6 +1,6 @@
 # :material-download: Installation
 
-Lumen works with Python 3.11+ on Linux, Windows, and Mac.
+Lumen works with Python 3.12+ on Linux, Windows, and Mac.
 
 !!! tip "Already installed?"
     Jump to the [Quick Start](quick_start.md) to start chatting with your data.

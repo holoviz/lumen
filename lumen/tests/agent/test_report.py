@@ -15,7 +15,6 @@ from lumen.agent.authoring import (
 from lumen.agent.report import (
     HAS_REPORT_HOOKS, MAX_CONTEXT, REPORT_INSTRUCTIONS, report_context,
 )
-from lumen.flowdash import nodes
 from lumen.flowdash.metrics import read_metrics
 from lumen.flowdash.project import parse_project
 from lumen.sources.duckdb import DuckDBSource
@@ -114,11 +113,6 @@ async def test_get_report_appends_lumens_context(ctx, session):
     catalogue = session.ops.report_catalogue()
 
     assert "- paid_chart (chart): bar x=region, y=total" in catalogue
-
-
-def test_view_gives_no_hint_without_report_hooks(monkeypatch):
-    monkeypatch.setattr(nodes, "PlaceholderHint", None)
-    assert nodes.LumenViewNode.__flowdash_placeholder_hint__(object()) is None
 
 
 def test_layout_agent_gets_lumens_report_wording_with_report_hooks(monkeypatch):

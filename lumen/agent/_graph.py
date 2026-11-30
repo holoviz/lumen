@@ -116,11 +116,9 @@ def provenance(ops: DashboardOps, name: str) -> Any:
     """
     The provenance a node's numbers have, its own or the nearest upstream
     node's, e.g. the "Ad hoc" label of a chart of a SQL node's rows, or None
-    when no node reports one or the editor has no provenance.
+    when no node reports one.
     """
-    if not hasattr(ops.editor, "node_provenance"):
-        return None
-    found = ops.editor.node_provenance(ops._instance(name))
+    found = ops.editor.node_provenance(ops.instance_id(name))
     return found[0] if found else None
 
 

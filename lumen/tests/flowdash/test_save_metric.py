@@ -382,9 +382,9 @@ def test_saves_take_the_project_files_lock_and_keep_other_writers_metrics(ops, p
     from lumen.flowdash import metrics_admin
 
     class Admin:
-        _identity = None
+        identity = None
 
-        def _still_admin(self):
+        def still_admin(self):
             return True
 
     other = load_project(project_file, ops.editor.context)

@@ -91,20 +91,22 @@ class Session:
         self.project = project
         self.is_admin = self.admin = admin
         self.store = MemoryDashboardStore()
-        self._identity = Identity(user)
-        self._agent_session = AgentSession(agent_model) if agent_model is not None else None
+        self.identity = Identity(user)
+        self.agent_session = AgentSession(agent_model) if agent_model is not None else None
         self.notified: list[tuple[str, str]] = []
 
-    def _still_admin(self) -> bool:
+    def still_admin(self) -> bool:
         return self.admin
 
-    def _settings_project(self):
+    def settings_project(self):
         return self.project
 
-    def _default_allow(self) -> bool:
+    @property
+
+    def default_allow(self) -> bool:
         return False
 
-    def _notify(self, severity: str, message: str, duration: int = 3000):
+    def notify(self, severity: str, message: str, duration: int = 3000):
         self.notified.append((severity, message))
 
 
@@ -357,7 +359,7 @@ def test_configured_model_is_none_without_an_assistant(tmp_path, monkeypatch):
     monkeypatch.setenv("FLOWDASH_AGENT_MODEL", "test")
     assert configured_model(None) is None
     app, _ = _real_app(tmp_path, monkeypatch)
-    assert app._agent_session is None
+    assert app.agent_session is None
     assert configured_model(app) is None
 
 
@@ -371,7 +373,7 @@ async def test_enrichment_follows_the_apps_model_policy(tmp_path, monkeypatch):
     )
     source = app._editor.context[SOURCES_KEY]["orders"]
     # The model picked in the assistant's drawer is the one enrichment runs on.
-    app._agent_session.runner.model = main
+    app.agent_session.runner.model = main
     monkeypatch.setattr(app, "_still_admin", lambda: True)
     model = configured_model(app)
     assert model.model_id == "fn:main" and model.ledger is ledger
@@ -523,7 +525,7 @@ async def test_descriptions_persist_beside_uploads_manifest_and_survive_restart(
     src1 = ctx1[SOURCES_KEY]["turbines"]
     assert store1.path == tmp_path / "uploads" / DESCRIPTIONS_FILE
 
-    admin = Session(app1._settings_project(), admin=True, user="ana")
+    admin = Session(app1.settings_project(), admin=True, user="ana")
     problems = store1.save(
         "turbines",
         "turbines",

@@ -88,7 +88,7 @@ def is_admin(app: t.Any) -> bool:
     """
     if app is None:
         return False
-    check = getattr(app, "still_admin", None) or getattr(app, "_still_admin", None)
+    check = getattr(app, "still_admin", None)
     if not callable(check):
         return False
     try:
@@ -103,7 +103,7 @@ def is_admin(app: t.Any) -> bool:
 def session_identity(context: Mapping[str, t.Any] | None = None, *, app: t.Any = None) -> Identity | None:
     """The current session's ``Identity``, from ``app`` or ``context`` (or ``dashboard_context()``)."""
     if app is not None:
-        identity = getattr(app, "_identity", None)
+        identity = getattr(app, "identity", None)
         if isinstance(identity, Identity):
             return identity
     if context is None:
@@ -191,10 +191,10 @@ def bind_identity(
 
 def attach_access(app: t.Any) -> None:
     """Attach ``app``'s session identity and its session admin status to its editor context."""
-    editor = getattr(app, "_editor", None)
+    editor = getattr(app, "editor", None)
     if editor is None or not isinstance(getattr(editor, "context", None), dict):
         return
-    identity = getattr(app, "_identity", None)
+    identity = getattr(app, "identity", None)
     bind_identity(editor, identity if isinstance(identity, Identity) else None, admin=lambda: _session_admin(app))
 
 

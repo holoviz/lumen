@@ -531,8 +531,8 @@ class AddDataDialog(Viewer):
             message = f"Added the {noun} {tables} as source {added.ref}; find it in the component list."
         else:
             message = f"Connected the source {added.ref}; find its tables in the component list."
-        if self._app is not None and hasattr(self._app, "_notify"):
-            self._app._notify("success", message, duration=6000)
+        if self._app is not None and hasattr(self._app, "notify"):
+            self._app.notify("success", message, duration=6000)
         if self._on_added is not None:
             self._on_added(added)
 
@@ -576,14 +576,14 @@ class UploadButton(Viewer):
         )
         self.button.on_click(lambda _event: self.open())
         self._layout = pn.Row(self.button, self.dialog, margin=0, visible=False, sizing_mode="fixed")
-        editor = getattr(app, "_editor", None)
+        editor = getattr(app, "editor", None)
         if editor is not None:
             editor.param.watch(lambda _event: self.sync(), "editable")
         self.sync()
 
     def sync(self):
         """Show the button if uploads are offered to this session."""
-        editor = getattr(self._app, "_editor", None)
+        editor = getattr(self._app, "editor", None)
         with pn.io.hold():
             self.button.stylesheets = _icon_only(bool(editor is not None and editor.editable))
             self._layout.visible = editor is not None and self.uploads.offered(self._app)

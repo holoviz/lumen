@@ -38,23 +38,28 @@ class Session:
         self.project = project
         self.is_admin = self.admin = admin
         self.store = MemoryDashboardStore()
-        self._identity = Identity(user, groups=frozenset(groups)) if user is not None else None
+        self.identity = Identity(user, groups=frozenset(groups)) if user is not None else None
         self.mcp_servers = dict(mcp_servers or {})
         self.tool_authorize = tool_authorize
         self.notified = []
 
-    def _still_admin(self):
+    @property
+    def _identity(self):
+        # FlowDash's own MCP views read this.
+        return self.identity
+
+    def still_admin(self):
         return self.admin
 
-    def _settings_project(self):
+    def settings_project(self):
         return self.project
 
     def _tool_authorized(self, tool_name):
         if self.tool_authorize is None:
             return True
-        return bool(self.tool_authorize(self._identity, tool_name))
+        return bool(self.tool_authorize(self.identity, tool_name))
 
-    def _notify(self, severity, message, duration=3000):
+    def notify(self, severity, message, duration=3000):
         self.notified.append((severity, message))
 
 
@@ -139,7 +144,7 @@ def test_data_section_relocates_mcp_out_of_admin_view(tmp_path, monkeypatch):
     with set_curdoc(Document()):
         app = routes["/"]()
         assert app.admin_section_redirects.get("mcp") == "/data/integrations"
-        admin_page = AdminPage(app, app._settings_project())
+        admin_page = AdminPage(app, app.settings_project())
         assert "mcp" not in admin_page._sections
         assert "uploads" in admin_page._sections
 
@@ -157,7 +162,7 @@ def test_without_data_section_mcp_stays_in_admin_view(tmp_path, monkeypatch, par
     with set_curdoc(Document()):
         app = routes["/"]()
         assert "mcp" not in app.admin_section_redirects
-        admin_page = AdminPage(app, app._settings_project())
+        admin_page = AdminPage(app, app.settings_project())
         assert "mcp" in admin_page._sections
 
 

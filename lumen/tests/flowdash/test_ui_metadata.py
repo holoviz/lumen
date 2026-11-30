@@ -75,19 +75,21 @@ class _Session:
         self.project = project
         self.is_admin = self.admin = admin
         self.store = MemoryDashboardStore()
-        self._identity = Identity(user)
-        self._agent_session = AgentSession(agent_model) if agent_model is not None else None
+        self.identity = Identity(user)
+        self.agent_session = AgentSession(agent_model) if agent_model is not None else None
 
-    def _still_admin(self) -> bool:
+    def still_admin(self) -> bool:
         return self.admin
 
-    def _settings_project(self):
+    def settings_project(self):
         return self.project
 
-    def _default_allow(self) -> bool:
+    @property
+
+    def default_allow(self) -> bool:
         return False
 
-    def _notify(self, severity: str, message: str, duration: int = 3000):
+    def notify(self, severity: str, message: str, duration: int = 3000):
         pass
 
 

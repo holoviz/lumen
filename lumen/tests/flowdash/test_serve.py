@@ -149,7 +149,7 @@ def test_repeated_agent_model_flags_reach_the_app(csv):
 def test_one_agent_model_is_named_without_a_picker(csv):
     pytest.importorskip("pydantic_ai")
     app = build_routes([str(csv)], db_path=csv.parent / "dash.db", agent_model=["test=Test"])["/"]()
-    drawer = app._agent_session.drawer
+    drawer = app.agent_session.drawer
     menu = drawer.chat.model_picker._menu
 
     assert app.agent.model.model_name == "test"
@@ -167,7 +167,7 @@ def test_several_agent_models_offer_a_picker(csv):
         [str(csv)], db_path=csv.parent / "dash.db", agent_model=["test=Test", "openai:gpt-6-luna=Luna"],
     )
     app = routes["/"]()
-    chat_params = app._agent_session.drawer.chat_params
+    chat_params = app.agent_session.drawer.chat_params
 
     assert app.agent_model == "test"
     assert [(m.id, m.label) for m in chat_params["models"]] == [("test", "Test"), ("openai:gpt-6-luna", "Luna")]
@@ -484,9 +484,9 @@ def test_a_sensitive_lumen_component_holds_back_the_tool_placing_it(csv, sensiti
     app = build_routes(
         [str(csv)], db_path=csv.parent / "dash.db", agent_model="test", agent_sensitive_components=sensitive,
     )["/"]()
-    session = app._agent_session
+    session = app.agent_session
 
-    for policy in (session._approval_policy(), *(runner.approval_policy for runner in session.runners)):
+    for policy in (session.approval_policy(), *(runner.approval_policy for runner in session.runners)):
         needs = {tool for tool in ("add_analysis", "add_metric") if policy.requires_approval(tool, {})}
         assert needs == held
 
@@ -494,7 +494,7 @@ def test_a_sensitive_lumen_component_holds_back_the_tool_placing_it(csv, sensiti
 def test_a_component_made_sensitive_later_holds_back_its_tool_from_the_next_call(csv):
     pytest.importorskip("pydantic_ai")
     app = build_routes([str(csv)], db_path=csv.parent / "dash.db", agent_model="test")["/"]()
-    policy = app._agent_session._approval_policy()
+    policy = app.agent_session.approval_policy()
     assert not policy.requires_approval("add_analysis", {})
 
     app.agent_sensitive_components = ["Lumen/analysis"]

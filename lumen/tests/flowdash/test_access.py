@@ -100,16 +100,13 @@ metrics:
 
 class FakeApp:
     def __init__(self, user: str = "ana", groups: tuple[str, ...] = (), *, admin: bool = False):
-        self._identity = Identity(user=user, groups=frozenset(groups))
+        self.identity = Identity(user=user, groups=frozenset(groups))
         self.admin = admin
         self.is_admin = admin
         self.store = None
-        self._editor = None
+        self.editor = None
 
     def still_admin(self) -> bool:
-        return self.admin
-
-    def _still_admin(self) -> bool:
         return self.admin
 
     def _authorize_admin(self, *, fresh: bool = False) -> bool:
@@ -178,10 +175,10 @@ def test_is_admin_fails_closed():
 def test_attach_access_binds_identity_and_live_admin():
     app = FakeApp(user="ana", groups=("hr",), admin=True)
     editor = FlowDash(components=COMPONENTS, notifications=False, history=False)
-    app._editor = editor
+    app.editor = editor
     try:
         attach_access(app)
-        assert editor.context[IDENTITY_KEY] == app._identity
+        assert editor.context[IDENTITY_KEY] == app.identity
         assert editor.context[ADMIN_KEY]() is True
         app.admin = False
         assert editor.context[ADMIN_KEY]() is False
@@ -444,7 +441,7 @@ def test_build_routes_attaches_session_access(tmp_path):
     routes = build_routes([str(csv)], db_path=tmp_path / "dash.db")
     app = routes["/"]()
     try:
-        assert app._editor.context[IDENTITY_KEY] == app._identity
+        assert app._editor.context[IDENTITY_KEY] == app.identity
         assert callable(app._editor.context[ADMIN_KEY])
     finally:
         app._editor.dispose()

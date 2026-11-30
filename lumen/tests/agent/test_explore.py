@@ -58,7 +58,7 @@ def test_lumen_serve_gives_explore_lumens_explore_agent(tmp_path, models):
 
     assert app.explore_agent.name == "Explore"
     assert "add_sql" in tools(app.explore_agent)
-    assert app._agent_session.explore_runner is not None
+    assert app.agent_session.explore_runner is not None
     assert "add_sql" in tools(app.agent) and app.agent is not app.explore_agent
 
 
@@ -305,7 +305,7 @@ def exploring(tmp_path, **routes):
     csv.write_text("category,amount\nA,10\nB,20\nB,5\n")
     app = build_routes([str(csv)], db_path=tmp_path / "dash.db", agent_model=["test"], **routes)["/"]()
     app._editor.new_dashboard("Sales")
-    session = app._agent_session
+    session = app.agent_session
     source = next(iter(bound_sources(session.ops.editor).values()))
 
     class Explore:

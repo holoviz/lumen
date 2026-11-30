@@ -425,8 +425,8 @@ class MetricPage(Viewer):
             return problems
         self.close_access_editor()
         self._render_access()
-        if hasattr(self.app, "_notify"):
-            self.app._notify("success", f"Saved access rules for {self.status.name}.")
+        if hasattr(self.app, "notify"):
+            self.app.notify("success", f"Saved access rules for {self.status.name}.")
         return []
 
     def _definition(self) -> list[t.Any]:

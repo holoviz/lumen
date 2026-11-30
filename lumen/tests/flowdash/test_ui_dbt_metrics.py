@@ -57,12 +57,12 @@ class _AdminSession:
         self.project = project
         self.is_admin = True
         self.store = MemoryDashboardStore()
-        self._identity = Identity("ana")
+        self.identity = Identity("ana")
 
-    def _still_admin(self):
+    def still_admin(self):
         return True
 
-    def _notify(self, severity, message, duration=3000):
+    def notify(self, severity, message, duration=3000):
         pass
 
 

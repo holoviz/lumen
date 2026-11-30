@@ -738,7 +738,7 @@ class MetricsSettings(Viewer):
 
     def _notify(self, message: str):
         if self._app is not None:
-            self._app._notify("success", message)
+            self._app.notify("success", message)
 
     # ------------------------------------------------------------------
     # The table
