@@ -11,7 +11,7 @@ from pydantic.fields import FieldInfo
 
 from ...util import is_geodataframe
 from ...views import hvPlotView
-from ...views.base import BAR_KINDS, GRIDDED_KINDS, VALUE_AGGREGATORS
+from ...views.hvplot import BAR_KINDS, GRIDDED_KINDS, VALUE_AGGREGATORS
 from ..config import PROMPTS_DIR
 from ..context import TContext
 from ..translate import UnwrappedValues, param_to_pydantic

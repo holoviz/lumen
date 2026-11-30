@@ -54,7 +54,8 @@ from lumen.tests.ai.conftest import MockLLM
 from lumen.tests.utils import Polygon, gpd
 from lumen.transforms.sql import SQLLimit
 from lumen.util import log as lumen_log
-from lumen.views.base import VegaLiteView, hvPlotView
+from lumen.views.base import VegaLiteView
+from lumen.views.hvplot import hvPlotView
 
 QUESTION = [{"role": "user", "content": "Total value?"}]
 

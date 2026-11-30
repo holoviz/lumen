@@ -64,7 +64,7 @@ from ..util import (
     as_pandas, geometry_columns, geometry_to_geojson, is_geodataframe, log,
 )
 from ..views import VegaLiteView, View, hvPlotView
-from ..views.base import GRIDDED_KINDS, hvPlotBaseView, hvPlotUIView
+from ..views.hvplot import GRIDDED_KINDS, hvPlotBaseView, hvPlotUIView
 from .actor import step_title_callback
 from .agents import ChatAgent, SQLAgent, VegaLiteAgent
 from .agents.hvplot import LAT_NAMES, LON_NAMES, hvPlotAgent

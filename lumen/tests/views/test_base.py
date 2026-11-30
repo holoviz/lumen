@@ -19,9 +19,9 @@ from lumen.state import state
 from lumen.tests.utils import Polygon, gpd, requires_geopandas
 from lumen.variables.base import Variables
 from lumen.views.base import (
-    DeckGLView, Table, VegaLiteView, View, _force_light_theme, hvOverlayView,
-    hvPlotView,
+    DeckGLView, Panel, Table, VegaLiteView, View, _force_light_theme,
 )
+from lumen.views.hvplot import hvOverlayView, hvPlotView
 
 # duckdb is a core dependency but the minimal test-core env omits it, and the
 # geometry tests skip on their own via the DuckDBSource(...) guard below.
@@ -1045,7 +1045,7 @@ def test_vega_point_map_layers_get_the_table(set_root):
 
 def _points_view(**params):
     from lumen.sources.base import InMemorySource
-    from lumen.views.base import hvPlotView
+    from lumen.views.hvplot import hvPlotView
     df = pd.DataFrame({"lon": [13.4, 2.3], "lat": [52.5, 48.9]})
     pipeline = Pipeline(source=InMemorySource(tables={"pts": df}), table="pts")
     return hvPlotView(pipeline=pipeline, kind="points", x="lon", y="lat", **params)

@@ -16,6 +16,10 @@ Add `dynspread=True` when the points are sparse enough to disappear. Set `color_
 {category: hex} mapping only when the user names colors or asks for a specific palette; otherwise leave it
 unset and a categorical palette is chosen. Do not set `datashade` for a plot with no `by`.
 
+Set a styling option (axis scale, axis limits, labels, legend, color, opacity, font size)
+only when the request asks for what it controls. hvPlot picks the rest from the data, so an option
+set without being asked for makes the plot worse rather than more finished.
+
 When colour shows a number (`z`, a heatmap, a grid or a choropleth), set `cmap` from what the number means:
 `coolwarm` for a signed value centred on zero (an anomaly, a difference, a change, a trend), `colorwheel` for
 a cyclic one (a direction, a bearing, an hour of day, a month), `fire` for heat or intensity, and `kbc_r`
