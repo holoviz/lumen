@@ -15,7 +15,7 @@ from panel.viewable import Viewable
 
 from ..config import config
 from ..pipeline import Pipeline
-from ..util import as_pandas
+from ..util import NumpyDumper, as_pandas
 from ..views import View
 from .editors import LumenEditor
 
@@ -91,7 +91,7 @@ def format_output(output: Any):
     with config.param.update(serializer='csv'):
         # replace |2- |3- |4-... etc with | for a cleaner look
         try:
-            spec = re.sub(r'(\|[-\d]*)', '|', yaml.dump(component.to_spec(), sort_keys=False))
+            spec = re.sub(r'(\|[-\d]*)', '|', yaml.dump(component.to_spec(), Dumper=NumpyDumper, sort_keys=False))
         except (TypeError, yaml.YAMLError):
             return None, None
     read_code = [

@@ -7,7 +7,7 @@ import yaml
 
 from ..dashboard import Dashboard
 from ..state import state as lm_state
-from ..util import is_ref, resolve_module_reference
+from ..util import NumpyDumper, is_ref, resolve_module_reference
 from .base import WizardItem
 from .gallery import Gallery, GalleryItem
 from .state import state
@@ -133,7 +133,7 @@ class LocalLauncher(Launcher):
 
     def _launch(self, event):
         with tempfile.NamedTemporaryFile('w', suffix='.yaml', delete=False) as f:
-            f.file.write(yaml.dump(state.spec))
+            f.file.write(yaml.dump(state.spec, Dumper=NumpyDumper))
         dashboard = Dashboard(f.name)
         dashboard._render_dashboard()
         dashboard.show()
@@ -174,7 +174,7 @@ class YAMLLauncher(Launcher):
 
     def _download_data(self):
         sio = io.StringIO()
-        text = yaml.dump(state.spec)
+        text = yaml.dump(state.spec, Dumper=NumpyDumper)
         sio.write(text)
         sio.seek(0)
         return sio

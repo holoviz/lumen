@@ -62,6 +62,11 @@ class NumpyDumper(yaml.SafeDumper):
             data = str(data)
         return super().represent_data(data)
 
+
+# SafeDumper has no tuple representer; emit plain sequences so specs
+# round-trip through SafeLoader.
+NumpyDumper.add_representer(tuple, yaml.SafeDumper.represent_list)
+
 def is_narwhals(obj):
     """Return True if obj is a narwhals DataFrame or LazyFrame.
 

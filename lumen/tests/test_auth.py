@@ -1,3 +1,6 @@
+import pytest
+import yaml
+
 from lumen.auth import YamlAuthMapperPlugin
 from lumen.dashboard import AuthSpec
 
@@ -34,6 +37,14 @@ def test_yaml_auth_mapper_plugin(yaml_file):
             'philipp@holoviz.org'
         ]
     }
+
+def test_yaml_auth_mapper_plugin_rejects_python_tags(yaml_file):
+    yaml_file.write("group: !!python/object/apply:os.getcwd []")
+    yaml_file.flush()
+    mapper = YamlAuthMapperPlugin(yaml_file=yaml_file.name)
+    with pytest.raises(yaml.constructor.ConstructorError):
+        mapper.transform({'group': ['admins']})
+
 
 def test_auth(state_userinfo):
     auth = AuthSpec(spec={'email': 'lumen@holoviz.org'})

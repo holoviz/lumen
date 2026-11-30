@@ -231,7 +231,7 @@ config = _config()
 
 def load_yaml(yaml_spec: str, **kwargs) -> dict[str, Any]:
     expanded = expand_spec(yaml_spec, config.template_vars, **kwargs)
-    return yaml.load(expanded, Loader=yaml.Loader)
+    return yaml.load(expanded, Loader=yaml.SafeLoader)
 
 
 def dump_yaml(obj: Any, **kwargs) -> str:

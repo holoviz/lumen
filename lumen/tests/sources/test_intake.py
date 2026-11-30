@@ -42,7 +42,7 @@ def test_intake_source_from_file(source, mixed_df):
 def test_intake_source_from_dict(mixed_df):
     root = os.path.dirname(__file__)
     with open(os.path.join(root, 'catalog.yml')) as f:
-        catalog = yaml.load(f, Loader=yaml.Loader)
+        catalog = yaml.load(f, Loader=yaml.SafeLoader)
     source = IntakeSource(catalog=catalog, root=root)
     pd.testing.assert_frame_equal(source.get('test'), mixed_df, check_dtype=False)
 

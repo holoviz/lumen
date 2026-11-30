@@ -6,6 +6,7 @@ import yaml
 from pydantic import BaseModel, Field
 
 from ...pipeline import Pipeline
+from ...util import NumpyDumper
 from ..actor import LLMUser
 from ..config import PROMPTS_DIR
 from ..editors import LumenEditor
@@ -131,7 +132,7 @@ async def _describe_editor(view: LumenEditor) -> str:
     parts = []
     component = view.component
     try:
-        spec = yaml.dump(component.to_spec(), sort_keys=False)
+        spec = yaml.dump(component.to_spec(), Dumper=NumpyDumper, sort_keys=False)
         parts.append(f"Specification:\n{spec[:_MAX_SPEC_CHARS]}")
     except (TypeError, ValueError, AttributeError, yaml.YAMLError):
         pass

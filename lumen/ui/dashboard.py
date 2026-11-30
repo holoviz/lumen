@@ -4,6 +4,7 @@ import panel as pn
 import param  # type: ignore
 import yaml
 
+from ..util import NumpyDumper
 from .base import WizardItem
 from .gallery import Gallery, GalleryItem
 from .state import state
@@ -114,7 +115,7 @@ class DashboardGallery(WizardItem, Gallery):
                 f.write(self.thumbnail_upload.value)
             spec['metadata']['thumbnail'] = str(thumbnail_path)
         with open(pathlib.Path(self.path) / f'{name}.yml', 'w', encoding='utf-8') as f:
-            f.write(yaml.dump(spec))
+            f.write(yaml.dump(spec, Dumper=NumpyDumper))
         self.items[name] = self._gallery_item(name=name, spec=spec)
         self.param.trigger('items')
         state.template.close_modal()

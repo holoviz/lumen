@@ -74,7 +74,7 @@ class YamlAuthMapperPlugin(Auth):
         spec = dict(spec)
         with open(self.yaml_file) as f:
             text = f.read()
-        mapping = yaml.load(text, Loader=yaml.Loader)
+        mapping = yaml.safe_load(text)
         new: dict[str, list[str]] = defaultdict(list)
         for origin, replacements in mapping.items():
             values = spec.pop(origin)

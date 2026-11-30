@@ -6,7 +6,7 @@ from weakref import WeakKeyDictionary
 import panel as pn
 import yaml
 
-from .util import extract_refs, is_ref
+from .util import NumpyDumper, extract_refs, is_ref
 
 if TYPE_CHECKING:
     from bokeh.document import Document  # type: ignore
@@ -227,7 +227,7 @@ class _session_state:
         context = self.to_spec(**to_spec_kwargs)
 
         with open(filename, 'w') as f:
-            yaml.dump(context, f, sort_keys=False)
+            yaml.dump(context, f, Dumper=NumpyDumper, sort_keys=False)
 
     @property
     def global_refs(self) -> list[str]:

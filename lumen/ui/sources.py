@@ -14,7 +14,7 @@ from panel.reactive import ReactiveHTML
 
 from lumen.sources.base import Source
 from lumen.state import state as lm_state
-from lumen.util import as_pandas, catch_and_notify
+from lumen.util import NumpyDumper, as_pandas, catch_and_notify
 
 from .base import WizardItem
 from .fast import FastComponent
@@ -218,7 +218,7 @@ class SourceGallery(WizardItem, Gallery):
         for name, source in self._editor.sources.items():
             path = pathlib.Path(self.path) / f'{name}.yaml'
             with open(path, 'w', encoding='utf-8') as f:
-                f.write(yaml.dump(source.spec))
+                f.write(yaml.dump(source.spec, Dumper=NumpyDumper))
             self.spec[name] = source.spec
             item = SourceGalleryItem(
                 name=name, spec=source.spec, margin=0, selected=True,

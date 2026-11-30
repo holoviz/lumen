@@ -1,7 +1,10 @@
+import numpy as np
 import pytest
+import yaml
 
 from panel.template.base import BasicTemplate
 
+from lumen.config import dump_yaml, load_yaml
 from lumen.dashboard import Config
 
 
@@ -38,3 +41,13 @@ def test_config_callback_validation():
             'on_session_created': 'lumen.tests.test_config.one_arg_fn',
         })
         assert e is None
+
+
+def test_load_yaml_rejects_python_tags():
+    with pytest.raises(yaml.constructor.ConstructorError):
+        load_yaml("x: !!python/object/apply:os.getcwd []")
+
+
+def test_dump_yaml_round_trips_through_load_yaml():
+    spec = {'a': (1, 2), 'b': np.int64(3), 'c': np.float64(0.5)}
+    assert load_yaml(dump_yaml(spec)) == {'a': [1, 2], 'b': 3, 'c': 0.5}

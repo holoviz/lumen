@@ -15,6 +15,7 @@ from panel.pane import SVG
 from panel_material_ui import ChatMessage
 
 from ..config import SOURCE_TABLE_SEPARATOR  # NOQA: F401
+from ..util import NumpyDumper
 
 LUMEN_AVATAR = (Path(__file__).parent.parent / "_assets" / "logo.svg").read_text().replace(
     'viewBox="0 0 200 200"', 'viewBox="-25 -25 250 250"'
@@ -264,6 +265,12 @@ yaml.add_representer(str, str_presenter)
 yaml.add_representer(tuple, tuple_presenter)
 yaml.add_representer(PosixPath, path_representer)
 yaml.add_representer(Path, path_representer)
+# Specs are dumped with the safe NumpyDumper so they re-load via SafeLoader.
+yaml.add_representer(str, str_presenter, Dumper=NumpyDumper)
+yaml.add_representer(tuple, tuple_presenter, Dumper=NumpyDumper)
+yaml.add_representer(PosixPath, path_representer, Dumper=NumpyDumper)
+yaml.add_representer(Path, path_representer, Dumper=NumpyDumper)
+yaml.add_multi_representer(np.ndarray, numpy_representer, Dumper=NumpyDumper)
 
 # Add numpy representer if numpy is available
 try:
