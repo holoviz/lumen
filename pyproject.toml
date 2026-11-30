@@ -151,7 +151,7 @@ filterwarnings = [
     "ignore:The 'generic' unit for NumPy timedelta is deprecated:DeprecationWarning:fastparquet",
     "ignore:The inplace keyword in DataFrame\\..* is deprecated", # bokeh/panel table code with pandas 3.1
     "ignore:DatetimeIndex.values returning an ndarray that drops timezone information is deprecated", # pandas 4
-    "ignore:Since the introduction of custom time granularity:DeprecationWarning", # dbt-sl-sdk's TimeGranularity enum
+    "ignore:Since the introduction of custom time granularit:DeprecationWarning", # dbt-sl-sdk: TimeGranularity and Metric.queryable_granularities
 ]
 
 [tool.ruff]
