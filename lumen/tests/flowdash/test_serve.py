@@ -592,7 +592,7 @@ def test_flowdash_with_an_admin_prints_no_admin_link(csv, capsys, admin_link_sho
 
 
 def test_serving_without_flowdash_prints_no_admin_link(csv, capsys, admin_link_shown):
-    invoke_serve(str(csv), "--port", "5123")
+    invoke_serve(str(csv), "--provider", "openai", "--port", "5123")
 
     assert "admin#token=" not in capsys.readouterr().out
 
