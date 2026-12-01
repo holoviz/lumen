@@ -43,7 +43,7 @@ from panel.widgets import CodeEditor
 from panel_material_ui import (
     Alert, Button, Card, ChatInterface, Column, Row,
 )
-from pydantic import TypeAdapter, ValidationError, create_model
+from pydantic import TypeAdapter
 from sqlglot import exp
 
 from .. import __version__
@@ -62,7 +62,8 @@ from ..util import (
 from ..views import VegaLiteView, View, hvPlotView
 from ..views.base import GRIDDED_KINDS, hvPlotBaseView, hvPlotUIView
 from ._legacy_backend import (  # noqa: F401  kept importable from here
-    LegacyBackend, _build_answer, _busy, _drop_exceptions, _execute,
+    LegacyBackend, _build_answer, _busy, _drop_exceptions, _execute, _refine,
+    _shapes, _typed,
 )
 from .actor import step_title_callback
 from .agents import ChatAgent, SQLAgent, VegaLiteAgent
@@ -77,9 +78,9 @@ from .llm import (
 from .models import (  # noqa: F401  _fingerprint kept importable from here
     Backend, _fingerprint, builds_lumen_llm, resolve_backend, resolve_model,
 )
-from .report import ActorTask, Report
+from .report import Report
 from .selection import about, ask_box, watch_clicks
-from .sharing import mask_frame, sharing
+from .sharing import sharing
 from .tools import MetadataLookup
 from .ui import ExplorerUI
 from .usage import UsageCollector
@@ -448,64 +449,6 @@ def _resolve(data: DataT | Pipeline) -> tuple[Source, set[str] | None]:
             data._ask_source = (data.table, source, watcher)
         return source, None
     return data.source, {f"{data.source.name}{SOURCE_TABLE_SEPARATOR}{data.table}"}
-
-
-def _shapes(df: pd.DataFrame | None) -> list:
-    """
-    The result in each shape a type could take it in: the cell of a
-    one-cell result, the values of a one-column one, the row of a one-row
-    one, and the rows as records. Only the shapes the result has.
-    """
-    if df is None or df.empty:
-        return []
-    # object dtype hands back Python numbers rather than numpy ones
-    records = df.astype(object).where(df.notna(), None).to_dict("records")
-    shapes: list = []
-    if len(df.columns) == 1:
-        column = [row[df.columns[0]] for row in records]
-        shapes += [column[0]] if len(column) == 1 else []
-        shapes.append(column)
-    if len(records) == 1:
-        shapes.append(records[0])
-    shapes.append(records)
-    return shapes
-
-
-async def _typed(answer: Answer, returns: Any, llm: Llm) -> None:
-    """
-    Fill answer.result with the answer as the type asked for. A result
-    already in a shape the type takes is validated as it is, with no LLM
-    call; otherwise one structured call reads the type from the written
-    answer. An answer that cannot be read as the type becomes an error.
-    """
-    answer._returns = returns
-    if answer.status != "success":
-        return
-    adapter = TypeAdapter(returns)
-    df = None if answer.pipeline is None else as_pandas(answer.pipeline.data)
-    for shape in _shapes(df):
-        with suppress(ValidationError):
-            answer.result = adapter.validate_python(shape)
-            return
-    name = returns.__name__ if isinstance(returns, type) else str(returns)
-    content = f"Question: {answer.question}\n\nAnswer: {answer.value}"
-    if df is not None and sharing.share == "sample":
-        # Same text on every platform, so a recorded prompt replays everywhere
-        csv = mask_frame(df.head(20)).to_csv(index=False, lineterminator="\n")
-        content += f"\n\nThe data the answer was written from:\n{csv}"
-    try:
-        with llm.capture_usage() as usage:
-            out = await llm.invoke(
-                [{"role": "user", "content": content}],
-                system=f"Give the answer as {name}, using only the answer and data given.",
-                response_model=create_model("Result", result=(returns, ...)),
-            )
-    except Exception as e:
-        answer.param.update(status="error", error=f"The answer could not be read as {name}: {format_error(e)}")
-        return
-    for record in usage.records:
-        answer.usage.add(record)
-    answer.result = out.result
 
 
 def _read_kinds(source: Source | None, sql: str | None) -> set[str]:
@@ -1317,33 +1260,10 @@ class Answer(param.Parameterized):
         return await _on_loop(self._arefine(instruction))
 
     async def _arefine(self, instruction: str) -> Answer:
-        actor = next((
-            task.actor for task in self.plan or []
-            if isinstance(task, ActorTask) and isinstance(task.actor, VegaLiteAgent)
-        ), None)
-        if self.status == "error":
-            raise ValueError("This answer failed, so it has no chart to refine. Use answer.retry() to ask again.")
-        if self.spec is None or self._editor is None or actor is None:
-            raise ValueError("refine changes a Vega-Lite chart, and this answer has none.")
-        # A copy, so this answer and its card keep the chart they show
-        editor = type(self._editor)(component=self.view)
-        messages = [{"role": "user", "content": self.question}]
-        # The Planner only sets the agent's LLM while a plan runs
-        llm = actor.llm or self._llm
-        with actor.param.update(llm=llm), llm.capture_usage() as usage:
-            editor.spec = await actor.revise(instruction, messages, self._context, view=editor)
-        refined = Answer(
-            agents=self._agents, backend=self._backend, context=self._context, data=self._data, editor=editor,
-            llm=self._llm, pipeline=self.pipeline, plan=self.plan, question=self.question,
-            source=self.source, spec=editor.component.spec, sql=self.sql, status=self.status,
-            usage=usage, value=self.value, view=editor.component, visible_slugs=self._visible_slugs,
-        )
-        refined._conversation, refined._history = self._conversation, self._history
-        views = self.plan.views if self._views is None else self._views
-        refined._views = [editor if view is self._editor else view for view in views]
-        if self._editor not in views:
-            refined._views.append(editor)
-        return refined
+        if self._backend is None:
+            # An Answer built directly, not by a backend, is a legacy one
+            return await _refine(self, instruction)
+        return await self._backend.refine(self, instruction)
 
     def refine(self, instruction: str) -> Answer:
         """Change the chart and return the new Answer. See arefine."""
