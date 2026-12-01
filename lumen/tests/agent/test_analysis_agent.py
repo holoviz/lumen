@@ -131,6 +131,19 @@ def test_dashboard_state_omits_analyses_when_none_registered():
         sess.close()
 
 
+async def test_add_analysis_waits_for_the_analysis_node_to_settle_before_reading_it(ctx, session, monkeypatch):
+    waited = []
+
+    async def settled(names=None, downstream=False, timeout=None):
+        waited.append((list(names), names[0] in _graph.nodes(session.ops)))
+        return True
+
+    monkeypatch.setattr(session.ops, "settled", settled)
+    await add_analysis(ctx, "sales_rows", "NormalizeAmount", "amount_shares", {"scale": 1.0})
+    await add_analysis(ctx, "sales_rows", "NormalizeAmount", "amount_shares", {"scale": 100.0})
+    assert waited == [(["amount_shares"], True), (["amount_shares"], True)]
+
+
 async def test_add_analysis_pipeline_and_dataframe_outputs_can_be_charted(ctx, session):
     result = await add_analysis(ctx, "sales_rows", "NormalizeAmount", "amount_shares", {"scale": 1.0})
     assert result.startswith("Placed analysis node 'amount_shares' (NormalizeAmount) on 'sales_rows'")

@@ -133,12 +133,13 @@ def output(ops: DashboardOps, name: str, port: str) -> Any:
 
 async def settled(ops: DashboardOps, name: str) -> None:
     """
-    Wait until node ``name``, what feeds it and what it feeds have
-    finished computing, so an edit's outputs are read once they are
-    current. A node still computing at the timeout makes ``output`` raise
-    ``OperationError`` saying it is pending.
+    Wait until node ``name`` and what feeds it have finished computing, so
+    an edit's outputs are read once they are current; the views it feeds
+    may still be computing. The result of the wait is not checked: a node
+    still computing at the timeout makes ``output`` raise
+    ``OperationError`` saying it is pending, which the tool passes on.
     """
-    await ops.settled(names=[name], downstream=True)
+    await ops.settled(names=[name])
 
 
 def provenance(ops: DashboardOps, name: str) -> Any:

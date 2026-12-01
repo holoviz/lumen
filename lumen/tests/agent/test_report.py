@@ -8,7 +8,7 @@ from panel_flowdash.agent import OperationError
 from pydantic_ai.messages import ModelResponse, TextPart
 from pydantic_ai.models.function import FunctionModel
 
-from lumen.agent import AgentSession, assistant
+from lumen.agent import AgentSession, _graph, assistant
 from lumen.agent.authoring import (
     add_chart, add_metric, add_sql, add_table,
 )
@@ -58,6 +58,19 @@ def session():
 @pytest.fixture
 def ctx(session):
     return SimpleNamespace(deps=session.deps)
+
+
+async def test_add_metric_waits_for_the_metric_node_to_settle_before_reading_it(ctx, session, monkeypatch):
+    waited = []
+
+    async def settled(names=None, downstream=False, timeout=None):
+        waited.append((list(names), names[0] in _graph.nodes(session.ops)))
+        return True
+
+    monkeypatch.setattr(session.ops, "settled", settled)
+    await add_metric(ctx, "revenue", "rev_by_status", measures=["total_amount"], dimensions=["status"])
+    await add_metric(ctx, "revenue", "rev_by_status", measures=["total_amount"])
+    assert waited == [(["rev_by_status"], True), (["rev_by_status"], True)]
 
 
 async def test_report_context_says_what_views_show_and_what_metrics_mean(ctx, session):

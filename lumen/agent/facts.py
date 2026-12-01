@@ -353,7 +353,9 @@ def _latest_periods(cols: list[ColumnStats]) -> str:
     try:
         if temporal:
             day = max(pd.Timestamp(c.max) for c in temporal)
-            return f"last month and this month mean its latest month, {day:%B %Y}, and this year {day.year}"
+            partial = "" if day.is_month_end else f", which it covers only through {day:%Y-%m-%d}"
+            return (f"last month and this month mean its latest month, {day:%B %Y}{partial}, and this year and "
+                    f"last year its latest year, {day.year}")
         return f"this year and last year mean its latest year, {max(int(c.max) for c in cols)}"
     except Exception:
         return ""
@@ -685,7 +687,7 @@ def _any_of(matchers: list[Callable[[str], bool]]) -> Callable[[str], bool]:
 
 # What a pattern filter that misses another case or an abbreviation of its text is told to do.
 WIDEN = ("These name the same thing in another form: unless the user asked for that exact text, widen the filter "
-         "to match them too, e.g. with OR, and place the query again.")
+         "to match them too, e.g. with OR, and run or place the query again.")
 
 
 def filter_notes(found: TextFilter, stored: list[tuple[str, int]], complete: bool,

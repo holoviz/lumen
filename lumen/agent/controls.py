@@ -44,6 +44,8 @@ TEMPORAL = ("date", "datetime")
 CURRENCIES = ("$", "€", "£", "¥")
 # Column names of a share or rate, shown as a percentage when their value lies in 0..1.
 RATIO_NAME = re.compile(r"(share|ratio|rate|pct|percent|fraction|proportion)", re.IGNORECASE)
+# A Vega-Lite param name Panel can listen to: Vega-Lite turns a hyphen into an underscore in the signal it makes.
+PARAM_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 # The longest format spec and the most decimals a KPI takes.
 FORMAT_CHARS = 20
 MAX_DECIMALS = 10
@@ -177,7 +179,8 @@ def add_kpi(
     A card does not follow the global filter bar's filters, only filter nodes upstream of it.
     For several headline numbers over the same rows, compute them in one SQL node of one row,
     e.g. SELECT COUNT(*) AS projects, SUM(capacity) AS capacity_mw, and pass it once without
-    column: each aggregate of a node's rows places two hidden helper nodes of its own.
+    column. A further KPI with the same aggregate of another column of the same node shares the
+    first one's hidden helper nodes.
 
     Args:
         data: Name of the SQL, metric, table or filter node holding the number (a node name, not a source table).
@@ -249,7 +252,12 @@ def add_kpi(
         # The KPI was given the name of the node it reads, e.g. both named after the dashboard's KPIs.
         names = [f"{name}_{'count' if picked == [COUNT_COLUMN] else picked[0]}"]
     component = _graph.component_of(ops, data)
-    if aggregate:
+    reused = None
+    if aggregate and aggregate != "count" and column is not None and not keys:
+        reused = _shared_aggregate(ops, f"{data}.{port}", aggregate)
+    if reused:
+        helpers = []
+    elif aggregate:
         helpers = [*([f"{name}_per_key"] if keys else []), f"{name}_agg", f"{name}_value"]
     else:
         helpers = [] if component == SQL_ID or "data" in _outputs(ops, data) else [f"{name}_rows"]
@@ -258,7 +266,14 @@ def add_kpi(
     placed = _Placed(ops)
     try:
         value_port = None
-        if aggregate:
+        if reused:
+            agg, rows_node = reused
+            aggregated = list(_graph.config_of(ops, agg).get("columns") or [])
+            if column not in aggregated:
+                ops.set_config(agg, {"columns": [*aggregated, column]})
+                placed.undo.append(lambda: ops.set_config(agg, {"columns": aggregated}))
+            frame_port = f"{rows_node}.data"
+        elif aggregate:
             upstream = f"{data}.{port}"
             if keys:
                 # One row per key, with the key's largest value; the aggregate then reads those.
@@ -305,7 +320,7 @@ def add_kpi(
         placed.rollback()
         raise
     shared = ""
-    if aggregate:
+    if aggregate and not reused:
         others = [n for n in _graph.reading(ops, f"{data}.{port}")
                   if n not in helpers and _graph.component_of(ops, n) == AGGREGATE_ID]
         if others:
@@ -315,6 +330,8 @@ def add_kpi(
     how = f"the {aggregate} of {column!r}" if aggregate and column else "its row count" if aggregate else "its one row"
     per_key = f", taking the largest {column!r} of each {' and '.join(keys)} once" if keys else ""
     through = f" through {', '.join(map(repr, helpers))}" if helpers else ""
+    if reused:
+        through = f" through the existing {reused[0]!r} and {reused[1]!r}, now also taking the {aggregate} of {column!r}"
     adhoc = ""
     if component != METRIC_ID:
         adhoc = " The number is computed ad hoc, not an agreed metric; each card's caption says so."
@@ -325,6 +342,28 @@ def add_kpi(
     return (f"Placed {len(names)} KPI card(s) in the top bar, showing {how} of {data!r}{per_key}{through}:\n"
             + "\n".join([*lines, *([adhoc.strip()] if adhoc else []), *([shared.strip()] if shared else []),
                          KPI_FILTERS]))
+
+
+def _shared_aggregate(ops, upstream: str, method: str) -> tuple[str, str] | None:
+    """
+    An aggregate of ``upstream`` by ``method`` over all its rows, and the
+    hidden rows node after it, that only KPI cards read: a further KPI of
+    the same method adds its column there instead of placing helpers of
+    its own.
+    """
+    for agg in _graph.reading(ops, upstream):
+        if _graph.component_of(ops, agg) != AGGREGATE_ID:
+            continue
+        config = _graph.config_of(ops, agg)
+        if config.get("method") != method or config.get("by") or not config.get("columns"):
+            continue
+        readers = _graph.reading(ops, f"{agg}.result")
+        if len(readers) != 1 or _graph.component_of(ops, readers[0]) != DATA_ID:
+            continue
+        cards = _graph.reading(ops, f"{readers[0]}.data")
+        if cards and all(_graph.component_of(ops, card) == KPI_ID for card in cards):
+            return agg, readers[0]
+    return None
 
 
 def _provenance(ops, data: str, component: str, column: str, aggregate: str | None, keys: list[str],
@@ -469,6 +508,9 @@ def add_filter_control(
     source = f"{data}.{port}"
     if chart is not None and value is not None:
         raise ModelRetry("value sets where a control starts; a chart's selection starts with nothing selected.")
+    if chart is not None and not PARAM_NAME.match(name):
+        raise ModelRetry(f"{name!r} names the chart's selection param, which takes letters, digits and underscores "
+                         "only; pick a name without hyphens or spaces.")
     targets = list(dict.fromkeys(views)) if views else [
         n for n in _graph.reading(ops, source) if _graph.component_of(ops, n) != FILTER_ID and n != chart
     ]

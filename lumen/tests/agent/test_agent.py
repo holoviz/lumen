@@ -128,7 +128,7 @@ async def test_add_sql_waits_for_the_edited_node_to_settle_before_reading_it(ctx
     await add_sql(ctx, "data", name, BY_REGION)
     await add_sql(ctx, "data", name, BY_REGION.replace("paid", "cancelled"))
     await add_sql(ctx, name, "regions", f"SELECT region FROM {name}")
-    assert waited == [([name], True, True), ([name], True, True), (["regions"], True, True)]
+    assert waited == [([name], False, True), ([name], False, True), (["regions"], False, True)]
 
 
 async def test_add_sql_places_node_and_previews(ctx, session):
