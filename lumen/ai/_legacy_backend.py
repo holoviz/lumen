@@ -7,7 +7,9 @@ import json
 import logging
 import weakref
 
-from contextlib import ExitStack, contextmanager, nullcontext
+from contextlib import (
+    AbstractContextManager, ExitStack, contextmanager, nullcontext,
+)
 from typing import TYPE_CHECKING, Any
 
 from panel_material_ui.chat import ChatMessage
@@ -29,6 +31,7 @@ if TYPE_CHECKING:
     from ..pipeline import Pipeline
     from ..sources.data import DataT
     from .answer import Answer
+    from .backends import AnswerBackend
 
 # Planners answering a question right now. respond keeps per-question state
 # on the Planner, so a concurrent question gets one of its own.
@@ -82,10 +85,10 @@ class LegacyBackend:
             )
             answer._pending = (planner, context)
             return answer, context
-        answer, out_context = await _execute(planner, plan, question, context, data, agents, usage)
-        answer._backend = self
-        return answer, out_context
+        return await _execute(planner, plan, question, context, data, agents, usage, backend=self)
 
+    # refine and explore delegate to Answer until later steps move their code
+    # here; until then Answer must not call them, or they recurse.
     async def refine(self, answer: Answer, instruction: str) -> Answer:
         return await answer._arefine(instruction)
 
@@ -105,8 +108,12 @@ class LegacyBackend:
             *(_fingerprint(agent) for agent in self.planner.agents),
         ))
 
-    def usage(self):
+    def usage(self) -> AbstractContextManager[UsageCollector]:
         return _counting(self.planner)
+
+
+if TYPE_CHECKING:
+    _satisfies: type[AnswerBackend] = LegacyBackend
 
 
 def _fresh_context(planner: Planner, source: Source, visible_slugs: set[str] | None) -> dict[str, Any]:
@@ -152,14 +159,14 @@ def _counting(planner: Planner):
 
 async def _execute(
     planner: Planner, plan: Plan, question: str, context: dict[str, Any], data: DataT | Pipeline,
-    agents: list | None, usage: UsageCollector,
+    agents: list | None, usage: UsageCollector, backend: LegacyBackend | None = None,
 ) -> tuple[Answer, dict[str, Any]]:
     """Run a plan and build its Answer, adding the run's usage to the planning's."""
     with _asking(planner), _counting(planner) as run_usage:
         outputs, out_context = ([], context) if plan.unanswerable else await plan.execute()
     answer = _build_answer(
         question, plan, outputs, out_context, context["source"], planner.llm, data, agents,
-        context.get("visible_slugs"),
+        context.get("visible_slugs"), backend=backend,
     )
     answer.usage = UsageCollector()
     for record in (*usage.records, *run_usage.records):
@@ -178,12 +185,13 @@ def _drop_exceptions(group: TaskGroup) -> None:
 def _build_answer(
     question: str, plan: Plan, outputs: list, context: dict[str, Any], source: Source, llm: Llm,
     data: DataT | Pipeline, agents: list | None, visible_slugs: set[str] | None = None,
+    backend: LegacyBackend | None = None,
 ) -> Answer:
     from .answer import Answer, _density_view, _row_cap_hit
 
     if plan.unanswerable:
         return Answer(
-            agents=agents, data=data, error=plan.unanswerable, llm=llm, plan=plan, question=question,
+            agents=agents, backend=backend, data=data, error=plan.unanswerable, llm=llm, plan=plan, question=question,
             source=source, status="unanswerable", value=f"Lumen cannot answer {question!r} from this data.",
         )
     if plan.status == "error":
@@ -198,6 +206,7 @@ def _build_answer(
         sql_failed = isinstance(exc, QueryError)
         return Answer(
             agents=agents,
+            backend=backend,
             data=data,
             error=error,
             llm=llm,
@@ -223,12 +232,13 @@ def _build_answer(
         # A plan can finish without a step that queries or answers, e.g. one
         # that only looks up the tables; that is no answer, so say so
         return Answer(
-            agents=agents, data=data, llm=llm, plan=plan, question=question, source=source,
+            agents=agents, backend=backend, data=data, llm=llm, plan=plan, question=question, source=source,
             error="The plan finished without querying the data or writing an answer.",
             status="error", value=f"Lumen could not answer {question!r}.",
         )
     return Answer(
         agents=agents,
+        backend=backend,
         context=context,
         data=data,
         editor=editor,

@@ -1367,11 +1367,12 @@ class Answer(param.Parameterized):
         # Cleared only once it ran, so a cancelled run can be run again
         done, out_context = await _execute(
             planner, self.plan, self.question, context, self._data, self._agents, self.usage,
+            backend=self._backend,
         )
         self._pending = None
         self._take(done)
         if self._returns is not None:
-            await _typed(self, self._returns, planner.llm)
+            await self._backend.typed(self, self._returns)
         if self._chat is not None:
             chat, messages = self._chat
             chat._record(self, messages, out_context)

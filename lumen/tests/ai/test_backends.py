@@ -12,11 +12,19 @@ import lumen.ai.answer as answer_module
 
 from lumen.ai._legacy_backend import LegacyBackend
 from lumen.ai.agents import ChatAgent, SQLAgent, VegaLiteAgent
-from lumen.ai.answer import aask, chat, clear_cache
-from lumen.ai.coordinator import Planner
+from lumen.ai.answer import (
+    Answer, aask, chat, clear_cache,
+)
+from lumen.ai.coordinator import Plan, Planner
 from lumen.ai.coordinator.planner import make_plan_model
+from lumen.ai.editors import VegaLiteEditor
+from lumen.ai.models import ReplaceLine, RetrySpec
+from lumen.ai.report import ActorTask
+from lumen.ai.usage import Usage, record_usage
+from lumen.pipeline import Pipeline
 from lumen.sources.data import read
 from lumen.tests.ai.conftest import MockLLM
+from lumen.views.base import VegaLiteView
 
 
 def _chat_only(llm):
@@ -110,3 +118,36 @@ async def test_a_cached_answer_keeps_its_backend(llm, frame_source):
     first = await aask(frame_source, "How many rows?", llm=llm, agents=[ChatAgent(), SQLAgent()])
     hit = await aask(frame_source, "How many rows?", llm=llm, agents=[ChatAgent(), SQLAgent()])
     assert hit.cached and hit._backend is first._backend
+
+
+async def test_refine_on_the_backend_changes_the_chart(llm, backend, frame_source):
+    view = VegaLiteView(
+        pipeline=Pipeline(source=frame_source, table="tiny"),
+        spec={"mark": "bar", "encoding": {
+            "x": {"field": "category", "type": "nominal"},
+            "y": {"field": "value", "type": "quantitative"},
+        }},
+    )
+    answer = Answer(
+        backend=backend, editor=VegaLiteEditor(component=view), llm=llm,
+        plan=Plan(ActorTask(VegaLiteAgent(n_doc_pages=0), title="Chart", instruction="Chart"), title="Chart"),
+        question="Value by category?", source=frame_source, spec=view.spec, sql="SELECT * FROM tiny",
+        status="success", value="B is largest.", view=view,
+    )
+    llm.set_responses([RetrySpec(chain_of_thought="Change the mark", edits=[ReplaceLine(line_no=8, line="mark: line")])])
+    refined = await backend.refine(answer, "Use a line")
+    assert refined.spec["mark"] == "line" and refined._backend is backend
+
+
+async def test_explore_on_the_backend_opens_the_ui(llm, backend):
+    _chat_only(llm)
+    answer, _ = await backend.respond("How many rows?", _messages("How many rows?"))
+    ui = backend.explore(answer)
+    assert ui.llm is llm
+
+
+def test_usage_on_the_backend_collects_calls_inside_the_block(llm, backend):
+    with backend.usage() as usage:
+        record_usage(llm, llm.usage, Usage("mock", 100, 10))
+    record_usage(llm, llm.usage, Usage("mock", 9999, 9999))
+    assert (usage.input_tokens, usage.output_tokens) == (100, 10)
