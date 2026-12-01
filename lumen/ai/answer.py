@@ -10,7 +10,6 @@ import html
 import importlib.util
 import inspect
 import json
-import logging
 import os
 import sys
 import threading
@@ -21,9 +20,7 @@ import weakref
 from collections import OrderedDict
 from collections.abc import Callable
 from concurrent.futures import TimeoutError as FutureTimeoutError
-from contextlib import (
-    ExitStack, contextmanager, nullcontext, suppress,
-)
+from contextlib import suppress
 from dataclasses import dataclass
 from functools import cache
 from pathlib import Path
@@ -46,7 +43,6 @@ from panel.widgets import CodeEditor
 from panel_material_ui import (
     Alert, Button, Card, ChatInterface, Column, Row,
 )
-from panel_material_ui.chat import ChatMessage
 from pydantic import TypeAdapter, ValidationError, create_model
 from sqlglot import exp
 
@@ -65,32 +61,35 @@ from ..util import (
 )
 from ..views import VegaLiteView, View, hvPlotView
 from ..views.base import GRIDDED_KINDS, hvPlotBaseView, hvPlotUIView
+from ._legacy_backend import (  # noqa: F401  kept importable from here
+    LegacyBackend, _build_answer, _busy, _drop_exceptions, _execute,
+)
 from .actor import step_title_callback
 from .agents import ChatAgent, SQLAgent, VegaLiteAgent
 from .agents.hvplot import LAT_NAMES, LON_NAMES, hvPlotAgent
-from .config import PROMPTS_DIR, QueryError, RetriesExceededError
+from .config import PROMPTS_DIR
 from .coordinator import Plan, Planner
 from .editors import LumenEditor
 from .export import format_output, make_md_cell, make_preamble
 from .llm import (
-    Llm, get_available_llm, llm_class, quiet_retries, signed_in_cli_hint,
+    Llm, get_available_llm, llm_class, signed_in_cli_hint,
 )
-from .models import (
+from .models import (  # noqa: F401  _fingerprint kept importable from here
     Backend, _fingerprint, builds_lumen_llm, resolve_backend, resolve_model,
 )
-from .report import ActorTask, Report, TaskGroup
+from .report import ActorTask, Report
 from .selection import about, ask_box, watch_clicks
 from .sharing import mask_frame, sharing
-from .testing import MissingRecording
 from .tools import MetadataLookup
 from .ui import ExplorerUI
 from .usage import UsageCollector
-from .utils import errors_in_result, format_error
+from .utils import format_error
 
 if TYPE_CHECKING:
     from pydantic_ai.models import Model
 
     from ..sources.data import DataT
+    from .backends import AnswerBackend
 
 
 # HTML off: the answer is LLM output and goes into the notebook's text/html
@@ -260,15 +259,14 @@ def _type_key(returns: Any) -> str:
 
 
 def _cache_key(
-    source: Source, question: str, llm: Llm, agents: list, visible_slugs: set[str] | None, returns: Any = None,
+    source: Source, question: str, backend: AnswerBackend, visible_slugs: set[str] | None, returns: Any = None,
 ) -> str:
     """What decides an answer: the question, the data, the model, the agents, the prompts and the type."""
     parts = (
         " ".join(question.lower().split()), str(id(source)), source._get_source_hash(),
         # Columns, types, row counts and descriptions, so a schema change or describe() misses
         json.dumps(source.get_metadata(None), sort_keys=True, default=str),
-        _fingerprint(llm), json.dumps(llm.model_kwargs, sort_keys=True, default=str),
-        *(_fingerprint(agent) for agent in agents), str(SQLAgent.max_rows), sharing.share, str(sharing.mask_pii),
+        backend.fingerprint(), str(SQLAgent.max_rows), sharing.share, str(sharing.mask_pii),
         str(sorted(visible_slugs or [])), _prompt_version(), _type_key(returns),
     )
     return hashlib.sha256("\0".join(parts).encode()).hexdigest()
@@ -378,10 +376,6 @@ def _loop() -> asyncio.AbstractEventLoop:
 # the prompts a fresh one would.
 _planners: weakref.WeakKeyDictionary[Source, Planner] = weakref.WeakKeyDictionary()
 
-# Planners answering a question right now. respond keeps per-question state
-# on the Planner, so a concurrent question gets one of its own.
-_busy: weakref.WeakSet[Planner] = weakref.WeakSet()
-
 
 def _after_fork() -> None:
     # The loop's thread does not survive a fork, and everything cached
@@ -409,6 +403,21 @@ async def _planner(source: Source, llm: Llm, agents: list | None) -> Planner:
     if (cached := _planners.get(source)) is None or cached not in _busy:
         _planners[source] = planner
     return planner
+
+
+async def _backend(
+    source: Source, llm: Llm | Model | str | None, agents: list | None, visible_slugs: set[str] | None,
+) -> LegacyBackend:
+    """The backend a question about source runs on, which is the legacy one for now."""
+    return LegacyBackend(await _planner(source, _legacy_llm(llm), agents), source, visible_slugs)
+
+
+async def _respond(
+    backend: AnswerBackend, question: str, messages: list[dict[str, str]], state: Any,
+    data: DataT | Pipeline, agents: list | None, confirm: bool = False,
+) -> tuple[Answer, Any]:
+    """Answer one question on backend, going on from state, and return the Answer and the state it left."""
+    return await backend.respond(question, messages, state, data=data, agents=agents, confirm=confirm)
 
 
 def _drop_planner(source: Source) -> None:
@@ -439,99 +448,6 @@ def _resolve(data: DataT | Pipeline) -> tuple[Source, set[str] | None]:
             data._ask_source = (data.table, source, watcher)
         return source, None
     return data.source, {f"{data.source.name}{SOURCE_TABLE_SEPARATOR}{data.table}"}
-
-
-def _fresh_context(planner: Planner, source: Source, visible_slugs: set[str] | None) -> dict[str, Any]:
-    # Starts from the Planner's own context, which holds only its shared
-    # vector stores, so nothing one question adds is seen by an unrelated one
-    context: dict[str, Any] = {**planner.context, "source": source, "sources": [source]}
-    if visible_slugs is not None:
-        context["visible_slugs"] = visible_slugs
-    return context
-
-
-@contextmanager
-def _asking(planner: Planner):
-    """
-    Mark the planner busy, so a concurrent question gets one of its own, hand
-    errors back in the Answer rather than printing their tracebacks, and quiet
-    instructor's per-attempt retry log, for the length of the block.
-    """
-    _busy.add(planner)
-    token = errors_in_result.set(True)
-    try:
-        with quiet_retries() if log.getEffectiveLevel() > logging.DEBUG else nullcontext():
-            yield
-    finally:
-        errors_in_result.reset(token)
-        _busy.discard(planner)
-
-
-@contextmanager
-def _counting(planner: Planner):
-    """Collect the usage of every LLM the planner and its agents use, each LLM once."""
-    llms = {id(llm): llm for llm in (planner.llm, *(agent.llm for agent in planner.agents)) if llm is not None}
-    usage = UsageCollector()
-    with ExitStack() as stack:
-        scopes = [stack.enter_context(llm.capture_usage()) for llm in llms.values()]
-        try:
-            yield usage
-        finally:
-            for scope in scopes:
-                for record in scope.records:
-                    usage.add(record)
-
-
-async def _respond(
-    planner: Planner, question: str, messages: list[dict[str, str]], context: dict[str, Any],
-    data: DataT | Pipeline, agents: list | None, confirm: bool = False,
-) -> tuple[Answer, dict[str, Any]]:
-    """
-    Run one question through the Planner, returning the Answer and the
-    context it left. A planning or execution failure gives an Answer with status "error".
-    With confirm, stop after planning and return a "planned" Answer.
-    """
-    with _asking(planner), _counting(planner) as usage:
-        await planner.sync(context)
-        try:
-            plan = await planner.respond(messages, context)
-        except MissingRecording:
-            raise
-        except Exception as e:
-            return Answer(
-                agents=agents, data=data, error=format_error(e), llm=planner.llm,
-                question=question, source=context["source"], status="error", usage=usage,
-                value=f"Lumen could not plan an answer to {question!r}.",
-                visible_slugs=context.get("visible_slugs"),
-            ), context
-    if plan is None:
-        raise RuntimeError(f"Lumen could not plan an answer to {question!r}.")
-    if confirm and not plan.unanswerable:
-        answer = Answer(
-            agents=agents, data=data, llm=planner.llm, plan=plan, question=question,
-            source=context["source"], status="planned", usage=usage,
-            visible_slugs=context.get("visible_slugs"),
-        )
-        answer._pending = (planner, context)
-        return answer, context
-    return await _execute(planner, plan, question, context, data, agents, usage)
-
-
-async def _execute(
-    planner: Planner, plan: Plan, question: str, context: dict[str, Any], data: DataT | Pipeline,
-    agents: list | None, usage: UsageCollector,
-) -> tuple[Answer, dict[str, Any]]:
-    """Run a plan and build its Answer, adding the run's usage to the planning's."""
-    with _asking(planner), _counting(planner) as run_usage:
-        outputs, out_context = ([], context) if plan.unanswerable else await plan.execute()
-    answer = _build_answer(
-        question, plan, outputs, out_context, context["source"], planner.llm, data, agents,
-        context.get("visible_slugs"),
-    )
-    answer.usage = UsageCollector()
-    for record in (*usage.records, *run_usage.records):
-        answer.usage.add(record)
-    return answer, out_context
 
 
 def _shapes(df: pd.DataFrame | None) -> list:
@@ -862,84 +778,6 @@ def _write_tables(spec: Any, data_dir: Path) -> None:
         _write_tables(value, data_dir)
 
 
-def _drop_exceptions(group: TaskGroup) -> None:
-    """Drop the exceptions failed tasks keep, in nested groups too."""
-    for task in group:
-        task.out_context.pop("__exception__", None)
-        if isinstance(task, TaskGroup):
-            _drop_exceptions(task)
-
-
-def _build_answer(
-    question: str, plan: Plan, outputs: list, context: dict[str, Any], source: Source, llm: Llm,
-    data: DataT | Pipeline, agents: list | None, visible_slugs: set[str] | None = None,
-) -> Answer:
-    if plan.unanswerable:
-        return Answer(
-            agents=agents, data=data, error=plan.unanswerable, llm=llm, plan=plan, question=question,
-            source=source, status="unanswerable", value=f"Lumen cannot answer {question!r} from this data.",
-        )
-    if plan.status == "error":
-        failed = next((task.title for task in plan if task.status == "error"), plan.title)
-        # Read once and dropped: its traceback keeps every frame's data alive
-        exc = context.pop("__exception__", None)
-        _drop_exceptions(plan)
-        error = context.get("__error__", "")
-        if isinstance(exc, RetriesExceededError) and exc.__cause__ is not None:
-            # The last attempt's error says what went wrong; the wrapper does not
-            error = format_error(exc.__cause__)
-        sql_failed = isinstance(exc, QueryError)
-        return Answer(
-            agents=agents,
-            data=data,
-            error=error,
-            llm=llm,
-            # A later step failed, so the queried data is still worth having
-            pipeline=None if sql_failed else context.get("pipeline"),
-            plan=plan,
-            question=question,
-            source=source,
-            sql=exc.sql if sql_failed else context.get("sql"),
-            sql_failed=sql_failed,
-            status="error",
-            value=f"Lumen could not answer {question!r}: {failed!r} failed.",
-        )
-    messages = [out for out in outputs if isinstance(out, ChatMessage)]
-    editors = [out for out in outputs if isinstance(out, LumenEditor) and isinstance(out.component, View)]
-    editor = editors[-1] if editors else None
-    view = None if editor is None else editor.component
-    if view is not None and (dense := _density_view(view, context.get("pipeline"))) is not view:
-        # The Vega-Lite editor cannot edit the hvPlot chart that replaced it
-        view, editor = dense, None
-    value = str(messages[-1].object) if messages else ""
-    if not value.strip() and view is None and context.get("sql") is None:
-        # A plan can finish without a step that queries or answers, e.g. one
-        # that only looks up the tables; that is no answer, so say so
-        return Answer(
-            agents=agents, data=data, llm=llm, plan=plan, question=question, source=source,
-            error="The plan finished without querying the data or writing an answer.",
-            status="error", value=f"Lumen could not answer {question!r}.",
-        )
-    return Answer(
-        agents=agents,
-        context=context,
-        data=data,
-        editor=editor,
-        llm=llm,
-        visible_slugs=visible_slugs,
-        pipeline=context.get("pipeline"),
-        plan=plan,
-        question=question,
-        spec=view.spec if view is not None and view.view_type == "vegalite" else None,
-        source=source,
-        sql=context.get("sql"),
-        status=plan.status,
-        truncated_at=_row_cap_hit(context.get("pipeline")),
-        value=value,
-        view=view,
-    )
-
-
 async def aask(
     data: DataT | Pipeline, question: str, *, llm: Llm | None = None, agents: list | None = None,
     confirm: bool = False, returns: Any = None,
@@ -983,22 +821,21 @@ async def _aask_messages(
 ) -> Answer:
     source, visible_slugs = _resolve(data)
     own = _own_agents(_settings["agents"] if agents is None else agents)
-    planner = await _planner(source, _legacy_llm(llm), own)
+    backend = await _backend(source, llm, own, visible_slugs)
     # A retry or a preview is asked for a fresh answer, so neither is cached.
     # Nor is data read here from a frame or a dict: each question reads its own
     # copy, so no later question could hit it and it would only hold that copy.
     key = None
     reusable = isinstance(data, Source | Pipeline)
     if _settings["cache"] and use_cache and reusable and len(messages) == 1 and not confirm:
-        key = _cache_key(source, question, planner.llm, planner.agents, visible_slugs, returns)
+        key = _cache_key(source, question, backend, visible_slugs, returns)
         if (hit := _answer_cache.get(key)) is not None:
             _answer_cache.move_to_end(key)
             return hit._cached_copy()
-    context = _fresh_context(planner, source, visible_slugs)
     # The answer keeps its own copies, or None to follow configure(agents=...)
-    answer, _ = await _respond(planner, question, messages, context, data, None if agents is None else own, confirm)
+    answer, _ = await _respond(backend, question, messages, None, data, None if agents is None else own, confirm)
     if returns is not None:
-        await _typed(answer, returns, planner.llm)
+        await backend.typed(answer, returns)
     if key is not None and answer.status == "success":
         # A copy, so changes to the answer handed back reach no later hit
         _answer_cache[key] = answer._cached_copy()
@@ -1293,13 +1130,12 @@ class Chat(param.Parameterized):
     ) -> Answer:
         """Answer messages from the conversation as it stood (history and its context), and record the turn."""
         agents = _own_agents(_settings["agents"]) if self._agents is None else self._agents
-        planner = await _planner(self._source, _legacy_llm(self._llm), agents)
-        context = _fresh_context(planner, self._source, self._visible_slugs) if prior is None else dict(prior)
-        answer, out_context = await _respond(planner, question, messages, context, self._data, self._agents, confirm)
+        backend = await _backend(self._source, self._llm, agents, self._visible_slugs)
+        answer, out_context = await _respond(backend, question, messages, prior, self._data, self._agents, confirm)
         # So answer.retry() asks again within this conversation
         answer._conversation, answer._history = self, (history, prior)
         if returns is not None:
-            await _typed(answer, returns, planner.llm)
+            await backend.typed(answer, returns)
         if answer.status == "planned":
             answer._chat = (self, messages)
         else:
@@ -1441,11 +1277,13 @@ class Answer(param.Parameterized):
         self, llm: Llm | None = None, data: DataT | Pipeline | None = None,
         agents: list | None = None, editor: LumenEditor | None = None,
         context: dict[str, Any] | None = None, sql_failed: bool = False,
-        visible_slugs: set[str] | None = None, **params,
+        visible_slugs: set[str] | None = None, backend: AnswerBackend | None = None, **params,
     ):
         super().__init__(**params)
         self._card = None
         self._llm = llm
+        # What answered the question; its state for this answer is _context
+        self._backend = backend
         self._visible_slugs = visible_slugs
         # Set by a Chat, so retry stays in the conversation
         self._conversation: Chat | None = None
@@ -1455,7 +1293,7 @@ class Answer(param.Parameterized):
         # What was asked and with which agents, so retry asks the same way
         self._data = data
         self._agents = agents
-        # The chart's editor and the context it was made in, for refine
+        # The chart's editor and the backend state it was made in, for refine
         self._editor = editor
         self._context = context or {}
         # Whether sql is the query that failed, rather than one that worked
@@ -1495,7 +1333,7 @@ class Answer(param.Parameterized):
         with actor.param.update(llm=llm), llm.capture_usage() as usage:
             editor.spec = await actor.revise(instruction, messages, self._context, view=editor)
         refined = Answer(
-            agents=self._agents, context=self._context, data=self._data, editor=editor,
+            agents=self._agents, backend=self._backend, context=self._context, data=self._data, editor=editor,
             llm=self._llm, pipeline=self.pipeline, plan=self.plan, question=self.question,
             source=self.source, spec=editor.component.spec, sql=self.sql, status=self.status,
             usage=usage, value=self.value, view=editor.component, visible_slugs=self._visible_slugs,
@@ -1529,11 +1367,12 @@ class Answer(param.Parameterized):
         # Cleared only once it ran, so a cancelled run can be run again
         done, out_context = await _execute(
             planner, self.plan, self.question, context, self._data, self._agents, self.usage,
+            backend=self._backend,
         )
         self._pending = None
         self._take(done)
         if self._returns is not None:
-            await _typed(self, self._returns, planner.llm)
+            await self._backend.typed(self, self._returns)
         if self._chat is not None:
             chat, messages = self._chat
             chat._record(self, messages, out_context)
@@ -1563,8 +1402,8 @@ class Answer(param.Parameterized):
             editor = None if editor is None else type(editor)(component=view)
         copy = Answer(
             **{**values, "pipeline": pipeline, "view": view},
-            agents=self._agents, context=self._context, data=self._data, editor=editor,
-            llm=self._llm, sql_failed=self._sql_failed,
+            agents=self._agents, backend=self._backend, context=self._context, data=self._data,
+            editor=editor, llm=self._llm, sql_failed=self._sql_failed,
         )
         copy.param.update(cached=True, usage=UsageCollector())
         copy._returns = self._returns
@@ -1602,7 +1441,7 @@ class Answer(param.Parameterized):
         # Drawn now, so a spec the view cannot draw fails here and not later in the card
         view.get_panel()
         return Answer(
-            agents=self._agents, context=self._context, data=self._data,
+            agents=self._agents, backend=self._backend, context=self._context, data=self._data,
             editor=type(self._editor)(component=view) if self._editor is not None and vega else None,
             llm=self._llm, pipeline=self.pipeline, plan=self.plan, question=self.question,
             source=self.source, spec=view.spec if vega else None, sql=self.sql,
