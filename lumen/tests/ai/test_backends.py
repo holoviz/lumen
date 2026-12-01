@@ -179,6 +179,25 @@ async def test_explore_on_the_backend_opens_the_ui(llm, backend):
     assert ui.llm is llm
 
 
+async def test_exploring_an_answer_goes_through_its_backend(llm, backend):
+    _chat_only(llm)
+    answer, _ = await backend.respond("How many rows?", _messages("How many rows?"))
+    with patch.object(backend, "explore", wraps=backend.explore) as explore:
+        ui = answer.explore()
+    explore.assert_called_once_with(answer)
+    assert ui.llm is llm
+
+
+async def test_running_a_planned_answer_goes_through_its_backend(llm, backend):
+    _chat_only(llm)
+    planned, state = await backend.respond("How many rows?", _messages("How many rows?"), confirm=True)
+    assert planned._pending is state
+    with patch.object(backend, "run", wraps=backend.run) as run:
+        await planned.arun()
+    run.assert_awaited_once_with(planned, state)
+    assert planned.status == "success" and planned._pending is None
+
+
 def test_usage_on_the_backend_collects_calls_inside_the_block(llm, backend):
     with backend.usage() as usage:
         record_usage(llm, llm.usage, Usage("mock", 100, 10))

@@ -12,9 +12,11 @@ from contextlib import (
 )
 from typing import TYPE_CHECKING, Any
 
+from panel.io.state import state as pn_state
 from panel_material_ui.chat import ChatMessage
 from pydantic import TypeAdapter, ValidationError, create_model
 
+from ..config import SOURCE_TABLE_SEPARATOR
 from ..sources import Source
 from ..util import as_pandas, log
 from ..views import View
@@ -27,6 +29,7 @@ from .models import _fingerprint
 from .report import ActorTask, TaskGroup
 from .sharing import mask_frame, sharing
 from .testing import MissingRecording
+from .ui import ExplorerUI
 from .usage import UsageCollector
 from .utils import errors_in_result, format_error
 
@@ -88,9 +91,16 @@ class LegacyBackend:
                 source=context["source"], status="planned", usage=usage,
                 visible_slugs=context.get("visible_slugs"),
             )
-            answer._pending = (planner, context)
+            answer._pending = context
             return answer, context
         return await _execute(planner, plan, question, context, data, agents, usage, backend=self)
+
+    async def run(self, answer: Answer, state: dict[str, Any]) -> tuple[Answer, dict[str, Any]]:
+        """Execute the plan of a planned answer from the context its planning left."""
+        return await _execute(
+            self.planner, answer.plan, answer.question, state, answer._data, answer._agents, answer.usage,
+            backend=self,
+        )
 
     async def refine(self, answer: Answer, instruction: str) -> Answer:
         return await _refine(answer, instruction)
@@ -98,10 +108,8 @@ class LegacyBackend:
     async def typed(self, answer: Answer, returns: Any) -> None:
         await _typed(answer, returns, self.planner.llm)
 
-    # explore delegates to Answer until a later step moves its code here;
-    # until then Answer must not call it, or it recurses.
-    def explore(self, answer: Answer, **params) -> Any:
-        return answer.explore(**params)
+    def explore(self, answer: Answer, **params) -> ExplorerUI:
+        return _explore(answer, **params)
 
     def fingerprint(self) -> str:
         """The Planner's LLM, its model settings and each agent's settings."""
@@ -291,6 +299,27 @@ async def _refine(answer: Answer, instruction: str) -> Answer:
     if answer._editor not in views:
         refined._views.append(editor)
     return refined
+
+
+def _explore(answer: Answer, **params) -> ExplorerUI:
+    """An ExplorerUI on the answer's Source and LLM, with the answer as its first exploration."""
+    if answer._visible_slugs is not None:
+        # Keep a pipeline's answer scoped to its table. ExplorerUI shows
+        # every table it has not seen yet, so mark them all as seen.
+        source = answer.source
+        known = {f"{source.name}{SOURCE_TABLE_SEPARATOR}{t}" for t in source.get_tables()}
+        params["context"] = {"visible_slugs": set(answer._visible_slugs), "_known_slugs": known, **params.get("context", {})}
+    ui = ExplorerUI(data=answer.source, llm=answer._llm, **params)
+
+    async def seed():
+        ui.interface.send(answer.question, respond=False)
+        await ui.add_plan_exploration(answer.plan, views=answer._views)
+
+    # onload runs it inside the served session once the page is up, so
+    # the browser receives the changes; state.execute ran it outside the
+    # session and the page stopped updating. In a notebook it runs now.
+    pn_state.onload(seed)
+    return ui
 
 
 def _shapes(df: pd.DataFrame | None) -> list:
