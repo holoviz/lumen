@@ -38,15 +38,18 @@ class AnswerBackend(Protocol):
         backend as its backend, and the state a follow-up goes on from.
 
         A question that cannot be planned or answered gives an Answer with
-        status "error" or "unanswerable" rather than raising. With confirm, stop once the question is planned: the
-        Answer has status "planned" and keeps in answer._pending the state
-        run takes.
+        status "error" or "unanswerable" rather than raising, except that
+        MissingRecording, raised when a replayed cassette lacks a call, must
+        propagate. LegacyBackend also raises RuntimeError when its Planner
+        gives no plan at all. With confirm, stop once the question is
+        planned: the Answer has status "planned", and run takes the state
+        returned here.
         """
 
     async def run(self, answer: Answer, state: Any) -> tuple[Answer, Any]:
         """
         Run a planned answer (status "planned", from respond with confirm)
-        exactly as planned, going on from state, its answer._pending.
+        exactly as planned, going on from state, the one respond returned.
         Returns a new Answer with the result, which the caller copies into
         the planned one, and the state a follow-up goes on from.
         """
@@ -70,7 +73,8 @@ class AnswerBackend(Protocol):
     def explore(self, answer: Answer, **params) -> Any:
         """
         Open answer where it can be explored further, with the answer as its
-        starting point, passing params on to the UI. Returns the UI component.
+        starting point, passing params on to the UI. Returns the UI as a
+        Panel component.
         """
 
     def fingerprint(self) -> str:

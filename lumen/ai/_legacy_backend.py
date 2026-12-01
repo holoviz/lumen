@@ -86,13 +86,11 @@ class LegacyBackend:
         if plan is None:
             raise RuntimeError(f"Lumen could not plan an answer to {question!r}.")
         if confirm and not plan.unanswerable:
-            answer = Answer(
+            return Answer(
                 agents=agents, backend=self, data=data, llm=planner.llm, plan=plan, question=question,
                 source=context["source"], status="planned", usage=usage,
                 visible_slugs=context.get("visible_slugs"),
-            )
-            answer._pending = context
-            return answer, context
+            ), context
         return await _execute(planner, plan, question, context, data, agents, usage, backend=self)
 
     async def run(self, answer: Answer, state: dict[str, Any]) -> tuple[Answer, dict[str, Any]]:

@@ -60,9 +60,8 @@ from ..util import (
 )
 from ..views import VegaLiteView, View, hvPlotView
 from ..views.base import GRIDDED_KINDS, hvPlotBaseView, hvPlotUIView
-from ._legacy_backend import (  # noqa: F401  kept importable from here
-    LegacyBackend, _build_answer, _busy, _drop_exceptions, _execute, _explore,
-    _refine, _shapes, _typed,
+from ._legacy_backend import (  # noqa: F401  tests import _build_answer and _drop_exceptions from here
+    LegacyBackend, _build_answer, _busy, _drop_exceptions, _explore, _refine,
 )
 from .actor import step_title_callback
 from .agents import ChatAgent, SQLAgent, VegaLiteAgent
@@ -81,7 +80,6 @@ from .report import Report
 from .selection import about, ask_box, watch_clicks
 from .sharing import sharing
 from .tools import MetadataLookup
-from .ui import ExplorerUI
 from .usage import UsageCollector
 from .utils import format_error
 
@@ -417,7 +415,10 @@ async def _respond(
     data: DataT | Pipeline, agents: list | None, confirm: bool = False,
 ) -> tuple[Answer, Any]:
     """Answer one question on backend, going on from state, and return the Answer and the state it left."""
-    return await backend.respond(question, messages, state, data=data, agents=agents, confirm=confirm)
+    answer, state = await backend.respond(question, messages, state, data=data, agents=agents, confirm=confirm)
+    if answer.status == "planned":
+        answer._pending = state
+    return answer, state
 
 
 def _drop_planner(source: Source) -> None:
@@ -1751,7 +1752,7 @@ class Answer(param.Parameterized):
             raise ValueError("This answer's query returned no rows, so there is nothing to tweak.")
         return hvPlotUIView(pipeline=self.view.pipeline, **settings).get_panel()
 
-    def explore(self, **params) -> ExplorerUI:
+    def explore(self, **params) -> Any:
         """
         Open this answer in the Lumen chat UI: an ExplorerUI on the same
         Source and LLM, with the answer as its first exploration. Keyword
