@@ -375,7 +375,8 @@ class XArraySQLSource(BaseSQLSource):
         return self.fetch(self._build_sql(table, **query))
 
     def to_dataset(self, table, **query):
-        """Return the query result as a gridded ``xr.Dataset``.
+        """Return the query result as a gridded ``xr.Dataset``, or None when
+        the result keeps none of the dataset's dims.
 
         Uses xarray-sql's ``to_dataset``, which is lazy and keeps the data
         gridded, so a gridded source is never materialized as long-form.
@@ -395,6 +396,11 @@ class XArraySQLSource(BaseSQLSource):
         # aggregating sql_transform can leave a dataset dim out of the
         # result, and to_dataset(dims=...) errors on a dim it can't find.
         dims = [d for d in self._dataset.dims if d in names]
+        if not dims:
+            # Nothing left to grid on (e.g. a monthly mean renaming time to
+            # month, or a single aggregate): the result is a table, so let
+            # callers fall back to the long-form frame.
+            return None
         ds = to_dataset(result, dims=dims) if duckdb else result.to_dataset(dims=dims)
         # Coordinates come in the order the rows did, which a GROUP BY leaves
         # arbitrary, and a grid with unsorted coordinates plots and slices wrong
