@@ -35,17 +35,7 @@ TOOL_LABELS: dict[str, str | Callable[[dict], str]] = {
 
 
 def register_tool_labels():
-    """
-    Name Lumen's tools in the assistant's steps, with panel-flowdash's
-    ``register_tool_labels`` where it has one, else in its ``TOOL_LABELS``.
-    """
-    try:
-        from panel_flowdash.agent import register_tool_labels as register
-    except ImportError:
-        try:
-            from panel_flowdash.agent.chrome import TOOL_LABELS as labels
-        except ImportError:
-            return
-        labels.update(TOOL_LABELS)
-        return
+    """Name Lumen's tools in the assistant's steps, as panel-flowdash names its own."""
+    from panel_flowdash.agent import register_tool_labels as register
+
     register(TOOL_LABELS)
