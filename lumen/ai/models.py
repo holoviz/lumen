@@ -1,11 +1,25 @@
+import json
+import os
+import re
+
 from contextvars import ContextVar
-from typing import Annotated, Any, Literal
+from dataclasses import dataclass
+from typing import (
+    TYPE_CHECKING, Annotated, Any, Literal,
+)
+
+import param
 
 from pydantic import (
     BaseModel, Field, field_validator, model_validator,
 )
 
 from .config import MissingContextError
+
+if TYPE_CHECKING:
+    from pydantic_ai.models import Model
+
+    from .llm import Llm
 
 
 class EscapeBaseModel(BaseModel):
@@ -175,3 +189,268 @@ class RetrySpec(BaseModel):
                     )
                 seen_replace_or_delete.add(e.line_no)
         return self
+
+
+# Model resolution: which model a question runs on, and on which backend.
+# pydantic-ai is optional, so it is only imported by the functions that need it.
+
+Backend = Literal["auto", "legacy", "agent"]
+
+BACKENDS = ("auto", "legacy", "agent")
+
+# Lumen provider names that pydantic-ai also knows, so "openai:gpt-5" goes to
+# the agent backend under "auto" whether or not pydantic-ai is installed. The
+# rest, e.g. kilo, litellm and the CLIs, build a Lumen Llm.
+PYDANTIC_AI_PROVIDERS = frozenset({
+    "anthropic", "bedrock", "google", "groq", "mistral", "ollama", "openai", "openrouter",
+})
+
+_SECRET_PARAM = re.compile(r"key|secret|token|password|credential", re.IGNORECASE)
+
+
+@dataclass(frozen=True)
+class ResolvedModel:
+    """A model with the backend it runs on, a cache fingerprint and a label for display."""
+
+    model: Any
+    kind: Literal["legacy", "agent"]
+    fingerprint: str
+    label: str
+
+
+def _fingerprint(obj: param.Parameterized) -> str:
+    """
+    The plain settings of a component, e.g. an LLM's endpoint and temperature
+    or an agent's own limits, as a string. Secrets and objects such as the
+    interface or another LLM are left out.
+    """
+    from .llm import Llm
+
+    values = obj.param.values()
+    settings = {
+        key: value for key, value in values.items()
+        # Private params, e.g. _ready, are state, not settings
+        if key != "name" and not key.startswith("_") and not _SECRET_PARAM.search(key)
+        and isinstance(value, (str, int, float, bool, type(None), list, dict))
+    }
+    # An agent can bring an LLM of its own, which answers in place of the Planner's
+    llm = values.get("llm")
+    own_llm = _fingerprint(llm) if isinstance(llm, Llm) else ""
+    return type(obj).__name__ + json.dumps(settings, sort_keys=True, default=str) + own_llm
+
+
+def resolve_backend(backend: str | None = None) -> str:
+    """The backend to use: the one given, else LUMEN_AI_BACKEND, else "auto"."""
+    backend = (backend or os.environ.get("LUMEN_AI_BACKEND") or "auto").lower()
+    if backend not in BACKENDS:
+        raise ValueError(f"backend must be one of {BACKENDS}, not {backend!r}.")
+    return backend
+
+
+def _is_llm(obj: Any) -> bool:
+    from .llm import Llm
+    return isinstance(obj, Llm)
+
+
+def _llm_model_name(llm: "Llm", model_type: str = "default") -> str | None:
+    kwargs = llm.model_kwargs.get(model_type) or llm.model_kwargs.get("default") or {}
+    return kwargs.get("model") or kwargs.get("model_slug")
+
+
+def model_label(model: "Llm | Model") -> str:
+    """A short name for a model, as ``provider:model``, e.g. ``openai:gpt-5.4-mini``."""
+    if _is_llm(model):
+        from .llm import LLM_PROVIDERS
+        providers = {cls: name for name, cls in LLM_PROVIDERS.items()}
+        provider = providers.get(type(model).__name__, type(model).__name__.lower())
+        name = _llm_model_name(model)
+        return f"{provider}:{name}" if name else provider
+    return f"{model.system}:{model.model_name}"
+
+
+def model_fingerprint(model: "Llm | Model") -> str:
+    """
+    The settings that decide what a model answers, as a string to key caches
+    with: the class, the model name, the endpoint and the settings, never
+    the credentials.
+    """
+    if _is_llm(model):
+        return _fingerprint(model) + json.dumps(model.model_kwargs, sort_keys=True, default=str)
+    return type(model).__name__ + json.dumps({
+        "system": model.system, "model": model.model_name, "base_url": model.base_url,
+        "settings": _public_settings(model.settings),
+    }, sort_keys=True, default=str)
+
+
+def _public_settings(settings: dict | None) -> dict | None:
+    """Model settings without credentials: headers can carry an Authorization token."""
+    if not settings:
+        return settings
+    return {k: v for k, v in settings.items() if k != "extra_headers" and not _SECRET_PARAM.search(k)}
+
+
+def _llm_from_string(provider: str, name: str) -> "Llm":
+    from .llm import llm_class
+
+    cls = llm_class(provider)
+    if not name:
+        return cls()
+    defaults = cls.param.model_kwargs.default
+    return cls(model_kwargs={**defaults, "default": {**defaults.get("default", {}), "model": name}})
+
+
+def _model_from_string(spec: str) -> "Model":
+    try:
+        from pydantic_ai.models import infer_model
+    except ImportError as e:
+        raise ImportError(
+            f"{spec!r} names a pydantic-ai model, which needs pydantic-ai: install it with "
+            "`pip install pydantic-ai-slim`, or pass backend='legacy' to use Lumen's own LLM classes."
+        ) from e
+    return infer_model(spec)
+
+
+def resolve_model(model: "Llm | Model | str", backend: Backend | None = None) -> ResolvedModel:
+    """
+    Resolve a model and the backend it runs on.
+
+    Parameters
+    ----------
+    model: Llm | Model | str
+        A Lumen Llm, a pydantic-ai Model or a ``"provider:model"`` string.
+        A string with a provider pydantic-ai knows, e.g. ``"openai:gpt-5.4-mini"``,
+        names a pydantic-ai model. Other providers Lumen knows, e.g.
+        ``"kilo:kilo-auto/free"``, build a Lumen Llm.
+    backend: "auto" | "legacy" | "agent" | None
+        "auto" runs a Lumen Llm on the legacy backend and a pydantic-ai model
+        on the agent backend. "legacy" builds a Lumen Llm from a string.
+        "agent" converts a Lumen Llm with to_pydantic_ai. None reads
+        LUMEN_AI_BACKEND, and defaults to "auto".
+
+    Returns
+    -------
+    ResolvedModel
+        The model, its kind ("legacy" or "agent"), a cache fingerprint and a label.
+    """
+    backend = resolve_backend(backend)
+    if isinstance(model, str):
+        provider, _, name = model.partition(":")
+        # A Lumen-only provider builds an Llm, which backend="agent" then converts
+        model = _llm_from_string(provider, name) if builds_lumen_llm(model, backend) else _model_from_string(model)
+    if _is_llm(model):
+        if backend == "agent":
+            model = to_pydantic_ai(model)
+    elif backend == "legacy":
+        raise TypeError(
+            f"The legacy backend runs Lumen Llm objects, not {type(model).__name__}; "
+            "pass a Lumen Llm or use backend='auto'."
+        )
+    elif not _is_pydantic_ai_model(model):
+        raise TypeError(
+            f"Expected a Lumen Llm, a pydantic-ai Model or a 'provider:model' string, not {type(model).__name__}."
+        )
+    kind = "legacy" if _is_llm(model) else "agent"
+    return ResolvedModel(model, kind, model_fingerprint(model), model_label(model))
+
+
+def builds_lumen_llm(spec: str, backend: Backend | None = None) -> bool:
+    """
+    Whether a ``"provider:model"`` string builds a Lumen Llm rather than a
+    pydantic-ai model: always on the legacy backend, and otherwise for a
+    provider only Lumen knows, e.g. ``"kilo"``. Builds nothing.
+    """
+    from .llm import LLM_PROVIDERS
+
+    provider = spec.partition(":")[0]
+    return resolve_backend(backend) == "legacy" or (provider not in PYDANTIC_AI_PROVIDERS and provider in LLM_PROVIDERS)
+
+
+def _is_pydantic_ai_model(obj: Any) -> bool:
+    try:
+        from pydantic_ai.models import Model
+    except ImportError:
+        return False
+    return isinstance(obj, Model)
+
+
+def to_pydantic_ai(llm: "Llm", model_type: str = "default") -> "Model":
+    """
+    Convert a Lumen Llm to the pydantic-ai model it describes, with the same
+    model name, endpoint and credentials (and for OpenAI-compatible APIs
+    the same client settings, e.g. the organization).
+
+    Lumen never converts an Llm by itself: call this to run an Llm on the agent backend.
+
+    Parameters
+    ----------
+    llm: Llm
+        The LLM, e.g. ``OpenAI(endpoint=...)`` or ``Anthropic()``.
+    model_type: str
+        The entry of ``llm.model_kwargs`` to take the model name from.
+
+    Returns
+    -------
+    pydantic_ai.models.Model
+
+    Raises
+    ------
+    TypeError
+        For an LLM pydantic-ai has no model for: LlamaCpp, MLX, WebLLM,
+        LiteLLM, Azure Mistral and the coding CLIs.
+    """
+    from . import llm as lumen_llm
+
+    unsupported = (
+        lumen_llm.LlmCli, lumen_llm.LlamaCpp, lumen_llm.MLX, lumen_llm.WebLLM,
+        lumen_llm.LiteLLM, lumen_llm.AzureMistralAI,
+    )
+    supported = (
+        lumen_llm.Anthropic, lumen_llm.AzureOpenAI, lumen_llm.Bedrock, lumen_llm.Google,
+        lumen_llm.MistralAI, lumen_llm.OpenAI,
+    )
+    if isinstance(llm, unsupported) or not isinstance(llm, supported):
+        raise TypeError(
+            f"{type(llm).__name__} has no pydantic-ai equivalent, so it can only run on "
+            "Lumen's legacy backend. Pass a pydantic-ai model or a 'provider:model' string "
+            "to use the agent backend."
+        )
+    name = _llm_model_name(llm, model_type)
+    if isinstance(llm, lumen_llm.AnthropicBedrock | lumen_llm.Bedrock):
+        from pydantic_ai.models.bedrock import BedrockConverseModel
+        from pydantic_ai.providers.bedrock import BedrockProvider
+        return BedrockConverseModel(name, provider=BedrockProvider(
+            aws_access_key_id=llm.aws_access_key_id, aws_secret_access_key=llm.api_key,
+            aws_session_token=llm.aws_session_token, region_name=llm.region_name,
+        ))
+    if isinstance(llm, lumen_llm.Anthropic):
+        from pydantic_ai.models.anthropic import AnthropicModel
+        from pydantic_ai.providers.anthropic import AnthropicProvider
+        return AnthropicModel(name, provider=AnthropicProvider(api_key=llm.api_key))
+    if isinstance(llm, lumen_llm.Google):
+        from pydantic_ai.models.google import GoogleModel
+        from pydantic_ai.providers.google import GoogleProvider
+        return GoogleModel(name, provider=GoogleProvider(api_key=llm.api_key))
+    if isinstance(llm, lumen_llm.MistralAI):
+        from pydantic_ai.models.mistral import MistralModel
+        from pydantic_ai.providers.mistral import MistralProvider
+        return MistralModel(name, provider=MistralProvider(api_key=llm.api_key))
+
+    from pydantic_ai.models.openai import OpenAIChatModel, OpenAIResponsesModel
+
+    # Lumen's own client carries the endpoint, key, organization and API version
+    client = llm._instantiate_client(async_client=True)
+    if isinstance(llm, lumen_llm.AzureOpenAI):
+        from pydantic_ai.providers.azure import AzureProvider
+        return OpenAIChatModel(name, provider=AzureProvider(openai_client=client))
+    if isinstance(llm, lumen_llm.OpenRouter):
+        from pydantic_ai.providers.openrouter import OpenRouterProvider
+        provider = OpenRouterProvider(openai_client=client)
+    elif isinstance(llm, lumen_llm.Ollama):
+        from pydantic_ai.providers.ollama import OllamaProvider
+        provider = OllamaProvider(openai_client=client)
+    else:
+        # OpenAI itself and the OpenAI-compatible APIs: Groq, Kilo, AI Navigator and AI Catalyst
+        from pydantic_ai.providers.openai import OpenAIProvider
+        provider = OpenAIProvider(openai_client=client)
+    model_cls = OpenAIResponsesModel if llm.api == "responses" else OpenAIChatModel
+    return model_cls(name, provider=provider)
