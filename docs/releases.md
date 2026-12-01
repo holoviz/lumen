@@ -4,6 +4,12 @@ This page lists all Lumen releases with links to detailed changelogs.
 
 ## Latest
 
+### Version 1.4.1
+
+Lumen 1.4.1 is a security release that fixes code execution through YAML specifications. We recommend that all users upgrade. If you can't upgrade straight away, don't serve dashboards with `config.editable: true` to untrusted users, and don't expose Lumen AI to untrusted users or untrusted data, which we do not recommend anyway. Many thanks to Dilanka Kaushal Hewage (@r3vpwnx) for reporting this issue responsibly.
+
+[Release notes →](https://github.com/holoviz/lumen/releases/tag/v1.4.1)
+
 ### Version 1.4.0
 
 Lumen AI 1.4 adds keyless and CLI-backed LLM providers (Kilo, Codex CLI, Claude Code, GitHub Copilot CLI), tracks token usage and cost, gives agents more accurate table context, lets reports carry an AI-written story that exports to Word, and supports polars and pyarrow frames via narwhals.
