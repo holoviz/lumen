@@ -1,4 +1,3 @@
-import asyncio
 import datetime as dt
 import json
 import os
@@ -742,6 +741,20 @@ def test_mirrors_not_in_tables_from_spec():
     source = DuckDBSource.from_spec(spec)
     assert "mirrors" not in source.tables
     assert source.mirrors == {}
+
+
+def test_to_spec_without_tables(tmp_path):
+    uri = str(tmp_path / 'test.db')
+    with duckdb.connect(uri) as connection:
+        connection.execute("CREATE TABLE penguins AS SELECT 1 AS a")
+    source = DuckDBSource(uri=uri)
+    assert source.get_tables() == ['penguins']
+
+    spec = source.to_spec()
+
+    assert 'tables' not in spec
+    restored = DuckDBSource.from_spec(spec)
+    assert restored.get_tables() == ['penguins']
 
 
 def test_create_sql_expr_source_with_params(sample_csv_files):
@@ -1910,7 +1923,8 @@ def test_missing_table_resolves_case_insensitively():
     assert source.missing_table(ValueError("Table with name orders does not exist!")) is None
 
 
-async def test_execute_with_timeout_interrupts_the_query():
+@pytest.mark.parametrize("timeout", [0, 0.1])
+async def test_execute_with_timeout_interrupts_the_query(timeout):
     source = DuckDBSource(uri=":memory:")
     connection, cursors = source._connection, []
 
@@ -1921,10 +1935,10 @@ async def test_execute_with_timeout_interrupts_the_query():
 
     source._connection = RecordingConnection()
     slow = "SELECT COUNT(*) AS n FROM range(100000000) a, range(100000000) b"
-    with pytest.raises(QueryTimeoutError, match="0.1 seconds"):
-        await source.execute_with_timeout(slow, 0.1)
-    await asyncio.sleep(0.2)
-    # The worker closes its cursor once the interrupted statement returns.
+    with pytest.raises(QueryTimeoutError, match=f"{timeout} seconds"):
+        await source.execute_with_timeout(slow, timeout)
+    # The worker has returned and closed its cursor, even when the timeout
+    # came before the statement started.
     with pytest.raises(duckdb.ConnectionException):
         cursors[0].execute("SELECT 1")
     assert (await source.execute_with_timeout("SELECT 1 AS n", 1, fetch=True))["n"].tolist() == [1]
