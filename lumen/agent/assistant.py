@@ -316,6 +316,15 @@ Show each headline number with add_kpi, which puts it in the top bar; a SQL node
 Put charts two to a row and tables below them.{arrange} Check the layout each tool returns.
 {filters}
 """
+# Added for an agent offered FlowDash's templates, i.e. new_dashboard_from_template.
+TEMPLATE_INSTRUCTIONS = """
+## Starting a dashboard
+- Build on the open dashboard. Start one from a template only when the user asks for a new
+  dashboard and list_templates offers one whose data and layout fit the request; otherwise
+  start blank. Never pick a template only to remove most of it.
+- Open or create the dashboard before placing any node; when none is open and no template
+  fits, ask the user to open or create one.
+"""
 # FlowDash's instructions send filters to the global filter bar where add_filter is offered.
 GLOBAL_FILTER = 'Build a filter with add_filter_control only when the user asks for one on particular views, e.g. "only for this chart".'
 LOCAL_FILTER = ("Add a filter, dropdown or slider the user asks for with add_filter_control on the node the views read; "
@@ -553,6 +562,8 @@ def create_agent(model: Any = None, *, instructions: str | None = None, model_se
         text += SELECTION_INSTRUCTIONS + TABLE_INSTRUCTIONS
     if HAS_REPORT_HOOKS and (dashboard_tools is None or {"edit_report", "set_report"} & set(dashboard_tools)):
         text += REPORT_INSTRUCTIONS
+    if dashboard_tools is None or "new_dashboard_from_template" in dashboard_tools:
+        text += TEMPLATE_INSTRUCTIONS
     if HAS_RUN_PENDING and (dashboard_tools is None or "run_pending" in dashboard_tools):
         text += RUN_PENDING_INSTRUCTIONS
     if dashboard_tools is not None and "place_tile" in dashboard_tools:

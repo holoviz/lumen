@@ -1042,3 +1042,14 @@ async def test_playtest_local_add_filter_in_a_run_points_to_add_filter_control()
 
 def test_kpi_and_filter_tools_run_alone():
     assert all(tool.sequential for tool in controls_toolset().tools.values())
+
+
+def test_only_an_agent_offered_templates_is_told_when_to_use_one(monkeypatch):
+    every, offered = _surface(monkeypatch, dashboard_tools=None)
+    layout, _ = _surface(monkeypatch, dashboard_tools="layout")
+    templated, _ = _surface(monkeypatch, dashboard_tools=["set_config", "list_templates", "new_dashboard_from_template"])
+    assert "new_dashboard_from_template" in offered
+    assert assistant.TEMPLATE_INSTRUCTIONS in every and assistant.TEMPLATE_INSTRUCTIONS in templated
+    assert assistant.TEMPLATE_INSTRUCTIONS not in layout
+    assert "otherwise\n  start blank" in assistant.TEMPLATE_INSTRUCTIONS
+    assert "before placing any node" in assistant.TEMPLATE_INSTRUCTIONS
