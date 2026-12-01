@@ -1,4 +1,6 @@
 """Lumen's Ask home: the data chips it offers, a chat's scope and the questions it suggests."""
+import inspect
+
 import pytest
 
 pytest.importorskip("duckdb")
@@ -76,24 +78,25 @@ def test_questions_come_from_a_tables_time_measure_and_category_columns(context)
     assert table_columns(energy, "fleet") is columns
 
 
-def test_suggestions_ask_about_each_picked_table_first(context):
-    questions = heuristic_questions([{"id": "energy::fleet"}, {"id": "energy::codes"}], context)
+async def test_suggestions_ask_about_each_picked_table_first(context):
+    questions = await heuristic_questions([{"id": "energy::fleet"}, {"id": "energy::codes"}], context)
     assert questions[:2] == ["Capacity mw over time in fleet", "Show codes"]
     assert read_questions(questions) == questions[:4]
-    assert heuristic_questions([{"id": "energy::codes"}], context) == ["Show codes"]
+    assert await heuristic_questions([{"id": "energy::codes"}], context) == ["Show codes"]
 
 
-def test_suggestions_without_chips_use_the_first_tables_offered(context):
-    assert heuristic_questions([], context)[0] == "Capacity mw over time in fleet"
+async def test_suggestions_without_chips_use_the_first_tables_offered(context):
+    assert (await heuristic_questions([], context))[0] == "Capacity mw over time in fleet"
 
 
-def test_lumen_serve_opens_on_ask_with_the_sessions_chips_and_suggestions(tmp_path, monkeypatch):
+async def test_lumen_serve_opens_on_ask_with_the_sessions_chips_and_suggestions(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     (tmp_path / "turbines.csv").write_text("p_name,t_state,p_year,p_cap\nAlta,CA,2010,6\nRoscoe,TX,2012,4\n")
     app = build_routes(["turbines.csv"], db_path=tmp_path / "dash.db")["/"]()
     assert app.home == "explore" and app.chats
     assert app.data_chips(app._identity) == [{"id": "turbines::turbines", "label": "turbines", "group": "turbines"}]
-    assert app.suggest_questions([]) == ["P cap over time", "P cap by t state", "Show turbines"]
+    assert inspect.iscoroutinefunction(app.suggest_questions)
+    assert await app.suggest_questions([]) == ["P cap over time", "P cap by t state", "Show turbines"]
 
 
 def test_a_host_keeps_its_own_home(tmp_path, monkeypatch):
@@ -144,18 +147,47 @@ def test_a_scope_refuses_queries_it_cannot_check(context):
     assert refusal.startswith("Could not check this query against this chat's data") and "connection lost" in refusal
 
 
-def test_suggestions_skip_tables_of_a_remote_source_until_described(context, monkeypatch):
+async def test_suggestions_sample_a_source_that_is_not_duckdb(context, tmp_path):
+    pytest.importorskip("sqlalchemy")
+    import sqlite3
+
+    from lumen.sources.sqlalchemy import SQLAlchemySource
+
+    path = tmp_path / "plants.db"
+    with sqlite3.connect(path) as conn:
+        conn.execute("CREATE TABLE plants (state TEXT, capacity_mw REAL)")
+        conn.executemany("INSERT INTO plants VALUES (?, ?)", [("CA", 6.0), ("TX", 4.5), ("CA", 1.0)])
+    context[SOURCES_KEY]["warehouse"] = SQLAlchemySource(url=f"sqlite:///{path}")
+    assert await heuristic_questions([{"id": "warehouse::plants"}], context) == [
+        "Capacity mw by state", "Show plants",
+    ]
+
+
+async def test_a_failing_or_slow_source_drops_only_its_own_suggestions(context, monkeypatch):
+    import threading
+
     from lumen.flowdash import home
 
-    energy = context[SOURCES_KEY]["energy"]
-    monkeypatch.setattr(home, "describes_cheaply", lambda source: False)
-    monkeypatch.setattr(energy, "get_schema", lambda *a, **k: pytest.fail("queried on the event loop"))
-    assert table_columns(energy, "fleet") is None
-    assert heuristic_questions([{"id": "energy::fleet"}], context) == []
-    monkeypatch.undo()
-    assert table_columns(energy, "fleet")["measures"] == ["capacity_mw"]
-    monkeypatch.setattr(home, "describes_cheaply", lambda source: False)
-    assert heuristic_questions([{"id": "energy::fleet"}], context)[0] == "Capacity mw over time"
+    energy, shop = context[SOURCES_KEY]["energy"], context[SOURCES_KEY]["shop"]
+    def down(*args, **kwargs):
+        raise RuntimeError("warehouse down")
+
+    shop.get_schema = down
+    chips = [{"id": "shop::sales"}, {"id": "energy::codes"}]
+    assert await heuristic_questions(chips, context) == ["Show codes"]
+
+    release = threading.Event()
+
+    def slow(*args, **kwargs):
+        release.wait(5)
+        return {"amount": {"type": "integer"}, "__len__": 1}
+
+    shop.get_schema = slow
+    monkeypatch.setattr(home, "SOURCE_TIMEOUT", 0.2)
+    try:
+        assert await heuristic_questions(chips, context) == ["Show codes"]
+    finally:
+        release.set()
 
 
 def test_changed_metadata_drops_the_remembered_columns(context):
@@ -167,11 +199,11 @@ def test_changed_metadata_drops_the_remembered_columns(context):
     assert "_home_columns" not in vars(energy)
 
 
-def test_a_source_whose_tables_cannot_be_listed_gives_no_suggestions(context, monkeypatch):
+async def test_a_source_whose_tables_cannot_be_listed_gives_no_suggestions(context, monkeypatch):
     from lumen.flowdash import home
 
     def broken(*args, **kwargs):
         raise RuntimeError("no access check")
 
     monkeypatch.setattr(home, "chip_tables", broken)
-    assert heuristic_questions([{"id": "shop"}, {"id": "energy::codes"}], context) == ["Show codes"]
+    assert await heuristic_questions([{"id": "shop"}, {"id": "energy::codes"}], context) == ["Show codes"]

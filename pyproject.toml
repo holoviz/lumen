@@ -47,7 +47,7 @@ dependencies = [
     "packaging",
     "pandas",
     "panel >=1.11.0",
-    "panel-flowdash[agent] >=0.1.0rc15",
+    "panel-flowdash[agent] >=0.1.0rc16",
     "panel-graphic-walker[kernel] >=0.6.4",
     "panel-material-ui >=0.17.0",
     "panel-splitjs >=0.4.0",
