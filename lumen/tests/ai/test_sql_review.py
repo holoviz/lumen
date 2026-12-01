@@ -286,6 +286,15 @@ def test_grid_coordinate_float32_axis_accepts_on_grid_and_flags_off_grid():
     "SELECT * FROM air WHERE lat > 30 AND lon <= 330 AND lon >= 200",
     "SELECT * FROM air WHERE \"time\" >= '2013-01-01T02:00:00' AND \"time\" < '2013-01-02'",
     "SELECT * FROM air WHERE \"time\" BETWEEN '2013-01-01 02:00:00' AND '2013-01-01 08:00:00'",
+    "SELECT * FROM air WHERE \"time\" = '2013-01-01T02:00:00+02:00'",
+    "SELECT * FROM air WHERE lat = lon",
+    "SELECT * FROM air WHERE lat BETWEEN lon AND 50",
+    "SELECT * FROM air WHERE \"time\" = CURRENT_DATE",
+    "SELECT * FROM air WHERE \"time\" = 'latest'",
+    "SELECT * FROM air WHERE \"time\" = '2013-02-30'",
+    "SELECT * FROM air WHERE \"time\" BETWEEN '2013-01-01' AND CURRENT_DATE",
+    "SELECT 1 WHERE 1 = 1",
+    "SELECT * FROM (SELECT lat FROM air) sub WHERE lat = 48.86",
     "SELECT * FROM air WHERE NOT (lat = 99)",
     "SELECT * FROM air WHERE NOT EXISTS (SELECT 1 FROM air b WHERE b.lat = 99)",
     "SELECT * FROM air WHERE lat IN (SELECT lat FROM air WHERE lat = 40)",
@@ -296,12 +305,35 @@ def test_grid_coordinate_float32_axis_accepts_on_grid_and_flags_off_grid():
         "WITH air AS (SELECT lat + 1.36 AS lat, lon FROM (VALUES (47.5, 250.0)) AS t(lat, lon)) "
         "SELECT * FROM air WHERE lat = 48.86"
     ),
+    (
+        "WITH air AS (SELECT lat + 1.36 AS lat FROM (VALUES (47.5)) AS t(lat)) "
+        "SELECT * FROM air a WHERE a.lat = 48.86"
+    ),
 ])
 def test_grid_coordinate_valid_and_negative_guard_queries_have_no_false_positives(valid_sql):
     facts = _grid_facts()
     # Prove facts are active on this table while valid_sql itself produces zero findings
     assert review_sql("SELECT * FROM air WHERE lat = 48.86", facts, dialect="duckdb")
     assert review_sql(valid_sql, facts, dialect="duckdb") == []
+
+
+def test_grid_coordinate_parenthesized_and_case_insensitive_identifiers():
+    facts = _grid_facts()
+
+    findings = review_sql("SELECT * FROM air WHERE (lat = 48.86 AND lon = 2.35)", facts, dialect="duckdb")
+    assert len(findings) == 2
+    joined = " ".join(findings)
+    assert "lat = 48.86" in joined and "50" in joined
+    assert "lon = 2.35" in joined and "200 to 330" in joined
+
+    (unqualified_upper,) = review_sql("SELECT * FROM AIR WHERE LAT = 48.86", facts, dialect="duckdb")
+    assert "lat = 48.86" in unqualified_upper and "50" in unqualified_upper
+
+    (qualified_upper,) = review_sql("SELECT * FROM AIR a WHERE a.LON = 2.35", facts, dialect="duckdb")
+    assert "lon = 2.35" in qualified_upper and "200 to 330" in qualified_upper
+
+    (tz_out,) = review_sql("SELECT * FROM air WHERE \"time\" = '1990-01-01T00:00:00Z'", facts, dialect="duckdb")
+    assert "before 2013-01-01" in tz_out
 
 
 def test_grid_coordinate_joined_non_grid_table_column_is_not_flagged():
@@ -311,6 +343,8 @@ def test_grid_coordinate_joined_non_grid_table_column_is_not_flagged():
     }
     sql = "SELECT * FROM air a JOIN stations s ON a.lon = s.grid_lon WHERE s.lat = 48.86"
     assert review_sql(sql, facts) == []
+    # Unlisted joined table (absent from facts) is also ignored cleanly
+    assert review_sql("SELECT * FROM air a JOIN other o ON a.lon = o.lon WHERE o.lat = 48.86", facts) == []
     (finding,) = review_sql(
         "SELECT * FROM air a JOIN stations s ON a.lon = s.grid_lon WHERE a.lat = 48.86",
         facts,
@@ -412,7 +446,12 @@ def test_grid_coordinate_incomplete_metadata_and_non_gridded_sources():
     derived = src.create_sql_expr_source({"sub": "SELECT lon, v FROM v"})
     assert SQLAgent._table_facts(derived, ["sub"])["sub"] == TableFacts()
 
-    # Malformed CoordinateAxis entries (None bounds, inverted bounds, non-positive step, NaN) do not crash or misfire
+    # Malformed CoordinateAxis entries (None bounds, inverted bounds, non-positive step, NaN,
+    # NaT, booleans, bad types, unsupported kind) do not crash or misfire
+    from datetime import (
+        UTC, date, datetime, timedelta,
+    )
+
     from lumen.ai.sql_review import CoordinateAxis
 
     malformed = {
@@ -422,17 +461,83 @@ def test_grid_coordinate_incomplete_metadata_and_non_gridded_sources():
                 "inverted": CoordinateAxis(low=20.0, high=10.0),
                 "bad_step": CoordinateAxis(low=0.0, high=10.0, step=-2.0),
                 "nan_bound": CoordinateAxis(low=float("nan"), high=10.0),
+                "nat_dt": CoordinateAxis(low=np.datetime64("NaT", "us"), high=np.datetime64("2020-01-02", "us")),
+                "int_as_dt": CoordinateAxis(low=123, high=456, kind="datetime"),
+                "bool_dt_step": CoordinateAxis(low="2020-01-01", high="2020-01-02", step=True, kind="datetime"),
+                "nat_dt_step": CoordinateAxis(low="2020-01-01", high="2020-01-02", step=np.timedelta64("NaT", "us"), kind="datetime"),
+                "str_dt_step": CoordinateAxis(low="2020-01-01", high="2020-01-02", step="6h", kind="datetime"),
+                "bool_untyped": CoordinateAxis(low=True, high=10.0),
+                "bool_num": CoordinateAxis(low=False, high=True, kind="number"),
+                "str_num": CoordinateAxis(low="bad", high="10", kind="number"),
+                "bool_step": CoordinateAxis(low=0.0, high=10.0, step=True, kind="number"),
+                "str_step": CoordinateAxis(low=0.0, high=10.0, step="bad", kind="number"),
+                "bad_kind": CoordinateAxis(low=0.0, high=10.0, kind="unknown"),  # type: ignore[arg-type]
                 "lon": CoordinateAxis(low=200.0, high=330.0, step=2.5),
             }
         )
     }
     (only_valid,) = review_sql(
-        "SELECT * FROM air WHERE none_low = 5 AND inverted = 15 AND bad_step = 3 AND nan_bound = 1 AND lon = 2.35",
+        "SELECT * FROM air a WHERE none_low = 5 AND inverted = 15 AND a.bad_step = 3 AND nan_bound = 1 "
+        "AND nat_dt = '2020-01-01' AND int_as_dt = '2020-01-01' AND bool_dt_step = '2020-01-01' "
+        "AND nat_dt_step = '2020-01-01' AND str_dt_step = '2020-01-01' AND bool_untyped = 5 "
+        "AND bool_num = 5 AND str_num = 5 AND bool_step = 5 AND str_step = 5 AND bad_kind = 5 AND lon = 2.35",
         malformed,
     )
     assert "lon = 2.35" in only_valid
-    for skipped_col in ("none_low", "inverted", "bad_step", "nan_bound"):
+    for skipped_col in (
+        "none_low", "inverted", "bad_step", "nan_bound", "nat_dt", "int_as_dt",
+        "bool_dt_step", "nat_dt_step", "str_dt_step", "bool_untyped", "bool_num",
+        "str_num", "bool_step", "str_step", "bad_kind",
+    ):
         assert skipped_col not in only_valid
+
+    # Direct CoordinateAxis & dict inputs: Python date/datetime/timedelta, non-divisible datetime step,
+    # sub-second datetime formatting, and scientific-notation numeric bounds
+    direct_facts = {
+        "obs": TableFacts(
+            coordinates={
+                "lat": {"low": 15.0, "high": 75.0, "step": 2.5, "kind": "number"},  # type: ignore[dict-item]
+                "day": CoordinateAxis(low=date(2020, 1, 1), high=date(2020, 1, 10), step=timedelta(days=1)),
+                "ts": CoordinateAxis(
+                    low=datetime(2020, 1, 1, 0, 0, tzinfo=UTC),
+                    high=datetime(2020, 1, 2, 0, 0, tzinfo=UTC),
+                    step=timedelta(hours=6),
+                ),
+                "subsec": CoordinateAxis(
+                    low=datetime(2020, 1, 1, 0, 0, 0, 0),
+                    high=datetime(2020, 1, 1, 0, 0, 1, 500000),
+                    step=timedelta(milliseconds=500),
+                ),
+                "uneven_dt": CoordinateAxis(
+                    low="2020-01-01T00:00:00",
+                    high="2020-01-01T10:00:00",
+                    step=timedelta(hours=6),
+                ),
+                "wl": CoordinateAxis(low=1e-8, high=5e-8),
+            }
+        )
+    }
+    (dict_finding,) = review_sql("SELECT * FROM obs WHERE lat = 48.86", direct_facts)
+    assert "lat = 48.86" in dict_finding and "50" in dict_finding
+
+    (day_out,) = review_sql("SELECT * FROM obs WHERE day = '2019-12-31'", direct_facts)
+    assert "before 2020-01-01" in day_out and "2020-01-01 to 2020-01-10" in day_out
+    (day_off,) = review_sql("SELECT * FROM obs WHERE day = '2020-01-02 12:00:00'", direct_facts)
+    assert "step 1 day" in day_off
+
+    (ts_off,) = review_sql("SELECT * FROM obs WHERE ts = '2020-01-01 03:00:00'", direct_facts)
+    assert "step 6 hours" in ts_off
+
+    (subsec_off,) = review_sql("SELECT * FROM obs WHERE subsec = '2020-01-01T00:00:00.250000'", direct_facts)
+    assert "500000 microseconds" in subsec_off and "2020-01-01T00:00:01.5" in subsec_off
+
+    # Non-divisible datetime step drops regular spacing while preserving range checks
+    assert review_sql("SELECT * FROM obs WHERE uneven_dt = '2020-01-01T03:00:00'", direct_facts) == []
+    (uneven_out,) = review_sql("SELECT * FROM obs WHERE uneven_dt = '2019-12-31'", direct_facts)
+    assert "before 2020-01-01" in uneven_out
+
+    (sci_out,) = review_sql("SELECT * FROM obs WHERE wl = 1e-7", direct_facts)
+    assert "1e-07" in sci_out and "1e-08 to 5e-08" in sci_out
 
 
 async def test_empty_grid_answer_context_distinguishes_coverage_miss_from_in_range_gap():

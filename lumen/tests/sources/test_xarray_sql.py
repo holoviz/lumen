@@ -500,6 +500,16 @@ class TestSchemaMetadata:
         assert set(field_coords) == {"x", "y"}
         assert src_guards.column_coordinates("empty_var") == {}
 
+    def test_column_coordinates_skips_nat_datetime_coord(self):
+        times = np.array(["2020-01-01", "NaT", "2020-01-03"], dtype="datetime64[ns]")
+        ds = xr.Dataset(
+            {"temp": (["time", "lat"], np.zeros((3, 3)))},
+            coords={"time": times, "lat": [10.0, 20.0, 30.0]},
+        )
+        coords = XArraySQLSource(_dataset=ds).column_coordinates("temp")
+        assert "time" not in coords
+        assert coords["lat"] == {"kind": "number", "low": 10.0, "high": 30.0, "step": 10.0}
+
     def test_a_non_standard_calendar_is_named(self):
         cftime = pytest.importorskip("cftime")
         times = [cftime.DatetimeNoLeap(2000, 1, d) for d in (1, 2)]
