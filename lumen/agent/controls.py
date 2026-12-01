@@ -282,7 +282,7 @@ def add_kpi(
             spec = format or spec
             text = label or _label(col, aggregate)
             config = {"label": text, "format": spec, "prefix": prefix, "suffix": suffix,
-                      "caption": _provenance(ops, data, component, col, aggregate, keys)}
+                      "caption": _provenance(ops, data, component, col, aggregate, keys, len(columns))}
             placed.node(KPI_ID, config, kpi)
             if component == SQL_ID and not aggregate and len(columns) == 1:
                 value_port = f"{data}.value"
@@ -315,10 +315,13 @@ def add_kpi(
             + "\n".join([*lines, *([adhoc.strip()] if adhoc else []), KPI_FILTERS]))
 
 
-def _provenance(ops, data: str, component: str, column: str, aggregate: str | None, keys: list[str]) -> str:
+def _provenance(ops, data: str, component: str, column: str, aggregate: str | None, keys: list[str],
+                columns: int = 1) -> str:
     """
     How a card's number is computed, for its caption: the metric, or "Ad
     hoc: <how>; no metric was used." as the "Ad hoc" provenance label words it.
+    The provenance of a SQL node of ``columns`` columns describes all of
+    them, so only a node of one column gives the card its caption.
     """
     if component == METRIC_ID:
         return f"Metric {_graph.config_of(ops, data).get('metric')}"
@@ -330,7 +333,8 @@ def _provenance(ops, data: str, component: str, column: str, aggregate: str | No
         word = {"sum": "Sum", "mean": "Average", "min": "Lowest", "max": "Highest", "count": "Count"}[aggregate]
         what = (f"{word} of {column} over {data}, taking the largest per {' and '.join(keys)}" if keys
                 else f"{word} of {column} over all rows of {data}")
-    elif component == SQL_ID and (found := _graph.provenance(ops, data)) is not None and found.kind == "ad hoc":
+    elif (component == SQL_ID and columns == 1 and (found := _graph.provenance(ops, data)) is not None
+          and found.kind == "ad hoc"):
         return adhoc_caption(found.detail)
     else:
         what = f"Value of {column} from {data}"

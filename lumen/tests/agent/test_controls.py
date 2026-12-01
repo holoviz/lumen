@@ -473,6 +473,17 @@ def test_a_kpi_caption_of_a_sql_value_says_how_its_query_computes_it(ctx, sessio
     assert caption == f"{provenance.label}: {provenance.detail}"
 
 
+@needs_provenance
+def test_each_kpi_of_a_sql_row_is_captioned_by_its_own_column(ctx, session):
+    session.add_sql("totals", "SELECT COUNT(*) AS turbines, SUM(t_cap) AS capacity_kw FROM turbines")
+    add_kpi(ctx, "totals", "kpi")
+    captions = {name: _graph.config_of(session.ops, name)["caption"] for name in ("kpi_turbines", "kpi_capacity_kw")}
+    assert captions == {
+        "kpi_turbines": "Ad hoc: Value of turbines from totals; no metric was used.",
+        "kpi_capacity_kw": "Ad hoc: Value of capacity_kw from totals; no metric was used.",
+    }
+
+
 def test_add_kpi_refuses_absurd_formats(ctx, session):
     session.add_sql("total", "SELECT SUM(t_cap) AS total FROM turbines")
     for kwargs, message in [({"format": ".999999999f"}, "at most 10 decimals"), ({"format": "x" * 30}, "short format spec"),

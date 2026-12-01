@@ -412,6 +412,22 @@ def test_an_edit_of_what_already_met_the_request_counts_as_in_place():
     assert not check.run(recreated)[0]
 
 
+@pytest.mark.parametrize(("label", "suffix", "passed"), [
+    ("Average body mass", " g", True),
+    ("Average body mass", " grams", True),
+    ("Average body mass (grams)", "", True),
+    ("Flipper length", " millimetres", True),
+    ("Flipper length", " millimeters", True),
+    ("Average body mass", " kg", False),
+    ("Average grammar score", "", False),
+])
+def test_the_units_check_accepts_a_unit_spelled_out(label, suffix, passed):
+    kpi = {"component": "Widgets/KPI", "config": {"label": label, "suffix": suffix}}
+    state = TurnState(prompt="x", graph={"nodes": {"kpi": kpi}}, before={}, tiles={"kpi": Tile("top", True)})
+    unit = "mm" if label.startswith("Flipper") else "g"
+    assert kpi_units(unit).run(state)[0] is passed
+
+
 async def test_filter_check_reads_the_global_filter_bar():
     async with state_after("turbines", scripted(), seed_yaml=WIND) as state:
         assert not filter_on("t_state").run(state)[0]

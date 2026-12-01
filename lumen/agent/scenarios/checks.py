@@ -954,14 +954,35 @@ def selection_link(chart: str, view: str, *, workstream: str = "W1") -> Check:
     return Check("selection", f"{chart} selection filters {view}", test, workstream)
 
 
+# The spelled-out names a KPI may show a unit by, in British and American spelling.
+UNIT_NAMES = {
+    "g": ("gram", "grams"),
+    "kg": ("kilogram", "kilograms"),
+    "mm": ("millimetre", "millimetres", "millimeter", "millimeters"),
+    "cm": ("centimetre", "centimetres", "centimeter", "centimeters"),
+    "m": ("metre", "metres", "meter", "meters"),
+    "km": ("kilometre", "kilometres", "kilometer", "kilometers"),
+    "kw": ("kilowatt", "kilowatts"),
+    "mw": ("megawatt", "megawatts"),
+    "gw": ("gigawatt", "gigawatts"),
+    "%": ("percent", "per cent"),
+}
+
+
 def kpi_units(*units: str, workstream: str = "W1") -> Check:
-    """Visible KPIs name each of ``units`` in a label, prefix or suffix."""
+    """Visible KPIs name each of ``units`` in a label, prefix or suffix, as the symbol or spelled out."""
+    def shows(unit: str, text: str) -> bool:
+        return any(
+            re.search(rf"(^|[\s(]){re.escape(form)}($|[\s),.])", text)
+            for form in (unit.lower(), *UNIT_NAMES.get(unit.lower(), ()))
+        )
+
     def test(state):
         text = " ".join(
             " ".join(str(state.config(n).get(key, "")) for key in ("label", "prefix", "suffix", "caption"))
             for n in state.of_kind("kpi") if state.visible(n)
         ).lower()
-        missing = [u for u in units if not re.search(rf"(^|[\s(]){re.escape(u.lower())}($|[\s)])", text)]
+        missing = [u for u in units if not shows(u, text)]
         return f"no KPI shows the unit(s) {missing}: {text!r}" if missing else None
     return Check("units", f"KPIs show {', '.join(units)}", test, workstream)
 
