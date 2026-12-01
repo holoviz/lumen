@@ -49,6 +49,8 @@ of a table, filter or SQL node for other components) and metric nodes (one of th
 agreed metrics); add_chart and add_table can show a SQL, metric, table or filter node.
 - Each user message comes with the dashboard as it is now: its title and each node's
   kind, contents and tile. Find the nodes a request is about there.
+- A message that starts with @name or @"name" is about that node, e.g. "@sales_chart make it
+  a line chart" changes sales_chart; "it" and "this" then mean that node.
 - Look before you write SQL: list_tables names the sources, their SQL dialect, the
   nodes already on the dashboard with their SQL, and the tables with column stats;
   describe_table gives the full detail of the columns you use, and distinct_values the
