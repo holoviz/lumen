@@ -229,6 +229,15 @@ async def test_a_turn_near_its_request_budget_is_told_to_make_its_calls_together
     assert OUT_OF_REQUESTS in seen[5]
 
 
+def test_the_instructions_explain_the_mentions_the_chat_writes():
+    from panel_agents.components.chat import Mention
+
+    assert Mention("sales_chart").written == "@sales_chart"
+    assert Mention("Sales by region").written == '@"Sales by region"'
+    for text in (assistant.INSTRUCTIONS, assistant.EXPLORE_INSTRUCTIONS):
+        assert 'A message that starts with @name or @"name" is about that node' in text
+
+
 def test_the_instructions_ask_for_scopes_and_limitations_in_the_answer():
     assert "Meet every scope the request names" in assistant.INSTRUCTIONS
     assert "never in a text node, title or caption" in assistant.INSTRUCTIONS

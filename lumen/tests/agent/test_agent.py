@@ -116,6 +116,21 @@ async def test_unknown_source_with_several_source_nodes(ctx, session):
         await list_tables(ctx, "orders")
 
 
+async def test_add_sql_waits_for_the_edited_node_to_settle_before_reading_it(ctx, session, monkeypatch):
+    waited = []
+
+    async def settled(names=None, downstream=False, timeout=None):
+        waited.append((list(names), downstream, names[0] in _graph.nodes(session.ops)))
+        return True
+
+    name = "paid_by_region"
+    monkeypatch.setattr(session.ops, "settled", settled)
+    await add_sql(ctx, "data", name, BY_REGION)
+    await add_sql(ctx, "data", name, BY_REGION.replace("paid", "cancelled"))
+    await add_sql(ctx, name, "regions", f"SELECT region FROM {name}")
+    assert waited == [([name], False, True), ([name], False, True), (["regions"], False, True)]
+
+
 async def test_add_sql_places_node_and_previews(ctx, session):
     text = await add_sql(ctx, "data", "paid_by_region", BY_REGION)
 

@@ -412,6 +412,31 @@ def test_an_edit_of_what_already_met_the_request_counts_as_in_place():
     assert not check.run(recreated)[0]
 
 
+@pytest.mark.parametrize(("label", "suffix", "passed"), [
+    ("Average body mass", " g", True),
+    ("Average body mass", " grams", True),
+    ("Average body mass (grams)", "", True),
+    ("Flipper length", " millimetres", True),
+    ("Flipper length", " millimeters", True),
+    ("Average body mass", " kg", False),
+    ("Average grammar score", "", False),
+])
+def test_the_units_check_accepts_a_unit_spelled_out(label, suffix, passed):
+    kpi = {"component": "Widgets/KPI", "config": {"label": label, "suffix": suffix}}
+    state = TurnState(prompt="x", graph={"nodes": {"kpi": kpi}}, before={}, tiles={"kpi": Tile("top", True)})
+    unit = "mm" if label.startswith("Flipper") else "g"
+    assert kpi_units(unit).run(state)[0] is passed
+
+
+async def test_add_filter_control_on_a_chart_meets_the_click_to_filter_scenario():
+    checks = BY_NAME["click_to_filter"].turns[0].checks
+    async with state_after("turbines", scripted([
+        ("add_filter_control", {"data": "projects", "column": "t_state", "name": "state_click",
+                                "chart": "state_capacity_chart", "views": ["projects_table"]}),
+    ]), seed_yaml=WIND) as state:
+        assert [check.run(state) for check in checks] == [(True, "")] * len(checks)
+
+
 async def test_filter_check_reads_the_global_filter_bar():
     async with state_after("turbines", scripted(), seed_yaml=WIND) as state:
         assert not filter_on("t_state").run(state)[0]
@@ -460,6 +485,19 @@ async def test_a_raw_table_does_not_answer_a_count():
                      "SELECT COUNT(*) AS n FROM quakes WHERE time >= '2025-12-01'"}),
     ])) as state:
         assert shows_value(LAST_MONTH, scales=(1.0,)).run(state)[0]
+
+
+@pytest.mark.parametrize(("where", "expected"), [
+    ("type = 'earthquake' AND time >= '2025-12-01'", True),
+    (f"type = 'earthquake' AND {CA}", True),
+    ("type = 'earthquake' AND time >= '2025-11-01' AND time < '2025-12-01'", False),
+], ids=["last_month", "california", "the_month_before"])
+async def test_a_count_of_only_the_earthquake_events_counts_as_a_reading(where, expected):
+    async with state_after("quakes", scripted([
+        ("add_sql", {"source": "data", "name": "counted", "sql": f"SELECT COUNT(*) AS n FROM quakes WHERE {where}"}),
+    ])) as state:
+        reference = CALIFORNIA if "place" in where else LAST_MONTH
+        assert shows_value(reference, scales=(1.0,)).run(state)[0] is expected
 
 
 @pytest.mark.parametrize(("where", "expected"), [(f"NOT {CA}", False), (CA, True)], ids=["elsewhere", "california"])

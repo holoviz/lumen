@@ -30,22 +30,15 @@ TOOL_LABELS: dict[str, str | Callable[[dict], str]] = {
     "add_text": lambda a: f"Write {_node(a)}",
     "update_chart": lambda a: f"Change the chart {_node(a)}",
     "add_kpi": lambda a: f"Add the KPI {_quoted(a.get('label'), _node(a))}",
-    "add_filter_control": lambda a: f"Add a filter on {_quoted(a.get('label') or a.get('column'), 'a column')}",
+    "add_filter_control": lambda a: (
+        f"Filter by clicking {_quoted(a.get('chart'), 'a chart')}" if a.get("chart")
+        else f"Add a filter on {_quoted(a.get('label') or a.get('column'), 'a column')}"
+    ),
 }
 
 
 def register_tool_labels():
-    """
-    Name Lumen's tools in the assistant's steps, with panel-flowdash's
-    ``register_tool_labels`` where it has one, else in its ``TOOL_LABELS``.
-    """
-    try:
-        from panel_flowdash.agent import register_tool_labels as register
-    except ImportError:
-        try:
-            from panel_flowdash.agent.chrome import TOOL_LABELS as labels
-        except ImportError:
-            return
-        labels.update(TOOL_LABELS)
-        return
+    """Name Lumen's tools in the assistant's steps, as panel-flowdash names its own."""
+    from panel_flowdash.agent import register_tool_labels as register
+
     register(TOOL_LABELS)

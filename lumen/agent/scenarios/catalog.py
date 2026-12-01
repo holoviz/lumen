@@ -39,13 +39,20 @@ CAPACITY_BY_REGION = (
 )
 TEXAS_SHARE = "SELECT SUM(CASE WHEN t_state = 'TX' THEN t_cap ELSE 0 END) / SUM(t_cap) FROM turbines"
 LARGEST_PROJECTS = "SELECT p_name, MAX(p_cap) FROM turbines GROUP BY 1 ORDER BY 2 DESC LIMIT 10"
-CALIFORNIA = "SELECT COUNT(*) FROM quakes WHERE place LIKE '%, CA' OR place ILIKE '%california%'"
+# "Earthquakes" counts every event, or only those of type earthquake, leaving out quarry blasts and explosions.
+CALIFORNIA = (
+    "SELECT COUNT(*) FROM quakes WHERE place LIKE '%, CA' OR place ILIKE '%california%'",
+    "SELECT COUNT(*) FROM quakes WHERE type = 'earthquake' AND (place LIKE '%, CA' OR place ILIKE '%california%')",
+)
 CALIFORNIA_STRONGEST = (
     "SELECT place, mag FROM quakes WHERE place LIKE '%, CA' OR place ILIKE '%california%' ORDER BY mag DESC LIMIT 1"
 )
 TOP_STATE = "SELECT t_state FROM turbines GROUP BY 1 ORDER BY SUM(t_cap) DESC LIMIT 1"
 STATE_NAMES = {code: name for code, name, _ in STATE_ROWS}
-LAST_MONTH = "SELECT COUNT(*) FROM quakes WHERE time >= TIMESTAMP '2025-12-01' AND time < TIMESTAMP '2026-01-01'"
+LAST_MONTH = (
+    "SELECT COUNT(*) FROM quakes WHERE time >= TIMESTAMP '2025-12-01' AND time < TIMESTAMP '2026-01-01'",
+    "SELECT COUNT(*) FROM quakes WHERE type = 'earthquake' AND time >= TIMESTAMP '2025-12-01' AND time < TIMESTAMP '2026-01-01'",
+)
 PENGUINS = "SELECT COUNT(*) FROM penguins"
 BODY_MASS = "SELECT AVG(body_mass_g) FROM penguins"
 FLIPPER = "SELECT AVG(flipper_length_mm) FROM penguins"
@@ -368,18 +375,19 @@ SCENARIOS: list[Scenario] = [
 # the workstream of the improvement plan expected to fix it. Replaying the cassettes reports them as
 # xfail, and as XPASS once a change makes them pass.
 EXPECTED_FAILURES: dict[str, dict[str, str]] = {
-    # The model placed one call per request and used up the 12-request budget before any chart; it
-    # passed in the three other recordings and in three reruns.
-    "wind_build": {"1/chart_visible": "W6", "1/numbers": "W6", "1/max_bars": "W6", "1/chart_titles": "W6"},
-    # The model adds a dropdown for the table rather than wiring the chart's selection to it.
-    "click_to_filter": {"1/selection": "W1"},
+    # The model placed one call per request and used up the 12-request budget before every chart was
+    # placed; penguin_batch and summer_dashboard ran out of requests the same way.
+    "wind_build": {"1/chart_visible": "W6"},
+    "penguin_batch": {"1/chart_visible": "W6", "1/table_visible": "W6"},
+    "summer_dashboard": {"1/numbers": "W6"},
+    # Turn 1 placed the three KPIs as one row of a SQL node; asked for units, the model called add_kpi
+    # again instead of set_config on the cards, so the new cards sit beside the old ones.
+    "kpi_penguin_units": {"2/in_place": "W2"},
     # A Lumen table view has no title option, so the model finds no way to rename the table.
-    "rename_table": {"1/node_title": "W1", "1/in_place": "W1"},
-    # The places in California end in ", CA" as well, which the model's filter misses.
-    "california_quakes": {"1/value": "W4", "1/strongest": "W4"},
-    # The model reads "last month" as the month before the data's latest month, November 2025,
-    # where the check counts its latest month, December.
-    "last_month": {"1/value": "W4"},
+    "rename_table": {"1/node_title": "W1"},
+    # The model's filter matched places ending in "California" and kept it after the filter note
+    # pointed out the places ending in ", CA".
+    "california_quakes": {"1/value": "W4"},
     # The model answers the why question by placing a corrected query rather than in its reply.
     "why_question": {"1/no_new_nodes": "W6"},
     # The demo Y lapses the guard does not yet catch: a mean of the airports' means, a top airline

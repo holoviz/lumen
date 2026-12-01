@@ -44,6 +44,8 @@ TEMPORAL = ("date", "datetime")
 CURRENCIES = ("$", "€", "£", "¥")
 # Column names of a share or rate, shown as a percentage when their value lies in 0..1.
 RATIO_NAME = re.compile(r"(share|ratio|rate|pct|percent|fraction|proportion)", re.IGNORECASE)
+# A Vega-Lite param name Panel can listen to: Vega-Lite turns a hyphen into an underscore in the signal it makes.
+PARAM_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 # The longest format spec and the most decimals a KPI takes.
 FORMAT_CHARS = 20
 MAX_DECIMALS = 10
@@ -175,6 +177,10 @@ def add_kpi(
     node's rows by its source. A one-row node with several numeric columns and no column
     given gets one KPI per column. A SQL node is not a view: use this to show its number.
     A card does not follow the global filter bar's filters, only filter nodes upstream of it.
+    For several headline numbers over the same rows, compute them in one SQL node of one row,
+    e.g. SELECT COUNT(*) AS projects, SUM(capacity) AS capacity_mw, and pass it once without
+    column. A further KPI with the same aggregate of another column of the same node shares the
+    first one's hidden helper nodes.
 
     Args:
         data: Name of the SQL, metric, table or filter node holding the number (a node name, not a source table).
@@ -246,7 +252,12 @@ def add_kpi(
         # The KPI was given the name of the node it reads, e.g. both named after the dashboard's KPIs.
         names = [f"{name}_{'count' if picked == [COUNT_COLUMN] else picked[0]}"]
     component = _graph.component_of(ops, data)
-    if aggregate:
+    reused = None
+    if aggregate and aggregate != "count" and column is not None and not keys:
+        reused = _shared_aggregate(ops, f"{data}.{port}", aggregate)
+    if reused:
+        helpers = []
+    elif aggregate:
         helpers = [*([f"{name}_per_key"] if keys else []), f"{name}_agg", f"{name}_value"]
     else:
         helpers = [] if component == SQL_ID or "data" in _outputs(ops, data) else [f"{name}_rows"]
@@ -255,7 +266,14 @@ def add_kpi(
     placed = _Placed(ops)
     try:
         value_port = None
-        if aggregate:
+        if reused:
+            agg, rows_node = reused
+            aggregated = list(_graph.config_of(ops, agg).get("columns") or [])
+            if column not in aggregated:
+                ops.set_config(agg, {"columns": [*aggregated, column]})
+                placed.undo.append(lambda: ops.set_config(agg, {"columns": aggregated}))
+            frame_port = f"{rows_node}.data"
+        elif aggregate:
             upstream = f"{data}.{port}"
             if keys:
                 # One row per key, with the key's largest value; the aggregate then reads those.
@@ -282,7 +300,7 @@ def add_kpi(
             spec = format or spec
             text = label or _label(col, aggregate)
             config = {"label": text, "format": spec, "prefix": prefix, "suffix": suffix,
-                      "caption": _provenance(ops, data, component, col, aggregate, keys)}
+                      "caption": _provenance(ops, data, component, col, aggregate, keys, len(columns))}
             placed.node(KPI_ID, config, kpi)
             if component == SQL_ID and not aggregate and len(columns) == 1:
                 value_port = f"{data}.value"
@@ -301,9 +319,19 @@ def add_kpi(
     except BaseException:
         placed.rollback()
         raise
+    shared = ""
+    if aggregate and not reused:
+        others = [n for n in _graph.reading(ops, f"{data}.{port}")
+                  if n not in helpers and _graph.component_of(ops, n) == AGGREGATE_ID]
+        if others:
+            shared = (f" {data!r} now feeds {len(others) + 1} KPI aggregates, each with helper nodes of its own; for "
+                      "several numbers over the same rows, one SQL node of one row with a column per number, passed "
+                      "to add_kpi once, places fewer nodes.")
     how = f"the {aggregate} of {column!r}" if aggregate and column else "its row count" if aggregate else "its one row"
     per_key = f", taking the largest {column!r} of each {' and '.join(keys)} once" if keys else ""
     through = f" through {', '.join(map(repr, helpers))}" if helpers else ""
+    if reused:
+        through = f" through the existing {reused[0]!r} and {reused[1]!r}, now also taking the {aggregate} of {column!r}"
     adhoc = ""
     if component != METRIC_ID:
         adhoc = " The number is computed ad hoc, not an agreed metric; each card's caption says so."
@@ -312,13 +340,39 @@ def add_kpi(
             adhoc += (f" This app defines metrics: {', '.join(metrics[:MAX_METRICS_LISTED])}{more}. None was used for "
                       "this number; use add_metric if one fits, or ask an admin to define one.")
     return (f"Placed {len(names)} KPI card(s) in the top bar, showing {how} of {data!r}{per_key}{through}:\n"
-            + "\n".join([*lines, *([adhoc.strip()] if adhoc else []), KPI_FILTERS]))
+            + "\n".join([*lines, *([adhoc.strip()] if adhoc else []), *([shared.strip()] if shared else []),
+                         KPI_FILTERS]))
 
 
-def _provenance(ops, data: str, component: str, column: str, aggregate: str | None, keys: list[str]) -> str:
+def _shared_aggregate(ops, upstream: str, method: str) -> tuple[str, str] | None:
+    """
+    An aggregate of ``upstream`` by ``method`` over all its rows, and the
+    hidden rows node after it, that only KPI cards read: a further KPI of
+    the same method adds its column there instead of placing helpers of
+    its own.
+    """
+    for agg in _graph.reading(ops, upstream):
+        if _graph.component_of(ops, agg) != AGGREGATE_ID:
+            continue
+        config = _graph.config_of(ops, agg)
+        if config.get("method") != method or config.get("by") or not config.get("columns"):
+            continue
+        readers = _graph.reading(ops, f"{agg}.result")
+        if len(readers) != 1 or _graph.component_of(ops, readers[0]) != DATA_ID:
+            continue
+        cards = _graph.reading(ops, f"{readers[0]}.data")
+        if cards and all(_graph.component_of(ops, card) == KPI_ID for card in cards):
+            return agg, readers[0]
+    return None
+
+
+def _provenance(ops, data: str, component: str, column: str, aggregate: str | None, keys: list[str],
+                columns: int = 1) -> str:
     """
     How a card's number is computed, for its caption: the metric, or "Ad
     hoc: <how>; no metric was used." as the "Ad hoc" provenance label words it.
+    The provenance of a SQL node of ``columns`` columns describes all of
+    them, so only a node of one column gives the card its caption.
     """
     if component == METRIC_ID:
         return f"Metric {_graph.config_of(ops, data).get('metric')}"
@@ -330,7 +384,8 @@ def _provenance(ops, data: str, component: str, column: str, aggregate: str | No
         word = {"sum": "Sum", "mean": "Average", "min": "Lowest", "max": "Highest", "count": "Count"}[aggregate]
         what = (f"{word} of {column} over {data}, taking the largest per {' and '.join(keys)}" if keys
                 else f"{word} of {column} over all rows of {data}")
-    elif component == SQL_ID and (found := _graph.provenance(ops, data)) is not None and found.kind == "ad hoc":
+    elif (component == SQL_ID and columns == 1 and (found := _graph.provenance(ops, data)) is not None
+          and found.kind == "ad hoc"):
         return adhoc_caption(found.detail)
     else:
         what = f"Value of {column} from {data}"
@@ -424,13 +479,14 @@ def _place_before(ops, name: str, views: list[str]) -> None:
 def add_filter_control(
     ctx: RunContext[FlowDashDeps], data: str, column: str, name: str,
     control: Literal["select", "multiselect", "range", "date_range"] = "select", views: list[str] | None = None,
-    label: str = "", value: str | int | float | None = None,
+    label: str = "", value: str | int | float | None = None, chart: str | None = None,
 ) -> str:
     """Add a local filter: a control shown with the views it filters, linked to them through a filter node.
 
     Where add_filter, the global filter bar, is offered, use this only when the user asks for a
     filter on particular charts or tables. The listed views then read the filtered rows; others
-    are unchanged.
+    are unchanged. With chart, a click on that chart's marks (or a brush, for a range) picks the
+    value instead of a control, e.g. "when I click a bar, filter the table".
 
     Args:
         data: Name of the SQL, metric, table or filter node the views read (a node name, not a source table).
@@ -441,6 +497,8 @@ def add_filter_control(
         views: Charts, tables and KPIs reading data to filter; all views reading it when left out.
         label: The control's label; defaults to the column in words.
         value: Only when the user asks for one, the value a select starts on, filtering from the start.
+        chart: A chart reading data that shows column, whose click ("select" or "multiselect") or brush
+            ("range" or "date_range") picks the value instead of a control; it keeps showing all rows.
     """
     ops = ctx.deps.ops
     port = _upstream_port(ctx.deps, data)
@@ -448,9 +506,17 @@ def add_filter_control(
     if column not in filterable_columns(pipeline):
         raise ModelRetry(f"{data!r} has no column {column!r}; its columns are {', '.join(filterable_columns(pipeline))}.")
     source = f"{data}.{port}"
+    if chart is not None and value is not None:
+        raise ModelRetry("value sets where a control starts; a chart's selection starts with nothing selected.")
+    if chart is not None and not PARAM_NAME.match(name):
+        raise ModelRetry(f"{name!r} names the chart's selection param, which takes letters, digits and underscores "
+                         "only; pick a name without hyphens or spaces.")
     targets = list(dict.fromkeys(views)) if views else [
-        n for n in _graph.reading(ops, source) if _graph.component_of(ops, n) != FILTER_ID
+        n for n in _graph.reading(ops, source) if _graph.component_of(ops, n) != FILTER_ID and n != chart
     ]
+    if chart is not None and chart in targets:
+        raise ModelRetry(f"{chart!r} picks the value, so it keeps reading the unfiltered rows; list only the views "
+                         "it filters.")
     if not targets:
         raise ModelRetry(f"No view reads {data!r}; place the views first, or name them in views.")
     graph_edges = yaml.safe_load(ops.get_dashboard()).get("edges") or []
@@ -479,6 +545,8 @@ def add_filter_control(
     edges = _filter_edges(graph_edges, paths)
     feeds = list(dict.fromkeys(old for old, _ in edges.values()))
     filters = {feed: f"{name}_filter" if i == 0 else f"{name}_filter_{i + 1}" for i, feed in enumerate(feeds)}
+    if chart is not None:
+        return _link_chart(ops, chart, data, column, name, control, graph_edges, edges, filters)
     _free(ops, name, *filters.values())
     types = _column_types(pipeline, None)
     kind = types.get(column)
@@ -568,6 +636,82 @@ def add_filter_control(
         f"Placed {kind_text} {name!r} ({summary}) and {nodes} on {data!r}.{column}, "
         f"fed by {name!r}. Reading {reading} now: {wired}.{rest}"
     )
+
+
+def _selection_spec(spec: dict[str, Any], chart: str, column: str, name: str, brush: bool) -> dict[str, Any]:
+    """``spec`` with a selection param ``name`` on ``column``: a point selection, or a brush along its channel."""
+    if "layer" in spec:
+        raise ModelRetry(f"{chart!r} is a layered chart; give the layer showing {column!r} a selection param with "
+                         "update_chart, then connect the chart's selection to a filter.")
+    encoding = spec.get("encoding") or {}
+    channels = [ch for ch, enc in encoding.items() if isinstance(enc, dict) and enc.get("field") == column]
+    if not channels:
+        fields = sorted({enc["field"] for enc in encoding.values() if isinstance(enc, dict) and "field" in enc})
+        raise ModelRetry(f"{chart!r} does not show {column!r}, so a click on it cannot pick a value of it; "
+                         f"its fields are {', '.join(fields) or 'none'}.")
+    if any(param.get("name") == name for param in spec.get("params") or []):
+        raise ModelRetry(f"{chart!r} already has a param {name!r}; pick another name.")
+    if brush:
+        axes = [ch for ch in channels if ch in ("x", "y")]
+        if not axes:
+            raise ModelRetry(f"{chart!r} shows {column!r} on {channels[0]}, not on an axis to brush; "
+                             "use control='select' to filter by a click.")
+        select: dict[str, Any] = {"type": "interval", "encodings": axes[:1]}
+    else:
+        select = {"type": "point", "fields": [column]}
+    linked = {**spec, "params": [*(spec.get("params") or []), {"name": name, "select": select}]}
+    if "opacity" not in encoding:
+        linked["encoding"] = {**encoding, "opacity": {"condition": {"param": name, "value": 1}, "value": 0.3}}
+    return linked
+
+
+def _link_chart(ops, chart: str, data: str, column: str, name: str, control: str,
+                graph_edges: list[dict[str, Any]], edges: dict[str, tuple[str, str]], filters: dict[str, str]) -> str:
+    """
+    Let a click or brush on ``chart`` filter the views ``edges`` rewire,
+    through the filter nodes ``filters``. The chart may read other rows than
+    the views, e.g. a total per state over the projects a table lists, as
+    long as it shows ``column``.
+    """
+    if chart not in _graph.nodes(ops):
+        raise ModelRetry(f"No node {chart!r}.")
+    if "selection" not in _outputs(ops, chart):
+        raise ModelRetry(f"{chart!r} is a {_graph.component_of(ops, chart)} node; only a chart's click can pick a value.")
+    rewired = {_node(target) for _, target in edges.values()}
+    if any(chart == node or chart in _reach(graph_edges, node, set()) for node in rewired):
+        raise ModelRetry(f"{chart!r} would read the rows its own selection filters; list only views it does not "
+                         "feed, so it keeps showing every row.")
+    _free(ops, *filters.values())
+    before = _graph.config_of(ops, chart).get("spec") or {}
+    brush = control in ("range", "date_range")
+    spec = _selection_spec(before, chart, column, name, brush)
+    placed = _Placed(ops)
+    try:
+        ops.set_config(chart, {"spec": spec})
+        placed.undo.append(lambda: ops.set_config(chart, {"spec": before}))
+        for feed, filter_name in filters.items():
+            placed.node(FILTER_ID, {"field": column}, filter_name)
+            placed.connect(feed, f"{filter_name}.pipeline")
+            placed.connect(f"{chart}.selection", f"{filter_name}.selection")
+        for old, target in edges.values():
+            placed.rewire(old, target, f"{filters[old]}.filtered")
+        for filter_name in filters.values():
+            _graph.output(ops, filter_name, "filtered")
+    except (OperationError, ValueError) as exc:
+        placed.rollback()
+        raise ModelRetry(str(exc)) from exc
+    except BaseException:
+        placed.rollback()
+        raise
+    wired = ", ".join(
+        repr(view) if _node(target) == view else f"{view!r} (through {_node(target)!r})"
+        for view, (_, target) in edges.items()
+    )
+    names = ", ".join(map(repr, filters.values()))
+    how = "brushing along its axis" if brush else "clicking its marks"
+    return (f"Gave {chart!r} the selection {name!r} on {column!r}, picked by {how}, and connected it to filter node "
+            f"{names} on {data!r}. Reading {names} now: {wired}. {chart!r} keeps showing every row, with the "
+            "selection highlighted; nothing is filtered until the user selects.")
 
 
 def controls_toolset() -> FunctionToolset[FlowDashDeps]:

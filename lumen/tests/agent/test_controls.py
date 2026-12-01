@@ -167,11 +167,39 @@ def test_add_kpi_aggregates_a_column_over_the_rows_of_a_node(ctx, session):
     assert "the sum of 't_cap' of 'turbine_rows' through 'capacity_agg', 'capacity_value'" in result
     assert "Capacity = 8,500 kW." in result
     assert "'turbines': Rows = 5." in counted
+    assert "now feeds" not in result
+    assert ("'turbine_rows' now feeds 2 KPI aggregates, each with helper nodes of its own; for several numbers over "
+            "the same rows, one SQL node of one row with a column per number") in counted
     assert _graph.component_of(session.ops, "capacity_agg") == "Lumen/aggregate"
     assert instance(session.ops, "capacity").value == 8500
     assert instance(session.ops, "turbines").value == 5
     hidden = {t["node"] for t in graph(session)["layout"]["tiles"] if t.get("visible") is False}
     assert {"capacity_agg", "capacity_value", "turbines_agg", "turbines_value"} <= hidden
+
+
+def test_add_kpi_of_the_same_aggregate_shares_the_first_kpis_helper_nodes(ctx, session):
+    session.add_sql("turbine_rows", "SELECT * FROM turbines")
+    add_kpi(ctx, "turbine_rows", "capacity", column="t_cap", aggregate="sum")
+    before = set(_graph.nodes(session.ops))
+    result = add_kpi(ctx, "turbine_rows", "project_capacity", column="p_cap", aggregate="sum")
+
+    assert set(_graph.nodes(session.ops)) - before == {"project_capacity"}
+    assert "through the existing 'capacity_agg' and 'capacity_value', now also taking the sum of 'p_cap'" in result
+    assert "now feeds" not in result
+    assert _graph.config_of(session.ops, "capacity_agg")["columns"] == ["t_cap", "p_cap"]
+    assert instance(session.ops, "capacity").value == 8500
+    assert instance(session.ops, "project_capacity").value == 1100
+    mean = add_kpi(ctx, "turbine_rows", "mean_height", column="t_hh", aggregate="mean")
+    assert "'mean_height_agg'" in mean and "now feeds 2 KPI aggregates" in mean
+
+
+def test_add_kpi_keeps_an_aggregate_a_view_reads_to_itself(ctx, session):
+    session.add_sql("turbine_rows", "SELECT * FROM turbines")
+    add_kpi(ctx, "turbine_rows", "capacity", column="t_cap", aggregate="sum")
+    add_table(ctx, "capacity_agg", "sums")
+    add_kpi(ctx, "turbine_rows", "project_capacity", column="p_cap", aggregate="sum")
+    assert _graph.config_of(session.ops, "capacity_agg")["columns"] == ["t_cap"]
+    assert "project_capacity_agg" in _graph.nodes(session.ops)
 
 
 def test_add_kpi_aggregates_every_row_of_a_sql_node_with_a_limit_of_its_own(ctx, session):
@@ -473,6 +501,17 @@ def test_a_kpi_caption_of_a_sql_value_says_how_its_query_computes_it(ctx, sessio
     assert caption == f"{provenance.label}: {provenance.detail}"
 
 
+@needs_provenance
+def test_each_kpi_of_a_sql_row_is_captioned_by_its_own_column(ctx, session):
+    session.add_sql("totals", "SELECT COUNT(*) AS turbines, SUM(t_cap) AS capacity_kw FROM turbines")
+    add_kpi(ctx, "totals", "kpi")
+    captions = {name: _graph.config_of(session.ops, name)["caption"] for name in ("kpi_turbines", "kpi_capacity_kw")}
+    assert captions == {
+        "kpi_turbines": "Ad hoc: Value of turbines from totals; no metric was used.",
+        "kpi_capacity_kw": "Ad hoc: Value of capacity_kw from totals; no metric was used.",
+    }
+
+
 def test_add_kpi_refuses_absurd_formats(ctx, session):
     session.add_sql("total", "SELECT SUM(t_cap) AS total FROM turbines")
     for kwargs, message in [({"format": ".999999999f"}, "at most 10 decimals"), ({"format": "x" * 30}, "short format spec"),
@@ -529,6 +568,109 @@ def test_add_filter_control_filters_only_the_listed_views(ctx, session):
     instance(session.ops, "state")._widget.value = ["TX"]
     assert instance(session.ops, "capacity").value == 4500
     assert len(_graph.output(session.ops, "rows", "data")) == 5
+
+
+def test_a_click_on_a_chart_of_other_rows_filters_the_listed_table(ctx, session):
+    from panel_flowdash.selection import Predicate, Selection
+
+    session.add_sql("totals", "SELECT t_state, SUM(t_cap) AS capacity FROM turbines GROUP BY t_state")
+    session.add_sql("rows", "SELECT * FROM turbines")
+    add_chart(ctx, "totals", "by_state", {"mark": "bar", "encoding": {
+        "x": {"field": "t_state", "type": "nominal"}, "y": {"field": "capacity", "type": "quantitative"}}})
+    add_table(ctx, "rows", "all_rows")
+    result = add_filter_control(ctx, "rows", "t_state", "state_click", chart="by_state", views=["all_rows"])
+
+    assert result.startswith("Gave 'by_state' the selection 'state_click' on 't_state', picked by clicking its marks")
+    assert "Reading 'state_click_filter' now: 'all_rows'." in result
+    assert {("by_state.selection", "state_click_filter.selection"), ("rows.pipeline", "state_click_filter.pipeline"),
+            ("state_click_filter.filtered", "all_rows.pipeline"), ("totals.pipeline", "by_state.pipeline")} <= edges(session)
+    assert "state_click" not in _graph.nodes(session.ops)
+    spec = _graph.config_of(session.ops, "by_state")["spec"]
+    assert spec["params"] == [{"name": "state_click", "select": {"type": "point", "fields": ["t_state"]}}]
+    assert spec["encoding"]["opacity"] == {"condition": {"param": "state_click", "value": 1}, "value": 0.3}
+
+    assert len(_graph.output(session.ops, "state_click_filter", "filtered").data) == 5
+    instance(session.ops, "state_click_filter").selection = Selection([Predicate("t_state", "in", ["TX"])])
+    assert set(_graph.output(session.ops, "state_click_filter", "filtered").data["t_state"]) == {"TX"}
+
+
+def test_a_chart_link_refuses_a_chart_without_the_column_or_fed_by_its_own_filter(ctx, session):
+    session.add_sql("rows", "SELECT * FROM turbines")
+    add_chart(ctx, "rows", "by_state", BAR)
+    add_table(ctx, "rows", "all_rows")
+    with pytest.raises(ModelRetry, match="does not show 'p_year'"):
+        add_filter_control(ctx, "rows", "p_year", "pick", chart="by_state", views=["all_rows"])
+    with pytest.raises(ModelRetry, match="keeps reading the unfiltered rows"):
+        add_filter_control(ctx, "rows", "t_state", "pick", chart="by_state", views=["by_state", "all_rows"])
+    add_chart(ctx, "rows", "pie", {"mark": "arc", "encoding": {
+        "theta": {"aggregate": "sum", "field": "t_cap", "type": "quantitative"},
+        "color": {"field": "t_state", "type": "nominal"}}})
+    with pytest.raises(ModelRetry, match="not on an axis to brush"):
+        add_filter_control(ctx, "rows", "t_state", "pick", control="range", chart="pie", views=["all_rows"])
+    with pytest.raises(ModelRetry, match="a chart's selection starts with nothing selected"):
+        add_filter_control(ctx, "rows", "t_state", "pick", value="TX", chart="by_state", views=["all_rows"])
+    with pytest.raises(ModelRetry, match="only a chart's click can pick a value"):
+        add_filter_control(ctx, "rows", "t_state", "pick", chart="all_rows", views=["by_state"])
+    with pytest.raises(ModelRetry, match="letters, digits and underscores only"):
+        add_filter_control(ctx, "rows", "t_state", "state-click", chart="by_state", views=["all_rows"])
+    add_chart(ctx, "rows", "layered", {"layer": [
+        {"mark": "bar", "encoding": {"x": {"field": "t_state", "type": "nominal"},
+                                     "y": {"aggregate": "sum", "field": "t_cap", "type": "quantitative"}}},
+        {"mark": "rule", "encoding": {"y": {"aggregate": "mean", "field": "t_cap", "type": "quantitative"}}}]})
+    with pytest.raises(ModelRetry, match="is a layered chart"):
+        add_filter_control(ctx, "rows", "t_state", "pick", chart="layered", views=["all_rows"])
+    assert "params" not in _graph.config_of(session.ops, "by_state")["spec"]
+    assert ("rows.pipeline", "all_rows.pipeline") in edges(session)
+    assert not [n for n in _graph.nodes(session.ops) if n.startswith("pick") or n.startswith("state-click")]
+
+
+def test_a_chart_link_refuses_a_chart_its_filtered_views_feed(ctx, session):
+    session.add_sql("rows", "SELECT * FROM turbines")
+    session.ops.add_node("Lumen/select", {"columns": ["t_state", "t_cap"]}, name="picked")
+    session.ops.connect("rows.pipeline", "picked.pipeline")
+    add_chart(ctx, "picked", "by_state", BAR)
+    with pytest.raises(ModelRetry, match="would read the rows its own selection filters"):
+        add_filter_control(ctx, "rows", "t_state", "pick", chart="by_state", views=["picked"])
+    assert "params" not in _graph.config_of(session.ops, "by_state")["spec"]
+
+
+def test_a_brush_on_a_chart_filters_the_listed_table_by_a_range(ctx, session):
+    from panel_flowdash.selection import Predicate, Selection
+
+    session.add_sql("rows", "SELECT * FROM turbines")
+    add_chart(ctx, "rows", "by_year", {"mark": "point", "encoding": {
+        "x": {"field": "p_year", "type": "quantitative"}, "y": {"field": "t_cap", "type": "quantitative"}}})
+    add_table(ctx, "rows", "all_rows")
+    result = add_filter_control(ctx, "rows", "p_year", "years", control="range", chart="by_year", views=["all_rows"])
+
+    assert result.startswith("Gave 'by_year' the selection 'years' on 'p_year', picked by brushing along its axis")
+    spec = _graph.config_of(session.ops, "by_year")["spec"]
+    assert spec["params"] == [{"name": "years", "select": {"type": "interval", "encodings": ["x"]}}]
+    assert {("by_year.selection", "years_filter.selection"), ("years_filter.filtered", "all_rows.pipeline")} <= edges(session)
+
+    assert len(_graph.output(session.ops, "years_filter", "filtered").data) == 5
+    instance(session.ops, "years_filter").selection = Selection([Predicate("p_year", "range", (2000, 2010))])
+    assert set(_graph.output(session.ops, "years_filter", "filtered").data["p_year"]) == {2010}
+
+
+def test_a_chart_link_that_fails_part_way_restores_the_chart_and_its_views(ctx, session, monkeypatch):
+    session.add_sql("rows", "SELECT * FROM turbines")
+    add_chart(ctx, "rows", "by_state", BAR)
+    add_table(ctx, "rows", "all_rows")
+    before_spec, before_edges = _graph.config_of(session.ops, "by_state")["spec"], edges(session)
+    output = _graph.output
+
+    def failing(ops, name, port):
+        if name == "pick_filter":
+            raise OperationError("pick_filter failed")
+        return output(ops, name, port)
+
+    monkeypatch.setattr(_graph, "output", failing)
+    with pytest.raises(ModelRetry, match="pick_filter failed"):
+        add_filter_control(ctx, "rows", "t_state", "pick", chart="by_state", views=["all_rows"])
+    assert _graph.config_of(session.ops, "by_state")["spec"] == before_spec
+    assert edges(session) == before_edges
+    assert "pick_filter" not in _graph.nodes(session.ops)
 
 
 def test_add_filter_control_select_range_and_date_range(ctx, session):
@@ -990,3 +1132,22 @@ async def test_playtest_local_add_filter_in_a_run_points_to_add_filter_control()
 
 def test_kpi_and_filter_tools_run_alone():
     assert all(tool.sequential for tool in controls_toolset().tools.values())
+
+
+def test_only_an_agent_offered_templates_is_told_when_to_use_one(monkeypatch):
+    every, offered = _surface(monkeypatch, dashboard_tools=None)
+    layout, _ = _surface(monkeypatch, dashboard_tools="layout")
+    templated, _ = _surface(monkeypatch, dashboard_tools=["set_config", "list_templates", "new_dashboard_from_template"])
+    assert "new_dashboard_from_template" in offered
+    assert assistant.TEMPLATE_INSTRUCTIONS in every and assistant.TEMPLATE_INSTRUCTIONS in templated
+    assert assistant.TEMPLATE_INSTRUCTIONS not in layout
+    assert "otherwise\n  start blank" in assistant.TEMPLATE_INSTRUCTIONS
+    assert "before placing any node" in assistant.TEMPLATE_INSTRUCTIONS
+
+
+def test_kpis_of_one_sql_row_place_no_helper_nodes(ctx, session):
+    session.add_sql("totals", "SELECT COUNT(*) AS turbines, SUM(t_cap) AS capacity_kw, AVG(t_hh) AS hub_height FROM turbines")
+    before = set(_graph.nodes(session.ops))
+    result = add_kpi(ctx, "totals", "kpi")
+    assert set(_graph.nodes(session.ops)) - before == {"kpi_turbines", "kpi_capacity_kw", "kpi_hub_height"}
+    assert "helper" not in result

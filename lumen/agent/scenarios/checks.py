@@ -397,21 +397,25 @@ def _scalar(state: TurnState, sql: str) -> float:
     return float(frame.iloc[0, 0])
 
 
-def shows_value(sql: str, *, where: str = "turn", scales: Sequence[float] = UNIT_SCALES,
+def shows_value(sql: str | Sequence[str], *, where: str = "turn", scales: Sequence[float] = UNIT_SCALES,
                 workstream: str = "W4", id: str = "value") -> Check:
     """
     The reference scalar of ``sql`` is in a small result (at most
     ``MAX_ANSWER_ROWS`` rows) of a data node the turn added or changed
-    (``where="turn"``), shows (``"shown"``) or anywhere (``"any"``).
+    (``where="turn"``), shows (``"shown"``) or anywhere (``"any"``). A
+    tuple of queries gives the readings of an ambiguous request, any of
+    which counts, as in ``kpi_values``.
     """
+    readings = (sql,) if isinstance(sql, str) else tuple(sql)
+
     def test(state):
-        value = _scalar(state, sql)
+        values = [_scalar(state, reading) for reading in readings]
         names = _candidates(state, where)
-        if any(holds_value(state.data(n), value, scales) for n in names):
+        if any(holds_value(state.data(n), value, scales) for n in names for value in values):
             return None
         seen = {n: _preview(state.data(n)) for n in names[:4]}
-        return f"{value:,.6g} not in {where} nodes {seen}"
-    return Check(id, f"shows {sql}", test, workstream)
+        return f"{' or '.join(f'{value:,.6g}' for value in values)} not in {where} nodes {seen}"
+    return Check(id, f"shows {' or '.join(readings)}", test, workstream)
 
 
 def shows_row(sql: str, *, where: str = "shown", workstream: str = "W4", id: str = "row") -> Check:
@@ -954,14 +958,35 @@ def selection_link(chart: str, view: str, *, workstream: str = "W1") -> Check:
     return Check("selection", f"{chart} selection filters {view}", test, workstream)
 
 
+# The spelled-out names a KPI may show a unit by, in British and American spelling.
+UNIT_NAMES = {
+    "g": ("gram", "grams"),
+    "kg": ("kilogram", "kilograms"),
+    "mm": ("millimetre", "millimetres", "millimeter", "millimeters"),
+    "cm": ("centimetre", "centimetres", "centimeter", "centimeters"),
+    "m": ("metre", "metres", "meter", "meters"),
+    "km": ("kilometre", "kilometres", "kilometer", "kilometers"),
+    "kw": ("kilowatt", "kilowatts"),
+    "mw": ("megawatt", "megawatts"),
+    "gw": ("gigawatt", "gigawatts"),
+    "%": ("percent", "per cent"),
+}
+
+
 def kpi_units(*units: str, workstream: str = "W1") -> Check:
-    """Visible KPIs name each of ``units`` in a label, prefix or suffix."""
+    """Visible KPIs name each of ``units`` in a label, prefix or suffix, as the symbol or spelled out."""
+    def shows(unit: str, text: str) -> bool:
+        return any(
+            re.search(rf"(^|[\s(]){re.escape(form)}($|[\s),.])", text)
+            for form in (unit.lower(), *UNIT_NAMES.get(unit.lower(), ()))
+        )
+
     def test(state):
         text = " ".join(
             " ".join(str(state.config(n).get(key, "")) for key in ("label", "prefix", "suffix", "caption"))
             for n in state.of_kind("kpi") if state.visible(n)
         ).lower()
-        missing = [u for u in units if not re.search(rf"(^|[\s(]){re.escape(u.lower())}($|[\s)])", text)]
+        missing = [u for u in units if not shows(u, text)]
         return f"no KPI shows the unit(s) {missing}: {text!r}" if missing else None
     return Check("units", f"KPIs show {', '.join(units)}", test, workstream)
 

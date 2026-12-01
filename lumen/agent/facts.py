@@ -347,8 +347,24 @@ def _ends_before(cols: list[ColumnStats], day: date) -> bool:
         return False
 
 
-def _anchor(latest: str) -> str:
-    return f"read last month, this year and the like from {latest}, not from today, and say which dates you used"
+def _latest_periods(cols: list[ColumnStats]) -> str:
+    """What "last month" and "this year" mean in data ending with the latest of ``cols``: its latest month and year."""
+    temporal = [c for c in cols if c.kind == "temporal"]
+    try:
+        if temporal:
+            day = max(pd.Timestamp(c.max) for c in temporal)
+            partial = "" if day.is_month_end else f", which it covers only through {day:%Y-%m-%d}"
+            return (f"last month and this month mean its latest month, {day:%B %Y}{partial}, and this year and "
+                    f"last year its latest year, {day.year}")
+        return f"this year and last year mean its latest year, {max(int(c.max) for c in cols)}"
+    except Exception:
+        return ""
+
+
+def _anchor(latest: str, cols: list[ColumnStats]) -> str:
+    periods = _latest_periods(cols)
+    return (f"read last month, this year and the like from {latest}, not from today"
+            + (f": {periods}." if periods else ".") + " Say which dates you used")
 
 
 def dates_note(stats: TableStats, day: date | None = None) -> str | None:
@@ -359,7 +375,7 @@ def dates_note(stats: TableStats, day: date | None = None) -> str | None:
     spans = ", ".join(f"{format_name(c.name)} {lo} to {hi}" for c in cols for lo, hi in [_span(c)])
     if _ends_before(cols, day or today()):
         return (f"dates: {spans}. The data ends before today: unless the user asked about calendar dates, "
-                f"{_anchor('its latest date')}.")
+                f"{_anchor('its latest date', cols)}.")
     return f"dates: {spans}."
 
 
@@ -515,7 +531,7 @@ def relative_date_notes(tree: exp.Expression, lineage: Lineage, day: date | None
         return []
     ends = ", ".join(f"{table}.{format_name(col.name)} ends at {_span(col)[1]}" for table, col in ended)
     return [f"The query reads today's date, but {ends}, before today. Unless the user asked about calendar "
-            f"dates, {_anchor('that latest date')}."]
+            f"dates, {_anchor('that latest date', [col for _, col in ended])}."]
 
 
 def span_notes(lineage: Lineage) -> list[str]:
@@ -669,6 +685,11 @@ def _any_of(matchers: list[Callable[[str], bool]]) -> Callable[[str], bool]:
     return lambda value: any(match(value) for match in matchers)
 
 
+# What a pattern filter that misses another case or an abbreviation of its text is told to do.
+WIDEN = ("These name the same thing in another form: unless the user asked for that exact text, widen the filter "
+         "to match them too, e.g. with OR, and run or place the query again.")
+
+
 def filter_notes(found: TextFilter, stored: list[tuple[str, int]], complete: bool,
                  covered: Callable[[str], bool] | None = None) -> list[str]:
     """
@@ -723,11 +744,9 @@ def filter_notes(found: TextFilter, stored: list[tuple[str, int]], complete: boo
         examples = sorted(rows, key=lambda item: -item[1])[:EXAMPLES_SHOWN]
         misses.append(f"{sum(n for _, n in rows)} rows {what}, e.g. {', '.join(_quoted(v) for v, _ in examples)}")
     if complete:
-        return [f"{clause} matches {matched} rows of {found.table}, not the {'; nor the '.join(misses)}. "
-                "Check whether they belong in the answer."]
+        return [f"{clause} matches {matched} rows of {found.table}, not the {'; nor the '.join(misses)}. {WIDEN}"]
     # Counted over the most frequent values only, so what it matches is unknown and what it misses a minimum.
-    return [f"In {found.table}, {clause} misses at least {'; and at least '.join(misses)}. "
-            "Check whether they belong in the answer."]
+    return [f"In {found.table}, {clause} misses at least {'; and at least '.join(misses)}. {WIDEN}"]
 
 
 def _adapter(source: Source):
