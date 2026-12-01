@@ -35,6 +35,7 @@ from ..flowdash.chart_design import chart_notes, derived_title, has_title
 from ..flowdash.deckgl import (
     fit_view_state, layer_type, map_summary, position_columns,
 )
+from ..flowdash.home import Scope, scope_of
 from ..flowdash.metrics import MetricError, default_limit, prepare
 from ..flowdash.nodes import default_table, metric_query
 from ..flowdash.results import expand, merge
@@ -114,6 +115,7 @@ def _marks(spec: dict[str, Any]) -> list[str]:
 
 async def _test_run(
     src, sql: str, limit: int, context: Mapping[str, Any] | None = None, seen: set[str] | None = None,
+    scope: Scope | None = None,
 ) -> tuple[str, str, Any]:
     """
     Clean, check and run ``sql`` as a SQL node with ``limit`` rows would,
@@ -121,7 +123,8 @@ async def _test_run(
     expanded statement, run on the root) and its result; any problem is
     raised as ``ModelRetry`` with the engine's error. With ``context``, the
     editor's, a query reading a table its catalog turns off is refused;
-    with ``seen``, one reading a table outside it, see ``looked_at``.
+    with ``seen``, one reading a table outside it, see ``looked_at``; with
+    ``scope``, the chat's, one reading a table outside the chat's data.
     """
     try:
         sql = clean_sql(str(sql).strip(), src.dialect, prettify=True)
@@ -133,6 +136,8 @@ async def _test_run(
                 raise ModelRetry(denied)
             if read := hidden_reads(sql, src, hidden_tables(src, context)):
                 raise ModelRetry(turned_off(read))
+        if scope is not None and (refusal := scope.refuse_reads(sql, src)):
+            raise ModelRetry(refusal)
         if problems := name_problems(sql, src, seen):
             raise ModelRetry(problems)
         root, statement = expand(sql, src)
@@ -202,7 +207,7 @@ async def _capped_note(ops, src: Any, upstream: str) -> str:
 async def _add_follower(ops, upstreams: list[str], src: Any, name: str, sql: str) -> str:
     """Place a SQL node reading the results of ``upstreams``, joined if several, as ``add_sql`` places one on a source."""
     limit = effective_limit(ops.editor, None)
-    sql, statement, frame = await _test_run(src, sql, limit, ops.editor.context)
+    sql, statement, frame = await _test_run(src, sql, limit, ops.editor.context, scope=scope_of(ops))
     with primed_result(src, statement, frame):
         _place(ops, SQL_ID, name, {"sql": sql, "table": name}, f"{upstreams[0]}.result", f"{name}.source")
         try:
@@ -285,7 +290,7 @@ async def add_sql(ctx: RunContext[FlowDashDeps], source: str | list[str], name: 
         return text + _sql_notes(ops, name)
     _, src = resolve_source(ctx.deps, source)
     limit = effective_limit(ops.editor, None)
-    sql, statement, frame = await _test_run(src, sql, limit, ops.editor.context, looked_at(ctx, src))
+    sql, statement, frame = await _test_run(src, sql, limit, ops.editor.context, looked_at(ctx, src), scope_of(ops))
     port, src, placed = source_output(ctx.deps, source)
     try:
         with primed_result(src, statement, frame):
@@ -334,7 +339,7 @@ async def _change_sql(ctx: RunContext[FlowDashDeps], source: str | list[str], na
     before, wired = _graph.config_of(ops, name), _graph.feeding_all(ops, f"{name}.source")
     rows = before.get("limit")
     limit = effective_limit(ops.editor, rows if isinstance(rows, int) else None)
-    sql, statement, frame = await _test_run(src, sql, limit, ops.editor.context, looked_at(ctx, src))
+    sql, statement, frame = await _test_run(src, sql, limit, ops.editor.context, looked_at(ctx, src), scope_of(ops))
     if upstream is None:
         port, src, placed_source = source_output(ctx.deps, source)
         ports = [port]
@@ -1071,7 +1076,7 @@ class CheckedConfig(AbstractCapability[FlowDashDeps]):
             raise ModelRetry(str(exc)) from exc
         rows = config.get("limit", before.get("limit"))
         limit = effective_limit(ops.editor, int(rows) if isinstance(rows, int) else None)
-        sql, statement, frame = await _test_run(src, config["sql"], limit)
+        sql, statement, frame = await _test_run(src, config["sql"], limit, scope=scope_of(ops))
         config = {**config, "sql": sql}
         placed = set(_graph.nodes(ops))
         with primed_result(src, statement, frame):

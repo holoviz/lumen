@@ -367,6 +367,9 @@ class DataPage(Viewer):
             "The tables the app serves. Dashboards read them, and the assistant reads the ones an admin turned on."
         )
         heading = _heading("Tables", description, add)
+        if query.get("add") == "1" and self.catalog.may_add():
+            # The Ask home's Add data links here with ?add=1.
+            self.catalog.add_data()
         if not self.sources:
             return self._content(heading, self._empty(), self.catalog._upload_dialog or pn.Spacer(height=0))
         if (source := query.get("source")) and source in {s.ref for s in self.sources}:

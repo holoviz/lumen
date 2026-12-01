@@ -132,7 +132,8 @@ def test_the_data_section_takes_the_catalog_and_metrics_out_of_the_admin_view(tm
     assert "/data" in routes and any(path.startswith("/data/") for path in routes)
     with set_curdoc(Document()):
         app = routes["/"]()
-        assert [s.id for s in app.sections] == ["dashboards", SECTION_ID]
+        # Lumen opens on Ask, which lists chats beside the dashboards.
+        assert [s.id for s in app.sections] == ["chats", "dashboards", SECTION_ID]
         names = _admin_names()
         assert "catalog" not in names and "metrics" not in names
         assert "uploads" in names
@@ -549,3 +550,10 @@ def test_an_error_shown_with_a_table_never_shows_a_server_folder():
     assert hide_paths(r"unable to open C:\\Users\\ana\\plant.db") == "unable to open plant.db"
     kept = "see https://example.com/a/b.csv, data/a.csv and 1/2"
     assert hide_paths(kept) == kept
+
+
+def test_the_ask_homes_add_data_link_opens_the_dialog_only_for_someone_who_may_add(project):
+    assert not page(project, search="?add=1").catalog._upload_dialog._dialog.open
+    project.set("uploads", {"enabled": True})
+    assert page(project, search="?add=1").catalog._upload_dialog._dialog.open
+    assert not page(project, search="?add=0").catalog._upload_dialog._dialog.open

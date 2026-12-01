@@ -34,6 +34,7 @@ from .contracts import METRIC_ID
 from .data_section import (
     MOVED, ROUTE as DATA_ROUTE, SECTION_ID as DATA_SECTION_ID, data_section,
 )
+from .home import attach_home
 from .metadata import DESCRIPTIONS_KEY
 from .metrics import (
     METRICS_KEY, ProjectMetrics, serve_data, serve_lumen,
@@ -471,6 +472,8 @@ def build_routes(
     project.context.setdefault(DESCRIPTIONS_KEY, descriptions)
     uploads.project = project
     editor_options["context"] = context
+    # Lumen opens on a question about the data; Browse keeps the dashboards a click away.
+    params.setdefault("home", "explore")
     data = _with_data_section(params)
     if data:
         _with_moved_admin_sections(params)
@@ -564,9 +567,24 @@ def _lumen_session(factory: Any, uploads: Uploads | None = None, data: bool = Fa
         require_tool_approval(app)
         if uploads is not None:
             uploads.attach(app)
+        attach_home(app, _add_data_action(app, uploads) if data else None)
         return app
 
     return lumen_factory
+
+
+def _add_data_action(app: Any, uploads: Uploads | None) -> Any:
+    """
+    The Ask home's "Add data" action for ``app``'s session: the Data
+    section's Add data dialog, for someone who may add data there.
+    """
+    from panel_flowdash.home import DataAction
+
+    from .access import is_admin
+
+    if uploads is None or not (uploads.offered(app) or is_admin(app)):
+        return None
+    return DataAction(label="Add data", action=f"/{DATA_ROUTE}?add=1", icon="add")
 
 
 # Lumen's agent tools that place a component without FlowDash's add_node, which the

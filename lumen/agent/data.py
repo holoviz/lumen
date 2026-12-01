@@ -38,6 +38,7 @@ from ..flowdash.access import (
 )
 from ..flowdash.analysis import analysis_doc, analysis_param_summary
 from ..flowdash.catalog import hidden_reads, turned_off
+from ..flowdash.home import scope_of
 from ..flowdash.metrics import Metric
 from ..flowdash.nodes import effective_limit, result_table
 from ..flowdash.results import expand, results_of
@@ -92,6 +93,7 @@ def _sources_by_name(deps: FlowDashDeps) -> dict[str, tuple[str | None, Source |
     """
     ops = deps.ops
     context = ops.editor.context
+    scope = scope_of(ops)
     found: dict[str, tuple[str | None, Source | None]] = {}
     for name in _graph.nodes(ops, SOURCE_ID):
         try:
@@ -100,9 +102,13 @@ def _sources_by_name(deps: FlowDashDeps) -> dict[str, tuple[str | None, Source |
             value = None
         if isinstance(value, Source) and not can_access_source(value, context):
             continue
+        if isinstance(value, Source) and scope is not None and not scope.allows_source(value):
+            continue
         found[name] = (name, value if isinstance(value, Source) else None)
     shown = {id(value) for _, value in found.values() if value is not None}
     for ref, value in authorized_sources(context).items():
+        if scope is not None and not scope.allows_source(value):
+            continue
         if id(value) not in shown:
             found[ref if ref not in found else f"app:{ref}"] = (None, value)
             shown.add(id(value))
@@ -135,6 +141,8 @@ def _find(deps: FlowDashDeps, source: str | None, table: str | None = None) -> t
         raise ModelRetry(f"Source {name!r} has no SQL source yet.")
     if not can_access_source(value, context):
         raise ModelRetry(access_denied_source(name))
+    if (scope := scope_of(deps.ops)) is not None and not scope.allows_source(value):
+        raise ModelRetry(scope.refusal(f"Source {name!r}"))
     return name, node, value
 
 
@@ -572,6 +580,19 @@ def placed_nodes(ops) -> str | None:
     return "\n".join(lines) or None
 
 
+def _scoped_tables(ops, source: Source, scope=None) -> list[str]:
+    """The tables of ``source`` the assistant may use, without those outside the chat's data."""
+    tables = assistant_tables(source, ops.editor.context)
+    return tables if scope is None else scope.filter(source, tables)
+
+
+def _out_of_scope(scope, source: Source, table: str) -> str | None:
+    """The refusal for ``table`` of ``source`` when it is outside the chat's data, ``scope``, else None."""
+    if scope is None or scope.allows_table(source, table):
+        return None
+    return scope.refusal(f"Table {table!r}")
+
+
 async def list_tables(ctx: RunContext[FlowDashDeps], source: str | None = None, node: str | None = None) -> str:
     """List the app's metrics, a source's tables with column types and stats, its SQL dialect and the nodes already placed.
 
@@ -594,15 +615,19 @@ async def list_tables(ctx: RunContext[FlowDashDeps], source: str | None = None, 
     if placed := placed_nodes(ops):
         text += "Nodes on the dashboard, most recent first:\n" + placed + "\n\n"
     found = _sources_by_name(ctx.deps)
+    scope = scope_of(ops)
+    if scope is not None:
+        text += f"This chat is limited to this data: {scope.describe()}.\n\n"
     if source is None and len(found) > 1:
         lines = [
             f"- {name} ({getattr(value, 'dialect', None) or 'no'} SQL): "
-            f"{', '.join(assistant_tables(value, ops.editor.context)) if value else 'not resolved'}"
+            f"{', '.join(_scoped_tables(ops, value, scope)) if value else 'not resolved'}"
             for name, (_, value) in found.items()
         ]
         return text + f"{len(found)} sources; pass one as source for its column stats:\n" + "\n".join(lines)
     name, src = resolve_source(ctx.deps, source)
-    tables = assistant_tables(src, ops.editor.context)
+    on = assistant_tables(src, ops.editor.context)
+    tables = _scoped_tables(ops, src, scope)
     meta = await metaset(src, tables)
     await note_tables(src, meta, meta.get_top_tables(SCHEMA_TABLES_SHOWN))
     others = ", ".join(n for n in found if n != name)
@@ -612,7 +637,7 @@ async def list_tables(ctx: RunContext[FlowDashDeps], source: str | None = None, 
         n=SCHEMA_TABLES_SHOWN, n_others=PROMPT_OTHER_TABLES, include_lineage=False, max_tokens=SCHEMA_MAX_TOKENS,
     )
     text += listing.replace(DEGRADED_NOTE, DESCRIBE_NOTE)
-    if off := len(authorized_tables(src, ops.editor.context)) - len(tables):
+    if off := len(authorized_tables(src, ops.editor.context)) - len(on):
         text += (f"\n{off} more table{'s are' if off > 1 else ' is'} turned off for the assistant in the app's "
                  f"catalog; an admin can turn {'them' if off > 1 else 'it'} on.")
     return text
@@ -634,7 +659,10 @@ async def describe_table(
         return access_denied_tables([table], name)
     if (refusal := _turned_off(ctx.deps, src, table, name)) is not None:
         return refusal
-    tables = assistant_tables(src, context)
+    scope = scope_of(ctx.deps.ops)
+    if (refusal := _out_of_scope(scope, src, table)) is not None:
+        return refusal
+    tables = _scoped_tables(ctx.deps.ops, src, scope)
     meta = await metaset(src, tables)
     slug = f"{src.name}{SOURCE_TABLE_SEPARATOR}{table.strip()}"
     if slug not in meta.catalog:
@@ -662,8 +690,12 @@ async def distinct_values(
         return access_denied_tables([table], name)
     if (refusal := _turned_off(ctx.deps, src, table, name)) is not None:
         return refusal
+    scope = scope_of(ctx.deps.ops)
+    if (refusal := _out_of_scope(scope, src, table)) is not None:
+        return refusal
     return await execute_distinct_values(
-        table, column, like, sources=_sources(src), metaset=await metaset(src, assistant_tables(src, context)),
+        table, column, like, sources=_sources(src),
+        metaset=await metaset(src, _scoped_tables(ctx.deps.ops, src, scope)),
         timeout=QUERY_TIMEOUT,
     )
 
@@ -686,6 +718,8 @@ async def run_sql(ctx: RunContext[FlowDashDeps], sql: str, source: str | None = 
             return denied
         if read := hidden_reads(cleaned, src, hidden_tables(src, context)):
             return turned_off(read)
+        if (scope := scope_of(ctx.deps.ops)) is not None and (refusal := scope.refuse_reads(cleaned, src)):
+            return refusal
         if problems := name_problems(cleaned, src, looked_at(ctx, src)):
             return problems
         root, statement = expand(cleaned, src)

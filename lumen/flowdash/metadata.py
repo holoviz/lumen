@@ -124,6 +124,9 @@ def _unlink_disk_cache(source: Source, *, schema: bool = False, metadata: bool =
 
 
 def _invalidate_agent_metaset(source: Source) -> None:
+    from .home import forget_columns
+
+    forget_columns(source)
     try:
         from ..agent.data import invalidate_metaset
     except Exception:
