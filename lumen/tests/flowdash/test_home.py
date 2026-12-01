@@ -168,26 +168,34 @@ async def test_a_failing_or_slow_source_drops_only_its_own_suggestions(context, 
 
     from lumen.flowdash import home
 
-    energy, shop = context[SOURCES_KEY]["energy"], context[SOURCES_KEY]["shop"]
+    shop = context[SOURCES_KEY]["shop"]
     def down(*args, **kwargs):
         raise RuntimeError("warehouse down")
 
-    shop.get_schema = down
+    monkeypatch.setattr(shop, "get_schema", down)
     chips = [{"id": "shop::sales"}, {"id": "energy::codes"}]
     assert await heuristic_questions(chips, context) == ["Show codes"]
 
     release = threading.Event()
+    calls = []
 
     def slow(*args, **kwargs):
+        calls.append(args)
         release.wait(5)
         return {"amount": {"type": "integer"}, "__len__": 1}
 
-    shop.get_schema = slow
+    monkeypatch.setattr(shop, "get_schema", slow)
     monkeypatch.setattr(home, "SOURCE_TIMEOUT", 0.2)
     try:
         assert await heuristic_questions(chips, context) == ["Show codes"]
+        assert await heuristic_questions(chips, context) == ["Show codes"]
+        assert len(calls) == 1
+        parked = home._IN_FLIGHT[("columns", id(shop), ("sales",))]
     finally:
         release.set()
+    parked.result(5)
+    assert await heuristic_questions(chips, context) == ["Show sales", "Show codes"]
+    assert len(calls) == 1
 
 
 def test_changed_metadata_drops_the_remembered_columns(context):
@@ -207,3 +215,14 @@ async def test_a_source_whose_tables_cannot_be_listed_gives_no_suggestions(conte
 
     monkeypatch.setattr(home, "chip_tables", broken)
     assert await heuristic_questions([{"id": "shop"}, {"id": "energy::codes"}], context) == ["Show codes"]
+
+
+async def test_a_source_that_cannot_be_listed_keeps_its_tables_picked_by_name(context, monkeypatch):
+    from lumen.flowdash import home
+
+    def broken(*args, **kwargs):
+        raise RuntimeError("no access check")
+
+    monkeypatch.setattr(home, "chip_tables", broken)
+    chips = [{"id": "energy"}, {"id": "energy::codes"}]
+    assert await heuristic_questions(chips, context) == ["Show codes"]

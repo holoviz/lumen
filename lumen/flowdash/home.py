@@ -14,9 +14,11 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
+import threading
 import typing as t
 
 from collections.abc import Mapping, Sequence
+from concurrent.futures import Future, ThreadPoolExecutor
 
 from .access import authorized_sources, authorized_tables, session_identity
 from .catalog import hidden_tables
@@ -38,8 +40,16 @@ SAMPLE_ROWS = 100
 FEW_ROWS = 50
 #: A text column with at most this many values in the sample counts as a category.
 CATEGORY_VALUES = 30
-#: The seconds a source gets to list or describe its tables before its suggestions are dropped.
+#: The seconds a source gets to list its tables, and again to sample them, before its suggestions are dropped.
 SOURCE_TIMEOUT = 10
+
+# Sources are read on a pool of their own, so reads of a source that hangs
+# cannot fill the loop's default executor that the rest of the server uses.
+_EXECUTOR = ThreadPoolExecutor(max_workers=4, thread_name_prefix="lumen-suggest")
+# The reads still running, by what they read, so a later call waits on the
+# same read rather than starting another one beside it.
+_IN_FLIGHT: dict[tuple[t.Any, ...], Future] = {}
+_IN_FLIGHT_LOCK = threading.Lock()
 
 # A source keeps what ``suggest_questions`` learned of its tables' columns on this attribute,
 # as the agent keeps its metaset, so the cache goes with the source.
@@ -286,10 +296,21 @@ def table_questions(table: str, columns: Mapping[str, t.Any], named: bool = Fals
 def _source_tables(
     source: Source, tables: Sequence[str | None], context: Mapping[str, t.Any], identity: t.Any
 ) -> list[str]:
-    """The tables named by a source's chips, a None standing for all the session may give the assistant."""
+    """
+    The tables named by a source's chips, a None standing for all the
+    session may give the assistant. A whole-source chip whose tables cannot
+    be listed is left out, keeping the tables picked by name.
+    """
     found: list[str] = []
     for table in tables:
-        names = [table] if table else chip_tables(source, context, identity)
+        if table:
+            names = [table]
+        else:
+            try:
+                names = chip_tables(source, context, identity)
+            except Exception as exc:
+                logger.warning("Could not list the tables of %r for suggested questions: %s", source.name, exc)
+                continue
         found.extend(name for name in names if name not in found)
     return found
 
@@ -305,14 +326,32 @@ def _source_columns(source: Source, tables: Sequence[str]) -> dict[str, t.Any]:
     return found
 
 
-async def _off_loop(what: str, ref: str, func: t.Callable[..., t.Any], *args: t.Any) -> t.Any:
+def _forget(key: tuple[t.Any, ...], future: Future) -> None:
+    with _IN_FLIGHT_LOCK:
+        if _IN_FLIGHT.get(key) is future:
+            del _IN_FLIGHT[key]
+
+
+async def _off_loop(
+    what: str, ref: str, key: tuple[t.Any, ...], func: t.Callable[..., t.Any], *args: t.Any
+) -> t.Any:
     """
-    ``func(*args)`` run on a thread, or None when it fails or takes longer
-    than ``SOURCE_TIMEOUT``, so one source cannot hold up the others. A call
-    that times out keeps running, and what it reads is remembered for later.
+    ``func(*args)`` run on the suggestions' own pool, or None when it fails
+    or takes longer than ``SOURCE_TIMEOUT``, so one source cannot hold up
+    the others. A read that times out keeps going, and a later call with the
+    same ``key`` waits on it instead of starting another, so a source that
+    hangs ties up at most one thread per read.
     """
+    with _IN_FLIGHT_LOCK:
+        future = _IN_FLIGHT.get(key)
+        started = future is None
+        if started:
+            future = _IN_FLIGHT[key] = _EXECUTOR.submit(func, *args)
+    if started:
+        # Outside the lock: a read that has already finished runs the callback at once.
+        future.add_done_callback(lambda done: _forget(key, done))
     try:
-        return await asyncio.wait_for(asyncio.to_thread(func, *args), SOURCE_TIMEOUT)
+        return await asyncio.wait_for(asyncio.shield(asyncio.wrap_future(future)), SOURCE_TIMEOUT)
     except TimeoutError:
         logger.warning("Gave up on %s of %r for suggested questions after %ss", what, ref, SOURCE_TIMEOUT)
     except Exception as exc:
@@ -335,15 +374,18 @@ async def _picked_tables(
     else:
         for ref, source in authorized_sources(context, identity=identity).items():
             wanted.setdefault(id(source), (ref, source, [None]))
+    # Listing depends on who asks, so only a session's own calls share a listing.
     listed = await asyncio.gather(*(
-        _off_loop("the tables", ref, _source_tables, source, tables, context, identity)
+        _off_loop(
+            "the tables", ref, ("tables", id(context), id(source), tuple(tables)),
+            _source_tables, source, tables, context, identity,
+        )
         for ref, source, tables in wanted.values()
     ))
-    picked = [
+    return [
         (ref, source, table) for (ref, source, _), tables in zip(wanted.values(), listed, strict=True)
         for table in tables or []
     ]
-    return picked if chips else picked[:SUGGEST_TABLES]
 
 
 async def heuristic_questions(
@@ -364,7 +406,7 @@ async def heuristic_questions(
     for ref, source, table in picked:
         by_source.setdefault(id(source), (ref, source, []))[2].append(table)
     described = await asyncio.gather(*(
-        _off_loop("the columns", ref, _source_columns, source, tables)
+        _off_loop("the columns", ref, ("columns", id(source), tuple(tables)), _source_columns, source, tables)
         for ref, source, tables in by_source.values()
     ))
     columns = {
@@ -397,7 +439,7 @@ def attach_home(app: t.Any, add_data: t.Any = None) -> None:
     if app.data_chips is None:
         updates["data_chips"] = lambda identity: data_chips(context, identity)
     if app.suggest_questions is None:
-        async def suggest_questions(chips):
+        async def suggest_questions(chips: Sequence[t.Any]) -> list[str]:
             return await heuristic_questions(chips, context, session_identity(context))
 
         updates["suggest_questions"] = suggest_questions
