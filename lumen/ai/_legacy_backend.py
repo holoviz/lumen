@@ -8,26 +8,31 @@ import logging
 import weakref
 
 from contextlib import (
-    AbstractContextManager, ExitStack, contextmanager, nullcontext,
+    AbstractContextManager, ExitStack, contextmanager, nullcontext, suppress,
 )
 from typing import TYPE_CHECKING, Any
 
 from panel_material_ui.chat import ChatMessage
+from pydantic import TypeAdapter, ValidationError, create_model
 
 from ..sources import Source
-from ..util import log
+from ..util import as_pandas, log
 from ..views import View
+from .agents import VegaLiteAgent
 from .config import QueryError, RetriesExceededError
 from .coordinator import Plan, Planner
 from .editors import LumenEditor
 from .llm import Llm, quiet_retries
 from .models import _fingerprint
-from .report import TaskGroup
+from .report import ActorTask, TaskGroup
+from .sharing import mask_frame, sharing
 from .testing import MissingRecording
 from .usage import UsageCollector
 from .utils import errors_in_result, format_error
 
 if TYPE_CHECKING:
+    import pandas as pd
+
     from ..pipeline import Pipeline
     from ..sources.data import DataT
     from .answer import Answer
@@ -87,16 +92,14 @@ class LegacyBackend:
             return answer, context
         return await _execute(planner, plan, question, context, data, agents, usage, backend=self)
 
-    # refine and explore delegate to Answer until later steps move their code
-    # here; until then Answer must not call them, or they recurse.
     async def refine(self, answer: Answer, instruction: str) -> Answer:
-        return await answer._arefine(instruction)
+        return await _refine(answer, instruction)
 
     async def typed(self, answer: Answer, returns: Any) -> None:
-        from .answer import _typed
-
         await _typed(answer, returns, self.planner.llm)
 
+    # explore delegates to Answer until a later step moves its code here;
+    # until then Answer must not call it, or it recurses.
     def explore(self, answer: Answer, **params) -> Any:
         return answer.explore(**params)
 
@@ -255,3 +258,94 @@ def _build_answer(
         value=value,
         view=view,
     )
+
+
+async def _refine(answer: Answer, instruction: str) -> Answer:
+    """A new Answer with the chart revised by the Vega-Lite agent, and no query run."""
+    from .answer import Answer
+
+    actor = next((
+        task.actor for task in answer.plan or []
+        if isinstance(task, ActorTask) and isinstance(task.actor, VegaLiteAgent)
+    ), None)
+    if answer.status == "error":
+        raise ValueError("This answer failed, so it has no chart to refine. Use answer.retry() to ask again.")
+    if answer.spec is None or answer._editor is None or actor is None:
+        raise ValueError("refine changes a Vega-Lite chart, and this answer has none.")
+    # A copy, so this answer and its card keep the chart they show
+    editor = type(answer._editor)(component=answer.view)
+    messages = [{"role": "user", "content": answer.question}]
+    # The Planner only sets the agent's LLM while a plan runs
+    llm = actor.llm or answer._llm
+    with actor.param.update(llm=llm), llm.capture_usage() as usage:
+        editor.spec = await actor.revise(instruction, messages, answer._context, view=editor)
+    refined = Answer(
+        agents=answer._agents, backend=answer._backend, context=answer._context, data=answer._data, editor=editor,
+        llm=answer._llm, pipeline=answer.pipeline, plan=answer.plan, question=answer.question,
+        source=answer.source, spec=editor.component.spec, sql=answer.sql, status=answer.status,
+        usage=usage, value=answer.value, view=editor.component, visible_slugs=answer._visible_slugs,
+    )
+    refined._conversation, refined._history = answer._conversation, answer._history
+    views = answer.plan.views if answer._views is None else answer._views
+    refined._views = [editor if view is answer._editor else view for view in views]
+    if answer._editor not in views:
+        refined._views.append(editor)
+    return refined
+
+
+def _shapes(df: pd.DataFrame | None) -> list:
+    """
+    The result in each shape a type could take it in: the cell of a
+    one-cell result, the values of a one-column one, the row of a one-row
+    one, and the rows as records. Only the shapes the result has.
+    """
+    if df is None or df.empty:
+        return []
+    # object dtype hands back Python numbers rather than numpy ones
+    records = df.astype(object).where(df.notna(), None).to_dict("records")
+    shapes: list = []
+    if len(df.columns) == 1:
+        column = [row[df.columns[0]] for row in records]
+        shapes += [column[0]] if len(column) == 1 else []
+        shapes.append(column)
+    if len(records) == 1:
+        shapes.append(records[0])
+    shapes.append(records)
+    return shapes
+
+
+async def _typed(answer: Answer, returns: Any, llm: Llm) -> None:
+    """
+    Fill answer.result with the answer as the type asked for. A result
+    already in a shape the type takes is validated as it is, with no LLM
+    call; otherwise one structured call reads the type from the written
+    answer. An answer that cannot be read as the type becomes an error.
+    """
+    answer._returns = returns
+    if answer.status != "success":
+        return
+    adapter = TypeAdapter(returns)
+    df = None if answer.pipeline is None else as_pandas(answer.pipeline.data)
+    for shape in _shapes(df):
+        with suppress(ValidationError):
+            answer.result = adapter.validate_python(shape)
+            return
+    name = returns.__name__ if isinstance(returns, type) else str(returns)
+    content = f"Question: {answer.question}\n\nAnswer: {answer.value}"
+    if df is not None and sharing.share == "sample":
+        # Same text on every platform, so a recorded prompt replays everywhere
+        csv = mask_frame(df.head(20)).to_csv(index=False, lineterminator="\n")
+        content += f"\n\nThe data the answer was written from:\n{csv}"
+    try:
+        with llm.capture_usage() as usage:
+            out = await llm.invoke(
+                [{"role": "user", "content": content}],
+                system=f"Give the answer as {name}, using only the answer and data given.",
+                response_model=create_model("Result", result=(returns, ...)),
+            )
+    except Exception as e:
+        answer.param.update(status="error", error=f"The answer could not be read as {name}: {format_error(e)}")
+        return
+    for record in usage.records:
+        answer.usage.add(record)
+    answer.result = out.result
