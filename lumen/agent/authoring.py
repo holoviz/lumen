@@ -217,6 +217,7 @@ async def _add_follower(ops, upstreams: list[str], src: Any, name: str, sql: str
             ops.remove_node(name)
             raise ModelRetry(str(exc)) from exc
     try:
+        await _graph.settled(ops, name)
         frame = _graph.output(ops, name, "data")
         notes = "".join([await _capped_note(ops, src, upstream) for upstream in upstreams])
     except OperationError as exc:
@@ -296,6 +297,7 @@ async def add_sql(ctx: RunContext[FlowDashDeps], source: str | list[str], name: 
         with primed_result(src, statement, frame):
             _place(ops, SQL_ID, name, {"sql": sql, "table": name}, port, f"{name}.source")
         try:
+            await _graph.settled(ops, name)
             frame = _graph.output(ops, name, "data")
         except OperationError as exc:
             ops.remove_node(name)
@@ -351,6 +353,7 @@ async def _change_sql(ctx: RunContext[FlowDashDeps], source: str | list[str], na
             _rewire(ops, ports, f"{name}.source")
             ops.set_config(name, {"sql": sql})
             target = _graph.edited(ops, name, existing)
+        await _graph.settled(ops, target)
         frame = _graph.output(ops, target, "data")
     except (OperationError, ValueError) as exc:
         if target in _graph.nodes(ops):
@@ -476,6 +479,7 @@ async def add_metric(
         else:
             ops.add_node(METRIC_ID, config, name=name)
         ops.set_inputs(target, {"parameters": parameters or None})
+        await _graph.settled(ops, target)
         frame = _graph.output(ops, target, "data")
     except PermissionError as exc:
         raise PermissionError(f"{exc} Place a metric node of your own under another name instead.") from exc
@@ -568,6 +572,7 @@ async def add_analysis(
             target = _graph.edited(ops, name, existing)
         else:
             _place(ops, ANALYSIS_ID, name, config, f"{data}.{port}", f"{name}.pipeline")
+        await _graph.settled(ops, target)
         view = _graph.output(ops, target, "view")
         frame = _graph.output(ops, target, "data")
     except PermissionError as exc:

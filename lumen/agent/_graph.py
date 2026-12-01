@@ -131,6 +131,16 @@ def output(ops: DashboardOps, name: str, port: str) -> Any:
         raise OperationError(str(exc)) from exc
 
 
+async def settled(ops: DashboardOps, name: str) -> None:
+    """
+    Wait until node ``name``, what feeds it and what it feeds have
+    finished computing, so an edit's outputs are read once they are
+    current. A node still computing at the timeout makes ``output`` raise
+    ``OperationError`` saying it is pending.
+    """
+    await ops.settled(names=[name], downstream=True)
+
+
 def provenance(ops: DashboardOps, name: str) -> Any:
     """
     The provenance a node's numbers have, its own or the nearest upstream
