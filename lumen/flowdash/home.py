@@ -11,11 +11,14 @@ read it (``FlowDashDeps.scope``) through ``scope_of``.
 """
 from __future__ import annotations
 
+import asyncio
 import logging
 import re
+import threading
 import typing as t
 
 from collections.abc import Mapping, Sequence
+from concurrent.futures import Future, ThreadPoolExecutor
 
 from .access import authorized_sources, authorized_tables, session_identity
 from .catalog import hidden_tables
@@ -37,6 +40,16 @@ SAMPLE_ROWS = 100
 FEW_ROWS = 50
 #: A text column with at most this many values in the sample counts as a category.
 CATEGORY_VALUES = 30
+#: The seconds a source gets to list its tables, and again to sample them, before its suggestions are dropped.
+SOURCE_TIMEOUT = 10
+
+# Sources are read on a pool of their own, so reads of a source that hangs
+# cannot fill the loop's default executor that the rest of the server uses.
+_EXECUTOR = ThreadPoolExecutor(max_workers=4, thread_name_prefix="lumen-suggest")
+# The reads still running, by what they read, so a later call waits on the
+# same read rather than starting another one beside it.
+_IN_FLIGHT: dict[tuple[t.Any, ...], Future] = {}
+_IN_FLIGHT_LOCK = threading.Lock()
 
 # A source keeps what ``suggest_questions`` learned of its tables' columns on this attribute,
 # as the agent keeps its metaset, so the cache goes with the source.
@@ -241,31 +254,15 @@ def forget_columns(source: Source) -> None:
     vars(source).pop(_COLUMNS, None)
 
 
-def describes_cheaply(source: Source) -> bool:
-    """
-    Whether reading a sample of ``source``'s tables is quick enough to do on
-    the server's event loop: a DuckDB, file or in-memory source, or a result
-    of one, but not a remote warehouse.
-    """
-    from ..sources.base import FileSource, InMemorySource
-    from ..sources.duckdb import DuckDBSource
-    from .results import is_derived, root_of
-
-    root = root_of(source) if is_derived(source) else source
-    return isinstance(root, (DuckDBSource, FileSource, InMemorySource))
-
-
-def table_columns(source: Source, table: str) -> dict[str, t.Any] | None:
+def table_columns(source: Source, table: str) -> dict[str, t.Any]:
     """
     What the suggestions need of ``table``: its time, measure and category
     columns and its row count, from a sample of its rows, remembered on the
-    source. None when the source cannot describe it cheaply and has not yet.
+    source. Blocks while it reads the sample, so call it off the event loop.
     """
     cache = vars(source).setdefault(_COLUMNS, {})
     if table in cache:
         return cache[table]
-    if not describes_cheaply(source):
-        return None
     schema = dict(source.get_schema(table, limit=SAMPLE_ROWS))
     rows = schema.pop("__len__", None)
     found = {
@@ -296,35 +293,102 @@ def table_questions(table: str, columns: Mapping[str, t.Any], named: bool = Fals
     return questions
 
 
-def _picked_tables(
+def _source_tables(
+    source: Source, tables: Sequence[str | None], context: Mapping[str, t.Any], identity: t.Any
+) -> list[str]:
+    """
+    The tables named by a source's chips, a None standing for all the
+    session may give the assistant. A whole-source chip whose tables cannot
+    be listed is left out, keeping the tables picked by name.
+    """
+    found: list[str] = []
+    for table in tables:
+        if table:
+            names = [table]
+        else:
+            try:
+                names = chip_tables(source, context, identity)
+            except Exception as exc:
+                logger.warning("Could not list the tables of %r for suggested questions: %s", source.name, exc)
+                continue
+        found.extend(name for name in names if name not in found)
+    return found
+
+
+def _source_columns(source: Source, tables: Sequence[str]) -> dict[str, t.Any]:
+    """The columns of each of ``tables`` of ``source``, leaving out those it cannot read."""
+    found = {}
+    for table in tables:
+        try:
+            found[table] = table_columns(source, table)
+        except Exception as exc:
+            logger.warning("Could not read the columns of %r for suggested questions: %s", table, exc)
+    return found
+
+
+def _forget(key: tuple[t.Any, ...], future: Future) -> None:
+    with _IN_FLIGHT_LOCK:
+        if _IN_FLIGHT.get(key) is future:
+            del _IN_FLIGHT[key]
+
+
+async def _off_loop(
+    what: str, ref: str, key: tuple[t.Any, ...], func: t.Callable[..., t.Any], *args: t.Any
+) -> t.Any:
+    """
+    ``func(*args)`` run on the suggestions' own pool, or None when it fails
+    or takes longer than ``SOURCE_TIMEOUT``, so one source cannot hold up
+    the others. A read that times out keeps going, and a later call with the
+    same ``key`` waits on it instead of starting another, so a source that
+    hangs ties up at most one thread per read.
+    """
+    with _IN_FLIGHT_LOCK:
+        future = _IN_FLIGHT.get(key)
+        started = future is None
+        if started:
+            future = _IN_FLIGHT[key] = _EXECUTOR.submit(func, *args)
+    if started:
+        # Outside the lock: a read that has already finished runs the callback at once.
+        future.add_done_callback(lambda done: _forget(key, done))
+    try:
+        return await asyncio.wait_for(asyncio.shield(asyncio.wrap_future(future)), SOURCE_TIMEOUT)
+    except TimeoutError:
+        logger.warning("Gave up on %s of %r for suggested questions after %ss", what, ref, SOURCE_TIMEOUT)
+    except Exception as exc:
+        logger.warning("Could not read %s of %r for suggested questions: %s", what, ref, exc)
+    return None
+
+
+async def _picked_tables(
     chips: Sequence[t.Any], context: Mapping[str, t.Any], identity: t.Any = None
-) -> list[tuple[Source, str]]:
+) -> list[tuple[str, Source, str]]:
     from .nodes import lookup_source
 
-    picked: list[tuple[Source, str]] = []
+    # Chips grouped by source, in the order picked; a None table stands for the whole source.
+    wanted: dict[int, tuple[str, Source, list[str | None]]] = {}
     if chips:
         for chip in chips:
             ref, table = parse_chip_id(_chip_value(chip, "id") or "")
-            source = lookup_source(ref, context)
-            if source is None:
-                continue
-            try:
-                tables = [table] if table else chip_tables(source, context, identity)
-            except Exception as exc:
-                logger.warning("Could not list the tables of %r for suggested questions: %s", ref, exc)
-                continue
-            picked.extend((source, name) for name in tables)
-        return picked
-    for value in data_chips(context, identity):
-        ref, table = parse_chip_id(value["id"])
-        if (source := lookup_source(ref, context)) is not None and table:
-            picked.append((source, table))
-        if len(picked) == SUGGEST_TABLES:
-            break
-    return picked
+            if (source := lookup_source(ref, context)) is not None:
+                wanted.setdefault(id(source), (ref, source, []))[2].append(table)
+    else:
+        for ref, source in authorized_sources(context, identity=identity).items():
+            wanted.setdefault(id(source), (ref, source, [None]))
+    # Listing depends on who asks, so only a session's own calls share a listing.
+    listed = await asyncio.gather(*(
+        _off_loop(
+            "the tables", ref, ("tables", id(context), id(source), tuple(tables)),
+            _source_tables, source, tables, context, identity,
+        )
+        for ref, source, tables in wanted.values()
+    ))
+    return [
+        (ref, source, table) for (ref, source, _), tables in zip(wanted.values(), listed, strict=True)
+        for table in tables or []
+    ]
 
 
-def heuristic_questions(
+async def heuristic_questions(
     chips: Sequence[t.Any], context: Mapping[str, t.Any], identity: t.Any = None
 ) -> list[str]:
     """
@@ -332,16 +396,29 @@ def heuristic_questions(
     accessible tables when none is picked, from their columns alone: a time
     column and a measure give "X over time", a category and a measure
     "X by Y", and a small table "Show <table>". No model is asked.
+
+    Sources are read on threads, side by side, so a slow or failing source
+    only loses its own tables' questions.
     """
-    picked = _picked_tables(chips, context, identity)[:SUGGEST_TABLES]
+    identity = identity if identity is not None else session_identity(context)
+    picked = (await _picked_tables(chips, context, identity))[:SUGGEST_TABLES]
+    by_source: dict[int, tuple[str, Source, list[str]]] = {}
+    for ref, source, table in picked:
+        by_source.setdefault(id(source), (ref, source, []))[2].append(table)
+    described = await asyncio.gather(*(
+        _off_loop("the columns", ref, ("columns", id(source), tuple(tables)), _source_columns, source, tables)
+        for ref, source, tables in by_source.values()
+    ))
+    columns = {
+        (key, table): found
+        for key, read in zip(by_source, described, strict=True)
+        for table, found in (read or {}).items()
+    }
     named = len(picked) > 1
-    per_table = []
-    for source, table in picked:
-        try:
-            if (columns := table_columns(source, table)) is not None:
-                per_table.append(table_questions(table, columns, named))
-        except Exception as exc:
-            logger.warning("Could not read the columns of %r for suggested questions: %s", table, exc)
+    per_table = [
+        table_questions(table, columns[id(source), table], named)
+        for _, source, table in picked if (id(source), table) in columns
+    ]
     # One question from each table before a second from any, so each picked table is asked about.
     questions: list[str] = []
     for rank in range(max((len(q) for q in per_table), default=0)):
@@ -362,11 +439,10 @@ def attach_home(app: t.Any, add_data: t.Any = None) -> None:
     if app.data_chips is None:
         updates["data_chips"] = lambda identity: data_chips(context, identity)
     if app.suggest_questions is None:
-        # Synchronous: panel-flowdash 0.1.0rc15's Ask home does not show what an async hook returns once
-        # the page is up (panel-extensions/panel-flowdash#355), so it runs on the event loop and only
-        # describes tables of local sources; see ``table_columns``. Once async hooks work, describe any
-        # table off the loop. The columns read are remembered on the source, so only a table's first call queries.
-        updates["suggest_questions"] = lambda chips: heuristic_questions(chips, context, session_identity(context))
+        async def suggest_questions(chips: Sequence[t.Any]) -> list[str]:
+            return await heuristic_questions(chips, context, session_identity(context))
+
+        updates["suggest_questions"] = suggest_questions
     if add_data is not None and app.add_data is None:
         updates["add_data"] = add_data
     app.param.update(updates)
