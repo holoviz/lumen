@@ -39,13 +39,20 @@ CAPACITY_BY_REGION = (
 )
 TEXAS_SHARE = "SELECT SUM(CASE WHEN t_state = 'TX' THEN t_cap ELSE 0 END) / SUM(t_cap) FROM turbines"
 LARGEST_PROJECTS = "SELECT p_name, MAX(p_cap) FROM turbines GROUP BY 1 ORDER BY 2 DESC LIMIT 10"
-CALIFORNIA = "SELECT COUNT(*) FROM quakes WHERE place LIKE '%, CA' OR place ILIKE '%california%'"
+# "Earthquakes" counts every event, or only those of type earthquake, leaving out quarry blasts and explosions.
+CALIFORNIA = (
+    "SELECT COUNT(*) FROM quakes WHERE place LIKE '%, CA' OR place ILIKE '%california%'",
+    "SELECT COUNT(*) FROM quakes WHERE type = 'earthquake' AND (place LIKE '%, CA' OR place ILIKE '%california%')",
+)
 CALIFORNIA_STRONGEST = (
     "SELECT place, mag FROM quakes WHERE place LIKE '%, CA' OR place ILIKE '%california%' ORDER BY mag DESC LIMIT 1"
 )
 TOP_STATE = "SELECT t_state FROM turbines GROUP BY 1 ORDER BY SUM(t_cap) DESC LIMIT 1"
 STATE_NAMES = {code: name for code, name, _ in STATE_ROWS}
-LAST_MONTH = "SELECT COUNT(*) FROM quakes WHERE time >= TIMESTAMP '2025-12-01' AND time < TIMESTAMP '2026-01-01'"
+LAST_MONTH = (
+    "SELECT COUNT(*) FROM quakes WHERE time >= TIMESTAMP '2025-12-01' AND time < TIMESTAMP '2026-01-01'",
+    "SELECT COUNT(*) FROM quakes WHERE type = 'earthquake' AND time >= TIMESTAMP '2025-12-01' AND time < TIMESTAMP '2026-01-01'",
+)
 PENGUINS = "SELECT COUNT(*) FROM penguins"
 BODY_MASS = "SELECT AVG(body_mass_g) FROM penguins"
 FLIPPER = "SELECT AVG(flipper_length_mm) FROM penguins"
@@ -371,14 +378,16 @@ EXPECTED_FAILURES: dict[str, dict[str, str]] = {
     # The model placed one call per request and used up the 12-request budget before any chart; it
     # passed in the three other recordings and in three reruns.
     "wind_build": {"1/chart_visible": "W6", "1/numbers": "W6", "1/max_bars": "W6", "1/chart_titles": "W6"},
-    # The model adds a dropdown for the table rather than wiring the chart's selection to it.
+    # Recorded before add_filter_control took a chart: the model, with no tool to wire a chart's
+    # selection, added a dropdown for the table instead.
     "click_to_filter": {"1/selection": "W1"},
     # A Lumen table view has no title option, so the model finds no way to rename the table.
     "rename_table": {"1/node_title": "W1", "1/in_place": "W1"},
-    # The places in California end in ", CA" as well, which the model's filter misses.
+    # The places in California end in ", CA" as well, which the model's filter missed; recorded before
+    # the filter note told it to widen the filter to them.
     "california_quakes": {"1/value": "W4", "1/strongest": "W4"},
-    # The model reads "last month" as the month before the data's latest month, November 2025,
-    # where the check counts its latest month, December.
+    # The model read "last month" as the month before the data's latest month, November 2025, where
+    # the check counts its latest month, December; recorded before the date note named that month.
     "last_month": {"1/value": "W4"},
     # The model answers the why question by placing a corrected query rather than in its reply.
     "why_question": {"1/no_new_nodes": "W6"},

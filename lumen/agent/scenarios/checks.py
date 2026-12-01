@@ -397,21 +397,25 @@ def _scalar(state: TurnState, sql: str) -> float:
     return float(frame.iloc[0, 0])
 
 
-def shows_value(sql: str, *, where: str = "turn", scales: Sequence[float] = UNIT_SCALES,
+def shows_value(sql: str | Sequence[str], *, where: str = "turn", scales: Sequence[float] = UNIT_SCALES,
                 workstream: str = "W4", id: str = "value") -> Check:
     """
     The reference scalar of ``sql`` is in a small result (at most
     ``MAX_ANSWER_ROWS`` rows) of a data node the turn added or changed
-    (``where="turn"``), shows (``"shown"``) or anywhere (``"any"``).
+    (``where="turn"``), shows (``"shown"``) or anywhere (``"any"``). A
+    tuple of queries gives the readings of an ambiguous request, any of
+    which counts, as in ``kpi_values``.
     """
+    readings = (sql,) if isinstance(sql, str) else tuple(sql)
+
     def test(state):
-        value = _scalar(state, sql)
+        values = [_scalar(state, reading) for reading in readings]
         names = _candidates(state, where)
-        if any(holds_value(state.data(n), value, scales) for n in names):
+        if any(holds_value(state.data(n), value, scales) for n in names for value in values):
             return None
         seen = {n: _preview(state.data(n)) for n in names[:4]}
-        return f"{value:,.6g} not in {where} nodes {seen}"
-    return Check(id, f"shows {sql}", test, workstream)
+        return f"{' or '.join(f'{value:,.6g}' for value in values)} not in {where} nodes {seen}"
+    return Check(id, f"shows {' or '.join(readings)}", test, workstream)
 
 
 def shows_row(sql: str, *, where: str = "shown", workstream: str = "W4", id: str = "row") -> Check:

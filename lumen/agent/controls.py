@@ -428,13 +428,14 @@ def _place_before(ops, name: str, views: list[str]) -> None:
 def add_filter_control(
     ctx: RunContext[FlowDashDeps], data: str, column: str, name: str,
     control: Literal["select", "multiselect", "range", "date_range"] = "select", views: list[str] | None = None,
-    label: str = "", value: str | int | float | None = None,
+    label: str = "", value: str | int | float | None = None, chart: str | None = None,
 ) -> str:
     """Add a local filter: a control shown with the views it filters, linked to them through a filter node.
 
     Where add_filter, the global filter bar, is offered, use this only when the user asks for a
     filter on particular charts or tables. The listed views then read the filtered rows; others
-    are unchanged.
+    are unchanged. With chart, a click on that chart's marks (or a brush, for a range) picks the
+    value instead of a control, e.g. "when I click a bar, filter the table".
 
     Args:
         data: Name of the SQL, metric, table or filter node the views read (a node name, not a source table).
@@ -445,6 +446,8 @@ def add_filter_control(
         views: Charts, tables and KPIs reading data to filter; all views reading it when left out.
         label: The control's label; defaults to the column in words.
         value: Only when the user asks for one, the value a select starts on, filtering from the start.
+        chart: A chart reading data that shows column, whose click ("select" or "multiselect") or brush
+            ("range" or "date_range") picks the value instead of a control; it keeps showing all rows.
     """
     ops = ctx.deps.ops
     port = _upstream_port(ctx.deps, data)
@@ -452,9 +455,14 @@ def add_filter_control(
     if column not in filterable_columns(pipeline):
         raise ModelRetry(f"{data!r} has no column {column!r}; its columns are {', '.join(filterable_columns(pipeline))}.")
     source = f"{data}.{port}"
+    if chart is not None and value is not None:
+        raise ModelRetry("value sets where a control starts; a chart's selection starts with nothing selected.")
     targets = list(dict.fromkeys(views)) if views else [
-        n for n in _graph.reading(ops, source) if _graph.component_of(ops, n) != FILTER_ID
+        n for n in _graph.reading(ops, source) if _graph.component_of(ops, n) != FILTER_ID and n != chart
     ]
+    if chart is not None and chart in targets:
+        raise ModelRetry(f"{chart!r} picks the value, so it keeps reading the unfiltered rows; list only the views "
+                         "it filters.")
     if not targets:
         raise ModelRetry(f"No view reads {data!r}; place the views first, or name them in views.")
     graph_edges = yaml.safe_load(ops.get_dashboard()).get("edges") or []
@@ -483,6 +491,8 @@ def add_filter_control(
     edges = _filter_edges(graph_edges, paths)
     feeds = list(dict.fromkeys(old for old, _ in edges.values()))
     filters = {feed: f"{name}_filter" if i == 0 else f"{name}_filter_{i + 1}" for i, feed in enumerate(feeds)}
+    if chart is not None:
+        return _link_chart(ops, chart, data, column, name, control, graph_edges, edges, filters)
     _free(ops, name, *filters.values())
     types = _column_types(pipeline, None)
     kind = types.get(column)
@@ -572,6 +582,82 @@ def add_filter_control(
         f"Placed {kind_text} {name!r} ({summary}) and {nodes} on {data!r}.{column}, "
         f"fed by {name!r}. Reading {reading} now: {wired}.{rest}"
     )
+
+
+def _selection_spec(spec: dict[str, Any], chart: str, column: str, name: str, brush: bool) -> dict[str, Any]:
+    """``spec`` with a selection param ``name`` on ``column``: a point selection, or a brush along its channel."""
+    if "layer" in spec:
+        raise ModelRetry(f"{chart!r} is a layered chart; give the layer showing {column!r} a selection param with "
+                         "update_chart, then connect the chart's selection to a filter.")
+    encoding = spec.get("encoding") or {}
+    channels = [ch for ch, enc in encoding.items() if isinstance(enc, dict) and enc.get("field") == column]
+    if not channels:
+        fields = sorted({enc["field"] for enc in encoding.values() if isinstance(enc, dict) and "field" in enc})
+        raise ModelRetry(f"{chart!r} does not show {column!r}, so a click on it cannot pick a value of it; "
+                         f"its fields are {', '.join(fields) or 'none'}.")
+    if any(param.get("name") == name for param in spec.get("params") or []):
+        raise ModelRetry(f"{chart!r} already has a param {name!r}; pick another name.")
+    if brush:
+        axes = [ch for ch in channels if ch in ("x", "y")]
+        if not axes:
+            raise ModelRetry(f"{chart!r} shows {column!r} on {channels[0]}, not on an axis to brush; "
+                             "use control='select' to filter by a click.")
+        select: dict[str, Any] = {"type": "interval", "encodings": axes[:1]}
+    else:
+        select = {"type": "point", "fields": [column]}
+    linked = {**spec, "params": [*(spec.get("params") or []), {"name": name, "select": select}]}
+    if "opacity" not in encoding:
+        linked["encoding"] = {**encoding, "opacity": {"condition": {"param": name, "value": 1}, "value": 0.3}}
+    return linked
+
+
+def _link_chart(ops, chart: str, data: str, column: str, name: str, control: str,
+                graph_edges: list[dict[str, Any]], edges: dict[str, tuple[str, str]], filters: dict[str, str]) -> str:
+    """
+    Let a click or brush on ``chart`` filter the views ``edges`` rewire,
+    through the filter nodes ``filters``. The chart may read other rows than
+    the views, e.g. a total per state over the projects a table lists, as
+    long as it shows ``column``.
+    """
+    if chart not in _graph.nodes(ops):
+        raise ModelRetry(f"No node {chart!r}.")
+    if "selection" not in _outputs(ops, chart):
+        raise ModelRetry(f"{chart!r} is a {_graph.component_of(ops, chart)} node; only a chart's click can pick a value.")
+    rewired = {_node(target) for _, target in edges.values()}
+    if any(chart == node or chart in _reach(graph_edges, node, set()) for node in rewired):
+        raise ModelRetry(f"{chart!r} would read the rows its own selection filters; list only views it does not "
+                         "feed, so it keeps showing every row.")
+    _free(ops, *filters.values())
+    before = _graph.config_of(ops, chart).get("spec") or {}
+    brush = control in ("range", "date_range")
+    spec = _selection_spec(before, chart, column, name, brush)
+    placed = _Placed(ops)
+    try:
+        ops.set_config(chart, {"spec": spec})
+        placed.undo.append(lambda: ops.set_config(chart, {"spec": before}))
+        for feed, filter_name in filters.items():
+            placed.node(FILTER_ID, {"field": column}, filter_name)
+            placed.connect(feed, f"{filter_name}.pipeline")
+            placed.connect(f"{chart}.selection", f"{filter_name}.selection")
+        for old, target in edges.values():
+            placed.rewire(old, target, f"{filters[old]}.filtered")
+        for filter_name in filters.values():
+            _graph.output(ops, filter_name, "filtered")
+    except (OperationError, ValueError) as exc:
+        placed.rollback()
+        raise ModelRetry(str(exc)) from exc
+    except BaseException:
+        placed.rollback()
+        raise
+    wired = ", ".join(
+        repr(view) if _node(target) == view else f"{view!r} (through {_node(target)!r})"
+        for view, (_, target) in edges.items()
+    )
+    names = ", ".join(map(repr, filters.values()))
+    how = "brushing along its axis" if brush else "clicking its marks"
+    return (f"Gave {chart!r} the selection {name!r} on {column!r}, picked by {how}, and connected it to filter node "
+            f"{names} on {data!r}. Reading {names} now: {wired}. {chart!r} keeps showing every row, with the "
+            "selection highlighted; nothing is filtered until the user selects.")
 
 
 def controls_toolset() -> FunctionToolset[FlowDashDeps]:

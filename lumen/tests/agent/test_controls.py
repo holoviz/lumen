@@ -542,6 +542,47 @@ def test_add_filter_control_filters_only_the_listed_views(ctx, session):
     assert len(_graph.output(session.ops, "rows", "data")) == 5
 
 
+def test_a_click_on_a_chart_of_other_rows_filters_the_listed_table(ctx, session):
+    from panel_flowdash.selection import Predicate, Selection
+
+    session.add_sql("totals", "SELECT t_state, SUM(t_cap) AS capacity FROM turbines GROUP BY t_state")
+    session.add_sql("rows", "SELECT * FROM turbines")
+    add_chart(ctx, "totals", "by_state", {"mark": "bar", "encoding": {
+        "x": {"field": "t_state", "type": "nominal"}, "y": {"field": "capacity", "type": "quantitative"}}})
+    add_table(ctx, "rows", "all_rows")
+    result = add_filter_control(ctx, "rows", "t_state", "state_click", chart="by_state", views=["all_rows"])
+
+    assert result.startswith("Gave 'by_state' the selection 'state_click' on 't_state', picked by clicking its marks")
+    assert "Reading 'state_click_filter' now: 'all_rows'." in result
+    assert {("by_state.selection", "state_click_filter.selection"), ("rows.pipeline", "state_click_filter.pipeline"),
+            ("state_click_filter.filtered", "all_rows.pipeline"), ("totals.pipeline", "by_state.pipeline")} <= edges(session)
+    assert "state_click" not in _graph.nodes(session.ops)
+    spec = _graph.config_of(session.ops, "by_state")["spec"]
+    assert spec["params"] == [{"name": "state_click", "select": {"type": "point", "fields": ["t_state"]}}]
+    assert spec["encoding"]["opacity"] == {"condition": {"param": "state_click", "value": 1}, "value": 0.3}
+
+    assert len(_graph.output(session.ops, "state_click_filter", "filtered").data) == 5
+    instance(session.ops, "state_click_filter").selection = Selection([Predicate("t_state", "in", ["TX"])])
+    assert set(_graph.output(session.ops, "state_click_filter", "filtered").data["t_state"]) == {"TX"}
+
+
+def test_a_chart_link_refuses_a_chart_without_the_column_or_fed_by_its_own_filter(ctx, session):
+    session.add_sql("rows", "SELECT * FROM turbines")
+    add_chart(ctx, "rows", "by_state", BAR)
+    add_table(ctx, "rows", "all_rows")
+    with pytest.raises(ModelRetry, match="does not show 'p_year'"):
+        add_filter_control(ctx, "rows", "p_year", "pick", chart="by_state", views=["all_rows"])
+    with pytest.raises(ModelRetry, match="keeps reading the unfiltered rows"):
+        add_filter_control(ctx, "rows", "t_state", "pick", chart="by_state", views=["by_state", "all_rows"])
+    with pytest.raises(ModelRetry, match="not on an axis to brush"):
+        add_chart(ctx, "rows", "pie", {"mark": "arc", "encoding": {
+            "theta": {"aggregate": "sum", "field": "t_cap", "type": "quantitative"},
+            "color": {"field": "t_state", "type": "nominal"}}})
+        add_filter_control(ctx, "rows", "t_state", "pick", control="range", chart="pie", views=["all_rows"])
+    assert "params" not in _graph.config_of(session.ops, "by_state")["spec"]
+    assert ("rows.pipeline", "all_rows.pipeline") in edges(session)
+
+
 def test_add_filter_control_select_range_and_date_range(ctx, session):
     session.add_sql("rows", "SELECT * FROM turbines")
     add_table(ctx, "rows", "table_a")

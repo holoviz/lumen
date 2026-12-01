@@ -30,7 +30,10 @@ TOOL_LABELS: dict[str, str | Callable[[dict], str]] = {
     "add_text": lambda a: f"Write {_node(a)}",
     "update_chart": lambda a: f"Change the chart {_node(a)}",
     "add_kpi": lambda a: f"Add the KPI {_quoted(a.get('label'), _node(a))}",
-    "add_filter_control": lambda a: f"Add a filter on {_quoted(a.get('label') or a.get('column'), 'a column')}",
+    "add_filter_control": lambda a: (
+        f"Filter by clicking {a['chart']}" if a.get("chart")
+        else f"Add a filter on {_quoted(a.get('label') or a.get('column'), 'a column')}"
+    ),
 }
 
 

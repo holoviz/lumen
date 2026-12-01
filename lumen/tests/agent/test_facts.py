@@ -116,12 +116,14 @@ async def test_dates_read_relative_periods_from_the_latest_date_when_the_data_en
     span = "dates: time 2024-01-01 01:13:00 to 2025-12-31 22:15:00."
     assert dates_note(stats, TODAY) == (
         f"{span} The data ends before today: unless the user asked about calendar dates, read last month, "
-        "this year and the like from its latest date, not from today, and say which dates you used."
+        "this year and the like from its latest date, not from today: last month and this month mean its latest "
+        "month, December 2025, and this year 2025. Say which dates you used."
     )
     assert dates_note(stats, date(2025, 12, 31)) == span
     turbines = fixture_source("turbines")
     years = await stats_of(turbines, "turbines")
     assert dates_note(years, TODAY).startswith("dates: p_year 1999 to 2022. The data ends before today")
+    assert "this year and last year mean its latest year, 2022. Say which dates" in dates_note(years, TODAY)
     assert dates_note(years, date(2022, 6, 1)) == "dates: p_year 1999 to 2022."
 
 
@@ -209,6 +211,8 @@ async def test_a_pattern_says_which_rows_it_misses_that_hold_an_abbreviation_of_
     text = await run_sql(ctx, "SELECT COUNT(*) AS quakes FROM quakes WHERE place LIKE '%California%'")
     assert ("Note: place LIKE '%California%' matches 21 rows of quakes, not the 221 rows with 'CA' as a word, "
             "e.g. ") in text
+    assert text.rstrip().endswith("unless the user asked for that exact text, widen the filter to match them too, "
+                                  "e.g. with OR, and place the query again.")
     text = await run_sql(ctx, "SELECT COUNT(*) AS quakes FROM quakes WHERE place LIKE '%, CA' OR place ILIKE '%california%'")
     assert "Note:" not in text
 
@@ -220,7 +224,8 @@ async def test_a_query_reading_today_learns_where_the_data_ends(context, today):
     assert "Note: The result's only numbers are zero or NULL (quakes = 0)" in text
     assert ("Note: The query reads today's date, but quakes.time ends at 2025-12-31 22:15:00, before today. Unless "
             "the user asked about calendar dates, read last month, this year and the like from that latest date, not "
-            "from today, and say which dates you used.") in text
+            "from today: last month and this month mean its latest month, December 2025, and this year 2025. Say "
+            "which dates you used.") in text
     text = await run_sql(ctx, "SELECT COUNT(*) AS quakes FROM quakes WHERE \"time\" >= '2026-10-01'")
     assert "Note: The data it filters on: quakes.time runs from 2024-01-01 01:13:00 to 2025-12-31 22:15:00." in text
     text = await run_sql(ctx, "SELECT COUNT(*) AS quakes FROM quakes WHERE \"time\" >= TIMESTAMP '2025-12-01'")
