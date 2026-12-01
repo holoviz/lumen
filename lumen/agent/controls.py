@@ -175,6 +175,9 @@ def add_kpi(
     node's rows by its source. A one-row node with several numeric columns and no column
     given gets one KPI per column. A SQL node is not a view: use this to show its number.
     A card does not follow the global filter bar's filters, only filter nodes upstream of it.
+    For several headline numbers over the same rows, compute them in one SQL node of one row,
+    e.g. SELECT COUNT(*) AS projects, SUM(capacity) AS capacity_mw, and pass it once without
+    column: each aggregate of a node's rows places two hidden helper nodes of its own.
 
     Args:
         data: Name of the SQL, metric, table or filter node holding the number (a node name, not a source table).
@@ -301,6 +304,14 @@ def add_kpi(
     except BaseException:
         placed.rollback()
         raise
+    shared = ""
+    if aggregate:
+        others = [n for n in _graph.reading(ops, f"{data}.{port}")
+                  if n not in helpers and _graph.component_of(ops, n) == AGGREGATE_ID]
+        if others:
+            shared = (f" {data!r} now feeds {len(others) + 1} KPI aggregates, each with helper nodes of its own; for "
+                      "several numbers over the same rows, one SQL node of one row with a column per number, passed "
+                      "to add_kpi once, places fewer nodes.")
     how = f"the {aggregate} of {column!r}" if aggregate and column else "its row count" if aggregate else "its one row"
     per_key = f", taking the largest {column!r} of each {' and '.join(keys)} once" if keys else ""
     through = f" through {', '.join(map(repr, helpers))}" if helpers else ""
@@ -312,7 +323,8 @@ def add_kpi(
             adhoc += (f" This app defines metrics: {', '.join(metrics[:MAX_METRICS_LISTED])}{more}. None was used for "
                       "this number; use add_metric if one fits, or ask an admin to define one.")
     return (f"Placed {len(names)} KPI card(s) in the top bar, showing {how} of {data!r}{per_key}{through}:\n"
-            + "\n".join([*lines, *([adhoc.strip()] if adhoc else []), KPI_FILTERS]))
+            + "\n".join([*lines, *([adhoc.strip()] if adhoc else []), *([shared.strip()] if shared else []),
+                         KPI_FILTERS]))
 
 
 def _provenance(ops, data: str, component: str, column: str, aggregate: str | None, keys: list[str],

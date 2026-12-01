@@ -167,6 +167,9 @@ def test_add_kpi_aggregates_a_column_over_the_rows_of_a_node(ctx, session):
     assert "the sum of 't_cap' of 'turbine_rows' through 'capacity_agg', 'capacity_value'" in result
     assert "Capacity = 8,500 kW." in result
     assert "'turbines': Rows = 5." in counted
+    assert "now feeds" not in result
+    assert ("'turbine_rows' now feeds 2 KPI aggregates, each with helper nodes of its own; for several numbers over "
+            "the same rows, one SQL node of one row with a column per number") in counted
     assert _graph.component_of(session.ops, "capacity_agg") == "Lumen/aggregate"
     assert instance(session.ops, "capacity").value == 8500
     assert instance(session.ops, "turbines").value == 5
@@ -1053,3 +1056,11 @@ def test_only_an_agent_offered_templates_is_told_when_to_use_one(monkeypatch):
     assert assistant.TEMPLATE_INSTRUCTIONS not in layout
     assert "otherwise\n  start blank" in assistant.TEMPLATE_INSTRUCTIONS
     assert "before placing any node" in assistant.TEMPLATE_INSTRUCTIONS
+
+
+def test_kpis_of_one_sql_row_place_no_helper_nodes(ctx, session):
+    session.add_sql("totals", "SELECT COUNT(*) AS turbines, SUM(t_cap) AS capacity_kw, AVG(t_hh) AS hub_height FROM turbines")
+    before = set(_graph.nodes(session.ops))
+    result = add_kpi(ctx, "totals", "kpi")
+    assert set(_graph.nodes(session.ops)) - before == {"kpi_turbines", "kpi_capacity_kw", "kpi_hub_height"}
+    assert "helper" not in result
