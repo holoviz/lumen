@@ -375,20 +375,19 @@ SCENARIOS: list[Scenario] = [
 # the workstream of the improvement plan expected to fix it. Replaying the cassettes reports them as
 # xfail, and as XPASS once a change makes them pass.
 EXPECTED_FAILURES: dict[str, dict[str, str]] = {
-    # The model placed one call per request and used up the 12-request budget before any chart; it
-    # passed in the three other recordings and in three reruns.
-    "wind_build": {"1/chart_visible": "W6", "1/numbers": "W6", "1/max_bars": "W6", "1/chart_titles": "W6"},
-    # Recorded before add_filter_control took a chart: the model, with no tool to wire a chart's
-    # selection, added a dropdown for the table instead.
-    "click_to_filter": {"1/selection": "W1"},
+    # The model placed one call per request and used up the 12-request budget before every chart was
+    # placed; penguin_batch and summer_dashboard ran out of requests the same way.
+    "wind_build": {"1/chart_visible": "W6"},
+    "penguin_batch": {"1/chart_visible": "W6", "1/table_visible": "W6"},
+    "summer_dashboard": {"1/numbers": "W6"},
+    # Turn 1 placed the three KPIs as one row of a SQL node; asked for units, the model called add_kpi
+    # again instead of set_config on the cards, so the new cards sit beside the old ones.
+    "kpi_penguin_units": {"2/in_place": "W2"},
     # A Lumen table view has no title option, so the model finds no way to rename the table.
-    "rename_table": {"1/node_title": "W1", "1/in_place": "W1"},
-    # The places in California end in ", CA" as well, which the model's filter missed; recorded before
-    # the filter note told it to widen the filter to them.
-    "california_quakes": {"1/value": "W4", "1/strongest": "W4"},
-    # The model read "last month" as the month before the data's latest month, November 2025, where
-    # the check counts its latest month, December; recorded before the date note named that month.
-    "last_month": {"1/value": "W4"},
+    "rename_table": {"1/node_title": "W1"},
+    # The model's filter matched places ending in "California" and kept it after the filter note
+    # pointed out the places ending in ", CA".
+    "california_quakes": {"1/value": "W4"},
     # The model answers the why question by placing a corrected query rather than in its reply.
     "why_question": {"1/no_new_nodes": "W6"},
     # The demo Y lapses the guard does not yet catch: a mean of the airports' means, a top airline
