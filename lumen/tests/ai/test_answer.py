@@ -482,6 +482,26 @@ async def test_aask_reuses_one_planner_per_source(llm, frame_source):
     assert "metaset" not in planner.context
 
 
+async def test_reused_planner_gives_every_question_the_table_metadata(llm, frame_source):
+    """The cached Planner syncs each question's fresh context. The second
+    question must get the same tables_metadata as the first, or the planner
+    sees no tables and calls an answerable question unanswerable (#2492)."""
+    from lumen.ai._legacy_backend import _fresh_context
+
+    planner = await _planner(frame_source, llm, None)
+    first = _fresh_context(planner, frame_source, None)
+    await planner.sync(first)
+    assert await _planner(frame_source, llm, None) is planner
+    second = _fresh_context(planner, frame_source, None)
+    await planner.sync(second)
+
+    slug = f"{frame_source.name}{SOURCE_TABLE_SEPARATOR}tiny"
+    assert slug in first["tables_metadata"]
+    assert second["tables_metadata"] == first["tables_metadata"]
+    # nothing one question synced leaks into the Planner's own context
+    assert not planner.context.get("tables_metadata")
+
+
 async def test_planner_is_rebuilt_for_another_llm_or_explicit_agents(llm, frame_source):
     first = await _planner(frame_source, llm, None)
     assert await _planner(frame_source, llm, None) is first
