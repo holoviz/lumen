@@ -14,7 +14,8 @@ from lumen.agent import AgentSession, _graph
 from lumen.agent.authoring import add_chart, add_metric, add_sql
 from lumen.agent.data import list_tables
 from lumen.agent.edits import dashboard_state
-from lumen.agent.evals import node_sql, snapshot
+from lumen.agent.evals import snapshot
+from lumen.agent.headless import node_sql
 from lumen.flowdash import METRIC_ID
 from lumen.flowdash.metrics import read_metrics
 from lumen.flowdash.project import parse_project

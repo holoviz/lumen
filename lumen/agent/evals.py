@@ -8,14 +8,13 @@ import json
 import os
 import re
 
-from collections.abc import Callable, Iterable
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, ClassVar
 
 from pydantic_ai.messages import (
-    ModelMessagesTypeAdapter, ModelRequest, ModelResponse, RetryPromptPart,
-    TextPart, ToolCallPart, ToolReturnPart,
+    ModelMessagesTypeAdapter, ModelResponse, TextPart,
 )
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 
@@ -25,15 +24,16 @@ from ..ai.evals.harness import (
     register_subject, request_cost, total_usage,
 )
 from ..ai.tool_trace import ToolCall
-from ..flowdash import METRIC_ID, SQL_ID, VIEW_ID
 from ..sources.duckdb import DuckDBSource
 from ..util import as_pandas
 from . import _graph
-from ._graph import node_sql
 from .assistant import (
     MODEL_SETTINGS, OTHER_MODEL_SETTINGS, create_agent, model_settings_for,
 )
-from .headless import AgentSession, TurnResult
+from .headless import (
+    AgentSession, TurnResult, answer_nodes, read_turn,
+    tool_calls as _tool_calls,
+)
 
 # Name of the SQL node a case's pre-seeded query is placed as.
 SEEDED_QUERY = "result"
@@ -94,27 +94,8 @@ def _total(turns: list[Turn]) -> Usage | None:
 
 
 def tool_calls(messages: list[Any], returned: dict[str, str] | None = None) -> list[ToolCall]:
-    """
-    Each tool call of ``messages`` with its arguments and result, as the Lumen
-    subject records them. ``returned`` results by tool call id take precedence over the
-    history, which may hold shortened results.
-    """
-    results = {
-        part.tool_call_id: part for message in messages if isinstance(message, ModelRequest)
-        for part in message.parts if isinstance(part, (ToolReturnPart, RetryPromptPart))
-    }
-    calls = []
-    for message in messages:
-        if not isinstance(message, ModelResponse):
-            continue
-        for part in message.parts:
-            if isinstance(part, ToolCallPart):
-                result = results.get(part.tool_call_id)
-                content = result.model_response() if isinstance(result, RetryPromptPart) else (
-                    result.model_response_str() if result is not None else "")
-                content = (returned or {}).get(part.tool_call_id, content)
-                calls.append(ToolCall(part.tool_name, part.args_as_dict(), content[:MAX_TOOL_RESULT_LENGTH]))
-    return calls
+    """Each tool call of ``messages`` as the Lumen subject records them, see ``headless.tool_calls``."""
+    return _tool_calls(messages, returned, limit=MAX_TOOL_RESULT_LENGTH)
 
 
 def chart_summary(specs: list[dict[str, Any]]) -> tuple[list[str], list[dict[str, dict[str, Any]]]]:
@@ -140,24 +121,6 @@ def result_rows(frame: Any) -> tuple[list[str], list[list[Any]], int]:
     frame = as_pandas(frame)
     return (list(frame.columns.map(str)), json.loads(frame.head(MAX_ROWS).to_json(orient="values", date_format="iso")),
             len(frame))
-
-
-def answer_nodes(ops: Any, names: Iterable[str]) -> tuple[str | None, list[str]]:
-    """
-    Of the nodes ``names``, the SQL or metric node whose result answers a
-    turn (the last one placed, or else the one the last chart, table, map
-    or other Lumen view shows) and the charts.
-    """
-    names = set(names)
-    touched = [(name, _graph.component_of(ops, name)) for name in _graph.nodes(ops) if name in names]
-    queries = [name for name, component in touched if component in (SQL_ID, METRIC_ID)]
-    charts = [name for name, component in touched if component == VIEW_ID]
-    views = [name for name, component in touched if _graph.view_class(component) is not None]
-    if queries:
-        return queries[-1], charts
-    if views:
-        return _graph.upstream(ops, views[-1]), charts
-    return None, charts
 
 
 def reads(ops: Any, node: str | None, answers: list[str | None]) -> list[int]:
@@ -197,28 +160,19 @@ def final_rows(ops: Any, answers: list[str | None]) -> list[list[list[Any]] | No
 
 def snapshot(session: AgentSession, turn: TurnResult, first: bool = False) -> Turn:
     """Read a ``Turn`` off the dashboard, from the nodes the turn added or changed; ``first`` if it is the case's first."""
-    ops = session.ops
-    data, views = answer_nodes(ops, [*turn.nodes, *turn.changed])
-    sql = columns = rows = row_count = None
-    errors = [turn.error] if turn.error else []
-    if data is not None:
-        sql = node_sql(ops, data)
-        try:
-            frame = _graph.output(ops, data, "data")
-        except Exception as exc:
-            errors.append(str(exc))
-        else:
-            if frame is not None:
-                columns, rows, row_count = result_rows(frame)
-    marks, encodings = chart_summary([_graph.config_of(ops, name).get("spec") or {} for name in views])
+    reading = read_turn(session, turn)
+    columns = rows = row_count = None
+    if reading.frame is not None:
+        columns, rows, row_count = result_rows(reading.frame)
+    marks, encodings = chart_summary(reading.specs)
     calls = tool_calls(turn.messages, turn.tool_results)
     listing = next((call.result for call in reversed(calls) if call.name == "list_tables"), None)
     answer = turn.output[:MAX_ANSWER_LENGTH] if turn.output is not None else None
     return Turn(
         prompt=turn.prompt, status="error" if turn.error else "success", answer=answer,
-        actors=[], task_statuses=[], sql=sql, columns=columns, rows=rows, row_count=row_count, view_types=[],
-        usage=usage(turn.responses, first), listing=listing, chart_marks=marks, chart_encodings=encodings,
-        tool_calls=calls, task_errors=errors,
+        actors=[], task_statuses=[], sql=reading.sql, columns=columns, rows=rows, row_count=row_count,
+        view_types=[], usage=usage(turn.responses, first), listing=listing, chart_marks=marks,
+        chart_encodings=encodings, tool_calls=calls, task_errors=reading.errors,
     )
 
 

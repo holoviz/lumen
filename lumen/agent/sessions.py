@@ -30,10 +30,8 @@ from ..flowdash import (
     COMPONENTS, METRICS_KEY, SOURCE_ID, TABLE_ID, bind_source,
 )
 from . import _graph
-from .evals import (
-    answer_nodes, chart_summary, node_sql, result_rows,
-)
-from .headless import TurnResult
+from .evals import chart_summary, result_rows
+from .headless import TurnResult, answer_nodes, node_sql
 
 FORMAT_VERSION = 1
 

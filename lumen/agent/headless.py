@@ -1,11 +1,18 @@
-"""Run the agent on a dashboard with nobody looking at it: one source node, a prompt per turn."""
+"""
+Run the agent on a dashboard with nobody looking at it: one source node, a
+prompt per turn. ``read_turn`` and ``answer_parts`` read what a turn left
+on the dashboard, the same way for the eval harness and for ``ask``.
+"""
 from __future__ import annotations
 
 import asyncio
+import copy
 import os
 import re
 
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import (
+    Callable, Iterable, Iterator, Mapping, Sequence,
+)
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from typing import Any
@@ -17,18 +24,24 @@ from panel_flowdash.agent import (
     DashboardOps, FlowDashDeps, approval_policy, dashboard_to_yaml,
 )
 from pydantic_ai.messages import (
-    ModelMessage, ModelResponse, TextPart, ToolCallPart,
+    ModelMessage, ModelRequest, ModelResponse, RetryPromptPart, TextPart,
+    ToolCallPart, ToolReturnPart,
 )
 from pydantic_ai.models.function import DeltaToolCall, FunctionModel
 from pydantic_ai.models.wrapper import WrapperModel
 
+from ..ai.tool_trace import ToolCall
+from ..ai.usage import Usage, UsageCollector
 from ..flowdash import (
-    ANALYSES_ACCESS_KEY, ANALYSES_KEY, COMPONENTS, METRICS_KEY, SOURCE_ID,
-    SQL_ID, bind_source, host_analyses, unbind_source,
+    ANALYSES_ACCESS_KEY, ANALYSES_KEY, COMPONENTS, METRIC_ID, METRICS_KEY,
+    SOURCE_ID, SQL_ID, VIEW_ID, bind_source, host_analyses, unbind_source,
 )
 from ..flowdash.access import parse_analysis_access
+from ..pipeline import Pipeline
 from ..sources.base import Source
+from ..views.base import View
 from . import _graph
+from ._graph import node_sql
 from .assistant import create_agent
 
 _GENERATED_NAME = re.compile(r"^[A-Za-z]*Source\d+$")
@@ -251,3 +264,204 @@ class AgentSession:
         self.runner.close()
         unbind_source(self.editor, self.source_node)
         self.editor.dispose()
+
+
+def answer_nodes(ops: Any, names: Iterable[str]) -> tuple[str | None, list[str]]:
+    """
+    Of the nodes ``names``, the SQL or metric node whose result answers a
+    turn (the last one placed, or else the one the last chart, table, map
+    or other Lumen view shows) and the charts.
+    """
+    names = set(names)
+    touched = [(name, _graph.component_of(ops, name)) for name in _graph.nodes(ops) if name in names]
+    queries = [name for name, component in touched if component in (SQL_ID, METRIC_ID)]
+    charts = [name for name, component in touched if component == VIEW_ID]
+    views = [name for name, component in touched if _graph.view_class(component) is not None]
+    if queries:
+        return queries[-1], charts
+    if views:
+        return _graph.upstream(ops, views[-1]), charts
+    return None, charts
+
+
+def node_pipeline(ops: Any, name: str) -> Pipeline | None:
+    """The Lumen pipeline node ``name`` outputs, or None for a node without one or that has none now."""
+    port = _graph.pipeline_port(ops, name)
+    if port is None:
+        return None
+    try:
+        pipeline = _graph.output(ops, name, port)
+    except Exception:
+        return None
+    return pipeline if isinstance(pipeline, Pipeline) else None
+
+
+def _tool_parts(messages: list[Any]) -> Iterator[tuple[ToolCallPart, Any]]:
+    """Each tool call part of ``messages`` with the part that returned its result, if any."""
+    results = {
+        part.tool_call_id: part for message in messages if isinstance(message, ModelRequest)
+        for part in message.parts if isinstance(part, (ToolReturnPart, RetryPromptPart))
+    }
+    for message in messages:
+        if isinstance(message, ModelResponse):
+            for part in message.parts:
+                if isinstance(part, ToolCallPart):
+                    yield part, results.get(part.tool_call_id)
+
+
+def _result_text(result: Any) -> str:
+    if isinstance(result, RetryPromptPart):
+        return result.model_response()
+    return result.model_response_str() if result is not None else ""
+
+
+def tool_calls(messages: list[Any], returned: dict[str, str] | None = None, limit: int | None = None) -> list[ToolCall]:
+    """
+    Each tool call of ``messages`` with its arguments and result, as the Lumen
+    subject records them. ``returned`` results by tool call id take precedence over the
+    history, which may hold shortened results; ``limit`` cuts each result to that many characters.
+    """
+    calls = []
+    for part, result in _tool_parts(messages):
+        content = (returned or {}).get(part.tool_call_id, _result_text(result))
+        calls.append(ToolCall(part.tool_name, part.args_as_dict(), content[:limit]))
+    return calls
+
+
+@dataclass(frozen=True)
+class TurnStep:
+    """One tool call of a turn, as it ran."""
+
+    tool: str
+    arguments: dict[str, Any]
+    result: str
+    status: str
+    """``"success"``, or ``"error"`` when the tool refused or the model was asked to retry it."""
+
+
+def turn_steps(turn: TurnResult) -> list[TurnStep]:
+    """The tool calls of ``turn`` in the order the model made them, with their full results."""
+    errors = set(turn.tool_errors)
+    steps = []
+    for part, result in _tool_parts(turn.messages):
+        failed = part.tool_call_id in errors or isinstance(result, RetryPromptPart)
+        steps.append(TurnStep(
+            part.tool_name, part.args_as_dict(), turn.tool_results.get(part.tool_call_id, _result_text(result)),
+            "error" if failed else "success",
+        ))
+    return steps
+
+
+def response_usage(response: ModelResponse) -> Usage:
+    """
+    The tokens of one model response as a Lumen ``Usage``, priced by
+    ``genai-prices`` when it knows the model, else without a cost.
+    """
+    tokens = response.usage
+    try:
+        cost = float(response.cost().total_price)
+    except (LookupError, ValueError):
+        cost = None
+    return Usage(response.model_name or "", tokens.input_tokens, tokens.output_tokens, tokens.cache_read_tokens,
+                 cost, tokens.cache_write_tokens)
+
+
+def turn_usage(responses: Iterable[ModelResponse]) -> UsageCollector:
+    """The usage of ``responses``, e.g. a turn's, one record per model request."""
+    collector = UsageCollector()
+    for response in responses:
+        collector.add(response_usage(response))
+    return collector
+
+
+@dataclass
+class TurnReading:
+    """
+    What a turn left on the dashboard, read while its session is open. The
+    nodes are names in the session's dashboard; ``frame`` is the answer
+    node's live result.
+    """
+
+    data: str | None
+    """The SQL or metric node whose result answers the turn, see ``answer_nodes``."""
+    charts: list[str]
+    """The Vega-Lite chart nodes the turn added or changed, in the order they were placed."""
+    sql: str | None
+    """The SQL of ``data``, see ``node_sql``."""
+    frame: Any
+    """The rows of ``data``, or None without one or when reading them failed."""
+    specs: list[dict[str, Any]]
+    """The Vega-Lite spec, without data, of each of ``charts``."""
+    errors: list[str]
+    """The turn's error, if it failed, and why reading ``frame`` failed, if it did."""
+
+
+def read_turn(session: AgentSession, turn: TurnResult) -> TurnReading:
+    """Read what ``turn`` answered from the nodes it added or changed on ``session``'s dashboard."""
+    ops = session.ops
+    data, charts = answer_nodes(ops, [*turn.nodes, *turn.changed])
+    sql = frame = None
+    errors = [turn.error] if turn.error else []
+    if data is not None:
+        sql = node_sql(ops, data)
+        try:
+            frame = _graph.output(ops, data, "data")
+        except Exception as exc:
+            errors.append(str(exc))
+    specs = [_graph.config_of(ops, name).get("spec") or {} for name in charts]
+    return TurnReading(data, charts, sql, frame, specs, errors)
+
+
+@dataclass
+class AnswerParts:
+    """
+    The parts of a Lumen ``Answer`` one turn gives, independent of the
+    session, so they stay usable after ``session.close()``.
+    """
+
+    status: str
+    """``"success"``, or ``"error"`` when the run failed or its answer's rows could not be read."""
+    value: str
+    """The model's final text."""
+    error: str
+    """Why the turn failed, when ``status`` is ``"error"``."""
+    sql: str | None
+    """The SQL of the node that answers the turn."""
+    pipeline: Pipeline | None
+    """A copy of that node's pipeline, with the rows it had at the end of the turn."""
+    spec: dict[str, Any] | None
+    """The Vega-Lite spec, without data, of the last chart the turn added or changed."""
+    view: View | None
+    """A Vega-Lite view of ``spec`` over ``pipeline``, when the turn has both."""
+    usage: UsageCollector
+    """The tokens and, where priced, cost of every model request of the turn, failed runs included."""
+    steps: list[TurnStep]
+    """The turn's tool calls."""
+
+
+def answer_parts(session: AgentSession, turn: TurnResult) -> AnswerParts:
+    """
+    The parts of an ``Answer`` to ``turn``: what ``read_turn`` reads, with the
+    answer node's pipeline copied and its last chart rebuilt over the copy as a
+    new Lumen view, so neither is tied to the session's dashboard; plus the
+    turn's usage and its tool calls as steps. Call it before ``session.close()``.
+    """
+    reading = read_turn(session, turn)
+    pipeline = node_pipeline(session.ops, reading.data) if reading.data is not None else None
+    if pipeline is not None:
+        pipeline = pipeline.clone()
+    spec = copy.deepcopy(reading.specs[-1]) if reading.specs and reading.specs[-1] else None
+    view = None
+    if spec is not None and pipeline is not None:
+        view = View._get_type("vegalite")(pipeline=pipeline, spec=copy.deepcopy(spec))
+    return AnswerParts(
+        status="error" if reading.errors else "success",
+        value=turn.output or "",
+        error="; ".join(reading.errors),
+        sql=reading.sql,
+        pipeline=pipeline,
+        spec=spec,
+        view=view,
+        usage=turn_usage(turn.responses),
+        steps=turn_steps(turn),
+    )
