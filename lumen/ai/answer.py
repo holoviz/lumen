@@ -36,7 +36,6 @@ import yaml
 
 from markdown_it import MarkdownIt
 from panel.config import panel_extension
-from panel.io.state import state
 from panel.pane import Markdown, Vega
 from panel.pane.vega import ds_to_records
 from panel.widgets import CodeEditor
@@ -61,9 +60,8 @@ from ..util import (
 )
 from ..views import VegaLiteView, View, hvPlotView
 from ..views.base import GRIDDED_KINDS, hvPlotBaseView, hvPlotUIView
-from ._legacy_backend import (  # noqa: F401  kept importable from here
-    LegacyBackend, _build_answer, _busy, _drop_exceptions, _execute, _refine,
-    _shapes, _typed,
+from ._legacy_backend import (  # noqa: F401  tests import _build_answer and _drop_exceptions from here
+    LegacyBackend, _build_answer, _busy, _drop_exceptions, _explore, _refine,
 )
 from .actor import step_title_callback
 from .agents import ChatAgent, SQLAgent, VegaLiteAgent
@@ -82,7 +80,6 @@ from .report import Report
 from .selection import about, ask_box, watch_clicks
 from .sharing import sharing
 from .tools import MetadataLookup
-from .ui import ExplorerUI
 from .usage import UsageCollector
 from .utils import format_error
 
@@ -418,7 +415,10 @@ async def _respond(
     data: DataT | Pipeline, agents: list | None, confirm: bool = False,
 ) -> tuple[Answer, Any]:
     """Answer one question on backend, going on from state, and return the Answer and the state it left."""
-    return await backend.respond(question, messages, state, data=data, agents=agents, confirm=confirm)
+    answer, state = await backend.respond(question, messages, state, data=data, agents=agents, confirm=confirm)
+    if answer.status == "planned":
+        answer._pending = state
+    return answer, state
 
 
 def _drop_planner(source: Source) -> None:
@@ -1241,8 +1241,8 @@ class Answer(param.Parameterized):
         self._context = context or {}
         # Whether sql is the query that failed, rather than one that worked
         self._sql_failed = sql_failed
-        # For a planned answer: what running it needs, and the chat it joins
-        self._pending: tuple[Planner, dict[str, Any]] | None = None
+        # For a planned answer: the backend state running it goes on from, and the chat it joins
+        self._pending: Any = None
         self._chat: tuple[Chat, list[dict[str, str]]] | None = None
         self._crs_warned = False
         # The type asked for, so run and retry give the answer in it too
@@ -1283,12 +1283,8 @@ class Answer(param.Parameterized):
     async def _arun(self) -> Answer:
         if self._pending is None:
             raise ValueError("Only an answer asked with confirm=True can be run, and only once.")
-        planner, context = self._pending
         # Cleared only once it ran, so a cancelled run can be run again
-        done, out_context = await _execute(
-            planner, self.plan, self.question, context, self._data, self._agents, self.usage,
-            backend=self._backend,
-        )
+        done, out_context = await self._backend.run(self, self._pending)
         self._pending = None
         self._take(done)
         if self._returns is not None:
@@ -1756,28 +1752,16 @@ class Answer(param.Parameterized):
             raise ValueError("This answer's query returned no rows, so there is nothing to tweak.")
         return hvPlotUIView(pipeline=self.view.pipeline, **settings).get_panel()
 
-    def explore(self, **params) -> ExplorerUI:
+    def explore(self, **params) -> Any:
         """
         Open this answer in the Lumen chat UI: an ExplorerUI on the same
         Source and LLM, with the answer as its first exploration. Keyword
         arguments go to ExplorerUI.
         """
-        if self._visible_slugs is not None:
-            # Keep a pipeline's answer scoped to its table. ExplorerUI shows
-            # every table it has not seen yet, so mark them all as seen.
-            known = {f"{self.source.name}{SOURCE_TABLE_SEPARATOR}{t}" for t in self.source.get_tables()}
-            params["context"] = {"visible_slugs": set(self._visible_slugs), "_known_slugs": known, **params.get("context", {})}
-        ui = ExplorerUI(data=self.source, llm=self._llm, **params)
-
-        async def seed():
-            ui.interface.send(self.question, respond=False)
-            await ui.add_plan_exploration(self.plan, views=self._views)
-
-        # onload runs it inside the served session once the page is up, so
-        # the browser receives the changes; state.execute ran it outside the
-        # session and the page stopped updating. In a notebook it runs now.
-        state.onload(seed)
-        return ui
+        if self._backend is None:
+            # An Answer built directly, not by a backend, is a legacy one
+            return _explore(self, **params)
+        return self._backend.explore(self, **params)
 
     def export(self, directory: str | Path) -> Path:
         """
