@@ -257,7 +257,6 @@ lumen-ai serve data/*.csv \
 ## View all options
 
 ``` bash
-lumen-ai serve --help
+lumen-ai --version     # Print Lumen version (-v)
+lumen-ai serve --help  # Show all serve flags including Panel server options
 ```
-
-Shows all available flags including Panel server options.

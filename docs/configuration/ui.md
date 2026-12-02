@@ -110,7 +110,7 @@ def handle_hdf5(file_bytes, alias, filename):
 
 ui = lmai.ExplorerUI(
     data='penguins.csv',
-    table_upload_callbacks={'hdf5': handle_hdf5}
+    upload_handlers={'hdf5': handle_hdf5}
 )
 ```
 
@@ -133,6 +133,20 @@ ui = lmai.ExplorerUI(
     notebook_preamble='# Analysis by Data Team\n# Generated: 2024'
 )
 ```
+
+### Enable code execution
+
+Control whether `ExplorerUI` exposes or runs LLM-generated Python code for Altair/Vega-Lite visualizations:
+
+``` py title="Prompt before executing generated code"
+ui = lmai.ExplorerUI(
+    data='penguins.csv',
+    code_execution='prompt'  # 'hidden' (default), 'disabled', 'prompt', 'llm', or 'allow'
+)
+```
+
+!!! warning "Security"
+    The `'prompt'`, `'llm'`, and `'allow'` modes execute LLM-generated code in-process and must never be enabled in production environments with access to secrets, credentials, or sensitive data.
 
 ## Source controls
 
@@ -188,6 +202,7 @@ Quick reference:
 | `llm` | Llm | LLM provider (default: OpenAI) |
 | `agents` | list | Additional agents |
 | `analyses` | list | Custom analyses |
+| `code_execution` | str | Code execution mode (`hidden`, `disabled`, `prompt`, `llm`, `allow`; `ExplorerUI` only) |
 | `context` | dict | Initial context |
 | `coordinator` | type | Planner or DependencyResolver |
 | `coordinator_params` | dict | Coordinator configuration |
