@@ -2,6 +2,8 @@
 Run the agent on a dashboard with nobody looking at it: one source node, a
 prompt per turn. ``read_turn`` and ``answer_parts`` read what a turn left
 on the dashboard, the same way for the eval harness and for ``ask``.
+``answer_nodes`` and ``tool_calls`` are shared with the eval harness and the
+session recorder, but are not part of ``lumen.agent``'s API.
 """
 from __future__ import annotations
 
@@ -39,7 +41,7 @@ from ..flowdash import (
 from ..flowdash.access import parse_analysis_access
 from ..pipeline import Pipeline
 from ..sources.base import Source
-from ..views.base import View
+from ..views.base import VegaLiteView
 from . import _graph
 from ._graph import node_sql
 from .assistant import create_agent
@@ -284,7 +286,7 @@ def answer_nodes(ops: Any, names: Iterable[str]) -> tuple[str | None, list[str]]
     return None, charts
 
 
-def node_pipeline(ops: Any, name: str) -> Pipeline | None:
+def _node_pipeline(ops: Any, name: str) -> Pipeline | None:
     """The Lumen pipeline node ``name`` outputs, or None for a node without one or that has none now."""
     port = _graph.pipeline_port(ops, name)
     if port is None:
@@ -336,23 +338,42 @@ class TurnStep:
     arguments: dict[str, Any]
     result: str
     status: str
-    """``"success"``, or ``"error"`` when the tool refused or the model was asked to retry it."""
+    """
+    ``"success"``; ``"error"`` when the tool refused or the model was asked to
+    retry it; or ``"interrupted"`` when the run failed before the call returned.
+    """
 
 
-def turn_steps(turn: TurnResult) -> list[TurnStep]:
-    """The tool calls of ``turn`` in the order the model made them, with their full results."""
+def _turn_steps(turn: TurnResult) -> list[TurnStep]:
+    """
+    The tool calls of ``turn`` in the order the model made them, with their
+    full results. They are read from ``turn.responses``, so the calls of a run
+    that failed, which ``turn.messages`` leaves out, are steps too.
+    """
     errors = set(turn.tool_errors)
+    returned = {
+        part.tool_call_id: part for message in turn.messages if isinstance(message, ModelRequest)
+        for part in message.parts if isinstance(part, (ToolReturnPart, RetryPromptPart))
+    }
     steps = []
-    for part, result in _tool_parts(turn.messages):
-        failed = part.tool_call_id in errors or isinstance(result, RetryPromptPart)
-        steps.append(TurnStep(
-            part.tool_name, part.args_as_dict(), turn.tool_results.get(part.tool_call_id, _result_text(result)),
-            "error" if failed else "success",
-        ))
+    for response in turn.responses:
+        for part in response.parts:
+            if not isinstance(part, ToolCallPart):
+                continue
+            result = returned.get(part.tool_call_id)
+            if part.tool_call_id in turn.tool_results:
+                content = turn.tool_results[part.tool_call_id]
+            elif result is not None:
+                content = _result_text(result)
+            else:
+                steps.append(TurnStep(part.tool_name, part.args_as_dict(), "", "interrupted"))
+                continue
+            failed = part.tool_call_id in errors or isinstance(result, RetryPromptPart)
+            steps.append(TurnStep(part.tool_name, part.args_as_dict(), content, "error" if failed else "success"))
     return steps
 
 
-def response_usage(response: ModelResponse) -> Usage:
+def _response_usage(response: ModelResponse) -> Usage:
     """
     The tokens of one model response as a Lumen ``Usage``, priced by
     ``genai-prices`` when it knows the model, else without a cost.
@@ -366,11 +387,11 @@ def response_usage(response: ModelResponse) -> Usage:
                  cost, tokens.cache_write_tokens)
 
 
-def turn_usage(responses: Iterable[ModelResponse]) -> UsageCollector:
+def _turn_usage(responses: Iterable[ModelResponse]) -> UsageCollector:
     """The usage of ``responses``, e.g. a turn's, one record per model request."""
     collector = UsageCollector()
     for response in responses:
-        collector.add(response_usage(response))
+        collector.add(_response_usage(response))
     return collector
 
 
@@ -428,15 +449,26 @@ class AnswerParts:
     sql: str | None
     """The SQL of the node that answers the turn."""
     pipeline: Pipeline | None
-    """A copy of that node's pipeline, with the rows it had at the end of the turn."""
+    """
+    A clone of that node's pipeline, with the rows it had at the end of the
+    turn and its own copies of the filters and transforms. It shares the
+    node's source, which stays open after ``session.close()``.
+    """
     spec: dict[str, Any] | None
     """The Vega-Lite spec, without data, of the last chart the turn added or changed."""
-    view: View | None
+    view: VegaLiteView | None
     """A Vega-Lite view of ``spec`` over ``pipeline``, when the turn has both."""
     usage: UsageCollector
     """The tokens and, where priced, cost of every model request of the turn, failed runs included."""
     steps: list[TurnStep]
     """The turn's tool calls."""
+
+
+def _copy_step(step: Any) -> Any:
+    """A new filter or transform like ``step``, so a pipeline clone doesn't follow changes to ``step``."""
+    values = {name: copy.copy(value) if isinstance(value, (list, dict)) else value
+              for name, value in step.param.values().items() if name != "name"}
+    return type(step)(**values)
 
 
 def answer_parts(session: AgentSession, turn: TurnResult) -> AnswerParts:
@@ -447,13 +479,16 @@ def answer_parts(session: AgentSession, turn: TurnResult) -> AnswerParts:
     turn's usage and its tool calls as steps. Call it before ``session.close()``.
     """
     reading = read_turn(session, turn)
-    pipeline = node_pipeline(session.ops, reading.data) if reading.data is not None else None
+    pipeline = _node_pipeline(session.ops, reading.data) if reading.data is not None else None
     if pipeline is not None:
-        pipeline = pipeline.clone()
+        pipeline = pipeline.clone(**{
+            steps: [_copy_step(step) for step in getattr(pipeline, steps)]
+            for steps in ("filters", "transforms", "sql_transforms")
+        })
     spec = copy.deepcopy(reading.specs[-1]) if reading.specs and reading.specs[-1] else None
     view = None
     if spec is not None and pipeline is not None:
-        view = View._get_type("vegalite")(pipeline=pipeline, spec=copy.deepcopy(spec))
+        view = VegaLiteView(pipeline=pipeline, spec=copy.deepcopy(spec))
     return AnswerParts(
         status="error" if reading.errors else "success",
         value=turn.output or "",
@@ -462,6 +497,6 @@ def answer_parts(session: AgentSession, turn: TurnResult) -> AnswerParts:
         pipeline=pipeline,
         spec=spec,
         view=view,
-        usage=turn_usage(turn.responses),
-        steps=turn_steps(turn),
+        usage=_turn_usage(turn.responses),
+        steps=_turn_steps(turn),
     )
