@@ -34,7 +34,7 @@ class TableEndpoint(param.Parameterized):
 
     data = param.Parameter(doc="The data to publish")
 
-    columns = param.List(doc="The list of columns in the table.")
+    columns = param.List(default=None, allow_None=True, doc="The list of columns in the table.")
 
     __abstract = True
 
@@ -128,7 +128,7 @@ class ParameterEndpoint(TableEndpoint):
             else:
                 filter_fn = lambda o, k=k, v=v: getattr(o, k) == v
             objects = list(filter(filter_fn, objects))
-        return [o.param.serialize_parameters(columns) for o in objects]
+        return [json.loads(o.param.serialize_parameters(columns)) for o in objects]
 
     def schema(self):
         schema = super().schema()

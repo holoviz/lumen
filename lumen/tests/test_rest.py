@@ -6,7 +6,7 @@ import pandas as pd
 import param
 import pytest
 
-from tornado.httputil import HTTPServerRequest
+from tornado.httputil import HTTPServerRequest, RequestStartLine
 from tornado.web import Application
 
 from lumen.rest import (
@@ -33,8 +33,8 @@ def _clean_tables():
 
 def _invoke_get(handler_cls, uri):
     req = HTTPServerRequest(
-        "GET",
-        uri,
+        start_line=RequestStartLine("GET", uri, "HTTP/1.1"),
+        host="localhost",
         connection=SimpleNamespace(set_close_callback=lambda cb: None),
     )
     handler = handler_cls(Application(), req)
