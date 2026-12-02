@@ -5,6 +5,8 @@ data which can be queried by the monitoring dashboard or some other
 application.
 """
 
+import json
+
 from urllib.parse import parse_qs
 
 import pandas as pd
@@ -55,9 +57,9 @@ class DataFrameEndpoint(TableEndpoint):
 
     def __init__(self, **params):
         super().__init__(**params)
-        if self.columns is None:
-            self.columns = self.data.columns
-        else:
+        if self.columns is None and self.data is not None:
+            self.columns = list(self.data.columns)
+        elif self.columns is not None and self.data is not None:
             not_found = [col for col in self.columns if col not in self.data.columns]
             if not_found:
                 raise ValueError(f"Columns {not_found} not found in published data.")
@@ -71,20 +73,22 @@ class DataFrameEndpoint(TableEndpoint):
             if k not in columns:
                 self.param.warning(f"Query {k}={v} could not be resolved "
                                    "data does not have queried column.")
+                continue
             column = data[k]
             if isinstance(v, list):
                 q = column.isin(v)
             elif isinstance(v, tuple):
-                q = column>=v[0] & column<=v[1]
+                q = (column >= v[0]) & (column <= v[1])
             else:
                 q = column == v
             if query is None:
                 query = q
             else:
                 query &= q
+        if query is not None:
+            data = data[query]
         if selected_cols is not columns:
             data = data[selected_cols]
-        data = self.data if query is None else self.data[query]
         return data.to_json(orient='records')
 
     def schema(self):
@@ -98,25 +102,33 @@ class ParameterEndpoint(TableEndpoint):
 
     def __init__(self, **params):
         super().__init__(**params)
-        not_found = [col for col in self.columns if self.data is not None
-                     and col not in self.data.columns]
-        if not_found:
-            raise ValueError(f"Columns {not_found} not found in published data.")
+        if self.data:
+            if self.columns is None:
+                self.columns = list(self.data[0].param)
+            else:
+                not_found = [
+                    col for col in self.columns
+                    if any(col not in o.param for o in self.data)
+                ]
+                if not_found:
+                    raise ValueError(f"Columns {not_found} not found in published data.")
 
     def query(self, **kwargs):
-        objects = list(self.data)
+        objects = list(self.data or [])
+        columns = self.columns or []
         for k, v in kwargs.items():
-            if k not in self.columns:
+            if k not in columns:
                 self.param.warning(f"Query {k}={v} could not be resolved "
                                    "data does not have queried column.")
+                continue
             if isinstance(v, list):
                 filter_fn = lambda o, k=k, v=v: getattr(o, k) in v
             elif isinstance(v, tuple):
                 filter_fn = lambda o, k=k, v=v: v[0] <= getattr(o, k) <= v[1]
             else:
                 filter_fn = lambda o, k=k, v=v: getattr(o, k) == v
-            objects = list(filter(objects, filter_fn))
-        return [o.param.serialize_parameters(self.columns) for o in objects]
+            objects = list(filter(filter_fn, objects))
+        return [o.param.serialize_parameters(columns) for o in objects]
 
     def schema(self):
         schema = super().schema()
@@ -176,9 +188,9 @@ class TableHandler(web.RequestHandler):
         endpoint = _TABLES.get(table[0])
         if not endpoint:
             return
-        json = endpoint.query(**args)
+        data = endpoint.query(**args)
         self.set_header('Content-Type', 'application/json')
-        self.write(json)
+        self.write(json.dumps(data) if isinstance(data, list) else data)
 
 
 class SchemaHandler(web.RequestHandler):
@@ -186,10 +198,13 @@ class SchemaHandler(web.RequestHandler):
     def get(self):
         args = parse_qs(self.request.query)
         table = args.pop('table', None)
-        if table is None:
-            schema = _TABLES[table].schema()
+        if table:
+            endpoint = _TABLES.get(table[0])
+            if not endpoint:
+                return
+            schema = endpoint.schema()
         else:
-            schema = {table: endpoint.schema() for table, endpoint in _TABLES.items()}
+            schema = {name: endpoint.schema() for name, endpoint in _TABLES.items()}
         self.set_header('Content-Type', 'application/json')
         self.write(schema)
 
