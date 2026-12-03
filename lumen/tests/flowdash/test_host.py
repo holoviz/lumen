@@ -17,7 +17,7 @@ from panel_flowdash.agent import (
     DashboardOps, OperationError, dashboard_to_yaml,
 )
 from panel_flowdash.app import FlowDashApp
-from panel_flowdash.dashboard_store import DashboardStore
+from panel_flowdash.asset_store import AssetStore
 from panel_flowdash.ui.status_bar import select_on_canvas
 
 from lumen.flowdash import (
@@ -147,7 +147,7 @@ def test_sessions_keep_their_own_sources(tmp_path, monkeypatch):
 
 
 def test_flowdash_app_without_sources_says_how_to_provide_them(tmp_path, source):
-    store = DashboardStore(str(tmp_path / "dashboards.db"))
+    store = AssetStore(str(tmp_path / "dashboards.db"))
     plain = FlowDashApp(project_dir=str(tmp_path), registry={}, store=store, component_libraries=["lumen.flowdash"])
     ops = DashboardOps(plain._editor)
     place_unchecked(ops, SOURCE_ID, {"ref": "data"}, "data")

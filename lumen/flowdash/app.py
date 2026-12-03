@@ -19,7 +19,7 @@ import param
 
 from panel_flowdash.agent.models import parse_models
 from panel_flowdash.app import FlowDashApp
-from panel_flowdash.dashboard_store import DashboardStore
+from panel_flowdash.asset_store import AssetStore
 from panel_flowdash.project import parse_project_data
 
 from ..sources.base import Source
@@ -48,6 +48,9 @@ from .uploads import (
 )
 
 LIBRARY = "lumen.flowdash"
+
+#: The logo the app shows, and makes its favicon from, unless the project or the caller gives one.
+LOGO = Path(__file__).parent.parent / "_assets" / "logo.svg"
 
 
 # Lumen reads files with these suffixes into one DuckDB source, see ``resolve_data``.
@@ -376,7 +379,9 @@ def build_routes(
         served is left out with a warning.
     title
         The app's title. By default the project file's ``theme.title``,
-        else "Lumen".
+        else "Lumen". Likewise the logo is Lumen's, which the favicon is
+        made from, unless ``page_options`` or the project file's
+        ``theme:`` give one; a favicon given there still wins.
     analyses
         Host-registered Lumen ``Analysis`` subclasses or instances (a mapping by
         name or a sequence) available to ``Lumen/analysis`` nodes and the agent.
@@ -463,6 +468,11 @@ def build_routes(
             params["title"] = "Lumen"
     else:
         params["title"] = title
+    page_options = params.get("page_options") or {}
+    # Like the title, a logo given in code would keep the project file's from applying;
+    # a favicon of the project's own still wins over the one made from the logo.
+    if not (page_options.get("logo") or project_theme(project).get("logo")):
+        params["page_options"] = {**page_options, "logo": str(LOGO)}
     # The admin view edits this project, so what it saves is what the app reads.
     context[METRICS_KEY] = ProjectMetrics(project)
     context[CATALOG_KEY] = ProjectCatalog(project)
@@ -480,7 +490,7 @@ def build_routes(
     routes = FlowDashApp.build_routes(
         project_dir=str(Path.cwd()),
         registry={},
-        store=DashboardStore(str(db_path)),
+        store=AssetStore(str(db_path)),
         component_libraries=[LIBRARY, *params.pop("component_libraries", [])],
         editor_options=editor_options,
         agent=agent,
@@ -491,22 +501,27 @@ def build_routes(
     return {path: _lumen_session(factory, uploads, data) for path, factory in routes.items()}
 
 
-def project_title(project: Project | str | os.PathLike | None) -> str | None:
-    """The title the project file's ``theme:`` section gives the app, if any."""
+def project_theme(project: Project | str | os.PathLike | None) -> Mapping[str, Any]:
+    """The project file's ``theme:`` section, empty if it has none or cannot be read."""
     if project is None:
-        return None
+        return {}
     if not isinstance(project, Project):
         try:
             data, _positions = parse_project_data(Path(project).read_text(encoding="utf-8"), str(project))
         except (OSError, UnicodeDecodeError, ProjectError):
-            return None
+            return {}
         theme = data.get("theme") if isinstance(data, Mapping) else None
     else:
         try:
             theme = project.get("theme")
         except ProjectError:
-            return None
-    title = theme.get("title") if isinstance(theme, Mapping) else None
+            return {}
+    return theme if isinstance(theme, Mapping) else {}
+
+
+def project_title(project: Project | str | os.PathLike | None) -> str | None:
+    """The title the project file's ``theme:`` section gives the app, if any."""
+    title = project_theme(project).get("title")
     return title if isinstance(title, str) and title.strip() else None
 
 

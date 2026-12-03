@@ -49,7 +49,7 @@ def visible_dashboards(app: t.Any) -> list[t.Any]:
         return []
     try:
         if getattr(app, "is_admin", False):
-            return list(store.all_dashboards())
+            return list(store.all_assets())
         identity = getattr(app, "identity", None)
         if identity is None:
             return []
@@ -68,7 +68,7 @@ def metric_usage(dashboards: Sequence[t.Any]) -> dict[str, list[DashboardRef]]:
             (item.config or {}).get("metric") for item in model.items if item.component_id == METRIC_ID
         }
         for name in sorted(n for n in names if isinstance(n, str) and n):
-            usage.setdefault(name, []).append(DashboardRef(model.dashboard_id, model.title))
+            usage.setdefault(name, []).append(DashboardRef(model.asset_id, model.title))
     return usage
 
 
@@ -154,7 +154,7 @@ def table_usage(dashboards: Sequence[t.Any], context: Mapping[str, t.Any]) -> di
     usage: dict[tuple[str, str], list[DashboardRef]] = {}
     for model in dashboards:
         for key in sorted(_tables_read(model, ref_of, context)):
-            usage.setdefault(key, []).append(DashboardRef(model.dashboard_id, model.title))
+            usage.setdefault(key, []).append(DashboardRef(model.asset_id, model.title))
     return usage
 
 

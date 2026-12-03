@@ -4,9 +4,9 @@ import pytest
 pytest.importorskip("duckdb")
 pytest.importorskip("panel_flowdash.admin.wizard")
 
-from panel_flowdash import MemoryDashboardStore
+from panel_flowdash import MemoryAssetStore
 from panel_flowdash.admin.form import using_app
-from panel_flowdash.dashboard_store import DashboardItem
+from panel_flowdash.asset_store import AssetItem
 
 from lumen.flowdash import METRICS_KEY, SOURCES_KEY
 from lumen.flowdash.app import build_routes
@@ -156,21 +156,21 @@ def test_delete_removes_only_that_metric(project):
 
 
 def _dashboard(store, title, *metrics):
-    model = store.create_dashboard("ana", title)
-    model.items = [DashboardItem(f"m{i}", METRIC_ID, config={"metric": m}) for i, m in enumerate(metrics)]
-    store.save_dashboard(model)
+    model = store.create_asset("ana", title)
+    model.items = [AssetItem(f"m{i}", METRIC_ID, config={"metric": m}) for i, m in enumerate(metrics)]
+    store.save_asset(model)
     return model
 
 
 def test_usage_lists_the_dashboards_reading_each_metric():
-    store = MemoryDashboardStore()
+    store = MemoryAssetStore()
     fleet = _dashboard(store, "Fleet", "fleet", "fleet")
     both = _dashboard(store, "Both", "fleet", "capacity")
     _dashboard(store, "None")
-    usage = metric_usage(store.all_dashboards())
+    usage = metric_usage(store.all_assets())
     assert sorted(r.title for r in usage["fleet"]) == ["Both", "Fleet"]
-    assert [r.dashboard_id for r in usage["capacity"]] == [both.dashboard_id]
-    assert fleet.dashboard_id not in [r.dashboard_id for r in usage["capacity"]]
+    assert [r.dashboard_id for r in usage["capacity"]] == [both.asset_id]
+    assert fleet.asset_id not in [r.dashboard_id for r in usage["capacity"]]
 
 
 def test_the_preview_runs_the_measures_alone_and_by_a_dimension(project):
@@ -248,14 +248,14 @@ def test_without_a_project_file_the_admin_view_writes_one_in_the_working_directo
 def test_the_section_escapes_what_the_file_says(project):
     hostile = {**FLEET, "description": "<img src=x onerror=alert(1)>"}
     assert save_metric(project, "fleet", hostile, app=Admin(), original="fleet") == []
-    with using_app(Admin(store=MemoryDashboardStore())):
+    with using_app(Admin(store=MemoryAssetStore())):
         view = MetricsSettings(project)
     html = "".join(str(getattr(c, "object", "")) for c in view._table._rows[0].select())
     assert "&lt;img src=x onerror=alert(1)&gt;" in html and "<img" not in html
 
 
 def test_the_section_refuses_to_save_for_someone_no_longer_admin(project):
-    app = Admin(store=MemoryDashboardStore())
+    app = Admin(store=MemoryAssetStore())
     with using_app(app):
         view = MetricsSettings(project)
     view.open_metric(None)
@@ -331,7 +331,7 @@ def test_only_a_lumen_app_shows_the_metrics_admin_and_key_numbers(tmp_path, monk
     plain = tmp_path / "plain"
     plain.mkdir()
     with set_curdoc(Document()):
-        plain_app = FlowDashApp(registry={}, project_dir=plain, store=MemoryDashboardStore(),
+        plain_app = FlowDashApp(registry={}, project_dir=plain, store=MemoryAssetStore(),
                                 notifications=False, include_builtin_components=False)
         assert "metrics" not in [s.name for s in admin_sections()]
         steps = wizard_steps(plain_app.settings_project(), plain_app)
@@ -485,7 +485,7 @@ def test_check_problems_mask_credentials(project, source_down):
 def _settings(project, *dashboards):
     from lumen.flowdash.metrics_admin import _set_text
 
-    store = MemoryDashboardStore()
+    store = MemoryAssetStore()
     for title, metric in dashboards:
         _dashboard(store, title, metric)
     with using_app(Admin(store=store)):

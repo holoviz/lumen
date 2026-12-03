@@ -406,7 +406,7 @@ class LumenAIServe(Serve):
                 MultiRootStaticHandler,
             )
 
-            # Dashboard pages live below the root, e.g. /dash/<id>, and load
+            # Dashboard pages live below the root, e.g. /asset/<id>, and load
             # extension resources relative to it.
             kwargs["extra_patterns"].append(
                 (r"/.+/static/extensions/(.*)", MultiRootStaticHandler, dict(root=extension_dirs))

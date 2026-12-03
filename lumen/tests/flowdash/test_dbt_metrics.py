@@ -10,7 +10,7 @@ import pytest
 
 pytest.importorskip("duckdb")
 
-from panel_flowdash import FlowDash, MemoryDashboardStore
+from panel_flowdash import FlowDash, MemoryAssetStore
 from panel_flowdash.agent import DashboardOps
 from panel_flowdash.auth import Identity
 from panel_flowdash.secret_store import KEY_ENV, encrypt_secret, fernet_key
@@ -390,7 +390,7 @@ class _Admin:
     def __init__(self, admin=True):
         self.admin = admin
         self.is_admin = admin
-        self.store = MemoryDashboardStore()
+        self.store = MemoryAssetStore()
 
     def still_admin(self):
         return self.admin

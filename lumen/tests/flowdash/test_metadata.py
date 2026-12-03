@@ -15,7 +15,7 @@ import pytest
 pytest.importorskip("duckdb")
 pytest.importorskip("panel_flowdash.admin.wizard")
 
-from panel_flowdash import MemoryDashboardStore
+from panel_flowdash import MemoryAssetStore
 from panel_flowdash.admin.form import using_app
 from panel_flowdash.auth import AuthConfig, Identity
 from pydantic_ai.messages import ModelResponse, ToolCallPart
@@ -90,7 +90,7 @@ class Session:
     def __init__(self, project, *, admin: bool = True, user: str = "ana", agent_model=None):
         self.project = project
         self.is_admin = self.admin = admin
-        self.store = MemoryDashboardStore()
+        self.store = MemoryAssetStore()
         self.identity = Identity(user)
         self.agent_session = AgentSession(agent_model) if agent_model is not None else None
         self.notified: list[tuple[str, str]] = []

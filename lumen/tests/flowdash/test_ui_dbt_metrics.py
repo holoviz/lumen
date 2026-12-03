@@ -11,7 +11,7 @@ pytest.importorskip("pytest_playwright")
 pytest.importorskip("panel_flowdash.admin.wizard")
 
 from panel.tests.util import serve_component
-from panel_flowdash import MemoryDashboardStore
+from panel_flowdash import MemoryAssetStore
 from panel_flowdash.auth import Identity
 from playwright.sync_api import expect
 
@@ -56,7 +56,7 @@ class _AdminSession:
     def __init__(self, project):
         self.project = project
         self.is_admin = True
-        self.store = MemoryDashboardStore()
+        self.store = MemoryAssetStore()
         self.identity = Identity("ana")
 
     def still_admin(self):

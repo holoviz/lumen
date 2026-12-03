@@ -17,7 +17,7 @@ pytest.importorskip("pytest_playwright")
 pytest.importorskip("panel_flowdash.admin.wizard")
 
 from panel.tests.util import serve_component
-from panel_flowdash import MemoryDashboardStore
+from panel_flowdash import MemoryAssetStore
 from panel_flowdash.auth import Identity
 from playwright.sync_api import expect
 from pydantic_ai.messages import ModelResponse, ToolCallPart
@@ -74,7 +74,7 @@ class _Session:
     def __init__(self, project, *, admin: bool = True, user: str = "ana", agent_model=None):
         self.project = project
         self.is_admin = self.admin = admin
-        self.store = MemoryDashboardStore()
+        self.store = MemoryAssetStore()
         self.identity = Identity(user)
         self.agent_session = AgentSession(agent_model) if agent_model is not None else None
 

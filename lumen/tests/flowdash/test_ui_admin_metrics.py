@@ -12,7 +12,7 @@ pytest.importorskip("pytest_playwright")
 pytest.importorskip("panel_flowdash.admin.wizard")
 
 from panel.tests.util import serve_component, wait_until
-from panel_flowdash.dashboard_store import DashboardItem, DashboardStore
+from panel_flowdash.asset_store import AssetItem, AssetStore
 from playwright.sync_api import expect
 
 from lumen.flowdash.app import build_routes
@@ -57,11 +57,11 @@ def _serve(page, tmp_path, monkeypatch, suffix="/data/metrics", metrics=FLEET, d
         "p_name,t_state,p_year,p_cap,t_cap\n" + "".join(f"{n},{s},{y},{p},{c}\n" for n, s, y, p, c in ROWS)
     )
     (tmp_path / PROJECT_FILE).write_text(f"general:\n  admins: [{getpass.getuser()}]\n{metrics}")
-    store = DashboardStore(str(tmp_path / "dash.db"))
+    store = AssetStore(str(tmp_path / "dash.db"))
     for title, metric in dashboards:
-        model = store.create_dashboard(getpass.getuser(), title)
-        model.items = [DashboardItem("m", METRIC_ID, config={"metric": metric})]
-        store.save_dashboard(model)
+        model = store.create_asset(getpass.getuser(), title)
+        model.items = [AssetItem("m", METRIC_ID, config={"metric": metric})]
+        store.save_asset(model)
     routes = build_routes(["turbines.csv"], db_path=tmp_path / "dash.db", project=tmp_path / PROJECT_FILE)
     page.set_viewport_size({"width": 1400, "height": 900})
     serve_component(page, routes, suffix=suffix)

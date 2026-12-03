@@ -9,7 +9,7 @@ pytest.importorskip("panel_flowdash.admin.wizard")
 
 from bokeh.document import Document
 from panel.io.state import set_curdoc
-from panel_flowdash import MemoryDashboardStore
+from panel_flowdash import MemoryAssetStore
 from panel_flowdash.auth import Identity
 
 from lumen.flowdash import METRICS_KEY, SOURCES_KEY
@@ -37,7 +37,7 @@ class Session:
     def __init__(self, project, admin=False, user="bo", groups=(), mcp_servers=None, tool_authorize=None):
         self.project = project
         self.is_admin = self.admin = admin
-        self.store = MemoryDashboardStore()
+        self.store = MemoryAssetStore()
         self.identity = Identity(user, groups=frozenset(groups)) if user is not None else None
         self.mcp_servers = dict(mcp_servers or {})
         self.tool_authorize = tool_authorize
