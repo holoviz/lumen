@@ -346,7 +346,7 @@ class MetricPage(Viewer):
             rows.append(self._fact("Origin", caption(detail)))
         if status.check == "valid":
             rows.append(self._fact("On dashboards", caption(f"Σ  Metric: {status.name}")))
-        used = [self._link(d.title, f"/dash/{d.dashboard_id}", icon="space_dashboard") for d in self.used[:8]]
+        used = [self._link(d.title, f"/asset/{d.dashboard_id}", icon="space_dashboard") for d in self.used[:8]]
         rows.append(self._fact("Used by", *(used or [caption("No dashboard yet")])))
         if hidden := hidden_reads_of(spec, self.context):
             names = ", ".join(hidden)

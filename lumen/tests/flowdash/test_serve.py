@@ -786,3 +786,38 @@ def test_lumen_serve_flowdash_takes_the_project_files_title(csv):
 
     assert built.call_args.kwargs["title"] == "Flights"
     assert served[0]["/"]().title == "Flights"
+
+
+def test_the_app_shows_lumens_logo_and_makes_its_favicon_from_it(csv):
+    from panel_flowdash.favicon import page_icons
+
+    from lumen.flowdash.app import LOGO
+
+    app = build_routes([str(csv)], db_path=csv.parent / "dash.db")["/"]()
+
+    assert app._page.logo == str(LOGO)
+    assert app._page.favicon == page_icons(logo=LOGO).favicon
+
+
+@pytest.mark.parametrize("key", ["logo", "favicon"])
+def test_the_project_files_logo_or_favicon_wins_over_lumens(csv, key):
+    from panel_flowdash.favicon import page_icons
+
+    from lumen.flowdash.app import LOGO
+
+    own = csv.parent / "own.svg"
+    own.write_text('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1 1"><rect width="1" height="1"/></svg>')
+    project = csv.parent / "flowdash.yaml"
+    project.write_text(f"theme:\n  {key}: own.svg\n")
+    app = build_routes([str(csv)], db_path=csv.parent / "dash.db", project=project)["/"]()
+
+    assert app._page.favicon == page_icons(favicon=own).favicon != page_icons(logo=LOGO).favicon
+    assert app._page.logo == str(own if key == "logo" else LOGO)
+
+
+def test_a_logo_given_in_code_wins_over_lumens(csv):
+    app = build_routes(
+        [str(csv)], db_path=csv.parent / "dash.db", page_options={"logo": "https://example.com/logo.png"},
+    )["/"]()
+
+    assert app._page.logo == "https://example.com/logo.png"

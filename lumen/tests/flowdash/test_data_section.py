@@ -11,10 +11,10 @@ import panel_material_ui as pmui
 
 from bokeh.document import Document
 from panel.io.state import set_curdoc
-from panel_flowdash import MemoryDashboardStore
+from panel_flowdash import MemoryAssetStore
 from panel_flowdash.admin.page import admin_sections
+from panel_flowdash.asset_store import AssetItem
 from panel_flowdash.auth import Identity
-from panel_flowdash.dashboard_store import DashboardItem
 
 from lumen.flowdash import METRICS_KEY, SOURCES_KEY
 from lumen.flowdash.app import build_routes
@@ -59,7 +59,7 @@ class Session:
     def __init__(self, project, admin=False, user="bo", store=None):
         self.project = project
         self.is_admin = self.admin = admin
-        self.store = store or MemoryDashboardStore()
+        self.store = store or MemoryAssetStore()
         self.identity = Identity(user)
         self.notified = []
 
@@ -326,10 +326,10 @@ def test_a_row_menu_action_runs_once_and_only_for_the_drawers_latest_open(projec
 
 
 def test_the_table_drawer_opens_from_the_url_and_names_what_uses_the_table(project):
-    store = MemoryDashboardStore()
-    model = store.create_dashboard("bo", "Orders")
-    model.items = [DashboardItem("t", "Lumen/table", config={"ref": "shop", "table": "orders"})]
-    store.save_dashboard(model)
+    store = MemoryAssetStore()
+    model = store.create_asset("bo", "Orders")
+    model.items = [AssetItem("t", "Lumen/table", config={"ref": "shop", "table": "orders"})]
+    store.save_asset(model)
     view = page(project, search="?table=shop.orders", store=store)
     catalog = view.catalog
     assert catalog._drawer.open and catalog.selected == ("shop", "orders")
@@ -394,10 +394,10 @@ def test_the_metric_page_names_the_project_file_under_windows_path_semantics(pro
 
 
 def test_a_failing_metric_page_says_why_and_try_it_waits(project):
-    store = MemoryDashboardStore()
-    model = store.create_dashboard("bo", "Power")
-    model.items = [DashboardItem("m", METRIC_ID, config={"metric": "hourly"})]
-    store.save_dashboard(model)
+    store = MemoryAssetStore()
+    model = store.create_asset("bo", "Power")
+    model.items = [AssetItem("m", METRIC_ID, config={"metric": "hourly"})]
+    store.save_asset(model)
     view = page(project, "metrics/hourly", admin=True, store=store)
     text = _text(view)
     assert "This metric can&#x27;t run" in text and "has no table &#x27;hourly_output&#x27;" in text
@@ -417,11 +417,11 @@ def test_an_admin_edits_a_metric_from_its_page(project):
 
 
 def test_the_metrics_count_only_the_dashboards_the_session_may_open(project):
-    store = MemoryDashboardStore()
+    store = MemoryAssetStore()
     for owner in ("ana", "bo"):
-        model = store.create_dashboard(owner, f"{owner}'s")
-        model.items = [DashboardItem("m", METRIC_ID, config={"metric": "paid"})]
-        store.save_dashboard(model)
+        model = store.create_asset(owner, f"{owner}'s")
+        model.items = [AssetItem("m", METRIC_ID, config={"metric": "paid"})]
+        store.save_asset(model)
     assert [r.title for r in page(project, "metrics", store=store).metrics.usage()["paid"]] == ["bo's"]
     admin = page(project, "metrics", admin=True, store=store)
     assert sorted(r.title for r in admin.metrics.usage()["paid"]) == ["ana's", "bo's"]

@@ -1134,7 +1134,7 @@ class MetricsSettings(Viewer):
     @staticmethod
     def _used_html(name: str, used: Sequence[DashboardRef], effect: str) -> str:
         links = ", ".join(
-            f'<a href="/dash/{esc(ref.dashboard_id)}">{esc(ref.title)}</a>' for ref in used[:10]
+            f'<a href="/asset/{esc(ref.dashboard_id)}">{esc(ref.title)}</a>' for ref in used[:10]
         ) + (f" and {len(used) - 10} more" if len(used) > 10 else "")
         n = len(used)
         return (

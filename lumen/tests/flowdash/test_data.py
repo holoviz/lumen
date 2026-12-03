@@ -5,9 +5,9 @@ import pytest
 
 pytest.importorskip("duckdb")
 
-from panel_flowdash import MemoryDashboardStore
+from panel_flowdash import MemoryAssetStore
+from panel_flowdash.asset_store import AssetEdge, AssetItem
 from panel_flowdash.auth import Identity, Permission
-from panel_flowdash.dashboard_store import DashboardEdge, DashboardItem
 
 from lumen.flowdash import SOURCE_ALIASES_KEY, SOURCES_KEY
 from lumen.flowdash.catalog import catalog_tables
@@ -35,12 +35,12 @@ def context():
 
 
 def _dashboard(store, title, items, edges=(), owner="ana", permission=None):
-    model = store.create_dashboard(owner, title)
-    model.items = [DashboardItem(iid, component, config=config) for iid, component, config in items]
-    model.edges = [DashboardEdge(source, "source", target, "source") for source, target in edges]
+    model = store.create_asset(owner, title)
+    model.items = [AssetItem(iid, component, config=config) for iid, component, config in items]
+    model.edges = [AssetEdge(source, "source", target, "source") for source, target in edges]
     if permission is not None:
         model.permission = permission
-    store.save_dashboard(model)
+    store.save_asset(model)
     return model
 
 
@@ -83,7 +83,7 @@ def test_sql_tables_leave_out_ctes():
 
 
 def test_table_usage_follows_source_nodes_aliases_and_earlier_sql_nodes(context):
-    store = MemoryDashboardStore()
+    store = MemoryAssetStore()
     _dashboard(store, "By ref", [("t", TABLE_ID, {"ref": "data", "table": "orders"})])
     _dashboard(store, "Wired", [
         ("s", SOURCE_ID, {"ref": "shop"}),
@@ -95,7 +95,7 @@ def test_table_usage_follows_source_nodes_aliases_and_earlier_sql_nodes(context)
         ("q2", SQL_ID, {"sql": "WITH c AS (SELECT * FROM capacity) SELECT * FROM c"}),
     ], edges=[("s", "q1"), ("q1", "q2")])
     _dashboard(store, "Unserved", [("t", TABLE_ID, {"ref": "gone", "table": "orders"})])
-    usage = table_usage(store.all_dashboards(), context)
+    usage = table_usage(store.all_assets(), context)
     assert _titles(usage[("shop", "orders")]) == ["By ref"]
     assert _titles(usage[("shop", "customers")]) == ["Wired"]
     assert _titles(usage[("fleet", "turbines")]) == ["SQL"]
@@ -105,9 +105,9 @@ def test_table_usage_follows_source_nodes_aliases_and_earlier_sql_nodes(context)
 
 
 def test_metric_usage_and_the_tables_a_metric_reads(context):
-    store = MemoryDashboardStore()
+    store = MemoryAssetStore()
     model = _dashboard(store, "Fleet", [("m", METRIC_ID, {"metric": "capacity"})])
-    assert metric_usage(store.all_dashboards()) == {"capacity": [DashboardRef(model.dashboard_id, "Fleet")]}
+    assert metric_usage(store.all_assets()) == {"capacity": [DashboardRef(model.asset_id, "Fleet")]}
     assert metric_tables({"source": "data", "table": "orders"}, context) == [("shop", "orders")]
     sql = {"source": "shop", "sql": "SELECT name, SUM(amount) FROM orders JOIN customers ON 1 = 1 LIMIT :n"}
     assert sorted(metric_tables(sql, context)) == [("shop", "customers"), ("shop", "orders")]
@@ -126,7 +126,7 @@ class Session:
 
 
 def test_a_session_only_sees_the_dashboards_it_may_open():
-    store = MemoryDashboardStore()
+    store = MemoryAssetStore()
     _dashboard(store, "Ana's", [], owner="ana")
     _dashboard(store, "Bo's", [], owner="bo")
     _dashboard(store, "Shared", [], owner="ana", permission=Permission(allow_groups=frozenset({"ops"})))

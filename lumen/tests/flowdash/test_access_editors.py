@@ -7,7 +7,7 @@ import pytest
 pytest.importorskip("duckdb")
 pytest.importorskip("panel_flowdash.admin.wizard")
 
-from panel_flowdash import MemoryDashboardStore
+from panel_flowdash import MemoryAssetStore
 from panel_flowdash.auth import Identity, Permission
 
 from lumen.flowdash import (
@@ -111,7 +111,7 @@ class FakeSession:
     ):
         self.project = project
         self.is_admin = self.admin = admin
-        self.store = MemoryDashboardStore()
+        self.store = MemoryAssetStore()
         self.identity = (
             Identity(user=user, oauth_user=oauth_user, system_user=system_user, groups=frozenset(groups))
             if identity is ...

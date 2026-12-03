@@ -1388,7 +1388,7 @@ class CatalogSettings(Viewer):
         """The dashboards and metrics using the table, each a link."""
         dashboards, metrics = self.usage()
         links = [
-            *((f"/dash/{d.dashboard_id}", d.title, "space_dashboard") for d in dashboards.get((ref, table), [])),
+            *((f"/asset/{d.dashboard_id}", d.title, "space_dashboard") for d in dashboards.get((ref, table), [])),
             *((f"/data/metrics/{name}", name, "functions") for name in metrics.get((ref, table), [])),
         ]
         buttons = []

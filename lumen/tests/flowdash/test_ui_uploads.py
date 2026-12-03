@@ -15,7 +15,7 @@ pytest.importorskip("pytest_playwright")
 pytest.importorskip("panel_flowdash.admin.wizard")
 
 from panel.tests.util import serve_component
-from panel_flowdash.dashboard_store import DashboardStore
+from panel_flowdash.asset_store import AssetStore
 from playwright.sync_api import expect
 
 from lumen.flowdash.app import build_routes
@@ -38,8 +38,8 @@ def test_an_admin_turns_uploads_on_and_a_file_becomes_a_table(page, tmp_path, mo
     (tmp_path / "turbines.csv").write_text("p_name,p_cap\nAlta,6.0\n")
     (tmp_path / PROJECT_FILE).write_text(f"general:\n  admins: [{getpass.getuser()}]\n")
     (tmp_path / "regional sales.csv").write_text("region,revenue\nNorth,120.5\nSouth,98\n")
-    store = DashboardStore(str(tmp_path / "dash.db"))
-    dashboard = store.create_dashboard(getpass.getuser(), "Sales")
+    store = AssetStore(str(tmp_path / "dash.db"))
+    dashboard = store.create_asset(getpass.getuser(), "Sales")
     routes = build_routes(["turbines.csv"], db_path=tmp_path / "dash.db", project=tmp_path / PROJECT_FILE)
     page.set_viewport_size({"width": 1400, "height": 900})
     serve_component(page, routes, suffix="/admin/uploads")
@@ -51,7 +51,7 @@ def test_an_admin_turns_uploads_on_and_a_file_becomes_a_table(page, tmp_path, mo
     expect(page.get_by_text("All changes saved")).to_be_visible()
     assert load_project(tmp_path / PROJECT_FILE).raw("uploads") == {"enabled": True}
 
-    page.goto(f"{base}/dash/{dashboard.dashboard_id}")
+    page.goto(f"{base}/asset/{dashboard.asset_id}")
     add = page.locator(".flowdash-add-data button").first
     expect(add).to_be_visible(timeout=20000)
     add.click()
@@ -62,7 +62,7 @@ def test_an_admin_turns_uploads_on_and_a_file_becomes_a_table(page, tmp_path, mo
     manifest = json.loads((tmp_path / "uploads" / "manifest.json").read_text())
     assert [u["ref"] for u in manifest["uploads"]] == ["regional_sales"]
 
-    page.goto(f"{base}/dash/{dashboard.dashboard_id}?edit=true")
+    page.goto(f"{base}/asset/{dashboard.asset_id}?edit=true")
     expect(page.get_by_text("regional_sales (source)")).to_be_visible(timeout=20000)
 
     page.goto(f"{base}/admin/catalog")

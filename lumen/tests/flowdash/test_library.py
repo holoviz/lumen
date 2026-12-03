@@ -5,10 +5,10 @@ pytest.importorskip("duckdb")
 from panel_flowdash import FlowDash
 from panel_flowdash.agent import DashboardOps
 from panel_flowdash.app import FlowDashApp
+from panel_flowdash.asset_store import AssetStore
 from panel_flowdash.component_library import (
     ComponentLibraryError, library_components, merge_libraries,
 )
-from panel_flowdash.dashboard_store import DashboardStore
 
 from lumen.flowdash import (
     COMPONENTS, DATA_ID, FILTER_ID, SOURCE_ID, TABLE_ID, bind_source,
@@ -47,7 +47,7 @@ def test_library_nodes_build_a_pushed_down_dashboard(source, executed):
 
 def test_flowdash_app_offers_the_library(tmp_path):
     app = FlowDashApp(
-        project_dir=str(tmp_path), registry={}, store=DashboardStore(str(tmp_path / "dashboards.db")),
+        project_dir=str(tmp_path), registry={}, store=AssetStore(str(tmp_path / "dashboards.db")),
         component_libraries=["lumen.flowdash"],
     )
 
