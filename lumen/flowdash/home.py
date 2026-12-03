@@ -1,7 +1,7 @@
 """
 Lumen's side of panel-flowdash's Ask home (``FlowDashApp(home="explore")``):
 the data chips it offers, the scope a chat started there keeps the agent to,
-and the questions it suggests.
+the questions it suggests and its "Your data" card.
 
 A chip is one table the session may give the assistant, grouped by its
 source. Its id is the source's ref and the table joined by
@@ -40,6 +40,8 @@ SAMPLE_ROWS = 100
 FEW_ROWS = 50
 #: A text column with at most this many values in the sample counts as a category.
 CATEGORY_VALUES = 30
+#: The tables of a source the "Your data" card lists before "+N more".
+OVERVIEW_TABLES = 5
 #: The seconds a source gets to list its tables, and again to sample them, before its suggestions are dropped.
 SOURCE_TIMEOUT = 10
 
@@ -81,11 +83,36 @@ def chip_tables(source: Source, context: Mapping[str, t.Any], identity: t.Any = 
     return [table for table in authorized_tables(source, context, **kwargs) if table not in hidden]
 
 
+def count_text(count: int, noun: str) -> str:
+    """``count`` of ``noun`` in a few characters, e.g. "1 row", "950 rows" or "14k rows"."""
+    if count == 1:
+        return f"1 {noun}"
+    for size, suffix in ((1_000_000_000, "B"), (1_000_000, "M"), (1_000, "k")):
+        if count >= size:
+            value = count / size
+            # 14k, but 1.2M: one decimal only while it says something.
+            shown = f"{value:.1f}".removesuffix(".0") if value < 10 else f"{value:.0f}"
+            return f"{shown}{suffix} {noun}s"
+    return f"{count} {noun}s"
+
+
+def known_rows(source: Source, table: str) -> int | None:
+    """The rows of ``table`` the catalog already knows, without reading it, or None."""
+    from .catalog import known_info
+
+    info = known_info(source, table)
+    if info is not None and info.rows is not None:
+        return info.rows
+    rows = vars(source).get(_COLUMNS, {}).get(table, {}).get("rows")
+    return rows if isinstance(rows, int) else None
+
+
 def data_chips(context: Mapping[str, t.Any], identity: Identity | None = None) -> list[dict[str, str]]:
     """
     The Ask home's chips for the session whose editor context is
     ``context``: each table of each source it may access that is not turned
-    off for the assistant, grouped by the source's ref.
+    off for the assistant, grouped by the source's ref, with its rows as
+    the chip's detail where the catalog knows them.
     """
     identity = identity if identity is not None else session_identity(context)
     chips = []
@@ -95,7 +122,11 @@ def data_chips(context: Mapping[str, t.Any], identity: Identity | None = None) -
         except Exception as exc:
             logger.warning("Could not list the tables of %r for the Ask home: %s", ref, exc)
             continue
-        chips.extend({"id": chip_id(ref, table), "label": table, "group": ref} for table in tables)
+        for table in tables:
+            chip = {"id": chip_id(ref, table), "label": table, "group": ref}
+            if (rows := known_rows(source, table)) is not None:
+                chip["detail"] = count_text(rows, "row")
+            chips.append(chip)
     return chips
 
 
@@ -279,17 +310,35 @@ def table_columns(source: Source, table: str) -> dict[str, t.Any]:
     return found
 
 
-def table_questions(table: str, columns: Mapping[str, t.Any], named: bool = False) -> list[str]:
-    """The heuristic questions about ``table``, ``named`` in them when several tables are offered."""
+#: The Material icon of each kind of suggested question.
+ICONS = {"time": "show_chart", "breakdown": "bar_chart", "distribution": "area_chart", "table": "table_rows"}
+
+
+def _question(text: str, kind: str, *columns: str) -> dict[str, t.Any]:
+    return {"text": text, "columns": list(columns), "icon": ICONS[kind]}
+
+
+def table_questions(table: str, columns: Mapping[str, t.Any], named: bool = False) -> list[dict[str, t.Any]]:
+    """
+    The heuristic questions about ``table``, ``named`` in them when several
+    tables are offered, each with the columns it uses and the icon of its
+    kind: a time series, a breakdown, a distribution or the table itself.
+    """
     suffix = f" in {_words(table)}" if named else ""
     questions = []
     measure = columns["measures"][0] if columns["measures"] else None
     if measure and columns["time"]:
-        questions.append(f"{_words(measure).capitalize()} over time{suffix}")
+        time = columns["time"][0]
+        questions.append(_question(f"{_words(measure).capitalize()} over time{suffix}", "time", time, measure))
     if measure and columns["categories"]:
-        questions.append(f"{_words(measure).capitalize()} by {_words(columns['categories'][0])}{suffix}")
+        category = columns["categories"][0]
+        questions.append(_question(
+            f"{_words(measure).capitalize()} by {_words(category)}{suffix}", "breakdown", category, measure
+        ))
+    if measure:
+        questions.append(_question(f"Distribution of {_words(measure)}{suffix}", "distribution", measure))
     if columns["rows"] is not None and columns["rows"] <= FEW_ROWS:
-        questions.append(f"Show {_words(table)}")
+        questions.append(_question(f"Show {_words(table)}", "table"))
     return questions
 
 
@@ -390,12 +439,15 @@ async def _picked_tables(
 
 async def heuristic_questions(
     chips: Sequence[t.Any], context: Mapping[str, t.Any], identity: t.Any = None
-) -> list[str]:
+) -> list[dict[str, t.Any]]:
     """
     A few questions about the tables of ``chips``, or of the first
     accessible tables when none is picked, from their columns alone: a time
     column and a measure give "X over time", a category and a measure
-    "X by Y", and a small table "Show <table>". No model is asked.
+    "X by Y", a measure "Distribution of X", and a small table
+    "Show <table>". No model is asked. Each is a mapping with its ``text``,
+    the ``columns`` it uses and an ``icon``, as panel-flowdash's
+    ``suggest_questions`` hook takes them.
 
     Sources are read on threads, side by side, so a slow or failing source
     only loses its own tables' questions.
@@ -420,16 +472,129 @@ async def heuristic_questions(
         for _, source, table in picked if (id(source), table) in columns
     ]
     # One question from each table before a second from any, so each picked table is asked about.
-    questions: list[str] = []
+    questions: list[dict[str, t.Any]] = []
     for rank in range(max((len(q) for q in per_table), default=0)):
         questions.extend(q[rank] for q in per_table if rank < len(q))
     return questions
 
 
-def attach_home(app: t.Any, add_data: t.Any = None) -> None:
+# ---------------------------------------------------------------------------
+# Your data
+
+
+_OVERVIEW_CSS = """
+:host { min-width: 0; }
+.source { display: flex; align-items: baseline; gap: 8px; flex-wrap: wrap; margin-top: 4px; }
+.source + .tables { margin-bottom: 8px; }
+.name { font-family: "Roboto Mono", ui-monospace, monospace; font-weight: 500; color: var(--mui-palette-text-primary); }
+.muted, .tables td.rows, .tables td.about, .more { color: var(--mui-palette-text-secondary); font-size: 0.8125rem; }
+.tables { border-collapse: collapse; width: 100%; margin: 4px 0 0 0; }
+.tables td { padding: 4px 16px 4px 0; vertical-align: baseline; }
+.tables td.table { font-family: "Roboto Mono", ui-monospace, monospace; font-size: 0.875rem; white-space: nowrap;
+  padding-left: 16px; color: var(--mui-palette-text-primary); }
+.tables td.rows { white-space: nowrap; }
+.tables td.about { width: 100%; }
+.more { padding-left: 16px; }
+.open { display: block; margin-top: 8px; color: var(--mui-palette-primary-main); font-size: 0.875rem; font-weight: 500;
+  text-decoration: none; }
+"""
+
+
+def _table_line(info: t.Any) -> str:
+    parts = []
+    if info is not None and info.rows is not None:
+        parts.append(f"{info.rows:,} {'row' if info.rows == 1 else 'rows'}")
+    if info is not None and info.columns:
+        parts.append(f"{len(info.columns)} {'column' if len(info.columns) == 1 else 'columns'}")
+    return " · ".join(parts)
+
+
+def overview_html(context: Mapping[str, t.Any], identity: t.Any = None, data_route: str | None = None) -> str | None:
+    """
+    The "Your data" card's content for the session whose editor context is
+    ``context``: each source it may access with its type, files and when it
+    was added, and its tables with the rows, columns and description the
+    catalog already knows. None when the session has no data. Lists the
+    sources' tables, which may query a source, so call it off the event loop.
+    """
+    from panel_flowdash.admin.kit import esc
+
+    from .access import can_access_source, can_access_table
+    from .catalog import catalog_tables, known_info
+    from .data import source_summaries
+
+    identity = identity if identity is not None else session_identity(context)
+    tables, _ = catalog_tables(context)
+    tables = [
+        entry for entry in tables if can_access_table(entry.source, entry.table, context, identity=identity)
+    ]
+    by_ref: dict[str, list[t.Any]] = {}
+    for entry in tables:
+        by_ref.setdefault(entry.ref, []).append(entry)
+    parts = []
+    for summary in source_summaries(context, tables):
+        entries = by_ref.get(summary.ref, [])
+        if summary.problem or not entries or not can_access_source(summary.ref, context, identity=identity):
+            continue
+        hidden = hidden_tables(entries[0].source, context)
+        what = " · ".join(part for part in (summary.kind, ", ".join(summary.files)) if part)
+        parts.append(
+            f'<div class="source"><span class="name">{esc(summary.ref)}</span>'
+            f'<span class="muted">{esc(what)}</span><span class="muted">{esc(summary.origin)}</span></div>'
+        )
+        rows = []
+        for entry in entries[:OVERVIEW_TABLES]:
+            info = known_info(entry.source, entry.table)
+            about = info.description if info is not None and info.description else ""
+            if not about and entry.table in hidden:
+                about = "Off for the assistant"
+            rows.append(
+                f'<tr><td class="table">{esc(entry.table)}</td><td class="rows">{esc(_table_line(info))}</td>'
+                f'<td class="about">{esc(about)}</td></tr>'
+            )
+        if rows:
+            parts.append(f'<table class="tables">{"".join(rows)}</table>')
+        if len(entries) > OVERVIEW_TABLES:
+            parts.append(f'<div class="more">+{len(entries) - OVERVIEW_TABLES} more tables</div>')
+    if not parts:
+        return None
+    if data_route:
+        parts.append(f'<a class="open" href="{esc(data_route)}">Open Data</a>')
+    return "".join(parts)
+
+
+async def data_overview(
+    context: Mapping[str, t.Any], identity: t.Any = None, data_route: str | None = None
+) -> t.Any:
+    """
+    The "Your data" card for ``identity``'s session, read on the
+    suggestions' own pool so the catalog is never read on the event loop:
+    None, which leaves the card out, when there is no data or the catalog
+    cannot be read within ``SOURCE_TIMEOUT``.
+    """
+    loop = asyncio.get_running_loop()
+    try:
+        html = await asyncio.wait_for(
+            loop.run_in_executor(_EXECUTOR, overview_html, context, identity, data_route), SOURCE_TIMEOUT
+        )
+    except TimeoutError:
+        logger.warning("Gave up on the data overview for the Ask home after %ss", SOURCE_TIMEOUT)
+        return None
+    except Exception as exc:
+        logger.warning("Could not describe the data for the Ask home: %s", exc)
+        return None
+    if html is None:
+        return None
+    from panel_flowdash.admin.kit import cell
+
+    return cell(html, stylesheets=[_OVERVIEW_CSS], css_classes=["lumen-home-overview"])
+
+
+def attach_home(app: t.Any, add_data: t.Any = None, data_route: str | None = None) -> None:
     """
     Give ``app``'s session its Ask home hooks over its own editor context:
-    its data chips, its suggested questions and, when given, ``add_data``.
+    its data chips, its suggested questions, its "Your data" card, linking
+    to ``data_route`` when given, and, when given, ``add_data``.
     """
     editor = getattr(app, "editor", None)
     context = getattr(editor, "context", None)
@@ -439,10 +604,15 @@ def attach_home(app: t.Any, add_data: t.Any = None) -> None:
     if app.data_chips is None:
         updates["data_chips"] = lambda identity: data_chips(context, identity)
     if app.suggest_questions is None:
-        async def suggest_questions(chips: Sequence[t.Any]) -> list[str]:
+        async def suggest_questions(chips: Sequence[t.Any]) -> list[dict[str, t.Any]]:
             return await heuristic_questions(chips, context, session_identity(context))
 
         updates["suggest_questions"] = suggest_questions
+    if app.data_overview is None:
+        async def overview(identity: t.Any) -> t.Any:
+            return await data_overview(context, identity, data_route)
+
+        updates["data_overview"] = overview
     if add_data is not None and app.add_data is None:
         updates["add_data"] = add_data
     app.param.update(updates)
