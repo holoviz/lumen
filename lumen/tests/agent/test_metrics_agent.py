@@ -10,11 +10,12 @@ from pydantic_ai import ModelRetry
 from pydantic_ai.messages import ModelResponse, TextPart, ToolCallPart
 from pydantic_ai.models.function import FunctionModel
 
-from lumen.agent import AgentSession, _graph
+from lumen.agent import AgentSession, _graph, answer_parts
+from lumen.agent._graph import node_sql
 from lumen.agent.authoring import add_chart, add_metric, add_sql
 from lumen.agent.data import list_tables
 from lumen.agent.edits import dashboard_state
-from lumen.agent.evals import node_sql, snapshot
+from lumen.agent.evals import snapshot
 from lumen.flowdash import METRIC_ID
 from lumen.flowdash.metrics import read_metrics
 from lumen.flowdash.project import parse_project
@@ -224,6 +225,24 @@ async def test_metric_turn_is_scored_by_its_rows_and_sql():
         session.close()
     assert turn.rows == [["CA", 1], ["IA", 1], ["TX", 2]]
     assert 'FROM (SELECT * FROM "turbines")' in turn.sql
+
+
+async def test_a_metric_turn_gives_answer_parts_with_its_rows():
+    metrics = read_metrics(parse_project(PROJECT, "flowdash.yaml"))
+    calls = iter([
+        [ToolCallPart("add_metric", {"metric": "capacity", "name": "by_state", "measures": ["turbines"],
+                                     "dimensions": ["state"], "order_by": ["state"]})],
+        [TextPart("CA 1, IA 1, TX 2")],
+    ])
+    session = AgentSession(DuckDBSource(uri=":memory:", tables=TABLES),
+                           FunctionModel(lambda m, i: ModelResponse(next(calls))), metrics=metrics)
+    try:
+        parts = answer_parts(session, await session.ask("Turbines by state?"))
+    finally:
+        session.close()
+    assert parts.status == "success" and 'FROM (SELECT * FROM "turbines")' in parts.sql
+    assert parts.pipeline.data.values.tolist() == [["CA", 1], ["IA", 1], ["TX", 2]]
+    assert [step.tool for step in parts.steps] == ["add_metric"] and parts.view is None
 
 
 async def test_add_metric_in_explore_refuses_to_change_a_dashboard_metric_node(session):
