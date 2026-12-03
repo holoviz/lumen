@@ -129,6 +129,9 @@ def _fresh_context(planner: Planner, source: Source, visible_slugs: set[str] | N
     # Starts from the Planner's own context, which holds only its shared
     # vector stores, so nothing one question adds is seen by an unrelated one
     context: dict[str, Any] = {**planner.context, "source": source, "sources": [source]}
+    # A shallow copy would share the Planner's tables_metadata dict, which
+    # MetadataLookup.prepare adds, so each question fills its own
+    context["tables_metadata"] = dict(planner.context.get("tables_metadata", {}))
     if visible_slugs is not None:
         context["visible_slugs"] = visible_slugs
     return context

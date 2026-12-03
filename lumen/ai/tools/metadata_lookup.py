@@ -124,6 +124,11 @@ class MetadataLookup(VectorLookupTool):
     _sources_in_progress = weakref.WeakKeyDictionary()
     _sources_processed = weakref.WeakKeyDictionary()
     _source_provenance = weakref.WeakKeyDictionary()
+    # The tables_metadata each store's syncs produced, by table slug. A
+    # reused Planner syncs every question's own fresh context, and a source
+    # the store already holds is skipped, so its entries are copied from here
+    # into that context; otherwise the question has no table metadata (#2492).
+    _tables_metadata = weakref.WeakKeyDictionary()
     _progress_lock = asyncio.Lock()  # Lock for thread-safe access
 
     input_schema = MetadataLookupInputs
@@ -209,6 +214,7 @@ class MetadataLookup(VectorLookupTool):
         table_slug = f"{source.name}{SOURCE_TABLE_SEPARATOR}{table_name}"
         context["tables_metadata"][table_slug] = vector_info.copy()
         context["tables_metadata"][table_slug]["source_name"] = source.name  # need this to rebuild the slug
+        self._tables_metadata.setdefault(self.vector_store, {})[table_slug] = context["tables_metadata"][table_slug]
 
         # Create column schema objects
         columns = []
@@ -292,6 +298,7 @@ class MetadataLookup(VectorLookupTool):
                     log_debug(
                         f"[MetadataLookup] Skipping source {source.name} at provenance {source_provenance} - already processed {known_count} tables"
                     )
+                    self._restore_tables_metadata(store, source, context)
                     continue
 
                 # Mark this source as in progress with current table count
@@ -374,8 +381,15 @@ class MetadataLookup(VectorLookupTool):
     @classmethod
     def forget(cls, store) -> None:
         """Forget what was synced into a store, so the next sync into it runs in full."""
-        for cache in (cls._sources_in_progress, cls._sources_processed, cls._source_provenance):
+        for cache in (cls._sources_in_progress, cls._sources_processed, cls._source_provenance, cls._tables_metadata):
             cache.pop(store, None)
+
+    def _restore_tables_metadata(self, store, source, context: TContext) -> None:
+        """Give context the tables_metadata an earlier sync of source into store produced."""
+        tables_metadata = context.setdefault("tables_metadata", {})
+        for table_slug, entry in self._tables_metadata.get(store, {}).items():
+            if entry.get("source_name") == source.name:
+                tables_metadata.setdefault(table_slug, entry)
 
     def _cleanup_sources_in_progress(self, store, processed_sources):
         """Clean up the sources_in_progress tracking after tasks are completed."""
