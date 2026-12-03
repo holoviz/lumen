@@ -354,8 +354,8 @@ _converted: weakref.WeakKeyDictionary[Llm, Model] = weakref.WeakKeyDictionary()
 
 
 @cache
-def _model_from_spec(spec: str, backend: str) -> Llm | Model:
-    """The pydantic-ai model, or for backend="agent" a converted Llm, a string names; one per string."""
+def _model_from_spec(spec: str, backend: str) -> Model:
+    """The pydantic-ai model a string names on backend, one per string."""
     return resolve_model(spec, backend).model
 
 
@@ -1361,9 +1361,11 @@ class Answer(param.Parameterized):
             # Keywords that are not params, e.g. hvPlot's responsive or grid
             view = _clone(view, pipeline=pipeline, **view.kwargs)
             editor = None if editor is None else type(editor)(component=view)
+        # A backend's state may hold a live session, which the cache must not keep open or share
+        context = self._context.detached() if hasattr(self._context, "detached") else self._context
         copy = Answer(
             **{**values, "pipeline": pipeline, "view": view},
-            agents=self._agents, backend=self._backend, context=self._context, data=self._data,
+            agents=self._agents, backend=self._backend, context=context, data=self._data,
             editor=editor, llm=self._llm, sql_failed=self._sql_failed,
         )
         copy.param.update(cached=True, usage=UsageCollector())

@@ -10,7 +10,10 @@ import weakref
 from contextlib import contextmanager, suppress
 from typing import TYPE_CHECKING, Any
 
+import sqlglot
+
 from pydantic import TypeAdapter, ValidationError, create_model
+from sqlglot import exp
 
 from ..config import SOURCE_TABLE_SEPARATOR
 from ..util import as_pandas, log
@@ -23,7 +26,7 @@ from .utils import format_error
 if TYPE_CHECKING:
     from pydantic_ai.models import Model
 
-    from ..agent.headless import AgentSession
+    from ..agent.headless import AgentSession, AnswerParts
     from ..pipeline import Pipeline
     from ..sources import Source
     from ..sources.data import DataT
@@ -52,6 +55,29 @@ class Conversation:
 
     def close(self) -> None:
         self._close()
+
+
+class AgentState:
+    """
+    An answer's place in a conversation: the conversation and the messages
+    it had seen when the answer was made. Several answers share one
+    conversation, so only the one at its tip goes on in its session; the
+    others start a new session from their messages.
+    """
+
+    def __init__(self, conversation: Conversation | None, seen: list[dict[str, str]]):
+        self.conversation = conversation
+        self.seen = list(seen)
+
+    def live(self) -> Conversation | None:
+        """The conversation, if its session has seen exactly these messages since."""
+        if self.conversation is not None and self.conversation.seen == self.seen:
+            return self.conversation
+        return None
+
+    def detached(self) -> AgentState:
+        """These messages without the session, e.g. for the answer cache, which must not keep sessions open."""
+        return AgentState(None, self.seen)
 
 
 def _close_later(session: AgentSession) -> None:
@@ -125,13 +151,34 @@ class AgentBackend:
             for record in usage.records:
                 scope.add(record)
 
+    def _outside(self, parts: AnswerParts) -> list[str]:
+        """The source's tables outside the visible ones that the turn's SQL reads."""
+        if not self.visible_slugs:
+            return []
+        visible = {slug.split(SOURCE_TABLE_SEPARATOR, 1)[-1] for slug in self.visible_slugs}
+        hidden = {table for table in self.source.get_tables() if table not in visible}
+        queries = [parts.sql, *(step.arguments.get("sql") for step in parts.steps)]
+        read = set()
+        for sql in filter(None, queries):
+            with suppress(Exception):
+                read |= {table.name for table in sqlglot.parse_one(sql, read="duckdb").find_all(exp.Table)}
+        return sorted(read & hidden)
+
     async def _turn(
-        self, conversation: Conversation, question: str, messages: list[dict[str, str]],
+        self, state: AgentState | None, question: str, messages: list[dict[str, str]],
         data: DataT | Pipeline | None, agents: list | None,
     ) -> Answer:
+        """
+        One turn on the session of state if it is at its tip, sending only
+        the messages it has not seen, else on a new session with messages
+        as a transcript.
+        """
         from ..agent import answer_parts
         from .answer import Answer
 
+        conversation = None if state is None else state.live()
+        if conversation is None:
+            conversation = self._session()
         session = conversation.session
         turn = await session.ask(_render(_unseen(conversation.seen, messages)))
         parts = answer_parts(session, turn)
@@ -140,8 +187,11 @@ class AgentBackend:
         failed = parts.status != "success"
         if not failed and not parts.value.strip() and parts.pipeline is None:
             failed, parts.error = True, "The agent finished without querying the data or writing an answer."
+        if not failed and (outside := self._outside(parts)):
+            # The agent's source holds every table; it is only told which to use
+            failed, parts.error = True, f"The agent read {', '.join(outside)}, which this question is not about."
         answer = Answer(
-            agents=agents, backend=self, context=conversation, data=data, llm=self.model,
+            agents=agents, backend=self, context=AgentState(conversation, conversation.seen), data=data, llm=self.model,
             error=parts.error, pipeline=parts.pipeline, question=question, source=self.source,
             spec=parts.spec, sql=parts.sql, status="error" if failed else "success",
             usage=parts.usage, value=parts.value or (f"Lumen could not answer {question!r}." if failed else ""),
@@ -151,30 +201,34 @@ class AgentBackend:
         return answer
 
     async def respond(
-        self, question: str, messages: list[dict[str, str]], state: Conversation | None = None, *,
+        self, question: str, messages: list[dict[str, str]], state: AgentState | None = None, *,
         data: DataT | Pipeline | None = None, agents: list | None = None, confirm: bool = False,
-    ) -> tuple[Answer, Conversation]:
+    ) -> tuple[Answer, AgentState]:
         """
-        One agent turn, in the conversation state goes on from or a new
-        one. Raises NotImplementedError with confirm.
+        One agent turn, going on from state's session while nothing has
+        moved it on, else in a new one. Raises NotImplementedError with confirm.
         """
         if confirm:
             raise NotImplementedError(CONFIRM_UNSUPPORTED)
-        conversation = self._session() if state is None else state
-        return await self._turn(conversation, question, messages, data, agents), conversation
+        answer = await self._turn(state, question, messages, data, agents)
+        return answer, answer._context
 
     async def run(self, answer: Answer, state: Any) -> tuple[Answer, Any]:
         raise NotImplementedError(CONFIRM_UNSUPPORTED)
 
     async def refine(self, answer: Answer, instruction: str) -> Answer:
-        """A follow-up turn in the answer's conversation, asking for the change."""
+        """
+        A follow-up turn asking for the change, after the conversation as it
+        stood when answer was made. Unlike the legacy backend's refine, the
+        agent may query the data again.
+        """
         if answer.status == "error":
             raise ValueError("This answer failed, so it has no chart to refine. Use answer.retry() to ask again.")
-        conversation = answer._context
-        if not isinstance(conversation, Conversation):
+        state = answer._context
+        if not isinstance(state, AgentState):
             raise ValueError("refine needs the conversation this answer was made in.")
-        messages = [*conversation.seen, {"role": "user", "content": instruction}]
-        refined = await self._turn(conversation, answer.question, messages, answer._data, answer._agents)
+        messages = [*state.seen, {"role": "user", "content": instruction}]
+        refined = await self._turn(state, answer.question, messages, answer._data, answer._agents)
         refined._conversation, refined._history = answer._conversation, answer._history
         return refined
 
@@ -196,7 +250,7 @@ class AgentBackend:
             with suppress(ValidationError):
                 answer.result = adapter.validate_python(shape)
                 return
-        name = returns.__name__ if isinstance(returns, type) else str(returns)
+        name = getattr(returns, "__name__", repr(returns))
         content = f"Question: {answer.question}\n\nAnswer: {answer.value}"
         if df is not None and sharing.share == "sample":
             csv = mask_frame(df.head(20)).to_csv(index=False, lineterminator="\n")
@@ -221,10 +275,22 @@ class AgentBackend:
         answer.result = result.output.result
 
     def explore(self, answer: Answer, **params) -> Any:
-        """The FlowDash editor of the answer's session, on its Explore view."""
-        conversation = answer._context
-        if not isinstance(conversation, Conversation):
+        """
+        The FlowDash editor of the answer's session, on its Explore view. The
+        dashboard is the conversation's as it is now, later turns included.
+        An answer no session holds, e.g. from the cache, gets a new session
+        with its query as a SQL node.
+        """
+        state = answer._context
+        if not isinstance(state, AgentState):
             raise ValueError("explore needs the conversation this answer was made in.")
+        conversation = state.conversation
+        if conversation is None:
+            conversation = self._session()
+            if answer.sql:
+                conversation.session.add_sql("answer", answer.sql)
+            # The new session has not seen the messages, so refine still starts afresh
+            state.conversation = conversation
         editor = conversation.session.editor
         # The editor keeps the session open while it is shown
         editor._lumen_conversation = conversation
@@ -232,7 +298,11 @@ class AgentBackend:
         return editor
 
     def fingerprint(self) -> str:
-        """The model's settings, the backend and the tables the agent is told to answer from."""
+        """
+        The model's settings, the backend and the tables the agent is told to
+        answer from. lumen.agent's prompts and tools are not in it, so a cached
+        answer outlives a change to them within one process.
+        """
         return "\0".join(("agent", model_fingerprint(self.model), self._instructions()))
 
     @contextmanager
