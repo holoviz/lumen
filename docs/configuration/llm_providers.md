@@ -191,14 +191,22 @@ lumen-ai serve penguins.csv --provider codex-cli
 lumen-ai serve penguins.csv --provider claude-code
 ```
 
+Or configure them in Python with `lmai.llm.CodexCli` and `lmai.llm.ClaudeCode`:
+
+``` py title="CodexCli and ClaudeCode in Python"
+llm = lmai.llm.CodexCli()
+# or
+llm = lmai.llm.ClaudeCode(model_kwargs={"default": {"model": "sonnet"}})
+```
+
 !!! warning "Local development only"
     The server process launches a command-line agent for every LLM request. Do
     not expose this configuration as a public or multi-user Lumen deployment.
-    Codex runs with its `read-only` sandbox and Claude Code uses `plan` mode by
-    default. Claude Code can use up to three turns per Lumen request so it can
-    complete internal tool calls. The providers collect a completed response
-    rather than streaming tokens, and do not yet expose Lumen function tools to
-    the coding CLIs.
+    Codex runs with its `read-only` sandbox and Claude Code uses `dontAsk`
+    permission mode by default with built-in tools disabled (`--tools ""`).
+    Claude Code can use up to three turns per Lumen request (`max_turns=3`).
+    The providers collect a completed response rather than streaming tokens, and
+    do not yet expose Lumen function tools to the coding CLIs.
 
 ### GitHub Copilot CLI
 
@@ -216,6 +224,12 @@ Start Lumen with it, with or without a dataset:
 ``` bash
 lumen-ai serve --provider copilot-cli
 lumen-ai serve penguins.csv --provider copilot-cli
+```
+
+Or instantiate `lmai.llm.CopilotCli` in Python:
+
+``` py title="CopilotCli in Python"
+llm = lmai.llm.CopilotCli()
 ```
 
 Copilot picks the model by default. Lumen then keeps one Copilot process
@@ -254,6 +268,12 @@ Start Lumen with it, with or without a dataset:
 ``` bash
 lumen-ai serve --provider antigravity-cli
 lumen-ai serve penguins.csv --provider antigravity-cli
+```
+
+Or instantiate `lmai.llm.AntigravityCli` in Python:
+
+``` py title="AntigravityCli in Python"
+llm = lmai.llm.AntigravityCli()
 ```
 
 Lumen uses `gemini-3.8-flash-low` by default, a low-cost Flash model and the
@@ -394,6 +414,7 @@ The default values for each provider are:
 | `Groq` | `GROQ_API_KEY` |
 | `Kilo` | `KILO_API_KEY` |
 | `Ollama`, `LlamaCpp`, `MLX`, `AINavigator` | *(none required)* |
+| `CodexCli`, `ClaudeCode`, `CopilotCli`, `AntigravityCli` | *(none required; uses local CLI login)* |
 
 ### Checking available models
 
