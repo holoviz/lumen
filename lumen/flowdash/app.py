@@ -582,7 +582,7 @@ def _lumen_session(factory: Any, uploads: Uploads | None = None, data: bool = Fa
         require_tool_approval(app)
         if uploads is not None:
             uploads.attach(app)
-        attach_home(app, _add_data_action(app, uploads) if data else None)
+        attach_home(app, _add_data_action(app, uploads) if data else None, f"/{DATA_ROUTE}" if data else None)
         return app
 
     return lumen_factory
