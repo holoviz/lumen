@@ -265,19 +265,34 @@ def test_lumen_ai_backend_is_read_when_asking(monkeypatch):
     assert isinstance(answer_module._default_llm(), L.OpenAI)
 
 
-async def test_a_pydantic_ai_string_is_not_implemented_yet():
+async def test_a_pydantic_ai_string_runs_on_the_agent_backend(monkeypatch):
+    _require("openai")
+    from lumen.ai._agent_backend import AgentBackend
+
+    monkeypatch.setenv("OPENAI_API_KEY", "dummy")
     configure(llm="openai:gpt-x")
-    with pytest.raises(NotImplementedError, match="agent backend"):
-        await aask(pd.DataFrame({"a": [1, 2]}), "How many rows?")
+    backend = await answer_module._backend(answer_module.read(pd.DataFrame({"a": [1]})), None, None, None)
+    assert isinstance(backend, AgentBackend)
+    assert backend.model.model_name == "gpt-x"
 
 
-async def test_asking_with_a_pydantic_ai_model_is_not_implemented_yet():
+async def test_a_pydantic_ai_model_runs_on_the_agent_backend():
     pytest.importorskip("pydantic_ai")
     from pydantic_ai.models.test import TestModel
 
-    configure(llm=TestModel())
-    with pytest.raises(NotImplementedError, match="agent backend"):
-        await aask(pd.DataFrame({"a": [1, 2]}), "How many rows?")
+    from lumen.ai._agent_backend import AgentBackend
+
+    model = TestModel()
+    configure(llm=model)
+    backend = await answer_module._backend(answer_module.read(pd.DataFrame({"a": [1]})), None, None, None)
+    assert isinstance(backend, AgentBackend) and backend.model is model
+
+
+async def test_an_llm_stays_on_the_legacy_backend_under_auto():
+    llm = MockLLM()
+    configure(llm=llm)
+    backend = await answer_module._backend(answer_module.read(pd.DataFrame({"a": [1]})), None, None, None)
+    assert isinstance(backend, answer_module.LegacyBackend) and backend.planner.llm is llm
 
 
 def test_to_pydantic_ai_refuses_an_llm_it_does_not_know():
@@ -285,14 +300,29 @@ def test_to_pydantic_ai_refuses_an_llm_it_does_not_know():
         to_pydantic_ai(MockLLM())
 
 
-async def test_asking_an_llm_on_the_agent_backend_is_not_implemented_yet():
+async def test_asking_an_llm_on_the_agent_backend_converts_it_or_says_why_not():
     configure(llm=MockLLM())
     configure(backend="agent")
-    with pytest.raises(NotImplementedError, match="agent backend"):
-        await aask(pd.DataFrame({"a": [1, 2]}), "How many rows?")
+    with pytest.raises(TypeError, match="no pydantic-ai equivalent"):
+        await aask(pd.DataFrame({"a": [2]}), "How many rows?")
 
 
-async def test_lumen_ai_backend_agent_stops_a_question_with_an_llm(monkeypatch):
+async def test_lumen_ai_backend_agent_converts_an_llm(monkeypatch):
+    _require("openai")
+    from lumen.ai._agent_backend import AgentBackend
+
     monkeypatch.setenv("LUMEN_AI_BACKEND", "agent")
-    with pytest.raises(NotImplementedError, match="agent backend"):
-        await aask(pd.DataFrame({"a": [1, 2]}), "How many rows?", llm=MockLLM())
+    llm = L.OpenAI(api_key="k", model_kwargs={"default": {"model": "gpt-x"}})
+    backend = await answer_module._backend(answer_module.read(pd.DataFrame({"a": [1]})), llm, None, None)
+    assert isinstance(backend, AgentBackend) and backend.model.model_name == "gpt-x"
+    again = await answer_module._backend(answer_module.read(pd.DataFrame({"a": [1]})), llm, None, None)
+    assert again.model is backend.model
+
+
+def test_legacy_only_helpers_still_refuse_a_pydantic_ai_model():
+    pytest.importorskip("pydantic_ai")
+    from pydantic_ai.models.test import TestModel
+
+    configure(llm=TestModel())
+    with pytest.raises(NotImplementedError, match="needs a Lumen LLM"):
+        answer_module._default_llm()

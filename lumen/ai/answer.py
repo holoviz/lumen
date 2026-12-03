@@ -183,8 +183,8 @@ def configure(
     LLM on Lumen's own stack and a pydantic-ai model on the agent backend,
     "legacy" builds a Lumen LLM from a string, and "agent" converts a Lumen
     LLM with lumen.ai.models.to_pydantic_ai. LUMEN_AI_BACKEND sets it too;
-    None goes back to it. The agent backend is not available yet, so asking
-    a question with it raises NotImplementedError.
+    None goes back to it. On the agent backend Lumen's FlowDash agent
+    answers, and agents= does not apply; confirm=True is not supported there yet.
 
     max_rows caps the rows an answer's data holds (1,000,000 by
     default), as a LIMIT on its query; None lifts the cap.
@@ -307,7 +307,10 @@ def _default_llm() -> Llm:
 
 
 def _legacy_llm(llm: Llm | Model | str | None) -> Llm:
-    """The LLM a question runs on, which must be on the legacy backend for now."""
+    """
+    The Lumen LLM llm names, for what only the legacy stack does, e.g.
+    checks, overviews and cassettes; a pydantic-ai model raises.
+    """
     if llm is None:
         return _default_llm()
     backend = resolve_backend(_settings.get("backend"))
@@ -318,12 +321,42 @@ def _legacy_llm(llm: Llm | Model | str | None) -> Llm:
     if not isinstance(llm, Llm | str):
         # Refuses a pydantic-ai model on the legacy backend and objects that are no model at all
         resolve_model(llm, backend)
-    # backend="agent" would convert an Llm, but that backend cannot answer yet
     raise NotImplementedError(
-        "The agent backend, which runs pydantic-ai models, is not available yet. Pass a "
+        "Only ask, chat and their relatives run on the agent backend so far; this needs a "
         "Lumen LLM, e.g. lumen.ai.llm.OpenAI(), or configure(backend='legacy') to build "
         "one from a 'provider:model' string."
     )
+
+
+def _answer_model(llm: Llm | Model | str | None) -> Llm | Model:
+    """
+    What a question runs on: a Lumen LLM for the legacy backend, or a
+    pydantic-ai model for the agent backend, by the backend in effect.
+    """
+    if llm is None:
+        llm = _settings["llm"] or _env_llm(os.environ.get("LUMEN_AI_PROVIDER"), os.environ.get("LUMEN_AI_MODEL"))
+    backend = resolve_backend(_settings.get("backend"))
+    if isinstance(llm, Llm) and backend != "agent":
+        return llm
+    if isinstance(llm, str):
+        if backend != "agent" and builds_lumen_llm(llm, backend):
+            return _llm_from_spec(llm)
+        return _model_from_spec(llm, backend)
+    if isinstance(llm, Llm):
+        # backend="agent" asked for the conversion; one model per Llm keeps its client
+        if (model := _converted.get(llm)) is None:
+            model = _converted[llm] = resolve_model(llm, backend).model
+        return model
+    return resolve_model(llm, backend).model
+
+
+_converted: weakref.WeakKeyDictionary[Llm, Model] = weakref.WeakKeyDictionary()
+
+
+@cache
+def _model_from_spec(spec: str, backend: str) -> Model:
+    """The pydantic-ai model a string names on backend, one per string."""
+    return resolve_model(spec, backend).model
 
 
 @cache
@@ -381,6 +414,8 @@ def _after_fork() -> None:
     _new_loop.cache_clear()
     _planners.clear()
     _env_llm.cache_clear()
+    _model_from_spec.cache_clear()
+    _converted.clear()
     _LOOP_LOCK.release()
 
 
@@ -405,9 +440,16 @@ async def _planner(source: Source, llm: Llm, agents: list | None) -> Planner:
 
 async def _backend(
     source: Source, llm: Llm | Model | str | None, agents: list | None, visible_slugs: set[str] | None,
-) -> LegacyBackend:
-    """The backend a question about source runs on, which is the legacy one for now."""
-    return LegacyBackend(await _planner(source, _legacy_llm(llm), agents), source, visible_slugs)
+) -> AnswerBackend:
+    """
+    The backend a question about source runs on: the legacy one for a Lumen
+    LLM, the agent one for a pydantic-ai model, which ignores agents.
+    """
+    model = _answer_model(llm)
+    if isinstance(model, Llm):
+        return LegacyBackend(await _planner(source, model, agents), source, visible_slugs)
+    from ._agent_backend import AgentBackend
+    return AgentBackend(model, source, visible_slugs)
 
 
 async def _respond(
@@ -889,7 +931,7 @@ async def _ask_many(
     # Read once, so every question shares one Source and its Planner cache
     data = data if isinstance(data, Source | Pipeline) else read(data)
     # Resolved before any question starts, so a missing provider raises once
-    llm = _legacy_llm(llm)
+    llm = _answer_model(llm)
     agents = _settings["agents"] if agents is None else agents
     distinct = list(dict.fromkeys(questions))
     # _aask_messages copies the agents for each question
@@ -1096,7 +1138,8 @@ class Chat(param.Parameterized):
         if answer.status == "error":
             # The next question starts from the last answer that worked
             return
-        self._messages = [*messages, {"role": "assistant", "content": answer.value or answer.plan.title}]
+        reply = answer.value or (answer.plan.title if answer.plan is not None else "")
+        self._messages = [*messages, {"role": "assistant", "content": reply}]
         self._context = out_context
         self._level = (sharing.share, sharing.mask_pii)
 
@@ -1251,6 +1294,8 @@ class Answer(param.Parameterized):
         self._conversation: Chat | None = None
         # What reports clicks on the chart, kept alive with the answer
         self._streams: list = []
+        # The agent backend's tool calls, which trace shows in place of a plan
+        self._turn_steps: list = []
 
     async def arefine(self, instruction: str) -> Answer:
         """
@@ -1316,13 +1361,15 @@ class Answer(param.Parameterized):
             # Keywords that are not params, e.g. hvPlot's responsive or grid
             view = _clone(view, pipeline=pipeline, **view.kwargs)
             editor = None if editor is None else type(editor)(component=view)
+        # A backend's state may hold a live session, which the cache must not keep open or share
+        context = self._context.detached() if hasattr(self._context, "detached") else self._context
         copy = Answer(
             **{**values, "pipeline": pipeline, "view": view},
-            agents=self._agents, backend=self._backend, context=self._context, data=self._data,
+            agents=self._agents, backend=self._backend, context=context, data=self._data,
             editor=editor, llm=self._llm, sql_failed=self._sql_failed,
         )
         copy.param.update(cached=True, usage=UsageCollector())
-        copy._returns = self._returns
+        copy._returns, copy._turn_steps = self._returns, self._turn_steps
         return copy
 
     def _take(self, other: Answer) -> None:
@@ -1497,7 +1544,14 @@ class Answer(param.Parameterized):
         feed each other.
         """
         if self.plan is None:
-            return []
+            # An agent answer has no plan: each tool call is a step
+            return [
+                Step(
+                    title=step.tool, actor="Agent", instruction=json.dumps(step.arguments, default=str),
+                    status=step.status, seconds=None, llm_calls=None, requires=(), provides=(),
+                    sql=step.arguments.get("sql"),
+                ) for step in self._turn_steps
+            ]
         steps = []
         for i, task in enumerate(self.plan):
             seconds, calls = self.plan._runs.get(i, (None, None))
@@ -1869,13 +1923,18 @@ class Answer(param.Parameterized):
         """The why and each step as it ran, as Markdown; nothing for a plan with no steps."""
         lines = []
         for i, step in enumerate(self.trace, 1):
-            facts = [f"{step.seconds:.1f} s"] if step.seconds is not None else ["not run"]
+            if step.seconds is not None:
+                facts = [f"{step.seconds:.1f} s"]
+            else:
+                # An agent's tool call has no timing, but did run unless interrupted
+                facts = [step.status] if self.plan is None else ["not run"]
             if step.llm_calls:
                 facts.append(f"{step.llm_calls} LLM call{'s' if step.llm_calls > 1 else ''}")
             lines.append(f"{i}. **{step.actor}**: {step.title} · {', '.join(facts)}")
         if not lines:
             return ""
-        return "\n\n".join(part for part in (f"*{self.plan.reasoning}*" if self.plan.reasoning else "", "\n".join(lines)) if part)
+        reasoning = self.plan.reasoning if self.plan is not None else ""
+        return "\n\n".join(part for part in (f"*{reasoning}*" if reasoning else "", "\n".join(lines)) if part)
 
     @property
     def _plan_steps(self) -> str:

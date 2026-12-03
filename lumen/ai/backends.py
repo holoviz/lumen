@@ -2,7 +2,8 @@
 What answers the questions lumen.ai.ask, chat and an Answer's methods put.
 
 Lumen's own stack (a Planner with Lumen agents and a Lumen Llm) answers on
-the legacy backend; pydantic-ai models will answer on the agent backend.
+the legacy backend; pydantic-ai models answer on the agent backend, where
+Lumen's FlowDash agent works on a dashboard.
 An Answer holds the backend that made it and the backend's state, which is
 opaque to everything but that backend.
 """
@@ -56,8 +57,9 @@ class AnswerBackend(Protocol):
 
     async def refine(self, answer: Answer, instruction: str) -> Answer:
         """
-        Change answer's chart as instruction says, without querying the data
-        again. Returns a new Answer and leaves answer as it was. Raises
+        Change answer's chart as instruction says, on the legacy backend
+        without querying the data again; the agent backend may query it.
+        Returns a new Answer and leaves answer as it was. Raises
         ValueError when answer failed or has no chart this backend can change.
         """
 
