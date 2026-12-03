@@ -1,0 +1,249 @@
+"""
+The agent backend: a pydantic-ai model answers on a FlowDash dashboard,
+through lumen.agent's AgentSession, one session per conversation.
+"""
+from __future__ import annotations
+
+import asyncio
+import weakref
+
+from contextlib import contextmanager, suppress
+from typing import TYPE_CHECKING, Any
+
+from pydantic import TypeAdapter, ValidationError, create_model
+
+from ..config import SOURCE_TABLE_SEPARATOR
+from ..util import as_pandas, log
+from ._legacy_backend import _shapes
+from .models import model_fingerprint
+from .sharing import mask_frame, sharing
+from .usage import UsageCollector
+from .utils import format_error
+
+if TYPE_CHECKING:
+    from pydantic_ai.models import Model
+
+    from ..agent.headless import AgentSession
+    from ..pipeline import Pipeline
+    from ..sources import Source
+    from ..sources.data import DataT
+    from .answer import Answer
+    from .backends import AnswerBackend
+
+CONFIRM_UNSUPPORTED = (
+    "confirm=True is not supported on the agent backend yet: the agent plans and runs "
+    "in one turn. Ask without confirm, or use a Lumen LLM to run on the legacy backend."
+)
+
+
+class Conversation:
+    """
+    The agent backend's state: the session a conversation runs in and the
+    messages it has seen. The session stays open while an Answer or a Chat
+    holds this, and closes once nothing does.
+    """
+
+    def __init__(self, session: AgentSession):
+        self.session = session
+        self.seen: list[dict[str, str]] = []
+        self._close = weakref.finalize(self, _close_later, session)
+        # Nothing outside the process to release at exit
+        self._close.atexit = False
+
+    def close(self) -> None:
+        self._close()
+
+
+def _close_later(session: AgentSession) -> None:
+    """Close session on the loop it was made on, from whichever thread collects it."""
+    from .answer import _loop
+
+    def close():
+        try:
+            session.close()
+        except Exception as e:
+            log.debug(f"Closing an agent session failed: {e}")
+
+    loop = _loop()
+    try:
+        running = asyncio.get_running_loop()
+    except RuntimeError:
+        running = None
+    if running is loop or not loop.is_running():
+        close()
+        return
+    try:
+        loop.call_soon_threadsafe(close)
+    except RuntimeError:
+        close()
+
+
+def _render(messages: list[dict[str, str]]) -> str:
+    """The prompt for messages: the last one's text, after the earlier ones as a transcript."""
+    *earlier, last = messages
+    if not earlier:
+        return last["content"]
+    transcript = "\n\n".join(f"{m['role'].capitalize()}: {m['content']}" for m in earlier)
+    return f"Earlier in this conversation:\n\n{transcript}\n\n{last['content']}"
+
+
+def _unseen(seen: list[dict[str, str]], messages: list[dict[str, str]]) -> list[dict[str, str]]:
+    """The messages after the part of messages the session has seen, at least the last one."""
+    common = 0
+    for a, b in zip(seen, messages, strict=False):
+        if a != b:
+            break
+        common += 1
+    return messages[min(common, len(messages) - 1):]
+
+
+class AgentBackend:
+    """
+    Answers with Lumen's FlowDash agent on a pydantic-ai model. Each answer
+    holds copies of its pipeline and chart, so they outlive the session.
+    """
+
+    def __init__(self, model: Model, source: Source, visible_slugs: set[str] | None = None):
+        self.model = model
+        self.source = source
+        self.visible_slugs = visible_slugs
+        self._scopes: list[UsageCollector] = []
+
+    def _instructions(self) -> str:
+        if not self.visible_slugs:
+            return ""
+        tables = sorted(slug.split(SOURCE_TABLE_SEPARATOR, 1)[-1] for slug in self.visible_slugs)
+        return f"Answer from the table{'s' if len(tables) > 1 else ''} {', '.join(tables)} only."
+
+    def _session(self) -> Conversation:
+        from ..agent import AgentSession
+
+        return Conversation(AgentSession(self.source, self.model, instructions=self._instructions()))
+
+    def _count(self, usage: UsageCollector) -> None:
+        for scope in self._scopes:
+            for record in usage.records:
+                scope.add(record)
+
+    async def _turn(
+        self, conversation: Conversation, question: str, messages: list[dict[str, str]],
+        data: DataT | Pipeline | None, agents: list | None,
+    ) -> Answer:
+        from ..agent import answer_parts
+        from .answer import Answer
+
+        session = conversation.session
+        turn = await session.ask(_render(_unseen(conversation.seen, messages)))
+        parts = answer_parts(session, turn)
+        self._count(parts.usage)
+        conversation.seen = [*messages, {"role": "assistant", "content": parts.value}]
+        failed = parts.status != "success"
+        if not failed and not parts.value.strip() and parts.pipeline is None:
+            failed, parts.error = True, "The agent finished without querying the data or writing an answer."
+        answer = Answer(
+            agents=agents, backend=self, context=conversation, data=data, llm=self.model,
+            error=parts.error, pipeline=parts.pipeline, question=question, source=self.source,
+            spec=parts.spec, sql=parts.sql, status="error" if failed else "success",
+            usage=parts.usage, value=parts.value or (f"Lumen could not answer {question!r}." if failed else ""),
+            view=parts.view, visible_slugs=self.visible_slugs,
+        )
+        answer._turn_steps = parts.steps
+        return answer
+
+    async def respond(
+        self, question: str, messages: list[dict[str, str]], state: Conversation | None = None, *,
+        data: DataT | Pipeline | None = None, agents: list | None = None, confirm: bool = False,
+    ) -> tuple[Answer, Conversation]:
+        """
+        One agent turn, in the conversation state goes on from or a new
+        one. Raises NotImplementedError with confirm.
+        """
+        if confirm:
+            raise NotImplementedError(CONFIRM_UNSUPPORTED)
+        conversation = self._session() if state is None else state
+        return await self._turn(conversation, question, messages, data, agents), conversation
+
+    async def run(self, answer: Answer, state: Any) -> tuple[Answer, Any]:
+        raise NotImplementedError(CONFIRM_UNSUPPORTED)
+
+    async def refine(self, answer: Answer, instruction: str) -> Answer:
+        """A follow-up turn in the answer's conversation, asking for the change."""
+        if answer.status == "error":
+            raise ValueError("This answer failed, so it has no chart to refine. Use answer.retry() to ask again.")
+        conversation = answer._context
+        if not isinstance(conversation, Conversation):
+            raise ValueError("refine needs the conversation this answer was made in.")
+        messages = [*conversation.seen, {"role": "user", "content": instruction}]
+        refined = await self._turn(conversation, answer.question, messages, answer._data, answer._agents)
+        refined._conversation, refined._history = answer._conversation, answer._history
+        return refined
+
+    async def typed(self, answer: Answer, returns: Any) -> None:
+        """
+        Fill answer.result as the type returns: from the data when it is in
+        a shape the type takes, else with one structured agent run.
+        """
+        from pydantic_ai import Agent
+
+        from ..agent.headless import _turn_usage
+
+        answer._returns = returns
+        if answer.status != "success":
+            return
+        adapter = TypeAdapter(returns)
+        df = None if answer.pipeline is None else as_pandas(answer.pipeline.data)
+        for shape in _shapes(df):
+            with suppress(ValidationError):
+                answer.result = adapter.validate_python(shape)
+                return
+        name = returns.__name__ if isinstance(returns, type) else str(returns)
+        content = f"Question: {answer.question}\n\nAnswer: {answer.value}"
+        if df is not None and sharing.share == "sample":
+            csv = mask_frame(df.head(20)).to_csv(index=False, lineterminator="\n")
+            content += f"\n\nThe data the answer was written from:\n{csv}"
+        agent = Agent(
+            self.model, output_type=create_model("Result", result=(returns, ...)),
+            instructions=f"Give the answer as {name}, using only the answer and data given.",
+        )
+        try:
+            result = await agent.run(content)
+        except Exception as e:
+            answer.param.update(status="error", error=f"The answer could not be read as {name}: {format_error(e)}")
+            return
+        from pydantic_ai.messages import ModelResponse
+
+        usage = _turn_usage(m for m in result.all_messages() if isinstance(m, ModelResponse))
+        self._count(usage)
+        if answer.usage is None:
+            answer.usage = UsageCollector()
+        for record in usage.records:
+            answer.usage.add(record)
+        answer.result = result.output.result
+
+    def explore(self, answer: Answer, **params) -> Any:
+        """The FlowDash editor of the answer's session, on its Explore view."""
+        conversation = answer._context
+        if not isinstance(conversation, Conversation):
+            raise ValueError("explore needs the conversation this answer was made in.")
+        editor = conversation.session.editor
+        # The editor keeps the session open while it is shown
+        editor._lumen_conversation = conversation
+        editor.param.update(explore=True, **params)
+        return editor
+
+    def fingerprint(self) -> str:
+        """The model's settings, the backend and the tables the agent is told to answer from."""
+        return "\0".join(("agent", model_fingerprint(self.model), self._instructions()))
+
+    @contextmanager
+    def usage(self):
+        collector = UsageCollector()
+        self._scopes.append(collector)
+        try:
+            yield collector
+        finally:
+            self._scopes.remove(collector)
+
+
+if TYPE_CHECKING:
+    _satisfies: type[AnswerBackend] = AgentBackend
