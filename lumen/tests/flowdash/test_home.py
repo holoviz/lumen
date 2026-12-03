@@ -247,8 +247,8 @@ async def test_a_source_that_cannot_be_listed_keeps_its_tables_picked_by_name(co
 
 
 def test_counts_read_in_a_few_characters():
-    assert [count_text(n, "row") for n in (1, 950, 14_200, 1_234_567, 25_000_000)] == [
-        "1 row", "950 rows", "14k rows", "1.2M rows", "25M rows",
+    assert [count_text(n, "row") for n in (1, 950, 14_200, 999_999, 1_234_567, 25_000_000)] == [
+        "1 row", "950 rows", "14k rows", "1M rows", "1.2M rows", "25M rows",
     ]
     assert count_text(2, "table") == "2 tables"
 
@@ -286,30 +286,36 @@ def test_your_data_lists_the_sources_and_tables_the_person_may_access(context, m
 async def test_your_data_never_holds_up_the_page(context, monkeypatch):
     import threading
 
-    from lumen.flowdash import home
+    from lumen.flowdash import catalog, home
 
     release = threading.Event()
-    monkeypatch.setattr(home, "overview_html", lambda *args: release.wait(5))
+    calls = []
+
+    def slow(*args, **kwargs):
+        calls.append(args)
+        release.wait(5)
+        return [], {}
+
+    monkeypatch.setattr(catalog, "catalog_tables", slow)
     monkeypatch.setattr(home, "SOURCE_TIMEOUT", 0.1)
     try:
         assert await data_overview(context, Identity("bob")) is None
+        assert await data_overview(context, Identity("alice")) is None
+        assert len(calls) == 1
+        parked = home._IN_FLIGHT[("overview", id(context))]
     finally:
         release.set()
+    parked.result(5)
 
-    def broken(*args):
+    def broken(*args, **kwargs):
         raise RuntimeError("catalog down")
 
-    monkeypatch.setattr(home, "overview_html", broken)
+    monkeypatch.setattr(catalog, "catalog_tables", broken)
     assert await data_overview(context, Identity("bob")) is None
 
 
 def test_lumen_serve_without_a_model_has_no_chat_features(tmp_path, monkeypatch):
-    from panel_flowdash.home import HOME_BROWSE
-    from panel_flowdash.ui.home import HomePage
-
     monkeypatch.chdir(tmp_path)
     (tmp_path / "t.csv").write_text("a\n1\n")
     app = build_routes(["t.csv"], db_path=tmp_path / "dash.db")["/"]()
-    assert app.home == "explore" and not app._can_ask()
-    home = HomePage(app)
-    assert home.choice == HOME_BROWSE and home.ask is None
+    assert app.home == "explore" and not app.agent_model

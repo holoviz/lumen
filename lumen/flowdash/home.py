@@ -85,15 +85,21 @@ def chip_tables(source: Source, context: Mapping[str, t.Any], identity: t.Any = 
 
 def count_text(count: int, noun: str) -> str:
     """``count`` of ``noun`` in a few characters, e.g. "1 row", "950 rows" or "14k rows"."""
-    if count == 1:
-        return f"1 {noun}"
-    for size, suffix in ((1_000_000_000, "B"), (1_000_000, "M"), (1_000, "k")):
-        if count >= size:
-            value = count / size
-            # 14k, but 1.2M: one decimal only while it says something.
-            shown = f"{value:.1f}".removesuffix(".0") if value < 10 else f"{value:.0f}"
+    if count < 1_000:
+        return _plural(count, noun)
+    for size, suffix in ((1_000, "k"), (1_000_000, "M"), (1_000_000_000, "B")):
+        value = count / size
+        # 14k, but 1.2M: one decimal only while it says something.
+        shown = f"{value:.1f}".removesuffix(".0") if value < 10 else f"{value:.0f}"
+        # Compared once rounded, so 999,999 reads "1M", not "1000k".
+        if float(shown) < 1_000:
             return f"{shown}{suffix} {noun}s"
-    return f"{count} {noun}s"
+    return f"{shown}B {noun}s"
+
+
+def _plural(count: int, noun: str) -> str:
+    """``count`` of ``noun`` in full, e.g. "1 row" or "72,357 rows"."""
+    return f"{count:,} {noun}{'' if count == 1 else 's'}"
 
 
 def known_rows(source: Source, table: str) -> int | None:
@@ -503,19 +509,23 @@ _OVERVIEW_CSS = """
 def _table_line(info: t.Any) -> str:
     parts = []
     if info is not None and info.rows is not None:
-        parts.append(f"{info.rows:,} {'row' if info.rows == 1 else 'rows'}")
+        parts.append(_plural(info.rows, "row"))
     if info is not None and info.columns:
-        parts.append(f"{len(info.columns)} {'column' if len(info.columns) == 1 else 'columns'}")
+        parts.append(_plural(len(info.columns), "column"))
     return " · ".join(parts)
 
 
-def overview_html(context: Mapping[str, t.Any], identity: t.Any = None, data_route: str | None = None) -> str | None:
+def overview_html(
+    context: Mapping[str, t.Any], identity: t.Any = None, data_route: str | None = None,
+    tables: Sequence[t.Any] | None = None,
+) -> str | None:
     """
     The "Your data" card's content for the session whose editor context is
     ``context``: each source it may access with its type, files and when it
     was added, and its tables with the rows, columns and description the
-    catalog already knows. None when the session has no data. Lists the
-    sources' tables, which may query a source, so call it off the event loop.
+    catalog already knows. None when the session has no data. Without
+    ``tables`` (``catalog.CatalogTable`` entries) it lists the sources'
+    tables, which may query a source, so then call it off the event loop.
     """
     from panel_flowdash.admin.kit import esc
 
@@ -524,7 +534,8 @@ def overview_html(context: Mapping[str, t.Any], identity: t.Any = None, data_rou
     from .data import source_summaries
 
     identity = identity if identity is not None else session_identity(context)
-    tables, _ = catalog_tables(context)
+    if tables is None:
+        tables, _ = catalog_tables(context)
     tables = [
         entry for entry in tables if can_access_table(entry.source, entry.table, context, identity=identity)
     ]
@@ -567,19 +578,21 @@ async def data_overview(
     context: Mapping[str, t.Any], identity: t.Any = None, data_route: str | None = None
 ) -> t.Any:
     """
-    The "Your data" card for ``identity``'s session, read on the
-    suggestions' own pool so the catalog is never read on the event loop:
-    None, which leaves the card out, when there is no data or the catalog
-    cannot be read within ``SOURCE_TIMEOUT``.
+    The "Your data" card for ``identity``'s session: None, which leaves
+    the card out, when there is no data or the catalog cannot be listed
+    within ``SOURCE_TIMEOUT``. The tables are listed once per context on the
+    suggestions' own pool, shared by every session waiting on them; only
+    the access checks and the cached table details are read per identity.
     """
-    loop = asyncio.get_running_loop()
-    try:
-        html = await asyncio.wait_for(
-            loop.run_in_executor(_EXECUTOR, overview_html, context, identity, data_route), SOURCE_TIMEOUT
-        )
-    except TimeoutError:
-        logger.warning("Gave up on the data overview for the Ask home after %ss", SOURCE_TIMEOUT)
+    from .catalog import catalog_tables
+
+    listed = await _off_loop(
+        "the tables", "Your data", ("overview", id(context)), lambda: catalog_tables(context)[0]
+    )
+    if listed is None:
         return None
+    try:
+        html = overview_html(context, identity, data_route, listed)
     except Exception as exc:
         logger.warning("Could not describe the data for the Ask home: %s", exc)
         return None
