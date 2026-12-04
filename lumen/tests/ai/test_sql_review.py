@@ -34,6 +34,12 @@ GRID = {"air": TableFacts(units={"air": "degK", "lat": "degrees_north"})}
      "air_mean is in degk, so 25 looks like degrees Celsius (298.15 K)"),
     ("WITH m AS (SELECT lat, MAX(air) AS hi FROM air GROUP BY lat), n AS (SELECT hi AS peak FROM m) SELECT * FROM n WHERE peak > 25",
      "peak is in degk, so 25 looks like degrees Celsius (298.15 K)"),
+    ("SELECT lat, ROUND(AVG(air), 1) AS mean_air FROM air GROUP BY lat HAVING mean_air > 25",
+     "mean_air is in degk, so 25 looks like degrees Celsius (298.15 K)"),
+    ("SELECT lat FROM air GROUP BY lat HAVING CAST(AVG(air) AS DOUBLE) > 25",
+     "air is in degk, so 25 looks like degrees Celsius (298.15 K)"),
+    ("SELECT lat, AVG(air) OVER (PARTITION BY lat) AS m FROM air QUALIFY m > 25",
+     "m is in degk, so 25 looks like degrees Celsius (298.15 K)"),
 ])
 def test_review_finds_mistakes_that_run_without_error(sql, expected):
     (finding,) = review_sql(sql, {**PLACES, **GRID})
@@ -54,6 +60,7 @@ def test_review_finds_mistakes_that_run_without_error(sql, expected):
     "SELECT COUNT(*) FROM (SELECT lat, AVG(air) - 273.15 AS mean_c FROM air GROUP BY lat) AS t WHERE mean_c > 25",
     "SELECT lat FROM air GROUP BY lat HAVING AVG(air) - 273.15 > 25",
     "SELECT lat FROM air GROUP BY lat HAVING COUNT(air) > 25",
+    "SELECT lat FROM air GROUP BY lat HAVING ROUND(AVG(air) - 273.15, 1) > 25",
     "SELECT lat FROM air GROUP BY lat HAVING AVG(air) > 300",
     "WITH a AS (SELECT AVG(air) AS v FROM air), b AS (SELECT COUNT(*) AS v FROM air) SELECT * FROM b WHERE v > 25",
     "SELECT * FROM (SELECT AVG(air) - 273.15 AS air FROM air) AS t WHERE air > 25",

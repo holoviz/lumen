@@ -198,20 +198,19 @@ _UNIT_PRESERVING_FUNCS = {"quantile_cont", "quantile_disc"}
 
 
 def _unit_column(node: exp.Expression | None) -> exp.Column | None:
-    """The column whose unit `node` carries: a bare column, or a unit-preserving
-    aggregate applied directly to one, e.g. AVG(air). Anything else (arithmetic,
-    CAST, COUNT, ...) returns None, so converted values are never flagged."""
-    while isinstance(node, exp.Paren):
+    """The column whose unit `node` carries: a bare column, or one under
+    rounding, casts, windows and unit-preserving aggregates, e.g.
+    ROUND(AVG(air), 1). Anything else (arithmetic, COUNT, ...) returns None,
+    so converted values are never flagged."""
+    while isinstance(node, (exp.Paren, exp.Cast, exp.Round, exp.Window)):
         node = node.this
     if isinstance(node, exp.Column):
         return node
     if isinstance(node, _UNIT_PRESERVING):
-        arg = node.this
-    elif isinstance(node, exp.Anonymous) and node.name.lower() in _UNIT_PRESERVING_FUNCS:
-        arg = node.expressions[0] if node.expressions else None
-    else:
-        return None
-    return arg if isinstance(arg, exp.Column) else None
+        return _unit_column(node.this)
+    if isinstance(node, exp.Anonymous) and node.name.lower() in _UNIT_PRESERVING_FUNCS and node.expressions:
+        return _unit_column(node.expressions[0])
+    return None
 
 
 def _with_alias_units(tree: exp.Expression, units: dict[str, str]) -> dict[str, str]:
