@@ -23,7 +23,7 @@ xr = pytest.importorskip("xarray")
 pytest.importorskip("xarray_sql")
 
 from lumen.sources.duckdb import DuckDBSource
-from lumen.sources.xarray_sql import XArraySQLSource
+from lumen.sources.xarray_sql import CoordinateAxis, XArraySQLSource
 from lumen.transforms.sql import SQLColumns
 
 # ---- Fixtures ----
@@ -473,8 +473,8 @@ class TestSchemaMetadata:
         computed = False
         coords = source.column_coordinates("air")
         assert not computed
-        assert coords["lat"] == {"kind": "number", "low": 70.0, "high": 75.0, "step": 2.5}
-        assert coords["lon"] == {"kind": "number", "low": 200.0, "high": 207.5, "step": 2.5}
+        assert coords["lat"] == CoordinateAxis(low=70.0, high=75.0, step=2.5, kind="number")
+        assert coords["lon"] == CoordinateAxis(low=200.0, high=207.5, step=2.5, kind="number")
         assert source.column_coordinates("missing_table") == {}
 
         # Guard branches: dask-chunked unindexed 1D coord, 2D auxiliary coord, and empty 0-length coord are skipped
@@ -508,7 +508,16 @@ class TestSchemaMetadata:
         )
         coords = XArraySQLSource(_dataset=ds).column_coordinates("temp")
         assert "time" not in coords
-        assert coords["lat"] == {"kind": "number", "low": 10.0, "high": 30.0, "step": 10.0}
+        assert coords["lat"] == CoordinateAxis(low=10.0, high=30.0, step=10.0, kind="number")
+
+    def test_column_coordinates_datetime_axis_in_microseconds(self, synthetic_dataset):
+        coords = XArraySQLSource(_dataset=synthetic_dataset).column_coordinates("temperature")
+        assert coords["time"] == CoordinateAxis(
+            low=int(np.datetime64("2020-01-01", "us").astype("int64")),
+            high=int(np.datetime64("2020-01-10", "us").astype("int64")),
+            step=86_400_000_000,
+            kind="datetime",
+        )
 
     def test_a_non_standard_calendar_is_named(self):
         cftime = pytest.importorskip("cftime")

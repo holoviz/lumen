@@ -38,10 +38,7 @@ from ..llm import Message, SubmitTool
 from ..models import RetrySpec
 from ..schemas import Metaset, resolve_table_slug
 from ..sharing import shares_values, sharing
-from ..sql_review import (
-    CoordinateAxis, TableFacts, geographic_crs, review_sql,
-)
-from ..table_stats import get_stats_store
+from ..sql_review import referenced_tables, review_sql, table_facts
 from ..tool_trace import ModelCall, ToolCall
 from ..tools import FunctionTool
 from ..tools.gridded import gridded_sql_tools
@@ -888,10 +885,8 @@ class SQLAgent(BaseLumenAgent):
                 # Once, as in submit_sql: the revision is accepted as it comes back
                 reviewed = True
                 read = None if source.dialect == "any" else source.dialect
-                read_tables = {
-                    table.name for table in sqlglot.parse_one(sql_query, read=read).find_all(sqlglot.exp.Table)
-                } & set(source.get_tables())
-                if findings := review_sql(sql_query, self._table_facts(source, sorted(read_tables)), read):
+                read_tables = referenced_tables(sql_query, source)
+                if findings := review_sql(sql_query, self._table_facts(source, read_tables), read):
                     attempts += 1
                     step.stream("\n\n⚠️ " + " ".join(findings))
                     sql_query = await self.revise(
@@ -1290,35 +1285,7 @@ class SQLAgent(BaseLumenAgent):
                 raise ValueError(f"Unknown source/table pair: {source.name!r}/{table!r}")
         return source, tables
 
-    @staticmethod
-    def _table_facts(source: BaseSQLSource, tables: list[str]) -> dict[str, TableFacts]:
-        """The geometry CRSs and CF units the SQL review checks a query against."""
-        facts = {}
-        for table in tables:
-            stats = get_stats_store().get(source, table)
-            if stats is not None:
-                # Cached, so the review costs no query: GEOMETRY('EPSG:4326') and the like
-                geometry = {
-                    column.name: geographic_crs(column.type) for column in stats.columns
-                    if (column.type or "").upper().startswith("GEOMETRY")
-                }
-            else:
-                try:
-                    # One row is enough for the CRS; the full schema would scan the table
-                    schema = source.get_schema(table, limit=1)
-                except Exception:
-                    # The review is advice; a table it cannot describe is skipped
-                    continue
-                geometry = {
-                    column: bool(props.get("geographic")) for column, props in schema.items()
-                    if isinstance(props, dict) and props.get("format") == "geometry"
-                }
-            units = source.column_units(table) if isinstance(source, XArraySQLSource) else {}
-            coordinates = {
-                column: CoordinateAxis(**axis) for column, axis in source.column_coordinates(table).items()
-            } if isinstance(source, XArraySQLSource) and shares_values() else {}
-            facts[table] = TableFacts(geometry=geometry, units=units, coordinates=coordinates)
-        return facts
+    _table_facts = staticmethod(table_facts)
 
     def _submit_sql_tool(
         self, sources: dict[tuple[str, str], BaseSQLSource], checked: dict[str, t.Any]
