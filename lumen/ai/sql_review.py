@@ -230,6 +230,10 @@ def _with_alias_units(tree: exp.Expression, units: dict[str, str]) -> dict[str, 
             found.setdefault(alias.alias, set()).add(None if column is None else units.get(column.name))
         return found
 
+    # Before resolving, so no alias copies the unit of a name that is then dropped
+    for name, found in alias_units().items():
+        if name in units and found != {units[name]}:
+            del units[name]
     changed = True
     while changed:
         changed = False
@@ -237,9 +241,6 @@ def _with_alias_units(tree: exp.Expression, units: dict[str, str]) -> dict[str, 
             if name not in units and len(found) == 1 and None not in found:
                 units[name] = found.pop()
                 changed = True
-    for name, found in alias_units().items():
-        if name in units and found != {units[name]}:
-            del units[name]
     return units
 
 

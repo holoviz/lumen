@@ -64,6 +64,7 @@ def test_review_finds_mistakes_that_run_without_error(sql, expected):
     "SELECT lat FROM air GROUP BY lat HAVING AVG(air) > 300",
     "WITH a AS (SELECT AVG(air) AS v FROM air), b AS (SELECT COUNT(*) AS v FROM air) SELECT * FROM b WHERE v > 25",
     "SELECT * FROM (SELECT AVG(air) - 273.15 AS air FROM air) AS t WHERE air > 25",
+    "SELECT * FROM (SELECT air AS t2 FROM (SELECT AVG(air) - 273.15 AS air FROM air) AS a) AS b WHERE t2 > 25",
 ])
 def test_review_leaves_correct_queries_alone(sql):
     assert review_sql(sql, {**PLACES, **GRID}) == []
