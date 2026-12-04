@@ -57,18 +57,23 @@ class DataFrameEndpoint(TableEndpoint):
 
     def __init__(self, **params):
         super().__init__(**params)
-        if self.columns is None and self.data is not None:
+        if self.data is None:
+            return
+        if self.columns is None:
             self.columns = list(self.data.columns)
-        elif self.columns is not None and self.data is not None:
-            not_found = [col for col in self.columns if col not in self.data.columns]
-            if not_found:
-                raise ValueError(f"Columns {not_found} not found in published data.")
+        not_found = [col for col in self.columns if col not in self.data.columns]
+        if not_found:
+            raise ValueError(f"Columns {not_found} not found in published data.")
 
     def query(self, **kwargs):
         query = None
         data = self.data
-        columns = [] if self.data is None else list(self.data.columns)
+        columns = self.columns or []
         selected_cols = kwargs.pop('columns', columns)
+        unknown = [col for col in selected_cols if col not in columns]
+        if unknown:
+            self.param.warning(f"Columns {unknown} are not published and were ignored.")
+            selected_cols = [col for col in selected_cols if col in columns]
         for k, v in kwargs.items():
             if k not in columns:
                 self.param.warning(f"Query {k}={v} could not be resolved "
@@ -87,9 +92,7 @@ class DataFrameEndpoint(TableEndpoint):
                 query &= q
         if query is not None:
             data = data[query]
-        if selected_cols is not columns:
-            data = data[selected_cols]
-        return data.to_json(orient='records')
+        return data[selected_cols].to_json(orient='records')
 
     def schema(self):
         schema = super().schema()

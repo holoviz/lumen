@@ -80,6 +80,15 @@ def test_dataframe_endpoint_query_filters_and_columns():
     assert json.loads(ep.query(nonexistent=123, a=2)) == [{"a": 2, "b": "q"}]
 
 
+def test_dataframe_endpoint_query_only_returns_published_columns():
+    df = pd.DataFrame({"a": [1, 2], "secret": ["x", "y"]})
+    ep = DataFrameEndpoint(data=df, columns=["a"])
+
+    assert json.loads(ep.query()) == [{"a": 1}, {"a": 2}]
+    assert json.loads(ep.query(columns=["a", "secret"])) == [{"a": 1}, {"a": 2}]
+    assert json.loads(ep.query(columns=["missing"])) == []
+
+
 def test_parameter_endpoint_init_query_and_schema():
     items = [
         _SampleParams(x=1, label="one"),
