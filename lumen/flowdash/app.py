@@ -11,6 +11,7 @@ import weakref
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path, PurePosixPath
 from typing import Any
 from urllib.parse import urlsplit
@@ -340,6 +341,25 @@ def source_aliases(refs: Mapping[str, Source]) -> dict[str, str]:
     return {alias: ref for alias, ref in aliases.items() if alias not in refs}
 
 
+def lumen_agent(model: Any, choice: Any = None, **kwargs: Any):
+    """
+    Lumen's assistant on a model FlowDash resolved, as its ``agent_factory``.
+
+    The drawer's assistant builds dashboards, so it also wires nodes and lays
+    out tiles; the Explore view keeps its own agent for answering questions.
+    """
+    from ..agent import create_agent
+
+    return create_agent(model, dashboard_tools="layout", **kwargs)
+
+
+def lumen_explore_agent(model: Any, choice: Any = None, **kwargs: Any):
+    """Lumen's Explore agent on a model FlowDash resolved, as its ``explore_agent_factory``."""
+    from ..agent import create_explore_agent
+
+    return create_explore_agent(model, **kwargs)
+
+
 def build_routes(
     data: Sequence[str | os.PathLike | Source] = (),
     *,
@@ -370,7 +390,11 @@ def build_routes(
         A pydantic-ai model, e.g. ``"openai:gpt-6-luna"``, for Lumen's
         FlowDash agent, or several the person using the agent may pick
         from, each written as ``id`` or ``id=label``. The first is the
-        default. Without it the app has no agent.
+        default. Lumen's agents run on the models FlowDash resolves for
+        each person, from these and the project file's ``ai:`` section
+        (Admin > AI) as for its own agents: given both, these come first
+        and the default is the first of them. Without either the app has
+        no agent.
     project
         The project file, e.g. ``flowdash.yaml``, or one already loaded
         with the sources in its context. Its ``metrics:`` are checked
@@ -414,27 +438,19 @@ def build_routes(
     name_sources(sources)
     models = parse_models(agent_model, source="agent_model")
     if models:
-        from ..agent import create_agent, create_explore_agent
-
-        default = models[0]["id"]
-        # With a choice every request names its model, so an unusable default must not fail here.
-        # The drawer's assistant builds dashboards, so it also wires nodes and lays out tiles;
-        # the Explore view keeps its own agent for answering questions.
-        agent: Any = create_agent(
-            default, dashboard_tools="layout", **({"defer_model_check": True} if len(models) > 1 else {})
-        )
-        if "agent_report_context" in FlowDashApp.param:
-            from ..agent.report import report_context
-
-            params.setdefault("agent_report_context", report_context)
-        params.setdefault("agent_model", default)
+        params.setdefault("agent_model", models[0]["id"])
         params.setdefault("agent_models", models)
-        # Explore builds follow-ups on earlier answers with Lumen's tools; the drawer edits them in place.
-        params.setdefault("explore_agent", create_explore_agent(default, **(
-            {"defer_model_check": True} if len(models) > 1 else {}
-        )))
-    else:
-        agent = False
+    # FlowDash resolves the models of agent_model and the project file's ai: section for each
+    # person and builds Lumen's agents on them. With a choice of agent_model every request names
+    # its model, so an unusable default must not fail when a session starts.
+    checks = {"defer_model_check": True} if len(models) > 1 else {}
+    params.setdefault("agent_factory", partial(lumen_agent, **checks))
+    if params.get("explore_agent") in (None, True):
+        params.setdefault("explore_agent_factory", partial(lumen_explore_agent, **checks))
+    if "agent_report_context" not in params:
+        from ..agent.report import report_context
+
+        params["agent_report_context"] = report_context
     db_path = Path(db_path) if db_path else Path.cwd() / "dashboards.db"
     if isinstance(project, Project):
         project_dir = Path(project.path).resolve().parent if project.path else Path.cwd()
@@ -493,7 +509,6 @@ def build_routes(
         store=AssetStore(str(db_path)),
         component_libraries=[LIBRARY, *params.pop("component_libraries", [])],
         editor_options=editor_options,
-        agent=agent,
         agent_sensitive_components=list(params.pop("agent_sensitive_components", [])),
         project=project,
         **params,

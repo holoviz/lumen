@@ -49,6 +49,20 @@ def parse(*argv):
     return parser.parse_args(["serve", *argv])
 
 
+def assistant(app):
+    """The agent the drawer's assistant runs."""
+    return app.agent_session.runner.agent
+
+
+def explorer(app):
+    """The agent the Explore view asks."""
+    return app.agent_session.explore_runner.agent
+
+
+def lumen_tools(agent):
+    return {tool for toolset in agent.toolsets for tool in getattr(toolset, "tools", {})}
+
+
 def test_flowdash_flag_serves_flowdash_routes_without_an_llm(csv):
     args = parse(str(csv), "--flowdash", "--db-path", str(csv.parent / "dash.db"))
     command = LumenAIServe(argparse.ArgumentParser())
@@ -98,7 +112,7 @@ def test_served_app_offers_lumen_nodes_over_the_data(csv):
     editor = app._editor
 
     assert type(editor) is FlowDash
-    assert app.agent is False
+    assert app.agent_session is None
     assert SOURCE_ID not in app.agent_sensitive_components
     (source,) = bound_sources(editor).values()
     assert list(bound_sources(editor)) == ["sales"]
@@ -116,7 +130,7 @@ def test_served_app_offers_lumen_nodes_over_the_data(csv):
 def test_agent_model_gives_the_app_lumens_agent(csv):
     pytest.importorskip("pydantic_ai")
     routes = build_routes([str(csv)], db_path=csv.parent / "dash.db", agent_model="test")
-    agent = routes["/"]().agent
+    agent = assistant(routes["/"]())
 
     tools = {tool for toolset in agent.toolsets for tool in getattr(toolset, "tools", {})}
     assert {"list_tables", "add_sql", "add_chart"} <= tools
@@ -124,13 +138,9 @@ def test_agent_model_gives_the_app_lumens_agent(csv):
 
 def test_agent_model_gives_get_report_lumens_context(csv):
     pytest.importorskip("pydantic_ai")
-    from panel_flowdash.app import FlowDashApp
+    from lumen.agent.report import report_context
 
     app = build_routes([str(csv)], db_path=csv.parent / "dash.db", agent_model="test")["/"]()
-    if "agent_report_context" not in FlowDashApp.param:
-        assert not hasattr(app, "agent_report_context")
-        return
-    from lumen.agent.report import report_context
 
     assert app.agent_report_context is report_context
 
@@ -153,12 +163,10 @@ def test_one_agent_model_is_named_without_a_picker(csv):
     drawer = app.agent_session.drawer
     menu = drawer.chat.model_picker._menu
 
-    assert app.agent.model.model_name == "test"
+    assert assistant(app).model.model_name == "test"
     assert app.agent_model == "test"
     assert [(m["id"], m["label"]) for m in app.agent_models] == [("test", "Test")]
-    # panel-flowdash main names the model as agent_models lists it, earlier releases by the agent's model.
-    assert [option["id"] for option in menu.options] == [menu.value]
-    assert menu.value in ("test", "test:test")
+    assert [(option["id"], option["label"]) for option in menu.options] == [("test", "Test")]
     assert "remember_model" not in drawer.chat_params
 
 
@@ -178,6 +186,164 @@ def test_several_agent_models_offer_a_picker(csv):
 def test_agent_model_without_an_id_is_refused(csv):
     with pytest.raises(ValueError, match="names no model"):
         build_routes([str(csv)], db_path=csv.parent / "dash.db", agent_model=["test", "=Luna"])
+
+
+def configure_models(path, *models, default=None):
+    """Writes a project file whose ``ai:`` section lists ``models``, with an OpenAI key read from the environment."""
+    entries = "".join(
+        f"    - id: {m['id']}\n" + "".join(f"      {k}: {json.dumps(v)}\n" for k, v in m.items() if k != "id")
+        for m in models
+    )
+    path.write_text(
+        "ai:\n  providers:\n    openai:\n      api_key: ${LUMEN_TEST_OPENAI_KEY}\n"
+        f"  models:\n{entries}" + (f"  default: {default}\n" if default else "")
+    )
+    return path
+
+
+@pytest.fixture
+def project_models(csv, monkeypatch):
+    """A project file beside ``csv`` configuring two OpenAI models, the second the default."""
+    pytest.importorskip("pydantic_ai")
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    for name in ("FLOWDASH_AGENT_MODEL", "FLOWDASH_AGENT_MODELS"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("LUMEN_TEST_OPENAI_KEY", "sk-from-the-project")
+    return configure_models(
+        csv.parent / "flowdash.yaml",
+        {"id": "openai:gpt-6-luna", "label": "Luna"},
+        {"id": "openai:gpt-6-sol", "label": "Sol"},
+        default="openai:gpt-6-sol",
+    )
+
+
+def test_the_projects_configured_models_give_the_app_lumens_agents(csv, project_models):
+    app = build_routes([str(csv)], db_path=csv.parent / "dash.db", project=project_models)["/"]()
+    chat_params = app.agent_session.drawer.chat_params
+
+    assert {"list_tables", "add_sql", "place_tile"} <= lumen_tools(assistant(app))
+    assert explorer(app).name == "Explore" and "add_sql" in lumen_tools(explorer(app))
+    assert assistant(app).model.model_name == "gpt-6-sol"
+    # The key the project file sets, not one from the environment.
+    assert assistant(app).model.client.api_key == "sk-from-the-project"
+    assert [(m.id, m.label) for m in chat_params["models"]] == [
+        ("openai:gpt-6-luna", "Luna"), ("openai:gpt-6-sol", "Sol"),
+    ]
+    assert chat_params["model_id"] == "openai:gpt-6-sol"
+    assert app._can_ask()
+
+
+def test_one_configured_model_is_named_by_its_label(csv, project_models):
+    configure_models(project_models, {"id": "openai:gpt-6-luna", "label": "Luna"})
+    app = build_routes([str(csv)], db_path=csv.parent / "dash.db", project=project_models)["/"]()
+    drawer_menu = app.agent_session.drawer.chat.model_picker._menu
+    # Home's Ask pill offers the Explore view's models.
+    explore_models, _, _ = app._editor.explore_feed.model_options()
+
+    assert [(o["id"], o["label"]) for o in drawer_menu.options] == [("openai:gpt-6-luna", "Luna")]
+    assert [(m.id, m.label) for m in explore_models] == [("openai:gpt-6-luna", "Luna")]
+
+
+def test_a_projects_configured_model_gives_get_report_lumens_context(csv, project_models):
+    from lumen.agent.report import report_context
+
+    app = build_routes([str(csv)], db_path=csv.parent / "dash.db", project=project_models)["/"]()
+
+    assert app.agent_report_context is report_context
+
+
+def test_a_model_offered_only_to_explore_is_left_out_of_the_assistant(csv, project_models):
+    configure_models(
+        project_models,
+        {"id": "openai:gpt-6-luna", "label": "Luna", "offered_to": ["explore"]},
+        {"id": "openai:gpt-6-sol", "label": "Sol"},
+        default="openai:gpt-6-luna",
+    )
+    app = build_routes([str(csv)], db_path=csv.parent / "dash.db", project=project_models)["/"]()
+    session = app.agent_session
+    explore_picker = app._editor.explore_feed.chat.model_picker
+
+    # The default is not the assistant's to offer, so it runs on the first model it is offered.
+    assert assistant(app).model.model_name == "gpt-6-sol"
+    assert [m.id for m in session.drawer.chat_params["models"]] == ["openai:gpt-6-sol"]
+    assert [c.id for c in explore_picker.choices] == ["openai:gpt-6-luna", "openai:gpt-6-sol"]
+
+
+def test_models_offered_to_neither_surface_leave_the_app_without_an_agent(csv, project_models):
+    configure_models(project_models, {"id": "openai:gpt-6-luna", "offered_to": []})
+    app = build_routes([str(csv)], db_path=csv.parent / "dash.db", project=project_models)["/"]()
+
+    assert app.agent_session is None
+    assert not app._can_ask()
+
+
+def test_a_model_restricted_to_another_group_leaves_the_app_without_an_agent(csv, project_models):
+    configure_models(project_models, {"id": "openai:gpt-6-luna", "groups": ["analysts"]})
+    app = build_routes([str(csv)], db_path=csv.parent / "dash.db", project=project_models)["/"]()
+
+    assert app.agent_session is None
+    assert not app._can_ask()
+
+
+def test_a_person_the_project_denies_the_assistant_gets_no_agent(csv, project_models, monkeypatch):
+    import lumen.flowdash.app as lumen_app
+
+    with project_models.open("a") as f:
+        f.write("permissions:\n  assistant_groups: [analysts]\n")
+    # A denied session must not build Lumen's agents only for FlowDash to drop them.
+    monkeypatch.setattr(lumen_app, "lumen_agent", lambda *args, **kwargs: pytest.fail("built agents"))
+    app = build_routes([str(csv)], db_path=csv.parent / "dash.db", project=project_models)["/"]()
+
+    assert app.agent_session is None
+    assert not app._can_ask()
+
+
+def test_models_changed_in_the_project_file_apply_from_the_next_session(csv, project_models):
+    routes = build_routes([str(csv)], db_path=csv.parent / "dash.db", project=project_models)
+    first = routes["/"]()
+    assert assistant(first).model.model_name == "gpt-6-sol"
+
+    # As Admin > AI saves it.
+    first.project.set("ai", {
+        "providers": {"openai": {"api_key": "${LUMEN_TEST_OPENAI_KEY}"}},
+        "models": [{"id": "openai:gpt-6-terra", "label": "Terra"}],
+    })
+    app = routes["/"]()
+
+    assert assistant(app).model.model_name == "gpt-6-terra"
+    assert [(m.id, m.label) for m in app.agent_session.drawer.chat_params["models"]] == [
+        ("openai:gpt-6-terra", "Terra"),
+    ]
+
+
+def test_agent_model_comes_before_the_projects_configured_models(csv, project_models):
+    app = build_routes(
+        [str(csv)], db_path=csv.parent / "dash.db", agent_model="test=Test", project=project_models,
+    )["/"]()
+    chat_params = app.agent_session.drawer.chat_params
+
+    assert assistant(app).model.model_name == "test"
+    assert [m.id for m in chat_params["models"]] == ["test", "openai:gpt-6-luna", "openai:gpt-6-sol"]
+    assert chat_params["model_id"] == "test"
+
+
+def test_without_agent_model_or_configured_models_the_app_has_no_agent(csv, monkeypatch):
+    for name in ("FLOWDASH_AGENT_MODEL", "FLOWDASH_AGENT_MODELS"):
+        monkeypatch.delenv(name, raising=False)
+    app = build_routes([str(csv)], db_path=csv.parent / "dash.db")["/"]()
+
+    assert app.agent_session is None
+    assert not app._can_ask()
+
+
+def test_a_model_in_the_environment_gives_lumens_agents_as_in_flowdash(csv, monkeypatch):
+    pytest.importorskip("pydantic_ai")
+    monkeypatch.delenv("FLOWDASH_AGENT_MODELS", raising=False)
+    monkeypatch.setenv("FLOWDASH_AGENT_MODEL", "test")
+    app = build_routes([str(csv)], db_path=csv.parent / "dash.db")["/"]()
+
+    assert assistant(app).model.model_name == "test"
+    assert {"list_tables", "add_sql", "place_tile"} <= lumen_tools(assistant(app))
 
 
 @pytest.fixture
