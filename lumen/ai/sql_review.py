@@ -190,12 +190,11 @@ def _unpredicated_joins(tree: exp.Expression, tables: dict[str, TableFacts]) -> 
     return findings
 
 
-_UNIT_PRESERVING = tuple(
-    getattr(exp, name)
-    for name in ("Avg", "Min", "Max", "Median", "Quantile", "PercentileCont", "PercentileDisc")
-    if hasattr(exp, name)
+_UNIT_PRESERVING = (
+    exp.Avg, exp.Min, exp.Max, exp.Median, exp.Quantile, exp.PercentileCont, exp.PercentileDisc,
 )
-_UNIT_PRESERVING_FUNCS = {"quantile_cont", "quantile_disc", "median"}
+# Parsed as anonymous functions outside duckdb
+_UNIT_PRESERVING_FUNCS = {"quantile_cont", "quantile_disc"}
 
 
 def _unit_column(node: exp.Expression | None) -> exp.Column | None:
