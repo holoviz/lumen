@@ -2,7 +2,9 @@ import datetime
 import inspect
 
 from abc import abstractmethod
+from collections.abc import Callable
 from contextlib import contextmanager
+from contextvars import ContextVar
 from logging import getLogger
 from pathlib import Path
 from types import FunctionType
@@ -18,7 +20,7 @@ from .config import PROMPTS_DIR, SOURCE_TABLE_SEPARATOR
 from .context import ContextModel, TContext
 from .llm import Llm, Message, SubmitTool
 from .utils import (
-    class_name_to_llm_spec_key, log_debug, render_template,
+    class_name_to_llm_spec_key, log_debug, normalized_name, render_template,
     warn_on_unused_variables, wrap_logfire_on_method,
 )
 
@@ -78,6 +80,10 @@ def _merge_prompt_tools(
 #: Where steps report without an interface, e.g. from a notebook or script
 _progress = getLogger("lumen")
 
+# Receives each step title of a run without an interface, e.g. so
+# lumen.ai.ask can show which step a question is on
+step_title_callback: ContextVar[Callable[[str], None] | None] = ContextVar("step_title_callback", default=None)
+
 
 class NullStep:
 
@@ -99,6 +105,8 @@ class NullStep:
         step = NullStep(success_title)
         if title:
             _progress.info(title)
+            if (callback := step_title_callback.get()) is not None:
+                callback(title)
         try:
             yield step
         except BaseException as e:
@@ -334,6 +342,9 @@ class LLMUser(param.Parameterized):
         -------
         The structured response from the LLM
         """
+        merged_tools = _merge_prompt_tools(self.llm_tools, tools, context)
+        # The prompt names the tools the model is given
+        prompt_kwargs.setdefault("tool_names", [tool.name for tool in merged_tools or []])
         system = await self._render_prompt(prompt_name, messages, context, **prompt_kwargs)
         if response_model is None:
             try:
@@ -351,7 +362,6 @@ class LLMUser(param.Parameterized):
             model_spec = model_spec[model_index]
 
         invoke_kw: dict = {}
-        merged_tools = _merge_prompt_tools(self.llm_tools, tools, context)
         if merged_tools is not None:
             invoke_kw["tools"] = merged_tools
         if max_retries is not None:
@@ -413,7 +423,9 @@ class LLMUser(param.Parameterized):
         ------
         Chunks of the response from the LLM as they are generated
         """
-        # Render the prompt
+        stream_merged = _merge_prompt_tools(self.llm_tools, tools, context)
+        # The prompt names the tools the model is given
+        kwargs.setdefault("tool_names", [tool.name for tool in stream_merged or []])
         system = await self._render_prompt(prompt_name, messages, context, **kwargs)
 
         # Determine the response model
@@ -432,8 +444,6 @@ class LLMUser(param.Parameterized):
 
         if model_index is not None:
             model_spec = model_spec[model_index]
-
-        stream_merged = _merge_prompt_tools(self.llm_tools, tools, context)
 
         # Stream from the LLM
         async for chunk in self.llm.stream(
@@ -538,9 +548,9 @@ class ContextProvider(param.Parameterized):
 
     def __str__(self):
         string = (
-            f"- {self.name[:-5]}: {' '.join(self.purpose.strip().split())}\n"
-            f"  Requires: `{'`, `'.join(self.input_schema.__required_keys__)}`\n"
-            f"  Provides: `{'`, `'.join(self.output_schema.__required_keys__)}`\n"
+            f"- {normalized_name(self)}: {' '.join(self.purpose.strip().split())}\n"
+            f"  Requires: `{'`, `'.join(sorted(self.input_schema.__required_keys__))}`\n"
+            f"  Provides: `{'`, `'.join(sorted(self.output_schema.__required_keys__))}`\n"
         )
         if self.conditions:
             string += "  Conditions:\n" + "\n".join(f"  - {condition}" for condition in self.conditions) + "\n"
