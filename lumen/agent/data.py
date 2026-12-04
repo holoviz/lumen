@@ -34,7 +34,7 @@ from ..flowdash import (
 )
 from ..flowdash.access import (
     access_denied_source, access_denied_tables, authorized_sources,
-    authorized_tables, can_access_source, can_access_table, sql_access_denied,
+    authorized_tables, can_access_source, can_access_table, sql_access_denial,
 )
 from ..flowdash.analysis import analysis_doc, analysis_param_summary
 from ..flowdash.catalog import hidden_reads, turned_off
@@ -48,6 +48,7 @@ from ..util import as_pandas
 from . import _graph
 from .edits import STATE_HEADER, escape
 from .facts import answer_notes, query_notes, table_notes
+from .notices import refused
 
 STATS_TIMEOUT = 30
 # Tables SQLAgent's data summary describes, as its schema_tables_shown default; PROMPT_OTHER_TABLES more are named.
@@ -122,7 +123,7 @@ def _find(deps: FlowDashDeps, source: str | None, table: str | None = None) -> t
         name = source
     elif source is not None and (value := lookup_source(source, context)) is not None:
         if not can_access_source(value, context):
-            raise ModelRetry(access_denied_source(source))
+            raise ModelRetry(refused(access_denied_source(source), "access", source))
         name = next((n for n, (_, v) in found.items() if v is value), source)
         found.setdefault(name, (None, value))
     else:
@@ -140,9 +141,9 @@ def _find(deps: FlowDashDeps, source: str | None, table: str | None = None) -> t
     if not isinstance(value, BaseSQLSource):
         raise ModelRetry(f"Source {name!r} has no SQL source yet.")
     if not can_access_source(value, context):
-        raise ModelRetry(access_denied_source(name))
+        raise ModelRetry(refused(access_denied_source(name), "access", name, source=value, context=context))
     if (scope := scope_of(deps.ops)) is not None and not scope.allows_source(value):
-        raise ModelRetry(scope.refusal(f"Source {name!r}"))
+        raise ModelRetry(refused(scope.refusal(f"Source {name!r}"), "scope", name, source=value, context=context))
     return name, node, value
 
 
@@ -229,9 +230,12 @@ async def metaset(source: Source, tables: list[str] | None = None) -> Metaset:
 
 def _turned_off(deps: FlowDashDeps, source: Source, table: str, name: str) -> str | None:
     """Why the assistant may not use ``table`` of ``source``, as the app's catalog turns it off, or None if it may."""
-    off = {t.lower(): t for t in hidden_tables(source, deps.ops.editor.context)}
+    context = deps.ops.editor.context
+    off = {t.lower(): t for t in hidden_tables(source, context)}
     match = off.get(table.strip().strip('"').lower())
-    return turned_off([match], name) if match is not None else None
+    if match is None:
+        return None
+    return refused(turned_off([match], name), "turned_off", name, [match], source=source, context=context)
 
 
 async def note_tables(source: Source, meta: Metaset, slugs: list[str]):
@@ -586,11 +590,26 @@ def _scoped_tables(ops, source: Source, scope=None) -> list[str]:
     return tables if scope is None else scope.filter(source, tables)
 
 
-def _out_of_scope(scope, source: Source, table: str) -> str | None:
-    """The refusal for ``table`` of ``source`` when it is outside the chat's data, ``scope``, else None."""
+def _out_of_scope(scope, source: Source, table: str, name: str, context=None) -> str | None:
+    """The refusal for ``table`` of ``source``, named ``name``, when it is outside the chat's data, ``scope``, else None."""
     if scope is None or scope.allows_table(source, table):
         return None
-    return scope.refusal(f"Table {table!r}")
+    return refused(scope.refusal(f"Table {table!r}"), "scope", name, [table.strip()], source=source, context=context)
+
+
+def refuse_reads(scope, sql: str, source: Source, name: str | None, context=None) -> str | None:
+    """
+    The refusal for ``sql`` run on ``source``, named ``name``, when it reads
+    tables outside the chat's data, ``scope``, else None.
+    """
+    if scope is None or (refusal := scope.refuse_reads(sql, source)) is None:
+        return None
+    try:
+        read = hidden_reads(sql, source, scope.outside(source))
+    except Exception as exc:
+        log_debug(f"Could not name the tables outside the chat the query reads, refusing all of the source: {exc!r}")
+        read = []
+    return refused(refusal, "scope", name, read, source=source, context=context)
 
 
 async def list_tables(ctx: RunContext[FlowDashDeps], source: str | None = None, node: str | None = None) -> str:
@@ -656,11 +675,11 @@ async def describe_table(
     name, src = resolve_source(ctx.deps, source, table)
     context = ctx.deps.ops.editor.context
     if not can_access_table(src, table, context):
-        return access_denied_tables([table], name)
+        return refused(access_denied_tables([table], name), "access", name, [table], source=src, context=context)
     if (refusal := _turned_off(ctx.deps, src, table, name)) is not None:
         return refusal
     scope = scope_of(ctx.deps.ops)
-    if (refusal := _out_of_scope(scope, src, table)) is not None:
+    if (refusal := _out_of_scope(scope, src, table, name, context)) is not None:
         return refusal
     tables = _scoped_tables(ctx.deps.ops, src, scope)
     meta = await metaset(src, tables)
@@ -687,11 +706,11 @@ async def distinct_values(
     name, src = resolve_source(ctx.deps, source, table)
     context = ctx.deps.ops.editor.context
     if not can_access_table(src, table, context):
-        return access_denied_tables([table], name)
+        return refused(access_denied_tables([table], name), "access", name, [table], source=src, context=context)
     if (refusal := _turned_off(ctx.deps, src, table, name)) is not None:
         return refusal
     scope = scope_of(ctx.deps.ops)
-    if (refusal := _out_of_scope(scope, src, table)) is not None:
+    if (refusal := _out_of_scope(scope, src, table, name, context)) is not None:
         return refusal
     return await execute_distinct_values(
         table, column, like, sources=_sources(src),
@@ -710,15 +729,15 @@ async def run_sql(ctx: RunContext[FlowDashDeps], sql: str, source: str | None = 
     name, src = resolve_input(ctx.deps, source)
     context = ctx.deps.ops.editor.context
     if not can_access_source(src, context):
-        return access_denied_source(name)
+        return refused(access_denied_source(name), "access", name, source=src, context=context)
     try:
         cleaned = clean_sql(sql.strip(), src.dialect)
         check_query(cleaned, src)
-        if denied := sql_access_denied(cleaned, src, context):
-            return denied
+        if denial := sql_access_denial(cleaned, src, context):
+            return refused(denial[0], "access", name, denial[1], source=src, context=context)
         if read := hidden_reads(cleaned, src, hidden_tables(src, context)):
-            return turned_off(read)
-        if (scope := scope_of(ctx.deps.ops)) is not None and (refusal := scope.refuse_reads(cleaned, src)):
+            return refused(turned_off(read), "turned_off", name, read, source=src, context=context)
+        if refusal := refuse_reads(scope_of(ctx.deps.ops), cleaned, src, name, context):
             return refusal
         if problems := name_problems(cleaned, src, looked_at(ctx, src)):
             return problems

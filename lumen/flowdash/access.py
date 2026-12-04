@@ -962,6 +962,23 @@ def sql_access_denied(
     reads a table the session may not read, or the source has access rules
     and the query reads files or other data through a table function.
     """
+    denial = sql_access_denial(sql, source, context, app=app, identity=identity, admin=admin)
+    return denial[0] if denial is not None else None
+
+
+def sql_access_denial(
+    sql: str,
+    source: Source,
+    context: Mapping[str, t.Any] | None = None,
+    *,
+    app: t.Any = None,
+    identity: t.Any = _UNSET,
+    admin: bool | Callable[[], bool] | None = None,
+) -> tuple[str, list[str]] | None:
+    """
+    As ``sql_access_denied``, with the tables ``sql`` may not read: the
+    message and the denied tables, none when it reads files, or None.
+    """
     if context is None:
         from panel_flowdash import dashboard_context
 
@@ -969,9 +986,9 @@ def sql_access_denied(
     if not has_access_rules(source, context):
         return None
     if reads := file_reads(sql, source):
-        return access_denied_file_reads(reads)
+        return access_denied_file_reads(reads), []
     if denied := unauthorized_reads(sql, source, context, app=app, identity=identity, admin=admin):
-        return access_denied_tables(denied)
+        return access_denied_tables(denied), list(denied)
     return None
 
 

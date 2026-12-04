@@ -32,7 +32,9 @@ from .explore import OwnNodesOnly
 from .history import stub_superseded_lookups
 from .honesty import REVIEW_MARK, TurnGuard
 from .labels import register_tool_labels
+from .notices import register as register_notices
 from .report import HAS_REPORT_HOOKS, REPORT_INSTRUCTIONS
+from .step_text import register as register_step_text
 from .tool_calls import FlowDashToolCalls
 
 # The instructions stay the same for a whole conversation and for every
@@ -597,6 +599,8 @@ def create_agent(model: Any = None, *, instructions: str | None = None, model_se
 
 
 register_tool_labels()
+register_step_text()
+register_notices()
 
 
 def create_explore_agent(model: Any = None, **kwargs: Any) -> Agent[FlowDashDeps, str]:
