@@ -104,10 +104,12 @@ def test_parameter_endpoint_init_query_and_schema():
     with pytest.raises(ValueError, match="missing"):
         ParameterEndpoint(data=items, columns=["x", "missing"])
 
-    assert ep.query(x=2) == [{"x": 2, "label": "two"}]
-    assert ep.query(x=[1, 3]) == [{"x": 1, "label": "one"}, {"x": 3, "label": "three"}]
-    assert ep.query(x=(2, 3)) == [{"x": 2, "label": "two"}, {"x": 3, "label": "three"}]
-    assert ep.query(unknown="ignored", x=1) == [{"x": 1, "label": "one"}]
+    assert json.loads(ep.query(x=2)) == [{"x": 2, "label": "two"}]
+    assert json.loads(ep.query(x=[1, 3])) == [{"x": 1, "label": "one"}, {"x": 3, "label": "three"}]
+    assert json.loads(ep.query(x=(2, 3))) == [{"x": 2, "label": "two"}, {"x": 3, "label": "three"}]
+    assert json.loads(ep.query(unknown="ignored", x=1)) == [{"x": 1, "label": "one"}]
+
+    assert json.loads(ep.query(columns=["x"])) == [{"x": 1}, {"x": 2}, {"x": 3}]
 
     schema = ep.schema()
     assert set(schema["items"]["properties"]) == {"x", "label"}

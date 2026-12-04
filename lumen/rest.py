@@ -119,6 +119,7 @@ class ParameterEndpoint(TableEndpoint):
     def query(self, **kwargs):
         objects = list(self.data or [])
         columns = self.columns or []
+        selected_cols = [col for col in kwargs.pop('columns', columns) if col in columns]
         for k, v in kwargs.items():
             if k not in columns:
                 self.param.warning(f"Query {k}={v} could not be resolved "
@@ -131,7 +132,7 @@ class ParameterEndpoint(TableEndpoint):
             else:
                 filter_fn = lambda o, k=k, v=v: getattr(o, k) == v
             objects = list(filter(filter_fn, objects))
-        return [json.loads(o.param.serialize_parameters(columns)) for o in objects]
+        return json.dumps([json.loads(o.param.serialize_parameters(selected_cols)) for o in objects])
 
     def schema(self):
         schema = super().schema()
@@ -193,7 +194,7 @@ class TableHandler(web.RequestHandler):
             return
         data = endpoint.query(**args)
         self.set_header('Content-Type', 'application/json')
-        self.write(json.dumps(data) if isinstance(data, list) else data)
+        self.write(data)
 
 
 class SchemaHandler(web.RequestHandler):
