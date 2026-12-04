@@ -218,16 +218,29 @@ def _with_alias_units(tree: exp.Expression, units: dict[str, str]) -> dict[str, 
     """Extend `units` with aliases that carry a unit, e.g. AVG(air) AS mean_air.
 
     Repeats until nothing changes so chained aliases (a CTE built on another
-    CTE) resolve too."""
+    CTE) resolve too. Aliases are matched by name, not scope, so a name defined
+    with different units, e.g. AVG(air) AS v in one CTE and COUNT(*) AS v in
+    another, or AVG(air) - 273.15 AS air, is dropped rather than guessed."""
     units = dict(units)
+    aliases = list(tree.find_all(exp.Alias))
+
+    def alias_units() -> dict[str, set[str | None]]:
+        found: dict[str, set[str | None]] = {}
+        for alias in aliases:
+            column = _unit_column(alias.this)
+            found.setdefault(alias.alias, set()).add(None if column is None else units.get(column.name))
+        return found
+
     changed = True
     while changed:
         changed = False
-        for alias in tree.find_all(exp.Alias):
-            source = _unit_column(alias.this)
-            if source is not None and source.name in units and alias.alias not in units:
-                units[alias.alias] = units[source.name]
+        for name, found in alias_units().items():
+            if name not in units and len(found) == 1 and None not in found:
+                units[name] = found.pop()
                 changed = True
+    for name, found in alias_units().items():
+        if name in units and found != {units[name]}:
+            del units[name]
     return units
 
 
