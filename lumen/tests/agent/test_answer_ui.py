@@ -20,7 +20,7 @@ from lumen.agent.data import (
     describe_table, distinct_values, list_tables, run_sql,
 )
 from lumen.agent.notices import open_table, why_turned_off
-from lumen.flowdash import CATALOG_KEY, Catalog
+from lumen.flowdash import CATALOG_KEY, Catalog, access
 from lumen.flowdash.answers import attach_answers, column_label
 from lumen.flowdash.home import chip_id
 from lumen.flowdash.nodes import bind_source
@@ -161,6 +161,18 @@ async def test_a_query_reading_outside_the_chats_data_raises_a_scope_notice(ctx,
     assert notice_for(failed).actions[0].arguments["chip"]["id"] == chip_id("data", "salaries")
 
 
+async def test_a_query_reading_several_tables_outside_the_chat_offers_each_table(ctx, session):
+    scope(session, chip_id("data", "orders"))
+    joined = "SELECT c.region, s.salary FROM customers c JOIN salaries s USING (customer_id)"
+    notice = notice_for(call("run_sql", {"sql": joined}, await run_sql(ctx, joined)))
+    *adds, new = notice.actions
+    assert sorted(add.label for add in adds) == ["Add customers to this chat", "Add salaries to this chat"]
+    assert [add.primary for add in adds] == [True, False]
+    assert sorted(chip["id"] for chip in new.arguments["chips"]) == [
+        chip_id("data", "customers"), chip_id("data", "salaries"),
+    ]
+
+
 async def test_a_source_outside_the_chats_data_offers_the_whole_source(ctx, session):
     bind_source(session.editor, DuckDBSource(uri=":memory:", tables={"plants": "SELECT 1 AS mw"}), "energy")
     scope(session, chip_id("data", "orders"))
@@ -192,6 +204,23 @@ async def test_a_table_the_person_may_not_access_raises_a_warning(ctx, monkeypat
     monkeypatch.setattr(agent_data, "can_access_table", lambda *args: False)
     notice = notice_for(call("describe_table", {"table": "orders"}, await describe_table(ctx, "orders")))
     assert (notice.severity, notice.title, notice.actions) == ("warning", "You don't have access to data › orders", ())
+
+
+@pytest.fixture
+def salaries_denied(monkeypatch):
+    """Access rules on the source that keep the person from reading salaries."""
+    monkeypatch.setattr(access, "has_access_rules", lambda *args, **kwargs: True)
+    monkeypatch.setattr(access, "restricted_tables", lambda *args, **kwargs: frozenset({"salaries"}))
+
+
+async def test_a_query_reading_a_table_the_person_may_not_access_raises_a_warning(ctx, salaries_denied):
+    joined = "SELECT o.amount, s.salary FROM orders o JOIN salaries s USING (customer_id)"
+    for tool, result in (
+        ("run_sql", await run_sql(ctx, joined)),
+        ("add_sql", await retried(add_sql(ctx, "data", "pay", joined))),
+    ):
+        notice = notice_for(call(tool, {"sql": joined}, result, status="failed" if tool == "add_sql" else "success"))
+        assert (notice.severity, notice.title) == ("warning", "You don't have access to data › salaries")
 
 
 async def test_answers_and_other_results_raise_no_notice(ctx):
@@ -240,6 +269,21 @@ def test_a_column_described_differently_in_two_tables_gets_no_label(session, sou
     assert column_label(session.editor.context, "customer_id") is None
     source.describe("customers", columns={"customer_id": "Buyer"})
     assert column_label(session.editor.context, "customer_id") == "Buyer"
+
+
+def test_columns_take_no_label_from_tables_the_person_may_not_read(session, source, salaries_denied):
+    source.describe("salaries", columns={"salary": "Yearly salary (EUR)", "customer_id": "Employee"})
+    source.describe("orders", columns={"amount": "Order value (EUR)"})
+    context = session.editor.context
+    assert column_label(context, "salary") is None
+    assert column_label(context, "customer_id") is None
+    assert column_label(context, "amount") == "Order value (EUR)"
+
+
+def test_columns_take_no_label_from_tables_turned_off(session, source):
+    source.describe("salaries", columns={"salary": "Yearly salary (EUR)"})
+    session.editor.context[CATALOG_KEY] = Catalog({"data": frozenset({"salaries"})})
+    assert column_label(session.editor.context, "salary") is None
 
 
 def test_a_sessions_chats_get_the_labels_and_navigation(session, source):

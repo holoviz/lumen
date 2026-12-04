@@ -24,7 +24,7 @@ from ..flowdash.home import chip_id
 
 Kind = Literal["scope", "turned_off", "access"]
 
-# Joins a source and its table, as in "windfarm › manufacturers".  # noqa: RUF003
+# Joins a source and its table, as in "windfarm > manufacturers" with a single right-pointing angle quote.
 IN = "\u203a"
 
 # Refusals kept for their notices, the latest last; a chat shows the notices of its latest runs.
@@ -89,10 +89,11 @@ def refusal_of(result: Any) -> Refusal | None:
         return next((refusal for message, refusal in reversed(_REFUSALS.items()) if message in result), None)
 
 
-def _chip(ref: str, tables: tuple[str, ...]) -> dict[str, str]:
-    if len(tables) == 1:
-        return {"id": chip_id(ref, tables[0]), "label": tables[0], "group": ref}
-    return {"id": chip_id(ref), "label": ref, "group": ref}
+def _chips(ref: str, tables: tuple[str, ...]) -> list[dict[str, str]]:
+    """A scope chip for each of ``tables`` of the source ``ref``, or one for all of it when none are named."""
+    if not tables:
+        return [{"id": chip_id(ref), "label": ref, "group": ref}]
+    return [{"id": chip_id(ref, table), "label": table, "group": ref} for table in tables]
 
 
 def _named(ref: str | None, tables: tuple[str, ...]) -> str:
@@ -109,10 +110,16 @@ def notice(refusal: Refusal) -> ChatNotice:
     if refusal.kind == "scope":
         actions: tuple[NoticeAction, ...] = ()
         if ref:
-            chip = _chip(ref, tables)
+            chips = _chips(ref, tables)
             actions = (
-                NoticeAction(f"Add {chip['label']} to this chat", "add_to_scope", {"chip": chip}, icon="add", primary=True),
-                NoticeAction("Ask in a new chat", "new_chat", {"chips": [chip]}),
+                *(
+                    NoticeAction(
+                        f"Add {chip['label']} to this chat", "add_to_scope", {"chip": chip},
+                        icon="add", primary=i == 0,
+                    )
+                    for i, chip in enumerate(chips)
+                ),
+                NoticeAction("Ask in a new chat", "new_chat", {"chips": chips}),
             )
         return ChatNotice(
             "info", f"Needs {where}, outside this chat",

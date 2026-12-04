@@ -25,7 +25,7 @@ from ..flowdash import (
     row_ceiling, selection_warnings,
 )
 from ..flowdash.access import (
-    access_denied_source, can_access_source, sql_access_denied,
+    access_denied_source, can_access_source, sql_access_denial,
 )
 from ..flowdash.analysis import (
     _bounded_pipeline, build_analysis, missing_columns,
@@ -133,8 +133,8 @@ async def _test_run(
         if context is not None:
             if not can_access_source(src, context):
                 raise ModelRetry(refused(access_denied_source(src.name), "access", src.name, source=src, context=context))
-            if denied := sql_access_denied(sql, src, context):
-                raise ModelRetry(denied)
+            if denial := sql_access_denial(sql, src, context):
+                raise ModelRetry(refused(denial[0], "access", src.name, denial[1], source=src, context=context))
             if read := hidden_reads(sql, src, hidden_tables(src, context)):
                 raise ModelRetry(refused(turned_off(read), "turned_off", src.name, read, source=src, context=context))
         if refusal := refuse_reads(scope, sql, src, src.name, context):

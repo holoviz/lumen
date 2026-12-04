@@ -1,8 +1,8 @@
 """
 A chat's answers in Lumen's FlowDash app: "What I did" in plain words,
 column labels from the catalog's descriptions, and a notice when the
-agent needs a table outside the chat's data. The agent is scripted; no
-model is called.
+agent needs a table outside the chat's data, whose action adds it. The
+agent is scripted; no model is called.
 """
 import json
 
@@ -122,7 +122,7 @@ def _serve(page, tmp_path):
     serve_component(page, routes)
 
 
-def test_an_answer_says_what_it_did_labels_its_columns_and_notices_data_outside_the_chat(
+def test_an_answer_says_what_it_did_and_notices_data_outside_the_chat(
     page, tmp_path, monkeypatch, scripted, apps
 ):
     monkeypatch.chdir(tmp_path)
@@ -146,8 +146,8 @@ def test_an_answer_says_what_it_did_labels_its_columns_and_notices_data_outside_
 
     card = page.locator(".answer-card").first
     expect(card.locator(".answer-card-tabs").get_by_role("button", name="SQL")).to_be_visible()
-    # panel-flowdash 0.1.0rc20 gives a card a Data tab only when a node's first output is a
-    # DataFrame, which a Lumen SQL node's is not, so the labels are checked on the session's feed.
+    # A card shows a Lumen SQL node's data, and so its labels, in a Data tab from panel-flowdash
+    # 0.1.0rc21 (panel-flowdash#384); until then the labels are checked on the session's feed.
     (app,) = apps
     labels = app.editor.explore_feed.column_labels
     assert (labels("p_cap"), labels("t_state"), labels("p_year")) == ("Capacity (MW)", "State", None)
@@ -159,3 +159,10 @@ def test_an_answer_says_what_it_did_labels_its_columns_and_notices_data_outside_
     expect(notice.get_by_text("Needs local › readings, outside this chat")).to_be_visible(timeout=30000)
     expect(notice.get_by_role("button", name="Add readings to this chat")).to_be_visible()
     expect(notice.get_by_role("button", name="Ask in a new chat")).to_be_visible()
+
+    notice.get_by_role("button", name="Add readings to this chat").click()
+    expect(page.locator(".fd-chat-scope").first).to_contain_text("readings")
+    follow_up.fill(QUESTIONS["readings"])
+    follow_up.press("Enter")
+    expect(page.get_by_text("The readings are outside this chat's data.")).to_have_count(2, timeout=30000)
+    expect(page.locator(".fd-chat-notice")).to_have_count(1)

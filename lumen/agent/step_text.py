@@ -6,15 +6,12 @@ its SQL, which links the step to the SQL tab of the answer's card.
 """
 from __future__ import annotations
 
-import re
-
 from collections.abc import Mapping, Sequence
 from typing import Any
 
 from panel_flowdash.agent import StepText, register_step_text
 
-# The shape of a query's result as ``format_exploration_result`` reports it to the model.
-_SHAPE = re.compile(r"(at least )?(\d+) rows x (\d+) columns")
+from ..data.sql import exploration_shape
 
 TIMES = "\u00d7"
 
@@ -48,11 +45,11 @@ def _count(n: int, noun: str) -> str:
 
 def _shape(result: Any) -> tuple[str, str]:
     """The rows of a query's ``result`` and its rows and columns, e.g. ("13 rows", "13 rows × 3 columns")."""  # noqa: RUF002
-    if not isinstance(result, str) or (found := _SHAPE.search(result)) is None:
+    if not isinstance(result, str) or (shape := exploration_shape(result)) is None:
         return "", ""
-    least = "at least " if found.group(1) else ""
-    rows = f"{least}{_count(int(found.group(2)), 'row')}"
-    return rows, f"{rows} {TIMES} {_count(int(found.group(3)), 'column')}"
+    n_rows, n_cols, capped = shape
+    rows = f"{'at least ' if capped else ''}{_count(n_rows, 'row')}"
+    return rows, f"{rows} {TIMES} {_count(n_cols, 'column')}"
 
 
 def _joined(names: Sequence[Any]) -> str:

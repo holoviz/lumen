@@ -34,7 +34,7 @@ from ..flowdash import (
 )
 from ..flowdash.access import (
     access_denied_source, access_denied_tables, authorized_sources,
-    authorized_tables, can_access_source, can_access_table, sql_access_denied,
+    authorized_tables, can_access_source, can_access_table, sql_access_denial,
 )
 from ..flowdash.analysis import analysis_doc, analysis_param_summary
 from ..flowdash.catalog import hidden_reads, turned_off
@@ -606,7 +606,8 @@ def refuse_reads(scope, sql: str, source: Source, name: str | None, context=None
         return None
     try:
         read = hidden_reads(sql, source, scope.outside(source))
-    except Exception:
+    except Exception as exc:
+        log_debug(f"Could not name the tables outside the chat the query reads, refusing all of the source: {exc!r}")
         read = []
     return refused(refusal, "scope", name, read, source=source, context=context)
 
@@ -732,8 +733,8 @@ async def run_sql(ctx: RunContext[FlowDashDeps], sql: str, source: str | None = 
     try:
         cleaned = clean_sql(sql.strip(), src.dialect)
         check_query(cleaned, src)
-        if denied := sql_access_denied(cleaned, src, context):
-            return denied
+        if denial := sql_access_denial(cleaned, src, context):
+            return refused(denial[0], "access", name, denial[1], source=src, context=context)
         if read := hidden_reads(cleaned, src, hidden_tables(src, context)):
             return refused(turned_off(read), "turned_off", name, read, source=src, context=context)
         if refusal := refuse_reads(scope_of(ctx.deps.ops), cleaned, src, name, context):
