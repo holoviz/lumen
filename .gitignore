@@ -139,3 +139,6 @@ pixi.lock
 .pixi
 _version.py
 /tests/evals/results/
+
+# panel-flowdash usage ledger and audit log, written into the project directory
+.flowdash/

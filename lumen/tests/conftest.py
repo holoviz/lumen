@@ -13,6 +13,9 @@ from bokeh.document import Document  # type: ignore
 from lumen.config import config
 from lumen.sources.base import FileSource, Source
 from lumen.state import state
+from lumen.tests.project_dir import (  # noqa: F401
+    cwd_outside_the_checkout, pytest_sessionfinish,
+)
 from lumen.tests.threads import collect_unreachable_threads  # noqa: F401
 from lumen.tests.utils import makeMixedDataFrame
 from lumen.util import try_import
