@@ -1305,6 +1305,18 @@ class hvPlotView(hvPlotBaseView):
         Column that sizes points, e.g. the population of each place.
         Scaled to 4 to 24 pixels.""")
 
+    widget_type = param.Selector(
+        default='individual',
+        objects=pn.pane.HoloViews.param.widget_type.objects,
+        doc="The type of widget to use for HoloViews DynamicMap dimensions.",
+    )
+
+    widget_location = param.Selector(
+        default='right_top',
+        objects=pn.pane.HoloViews.param.widget_location.objects,
+        doc="The location of widgets relative to the HoloViews plot.",
+    )
+
     view_type = 'hvplot'
 
     _field_params = hvPlotBaseView._field_params + ['size']
@@ -1512,7 +1524,11 @@ class hvPlotView(hvPlotBaseView):
         df = self.get_data()
         if self.streaming:
             self._data_stream = Pipe(data=df)
-        return dict(object=self.get_plot(df))
+        return dict(
+            object=self.get_plot(df),
+            widget_type=self.widget_type,
+            widget_location=self.widget_location,
+        )
 
     def update(self, *events, invalidate_cache=True):
         """
