@@ -340,6 +340,65 @@ def source_aliases(refs: Mapping[str, Source]) -> dict[str, str]:
     return {alias: ref for alias, ref in aliases.items() if alias not in refs}
 
 
+class _LumenFlowDashApp(FlowDashApp):
+    """
+    A FlowDashApp whose assistant and Explore agent are Lumen's, also when
+    their models come from the project file's ``ai:`` section rather than
+    ``agent_model``.
+
+    Without an ``agent`` each session makes Lumen's agents on the model
+    FlowDash would make its own on: the project's default, or the first
+    model offered to the signed-in person, made with the provider key the
+    file sets. FlowDash then offers the models, their labels and the picker
+    as for its own agents, so a model added or changed in Admin > AI applies
+    from the next session, as it does in a plain FlowDash app.
+    """
+
+    def _build_agent_session(self):
+        if self.agent is None:
+            agents = self._project_agents()
+            if agents is None:
+                return None
+            self.agent, explore = agents
+            if self.explore_agent is None and explore is not None:
+                self.explore_agent = explore
+            if "agent_report_context" in FlowDashApp.param and self.agent_report_context is None:
+                from ..agent.report import report_context
+
+                self.agent_report_context = report_context
+        return super()._build_agent_session()
+
+    def _project_agents(self) -> tuple[Any, Any] | None:
+        """Lumen's assistant and Explore agent on the project's models, or None without one offered."""
+        from panel_flowdash.ai import model_choice
+
+        ai = self._project_section("ai")
+        if not ai.get("models"):
+            return None
+        entries, default = self._model_entries(ai)
+        offered = [e for e in entries if e.offered(self._identity, "assistant")]
+        if not offered:
+            return None
+        try:
+            from ..agent import create_agent, create_explore_agent
+        except ImportError as exc:
+            logger.error("The assistant is off: Lumen's agent cannot be imported (%s)", exc)
+            return None
+        entry = next((e for e in offered if e.id == default), offered[0])
+        target = model_choice(entry, ai, default).target
+        # As FlowDash does: with a choice every request names its model, so an unusable default must not fail here.
+        checks = {"defer_model_check": True} if len(offered) > 1 else {}
+        exploring = any(e.offered(self._identity, "explore") for e in entries)
+        try:
+            agent = create_agent(target, dashboard_tools="layout", **checks)
+            explore = create_explore_agent(target, **checks) if exploring else None
+        except Exception as exc:
+            # A model the admin view added must not keep the app from starting.
+            logger.error("The assistant is off: its model %s cannot be used: %s", entry.id, exc)
+            return None
+        return agent, explore
+
+
 def build_routes(
     data: Sequence[str | os.PathLike | Source] = (),
     *,
@@ -370,7 +429,11 @@ def build_routes(
         A pydantic-ai model, e.g. ``"openai:gpt-6-luna"``, for Lumen's
         FlowDash agent, or several the person using the agent may pick
         from, each written as ``id`` or ``id=label``. The first is the
-        default. Without it the app has no agent.
+        default. Without it the agents run on the models the project
+        file's ``ai:`` section configures (Admin > AI), and without those
+        the app has no agent. Given both, these come first and the default
+        is the first of them; the file's other models are offered after
+        them, as FlowDash's ``agent_models`` are.
     project
         The project file, e.g. ``flowdash.yaml``, or one already loaded
         with the sources in its context. Its ``metrics:`` are checked
@@ -434,7 +497,8 @@ def build_routes(
             {"defer_model_check": True} if len(models) > 1 else {}
         )))
     else:
-        agent = False
+        # Each session makes Lumen's agents on the project's models, if it configures any.
+        agent = None
     db_path = Path(db_path) if db_path else Path.cwd() / "dashboards.db"
     if isinstance(project, Project):
         project_dir = Path(project.path).resolve().parent if project.path else Path.cwd()
@@ -487,7 +551,7 @@ def build_routes(
     data = _with_data_section(params)
     if data:
         _with_moved_admin_sections(params)
-    routes = FlowDashApp.build_routes(
+    routes = _LumenFlowDashApp.build_routes(
         project_dir=str(Path.cwd()),
         registry={},
         store=AssetStore(str(db_path)),
