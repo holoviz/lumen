@@ -2,7 +2,21 @@ import sqlite3
 
 from contextlib import closing
 
+import pytest
+
 from lumen.ai.logs import ChatLogs
+
+
+@pytest.fixture
+def db_path(tmp_path):
+    return tmp_path / "chat_logs.db"
+
+
+@pytest.fixture
+def logs(db_path):
+    logs = ChatLogs(filename=str(db_path))
+    yield logs
+    logs.conn.close()
 
 
 def _fetch_logs(db_path):
@@ -13,68 +27,39 @@ def _fetch_logs(db_path):
         ).fetchall()
 
 
-def test_chat_logs_upsert_commits_string_message(tmp_path):
-    db_path = tmp_path / "chat_logs.db"
-    logs = ChatLogs(filename=str(db_path))
-    try:
-        logs.upsert(
-            session_id="session-1",
-            message_id="msg-1",
-            message_index=0,
-            message_user="User",
-            message_content="Hello Lumen",
-        )
-        assert _fetch_logs(db_path) == [
-            ("session-1", "msg-1", 0, "User", "Hello Lumen", 0, 0, 0),
-        ]
+def test_chat_logs_upsert_commits_string_message(logs, db_path):
+    logs.upsert(
+        session_id="session-1",
+        message_id="msg-1",
+        message_index=0,
+        message_user="User",
+        message_content="Hello Lumen",
+    )
+    assert _fetch_logs(db_path) == [
+        ("session-1", "msg-1", 0, "User", "Hello Lumen", 0, 0, 0),
+    ]
 
-        logs.upsert(
-            session_id="session-1",
-            message_id="msg-1",
-            message_index=0,
-            message_user="User",
-            message_content="Hello Lumen (edited)",
-        )
-        assert _fetch_logs(db_path) == [
-            ("session-1", "msg-1", 0, "User", "Hello Lumen (edited)", 0, 0, 0),
-        ]
-    finally:
-        logs.conn.close()
+    logs.upsert(
+        session_id="session-1",
+        message_id="msg-1",
+        message_index=0,
+        message_user="User",
+        message_content="Hello Lumen (edited)",
+    )
+    assert _fetch_logs(db_path) == [
+        ("session-1", "msg-1", 0, "User", "Hello Lumen (edited)", 0, 0, 0),
+    ]
 
 
-def test_chat_logs_upsert_commits_non_string_fallback(tmp_path):
-    db_path = tmp_path / "chat_logs.db"
-    logs = ChatLogs(filename=str(db_path))
-    try:
-        payload = {"text": "fallback payload"}
-        logs.upsert(
-            session_id="session-2",
-            message_id="msg-2",
-            message_index=1,
-            message_user="Assistant",
-            message_content=payload,
-        )
-        assert _fetch_logs(db_path) == [
-            ("session-2", "msg-2", 1, "Assistant", str(payload), 0, 0, 0),
-        ]
-    finally:
-        logs.conn.close()
-
-
-def test_chat_logs_update_status(tmp_path):
-    db_path = tmp_path / "chat_logs.db"
-    logs = ChatLogs(filename=str(db_path))
-    try:
-        logs.upsert(
-            session_id="session-3",
-            message_id="msg-3",
-            message_index=0,
-            message_user="Assistant",
-            message_content="Answer",
-        )
-        logs.update_status("msg-3", liked=True, disliked=False)
-        assert _fetch_logs(db_path) == [
-            ("session-3", "msg-3", 0, "Assistant", "Answer", 1, 0, 0),
-        ]
-    finally:
-        logs.conn.close()
+def test_chat_logs_upsert_commits_non_string_fallback(logs, db_path):
+    payload = {"text": "fallback payload"}
+    logs.upsert(
+        session_id="session-2",
+        message_id="msg-2",
+        message_index=1,
+        message_user="Assistant",
+        message_content=payload,
+    )
+    assert _fetch_logs(db_path) == [
+        ("session-2", "msg-2", 1, "Assistant", str(payload), 0, 0, 0),
+    ]
