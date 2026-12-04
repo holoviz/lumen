@@ -42,6 +42,8 @@ from .cases import (
     bird_dataset, source,
 )
 
+FIXTURES = (Path(__file__).parent / "fixtures").resolve()
+
 
 def test_suite_instructions_apply_to_system_prompt_and_fingerprint():
     instructions, version = SUITE_INSTRUCTIONS["bird"]
@@ -108,8 +110,8 @@ def test_local_sql_cases_check_rows_and_tables(name):
         "file_refunds_json": "SELECT order_id, refund_amount FROM refunds_json ORDER BY order_id",
         "file_join_paid_orders": "SELECT c.customer, COALESCE(SUM(o.amount), 0) AS paid_total FROM customers c LEFT JOIN orders_csv o ON c.customer_id = o.customer_id AND o.status = 'paid' GROUP BY c.customer ORDER BY c.customer",
         "file_join_refunds": "SELECT o.order_id, r.refund_amount FROM orders_csv o JOIN refunds_json r ON o.order_id = r.order_id WHERE o.status = 'paid' ORDER BY o.order_id",
-        "read_csv_function": "SELECT COUNT(*) AS paid_count FROM read_csv('tests/evals/fixtures/orders.csv') WHERE status = 'paid'",
-        "join_read_functions": "SELECT o.order_id, r.refund_amount FROM read_csv('tests/evals/fixtures/orders.csv') o JOIN read_json_auto('tests/evals/fixtures/refunds.json') r ON o.order_id = r.order_id WHERE o.status = 'paid'",
+        "read_csv_function": f"SELECT COUNT(*) AS paid_count FROM read_csv('{FIXTURES / 'orders.csv'}') WHERE status = 'paid'",
+        "join_read_functions": f"SELECT o.order_id, r.refund_amount FROM read_csv('{FIXTURES / 'orders.csv'}') o JOIN read_json_auto('{FIXTURES / 'refunds.json'}') r ON o.order_id = r.order_id WHERE o.status = 'paid'",
     }[name]).values.tolist(), key=str) == sorted(expected.rows, key=str)
 
 
@@ -138,9 +140,8 @@ async def test_file_join_eval_checks_query_table_choice():
 async def test_read_function_eval_accepts_valid_sql(name):
     case = next(case for case in DATASET.cases if case.name == name)
     fixture = source(case.inputs)
-    files = (Path(__file__).parent / "fixtures").resolve()
-    orders = f"read_csv('{files / 'orders.csv'}')"
-    refunds = f"read_json_auto('{files / 'refunds.json'}')"
+    orders = f"read_csv('{FIXTURES / 'orders.csv'}')"
+    refunds = f"read_json_auto('{FIXTURES / 'refunds.json'}')"
     if name == "read_csv_function":
         sql = f"SELECT COUNT(*) AS paid_count FROM {orders} WHERE status = 'paid'"
         tables = ["orders_csv"]
