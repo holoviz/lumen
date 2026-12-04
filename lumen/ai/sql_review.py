@@ -249,13 +249,19 @@ def _unit_mismatches(tree: exp.Expression, tables: dict[str, TableFacts]) -> lis
     # str: a units attribute need not be a string
     units = {col: str(unit).lower() for facts in tables.values() for col, unit in facts.units.items()}
     units = _with_alias_units(tree, units)
-    findings = []
-    seen = set()
+    pairs = []
     for comparison in tree.find_all(exp.GT, exp.GTE, exp.LT, exp.LTE, exp.EQ, exp.NEQ):
         column, value = _unit_column(comparison.this), _number(comparison.expression)
         if column is None:
             # Written the other way round, e.g. 25 < air
             column, value = _unit_column(comparison.expression), _number(comparison.this)
+        pairs.append((column, value))
+    for between in tree.find_all(exp.Between):
+        column = _unit_column(between.this)
+        pairs += [(column, _number(between.args["low"])), (column, _number(between.args["high"]))]
+    findings = []
+    seen = set()
+    for column, value in pairs:
         if column is None or value is None or column.name not in units:
             continue
         unit = units[column.name]

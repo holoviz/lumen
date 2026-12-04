@@ -40,6 +40,8 @@ GRID = {"air": TableFacts(units={"air": "degK", "lat": "degrees_north"})}
      "air is in degk, so 25 looks like degrees Celsius (298.15 K)"),
     ("SELECT lat, AVG(air) OVER (PARTITION BY lat) AS m FROM air QUALIFY m > 25",
      "m is in degk, so 25 looks like degrees Celsius (298.15 K)"),
+    ("SELECT lat FROM air GROUP BY lat HAVING AVG(air) BETWEEN 20 AND 30",
+     "air is in degk, so 20 looks like degrees Celsius (293.15 K)"),
 ])
 def test_review_finds_mistakes_that_run_without_error(sql, expected):
     (finding,) = review_sql(sql, {**PLACES, **GRID})
@@ -62,6 +64,7 @@ def test_review_finds_mistakes_that_run_without_error(sql, expected):
     "SELECT lat FROM air GROUP BY lat HAVING COUNT(air) > 25",
     "SELECT lat FROM air GROUP BY lat HAVING ROUND(AVG(air) - 273.15, 1) > 25",
     "SELECT lat FROM air GROUP BY lat HAVING AVG(air) > 300",
+    "SELECT * FROM air WHERE air BETWEEN 250 AND 320",
     "WITH a AS (SELECT AVG(air) AS v FROM air), b AS (SELECT COUNT(*) AS v FROM air) SELECT * FROM b WHERE v > 25",
     "SELECT * FROM (SELECT AVG(air) - 273.15 AS air FROM air) AS t WHERE air > 25",
     "SELECT * FROM (SELECT air AS t2 FROM (SELECT AVG(air) - 273.15 AS air FROM air) AS a) AS b WHERE t2 > 25",
