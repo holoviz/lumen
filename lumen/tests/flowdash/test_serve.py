@@ -266,6 +266,27 @@ def test_models_offered_to_neither_surface_leave_the_app_without_an_agent(csv, p
     assert not app._can_ask()
 
 
+def test_a_model_restricted_to_another_group_leaves_the_app_without_an_agent(csv, project_models):
+    configure_models(project_models, {"id": "openai:gpt-6-luna", "groups": ["analysts"]})
+    app = build_routes([str(csv)], db_path=csv.parent / "dash.db", project=project_models)["/"]()
+
+    assert app.agent_session is None
+    assert not app._can_ask()
+
+
+def test_a_person_the_project_denies_the_assistant_gets_no_agent(csv, project_models, monkeypatch):
+    from lumen.flowdash.app import _LumenFlowDashApp
+
+    with project_models.open("a") as f:
+        f.write("permissions:\n  assistant_groups: [analysts]\n")
+    # A denied session must not build Lumen's agents only for FlowDash to drop them.
+    monkeypatch.setattr(_LumenFlowDashApp, "_project_agents", lambda self: pytest.fail("built agents"))
+    app = build_routes([str(csv)], db_path=csv.parent / "dash.db", project=project_models)["/"]()
+
+    assert app.agent_session is None
+    assert not app._can_ask()
+
+
 def test_models_changed_in_the_project_file_apply_from_the_next_session(csv, project_models):
     routes = build_routes([str(csv)], db_path=csv.parent / "dash.db", project=project_models)
     first = routes["/"]()

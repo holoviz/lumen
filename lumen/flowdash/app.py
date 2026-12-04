@@ -340,6 +340,15 @@ def source_aliases(refs: Mapping[str, Source]) -> dict[str, str]:
     return {alias: ref for alias, ref in aliases.items() if alias not in refs}
 
 
+def _report_context():
+    """Lumen's report context for the agent, or None when FlowDash has no ``agent_report_context``."""
+    if "agent_report_context" not in FlowDashApp.param:
+        return None
+    from ..agent.report import report_context
+
+    return report_context
+
+
 class _LumenFlowDashApp(FlowDashApp):
     """
     A FlowDashApp whose assistant and Explore agent are Lumen's, also when
@@ -356,16 +365,17 @@ class _LumenFlowDashApp(FlowDashApp):
 
     def _build_agent_session(self):
         if self.agent is None:
+            # FlowDash would deny this session anyway; don't build agents it then drops.
+            if self._permissions_error is not None or not self._assistant_allowed():
+                return None
             agents = self._project_agents()
             if agents is None:
                 return None
             self.agent, explore = agents
             if self.explore_agent is None and explore is not None:
                 self.explore_agent = explore
-            if "agent_report_context" in FlowDashApp.param and self.agent_report_context is None:
-                from ..agent.report import report_context
-
-                self.agent_report_context = report_context
+            if self.agent_report_context is None:
+                self.agent_report_context = _report_context()
         return super()._build_agent_session()
 
     def _project_agents(self) -> tuple[Any, Any] | None:
@@ -388,7 +398,7 @@ class _LumenFlowDashApp(FlowDashApp):
         target = model_choice(entry, ai, default).target
         # As FlowDash does: with a choice every request names its model, so an unusable default must not fail here.
         checks = {"defer_model_check": True} if len(offered) > 1 else {}
-        exploring = any(e.offered(self._identity, "explore") for e in entries)
+        exploring = self.explore_agent is not False and any(e.offered(self._identity, "explore") for e in entries)
         try:
             agent = create_agent(target, dashboard_tools="layout", **checks)
             explore = create_explore_agent(target, **checks) if exploring else None
@@ -431,9 +441,11 @@ def build_routes(
         from, each written as ``id`` or ``id=label``. The first is the
         default. Without it the agents run on the models the project
         file's ``ai:`` section configures (Admin > AI), and without those
-        the app has no agent. Given both, these come first and the default
-        is the first of them; the file's other models are offered after
-        them, as FlowDash's ``agent_models`` are.
+        the app has no agent; ``FLOWDASH_AGENT_MODEL(S)`` alone give none
+        either, but once the file lists models FlowDash offers the
+        environment's too, and its default may win. Given both, these come
+        first and the default is the first of them; the file's other
+        models are offered after them, as FlowDash's ``agent_models`` are.
     project
         The project file, e.g. ``flowdash.yaml``, or one already loaded
         with the sources in its context. Its ``metrics:`` are checked
@@ -486,9 +498,7 @@ def build_routes(
         agent: Any = create_agent(
             default, dashboard_tools="layout", **({"defer_model_check": True} if len(models) > 1 else {})
         )
-        if "agent_report_context" in FlowDashApp.param:
-            from ..agent.report import report_context
-
+        if (report_context := _report_context()) is not None:
             params.setdefault("agent_report_context", report_context)
         params.setdefault("agent_model", default)
         params.setdefault("agent_models", models)
