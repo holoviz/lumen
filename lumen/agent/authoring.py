@@ -46,14 +46,15 @@ from ._graph import (
     DIVIDER_ID, HEADING_ID, MARKDOWN_ID, TEXT_FIELDS,
 )
 from .data import (
-    _sources_by_name, lint, looked_at, name_problems, resolve_source,
-    result_notes, source_output,
+    _sources_by_name, lint, looked_at, name_problems, refuse_reads,
+    resolve_source, result_notes, source_output,
 )
 from .edits import (
     PATCH_DEPTH, changed_layers, depth, kind, merge_chart_layers, merge_patch,
     name_notes, patch_problem, unrelated, view_summary,
 )
 from .facts import answer_notes
+from .notices import refused
 
 try:
     from panel_flowdash.agent import ExplorationOps
@@ -131,12 +132,12 @@ async def _test_run(
         check_query(sql, src)
         if context is not None:
             if not can_access_source(src, context):
-                raise ModelRetry(access_denied_source(src.name))
+                raise ModelRetry(refused(access_denied_source(src.name), "access", src.name, source=src, context=context))
             if denied := sql_access_denied(sql, src, context):
                 raise ModelRetry(denied)
             if read := hidden_reads(sql, src, hidden_tables(src, context)):
-                raise ModelRetry(turned_off(read))
-        if scope is not None and (refusal := scope.refuse_reads(sql, src)):
+                raise ModelRetry(refused(turned_off(read), "turned_off", src.name, read, source=src, context=context))
+        if refusal := refuse_reads(scope, sql, src, src.name, context):
             raise ModelRetry(refusal)
         if problems := name_problems(sql, src, seen):
             raise ModelRetry(problems)

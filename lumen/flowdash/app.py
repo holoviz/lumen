@@ -29,6 +29,7 @@ from .analysis import (
     ANALYSES_ACCESS_KEY, ANALYSES_KEY, ANALYSIS_ID,
     SECTION as ANALYSES_SECTION, host_analyses,
 )
+from .answers import attach_answers
 from .catalog import CATALOG_KEY, ProjectCatalog
 from .contracts import METRIC_ID
 from .data_section import (
@@ -583,6 +584,7 @@ def _lumen_session(factory: Any, uploads: Uploads | None = None, data: bool = Fa
         if uploads is not None:
             uploads.attach(app)
         attach_home(app, _add_data_action(app, uploads) if data else None, f"/{DATA_ROUTE}" if data else None)
+        attach_answers(app)
         return app
 
     return lumen_factory
