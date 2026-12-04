@@ -211,7 +211,8 @@ IMAGE_TYPES = (bytes, Image, pn.pane.image.ImageBase)
 
 # How OpenAI-compatible APIs and gateways say a model cannot read images at all.
 IMAGE_CAPABILITY_ERROR = re.compile(
-    r"(not|n't|endpoints found that) support images?\b|image_url is only supported|supports text(?: input)? only",
+    r"(not|n't|endpoints found that) support images?\b|image_url is only supported|supports text(?: input)? only"
+    r"|messages\[\d+\]\.content must be a string",
     re.IGNORECASE,
 )
 
