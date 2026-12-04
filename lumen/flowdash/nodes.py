@@ -1305,6 +1305,9 @@ def _fetched_preview(pipeline: Pipeline) -> pd.DataFrame | None:
 
 
 def _blocks_event_loop() -> bool:
+    # FlowDash's preview worker makes the session's document current, but runs off its loop.
+    if preview_off_loop():
+        return False
     try:
         asyncio.get_running_loop()
     except RuntimeError:

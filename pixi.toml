@@ -39,7 +39,6 @@ narwhals = ">=2"
 numpy = "*"
 packaging = "*"
 pandas = "*"
-# panel-flowdash's answer UI needs panel-material-ui 0.18, which Panel allows from 1.11.3a0;
 # both are only on the pyviz dev label so far, as in panel-flowdash's pixi.toml.
 # TODO: Move them to conda-forge once Panel 1.11.3 and panel-material-ui 0.18.0 are out.
 panel = { version = ">=1.11.3a0", channel = "pyviz/label/dev" }
@@ -55,7 +54,7 @@ tornado = "*"
 tqdm = "*"
 
 [feature.flowdash.pypi-dependencies]
-panel-flowdash = { version = ">=0.1.0rc20", extras = ["agent"] }
+panel-flowdash = { version = ">=0.1.0rc22", extras = ["agent"] }
 
 # dbt-sl-sdk requires Python <3.14, so test-314 runs without it.
 [feature.dbt.pypi-dependencies]
