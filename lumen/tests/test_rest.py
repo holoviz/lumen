@@ -11,7 +11,7 @@ from tornado.web import Application
 
 from lumen.rest import (
     _TABLES, DataFrameEndpoint, ParameterEndpoint, SchemaHandler, TableHandler,
-    publish, unpublish,
+    publish,
 )
 
 
@@ -120,27 +120,23 @@ def test_table_and_schema_handlers():
     publish("df_tbl", df, ["a", "b"])
     publish("param_tbl", [_SampleParams(x=10, label="ten")], ["x", "label"])
 
-    try:
-        # Data query with columns selection
-        body = _invoke_get(TableHandler, "/data?table=df_tbl&columns=b")
-        assert json.loads(body) == [{"b": "x"}, {"b": "y"}]
+    # Data query with columns selection
+    body = _invoke_get(TableHandler, "/data?table=df_tbl&columns=b")
+    assert json.loads(body) == [{"b": "x"}, {"b": "y"}]
 
-        # Parameter endpoint over HTTP
-        body = _invoke_get(TableHandler, "/data?table=param_tbl")
-        assert json.loads(body) == [{"x": 10, "label": "ten"}]
+    # Parameter endpoint over HTTP
+    body = _invoke_get(TableHandler, "/data?table=param_tbl")
+    assert json.loads(body) == [{"x": 10, "label": "ten"}]
 
-        # Schema for single table
-        body = _invoke_get(SchemaHandler, "/schema?table=df_tbl")
-        single = json.loads(body)
-        assert set(single["items"]["properties"]) == {"a", "b"}
+    # Schema for single table
+    body = _invoke_get(SchemaHandler, "/schema?table=df_tbl")
+    single = json.loads(body)
+    assert set(single["items"]["properties"]) == {"a", "b"}
 
-        # Schema for all tables when table query arg is omitted
-        body = _invoke_get(SchemaHandler, "/schema")
-        all_schemas = json.loads(body)
-        assert set(all_schemas) == {"df_tbl", "param_tbl"}
+    # Schema for all tables when table query arg is omitted
+    body = _invoke_get(SchemaHandler, "/schema")
+    all_schemas = json.loads(body)
+    assert set(all_schemas) == {"df_tbl", "param_tbl"}
 
-        # Unknown table does not raise KeyError
-        assert _invoke_get(SchemaHandler, "/schema?table=missing") == b""
-    finally:
-        unpublish("df_tbl")
-        unpublish("param_tbl")
+    # Unknown table does not raise KeyError
+    assert _invoke_get(SchemaHandler, "/schema?table=missing") == b""
