@@ -4,6 +4,7 @@ read-only validation, bounded exploration queries, distinct-value listings
 and the compact text previews a language model reads back.
 """
 import math
+import re
 import typing as t
 
 import narwhals.stable.v2 as nw
@@ -242,6 +243,23 @@ def inline_tables(sql: str, tables: t.Mapping[str, str], dialect: str | None = N
     return query.sql(dialect=read, pretty=pretty)
 
 
+# The shape ``format_exploration_result`` opens with, e.g. "at least 50 rows x 3 columns".
+EXPLORATION_SHAPE = "{least}{rows} rows x {columns} columns"
+_EXPLORATION_SHAPE = re.compile(
+    re.escape(EXPLORATION_SHAPE)
+    .replace(re.escape("{least}"), "(at least )?")
+    .replace(re.escape("{rows}"), r"(\d+)")
+    .replace(re.escape("{columns}"), r"(\d+)")
+)
+
+
+def exploration_shape(text: str) -> tuple[int, int, bool] | None:
+    """The rows, columns and whether the rows were capped, as ``format_exploration_result`` reports them in ``text``."""
+    if (found := _EXPLORATION_SHAPE.search(text)) is None:
+        return None
+    return int(found.group(2)), int(found.group(3)), bool(found.group(1))
+
+
 def format_exploration_result(df: "IntoFrame | Frame", *, capped: bool = False) -> str:
     """
     Render an exploration query result as a compact preview for the LLM.
@@ -258,7 +276,7 @@ def format_exploration_result(df: "IntoFrame | Frame", *, capped: bool = False) 
     if is_lazyframe(frame):
         frame = frame.collect()
     n_rows, n_cols = frame.shape
-    parts = [f"{'at least ' if capped else ''}{n_rows} rows x {n_cols} columns"]
+    parts = [EXPLORATION_SHAPE.format(least="at least " if capped else "", rows=n_rows, columns=n_cols)]
 
     # Normalised because which columns land on object varies by library:
     # pandas converts a DECIMAL to float itself, polars and pyarrow keep it,

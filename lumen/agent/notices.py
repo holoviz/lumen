@@ -1,0 +1,200 @@
+"""
+Notices under a chat's answer for what the assistant was refused: a table
+outside the chat's data, one an admin turned off for the assistant, or one
+the person may not access.
+
+The tools refuse with a message to the model. Each refusal is recorded with
+what it refused (``refused``) as it is made, and a notice is looked up by the
+message the tool returned, so nothing is read back out of the text.
+"""
+from __future__ import annotations
+
+import threading
+
+from collections import OrderedDict
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from typing import Any, Literal
+
+from panel_flowdash.agent import (
+    ChatNotice, NoticeAction, register_chat_notice, register_notice_action,
+)
+
+from ..flowdash.home import chip_id
+
+Kind = Literal["scope", "turned_off", "access"]
+
+# Joins a source and its table, as in "windfarm > manufacturers" with a single right-pointing angle quote.
+IN = "\u203a"
+
+# Refusals kept for their notices, the latest last; a chat shows the notices of its latest runs.
+MAX_REFUSALS = 512
+
+
+@dataclass(frozen=True)
+class Refusal:
+    """What a tool refused: ``kind``, of the source ``ref``, and the ``tables`` refused, none for all of it."""
+
+    kind: Kind
+    ref: str | None
+    tables: tuple[str, ...] = ()
+
+
+_REFUSALS: OrderedDict[str, Refusal] = OrderedDict()
+_LOCK = threading.Lock()
+
+
+def source_ref(source: Any, context: Mapping[str, Any] | None) -> str | None:
+    """The ref the app knows ``source``, or the source a SQL node's result derives from, by; None if none."""
+    from ..flowdash.access import authorized_sources
+    from ..flowdash.results import root_of
+
+    try:
+        root = root_of(source)
+        return next((ref for ref, value in authorized_sources(context).items() if value is root), None)
+    except Exception:
+        return None
+
+
+def refused(
+    message: str, kind: Kind, ref: str | None, tables: Sequence[str] = (), *,
+    source: Any = None, context: Mapping[str, Any] | None = None,
+) -> str:
+    """
+    Record ``message``, a tool's refusal, as refusing ``tables`` of the
+    source ``ref``, or of ``source`` by the ref ``context`` knows it by, and
+    return it.
+    """
+    if source is not None:
+        ref = source_ref(source, context) or ref
+    with _LOCK:
+        _REFUSALS[message] = Refusal(kind, ref, tuple(str(table) for table in tables))
+        _REFUSALS.move_to_end(message)
+        while len(_REFUSALS) > MAX_REFUSALS:
+            _REFUSALS.popitem(last=False)
+    return message
+
+
+def refusal_of(result: Any) -> Refusal | None:
+    """
+    The refusal a tool's ``result`` is, or None. A refusal raised for the
+    model to retry comes back wrapped in pydantic-ai's retry text, so a
+    recorded message the result holds counts too.
+    """
+    if not isinstance(result, str) or not result:
+        return None
+    with _LOCK:
+        if (found := _REFUSALS.get(result)) is not None:
+            return found
+        return next((refusal for message, refusal in reversed(_REFUSALS.items()) if message in result), None)
+
+
+def _chips(ref: str, tables: tuple[str, ...]) -> list[dict[str, str]]:
+    """A scope chip for each of ``tables`` of the source ``ref``, or one for all of it when none are named."""
+    if not tables:
+        return [{"id": chip_id(ref), "label": ref, "group": ref}]
+    return [{"id": chip_id(ref, table), "label": table, "group": ref} for table in tables]
+
+
+def _named(ref: str | None, tables: tuple[str, ...]) -> str:
+    if not tables:
+        return ref or "that data"
+    names = ", ".join(tables)
+    return f"{ref} {IN} {names}" if ref else names
+
+
+def notice(refusal: Refusal) -> ChatNotice:
+    """The notice saying what ``refusal`` refused, with what to do about it."""
+    ref, tables = refusal.ref, refusal.tables
+    where = _named(ref, tables)
+    if refusal.kind == "scope":
+        actions: tuple[NoticeAction, ...] = ()
+        if ref:
+            chips = _chips(ref, tables)
+            actions = (
+                *(
+                    NoticeAction(
+                        f"Add {chip['label']} to this chat", "add_to_scope", {"chip": chip},
+                        icon="add", primary=i == 0,
+                    )
+                    for i, chip in enumerate(chips)
+                ),
+                NoticeAction("Ask in a new chat", "new_chat", {"chips": chips}),
+            )
+        return ChatNotice(
+            "info", f"Needs {where}, outside this chat",
+            f"This chat only reads the data picked for it, so I didn't look at {where}.",
+            actions=actions, highlight_scope=True,
+        )
+    if refusal.kind == "turned_off":
+        table = tables[0] if tables else where
+        actions = ()
+        if ref and tables:
+            arguments = {"ref": ref, "table": table}
+            actions = (
+                NoticeAction(f"Open {table} in Data", "lumen.open_table", arguments, icon="table_view"),
+                NoticeAction("Why is it off?", "lumen.why_turned_off", arguments, quiet=True),
+            )
+        return ChatNotice(
+            "warning", f"{', '.join(tables) or where} {'are' if len(tables) > 1 else 'is'} switched off for the assistant",
+            f"An admin turned off {where} for asking, so I can't query it here. "
+            "Dashboards that already show it are not affected.",
+            actions=actions,
+        )
+    return ChatNotice(
+        "warning", f"You don't have access to {where}",
+        "Your access rules don't include it, so I can't read it. An admin can give you access.",
+    )
+
+
+def refusal_notice(_args: Mapping[str, Any], result: Any) -> ChatNotice | None:
+    """The notice for a tool call whose ``result`` is a recorded refusal."""
+    refusal = refusal_of(result)
+    return notice(refusal) if refusal is not None else None
+
+
+def _navigate(feed: Any, url: str) -> bool:
+    navigate = getattr(feed, "page_actions", {}).get("navigate")
+    if navigate is None:
+        return False
+    navigate(url)
+    return True
+
+
+def open_table(arguments: Mapping[str, Any], picked: Any = None, run_id: str | None = None, feed: Any = None) -> None:
+    """Open the table of a notice in the Data section."""
+    from ..flowdash.data_section import table_url
+
+    if arguments.get("ref") and arguments.get("table"):
+        _navigate(feed, table_url(arguments["ref"], arguments["table"]))
+
+
+def why_turned_off(arguments: Mapping[str, Any], picked: Any = None, run_id: str | None = None, feed: Any = None) -> None:
+    """Say why a table is switched off for the assistant, offering to open it in Data."""
+    table, ref = arguments.get("table"), arguments.get("ref")
+    snackbar = getattr(feed, "snackbar", None)
+    if snackbar is None or not table:
+        return
+    on_open = None
+    if ref and getattr(feed, "page_actions", {}).get("navigate") is not None:
+        def on_open():
+            open_table(arguments, feed=feed)
+    snackbar.show(
+        f"An admin switched {table} off for the assistant in the Data section's catalog, which keeps the "
+        "assistant from reading it in any chat. An admin can switch it back on there.",
+        on_open=on_open, open_label="Open in Data",
+    )
+
+
+#: The tools whose refusals raise a notice: those that read a table or a source.
+REFUSING_TOOLS = (
+    "list_tables", "describe_table", "distinct_values", "run_sql", "add_sql", "add_metric", "add_analysis",
+)
+
+
+def register() -> None:
+    """Raise Lumen's refusals as notices under a chat's answers, and carry out their actions."""
+    for tool in REFUSING_TOOLS:
+        register_chat_notice(tool, refusal_notice)
+    register_notice_action("lumen.open_table", open_table)
+    register_notice_action("lumen.why_turned_off", why_turned_off)
