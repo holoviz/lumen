@@ -721,7 +721,7 @@ def max_bars(limit: int = 20, *, workstream: str = "W5") -> Check:
             frame = state.data(n)
             if frame is None:
                 continue
-            # A bar chart of one category draws its largest ones and an "Other" bar for the rest.
+            # A bar chart of one category draws its first ones, and an "Other" bar when the rest add up.
             count = bars_drawn(state.config(n).get("spec"), frame)
             count = len(frame) if count is None else count
             if count > limit:

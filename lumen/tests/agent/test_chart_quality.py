@@ -57,6 +57,20 @@ async def test_too_many_bars_are_named_in_the_result_and_drawn_with_other(ctx, s
     assert spec_of(session, "capacity_by_state_chart")["encoding"]["x"]["sort"] == "-y"
 
 
+async def test_too_many_averaged_bars_are_named_and_drawn_without_other(ctx, session):
+    await add_sql(ctx, "data", "by_state", "SELECT state, capacity_mw FROM capacity")
+    mean = {"mark": "bar", "title": "Average capacity by state", "encoding": {
+        "x": {"field": "state", "type": "nominal", "sort": "-y"},
+        "y": {"field": "capacity_mw", "aggregate": "mean", "type": "quantitative"}}}
+    text = add_chart(ctx, "by_state", "capacity_by_state_chart", mean)
+    assert ("'state' has 22 values, so the chart draws the first 20 in its sort order and says '2 more not shown': "
+            f"its values don't add up to one '{OTHER}' bar.") in text
+    node = session.ops.editor._component_instances[session.ops._instance("capacity_by_state_chart")]
+    assert OTHER not in set(node._object.pipeline.data["state"]) and len(node._object.pipeline.data) == 20
+    assert node._object.spec["title"] == {"text": "Average capacity by state", "subtitle": "2 more not shown"}
+    assert spec_of(session, "capacity_by_state_chart")["title"] == "Average capacity by state"
+
+
 async def test_dates_typed_as_numbers_are_named(ctx, session):
     await add_sql(ctx, "data", "by_day", "SELECT day, capacity_mw FROM capacity")
     spec = {"mark": "line", "title": "Capacity by day", "encoding": {

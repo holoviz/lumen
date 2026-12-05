@@ -4,7 +4,8 @@ agent's prompt and the spec a user edits stay short.
 
 ``drawn`` is applied each time a chart is drawn and leaves the stored spec
 as it is: tooltips, number formats, years and months, and the largest
-categories with an "Other" bar when a bar chart has too many.
+categories with an "Other" bar, or the first ones and a caption, when a bar
+chart has too many.
 ``derived_title`` is the title a chart without one is given when it is
 placed, and ``chart_notes`` what the agent is told about a chart's data.
 """
@@ -356,11 +357,18 @@ def _dates(spec: dict[str, Any], rows: Any) -> None:
                 channel["type"] = "temporal"
 
 
+# Vega-Lite aggregates a bar chart's measure can use, as pandas names them.
+_AGGREGATES = {
+    "sum": "sum", "count": "count", "valid": "count", "mean": "mean", "average": "mean", "median": "median",
+    "min": "min", "max": "max", "distinct": "nunique", "stdev": "std", "variance": "var",
+}
+
+
 def _bars(spec: dict[str, Any], rows: Any) -> tuple[str, dict[str, Any], dict[str, Any]] | None:
     """
     The category, its channel and the measure's channel of a bar chart with
-    one category and one summed or counted measure, which a bar of "Other"
-    can stand for the rest of; None for any other chart.
+    one category and one measure, which can be cut to its first bars; None
+    for any other chart.
     """
     views = _views(spec)
     if len(views) != 1 or spec.get("params") or views[0].get("params") or spec.get("transform") \
@@ -376,7 +384,7 @@ def _bars(spec: dict[str, Any], rows: Any) -> tuple[str, dict[str, Any], dict[st
                 or not _is_category(category, _column(rows, field)):
             continue
         aggregate = measure.get("aggregate")
-        if aggregate not in (None, "sum", "count") or (aggregate != "count" and _field(measure) is None):
+        if (aggregate is not None and aggregate not in _AGGREGATES) or (aggregate != "count" and _field(measure) is None):
             return None
         fields = {_field(channel) for channel in encoding.values() if isinstance(channel, dict)} - {None}
         if not fields <= {field, _field(measure)} or category.get("bin") or category.get("timeUnit"):
@@ -385,12 +393,43 @@ def _bars(spec: dict[str, Any], rows: Any) -> tuple[str, dict[str, Any], dict[st
     return None
 
 
+def _folds(measure: dict[str, Any], rows: Any) -> bool:
+    """
+    Whether the bars left out of a bar chart add up to one bar of ``OTHER``:
+    a count, or a sum of values none of which is negative. An average, a
+    minimum or a sum of negative values has no such total.
+    """
+    aggregate = measure.get("aggregate")
+    if aggregate == "count":
+        return True
+    if aggregate not in (None, "sum"):
+        return False
+    values = pd.to_numeric(rows[_field(measure)], errors="coerce")
+    return not bool((values < 0).any())
+
+
+def _totals(rows: Any, field: str, measure: dict[str, Any]) -> pd.Series:
+    """The measure of each category as the chart draws it; rows of a bar with no aggregate stack, so they sum."""
+    values = rows[field]
+    aggregate = measure.get("aggregate")
+    if aggregate == "count":
+        return values.value_counts(dropna=True)
+    numbers = pd.to_numeric(rows[_field(measure)], errors="coerce")
+    return numbers.groupby(values, dropna=True).agg(_AGGREGATES.get(aggregate, "sum"))
+
+
+def _by_measure(sort: Any, measure: str) -> bool | None:
+    """Whether ``sort`` orders the bars by the measure descending, ascending (False), or not by the measure (None)."""
+    order = sort.get("order") if isinstance(sort, dict) else None
+    if (isinstance(sort, str) and sort.lstrip("-") in ("x", "y")) or (isinstance(sort, dict) and sort.get("field") in (None, measure)):
+        return (isinstance(sort, str) and sort.startswith("-")) or order == "descending"
+    return None
+
+
 def _ordered(sort: Any, totals: pd.Series, measure: str) -> list[Any]:
     """The categories in the order ``sort`` asks for, by their totals or by name."""
     names = list(totals.index)
-    order = sort.get("order") if isinstance(sort, dict) else None
-    if (isinstance(sort, str) and sort.lstrip("-") in ("x", "y")) or (isinstance(sort, dict) and sort.get("field") in (None, measure)):
-        descending = (isinstance(sort, str) and sort.startswith("-")) or order == "descending"
+    if (descending := _by_measure(sort, measure)) is not None:
         return list(totals.sort_values(ascending=not descending, kind="stable").index)
     if isinstance(sort, list):
         # An explicit order, the categories it leaves out after it by name as Vega-Lite draws them.
@@ -401,12 +440,45 @@ def _ordered(sort: Any, totals: pd.Series, measure: str) -> list[Any]:
     return sorted(names, key=str)
 
 
+def _first(sort: Any, totals: pd.Series, measure: str, limit: int) -> list[Any]:
+    """
+    The ``limit`` bars a chart that cannot fold the rest keeps: the first by
+    a sort on the measure, otherwise those furthest from zero.
+    """
+    if _by_measure(sort, measure) is not None:
+        return _ordered(sort, totals, measure)[:limit]
+    return list(totals.abs().sort_values(ascending=False, kind="stable").index[:limit])
+
+
+def not_shown(count: int) -> str:
+    """The caption of a bar chart that leaves ``count`` bars out."""
+    return f"{count} more not shown"
+
+
+def _captioned(spec: dict[str, Any], caption: str) -> None:
+    """
+    Puts ``caption`` under the title of ``spec``, after any subtitle it has;
+    a chart with no title, whose subtitle Vega would not draw, gets it as one.
+    """
+    if not has_title(spec):
+        spec["title"] = {"text": caption, "fontWeight": "normal"}
+        return
+    title = spec.get("title")
+    title = dict(title) if isinstance(title, dict) else {"text": title}
+    subtitle = title.get("subtitle")
+    lines = subtitle if isinstance(subtitle, list) else [subtitle] if isinstance(subtitle, str) and subtitle else []
+    title["subtitle"] = [*lines, caption] if lines else caption
+    spec["title"] = title
+
+
 def top_categories(spec: dict[str, Any], rows: Any, limit: int = TOP_CATEGORIES) -> tuple[dict[str, Any], Any]:
     """
-    ``spec`` and ``rows`` of a bar chart drawing at most ``limit`` bars: with
-    more categories, the ``limit - 1`` largest by their summed or counted
-    measure and one bar of ``OTHER`` for the rest, placed last. Any other
-    chart, or one with fewer categories, comes back as it is.
+    ``spec`` and ``rows`` of a bar chart drawing at most ``limit`` bars. With
+    more categories, a count or a sum of non-negative values draws the
+    ``limit - 1`` largest and one bar of ``OTHER`` for the rest, placed last;
+    any other measure draws the first ``limit`` (see ``_first``) and says how
+    many more are not shown under its title. Any other chart, or one with
+    fewer categories, comes back as it is.
     """
     bars = _bars(spec, rows)
     if bars is None:
@@ -416,10 +488,12 @@ def top_categories(spec: dict[str, Any], rows: Any, limit: int = TOP_CATEGORIES)
     if values.nunique(dropna=True) <= limit:
         return spec, rows
     measure_field = _field(measure)
-    if measure.get("aggregate") == "count":
-        totals = values.value_counts(dropna=True)
-    else:
-        totals = pd.to_numeric(rows[measure_field], errors="coerce").groupby(values, dropna=True).sum()
+    totals = _totals(rows, field, measure)
+    if not _folds(measure, rows):
+        kept = _first(category.get("sort"), totals, measure_field or "", limit)
+        spec = copy.deepcopy(spec)
+        _captioned(spec, not_shown(len(totals) - len(kept)))
+        return spec, rows[values.isin(kept) | values.isna()]
     kept = list(totals.sort_values(ascending=False, kind="stable").index[:limit - 1])
     label = OTHER if OTHER not in kept else f"{OTHER} ({len(totals) - len(kept)})"
     rows = rows.copy()
@@ -446,7 +520,8 @@ def drawn(spec: dict[str, Any], rows: Any) -> tuple[dict[str, Any], Any]:
     """
     The spec and rows a chart is drawn with: tooltips on its marks, numbers
     with thousands separators, years and months drawn as such, dates typed as
-    numbers on a time axis, and at most ``TOP_CATEGORIES`` bars. What the
+    numbers on a time axis, and at most ``TOP_CATEGORIES`` bars (see
+    ``top_categories``). What the
     spec sets itself is kept; the stored spec is not changed.
     """
     if not isinstance(spec, dict):
@@ -462,6 +537,13 @@ def drawn(spec: dict[str, Any], rows: Any) -> tuple[dict[str, Any], Any]:
         _months(spec, rows)
         _number_format(spec, rows)
     return spec, rows
+
+
+def _kept_as(bars: tuple[str, dict[str, Any], dict[str, Any]]) -> str:
+    """Which bars a chart that cannot fold the rest keeps, as ``chart_notes`` names them."""
+    if _by_measure(bars[1].get("sort"), _field(bars[2]) or "") is None:
+        return f"{TOP_CATEGORIES} furthest from zero"
+    return f"first {TOP_CATEGORIES} in its sort order"
 
 
 def chart_notes(spec: dict[str, Any], rows: Any) -> list[str]:
@@ -489,7 +571,13 @@ def chart_notes(spec: dict[str, Any], rows: Any) -> list[str]:
                     f"e.g. rank them in the SQL and group the rest as '{OTHER}', or drop the colour."
                 )
             elif name in ("x", "y") and mark == "bar" and count > TOP_CATEGORIES:
-                if bars is not None and bars[0] == field:
+                if bars is not None and bars[0] == field and not _folds(bars[2], rows):
+                    notes.append(
+                        f"{field!r} has {count} values, so the chart draws the {_kept_as(bars)} and says "
+                        f"'{not_shown(count - TOP_CATEGORIES)}': its values don't add up to one '{OTHER}' bar. To show "
+                        "another cut, rank and LIMIT the SQL and say so in the title, or draw points (a dot plot)."
+                    )
+                elif bars is not None and bars[0] == field:
                     notes.append(
                         f"{field!r} has {count} values, so the chart draws the {TOP_CATEGORIES - 1} largest and one "
                         f"'{OTHER}' bar summing the other {count - TOP_CATEGORIES + 1}. To show another cut, e.g. a "
