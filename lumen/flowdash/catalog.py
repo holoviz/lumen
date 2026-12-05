@@ -46,6 +46,7 @@ from .access import (
     access_to_dict, authorized_tables, is_admin, lockout_reason,
     normalize_access, parse_access, session_identity,
 )
+from .audit import record_query
 from .project import (
     Problem, Project, ProjectError, ProjectSection, Section, register_section,
 )
@@ -706,6 +707,7 @@ def table_detail(
     if include_sample and isinstance(source, BaseSQLSource):
         try:
             detail.sample = execute(source, sample_sql(source, table), timeout)
+            record_query(source, tables=[table])
         except Exception as exc:
             detail.sample_error = safe_error(exc)
     return detail

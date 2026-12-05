@@ -87,6 +87,7 @@ from .access import (
     authorized_metrics, authorized_tables, can_access_metric,
     can_access_source, can_access_table, restricted_tables, sql_access_denied,
 )
+from .audit import in_session, record_query
 from .chart_design import drawn as drawn_chart
 from .checks import (
     CheckDiagnostic, _engine_error, _read, _unverified, check_chart,
@@ -103,6 +104,7 @@ from .contracts import (
     DATA_ID, FILTER_ID, METRIC_ID, PARAMETER_ID, SOURCE_ID, SQL_ID, TABLE_ID,
     VIEW_ID, SourceContract, spec_fields as contract_spec_fields,
 )
+from .data import sql_tables
 from .defaults import vega_lite_default
 from .metrics import (
     METRICS_KEY, Metric, MetricError, MetricPreFilter, Query, aggregate,
@@ -758,8 +760,11 @@ def fetch(pipeline: Pipeline, limit: int = RESULT_LIMIT, timeout: float = NODE_T
     source = pipeline.source
     if sql is not None and pipeline.table not in getattr(source, "table_params", {}) and not pipeline.transforms:
         data = execute(source, SQLLimit(limit=limit, write=source.dialect).apply(sql), timeout)
+        # A table the source defines by an expression, e.g. a file it reads, is named for itself.
+        record_query(source, tables=sql_tables(sql, source.dialect) or [pipeline.table])
     else:
         data = _compute(pipeline, timeout)
+        record_query(source, tables=[pipeline.table])
     data = _parse_temporal(pipeline, data if len(data) <= limit else data.head(limit))
     fetched[limit] = data
     return data
@@ -1358,7 +1363,7 @@ def in_background(work: Callable[[], Any], done: Callable[[], Any]) -> None:
                 logger.warning("Could not read the data: %s", type(exc).__name__)
             _schedule(done, doc, loop)
 
-    _preview_pool().submit(work).add_done_callback(finished)
+    _preview_pool().submit(in_session(work)).add_done_callback(finished)
 
 
 def _schedule(callback: Any, doc: Any, loop: asyncio.AbstractEventLoop | None) -> None:
@@ -1434,7 +1439,7 @@ def _pipeline_preview(node: LumenNode, pipeline: Pipeline) -> Any:
             if not future.cancelled():
                 _schedule(refresh, doc, loop)
 
-        future = pool.submit(_fetch_preview, pipeline)
+        future = pool.submit(in_session(_fetch_preview), pipeline)
         _PREVIEW_PENDING[pipeline] = (future, waiters)
     future.add_done_callback(done)
     return "Fetching rows..."
@@ -1882,7 +1887,7 @@ class SQLNode(GlobalFilterTarget, LumenNode):
                 return
             self._object, self._error = result if result[1] is None else (None, result[1])
 
-        future = _preview_pool().submit(work)
+        future = _preview_pool().submit(in_session(work))
         future.add_done_callback(lambda f: f.cancelled() or _schedule(lambda: apply(f.result()), doc, loop))
 
     @property
@@ -1935,7 +1940,10 @@ class SQLNode(GlobalFilterTarget, LumenNode):
         if denied := sql_access_denied(self.sql, self._input, self._context):
             raise PermissionError(denied)
         limit = effective_limit(self.editor, self.limit)
-        return compile_sql(self._input, self.sql, self.table or default_table(self.sql), limit)
+        pipeline = compile_sql(self._input, self.sql, self.table or default_table(self.sql), limit)
+        root, statement = expand(self.sql, self._input)
+        record_query(root, statement, context=self._context, node=self.node_id())
+        return pipeline
 
     def _error_text(self, exc: Exception) -> str:
         """The error as one readable message, with the line and column of the query it concerns."""

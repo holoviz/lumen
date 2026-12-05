@@ -37,6 +37,7 @@ from ..flowdash.access import (
     authorized_tables, can_access_source, can_access_table, sql_access_denied,
 )
 from ..flowdash.analysis import analysis_doc, analysis_param_summary
+from ..flowdash.audit import record_query
 from ..flowdash.catalog import hidden_reads, turned_off
 from ..flowdash.home import scope_of
 from ..flowdash.metrics import Metric
@@ -668,6 +669,7 @@ async def describe_table(
     if slug not in meta.catalog:
         raise ModelRetry(f"No table {table!r}. Tables: {', '.join(tables)}.")
     await meta.ensure_stats([slug], timeout=STATS_TIMEOUT)
+    record_query(src, tables=[table.strip()], context=context, tool="describe_table")
     await note_tables(src, meta, [slug])
     wanted = {c.strip().strip('"').lower() for c in columns} if columns else None
     return meta.table_detail(slug, include_lineage=False, columns=wanted)
@@ -693,11 +695,13 @@ async def distinct_values(
     scope = scope_of(ctx.deps.ops)
     if (refusal := _out_of_scope(scope, src, table)) is not None:
         return refusal
-    return await execute_distinct_values(
+    text = await execute_distinct_values(
         table, column, like, sources=_sources(src),
         metaset=await metaset(src, _scoped_tables(ctx.deps.ops, src, scope)),
         timeout=QUERY_TIMEOUT,
     )
+    record_query(src, tables=[table.strip()], context=context, tool="distinct_values")
+    return text
 
 
 async def run_sql(ctx: RunContext[FlowDashDeps], sql: str, source: str | None = None) -> str:
@@ -729,6 +733,7 @@ async def run_sql(ctx: RunContext[FlowDashDeps], sql: str, source: str | None = 
         frame, capped = await fetch_exploration_result(None, statement, sources=_sources(root), timeout=QUERY_TIMEOUT)
     except ExplorationError as exc:
         return str(exc)
+    record_query(root, statement, context=context, tool="run_sql")
     notes = [] if capped else answer_notes(frame)
     notes += await query_notes(root, statement, frame, _stats_of(root))
     return format_exploration_result(frame, capped=capped) + "".join(f"\nNote: {note}" for note in notes)
