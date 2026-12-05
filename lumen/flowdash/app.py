@@ -37,6 +37,7 @@ from .contracts import METRIC_ID
 from .data_section import (
     MOVED, ROUTE as DATA_ROUTE, SECTION_ID as DATA_SECTION_ID, data_section,
 )
+from .decisions import decision_provider
 from .home import attach_home
 from .metadata import DESCRIPTIONS_KEY
 from .metrics import (
@@ -377,6 +378,7 @@ def build_routes(
     analysis_access: Mapping[str, Any] | None = None,
     upload_handlers: Mapping[str, Any] | None = None,
     upload_dir: str | os.PathLike | None = None,
+    decision_model: Any = None,
     **params: Any,
 ) -> dict[str, Any]:
     """
@@ -434,6 +436,13 @@ def build_routes(
         Where uploaded files are kept; an ``uploads`` folder next to the
         project file by default. The uploads there are served again when
         the app starts.
+    decision_model
+        The decision model that answers the questions of FlowDash's Model
+        nodes in Decide mode, with calibrated probabilities: a
+        ``lumen.agent.decisions.DecisionModel`` or its id, e.g.
+        ``"openrouter:~typesafe/jev-latest"``. By default the model of the
+        project file's ``decisions:`` section; without either the node's
+        chat model answers, uncalibrated.
     **params
         Further ``FlowDashApp`` parameters. A Lumen component matching
         ``agent_sensitive_components`` also needs approval for the agent
@@ -484,6 +493,8 @@ def build_routes(
         project = load_project(project, {**context, "project_dir": Path(project).resolve().parent})
     if analysis_access is None and (rules := project.get(ANALYSES_SECTION)):
         context[ANALYSES_ACCESS_KEY] = rules
+    if params.get("decision_provider") is None:
+        params["decision_provider"] = decision_provider(project, decision_model)
     if title is None:
         # A title given in code would keep the project file's from applying, also once an admin changes it.
         if not project_title(project):
