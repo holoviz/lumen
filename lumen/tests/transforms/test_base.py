@@ -10,8 +10,8 @@ import pytest
 import yaml
 
 from lumen.transforms.base import (
-    Aggregate, Columns, Count, DropNA, Eval, Filter, Range, SetIndex, Sort,
-    Sum, Transform, project_lnglat,
+    Aggregate, Columns, Count, DropNA, Eval, Expand, Filter, Range, SetIndex,
+    Sort, Sum, Transform, project_lnglat,
 )
 
 
@@ -287,3 +287,63 @@ def test_filter_list_mixing_a_range_and_a_tuple_round_trips_through_a_spec():
 def test_filter_list_mixing_ranges_with_values_is_not_applied():
     df = pd.DataFrame({'A': [0, 1, 2, 3]})
     assert Filter.apply_to(df, conditions=[('A', [Range(0, 1), 3])])['A'].tolist() == [0, 1, 2, 3]
+
+def test_expand_transform_dicts():
+    df = pd.DataFrame({
+        'KCMI': [
+            {'chart': 'ILS RWY 14', 'code': 101},
+            {'chart': 'RNAV RWY 32', 'code': 102},
+        ]
+    })
+    expanded = Expand.apply_to(df, column='KCMI')
+    expected = pd.DataFrame({
+        'chart': ['ILS RWY 14', 'RNAV RWY 32'],
+        'code': [101, 102],
+    })
+    pd.testing.assert_frame_equal(expanded, expected)
+
+
+def test_expand_transform_preserves_other_columns_and_drop_false():
+    df = pd.DataFrame({
+        'id': [1, 2],
+        'payload': [{'a': 10, 'b': 20}, {'a': 30, 'b': 40}],
+        'tag': ['x', 'y'],
+    })
+    dropped = Expand.apply_to(df, column='payload', drop=True)
+    assert list(dropped.columns) == ['id', 'a', 'b', 'tag']
+    assert dropped['a'].tolist() == [10, 30]
+
+    kept = Expand.apply_to(df, column='payload', drop=False)
+    assert list(kept.columns) == ['id', 'payload', 'a', 'b', 'tag']
+
+
+def test_expand_transform_nested_dicts_and_lists():
+    df = pd.DataFrame({
+        'id': [1, 2],
+        'items': [
+            [{'meta': {'x': 1}}, {'meta': {'x': 2}}],
+            [{'meta': {'x': 3}}],
+        ],
+    })
+    expanded = Expand.apply_to(df, column='items', sep='_')
+    assert list(expanded.columns) == ['id', 'meta_x']
+    assert expanded['id'].tolist() == [1, 1, 2]
+    assert expanded['meta_x'].tolist() == [1, 2, 3]
+
+
+def test_expand_transform_list_of_scalars_and_nulls():
+    df = pd.DataFrame({'id': [1, 2], 'vals': [[10, 20], [30]]})
+    exploded = Expand.apply_to(df, column='vals')
+    assert exploded['id'].tolist() == [1, 1, 2]
+    assert exploded['vals'].tolist() == [10, 20, 30]
+
+    df_nulls = pd.DataFrame({'id': [1, 2], 'data': [{'k': 'v'}, None]})
+    expanded_nulls = Expand.apply_to(df_nulls, column='data')
+    assert expanded_nulls['k'].iloc[0] == 'v'
+    assert pd.isna(expanded_nulls['k'].iloc[1])
+
+
+def test_expand_transform_from_spec():
+    transform = Transform.from_spec({'type': 'expand', 'column': 'KCMI'})
+    assert isinstance(transform, Expand)
+    assert transform.requires_columns() == {'KCMI'}

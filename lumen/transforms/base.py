@@ -1085,6 +1085,54 @@ class Unstack(Transform):
     def apply(self, table: DataFrame) -> DataFrame:
         return table.unstack(level=self.level, fill_value=self.fill_value)
 
+class Expand(Transform):
+    """
+    `Expand` explodes list values into rows and normalizes dictionary
+    records in a column into separate DataFrame columns.
+    """
+
+    column = param.Selector(doc="""
+        The column containing lists or dictionaries to expand.""")
+
+    drop = param.Boolean(default=True, doc="""
+        Whether to drop the expanded column from the DataFrame.""")
+
+    sep = param.String(default='.', doc="""
+        Separator used to flatten nested dictionary keys.""")
+
+    transform_type: ClassVar[str] = 'expand'
+
+    _field_params: ClassVar[list[str]] = ['column']
+
+    def requires_columns(self) -> set[str] | None:
+        return {self.column} if self.column else None
+
+    def apply(self, table: DataFrame) -> DataFrame:
+        if self.column is None:
+            return table
+        if self.column not in table.columns:
+            raise KeyError(f"Column {self.column!r} not found in DataFrame.")
+        if table.empty:
+            return table.drop(columns=[self.column]) if self.drop else table.copy()
+
+        non_null = table[self.column].dropna()
+        if not non_null.empty and non_null.map(lambda v: isinstance(v, list)).any():
+            table = table.explode(self.column)
+            non_null = table[self.column].dropna()
+
+        if not non_null.empty and non_null.map(lambda v: isinstance(v, dict)).any():
+            records = [v if isinstance(v, dict) else {} for v in table[self.column]]
+            expanded = pd.json_normalize(records, sep=self.sep)
+            expanded.index = table.index
+
+            idx = list(table.columns).index(self.column)
+            left = table.iloc[:, :idx]
+            right = table.iloc[:, idx + 1:]
+            middle = [] if self.drop else [table[[self.column]]]
+            parts = [p for p in (left, *middle, expanded, right) if len(p.columns) > 0]
+            return pd.concat(parts, axis=1) if len(parts) > 1 else expanded
+
+        return table
 
 class Iloc(Transform):
     """
