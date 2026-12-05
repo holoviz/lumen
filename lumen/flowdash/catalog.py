@@ -46,6 +46,7 @@ from .access import (
     access_to_dict, authorized_tables, is_admin, lockout_reason,
     normalize_access, parse_access, session_identity,
 )
+from .audit import record_query
 from .project import (
     Problem, Project, ProjectError, ProjectSection, Section, register_section,
 )
@@ -619,6 +620,7 @@ def table_detail(
     stats_timeout: float = STATS_TIMEOUT,
     include_sample: bool = True,
     visible: Collection[str] | None = None,
+    ref: str | None = None,
 ) -> TableDetail:
     """
     The columns of ``table`` with their types, statistics, value ranges and
@@ -628,7 +630,9 @@ def table_detail(
     Reading the schema and computing ``TableStatsStore`` statistics query
     the table; run this off the event loop. Statistics not cached yet are
     waited for at most ``stats_timeout`` seconds (``stats_pending`` is then
-    the future that keeps computing them) unless ``compute_stats``.
+    the future that keeps computing them) unless ``compute_stats``. Reading
+    the sample goes into the session's audit log under ``ref``, the
+    source's ref, when given.
     """
     from ..data.stats import compact_geometry_type, get_stats_store
     from .nodes import execute
@@ -706,6 +710,7 @@ def table_detail(
     if include_sample and isinstance(source, BaseSQLSource):
         try:
             detail.sample = execute(source, sample_sql(source, table), timeout)
+            record_query(source, tables=[table], ref=ref)
         except Exception as exc:
             detail.sample_error = safe_error(exc)
     return detail

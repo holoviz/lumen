@@ -450,7 +450,13 @@ async def execute_distinct_values(
     metaset: Metaset | None = None,
     limit: int = DISTINCT_VALUES_LIMIT,
     timeout: float | None = None,
+    on_query: t.Callable[[], t.Any] | None = None,
 ) -> str:
+    """
+    The most frequent values of ``column`` in ``table``, as text for the
+    model, or why there are none to show. ``on_query`` is called once the
+    query has run, and not when the call is refused or the query fails.
+    """
     try:
         source, table_name = resolve_source_table(table, sources)
     except ValueError as e:
@@ -478,6 +484,8 @@ async def execute_distinct_values(
         df = as_pandas(await source.execute_with_timeout(sql, timeout))
     except Exception as e:
         return format_error(e)
+    if on_query is not None:
+        on_query()
     rows = list(df.itertuples(index=False, name=None))
     if not shares_values(column, [value for value, _ in rows]):
         return withheld

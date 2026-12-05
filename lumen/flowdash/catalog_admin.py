@@ -1272,7 +1272,7 @@ class CatalogSettings(Viewer):
         result: list[TableDetail] = []
 
         def work():
-            result.append(table_detail(source, table, visible=visible))
+            result.append(table_detail(source, table, visible=visible, ref=ref))
 
         def done():
             if self.selected != (ref, table) or self._opened != opened or not result:
@@ -1309,7 +1309,7 @@ class CatalogSettings(Viewer):
                 pending.result()
             except Exception:
                 return
-            result.append(table_detail(source, table, visible=visible))
+            result.append(table_detail(source, table, visible=visible, ref=ref))
 
         def done():
             if result and self.selected == (ref, table) and self._detail is not None and not self._enrich_panel.visible:
