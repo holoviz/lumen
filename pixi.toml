@@ -54,7 +54,7 @@ tornado = "*"
 tqdm = "*"
 
 [feature.flowdash.pypi-dependencies]
-panel-flowdash = { version = ">=0.1.0rc25", extras = ["agent"] }
+panel-flowdash = { version = ">=0.1.0rc26", extras = ["agent"] }
 
 # dbt-sl-sdk requires Python <3.14, so test-314 runs without it.
 [feature.dbt.pypi-dependencies]
