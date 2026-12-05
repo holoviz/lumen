@@ -354,8 +354,13 @@ def _safe(exc: BaseException) -> str:
     return text.splitlines()[0] if text else type(exc).__name__
 
 
-def _run(source: BaseSQLSource, result: PreviewResult, sql: str, limit: int, timeout: float) -> None:
-    """Run ``sql`` read-only on ``source`` with ``limit`` rows at most, keeping the statement run in ``result``."""
+def _run(
+    source: BaseSQLSource, result: PreviewResult, sql: str, limit: int, timeout: float, ref: str | None = None,
+) -> None:
+    """
+    Run ``sql`` read-only on ``source``, the source ``ref``, with ``limit``
+    rows at most, keeping the statement run in ``result``.
+    """
     from .audit import record_query
     from .checks import check_query
     from .nodes import execute, result_sql
@@ -363,7 +368,7 @@ def _run(source: BaseSQLSource, result: PreviewResult, sql: str, limit: int, tim
     check_query(sql, source)
     result.sql = result_sql(source, sql, limit)
     frame = execute(source, result.sql, timeout).head(limit)
-    record_query(source, result.sql)
+    record_query(source, result.sql, ref=ref)
     result.columns = [str(c) for c in frame.columns]
     result.rows = frame.astype(object).where(frame.notna(), None).values.tolist()
 
@@ -420,7 +425,7 @@ def preview_metric(
     if metric.form == "sql":
         result = PreviewResult("The query, with its defaults")
         try:
-            _run(source, result, bind_sql(metric, metric.values({}), source.dialect), limit, timeout)
+            _run(source, result, bind_sql(metric, metric.values({}), source.dialect), limit, timeout, metric.source)
         except Exception as exc:
             result.error = _safe(exc)
         return [], [result]
@@ -454,7 +459,7 @@ def _run_query(
             transform = aggregate(metric, query, values, source.dialect)
             transform.columns = list(columns)
             sql = transform.apply(table_sql(metric.table, dialect))
-        _run(source, result, sql, min(query.limit or limit, limit), timeout)
+        _run(source, result, sql, min(query.limit or limit, limit), timeout, metric.source)
     except Exception as exc:
         result.error = _safe(exc)
     return result

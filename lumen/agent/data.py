@@ -695,13 +695,12 @@ async def distinct_values(
     scope = scope_of(ctx.deps.ops)
     if (refusal := _out_of_scope(scope, src, table)) is not None:
         return refusal
-    text = await execute_distinct_values(
+    return await execute_distinct_values(
         table, column, like, sources=_sources(src),
         metaset=await metaset(src, _scoped_tables(ctx.deps.ops, src, scope)),
         timeout=QUERY_TIMEOUT,
+        on_query=lambda: record_query(src, tables=[table.strip()], context=context, tool="distinct_values"),
     )
-    record_query(src, tables=[table.strip()], context=context, tool="distinct_values")
-    return text
 
 
 async def run_sql(ctx: RunContext[FlowDashDeps], sql: str, source: str | None = None) -> str:

@@ -87,7 +87,7 @@ from .access import (
     authorized_metrics, authorized_tables, can_access_metric,
     can_access_source, can_access_table, restricted_tables, sql_access_denied,
 )
-from .audit import in_session, record_query
+from .audit import in_session, reads_from, record_query
 from .chart_design import drawn as drawn_chart
 from .checks import (
     CheckDiagnostic, _engine_error, _read, _unverified, check_chart,
@@ -350,7 +350,8 @@ def execute(source: BaseSQLSource, sql: str, timeout: float = QUERY_TIMEOUT) -> 
 
 
 def compile_sql(source: Source, sql: str, table: str, limit: int = RESULT_LIMIT,
-                timeout: float = NODE_TIMEOUT) -> Pipeline:
+                timeout: float = NODE_TIMEOUT, *, context: Mapping[str, Any] | None = None,
+                node: str | None = None) -> Pipeline:
     """
     A pipeline whose table is ``sql`` evaluated by ``source``'s engine, with
     its result fetched once under ``limit`` rows and ``timeout`` seconds.
@@ -365,6 +366,9 @@ def compile_sql(source: Source, sql: str, table: str, limit: int = RESULT_LIMIT,
     the root source with the results it reads inlined (``expand``).
     ``result_source`` gives the result as a source of its own.
 
+    The query goes into the session's audit log, naming the source by its
+    ref in ``context`` and the node ``node``.
+
     Raises ``ValueError`` unless ``sql`` passes ``check_query``.
     """
     if is_failure(source):
@@ -374,12 +378,14 @@ def compile_sql(source: Source, sql: str, table: str, limit: int = RESULT_LIMIT,
     check_query(sql, source)
     root, statement = expand(sql, source)
     frame = execute(root, result_sql(root, statement, limit), timeout)
+    record_query(root, statement, context=context, node=node)
     # The result table joins the source's own tables, so it must not shadow one the query reads.
     table = _free_table(source, table)
     kwargs = {"materialize": False} if isinstance(root, DuckDBSource) else {}
     # The full statement with the cap as the pipeline's last step, so a filter or an aggregate
     # downstream goes into the query ahead of the cap and reads every row of the result.
     query_source = root.create_sql_expr_source({table: _derived_table(statement, root.dialect)}, **kwargs)
+    reads_from(query_source, root)
     schema = get_dataframe_schema(frame)["items"]["properties"]
     pipeline = Pipeline(
         source=query_source, table=table, schema=schema, data=frame, name=table,
@@ -1940,10 +1946,10 @@ class SQLNode(GlobalFilterTarget, LumenNode):
         if denied := sql_access_denied(self.sql, self._input, self._context):
             raise PermissionError(denied)
         limit = effective_limit(self.editor, self.limit)
-        pipeline = compile_sql(self._input, self.sql, self.table or default_table(self.sql), limit)
-        root, statement = expand(self.sql, self._input)
-        record_query(root, statement, context=self._context, node=self.node_id())
-        return pipeline
+        return compile_sql(
+            self._input, self.sql, self.table or default_table(self.sql), limit,
+            context=self._context, node=self.node_id(),
+        )
 
     def _error_text(self, exc: Exception) -> str:
         """The error as one readable message, with the line and column of the query it concerns."""
@@ -2277,6 +2283,7 @@ def metric_pipeline(metric: Metric, source: Source, query: Query, limit: int = R
             name = f"{name}_result"
         kwargs = {"materialize": False} if isinstance(source, DuckDBSource) else {}
         query_source = source.create_sql_expr_source({name: sql}, **kwargs)
+        reads_from(query_source, source)
         prefilter = MetricPreFilter(
             conditions=[], tables=_read_tables(sql, source), write=dialect,
             boolean_literals=dialect not in NO_BOOLEAN_LITERALS,
