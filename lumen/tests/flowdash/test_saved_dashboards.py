@@ -19,6 +19,7 @@ from panel_flowdash import FlowDash
 from panel_flowdash.agent import (
     DashboardOps, dashboard_from_yaml, dashboard_to_yaml,
 )
+from panel_flowdash.settings import DashboardSettings
 
 from lumen.flowdash import COMPONENTS, ViewNode, bind_source
 from lumen.views.base import VegaLiteView
@@ -37,12 +38,18 @@ def _view(ops, name):
     return ops.editor._component_instances[ops._instance(name)]
 
 
-def _without_load_turn(saved, exported):
-    """``exported`` without the turn loading ``saved`` adds after the turns it kept."""
+def _as_saved(saved, exported):
+    """
+    ``exported`` without the turn loading ``saved`` adds after the turns it
+    kept, and without settings newer FlowDash releases added at their defaults.
+    """
     turns = exported["turns"]
     assert turns[:-1] == saved["turns"]
     assert turns[-1]["summary"] == "Loaded a dashboard file."
-    return {**exported, "turns": turns[:-1]}
+    settings = dict(exported["settings"])
+    for name in set(settings) - set(saved["settings"]):
+        assert settings.pop(name) == DashboardSettings.param[name].default
+    return {**exported, "turns": turns[:-1], "settings": settings}
 
 
 def _check_views(ops):
@@ -62,7 +69,7 @@ def test_saved_yaml_dashboard_loads_and_saves_unchanged(source):
 
     _check_views(ops)
     saved = yaml.safe_load(text)
-    assert _without_load_turn(saved, yaml.safe_load(dashboard_to_yaml(ops.editor))) == saved
+    assert _as_saved(saved, yaml.safe_load(dashboard_to_yaml(ops.editor))) == saved
     assert saved["flowdash"] == 1
 
 
@@ -72,5 +79,5 @@ def test_saved_dashboard_model_loads_and_saves_unchanged(source):
 
     _check_views(ops)
     exported = json.loads(json.dumps(ops.editor.export_dashboard(), default=str))
-    assert _without_load_turn(model, exported) == model
+    assert _as_saved(model, exported) == model
     assert model["version"] == 4
