@@ -1,11 +1,16 @@
+import asyncio
 import json
 
-from types import SimpleNamespace
+import pytest
+
+pytest.importorskip("duckdb")
 
 import httpx
 import pandas as pd
 import param
-import pytest
+
+from panel_flowdash.ai import ModelEntry
+from panel_flowdash.secret_store import SecretError
 
 from lumen.agent.decisions import (
     Choice, DecisionModel, DecisionResult, Jev, Noul, OpenRouterDecisionModel,
@@ -131,13 +136,18 @@ def test_a_row_key_changes_with_the_question_and_the_model():
     }))
 
 
-async def test_decide_rows_keeps_the_answers_that_arrived_when_a_row_fails():
+async def test_decide_rows_keeps_the_answers_of_calls_in_flight_when_a_row_fails():
+    class Slow(ScriptedDecisions):
+        async def invoke(self, state, questions, *, model_spec=None):
+            await asyncio.sleep(0 if state["gene"] == "KRAS" else 0.01)
+            return await super().invoke(state, questions, model_spec=model_spec)
+
     def answer(state):
         if state["gene"] == "KRAS":
             return RuntimeError("provider down")
         return gene_answers(state)
 
-    model = ScriptedDecisions(answer)
+    model = Slow(answer)
     cache = {}
 
     with pytest.raises(RuntimeError, match="provider down"):
@@ -145,6 +155,39 @@ async def test_decide_rows_keeps_the_answers_that_arrived_when_a_row_fails():
 
     assert len(cache) == 2
     assert pending_rows(model, GENES, QUESTIONS, cache=cache) == 1
+
+
+async def test_a_failing_provider_is_not_called_for_every_remaining_row():
+    class Failing(ScriptedDecisions):
+        async def invoke(self, state, questions, *, model_spec=None):
+            self.calls.append(state)
+            await asyncio.sleep(0)
+            raise RuntimeError("402 out of credit")
+
+    model = Failing(gene_answers)
+    data = pd.DataFrame({"gene": [f"G{i}" for i in range(500)]})
+
+    with pytest.raises(RuntimeError, match="out of credit"):
+        await decide_rows(model, data, {"relevant": RELEVANT}, concurrency=4)
+
+    assert len(model.calls) <= 4
+
+
+async def test_the_answers_refuse_to_replace_a_column_of_the_data():
+    model = ScriptedDecisions(gene_answers)
+    data = GENES.assign(relevant=True)
+
+    result = await decide_rows(model, data, {"relevant": RELEVANT}, columns=["gene"])
+
+    with pytest.raises(ValueError, match=r"replace the data's column\(s\) \['relevant'\]"):
+        result.frame
+
+
+def test_rows_that_differ_past_ten_significant_digits_are_asked_about_apart():
+    model = ScriptedDecisions(gene_answers)
+    data = pd.DataFrame({"x": [0.12345678901234, 0.12345678901299]})
+
+    assert pending_rows(model, data, {"relevant": RELEVANT}) == 2
 
 
 async def test_decide_rows_reads_dates_and_missing_values_as_json():
@@ -168,9 +211,9 @@ async def test_decide_rows_rejects_no_questions_before_any_call():
     ("openrouter:", OpenRouterDecisionModel, {"model": "~typesafe/jev-latest"}),
     ("typesafe:jev-1.13.0", Jev, {"model": "jev-1.13.0"}),
     ("jev:jev-latest", Jev, {"model": "jev-latest"}),
-    ({"id": "openrouter:typesafe/jev-1.13", "settings": {"provider": {"only": ["TypeSafe"]}}},
-     OpenRouterDecisionModel, {"model": "typesafe/jev-1.13", "provider": {"only": ["TypeSafe"]}}),
-    (SimpleNamespace(id="typesafe:jev-latest", settings={"max_tokens": 5}), Jev, {"model": "jev-latest"}),
+    ({"id": "openrouter:typesafe/jev-1.13", "settings": {"temperature": 0, "max_tokens": 5}},
+     OpenRouterDecisionModel, {"model": "typesafe/jev-1.13"}),
+    (ModelEntry(id="typesafe:jev-latest", settings={"max_tokens": 5}), Jev, {"model": "jev-latest"}),
 ], ids=["openrouter", "openrouter-default", "typesafe", "jev", "entry-settings", "model-entry"])
 def test_decision_model_from_a_configured_model(spec, cls, model_kwargs):
     model = decision_model(spec, timeout=7)
@@ -178,6 +221,37 @@ def test_decision_model_from_a_configured_model(spec, cls, model_kwargs):
     assert type(model) is cls
     assert model.model_kwargs == {"default": model_kwargs}
     assert model.timeout == 7
+
+
+@pytest.mark.parametrize(("timeout", "expected"), [(None, 30), (7, 7)])
+def test_decision_model_takes_the_timeout_of_an_entry_unless_given(timeout, expected):
+    model = decision_model({"id": "openrouter:", "settings": {"timeout": 30}}, timeout=timeout)
+    assert model.timeout == expected
+
+
+def test_decision_model_names_a_model_entry_without_an_id():
+    with pytest.raises(ValueError, match="needs an 'id'"):
+        decision_model({"settings": {"timeout": 30}})
+
+
+@pytest.mark.parametrize("provider", ["typesafe", "jev"])
+def test_a_configured_typesafe_model_takes_its_key_and_url_from_the_project(provider, monkeypatch):
+    monkeypatch.setenv("PROJECT_TYPESAFE_KEY", "project-key")
+    ai = {"providers": {provider: {"api_key": "${PROJECT_TYPESAFE_KEY}", "base_url": "https://typesafe.example/v1/"}}}
+
+    model = decision_model(f"{provider}:jev-latest", ai)
+
+    assert type(model) is Jev
+    assert (model.api_key, model.base_url) == ("project-key", "https://typesafe.example/v1")
+
+
+@pytest.mark.parametrize("api_key", ["${UNSET_PROJECT_KEY}", "plaintext-key"])
+def test_a_project_key_that_does_not_resolve_never_falls_back_to_the_environment(api_key, monkeypatch):
+    monkeypatch.delenv("UNSET_PROJECT_KEY", raising=False)
+    monkeypatch.setenv("OPENROUTER_API_KEY", "ambient-key")
+
+    with pytest.raises(SecretError):
+        decision_model("openrouter:", {"providers": {"openrouter": {"api_key": api_key}}})
 
 
 def test_decision_model_passes_a_decision_model_through():
@@ -230,3 +304,15 @@ async def test_a_configured_openrouter_model_decides_rows(decisions_endpoint, mo
         "model": "~typesafe/jev-latest", "state": {"gene": "EGFR"},
         "questions": {"relevant": {"type": "noul", "instructions": "Relevant?"}},
     }
+
+
+async def test_a_flowdash_model_entry_sends_none_of_its_chat_settings(decisions_endpoint, monkeypatch):
+    monkeypatch.setenv("OPENROUTER_API_KEY", "ambient-key")
+    entry = ModelEntry(id="openrouter:~typesafe/jev-latest", settings={"temperature": 0, "max_tokens": 5, "timeout": 30})
+    model = decision_model(entry)
+
+    await decide_rows(model, GENES[["gene"]].iloc[:1], {"relevant": RELEVANT})
+    await model.aclose()
+
+    assert set(json.loads(decisions_endpoint[0].content)) == {"model", "state", "questions"}
+    assert model.timeout == 30

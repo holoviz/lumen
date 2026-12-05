@@ -36,7 +36,9 @@ from lumen.agent.decisions import decision_model
 model = decision_model("openrouter:~typesafe/jev-latest", project_ai_section)
 ```
 
-The provider prefix is `openrouter:` or `typesafe:` (also `jev:`). The provider's `api_key` (a `${VARIABLE}` reference or a stored secret) and `base_url` come from `ai.providers`; without them the usual environment variable is read. OpenRouter's `base_url` may be the chat API root FlowDash's chat models use (ending in `/v1`). A model entry's `settings` go with each OpenRouter request.
+The provider prefix is `openrouter:` or `typesafe:` (also `jev:`). The provider's `api_key` (a `${VARIABLE}` reference or a stored secret) and `base_url` come from `ai.providers`; without them the usual environment variable is read. OpenRouter's `base_url` may be the chat API root FlowDash's chat models use (ending in `/v1`). Of a model entry's `settings` only `timeout` applies; `temperature` and `max_tokens` configure chat models and are not sent. Routing preferences such as `provider` go in `model_kwargs` on a `DecisionModel` built in code.
+
+A decision model id is not a chat model, so it doesn't belong in the project's `ai.models`, where the assistant would offer it in its model picker. Pass it to `decision_model` from wherever the caller keeps it, such as the settings of the node that decides. The `typesafe` provider isn't one FlowDash knows yet: under `ai.providers` it draws an "Unknown provider" warning, and Admin > AI can't manage its key.
 
 ## Deciding over the rows of a table
 
@@ -59,4 +61,4 @@ result.calls, result.cached
 
 Each row is sent as a JSON record of `columns` (all columns by default). A Noul adds a `<name>` column with its probability; a Choice or Score adds `<name>` with the choice or score, `<name>_p_<option>` per option or level and `<name>_confidence`.
 
-`cache` maps a hash of the row, the questions and the model's configuration to the answers, and its values are JSON, so it can be stored with the result. Pass the same cache again and only new or changed rows are asked about, e.g. after a filter change. Identical rows are asked about once, at most `concurrency` calls (8 by default) run at once, and when a call fails the answers that did arrive are cached before the error is raised.
+`cache` maps a hash of the row, the questions and the model's configuration to the answers, and its values are JSON, so it can be stored with the result. Pass the same cache again and only new or changed rows are asked about, e.g. after a filter change. Identical rows are asked about once, at most `concurrency` calls (8 by default) run at once, and when a call fails no new call starts: the calls in flight finish and are cached, then the error is raised. The answer columns never replace a column of the data; a clash raises a `ValueError`, so rename the question or the column.

@@ -45,6 +45,8 @@ def _model_id(model: Any) -> tuple[str, Mapping[str, Any]]:
     if isinstance(model, str):
         return model, {}
     if isinstance(model, Mapping):
+        if "id" not in model:
+            raise ValueError(f"A model entry needs an 'id', e.g. 'openrouter:~typesafe/jev-latest'; got {dict(model)!r}.")
         return model["id"], model.get("settings") or {}
     return model.id, getattr(model, "settings", None) or {}
 
@@ -64,16 +66,16 @@ def decision_model(
         A DecisionModel, returned as is, or a ``"provider:model"`` id such as
         ``"openrouter:~typesafe/jev-latest"`` or ``"typesafe:jev-latest"``,
         alone or as a FlowDash model entry (``{"id": ..., "settings": ...}``
-        or a ``panel_flowdash.ai.ModelEntry``). An OpenRouter entry's
-        ``settings``, e.g. ``provider`` routing preferences, go with each
-        request. Without a model name the provider's default model is used.
+        or a ``panel_flowdash.ai.ModelEntry``). Of an entry's ``settings``
+        only ``timeout`` applies; the others configure chat models. Without
+        a model name the provider's default model is used.
     ai: Mapping | None
         The project file's ``ai:`` section. The provider's ``api_key`` (a
         secret reference or stored value) and ``base_url`` come from its
         ``providers``; without them the provider reads its usual
         environment variable, e.g. ``OPENROUTER_API_KEY``.
     timeout: float | None
-        The request timeout in seconds.
+        The request timeout in seconds; overrides an entry's ``timeout``.
 
     Returns
     -------
@@ -90,12 +92,14 @@ def decision_model(
     default = dict(cls.param.model_kwargs.default["default"])
     if name:
         default["model"] = name
-    if cls is OpenRouterDecisionModel:
-        default.update(settings)
     params: dict[str, Any] = {"model_kwargs": {"default": default}}
+    if timeout is None:
+        timeout = settings.get("timeout")
     if timeout is not None:
         params["timeout"] = timeout
-    config = dict(((ai or {}).get("providers") or {}).get(provider) or {})
+    from panel_flowdash.ai import provider_config
+
+    config = provider_config(ai, provider)
     if "api_key" in config:
         from panel_flowdash.secret_store import resolve_secret
 
@@ -109,7 +113,9 @@ def decision_model(
 
 def _json_rows(data: pd.DataFrame, columns: Sequence[str] | None) -> list[dict[str, Any]]:
     frame = data if columns is None else data[list(columns)]
-    return json.loads(frame.to_json(orient="records", date_format="iso", default_handler=str))
+    return json.loads(frame.to_json(
+        orient="records", date_format="iso", double_precision=15, default_handler=str
+    ))
 
 
 def _model_config(model: DecisionModel, model_spec: str | None) -> dict[str, Any]:
@@ -133,7 +139,13 @@ def row_key(
     return hashlib.sha256(json.dumps(payload, sort_keys=True, default=str).encode()).hexdigest()
 
 
-def _plan(model, data, questions, columns, model_spec):
+def _plan(
+    model: DecisionModel,
+    data: pd.DataFrame,
+    questions: Mapping[str, Question | dict],
+    columns: Sequence[str] | None,
+    model_spec: str | None,
+) -> tuple[list[dict[str, Any]], list[str]]:
     states = _json_rows(data, columns)
     keys = [row_key(state, questions, model, model_spec) for state in states]
     return states, keys
@@ -173,6 +185,8 @@ class RowDecisions:
         confidence: ``<name>`` holds a Noul's probability, a Choice's choice
         or a Score's score; ``<name>_p_<option>`` the probability of each
         option or score level; ``<name>_confidence`` the confidence.
+        Raises a ValueError when one of these names is already a column
+        of the data.
         """
         import pandas as pd
 
@@ -188,6 +202,10 @@ class RowDecisions:
                     values[f"{name}_confidence"] = answer.confidence
                 for column, value in values.items():
                     columns.setdefault(column, [None] * len(self.answers))[i] = value
+        if clashes := [column for column in columns if column in self.data.columns]:
+            raise ValueError(
+                f"The answers would replace the data's column(s) {clashes}; rename the question(s) or the column(s)."
+            )
         return self.data.assign(**{
             column: pd.Series(values, index=self.data.index) for column, values in columns.items()
         })
@@ -247,18 +265,27 @@ async def decide_rows(
     usage: dict[str, float] = {}
     semaphore = asyncio.Semaphore(max(1, concurrency))
 
+    errors: list[BaseException] = []
+    calls = 0
+
     async def ask(key: str, state: dict[str, Any]) -> None:
+        nonlocal calls
         async with semaphore:
-            result = await model.invoke(state, parsed, model_spec=model_spec)
+            # After a failure no new call starts: a revoked key or a rate limit would fail every row.
+            if errors:
+                return
+            calls += 1
+            try:
+                result = await model.invoke(state, parsed, model_spec=model_spec)
+            except Exception as e:
+                errors.append(e)
+                return
         _add_usage(usage, result.usage)
         cache[key] = {name: answer.model_dump() for name, answer in result.answers.items()}
 
-    # Every call finishes before an error is raised, so the answers that did arrive stay cached.
-    errors = [
-        e for e in await asyncio.gather(*(ask(key, state) for key, state in todo.items()), return_exceptions=True)
-        if isinstance(e, BaseException)
-    ]
+    # The calls in flight finish before the error is raised, so the answers that did arrive stay cached.
+    await asyncio.gather(*(ask(key, state) for key, state in todo.items()))
     if errors:
         raise errors[0]
     answers = [_answers.validate_python(cache[key]) for key in keys]
-    return RowDecisions(data, answers, usage, calls=len(todo), cached=len(keys) - len(todo))
+    return RowDecisions(data, answers, usage, calls=calls, cached=len(keys) - len(todo))
