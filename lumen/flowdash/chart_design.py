@@ -400,7 +400,7 @@ def _folds(measure: dict[str, Any], rows: Any) -> bool:
     minimum or a sum of negative values has no such total.
     """
     aggregate = measure.get("aggregate")
-    if aggregate == "count":
+    if aggregate in ("count", "valid"):
         return True
     if aggregate not in (None, "sum"):
         return False
@@ -440,12 +440,18 @@ def _ordered(sort: Any, totals: pd.Series, measure: str) -> list[Any]:
     return sorted(names, key=str)
 
 
+def _keeps_sort_order(sort: Any, measure: str) -> bool:
+    """Whether a chart that cannot fold its extra bars keeps the first of its ``sort``: one on the measure or an explicit list."""
+    return isinstance(sort, list) or _by_measure(sort, measure) is not None
+
+
 def _first(sort: Any, totals: pd.Series, measure: str, limit: int) -> list[Any]:
     """
     The ``limit`` bars a chart that cannot fold the rest keeps: the first by
-    a sort on the measure, otherwise those furthest from zero.
+    a sort on the measure or an explicit order, otherwise those furthest
+    from zero.
     """
-    if _by_measure(sort, measure) is not None:
+    if _keeps_sort_order(sort, measure):
         return _ordered(sort, totals, measure)[:limit]
     return list(totals.abs().sort_values(ascending=False, kind="stable").index[:limit])
 
@@ -460,11 +466,11 @@ def _captioned(spec: dict[str, Any], caption: str) -> None:
     Puts ``caption`` under the title of ``spec``, after any subtitle it has;
     a chart with no title, whose subtitle Vega would not draw, gets it as one.
     """
-    if not has_title(spec):
-        spec["title"] = {"text": caption, "fontWeight": "normal"}
-        return
     title = spec.get("title")
     title = dict(title) if isinstance(title, dict) else {"text": title}
+    if not has_title(spec):
+        spec["title"] = {**title, "text": caption, "fontWeight": "normal"}
+        return
     subtitle = title.get("subtitle")
     lines = subtitle if isinstance(subtitle, list) else [subtitle] if isinstance(subtitle, str) and subtitle else []
     title["subtitle"] = [*lines, caption] if lines else caption
@@ -521,8 +527,8 @@ def drawn(spec: dict[str, Any], rows: Any) -> tuple[dict[str, Any], Any]:
     The spec and rows a chart is drawn with: tooltips on its marks, numbers
     with thousands separators, years and months drawn as such, dates typed as
     numbers on a time axis, and at most ``TOP_CATEGORIES`` bars (see
-    ``top_categories``). What the
-    spec sets itself is kept; the stored spec is not changed.
+    ``top_categories``). What the spec sets itself is kept; the stored spec
+    is not changed.
     """
     if not isinstance(spec, dict):
         return spec, rows
@@ -541,7 +547,7 @@ def drawn(spec: dict[str, Any], rows: Any) -> tuple[dict[str, Any], Any]:
 
 def _kept_as(bars: tuple[str, dict[str, Any], dict[str, Any]]) -> str:
     """Which bars a chart that cannot fold the rest keeps, as ``chart_notes`` names them."""
-    if _by_measure(bars[1].get("sort"), _field(bars[2]) or "") is None:
+    if not _keeps_sort_order(bars[1].get("sort"), _field(bars[2]) or ""):
         return f"{TOP_CATEGORIES} furthest from zero"
     return f"first {TOP_CATEGORIES} in its sort order"
 

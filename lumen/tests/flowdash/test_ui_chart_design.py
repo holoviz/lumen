@@ -20,6 +20,8 @@ from lumen.flowdash import (
 from lumen.flowdash.chart_design import OTHER
 from lumen.sources.duckdb import DuckDBSource
 
+from .test_chart_design import EFFECTS
+
 ROWS = pd.DataFrame({"state": [f"S{i:02d}" for i in range(22)], "capacity_mw": [float(10 * i) for i in range(22)]})
 
 BAR = {
@@ -41,11 +43,6 @@ TOOLTIP = """
 }
 """
 
-
-EFFECTS = pd.DataFrame({
-    "gene": [f"G{i:02d}" for i in range(25) for _ in range(2)],
-    "effect": [-float(i) - offset for i in range(25) for offset in (0.0, 0.5)],
-})
 
 MEAN_BAR = {
     "width": 600, "height": 300, "title": "Gene effect",
@@ -82,16 +79,22 @@ def _serve_chart(page, rows, spec):
     return editor, canvas
 
 
-def _hovered(page, canvas, key, value, count=20):
-    """The tooltips of the bars under the mouse, ``value`` by ``key``, until ``count`` are found."""
+def _hovered(page, canvas, key, value=None, count=20, downwards=False):
+    """
+    The tooltips of the bars under the mouse, ``value`` (or the first other
+    row) by ``key``, until ``count`` are found. Bars rise from the bottom of
+    the plot, or hang from its top when ``downwards``.
+    """
     box = canvas.bounding_box()
+    height = int(box["height"])
+    rows = range(int(height * 0.2), height - 30, 12) if downwards else range(height - 30, int(height * 0.3), -12)
     shown = {}
-    for y in range(int(box["height"]) - 30, int(box["height"] * 0.3), -12):
+    for y in rows:
         for x in range(0, int(box["width"]), 6):
             page.mouse.move(box["x"] + x, box["y"] + y)
             cells = page.evaluate(TOOLTIP)
             if cells and key in cells:
-                shown[cells[key]] = cells[value]
+                shown[cells[key]] = cells[value] if value else next(v for k, v in cells.items() if k != key)
         if len(shown) >= count:
             break
     return shown
@@ -108,17 +111,7 @@ def test_too_many_bars_draw_the_largest_and_other_with_tooltips(page):
 
 def test_too_many_averages_draw_the_first_bars_and_say_how_many_are_left_out(page):
     editor, canvas = _serve_chart(page, EFFECTS, MEAN_BAR)
-    # Negative averages draw downwards from the top of the plot.
-    box = canvas.bounding_box()
-    shown = {}
-    for y in range(int(box["height"] * 0.2), int(box["height"]) - 30, 12):
-        for x in range(0, int(box["width"]), 6):
-            page.mouse.move(box["x"] + x, box["y"] + y)
-            cells = page.evaluate(TOOLTIP)
-            if cells and "gene" in cells:
-                shown[cells["gene"]] = next(value for key, value in cells.items() if key != "gene")
-        if len(shown) == 20:
-            break
+    shown = _hovered(page, canvas, "gene", downwards=True)
     assert set(shown) == {f"G{i:02d}" for i in range(5, 25)}
     assert OTHER not in shown and shown["G24"] == "\u221224.25"
     node = editor._component_instances[DashboardOps(editor)._instance("chart")]

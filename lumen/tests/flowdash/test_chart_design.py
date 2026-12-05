@@ -132,7 +132,7 @@ def test_bars_of_values_that_do_not_add_up_keep_the_first_and_say_how_many_are_l
     assert OTHER not in set(rows["gene"])
     assert set(rows["gene"]) == {f"G{i:02d}" for i in range(5, 25)}
     assert len(rows) == 2 * TOP_CATEGORIES and (rows["effect"] < 0).all()
-    assert drawn_spec["title"] == {"text": "Gene effect", "subtitle": not_shown(5)} == {"text": "Gene effect", "subtitle": "5 more not shown"}
+    assert drawn_spec["title"] == {"text": "Gene effect", "subtitle": "5 more not shown"}
     assert drawn_spec["encoding"]["x"]["sort"] == "y"
     assert bars_drawn(spec, EFFECTS) == TOP_CATEGORIES
     assert spec["title"] == "Gene effect"
@@ -147,13 +147,24 @@ def test_an_average_keeps_the_bars_its_sort_puts_first():
     assert set(rows["state"]) == {f"S{i:02d}" for i in range(20)}
     spec, rows = top_categories(bar({"field": "state", "type": "nominal"}, rate), means)
     assert set(rows["state"]) == {f"S{i:02d}" for i in range(2, 22)} and spec["title"] == {"text": "2 more not shown", "fontWeight": "normal"}
+    listed = [f"S{i:02d}" for i in range(22)]
+    _, rows = top_categories(bar({"field": "state", "type": "nominal", "sort": listed}, rate), means)
+    assert set(rows["state"]) == set(listed[:TOP_CATEGORIES])
+    (note,) = chart_notes(bar({"field": "state", "type": "nominal", "sort": listed}, rate), means)
+    assert f"draws the first {TOP_CATEGORIES} in its sort order" in note
+
+
+def test_a_count_of_valid_values_folds():
+    counted = pd.DataFrame({"state": [f"S{i:02d}" for i in range(25) for _ in range(i + 1)], "rate": 1.0})
+    _, rows = top_categories(bar({"field": "state", "type": "nominal"}, {"field": "rate", "aggregate": "valid", "type": "quantitative"}), counted)
+    assert (rows["state"] == OTHER).sum() == sum(range(1, 7))
 
 
 def test_a_sum_with_one_negative_value_is_not_folded():
     rows = STATES.assign(capacity_mw=STATES["capacity_mw"] - 1)
     spec, drawn_rows = top_categories(STATE_BAR, rows)
     assert OTHER not in set(drawn_rows["state"]) and len(drawn_rows) == TOP_CATEGORIES
-    assert spec["encoding"]["x"]["sort"] == "-y" and spec["title"]["text"] == "2 more not shown"
+    assert spec["encoding"]["x"]["sort"] == "-y" and spec["title"]["text"] == not_shown(2)
 
 
 def test_the_caption_goes_under_an_existing_subtitle():
@@ -161,6 +172,13 @@ def test_the_caption_goes_under_an_existing_subtitle():
                title={"text": "Capacity", "subtitle": "Per turbine", "anchor": "start"})
     spec, _ = top_categories(mean, STATES)
     assert spec["title"] == {"text": "Capacity", "subtitle": ["Per turbine", "2 more not shown"], "anchor": "start"}
+
+
+def test_the_caption_of_an_untitled_chart_keeps_the_title_style():
+    mean = bar({"field": "state", "type": "nominal"}, {"field": "capacity_mw", "aggregate": "mean", "type": "quantitative"},
+               title={"text": "", "anchor": "start", "color": "red"})
+    spec, _ = top_categories(mean, STATES)
+    assert spec["title"] == {"text": "2 more not shown", "anchor": "start", "color": "red", "fontWeight": "normal"}
 
 
 def test_horizontal_bars_collapse_too():
