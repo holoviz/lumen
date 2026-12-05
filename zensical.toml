@@ -48,6 +48,7 @@ nav = [
     {"Prompts" = "configuration/prompts.md"},
     {"Data Sources" = "configuration/sources.md"},
     {"LLM Providers" = "configuration/llm_providers.md"},
+    {"Decisions" = "configuration/decisions.md"},
     {"Analyses" = "configuration/analyses.md"},
     {"UI" = "configuration/ui.md"},
     {"Controls" = "configuration/controls.md"},
