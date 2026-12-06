@@ -1,0 +1,191 @@
+{
+  "type": "FeatureCollection",
+  "features": [
+    {
+      "type": "Feature",
+      "properties": {
+        "route_id": "R01",
+        "route_name": "West Coast Freight Corridor",
+        "corridor_type": "Highway",
+        "region": "West",
+        "status": "Active"
+      },
+      "geometry": {
+        "type": "LineString",
+        "coordinates": [
+          [
+            -122.3321,
+            47.6062
+          ],
+          [
+            -122.6765,
+            45.5152
+          ],
+          [
+            -122.4194,
+            37.7749
+          ],
+          [
+            -118.2437,
+            34.0522
+          ]
+        ]
+      }
+    },
+    {
+      "type": "Feature",
+      "properties": {
+        "route_id": "R02",
+        "route_name": "Southwest Express Line",
+        "corridor_type": "Rail",
+        "region": "Southwest",
+        "status": "Active"
+      },
+      "geometry": {
+        "type": "LineString",
+        "coordinates": [
+          [
+            -118.2437,
+            34.0522
+          ],
+          [
+            -112.074,
+            33.4484
+          ],
+          [
+            -106.485,
+            31.7619
+          ],
+          [
+            -96.797,
+            32.7767
+          ]
+        ]
+      }
+    },
+    {
+      "type": "Feature",
+      "properties": {
+        "route_id": "R03",
+        "route_name": "Midwest Distribution Spine",
+        "corridor_type": "Highway",
+        "region": "Midwest",
+        "status": "Active"
+      },
+      "geometry": {
+        "type": "LineString",
+        "coordinates": [
+          [
+            -96.797,
+            32.7767
+          ],
+          [
+            -94.5786,
+            39.0997
+          ],
+          [
+            -87.6298,
+            41.8781
+          ],
+          [
+            -83.0458,
+            42.3314
+          ]
+        ]
+      }
+    },
+    {
+      "type": "Feature",
+      "properties": {
+        "route_id": "R04",
+        "route_name": "Northeast Atlantic Corridor",
+        "corridor_type": "Rail",
+        "region": "Northeast",
+        "status": "Active"
+      },
+      "geometry": {
+        "type": "LineString",
+        "coordinates": [
+          [
+            -77.0369,
+            38.9072
+          ],
+          [
+            -75.1652,
+            39.9526
+          ],
+          [
+            -74.006,
+            40.7128
+          ],
+          [
+            -71.0589,
+            42.3601
+          ]
+        ]
+      }
+    },
+    {
+      "type": "Feature",
+      "properties": {
+        "route_id": "R05",
+        "route_name": "Trans-Continental Link",
+        "corridor_type": "Rail",
+        "region": "Cross-Country",
+        "status": "Active"
+      },
+      "geometry": {
+        "type": "LineString",
+        "coordinates": [
+          [
+            -122.4194,
+            37.7749
+          ],
+          [
+            -104.9903,
+            39.7392
+          ],
+          [
+            -87.6298,
+            41.8781
+          ],
+          [
+            -74.006,
+            40.7128
+          ]
+        ]
+      }
+    },
+    {
+      "type": "Feature",
+      "properties": {
+        "route_id": "R06",
+        "route_name": "Southeast Gulf Route",
+        "corridor_type": "Highway",
+        "region": "Southeast",
+        "status": "Maintenance"
+      },
+      "geometry": {
+        "type": "LineString",
+        "coordinates": [
+          [
+            -95.3698,
+            29.7604
+          ],
+          [
+            -90.0715,
+            29.9511
+          ],
+          [
+            -84.388,
+            33.749
+          ],
+          [
+            -80.1918,
+            25.7617
+          ]
+        ]
+      }
+    }
+  ]
+}
