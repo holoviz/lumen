@@ -187,9 +187,14 @@ def test_presets_read_each_sources_tables_once_until_it_reloads(source, monkeypa
         table_presets(context)
         source_presets(context)
     assert len(calls) == 1
+    # Reading a schema replaces the source's schema cache, which is no reload.
+    source.get_schema("sales")
+    read = len(calls)
+    table_presets(context)
+    assert len(calls) == read
     source.clear_cache()
     table_presets(context)
-    assert len(calls) == 2
+    assert len(calls) == read + 1
     source.tables = {**source.tables, "extra": "SELECT 1 AS x"}
     assert "extra (shop)" in [p["title"] for p in table_presets(context)]
 

@@ -115,21 +115,26 @@ _TABLES: weakref.WeakKeyDictionary[Source, tuple[Any, Any, list[str]]] = weakref
 def _tables(source: Source) -> list[str]:
     """
     The tables of ``source``, cached until it reloads: ``Source.clear_cache``,
-    which a change of its reload params calls, replaces its schema cache, and
-    a change of its ``tables`` changes the declared tables.
+    which a change of its reload params calls, replaces its data cache, and
+    a change of its ``tables`` changes the declared tables. Not its schema
+    cache, which every schema read replaces. Listed through the catalog, so
+    the Data page counts them without listing them again.
     """
     declared = getattr(source, "tables", None)
     declared = sorted(declared) if isinstance(declared, (dict, list)) else declared
     cached = _TABLES.get(source)
-    token = getattr(source, "_schema_cache", None)
+    token = getattr(source, "_cache", None)
     if cached is not None and cached[0] is token and cached[1] == declared:
         return cached[2]
-    from .nodes import listed_tables
+    from .catalog import known_tables, list_tables
 
-    try:
-        tables = sorted(listed_tables(source))
-    except Exception:
-        return []
+    # The first time, what the catalog listed will do, e.g. at startup; the Data page lists them again when due.
+    tables = sorted(known) if cached is None and (known := known_tables(source)) is not None else None
+    if tables is None:
+        try:
+            tables = sorted(list_tables(source))
+        except Exception:
+            return []
     _TABLES[source] = (token, declared, tables)
     return tables
 

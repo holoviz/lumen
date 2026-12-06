@@ -30,8 +30,8 @@ from ..data.sharing import shares_values, sharing
 from ..data.stats import get_stats_store, render_column, render_stats_header
 from ..sources.base import Source
 from .catalog import (
-    SAMPLE_TIMEOUT, TableDetail, TableInfo, plain_text, safe_error,
-    table_detail, table_info,
+    SAMPLE_TIMEOUT, TableDetail, TableInfo, forget_catalog, plain_text,
+    remember_info, remember_tables, safe_error, table_detail, table_info,
 )
 from .project import Problem
 
@@ -330,8 +330,10 @@ def description_store(project: t.Any) -> DescriptionStore | None:
 
 
 def invalidate_table(source: Source, table: str) -> None:
-    """Drop cached schema, metadata, overview and TableStatsStore entries for one table."""
+    """Drop cached schema, metadata, overview, catalog and TableStatsStore entries for one table."""
     from .nodes import invalidate_source_schemas
+
+    forget_catalog(source, table)
 
     schema_cache = getattr(source, "_schema_cache", None)
     if isinstance(schema_cache, dict):
@@ -347,11 +349,14 @@ def invalidate_table(source: Source, table: str) -> None:
 
 def invalidate_source(source: Source, tables: Sequence[str] = ()) -> None:
     """
-    Drop cached schema, metadata, overview and TableStatsStore entries for
-    every table of ``source``; ``tables`` names those whose statistics may
-    be on disk without being in memory.
+    Drop cached schema, metadata, overview, catalog and TableStatsStore
+    entries for every table of ``source``, its listed tables included;
+    ``tables`` names those whose statistics may be on disk without being
+    in memory.
     """
     from .nodes import invalidate_source_schemas
+
+    forget_catalog(source)
 
     if isinstance(getattr(source, "_schema_cache", None), dict):
         source._schema_cache = {}
@@ -402,10 +407,13 @@ def refresh_source(
             names = list(listed_tables(source))
         except Exception as exc:
             invalidate_source(source)
+            remember_tables(source, None, safe_error(exc))
             return {}, safe_error(exc)
     else:
         names = list(tables)
     invalidate_source(source, names)
+    if tables is None:
+        remember_tables(source, names)
     store = get_stats_store()
     infos: dict[str, TableInfo] = {}
     for i, table in enumerate(names[:limit]):
@@ -431,6 +439,7 @@ def refresh_source(
                     info.rows = stats.rows
                 if info.columns is None and stats.columns:
                     info.columns = [c.name for c in stats.columns]
+        remember_info(source, table, info)
         infos[table] = info
     try:
         store.infer_references(source, names[:profile])
