@@ -12,7 +12,9 @@ project file's ``decisions:`` section::
 
 The provider answers with ``lumen.agent.decisions.decide_rows``: one call per
 distinct row, cached by row, question and model, with calibrated
-probabilities and confidence. Without a configured decision model the app
+probabilities and confidence. Each call is recorded on FlowDash's
+``DecisionContext``, so it is in the app's usage ledger and audit log, and
+the run stops once it passes the node's cost cap or the model's limits. Without a configured decision model the app
 has no provider and FlowDash asks the node's chat model, uncalibrated.
 """
 from __future__ import annotations
@@ -29,7 +31,9 @@ from panel_flowdash.project import (
 )
 
 if TYPE_CHECKING:
-    from panel_flowdash.decisions import DecisionRequest, Question
+    from panel_flowdash.decisions import (
+        DecisionContext, DecisionRequest, Question,
+    )
 
     from ..agent.decisions import DecisionModel
 
@@ -108,6 +112,17 @@ def flowdash_answer(question: Question, answer: Any, cost: float | None = None) 
     if cost is not None:
         data["cost"] = cost
     return data
+
+
+def _tokens(usage: Mapping[str, Any]) -> dict[str, int | None]:
+    # Typesafe reports input/output tokens, OpenRouter prompt/completion tokens.
+    def first(*keys: str) -> int | None:
+        return next((usage[k] for k in keys if isinstance(usage.get(k), int)), None)
+
+    return {
+        "input_tokens": first("input_tokens", "prompt_tokens"),
+        "output_tokens": first("output_tokens", "completion_tokens"),
+    }
 
 
 class _AnswerCache(OrderedDict):
@@ -192,7 +207,7 @@ class LumenDecisionProvider:
                 await previous.aclose()
         return self._built
 
-    async def __call__(self, request: DecisionRequest) -> list[dict[str, Any]]:
+    async def __call__(self, request: DecisionRequest, context: DecisionContext | None = None) -> list[dict[str, Any]]:
         import pandas as pd
 
         from ..agent.decisions import decide_rows
@@ -202,14 +217,17 @@ class LumenDecisionProvider:
             frame = pd.DataFrame([dict(row) for row in request.rows])
         else:
             frame = pd.DataFrame({"input": list(request.items)})
+
+        def record(usage: Mapping[str, Any]) -> None:
+            cost = usage.get("cost")
+            context.record_model_call(self.label, _tokens(usage), cost if isinstance(cost, int | float) else None)
+
         result = await decide_rows(
             model, frame, {_QUESTION: lumen_question(request.question)},
-            cache=self.cache, concurrency=self.concurrency,
+            cache=self.cache, concurrency=self.concurrency, on_call=None if context is None else record,
         )
-        cost = result.usage.get("cost")
-        # FlowDash sums the answers' costs; the cached ones cost nothing, so the calls' cost is shared out.
-        share = cost / len(result.answers) if cost and result.answers else None
-        return [flowdash_answer(request.question, answers[_QUESTION], share) for answers in result.answers]
+        # The calls were counted as they were made, so the answers report no cost of their own.
+        return [flowdash_answer(request.question, answers[_QUESTION]) for answers in result.answers]
 
 
 def decision_provider(project: Any, model: Any = None) -> LumenDecisionProvider | None:
