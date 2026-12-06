@@ -12,7 +12,9 @@ import asyncio
 import hashlib
 import json
 
-from collections.abc import Mapping, MutableMapping, Sequence
+from collections.abc import (
+    Callable, Mapping, MutableMapping, Sequence,
+)
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
@@ -226,6 +228,7 @@ async def decide_rows(
     columns: Sequence[str] | None = None,
     model_spec: str | None = None,
     concurrency: int = 8,
+    on_call: Callable[[Mapping[str, Any]], None] | None = None,
 ) -> RowDecisions:
     """
     Decide *questions* about each row of *data*, one provider call per
@@ -250,6 +253,10 @@ async def decide_rows(
         The entry of ``model.model_kwargs`` to use.
     concurrency: int
         At most this many calls run at once.
+    on_call: Callable | None
+        Called with each call's usage once its answers are cached. An
+        exception it raises (a spend cap, say) stops new calls and is
+        raised once the calls in flight finish.
 
     Returns
     -------
@@ -282,6 +289,11 @@ async def decide_rows(
                 return
         _add_usage(usage, result.usage)
         cache[key] = {name: answer.model_dump() for name, answer in result.answers.items()}
+        if on_call is not None:
+            try:
+                on_call(result.usage)
+            except Exception as e:
+                errors.append(e)
 
     # The calls in flight finish before the error is raised, so the answers that did arrive stay cached.
     await asyncio.gather(*(ask(key, state) for key, state in todo.items()))

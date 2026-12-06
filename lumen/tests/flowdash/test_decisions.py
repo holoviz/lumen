@@ -199,8 +199,26 @@ async def test_the_provider_answers_about_the_whole_input_and_counts_its_cost(du
     assert "EGFR" in json.loads(jev.requests[0].content)["state"]["input"]
     assert decision.answer.p() == pytest.approx(0.8)
     assert decision.calibrated
-    # FlowDash counts what the provider reports against the node's model and the person.
-    assert ledger.month("fn:luna") == (pytest.approx(0.001), 1)
+    # Each call is counted against the decision model as it is made, not against the node's model.
+    assert ledger.month(JEV) == (pytest.approx(0.001), 1)
+    assert ledger.month("fn:luna") == (0, 0)
+
+
+async def test_the_nodes_cost_cap_stops_the_decision_model_after_the_call_that_passes_it(duck, jev):
+    ledger = UsageLedger()
+    provider = LumenDecisionProvider(JEV, AI, concurrency=1)
+    editor, ops = _editor(duck, _service(provider, ledger), per_row=True, cost_cap=0.0015)
+    try:
+        node = _node(ops)
+        assert await node.regenerate() is None
+    finally:
+        editor.dispose()
+    # The second call takes the run to $0.002, over the cap: no third call starts.
+    assert len(jev.requests) == 2
+    assert "cap" in node.message and node.table is None
+    assert ledger.month(JEV) == (pytest.approx(0.002), 2)
+    # What the calls answered is kept, so a run under a higher cap doesn't pay for them again.
+    assert len(provider.cache) == 2
 
 
 async def test_rows_decided_before_are_not_asked_about_again(duck, jev):
