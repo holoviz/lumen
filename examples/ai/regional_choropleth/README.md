@@ -21,18 +21,3 @@ A self-contained geospatial example demonstrating how to explore regional polygo
 
    ```bash
    python examples/ai/regional_choropleth/prepare_data.py
-   ```
-
-2. **Start Lumen AI:**
-
-   ```bash
-   lumen-ai serve examples/ai/regional_choropleth/regional_literacy.geojson --show
-   ```
-
-## Example Prompts
-
-- **Base choropleth:** `Create a choropleth map of regional_literacy colored by literacy_rate, showing region_name and population_millions on hover.`
-- **Threshold filter:** `Show a choropleth map of regions where literacy_rate is above 80.`
-- **Population choropleth:** `Create a choropleth map colored by population_millions with region_name and literacy_rate in the tooltip.`
-- **Top-N ranking:** `Which 3 regions have the highest literacy_rate? Show them in a table.`
-- **Summary comparison:** `Compare the lowest literacy_rate regions against the overall average literacy_rate.`
