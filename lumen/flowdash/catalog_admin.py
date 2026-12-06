@@ -654,7 +654,7 @@ class CatalogSettings(Viewer):
             second = self._file_html(served_file(source, table), "mono")
         if section is not None:
             effective = effective_table_access(ref, source, table, self.project.context or {}, section=section)
-            if (effective.has_own or effective.blocked_reason) and (rule := describe_access(effective)):
+            if effective.has_own and (rule := describe_access(effective)):
                 second += f'<span class="main muted small access" title="{esc(rule)}">Access: {esc(rule)}</span>'
         title = cell(
             f'<div class="table{"" if row["assistant"] else " off"}"><span class="main">{esc(table)}</span>{second}</div>',

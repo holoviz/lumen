@@ -119,6 +119,13 @@ def test_a_tile_keeps_an_index_that_belongs_to_the_data():
     assert not flowdash_nodes.data_table(numbered).show_index
 
 
+def test_a_tile_leaves_out_row_numbers_a_sort_or_filter_reordered():
+    sorted_rows = pd.DataFrame({"total": [3, 1, 2]}).sort_values("total")
+    filtered = pd.DataFrame({"total": [3, 1, 2]}).query("total > 1")
+    assert not flowdash_nodes.data_table(sorted_rows).show_index
+    assert not flowdash_nodes.data_table(filtered).show_index
+
+
 def test_sql_node_limit_cannot_exceed_host_ceiling():
     big = DuckDBSource(uri=":memory:", tables={"big": "SELECT * FROM range(300000) AS t(i)"})
     ops = editor_with(big)

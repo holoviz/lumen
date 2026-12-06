@@ -379,7 +379,8 @@ def describe_permission(permission: Permission | None) -> str:
 def describe_access(effective: EffectiveAccess) -> str:
     """
     One line naming the rule that restricts a resource, its own or else the
-    first it inherits, or empty when no rule restricts it.
+    first it inherits, or empty when no rule restricts it. Shared by the
+    source cards and the rows of Data > Tables.
     """
     if effective.blocked_reason:
         return f"Blocked: {effective.blocked_reason}"

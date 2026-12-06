@@ -1297,10 +1297,14 @@ class _PreviewFrame(pd.DataFrame):
 def data_table(data: Any) -> pn.widgets.Tabulator:
     """
     A read-only table of ``data`` for a node's tile, which leaves out an
-    unnamed ``RangeIndex``: row numbers pandas made up, not a column of the data.
+    unnamed integer index: row numbers pandas made up (and a sort or filter
+    reordered), not a column of the data.
     """
     index = getattr(data, "index", None)
-    numbered = isinstance(index, pd.RangeIndex) and index.name is None
+    numbered = (
+        isinstance(index, pd.Index) and index.nlevels == 1 and index.name is None
+        and pd.api.types.is_integer_dtype(index.dtype)
+    )
     return pn.widgets.Tabulator(data, disabled=True, show_index=not numbered, sizing_mode="stretch_both")
 
 
