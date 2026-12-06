@@ -1,0 +1,256 @@
+import json
+
+from concurrent.futures import ThreadPoolExecutor
+
+import pytest
+
+pytest.importorskip("duckdb")
+pytest.importorskip("panel_flowdash.sources")
+
+from panel_flowdash import FlowDash, MemoryAssetStore
+from panel_flowdash.asset_store import AssetItem
+from panel_flowdash.auth import Identity
+from panel_flowdash.sources import SourceRequest, form_fields
+
+from lumen.flowdash import (
+    COMPONENTS, SOURCES_KEY, connectors as connectors_module,
+)
+from lumen.flowdash.connectors import POSTGRES, S3, SNOWFLAKE
+from lumen.flowdash.contracts import SOURCE_ID
+from lumen.flowdash.project import PROJECT_FILE, load_project
+from lumen.flowdash.source_registry import (
+    SourceRegistry, attach_source_registry, schema,
+)
+from lumen.flowdash.uploads import UPLOADS_KEY, Uploads
+from lumen.sources.duckdb import DuckDBSource
+
+PASSWORD = "pg-password-never-in-the-manifest"
+
+
+class App:
+    def __init__(self, admin=True, editor=None, store=None):
+        self.identity = Identity("ana")
+        self.admin = admin
+        self.editor = editor
+        self.store = store
+
+    def still_admin(self):
+        return self.admin
+
+    _still_admin = still_admin
+
+
+@pytest.fixture
+def secret_key(monkeypatch):
+    from panel_flowdash.secret_store import (
+        KEY_ENV, encryption_available, fernet_key,
+    )
+
+    if not encryption_available():
+        pytest.skip("needs cryptography")
+    monkeypatch.setenv(KEY_ENV, fernet_key())
+    monkeypatch.setattr("panel_flowdash.secret_store._keyring", lambda: (None, ()))
+
+
+@pytest.fixture
+def uploads(tmp_path):
+    path = tmp_path / PROJECT_FILE
+    path.write_text("uploads:\n  enabled: true\n")
+    project = load_project(path, {SOURCES_KEY: {}})
+    uploads = Uploads(tmp_path / "uploads", project.context[SOURCES_KEY], project=project)
+    project.context[UPLOADS_KEY] = uploads
+    return uploads
+
+
+@pytest.fixture
+def csv_file(tmp_path):
+    path = tmp_path / "turbines.csv"
+    path.write_text("p_name,p_cap\nAlta,6.0\nBeta,3.5\n")
+    return path
+
+
+@pytest.fixture
+def postgres(monkeypatch):
+    """PostgreSQL with a driver, whose SQLAlchemySource is a DuckDB database that checks the password."""
+    built = []
+
+    def source(url, **params):
+        built.append({"url": url, **params})
+        if PASSWORD not in url:
+            raise RuntimeError(f"password authentication failed for {url}")
+        return DuckDBSource(uri=":memory:", tables={"orders": "SELECT 1 AS id, 30 AS amount"})
+
+    real = connectors_module._importable
+    monkeypatch.setattr(connectors_module, "_importable", lambda *m: "psycopg2" in m or real(*m))
+    monkeypatch.setattr("lumen.sources.sqlalchemy.SQLAlchemySource", source)
+    return built
+
+
+PG = {"host": "db.example.com", "database": "sales", "user": "lumen", "password": PASSWORD}
+
+
+def _request(kind, name, values, replaces=None):
+    return SourceRequest(kind, name, values, person="ana", replaces=replaces)
+
+
+# ---------------------------------------------------------------------------
+# The kinds
+
+
+def test_each_connector_is_a_kind_whose_form_is_its_fields(uploads):
+    kinds = {k.name: k for k in SourceRegistry(uploads, App()).kinds()}
+    assert list(kinds)[:5] == ["location", "snowflake", "bigquery", "postgres", "s3"]
+    fields = {f.name: f for f in form_fields(schema(SNOWFLAKE))}
+    assert {n for n, f in fields.items() if f.secret} == {"password", "private_key", "private_key_password"}
+    assert fields["private_key"].multiline and fields["private_key"].when == {"auth": "key_pair"}
+    assert fields["auth"].options == {"Password": "password", "Key pair": "key_pair"}
+    assert fields["account"].required and fields["account"].description == "e.g. myorg-myaccount"
+
+
+def test_a_kind_without_its_package_says_which(uploads, monkeypatch):
+    monkeypatch.setattr(connectors_module, "_importable", lambda *modules: False)
+    kinds = {k.name: k for k in SourceRegistry(uploads, App()).kinds()}
+    assert kinds["postgres"].missing == (
+        "Connecting PostgreSQL needs sqlalchemy, psycopg2 or psycopg, which this server does not have."
+    )
+    assert kinds["location"].missing is None
+
+
+# ---------------------------------------------------------------------------
+# A file, read by DuckDB
+
+
+def test_a_file_is_tested_connected_listed_and_kept(uploads, csv_file, tmp_path):
+    registry = SourceRegistry(uploads, App())
+    check = registry.test(_request("location", "turbines", {"location": str(csv_file)}))
+    assert check.ok and check.tables == ("turbines",)
+    assert "turbines" not in uploads.sources
+
+    source = registry.connect(_request("location", "turbines", {"location": str(csv_file)}))
+    assert (source.name, source.kind, source.status, source.tables) == ("turbines", "location", "connected", ("turbines",))
+    assert source.added_by == "ana" and source.values == {"location": str(csv_file)}
+    assert [s.name for s in registry.sources()] == ["turbines"]
+
+    restored = Uploads(tmp_path / "uploads", {}, project=uploads.project)
+    restored.restore()
+    assert "turbines" in restored.sources
+
+
+def test_a_connected_source_reaches_every_open_session(uploads, csv_file):
+    sessions = [App(editor=FlowDash(components=COMPONENTS, context={SOURCES_KEY: {}})) for _ in range(2)]
+    with ThreadPoolExecutor(1) as pool:
+        for app in sessions:
+            pool.submit(uploads.attach, app).result()
+    registry = SourceRegistry(uploads, sessions[0])
+    registry.connect(_request("location", "turbines", {"location": str(csv_file)}))
+    assert all("turbines" in app.editor.context[SOURCES_KEY] for app in sessions)
+    registry.disconnect("turbines", "ana")
+    assert all("turbines" not in app.editor.context[SOURCES_KEY] for app in sessions)
+    assert registry.sources() == []
+
+
+def test_a_file_that_is_not_there_fails_the_test(uploads, tmp_path):
+    check = SourceRegistry(uploads, App()).test(_request("location", "x", {"location": str(tmp_path / "nope.csv")}))
+    assert not check.ok and check.message
+
+
+def test_only_an_admin_may_test_or_connect(uploads, csv_file):
+    registry = SourceRegistry(uploads, App(admin=False))
+    assert "Only admins" in registry.test(_request("location", "t", {"location": str(csv_file)})).message
+
+
+# ---------------------------------------------------------------------------
+# PostgreSQL, mocked
+
+
+def test_postgres_is_built_from_its_fields_and_keeps_its_password_encrypted(uploads, secret_key, postgres):
+    registry = SourceRegistry(uploads, App())
+    assert not registry.test(_request("postgres", "sales", {**PG, "password": "wrong"})).ok
+    check = registry.test(_request("postgres", "sales", {**PG, "port": "6543", "sslmode": "require"}))
+    assert check.ok and check.tables == ("orders",)
+    assert postgres[-1]["url"] == f"postgresql+psycopg2://lumen:{PASSWORD}@db.example.com:6543/sales?sslmode=require"
+
+    source = registry.connect(_request("postgres", "sales", PG))
+    assert source.location == "postgresql://lumen@db.example.com/sales"
+    assert "password" not in source.values and source.values["host"] == "db.example.com"
+    manifest = (uploads.directory / "manifest.json").read_text()
+    assert PASSWORD not in manifest and json.loads(manifest)["sources"][0]["connector"] == "postgres"
+
+
+def test_editing_postgres_keeps_the_password_unless_a_new_one_is_given(uploads, secret_key, postgres):
+    registry = SourceRegistry(uploads, App())
+    registry.connect(_request("postgres", "sales", PG))
+    before = uploads.connection("sales")
+
+    edited = {k: v for k, v in PG.items() if k != "password"} | {"host": "db2.example.com"}
+    source = registry.connect(_request("postgres", "sales", edited, replaces="sales"))
+    assert PASSWORD in postgres[-1]["url"] and "db2.example.com" in postgres[-1]["url"]
+    assert source.name == "sales" and source.location == "postgresql://lumen@db2.example.com/sales"
+    after = uploads.connection("sales")
+    assert (after.id, after.added_at) == (before.id, before.added_at)
+    assert [s.name for s in registry.sources()] == ["sales"]
+
+    assert not registry.test(_request("postgres", "sales", {**edited, "password": "rotated"}, replaces="sales")).ok
+
+
+def test_renaming_a_source_frees_its_old_name(uploads, secret_key, postgres):
+    registry = SourceRegistry(uploads, App())
+    registry.connect(_request("postgres", "sales", PG))
+    registry.connect(_request("postgres", "revenue", PG, replaces="sales"))
+    assert [s.name for s in registry.sources()] == ["revenue"]
+    assert "sales" not in uploads.sources and "revenue" in uploads.sources
+
+
+# ---------------------------------------------------------------------------
+# S3 and the rest
+
+
+def test_s3_reads_each_file_as_a_table_with_its_key_as_a_duckdb_secret():
+    source = S3.build({
+        "paths": "s3://bucket/sales/orders.parquet\ns3://bucket/raw/customers-*.csv",
+        "region": "eu-central-1", "access_key_id": "AKIA123", "secret_access_key": "it's-secret",
+        "endpoint": "http://minio.local:9000",
+    })
+    assert source.tables == {
+        "orders": "SELECT * FROM read_parquet('s3://bucket/sales/orders.parquet')",
+        "customers": "SELECT * FROM read_csv_auto('s3://bucket/raw/customers-*.csv')",
+    }
+    assert source.initializers[-1] == (
+        "CREATE OR REPLACE SECRET (TYPE s3, KEY_ID 'AKIA123', SECRET 'it''s-secret', REGION 'eu-central-1', "
+        "ENDPOINT 'minio.local:9000', URL_STYLE 'path', USE_SSL false);"
+    )
+    assert S3.describe({"paths": "s3://a/x.parquet s3://a/y.parquet"}) == "s3://a/x.parquet and 1 more"
+    with pytest.raises(connectors_module.ConnectorError, match="Parquet or CSV"):
+        S3.build({"paths": "s3://bucket/data.json"})
+
+
+def test_postgres_and_s3_name_their_secret_fields():
+    assert [f.name for f in POSTGRES.fields if f.secret] == ["password"]
+    assert [f.name for f in S3.fields if f.secret] == ["secret_access_key"]
+
+
+def test_used_by_names_the_dashboards_reading_the_source(uploads):
+    store = MemoryAssetStore()
+    dashboard = store.create_asset("ana", "Sales overview")
+    dashboard.items.append(AssetItem("n1", SOURCE_ID, config={"ref": "sales"}))
+    store.save_asset(dashboard)
+    store.create_asset("ana", "Empty")
+    assert SourceRegistry(uploads, App(store=store)).used_by("sales") == ["Sales overview"]
+
+
+def test_a_check_lists_the_tables_again(uploads, csv_file):
+    registry = SourceRegistry(uploads, App())
+    registry.connect(_request("location", "turbines", {"location": str(csv_file)}))
+    check = registry.check("turbines")
+    assert check.ok and check.tables == ("turbines",)
+    assert not registry.check("gone").ok
+
+
+def test_a_lumen_session_gets_a_registry(uploads, tmp_path):
+    from panel_flowdash.app import FlowDashApp
+
+    app = FlowDashApp(registry={}, project_dir=tmp_path, store=MemoryAssetStore(), notifications=False,
+                      include_builtin_components=False)
+    registry = attach_source_registry(app, uploads)
+    assert app.source_registry is registry and registry.uploads is uploads
+    assert attach_source_registry(app, None) is None

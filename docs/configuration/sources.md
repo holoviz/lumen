@@ -72,6 +72,12 @@ A dict passed to `lumen.read` can mix DataFrames, files, Pipelines, xarray data 
 | MSSQL | Microsoft SQL Server via SQLAlchemy |
 | Intake | Data catalogs |
 
+## Connecting from the admin view
+
+In a Lumen FlowDash app an admin can connect a source without YAML or code: **Admin, Sources** lists the connected sources and **Connect a source** asks for a file, URL or connection string, PostgreSQL, S3 (Parquet or CSV files read by DuckDB), Snowflake or BigQuery. A kind whose package is not installed is listed with the package it needs. The connection is tested before it is saved, and once connected its tables appear in Data, the Ask chips and the catalog in every open session, without a restart.
+
+Passwords, keys and service account files are stored encrypted with panel-flowdash's secret store (set `FLOWDASH_SECRET_KEY` when people sign in), never in the project file. A secret may instead be written as `${FLOWDASH_CONNECTOR_...}` to read it from the server's environment; `FLOWDASH_CONNECTOR_SECRET_ENV_VARS` changes which variables may be read. The connections are kept in the uploads folder's manifest and connected again when the app starts.
+
 ## Database connections
 
 ### Snowflake

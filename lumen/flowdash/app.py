@@ -598,6 +598,13 @@ def _lumen_session(factory: Any, uploads: Uploads | None = None, data: bool = Fa
         require_tool_approval(app)
         if uploads is not None:
             uploads.attach(app)
+            try:
+                from .source_registry import attach_source_registry
+            except ImportError:
+                # A panel-flowdash without the admin view's Sources section.
+                pass
+            else:
+                attach_source_registry(app, uploads)
         attach_home(app, _add_data_action(app, uploads) if data else None, f"/{DATA_ROUTE}" if data else None)
         attach_answers(app)
         return app

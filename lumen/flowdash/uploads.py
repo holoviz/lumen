@@ -1025,17 +1025,22 @@ class Uploads:
     def connect(
         self, location: str = "", name: str | None = None, *, app: t.Any, assistant: bool = True,
         source: Source | None = None, connector: str = "", values: Mapping[str, str] | None = None,
+        replaces: str | None = None,
     ) -> Connection:
         """
         Add the source ``location`` names, or the connector ``connector``
         builds from the fields ``values``, as ``name``, for every session,
         and keep it in the manifest so it is connected again when the app
         starts; ``source`` is the one ``read_location`` or
-        ``read_connector`` read, if it did. Only an admin may. Raises
-        ``UploadError`` with why it was refused or could not be read.
+        ``read_connector`` read, if it did. ``replaces`` names a connected
+        source this one takes the place of, e.g. with new credentials; its
+        name is free for it. Only an admin may. Raises ``UploadError`` with
+        why it was refused or could not be read.
         """
         if not is_admin(app):
             raise UploadError("Only admins can connect sources.")
+        if replaces is not None and replaces not in self._connections:
+            raise UploadError(f"There is no connected source {replaces!r} any more.")
         options: dict[str, str] | None = None
         if connector:
             from .connectors import (
@@ -1069,21 +1074,31 @@ class Uploads:
                 _, source = self.read_location(location, name, app=app)
         user = _identity_name(app)
         with self._lock:
-            ref = self._ref(source.name, free=self._broken)
+            previous = self._connections.pop(replaces, None) if replaces is not None else None
+            if previous is not None:
+                self._broken.pop(replaces, None)
+                self.sources.pop(replaces, None)
+            ref = self._ref(name or source.name if previous else source.name, free=self._broken)
             with param.edit_constant(source):
                 source.name = ref
             connection = Connection(
-                ref=ref, location=kept, added_by=user,
-                added_at=dt.datetime.now(dt.UTC).isoformat(timespec="seconds"), id=uuid.uuid4().hex, secret=secret,
-                connector=connector, options=options,
+                ref=ref, location=kept, added_by=previous.added_by if previous else user,
+                added_at=previous.added_at if previous else dt.datetime.now(dt.UTC).isoformat(timespec="seconds"),
+                id=previous.id if previous else uuid.uuid4().hex, secret=secret, connector=connector, options=options,
             )
             self._broken.pop(ref, None)
             self._connections[ref] = connection
             self._write_manifest()
             self.sources[ref] = source
             sessions = list(self._editors.items())
+        renamed = previous is not None and replaces != ref
+        if renamed:
+            for editor, session in sessions:
+                self._in_session(session, partial(_unbind, editor, replaces))
+            if self.project is not None:
+                self._forget_catalog(replaces)
         self._restore_descriptions(ref, source)
-        logger.info("Admin: %s connected the source %r.", user, ref)
+        logger.info("Admin: %s %s the source %r.", user, "updated" if previous else "connected", ref)
         if not assistant and self.project is not None:
             from .nodes import listed_tables
 
