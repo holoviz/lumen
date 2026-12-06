@@ -15,8 +15,6 @@ Ask chips and the catalog without a restart.
 """
 from __future__ import annotations
 
-import datetime as dt
-import threading
 import typing as t
 
 from collections.abc import Mapping, Sequence
@@ -29,18 +27,12 @@ from panel_flowdash.sources import (
 from .connectors import (
     LOCATION, Connector, ConnectorError, connectors, get_connector, masked,
 )
-from .uploads import Connection, UploadError, Uploads
+from .uploads import (
+    Connection, UploadError, Uploads, resolved_location,
+)
 
 if t.TYPE_CHECKING:
     from ..sources.base import Source
-
-# The tables each connected source listed when it was connected or last checked, and when, by uploads and ref.
-_CHECKED: dict[tuple[int, str], tuple[tuple[str, ...], str, str | None]] = {}
-_CHECKED_LOCK = threading.Lock()
-
-
-def _now() -> str:
-    return dt.datetime.now(dt.UTC).isoformat(timespec="seconds")
 
 
 def schema(connector: Connector) -> dict[str, t.Any]:
@@ -101,28 +93,39 @@ class SourceRegistry(_SourceRegistry):
         return connector
 
     def _values(self, request: SourceRequest) -> dict[str, str]:
-        """The request's values, with the secrets left empty taken from the source it edits."""
+        """
+        The request's values, with the secrets left empty taken from the
+        source it edits, as long as it still connects to the same place: a
+        stored password is never sent to a host the admin typed in.
+        """
         values = _strings(request.values)
         connection = self.uploads.connection(request.replaces) if request.replaces else None
-        if connection is None:
+        if connection is None or request.kind != (connection.connector or LOCATION.name):
             return values
         if not connection.connector:
             if values.get("location") == connection.shown:
-                from .uploads import resolved_location
-
                 values["location"] = resolved_location(connection)
+            return values
+        connector = self._connector(connection.connector)
+        empty = [f for f in connector.fields if f.secret and not values.get(f.name)]
+        if not empty:
             return values
         try:
             stored = Uploads._resolved(connection)
         except UploadError as exc:
             raise SourceError(str(exc)) from None
-        connector = self._connector(connection.connector)
-        for f in connector.fields:
-            if f.secret and not values.get(f.name) and stored.get(f.name):
-                values[f.name] = stored[f.name]
+        empty = [f for f in empty if stored.get(f.name)]
+        options = connection.options or {}
+        if empty and any(values.get(name, "") != options.get(name, "") for name in connector.location_fields):
+            raise SourceError(
+                f"Enter the {' and '.join(f.label.lower() for f in empty)} again when you change where it connects."
+            )
+        for f in empty:
+            values[f.name] = stored[f.name]
         return values
 
-    def _read(self, request: SourceRequest) -> tuple[list[str], Source]:
+    def _read(self, request: SourceRequest) -> tuple[dict[str, str], list[str], Source]:
+        """The values the request resolves to, and the tables and source read from them."""
         values = self._values(request)
         try:
             if request.kind == LOCATION.name:
@@ -131,81 +134,81 @@ class SourceRegistry(_SourceRegistry):
                 preview, source = self.uploads.read_connector(request.kind, values, request.name, app=self.app)
         except (UploadError, ConnectorError) as exc:
             raise SourceError(str(exc)) from None
-        return list(preview.tables), source
+        return values, list(preview.tables), source
 
     def test(self, request: SourceRequest) -> SourceCheck:
         """Read the source the request describes and list its tables, without connecting it."""
         try:
-            tables, _ = self._read(request)
+            _, tables, _ = self._read(request)
         except SourceError as exc:
             return SourceCheck(False, str(exc))
         return SourceCheck(True, "Connected.", tuple(tables))
 
     def connect(self, request: SourceRequest) -> ConnectedSource:
-        """Connect the source the request describes for every session, or put it in the place of the one it edits."""
-        tables, source = self._read(request)
-        values = self._values(request)
+        """
+        Connect the source the request describes for every session, or put
+        it in the place of the one it edits. A source the dashboards read
+        keeps its name.
+        """
+        self._refuse_rename_in_use(request)
+        values, tables, source = self._read(request)
         try:
             if request.kind == LOCATION.name:
                 connection = self.uploads.connect(
                     values.get("location", ""), request.name, app=self.app, source=source,
-                    replaces=request.replaces,
+                    replaces=request.replaces, tables=tables,
                 )
             else:
                 connection = self.uploads.connect(
                     name=request.name, app=self.app, source=source, connector=request.kind, values=values,
-                    replaces=request.replaces,
+                    replaces=request.replaces, tables=tables,
                 )
         except UploadError as exc:
             raise SourceError(str(exc)) from None
-        self._checked(connection.ref, tuple(tables), "connected")
         return self._source(connection)
+
+    def _refuse_rename_in_use(self, request: SourceRequest) -> None:
+        old = request.replaces
+        if not old or self.uploads.connection(old) is None:
+            return
+        if self.uploads._ref(request.name or old, free={old}) == old:
+            return
+        if used := self.used_by(old):
+            raise SourceError(
+                f"{', '.join(used)} read{'s' if len(used) == 1 else ''} {old!r}, so it keeps its name; "
+                "change it there first, or connect the source again under the new name."
+            )
 
     # ------------------------------------------------------------------
     # Connected sources
 
-    def _checked(self, ref: str, tables: tuple[str, ...], status: str, message: str | None = None) -> None:
-        with _CHECKED_LOCK:
-            _CHECKED[(id(self.uploads), ref)] = (tables, _now(), message if status == "error" else None)
-
-    def _tables(self, connection: Connection) -> tuple[tuple[str, ...], str | None]:
-        """The tables a source listed when last checked, and when; listed now if it never was."""
-        with _CHECKED_LOCK:
-            known = _CHECKED.get((id(self.uploads), connection.ref))
-        if known is not None:
-            return known[0], known[1]
-        source = self.uploads.sources.get(connection.ref)
-        if source is None:
-            return (), None
-        from .nodes import listed_tables
-
-        try:
-            tables = tuple(listed_tables(source))
-        except Exception:
-            return (), None
-        self._checked(connection.ref, tables, "connected")
-        return tables, None
-
     def _source(self, connection: Connection) -> ConnectedSource:
+        """
+        The card of ``connection``, from what it listed when it was connected
+        or last checked; never queried here, so a slow or unreachable
+        warehouse holds up no one. Unknown until it was listed.
+        """
         problem = self.uploads.connection_problem(connection.ref)
         connector = get_connector(connection.connector) if connection.connector else LOCATION
         if connection.connector and connector is not None:
             values = masked(connector, connection.options or {})
         else:
             values = {"location": connection.shown}
-        tables, checked = ((), None) if problem else self._tables(connection)
-        with _CHECKED_LOCK:
-            failed = _CHECKED.get((id(self.uploads), connection.ref), ((), None, None))[2]
+        listing = None if problem else self.uploads.listing(connection.ref)
+        if problem or (listing is not None and listing.error):
+            status = "error"
+        else:
+            status = "unknown" if listing is None else "connected"
         return ConnectedSource(
             name=connection.ref,
             kind=connection.connector or LOCATION.name,
-            status="error" if problem or failed else "connected",
-            message=problem or failed or "",
-            tables=tables,
+            status=status,
+            message=problem or (listing and listing.error) or "",
+            tables=listing.tables if listing else (),
             location=connection.shown,
             added_by=connection.added_by,
             added_at=connection.added_at,
-            checked_at=checked,
+            checked_at=listing.checked_at if listing else None,
             values=values,
         )
 
@@ -215,28 +218,17 @@ class SourceRegistry(_SourceRegistry):
     def disconnect(self, name: str, person: str | None = None) -> None:
         if problems := self.uploads.disconnect(name, app=self.app):
             raise SourceError(" ".join(p.message for p in problems))
-        with _CHECKED_LOCK:
-            _CHECKED.pop((id(self.uploads), name), None)
 
     def check(self, name: str) -> SourceCheck:
         """List the tables of connected source ``name`` again."""
         if problem := self.uploads.connection_problem(name):
             return SourceCheck(False, problem)
-        source = self.uploads.sources.get(name)
-        if source is None:
+        listing = self.uploads.list_tables(name)
+        if listing is None:
             return SourceCheck(False, f"There is no connected source {name!r} any more.")
-        from panel_flowdash.value_text import error_text, redact_secrets
-
-        from .nodes import listed_tables
-
-        try:
-            tables = tuple(listed_tables(source))
-        except Exception as exc:
-            message = f"Could not read it: {redact_secrets(error_text(exc))}"
-            self._checked(name, (), "error", message)
-            return SourceCheck(False, message)
-        self._checked(name, tables, "connected")
-        return SourceCheck(True, "Connected.", tables)
+        if listing.error:
+            return SourceCheck(False, listing.error)
+        return SourceCheck(True, "Connected.", listing.tables)
 
     def used_by(self, name: str) -> Sequence[str]:
         """The titles of the dashboards and reports whose spec reads source ``name``."""

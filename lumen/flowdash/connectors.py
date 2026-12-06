@@ -93,6 +93,10 @@ class Connector:
     """The modules the source needs, e.g. ``snowflake.connector``; ``psycopg2|psycopg`` is either of them."""
     extra: str = ""
     """The ``lumen`` extra that installs them."""
+    location_fields: tuple[str, ...] = ()
+    """The fields that say where it connects, e.g. the host; a stored secret is only reused while they stay the same."""
+    together: tuple[tuple[str, ...], ...] = ()
+    """Groups of fields given all or none, e.g. an access key ID and its secret."""
 
     def available(self) -> bool:
         return all(_importable(*group.split("|")) for group in self.requires)
@@ -110,7 +114,13 @@ class Connector:
         return [f for f in self.fields if f.when is None or value_of(self, values, f.when[0]) == f.when[1]]
 
     def problems(self, values: Mapping[str, str]) -> list[str]:
-        return [f"{f.label} is required." for f in self.active(values) if f.required and not values.get(f.name)]
+        problems = [f"{f.label} is required." for f in self.active(values) if f.required and not values.get(f.name)]
+        labels = {f.name: f.label for f in self.fields}
+        for group in self.together:
+            given = [name for name in group if values.get(name)]
+            if given and len(given) < len(group):
+                problems.append(f"{' and '.join(labels[name] for name in group)} go together: give both or neither.")
+        return problems
 
 
 def _importable(*modules: str) -> bool:
@@ -338,6 +348,7 @@ SNOWFLAKE = register_connector(Connector(
         Field("tables", "Tables", placeholder="All tables of the database; or e.g. ORDERS, CUSTOMERS"),
     ),
     build=_snowflake, describe=_snowflake_location, requires=("snowflake.connector", "cryptography"),
+    location_fields=("account",),
     extra="snowflake",
     hint="A password or private key is stored encrypted, or write it as ${FLOWDASH_CONNECTOR_...} to read it from "
          "the server's environment. Browser sign-in (SSO) is not offered, as the server has no browser to sign in with.",
@@ -389,6 +400,7 @@ BIGQUERY = register_connector(Connector(
         Field("location", "Location", placeholder="e.g. US or europe-west3"),
     ),
     build=_bigquery, describe=_bigquery_location, requires=("google.cloud.bigquery",), extra="bigquery",
+    location_fields=("project_id",),
     hint="The key is stored encrypted, or write it as ${FLOWDASH_CONNECTOR_...} to read it from the server's "
          "environment.",
 ))
@@ -406,7 +418,7 @@ def _postgres(values: dict[str, str]) -> Source:
     driver = "postgresql+psycopg2" if _importable("psycopg2") else "postgresql+psycopg"
     query = {"sslmode": values["sslmode"]} if values.get("sslmode") else {}
     url = URL.create(
-        driver, username=values["user"], password=values["password"], host=values["host"], port=port,
+        driver, username=values["user"], password=values.get("password") or None, host=values["host"], port=port,
         database=values["database"], query=query,
     )
     params: dict[str, t.Any] = {"url": url.render_as_string(hide_password=False)}
@@ -429,7 +441,7 @@ POSTGRES = register_connector(Connector(
         Field("port", "Port", placeholder="5432"),
         Field("database", "Database", required=True, placeholder="e.g. analytics"),
         Field("user", "User", required=True, placeholder="e.g. lumen_reader"),
-        Field("password", "Password", secret=True, required=True),
+        Field("password", "Password", secret=True, placeholder="Empty for a server that trusts this one"),
         Field("schema", "Schema", placeholder="public"),
         Field("sslmode", "SSL", options={
             "Prefer": "prefer", "Require": "require", "Verify the certificate": "verify-full", "Off": "disable",
@@ -437,6 +449,7 @@ POSTGRES = register_connector(Connector(
         Field("tables", "Tables", placeholder="All tables of the schema; or e.g. orders, customers"),
     ),
     build=_postgres, describe=_postgres_location, requires=("sqlalchemy", "psycopg2|psycopg"),
+    location_fields=("host", "port", "database"),
     hint="The password is stored encrypted, or write it as ${FLOWDASH_CONNECTOR_...} to read it from the "
          "server's environment.",
 ))
@@ -474,8 +487,8 @@ def _s3(values: dict[str, str]) -> Source:
         raise ConnectorError("Give at least one s3:// path.")
     tables = _s3_tables(paths)
     secret = ["TYPE s3"]
-    if values.get("access_key_id"):
-        secret += [f"KEY_ID {_sql_text(values['access_key_id'])}", f"SECRET {_sql_text(values.get('secret_access_key', ''))}"]
+    if values.get("access_key_id") and values.get("secret_access_key"):
+        secret += [f"KEY_ID {_sql_text(values['access_key_id'])}", f"SECRET {_sql_text(values['secret_access_key'])}"]
     if values.get("region"):
         secret.append(f"REGION {_sql_text(values['region'])}")
     if endpoint := values.get("endpoint", "").strip():
@@ -503,6 +516,7 @@ S3 = register_connector(Connector(
         Field("endpoint", "Endpoint", placeholder="For S3-compatible storage, e.g. https://minio.example.com"),
     ),
     build=_s3, describe=_s3_location, requires=("duckdb",),
+    location_fields=("endpoint",), together=(("access_key_id", "secret_access_key"),),
     hint="Each file is a table, read by DuckDB. The secret key is stored encrypted, or write it as "
          "${FLOWDASH_CONNECTOR_...} to read it from the server's environment.",
 ))

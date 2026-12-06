@@ -491,6 +491,15 @@ def resolved_location(connection: Connection) -> str:
         raise UploadError(f"Its credentials can't be read, so it is not connected. {exc}") from None
 
 
+@dataclass(frozen=True)
+class Listing:
+    """The tables a connected source listed, when, and why it could not, if it failed."""
+
+    tables: tuple[str, ...]
+    checked_at: str
+    error: str | None = None
+
+
 @dataclass
 class TablePreview:
     """A table of a file or source not added yet: its columns with their types and first values."""
@@ -603,6 +612,8 @@ class Uploads:
         # Why each connection that is listed but not served could not connect, e.g. its credentials are unreadable.
         self._broken: dict[str, str] = {}
         self._descriptions: DescriptionStore | None = None
+        # The tables each connected source listed when it was connected or last checked, by ref.
+        self._listings: dict[str, Listing] = {}
         self._lock = threading.RLock()
         self._editors: weakref.WeakKeyDictionary[t.Any, _Session] = weakref.WeakKeyDictionary()
 
@@ -659,6 +670,51 @@ class Uploads:
     def connection_problem(self, ref: str) -> str | None:
         """Why the connected source ``ref`` is listed but not served, e.g. its credentials can't be read."""
         return self._broken.get(ref)
+
+    def listing(self, ref: str) -> Listing | None:
+        """The tables connected source ``ref`` listed when it was connected or last checked; None if it never was."""
+        with self._lock:
+            return self._listings.get(ref)
+
+    def list_tables(self, ref: str, tables: Sequence[str] | None = None) -> Listing | None:
+        """
+        List the tables of connected source ``ref`` now, or record
+        ``tables`` as what it listed, and keep the result for ``listing``.
+        A failure is kept with its message, credentials redacted. None when
+        ``ref`` is not a served connected source.
+        """
+        with self._lock:
+            source = self.sources.get(ref) if ref in self._connections else None
+        if source is None:
+            return None
+        now = dt.datetime.now(dt.UTC).isoformat(timespec="seconds")
+        if tables is None:
+            from panel_flowdash.value_text import error_text, redact_secrets
+
+            from .nodes import listed_tables
+
+            try:
+                listing = Listing(tuple(listed_tables(source)), now)
+            except Exception as exc:
+                listing = Listing((), now, f"Could not read it: {redact_secrets(error_text(exc))}")
+        else:
+            listing = Listing(tuple(tables), now)
+        with self._lock:
+            # The source may have been removed or replaced while it was listed.
+            if self.sources.get(ref) is source:
+                self._listings[ref] = listing
+        return listing
+
+    def _list_in_background(self, refs: Sequence[str]) -> None:
+        """List the tables of the connected sources ``refs`` in a thread, so a slow warehouse holds up no one."""
+        if not refs:
+            return
+
+        def run() -> None:
+            for ref in refs:
+                self.list_tables(ref)
+
+        threading.Thread(target=run, name="lumen-list-sources", daemon=True).start()
 
     def _manifest_path(self) -> Path:
         return self.directory / MANIFEST
@@ -726,6 +782,7 @@ class Uploads:
             logger.warning("Not reading the uploads in %s: %s", path, type(exc).__name__)
             return
         entries = manifest.get("uploads") or []
+        connected: list[str] = []
         for entry in manifest.get("sources") or []:
             try:
                 connection = Connection(**entry)
@@ -752,6 +809,8 @@ class Uploads:
                 logger.warning("Could not connect the source %r: %s", connection.ref, type(exc).__name__)
                 continue
             self.sources[connection.ref] = source
+            connected.append(connection.ref)
+        self._list_in_background(connected)
         for entry in entries:
             try:
                 upload = Upload(**entry)
@@ -1025,7 +1084,7 @@ class Uploads:
     def connect(
         self, location: str = "", name: str | None = None, *, app: t.Any, assistant: bool = True,
         source: Source | None = None, connector: str = "", values: Mapping[str, str] | None = None,
-        replaces: str | None = None,
+        replaces: str | None = None, tables: Sequence[str] | None = None,
     ) -> Connection:
         """
         Add the source ``location`` names, or the connector ``connector``
@@ -1034,7 +1093,9 @@ class Uploads:
         starts; ``source`` is the one ``read_location`` or
         ``read_connector`` read, if it did. ``replaces`` names a connected
         source this one takes the place of, e.g. with new credentials; its
-        name is free for it. Only an admin may. Raises ``UploadError`` with
+        name is free for it, and a new name takes over its catalog settings.
+        ``tables`` are the tables the read listed; without them they are
+        listed in a thread. Only an admin may. Raises ``UploadError`` with
         why it was refused or could not be read.
         """
         if not is_admin(app):
@@ -1078,6 +1139,7 @@ class Uploads:
             if previous is not None:
                 self._broken.pop(replaces, None)
                 self.sources.pop(replaces, None)
+                self._listings.pop(replaces, None)
             ref = self._ref(name or source.name if previous else source.name, free=self._broken)
             with param.edit_constant(source):
                 source.name = ref
@@ -1095,10 +1157,13 @@ class Uploads:
         if renamed:
             for editor, session in sessions:
                 self._in_session(session, partial(_unbind, editor, replaces))
-            if self.project is not None:
-                self._forget_catalog(replaces)
+            self._move_catalog(replaces, ref)
         self._restore_descriptions(ref, source)
         logger.info("Admin: %s %s the source %r.", user, "updated" if previous else "connected", ref)
+        if tables is None:
+            self._list_in_background([ref])
+        else:
+            self.list_tables(ref, tables)
         if not assistant and self.project is not None:
             from .nodes import listed_tables
 
@@ -1116,6 +1181,7 @@ class Uploads:
             if connection is None:
                 return [Problem(f"There is no connected source {ref!r} any more.")]
             self._broken.pop(ref, None)
+            self._listings.pop(ref, None)
             self.sources.pop(ref, None)
             self._write_manifest()
             sessions = list(self._editors.items())
@@ -1264,6 +1330,24 @@ class Uploads:
         except (ProjectError, OSError) as exc:
             logger.warning("Could not remove the catalog settings of the deleted upload %r: %s", ref, type(exc).__name__)
 
+    def _move_catalog(self, old: str, new: str) -> None:
+        """Give the renamed source ``new`` the saved descriptions and catalog settings of ``old``."""
+        try:
+            self.descriptions.rename(old, new)
+        except OSError as exc:
+            logger.warning("Could not move the saved descriptions of %r: %s", old, type(exc).__name__)
+        if self.project is None:
+            return
+        from .catalog import SECTION as CATALOG, raw_section
+
+        try:
+            section = raw_section(self.project)
+            if old in section:
+                section[new] = section.pop(old)
+                self.project.set(CATALOG, section)
+        except (ProjectError, OSError) as exc:
+            logger.warning("Could not move the catalog settings of the renamed source %r: %s", old, type(exc).__name__)
+
     # ------------------------------------------------------------------
     # Sessions
 
@@ -1321,7 +1405,7 @@ _register()
 
 
 __all__ = [
-    "ENTRY_POINT_GROUP", "SECTION", "UPLOADS_KEY", "Connection", "Preview", "TablePreview", "Upload",
+    "ENTRY_POINT_GROUP", "SECTION", "UPLOADS_KEY", "Connection", "Listing", "Preview", "TablePreview", "Upload",
     "UploadError", "UploadFormat", "UploadSettings", "Uploads", "excel_sheets", "extension_of", "read_file",
     "read_frames", "register_upload_handler", "resolved_location", "stored_location", "table_preview",
     "upload_formats", "upload_settings",
