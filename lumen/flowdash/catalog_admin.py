@@ -36,7 +36,7 @@ from panel_flowdash.ui.data_table import DataTable
 from panel_flowdash.value_text import error_text
 
 from ..sources.base import Source
-from .access import effective_table_access
+from .access import access_badge, describe_permission, effective_table_access
 from .access_editor import (
     ACCESS_CSS, build_access_editor, effective_access_html, load_access_editor,
 )
@@ -659,7 +659,8 @@ class CatalogSettings(Viewer):
         # The chips filter here and the search in the browser, so the table holds every row of the chip.
         shown = [row for row in rows if self._filter_passes(row)]
         self._row_tables = {_key(row["ref"], row["table"]): (row["ref"], row["table"]) for row in shown}
-        table_rows = [self._cells(row) for row in shown]
+        section = self.section() if self.editable else None
+        table_rows = [self._cells(row, section) for row in shown]
         table_rows += [
             {"id": f"{ref}--error", "name": {"text": "Could not list its tables", "secondary": message,
                                              "mono_secondary": True, "tone": "error"},
@@ -676,8 +677,8 @@ class CatalogSettings(Viewer):
             self._chip_row[:] = chips
             self._table.rows = table_rows
 
-    def _cells(self, row: dict[str, t.Any]) -> dict[str, t.Any]:
-        """The DataTable row of a table."""
+    def _cells(self, row: dict[str, t.Any], section: dict[str, t.Any] | None = None) -> dict[str, t.Any]:
+        """The DataTable row of a table; with the ``catalog:`` ``section``, a lock on one with access rules."""
         from .data import data_roots, display_path
         from .nodes import served_file
 
@@ -693,6 +694,13 @@ class CatalogSettings(Viewer):
             name.update(secondary=shown, mono_secondary=True)
             if self.editable and shown != path:
                 name["title"] = path
+        if section is not None:
+            effective = effective_table_access(ref, source, table, self.project.context or {}, section=section)
+            if not effective.is_empty:
+                label, _ = access_badge(effective)
+                rules = [r.permission for r in effective.inherited if not r.permission.is_empty]
+                shown_rule = effective.own if effective.has_own else (rules[0] if rules else None)
+                name["badges"] = [{"lock": label, "title": describe_permission(shown_rule)}]
         reading = {"text": "Reading…", "muted": True}
         if info.error:
             rows: t.Any = {"text": "Unknown", "muted": True, "title": info.error}

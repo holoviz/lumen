@@ -356,3 +356,18 @@ def test_used_by_counts_each_kind_of_user_in_its_own_column(project):
     view = _settings(project)
     keys = [c["key"] for c in view._table.columns]
     assert keys.index("metrics") == keys.index("dashboards") + 1
+
+
+def test_an_admin_sees_a_lock_on_tables_with_access_rules(tmp_path, source):
+    path = tmp_path / PROJECT_FILE
+    path.write_text(
+        "general:\n  admins: [ana]\ncatalog:\n  shop:\n    tables:\n      orders:\n"
+        "        access:\n          allow_users: [ana]\n"
+    )
+    project = load_project(path, {SOURCES_KEY: {"shop": source}})
+    rows = {row["id"]: row for row in _settings(project)._table.rows}
+    assert rows["shop--orders"]["name"]["badges"] == [{"lock": "Restricted", "title": "Allow user ana"}]
+    assert "badges" not in rows["shop--customers"]["name"]
+    # Someone who may not edit access rules does not see them.
+    viewer = {row["id"]: row for row in _settings(project, editable=False)._table.rows}
+    assert "badges" not in viewer["shop--orders"]["name"]
