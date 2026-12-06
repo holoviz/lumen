@@ -53,7 +53,7 @@ from .choices import palette_presets
 from .nodes import (
     NODE_TIMEOUT, PIPELINE_TYPE, PREVIEW_ROWS, RESULT_LIMIT,
     GlobalFilterTarget, LumenNode, _clone, _pipeline_preview, _preview_frame,
-    fetch, reads_as_data, refresh_provenance, row_ceiling,
+    data_table, fetch, reads_as_data, refresh_provenance, row_ceiling,
 )
 from .project import (
     Problem, ProjectError, ProjectSection, Section, register_section,
@@ -628,21 +628,13 @@ class AnalysisNode(GlobalFilterTarget, LumenNode):
         if result.kind == "view":
             body = result.view
         elif result.kind == "data":
-            body = pn.widgets.Tabulator(result.data.head(PREVIEW_ROWS), disabled=True, sizing_mode="stretch_both")
+            body = data_table(result.data.head(PREVIEW_ROWS))
         elif result.kind == "pipeline":
             preview = fetch(result.pipeline, PREVIEW_ROWS)
-            body = pn.widgets.Tabulator(preview, disabled=True, sizing_mode="stretch_both")
+            body = data_table(preview)
         else:
             return pn.pane.Markdown(f"{self.analysis}: no output")
-        notes = []
-        if result.capped_at is not None:
-            notes.append(f"Ran on the first {result.capped_at:,} rows of the input.")
-        if result.output_capped_at is not None:
-            notes.append(f"Its output has more rows than the first {result.output_capped_at:,} it passes on.")
-        if not notes:
-            return body
-        note = pn.pane.Markdown(" ".join(notes), styles={"font-size": "0.85em"}, margin=(0, 10))
-        return pn.Column(note, body, sizing_mode="stretch_both")
+        return body
 
     def __flowdash_provenance__(self, via: Sequence[Mapping[str, Any]] = ()) -> dict[str, str] | None:
         """

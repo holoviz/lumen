@@ -11,7 +11,8 @@ import weakref
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from functools import partial
+from functools import cache, partial
+from importlib.util import find_spec
 from pathlib import Path, PurePosixPath
 from typing import Any
 from urllib.parse import urlsplit
@@ -579,6 +580,15 @@ def _with_moved_admin_sections(params: dict[str, Any]) -> None:
     params["admin_section_redirects"] = redirects
 
 
+@cache
+def _has_source_registry() -> bool:
+    """Whether panel-flowdash has the admin view's Sources section that ``source_registry`` fills."""
+    try:
+        return find_spec("panel_flowdash.sources") is not None
+    except (ImportError, ValueError):
+        return False
+
+
 def _lumen_session(factory: Any, uploads: Uploads | None = None, data: bool = False) -> Any:
     """
     ``factory`` marking each session it serves as a Lumen app's, which shows
@@ -602,6 +612,10 @@ def _lumen_session(factory: Any, uploads: Uploads | None = None, data: bool = Fa
         require_tool_approval(app)
         if uploads is not None:
             uploads.attach(app)
+            if _has_source_registry():
+                from .source_registry import attach_source_registry
+
+                attach_source_registry(app, uploads)
         attach_home(app, _add_data_action(app, uploads) if data else None, f"/{DATA_ROUTE}" if data else None)
         attach_answers(app)
         return app

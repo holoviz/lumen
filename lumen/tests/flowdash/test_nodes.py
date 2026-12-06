@@ -103,6 +103,29 @@ def test_sql_node_limit_caps_rows(source):
     assert len(output(ops, "by_category", "data")) == 2
 
 
+def test_a_sql_node_tile_leaves_out_the_row_numbers_pandas_made_up(source):
+    ops = dashboard(source, "SELECT * FROM sales")
+    table = ops.editor._component_instances[ops._instance("by_category")]._body()
+    assert table.show_index is False
+    assert list(table.value.columns) == list(output(ops, "by_category", "data").columns)
+
+
+def test_a_tile_keeps_an_index_that_belongs_to_the_data():
+    named = pd.DataFrame({"total": [1, 2]}, index=pd.RangeIndex(2, name="row"))
+    labelled = pd.DataFrame({"total": [1, 2]}, index=["a", "b"])
+    numbered = pd.DataFrame({"total": [1, 2]}).iloc[1:]
+    assert flowdash_nodes.data_table(named).show_index
+    assert flowdash_nodes.data_table(labelled).show_index
+    assert not flowdash_nodes.data_table(numbered).show_index
+
+
+def test_a_tile_leaves_out_row_numbers_a_sort_or_filter_reordered():
+    sorted_rows = pd.DataFrame({"total": [3, 1, 2]}).sort_values("total")
+    filtered = pd.DataFrame({"total": [3, 1, 2]}).query("total > 1")
+    assert not flowdash_nodes.data_table(sorted_rows).show_index
+    assert not flowdash_nodes.data_table(filtered).show_index
+
+
 def test_sql_node_limit_cannot_exceed_host_ceiling():
     big = DuckDBSource(uri=":memory:", tables={"big": "SELECT * FROM range(300000) AS t(i)"})
     ops = editor_with(big)

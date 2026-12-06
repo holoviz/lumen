@@ -454,7 +454,7 @@ class DataPage(Viewer):
     def _card_items(self) -> list[pmui.Paper]:
         from panel_flowdash.project import ProjectError
 
-        from .access import describe_permission, effective_source_access
+        from .access import describe_access, effective_source_access
         from .catalog import raw_section
 
         section: dict[str, t.Any] | None = None
@@ -474,19 +474,11 @@ class DataPage(Viewer):
                 last = f'<div class="line">Listing its tables… · {esc(summary.origin)}</div>'
             else:
                 last = f'<div class="line">{summary.tables} {noun} · {esc(summary.origin)}</div>'
-            access_line = ""
             effective = effective_source_access(summary.ref, self.context, section=section) if self.admin else None
-            if effective is not None and not effective.is_empty:
-                if effective.has_own:
-                    rule_text = describe_permission(effective.own)
-                    if effective.has_inherited:
-                        rule_text += " (+ inherited)"
-                else:
-                    inherited = [r for r in effective.inherited if not r.permission.is_empty]
-                    rule_text = f"Inherited: {describe_permission(inherited[0].permission)}"
-                    if len(inherited) > 1:
-                        rule_text += f" (+{len(inherited) - 1} more)"
-                access_line = f'<div class="line access" title="{esc(rule_text)}">Access: {esc(rule_text)}</div>'
+            rule_text = describe_access(effective) if effective is not None else ""
+            access_line = (
+                f'<div class="line access" title="{esc(rule_text)}">Access: {esc(rule_text)}</div>' if rule_text else ""
+            )
             body = cell(
                 f'<div class="card"><div class="icon">{UPLOAD_SVG if summary.upload is not None else DATABASE_SVG}'
                 f'</div><div class="text"><div class="name">{esc(summary.ref)}</div>'
