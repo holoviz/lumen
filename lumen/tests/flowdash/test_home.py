@@ -60,6 +60,26 @@ def test_chips_are_the_tables_the_person_may_give_the_assistant_grouped_by_sourc
     assert "shop::sales" in {c["id"] for c in data_chips(context, Identity("alice"))}
 
 
+def test_a_chip_describes_its_table_from_the_catalog_else_its_source(context, monkeypatch):
+    energy = context[SOURCES_KEY]["energy"]
+    energy.descriptions = {"fleet": {"description": " The turbines in service. "}}
+    energy.metadata = {"codes": {"description": "Status codes", "columns": {}}}
+    chips = {chip["id"]: chip for chip in data_chips(context, Identity("bob"))}
+    assert chips["energy::fleet"]["description"] == "The turbines in service."
+    assert chips["energy::codes"]["description"] == "Status codes"
+    assert read_chips(list(chips.values()))[0].description == "The turbines in service."
+
+    energy.metadata = {}
+    monkeypatch.setattr(energy, "description", "Wind fleet warehouse", raising=False)
+    chips = {chip["id"]: chip for chip in data_chips(context, Identity("bob"))}
+    assert chips["energy::codes"]["description"] == "Wind fleet warehouse"
+    assert chips["energy::fleet"]["description"] == "The turbines in service."
+
+
+def test_a_chip_without_a_description_has_none(context):
+    assert all("description" not in chip for chip in data_chips(context, Identity("bob")))
+
+
 def test_a_scope_resolves_chips_against_the_sessions_sources(context):
     energy, shop = context[SOURCES_KEY]["energy"], context[SOURCES_KEY]["shop"]
     assert Scope.of([], context) is None

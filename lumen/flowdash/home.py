@@ -113,12 +113,25 @@ def known_rows(source: Source, table: str) -> int | None:
     return rows if isinstance(rows, int) else None
 
 
+def chip_description(source: Source, table: str) -> str:
+    """
+    What the chip of ``table`` says on hover: the table's description from
+    the catalog, else the source's own, without reading the table.
+    """
+    described = (source.descriptions or {}).get(table) or (source.metadata or {}).get(table)
+    text = described.get("description") if isinstance(described, Mapping) else None
+    if not (isinstance(text, str) and text.strip()):
+        text = getattr(source, "description", None)
+    return text.strip() if isinstance(text, str) else ""
+
+
 def data_chips(context: Mapping[str, t.Any], identity: Identity | None = None) -> list[dict[str, str]]:
     """
     The Ask home's chips for the session whose editor context is
     ``context``: each table of each source it may access that is not turned
     off for the assistant, grouped by the source's ref, with its rows as
-    the chip's detail where the catalog knows them.
+    the chip's detail where the catalog knows them and its description on
+    hover.
     """
     identity = identity if identity is not None else session_identity(context)
     chips = []
@@ -132,6 +145,8 @@ def data_chips(context: Mapping[str, t.Any], identity: Identity | None = None) -
             chip = {"id": chip_id(ref, table), "label": table, "group": ref}
             if (rows := known_rows(source, table)) is not None:
                 chip["detail"] = count_text(rows, "row")
+            if description := chip_description(source, table):
+                chip["description"] = description
             chips.append(chip)
     return chips
 
