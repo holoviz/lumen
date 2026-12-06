@@ -1548,33 +1548,28 @@ class Table(View):
             config.update(self.kwargs['configuration'])
 
         if self._is_remote_paginated():
-            try:
-                total_count = self.pipeline._fetch_paginated_count()
-            except Exception:
-                total_count = None
+            total_count = self.pipeline._fetch_paginated_count()
+            page_size = self.page_size or 50
 
-            if total_count is not None:
-                page_size = self.page_size or 50
+            def load_page(page):
+                current_page = page or 1
+                offset = (current_page - 1) * page_size
+                new_chunk = as_pandas(self.pipeline._fetch_paginated_data(
+                    limit=page_size,
+                    offset=offset,
+                ))
+                new_chunk.index = pd.RangeIndex(offset, offset + len(new_chunk))
+                return geometry_to_wkt(new_chunk)
 
-                def load_page(page):
-                    current_page = page or 1
-                    offset = (current_page - 1) * page_size
-                    new_chunk = as_pandas(self.pipeline._fetch_paginated_data(
-                        limit=page_size,
-                        offset=offset,
-                    ))
-                    new_chunk.index = pd.RangeIndex(offset, offset + len(new_chunk))
-                    return geometry_to_wkt(new_chunk)
-
-                params = self._normalize_params(self._get_params(value=load_page(1)))
-                params['configuration'] = config
-                params['page_size'] = page_size
-                params['pagination'] = 'remote'
-                params['total_rows'] = total_count
-                tabulator = _RemotePageTabulator(**params)
-                tabulator._update_max_page()
-                tabulator.page_loader = load_page
-                return tabulator
+            params = self._normalize_params(self._get_params(value=load_page(1)))
+            params['configuration'] = config
+            params['page_size'] = page_size
+            params['pagination'] = 'remote'
+            params['total_rows'] = total_count
+            tabulator = _RemotePageTabulator(**params)
+            tabulator._update_max_page()
+            tabulator.page_loader = load_page
+            return tabulator
 
         params = self._normalize_params(self._get_params())
         params['configuration'] = config
