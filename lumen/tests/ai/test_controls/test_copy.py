@@ -1,5 +1,7 @@
 """Tests for copy controls."""
 import gc
+import threading
+import time
 import weakref
 
 from unittest.mock import MagicMock, Mock, patch
@@ -375,15 +377,58 @@ class EditorView:
         self.controls = CopyControls(view=self)
 
 
+def collected(*refs):
+    """
+    Whether the objects behind ``refs`` are freed by a full collection.
+    ``gc.collect()`` does nothing while another thread is collecting (any
+    thread an earlier test left running), so it is retried for up to a second.
+    """
+    for _ in range(100):
+        gc.collect()
+        if all(ref() is None for ref in refs):
+            return True
+        time.sleep(0.01)
+    return False
+
+
+def test_collected_waits_out_a_collection_on_another_thread():
+    started, release = threading.Event(), threading.Event()
+
+    class Slow:
+        def __init__(self):
+            self.me = self
+
+        def __del__(self):
+            started.set()
+            release.wait(5)
+
+    def collect_slowly():
+        Slow()
+        gc.collect()
+
+    thread = threading.Thread(target=collect_slowly)
+    thread.start()
+    try:
+        assert started.wait(5)
+        view = EditorView()
+        editor_ref = weakref.ref(view._editor)
+        del view
+        gc.collect()
+        assert editor_ref() is not None
+        threading.Timer(0.05, release.set).start()
+        assert collected(editor_ref)
+    finally:
+        release.set()
+        thread.join(5)
+
+
 def test_copy_controls_do_not_keep_the_editor_alive():
     view = EditorView()
     button = view.controls._row.objects[0]
     assert button in Callback.registry
     editor_ref, button_ref = weakref.ref(view._editor), weakref.ref(button)
     del view, button
-    gc.collect()
-    assert editor_ref() is None
-    assert button_ref() is None
+    assert collected(editor_ref, button_ref)
 
 
 def test_copy_button_click_reads_the_rendered_editor():
@@ -404,8 +449,9 @@ def test_copy_button_click_reads_the_rendered_editor():
 def test_copy_button_that_outlives_its_editor_still_renders():
     view = EditorView()
     row = view.controls._row
+    editor_ref = weakref.ref(view._editor)
     del view
-    gc.collect()
+    assert collected(editor_ref)
     button = row.objects[0]
     assert not Callback.registry.get(button)
     root = Column(row).get_root(Document())
