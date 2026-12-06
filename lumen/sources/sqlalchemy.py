@@ -19,7 +19,7 @@ except ImportError as e:
     ) from e
 
 from ..transforms.base import Filter
-from ..transforms.sql import SQLFilter
+from ..transforms.sql import NO_BOOLEAN_LITERALS, SQLFilter
 from .base import BaseSQLSource, cached, cached_schema
 
 if TYPE_CHECKING:
@@ -306,7 +306,7 @@ class SQLAlchemySource(BaseSQLSource):
         with self._connection as connection:
             result = connection.execute(text(sql_query), params, *args, **kwargs)
             df = pd.DataFrame(result.fetchall(), columns=result.keys())
-            return df
+            return self._cast_to_supported_dtypes(df)
 
     async def execute_async(self, sql_query: str, params: list | dict | None = None, *args, **kwargs) -> pd.DataFrame:
         """
@@ -347,7 +347,7 @@ class SQLAlchemySource(BaseSQLSource):
             result = await connection.execute(text(sql_query), params, *args, **kwargs)
             rows = result.fetchall()
             df = pd.DataFrame(rows, columns=result.keys())
-            return df
+            return self._cast_to_supported_dtypes(df)
 
     async def execute_with_timeout(
         self, sql_query: str, timeout: float | None, fetch: bool = False
@@ -401,7 +401,7 @@ class SQLAlchemySource(BaseSQLSource):
         conditions = list(query.items())
 
         if self.filter_in_sql:
-            sql_transforms = [SQLFilter(conditions=conditions)] + sql_transforms
+            sql_transforms = [SQLFilter(conditions=conditions, boolean_literals=self.dialect not in NO_BOOLEAN_LITERALS)] + sql_transforms
 
         for st in sql_transforms:
             sql_expr = st.apply(sql_expr)
@@ -434,7 +434,7 @@ class SQLAlchemySource(BaseSQLSource):
         conditions = list(query.items())
 
         if self.filter_in_sql:
-            sql_transforms = [SQLFilter(conditions=conditions)] + sql_transforms
+            sql_transforms = [SQLFilter(conditions=conditions, boolean_literals=self.dialect not in NO_BOOLEAN_LITERALS)] + sql_transforms
 
         for st in sql_transforms:
             sql_expr = st.apply(sql_expr)
