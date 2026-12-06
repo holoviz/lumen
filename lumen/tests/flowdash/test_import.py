@@ -10,18 +10,37 @@ import pytest
 
 from packaging.requirements import Requirement
 
+import lumen
+
+
+def _requirements() -> list[str]:
+    """Lumen's declared requirements: the checkout's pyproject.toml, else the installed metadata."""
+    pyproject = Path(lumen.__file__).resolve().parents[1] / "pyproject.toml"
+    if pyproject.exists():
+        return tomllib.loads(pyproject.read_text())["project"]["dependencies"]
+    return importlib.metadata.requires("lumen") or []
+
 
 def test_panel_flowdash_with_its_agent_extra_is_a_core_dependency():
-    requirements = [Requirement(r) for r in importlib.metadata.requires("lumen") or []]
+    requirements = [Requirement(r) for r in _requirements()]
     flowdash = [r for r in requirements if r.name == "panel-flowdash" and r.marker is None]
 
     assert len(flowdash) == 1
     assert flowdash[0].extras == {"agent"}
 
 
-def test_the_mcp_extra_brings_flowdash_mcp_servers_and_fastmcp():
+def _extra_requirements(extra: str) -> list[Requirement]:
+    """The requirements of one of Lumen's extras: the checkout's pyproject.toml, else the installed metadata."""
+    pyproject = Path(lumen.__file__).resolve().parents[1] / "pyproject.toml"
+    if pyproject.exists():
+        optional = tomllib.loads(pyproject.read_text())["project"]["optional-dependencies"]
+        return [Requirement(r) for r in optional.get(extra, [])]
     requirements = [Requirement(r) for r in importlib.metadata.requires("lumen") or []]
-    mcp = {r.name: r for r in requirements if r.marker is not None and r.marker.evaluate({"extra": "mcp"})}
+    return [r for r in requirements if r.marker is not None and r.marker.evaluate({"extra": extra})]
+
+
+def test_the_mcp_extra_brings_flowdash_mcp_servers_and_fastmcp():
+    mcp = {r.name: r for r in _extra_requirements("mcp")}
 
     assert "fastmcp" in mcp
     assert mcp["panel-flowdash"].extras == {"mcp"}

@@ -77,10 +77,23 @@ def parse_chip_id(value: str) -> tuple[str, str | None]:
 
 
 def chip_tables(source: Source, context: Mapping[str, t.Any], identity: t.Any = None) -> list[str]:
-    """The tables of ``source`` the session may give the assistant: accessible and not turned off."""
+    """
+    The tables of ``source`` the session may give the assistant: accessible
+    and not turned off. Those the catalog listed before, if it did, so the
+    Ask home draws its chips without listing a slow source again.
+    """
+    from .catalog import (
+        catalog_pool, known_tables, list_tables_quietly, listing_due,
+    )
+    from .nodes import in_background
+
     kwargs = {} if identity is None else {"identity": identity}
     hidden = hidden_tables(source, context)
-    return [table for table in authorized_tables(source, context, **kwargs) if table not in hidden]
+    listed = known_tables(source)
+    if listed is not None and listing_due(source):
+        # List a stale source again for the next draw, so a dropped table does not stay a chip.
+        in_background(lambda: list_tables_quietly(source), lambda: None, pool=catalog_pool())
+    return [table for table in authorized_tables(source, context, listed=listed, **kwargs) if table not in hidden]
 
 
 def count_text(count: int, noun: str) -> str:
@@ -489,21 +502,35 @@ async def heuristic_questions(
 
 
 _OVERVIEW_CSS = """
-:host { min-width: 0; }
-.source { display: flex; align-items: baseline; gap: 8px; flex-wrap: wrap; margin-top: 4px; }
-.source + .tables { margin-bottom: 8px; }
-.name { font-family: "Roboto Mono", ui-monospace, monospace; font-weight: 500; color: var(--mui-palette-text-primary); }
-.muted, .tables td.rows, .tables td.about, .more { color: var(--mui-palette-text-secondary); font-size: 0.8125rem; }
-.tables { border-collapse: collapse; width: 100%; margin: 4px 0 0 0; }
-.tables td { padding: 4px 16px 4px 0; vertical-align: baseline; }
-.tables td.table { font-family: "Roboto Mono", ui-monospace, monospace; font-size: 0.875rem; white-space: nowrap;
-  padding-left: 16px; color: var(--mui-palette-text-primary); }
-.tables td.rows { white-space: nowrap; }
-.tables td.about { width: 100%; }
+:host { min-width: 0; display: block; overflow: hidden; }
+.source { display: flex; align-items: baseline; gap: 4px 8px; flex-wrap: wrap; margin-top: 4px; min-width: 0; }
+.source .muted { min-width: 0; overflow-wrap: anywhere; }
+.name { font-family: "Roboto Mono", ui-monospace, monospace; font-weight: 500; color: var(--mui-palette-text-primary);
+  overflow-wrap: anywhere; }
+.muted, .counts, .about, .more { color: var(--mui-palette-text-secondary); font-size: 0.8125rem; }
+.tables { list-style: none; margin: 4px 0 8px 0; padding: 0 0 0 16px; min-width: 0; }
+.tables li { padding: 4px 0; min-width: 0; }
+.line { display: flex; align-items: baseline; gap: 4px 8px; flex-wrap: wrap; min-width: 0; }
+.table { font-family: "Roboto Mono", ui-monospace, monospace; font-size: 0.875rem; color: var(--mui-palette-text-primary);
+  min-width: 0; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.counts { white-space: nowrap; }
+.line .chip { margin: 0; color: var(--mui-palette-text-secondary); }
+.about { margin-top: 2px; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; line-clamp: 2;
+  overflow: hidden; overflow-wrap: anywhere; }
 .more { padding-left: 16px; }
 .open { display: block; margin-top: 8px; color: var(--mui-palette-primary-main); font-size: 0.875rem; font-weight: 500;
   text-decoration: none; }
 """
+
+
+def _files_text(files: Sequence[str]) -> str:
+    """One file by its name, several as "11 Parquet files" (or "3 files" when their kinds differ)."""
+    if len(files) <= 1:
+        return "".join(files)
+    kinds = {name.rsplit(".", 1)[-1].lower() if "." in name else "" for name in files}
+    kind = kinds.pop() if len(kinds) == 1 else ""
+    label = {"csv": "CSV", "tsv": "TSV", "json": "JSON", "xlsx": "Excel", "xls": "Excel"}.get(kind, kind.capitalize())
+    return f"{len(files)} {label} files" if label else f"{len(files)} files"
 
 
 def _table_line(info: t.Any) -> str:
@@ -527,7 +554,7 @@ def overview_html(
     ``tables`` (``catalog.CatalogTable`` entries) it lists the sources'
     tables, which may query a source, so then call it off the event loop.
     """
-    from panel_flowdash.admin.kit import esc
+    from panel_flowdash.admin.kit import chip, esc
 
     from .access import can_access_source, can_access_table
     from .catalog import catalog_tables, known_info
@@ -548,23 +575,28 @@ def overview_html(
         if summary.problem or not entries or not can_access_source(summary.ref, context, identity=identity):
             continue
         hidden = hidden_tables(entries[0].source, context)
-        what = " · ".join(part for part in (summary.kind, ", ".join(summary.files)) if part)
+        files = _files_text(summary.files)
+        what = " · ".join(part for part in (summary.kind, files) if part)
+        title = f' title="{esc(chr(10).join(summary.files))}"' if len(summary.files) > 1 else ""
         parts.append(
             f'<div class="source"><span class="name">{esc(summary.ref)}</span>'
-            f'<span class="muted">{esc(what)}</span><span class="muted">{esc(summary.origin)}</span></div>'
+            f'<span class="muted"{title}>{esc(what)}</span><span class="muted">{esc(summary.origin)}</span></div>'
         )
         rows = []
         for entry in entries[:OVERVIEW_TABLES]:
             info = known_info(entry.source, entry.table)
             about = info.description if info is not None and info.description else ""
-            if not about and entry.table in hidden:
-                about = "Off for the assistant"
+            line = _table_line(info)
+            status = chip("Off for the assistant", "outlined") if entry.table in hidden else ""
             rows.append(
-                f'<tr><td class="table">{esc(entry.table)}</td><td class="rows">{esc(_table_line(info))}</td>'
-                f'<td class="about">{esc(about)}</td></tr>'
+                f'<li><div class="line"><span class="table" title="{esc(entry.table)}">{esc(entry.table)}</span>'
+                + (f'<span class="counts">{esc(line)}</span>' if line else "")
+                + status + '</div>'
+                + (f'<div class="about" title="{esc(about)}">{esc(about)}</div>' if about else "")
+                + '</li>'
             )
         if rows:
-            parts.append(f'<table class="tables">{"".join(rows)}</table>')
+            parts.append(f'<ul class="tables">{"".join(rows)}</ul>')
         if len(entries) > OVERVIEW_TABLES:
             parts.append(f'<div class="more">+{len(entries) - OVERVIEW_TABLES} more tables</div>')
     if not parts:

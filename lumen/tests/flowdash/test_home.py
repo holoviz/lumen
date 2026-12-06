@@ -1,6 +1,8 @@
 """Lumen's Ask home: the data chips it offers, a chat's scope and the questions it suggests."""
 import inspect
 
+from html import escape
+
 import pytest
 
 pytest.importorskip("duckdb")
@@ -58,6 +60,18 @@ def test_chips_are_the_tables_the_person_may_give_the_assistant_grouped_by_sourc
     ]
     assert [c.id for c in read_chips(chips)] == ["energy::fleet", "energy::codes"]
     assert "shop::sales" in {c["id"] for c in data_chips(context, Identity("alice"))}
+
+
+def test_chips_use_the_tables_the_catalog_listed_without_listing_them_again(context, monkeypatch):
+    from lumen.flowdash.catalog import list_tables
+
+    for source in context[SOURCES_KEY].values():
+        list_tables(source)
+    calls = []
+    get_tables = DuckDBSource.get_tables
+    monkeypatch.setattr(DuckDBSource, "get_tables", lambda self: calls.append(1) or get_tables(self))
+    assert [c["id"] for c in data_chips(context, Identity("alice"))] == ["energy::fleet", "energy::codes", "shop::sales"]
+    assert calls == []
 
 
 def test_a_scope_resolves_chips_against_the_sessions_sources(context):
@@ -281,6 +295,29 @@ def test_your_data_lists_the_sources_and_tables_the_person_may_access(context, m
     monkeypatch.setattr(home, "OVERVIEW_TABLES", 1)
     assert "+2 more tables" in overview_html(context, Identity("bob"))
     assert overview_html({**context, SOURCES_KEY: {}}, Identity("bob")) is None
+
+
+def test_your_data_lays_each_table_out_on_two_lines(context, monkeypatch):
+    energy = context[SOURCES_KEY]["energy"]
+    monkeypatch.setattr(energy, "_get_schema_cache", lambda: {"fleet": {"__len__": 10, "a": {}}})
+    about = " ".join(["Every turbine in the fleet, with <its> capacity"] * 5)
+    energy.descriptions = {"fleet": {"description": about}}
+    html = overview_html(context, Identity("bob"))
+    fleet = html[html.index('title="fleet"'):html.index('title="codes"')]
+    assert '<span class="counts">10 rows · 1 column</span>' in fleet
+    assert f'<div class="about" title="{escape(about)}">' in fleet
+    secret = html[html.index('title="secret"'):]
+    assert '<span class="chip outlined">Off for the assistant</span></div></li>' in secret
+
+
+def test_your_data_summarises_a_source_s_files():
+    from lumen.flowdash.home import _files_text
+
+    assert _files_text([]) == ""
+    assert _files_text(["cells.parquet"]) == "cells.parquet"
+    assert _files_text([f"t{i}.parquet" for i in range(11)]) == "11 Parquet files"
+    assert _files_text(["a.csv", "b.CSV"]) == "2 CSV files"
+    assert _files_text(["a.csv", "b.parquet", "c"]) == "3 files"
 
 
 async def test_your_data_never_holds_up_the_page(context, monkeypatch):

@@ -1294,6 +1294,20 @@ class _PreviewFrame(pd.DataFrame):
         return (self._row_count, len(self.columns))
 
 
+def data_table(data: Any) -> pn.widgets.Tabulator:
+    """
+    A read-only table of ``data`` for a node's tile, which leaves out an
+    unnamed integer index: row numbers pandas made up (and a sort or filter
+    reordered), not a column of the data.
+    """
+    index = getattr(data, "index", None)
+    numbered = (
+        isinstance(index, pd.Index) and index.nlevels == 1 and index.name is None
+        and pd.api.types.is_integer_dtype(index.dtype)
+    )
+    return pn.widgets.Tabulator(data, disabled=True, show_index=not numbered, sizing_mode="stretch_both")
+
+
 def _preview_frame(frame: pd.DataFrame, count: int) -> pd.DataFrame:
     if not isinstance(count, _AtLeast) and count == len(frame):
         return frame
@@ -1347,11 +1361,13 @@ def _fetch_preview(pipeline: Pipeline) -> None:
         _PREVIEW_FAILED[pipeline] = message[0] if message else type(exc).__name__
 
 
-def in_background(work: Callable[[], Any], done: Callable[[], Any]) -> None:
+def in_background(
+    work: Callable[[], Any], done: Callable[[], Any], pool: ThreadPoolExecutor | None = None,
+) -> None:
     """
-    Run ``work`` on a worker thread and then ``done`` on the session's
-    event loop, e.g. to read a table's metadata for a view; both at once
-    outside a served session.
+    Run ``work`` on a worker thread of ``pool`` (by default the previews')
+    and then ``done`` on the session's event loop, e.g. to read a table's
+    metadata for a view; both at once outside a served session.
     """
     if not _in_served_session():
         work()
@@ -1369,7 +1385,7 @@ def in_background(work: Callable[[], Any], done: Callable[[], Any]) -> None:
                 logger.warning("Could not read the data: %s", type(exc).__name__)
             _schedule(done, doc, loop)
 
-    _preview_pool().submit(in_session(work)).add_done_callback(finished)
+    (pool or _preview_pool()).submit(in_session(work)).add_done_callback(finished)
 
 
 def _schedule(callback: Any, doc: Any, loop: asyncio.AbstractEventLoop | None) -> None:
@@ -2005,7 +2021,7 @@ class SQLNode(GlobalFilterTarget, LumenNode):
         if pipeline is None:
             return pn.pane.Markdown("Waiting for a source and a query")
         data = fetch(self._shown(pipeline), row_ceiling(self.editor)) if self._global_filters else pipeline.data
-        return pn.widgets.Tabulator(data, disabled=True, sizing_mode="stretch_both")
+        return data_table(data)
 
     def __flowdash_preview__(self, output: str | None = None) -> Any:
         if self._error is not None or self._object is None:
@@ -2069,7 +2085,7 @@ class PipelineNode(GlobalFilterTarget, LumenNode):
         if pipeline is None:
             return pn.pane.Markdown(self._waiting)
         preview = fetch(self._shown(pipeline), PREVIEW_ROWS)
-        return pn.widgets.Tabulator(preview, disabled=True, sizing_mode="stretch_both")
+        return data_table(preview)
 
     def __panel__(self):
         return pn.param.ParamMethod(self._render, lazy=True, sizing_mode="stretch_both")
@@ -2649,7 +2665,7 @@ class DataNode(GlobalFilterTarget, LumenNode):
         if self._object is None:
             return pn.pane.Markdown("Waiting for a pipeline")
         data = fetch(self._shown(self.pipeline), row_ceiling(self.editor)) if self._global_filters else self._object
-        return pn.widgets.Tabulator(data, disabled=True, sizing_mode="stretch_both")
+        return data_table(data)
 
 
 _FIXED_AUTOSIZE = ("pad", "none")

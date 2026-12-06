@@ -170,6 +170,8 @@ def test_admin_edits_source_table_and_metric_access_rules(page, tmp_path):
 
     expect(drawer.locator(".flowdash-catalog-access-summary")).to_contain_text("Restricted (own + inherited)", timeout=15000)
     expect(drawer.locator(".flowdash-catalog-access-summary")).to_contain_text("Allow group hr; deny user contractor")
+    expect(readings_row).to_contain_text("Access: Allow group hr; deny user contractor (+ inherited)", timeout=15000)
+    expect(page.locator(".flowdash-admin-row-shop--turbines")).not_to_contain_text("Access:")
     assert raw_catalog(project)["shop"]["tables"]["readings"]["access"] == {
         "allow_groups": ["hr"],
         "deny_users": ["contractor"],

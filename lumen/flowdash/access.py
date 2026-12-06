@@ -376,6 +376,23 @@ def describe_permission(permission: Permission | None) -> str:
     return "; ".join(clauses)
 
 
+def describe_access(effective: EffectiveAccess) -> str:
+    """
+    One line naming the rule that restricts a resource, its own or else the
+    first it inherits, or empty when no rule restricts it. Shared by the
+    source cards and the rows of Data > Tables.
+    """
+    if effective.blocked_reason:
+        return f"Blocked: {effective.blocked_reason}"
+    if effective.has_own:
+        return describe_permission(effective.own) + (" (+ inherited)" if effective.has_inherited else "")
+    inherited = [rule for rule in effective.inherited if not rule.permission.is_empty]
+    if not inherited:
+        return ""
+    text = f"Inherited: {describe_permission(inherited[0].permission)}"
+    return text + (f" (+{len(inherited) - 1} more)" if len(inherited) > 1 else "")
+
+
 def access_badge(effective: EffectiveAccess) -> tuple[str, str]:
     """Short status label and chip tone (``outlined``, ``primary``, ``warning`` or ``error``) for ``effective``."""
     if effective.blocked_reason:
@@ -1122,8 +1139,13 @@ def authorized_tables(
     app: t.Any = None,
     identity: t.Any = _UNSET,
     admin: bool | Callable[[], bool] | None = None,
+    listed: Sequence[str] | None = None,
 ) -> list[str]:
-    """The listed tables of ``source`` that the session is permitted to access."""
+    """
+    The listed tables of ``source`` that the session is permitted to
+    access, of ``listed`` when given, e.g. the tables the catalog listed
+    before, instead of listing them again.
+    """
     from .nodes import listed_tables
 
     context, resolved_identity, resolved_admin = _resolve_session(
@@ -1135,9 +1157,8 @@ def authorized_tables(
     if not can_access_source(source, context, identity=resolved_identity, admin=resolved_admin):
         return []
     restricted = restricted_tables(source, context, identity=resolved_identity, admin=resolved_admin)
-    if not restricted:
-        return listed_tables(source)
-    return [table for table in listed_tables(source) if table not in restricted]
+    tables = list(listed) if listed is not None else listed_tables(source)
+    return [table for table in tables if table not in restricted] if restricted else tables
 
 
 def authorized_metrics(
@@ -1269,6 +1290,7 @@ __all__ = [
     "can_access_metric",
     "can_access_source",
     "can_access_table",
+    "describe_access",
     "describe_permission",
     "effective_metric_access",
     "effective_source_access",

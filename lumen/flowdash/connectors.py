@@ -22,8 +22,9 @@ taken as written.
 
 ``LOCATION`` is the connector of a path, URL or connection string, as
 ``lumen serve`` takes them; ``Uploads.read_location`` reads it. Snowflake
-and BigQuery have logins that do not fit a URL. A package adds a
-connector with ``register_connector``.
+and BigQuery have logins that do not fit a URL; PostgreSQL and S3 ask for
+their parts so the password or secret key is a field of its own. A
+package adds a connector with ``register_connector``.
 """
 from __future__ import annotations
 
@@ -89,29 +90,48 @@ class Connector:
     describe: Callable[[dict[str, str]], str]
     hint: str = ""
     requires: tuple[str, ...] = ()
-    """The modules the source needs, e.g. ``snowflake.connector``."""
+    """The modules the source needs, e.g. ``snowflake.connector``; ``psycopg2|psycopg`` is either of them."""
     extra: str = ""
     """The ``lumen`` extra that installs them."""
+    location_fields: tuple[str, ...] = ()
+    """The fields that say where it connects, e.g. the host; a stored secret is only reused while they stay the same."""
+    together: tuple[tuple[str, ...], ...] = ()
+    """Groups of fields given all or none, e.g. an access key ID and its secret."""
 
     def available(self) -> bool:
-        try:
-            return all(find_spec(module) is not None for module in self.requires)
-        except (ImportError, ValueError):
-            return False
+        return all(_importable(*group.split("|")) for group in self.requires)
 
     def missing(self) -> str | None:
         """Why the source can't be built here, or None."""
         if self.available():
             return None
         extra = f" Install it with `pip install 'lumen[{self.extra}]'`." if self.extra else ""
-        return f"Connecting {self.label} needs {', '.join(self.requires)}, which this server does not have.{extra}"
+        needs = ", ".join(" or ".join(group.split("|")) for group in self.requires)
+        return f"Connecting {self.label} needs {needs}, which this server does not have.{extra}"
 
     def active(self, values: Mapping[str, str]) -> list[Field]:
         """The fields that apply to ``values``: those without a ``when`` and those whose ``when`` holds."""
         return [f for f in self.fields if f.when is None or value_of(self, values, f.when[0]) == f.when[1]]
 
     def problems(self, values: Mapping[str, str]) -> list[str]:
-        return [f"{f.label} is required." for f in self.active(values) if f.required and not values.get(f.name)]
+        problems = [f"{f.label} is required." for f in self.active(values) if f.required and not values.get(f.name)]
+        labels = {f.name: f.label for f in self.fields}
+        for group in self.together:
+            given = [name for name in group if values.get(name)]
+            if given and len(given) < len(group):
+                problems.append(f"{' and '.join(labels[name] for name in group)} go together: give both or neither.")
+        return problems
+
+
+def _importable(*modules: str) -> bool:
+    """Whether any of ``modules`` can be imported."""
+    for module in modules:
+        try:
+            if find_spec(module) is not None:
+                return True
+        except (ImportError, ValueError):
+            continue
+    return False
 
 
 def allowed_env_vars(environ: Mapping[str, str] | None = None) -> tuple[str, ...]:
@@ -328,6 +348,7 @@ SNOWFLAKE = register_connector(Connector(
         Field("tables", "Tables", placeholder="All tables of the database; or e.g. ORDERS, CUSTOMERS"),
     ),
     build=_snowflake, describe=_snowflake_location, requires=("snowflake.connector", "cryptography"),
+    location_fields=("account",),
     extra="snowflake",
     hint="A password or private key is stored encrypted, or write it as ${FLOWDASH_CONNECTOR_...} to read it from "
          "the server's environment. Browser sign-in (SSO) is not offered, as the server has no browser to sign in with.",
@@ -379,13 +400,131 @@ BIGQUERY = register_connector(Connector(
         Field("location", "Location", placeholder="e.g. US or europe-west3"),
     ),
     build=_bigquery, describe=_bigquery_location, requires=("google.cloud.bigquery",), extra="bigquery",
+    location_fields=("project_id",),
     hint="The key is stored encrypted, or write it as ${FLOWDASH_CONNECTOR_...} to read it from the server's "
          "environment.",
 ))
 
 
+def _postgres(values: dict[str, str]) -> Source:
+    from sqlalchemy.engine import URL
+
+    from ..sources.sqlalchemy import SQLAlchemySource
+
+    try:
+        port = int(values.get("port") or 5432)
+    except ValueError:
+        raise ConnectorError("The port is not a number.") from None
+    driver = "postgresql+psycopg2" if _importable("psycopg2") else "postgresql+psycopg"
+    query = {"sslmode": values["sslmode"]} if values.get("sslmode") else {}
+    url = URL.create(
+        driver, username=values["user"], password=values.get("password") or None, host=values["host"], port=port,
+        database=values["database"], query=query,
+    )
+    params: dict[str, t.Any] = {"url": url.render_as_string(hide_password=False)}
+    if values.get("schema"):
+        params["schema"] = values["schema"]
+    if tables := _split(values.get("tables", "")):
+        params["tables"] = tables
+    return SQLAlchemySource(**params)
+
+
+def _postgres_location(values: dict[str, str]) -> str:
+    port = f":{values['port']}" if values.get("port") and values.get("port") != "5432" else ""
+    return f"postgresql://{values.get('user', '')}@{values.get('host', '')}{port}/{values.get('database', '')}"
+
+
+POSTGRES = register_connector(Connector(
+    name="postgres", label="PostgreSQL",
+    fields=(
+        Field("host", "Host", required=True, placeholder="e.g. db.example.com"),
+        Field("port", "Port", placeholder="5432"),
+        Field("database", "Database", required=True, placeholder="e.g. analytics"),
+        Field("user", "User", required=True, placeholder="e.g. lumen_reader"),
+        Field("password", "Password", secret=True, placeholder="Empty for a server that trusts this one"),
+        Field("schema", "Schema", placeholder="public"),
+        Field("sslmode", "SSL", options={
+            "Prefer": "prefer", "Require": "require", "Verify the certificate": "verify-full", "Off": "disable",
+        }),
+        Field("tables", "Tables", placeholder="All tables of the schema; or e.g. orders, customers"),
+    ),
+    build=_postgres, describe=_postgres_location, requires=("sqlalchemy", "psycopg2|psycopg"),
+    location_fields=("host", "port", "database"),
+    hint="The password is stored encrypted, or write it as ${FLOWDASH_CONNECTOR_...} to read it from the "
+         "server's environment.",
+))
+
+
+def _sql_text(value: str) -> str:
+    return "'" + value.replace("'", "''") + "'"
+
+
+def _s3_tables(paths: list[str]) -> dict[str, str]:
+    tables: dict[str, str] = {}
+    for path in paths:
+        if not path.startswith("s3://"):
+            raise ConnectorError(f"{path} is not an s3:// path.")
+        name = re.sub(r"\W+", "_", path.rstrip("/").rsplit("/", 1)[-1].split(".", 1)[0].replace("*", "")).strip("_")
+        name = name or "data"
+        while name in tables:
+            name += "_2"
+        lower = path.lower()
+        if lower.endswith((".csv", ".csv.gz", ".tsv")):
+            reader = "read_csv_auto"
+        elif lower.endswith((".parquet", ".parq")):
+            reader = "read_parquet"
+        else:
+            raise ConnectorError(f"{path} is not a Parquet or CSV file; give a path ending in .parquet or .csv.")
+        tables[name] = f"SELECT * FROM {reader}({_sql_text(path)})"
+    return tables
+
+
+def _s3(values: dict[str, str]) -> Source:
+    from ..sources.duckdb import DuckDBSource
+
+    paths = _split(values.get("paths", ""))
+    if not paths:
+        raise ConnectorError("Give at least one s3:// path.")
+    tables = _s3_tables(paths)
+    secret = ["TYPE s3"]
+    if values.get("access_key_id") and values.get("secret_access_key"):
+        secret += [f"KEY_ID {_sql_text(values['access_key_id'])}", f"SECRET {_sql_text(values['secret_access_key'])}"]
+    if values.get("region"):
+        secret.append(f"REGION {_sql_text(values['region'])}")
+    if endpoint := values.get("endpoint", "").strip():
+        host = re.sub(r"^https?://", "", endpoint).rstrip("/")
+        secret += [f"ENDPOINT {_sql_text(host)}", "URL_STYLE 'path'"]
+        if endpoint.startswith("http://"):
+            secret.append("USE_SSL false")
+    initializers = ["INSTALL httpfs;", "LOAD httpfs;", f"CREATE OR REPLACE SECRET ({', '.join(secret)});"]
+    return DuckDBSource(uri=":memory:", initializers=initializers, tables=tables)
+
+
+def _s3_location(values: dict[str, str]) -> str:
+    paths = _split(values.get("paths", ""))
+    return paths[0] + (f" and {len(paths) - 1} more" if len(paths) > 1 else "") if paths else "s3://"
+
+
+S3 = register_connector(Connector(
+    name="s3", label="S3 (Parquet or CSV)",
+    fields=(
+        Field("paths", "Files", required=True, multiline=True,
+              placeholder="s3://bucket/sales/orders.parquet, one per line; a * matches many files"),
+        Field("region", "Region", placeholder="e.g. eu-central-1"),
+        Field("access_key_id", "Access key ID", placeholder="Empty for a public bucket"),
+        Field("secret_access_key", "Secret access key", secret=True),
+        Field("endpoint", "Endpoint", placeholder="For S3-compatible storage, e.g. https://minio.example.com"),
+    ),
+    build=_s3, describe=_s3_location, requires=("duckdb",),
+    location_fields=("endpoint",), together=(("access_key_id", "secret_access_key"),),
+    hint="Each file is a table, read by DuckDB. The secret key is stored encrypted, or write it as "
+         "${FLOWDASH_CONNECTOR_...} to read it from the server's environment.",
+))
+
+
 __all__ = [
-    "BIGQUERY", "DEFAULT_SECRET_ENV_VARS", "LOCATION", "SECRET_ENV_VARS_ENV", "SNOWFLAKE", "Connector",
+    "BIGQUERY", "DEFAULT_SECRET_ENV_VARS", "LOCATION", "POSTGRES", "S3", "SECRET_ENV_VARS_ENV", "SNOWFLAKE",
+    "Connector",
     "ConnectorError", "Field", "allowed_env_vars", "check_references", "connectors", "expand_references",
     "expanded_values", "get_connector", "masked", "register_connector", "resolved_values", "stored_values",
     "value_of",
