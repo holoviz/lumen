@@ -28,7 +28,9 @@ from .filters.base import Filter, ParamFilter, WidgetFilter
 from .sources.base import Source
 from .state import state
 from .transforms.base import Columns, Filter as FilterTransform, Transform
-from .transforms.sql import SQLColumns, SQLTransform
+from .transforms.sql import (
+    SQLColumns, SQLCount, SQLLimit, SQLTransform,
+)
 from .util import (
     DATAFRAME_BACKENDS, VARIABLE_RE, as_narwhals, as_pandas, catch_and_notify,
     collect_lazy, get_dataframe_schema, is_narwhals, is_ref, to_backend,
@@ -174,6 +176,10 @@ class Pipeline(Viewer, Component):
 
     update = param.Event(label='Apply update', doc="""
         Update event trigger (if manual update is set)."""
+    )
+
+    paginated = param.Boolean(default=False, doc="""
+        Whether to paginate data fetching from SQL source using LIMIT and OFFSET."""
     )
 
     _stale = param.Boolean(default=False, precedence=-1, doc="""
@@ -424,6 +430,49 @@ class Pipeline(Viewer, Component):
             # A column the schema does not know, or nothing to save.
             return None
         return SQLColumns(columns=columns)
+
+    def _build_sql_transforms(self) -> list[SQLTransform]:
+        transforms: list[SQLTransform] = []
+        if self.sql_transforms:
+            if not self.source._supports_sql:
+                raise ValidationError(
+                    'Can only use sql transforms source that support them. '
+                    f'Found source typed {self.source.source_type!r} instead.'
+                )
+            transforms.extend(self.sql_transforms)
+        if pushdown := self._pushdown_transform():
+            transforms.append(pushdown)
+        return transforms
+
+    def _fetch_paginated_data(
+        self,
+        limit: int | None = 50,
+        offset: int = 0,
+        query: dict | None = None,
+    ):
+        """
+        Fetch a single page of rows using transient SQL transforms without
+        mutating the underlying source's SQL definition or ``pipeline.data``.
+        """
+        query = dict(self._filter_query() if query is None else query)
+        sql_transforms = self._build_sql_transforms()
+        if limit is not None or offset:
+            sql_transforms.append(SQLLimit(limit=limit, offset=offset or None))
+        if sql_transforms:
+            query['sql_transforms'] = sql_transforms
+        return self.source.get(self.table, **query)
+
+    def _fetch_paginated_count(self, query: dict | None = None) -> int:
+        """
+        Return the total number of rows matching the current SQL query and
+        filters without mutating the underlying source.
+        """
+        query = dict(self._filter_query() if query is None else query)
+        sql_transforms = self._build_sql_transforms()
+        sql_transforms.append(SQLCount())
+        query['sql_transforms'] = sql_transforms
+        count_df = as_pandas(self.source.get(self.table, **query))
+        return int(count_df.iloc[0, 0])
 
     def _compute_data(self):
         query = self._filter_query()

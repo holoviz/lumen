@@ -26,7 +26,7 @@ import pandas as pd
 import panel as pn
 import param  # type: ignore
 
-from bokeh.models import NumeralTickFormatter  # type: ignore
+from bokeh.models import ColumnDataSource, NumeralTickFormatter  # type: ignore
 from holoviews import Overlay, dim  # type: ignore
 from holoviews.core import (  # type: ignore
     Dataset, Dimension, DynamicMap, Element, NdMapping, ViewableTree,
@@ -1570,6 +1570,54 @@ class hvOverlayView(View):
         return self._panel_type(**params)
 
 
+
+class _RemotePageTabulator(pn.widgets.tables.Tabulator):
+    """
+    Tabulator that holds a single page of rows in ``value`` while reporting
+    the full row count (``total_rows``), so the browser shows every page
+    button even though only the current page lives in memory.
+    """
+
+    total_rows = param.Integer(default=None, allow_None=True, doc="""
+        Total number of rows available remotely.""")
+
+    _rename: ClassVar[dict[str, str | None]] = {
+        **pn.widgets.tables.Tabulator._rename, 'total_rows': None
+    }
+
+    @property
+    def _length(self):
+        if self.total_rows is not None:
+            return self.total_rows
+        return super()._length
+
+    # Callable ``page -> DataFrame`` returning the rows of a given page.
+    page_loader: ClassVar[Any] = None
+
+    def _update_cds(self, *events):
+        if self.page_loader is not None and any(e.name == 'page' for e in events) and not self._updating:
+            # Swap in the new page *before* Panel serializes ``value`` for the
+            # browser, whose pending remote-pagination request resolves with
+            # the first update it receives.
+            new_page = self.page_loader(self.page)
+            with param.parameterized.discard_events(self):
+                self.value = new_page
+        super()._update_cds(*events)
+
+    def _get_data(self):
+        if self.total_rows is None or self.pagination != 'remote' or self.value is None:
+            return super()._get_data()
+        # ``value`` already is the current page, so never slice by page offset.
+        df = self.value
+        nrows = self.page_size or self.initial_page_size
+        page_df = df.iloc[:nrows]
+        data = ColumnDataSource.from_df(page_df).items()
+        return df, {
+            k if isinstance(k, str) else str(k): self._process_column(v, k, page_df)
+            for k, v in data
+        }
+
+
 class Table(View):
     """
     `Table` renders data using the powerful Panel `Tabulator` component.
@@ -1586,20 +1634,57 @@ class Table(View):
 
     _panel_type = pn.widgets.tables.Tabulator
 
+    def _is_remote_paginated(self) -> bool:
+        return (
+            self.pipeline is not None
+            and self.pipeline.paginated
+            and self.pipeline.pipeline is None
+            and not self.pipeline.transforms
+            and self.pipeline.source is not None
+            and self.pipeline.source._supports_sql
+        )
+
     def get_panel(self):
-        params = self._normalize_params(self._get_params())
         config = {'columnDefaults': {'maxInitialWidth': 300}}
         if 'configuration' in self.kwargs:
             config.update(self.kwargs['configuration'])
+
+        if self._is_remote_paginated():
+            total_count = self.pipeline._fetch_paginated_count()
+            page_size = self.page_size or 50
+
+            def load_page(page):
+                current_page = page or 1
+                offset = (current_page - 1) * page_size
+                new_chunk = as_pandas(self.pipeline._fetch_paginated_data(
+                    limit=page_size,
+                    offset=offset,
+                ))
+                new_chunk.index = pd.RangeIndex(offset, offset + len(new_chunk))
+                return geometry_to_wkt(new_chunk)
+
+            params = self._normalize_params(self._get_params(value=load_page(1)))
+            params['configuration'] = config
+            params['page_size'] = page_size
+            params['pagination'] = 'remote'
+            params['total_rows'] = total_count
+            tabulator = _RemotePageTabulator(**params)
+            tabulator._update_max_page()
+            tabulator.page_loader = load_page
+            return tabulator
+
+        params = self._normalize_params(self._get_params())
         params['configuration'] = config
         return self._panel_type(**params)
 
-    def _get_params(self):
+    def _get_params(self, value=None):
         kwargs = {k: v for k, v in self.kwargs.items() if k != 'configuration'}
-        params = dict(
+        if value is None:
             # geometry columns hold shapely objects Bokeh cannot serialize, so
             # render them as WKT text in the table (see holoviz/panel#8663)
-            value=geometry_to_wkt(self.get_data()),
+            value = geometry_to_wkt(self.get_data())
+        params = dict(
+            value=value,
             disabled=True,
             page_size=self.page_size,
             sizing_mode='stretch_width',
