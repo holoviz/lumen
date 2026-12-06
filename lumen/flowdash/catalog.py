@@ -460,6 +460,14 @@ def list_tables(source: Source) -> list[str]:
     return list(shared_read(("tables", id(source)), read))
 
 
+def list_tables_quietly(source: Source) -> None:
+    """``list_tables``, keeping what it raises as ``listing_error`` instead, e.g. as background work."""
+    try:
+        list_tables(source)
+    except Exception:
+        pass
+
+
 def remember_tables(source: Source, tables: Collection[str] | None, error: str | None = None) -> None:
     """Keep ``tables`` as what ``source`` lists, or ``error`` as why it could not list them, e.g. after a refresh."""
     with _CACHE_LOCK:

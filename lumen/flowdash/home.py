@@ -82,11 +82,17 @@ def chip_tables(source: Source, context: Mapping[str, t.Any], identity: t.Any = 
     and not turned off. Those the catalog listed before, if it did, so the
     Ask home draws its chips without listing a slow source again.
     """
-    from .catalog import known_tables
+    from .catalog import (
+        catalog_pool, known_tables, list_tables_quietly, listing_due,
+    )
+    from .nodes import in_background
 
     kwargs = {} if identity is None else {"identity": identity}
     hidden = hidden_tables(source, context)
     listed = known_tables(source)
+    if listed is not None and listing_due(source):
+        # List a stale source again for the next draw, so a dropped table does not stay a chip.
+        in_background(lambda: list_tables_quietly(source), lambda: None, pool=catalog_pool())
     return [table for table in authorized_tables(source, context, listed=listed, **kwargs) if table not in hidden]
 
 

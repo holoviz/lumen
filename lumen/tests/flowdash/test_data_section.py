@@ -677,12 +677,50 @@ def test_a_source_that_cannot_list_its_tables_says_why_without_listing_again(slo
     assert not jobs and source.reads == ["tables"]
 
 
-def test_sessions_reading_the_same_table_at_once_read_it_once():
+def test_a_source_the_user_may_not_access_is_not_named_while_it_lists_or_fails(tmp_path, jobs, monkeypatch):
+    from lumen.flowdash.catalog import CATALOG_KEY, ProjectCatalog
+
+    open_source = SlowSource(uri=":memory:", tables=TABLES, name="warehouse")
+    secret = SlowSource(uri=":memory:", tables=TABLES, name="secret")
+    sources = {"warehouse": open_source, "secret": secret}
+    path = tmp_path / PROJECT_FILE
+    path.write_text("catalog:\n  secret:\n    access:\n      deny_users: [bo]\n")
+    project = load_project(path, {SOURCES_KEY: sources})
+    project.context[CATALOG_KEY] = ProjectCatalog(project)
+    project.context[METRICS_KEY] = ProjectMetrics(project)
+
+    def table_text(view):
+        return "".join(
+            str(o.object) for o in view.catalog._table.__panel__().select() if isinstance(getattr(o, "object", None), str)
+        )
+
+    view = page(project, user="bo")
+    assert "warehouse" in table_text(view) and "secret" not in table_text(view)
+    assert not any("secret" in chip.label for chip in view.catalog._chip_row)
+    assert page(project, admin=True, user="ana").catalog._unlisted == ["warehouse", "secret"]
+
+    monkeypatch.setattr(SlowSource, "get_tables", lambda self: 1 / 0)
+    jobs.run()
+    view = page(project, user="bo")
+    assert "Could not list its tables" in table_text(view) and "secret" not in table_text(view)
+    assert "secret" in page(project, admin=True, user="ana").catalog._listing_errors
+
+
+def test_sessions_reading_the_same_table_at_once_read_it_once(monkeypatch):
     import threading
+
+    from concurrent.futures import Future
 
     from lumen.flowdash.catalog import shared_read
 
-    started, release, calls = threading.Event(), threading.Event(), []
+    started, waiting, release, calls = threading.Event(), threading.Event(), threading.Event(), []
+    result = Future.result
+
+    def wait_for_result(future, timeout=None):
+        waiting.set()
+        return result(future, timeout)
+
+    monkeypatch.setattr(Future, "result", wait_for_result)
 
     def read():
         calls.append(1)
@@ -696,6 +734,8 @@ def test_sessions_reading_the_same_table_at_once_read_it_once():
     started.wait(5)
     second = threading.Thread(target=lambda: results.append(shared_read(("info", "t"), read)))
     second.start()
+    # The first read finishes only once the second session waits for it, or the second would read again.
+    assert waiting.wait(5)
     release.set()
     first.join(5)
     second.join(5)

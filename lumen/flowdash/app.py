@@ -270,6 +270,7 @@ def _names(source: Source) -> tuple[str, list[str]]:
     from .catalog import list_tables
 
     # Listed through the catalog, so the first session draws the source's tables without listing them again.
+    # The catalog leaves out LEGACY_TABLE aliases, which only the served files' source has, and it returned above.
     tables = list_tables(source)
     if not _auto_named(source) and (name := _slug(source.name)):
         return name, [f"{name}_{_type_slug(source)}"]

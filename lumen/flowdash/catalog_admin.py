@@ -42,7 +42,7 @@ from .access_editor import (
 from .add_data import AddDataDialog
 from .catalog import (
     NOT_ADMIN_ACCESS, ColumnInfo, TableDetail, TableInfo, catalog_pool,
-    catalog_tables, known_info, list_tables, listing_due, plain_text,
+    catalog_tables, known_info, list_tables_quietly, listing_due, plain_text,
     raw_section, remember_info, safe_error, set_assistant, set_table_access,
     table_detail, table_info, unlisted_refs,
 )
@@ -439,11 +439,14 @@ class CatalogSettings(Viewer):
 
     def rows(self) -> list[dict[str, t.Any]]:
         """What the table shows for each table of each source, in the order the sources are served."""
-        from .access import can_access_table
+        from .access import can_access_source, can_access_table
 
         context = self.project.context or {}
         tables, self._listing_errors = catalog_tables(context, self.section(), known=True)
-        self._unlisted = unlisted_refs(context)
+        self._unlisted = [ref for ref in unlisted_refs(context) if can_access_source(ref, context, app=self._app)]
+        self._listing_errors = {
+            ref: error for ref, error in self._listing_errors.items() if can_access_source(ref, context, app=self._app)
+        }
         rows = []
         for entry in tables:
             if not can_access_table(entry.source, entry.table, context, app=self._app):
@@ -512,12 +515,6 @@ class CatalogSettings(Viewer):
                 continue
             self._listing.add(ref)
 
-            def work(source=source):
-                try:
-                    list_tables(source)
-                except Exception:
-                    pass  # Kept as the source's listing error, which the table shows.
-
             def done(ref=ref):
                 self._listing.discard(ref)
                 self._read_infos()
@@ -525,7 +522,7 @@ class CatalogSettings(Viewer):
                 if self._on_listed is not None:
                     self._on_listed()
 
-            self._schedule(work, done)
+            self._schedule(partial(list_tables_quietly, source), done)
 
     def _read_infos(self, rows: Sequence[dict[str, t.Any]] | None = None):
         """

@@ -21,6 +21,7 @@ from __future__ import annotations
 import logging
 import typing as t
 
+from functools import partial
 from urllib.parse import parse_qs, quote
 
 import panel as pn
@@ -235,20 +236,12 @@ class DataPage(Viewer):
 
     def _list_sources(self) -> None:
         """List the tables of the sources not listed yet in the background, then count them."""
-        from .catalog import catalog_pool, list_tables
+        from .catalog import catalog_pool, list_tables_quietly
         from .nodes import host_sources, in_background
 
         for ref, source in host_sources(self.context).items():
-            if ref not in self._unlisted:
-                continue
-
-            def work(source=source):
-                try:
-                    list_tables(source)
-                except Exception:
-                    pass  # Kept as the source's listing error.
-
-            in_background(work, self._listed, pool=catalog_pool())
+            if ref in self._unlisted:
+                in_background(partial(list_tables_quietly, source), self._listed, pool=catalog_pool())
 
     def _listed(self) -> None:
         """Count the tables again in the nav and the source cards once a source listed them."""
