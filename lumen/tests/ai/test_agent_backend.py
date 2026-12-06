@@ -1,5 +1,3 @@
-import gc
-
 import pytest
 
 pytest.importorskip("duckdb")
@@ -17,6 +15,7 @@ import lumen.ai.answer as answer_module
 from lumen.ai._agent_backend import AgentBackend, AgentState, Conversation
 from lumen.ai.answer import aask, chat, configure
 from lumen.sources.duckdb import DuckDBSource
+from lumen.tests.threads import collect
 from lumen.views.base import VegaLiteView
 
 TABLES = {"orders": "SELECT * FROM (VALUES ('north', 10), ('south', 20), ('north', 5)) AS t(region, amount)"}
@@ -105,8 +104,7 @@ def test_the_session_closes_once_nothing_holds_its_conversation(source, monkeypa
     closed = []
     conversation = Conversation(type("Session", (), {"close": lambda self: closed.append(True)})())
     del conversation
-    gc.collect()
-    assert closed == [True]
+    assert collect(until=lambda: closed == [True])
 
 
 async def test_a_failed_run_is_an_error_answer(source):

@@ -1,6 +1,5 @@
 import asyncio
 import datetime as dt
-import gc
 import time
 
 import numpy as np
@@ -31,6 +30,7 @@ from lumen.flowdash.transforms import (
 from lumen.pipeline import Pipeline
 from lumen.sources.base import InMemorySource
 from lumen.sources.duckdb import DuckDBSource
+from lumen.tests.threads import collect
 
 SPEC = {"mark": "bar", "encoding": {"x": {"field": "category", "type": "nominal"}, "y": {"field": "amount", "type": "quantitative"}}}
 
@@ -502,7 +502,7 @@ def test_refresh_runs_each_data_query_once(executed):
     assert len(data_queries(executed)) == 1
     for name in ("rows", "by_s", "t", "chart"):
         ops.remove_node(name)
-    gc.collect()
+    assert collect()
     executed.clear()
     editor.param.trigger("refresh")
     assert executed == []

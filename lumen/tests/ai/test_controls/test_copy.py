@@ -1,5 +1,4 @@
 """Tests for copy controls."""
-import gc
 import weakref
 
 from unittest.mock import MagicMock, Mock, patch
@@ -18,6 +17,7 @@ except ModuleNotFoundError:
     pytest.skip("lumen.ai could not be imported, skipping tests.", allow_module_level=True)
 
 from lumen.ai.controls.copy import CopyControls
+from lumen.tests.threads import collect
 
 
 class MockView:
@@ -381,9 +381,7 @@ def test_copy_controls_do_not_keep_the_editor_alive():
     assert button in Callback.registry
     editor_ref, button_ref = weakref.ref(view._editor), weakref.ref(button)
     del view, button
-    gc.collect()
-    assert editor_ref() is None
-    assert button_ref() is None
+    assert collect(until=lambda: editor_ref() is None and button_ref() is None)
 
 
 def test_copy_button_click_reads_the_rendered_editor():
@@ -404,10 +402,11 @@ def test_copy_button_click_reads_the_rendered_editor():
 def test_copy_button_that_outlives_its_editor_still_renders():
     view = EditorView()
     row = view.controls._row
-    del view
-    gc.collect()
     button = row.objects[0]
-    assert not Callback.registry.get(button)
+    editor_ref = weakref.ref(view._editor)
+    del view
+    # The editor's finalizer drops the callback, on whichever thread collected it
+    assert collect(until=lambda: editor_ref() is None and not Callback.registry.get(button))
     root = Column(row).get_root(Document())
     button_model = button._models[root.ref['id']][0]
     assert not any(
