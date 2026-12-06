@@ -23,6 +23,7 @@ from lumen.flowdash import (
     CATALOG_KEY, COMPONENTS, METRICS_KEY, SOURCES_KEY, ProjectCatalog,
 )
 from lumen.flowdash.access import bind_identity
+from lumen.flowdash.checks import check_query
 from lumen.flowdash.metrics import ProjectMetrics
 from lumen.flowdash.project import PROJECT_FILE, parse_project
 from lumen.sources.duckdb import DuckDBSource
@@ -211,5 +212,93 @@ def test_graph_metrics_fails_closed_per_metric(monkeypatch):
     monkeypatch.setattr(_graph, "can_access_metric", flaky)
     try:
         assert set(_graph.metrics(session.ops)) == {"headcount", "sales_rev"}
+    finally:
+        session.close()
+
+
+async def test_a_misspelled_table_is_never_matched_to_one_the_agent_may_not_read():
+    finance = Identity("bob", groups=frozenset({"finance"}))
+    session, ctx = _session(finance)
+    try:
+        for sql in ("SELECT * FROM salarie", "SELECT * FROM note"):
+            text = await run_sql(ctx, sql, source="hr")
+            assert "not a table of this source" in text
+            assert "Did you mean" not in text
+            assert "Its tables are: employees." in text
+            with pytest.raises(ModelRetry) as exc:
+                await add_sql(ctx, "hr", "q", sql)
+            assert "Its tables are: employees." in str(exc.value)
+            assert "salaries" not in str(exc.value) and "notes" not in str(exc.value)
+    finally:
+        session.close()
+
+
+async def test_a_misspelled_table_is_matched_to_one_the_agent_may_read():
+    hr_user = Identity("hal", groups=frozenset({"hr"}))
+    session, ctx = _session(hr_user)
+    try:
+        text = await run_sql(ctx, "SELECT * FROM salarie", source="hr")
+        assert "Did you mean 'salaries'?" in text
+        assert "Its tables are: employees, salaries." in text
+    finally:
+        session.close()
+
+
+def test_check_query_lists_tables_turned_off_for_the_assistant_only_outside_the_assistant():
+    finance = Identity("bob", groups=frozenset({"finance"}))
+    session, _ = _session(finance)
+    context = session.editor.context
+    hr = context[SOURCES_KEY]["hr"]
+    try:
+        with pytest.raises(ValueError, match=r"Did you mean 'notes'\? Its tables are: employees, notes\.$"):
+            check_query("SELECT * FROM note", hr, context)
+        with pytest.raises(ValueError, match=r"Its tables are: employees\.$") as exc:
+            check_query("SELECT * FROM note", hr, context, assistant=True)
+        assert "Did you mean" not in str(exc.value)
+    finally:
+        session.close()
+
+
+def test_check_query_says_so_when_the_session_may_read_no_table():
+    sales_user = Identity("sam", groups=frozenset({"sales"}))
+    session, _ = _session(sales_user)
+    context = session.editor.context
+    try:
+        with pytest.raises(ValueError, match=r"Its tables are: none you may read\.$") as exc:
+            check_query("SELECT * FROM employee", context[SOURCES_KEY]["hr"], context)
+        assert "employees" not in str(exc.value)
+    finally:
+        session.close()
+
+
+async def test_set_config_on_a_sql_node_hides_and_refuses_tables_the_agent_may_not_read():
+    from lumen.agent.authoring import CheckedConfig
+
+    finance = Identity("bob", groups=frozenset({"finance"}))
+    session, ctx = _session(finance)
+    called = []
+
+    async def handler(args):
+        called.append(args)
+        return "Set."
+
+    async def set_sql(sql):
+        return await CheckedConfig().wrap_tool_execute(
+            ctx, call=None, tool_def=SimpleNamespace(name="set_config"),
+            args={"name": "q", "config": {"sql": sql}}, handler=handler)
+
+    try:
+        await add_sql(ctx, "hr", "q", "SELECT * FROM employees")
+        for sql in ("SELECT * FROM salarie", "SELECT * FROM note"):
+            with pytest.raises(ModelRetry) as exc:
+                await set_sql(sql)
+            assert "Its tables are: employees." in str(exc.value)
+            assert "salaries" not in str(exc.value) and "notes" not in str(exc.value)
+        with pytest.raises(ModelRetry, match="permission"):
+            await set_sql("SELECT * FROM salaries")
+        with pytest.raises(ModelRetry, match="turned off"):
+            await set_sql("SELECT * FROM notes")
+        assert called == []
+        assert _graph.config_of(session.ops, "q")["sql"].strip().endswith("employees")
     finally:
         session.close()
