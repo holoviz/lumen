@@ -481,6 +481,21 @@ def test_source_card_and_table_drawer_access_editors_admin_vs_viewer(tmp_path):
     assert not viewer_view.catalog.open_access_editor()
 
 
+def test_a_table_with_its_own_rule_says_so_in_the_tables_list(tmp_path):
+    project, _ = _make_project(tmp_path)
+    admin_session = FakeSession(project, user="ana", groups=("admins",), admin=True)
+    catalog = DataPage(admin_session, project, admin=True, navigate=lambda _url: None).catalog
+    catalog.refresh()
+    text = _text(catalog)
+    assert "Access: Allow group hr (+ inherited)" in text
+    assert text.count("Access:") == 1
+
+    viewer_session = FakeSession(project, user="alice", groups=("hr",), admin=False)
+    viewer = DataPage(viewer_session, project, admin=False, navigate=lambda _url: None).catalog
+    viewer.refresh()
+    assert "Access:" not in _text(viewer)
+
+
 @needs_permission_editor
 def test_metric_page_access_editor_admin_vs_viewer(tmp_path):
     project, _ = _make_project(tmp_path)

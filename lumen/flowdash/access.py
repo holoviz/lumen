@@ -376,6 +376,22 @@ def describe_permission(permission: Permission | None) -> str:
     return "; ".join(clauses)
 
 
+def describe_access(effective: EffectiveAccess) -> str:
+    """
+    One line naming the rule that restricts a resource, its own or else the
+    first it inherits, or empty when no rule restricts it.
+    """
+    if effective.blocked_reason:
+        return f"Blocked: {effective.blocked_reason}"
+    if effective.has_own:
+        return describe_permission(effective.own) + (" (+ inherited)" if effective.has_inherited else "")
+    inherited = [rule for rule in effective.inherited if not rule.permission.is_empty]
+    if not inherited:
+        return ""
+    text = f"Inherited: {describe_permission(inherited[0].permission)}"
+    return text + (f" (+{len(inherited) - 1} more)" if len(inherited) > 1 else "")
+
+
 def access_badge(effective: EffectiveAccess) -> tuple[str, str]:
     """Short status label and chip tone (``outlined``, ``primary``, ``warning`` or ``error``) for ``effective``."""
     if effective.blocked_reason:
@@ -1269,6 +1285,7 @@ __all__ = [
     "can_access_metric",
     "can_access_source",
     "can_access_table",
+    "describe_access",
     "describe_permission",
     "effective_metric_access",
     "effective_source_access",

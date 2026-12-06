@@ -1294,6 +1294,16 @@ class _PreviewFrame(pd.DataFrame):
         return (self._row_count, len(self.columns))
 
 
+def data_table(data: Any) -> pn.widgets.Tabulator:
+    """
+    A read-only table of ``data`` for a node's tile, which leaves out an
+    unnamed ``RangeIndex``: row numbers pandas made up, not a column of the data.
+    """
+    index = getattr(data, "index", None)
+    numbered = isinstance(index, pd.RangeIndex) and index.name is None
+    return pn.widgets.Tabulator(data, disabled=True, show_index=not numbered, sizing_mode="stretch_both")
+
+
 def _preview_frame(frame: pd.DataFrame, count: int) -> pd.DataFrame:
     if not isinstance(count, _AtLeast) and count == len(frame):
         return frame
@@ -2005,7 +2015,7 @@ class SQLNode(GlobalFilterTarget, LumenNode):
         if pipeline is None:
             return pn.pane.Markdown("Waiting for a source and a query")
         data = fetch(self._shown(pipeline), row_ceiling(self.editor)) if self._global_filters else pipeline.data
-        return pn.widgets.Tabulator(data, disabled=True, sizing_mode="stretch_both")
+        return data_table(data)
 
     def __flowdash_preview__(self, output: str | None = None) -> Any:
         if self._error is not None or self._object is None:
@@ -2069,7 +2079,7 @@ class PipelineNode(GlobalFilterTarget, LumenNode):
         if pipeline is None:
             return pn.pane.Markdown(self._waiting)
         preview = fetch(self._shown(pipeline), PREVIEW_ROWS)
-        return pn.widgets.Tabulator(preview, disabled=True, sizing_mode="stretch_both")
+        return data_table(preview)
 
     def __panel__(self):
         return pn.param.ParamMethod(self._render, lazy=True, sizing_mode="stretch_both")
@@ -2649,7 +2659,7 @@ class DataNode(GlobalFilterTarget, LumenNode):
         if self._object is None:
             return pn.pane.Markdown("Waiting for a pipeline")
         data = fetch(self._shown(self.pipeline), row_ceiling(self.editor)) if self._global_filters else self._object
-        return pn.widgets.Tabulator(data, disabled=True, sizing_mode="stretch_both")
+        return data_table(data)
 
 
 _FIXED_AUTOSIZE = ("pad", "none")
