@@ -29,9 +29,10 @@ import param
 from panel.viewable import Viewer
 from panel_flowdash.admin.form import current_app
 from panel_flowdash.admin.kit import (
-    Table, caption, cell, chip, esc,
+    caption, cell, chip, esc,
 )
 from panel_flowdash.project import Problem, Project, ProjectError
+from panel_flowdash.ui.data_table import DataTable
 from panel_flowdash.value_text import error_text
 
 from ..sources.base import Source
@@ -62,8 +63,6 @@ LIST_TABLES = 50
 REDRAW_DELAY = 250
 # The column names a row lists.
 NAMES_SHOWN = 6
-# The rows the table draws at most; a search narrows down the others.
-ROWS_SHOWN = 100
 # The sources the filter chips name each, at most.
 SOURCE_CHIPS = 6
 # The dashboards and metrics a drawer's Used by names before saying how many more.
@@ -95,11 +94,6 @@ _OVERLINE_SX = {
     "letterSpacing": "1.2px",
     "lineHeight": 2,
 }
-
-_ROW_CSS = """
-.k .table { cursor: pointer; min-width: 0; }
-.k .off { opacity: 0.6; }
-"""
 
 _DETAILS_CSS = """
 .k dl { display: grid; grid-template-columns: 120px 1fr; gap: 10px 16px; margin: 0; }
@@ -207,67 +201,23 @@ def _columns_html(columns: Sequence[ColumnInfo]) -> str:
     )
 
 
-# Material's dashboard icon, beside a count of dashboards.
-DASHBOARD_SVG = (
-    '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 13h8V3H3zm0 8h8v-6H3zm10 0h8V11h-8zm0-18v6h8V3z"/></svg>'
-)
-
-# Each kind of user has its own slot, so a kind lines up down the table and a missing one leaves a gap.
-_USED_CSS = """
-.k .used-by { display: grid; grid-template-columns: repeat(2, 36px); column-gap: 12px; align-items: center;
-  color: var(--mui-palette-text-secondary); font-size: 0.8125rem; line-height: 20px; }
-.k .used { display: flex; align-items: center; justify-content: space-between; white-space: nowrap; }
-.k .used .icon { display: flex; align-items: center; justify-content: center; flex: none; width: 14px; height: 14px; }
-.k .used svg { display: block; width: 14px; height: 14px; fill: currentColor; }
-.k .used b { font-weight: 400; font-family: "Roboto", sans-serif; font-size: 0.875rem; line-height: 1; }
-.k .used .n { min-width: 2ch; text-align: right; font-variant-numeric: tabular-nums; }
-"""
-
-
-def _used_slot(kind: str, names: Sequence[str], icon: str) -> str:
-    if not names:
-        return '<span class="used empty"></span>'
-    return (
-        f'<span class="used" title="{kind}: {esc(", ".join(names))}">'
-        f'<span class="icon">{icon}</span><span class="n">{len(names)}</span></span>'
-    )
-
-
-def used_html(dashboards: Sequence[t.Any], metrics: Sequence[str]) -> str:
-    """How many dashboards and metrics use a table, each kind in its own slot, with their names as tooltips."""
-    if not dashboards and not metrics:
-        return '<span class="muted">-</span>'
-    return (
-        '<div class="used-by">'
-        + _used_slot("Dashboards", [d.title for d in dashboards], DASHBOARD_SVG)
-        + _used_slot("Metrics", list(metrics), "<b>Σ</b>")
-        + "</div>"
-    )
+def used_icons(kind: str, names: Sequence[str]) -> list[dict[str, t.Any]]:
+    """
+    How many dashboards or metrics (``kind``) use a table, by ``names``, as
+    a DataTable ``icons`` cell with the names as its tooltip, dimmed when
+    nothing uses it. Each kind has its own column, so it lines up down the
+    table.
+    """
+    icon = {"Dashboards": "dashboard", "Metrics": "functions"}[kind]
+    title = f"{kind}: {', '.join(names)}" if names else f"No {kind.lower()}"
+    return [{"icon": icon, "label": str(len(names)), "off": not names, "title": title}]
 
 
 # Below this width the table drops its Source and Columns columns.
 _NARROW = 760
 
-_NARROW_CSS = f"""
-@media (max-width: {_NARROW}px) {{
-  :host > div:nth-of-type(3), :host > div:nth-of-type(5) {{ display: none !important; }}
-}}
-"""
-
-
-class _CatalogTable(Table):
-    """The kit's table, dropping the source and columns columns at phone width."""
-
-    def __init__(self, *args, **kwargs):
-        super().__init__(*args, **kwargs)
-        header = self._layout.objects[1].objects[0]
-        header.stylesheets = [*header.stylesheets, _NARROW_CSS]
-
-    def set_rows(self, rows):
-        super().set_rows(rows)
-        if rows:
-            for row in self._rows:
-                row.stylesheets = [*row.stylesheets, _NARROW_CSS]
+# The DataTable rows a page shows; search, sort and paging run in the browser.
+PAGE_SIZE = 50
 
 
 class CatalogSettings(Viewer):
@@ -320,10 +270,6 @@ class CatalogSettings(Viewer):
         self._alert = pmui.Alert(
             object="", severity="error", visible=False, sizing_mode="stretch_width", margin=0
         )
-        self._search = pmui.TextInput(
-            placeholder="Search tables and columns", size="small", width=280, margin=0,
-        )
-        self._search.param.watch(lambda event: setattr(self, "query", event.new or ""), "value_input")
         self._chips: dict[str, pmui.Chip] = {}
         self._chip_row = pn.Row(margin=0, styles={"gap": "8px", "flex-wrap": "wrap", "align-items": "center"})
         self.uploads = (project.context or {}).get(UPLOADS_KEY)
@@ -336,7 +282,6 @@ class CatalogSettings(Viewer):
         )
         self._upload.on_click(lambda _event: self.add_data())
         toolbar = pn.Row(
-            self._search,
             self._chip_row,
             pn.layout.HSpacer(),
             self._upload,
@@ -347,16 +292,17 @@ class CatalogSettings(Viewer):
                 "border-bottom": "1px solid var(--mui-palette-divider)",
             },
         )
-        self._table = _CatalogTable(
-            [
-                ("Assistant", "88px"),
-                ("Table", "2fr"),
-                ("Source", "1fr"),
-                ("Rows", "0.7fr"),
-                ("Columns", "2.2fr"),
-                ("Used by", "96px"),
-                ("", "44px"),
-            ],
+        # The table's rows by their ids, as (source ref, table); the rows of a source's listing have none.
+        self._row_tables: dict[str, tuple[str, str]] = {}
+        self._table = DataTable(
+            columns=self._columns_spec(),
+            row_key="id",
+            label_key="name",
+            searchable=True,
+            search_placeholder="Search tables and columns",
+            clickable=True,
+            page_size=PAGE_SIZE,
+            row_class="flowdash-admin-row",
             toolbar=toolbar,
             footer=caption(
                 "Off keeps the assistant from listing, describing or querying a table. Dashboards, the "
@@ -366,12 +312,15 @@ class CatalogSettings(Viewer):
             empty="No tables match.",
             css_classes=["flowdash-admin-catalog"],
         )
+        self._table.on_click(self._on_row_click)
+        self._table.on_edit(self._on_row_edit)
+        self._table.on_action(self._on_row_action)
+        # Search runs in the browser; ``query`` follows it, and setting ``query`` searches the table.
+        self._table.param.watch(lambda event: setattr(self, "query", event.new or ""), "search")
         self._build_drawer()
-        self._more = caption("", visible=False, margin=(8, 0, 0, 0))
         self._layout = pn.Column(
             self._alert,
             self._table,
-            self._more,
             self._drawer,
             self._confirm_dialog,
             *([self._upload_dialog] if self._upload_dialog is not None else []),
@@ -461,17 +410,20 @@ class CatalogSettings(Viewer):
             })
         return rows
 
-    def _passes(self, row: dict[str, t.Any]) -> bool:
+    def _filter_passes(self, row: dict[str, t.Any]) -> bool:
         if self.filter == "off" and row["assistant"]:
             return False
-        if self.filter.startswith("source:") and row["ref"] != self.filter[7:]:
+        return not (self.filter.startswith("source:") and row["ref"] != self.filter[7:])
+
+    def _passes(self, row: dict[str, t.Any]) -> bool:
+        if not self._filter_passes(row):
             return False
         info = row["info"]
         haystack = " ".join([row["ref"], row["table"], info.description, *(info.columns or [])]).lower()
         return all(word in haystack for word in self.query.lower().split())
 
     def visible_rows(self) -> list[dict[str, t.Any]]:
-        """The rows passing the search and the filter chip."""
+        """The rows passing the search and the filter chip, as the browser shows them."""
         return [row for row in self.rows() if self._passes(row)]
 
     def _show_problems(self, problems: Sequence[Problem]):
@@ -650,7 +602,29 @@ class CatalogSettings(Viewer):
             self._chips[key] = widget
         return self._chips[key]
 
-    @param.depends("filter", "query", watch=True)
+    def _columns_spec(self) -> list[dict[str, t.Any]]:
+        assistant = (
+            {"key": "assistant", "label": "Assistant", "kind": "switch", "width": "88px"} if self.editable
+            else {"key": "assistant", "label": "Assistant", "kind": "chip", "width": "88px"}
+        )
+        return [
+            assistant,
+            {"key": "name", "label": "Table", "width": "2fr"},
+            {"key": "source", "label": "Source", "width": "1fr", "hide_below": _NARROW},
+            {"key": "rows", "label": "Rows", "kind": "number", "width": "0.7fr"},
+            {"key": "columns", "label": "Columns", "width": "2.2fr", "hide_below": _NARROW},
+            {"key": "dashboards", "label": "Used by", "kind": "icons", "width": "40px", "sortable": False,
+             "searchable": False},
+            {"key": "metrics", "label": "", "kind": "icons", "width": "40px", "sortable": False,
+             "searchable": False},
+            {"key": "menu", "label": "", "kind": "actions", "width": "44px"},
+        ]
+
+    @param.depends("query", watch=True)
+    def _search_table(self):
+        self._table.search = self.query
+
+    @param.depends("filter", watch=True)
     def refresh(self):
         """Draw the chips and the table from the sources and the project file."""
         self._alert.visible = False
@@ -669,107 +643,101 @@ class CatalogSettings(Viewer):
         if self.filter not in labels:
             self.filter = "all"
             return
-        with pn.io.hold():
-            chips = []
-            for key, label in labels.items():
-                active = key == self.filter
-                if key == "off" and not counts[key] and not active:
-                    continue
-                widget = self._chip(key)
-                widget.param.update(
-                    label=f"{label} {counts.get(key, 0)}",
-                    icon="check" if active else None,
-                    variant="filled" if active else "outlined",
-                    color="primary" if active else "default",
-                )
-                chips.append(widget)
-            self._chip_row[:] = chips
-            shown = [row for row in rows if self._passes(row)]
-            table_rows = [(_key(row["ref"], row["table"]), self._cells(row)) for row in shown[:ROWS_SHOWN]]
-            table_rows += [
-                (f"{ref}--error", [
-                    cell(""),
-                    cell(f'<span class="main">Could not list its tables</span><span class="mono error-text">{esc(message)}</span>'),
-                    cell(f'<span class="main">{esc(ref)}</span>'), cell(""), cell(""), cell(""), cell(""),
-                ])
-                for ref, message in self._listing_errors.items()
-                if self.filter in ("all", f"source:{ref}")
-            ]
-            table_rows += [
-                (f"{ref}--listing", [
-                    cell(""),
-                    cell('<span class="main muted">Listing its tables…</span>'),
-                    cell(f'<span class="main">{esc(ref)}</span>'), cell(""), cell(""), cell(""), cell(""),
-                ])
-                for ref in self._unlisted
-                if self.filter in ("all", f"source:{ref}")
-            ]
-            self._table.set_rows(table_rows)
-            more = len(shown) - ROWS_SHOWN
-            self._more.param.update(
-                object=f"Showing {ROWS_SHOWN} of {len(shown)} tables; search to find the others.", visible=more > 0,
+        chips = []
+        for key, label in labels.items():
+            active = key == self.filter
+            if key == "off" and not counts[key] and not active:
+                continue
+            widget = self._chip(key)
+            widget.param.update(
+                label=f"{label} {counts.get(key, 0)}",
+                icon="check" if active else None,
+                variant="filled" if active else "outlined",
+                color="primary" if active else "default",
             )
+            chips.append(widget)
+        # The chips filter here and the search in the browser, so the table holds every row of the chip.
+        shown = [row for row in rows if self._filter_passes(row)]
+        self._row_tables = {_key(row["ref"], row["table"]): (row["ref"], row["table"]) for row in shown}
+        table_rows = [self._cells(row) for row in shown]
+        table_rows += [
+            {"id": f"{ref}--error", "name": {"text": "Could not list its tables", "secondary": message,
+                                             "mono_secondary": True, "tone": "error"},
+             "source": {"text": ref}}
+            for ref, message in self._listing_errors.items()
+            if self.filter in ("all", f"source:{ref}")
+        ]
+        table_rows += [
+            {"id": f"{ref}--listing", "name": {"text": "Listing its tables…", "muted": True}, "source": {"text": ref}}
+            for ref in self._unlisted
+            if self.filter in ("all", f"source:{ref}")
+        ]
+        with pn.io.hold():
+            self._chip_row[:] = chips
+            self._table.rows = table_rows
 
-    def _cells(self, row: dict[str, t.Any]) -> list:
+    def _cells(self, row: dict[str, t.Any]) -> dict[str, t.Any]:
+        """The DataTable row of a table."""
+        from .data import data_roots, display_path
         from .nodes import served_file
 
         ref, table, info, source = row["ref"], row["table"], row["info"], row["source"]
-        if self.editable:
-            switch = pmui.Switch(value=row["assistant"], margin=0, css_classes=["flowdash-catalog-assistant"])
-            switch.param.watch(lambda event, ref=ref, table=table: self.set_assistant(ref, table, event.new), "value")
-        else:
-            switch = cell(
-                chip("On", "success") if row["assistant"] else chip("Off", "warning"),
-                css_classes=["flowdash-catalog-assistant-status"],
-            )
         upload = row["upload"]
+        name: dict[str, t.Any] = {"text": table, "muted": not row["assistant"]}
         if info.description:
-            second = f'<span class="main muted small">{esc(info.description)}</span>'
+            name["secondary"] = info.description
         elif upload is not None:
-            second = f'<span class="main muted small">{esc(uploaded_text(upload))}</span>'
-        else:
-            second = self._file_html(served_file(source, table), "mono")
-        title = cell(
-            f'<div class="table{"" if row["assistant"] else " off"}"><span class="main">{esc(table)}</span>{second}</div>',
-            stylesheets=[_ROW_CSS],
-        )
-        open_drawer = pmui.Clickable(object=title, sizing_mode="stretch_width", margin=0)
-        open_drawer.on_click(lambda *_args, ref=ref, table=table: self.open_table(ref, table))
+            name["secondary"] = uploaded_text(upload)
+        elif path := served_file(source, table):
+            shown = display_path(path, data_roots(self.project))
+            name.update(secondary=shown, mono_secondary=True)
+            if self.editable and shown != path:
+                name["title"] = path
+        reading = {"text": "Reading…", "muted": True}
         if info.error:
-            rows_text = f'<span class="main muted" title="{esc(info.error)}">Unknown</span>'
-            columns_text = f'<span class="main error-text small">{esc(info.error)}</span>'
+            rows: t.Any = {"text": "Unknown", "muted": True, "title": info.error}
+            columns: t.Any = {"text": info.error, "tone": "error"}
         elif info.loading:
-            rows_text = columns_text = '<span class="main muted">Reading…</span>'
+            rows, columns = reading, reading
         else:
-            rows_text = f'<span class="main">{info.rows:,}</span>' if info.rows is not None else '<span class="muted">-</span>'
+            rows = info.rows
             if info.columns is None:
-                columns_text = '<span class="muted">-</span>'
+                columns = None
             else:
                 n = len(info.columns)
-                columns_text = (
-                    f'<span class="main">{n} column{"" if n == 1 else "s"}</span>'
-                    f'<span class="mono">{esc(_column_names(info.columns))}</span>'
-                )
-        dashboards, metrics = self.usage()
-        used = used_html(dashboards.get((ref, table), []), metrics.get((ref, table), []))
-        if actions := self.table_actions(row):
-            menu = pmui.MenuButton(
-                items=actions, description=f"More actions for {table}", css_classes=["flowdash-catalog-row-menu"],
-                **_MENU,
-            )
-            menu.on_click(lambda item, ref=ref, table=table: self.run(item.get("action"), ref, table))
+                columns = {"text": f"{n} column{'' if n == 1 else 's'}", "secondary": _column_names(info.columns),
+                           "mono_secondary": True, "sort": n}
+        if self.editable:
+            assistant: t.Any = {"value": row["assistant"], "label": f"Assistant reads {table}"}
         else:
-            menu = cell("")
-        return [
-            switch,
-            open_drawer,
-            cell(f'<span class="main">{esc(ref)}</span><span class="mono">'
-                 f'{"Upload, " if upload is not None else ""}{esc(_type_name(source))}</span>'),
-            cell(f'<div style="text-align: right">{rows_text}</div>'),
-            cell(columns_text),
-            cell(used, stylesheets=[_USED_CSS]),
-            menu,
-        ]
+            assistant = {"label": "On", "tone": "success"} if row["assistant"] else {"label": "Off", "tone": "warning"}
+        dashboards, metrics = self.usage()
+        return {
+            "id": _key(ref, table),
+            "assistant": assistant,
+            "name": name,
+            "source": {"text": ref, "secondary": f"{'Upload, ' if upload is not None else ''}{_type_name(source)}",
+                       "mono_secondary": True},
+            "rows": rows,
+            "columns": columns,
+            "dashboards": used_icons("Dashboards", [d.title for d in dashboards.get((ref, table), [])]),
+            "metrics": used_icons("Metrics", metrics.get((ref, table), [])),
+            "menu": self.table_actions(row),
+            "_search": " ".join([info.description, *(info.columns or [])]),
+        }
+
+    def _on_row_click(self, row_id: str) -> None:
+        if (key := self._row_tables.get(row_id)) is not None:
+            self.open_table(*key)
+
+    def _on_row_edit(self, row_id: str, column: str, value: t.Any) -> None:
+        key = self._row_tables.get(row_id)
+        if column != "assistant" or key is None or not self.set_assistant(*key, bool(value)):
+            self._table.reset_edits()
+
+    def _on_row_action(self, row_id: str, action: str) -> None:
+        if (key := self._row_tables.get(row_id)) is not None:
+            self.run(action, *key)
 
     def _file_html(self, path: str | None, css: str) -> str:
         """

@@ -250,8 +250,9 @@ def test_the_section_escapes_what_the_file_says(project):
     assert save_metric(project, "fleet", hostile, app=Admin(), original="fleet") == []
     with using_app(Admin(store=MemoryAssetStore())):
         view = MetricsSettings(project)
-    html = "".join(str(getattr(c, "object", "")) for c in view._table._rows[0].select())
-    assert "&lt;img src=x onerror=alert(1)&gt;" in html and "<img" not in html
+    # The table's cells are text, which the browser never reads as HTML.
+    assert view._table.rows[0]["name"]["secondary"] == "<img src=x onerror=alert(1)>"
+    assert all(c.get("kind", "text") != "html" for c in view._table.columns)
 
 
 def test_the_section_refuses_to_save_for_someone_no_longer_admin(project):
@@ -537,16 +538,27 @@ def test_the_table_flags_a_metric_a_hand_edit_broke(project, tmp_path):
         + "  capacity:\n    source: turbines\n    sql: SELECT SUM(p_cap) AS capacity_mw FROM turbines\n"
     )
     view, _ = _settings(project)
-    rows = {
-        name: "".join(str(c.object) for c in row.select() if isinstance(getattr(c, "object", None), str))
-        for name, row in zip(raw_section(project), view._table._rows, strict=True)
-    }
-    assert "Column missing" in rows["fleet"] and "Unknown column &#x27;nope&#x27;" in rows["fleet"]
-    assert "Valid" in rows["capacity"]
+    rows = {row["id"]: row for row in view._table.rows}
+    assert list(rows) == list(raw_section(project))
+    check = rows["fleet"]["check"]
+    assert check["label"] == "Column missing" and check["tone"] == "error" and "Unknown column 'nope'" in check["title"]
+    assert rows["capacity"]["check"] == {"label": "Valid", "tone": "success"}
     assert not view._alert.visible
     # The banner says which metric cannot run, and the filter finds it.
     assert view._banner.visible and "fleet can" in view._banner[0][0].object
     view.filter = "problems"
-    assert len(view._table._rows) == 1
-    clickables = [c for c in view._table._rows[0].select() if "flowdash-admin-metric-invalid" in getattr(c, "css_classes", [])]
-    assert clickables
+    assert [row["id"] for row in view._table.rows] == ["fleet"]
+
+
+def test_clicking_a_metrics_row_opens_it_and_its_menu_acts_on_it(project, monkeypatch):
+    view, _ = _settings(project)
+    view._table._handle_msg({"type": "click", "row": "fleet"})
+    assert view._drawer.open and view.selected == "fleet"
+    view.close_metric()
+    asked = []
+    monkeypatch.setattr(view, "ask_delete", asked.append)
+    view._table._handle_msg({"type": "action", "row": "fleet", "action": "delete"})
+    assert asked == ["fleet"]
+    # The search runs in the browser and the query follows it.
+    view._table.search = "fleet"
+    assert view.query == "fleet" and len(view._table.rows) == len(raw_section(project))

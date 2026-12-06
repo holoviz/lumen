@@ -80,7 +80,7 @@ def _yaml(page):
 
 
 def _menu(page, name):
-    return page.locator(f".flowdash-admin-row-{name} .flowdash-admin-metric-menu button")
+    return page.locator(f".flowdash-admin-row-{name} .fd-table-menu")
 
 
 def _edit(page, name):
@@ -147,7 +147,10 @@ def test_an_edit_the_engine_refuses_is_shown_at_its_field_and_not_saved(page, tm
 def test_deleting_a_metric_dashboards_use_lists_them_first(page, tmp_path, monkeypatch):
     _serve(page, tmp_path, monkeypatch, dashboards=[("Fleet overview", "fleet"), ("Other", "other")])
     row = page.locator(".flowdash-admin-row-fleet")
-    expect(row.locator(".used[title='Dashboards: Fleet overview']")).to_have_text("1")
+    used = row.locator(".fd-cell-used .fd-table-icon")
+    expect(used).to_have_text("dashboard1")
+    used.hover()
+    expect(page.get_by_role("tooltip")).to_have_text("Dashboards: Fleet overview")
     _menu(page, "fleet").click()
     page.get_by_role("menuitem", name="Delete").click()
     dialog = page.get_by_role("dialog")

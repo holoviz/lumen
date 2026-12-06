@@ -65,7 +65,7 @@ def test_an_admin_turns_uploads_on_and_a_file_becomes_a_table(page, tmp_path, mo
     page.goto(f"{base}/asset/{dashboard.asset_id}?edit=true")
     expect(page.get_by_text("regional_sales (source)")).to_be_visible(timeout=20000)
 
-    page.goto(f"{base}/admin/catalog")
+    page.goto(f"{base}/data")
     row = page.locator(".flowdash-admin-row-regional-sales--regional-sales")
     expect(row).to_contain_text(f"Uploaded by {getpass.getuser()}", timeout=20000)
     expect(row).to_contain_text("2 columns")
