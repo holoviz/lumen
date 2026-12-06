@@ -35,7 +35,7 @@ from ..context import ContextModel, TContext
 from ..data_quality import lint_data
 from ..editors import LumenEditor, SQLEditor
 from ..llm import Message, SubmitTool
-from ..models import RetrySpec
+from ..models import EscapeBaseModel, RetrySpec
 from ..schemas import Metaset, resolve_table_slug
 from ..sharing import shares_values, sharing
 from ..sql_review import TableFacts, geographic_crs, review_sql
@@ -65,9 +65,10 @@ PROMPT_OTHER_TABLES = 25
 MAIN_TOOL_ROUNDS = 6
 REVISE_TOOL_ROUNDS = 3
 SUBMIT_SQL_DESCRIPTION = (
-    "Submit the final SQL query as your answer. The system executes it: if it fails, the "
-    "error comes back as this tool's result so you can fix the query and submit again; if it "
-    "succeeds, you are done. Call this instead of replying with text."
+    "Submit the final SQL query as your answer, or set insufficient_context=True if a "
+    "requested table or column does not exist in the available data. The system executes it: "
+    "if it fails, the error comes back as this tool's result so you can fix the query and "
+    "submit again; if it succeeds, you are done. Call this instead of replying with text."
 )
 
 EMPTY_RESULT_HINT = (
@@ -132,25 +133,57 @@ def make_table_model(sources: list[tuple[str, str]]):
     return TableLiteral
 
 
-class SQLQuery(BaseModel):
+class SQLQuery(EscapeBaseModel):
     """A single SQL query with its associated metadata."""
 
-    query: str = Field(description="""
+    insufficient_context: bool = Field(
+        default=False,
+        description=(
+            "True if the available tables and columns do not contain the requested "
+            "data or columns (and no reasonable equivalent exists), else False. "
+            "If True, leave query, table_slug, and tables empty."
+        ),
+    )
+
+    insufficient_context_reason: str = Field(
+        default="",
+        description=(
+            "If insufficient_context is True, explain which requested table, column, "
+            "or concept is missing and name the closest available columns or tables; "
+            "else use ''."
+        ),
+        examples=[
+            "Requested column 'discount' does not exist in 'orders'; available columns are order_id, total_amount, order_date.",
+            "",
+        ],
+    )
+
+    query: str = Field(
+        default="",
+        description="""
         One, correct, valid SQL query that answers the user's question;
-        should only be one query and do NOT add extraneous comments; no multiple semicolons.""")
+        should only be one query and do NOT add extraneous comments; no multiple semicolons.
+        Leave empty when insufficient_context is True.""",
+    )
 
     table_slug: str = Field(
+        default="",
         description="""
         A short, unique, descriptive snake_case slug (3-5 words max) describing
         WHAT the resulting data contains. Do NOT include the source table name
-        in the slug — provenance is tracked separately.
+        in the slug - provenance is tracked separately.
         Follow the naming style of existing derived tables (shown in the data
         summary with `derived_from`/`step` annotations).
         Examples: avg_sst_by_season, top_5_athletes_2020, revenue_by_region.
         Ensure the slug does not duplicate any existing table names or slugs.
-        """
+        Leave empty when insufficient_context is True.
+        """,
     )
 
+    def model_post_init(self, __context):
+        if self.insufficient_context and not self.insufficient_context_reason.strip():
+            raise MissingContextError("The requested table or column is not available in the provided data.")
+        super().model_post_init(__context)
 
 def make_sql_model(sources: list[tuple[str, str]]):
     """
@@ -179,7 +212,7 @@ def make_sql_model(sources: list[tuple[str, str]]):
             "SQLQueryWithTables",
             tables=(
                 list[Table],
-                FieldInfo(description="The table name(s) referenced in the SQL query.")
+                FieldInfo(default_factory=list, description="The table name(s) referenced in the SQL query. Leave empty when insufficient_context is True.")
             ),
             __base__=SQLQuery,
             __validators__={"resolve_tables": field_validator("tables", mode="before")(resolve_tables)},
@@ -190,7 +223,7 @@ def make_sql_model(sources: list[tuple[str, str]]):
         "SQLQueryWithSources",
         tables=(
             list[SourceTable],
-            FieldInfo(description="The source and table identifier(s) referenced in the SQL query.")
+            FieldInfo(default_factory=list, description="The source and table identifier(s) referenced in the SQL query. Leave empty when insufficient_context is True.")
         ),
         __base__=SQLQuery
     )
