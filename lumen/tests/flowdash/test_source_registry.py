@@ -254,3 +254,14 @@ def test_a_lumen_session_gets_a_registry(uploads, tmp_path):
     registry = attach_source_registry(app, uploads)
     assert app.source_registry is registry and registry.uploads is uploads
     assert attach_source_registry(app, None) is None
+
+
+def test_a_served_lumen_app_offers_its_sources_in_admin(tmp_path, monkeypatch, csv_file):
+    from lumen.flowdash.app import build_routes
+
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / PROJECT_FILE).write_text("uploads:\n  enabled: true\n")
+    routes = build_routes([str(csv_file)], db_path=tmp_path / "dash.db", project=tmp_path / PROJECT_FILE)
+    app = routes["/"]()
+    assert isinstance(app.source_registry, SourceRegistry)
+    assert app.source_registry.uploads is app._editor.context[UPLOADS_KEY]
