@@ -23,6 +23,7 @@ import copy
 import io
 import logging
 import math
+import re
 import typing as t
 
 from collections.abc import Mapping, Sequence
@@ -36,19 +37,20 @@ from panel.util import edit_readonly
 from panel.viewable import Viewer
 from panel_flowdash.admin.form import current_app
 from panel_flowdash.admin.kit import (
-    Table, caption, cell, chip, esc, heading,
+    caption, cell, esc, heading,
 )
 from panel_flowdash.admin.wizard import WizardStep
 from panel_flowdash.project import (
     Problem, Project, ProjectError, _parse,
 )
+from panel_flowdash.ui.data_table import DataTable
 from panel_flowdash.value_text import error_text
 from ruamel.yaml import YAML
 from ruamel.yaml.error import YAMLError
 from ruamel.yaml.nodes import MappingNode, SequenceNode
 
 from .access import is_admin
-from .catalog_admin import _USED_CSS, used_html
+from .catalog_admin import used_icons
 from .data import (
     CHECKS, DashboardRef, MetricStatus, metric_statuses, metric_usage,
     visible_dashboards,
@@ -74,19 +76,7 @@ TOO_DEEP = f"The YAML nests deeper than {YAML_DEPTH} levels; a metric needs a fe
 # The keys of a metric the form edits; the YAML field holds the others.
 FORM_KEYS = ("description", "source", "table")
 
-_MENU_SX = {
-    "minWidth": 0,
-    "padding": "6px",
-    "borderRadius": "50%",
-    "color": "text.secondary",
-    "& .MuiButton-startIcon": {"margin": 0},
-    "& .MuiButton-endIcon": {"display": "none"},
-}
-
-_ROW_CSS = """
-.k .metric { cursor: pointer; min-width: 0; }
-.k .mono-name { font-family: "Roboto Mono", ui-monospace, monospace; font-size: 0.875rem; }
-.k .fields { display: flex; flex-wrap: wrap; gap: 2px 0; }
+_DIALOG_CSS = """
 .k a { color: var(--mui-palette-primary-text, var(--mui-palette-primary-main)); text-decoration: none; }
 """
 
@@ -548,27 +538,8 @@ class MetricEditor(Viewer):
 # Below this width the table shows only a metric, what it reads, its check, where it is used and its menu.
 _NARROW = 760
 
-_NARROW_CSS = f"""
-@media (max-width: {_NARROW}px) {{
-  :host > div:nth-of-type(3), :host > div:nth-of-type(4), :host > div:nth-of-type(5) {{ display: none !important; }}
-}}
-"""
-
-
-class _MetricsTable(Table):
-    """The kit's table, dropping the measures, dimensions and parameters columns at phone width."""
-
-    def __init__(self, *args, **kwargs):
-        super().__init__(*args, **kwargs)
-        header = self._layout.objects[1]
-        header.stylesheets = [*header.stylesheets, _NARROW_CSS]
-
-    def set_rows(self, rows):
-        super().set_rows(rows)
-        if rows:
-            for row in self._rows:
-                row.stylesheets = [*row.stylesheets, _NARROW_CSS]
-
+# The DataTable rows a page shows; search, sort and paging run in the browser.
+PAGE_SIZE = 50
 
 # How long after the drawer or dialog closes focus moves: its exit transition hands focus back to
 # what had it when it opened, and a row the table just redrew mounts only after this.
@@ -594,6 +565,49 @@ def _focus_guard() -> pn.widgets.TextInput:
     guard = pn.widgets.TextInput(value="", visible=False, margin=0)
     guard.jscallback(value=_FOCUS_GUARD_JS)
     return guard
+
+
+# Focuses the first element matching the selector it is given, looking into the components' shadow roots.
+# A stopgap until DataTable can focus a row's control from Python; it walks every shadow root on each focus.
+_FOCUS_ROW_JS = """
+const selector = cb_obj.value.split("|")[0]
+if (!selector) { return }
+const find = (root) => {
+  const hit = root.querySelector(selector)
+  if (hit) { return hit }
+  for (const el of root.querySelectorAll("*")) {
+    if (el.shadowRoot) {
+      const found = find(el.shadowRoot)
+      if (found) { return found }
+    }
+  }
+  return null
+}
+const target = find(document)
+if (target) { target.focus() }
+"""
+
+
+def _css_key(key: str) -> str:
+    """
+    A row id as the DataTable puts it in the row's CSS class. Distinct names
+    can share a class (``a.b`` and ``a-b``); focus then goes to the first.
+    """
+    return re.sub(r"[^A-Za-z0-9]", "-", key).strip("-").lower()
+
+
+class _RowFocus:
+    """Focuses an element of the page by CSS selector, like a widget's ``focus()``."""
+
+    def __init__(self):
+        self.widget = pn.widgets.TextInput(value="", visible=False, margin=0)
+        self.widget.jscallback(value=_FOCUS_ROW_JS)
+        self._count = 0
+        self.selector = ""
+
+    def focus(self):
+        self._count += 1
+        self.widget.value = f"{self.selector}|{self._count}"
 
 
 def _focus_after_close(widget: t.Any, guard: t.Any = None):
@@ -660,13 +674,10 @@ class MetricsSettings(Viewer):
         self._new.on_click(lambda _event: self.open_metric(None))
         self._banner = pn.Column(margin=0, sizing_mode="stretch_width", visible=False,
                                  css_classes=["flowdash-metrics-banner"])
-        self._search = pmui.TextInput(placeholder="Search metrics", size="small", width=240, margin=0)
-        self._search.param.watch(lambda event: setattr(self, "query", event.new or ""), "value_input")
         self._chips: dict[str, pmui.Chip] = {}
         self._chip_row = pn.Row(margin=0, styles={"gap": "8px", "flex-wrap": "wrap", "align-items": "center"})
         self._count = caption("", styles={"flex": "1 1 160px", "min-width": "0", "text-align": "right"})
         toolbar = pn.Row(
-            self._search,
             self._chip_row,
             self._count,
             *toolbar_new,
@@ -677,17 +688,26 @@ class MetricsSettings(Viewer):
                 "border-bottom": "1px solid var(--mui-palette-divider)",
             },
         )
-        self._table = _MetricsTable(
-            [
-                ("Metric", "2fr"),
-                ("Reads", "1.3fr"),
-                ("Measures", "1.4fr"),
-                ("Dimensions", "1.4fr"),
-                ("Parameters", "1fr"),
-                ("Check", "1.1fr"),
-                ("Used by", "0.6fr"),
-                *([("", "40px")] if editable else []),
+        self._table = DataTable(
+            columns=[
+                {"key": "name", "label": "Metric", "width": "2fr"},
+                {"key": "reads", "label": "Reads", "width": "1.3fr"},
+                {"key": "measures", "label": "Measures", "kind": "chip", "width": "1.4fr", "hide_below": _NARROW},
+                {"key": "dimensions", "label": "Dimensions", "kind": "chip", "width": "1.4fr",
+                 "hide_below": _NARROW},
+                {"key": "parameters", "label": "Parameters", "kind": "chip", "width": "1fr", "hide_below": _NARROW},
+                {"key": "check", "label": "Check", "kind": "chip", "width": "1.1fr"},
+                {"key": "used", "label": "Used by", "kind": "icons", "width": "0.6fr", "sortable": False,
+                 "searchable": False},
+                *([{"key": "menu", "label": "", "kind": "actions", "width": "40px"}] if editable else []),
             ],
+            row_key="id",
+            label_key="id",
+            searchable=True,
+            search_placeholder="Search metrics",
+            clickable=True,
+            page_size=PAGE_SIZE,
+            row_class="flowdash-admin-row",
             toolbar=toolbar,
             footer=caption(
                 "Dashboards and the assistant read a metric by its name, so renaming or deleting one "
@@ -700,7 +720,16 @@ class MetricsSettings(Viewer):
             ),
             css_classes=["flowdash-admin-metrics"],
         )
-        self._menus: dict[str, pmui.MenuButton] = {}
+        # The browser can send any row id and action, so both callbacks take only what the table shows.
+        self._table.on_click(self._on_row_click)
+        self._table.on_action(self._on_row_action)
+        # Search runs in the browser; ``query`` follows it, and setting ``query`` searches the table.
+        self._table.param.watch(lambda event: setattr(self, "query", event.new or ""), "search")
+        self._row_focus = _RowFocus()
+        # The metrics whose rows have a menu, by name.
+        self._menus: set[str] = set()
+        # The metrics the table shows, by name.
+        self._row_ids: set[str] = set()
         self._editor = MetricEditor(project, editable=editable, app=self._app)
         self._build_drawer()
         self._build_dialog()
@@ -712,6 +741,7 @@ class MetricsSettings(Viewer):
             self._drawer,
             self._dialog,
             self._focus_guard,
+            self._row_focus.widget,
             margin=0,
             sizing_mode="stretch_width",
             css_classes=["flowdash-admin-metrics-section"],
@@ -752,12 +782,16 @@ class MetricsSettings(Viewer):
         context = self.project.context or {}
         return [status for status in statuses if can_access_metric(status, context, app=self._app)]
 
-    def _passes(self, status: MetricStatus) -> bool:
+    def _filter_passes(self, status: MetricStatus) -> bool:
         if self.filter == "problems" and status.check == "valid":
             return False
         if self.filter == f"origin:{DBT_ORIGIN}" and status.origin != DBT_ORIGIN:
             return False
-        if self.filter.startswith("source:") and status.spec.get("source") != self.filter[7:]:
+        return not (self.filter.startswith("source:") and status.spec.get("source") != self.filter[7:])
+
+    def _passes(self, status: MetricStatus) -> bool:
+        """Whether ``status`` passes the filter chip and the search, as the browser shows the rows."""
+        if not self._filter_passes(status):
             return False
         measures, dimensions = _fields(status.spec)
         haystack = " ".join([status.name, status.description, str(status.spec.get("table") or ""),
@@ -773,10 +807,14 @@ class MetricsSettings(Viewer):
             self._chips[key] = widget
         return self._chips[key]
 
-    @param.depends("filter", "query", watch=True)
+    @param.depends("query", watch=True)
+    def _search_table(self):
+        self._table.search = self.query
+
+    @param.depends("filter", watch=True)
     def refresh(self):
         """Draw the banner, the chips and the table from the project file."""
-        self._menus = {}
+        self._menus = set()
         self._alert.visible = False
         statuses = self.statuses()
         usage = self.usage()
@@ -812,10 +850,12 @@ class MetricsSettings(Viewer):
                 )
                 chips.append(widget)
             self._chip_row[:] = chips
-            self._table.set_rows([
-                (status.name, self._cells(status, usage.get(status.name, [])))
-                for status in statuses if self._passes(status)
-            ])
+            rows = [
+                self._cells(status, usage.get(status.name, []))
+                for status in statuses if self._filter_passes(status)
+            ]
+            self._row_ids = {row["id"] for row in rows}
+            self._table.rows = rows
             self._render_banner(failing, usage)
             if self._general:
                 self._alert.param.update(
@@ -854,6 +894,14 @@ class MetricsSettings(Viewer):
         else:
             self.open_metric(name)
 
+    def _on_row_click(self, name: str):
+        if name in self._row_ids:
+            self.open(name)
+
+    def _on_row_action(self, name: str, action: str):
+        if name in self._menus and name in self._row_ids:
+            self.run(action, name)
+
     def problems(self, section: Mapping[str, t.Any]) -> dict[str | None, list[str]]:
         """
         Why the app does not use each metric of ``section``, e.g. after a hand
@@ -861,67 +909,44 @@ class MetricsSettings(Viewer):
         """
         return metric_problems(self.project, section)
 
-    def _cells(self, status: MetricStatus, used: Sequence[DashboardRef]) -> list:
+    def _cells(self, status: MetricStatus, used: Sequence[DashboardRef]) -> dict[str, t.Any]:
+        """The DataTable row of a metric."""
         name, spec = status.name, status.spec
         measures, dimensions = _fields(spec)
         parameters = [str(p) for p in spec.get("parameters") or {}] if isinstance(spec.get("parameters"), dict) else []
-        origin_chip = f" {chip(status.origin, 'outlined')}" if status.origin else ""
-        title = cell(
-            f'<div class="metric"><span class="main mono-name">Σ&nbsp; {esc(name)}{origin_chip}</span>'
-            f'<span class="main muted small">{esc(status.description) or "&nbsp;"}</span></div>',
-            stylesheets=[_ROW_CSS],
-        )
-        row_classes = []
-        if status.check != "valid":
-            row_classes.append("flowdash-admin-metric-invalid")
-        if status.origin == DBT_ORIGIN:
-            row_classes.append("flowdash-metric-dbt")
-        open_it = pmui.Clickable(
-            object=title, sizing_mode="stretch_width", margin=0,
-            css_classes=row_classes,
-        )
-        open_it.on_click(lambda *_args, name=name: self.open(name))
+        none = [{"text": "-"}]
         table = spec.get("table") if "table" in spec else None
-        missing = status.check == "table"
-        where = (
-            f'<span class="mono{" error-text" if missing else ""}">{esc(table)}</span>' if table
-            else '<span class="mono">SQL query</span>'
-        )
-        reads = cell(f'<span class="main mono-name">{esc(spec.get("source", ""))}</span>{where}', stylesheets=[_ROW_CSS])
-        none = '<span class="muted">-</span>'
-        fields = lambda names: f'<div class="fields">{"".join(chip(n) for n in names)}</div>' if names else none
-        sql_note = '<span class="muted">its query\'s columns</span>'
+        reads: dict[str, t.Any] = {
+            "text": str(spec.get("source", "")), "secondary": str(table) if table else "SQL query",
+            "mono": True, "mono_secondary": True,
+        }
+        if status.check == "table":
+            reads.update(tone="error", title=status.message)
         check = (
-            chip(CHECKS["valid"], "success") if status.check == "valid"
-            else f'<span title="{esc(status.message)}">{chip(CHECKS[status.check], "error")}</span>'
+            {"label": CHECKS["valid"], "tone": "success"} if status.check == "valid"
+            else {"label": CHECKS[status.check], "tone": "error", "title": status.message}
         )
-        cells = [
-            open_it,
-            reads,
-            cell(fields(measures) if "sql" not in spec else sql_note),
-            cell(fields(dimensions) if "sql" not in spec else none),
-            cell(fields(parameters)),
-            cell(check, css_classes=["flowdash-metric-check"]),
-            cell(used_html(used, []), stylesheets=[_USED_CSS]),
-        ]
-        if self.editable:
-            if status.read_only:
-                cells.append(cell("", css_classes=["flowdash-metric-readonly"]))
-            else:
-                menu = pmui.MenuButton(
-                    items=[
-                        {"label": "Edit", "icon": "edit", "action": "edit"},
-                        {"label": "Duplicate", "icon": "content_copy", "action": "duplicate"},
-                        {"label": "Delete", "icon": "delete", "action": "delete"},
-                    ],
-                    icon="more_vert", label="", variant="text", color="default", size="small", icon_size="20px",
-                    margin=0, sx=_MENU_SX, description=f"More actions for {name}",
-                    css_classes=["flowdash-admin-metric-menu"],
-                )
-                menu.on_click(lambda item, name=name: self.run(item.get("action"), name))
-                self._menus[name] = menu
-                cells.append(menu)
-        return cells
+        row = {
+            "id": name,
+            "name": {
+                "text": name, "icon": "functions", "mono": True, "secondary": status.description or None,
+                "badges": [{"label": status.origin, "tone": "outlined"}] if status.origin else None,
+            },
+            "reads": reads,
+            "measures": ([{"text": "its query's columns"}] if "sql" in spec else measures) or none,
+            "dimensions": none if "sql" in spec else dimensions or none,
+            "parameters": parameters or none,
+            "check": check,
+            "used": used_icons("Dashboards", [d.title for d in used]),
+        }
+        if self.editable and not status.read_only:
+            row["menu"] = [
+                {"label": "Edit", "icon": "edit", "action": "edit"},
+                {"label": "Duplicate", "icon": "content_copy", "action": "duplicate"},
+                {"label": "Delete", "icon": "delete", "action": "delete"},
+            ]
+            self._menus.add(name)
+        return row
 
     def run(self, action: str | None, name: str):
         """Carry out the row menu's ``action`` on metric ``name``."""
@@ -1007,7 +1032,10 @@ class MetricsSettings(Viewer):
 
     def _restore_focus(self):
         """Focus the row menu of the metric last acted on, or New metric when it is gone."""
-        opener = self._menus.get(self._return_to) if self._return_to is not None else None
+        opener = None
+        if self._return_to is not None and self._return_to in self._menus:
+            self._row_focus.selector = f".flowdash-admin-row-{_css_key(self._return_to)} .fd-table-menu"
+            opener = self._row_focus
         _focus_after_close(opener or self._new, self._focus_guard)
 
     def _set_editor_readonly(self, readonly: bool):
@@ -1103,7 +1131,7 @@ class MetricsSettings(Viewer):
     def _build_dialog(self):
         # What the dialog asks about: ("delete", name, its definition) or ("rename", name, new name).
         self._pending: tuple[str, str, t.Any] | None = None
-        self._dialog_text = cell("", stylesheets=[_ROW_CSS])
+        self._dialog_text = cell("", stylesheets=[_DIALOG_CSS])
         self._dialog_alert = pmui.Alert(
             object="", severity="error", visible=False, sizing_mode="stretch_width", margin=0
         )
