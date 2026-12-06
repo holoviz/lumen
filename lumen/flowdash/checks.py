@@ -451,7 +451,7 @@ def check_query(
     ``context`` (or ``dashboard_context()``) may read and, with
     ``assistant``, that the catalog does not turn off for the assistant.
     Whether the query may read the tables it names is left to
-    ``sql_access_denied`` and ``hidden_reads``.
+    ``sql_access_denial`` and ``hidden_reads``.
     """
     validate_read_only_sql(sql, source.dialect)
     dialect = _read(source.dialect)
@@ -596,7 +596,7 @@ def pipeline_columns(pipeline: Any) -> list[str]:
 # and by the agent tools before it is applied. None of them fetches rows.
 
 def _listed(source: Any, context: Mapping[str, Any] | None = None, assistant: bool = False) -> list[str]:
-    """The listed tables of ``source`` the session may read, without those turned off for the assistant with ``assistant``."""
+    """Readable listed tables of ``source``; with ``assistant``, also without those turned off."""
     from .access import authorized_tables
     from .catalog import assistant_tables
 

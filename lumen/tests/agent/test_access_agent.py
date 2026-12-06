@@ -269,3 +269,36 @@ def test_check_query_says_so_when_the_session_may_read_no_table():
         assert "employees" not in str(exc.value)
     finally:
         session.close()
+
+
+async def test_set_config_on_a_sql_node_hides_and_refuses_tables_the_agent_may_not_read():
+    from lumen.agent.authoring import CheckedConfig
+
+    finance = Identity("bob", groups=frozenset({"finance"}))
+    session, ctx = _session(finance)
+    called = []
+
+    async def handler(args):
+        called.append(args)
+        return "Set."
+
+    async def set_sql(sql):
+        return await CheckedConfig().wrap_tool_execute(
+            ctx, call=None, tool_def=SimpleNamespace(name="set_config"),
+            args={"name": "q", "config": {"sql": sql}}, handler=handler)
+
+    try:
+        await add_sql(ctx, "hr", "q", "SELECT * FROM employees")
+        for sql in ("SELECT * FROM salarie", "SELECT * FROM note"):
+            with pytest.raises(ModelRetry) as exc:
+                await set_sql(sql)
+            assert "Its tables are: employees." in str(exc.value)
+            assert "salaries" not in str(exc.value) and "notes" not in str(exc.value)
+        with pytest.raises(ModelRetry, match="permission"):
+            await set_sql("SELECT * FROM salaries")
+        with pytest.raises(ModelRetry, match="turned off"):
+            await set_sql("SELECT * FROM notes")
+        assert called == []
+        assert _graph.config_of(session.ops, "q")["sql"].strip().endswith("employees")
+    finally:
+        session.close()

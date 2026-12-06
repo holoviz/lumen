@@ -99,7 +99,7 @@ xarray-grib = ['lumen[xarray]', 'cfgrib', 'eccodes']
 geo = ['datashader', 'geopandas', 'geoviews']
 snowflake = ['snowflake-connector-python', 'cryptography']
 ae5 = ['ae5-tools']
-mcp = ['fastmcp', 'panel-flowdash[mcp] >=0.1.0rc25']
+mcp = ['fastmcp', 'panel-flowdash[mcp]']
 evals = ['pydantic-evals >=2.60']
 
 [project.scripts]

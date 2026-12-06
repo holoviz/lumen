@@ -122,14 +122,16 @@ async def _test_run(
     Clean, check and run ``sql`` as a SQL node with ``limit`` rows would,
     returning the cleaned query, the statement run (on a result source, the
     expanded statement, run on the root) and its result; any problem is
-    raised as ``ModelRetry`` with the engine's error. With ``context``, the
-    editor's, a query reading a table its catalog turns off is refused;
+    raised as ``ModelRetry`` with the engine's error. Every caller is an
+    agent tool, so names the assistant can't read stay out of the check's
+    hints. With ``context``, the editor's, a query reading a table the user
+    can't access or the catalog turns off is refused;
     with ``seen``, one reading a table outside it, see ``looked_at``; with
     ``scope``, the chat's, one reading a table outside the chat's data.
     """
     try:
         sql = clean_sql(str(sql).strip(), src.dialect, prettify=True)
-        check_query(sql, src, context, assistant=context is not None)
+        check_query(sql, src, context, assistant=True)
         if context is not None:
             if not can_access_source(src, context):
                 raise ModelRetry(refused(access_denied_source(src.name), "access", src.name, source=src, context=context))
@@ -1082,7 +1084,7 @@ class CheckedConfig(AbstractCapability[FlowDashDeps]):
             raise ModelRetry(str(exc)) from exc
         rows = config.get("limit", before.get("limit"))
         limit = effective_limit(ops.editor, int(rows) if isinstance(rows, int) else None)
-        sql, statement, frame = await _test_run(src, config["sql"], limit, scope=scope_of(ops))
+        sql, statement, frame = await _test_run(src, config["sql"], limit, ops.editor.context, scope=scope_of(ops))
         config = {**config, "sql": sql}
         placed = set(_graph.nodes(ops))
         with primed_result(src, statement, frame):
