@@ -59,7 +59,7 @@ def test_lumen_opens_on_ask_with_its_data_chips(page, tmp_path, monkeypatch):
 
     data = page.locator(".flowdash-home-data")
     expect(data).to_contain_text("Your data", timeout=15000)
-    expect(data).to_contain_text("turbines.csv")
+    expect(data.get_by_text("2 CSV files", exact=False)).to_have_attribute("title", "turbines.csv\nreadings.csv")
     expect(data).to_contain_text("readings")
     expect(data.get_by_text("Open Data")).to_be_visible()
 
@@ -84,3 +84,35 @@ def test_lumen_without_a_model_opens_on_browse(page, tmp_path, monkeypatch):
     expect(page.locator(".flowdash-home-composer")).to_have_count(0)
     expect(page.locator(".flowdash-home-chip")).to_have_count(0)
     expect(page.locator(".flowdash-home-suggestions")).to_have_count(0)
+
+
+@pytest.mark.parametrize(("width", "theme"), [(1440, "default"), (1440, "dark"), (760, "default")])
+def test_your_data_fits_its_card(page, tmp_path, monkeypatch, width, theme):
+    pd = pytest.importorskip("pandas")
+    from lumen.flowdash import catalog
+
+    monkeypatch.chdir(tmp_path)
+    names = [f"tcga_luad_expression_by_sample_part_{i:02d}" for i in range(11)]
+    for name in names:
+        pd.DataFrame({"gene": ["EGFR", "KRAS"], "tpm": [1.5, 2.5]}).to_parquet(tmp_path / f"{name}.parquet")
+    (tmp_path / PROJECT_FILE).write_text("uploads:\n  enabled: true\n")
+    routes = build_routes(
+        [f"{name}.parquet" for name in names], db_path=tmp_path / "dash.db", project=tmp_path / PROJECT_FILE,
+        agent_model="test",
+    )
+    about = " ".join(["Normalised RNA-seq expression for every lung adenocarcinoma sample in the cohort"] * 4)
+    monkeypatch.setattr(
+        catalog, "known_info",
+        lambda source, table: catalog.TableInfo(rows=1_234_567, columns=["gene", "tpm"], description=about),
+    )
+    page.set_viewport_size({"width": width, "height": 900})
+    serve_component(page, routes, suffix=f"/?theme={theme}")
+
+    data = page.locator(".flowdash-home-data")
+    expect(data).to_contain_text("11 Parquet files", timeout=20000)
+    card = data.locator(".lumen-home-overview")
+    expect(card.locator(f'[title="{about}"]').first).to_be_visible()
+    for element in (data, card, card.locator(".k")):
+        assert element.evaluate("e => e.scrollWidth <= e.clientWidth"), element
+    line_height = float(card.locator(".about").first.evaluate("e => parseFloat(getComputedStyle(e).lineHeight)"))
+    assert card.locator(".about").first.bounding_box()["height"] <= 2 * line_height + 1
