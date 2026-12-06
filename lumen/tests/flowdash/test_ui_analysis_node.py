@@ -114,3 +114,31 @@ def test_a_chart_fed_from_a_capped_analysis_shows_the_cap(page):
     expect(node).to_be_visible(timeout=20000)
     node.click()
     expect(page.locator(".fd-inspector-provenance")).to_contain_text("First 2 rows", timeout=10000)
+
+
+def test_a_capped_analysis_tile_shows_only_its_rows(page):
+    from lumen.flowdash.nodes import set_row_ceiling
+
+    source = DuckDBSource(uri=":memory:", tables={
+        "sales": "SELECT * FROM (VALUES ('A', 10), ('B', 20), ('C', 30)) AS t(category, amount)",
+    })
+    editor = FlowDash(
+        components=COMPONENTS, notifications=False,
+        context={SOURCES_KEY: {"shop": source}, ANALYSES_KEY: [Doubled]},
+    )
+    set_row_ceiling(editor, 2)
+    ops = DashboardOps(editor)
+    ops.add_node(TABLE_ID, {"ref": "shop", "table": "sales"}, name="sales")
+    ops.add_node(ANALYSIS_ID, {"analysis": "Doubled"}, name="doubled")
+    ops.connect("sales.pipeline", "doubled.pipeline")
+    page.set_viewport_size({"width": 1400, "height": 900})
+    serve_component(page, editor)
+
+    page.get_by_role("button", name="Layout").click()
+    hidden = page.locator(".MuiPaper-root", has_text="Lumen Analysis").filter(has=page.get_by_role("button", name="Show"))
+    hidden.last.get_by_role("button", name="Show").click()
+    headers = page.locator(".tabulator-col-title")
+    expect(headers.filter(has_text="amount").first).to_be_visible(timeout=20000)
+    assert "index" not in headers.all_inner_texts()
+    expect(page.get_by_text("First 2 rows").first).to_be_visible()
+    expect(page.get_by_text("Ran on the first")).to_have_count(0)

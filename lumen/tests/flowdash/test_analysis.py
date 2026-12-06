@@ -390,8 +390,10 @@ def test_an_analysis_on_a_capped_input_says_so(duck):
         ops.add_node(ANALYSIS_ID, {"analysis": "SummaryView"}, name="summary")
         ops.connect("sales.pipeline", "summary.pipeline")
         node = _component(ops, "summary")
-        body = node._body()
-        assert isinstance(body, pn.Column) and "first 2 rows" in body[0].object
+        assert not isinstance(node._body(), pn.Column)
+        provenance, by = editor.node_provenance(ops._instance("summary"))
+        assert by == ops._instance("summary")
+        assert (provenance.label, provenance.kind) == ("First 2 rows", "capped") and _warns(provenance)
         assert "ran on the first 2 rows" in node.__flowdash_preview__()
     finally:
         editor.dispose()
@@ -505,8 +507,7 @@ def test_an_analysis_returning_more_rows_than_the_ceiling_says_its_output_is_cut
         assert _warns(provenance)
         assert provenance.detail == ("The Repeat analysis returned more than 5 rows, of which only the first 5 "
                                      "are passed on, so its results may leave rows out.")
-        body = _component(ops, "repeated")._body()
-        assert isinstance(body, pn.Column) and "more rows than the first 5" in body[0].object
+        assert isinstance(_component(ops, "repeated")._body(), pn.widgets.Tabulator)
     finally:
         editor.dispose()
 

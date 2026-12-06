@@ -35,7 +35,7 @@ from panel_flowdash.project import Problem, Project, ProjectError
 from panel_flowdash.value_text import error_text
 
 from ..sources.base import Source
-from .access import effective_table_access
+from .access import describe_access, effective_table_access
 from .access_editor import (
     ACCESS_CSS, build_access_editor, effective_access_html, load_access_editor,
 )
@@ -685,7 +685,8 @@ class CatalogSettings(Viewer):
                 chips.append(widget)
             self._chip_row[:] = chips
             shown = [row for row in rows if self._passes(row)]
-            table_rows = [(_key(row["ref"], row["table"]), self._cells(row)) for row in shown[:ROWS_SHOWN]]
+            section = self.section() if self.editable else None
+            table_rows = [(_key(row["ref"], row["table"]), self._cells(row, section)) for row in shown[:ROWS_SHOWN]]
             table_rows += [
                 (f"{ref}--error", [
                     cell(""),
@@ -710,7 +711,11 @@ class CatalogSettings(Viewer):
                 object=f"Showing {ROWS_SHOWN} of {len(shown)} tables; search to find the others.", visible=more > 0,
             )
 
-    def _cells(self, row: dict[str, t.Any]) -> list:
+    def _cells(self, row: dict[str, t.Any], section: dict[str, t.Any] | None = None) -> list:
+        """
+        The cells of a table's row; with the ``catalog:`` ``section``, the
+        table's own access rule. A rule it only inherits shows on its source's card.
+        """
         from .nodes import served_file
 
         ref, table, info, source = row["ref"], row["table"], row["info"], row["source"]
@@ -729,6 +734,10 @@ class CatalogSettings(Viewer):
             second = f'<span class="main muted small">{esc(uploaded_text(upload))}</span>'
         else:
             second = self._file_html(served_file(source, table), "mono")
+        if section is not None:
+            effective = effective_table_access(ref, source, table, self.project.context or {}, section=section)
+            if effective.has_own and (rule := describe_access(effective)):
+                second += f'<span class="main muted small access" title="{esc(rule)}">Access: {esc(rule)}</span>'
         title = cell(
             f'<div class="table{"" if row["assistant"] else " off"}"><span class="main">{esc(table)}</span>{second}</div>',
             stylesheets=[_ROW_CSS],
