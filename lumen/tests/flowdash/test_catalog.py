@@ -371,3 +371,15 @@ def test_an_admin_sees_a_lock_on_tables_with_access_rules(tmp_path, source):
     # Someone who may not edit access rules does not see them.
     viewer = {row["id"]: row for row in _settings(project, editable=False)._table.rows}
     assert "badges" not in viewer["shop--orders"]["name"]
+
+
+def test_only_the_actions_a_rows_menu_offers_run(project, monkeypatch):
+    view = _settings(project)
+    ran = []
+    monkeypatch.setattr(view, "run", lambda action, ref, table: ran.append((action, ref, table)))
+    # No upload backs the row, so it offers no delete; an unknown row runs nothing either.
+    view._table._handle_msg({"type": "action", "row": "shop--orders", "action": "delete"})
+    view._table._handle_msg({"type": "action", "row": "shop--hidden", "action": "refresh"})
+    assert ran == []
+    view._table._handle_msg({"type": "action", "row": "shop--orders", "action": "refresh"})
+    assert ran == [("refresh", "shop", "orders")]

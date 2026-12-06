@@ -294,6 +294,8 @@ class CatalogSettings(Viewer):
         )
         # The table's rows by their ids, as (source ref, table); the rows of a source's listing have none.
         self._row_tables: dict[str, tuple[str, str]] = {}
+        # The same rows' listing entries, which decide the actions their menus offer.
+        self._row_entries: dict[str, dict[str, t.Any]] = {}
         self._table = DataTable(
             columns=self._columns_spec(),
             row_key="id",
@@ -657,8 +659,10 @@ class CatalogSettings(Viewer):
             )
             chips.append(widget)
         # The chips filter here and the search in the browser, so the table holds every row of the chip.
+        # Each change resends them all; a DataTable that could update one row would spare large sources that.
         shown = [row for row in rows if self._filter_passes(row)]
         self._row_tables = {_key(row["ref"], row["table"]): (row["ref"], row["table"]) for row in shown}
+        self._row_entries = {_key(row["ref"], row["table"]): row for row in shown}
         section = self.section() if self.editable else None
         table_rows = [self._cells(row, section) for row in shown]
         table_rows += [
@@ -744,7 +748,9 @@ class CatalogSettings(Viewer):
             self._table.reset_edits()
 
     def _on_row_action(self, row_id: str, action: str) -> None:
-        if (key := self._row_tables.get(row_id)) is not None:
+        # The browser can send any action, so only those the row's menu offers now run.
+        key, row = self._row_tables.get(row_id), self._row_entries.get(row_id)
+        if key is not None and row is not None and action in {i["action"] for i in self.table_actions(row)}:
             self.run(action, *key)
 
     def _file_html(self, path: str | None, css: str) -> str:

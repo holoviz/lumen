@@ -562,3 +562,27 @@ def test_clicking_a_metrics_row_opens_it_and_its_menu_acts_on_it(project, monkey
     # The search runs in the browser and the query follows it.
     view._table.search = "fleet"
     assert view.query == "fleet" and len(view._table.rows) == len(raw_section(project))
+
+
+def test_the_table_ignores_rows_and_actions_it_does_not_show(project, monkeypatch):
+    from dataclasses import replace
+
+    with using_app(Admin(admin=False)):
+        viewer = MetricsSettings(project, editable=False)
+    opened = []
+    monkeypatch.setattr(viewer, "open_metric", lambda name, *args, **kwargs: opened.append(name))
+    # A viewer's row has no menu, and a hidden metric's id opens nothing.
+    viewer._table._handle_msg({"type": "action", "row": "fleet", "action": "edit"})
+    viewer._table._handle_msg({"type": "action", "row": "payroll", "action": "duplicate"})
+    viewer._table._handle_msg({"type": "click", "row": "payroll"})
+    assert opened == [] and not viewer._drawer.open
+
+    # Nor does an admin's crafted action on a read-only metric's row.
+    view, _ = _settings(project)
+    statuses = view.statuses
+    monkeypatch.setattr(view, "statuses", lambda: [replace(s, origin="dbt") for s in statuses()])
+    view.refresh()
+    assert "menu" not in view._table.rows[0]
+    monkeypatch.setattr(view, "open_metric", lambda name, *args, **kwargs: opened.append(name))
+    view._table._handle_msg({"type": "action", "row": "fleet", "action": "edit"})
+    assert opened == []

@@ -76,10 +76,7 @@ TOO_DEEP = f"The YAML nests deeper than {YAML_DEPTH} levels; a metric needs a fe
 # The keys of a metric the form edits; the YAML field holds the others.
 FORM_KEYS = ("description", "source", "table")
 
-_ROW_CSS = """
-.k .metric { cursor: pointer; min-width: 0; }
-.k .mono-name { font-family: "Roboto Mono", ui-monospace, monospace; font-size: 0.875rem; }
-.k .fields { display: flex; flex-wrap: wrap; gap: 2px 0; }
+_DIALOG_CSS = """
 .k a { color: var(--mui-palette-primary-text, var(--mui-palette-primary-main)); text-decoration: none; }
 """
 
@@ -571,6 +568,7 @@ def _focus_guard() -> pn.widgets.TextInput:
 
 
 # Focuses the first element matching the selector it is given, looking into the components' shadow roots.
+# A stopgap until DataTable can focus a row's control from Python; it walks every shadow root on each focus.
 _FOCUS_ROW_JS = """
 const selector = cb_obj.value.split("|")[0]
 if (!selector) { return }
@@ -591,7 +589,10 @@ if (target) { target.focus() }
 
 
 def _css_key(key: str) -> str:
-    """A row id as the DataTable puts it in the row's CSS class."""
+    """
+    A row id as the DataTable puts it in the row's CSS class. Distinct names
+    can share a class (``a.b`` and ``a-b``); focus then goes to the first.
+    """
     return re.sub(r"[^A-Za-z0-9]", "-", key).strip("-").lower()
 
 
@@ -719,13 +720,16 @@ class MetricsSettings(Viewer):
             ),
             css_classes=["flowdash-admin-metrics"],
         )
-        self._table.on_click(self.open)
-        self._table.on_action(lambda name, action: self.run(action, name))
+        # The browser can send any row id and action, so both callbacks take only what the table shows.
+        self._table.on_click(self._on_row_click)
+        self._table.on_action(self._on_row_action)
         # Search runs in the browser; ``query`` follows it, and setting ``query`` searches the table.
         self._table.param.watch(lambda event: setattr(self, "query", event.new or ""), "search")
         self._row_focus = _RowFocus()
         # The metrics whose rows have a menu, by name.
         self._menus: set[str] = set()
+        # The metrics the table shows, by name.
+        self._row_ids: set[str] = set()
         self._editor = MetricEditor(project, editable=editable, app=self._app)
         self._build_drawer()
         self._build_dialog()
@@ -846,10 +850,12 @@ class MetricsSettings(Viewer):
                 )
                 chips.append(widget)
             self._chip_row[:] = chips
-            self._table.rows = [
+            rows = [
                 self._cells(status, usage.get(status.name, []))
                 for status in statuses if self._filter_passes(status)
             ]
+            self._row_ids = {row["id"] for row in rows}
+            self._table.rows = rows
             self._render_banner(failing, usage)
             if self._general:
                 self._alert.param.update(
@@ -887,6 +893,14 @@ class MetricsSettings(Viewer):
             self._on_open(name)
         else:
             self.open_metric(name)
+
+    def _on_row_click(self, name: str):
+        if name in self._row_ids:
+            self.open(name)
+
+    def _on_row_action(self, name: str, action: str):
+        if name in self._menus and name in self._row_ids:
+            self.run(action, name)
 
     def problems(self, section: Mapping[str, t.Any]) -> dict[str | None, list[str]]:
         """
@@ -1117,7 +1131,7 @@ class MetricsSettings(Viewer):
     def _build_dialog(self):
         # What the dialog asks about: ("delete", name, its definition) or ("rename", name, new name).
         self._pending: tuple[str, str, t.Any] | None = None
-        self._dialog_text = cell("", stylesheets=[_ROW_CSS])
+        self._dialog_text = cell("", stylesheets=[_DIALOG_CSS])
         self._dialog_alert = pmui.Alert(
             object="", severity="error", visible=False, sizing_mode="stretch_width", margin=0
         )
