@@ -8,14 +8,13 @@ from panel_flowdash.admin.form import using_app
 
 from lumen.flowdash import (
     CATALOG_KEY, SOURCE_ALIASES_KEY, SOURCES_KEY, Catalog, ProjectCatalog,
-    assistant_tables, hidden_tables,
+    assistant_tables, catalog_admin, hidden_tables,
 )
 from lumen.flowdash.app import build_routes
 from lumen.flowdash.catalog import hidden_reads, raw_section
 from lumen.flowdash.catalog_admin import (
-    CatalogSettings, set_assistant, table_detail, table_info, used_html,
+    CatalogSettings, set_assistant, table_detail, table_info, used_icons,
 )
-from lumen.flowdash.data import DashboardRef
 from lumen.flowdash.project import PROJECT_FILE, ProjectError, load_project
 from lumen.flowdash.results import derive
 from lumen.sources.duckdb import DuckDBSource
@@ -207,7 +206,14 @@ def _settings(project, admin=True, editable=True):
 
 
 def _row_text(row):
-    return "".join(str(getattr(c, "object", "")) for c in row.select() if isinstance(getattr(c, "object", None), str))
+    """The text of a DataTable row's cells, as the browser shows and searches it."""
+    def text(value):
+        if isinstance(value, dict):
+            return " ".join(text(v) for v in value.values())
+        if isinstance(value, list):
+            return " ".join(text(v) for v in value)
+        return "" if value is None else str(value)
+    return " ".join(text(v) for k, v in row.items() if k != "_search")
 
 
 def test_the_section_lists_every_table_with_its_rows_and_columns(project):
@@ -216,7 +222,7 @@ def test_the_section_lists_every_table_with_its_rows_and_columns(project):
     assert list(rows) == [("shop", "orders"), ("shop", "customers"), ("shop", "raw_events")]
     assert [r["assistant"] for r in rows.values()] == [True, True, False]
     assert rows[("shop", "orders")]["info"].rows == 3
-    texts = [_row_text(row) for row in view._table._rows]
+    texts = [_row_text(row) for row in view._table.rows]
     assert "orders" in texts[0] and "3 columns" in texts[0] and "order_id, status, amount" in texts[0]
     assert "DuckDB" in texts[0]
     assert [c.label for c in view._chip_row] == ["All 3", "Assistant off 1"]
@@ -224,32 +230,40 @@ def test_the_section_lists_every_table_with_its_rows_and_columns(project):
 
 def test_the_switch_turns_a_table_off_for_everyone(project, context, source):
     view = _settings(project)
-    switches = [c for c in view._table._rows[0].select() if "flowdash-catalog-assistant" in getattr(c, "css_classes", [])]
-    switches[0].value = False
+    assert view._table.rows[0]["assistant"]["value"]
+    view._table._handle_msg({"type": "edit", "row": "shop--orders", "key": "assistant", "value": False})
     assert raw_section(project)["shop"]["tables"]["orders"] == {"assistant": False}
     assert hidden_tables(source, _app_context(context, project)) == {"orders", "raw_events"}
     assert [c.label for c in view._chip_row] == ["All 3", "Assistant off 2"]
 
 
-def test_the_switch_refuses_someone_no_longer_admin(project):
+def test_the_switch_refuses_someone_no_longer_admin(project, monkeypatch):
     view = _settings(project, admin=False)
-    assert not view.set_assistant("shop", "orders", False)
+    resets = []
+    monkeypatch.setattr(view._table, "reset_edits", lambda: resets.append(True))
+    view._table._handle_msg({"type": "edit", "row": "shop--orders", "key": "assistant", "value": False})
+    # The refused edit puts the switch back, since the rows it was drawn from did not change.
+    assert resets == [True]
     assert "Only admins" in view._alert.object and view._alert.visible
     assert "orders" not in raw_section(project)["shop"]["tables"]
     # Someone who may not change it sees each table's status instead of a switch.
     viewer = _settings(project, editable=False)
-    assert not viewer._table._rows[0].select(lambda o: o.__class__.__name__ == "Switch")
-    assert "On" in _row_text(viewer._table._rows[0]) and "Off" in _row_text(viewer._table._rows[2])
+    assert [c["kind"] for c in viewer._table.columns if c["key"] == "assistant"] == ["chip"]
+    assert "On" in _row_text(viewer._table.rows[0]) and "Off" in _row_text(viewer._table.rows[2])
 
 
 def test_search_and_chips_filter_the_tables(project):
     view = _settings(project)
     view.query = "customer_id"
     assert [r["table"] for r in view.visible_rows()] == ["customers"]
-    view.query = ""
+    # The browser searches the rows it holds; the query reaches it as the table's search.
+    assert view._table.search == "customer_id" and len(view._table.rows) == 3
+    assert "customer_id" in view._table.rows[1]["_search"]
+    view._table.search = ""
+    assert view.query == ""
     view.filter = "off"
     assert [r["table"] for r in view.visible_rows()] == ["raw_events"]
-    assert len(view._table._rows) == 1
+    assert len(view._table.rows) == 1
 
 
 def test_several_sources_get_a_chip_each(tmp_path, source):
@@ -276,18 +290,34 @@ def test_the_drawer_shows_a_tables_columns_and_first_rows(project):
     assert not view._drawer.open and view.selected is None
 
 
-def test_a_long_list_is_cut_short_until_searched(tmp_path, monkeypatch):
-    from lumen.flowdash import catalog_admin
-
-    monkeypatch.setattr(catalog_admin, "ROWS_SHOWN", 2)
+def test_a_long_list_is_paged_in_the_browser(tmp_path, monkeypatch):
     source = DuckDBSource(uri=":memory:", tables={f"t{i}": f"SELECT {i} AS x" for i in range(5)}, name="many")
     path = tmp_path / PROJECT_FILE
     path.write_text("")
     view = _settings(load_project(path, {SOURCES_KEY: {"many": source}}))
-    assert len(view._table._rows) == 2
-    assert view._more.visible and "Showing 2 of 5 tables" in view._more.object
-    view.query = "t4"
-    assert len(view._table._rows) == 1 and not view._more.visible
+    assert len(view._table.rows) == 5 and view._table.page_size == catalog_admin.PAGE_SIZE
+
+
+def test_clicking_a_row_opens_its_drawer_and_its_menu_acts_on_it(project, monkeypatch):
+    view = _settings(project)
+    view._table._handle_msg({"type": "click", "row": "shop--customers"})
+    assert view._drawer.open and view.selected == ("shop", "customers")
+    assert [item["action"] for item in view._table.rows[0]["menu"]] == ["refresh", "enrich", "describe", "access"]
+    ran = []
+    monkeypatch.setattr(view, "run", lambda action, ref, table: ran.append((action, ref, table)))
+    view._table._handle_msg({"type": "action", "row": "shop--orders", "action": "describe"})
+    assert ran == [("describe", "shop", "orders")]
+
+
+def test_tables_still_being_read_say_so_in_their_cells(project):
+    from lumen.flowdash.catalog import TableInfo
+
+    view = _settings(project)
+    view._infos[("shop", "orders")] = TableInfo(loading=True)
+    view.refresh()
+    row = view._table.rows[0]
+    assert row["rows"] == row["columns"] == {"text": "Reading…", "muted": True}
+    assert view._table.rows[1]["rows"] == 2
 
 
 def test_a_source_that_cannot_list_its_tables_says_so(tmp_path, source):
@@ -299,7 +329,7 @@ def test_a_source_that_cannot_list_its_tables_says_so(tmp_path, source):
     path.write_text("")
     view = _settings(load_project(path, {SOURCES_KEY: {"shop": source, "remote": Broken(uri=":memory:", tables={})}}))
     assert [r["ref"] for r in view.rows()] == ["shop"] * 3
-    assert "connection refused" in _row_text(view._table._rows[-1])
+    assert "connection refused" in _row_text(view._table.rows[-1])
 
 
 def test_the_section_escapes_what_the_source_says(tmp_path):
@@ -310,20 +340,46 @@ def test_the_section_escapes_what_the_source_says(tmp_path):
     path.write_text("")
     view = _settings(load_project(path, {SOURCES_KEY: {"shop": source}}))
     view.open_table("shop", "t")
-    html = _row_text(view._table._rows[0]) + view._columns.object + view._sample.object + view._details.object
+    html = view._columns.object + view._sample.object + view._details.object
     assert "&lt;img src=x onerror=alert(1)&gt;" in html and "<img" not in html
+    # The table's cells are text, which the browser never reads as HTML.
+    assert hostile in _row_text(view._table.rows[0])
+    assert all(c.get("kind", "text") != "html" for c in view._table.columns)
 
 
-def test_used_by_keeps_a_slot_for_each_kind_of_user():
-    both = used_html([DashboardRef("a", "Fleet <1>"), DashboardRef("b", "Ops")], ["fleet"])
-    assert both.count('class="used"') == 2
-    assert 'title="Dashboards: Fleet &lt;1&gt;, Ops"' in both and '<span class="n">2</span>' in both
-    assert 'title="Metrics: fleet"' in both and '<span class="n">1</span>' in both
+def test_used_by_counts_each_kind_of_user_in_its_own_column(project):
+    assert used_icons("Dashboards", ["Fleet <1>", "Ops"]) == [
+        {"icon": "dashboard", "label": "2", "off": False, "title": "Dashboards: Fleet <1>, Ops"},
+    ]
+    # A kind nothing uses keeps its cell, dimmed, so the other stays in its column.
+    assert used_icons("Metrics", []) == [{"icon": "functions", "label": "0", "off": True, "title": "No metrics"}]
+    view = _settings(project)
+    keys = [c["key"] for c in view._table.columns]
+    assert keys.index("metrics") == keys.index("dashboards") + 1
 
-    # A kind nothing uses leaves its slot empty, so the other stays in its column.
-    metrics_only = used_html([], ["fleet", "power"])
-    assert metrics_only.index('class="used empty"') < metrics_only.index('title="Metrics: fleet, power"')
-    dashboards_only = used_html([DashboardRef("a", "Fleet")], [])
-    assert dashboards_only.index('title="Dashboards: Fleet"') < dashboards_only.index('class="used empty"')
 
-    assert used_html([], []) == '<span class="muted">-</span>'
+def test_an_admin_sees_the_own_access_rule_of_a_table(tmp_path, source):
+    path = tmp_path / PROJECT_FILE
+    path.write_text(
+        "general:\n  admins: [ana]\ncatalog:\n  shop:\n    tables:\n      orders:\n"
+        "        access:\n          allow_users: [ana]\n"
+    )
+    project = load_project(path, {SOURCES_KEY: {"shop": source}})
+    rows = {row["id"]: row for row in _settings(project)._table.rows}
+    assert rows["shop--orders"]["name"]["badges"] == [{"lock": "Access: Allow user ana", "title": "Allow user ana"}]
+    assert "badges" not in rows["shop--customers"]["name"]
+    # Someone who may not edit access rules does not see them.
+    viewer = {row["id"]: row for row in _settings(project, editable=False)._table.rows}
+    assert "badges" not in viewer["shop--orders"]["name"]
+
+
+def test_only_the_actions_a_rows_menu_offers_run(project, monkeypatch):
+    view = _settings(project)
+    ran = []
+    monkeypatch.setattr(view, "run", lambda action, ref, table: ran.append((action, ref, table)))
+    # No upload backs the row, so it offers no delete; an unknown row runs nothing either.
+    view._table._handle_msg({"type": "action", "row": "shop--orders", "action": "delete"})
+    view._table._handle_msg({"type": "action", "row": "shop--hidden", "action": "refresh"})
+    assert ran == []
+    view._table._handle_msg({"type": "action", "row": "shop--orders", "action": "refresh"})
+    assert ran == [("refresh", "shop", "orders")]

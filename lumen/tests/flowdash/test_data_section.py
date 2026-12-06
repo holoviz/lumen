@@ -7,8 +7,6 @@ import pytest
 pytest.importorskip("duckdb")
 pytest.importorskip("panel_flowdash.admin.wizard")
 
-import panel_material_ui as pmui
-
 from bokeh.document import Document
 from panel.io.state import set_curdoc
 from panel_flowdash import MemoryAssetStore
@@ -194,7 +192,19 @@ def _deletes(catalog):
 
 
 def _switches(view):
-    return [c for row in view._table._rows for c in row.select() if "flowdash-catalog-assistant" in getattr(c, "css_classes", [])]
+    """The assistant switches of the catalog's rows; a session that may not change them sees chips."""
+    if [c["kind"] for c in view._table.columns if c["key"] == "assistant"] != ["switch"]:
+        return []
+    return [row["assistant"] for row in view._table.rows if "assistant" in row]
+
+
+def _cells_text(value):
+    """The text of DataTable cells, as the browser shows and searches it."""
+    if isinstance(value, dict):
+        return " ".join(_cells_text(v) for k, v in value.items() if k != "_search")
+    if isinstance(value, list):
+        return " ".join(_cells_text(v) for v in value)
+    return "" if value is None or isinstance(value, bool) else str(value)
 
 
 def test_the_nav_counts_the_data_and_filters_by_source(project):
@@ -211,7 +221,7 @@ def test_an_admin_turns_tables_off_and_adds_data(project):
     view = page(project, admin=True)
     catalog = view.catalog
     assert [r["table"] for r in catalog.rows()] == ["orders"]
-    assert _switches(catalog) and not any(s.disabled for s in _switches(catalog))
+    assert _switches(catalog) and not any(s.get("disabled") for s in _switches(catalog))
     assert catalog.set_assistant("shop", "orders", False)
     assert raw_section(project) == {"shop": {"tables": {"orders": {"assistant": False}}}}
     assert "From the command line" not in _text(view) and "Served by the app" in _text(view)
@@ -272,7 +282,7 @@ def test_a_tables_row_menu_offers_what_the_session_may_do(project):
         return [item["action"] for item in view.catalog.table_actions(view.catalog._row(ref, table))]
 
     def row_menus(view):
-        return [o for o in view.catalog.__panel__().select(pmui.MenuButton) if "flowdash-catalog-row-menu" in o.css_classes]
+        return [row["menu"] for row in view.catalog._table.rows if row.get("menu")]
 
     admin = page(project, admin=True, user="cy")
     assert actions(admin, "shop", "orders") == ["refresh", "enrich", "describe", "access"]
@@ -461,10 +471,10 @@ def test_a_file_outside_the_project_is_shown_by_its_name(project, tmp_path):
 
     set_served_files(project.context[SOURCES_KEY]["shop"], {"orders": "/srv/data/orders.parquet"})
     admin, viewer = page(project, admin=True).catalog, page(project).catalog
-    assert 'title="/srv/data/orders.parquet">orders.parquet<' in "".join(
-        str(o.object) for o in admin._table._rows[0].select() if isinstance(getattr(o, "object", None), str))
-    viewer_text = "".join(str(o.object) for o in viewer._table._rows[0].select() if isinstance(getattr(o, "object", None), str))
-    assert ">orders.parquet<" in viewer_text and "/srv/data" not in viewer_text
+    name = admin._table.rows[0]["name"]
+    assert name["secondary"] == "orders.parquet" and name["title"] == "/srv/data/orders.parquet"
+    viewer_text = _cells_text(viewer._table.rows[0])
+    assert "orders.parquet" in viewer_text and "/srv/data" not in viewer_text
 
 
 def test_an_upload_shows_on_the_tables_page_at_once(project):
@@ -606,8 +616,7 @@ def jobs(monkeypatch):
 
 
 def _row_text(view, table):
-    return "".join(str(o.object) for o in view.catalog._table._rows[[r["table"] for r in view.catalog.visible_rows()].index(table)].select()
-                   if isinstance(getattr(o, "object", None), str))
+    return _cells_text(next(row for row in view.catalog._table.rows if row["id"].endswith(f"--{table}")))
 
 
 def test_the_tables_page_draws_before_a_source_lists_or_counts_its_tables(slow_project, jobs):
@@ -616,9 +625,7 @@ def test_the_tables_page_draws_before_a_source_lists_or_counts_its_tables(slow_p
     # Drawn without a query: the source's card and the table say its tables are being listed.
     assert source.reads == []
     assert "Listing its tables" in _text(view)
-    assert "Listing its tables" in "".join(
-        str(o.object) for o in view.catalog._table.__panel__().select() if isinstance(getattr(o, "object", None), str)
-    )
+    assert "Listing its tables" in _cells_text(view.catalog._table.rows)
     assert view.n_tables == 0 and jobs
 
     jobs.run()
@@ -670,9 +677,7 @@ def test_a_source_that_cannot_list_its_tables_says_why_without_listing_again(slo
     view = page(project, admin=True)
     jobs.run()
     assert source.reads == ["tables"]
-    assert "Could not list its tables" in "".join(
-        str(o.object) for o in view.catalog._table.__panel__().select() if isinstance(getattr(o, "object", None), str)
-    )
+    assert "Could not list its tables" in _cells_text(view.catalog._table.rows)
     page(project, admin=True)
     assert not jobs and source.reads == ["tables"]
 
@@ -690,9 +695,7 @@ def test_a_source_the_user_may_not_access_is_not_named_while_it_lists_or_fails(t
     project.context[METRICS_KEY] = ProjectMetrics(project)
 
     def table_text(view):
-        return "".join(
-            str(o.object) for o in view.catalog._table.__panel__().select() if isinstance(getattr(o, "object", None), str)
-        )
+        return _cells_text(view.catalog._table.rows)
 
     view = page(project, user="bo")
     assert "warehouse" in table_text(view) and "secret" not in table_text(view)

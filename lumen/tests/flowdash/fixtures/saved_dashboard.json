@@ -144,7 +144,8 @@
   "refresh_period": 0.0,
   "tile_cards": true,
   "tile_titles": false,
-  "viewers_can_inspect": false
+  "viewers_can_inspect": false,
+  "viewers_run_models": false
  },
  "tile_layout": [
   {
