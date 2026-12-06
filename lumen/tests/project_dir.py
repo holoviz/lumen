@@ -25,8 +25,26 @@ _before = _snapshot(_started_in / FLOWDASH_DIR)
 _reported: list[bool] = []
 
 
+# The checkout's root, where the ``lumen`` under test is imported from.
+_ROOT = Path(__file__).resolve().parents[2]
+
+
+def _subprocess_path() -> str:
+    """PYTHONPATH for the tests' subprocesses: the checkout first, then the entries pytest started with.
+
+    Relative entries (``PYTHONPATH=.``) and ``python -c``'s working directory
+    pointed at the checkout before the test moved out of it.
+    """
+    entries = [str(_ROOT)]
+    for entry in os.environ.get("PYTHONPATH", "").split(os.pathsep):
+        if entry and (path := str((_started_in / entry).resolve())) not in entries:
+            entries.append(path)
+    return os.pathsep.join(entries)
+
+
 @pytest.fixture(autouse=True)
 def cwd_outside_the_checkout(tmp_path_factory, monkeypatch):
+    monkeypatch.setenv("PYTHONPATH", _subprocess_path())
     monkeypatch.chdir(tmp_path_factory.mktemp("cwd"))
 
 
