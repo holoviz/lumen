@@ -28,7 +28,9 @@ from .filters.base import Filter, ParamFilter, WidgetFilter
 from .sources.base import Source
 from .state import state
 from .transforms.base import Columns, Filter as FilterTransform, Transform
-from .transforms.sql import SQLColumns, SQLCount, SQLLimit, SQLTransform
+from .transforms.sql import (
+    SQLColumns, SQLCount, SQLLimit, SQLTransform,
+)
 from .util import (
     DATAFRAME_BACKENDS, VARIABLE_RE, as_narwhals, as_pandas, catch_and_notify,
     collect_lazy, get_dataframe_schema, is_narwhals, is_ref, to_backend,
