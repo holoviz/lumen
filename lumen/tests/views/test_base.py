@@ -532,6 +532,23 @@ def test_vega_layer_registers_name_only_dataset_with_external_data(set_root):
     pd.testing.assert_frame_equal(final_spec["datasets"]["airports"], pipeline.data)
 
 
+def test_vega_layer_without_data_uses_pipeline_beside_external_layer(set_root):
+    """A layer without data inherits the pipeline table beside a URL layer."""
+    set_root(str(Path(__file__).parent.parent))
+    pipeline = Pipeline(source=FileSource(tables={'test': 'sources/test.csv'}), table="test")
+    spec = {
+        "layer": [
+            {"data": {"url": "https://example.com/boundaries.json"}, "mark": "geoshape"},
+            {"mark": "point", "encoding": {"x": {"field": "A"}}},
+        ],
+    }
+
+    final_spec = VegaLiteView(spec=spec, pipeline=pipeline)._get_params()["object"]
+
+    assert final_spec["data"] == {"name": "test"}
+    pd.testing.assert_frame_equal(final_spec["datasets"]["test"], pipeline.data)
+
+
 def test_vega_named_data_sources_excludes_self_contained_data():
     spec = {
         "layer": [
@@ -563,6 +580,30 @@ def test_vega_registers_name_only_dataset_for_geojson_layers(monkeypatch):
 
     assert encoded["data"] == {"name": "geo"}
     assert encoded["datasets"]["named_geo"] == features
+
+
+def test_vega_geojson_keeps_caller_named_dataset(monkeypatch):
+    """Register pipeline features without overwriting a dataset from the spec."""
+    pipeline = Pipeline(
+        source=InMemorySource(tables={"geo": pd.DataFrame({"x": [1]})}),
+        table="geo",
+    )
+    features = [{"type": "Feature", "properties": {"x": 1}, "geometry": None}]
+    caller_dataset = [{"x": 99}]
+    monkeypatch.setattr("lumen.views.base.is_geodataframe", lambda data: True)
+    monkeypatch.setattr(
+        "lumen.views.base.geometry_to_geojson",
+        lambda data: {"features": features},
+    )
+
+    spec = {
+        "datasets": {"named_geo": caller_dataset},
+        "layer": [{"data": {"name": "named_geo"}, "mark": "point"}],
+    }
+    encoded = VegaLiteView(pipeline=pipeline, spec=spec)._get_params()["object"]
+
+    assert encoded["datasets"]["named_geo"] == caller_dataset
+    assert encoded["datasets"]["geo"] == features
 
 
 def test_vega_defaults_schema(set_root):
