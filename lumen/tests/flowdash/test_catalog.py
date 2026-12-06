@@ -13,8 +13,9 @@ from lumen.flowdash import (
 from lumen.flowdash.app import build_routes
 from lumen.flowdash.catalog import hidden_reads, raw_section
 from lumen.flowdash.catalog_admin import (
-    CatalogSettings, set_assistant, table_detail, table_info,
+    CatalogSettings, set_assistant, table_detail, table_info, used_html,
 )
+from lumen.flowdash.data import DashboardRef
 from lumen.flowdash.project import PROJECT_FILE, ProjectError, load_project
 from lumen.flowdash.results import derive
 from lumen.sources.duckdb import DuckDBSource
@@ -311,3 +312,18 @@ def test_the_section_escapes_what_the_source_says(tmp_path):
     view.open_table("shop", "t")
     html = _row_text(view._table._rows[0]) + view._columns.object + view._sample.object + view._details.object
     assert "&lt;img src=x onerror=alert(1)&gt;" in html and "<img" not in html
+
+
+def test_used_by_keeps_a_slot_for_each_kind_of_user():
+    both = used_html([DashboardRef("a", "Fleet <1>"), DashboardRef("b", "Ops")], ["fleet"])
+    assert both.count('class="used"') == 2
+    assert 'title="Dashboards: Fleet &lt;1&gt;, Ops"' in both and '<span class="n">2</span>' in both
+    assert 'title="Metrics: fleet"' in both and '<span class="n">1</span>' in both
+
+    # A kind nothing uses leaves its slot empty, so the other stays in its column.
+    metrics_only = used_html([], ["fleet", "power"])
+    assert metrics_only.index('class="used empty"') < metrics_only.index('title="Metrics: fleet, power"')
+    dashboards_only = used_html([DashboardRef("a", "Fleet")], [])
+    assert dashboards_only.index('title="Dashboards: Fleet"') < dashboards_only.index('class="used empty"')
+
+    assert used_html([], []) == '<span class="muted">-</span>'

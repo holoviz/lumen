@@ -15,9 +15,11 @@ pytest.importorskip("pytest_playwright")
 pytest.importorskip("panel_flowdash.sidebar")
 
 from panel.tests.util import serve_component
+from panel_flowdash.asset_store import AssetItem, AssetStore
 from playwright.sync_api import expect
 
 from lumen.flowdash.app import build_routes
+from lumen.flowdash.contracts import TABLE_ID
 from lumen.flowdash.project import PROJECT_FILE
 
 ROWS = [
@@ -298,3 +300,55 @@ def test_the_table_menus_hover_without_a_light_square_in_dark_mode(page, tmp_pat
     page.wait_for_timeout(500)
     background = button.evaluate("e => getComputedStyle(e).backgroundColor")
     assert background.startswith("rgba(") and float(background.rstrip(")").split(",")[-1]) < 0.2, background
+
+
+USED_PROJECT = """\
+general:
+  admins: [{user}]
+metrics:
+  fleet: {{source: local, table: turbines, measures: {{turbines: COUNT(*)}}}}
+  capacity: {{source: local, table: turbines, measures: {{cap: SUM(t_cap)}}}}
+  power: {{source: local, table: readings, measures: {{kw: SUM(power_kw)}}}}
+"""
+
+
+@pytest.mark.parametrize("width,theme", [(1440, "default"), (1440, "dark"), (480, "default")])
+def test_the_used_by_column_keeps_each_kind_in_its_own_column(page, tmp_path, monkeypatch, width, theme):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "turbines.csv").write_text("p_name,t_cap\nA,1\nB,2\n")
+    (tmp_path / "readings.csv").write_text("p_name,power_kw\nAlta,120.5\n")
+    (tmp_path / "plants.csv").write_text("p_name\nAlta\n")
+    (tmp_path / PROJECT_FILE).write_text(USED_PROJECT.format(user=getpass.getuser()))
+    store = AssetStore(str(tmp_path / "dash.db"))
+    for i, table in enumerate(["turbines"] * 12 + ["plants"]):
+        model = store.create_asset(getpass.getuser(), f"Board {i}")
+        model.items = [AssetItem("t", TABLE_ID, config={"ref": "local", "table": table})]
+        store.save_asset(model)
+    routes = build_routes(
+        ["turbines.csv", "readings.csv", "plants.csv"], db_path=tmp_path / "dash.db", project=tmp_path / PROJECT_FILE
+    )
+    page.set_viewport_size({"width": width, "height": 900})
+    serve_component(page, routes, suffix=f"/data?theme={theme}")
+
+    # The rows are drawn again once the background reads count them; measure them after that.
+    expect(page.locator(".flowdash-admin-row-local--turbines")).to_contain_text("2 columns", timeout=20000)
+    expect(page.locator(".flowdash-admin-catalog")).not_to_contain_text("Reading")
+
+    def slots(table):
+        return page.locator(f".flowdash-admin-row-local--{table} .used-by > .used")
+
+    turbines, readings, plants = slots("turbines"), slots("readings"), slots("plants")
+    expect(turbines.nth(0).locator(".n")).to_have_text("12")
+    expect(turbines.nth(1).locator(".n")).to_have_text("2")
+    expect(readings.nth(0)).to_have_text("")
+    expect(plants.nth(1)).to_have_text("")
+    for i in range(2):
+        lefts = {round(row.nth(i).bounding_box()["x"]) for row in (turbines, readings, plants)}
+        assert len(lefts) == 1, f"slot {i} starts at {lefts}"
+    for slot in (turbines.nth(0), turbines.nth(1)):
+        icon, count = slot.locator(".icon").bounding_box(), slot.locator(".n").bounding_box()
+        assert abs((icon["y"] + icon["height"] / 2) - (count["y"] + count["height"] / 2)) <= 1
+    # At phone width the header drops the same columns the rows do, so each title stays above its cells.
+    header = page.locator(".flowdash-admin-catalog .flowdash-admin-table-body").first
+    for title in ("Source", "Columns"):
+        expect(header.get_by_text(title, exact=True)).to_be_visible(visible=width > 760)

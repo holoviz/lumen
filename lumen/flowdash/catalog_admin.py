@@ -212,23 +212,37 @@ DASHBOARD_SVG = (
     '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 13h8V3H3zm0 8h8v-6H3zm10 0h8V11h-8zm0-18v6h8V3z"/></svg>'
 )
 
+# Each kind of user has its own slot, so a kind lines up down the table and a missing one leaves a gap.
 _USED_CSS = """
-.k .used { display: inline-flex; align-items: center; gap: 4px; margin-right: 12px; white-space: nowrap;
-  color: var(--mui-palette-text-secondary); font-size: 0.8125rem; }
-.k .used svg { width: 14px; height: 14px; fill: currentColor; }
-.k .used b { font-weight: 400; font-family: "Roboto", sans-serif; }
+.k .used-by { display: grid; grid-template-columns: repeat(2, 36px); column-gap: 12px; align-items: center;
+  color: var(--mui-palette-text-secondary); font-size: 0.8125rem; line-height: 20px; }
+.k .used { display: flex; align-items: center; justify-content: space-between; white-space: nowrap; }
+.k .used .icon { display: flex; align-items: center; justify-content: center; flex: none; width: 14px; height: 14px; }
+.k .used svg { display: block; width: 14px; height: 14px; fill: currentColor; }
+.k .used b { font-weight: 400; font-family: "Roboto", sans-serif; font-size: 0.875rem; line-height: 1; }
+.k .used .n { min-width: 2ch; text-align: right; font-variant-numeric: tabular-nums; }
 """
 
 
+def _used_slot(kind: str, names: Sequence[str], icon: str) -> str:
+    if not names:
+        return '<span class="used empty"></span>'
+    return (
+        f'<span class="used" title="{kind}: {esc(", ".join(names))}">'
+        f'<span class="icon">{icon}</span><span class="n">{len(names)}</span></span>'
+    )
+
+
 def used_html(dashboards: Sequence[t.Any], metrics: Sequence[str]) -> str:
-    """How many dashboards and metrics use a table, with their names as tooltips."""
-    parts = []
-    if dashboards:
-        titles = esc(", ".join(d.title for d in dashboards))
-        parts.append(f'<span class="used" title="Dashboards: {titles}">{DASHBOARD_SVG}{len(dashboards)}</span>')
-    if metrics:
-        parts.append(f'<span class="used" title="Metrics: {esc(", ".join(metrics))}"><b>Σ</b>{len(metrics)}</span>')
-    return "".join(parts) or '<span class="muted">-</span>'
+    """How many dashboards and metrics use a table, each kind in its own slot, with their names as tooltips."""
+    if not dashboards and not metrics:
+        return '<span class="muted">-</span>'
+    return (
+        '<div class="used-by">'
+        + _used_slot("Dashboards", [d.title for d in dashboards], DASHBOARD_SVG)
+        + _used_slot("Metrics", list(metrics), "<b>Σ</b>")
+        + "</div>"
+    )
 
 
 # Below this width the table drops its Source and Columns columns.
@@ -246,7 +260,7 @@ class _CatalogTable(Table):
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
-        header = self._layout.objects[1]
+        header = self._layout.objects[1].objects[0]
         header.stylesheets = [*header.stylesheets, _NARROW_CSS]
 
     def set_rows(self, rows):
@@ -340,7 +354,7 @@ class CatalogSettings(Viewer):
                 ("Source", "1fr"),
                 ("Rows", "0.7fr"),
                 ("Columns", "2.2fr"),
-                ("Used by", "0.9fr"),
+                ("Used by", "96px"),
                 ("", "44px"),
             ],
             toolbar=toolbar,
