@@ -41,9 +41,10 @@ from .access_editor import (
 )
 from .add_data import AddDataDialog
 from .catalog import (
-    NOT_ADMIN_ACCESS, ColumnInfo, TableDetail, TableInfo, catalog_tables,
-    known_info, plain_text, raw_section, safe_error, set_assistant,
-    set_table_access, table_detail, table_info,
+    NOT_ADMIN_ACCESS, ColumnInfo, TableDetail, TableInfo, catalog_pool,
+    catalog_tables, known_info, list_tables_quietly, listing_due, plain_text,
+    raw_section, remember_info, safe_error, set_assistant, set_table_access,
+    table_detail, table_info, unlisted_refs,
 )
 from .metadata import (
     NO_MODEL, NO_STORE, NOT_ADMIN_ENRICH, NOT_ADMIN_REFRESH, EnrichmentModel,
@@ -57,6 +58,8 @@ logger = logging.getLogger(__name__)
 
 # The tables whose row and column counts the list reads by itself; the others when their drawer opens.
 LIST_TABLES = 50
+# Milliseconds the table waits to draw again after a read finishes, so reads finishing together are drawn once.
+REDRAW_DELAY = 250
 # The column names a row lists.
 NAMES_SHOWN = 6
 # The rows the table draws at most; a search narrows down the others.
@@ -209,23 +212,37 @@ DASHBOARD_SVG = (
     '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 13h8V3H3zm0 8h8v-6H3zm10 0h8V11h-8zm0-18v6h8V3z"/></svg>'
 )
 
+# Each kind of user has its own slot, so a kind lines up down the table and a missing one leaves a gap.
 _USED_CSS = """
-.k .used { display: inline-flex; align-items: center; gap: 4px; margin-right: 12px; white-space: nowrap;
-  color: var(--mui-palette-text-secondary); font-size: 0.8125rem; }
-.k .used svg { width: 14px; height: 14px; fill: currentColor; }
-.k .used b { font-weight: 400; font-family: "Roboto", sans-serif; }
+.k .used-by { display: grid; grid-template-columns: repeat(2, 36px); column-gap: 12px; align-items: center;
+  color: var(--mui-palette-text-secondary); font-size: 0.8125rem; line-height: 20px; }
+.k .used { display: flex; align-items: center; justify-content: space-between; white-space: nowrap; }
+.k .used .icon { display: flex; align-items: center; justify-content: center; flex: none; width: 14px; height: 14px; }
+.k .used svg { display: block; width: 14px; height: 14px; fill: currentColor; }
+.k .used b { font-weight: 400; font-family: "Roboto", sans-serif; font-size: 0.875rem; line-height: 1; }
+.k .used .n { min-width: 2ch; text-align: right; font-variant-numeric: tabular-nums; }
 """
 
 
+def _used_slot(kind: str, names: Sequence[str], icon: str) -> str:
+    if not names:
+        return '<span class="used empty"></span>'
+    return (
+        f'<span class="used" title="{kind}: {esc(", ".join(names))}">'
+        f'<span class="icon">{icon}</span><span class="n">{len(names)}</span></span>'
+    )
+
+
 def used_html(dashboards: Sequence[t.Any], metrics: Sequence[str]) -> str:
-    """How many dashboards and metrics use a table, with their names as tooltips."""
-    parts = []
-    if dashboards:
-        titles = esc(", ".join(d.title for d in dashboards))
-        parts.append(f'<span class="used" title="Dashboards: {titles}">{DASHBOARD_SVG}{len(dashboards)}</span>')
-    if metrics:
-        parts.append(f'<span class="used" title="Metrics: {esc(", ".join(metrics))}"><b>Σ</b>{len(metrics)}</span>')
-    return "".join(parts) or '<span class="muted">-</span>'
+    """How many dashboards and metrics use a table, each kind in its own slot, with their names as tooltips."""
+    if not dashboards and not metrics:
+        return '<span class="muted">-</span>'
+    return (
+        '<div class="used-by">'
+        + _used_slot("Dashboards", [d.title for d in dashboards], DASHBOARD_SVG)
+        + _used_slot("Metrics", list(metrics), "<b>Σ</b>")
+        + "</div>"
+    )
 
 
 # Below this width the table drops its Source and Columns columns.
@@ -243,7 +260,7 @@ class _CatalogTable(Table):
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
-        header = self._layout.objects[1]
+        header = self._layout.objects[1].objects[0]
         header.stylesheets = [*header.stylesheets, _NARROW_CSS]
 
     def set_rows(self, rows):
@@ -273,8 +290,10 @@ class CatalogSettings(Viewer):
         self, project: Project, editable: bool = True, app: t.Any = None, show_add: bool = True,
         on_select: t.Callable[[tuple[str, str] | None], t.Any] | None = None,
         on_open: t.Callable[[str], t.Any] | None = None, on_change: t.Callable[[], t.Any] | None = None,
-        **params,
+        on_listed: t.Callable[[], t.Any] | None = None, **params,
     ):
+        from .nodes import _in_served_session
+
         super().__init__(editable=editable, **params)
         self.project = project
         self._app = app if app is not None else current_app()
@@ -283,6 +302,12 @@ class CatalogSettings(Viewer):
         self._on_select = on_select
         self._on_open = on_open
         self._on_change = on_change
+        # Told a source listed its tables in the background, e.g. so the Data page counts them.
+        self._on_listed = on_listed
+        self._doc = pn.state.curdoc if _in_served_session() else None
+        self._redraw_queued = False
+        self._listing: set[str] = set()
+        self._unlisted: list[str] = []
         self._usage: tuple[dict, dict] | None = None
         self._model_known: bool | None = None
         self._rendering = False
@@ -329,7 +354,7 @@ class CatalogSettings(Viewer):
                 ("Source", "1fr"),
                 ("Rows", "0.7fr"),
                 ("Columns", "2.2fr"),
-                ("Used by", "0.9fr"),
+                ("Used by", "96px"),
                 ("", "44px"),
             ],
             toolbar=toolbar,
@@ -354,8 +379,10 @@ class CatalogSettings(Viewer):
             sizing_mode="stretch_width",
             css_classes=["flowdash-admin-catalog-section"],
         )
-        self.refresh()
+        # Drawn from what the sources listed and read before; the rest is read in the background.
+        self._list_sources()
         self._read_infos()
+        self.refresh()
 
     # ------------------------------------------------------------------
     # Data
@@ -412,10 +439,14 @@ class CatalogSettings(Viewer):
 
     def rows(self) -> list[dict[str, t.Any]]:
         """What the table shows for each table of each source, in the order the sources are served."""
-        from .access import can_access_table
+        from .access import can_access_source, can_access_table
 
         context = self.project.context or {}
-        tables, self._listing_errors = catalog_tables(context, self.section())
+        tables, self._listing_errors = catalog_tables(context, self.section(), known=True)
+        self._unlisted = [ref for ref in unlisted_refs(context) if can_access_source(ref, context, app=self._app)]
+        self._listing_errors = {
+            ref: error for ref, error in self._listing_errors.items() if can_access_source(ref, context, app=self._app)
+        }
         rows = []
         for entry in tables:
             if not can_access_table(entry.source, entry.table, context, app=self._app):
@@ -452,24 +483,64 @@ class CatalogSettings(Viewer):
     def _schedule(self, work: t.Callable[[], t.Any], done: t.Callable[[], t.Any]) -> None:
         from .nodes import in_background
 
-        in_background(work, done)
+        in_background(work, done, pool=catalog_pool())
+
+    def _redraw(self) -> None:
+        """Draw the table again shortly, once for all the reads finishing meanwhile."""
+        if self._doc is None:
+            self.refresh()
+            return
+        if self._redraw_queued:
+            return
+        self._redraw_queued = True
+
+        def draw():
+            self._redraw_queued = False
+            self.refresh()
+
+        try:
+            self._doc.add_timeout_callback(draw, REDRAW_DELAY)
+        except Exception:
+            self._redraw_queued = False
+            self.refresh()
+
+    def _list_sources(self) -> None:
+        """
+        List the tables of each source that has not listed them within
+        ``catalog.LISTING_TTL``, in the background, then draw the table and
+        read the rows and columns of the tables it did not show before.
+        """
+        for ref, source in self.sources().items():
+            if ref in self._listing or not listing_due(source):
+                continue
+            self._listing.add(ref)
+
+            def done(ref=ref):
+                self._listing.discard(ref)
+                self._read_infos()
+                self._redraw()
+                if self._on_listed is not None:
+                    self._on_listed()
+
+            self._schedule(partial(list_tables_quietly, source), done)
 
     def _read_infos(self, rows: Sequence[dict[str, t.Any]] | None = None):
-        """Read the rows and columns of the first ``LIST_TABLES`` tables not known yet, then redraw."""
+        """
+        Read the rows and columns of the first ``LIST_TABLES`` tables not
+        known yet, each on its own, showing "Reading…" meanwhile, so a slow
+        table holds up only its own row.
+        """
         rows = self.rows() if rows is None else rows
         pending = [
             (row["ref"], row["source"], row["table"]) for row in rows if (row["ref"], row["table"]) not in self._infos
         ][:LIST_TABLES]
-        if not pending:
-            return
         for ref, _, table in pending:
             self._infos[(ref, table)] = TableInfo(loading=True)
-
-        def work():
-            for ref, source, table in pending:
+        for ref, source, table in pending:
+            def work(ref=ref, source=source, table=table):
                 self._infos[(ref, table)] = table_info(source, table)
 
-        self._schedule(work, self.refresh)
+            self._schedule(work, self._redraw)
 
     def _may_refresh(self) -> bool:
         """Whether this session may refresh metadata, which drops caches every session shares (admins only)."""
@@ -542,12 +613,13 @@ class CatalogSettings(Viewer):
                     self._loading.visible = False
                 return
             detail = result[0]
-            self._infos[(ref, table)] = TableInfo(
+            self._infos[(ref, table)] = info = TableInfo(
                 rows=detail.rows,
                 columns=[c.name for c in detail.columns],
                 description=detail.description,
                 error=detail.error if not detail.columns else None,
             )
+            remember_info(source, table, info)
             self.refresh()
             if self.selected == (ref, table):
                 self._detail = detail
@@ -582,8 +654,9 @@ class CatalogSettings(Viewer):
     def refresh(self):
         """Draw the chips and the table from the sources and the project file."""
         self._alert.visible = False
+        self._list_sources()
         rows = self.rows()
-        refs = list(dict.fromkeys(row["ref"] for row in rows))
+        refs = list(dict.fromkeys([*(row["ref"] for row in rows), *self._unlisted]))
         counts = {"all": len(rows), "off": sum(not row["assistant"] for row in rows)}
         for ref in refs:
             counts[f"source:{ref}"] = sum(row["ref"] == ref for row in rows)
@@ -620,6 +693,15 @@ class CatalogSettings(Viewer):
                     cell(f'<span class="main">{esc(ref)}</span>'), cell(""), cell(""), cell(""), cell(""),
                 ])
                 for ref, message in self._listing_errors.items()
+                if self.filter in ("all", f"source:{ref}")
+            ]
+            table_rows += [
+                (f"{ref}--listing", [
+                    cell(""),
+                    cell('<span class="main muted">Listing its tables…</span>'),
+                    cell(f'<span class="main">{esc(ref)}</span>'), cell(""), cell(""), cell(""), cell(""),
+                ])
+                for ref in self._unlisted
                 if self.filter in ("all", f"source:{ref}")
             ]
             self._table.set_rows(table_rows)

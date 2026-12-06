@@ -1122,8 +1122,13 @@ def authorized_tables(
     app: t.Any = None,
     identity: t.Any = _UNSET,
     admin: bool | Callable[[], bool] | None = None,
+    listed: Sequence[str] | None = None,
 ) -> list[str]:
-    """The listed tables of ``source`` that the session is permitted to access."""
+    """
+    The listed tables of ``source`` that the session is permitted to
+    access, of ``listed`` when given, e.g. the tables the catalog listed
+    before, instead of listing them again.
+    """
     from .nodes import listed_tables
 
     context, resolved_identity, resolved_admin = _resolve_session(
@@ -1135,9 +1140,8 @@ def authorized_tables(
     if not can_access_source(source, context, identity=resolved_identity, admin=resolved_admin):
         return []
     restricted = restricted_tables(source, context, identity=resolved_identity, admin=resolved_admin)
-    if not restricted:
-        return listed_tables(source)
-    return [table for table in listed_tables(source) if table not in restricted]
+    tables = list(listed) if listed is not None else listed_tables(source)
+    return [table for table in tables if table not in restricted] if restricted else tables
 
 
 def authorized_metrics(

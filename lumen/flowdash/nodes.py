@@ -1347,11 +1347,13 @@ def _fetch_preview(pipeline: Pipeline) -> None:
         _PREVIEW_FAILED[pipeline] = message[0] if message else type(exc).__name__
 
 
-def in_background(work: Callable[[], Any], done: Callable[[], Any]) -> None:
+def in_background(
+    work: Callable[[], Any], done: Callable[[], Any], pool: ThreadPoolExecutor | None = None,
+) -> None:
     """
-    Run ``work`` on a worker thread and then ``done`` on the session's
-    event loop, e.g. to read a table's metadata for a view; both at once
-    outside a served session.
+    Run ``work`` on a worker thread of ``pool`` (by default the previews')
+    and then ``done`` on the session's event loop, e.g. to read a table's
+    metadata for a view; both at once outside a served session.
     """
     if not _in_served_session():
         work()
@@ -1369,7 +1371,7 @@ def in_background(work: Callable[[], Any], done: Callable[[], Any]) -> None:
                 logger.warning("Could not read the data: %s", type(exc).__name__)
             _schedule(done, doc, loop)
 
-    _preview_pool().submit(in_session(work)).add_done_callback(finished)
+    (pool or _preview_pool()).submit(in_session(work)).add_done_callback(finished)
 
 
 def _schedule(callback: Any, doc: Any, loop: asyncio.AbstractEventLoop | None) -> None:

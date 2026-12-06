@@ -42,7 +42,7 @@ pandas = "*"
 # both are only on the pyviz dev label so far, as in panel-flowdash's pixi.toml.
 # TODO: Move them to conda-forge once Panel 1.11.3 and panel-material-ui 0.18.0 are out.
 panel = { version = ">=1.11.3a0", channel = "pyviz/label/dev" }
-panel-material-ui = { version = ">=0.18.0rc1", channel = "pyviz/label/dev" }
+panel-material-ui = { version = ">=0.18.0rc2", channel = "pyviz/label/dev" }
 param = { version = ">=2.5.0", channel = "conda-forge" }
 pillow = ">=13.0.0"
 pip = "*"
@@ -54,7 +54,7 @@ tornado = "*"
 tqdm = "*"
 
 [feature.flowdash.pypi-dependencies]
-panel-flowdash = { version = ">=0.1.0rc25", extras = ["agent"] }
+panel-flowdash = { version = ">=0.1.0rc28", extras = ["agent"] }
 
 # dbt-sl-sdk requires Python <3.14, so test-314 runs without it.
 [feature.dbt.pypi-dependencies]

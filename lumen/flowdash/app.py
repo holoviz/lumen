@@ -267,7 +267,11 @@ def _names(source: Source) -> tuple[str, list[str]]:
         stems = sorted({file.stem for file in files})
         legacy = [FILES_REF, "local", *stems, *(f"{stem}_{FILES_REF}" for stem in stems), *folders]
         return _slug(source.name) or "data", legacy
-    tables = list(source.get_tables())
+    from .catalog import list_tables
+
+    # Listed through the catalog, so the first session draws the source's tables without listing them again.
+    # The catalog leaves out LEGACY_TABLE aliases, which only the served files' source has, and it returned above.
+    tables = list_tables(source)
     if not _auto_named(source) and (name := _slug(source.name)):
         return name, [f"{name}_{_type_slug(source)}"]
     location = getattr(source, "uri", None) or getattr(source, "url", None)
