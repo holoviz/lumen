@@ -1536,10 +1536,11 @@ class Table(View):
     def _is_remote_paginated(self) -> bool:
         return (
             self.pipeline is not None
-            and getattr(self.pipeline, 'paginated', False)
+            and self.pipeline.paginated
             and self.pipeline.pipeline is None
             and not self.pipeline.transforms
-            and hasattr(getattr(self.pipeline, 'source', None), 'get_sql_expr')
+            and self.pipeline.source is not None
+            and self.pipeline.source._supports_sql
         )
 
     def get_panel(self):

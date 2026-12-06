@@ -335,6 +335,17 @@ def test_table_pagination_remote_preserves_existing_limit(tmp_path):
     pipeline._update_data()
     assert len(pipeline.data) == 75
 
+    # Also verify a user LIMIT smaller than page_size (e.g. LIMIT 5) survives.
+    small_sql = 'SELECT * FROM "paginated_tbl" LIMIT 5'
+    small_source = base_source.create_sql_expr_source({'small_limited_tbl': small_sql})
+    small_pipeline = Pipeline(source=small_source, table='small_limited_tbl', paginated=True)
+    small_panel = Table(pipeline=small_pipeline).get_panel()
+    assert small_panel.param.page.bounds == (1, 1)
+    assert len(small_panel.value) == 5
+    assert small_panel.value['id'].tolist() == [1, 2, 3, 4, 5]
+    assert small_source.tables['small_limited_tbl'] == small_sql
+    assert len(small_pipeline.data) == 5
+
 
 
 @pytest.mark.parametrize("view_type", ("table", "hvplot"))
