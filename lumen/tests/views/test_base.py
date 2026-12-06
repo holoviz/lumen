@@ -261,6 +261,8 @@ def test_table_user_configuration_merges(set_root):
     panel = table.get_panel()
     config = panel._configuration
     assert config['columnDefaults']['maxInitialWidth'] == 500
+    assert config['columnDefaults']['headerSort'] is False
+
 
 def test_table_pagination_remote(tmp_path):
     if DuckDBSource is None:
@@ -270,6 +272,8 @@ def test_table_pagination_remote(tmp_path):
     df.to_csv(csv_file, index=False)
 
     source = DuckDBSource(tables={'paginated_tbl': str(csv_file)})
+    original_sql = source.get_sql_expr('paginated_tbl')
+    original_table_sql = source.tables['paginated_tbl']
     pipeline = Pipeline(source=source, table='paginated_tbl', paginated=True)
     table = Table(pipeline=pipeline)
     panel = table.get_panel()
@@ -279,6 +283,8 @@ def test_table_pagination_remote(tmp_path):
     assert panel.param.page.bounds == (1, 3)
     assert len(panel.value) == 50
     assert panel.value['id'].tolist()[:3] == [1, 2, 3]
+    # Paginated Table rendering must not eagerly materialize full pipeline.data.
+    assert pipeline._param__private.values.get('data') is None
 
     model = panel.get_root()
     assert model.max_page == 3
@@ -291,6 +297,43 @@ def test_table_pagination_remote(tmp_path):
     panel.page = 3
     assert len(panel.value) == 20
     assert panel.value['id'].tolist()[:3] == [101, 102, 103]
+
+    # Source SQL must never be mutated by paging, and downstream pipeline.data
+    # must still return the full unpaginated dataset.
+    assert source.get_sql_expr('paginated_tbl') == original_sql
+    assert source.tables['paginated_tbl'] == original_table_sql
+    assert pipeline._param__private.values.get('data') is None
+    assert len(pipeline.data) == 120
+    assert pipeline.data['id'].tolist()[0] == 1
+    assert pipeline.data['id'].tolist()[-1] == 120
+
+
+def test_table_pagination_remote_preserves_existing_limit(tmp_path):
+    if DuckDBSource is None:
+        pytest.skip("DuckDB not available")
+    csv_file = tmp_path / "test_paginated_limit.csv"
+    df = pd.DataFrame({'id': range(1, 121), 'name': [f'row_{i}' for i in range(1, 121)]})
+    df.to_csv(csv_file, index=False)
+
+    base_source = DuckDBSource(tables={'paginated_tbl': str(csv_file)})
+    sql_expr = 'SELECT * FROM "paginated_tbl" LIMIT 75'
+    source = base_source.create_sql_expr_source({'limited_tbl': sql_expr})
+    pipeline = Pipeline(source=source, table='limited_tbl', paginated=True)
+    table = Table(pipeline=pipeline)
+    panel = table.get_panel()
+
+    assert panel.param.page.bounds == (1, 2)
+    assert len(panel.value) == 50
+
+    panel.page = 2
+    assert len(panel.value) == 25
+    assert panel.value['id'].tolist()[0] == 51
+    assert panel.value['id'].tolist()[-1] == 75
+
+    # Source SQL must remain untouched and full pipeline.data returns all 75 rows.
+    assert source.tables['limited_tbl'] == sql_expr
+    pipeline._update_data()
+    assert len(pipeline.data) == 75
 
 
 

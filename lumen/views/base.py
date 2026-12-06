@@ -21,7 +21,6 @@ import numpy as np
 import pandas as pd
 import panel as pn
 import param  # type: ignore
-import sqlglot
 
 from bokeh.models import ColumnDataSource, NumeralTickFormatter  # type: ignore
 from holoviews import Overlay  # type: ignore
@@ -1534,67 +1533,61 @@ class Table(View):
 
     _panel_type = pn.widgets.tables.Tabulator
 
+    def _is_remote_paginated(self) -> bool:
+        return (
+            self.pipeline is not None
+            and getattr(self.pipeline, 'paginated', False)
+            and self.pipeline.pipeline is None
+            and not self.pipeline.transforms
+            and hasattr(getattr(self.pipeline, 'source', None), 'get_sql_expr')
+        )
+
     def get_panel(self):
-        params = self._normalize_params(self._get_params())
         config = {'columnDefaults': {'maxInitialWidth': 300}}
         if 'configuration' in self.kwargs:
             config.update(self.kwargs['configuration'])
-        params['configuration'] = config
 
-        is_paginated = getattr(self.pipeline, 'paginated', False)
-        if is_paginated and hasattr(getattr(self.pipeline, 'source', None), 'get_sql_expr'):
-            sql_expr = self.pipeline.source.get_sql_expr(self.pipeline.table)
-
-            total_count = None
+        if self._is_remote_paginated():
             try:
-                count_expr = sql_expr
-                try:
-                    parsed_count = sqlglot.parse_one(sql_expr)
-                    parsed_count.set('limit', None)
-                    parsed_count.set('offset', None)
-                    count_expr = parsed_count.sql()
-                except Exception:
-                    pass
-                count_query = f"SELECT count(*) FROM ({count_expr})"
-                total_count = int(self.pipeline.source.execute(count_query).iloc[0, 0])
+                total_count = self.pipeline._fetch_paginated_count()
             except Exception:
                 total_count = None
 
-            page_size = 50
-            params['page_size'] = page_size
-            params['pagination'] = 'remote'
-            if total_count is None:
-                return self._panel_type(**params)
+            if total_count is not None:
+                page_size = self.page_size or 50
 
-            params['total_rows'] = total_count
-            tabulator = _RemotePageTabulator(**params)
-            tabulator._update_max_page()
+                def load_page(page):
+                    current_page = page or 1
+                    offset = (current_page - 1) * page_size
+                    new_chunk = as_pandas(self.pipeline._fetch_paginated_data(
+                        limit=page_size,
+                        offset=offset,
+                    ))
+                    new_chunk.index = pd.RangeIndex(offset, offset + len(new_chunk))
+                    return geometry_to_wkt(new_chunk)
 
-            def load_page(page):
-                current_page = page or 1
-                offset = (current_page - 1) * page_size
+                params = self._normalize_params(self._get_params(value=load_page(1)))
+                params['configuration'] = config
+                params['page_size'] = page_size
+                params['pagination'] = 'remote'
+                params['total_rows'] = total_count
+                tabulator = _RemotePageTabulator(**params)
+                tabulator._update_max_page()
+                tabulator.page_loader = load_page
+                return tabulator
 
-                new_chunk = as_pandas(self.pipeline._fetch_paginated_data(
-                    sql_expr,
-                    self.pipeline._filter_query(),
-                    limit=page_size,
-                    offset=offset,
-                ))
-                new_chunk.index = pd.RangeIndex(offset, offset + len(new_chunk))
-                return geometry_to_wkt(new_chunk)
-
-            tabulator.page_loader = load_page
-
-            return tabulator
-
+        params = self._normalize_params(self._get_params())
+        params['configuration'] = config
         return self._panel_type(**params)
 
-    def _get_params(self):
+    def _get_params(self, value=None):
         kwargs = {k: v for k, v in self.kwargs.items() if k != 'configuration'}
-        params = dict(
+        if value is None:
             # geometry columns hold shapely objects Bokeh cannot serialize, so
             # render them as WKT text in the table (see holoviz/panel#8663)
-            value=geometry_to_wkt(self.get_data()),
+            value = geometry_to_wkt(self.get_data())
+        params = dict(
+            value=value,
             disabled=True,
             page_size=self.page_size,
             sizing_mode='stretch_width',

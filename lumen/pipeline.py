@@ -11,7 +11,6 @@ import numpy as np
 import pandas as pd
 import panel as pn
 import param  # type: ignore
-import sqlglot
 import tqdm  # type: ignore
 
 from holoviews import Dataset  # type: ignore
@@ -27,7 +26,7 @@ from .filters.base import Filter, ParamFilter, WidgetFilter
 from .sources.base import Source
 from .state import state
 from .transforms.base import Columns, Filter as FilterTransform, Transform
-from .transforms.sql import SQLColumns, SQLTransform
+from .transforms.sql import SQLColumns, SQLCount, SQLLimit, SQLTransform
 from .util import (
     DATAFRAME_BACKENDS, VARIABLE_RE, as_narwhals, as_pandas, catch_and_notify,
     collect_lazy, get_dataframe_schema, is_narwhals, is_ref, to_backend,
@@ -372,71 +371,66 @@ class Pipeline(Viewer, Component):
             return None
         return SQLColumns(columns=columns)
 
-    def _is_preview_query(self, sql_expr: str) -> bool:
-        """Check if query is a SELECT * query or already has a LIMIT clause."""
-        try:
-            parsed = sqlglot.parse_one(sql_expr)
-            if not isinstance(parsed, sqlglot.exp.Select):
-                return False
-            # Check if query has a LIMIT clause
-            has_limit = parsed.args.get("limit") is not None
-            # Check if query is selecting all columns (SELECT *)
-            is_select_star = any(isinstance(expr, sqlglot.exp.Star) for expr in parsed.expressions)
-            return is_select_star or has_limit
-        except Exception:
-            upper = sql_expr.upper()
-            return "SELECT *" in upper or " LIMIT " in upper
-
-    def _fetch_paginated_data(self, sql_expr: str, query: dict, limit: int | None = 50, offset: int = 0):
-        """
-        Replace hardcoded values with dynamic limit/offset variables, apply sql_transforms,
-        and fetch data.
-        """
-        try:
-            parsed = sqlglot.parse_one(sql_expr)
-            if limit is not None:
-                parsed = parsed.limit(limit).offset(offset)
-            cleaned_sql = parsed.sql()
-        except Exception:
-            cleaned_sql = sql_expr
-            if limit is not None:
-                cleaned_sql += f" LIMIT {limit} OFFSET {offset}"
-
-        if isinstance(getattr(self.source, 'tables', None), dict):
-            self.source.tables[self.table] = cleaned_sql
-
+    def _build_sql_transforms(self) -> list[SQLTransform]:
+        transforms: list[SQLTransform] = []
         if self.sql_transforms:
             if not self.source._supports_sql:
                 raise ValidationError(
                     'Can only use sql transforms source that support them. '
                     f'Found source typed {self.source.source_type!r} instead.'
                 )
-            query['sql_transforms'] = self.sql_transforms
-
+            transforms.extend(self.sql_transforms)
         if pushdown := self._pushdown_transform():
-            query['sql_transforms'] = [*query.get('sql_transforms', []), pushdown]
+            transforms.append(pushdown)
+        return transforms
 
+    def _fetch_paginated_data(
+        self,
+        limit: int | None = 50,
+        offset: int = 0,
+        query: dict | None = None,
+    ):
+        """
+        Fetch a single page of rows using transient SQL transforms without
+        mutating the underlying source's SQL definition or ``pipeline.data``.
+        """
+        query = dict(self._filter_query() if query is None else query)
+        sql_transforms = self._build_sql_transforms()
+        if limit is not None or offset:
+            sql_transforms.append(SQLLimit(limit=limit, offset=offset or None))
+        if sql_transforms:
+            query['sql_transforms'] = sql_transforms
         return self.source.get(self.table, **query)
+
+    def _fetch_paginated_count(self, query: dict | None = None) -> int:
+        """
+        Return the total number of rows matching the current SQL query and
+        filters without mutating the underlying source.
+        """
+        query = dict(self._filter_query() if query is None else query)
+        sql_transforms = self._build_sql_transforms()
+        sql_transforms.append(SQLCount())
+        query['sql_transforms'] = sql_transforms
+        count_df = as_pandas(self.source.get(self.table, **query))
+        return int(count_df.iloc[0, 0])
 
     def _compute_data(self):
         query = self._filter_query()
 
         if self.pipeline is None:
-            sql_expr = self.source.get_sql_expr(self.table) if hasattr(self.source, 'get_sql_expr') else None
-            if self.paginated and sql_expr and self._is_preview_query(sql_expr):
-                data = self._fetch_paginated_data(sql_expr, query)
-            else:
-                # Original execution flow
-                if self.sql_transforms:
-                    if not self.source._supports_sql:
-                        raise ValidationError(
-                            'Can only use sql transforms source that support them. '
-                            f'Found source typed {self.source.source_type!r} instead.'
-                        )
-                    query['sql_transforms'] = self.sql_transforms
-                if pushdown := self._pushdown_transform():
-                    query['sql_transforms'] = [*query.get('sql_transforms', []), pushdown]
-                data = self.source.get(self.table, **query)
+            # Compute SQL transform expression
+            if self.sql_transforms:
+                if not self.source._supports_sql:
+                    raise ValidationError(
+                        'Can only use sql transforms source that support them. '
+                        f'Found source typed {self.source.source_type!r} instead.'
+                    )
+                query['sql_transforms'] = self.sql_transforms
+            if pushdown := self._pushdown_transform():
+                # Last, so the filter and the declared transforms above still
+                # see every column.
+                query['sql_transforms'] = [*query.get('sql_transforms', []), pushdown]
+            data = self.source.get(self.table, **query)
         else:
             pipelines = []
             current = self
