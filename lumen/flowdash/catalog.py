@@ -16,7 +16,10 @@ The host puts a ``ProjectCatalog`` (or a ``Catalog``) in the editor's
 context under ``CATALOG_KEY``; ``hidden_tables`` reads it from there.
 
 This module also reads what the app's sources say of their tables
-(``catalog_tables``, ``table_info``, ``table_detail``) and writes the
+(``catalog_tables``, ``table_info``, ``table_detail``), keeping the
+tables each source lists and their rows and columns for every session (so
+a view draws them from ``known_tables`` and ``cached_info`` at once and
+reads the rest off the event loop), and writes the
 section (``set_assistant``), for any view that shows them: the Data
 section (``lumen.flowdash.data_section``), or the admin view's Catalog on a
 panel-flowdash without sidebar sections (``lumen.flowdash.catalog_admin``).
@@ -30,8 +33,11 @@ import logging
 import math
 import re
 import threading
+import time
+import weakref
 
-from collections.abc import Collection, Mapping
+from collections.abc import Callable, Collection, Mapping
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -358,8 +364,137 @@ class CatalogTable:
     """The ``lumen.flowdash.uploads.Upload`` the source was read from, if it is an upload."""
 
 
+# ---------------------------------------------------------------------------
+# What the sources list, kept for every session
+
+# Seconds a source's listed tables, and a table's rows and columns, are shown without reading them again.
+LISTING_TTL = 60
+INFO_TTL = 600
+
+_CACHE_LOCK = threading.Lock()
+# By source: when its tables were listed, and the tables or why they could not be listed.
+_LISTINGS: weakref.WeakKeyDictionary[Source, tuple[float, list[str] | None, str | None]] = weakref.WeakKeyDictionary()
+# By source and table: when its rows and columns were read, and what they are.
+_INFOS: weakref.WeakKeyDictionary[Source, dict[str, tuple[float, TableInfo]]] = weakref.WeakKeyDictionary()
+_READING: dict[tuple[Any, ...], Future] = {}
+_POOL: list[ThreadPoolExecutor] = []
+
+
+def catalog_pool() -> ThreadPoolExecutor:
+    """
+    The threads that read the catalog for the Data page, apart from the
+    pool node previews use, so listing and counting many tables does not
+    hold up other sessions' dashboards.
+    """
+    with _CACHE_LOCK:
+        if not _POOL:
+            _POOL.append(ThreadPoolExecutor(4, thread_name_prefix="lumen-catalog"))
+        return _POOL[0]
+
+
+def shared_read(key: tuple[Any, ...], read: Callable[[], Any]) -> Any:
+    """
+    ``read()``, or, while a read of the same ``key`` is running on another
+    thread, its result, so sessions opening the Data page at once read a
+    source once. Call it off the event loop.
+    """
+    with _CACHE_LOCK:
+        future = _READING.get(key)
+        mine = future is None
+        if mine:
+            future = _READING[key] = Future()
+    if not mine:
+        return future.result()
+    try:
+        result = read()
+    except BaseException as exc:
+        future.set_exception(exc)
+        raise
+    else:
+        future.set_result(result)
+        return result
+    finally:
+        with _CACHE_LOCK:
+            _READING.pop(key, None)
+
+
+def known_tables(source: Source) -> list[str] | None:
+    """The tables ``source`` listed last, however long ago, or None when it has not listed them or failed to."""
+    with _CACHE_LOCK:
+        entry = _LISTINGS.get(source)
+    return None if entry is None or entry[1] is None else list(entry[1])
+
+
+def listing_error(source: Source) -> str | None:
+    """Why ``source`` could not list its tables the last time it tried, if it could not."""
+    with _CACHE_LOCK:
+        entry = _LISTINGS.get(source)
+    return None if entry is None else entry[2]
+
+
+def listing_due(source: Source) -> bool:
+    """Whether ``source``'s tables should be listed: never listed, or listed longer than ``LISTING_TTL`` ago."""
+    with _CACHE_LOCK:
+        entry = _LISTINGS.get(source)
+    return entry is None or time.monotonic() - entry[0] > LISTING_TTL
+
+
+def list_tables(source: Source) -> list[str]:
+    """
+    List ``source``'s tables and keep them for ``known_tables``, raising
+    what listing raises. May query the source; call it off the event loop.
+    """
+    from .nodes import listed_tables
+
+    def read():
+        try:
+            names = list(listed_tables(source))
+        except Exception as exc:
+            with _CACHE_LOCK:
+                _LISTINGS[source] = (time.monotonic(), None, safe_error(exc))
+            raise
+        with _CACHE_LOCK:
+            _LISTINGS[source] = (time.monotonic(), names, None)
+        return names
+
+    return list(shared_read(("tables", id(source)), read))
+
+
+def remember_tables(source: Source, tables: Collection[str] | None, error: str | None = None) -> None:
+    """Keep ``tables`` as what ``source`` lists, or ``error`` as why it could not list them, e.g. after a refresh."""
+    with _CACHE_LOCK:
+        _LISTINGS[source] = (time.monotonic(), None if tables is None else list(tables), error)
+
+
+def cached_info(source: Source, table: str) -> TableInfo | None:
+    """The rows, columns and description of ``table`` read within ``INFO_TTL``, without reading it."""
+    with _CACHE_LOCK:
+        entry = _INFOS.get(source, {}).get(table)
+    if entry is None or time.monotonic() - entry[0] > INFO_TTL:
+        return None
+    return dataclasses.replace(entry[1])
+
+
+def remember_info(source: Source, table: str, info: TableInfo) -> None:
+    """Keep what was read of ``table`` for ``cached_info``; an error or a placeholder is not kept."""
+    if info.error is not None or info.loading:
+        return
+    with _CACHE_LOCK:
+        _INFOS.setdefault(source, {})[table] = (time.monotonic(), dataclasses.replace(info))
+
+
+def forget_catalog(source: Source, table: str | None = None) -> None:
+    """Drop what is kept of ``table`` of ``source``, or of all of it and its listed tables when None."""
+    with _CACHE_LOCK:
+        if table is None:
+            _LISTINGS.pop(source, None)
+            _INFOS.pop(source, None)
+        elif (infos := _INFOS.get(source)) is not None:
+            infos.pop(table, None)
+
+
 def catalog_tables(
-    context: Mapping[str, Any], section: Mapping[str, Any] | None = None,
+    context: Mapping[str, Any], section: Mapping[str, Any] | None = None, *, known: bool = False,
 ) -> tuple[list[CatalogTable], dict[str, str]]:
     """
     Every table of every source in ``context``, uploads included, in the
@@ -367,9 +502,12 @@ def catalog_tables(
     ``catalog:`` data, read from the project file in ``context`` when not
     given) leaves it to the assistant; and why the tables of a source that
     failed to list them are missing, by its ref. Lists the tables, which
-    may query a source; run it off the event loop for a slow one.
+    may query a source; run it off the event loop for a slow one. With
+    ``known``, only the tables the sources listed before (``known_tables``),
+    without a query: a source that has not listed them yet is left out,
+    and ``unlisted_refs`` names it.
     """
-    from .nodes import host_sources, listed_tables
+    from .nodes import host_sources
     from .uploads import UPLOADS_KEY
 
     if section is None:
@@ -379,15 +517,30 @@ def catalog_tables(
     hidden = hidden_by_source(section, context)
     tables, errors = [], {}
     for ref, source in host_sources(context).items():
-        try:
-            names = listed_tables(source)
-        except Exception as exc:
-            errors[ref] = safe_error(exc)
-            continue
+        if known:
+            names = known_tables(source)
+            if names is None:
+                if (error := listing_error(source)) is not None:
+                    errors[ref] = error
+                continue
+        else:
+            try:
+                names = list_tables(source)
+            except Exception as exc:
+                errors[ref] = safe_error(exc)
+                continue
         off = hidden.get(id(source), set())
         upload = uploads.get(ref) if uploads is not None else None
         tables.extend(CatalogTable(ref, table, source, table not in off, upload) for table in names)
     return tables, errors
+
+
+def unlisted_refs(context: Mapping[str, Any]) -> list[str]:
+    """The refs of the sources in ``context`` that have not listed their tables yet, nor failed to."""
+    from .nodes import host_sources
+
+    with _CACHE_LOCK:
+        return [ref for ref, source in host_sources(context).items() if source not in _LISTINGS]
 
 
 @dataclass
@@ -460,8 +613,14 @@ def _text(value: Any) -> str:
 
 
 def known_info(source: Source, table: str) -> TableInfo | None:
-    """What is known of ``table`` without a query: the schema the source stored or the frame it holds."""
+    """
+    What is known of ``table`` without a query: what a session read of it
+    lately (``cached_info``), the schema the source stored or the frame it holds.
+    """
     from .nodes import _table_metadata
+
+    if (cached := cached_info(source, table)) is not None:
+        return cached
 
     try:
         rows, columns = _table_metadata(source, table, source._get_schema_cache() or {})
@@ -474,17 +633,27 @@ def known_info(source: Source, table: str) -> TableInfo | None:
 
 
 def table_info(source: Source, table: str) -> TableInfo:
-    """The rows, columns and description of ``table`` from the source's metadata, which may query it."""
-    try:
-        metadata = source.get_metadata(table)
-    except Exception as exc:
-        return TableInfo(error=safe_error(exc))
-    columns = metadata.get("columns")
-    return TableInfo(
-        rows=_count(metadata.get("rows")),
-        columns=[str(c) for c in columns] if isinstance(columns, Mapping) else None,
-        description=_text(metadata.get("description")),
-    )
+    """
+    The rows, columns and description of ``table`` from the source's
+    metadata, which may query it, kept for ``cached_info``. A read of the
+    same table already running on another thread is waited on, not repeated.
+    """
+
+    def read() -> TableInfo:
+        try:
+            metadata = source.get_metadata(table)
+        except Exception as exc:
+            return TableInfo(error=safe_error(exc))
+        columns = metadata.get("columns")
+        info = TableInfo(
+            rows=_count(metadata.get("rows")),
+            columns=[str(c) for c in columns] if isinstance(columns, Mapping) else None,
+            description=_text(metadata.get("description")),
+        )
+        remember_info(source, table, info)
+        return info
+
+    return dataclasses.replace(shared_read(("info", id(source), table), read))
 
 
 def plain_text(value: Any) -> str:

@@ -77,10 +77,17 @@ def parse_chip_id(value: str) -> tuple[str, str | None]:
 
 
 def chip_tables(source: Source, context: Mapping[str, t.Any], identity: t.Any = None) -> list[str]:
-    """The tables of ``source`` the session may give the assistant: accessible and not turned off."""
+    """
+    The tables of ``source`` the session may give the assistant: accessible
+    and not turned off. Those the catalog listed before, if it did, so the
+    Ask home draws its chips without listing a slow source again.
+    """
+    from .catalog import known_tables
+
     kwargs = {} if identity is None else {"identity": identity}
     hidden = hidden_tables(source, context)
-    return [table for table in authorized_tables(source, context, **kwargs) if table not in hidden]
+    listed = known_tables(source)
+    return [table for table in authorized_tables(source, context, listed=listed, **kwargs) if table not in hidden]
 
 
 def count_text(count: int, noun: str) -> str:

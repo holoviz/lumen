@@ -175,6 +175,36 @@ def test_the_data_section_hides_what_the_session_may_not_access(page, tmp_path, 
     expect(page.locator("body")).not_to_contain_text("Restricted readings")
 
 
+def test_the_tables_show_before_a_slow_source_counts_their_rows(page, tmp_path, monkeypatch):
+    import threading
+
+    from lumen.sources.duckdb import DuckDBSource
+
+    counted = threading.Event()
+
+    class Warehouse(DuckDBSource):
+        def get_metadata(self, table):
+            counted.wait(30)
+            return super().get_metadata(table)
+
+    monkeypatch.chdir(tmp_path)
+    source = Warehouse(uri=":memory:", tables={"orders": "SELECT * FROM range(1234) AS t(x)"}, name="warehouse")
+    (tmp_path / PROJECT_FILE).write_text(f"general:\n  admins: [{getpass.getuser()}]\n")
+    routes = build_routes([source], db_path=tmp_path / "dash.db", project=tmp_path / PROJECT_FILE)
+    page.set_viewport_size({"width": 1440, "height": 900})
+    try:
+        serve_component(page, routes, suffix="/data")
+        expect(page.locator(".lumen-data-title")).to_have_text("Tables", timeout=20000)
+        expect(page.locator(".lumen-data-source-warehouse")).to_contain_text("1 table")
+        orders = page.locator(".flowdash-admin-row-warehouse--orders")
+        expect(orders).to_contain_text("Reading")
+        counted.set()
+        expect(orders).to_contain_text("1,234", timeout=15000)
+        expect(orders).not_to_contain_text("Reading")
+    finally:
+        counted.set()
+
+
 def _wide(tmp_path, monkeypatch, admins):
     """Serve one CSV with more columns than the drawer shows at once, some with long values."""
     monkeypatch.chdir(tmp_path)

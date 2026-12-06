@@ -165,8 +165,8 @@ class DataPage(Viewer):
         self._layout = self._build(path, search)
 
     def _build(self, path: str, search: str) -> pn.Row:
-        from .catalog import catalog_tables, raw_section
-        from .data import metric_statuses, source_summaries
+        from .catalog import raw_section
+        from .data import metric_statuses
         from .uploads import UPLOADS_KEY
 
         project = self.project
@@ -174,34 +174,22 @@ class DataPage(Viewer):
         self.uploads = self.context.get(UPLOADS_KEY)
         parts = [part for part in path.strip("/").split("/") if part]
         self.page = "metric" if parts[:1] == ["metrics"] and len(parts) > 1 else (parts[0] if parts else "tables")
-        query = _query(search)
+        self._query = query = _query(search)
         try:
             section = raw_section(project)
         except Exception:
             section = {}
-        from .access import (
-            can_access_metric, can_access_source, can_access_table,
-        )
-        from .data import data_roots
+        from .access import can_access_metric
         from .mcp import mcp_supported, visible_mcp_servers
 
         self._has_mcp = mcp_supported()
-        raw_tables, _ = catalog_tables(self.context, section)
-        tables = [
-            entry for entry in raw_tables
-            if can_access_table(entry.source, entry.table, self.context, app=self.app)
-        ]
-        self.sources = [
-            summary for summary in source_summaries(self.context, tables, data_roots(project))
-            if can_access_source(summary.ref, self.context, app=self.app)
-        ]
+        self._read_sources(section)
         statuses, _ = metric_statuses(project)
         self.statuses = [
             status for status in statuses
             if can_access_metric(status, self.context, app=self.app)
         ]
         self.integrations = visible_mcp_servers(project, self.app, admin=self.admin) if self._has_mcp else []
-        self.n_tables = len(tables)
         if self.page == "metrics":
             content = self._metrics_page()
         elif self.page == "metric":
@@ -211,6 +199,8 @@ class DataPage(Viewer):
         else:
             self.page = "tables"
             content = self._tables_page(query)
+        if self.page != "tables":
+            self._list_sources()
         return pn.Row(
             self._nav(query.get("source")),
             pn.Column(
@@ -221,6 +211,60 @@ class DataPage(Viewer):
             styles={"min-height": "100%", "align-items": "stretch"},
             css_classes=["lumen-data-page", f"lumen-data-{self.page}"],
         )
+
+    def _read_sources(self, section: dict[str, t.Any]) -> None:
+        """
+        The sources and the number of tables from what the sources listed
+        before, without a query; ``_unlisted`` names those still to list.
+        """
+        from .access import can_access_source, can_access_table
+        from .catalog import catalog_tables, unlisted_refs
+        from .data import data_roots, source_summaries
+
+        raw_tables, _ = catalog_tables(self.context, section, known=True)
+        tables = [
+            entry for entry in raw_tables
+            if can_access_table(entry.source, entry.table, self.context, app=self.app)
+        ]
+        self.sources = [
+            summary for summary in source_summaries(self.context, tables, data_roots(self.project))
+            if can_access_source(summary.ref, self.context, app=self.app)
+        ]
+        self.n_tables = len(tables)
+        self._unlisted = set(unlisted_refs(self.context))
+
+    def _list_sources(self) -> None:
+        """List the tables of the sources not listed yet in the background, then count them."""
+        from .catalog import catalog_pool, list_tables
+        from .nodes import host_sources, in_background
+
+        for ref, source in host_sources(self.context).items():
+            if ref not in self._unlisted:
+                continue
+
+            def work(source=source):
+                try:
+                    list_tables(source)
+                except Exception:
+                    pass  # Kept as the source's listing error.
+
+            in_background(work, self._listed, pool=catalog_pool())
+
+    def _listed(self) -> None:
+        """Count the tables again in the nav and the source cards once a source listed them."""
+        from .catalog import raw_section
+
+        try:
+            section = raw_section(self.project)
+        except Exception:
+            section = {}
+        self._read_sources(section)
+        if not hasattr(self, "_layout"):
+            return  # Listed while the page is built, which then draws the nav and cards from these.
+        with pn.io.hold():
+            self._layout[0] = self._nav(self._query.get("source"))
+            if hasattr(self, "_cards_box"):
+                self._cards_box[:] = self._card_items()
 
     def navigate(self, url: str):
         if self._navigate is not None:
@@ -354,6 +398,7 @@ class DataPage(Viewer):
         self.catalog = CatalogSettings(
             self.project, editable=self.admin, app=self.app, show_add=False,
             on_select=self._on_table, on_open=self.navigate, on_change=lambda: self._changed(f"/{ROUTE}"),
+            on_listed=self._listed,
         )
         self._access_dialog = build_access_dialog(app=self.app, project=self.project) if self.admin else None
         add = pmui.Button(
@@ -432,6 +477,8 @@ class DataPage(Viewer):
             noun = "table" if summary.tables == 1 else "tables"
             if summary.problem:
                 last = f'<div class="line problem" title="{esc(summary.problem)}">{esc(_short(summary.problem))}</div>'
+            elif summary.ref in self._unlisted:
+                last = f'<div class="line">Listing its tables… · {esc(summary.origin)}</div>'
             else:
                 last = f'<div class="line">{summary.tables} {noun} · {esc(summary.origin)}</div>'
             access_line = ""

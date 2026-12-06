@@ -60,6 +60,18 @@ def test_chips_are_the_tables_the_person_may_give_the_assistant_grouped_by_sourc
     assert "shop::sales" in {c["id"] for c in data_chips(context, Identity("alice"))}
 
 
+def test_chips_use_the_tables_the_catalog_listed_without_listing_them_again(context, monkeypatch):
+    from lumen.flowdash.catalog import list_tables
+
+    for source in context[SOURCES_KEY].values():
+        list_tables(source)
+    calls = []
+    get_tables = DuckDBSource.get_tables
+    monkeypatch.setattr(DuckDBSource, "get_tables", lambda self: calls.append(1) or get_tables(self))
+    assert [c["id"] for c in data_chips(context, Identity("alice"))] == ["energy::fleet", "energy::codes", "shop::sales"]
+    assert calls == []
+
+
 def test_a_scope_resolves_chips_against_the_sessions_sources(context):
     energy, shop = context[SOURCES_KEY]["energy"], context[SOURCES_KEY]["shop"]
     assert Scope.of([], context) is None

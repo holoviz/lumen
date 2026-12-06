@@ -557,3 +557,146 @@ def test_the_ask_homes_add_data_link_opens_the_dialog_only_for_someone_who_may_a
     project.set("uploads", {"enabled": True})
     assert page(project, search="?add=1").catalog._upload_dialog._dialog.open
     assert not page(project, search="?add=0").catalog._upload_dialog._dialog.open
+
+
+# ---------------------------------------------------------------------------
+# A slow source does not hold up the page
+
+
+class SlowSource(DuckDBSource):
+    """A source that records when it is listed or counted, as a slow remote database would be."""
+
+    def get_tables(self):
+        self.__dict__.setdefault("reads", []).append("tables")
+        return super().get_tables()
+
+    def get_metadata(self, table):
+        self.__dict__.setdefault("reads", []).append(f"metadata {table}")
+        return super().get_metadata(table)
+
+
+@pytest.fixture
+def slow_project(tmp_path):
+    source = SlowSource(uri=":memory:", tables=TABLES, name="warehouse")
+    source.reads = []
+    sources = {"warehouse": source}
+    path = tmp_path / PROJECT_FILE
+    path.write_text("")
+    project = load_project(path, {SOURCES_KEY: sources})
+    project.context[UPLOADS_KEY] = Uploads(tmp_path / "uploads", sources, project=project)
+    project.context[METRICS_KEY] = ProjectMetrics(project)
+    return project, source
+
+
+@pytest.fixture
+def jobs(monkeypatch):
+    """The work the page leaves to a worker thread, run only when the test says so."""
+    from lumen.flowdash import nodes
+
+    class Jobs(list):
+        def run(self):
+            while self:
+                work, done = self.pop(0)
+                work()
+                done()
+
+    queued = Jobs()
+    monkeypatch.setattr(nodes, "in_background", lambda work, done, pool=None: queued.append((work, done)))
+    return queued
+
+
+def _row_text(view, table):
+    return "".join(str(o.object) for o in view.catalog._table._rows[[r["table"] for r in view.catalog.visible_rows()].index(table)].select()
+                   if isinstance(getattr(o, "object", None), str))
+
+
+def test_the_tables_page_draws_before_a_source_lists_or_counts_its_tables(slow_project, jobs):
+    project, source = slow_project
+    view = page(project, admin=True)
+    # Drawn without a query: the source's card and the table say its tables are being listed.
+    assert source.reads == []
+    assert "Listing its tables" in _text(view)
+    assert "Listing its tables" in "".join(
+        str(o.object) for o in view.catalog._table.__panel__().select() if isinstance(getattr(o, "object", None), str)
+    )
+    assert view.n_tables == 0 and jobs
+
+    jobs.run()
+    assert source.reads[0] == "tables"
+    assert view.n_tables == 1 and "1 table" in _text(view) and "Listing its tables" not in _text(view)
+    assert "3" in _row_text(view, "orders") and "3 columns" in _row_text(view, "orders")
+
+
+def test_a_tables_rows_read_once_draw_at_once_for_the_next_session(slow_project, jobs):
+    project, source = slow_project
+    page(project, admin=True)
+    jobs.run()
+    reads = list(source.reads)
+
+    # The next visit, by anyone, finds the tables and their rows in the catalog.
+    view = page(project, user="ana")
+    assert source.reads == reads and not jobs
+    assert "3 columns" in _row_text(view, "orders") and "Reading" not in _row_text(view, "orders")
+
+
+def test_a_table_being_read_shows_reading_until_its_rows_are_known(slow_project, jobs):
+    from lumen.flowdash.catalog import list_tables
+
+    project, source = slow_project
+    list_tables(source)
+    view = page(project, admin=True)
+    assert "Reading" in _row_text(view, "orders")
+    jobs.run()
+    assert "Reading" not in _row_text(view, "orders") and "3 columns" in _row_text(view, "orders")
+
+
+def test_refreshing_a_source_forgets_what_the_catalog_kept_of_it(slow_project, jobs):
+    from lumen.flowdash.catalog import cached_info, known_tables
+    from lumen.flowdash.metadata import invalidate_source, invalidate_table
+
+    project, source = slow_project
+    page(project, admin=True)
+    jobs.run()
+    assert known_tables(source) == ["orders"] and cached_info(source, "orders").rows == 3
+    invalidate_table(source, "orders")
+    assert cached_info(source, "orders") is None and known_tables(source) == ["orders"]
+    invalidate_source(source)
+    assert known_tables(source) is None
+
+
+def test_a_source_that_cannot_list_its_tables_says_why_without_listing_again(slow_project, jobs, monkeypatch):
+    project, source = slow_project
+    monkeypatch.setattr(SlowSource, "get_tables", lambda self: self.reads.append("tables") or 1 / 0)
+    view = page(project, admin=True)
+    jobs.run()
+    assert source.reads == ["tables"]
+    assert "Could not list its tables" in "".join(
+        str(o.object) for o in view.catalog._table.__panel__().select() if isinstance(getattr(o, "object", None), str)
+    )
+    page(project, admin=True)
+    assert not jobs and source.reads == ["tables"]
+
+
+def test_sessions_reading_the_same_table_at_once_read_it_once():
+    import threading
+
+    from lumen.flowdash.catalog import shared_read
+
+    started, release, calls = threading.Event(), threading.Event(), []
+
+    def read():
+        calls.append(1)
+        started.set()
+        release.wait(5)
+        return "rows"
+
+    results = []
+    first = threading.Thread(target=lambda: results.append(shared_read(("info", "t"), read)))
+    first.start()
+    started.wait(5)
+    second = threading.Thread(target=lambda: results.append(shared_read(("info", "t"), read)))
+    second.start()
+    release.set()
+    first.join(5)
+    second.join(5)
+    assert results == ["rows", "rows"] and calls == [1]
