@@ -129,7 +129,7 @@ async def _test_run(
     """
     try:
         sql = clean_sql(str(sql).strip(), src.dialect, prettify=True)
-        check_query(sql, src)
+        check_query(sql, src, context, assistant=context is not None)
         if context is not None:
             if not can_access_source(src, context):
                 raise ModelRetry(refused(access_denied_source(src.name), "access", src.name, source=src, context=context))

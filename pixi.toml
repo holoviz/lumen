@@ -53,8 +53,12 @@ sqlglot = ">=26.26.0"
 tornado = "*"
 tqdm = "*"
 
+# The mcp extra adds pydantic-ai's MCP client for FlowDash's MCP servers; fastmcp is Lumen's MCPTool client.
+[feature.flowdash.dependencies]
+fastmcp = "*"
+
 [feature.flowdash.pypi-dependencies]
-panel-flowdash = { version = ">=0.1.0rc25", extras = ["agent"] }
+panel-flowdash = { version = ">=0.1.0rc25", extras = ["agent", "mcp"] }
 
 # dbt-sl-sdk requires Python <3.14, so test-314 runs without it.
 [feature.dbt.pypi-dependencies]
