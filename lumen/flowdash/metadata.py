@@ -298,6 +298,15 @@ class DescriptionStore:
             self._write_raw(raw)
         return removed
 
+    def rename(self, old: str, new: str) -> None:
+        """Keep the persisted descriptions of ``old`` under ``new``, e.g. for a renamed source."""
+        with self._lock:
+            raw = self._read_raw()
+            if old not in raw:
+                return
+            raw[new] = raw.pop(old)
+            self._write_raw(raw)
+
     def put(self, ref: str, tables: Mapping[str, Mapping[str, t.Any]]) -> None:
         """Persist ``tables`` (as returned by ``pop``) under ``ref``, replacing what ``ref`` had."""
         tables = {str(tbl): dict(entry) for tbl, entry in tables.items() if isinstance(entry, Mapping)}
