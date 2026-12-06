@@ -18,8 +18,8 @@ from lumen.flowdash.add_data import AddDataDialog
 from lumen.flowdash.catalog import hidden_reads
 from lumen.flowdash.checks import check_query
 from lumen.flowdash.connectors import (
-    BIGQUERY, LOCATION, SECRET_ENV_VARS_ENV, SNOWFLAKE, Connector,
-    ConnectorError, Field, connectors, masked, register_connector,
+    BIGQUERY, LOCATION, POSTGRES, S3, SECRET_ENV_VARS_ENV, SNOWFLAKE,
+    Connector, ConnectorError, Field, connectors, masked, register_connector,
     resolved_values, stored_values,
 )
 from lumen.flowdash.project import PROJECT_FILE, load_project
@@ -652,3 +652,148 @@ def test_closing_the_dialog_from_the_browser_forgets_the_secrets_typed(project):
     dialog._location.value = "postgresql://ana:hunter2@db/fleet"
     dialog._dialog.open = False
     assert dialog.values()["private_key"] == "" and dialog._location.value == ""
+
+
+# ---------------------------------------------------------------------------
+# PostgreSQL and S3
+
+
+@pytest.fixture
+def sqlalchemy_source(monkeypatch):
+    """The URLs and parameters PostgreSQL builds its SQLAlchemySource with, given a psycopg2 driver."""
+    built = []
+
+    def source(url, **params):
+        built.append({"url": url, **params})
+        return DuckDBSource(uri=":memory:", tables={"orders": "SELECT 1 AS id"})
+
+    real = connectors_module._importable
+    monkeypatch.setattr(connectors_module, "_importable", lambda *m: "psycopg2" in m or real(*m))
+    monkeypatch.setattr("lumen.sources.sqlalchemy.SQLAlchemySource", source)
+    return built
+
+
+def test_postgres_builds_its_url_from_its_fields(sqlalchemy_source):
+    pytest.importorskip("sqlalchemy")
+    values = {"host": "db.example.com", "port": "6543", "database": "sales", "user": "lumen", "password": "p@ss/word"}
+    POSTGRES.build({**values, "sslmode": "require", "schema": "mart", "tables": "orders, customers"})
+    assert sqlalchemy_source[-1] == {
+        "url": "postgresql+psycopg2://lumen:p%40ss%2Fword@db.example.com:6543/sales?sslmode=require",
+        "schema": "mart", "tables": ["orders", "customers"],
+    }
+    POSTGRES.build({k: v for k, v in values.items() if k not in ("port", "password")})
+    assert sqlalchemy_source[-1] == {"url": "postgresql+psycopg2://lumen@db.example.com:5432/sales"}
+    with pytest.raises(ConnectorError, match="port is not a number"):
+        POSTGRES.build({**values, "port": "x"})
+    assert POSTGRES.describe(values) == "postgresql://lumen@db.example.com:6543/sales"
+    assert POSTGRES.problems({"host": "h", "database": "d", "user": "u"}) == []
+
+
+def test_postgres_names_either_driver_when_neither_is_installed(monkeypatch):
+    monkeypatch.setattr(connectors_module, "_importable", lambda *modules: False)
+    assert POSTGRES.missing() == (
+        "Connecting PostgreSQL needs sqlalchemy, psycopg2 or psycopg, which this server does not have."
+    )
+
+
+def test_s3_reads_each_file_as_a_table_with_its_key_as_a_duckdb_secret():
+    source = S3.build({
+        "paths": "s3://bucket/sales/orders.parquet\ns3://bucket/raw/customers-*.csv",
+        "region": "eu-central-1", "access_key_id": "AKIA123", "secret_access_key": "it's-secret",
+        "endpoint": "http://minio.local:9000",
+    })
+    assert source.tables == {
+        "orders": "SELECT * FROM read_parquet('s3://bucket/sales/orders.parquet')",
+        "customers": "SELECT * FROM read_csv_auto('s3://bucket/raw/customers-*.csv')",
+    }
+    assert source.initializers[-1] == (
+        "CREATE OR REPLACE SECRET (TYPE s3, KEY_ID 'AKIA123', SECRET 'it''s-secret', REGION 'eu-central-1', "
+        "ENDPOINT 'minio.local:9000', URL_STYLE 'path', USE_SSL false);"
+    )
+    assert S3.describe({"paths": "s3://a/x.parquet s3://a/y.parquet"}) == "s3://a/x.parquet and 1 more"
+    with pytest.raises(ConnectorError, match="Parquet or CSV"):
+        S3.build({"paths": "s3://bucket/data.json"})
+
+
+def test_s3_wants_the_access_key_id_and_its_secret_together():
+    together = ["Access key ID and Secret access key go together: give both or neither."]
+    assert S3.problems({"paths": "s3://a/x.parquet", "access_key_id": "AKIA123"}) == together
+    assert S3.problems({"paths": "s3://a/x.parquet", "secret_access_key": "s"}) == together
+    assert S3.problems({"paths": "s3://a/x.parquet"}) == []
+
+
+def test_postgres_and_s3_name_their_secret_and_location_fields():
+    assert [f.name for f in POSTGRES.fields if f.secret] == ["password"]
+    assert [f.name for f in S3.fields if f.secret] == ["secret_access_key"]
+    assert POSTGRES.location_fields == ("host", "port", "database")
+    assert (S3.location_fields, SNOWFLAKE.location_fields, BIGQUERY.location_fields) == (
+        ("endpoint",), ("account",), ("project_id",)
+    )
+
+
+# ---------------------------------------------------------------------------
+# Editing a connected source
+
+
+def test_a_source_put_in_the_place_of_another_keeps_its_record_and_gets_the_new_secret(project, secret_key, warehouse):
+    uploads = project.context[UPLOADS_KEY]
+    before = uploads.connect(name="sales", app=Admin(), connector="warehouse", values=VALUES)
+    after = uploads.connect(
+        name="sales", app=Admin(), connector="warehouse", values={**VALUES, "user": "LUMEN2"}, replaces="sales",
+    )
+    assert (after.ref, after.id, after.added_by, after.added_at) == ("sales", before.id, "ana", before.added_at)
+    assert after.secret != before.secret and after.options["user"] == "LUMEN2"
+    assert [c.ref for c in uploads.connections()] == ["sales"]
+    with pytest.raises(UploadError, match="no connected source 'gone'"):
+        uploads.connect(name="x", app=Admin(), connector="warehouse", values=VALUES, replaces="gone")
+
+
+def test_a_renamed_source_keeps_its_catalog_settings_and_descriptions(project, secret_key, warehouse):
+    from lumen.flowdash.catalog import raw_section
+
+    uploads = project.context[UPLOADS_KEY]
+    uploads.connect(name="sales", app=Admin(), connector="warehouse", values=VALUES, assistant=False)
+    uploads.descriptions.save("sales", "orders", "One row per order", {}, check_admin=False)
+    assert "sales" in raw_section(project)
+    uploads.connect(name="revenue", app=Admin(), connector="warehouse", values=VALUES, replaces="sales")
+    assert "sales" not in raw_section(project) and "revenue" in raw_section(project)
+    assert uploads.descriptions.get("revenue", "orders").description == "One row per order"
+    assert uploads.descriptions.get("sales", "orders") is None
+
+
+# ---------------------------------------------------------------------------
+# The tables a connected source listed
+
+
+def test_the_tables_listed_are_kept_and_a_failure_with_its_secret_redacted(project, warehouse, monkeypatch):
+    uploads = project.context[UPLOADS_KEY]
+    monkeypatch.setattr(Uploads, "_list_in_background", lambda self, refs: None)
+    uploads.connect(name="sales", app=Admin(), connector="warehouse", values=VALUES)
+    assert uploads.listing("sales") is None
+    assert uploads.list_tables("sales").tables == ("orders",)
+    assert uploads.listing("sales").tables == ("orders",) and uploads.listing("sales").error is None
+
+    def fail(source):
+        raise RuntimeError(f"could not reach postgresql://lumen:{PASSWORD}@db/sales")
+
+    monkeypatch.setattr("lumen.flowdash.nodes.listed_tables", fail)
+    listing = uploads.list_tables("sales")
+    assert listing.tables == () and listing.error.startswith("Could not read it") and PASSWORD not in listing.error
+    assert uploads.listing("sales") == listing
+    assert uploads.list_tables("gone") is None
+    uploads.disconnect("sales", app=Admin())
+    assert uploads.listing("sales") is None
+
+
+def test_a_restored_source_lists_its_tables_in_a_thread(project, tmp_path, warehouse):
+    import time
+
+    uploads = project.context[UPLOADS_KEY]
+    uploads.connect(name="sales", app=Admin(), connector="warehouse", values=VALUES, tables=["orders"])
+    assert uploads.listing("sales").tables == ("orders",)
+    restored = Uploads(tmp_path / "uploads", {}, project=project)
+    restored.restore()
+    deadline = time.monotonic() + 10
+    while restored.listing("sales") is None and time.monotonic() < deadline:
+        time.sleep(0.05)
+    assert restored.listing("sales").tables == ("orders",)
