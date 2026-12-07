@@ -109,7 +109,7 @@ def _serve(tmp_path, monkeypatch, yaml_text=None, **params):
 
 
 def test_without_mcp_support_lumen_behaves_like_branch_2_0(tmp_path, monkeypatch):
-    # panel-flowdash's app imports its MCP modules itself, so the test turns off Lumen's check instead of hiding them.
+    # rc29's app imports panel_flowdash.mcp itself, so hiding the module would break fd; turn off Lumen's check instead.
     monkeypatch.setattr(lumen_mcp, "mcp_supported", lambda: False)
     assert "mcp" not in MOVED
 
