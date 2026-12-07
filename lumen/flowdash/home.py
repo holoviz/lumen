@@ -281,7 +281,7 @@ def scope_of(ops: t.Any) -> Scope | None:
     on, as ``FlowDashDeps.scope`` reads it, or None when it is not scoped,
     e.g. on a dashboard.
     """
-    from panel_flowdash.agent.tools import open_model
+    from panel_flowdash.agent import open_model
     from panel_flowdash.home import chat_scope
 
     chips = chat_scope(open_model(ops))
@@ -569,11 +569,12 @@ def overview_html(
     ``tables`` (``catalog.CatalogTable`` entries) it lists the sources'
     tables, which may query a source, so then call it off the event loop.
     """
-    from panel_flowdash.admin.kit import chip, esc
+    from panel_flowdash.admin import chip
 
     from .access import can_access_source, can_access_table
     from .catalog import catalog_tables, known_info
     from .data import source_summaries
+    from .markup import esc
 
     identity = identity if identity is not None else session_identity(context)
     if tables is None:
@@ -645,7 +646,7 @@ async def data_overview(
         return None
     if html is None:
         return None
-    from panel_flowdash.admin.kit import cell
+    from panel_flowdash.admin import cell
 
     return cell(html, stylesheets=[_OVERVIEW_CSS], css_classes=["lumen-home-overview"])
 

@@ -16,7 +16,7 @@ pytest.importorskip("duckdb")
 pytest.importorskip("panel_flowdash.admin.wizard")
 
 from panel_flowdash import MemoryAssetStore
-from panel_flowdash.admin.form import using_app
+from panel_flowdash.admin import using_app
 from panel_flowdash.auth import AuthConfig, Identity
 from pydantic_ai.messages import ModelResponse, ToolCallPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
@@ -370,7 +370,7 @@ async def test_enrichment_follows_the_apps_model_policy(tmp_path, monkeypatch):
         tmp_path, monkeypatch, "ai:\n  models:\n    - id: fn:main\n      monthly_limit: 1\n",
         agent_model=["test"], agent_models=[ModelChoice("test", model="test"), ModelChoice("fn:main", model=main)],
     )
-    source = app._editor.context[SOURCES_KEY]["orders"]
+    source = app.editor.context[SOURCES_KEY]["orders"]
     # The model picked in the assistant's drawer is the one enrichment runs on.
     app.agent_session.runner.model = main
     monkeypatch.setattr(app, "_still_admin", lambda: True)

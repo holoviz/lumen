@@ -208,7 +208,7 @@ def dashboard(source):
 
 
 def node(ops, name):
-    return ops.editor._component_instances[ops._instance(name)]
+    return ops.editor.node_component(ops.instance_id(name))
 
 
 def chart_rows(ops, name):
@@ -290,12 +290,12 @@ class TestNodes:
         ops = dashboard(duckdb_source)
         editor = ops.editor
         editor.set_filters([{"column": "state", "value": ["TX"]}])
-        editor.exclude_from_filter("state", ops._instance("reference"))
+        editor.exclude_from_filter("state", ops.instance_id("reference"))
         assert chart_rows(ops, "chart") == [("A", 5), ("A", 10)]
         assert len(chart_rows(ops, "reference")) == 4
-        _, hint, detail = editor._global_filters.notes(ops._instance("reference"))
+        _, hint, detail = editor._global_filters.notes(ops.instance_id("reference"))
         assert hint == "Not filtered by state" and "opts out" in detail
-        editor.exclude_from_filter("state", ops._instance("reference"), excluded=False)
+        editor.exclude_from_filter("state", ops.instance_id("reference"), excluded=False)
         assert chart_rows(ops, "reference") == [("A", 5), ("A", 10)]
         editor.dispose()
 
@@ -305,7 +305,7 @@ class TestNodes:
         editor = ops.editor
         editor.set_filters([{"column": "state", "label": "State", "value": ["TX"]}])
         assert len(chart_rows(ops, "by_category")) == 3
-        _, hint, detail = editor._global_filters.notes(ops._instance("by_category"))
+        _, hint, detail = editor._global_filters.notes(ops.instance_id("by_category"))
         assert hint == "Not filtered by State"
         assert "no column 'state'" in detail
         editor.dispose()
@@ -428,10 +428,10 @@ class TestReporting:
         editor.set_filters([{"column": "amount", "label": "Amount", "widget": "select"}])
         editor.set_filter_value("amount", ["n/a"])
         assert len(chart_rows(ops, "chart")) == 4
-        _, hint, detail = editor._global_filters.notes(ops._instance("chart"))
+        _, hint, detail = editor._global_filters.notes(ops.instance_id("chart"))
         assert hint == "Not filtered by Amount"
         assert "'n/a' is not one" in detail
         editor.set_filter_value("amount", ["10"])
         assert chart_rows(ops, "chart") == [("A", 10)]
-        assert editor._global_filters.notes(ops._instance("chart"))[1] == ""
+        assert editor._global_filters.notes(ops.instance_id("chart"))[1] == ""
         editor.dispose()

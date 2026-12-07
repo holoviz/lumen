@@ -139,15 +139,15 @@ async def test_lumen_serve_opens_on_ask_with_the_sessions_chips_and_suggestions(
     (tmp_path / "turbines.csv").write_text("p_name,t_state,p_year,p_cap\nAlta,CA,2010,6\nRoscoe,TX,2012,4\n")
     app = build_routes(["turbines.csv"], db_path=tmp_path / "dash.db")["/"]()
     assert app.home == "explore" and app.chats
-    assert app.data_chips(app._identity) == [{"id": "turbines::turbines", "label": "turbines", "group": "turbines"}]
+    assert app.data_chips(app.identity) == [{"id": "turbines::turbines", "label": "turbines", "group": "turbines"}]
     assert inspect.iscoroutinefunction(app.suggest_questions)
     assert texts(await app.suggest_questions([])) == [
         "P cap over time", "P cap by t state", "Distribution of p cap", "Show turbines",
     ]
     # The sample the suggestions read tells the chip its rows.
-    assert app.data_chips(app._identity)[0]["detail"] == "2 rows"
+    assert app.data_chips(app.identity)[0]["detail"] == "2 rows"
     assert inspect.iscoroutinefunction(app.data_overview)
-    overview = (await app.data_overview(app._identity)).object
+    overview = (await app.data_overview(app.identity)).object
     assert "turbines.csv" in overview and "2 rows · 4 columns" in overview and 'href="/data"' in overview
 
 

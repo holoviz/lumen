@@ -60,7 +60,7 @@ tqdm = "*"
 fastmcp = ">=3.3.0,<4.2.6"
 
 [feature.flowdash.pypi-dependencies]
-panel-flowdash = { version = ">=0.1.0rc29", extras = ["agent", "mcp"] }
+panel-flowdash = { version = ">=0.1.0rc30", extras = ["agent", "mcp"] }
 
 # dbt-sl-sdk requires Python <3.14, so test-314 runs without it.
 [feature.dbt.pypi-dependencies]

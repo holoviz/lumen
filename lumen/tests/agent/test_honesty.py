@@ -260,7 +260,7 @@ def test_lumen_tools_have_step_labels():
 
 
 def test_lumen_step_labels_are_registered_with_flowdash():
-    from panel_flowdash.agent.chrome import TOOL_LABELS as flowdash_labels
+    from panel_flowdash.agent import TOOL_LABELS as flowdash_labels
 
     register_tool_labels()
     assert all(flowdash_labels[name] is label for name, label in TOOL_LABELS.items())

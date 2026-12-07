@@ -13,7 +13,7 @@ pytest.importorskip("duckdb")
 pytest.importorskip("panel_flowdash.admin.wizard")
 
 from panel_flowdash import FlowDash
-from panel_flowdash.admin.form import using_app
+from panel_flowdash.admin import using_app
 from panel_flowdash.agent import DashboardOps, FlowDashDeps
 from panel_flowdash.auth import Identity
 
@@ -31,7 +31,7 @@ from lumen.flowdash.uploads import (
     UPLOADS_KEY, UploadError, UploadFormat, Uploads, register_upload_handler,
     upload_formats, upload_settings,
 )
-from lumen.flowdash.uploads_admin import UploadsForm
+from lumen.flowdash.uploads_admin import uploads_settings
 from lumen.sources.duckdb import DuckDBSource
 
 CSV = b"region,revenue\nNorth,120.5\nSouth,98\n"
@@ -412,12 +412,12 @@ def test_a_custom_handler_goes_through_the_whole_path(tmp_path, monkeypatch):
     routes = build_routes(["turbines.csv"], db_path=tmp_path / "dash.db", project=tmp_path / PROJECT_FILE,
                           upload_handlers={".notes": read_notes})
     app = routes["/"]()
-    context = app._editor.context
+    context = app.editor.context
     uploads = context[UPLOADS_KEY]
     assert uploads.directory == tmp_path / "uploads"
     assert "notes" in uploads.allowed() and "json" not in uploads.allowed()
 
-    upload = uploads.add(b"colour=blue\nsize=large\n", "settings.notes", app=App(editor=app._editor))
+    upload = uploads.add(b"colour=blue\nsize=large\n", "settings.notes", app=App(editor=app.editor))
     assert upload.tables == ["settings"]
     assert context[SOURCES_KEY]["settings"].get("settings")["value"].tolist() == ["blue", "large"]
     assert "settings" in routes["/"]()._editor.context[SOURCES_KEY]
@@ -427,7 +427,7 @@ def test_a_custom_handler_goes_through_the_whole_path(tmp_path, monkeypatch):
         rows = {(r["ref"], r["table"]): r for r in CatalogSettings(project).rows()}
     assert rows[("settings", "settings")]["upload"].uploaded_by == "ana"
 
-    deps = FlowDashDeps(DashboardOps(app._editor))
+    deps = FlowDashDeps(DashboardOps(app.editor))
     assert "settings" in await_(list_tables(SimpleNamespace(deps=deps)))
     assert set_assistant(project, "settings", "settings", False, app=App(admin=True)) == []
     assert hidden_tables(context[SOURCES_KEY]["settings"], context) == {"settings"}
@@ -470,7 +470,7 @@ def test_the_catalog_upload_button_is_for_admins(project, uploads):
 
 def test_the_uploads_form_saves_only_what_was_changed(project, uploads):
     with using_app(App(admin=True)):
-        form = UploadsForm(project)
+        form = uploads_settings(project)
     assert form._widgets["formats"].value == list(uploads.formats) and not form.dirty
     form._widgets["formats"].value = ["csv", "xlsx"]
     form._widgets["max_mb"].value = 20
@@ -480,6 +480,38 @@ def test_the_uploads_form_saves_only_what_was_changed(project, uploads):
     form._widgets["enabled"].value = False
     assert form.save()
     assert load_project(project.path).raw("uploads") == {"max_mb": 20}
+
+
+class GroupsApp(App):
+    """A session whose app knows some groups, as FlowDash's offers them to its admin forms."""
+
+    def _known_groups(self):
+        return ["sales", "finance"]
+
+
+def test_the_uploads_form_offers_the_known_groups_in_their_order(project, uploads):
+    project.set("uploads", {"enabled": True, "groups": ["sales", "finance"]})
+    with using_app(GroupsApp(admin=True)):
+        form = uploads_settings(project)
+    groups = form._widgets["groups"]
+    assert list(groups.options.values()) == ["finance", "sales"] and groups.value == ["finance", "sales"]
+    groups.value = ["sales", "finance"]
+    assert not form.dirty
+    groups.value = ["sales"]
+    assert form.dirty and form.save()
+    assert load_project(project.path).raw("uploads") == {"enabled": True, "groups": ["sales"]}
+
+
+def test_the_uploads_form_reads_formats_left_out_as_all_and_types_as_their_extensions(project, uploads):
+    with using_app(App(admin=True)):
+        form = uploads_settings(project)
+    formats = form._widgets["formats"]
+    assert formats.value == list(uploads.formats) and set(formats.options.values()) == set(uploads.formats)
+    project.set("uploads", {"enabled": True, "formats": [".XLSX", "csv"]})
+    with using_app(App(admin=True)):
+        form = uploads_settings(project)
+    assert form._widgets["formats"].value == [e for e in uploads.formats if e in ("csv", "xlsx")]
+    assert not form.dirty
 
 
 def test_the_catalog_switch_applies_to_uploaded_tables(project, uploads):

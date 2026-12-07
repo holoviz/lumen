@@ -14,7 +14,9 @@ from typing import Any
 
 import yaml
 
-from panel_flowdash.agent import FlowDashDeps, OperationError
+from panel_flowdash.agent import (
+    REFUSAL_PREFIXES, FlowDashDeps, OperationError, same_target,
+)
 from pydantic_ai import ModelRetry
 from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.exceptions import ToolRetryError
@@ -22,15 +24,6 @@ from pydantic_ai.messages import ToolReturn
 
 from .data import LOOKING_TOOLS
 from .edits import append, kind
-
-try:
-    from panel_flowdash.agent.steps import REFUSAL_PREFIXES, same_target
-except ImportError:  # panel-flowdash releases before its refused steps (#314)
-    REFUSAL_PREFIXES = ("Refused:", "Not applied:", "Not available:")
-    TARGET_ARGS = ("name", "node", "dashboard_id", "column")
-
-    def same_target(args, other):
-        return all(args[key] == other[key] for key in TARGET_ARGS if key in args and key in other)
 
 # The most model requests a turn makes; the last one may call no tools, so it answers.
 REQUEST_BUDGET = 12

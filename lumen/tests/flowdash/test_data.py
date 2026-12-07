@@ -5,8 +5,7 @@ import pytest
 
 pytest.importorskip("duckdb")
 
-from panel_flowdash import MemoryAssetStore
-from panel_flowdash.asset_store import AssetEdge, AssetItem
+from panel_flowdash import AssetEdge, AssetItem, MemoryAssetStore
 from panel_flowdash.auth import Identity, Permission
 
 from lumen.flowdash import SOURCE_ALIASES_KEY, SOURCES_KEY
@@ -232,7 +231,7 @@ def test_a_dashboards_metric_node_says_why_its_metric_does_not_run(context, tmp_
         editor.context[METRICS_KEY] = MetricSet(
             {"names": metrics["names"]}, failures={"paid": dataclasses.replace(metrics.failures["gone"], metric=metrics["paid"])},
         )
-        node = editor._component_instances[ops._instance("paid")]
+        node = editor.node_component(ops.instance_id("paid"))
         node._refresh()
         with pytest.raises(OutputUnavailable, match="The source 'shop' has no table 'refunds'"):
             ops.node_output("paid.pipeline")

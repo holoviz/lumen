@@ -13,7 +13,7 @@ import typing as t
 
 from collections.abc import Callable, Sequence
 
-from panel_flowdash.admin.kit import chip, esc
+from panel_flowdash.admin import chip
 from panel_flowdash.auth import Permission
 from panel_flowdash.project import Problem
 
@@ -21,6 +21,7 @@ from .access import (
     EffectiveAccess, access_badge, describe_permission, lockout_reason,
     session_identity,
 )
+from .markup import esc
 
 ACCESS_CSS = """
 .k .access-head { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
@@ -34,9 +35,7 @@ ACCESS_CSS = """
 
 def _permission_editor_classes() -> tuple[t.Any, t.Any] | None:
     try:
-        from panel_flowdash.admin.permission_editor import (
-            PermissionDialog, PermissionEditor,
-        )
+        from panel_flowdash.admin import PermissionDialog, PermissionEditor
     except ImportError:
         return None
     return PermissionEditor, PermissionDialog

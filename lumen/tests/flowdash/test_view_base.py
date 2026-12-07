@@ -96,7 +96,7 @@ def editor_with(source, components, **editor_params):
 
 
 def instance(ops, name):
-    return ops.editor._component_instances[ops._instance(name)]
+    return ops.editor.node_component(ops.instance_id(name))
 
 
 def test_register_view_declares_the_pipeline_input_and_spec_config():
@@ -212,7 +212,7 @@ def test_a_view_node_previews_and_pops_out_its_rows(source, components):
     assert sorted(preview["amount"]) == [5, 10, 20]
     assert hook_preview(instance(ops, "map")) is not None
 
-    ops.editor._open_card_popout(ops._instance("map"))
+    ops.editor._open_card_popout(ops.instance_id("map"))
 
 
 def test_a_view_node_summary_names_the_component(components):

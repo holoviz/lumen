@@ -17,9 +17,9 @@ from .access import session_identity
 def mcp_supported() -> bool:
     """Whether the installed panel-flowdash supports MCP servers and admin redirects."""
     try:
-        import panel_flowdash.admin.mcp
         import panel_flowdash.mcp  # noqa: F401
 
+        from panel_flowdash.admin import MCPSettings  # noqa: F401
         from panel_flowdash.app import FlowDashApp
     except ImportError:
         return False
@@ -62,7 +62,7 @@ def integrations_view(
     on_change: Callable[[], t.Any] | None = None,
 ) -> t.Any:
     """Build panel-flowdash's ``MCPSettings`` view configured for Lumen's Data section."""
-    from panel_flowdash.admin.mcp import MCPSettings
+    from panel_flowdash.admin import MCPSettings
 
     return MCPSettings(
         project,

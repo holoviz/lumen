@@ -142,11 +142,8 @@ def session_is_admin(context: Mapping[str, t.Any] | None = None, *, app: t.Any =
 
 def _session_admin(app: t.Any) -> bool:
     """``app``'s admin status as found when its session started, False when it has none or the check fails."""
-    check = getattr(app, "_authorize_admin", None)
-    if not callable(check):
-        return False
     try:
-        return bool(check())
+        return bool(getattr(app, "is_admin", False))
     except Exception as exc:
         from panel_flowdash.value_text import error_text
 
