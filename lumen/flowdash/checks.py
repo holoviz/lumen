@@ -12,6 +12,7 @@ import time
 import weakref
 
 from collections import OrderedDict
+from collections.abc import Mapping
 from typing import Any
 
 import sqlglot
@@ -430,7 +431,13 @@ def _declared(table: exp.Table, names: set[str]) -> bool:
     return table.db.lower() in ("", "main") and table.catalog.lower() in ("", "memory")
 
 
-def check_query(sql: str, source: BaseSQLSource) -> None:
+def check_query(
+    sql: str,
+    source: BaseSQLSource,
+    context: Mapping[str, Any] | None = None,
+    *,
+    assistant: bool = False,
+) -> None:
     """
     Raise ``ValueError`` unless ``sql`` is one read-only query whose result
     depends on at least one table, that reads only the source's declared
@@ -439,6 +446,12 @@ def check_query(sql: str, source: BaseSQLSource) -> None:
     declared tables are defined by, and that calls none of the scalar
     functions in ``DENIED_FUNCTIONS``. Other scalar functions are not
     restricted.
+
+    The tables an error lists or suggests are only those the session in
+    ``context`` (or ``dashboard_context()``) may read and, with
+    ``assistant``, that the catalog does not turn off for the assistant.
+    Whether the query may read the tables it names is left to
+    ``sql_access_denial`` and ``hidden_reads``.
     """
     validate_read_only_sql(sql, source.dialect)
     dialect = _read(source.dialect)
@@ -470,12 +483,12 @@ def check_query(sql: str, source: BaseSQLSource) -> None:
                 is_table=True,
                 allow_string=table.this.quoted,
             )
-            listed = sorted(_listed(source))
+            listed = _listed(source, context, assistant)
             suggestion = nearest(table.name, listed)
             hint = f"Did you mean {suggestion!r}? " if suggestion else ""
             raise _DiagnosticError(CheckDiagnostic(
                 f"The query reads {qualified.lower()!r}, which is not a table of this source. "
-                f"{hint}Its tables are: {', '.join(listed)}.",
+                f"{hint}Its tables are: {_names(listed)}.",
                 line=line,
                 column=column,
                 end_column=end_column,
@@ -488,7 +501,7 @@ def check_query(sql: str, source: BaseSQLSource) -> None:
             line, column, end_column = _locate_token(sql, target, dialect=dialect, is_call=isinstance(table.this, exp.Func))
             raise _DiagnosticError(CheckDiagnostic(
                 f"The query calls {table.this.sql(dialect=dialect)}; queries may only read the "
-                f"source's tables: {', '.join(sorted(_listed(source)))}.",
+                f"source's tables: {_names(_listed(source, context, assistant))}.",
                 line=line,
                 column=column,
                 end_column=end_column,
@@ -505,7 +518,7 @@ def check_query(sql: str, source: BaseSQLSource) -> None:
             line, column, end_column = _locate_token(sql, target, dialect=dialect, is_call=isinstance(rows.this, exp.Func))
             raise _DiagnosticError(CheckDiagnostic(
                 f"The query calls {rows.this.sql(dialect=dialect)}; queries may only read the "
-                f"source's tables: {', '.join(sorted(_listed(source)))}.",
+                f"source's tables: {_names(_listed(source, context, assistant))}.",
                 line=line,
                 column=column,
                 end_column=end_column,
@@ -582,10 +595,16 @@ def pipeline_columns(pipeline: Any) -> list[str]:
 # failed. A config that fails is refused in the inspector or the code panel
 # and by the agent tools before it is applied. None of them fetches rows.
 
-def _listed(source: Any) -> list[str]:
-    from .nodes import listed_tables
+def _listed(source: Any, context: Mapping[str, Any] | None = None, assistant: bool = False) -> list[str]:
+    """Readable listed tables of ``source``; with ``assistant``, also without those turned off."""
+    from .access import authorized_tables
+    from .catalog import assistant_tables
 
-    return listed_tables(source)
+    return sorted((assistant_tables if assistant else authorized_tables)(source, context))
+
+
+def _names(listed: list[str]) -> str:
+    return ", ".join(listed) or "none you may read"
 
 
 def check_table_config(config: dict[str, Any], inputs: dict[str, Any]) -> str | None:

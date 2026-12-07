@@ -735,7 +735,7 @@ async def run_sql(ctx: RunContext[FlowDashDeps], sql: str, source: str | None = 
         return refused(access_denied_source(name), "access", name, source=src, context=context)
     try:
         cleaned = clean_sql(sql.strip(), src.dialect)
-        check_query(cleaned, src)
+        check_query(cleaned, src, context, assistant=True)
         if denial := sql_access_denial(cleaned, src, context):
             return refused(denial[0], "access", name, denial[1], source=src, context=context)
         if read := hidden_reads(cleaned, src, hidden_tables(src, context)):
