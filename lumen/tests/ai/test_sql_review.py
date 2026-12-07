@@ -10,6 +10,12 @@ from lumen.ai.sql_review import TableFacts, review_sql
 PLACES = {"places": TableFacts(geometry={"geometry": True}), "parks": TableFacts(geometry={"geometry": True})}
 PROJECTED = {"places": TableFacts(geometry={"geometry": False})}
 GRID = {"air": TableFacts(units={"air": "degK", "lat": "degrees_north"})}
+# Plain data; the TableFacts are built inside the tests
+SHOP = {"orders": {"unique": {"id"}}, "items": {}}
+
+
+def _facts(spec):
+    return {table: TableFacts(**fields) for table, fields in spec.items()}
 
 
 @pytest.mark.parametrize("sql, expected", [
@@ -57,6 +63,37 @@ def test_a_celsius_column_compared_with_kelvin():
     assert "looks like Kelvin (-0.15 °C)" in finding
 
 
+@pytest.mark.parametrize("sql, expected", [
+    ("SELECT SUM(o.total) FROM orders o JOIN items i ON o.id = i.order_id",
+     "SUM(o.total) may repeat orders rows: orders.id is unique, but each row is joined to every matching row of items"),
+    ("SELECT AVG(orders.total) FROM orders JOIN items ON items.order_id = orders.id", "AVG(orders.total) may repeat orders rows"),
+    ("SELECT COUNT(o.id) FROM items i LEFT JOIN orders o ON i.order_id = o.id", "COUNT(o.id) may repeat orders rows"),
+    ("SELECT SUM(o.total) FROM orders o JOIN items i ON o.id = i.order_id AND i.item <> 'Mouse'", "SUM(o.total) may repeat orders rows"),
+])
+def test_review_finds_an_aggregate_repeated_by_a_join_fanout(sql, expected):
+    (finding,) = review_sql(sql, _facts(SHOP))
+    assert expected in finding
+
+
+@pytest.mark.parametrize("sql, facts", [
+    # EXISTS does not multiply the orders
+    ("SELECT SUM(o.total) FROM orders o WHERE EXISTS (SELECT 1 FROM items i WHERE i.order_id = o.id)", SHOP),
+    # The aggregate is per item, or counts rows, or ignores repeats
+    ("SELECT SUM(o.total * i.quantity) FROM orders o JOIN items i ON o.id = i.order_id", SHOP),
+    ("SELECT SUM(i.quantity) FROM orders o JOIN items i ON o.id = i.order_id", SHOP),
+    ("SELECT COUNT(*) FROM orders o JOIN items i ON o.id = i.order_id", SHOP),
+    ("SELECT COUNT(DISTINCT o.id) FROM orders o JOIN items i ON o.id = i.order_id", SHOP),
+    ("SELECT SUM(o.total) FROM orders o", SHOP),
+    # One row on each side, or no key known to be unique
+    ("SELECT SUM(o.total) FROM orders o JOIN items i ON o.id = i.order_id",
+     {"orders": {"unique": {"id"}}, "items": {"unique": {"order_id"}}}),
+    ("SELECT SUM(o.total) FROM orders o JOIN items i ON o.id = i.order_id", {"orders": {}, "items": {}}),
+    ("SELECT SUM(o.total) FROM orders o JOIN items i ON o.region = i.region", SHOP),
+])
+def test_review_leaves_aggregates_without_a_fanout_alone(sql, facts):
+    assert review_sql(sql, _facts(facts)) == []
+
+
 @pytest.mark.parametrize("column_type, expected", [
     ("GEOMETRY('EPSG:4326')", True), ("GEOMETRY('EPSG:3857')", False), ("GEOMETRY", False), ("GEOMETRY('nonsense')", False),
 ])
@@ -64,3 +101,21 @@ def test_geographic_crs_reads_the_column_type(column_type, expected):
     pytest.importorskip("pyproj")
     from lumen.ai.sql_review import geographic_crs
     assert geographic_crs(column_type) is expected
+
+
+def test_fanout_table_facts_take_unique_columns_from_the_statistics():
+    pytest.importorskip("duckdb")
+    from lumen.ai.agents.sql import SQLAgent
+    from lumen.ai.table_stats import get_stats_store
+    from lumen.sources.duckdb import DuckDBSource
+
+    source = DuckDBSource(tables={
+        "orders": "SELECT * FROM (VALUES (1, 1000), (2, 500)) t(id, total)",
+        "items": "SELECT * FROM (VALUES (1, 'Laptop'), (1, 'Mouse'), (2, 'Keyboard')) t(order_id, item)",
+    })
+    for table in ("orders", "items"):
+        get_stats_store().compute(source, table)
+    facts = SQLAgent._table_facts(source, ["orders", "items"])
+    assert "id" in facts["orders"].unique and "order_id" not in facts["items"].unique
+    sql = "SELECT SUM(o.total) FROM orders o JOIN items i ON o.id = i.order_id"
+    assert "may repeat orders rows" in review_sql(sql, facts)[0]
