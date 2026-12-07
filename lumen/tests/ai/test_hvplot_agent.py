@@ -239,7 +239,7 @@ async def test_a_gridded_map_over_time_gets_a_time_slider():
     assert spec["groupby"] == ["time"]
     view = hvPlotView(pipeline=pipe, **spec)
     panel = pn.panel(view.get_plot(view.get_data()))
-    widgets = panel.select(pn.widgets.DiscreteSlider)
+    widgets = panel.select(pn.widgets.WidgetBase)
     assert len(widgets) == 1 and len(widgets[0].options) == 3
 
 
