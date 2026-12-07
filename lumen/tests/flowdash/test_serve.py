@@ -442,7 +442,7 @@ def test_a_source_param_named_past_its_99999th_object_is_still_named_by_its_data
 def test_earlier_table_names_still_read_in_queries_but_are_not_listed(served):
     (served / "x").mkdir()
     (served / "x" / "plants.csv").write_text("plant,mw\nq,9\n")
-    editor = build_routes(["plants.csv", "x/plants.csv", "turbines.csv"], db_path=served / "dash.db")["/"]()._editor
+    editor = build_routes(["plants.csv", "x/plants.csv", "turbines.csv"], db_path=served / "dash.db")["/"]().editor
     source = bound_sources(editor)["local"]
     assert tables(source) == ["plants", "plants_2", "turbines"]
     ops = DashboardOps(editor)
@@ -475,7 +475,7 @@ def test_dashboard_saved_with_positional_refs_still_loads(served, fixture):
     files) and the CSV's table ``plants_csv``, as stored model versions 4 and 3.
     """
     routes = build_routes(["plants.csv", "shop.db"], db_path=served / "dash.db")
-    editor = routes["/"]()._editor
+    editor = routes["/"]().editor
     assert list(bound_sources(editor)) == ["plants", "shop"]
     assert editor.context[SOURCE_ALIASES_KEY] == {
         "data": "shop", "data_2": "plants", "files": "plants", "local": "plants", "plants_files": "plants",
@@ -494,7 +494,7 @@ def test_dashboard_saved_with_positional_refs_still_loads(served, fixture):
 
 
 def test_dashboard_saved_with_one_file_keeps_its_source_when_files_are_added(served):
-    editor = build_routes(["turbines.csv", "plants.csv", "shop.db"], db_path=served / "dash.db")["/"]()._editor
+    editor = build_routes(["turbines.csv", "plants.csv", "shop.db"], db_path=served / "dash.db")["/"]().editor
     ops = DashboardOps(editor)
     ops.add_node(SOURCE_ID, {"ref": "plants"}, name="saved")
     assert output(ops, "saved", "source") is bound_sources(editor)["local"]
@@ -503,7 +503,7 @@ def test_dashboard_saved_with_one_file_keeps_its_source_when_files_are_added(ser
 
 def test_every_served_source_is_named_by_its_ref(served):
     (served / "shop.csv").write_text("x\n1\n")
-    editor = build_routes(["shop.db", "shop.csv"], db_path=served / "dash.db")["/"]()._editor
+    editor = build_routes(["shop.db", "shop.csv"], db_path=served / "dash.db")["/"]().editor
     sources = bound_sources(editor)
     assert {ref: source.name for ref, source in sources.items()} == {"shop": "shop", "shop_2": "shop_2"}
     assert editor.context[SOURCE_ALIASES_KEY]["shop_db"] == "shop"
@@ -570,9 +570,9 @@ def test_sources_keep_resolve_data_order_when_it_makes_sources_of_its_own(served
 
 def test_a_source_the_host_passes_keeps_its_name(served):
     warehouse = DuckDBSource(uri=":memory:", tables={"t": "SELECT 1 AS x"}, name="Warehouse DB")
-    first = build_routes([warehouse, "shop.db"], db_path=served / "one.db")["/"]()._editor
+    first = build_routes([warehouse, "shop.db"], db_path=served / "one.db")["/"]().editor
     other = DuckDBSource(uri=":memory:", tables={"u": "SELECT 1 AS x"}, name="warehouse_db")
-    second = build_routes([other, warehouse], db_path=served / "two.db")["/"]()._editor
+    second = build_routes([other, warehouse], db_path=served / "two.db")["/"]().editor
     assert list(bound_sources(first)) == ["warehouse_db", "shop"]
     assert list(bound_sources(second)) == ["warehouse_db", "warehouse_db_2"]
     assert warehouse.name == "Warehouse DB" and other.name == "warehouse_db"

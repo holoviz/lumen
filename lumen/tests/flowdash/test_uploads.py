@@ -420,7 +420,7 @@ def test_a_custom_handler_goes_through_the_whole_path(tmp_path, monkeypatch):
     upload = uploads.add(b"colour=blue\nsize=large\n", "settings.notes", app=App(editor=app.editor))
     assert upload.tables == ["settings"]
     assert context[SOURCES_KEY]["settings"].get("settings")["value"].tolist() == ["blue", "large"]
-    assert "settings" in routes["/"]()._editor.context[SOURCES_KEY]
+    assert "settings" in routes["/"]().editor.context[SOURCES_KEY]
 
     project = app.settings_project()
     with using_app(App(admin=True)):
@@ -434,7 +434,7 @@ def test_a_custom_handler_goes_through_the_whole_path(tmp_path, monkeypatch):
 
     restarted = build_routes(["turbines.csv"], db_path=tmp_path / "dash.db", project=tmp_path / PROJECT_FILE,
                              upload_handlers={"notes": read_notes})["/"]()
-    assert restarted._editor.context[SOURCES_KEY]["settings"].get("settings")["key"].tolist() == ["colour", "size"]
+    assert restarted.editor.context[SOURCES_KEY]["settings"].get("settings")["key"].tolist() == ["colour", "size"]
 
 
 def test_the_catalog_lists_uploads_and_an_admin_deletes_one(tmp_path, project, uploads):
