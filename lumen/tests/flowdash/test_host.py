@@ -17,7 +17,6 @@ from panel_flowdash.agent import (
     DashboardOps, OperationError, dashboard_to_yaml,
 )
 from panel_flowdash.app import FlowDashApp
-from panel_flowdash.ui.status_bar import select_on_canvas
 
 from lumen.flowdash import (
     COMPONENTS, DATA_ID, SOURCE_ID, SOURCES_KEY, SQL_ID, TABLE_ID, bind_source,
@@ -123,7 +122,7 @@ def test_sessions_keep_their_own_sources(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     (tmp_path / "sales.csv").write_text("category,amount\nA,10\nB,20\nA,5\n")
     routes = build_routes(["sales.csv"], db_path=tmp_path / "dash.db")
-    first, second = routes["/"]()._editor, routes["/"]()._editor
+    first, second = routes["/"]().editor, routes["/"]().editor
 
     assert first.context[SOURCES_KEY] is not second.context[SOURCES_KEY]
     extra = DuckDBSource(uri=":memory:", tables={"t": "SELECT 1 AS x"})
@@ -148,7 +147,7 @@ def test_sessions_keep_their_own_sources(tmp_path, monkeypatch):
 def test_flowdash_app_without_sources_says_how_to_provide_them(tmp_path, source):
     store = AssetStore(str(tmp_path / "dashboards.db"))
     plain = FlowDashApp(project_dir=str(tmp_path), registry={}, store=store, component_libraries=["lumen.flowdash"])
-    ops = DashboardOps(plain._editor)
+    ops = DashboardOps(plain.editor)
     place_unchecked(ops, SOURCE_ID, {"ref": "data"}, "data")
     message = failure(ops, "data", "source")
     assert "`lumen serve <data> --flowdash`" in message
@@ -159,7 +158,7 @@ def test_flowdash_app_without_sources_says_how_to_provide_them(tmp_path, source)
         project_dir=str(tmp_path), registry={}, store=store, component_libraries=["lumen.flowdash"],
         editor_options={"context": {SOURCES_KEY: {"data": source}}},
     )
-    assert len(output(query_dashboard(configured._editor), "by_category", "data")) == 2
+    assert len(output(query_dashboard(configured.editor), "by_category", "data")) == 2
 
 
 def test_set_config_refuses_sql_the_engine_rejects(source, executed):

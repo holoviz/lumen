@@ -519,7 +519,7 @@ async def test_descriptions_persist_beside_uploads_manifest_and_survive_restart(
 
     # First run: save descriptions through the app's DescriptionStore.
     app1 = build_routes(["turbines.csv"], db_path=tmp_path / "dash.db", project=tmp_path / PROJECT_FILE)["/"]()
-    ctx1 = app1._editor.context
+    ctx1 = app1.editor.context
     store1 = ctx1[DESCRIPTIONS_KEY]
     src1 = ctx1[SOURCES_KEY]["turbines"]
     assert store1.path == tmp_path / "uploads" / DESCRIPTIONS_FILE
@@ -543,7 +543,7 @@ async def test_descriptions_persist_beside_uploads_manifest_and_survive_restart(
 
     # Simulate restart: fresh build_routes() on the same project folder.
     app2 = build_routes(["turbines.csv"], db_path=tmp_path / "dash.db", project=tmp_path / PROJECT_FILE)["/"]()
-    src2 = app2._editor.context[SOURCES_KEY]["turbines"]
+    src2 = app2.editor.context[SOURCES_KEY]["turbines"]
     assert src2 is not src1
     md = src2.get_metadata("turbines")
     assert md["description"] == "Wind turbine installations with rated capacity."

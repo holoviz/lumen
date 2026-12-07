@@ -128,6 +128,7 @@ def run_dashboard(text: str | bytes, params: Mapping[str, Any] | None = None,
     params, given = dict(params or {}), dict(sources or {})
     try:
         doc = parse_yaml(text)
+        # Only validates: a document that parses as YAML may still not be a dashboard.
         dashboard_from_yaml(text)
     except DashboardYAMLError as exc:
         return RunReport("usage", USAGE, message=f"Not a dashboard: {exc}")
