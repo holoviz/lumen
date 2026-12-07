@@ -4,9 +4,8 @@ import pytest
 pytest.importorskip("duckdb")
 pytest.importorskip("panel_flowdash.admin.wizard")
 
-from panel_flowdash import MemoryAssetStore
-from panel_flowdash.admin.form import using_app
-from panel_flowdash.asset_store import AssetItem
+from panel_flowdash import AssetItem, MemoryAssetStore
+from panel_flowdash.admin import using_app
 
 from lumen.flowdash import METRICS_KEY, SOURCES_KEY
 from lumen.flowdash.app import build_routes
@@ -231,7 +230,7 @@ def test_build_routes_gives_the_admin_view_the_project_it_reads(tmp_path, monkey
     project = app.settings_project()
     assert project.path == str(tmp_path / PROJECT_FILE)
     assert save_metric(project, "capacity", CAPACITY, app=Admin()) == []
-    assert list(app._editor.context[METRICS_KEY]) == ["fleet", "capacity"]
+    assert list(app.editor.context[METRICS_KEY]) == ["fleet", "capacity"]
 
 
 def test_without_a_project_file_the_admin_view_writes_one_in_the_working_directory(tmp_path, monkeypatch):
@@ -242,7 +241,7 @@ def test_without_a_project_file_the_admin_view_writes_one_in_the_working_directo
     assert project.path == str(tmp_path / PROJECT_FILE)
     assert save_metric(project, "capacity", CAPACITY, app=Admin()) == []
     assert list(load_project(tmp_path / PROJECT_FILE).raw("metrics")) == ["capacity"]
-    assert list(app._editor.context[METRICS_KEY]) == ["capacity"]
+    assert list(app.editor.context[METRICS_KEY]) == ["capacity"]
 
 
 def test_the_section_escapes_what_the_file_says(project):
@@ -313,7 +312,7 @@ def test_the_yaml_field_refuses_aliases_and_long_text():
 def test_only_a_lumen_app_shows_the_metrics_admin_and_key_numbers(tmp_path, monkeypatch):
     from bokeh.document import Document
     from panel.io.state import set_curdoc
-    from panel_flowdash.admin.page import admin_sections
+    from panel_flowdash.admin import admin_sections
     from panel_flowdash.admin.wizard import DataStep, wizard_steps
     from panel_flowdash.app import FlowDashApp
 

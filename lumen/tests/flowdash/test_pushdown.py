@@ -36,7 +36,7 @@ SPEC = {"mark": "bar", "encoding": {"x": {"field": "category", "type": "nominal"
 
 
 def output(ops, name, port):
-    return getattr(ops.editor.graph.get_state(ops._instance(name)), port)
+    return getattr(ops.editor.graph.get_state(ops.instance_id(name)), port)
 
 
 def failure(ops, name, port):
@@ -46,7 +46,7 @@ def failure(ops, name, port):
 
 
 def instance(ops, name):
-    return ops.editor._component_instances[ops._instance(name)]
+    return ops.editor.node_component(ops.instance_id(name))
 
 
 def data_queries(executed):
@@ -236,7 +236,7 @@ def test_nodes_report_unknown_tables_and_fields(source, node, config, port, erro
     assert error in str(refused.value)
     assert "failed" not in str(output(ops, "rows", "data"))
 
-    ops.editor._apply_config_patch(ops._instance(name), config)
+    ops.editor._apply_config_patch(ops.instance_id(name), config)
     assert error in failure(ops, name, port)
     assert "failed" in failure(ops, "rows", "data")
 

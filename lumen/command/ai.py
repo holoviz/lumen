@@ -376,7 +376,7 @@ class LumenAIServe(Serve):
             routes, title=project_title(project or Path.cwd() / PROJECT_FILE) or "Lumen", location=True,
         )
         if not _flowdash_admins(project):
-            from panel_flowdash.admin.access import admin_token
+            from panel_flowdash.admin import admin_token
 
             # Printed from customize_server, once the server is bound to its port; the app
             # would print only the path on the first visit. The token is made here, before
@@ -417,8 +417,8 @@ class LumenAIServe(Serve):
         server = super().customize_server(server)
         # With --num-procs every forked worker gets here; the first one prints the link.
         if self._admin_link_prefix is not None and not task_id():
-            from panel_flowdash.admin.access import show_admin_link
-            from panel_flowdash.command.serve import server_base_url
+            from panel_flowdash.admin import show_admin_link
+            from panel_flowdash.command import server_base_url
 
             show_admin_link(
                 server_base_url(server.address, server.port, ssl=self._ssl, prefix=self._admin_link_prefix)
@@ -428,14 +428,14 @@ class LumenAIServe(Serve):
 
 def _flowdash_admins(project: Path | None) -> list[str]:
     """The admins the FlowDash project file names; the working directory's when none is given."""
-    from panel_flowdash.admin.sections import project_admins
+    from panel_flowdash.admin import project_admins
     from panel_flowdash.project import (
-        PROJECT_FILE, Project, ProjectError, _parse,
+        PROJECT_FILE, Project, ProjectError, parse_project_data,
     )
 
     path = Path(project) if project is not None else Path.cwd() / PROJECT_FILE
     try:
-        data, positions = _parse(path.read_text(encoding="utf-8"), str(path))
+        data, positions = parse_project_data(path.read_text(encoding="utf-8"), str(path))
     except (OSError, UnicodeDecodeError, ProjectError):
         return []
     return project_admins(Project(str(path), data, positions, {}))

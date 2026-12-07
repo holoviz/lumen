@@ -64,7 +64,7 @@ def test_pipeline_columns_have_types_without_fetching_rows(source):
 
 async def test_source_node_offers_the_host_refs(source):
     ops = dashboard(source, DuckDBSource(uri=":memory:", tables=TABLES))
-    choices = await config_choices.node_choices(ops.editor, ops._instance("data"))
+    choices = await config_choices.node_choices(ops.editor, ops.instance_id("data"))
     assert choices["ref"].values() == ["data", "data_2"]
 
 
@@ -73,22 +73,22 @@ async def test_source_node_offers_the_alias_it_names_a_source_by(source):
     ops = DashboardOps(FlowDash(components=COMPONENTS, context=context, notifications=False))
     ops.add_node(SOURCE_ID, {"ref": "data"}, name="old")
     ops.add_node(SOURCE_ID, {"ref": "sales"}, name="new")
-    old = await config_choices.node_choices(ops.editor, ops._instance("old"))
-    new = await config_choices.node_choices(ops.editor, ops._instance("new"))
+    old = await config_choices.node_choices(ops.editor, ops.instance_id("old"))
+    new = await config_choices.node_choices(ops.editor, ops.instance_id("new"))
     assert old["ref"].values() == ["sales", "data"]
     assert new["ref"].values() == ["sales"]
 
 
 async def test_table_node_offers_the_tables_of_its_source(source):
     ops = dashboard(source)
-    choices = await config_choices.node_choices(ops.editor, ops._instance("table"))
+    choices = await config_choices.node_choices(ops.editor, ops.instance_id("table"))
     assert choices["table"].values() == ["regions", "sales"]
 
 
 async def test_table_node_offers_only_the_refs_without_a_source(source):
     ops = dashboard(source)
     ops.disconnect("data.source", "table.source")
-    choices = await config_choices.node_choices(ops.editor, ops._instance("table"))
+    choices = await config_choices.node_choices(ops.editor, ops.instance_id("table"))
     assert list(choices) == ["ref"]
     assert choices["ref"].values() == ["data"]
 
@@ -99,7 +99,7 @@ async def test_table_node_offers_the_tables_of_the_source_its_ref_names(source):
                       notifications=False)
     ops = DashboardOps(editor)
     ops.add_node(TABLE_ID, {"ref": "energy"}, name="table")
-    choices = await config_choices.node_choices(editor, ops._instance("table"))
+    choices = await config_choices.node_choices(editor, ops.instance_id("table"))
     assert choices["ref"].values() == ["energy", "shop"]
     assert choices["table"].values() == ["plants"]
 
@@ -109,7 +109,7 @@ async def test_filter_node_offers_the_columns_of_its_pipeline(source):
     ops.set_config("table", {"table": "sales"})
     ops.add_node(FILTER_ID, {}, name="filter")
     ops.connect("table.pipeline", "filter.pipeline")
-    choices = await config_choices.node_choices(ops.editor, ops._instance("filter"))
+    choices = await config_choices.node_choices(ops.editor, ops.instance_id("filter"))
     assert choices["field"].labelled() == {
         "category (string)": "category", "amount (integer)": "amount", "price (number)": "price",
         "paid (boolean)": "paid", "sold_at (datetime)": "sold_at", "sold_on (datetime)": "sold_on",
@@ -119,7 +119,7 @@ async def test_filter_node_offers_the_columns_of_its_pipeline(source):
 async def test_inspector_shows_the_tables_as_a_dropdown(source):
     ops = dashboard(source)
     editor = ops.editor
-    node = ops._instance("table")
+    node = ops.instance_id("table")
     select_on_canvas(editor._flow, node_id=node)
     await settle()
     form = next(iter(pn.Column(*editor._inspector._body).select(pn.Param)))
@@ -128,7 +128,7 @@ async def test_inspector_shows_the_tables_as_a_dropdown(source):
     assert list(table.options.values()) == ["", "regions", "sales"]
     table.value = "sales"
     await settle()
-    assert editor._component_instances[node].table == "sales"
+    assert editor.node_component(node).table == "sales"
 
 
 needs_presets = pytest.mark.skipif(
@@ -228,10 +228,10 @@ def test_table_presets_name_the_file_a_numbered_table_reads(tmp_path, monkeypatc
 
 async def test_table_node_shows_its_ref_as_ignored_while_a_source_is_connected(source):
     ops = dashboard(source)
-    choices = await config_choices.node_choices(ops.editor, ops._instance("table"))
+    choices = await config_choices.node_choices(ops.editor, ops.instance_id("table"))
     assert list(choices) == ["table"]
-    ops.editor._apply_config_patch(ops._instance("table"), {"ref": "data"})
-    choices = await config_choices.node_choices(ops.editor, ops._instance("table"))
+    ops.editor._apply_config_patch(ops.instance_id("table"), {"ref": "data"})
+    choices = await config_choices.node_choices(ops.editor, ops.instance_id("table"))
     assert choices["ref"].labelled() == {"data (ignored while a source is connected)": "data"}
     assert choices["table"].values() == ["regions", "sales"]
 
@@ -264,7 +264,7 @@ def orders():
 
 
 async def value_choices(ops, name="filter", **kwargs):
-    choices = await config_choices.node_choices(ops.editor, ops._instance(name), **kwargs)
+    choices = await config_choices.node_choices(ops.editor, ops.instance_id(name), **kwargs)
     return choices["value"].values() if "value" in choices else None
 
 
@@ -385,7 +385,7 @@ async def test_filter_value_choices_finish_after_the_inspector_stops_waiting():
 async def test_inspector_offers_the_filter_values_as_a_dropdown(orders):
     ops = filter_dashboard(orders)
     editor = ops.editor
-    node = ops._instance("filter")
+    node = ops.instance_id("filter")
     select_on_canvas(editor._flow, node_id=node)
     await settle()
     selects = [

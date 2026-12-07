@@ -222,12 +222,20 @@ def bind_source(editor: Any, source: Source, ref: str = "data") -> str:
     for node in list(_SOURCE_NODES.get(editor, ())):
         if ref in (node.ref, aliases.get(node.ref)):
             node._refresh()
+    _context_changed(editor)
     return ref
 
 
 def unbind_source(editor: Any, ref: str) -> None:
     """Forget a source bound with ``bind_source``."""
     editor.context.get(SOURCES_KEY, {}).pop(ref, None)
+    _context_changed(editor)
+
+
+def _context_changed(editor: Any) -> None:
+    """Tell ``editor`` its context changed in place, so its palette offers the bound sources' presets."""
+    if isinstance(editor, param.Parameterized) and "context" in editor.param:
+        editor.param.trigger("context")
 
 
 def bound_sources(editor: Any) -> dict[str, Source]:
@@ -1469,13 +1477,11 @@ def _pipeline_preview(node: LumenNode, pipeline: Pipeline) -> Any:
 
 def _preview_kinds() -> set[str]:
     """The preview kinds the installed panel-flowdash draws from a ``__flowdash_preview__`` dict."""
-    try:
-        from panel_flowdash.ui import node_preview
-    except ImportError:
+    from panel_flowdash import ui
+
+    if ui.PREVIEW_KIND_KEY != PREVIEW_KIND_KEY:
         return set()
-    if getattr(node_preview, "PREVIEW_KIND_KEY", None) != PREVIEW_KIND_KEY:
-        return set()
-    return set(getattr(node_preview, "HEIGHTS", {}))
+    return set(ui.preview_kinds())
 
 
 def _sample_rows(data: Any, limit: int) -> Any:
@@ -1928,7 +1934,7 @@ class SQLNode(GlobalFilterTarget, LumenNode):
     def _source_edge(self, index: int) -> str | None:
         """The output, as ``node.port``, connected to the node's ``index``-th source input, if the editor tells."""
         try:
-            from panel_flowdash.agent.yaml_format import own_name
+            from panel_flowdash.agent import own_name
 
             node = self.node_id()
             edges = self.editor.node_inputs(node, "source")

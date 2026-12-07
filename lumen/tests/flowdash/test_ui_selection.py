@@ -100,7 +100,7 @@ def stable_box(page, locator, timeout=10):
 
 
 def node(ops, name):
-    return ops.editor._component_instances[ops._instance(name)]
+    return ops.editor.node_component(ops.instance_id(name))
 
 
 def drag(page, box, x0, x1, y0=0.5, y1=0.5, steps=30, pause=0):

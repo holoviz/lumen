@@ -31,7 +31,7 @@ FIXTURES = Path(__file__).parent / "fixtures"
 
 
 def output(ops, name, port):
-    return getattr(ops.editor.graph.get_state(ops._instance(name)), port)
+    return getattr(ops.editor.graph.get_state(ops.instance_id(name)), port)
 
 
 @pytest.fixture
@@ -109,7 +109,7 @@ def test_flowdash_options_are_checked(argv, error):
 def test_served_app_offers_lumen_nodes_over_the_data(csv):
     routes = build_routes([csv.name], db_path=csv.parent / "dash.db")
     app = routes["/"]()
-    editor = app._editor
+    editor = app.editor
 
     assert type(editor) is FlowDash
     assert app.agent_session is None
@@ -124,7 +124,7 @@ def test_served_app_offers_lumen_nodes_over_the_data(csv):
     ops.connect("data.source", "sales.source")
     ops.add_node(DATA_ID, {}, name="rows")
     ops.connect("sales.pipeline", "rows.pipeline")
-    assert len(editor.graph.get_state(ops._instance("rows")).data) == 2
+    assert len(editor.graph.get_state(ops.instance_id("rows")).data) == 2
 
 
 def test_agent_model_gives_the_app_lumens_agent(csv):
@@ -238,7 +238,7 @@ def test_one_configured_model_is_named_by_its_label(csv, project_models):
     app = build_routes([str(csv)], db_path=csv.parent / "dash.db", project=project_models)["/"]()
     drawer_menu = app.agent_session.drawer.chat.model_picker._menu
     # Home's Ask pill offers the Explore view's models.
-    explore_models, _, _ = app._editor.explore_feed.model_options()
+    explore_models, _, _ = app.editor.explore_feed.model_options()
 
     assert [(o["id"], o["label"]) for o in drawer_menu.options] == [("openai:gpt-6-luna", "Luna")]
     assert [(m.id, m.label) for m in explore_models] == [("openai:gpt-6-luna", "Luna")]
@@ -261,7 +261,7 @@ def test_a_model_offered_only_to_explore_is_left_out_of_the_assistant(csv, proje
     )
     app = build_routes([str(csv)], db_path=csv.parent / "dash.db", project=project_models)["/"]()
     session = app.agent_session
-    explore_picker = app._editor.explore_feed.chat.model_picker
+    explore_picker = app.editor.explore_feed.chat.model_picker
 
     # The default is not the assistant's to offer, so it runs on the first model it is offered.
     assert assistant(app).model.model_name == "gpt-6-sol"
@@ -485,7 +485,7 @@ def test_dashboard_saved_with_positional_refs_still_loads(served, fixture):
     editor.import_dashboard(json.loads((FIXTURES / fixture).read_text()))
     ops = DashboardOps(editor)
 
-    assert ops._item(ops._instance("first"))["config"]["ref"] == "data"
+    assert ops.tile_item(ops.instance_id("first"))["config"]["ref"] == "data"
     assert output(ops, "first", "source") is bound_sources(editor)["shop"]
     assert output(ops, "second", "source") is bound_sources(editor)["plants"]
     assert output(ops, "order_count", "data")["n"].tolist() == [2]
@@ -579,7 +579,7 @@ def test_a_source_the_host_passes_keeps_its_name(served):
     assert bound_sources(first)["shop"].name == "shop"
     ops = DashboardOps(first)
     ops.add_node(SOURCE_ID, {"ref": "warehouse_db"}, name="w")
-    node = first._component_instances[ops._instance("w")]
+    node = first.node_component(ops.instance_id("w"))
     assert node._body().object == "warehouse_db: t"
 
 
@@ -822,7 +822,7 @@ def test_an_analysis_file_registers_every_analysis_it_defines(csv, analyses_file
 
     assert list(analyses) == ["DelayProfile", "Ranking"]
     app = build_routes([str(csv)], db_path=csv.parent / "dash.db", analyses=analyses)["/"]()
-    assert set(app._editor.context[ANALYSES_KEY]) == {"DelayProfile", "Ranking"}
+    assert set(app.editor.context[ANALYSES_KEY]) == {"DelayProfile", "Ranking"}
 
 
 def test_an_analysis_is_named_by_module_or_file_and_class(csv, analyses_file, monkeypatch):
@@ -872,7 +872,7 @@ def test_the_project_files_analyses_section_restricts_who_runs_them(csv, analyse
     project.write_text(ANALYSES_ACCESS)
     analyses = import_analyses([str(analyses_file)])
     app = build_routes([str(csv)], db_path=csv.parent / "dash.db", analyses=analyses, project=project)["/"]()
-    context = app._editor.context
+    context = app.editor.context
 
     assert set(context[ANALYSES_KEY]) == {"DelayProfile", "Ranking"}
     assert not can_access_analysis("DelayProfile", context, identity=Identity("carol"), admin=False)
@@ -892,7 +892,7 @@ def test_analysis_access_given_in_code_wins_over_the_project_file(csv, analyses_
         [str(csv)], db_path=csv.parent / "dash.db", analyses=import_analyses([str(analyses_file)]),
         analysis_access={"Ranking": {"allow_users": ["dave"]}}, project=project,
     )["/"]()
-    context = app._editor.context
+    context = app.editor.context
 
     assert can_access_analysis("DelayProfile", context, identity=Identity("carol"), admin=False)
     assert not can_access_analysis("Ranking", context, identity=Identity("carol"), admin=False)

@@ -973,7 +973,7 @@ def _stat(label: str, value: str, css: str):
 
 def _literal(text: str) -> str:
     """``text`` shown as it is by a Markdown pane or an alert, whatever a metric's name or an error holds."""
-    from panel_flowdash.ui.text import escape_markdown
+    from panel_flowdash.ui import escape_markdown
 
     return escape_markdown(text)
 

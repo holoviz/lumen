@@ -57,7 +57,7 @@ def test_the_filter_bar_lists_and_filters_a_metric_dimension(page):
     ops.add_node(METRIC_ID, {"metric": "delays", "measures": ["total_delay"]}, name="total")
     ops.add_node(VIEW_ID, {"spec": KPI}, name="kpi")
     ops.connect("total.pipeline", "kpi.pipeline")
-    kpi = editor._component_instances[ops._instance("kpi")]
+    kpi = editor.node_component(ops.instance_id("kpi"))
     editor.set_filters([{"column": "carrier"}])
     editor.mode = "dashboard"
 

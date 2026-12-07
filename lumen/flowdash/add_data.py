@@ -23,12 +23,12 @@ import panel as pn
 import panel_material_ui as pmui
 
 from panel.viewable import Viewer
-from panel_flowdash.admin.kit import esc
 
 from .access import is_admin
 from .connectors import (
     LOCATION, Connector, Field, connectors, get_connector,
 )
+from .markup import esc
 from .uploads import (
     Connection, Preview, Upload, UploadError, Uploads, _slug, excel_sheets,
     extension_of,
@@ -553,12 +553,8 @@ def _icon_only(editing: bool) -> list[str]:
     tooltip: on narrow screens, as the dashboard bar's Share does, and
     below ``_EDIT_LABEL_WIDTH`` while editing.
     """
-    try:
-        from panel_flowdash.ui.dashboard_bar import (
-            ICON_ONLY_WHEN_COMPACT, icon_only_below,
-        )
-    except ImportError:
-        return []
+    from panel_flowdash.ui import ICON_ONLY_WHEN_COMPACT, icon_only_below
+
     return [icon_only_below(_EDIT_LABEL_WIDTH) if editing else ICON_ONLY_WHEN_COMPACT]
 
 

@@ -41,7 +41,7 @@ def dashboard(source, spec=None, **editor_params):
 
 
 def node(ops, name="rows"):
-    return ops.editor._component_instances[ops._instance(name)]
+    return ops.editor.node_component(ops.instance_id(name))
 
 
 def test_the_table_view_is_a_registered_view_that_needs_no_spec():
@@ -156,7 +156,7 @@ def test_the_card_previews_the_rows_as_the_table_shows_them(source):
     assert isinstance(preview, pd.DataFrame)
     assert list(preview.columns) == ["Category"] and len(preview) == 3
     assert hook_preview(rows) is not None
-    ops.editor._open_card_popout(ops._instance("rows"))
+    ops.editor._open_card_popout(ops.instance_id("rows"))
 
 
 def test_the_summary_counts_rows_and_shown_columns(source):
@@ -206,7 +206,7 @@ def edit_spec_button(editor):
 async def test_the_code_panel_edits_the_spec_through_the_form(source):
     ops = dashboard(source, history_coalesce=0)
     editor = ops.editor
-    rows = ops._instance("rows")
+    rows = ops.instance_id("rows")
     select_on_canvas(editor._flow, node_id=rows)
     assert not list(pn.Column(*editor._inspector._body).select(SpecEditor))
     edit_spec_button(editor).clicks += 1

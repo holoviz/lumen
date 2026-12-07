@@ -2,10 +2,9 @@ import pytest
 
 pytest.importorskip("duckdb")
 
-from panel_flowdash import FlowDash
+from panel_flowdash import AssetStore, FlowDash
 from panel_flowdash.agent import DashboardOps
 from panel_flowdash.app import FlowDashApp
-from panel_flowdash.asset_store import AssetStore
 from panel_flowdash.component_library import (
     ComponentLibraryError, library_components, merge_libraries,
 )
@@ -38,9 +37,9 @@ def test_library_nodes_build_a_pushed_down_dashboard(source, executed):
     ops.add_node(DATA_ID, {}, name="rows")
     ops.connect("by_category.filtered", "rows.pipeline")
 
-    editor._component_instances[ops._instance("pick")]._widget.value = ["B"]
+    editor.node_component(ops.instance_id("pick"))._widget.value = ["B"]
 
-    data = editor.graph.get_state(ops._instance("rows")).data
+    data = editor.graph.get_state(ops.instance_id("rows")).data
     assert data.values.tolist() == [["B", 20]]
     assert executed[-1].endswith("WHERE \"category\" IN ('B') LIMIT 5")
 
@@ -52,7 +51,7 @@ def test_flowdash_app_offers_the_library(tmp_path):
     )
 
     assert set(COMPONENTS) <= set(app._registry)
-    assert set(COMPONENTS) <= set(app._editor._component_specs)
+    assert set(COMPONENTS) <= set(app.editor._component_specs)
 
 
 def test_library_ids_clash_with_a_project_component():

@@ -6,7 +6,7 @@ import pytest
 pytest.importorskip("duckdb")
 pytest.importorskip("panel_flowdash.home")
 
-from panel_flowdash.asset_store import AssetModel
+from panel_flowdash import AssetModel
 from panel_flowdash.home import DataChip, set_chat_scope
 from pydantic_ai import ModelRetry
 from pydantic_ai.messages import ModelResponse, TextPart

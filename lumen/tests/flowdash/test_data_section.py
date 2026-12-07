@@ -9,9 +9,8 @@ pytest.importorskip("panel_flowdash.admin.wizard")
 
 from bokeh.document import Document
 from panel.io.state import set_curdoc
-from panel_flowdash import MemoryAssetStore
-from panel_flowdash.admin.page import admin_sections
-from panel_flowdash.asset_store import AssetItem
+from panel_flowdash import AssetItem, MemoryAssetStore
+from panel_flowdash.admin import admin_sections
 from panel_flowdash.auth import Identity
 
 from lumen.flowdash import METRICS_KEY, SOURCES_KEY

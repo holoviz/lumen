@@ -187,7 +187,7 @@ async def test_explore_cannot_change_a_function_component_it_did_not_place(monke
     )
     try:
         session.ops.add_node("Test/note", {"text": "kept"}, name="note")
-        assert session.ops._instance("note") not in session.editor._component_instances
+        assert session.editor.node_component(session.ops.instance_id("note")) is None
         await session.ask("Change the note")
         config = session.ops.node_config("note")
     finally:
@@ -305,7 +305,7 @@ def exploring(tmp_path, **routes):
     csv = tmp_path / "sales.csv"
     csv.write_text("category,amount\nA,10\nB,20\nB,5\n")
     app = build_routes([str(csv)], db_path=tmp_path / "dash.db", agent_model=["test"], **routes)["/"]()
-    app._editor.new_dashboard("Sales")
+    app.editor.new_dashboard("Sales")
     session = app.agent_session
     source = next(iter(bound_sources(session.ops.editor).values()))
 

@@ -4,7 +4,7 @@ import pytest
 pytest.importorskip("duckdb")
 pytest.importorskip("panel_flowdash.admin.wizard")
 
-from panel_flowdash.admin.form import using_app
+from panel_flowdash.admin import using_app
 
 from lumen.flowdash import (
     CATALOG_KEY, SOURCE_ALIASES_KEY, SOURCES_KEY, Catalog, ProjectCatalog,
@@ -174,7 +174,7 @@ def test_build_routes_gives_the_app_the_catalog_the_admin_view_writes(tmp_path, 
     (tmp_path / PROJECT_FILE).write_text(YAML.replace("shop", "local").replace("raw_events", "readings"))
     app = build_routes(["turbines.csv", "readings.csv"], db_path=tmp_path / "dash.db",
                        project=tmp_path / PROJECT_FILE)["/"]()
-    context = app._editor.context
+    context = app.editor.context
     source = context[SOURCES_KEY]["local"]
     assert assistant_tables(source, context) == ["turbines"]
     assert set_assistant(app.settings_project(), "local", "readings", True, app=Admin()) == []

@@ -135,7 +135,7 @@ def test_without_mcp_support_lumen_behaves_like_branch_2_0(tmp_path, monkeypatch
 
 @needs_mcp
 def test_data_section_relocates_mcp_out_of_admin_view(tmp_path, monkeypatch):
-    from panel_flowdash.admin.page import AdminPage
+    from panel_flowdash.admin import AdminPage
 
     assert "mcp" not in MOVED
     routes = _serve(tmp_path, monkeypatch)
@@ -150,7 +150,7 @@ def test_data_section_relocates_mcp_out_of_admin_view(tmp_path, monkeypatch):
 @needs_mcp
 @pytest.mark.parametrize("params", [{"nav_variant": "left"}, {"sections": "own"}])
 def test_without_data_section_mcp_stays_in_admin_view(tmp_path, monkeypatch, params):
-    from panel_flowdash.admin.page import AdminPage
+    from panel_flowdash.admin import AdminPage
     from panel_flowdash.sidebar import SidebarSection
 
     if params.get("sections") == "own":

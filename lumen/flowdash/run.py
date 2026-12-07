@@ -14,9 +14,8 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from panel_flowdash import FlowDash
-from panel_flowdash.agent import DashboardOps
-from panel_flowdash.agent.yaml_format import (
-    DashboardYAMLError, dashboard_from_dict, parse_yaml,
+from panel_flowdash.agent import (
+    DashboardOps, DashboardYAMLError, dashboard_from_yaml, parse_yaml,
 )
 from panel_flowdash.parameters import (
     ContractProblem, ParameterError, bind_document, check_contracts,
@@ -129,7 +128,7 @@ def run_dashboard(text: str | bytes, params: Mapping[str, Any] | None = None,
     params, given = dict(params or {}), dict(sources or {})
     try:
         doc = parse_yaml(text)
-        dashboard_from_dict(doc)
+        dashboard_from_yaml(text)
     except DashboardYAMLError as exc:
         return RunReport("usage", USAGE, message=f"Not a dashboard: {exc}")
     declared = doc.get("parameters") or {}

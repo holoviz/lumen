@@ -26,11 +26,11 @@ BRUSH = {
 
 
 def output(ops, name, port):
-    return getattr(ops.editor.graph.get_state(ops._instance(name)), port)
+    return getattr(ops.editor.graph.get_state(ops.instance_id(name)), port)
 
 
 def instance(ops, name):
-    return ops.editor._component_instances[ops._instance(name)]
+    return ops.editor.node_component(ops.instance_id(name))
 
 
 def data_queries(executed):
@@ -72,7 +72,7 @@ def test_brushing_the_chart_filters_in_the_source_query(source, executed):
 
     selection = output(ops, "chart", "selection")
     assert selection.predicates == (Predicate("category", "in", ("A",)),)
-    assert selection.source == ops._instance("chart")
+    assert selection.source == ops.instance_id("chart")
     assert rows(ops) == [("A", 5), ("A", 10)]
     statement = pipeline_sql(output(ops, "brushed", "filtered"))
     assert "WHERE \"category\" IN ('A')" in statement
@@ -110,8 +110,8 @@ def test_chart_cannot_read_the_filter_its_selection_drives(source):
 def test_chart_with_a_selection_output_is_shown_as_a_tile(source):
     ops = brushed_dashboard(source)
     hidden = {e["instance_id"] for e in ops.editor.layout if e.get("visible") is False}
-    assert ops._instance("chart") not in hidden
-    assert ops._instance("sales") in hidden
+    assert ops.instance_id("chart") not in hidden
+    assert ops.instance_id("sales") in hidden
 
 
 def test_view_debounce_reaches_the_chart(source):

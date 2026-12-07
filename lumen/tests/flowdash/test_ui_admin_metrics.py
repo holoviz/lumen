@@ -12,7 +12,7 @@ pytest.importorskip("pytest_playwright")
 pytest.importorskip("panel_flowdash.admin.wizard")
 
 from panel.tests.util import serve_component, wait_until
-from panel_flowdash.asset_store import AssetItem, AssetStore
+from panel_flowdash import AssetItem, AssetStore
 from playwright.sync_api import expect
 
 from lumen.flowdash.app import build_routes

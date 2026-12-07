@@ -36,7 +36,7 @@ def editor_with(source, ref="data"):
 
 
 def instance(ops, name):
-    return ops.editor._component_instances[ops._instance(name)]
+    return ops.editor.node_component(ops.instance_id(name))
 
 
 def test_source_node_definition_is_its_redacted_spec_as_yaml(monkeypatch):
