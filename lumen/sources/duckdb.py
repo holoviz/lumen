@@ -372,6 +372,12 @@ class DuckDBSource(BaseSQLSource):
         """
         if not isinstance(table_expr, str):
             return False
+        if re.match(
+            r"^\s*(?:SELECT|WITH|FROM|INSERT|UPDATE|DELETE|CREATE|DROP|ALTER|EXPLAIN|PRAGMA|DESCRIBE|SHOW|VALUES|TABLE)\b\s",
+            table_expr,
+            re.IGNORECASE,
+        ):
+            return False
         file_extensions = ('.csv', '.parquet', '.json', '.jsonl', '.ndjson', '.tsv')
         if any(table_expr.lower().endswith(ext) for ext in file_extensions):
             return True
@@ -493,14 +499,15 @@ class DuckDBSource(BaseSQLSource):
         source = DuckDBSource(uri=':memory:', ephemeral=True, **kwargs)
         table_defs = {}
         for name, df in tables.items():
+            table_name = normalize_table_name(name) or name
             if isinstance(df, pd.DataFrame):
                 # DuckDB occasionally has issues with the new pandas string dtype
                 for col in df.select_dtypes(include=['string']).columns:
                     df[col] = df[col].astype(object)
-                source._ingest_table(name, df)
+                source._ingest_table(table_name, df)
             else:
-                source._connection.from_arrow(df).to_view(name)
-            table_defs[name] = source.sql_expr.format(table=name)
+                source._connection.from_arrow(df).to_view(table_name)
+            table_defs[table_name] = source.sql_expr.format(table=table_name)
         source.tables = table_defs
         return source
 
