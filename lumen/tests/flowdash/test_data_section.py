@@ -7,8 +7,6 @@ import pytest
 pytest.importorskip("duckdb")
 pytest.importorskip("panel_flowdash.admin.wizard")
 
-import panel_material_ui as pmui
-
 from bokeh.document import Document
 from panel.io.state import set_curdoc
 from panel_flowdash import MemoryAssetStore
@@ -194,7 +192,19 @@ def _deletes(catalog):
 
 
 def _switches(view):
-    return [c for row in view._table._rows for c in row.select() if "flowdash-catalog-assistant" in getattr(c, "css_classes", [])]
+    """The assistant switches of the catalog's rows; a session that may not change them sees chips."""
+    if [c["kind"] for c in view._table.columns if c["key"] == "assistant"] != ["switch"]:
+        return []
+    return [row["assistant"] for row in view._table.rows if "assistant" in row]
+
+
+def _cells_text(value):
+    """The text of DataTable cells, as the browser shows and searches it."""
+    if isinstance(value, dict):
+        return " ".join(_cells_text(v) for k, v in value.items() if k != "_search")
+    if isinstance(value, list):
+        return " ".join(_cells_text(v) for v in value)
+    return "" if value is None or isinstance(value, bool) else str(value)
 
 
 def test_the_nav_counts_the_data_and_filters_by_source(project):
@@ -211,7 +221,7 @@ def test_an_admin_turns_tables_off_and_adds_data(project):
     view = page(project, admin=True)
     catalog = view.catalog
     assert [r["table"] for r in catalog.rows()] == ["orders"]
-    assert _switches(catalog) and not any(s.disabled for s in _switches(catalog))
+    assert _switches(catalog) and not any(s.get("disabled") for s in _switches(catalog))
     assert catalog.set_assistant("shop", "orders", False)
     assert raw_section(project) == {"shop": {"tables": {"orders": {"assistant": False}}}}
     assert "From the command line" not in _text(view) and "Served by the app" in _text(view)
@@ -272,7 +282,7 @@ def test_a_tables_row_menu_offers_what_the_session_may_do(project):
         return [item["action"] for item in view.catalog.table_actions(view.catalog._row(ref, table))]
 
     def row_menus(view):
-        return [o for o in view.catalog.__panel__().select(pmui.MenuButton) if "flowdash-catalog-row-menu" in o.css_classes]
+        return [row["menu"] for row in view.catalog._table.rows if row.get("menu")]
 
     admin = page(project, admin=True, user="cy")
     assert actions(admin, "shop", "orders") == ["refresh", "enrich", "describe", "access"]
@@ -461,10 +471,10 @@ def test_a_file_outside_the_project_is_shown_by_its_name(project, tmp_path):
 
     set_served_files(project.context[SOURCES_KEY]["shop"], {"orders": "/srv/data/orders.parquet"})
     admin, viewer = page(project, admin=True).catalog, page(project).catalog
-    assert 'title="/srv/data/orders.parquet">orders.parquet<' in "".join(
-        str(o.object) for o in admin._table._rows[0].select() if isinstance(getattr(o, "object", None), str))
-    viewer_text = "".join(str(o.object) for o in viewer._table._rows[0].select() if isinstance(getattr(o, "object", None), str))
-    assert ">orders.parquet<" in viewer_text and "/srv/data" not in viewer_text
+    name = admin._table.rows[0]["name"]
+    assert name["secondary"] == "orders.parquet" and name["title"] == "/srv/data/orders.parquet"
+    viewer_text = _cells_text(viewer._table.rows[0])
+    assert "orders.parquet" in viewer_text and "/srv/data" not in viewer_text
 
 
 def test_an_upload_shows_on_the_tables_page_at_once(project):
@@ -557,3 +567,179 @@ def test_the_ask_homes_add_data_link_opens_the_dialog_only_for_someone_who_may_a
     project.set("uploads", {"enabled": True})
     assert page(project, search="?add=1").catalog._upload_dialog._dialog.open
     assert not page(project, search="?add=0").catalog._upload_dialog._dialog.open
+
+
+# ---------------------------------------------------------------------------
+# A slow source does not hold up the page
+
+
+class SlowSource(DuckDBSource):
+    """A source that records when it is listed or counted, as a slow remote database would be."""
+
+    def get_tables(self):
+        self.__dict__.setdefault("reads", []).append("tables")
+        return super().get_tables()
+
+    def get_metadata(self, table):
+        self.__dict__.setdefault("reads", []).append(f"metadata {table}")
+        return super().get_metadata(table)
+
+
+@pytest.fixture
+def slow_project(tmp_path):
+    source = SlowSource(uri=":memory:", tables=TABLES, name="warehouse")
+    source.reads = []
+    sources = {"warehouse": source}
+    path = tmp_path / PROJECT_FILE
+    path.write_text("")
+    project = load_project(path, {SOURCES_KEY: sources})
+    project.context[UPLOADS_KEY] = Uploads(tmp_path / "uploads", sources, project=project)
+    project.context[METRICS_KEY] = ProjectMetrics(project)
+    return project, source
+
+
+@pytest.fixture
+def jobs(monkeypatch):
+    """The work the page leaves to a worker thread, run only when the test says so."""
+    from lumen.flowdash import nodes
+
+    class Jobs(list):
+        def run(self):
+            while self:
+                work, done = self.pop(0)
+                work()
+                done()
+
+    queued = Jobs()
+    monkeypatch.setattr(nodes, "in_background", lambda work, done, pool=None: queued.append((work, done)))
+    return queued
+
+
+def _row_text(view, table):
+    return _cells_text(next(row for row in view.catalog._table.rows if row["id"].endswith(f"--{table}")))
+
+
+def test_the_tables_page_draws_before_a_source_lists_or_counts_its_tables(slow_project, jobs):
+    project, source = slow_project
+    view = page(project, admin=True)
+    # Drawn without a query: the source's card and the table say its tables are being listed.
+    assert source.reads == []
+    assert "Listing its tables" in _text(view)
+    assert "Listing its tables" in _cells_text(view.catalog._table.rows)
+    assert view.n_tables == 0 and jobs
+
+    jobs.run()
+    assert source.reads[0] == "tables"
+    assert view.n_tables == 1 and "1 table" in _text(view) and "Listing its tables" not in _text(view)
+    assert "3" in _row_text(view, "orders") and "3 columns" in _row_text(view, "orders")
+
+
+def test_a_tables_rows_read_once_draw_at_once_for_the_next_session(slow_project, jobs):
+    project, source = slow_project
+    page(project, admin=True)
+    jobs.run()
+    reads = list(source.reads)
+
+    # The next visit, by anyone, finds the tables and their rows in the catalog.
+    view = page(project, user="ana")
+    assert source.reads == reads and not jobs
+    assert "3 columns" in _row_text(view, "orders") and "Reading" not in _row_text(view, "orders")
+
+
+def test_a_table_being_read_shows_reading_until_its_rows_are_known(slow_project, jobs):
+    from lumen.flowdash.catalog import list_tables
+
+    project, source = slow_project
+    list_tables(source)
+    view = page(project, admin=True)
+    assert "Reading" in _row_text(view, "orders")
+    jobs.run()
+    assert "Reading" not in _row_text(view, "orders") and "3 columns" in _row_text(view, "orders")
+
+
+def test_refreshing_a_source_forgets_what_the_catalog_kept_of_it(slow_project, jobs):
+    from lumen.flowdash.catalog import cached_info, known_tables
+    from lumen.flowdash.metadata import invalidate_source, invalidate_table
+
+    project, source = slow_project
+    page(project, admin=True)
+    jobs.run()
+    assert known_tables(source) == ["orders"] and cached_info(source, "orders").rows == 3
+    invalidate_table(source, "orders")
+    assert cached_info(source, "orders") is None and known_tables(source) == ["orders"]
+    invalidate_source(source)
+    assert known_tables(source) is None
+
+
+def test_a_source_that_cannot_list_its_tables_says_why_without_listing_again(slow_project, jobs, monkeypatch):
+    project, source = slow_project
+    monkeypatch.setattr(SlowSource, "get_tables", lambda self: self.reads.append("tables") or 1 / 0)
+    view = page(project, admin=True)
+    jobs.run()
+    assert source.reads == ["tables"]
+    assert "Could not list its tables" in _cells_text(view.catalog._table.rows)
+    page(project, admin=True)
+    assert not jobs and source.reads == ["tables"]
+
+
+def test_a_source_the_user_may_not_access_is_not_named_while_it_lists_or_fails(tmp_path, jobs, monkeypatch):
+    from lumen.flowdash.catalog import CATALOG_KEY, ProjectCatalog
+
+    open_source = SlowSource(uri=":memory:", tables=TABLES, name="warehouse")
+    secret = SlowSource(uri=":memory:", tables=TABLES, name="secret")
+    sources = {"warehouse": open_source, "secret": secret}
+    path = tmp_path / PROJECT_FILE
+    path.write_text("catalog:\n  secret:\n    access:\n      deny_users: [bo]\n")
+    project = load_project(path, {SOURCES_KEY: sources})
+    project.context[CATALOG_KEY] = ProjectCatalog(project)
+    project.context[METRICS_KEY] = ProjectMetrics(project)
+
+    def table_text(view):
+        return _cells_text(view.catalog._table.rows)
+
+    view = page(project, user="bo")
+    assert "warehouse" in table_text(view) and "secret" not in table_text(view)
+    assert not any("secret" in chip.label for chip in view.catalog._chip_row)
+    assert page(project, admin=True, user="ana").catalog._unlisted == ["warehouse", "secret"]
+
+    monkeypatch.setattr(SlowSource, "get_tables", lambda self: 1 / 0)
+    jobs.run()
+    view = page(project, user="bo")
+    assert "Could not list its tables" in table_text(view) and "secret" not in table_text(view)
+    assert "secret" in page(project, admin=True, user="ana").catalog._listing_errors
+
+
+def test_sessions_reading_the_same_table_at_once_read_it_once(monkeypatch):
+    import threading
+
+    from concurrent.futures import Future
+
+    from lumen.flowdash.catalog import shared_read
+
+    started, waiting, release, calls = threading.Event(), threading.Event(), threading.Event(), []
+    result = Future.result
+
+    def wait_for_result(future, timeout=None):
+        waiting.set()
+        return result(future, timeout)
+
+    monkeypatch.setattr(Future, "result", wait_for_result)
+
+    def read():
+        calls.append(1)
+        started.set()
+        release.wait(5)
+        return "rows"
+
+    results = []
+    first = threading.Thread(target=lambda: results.append(shared_read(("info", "t"), read)))
+    first.start()
+    started.wait(5)
+    second = threading.Thread(target=lambda: results.append(shared_read(("info", "t"), read)))
+    second.start()
+    # The first read finishes only once the second session waits for it, or the second would read again.
+    assert waiting.wait(5)
+    release.set()
+    first.join(5)
+    second.join(5)
+    assert results == ["rows", "rows"] and calls == [1]

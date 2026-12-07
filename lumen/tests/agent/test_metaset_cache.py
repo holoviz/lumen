@@ -1,5 +1,3 @@
-import asyncio
-import gc
 import weakref
 
 import pytest
@@ -8,6 +6,7 @@ pytest.importorskip("duckdb")
 
 from lumen.agent.data import invalidate_metaset, metaset
 from lumen.sources.duckdb import DuckDBSource
+from lumen.tests.threads import collect
 
 
 async def test_a_cached_metaset_lives_and_dies_with_its_source():
@@ -21,9 +20,4 @@ async def test_a_cached_metaset_lives_and_dies_with_its_source():
     del source, first
     # The profiling executor's worker drops its reference to the source a
     # moment after the last metaset call returns.
-    for _ in range(50):
-        gc.collect()
-        if ref() is None:
-            break
-        await asyncio.sleep(0.01)
-    assert ref() is None
+    assert collect(until=lambda: ref() is None)

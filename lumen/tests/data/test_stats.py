@@ -313,7 +313,7 @@ class TestStore:
 
         raised = []
         # Garbage from earlier tests, e.g. their SQLite connections, is not this task's
-        assert collect()
+        assert collect(), "another thread kept collecting for 5 s"
         loop = asyncio.new_event_loop()
         with patch("sys.unraisablehook", lambda unraisable: raised.append(unraisable.exc_value)):
             with patch.object(store, "_async_slot", return_value=asyncio.Semaphore(0)):
@@ -321,7 +321,7 @@ class TestStore:
             loop.close()
             store._tasks.clear()
             # Collected once nothing holds the task, outside any loop
-            assert collect()
+            assert collect(), "another thread kept collecting for 5 s"
         assert not raised
 
 
@@ -440,7 +440,7 @@ class TestEphemeralIdentity:
             seen.add(store._identity(source, store._adapter(source)))
             source.close()
             del source
-            assert collect()
+            assert collect(), "another thread kept collecting for 5 s"
         assert len(seen) == 8
         # Entries of collected connections are dropped with them.
         assert not store._memory and not store._budgets
@@ -771,7 +771,7 @@ class TestMetasetFixes:
         slug = f"{duckdb_source.name}{SEP}orders"
         metaset = Metaset(query=None, catalog={slug: TableCatalogEntry(slug, 1, [], source=duckdb_source)})
         # pytest.warns would also catch what earlier tests' garbage warns when collected
-        assert collect()
+        assert collect(), "another thread kept collecting for 5 s"
         with pytest.warns(DeprecationWarning, match="ensure_schemas"):
             await metaset.ensure_schemas()
         assert slug in metaset.stats

@@ -110,24 +110,24 @@ def test_dbt_metrics_appear_marked_and_readonly_in_app(page, tmp_path, monkeypat
 
     local_row = page.locator(".flowdash-admin-row-local-orders")
     expect(local_row).to_contain_text("Valid", timeout=20000)
-    expect(local_row.locator(".flowdash-admin-metric-menu")).to_be_visible()
+    expect(local_row.locator(".fd-table-menu")).to_be_visible()
 
     dbt_row = page.locator(".flowdash-admin-row-dbt-revenue")
     expect(dbt_row).to_contain_text("dbt", timeout=15000)
     expect(dbt_row).to_contain_text("Valid")
-    expect(dbt_row.locator(".flowdash-admin-metric-menu")).to_have_count(0)
+    expect(dbt_row.locator(".fd-table-menu")).to_have_count(0)
 
     cum_row = page.locator(".flowdash-admin-row-dbt-cumulative")
     expect(cum_row).to_contain_text("dbt")
     expect(cum_row).to_contain_text("Valid")
-    expect(cum_row.locator(".flowdash-admin-metric-menu")).to_have_count(0)
+    expect(cum_row.locator(".fd-table-menu")).to_have_count(0)
 
     # "From dbt" filter chip filters down to only dbt metrics.
     page.locator(".filter-origin-dbt").click()
     expect(dbt_row).to_be_visible()
     expect(local_row).to_have_count(0)
 
-    dbt_row.locator(".flowdash-metric-dbt").click()
+    dbt_row.locator(".fd-cell-name").click()
     if suffix == "/data/metrics":
         # In the Data section a metric opens its page, read-only for dbt metrics.
         expect(page.locator(".lumen-metric-head")).to_contain_text("Read-only", timeout=10000)

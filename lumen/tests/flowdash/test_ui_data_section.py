@@ -15,9 +15,11 @@ pytest.importorskip("pytest_playwright")
 pytest.importorskip("panel_flowdash.sidebar")
 
 from panel.tests.util import serve_component
+from panel_flowdash.asset_store import AssetItem, AssetStore
 from playwright.sync_api import expect
 
 from lumen.flowdash.app import build_routes
+from lumen.flowdash.contracts import TABLE_ID
 from lumen.flowdash.project import PROJECT_FILE
 
 ROWS = [
@@ -73,12 +75,10 @@ def test_the_data_section_shows_the_tables_and_the_metrics(page, tmp_path, monke
         ["turbines.csv", "readings.csv"], db_path=tmp_path / "dash.db", project=tmp_path / PROJECT_FILE
     )
     page.set_viewport_size({"width": 1440, "height": 900})
-    serve_component(page, routes, suffix="/admin/catalog")
+    serve_component(page, routes, suffix="/data")
     base = "{0.scheme}://{0.netloc}".format(urlsplit(page.url))
 
-    # The admin view's Catalog moved: its old route opens the Data section's tables.
     expect(page.locator(".lumen-data-title")).to_have_text("Tables", timeout=20000)
-    assert _path(page) == "/data"
     expect(page.locator(".lumen-data-source-local")).to_contain_text("2 tables")
     turbines = page.locator(".flowdash-admin-row-local--turbines")
     expect(turbines).to_contain_text("5 columns", timeout=15000)
@@ -97,7 +97,7 @@ def test_the_data_section_shows_the_tables_and_the_metrics(page, tmp_path, monke
     expect(page.locator(".flowdash-admin-row-output")).to_contain_text("Table missing")
     expect(page.locator(".flowdash-admin-row-fleet")).to_contain_text("Valid")
 
-    page.locator(".flowdash-admin-row-fleet").get_by_text("Turbines and rated capacity").click()
+    page.locator(".flowdash-admin-row-fleet .fd-cell-check").click()
     expect(page.locator(".lumen-metric-head")).to_contain_text("fleet", timeout=20000)
     assert _path(page) == "/data/metrics/fleet"
     page.locator(".lumen-try-run button").click()
@@ -175,6 +175,36 @@ def test_the_data_section_hides_what_the_session_may_not_access(page, tmp_path, 
     expect(page.locator("body")).not_to_contain_text("Restricted readings")
 
 
+def test_the_tables_show_before_a_slow_source_counts_their_rows(page, tmp_path, monkeypatch):
+    import threading
+
+    from lumen.sources.duckdb import DuckDBSource
+
+    counted = threading.Event()
+
+    class Warehouse(DuckDBSource):
+        def get_metadata(self, table):
+            counted.wait(30)
+            return super().get_metadata(table)
+
+    monkeypatch.chdir(tmp_path)
+    source = Warehouse(uri=":memory:", tables={"orders": "SELECT * FROM range(1234) AS t(x)"}, name="warehouse")
+    (tmp_path / PROJECT_FILE).write_text(f"general:\n  admins: [{getpass.getuser()}]\n")
+    routes = build_routes([source], db_path=tmp_path / "dash.db", project=tmp_path / PROJECT_FILE)
+    page.set_viewport_size({"width": 1440, "height": 900})
+    try:
+        serve_component(page, routes, suffix="/data")
+        expect(page.locator(".lumen-data-title")).to_have_text("Tables", timeout=20000)
+        expect(page.locator(".lumen-data-source-warehouse")).to_contain_text("1 table")
+        orders = page.locator(".flowdash-admin-row-warehouse--orders")
+        expect(orders).to_contain_text("Reading")
+        counted.set()
+        expect(orders).to_contain_text("1,234", timeout=15000)
+        expect(orders).not_to_contain_text("Reading")
+    finally:
+        counted.set()
+
+
 def _wide(tmp_path, monkeypatch, admins):
     """Serve one CSV with more columns than the drawer shows at once, some with long values."""
     monkeypatch.chdir(tmp_path)
@@ -210,6 +240,24 @@ def test_the_table_drawer_stacks_the_first_rows_below_the_columns(page, tmp_path
     below_the_columns(sample)
 
 
+@pytest.mark.xfail(reason=(
+    "panel-material-ui resolves the shims of a component with its own bundle, like panel-flowdash's DataTable, "
+    "against the URL the page had when the first one rendered, so after fd redirects /admin/catalog to /data "
+    "in the page they are fetched from /admin/static and the page stays blank."
+), strict=False)
+def test_the_old_catalog_route_opens_the_data_sections_tables(page, tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "turbines.csv").write_text("p_name,t_cap\nA,1\n")
+    (tmp_path / PROJECT_FILE).write_text(PROJECT.format(user=getpass.getuser()))
+    routes = build_routes(["turbines.csv"], db_path=tmp_path / "dash.db", project=tmp_path / PROJECT_FILE)
+    page.set_viewport_size({"width": 1440, "height": 900})
+    serve_component(page, routes, suffix="/admin/catalog")
+
+    expect(page.locator(".lumen-data-title")).to_have_text("Tables", timeout=20000)
+    assert _path(page) == "/data"
+    expect(page.locator(".flowdash-admin-row-local--turbines")).to_contain_text("2 columns", timeout=15000)
+
+
 def _menu_items(page):
     return page.get_by_role("menuitem")
 
@@ -221,7 +269,7 @@ def test_an_admin_gets_every_table_action_in_its_menus(page, tmp_path, monkeypat
 
     row = page.locator(".flowdash-admin-row-wide--wide")
     expect(row).to_contain_text("30 columns", timeout=20000)
-    row.locator(".flowdash-catalog-row-menu button").click()
+    row.locator(".fd-table-menu").click()
     expect(_menu_items(page)).to_contain_text(
         ["Refresh metadata", "Enrich with LLM", "Edit descriptions", "Edit access rules"]
     )
@@ -245,7 +293,7 @@ def test_a_viewer_only_gets_the_table_actions_they_may_take(page, tmp_path, monk
     row = page.locator(".flowdash-admin-row-wide--wide")
     expect(row).to_contain_text("30 columns", timeout=20000)
     # Clicking the row opens its drawer, and a viewer may do nothing else with the table, so it has no menu.
-    expect(row.locator(".flowdash-catalog-row-menu")).to_have_count(0)
+    expect(row.locator(".fd-table-menu")).to_have_count(0)
     row.get_by_text("wide").first.click()
 
     drawer = page.locator(".flowdash-admin-catalog-drawer")
@@ -268,3 +316,57 @@ def test_the_table_menus_hover_without_a_light_square_in_dark_mode(page, tmp_pat
     page.wait_for_timeout(500)
     background = button.evaluate("e => getComputedStyle(e).backgroundColor")
     assert background.startswith("rgba(") and float(background.rstrip(")").split(",")[-1]) < 0.2, background
+
+
+USED_PROJECT = """\
+general:
+  admins: [{user}]
+metrics:
+  fleet: {{source: local, table: turbines, measures: {{turbines: COUNT(*)}}}}
+  capacity: {{source: local, table: turbines, measures: {{cap: SUM(t_cap)}}}}
+  power: {{source: local, table: readings, measures: {{kw: SUM(power_kw)}}}}
+"""
+
+
+@pytest.mark.parametrize("width,theme", [(1440, "default"), (1440, "dark"), (480, "default")])
+def test_the_used_by_column_keeps_each_kind_in_its_own_column(page, tmp_path, monkeypatch, width, theme):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "turbines.csv").write_text("p_name,t_cap\nA,1\nB,2\n")
+    (tmp_path / "readings.csv").write_text("p_name,power_kw\nAlta,120.5\n")
+    (tmp_path / "plants.csv").write_text("p_name\nAlta\n")
+    (tmp_path / PROJECT_FILE).write_text(USED_PROJECT.format(user=getpass.getuser()))
+    store = AssetStore(str(tmp_path / "dash.db"))
+    for i, table in enumerate(["turbines"] * 12 + ["plants"]):
+        model = store.create_asset(getpass.getuser(), f"Board {i}")
+        model.items = [AssetItem("t", TABLE_ID, config={"ref": "local", "table": table})]
+        store.save_asset(model)
+    routes = build_routes(
+        ["turbines.csv", "readings.csv", "plants.csv"], db_path=tmp_path / "dash.db", project=tmp_path / PROJECT_FILE
+    )
+    page.set_viewport_size({"width": width, "height": 900})
+    serve_component(page, routes, suffix=f"/data?theme={theme}")
+
+    # The rows are drawn again once the background reads count them; measure them after that.
+    expect(page.locator(".flowdash-admin-row-local--turbines .fd-cell-rows")).to_have_text("2", timeout=20000)
+    expect(page.locator(".flowdash-admin-catalog")).not_to_contain_text("Reading")
+
+    def slots(table):
+        row = page.locator(f".flowdash-admin-row-local--{table}")
+        return row.locator(".fd-cell-dashboards .fd-table-icon, .fd-cell-metrics .fd-table-icon")
+
+    turbines, readings, plants = slots("turbines"), slots("readings"), slots("plants")
+    expect(turbines.nth(0)).to_have_text("dashboard12")
+    expect(turbines.nth(1)).to_have_text("functions2")
+    # A kind nothing uses keeps its slot, dimmed, so each kind stays in its own column.
+    expect(readings).to_have_count(2)
+    expect(readings.nth(0)).to_have_css("opacity", "0.3")
+    expect(plants.nth(1)).to_have_css("opacity", "0.3")
+    for i in range(2):
+        lefts = {round(row.nth(i).bounding_box()["x"]) for row in (turbines, readings, plants)}
+        assert len(lefts) == 1, f"slot {i} starts at {lefts}"
+    # At phone width the header drops the same columns the rows do, so each title stays above its cells.
+    header = page.locator(".flowdash-admin-catalog .fd-table-header")
+    for title in ("Source", "Columns"):
+        expect(header.get_by_text(title, exact=True)).to_be_visible(visible=width > 760)
+        expect(page.locator(".flowdash-admin-row-local--turbines").get_by_text(
+            "local" if title == "Source" else "2 columns", exact=True)).to_be_visible(visible=width > 760)

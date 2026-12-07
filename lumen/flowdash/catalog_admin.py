@@ -29,21 +29,23 @@ import param
 from panel.viewable import Viewer
 from panel_flowdash.admin.form import current_app
 from panel_flowdash.admin.kit import (
-    Table, caption, cell, chip, esc,
+    caption, cell, chip, esc,
 )
 from panel_flowdash.project import Problem, Project, ProjectError
+from panel_flowdash.ui.data_table import DataTable
 from panel_flowdash.value_text import error_text
 
 from ..sources.base import Source
-from .access import effective_table_access
+from .access import describe_access, effective_table_access
 from .access_editor import (
     ACCESS_CSS, build_access_editor, effective_access_html, load_access_editor,
 )
 from .add_data import AddDataDialog
 from .catalog import (
-    NOT_ADMIN_ACCESS, ColumnInfo, TableDetail, TableInfo, catalog_tables,
-    known_info, plain_text, raw_section, safe_error, set_assistant,
-    set_table_access, table_detail, table_info,
+    NOT_ADMIN_ACCESS, ColumnInfo, TableDetail, TableInfo, catalog_pool,
+    catalog_tables, known_info, list_tables_quietly, listing_due, plain_text,
+    raw_section, remember_info, safe_error, set_assistant, set_table_access,
+    table_detail, table_info, unlisted_refs,
 )
 from .metadata import (
     NO_MODEL, NO_STORE, NOT_ADMIN_ENRICH, NOT_ADMIN_REFRESH, EnrichmentModel,
@@ -57,10 +59,10 @@ logger = logging.getLogger(__name__)
 
 # The tables whose row and column counts the list reads by itself; the others when their drawer opens.
 LIST_TABLES = 50
+# Milliseconds the table waits to draw again after a read finishes, so reads finishing together are drawn once.
+REDRAW_DELAY = 250
 # The column names a row lists.
 NAMES_SHOWN = 6
-# The rows the table draws at most; a search narrows down the others.
-ROWS_SHOWN = 100
 # The sources the filter chips name each, at most.
 SOURCE_CHIPS = 6
 # The dashboards and metrics a drawer's Used by names before saying how many more.
@@ -92,11 +94,6 @@ _OVERLINE_SX = {
     "letterSpacing": "1.2px",
     "lineHeight": 2,
 }
-
-_ROW_CSS = """
-.k .table { cursor: pointer; min-width: 0; }
-.k .off { opacity: 0.6; }
-"""
 
 _DETAILS_CSS = """
 .k dl { display: grid; grid-template-columns: 120px 1fr; gap: 10px 16px; margin: 0; }
@@ -204,53 +201,23 @@ def _columns_html(columns: Sequence[ColumnInfo]) -> str:
     )
 
 
-# Material's dashboard icon, beside a count of dashboards.
-DASHBOARD_SVG = (
-    '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 13h8V3H3zm0 8h8v-6H3zm10 0h8V11h-8zm0-18v6h8V3z"/></svg>'
-)
-
-_USED_CSS = """
-.k .used { display: inline-flex; align-items: center; gap: 4px; margin-right: 12px; white-space: nowrap;
-  color: var(--mui-palette-text-secondary); font-size: 0.8125rem; }
-.k .used svg { width: 14px; height: 14px; fill: currentColor; }
-.k .used b { font-weight: 400; font-family: "Roboto", sans-serif; }
-"""
-
-
-def used_html(dashboards: Sequence[t.Any], metrics: Sequence[str]) -> str:
-    """How many dashboards and metrics use a table, with their names as tooltips."""
-    parts = []
-    if dashboards:
-        titles = esc(", ".join(d.title for d in dashboards))
-        parts.append(f'<span class="used" title="Dashboards: {titles}">{DASHBOARD_SVG}{len(dashboards)}</span>')
-    if metrics:
-        parts.append(f'<span class="used" title="Metrics: {esc(", ".join(metrics))}"><b>Σ</b>{len(metrics)}</span>')
-    return "".join(parts) or '<span class="muted">-</span>'
+def used_icons(kind: str, names: Sequence[str]) -> list[dict[str, t.Any]]:
+    """
+    How many dashboards or metrics (``kind``) use a table, by ``names``, as
+    a DataTable ``icons`` cell with the names as its tooltip, dimmed when
+    nothing uses it. Each kind has its own column, so it lines up down the
+    table.
+    """
+    icon = {"Dashboards": "dashboard", "Metrics": "functions"}[kind]
+    title = f"{kind}: {', '.join(names)}" if names else f"No {kind.lower()}"
+    return [{"icon": icon, "label": str(len(names)), "off": not names, "title": title}]
 
 
 # Below this width the table drops its Source and Columns columns.
 _NARROW = 760
 
-_NARROW_CSS = f"""
-@media (max-width: {_NARROW}px) {{
-  :host > div:nth-of-type(3), :host > div:nth-of-type(5) {{ display: none !important; }}
-}}
-"""
-
-
-class _CatalogTable(Table):
-    """The kit's table, dropping the source and columns columns at phone width."""
-
-    def __init__(self, *args, **kwargs):
-        super().__init__(*args, **kwargs)
-        header = self._layout.objects[1]
-        header.stylesheets = [*header.stylesheets, _NARROW_CSS]
-
-    def set_rows(self, rows):
-        super().set_rows(rows)
-        if rows:
-            for row in self._rows:
-                row.stylesheets = [*row.stylesheets, _NARROW_CSS]
+# The DataTable rows a page shows; search, sort and paging run in the browser.
+PAGE_SIZE = 50
 
 
 class CatalogSettings(Viewer):
@@ -273,8 +240,10 @@ class CatalogSettings(Viewer):
         self, project: Project, editable: bool = True, app: t.Any = None, show_add: bool = True,
         on_select: t.Callable[[tuple[str, str] | None], t.Any] | None = None,
         on_open: t.Callable[[str], t.Any] | None = None, on_change: t.Callable[[], t.Any] | None = None,
-        **params,
+        on_listed: t.Callable[[], t.Any] | None = None, **params,
     ):
+        from .nodes import _in_served_session
+
         super().__init__(editable=editable, **params)
         self.project = project
         self._app = app if app is not None else current_app()
@@ -283,6 +252,12 @@ class CatalogSettings(Viewer):
         self._on_select = on_select
         self._on_open = on_open
         self._on_change = on_change
+        # Told a source listed its tables in the background, e.g. so the Data page counts them.
+        self._on_listed = on_listed
+        self._doc = pn.state.curdoc if _in_served_session() else None
+        self._redraw_queued = False
+        self._listing: set[str] = set()
+        self._unlisted: list[str] = []
         self._usage: tuple[dict, dict] | None = None
         self._model_known: bool | None = None
         self._rendering = False
@@ -295,10 +270,6 @@ class CatalogSettings(Viewer):
         self._alert = pmui.Alert(
             object="", severity="error", visible=False, sizing_mode="stretch_width", margin=0
         )
-        self._search = pmui.TextInput(
-            placeholder="Search tables and columns", size="small", width=280, margin=0,
-        )
-        self._search.param.watch(lambda event: setattr(self, "query", event.new or ""), "value_input")
         self._chips: dict[str, pmui.Chip] = {}
         self._chip_row = pn.Row(margin=0, styles={"gap": "8px", "flex-wrap": "wrap", "align-items": "center"})
         self.uploads = (project.context or {}).get(UPLOADS_KEY)
@@ -311,7 +282,6 @@ class CatalogSettings(Viewer):
         )
         self._upload.on_click(lambda _event: self.add_data())
         toolbar = pn.Row(
-            self._search,
             self._chip_row,
             pn.layout.HSpacer(),
             self._upload,
@@ -322,16 +292,19 @@ class CatalogSettings(Viewer):
                 "border-bottom": "1px solid var(--mui-palette-divider)",
             },
         )
-        self._table = _CatalogTable(
-            [
-                ("Assistant", "88px"),
-                ("Table", "2fr"),
-                ("Source", "1fr"),
-                ("Rows", "0.7fr"),
-                ("Columns", "2.2fr"),
-                ("Used by", "0.9fr"),
-                ("", "44px"),
-            ],
+        # The table's rows by their ids, as (source ref, table); the rows of a source's listing have none.
+        self._row_tables: dict[str, tuple[str, str]] = {}
+        # The same rows' listing entries, which decide the actions their menus offer.
+        self._row_entries: dict[str, dict[str, t.Any]] = {}
+        self._table = DataTable(
+            columns=self._columns_spec(),
+            row_key="id",
+            label_key="name",
+            searchable=True,
+            search_placeholder="Search tables and columns",
+            clickable=True,
+            page_size=PAGE_SIZE,
+            row_class="flowdash-admin-row",
             toolbar=toolbar,
             footer=caption(
                 "Off keeps the assistant from listing, describing or querying a table. Dashboards, the "
@@ -341,12 +314,15 @@ class CatalogSettings(Viewer):
             empty="No tables match.",
             css_classes=["flowdash-admin-catalog"],
         )
+        self._table.on_click(self._on_row_click)
+        self._table.on_edit(self._on_row_edit)
+        self._table.on_action(self._on_row_action)
+        # Search runs in the browser; ``query`` follows it, and setting ``query`` searches the table.
+        self._table.param.watch(lambda event: setattr(self, "query", event.new or ""), "search")
         self._build_drawer()
-        self._more = caption("", visible=False, margin=(8, 0, 0, 0))
         self._layout = pn.Column(
             self._alert,
             self._table,
-            self._more,
             self._drawer,
             self._confirm_dialog,
             *([self._upload_dialog] if self._upload_dialog is not None else []),
@@ -354,8 +330,10 @@ class CatalogSettings(Viewer):
             sizing_mode="stretch_width",
             css_classes=["flowdash-admin-catalog-section"],
         )
-        self.refresh()
+        # Drawn from what the sources listed and read before; the rest is read in the background.
+        self._list_sources()
         self._read_infos()
+        self.refresh()
 
     # ------------------------------------------------------------------
     # Data
@@ -412,10 +390,14 @@ class CatalogSettings(Viewer):
 
     def rows(self) -> list[dict[str, t.Any]]:
         """What the table shows for each table of each source, in the order the sources are served."""
-        from .access import can_access_table
+        from .access import can_access_source, can_access_table
 
         context = self.project.context or {}
-        tables, self._listing_errors = catalog_tables(context, self.section())
+        tables, self._listing_errors = catalog_tables(context, self.section(), known=True)
+        self._unlisted = [ref for ref in unlisted_refs(context) if can_access_source(ref, context, app=self._app)]
+        self._listing_errors = {
+            ref: error for ref, error in self._listing_errors.items() if can_access_source(ref, context, app=self._app)
+        }
         rows = []
         for entry in tables:
             if not can_access_table(entry.source, entry.table, context, app=self._app):
@@ -430,17 +412,20 @@ class CatalogSettings(Viewer):
             })
         return rows
 
-    def _passes(self, row: dict[str, t.Any]) -> bool:
+    def _filter_passes(self, row: dict[str, t.Any]) -> bool:
         if self.filter == "off" and row["assistant"]:
             return False
-        if self.filter.startswith("source:") and row["ref"] != self.filter[7:]:
+        return not (self.filter.startswith("source:") and row["ref"] != self.filter[7:])
+
+    def _passes(self, row: dict[str, t.Any]) -> bool:
+        if not self._filter_passes(row):
             return False
         info = row["info"]
         haystack = " ".join([row["ref"], row["table"], info.description, *(info.columns or [])]).lower()
         return all(word in haystack for word in self.query.lower().split())
 
     def visible_rows(self) -> list[dict[str, t.Any]]:
-        """The rows passing the search and the filter chip."""
+        """The rows passing the search and the filter chip, as the browser shows them."""
         return [row for row in self.rows() if self._passes(row)]
 
     def _show_problems(self, problems: Sequence[Problem]):
@@ -452,24 +437,64 @@ class CatalogSettings(Viewer):
     def _schedule(self, work: t.Callable[[], t.Any], done: t.Callable[[], t.Any]) -> None:
         from .nodes import in_background
 
-        in_background(work, done)
+        in_background(work, done, pool=catalog_pool())
+
+    def _redraw(self) -> None:
+        """Draw the table again shortly, once for all the reads finishing meanwhile."""
+        if self._doc is None:
+            self.refresh()
+            return
+        if self._redraw_queued:
+            return
+        self._redraw_queued = True
+
+        def draw():
+            self._redraw_queued = False
+            self.refresh()
+
+        try:
+            self._doc.add_timeout_callback(draw, REDRAW_DELAY)
+        except Exception:
+            self._redraw_queued = False
+            self.refresh()
+
+    def _list_sources(self) -> None:
+        """
+        List the tables of each source that has not listed them within
+        ``catalog.LISTING_TTL``, in the background, then draw the table and
+        read the rows and columns of the tables it did not show before.
+        """
+        for ref, source in self.sources().items():
+            if ref in self._listing or not listing_due(source):
+                continue
+            self._listing.add(ref)
+
+            def done(ref=ref):
+                self._listing.discard(ref)
+                self._read_infos()
+                self._redraw()
+                if self._on_listed is not None:
+                    self._on_listed()
+
+            self._schedule(partial(list_tables_quietly, source), done)
 
     def _read_infos(self, rows: Sequence[dict[str, t.Any]] | None = None):
-        """Read the rows and columns of the first ``LIST_TABLES`` tables not known yet, then redraw."""
+        """
+        Read the rows and columns of the first ``LIST_TABLES`` tables not
+        known yet, each on its own, showing "Reading…" meanwhile, so a slow
+        table holds up only its own row.
+        """
         rows = self.rows() if rows is None else rows
         pending = [
             (row["ref"], row["source"], row["table"]) for row in rows if (row["ref"], row["table"]) not in self._infos
         ][:LIST_TABLES]
-        if not pending:
-            return
         for ref, _, table in pending:
             self._infos[(ref, table)] = TableInfo(loading=True)
-
-        def work():
-            for ref, source, table in pending:
+        for ref, source, table in pending:
+            def work(ref=ref, source=source, table=table):
                 self._infos[(ref, table)] = table_info(source, table)
 
-        self._schedule(work, self.refresh)
+            self._schedule(work, self._redraw)
 
     def _may_refresh(self) -> bool:
         """Whether this session may refresh metadata, which drops caches every session shares (admins only)."""
@@ -542,12 +567,13 @@ class CatalogSettings(Viewer):
                     self._loading.visible = False
                 return
             detail = result[0]
-            self._infos[(ref, table)] = TableInfo(
+            self._infos[(ref, table)] = info = TableInfo(
                 rows=detail.rows,
                 columns=[c.name for c in detail.columns],
                 description=detail.description,
                 error=detail.error if not detail.columns else None,
             )
+            remember_info(source, table, info)
             self.refresh()
             if self.selected == (ref, table):
                 self._detail = detail
@@ -578,12 +604,35 @@ class CatalogSettings(Viewer):
             self._chips[key] = widget
         return self._chips[key]
 
-    @param.depends("filter", "query", watch=True)
+    def _columns_spec(self) -> list[dict[str, t.Any]]:
+        assistant = (
+            {"key": "assistant", "label": "Assistant", "kind": "switch", "width": "88px"} if self.editable
+            else {"key": "assistant", "label": "Assistant", "kind": "chip", "width": "88px"}
+        )
+        return [
+            assistant,
+            {"key": "name", "label": "Table", "width": "2fr"},
+            {"key": "source", "label": "Source", "width": "1fr", "hide_below": _NARROW},
+            {"key": "rows", "label": "Rows", "kind": "number", "width": "0.7fr"},
+            {"key": "columns", "label": "Columns", "width": "2.2fr", "hide_below": _NARROW},
+            {"key": "dashboards", "label": "Used by", "kind": "icons", "width": "40px", "sortable": False,
+             "searchable": False},
+            {"key": "metrics", "label": "", "kind": "icons", "width": "40px", "sortable": False,
+             "searchable": False},
+            {"key": "menu", "label": "", "kind": "actions", "width": "44px"},
+        ]
+
+    @param.depends("query", watch=True)
+    def _search_table(self):
+        self._table.search = self.query
+
+    @param.depends("filter", watch=True)
     def refresh(self):
         """Draw the chips and the table from the sources and the project file."""
         self._alert.visible = False
+        self._list_sources()
         rows = self.rows()
-        refs = list(dict.fromkeys(row["ref"] for row in rows))
+        refs = list(dict.fromkeys([*(row["ref"] for row in rows), *self._unlisted]))
         counts = {"all": len(rows), "off": sum(not row["assistant"] for row in rows)}
         for ref in refs:
             counts[f"source:{ref}"] = sum(row["ref"] == ref for row in rows)
@@ -596,98 +645,113 @@ class CatalogSettings(Viewer):
         if self.filter not in labels:
             self.filter = "all"
             return
-        with pn.io.hold():
-            chips = []
-            for key, label in labels.items():
-                active = key == self.filter
-                if key == "off" and not counts[key] and not active:
-                    continue
-                widget = self._chip(key)
-                widget.param.update(
-                    label=f"{label} {counts.get(key, 0)}",
-                    icon="check" if active else None,
-                    variant="filled" if active else "outlined",
-                    color="primary" if active else "default",
-                )
-                chips.append(widget)
-            self._chip_row[:] = chips
-            shown = [row for row in rows if self._passes(row)]
-            table_rows = [(_key(row["ref"], row["table"]), self._cells(row)) for row in shown[:ROWS_SHOWN]]
-            table_rows += [
-                (f"{ref}--error", [
-                    cell(""),
-                    cell(f'<span class="main">Could not list its tables</span><span class="mono error-text">{esc(message)}</span>'),
-                    cell(f'<span class="main">{esc(ref)}</span>'), cell(""), cell(""), cell(""), cell(""),
-                ])
-                for ref, message in self._listing_errors.items()
-                if self.filter in ("all", f"source:{ref}")
-            ]
-            self._table.set_rows(table_rows)
-            more = len(shown) - ROWS_SHOWN
-            self._more.param.update(
-                object=f"Showing {ROWS_SHOWN} of {len(shown)} tables; search to find the others.", visible=more > 0,
+        chips = []
+        for key, label in labels.items():
+            active = key == self.filter
+            if key == "off" and not counts[key] and not active:
+                continue
+            widget = self._chip(key)
+            widget.param.update(
+                label=f"{label} {counts.get(key, 0)}",
+                icon="check" if active else None,
+                variant="filled" if active else "outlined",
+                color="primary" if active else "default",
             )
+            chips.append(widget)
+        # The chips filter here and the search in the browser, so the table holds every row of the chip.
+        # Each change resends them all; a DataTable that could update one row would spare large sources that.
+        shown = [row for row in rows if self._filter_passes(row)]
+        self._row_tables = {_key(row["ref"], row["table"]): (row["ref"], row["table"]) for row in shown}
+        self._row_entries = {_key(row["ref"], row["table"]): row for row in shown}
+        section = self.section() if self.editable else None
+        table_rows = [self._cells(row, section) for row in shown]
+        table_rows += [
+            {"id": f"{ref}--error", "name": {"text": "Could not list its tables", "secondary": message,
+                                             "mono_secondary": True, "tone": "error"},
+             "source": {"text": ref}}
+            for ref, message in self._listing_errors.items()
+            if self.filter in ("all", f"source:{ref}")
+        ]
+        table_rows += [
+            {"id": f"{ref}--listing", "name": {"text": "Listing its tables…", "muted": True}, "source": {"text": ref}}
+            for ref in self._unlisted
+            if self.filter in ("all", f"source:{ref}")
+        ]
+        with pn.io.hold():
+            self._chip_row[:] = chips
+            self._table.rows = table_rows
 
-    def _cells(self, row: dict[str, t.Any]) -> list:
+    def _cells(self, row: dict[str, t.Any], section: dict[str, t.Any] | None = None) -> dict[str, t.Any]:
+        """
+        The DataTable row of a table; with the ``catalog:`` ``section``, the
+        table's own access rule. A rule it only inherits shows on its source's card.
+        """
+        from .data import data_roots, display_path
         from .nodes import served_file
 
         ref, table, info, source = row["ref"], row["table"], row["info"], row["source"]
-        if self.editable:
-            switch = pmui.Switch(value=row["assistant"], margin=0, css_classes=["flowdash-catalog-assistant"])
-            switch.param.watch(lambda event, ref=ref, table=table: self.set_assistant(ref, table, event.new), "value")
-        else:
-            switch = cell(
-                chip("On", "success") if row["assistant"] else chip("Off", "warning"),
-                css_classes=["flowdash-catalog-assistant-status"],
-            )
         upload = row["upload"]
+        name: dict[str, t.Any] = {"text": table, "muted": not row["assistant"]}
         if info.description:
-            second = f'<span class="main muted small">{esc(info.description)}</span>'
+            name["secondary"] = info.description
         elif upload is not None:
-            second = f'<span class="main muted small">{esc(uploaded_text(upload))}</span>'
-        else:
-            second = self._file_html(served_file(source, table), "mono")
-        title = cell(
-            f'<div class="table{"" if row["assistant"] else " off"}"><span class="main">{esc(table)}</span>{second}</div>',
-            stylesheets=[_ROW_CSS],
-        )
-        open_drawer = pmui.Clickable(object=title, sizing_mode="stretch_width", margin=0)
-        open_drawer.on_click(lambda *_args, ref=ref, table=table: self.open_table(ref, table))
+            name["secondary"] = uploaded_text(upload)
+        elif path := served_file(source, table):
+            shown = display_path(path, data_roots(self.project))
+            name.update(secondary=shown, mono_secondary=True)
+            if self.editable and shown != path:
+                name["title"] = path
+        if section is not None:
+            effective = effective_table_access(ref, source, table, self.project.context or {}, section=section)
+            if effective.has_own and (rule := describe_access(effective)):
+                name["badges"] = [{"lock": f"Access: {rule}", "title": rule}]
+        reading = {"text": "Reading…", "muted": True}
         if info.error:
-            rows_text = f'<span class="main muted" title="{esc(info.error)}">Unknown</span>'
-            columns_text = f'<span class="main error-text small">{esc(info.error)}</span>'
+            rows: t.Any = {"text": "Unknown", "muted": True, "title": info.error}
+            columns: t.Any = {"text": info.error, "tone": "error"}
         elif info.loading:
-            rows_text = columns_text = '<span class="main muted">Reading…</span>'
+            rows, columns = reading, reading
         else:
-            rows_text = f'<span class="main">{info.rows:,}</span>' if info.rows is not None else '<span class="muted">-</span>'
+            rows = info.rows
             if info.columns is None:
-                columns_text = '<span class="muted">-</span>'
+                columns = None
             else:
                 n = len(info.columns)
-                columns_text = (
-                    f'<span class="main">{n} column{"" if n == 1 else "s"}</span>'
-                    f'<span class="mono">{esc(_column_names(info.columns))}</span>'
-                )
-        dashboards, metrics = self.usage()
-        used = used_html(dashboards.get((ref, table), []), metrics.get((ref, table), []))
-        if actions := self.table_actions(row):
-            menu = pmui.MenuButton(
-                items=actions, description=f"More actions for {table}", css_classes=["flowdash-catalog-row-menu"],
-                **_MENU,
-            )
-            menu.on_click(lambda item, ref=ref, table=table: self.run(item.get("action"), ref, table))
+                columns = {"text": f"{n} column{'' if n == 1 else 's'}", "secondary": _column_names(info.columns),
+                           "mono_secondary": True, "sort": n}
+        if self.editable:
+            assistant: t.Any = {"value": row["assistant"], "label": f"Assistant reads {table}"}
         else:
-            menu = cell("")
-        return [
-            switch,
-            open_drawer,
-            cell(f'<span class="main">{esc(ref)}</span><span class="mono">'
-                 f'{"Upload, " if upload is not None else ""}{esc(_type_name(source))}</span>'),
-            cell(f'<div style="text-align: right">{rows_text}</div>'),
-            cell(columns_text),
-            cell(used, stylesheets=[_USED_CSS]),
-            menu,
-        ]
+            assistant = {"label": "On", "tone": "success"} if row["assistant"] else {"label": "Off", "tone": "warning"}
+        dashboards, metrics = self.usage()
+        return {
+            "id": _key(ref, table),
+            "assistant": assistant,
+            "name": name,
+            "source": {"text": ref, "secondary": f"{'Upload, ' if upload is not None else ''}{_type_name(source)}",
+                       "mono_secondary": True},
+            "rows": rows,
+            "columns": columns,
+            "dashboards": used_icons("Dashboards", [d.title for d in dashboards.get((ref, table), [])]),
+            "metrics": used_icons("Metrics", metrics.get((ref, table), [])),
+            "menu": self.table_actions(row),
+            "_search": " ".join([info.description, *(info.columns or [])]),
+        }
+
+    def _on_row_click(self, row_id: str) -> None:
+        if (key := self._row_tables.get(row_id)) is not None:
+            self.open_table(*key)
+
+    def _on_row_edit(self, row_id: str, column: str, value: t.Any) -> None:
+        key = self._row_tables.get(row_id)
+        if column != "assistant" or key is None or not self.set_assistant(*key, bool(value)):
+            self._table.reset_edits()
+
+    def _on_row_action(self, row_id: str, action: str) -> None:
+        # The browser can send any action, so only those the row's menu offers now run.
+        key, row = self._row_tables.get(row_id), self._row_entries.get(row_id)
+        if key is not None and row is not None and action in {i["action"] for i in self.table_actions(row)}:
+            self.run(action, *key)
 
     def _file_html(self, path: str | None, css: str) -> str:
         """

@@ -60,13 +60,14 @@ def test_an_admin_browses_the_catalog_and_turns_a_table_off(page, tmp_path, monk
     expect(turbines).to_contain_text("p_name, t_state, p_year")
     expect(page.locator(".flowdash-admin-row-local--readings")).to_contain_text("2 columns")
 
-    page.locator(".flowdash-admin-row-local--readings .flowdash-catalog-assistant input").click()
+    page.locator(".flowdash-admin-row-local--readings .fd-cell-assistant input").click()
     expect(page.locator(".filter-off")).to_contain_text("Assistant off 1")
     assert load_project(tmp_path / PROJECT_FILE).raw("catalog") == {
         "local": {"tables": {"readings": {"assistant": False}}}
     }
 
-    page.locator(".flowdash-admin-row-local--readings").get_by_text("readings.csv").click()
+    # Clicking anywhere on a row opens its drawer.
+    page.locator(".flowdash-admin-row-local--readings .fd-cell-rows").click()
     drawer = page.locator(".flowdash-admin-catalog-drawer")
     expect(drawer).to_contain_text("Turned off", timeout=15000)
     expect(drawer).to_contain_text("power_kw")
@@ -78,3 +79,17 @@ def test_an_admin_browses_the_catalog_and_turns_a_table_off(page, tmp_path, monk
     page.locator(".flowdash-admin-catalog-section input[placeholder='Search tables and columns']").fill("t_cap")
     expect(turbines).to_be_visible()
     expect(page.locator(".flowdash-admin-row-local--readings")).to_have_count(0)
+
+
+def test_a_refused_switch_goes_back_to_what_the_file_says(page, tmp_path, monkeypatch):
+    from panel_flowdash.project import Problem
+
+    from lumen.flowdash import catalog_admin
+
+    monkeypatch.setattr(catalog_admin, "set_assistant", lambda *args, **kwargs: [Problem("The file is read-only.")])
+    _serve(page, tmp_path, monkeypatch)
+    switch = page.locator(".flowdash-admin-row-local--readings .fd-cell-assistant input")
+    expect(switch).to_be_checked(timeout=15000)
+    switch.click()
+    expect(page.locator(".flowdash-admin-catalog-section")).to_contain_text("The file is read-only.")
+    expect(switch).to_be_checked()

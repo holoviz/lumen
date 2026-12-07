@@ -29,21 +29,27 @@ _process = psutil.Process() if psutil else None
 _baseline = [0]
 
 
+# Full collections started per thread, counted by one callback registered at
+# import so that no thread adds to or removes from gc.callbacks while another
+# thread's collection iterates it.
+_full_collections: dict[int, int] = {}
+
+
+def _count_full_collection(phase, info):
+    if phase == "start" and info["generation"] == 2:
+        me = threading.get_ident()
+        _full_collections[me] = _full_collections.get(me, 0) + 1
+
+
+gc.callbacks.append(_count_full_collection)
+
+
 def _collect_here() -> bool:
     """Run gc.collect() and report whether this thread really ran a full collection."""
     me = threading.get_ident()
-    ran = []
-
-    def started(phase, info):
-        if phase == "start" and info["generation"] == 2 and threading.get_ident() == me:
-            ran.append(True)
-
-    gc.callbacks.append(started)
-    try:
-        gc.collect()
-    finally:
-        gc.callbacks.remove(started)
-    return bool(ran)
+    before = _full_collections.get(me, 0)
+    gc.collect()
+    return _full_collections.get(me, 0) > before
 
 
 def collect(until: Callable[[], bool] | None = None, timeout: float = 5) -> bool:
@@ -62,7 +68,8 @@ def collect(until: Callable[[], bool] | None = None, timeout: float = 5) -> bool
     deadline = time.monotonic() + timeout
     while True:
         collected = _collect_here()
-        if until() if until is not None else collected:
+        done = until() if until is not None else collected
+        if done:
             return True
         if time.monotonic() > deadline:
             return False

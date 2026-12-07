@@ -502,7 +502,7 @@ def test_refresh_runs_each_data_query_once(executed):
     assert len(data_queries(executed)) == 1
     for name in ("rows", "by_s", "t", "chart"):
         ops.remove_node(name)
-    assert collect()
+    assert collect(), "another thread kept collecting for 5 s"
     executed.clear()
     editor.param.trigger("refresh")
     assert executed == []

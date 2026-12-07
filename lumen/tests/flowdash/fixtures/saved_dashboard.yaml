@@ -9,6 +9,7 @@ settings:
   tile_cards: true
   tile_titles: false
   viewers_can_inspect: false
+  viewers_run_models: false
 turns:
   - id: te8ddd796
     actor: user

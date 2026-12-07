@@ -11,7 +11,8 @@ import weakref
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from functools import partial
+from functools import cache, partial
+from importlib.util import find_spec
 from pathlib import Path, PurePosixPath
 from typing import Any
 from urllib.parse import urlsplit
@@ -267,7 +268,11 @@ def _names(source: Source) -> tuple[str, list[str]]:
         stems = sorted({file.stem for file in files})
         legacy = [FILES_REF, "local", *stems, *(f"{stem}_{FILES_REF}" for stem in stems), *folders]
         return _slug(source.name) or "data", legacy
-    tables = list(source.get_tables())
+    from .catalog import list_tables
+
+    # Listed through the catalog, so the first session draws the source's tables without listing them again.
+    # The catalog leaves out LEGACY_TABLE aliases, which only the served files' source has, and it returned above.
+    tables = list_tables(source)
     if not _auto_named(source) and (name := _slug(source.name)):
         return name, [f"{name}_{_type_slug(source)}"]
     location = getattr(source, "uri", None) or getattr(source, "url", None)
@@ -575,6 +580,15 @@ def _with_moved_admin_sections(params: dict[str, Any]) -> None:
     params["admin_section_redirects"] = redirects
 
 
+@cache
+def _has_source_registry() -> bool:
+    """Whether panel-flowdash has the admin view's Sources section that ``source_registry`` fills."""
+    try:
+        return find_spec("panel_flowdash.sources") is not None
+    except (ImportError, ValueError):
+        return False
+
+
 def _lumen_session(factory: Any, uploads: Uploads | None = None, data: bool = False) -> Any:
     """
     ``factory`` marking each session it serves as a Lumen app's, which shows
@@ -598,6 +612,10 @@ def _lumen_session(factory: Any, uploads: Uploads | None = None, data: bool = Fa
         require_tool_approval(app)
         if uploads is not None:
             uploads.attach(app)
+            if _has_source_registry():
+                from .source_registry import attach_source_registry
+
+                attach_source_registry(app, uploads)
         attach_home(app, _add_data_action(app, uploads) if data else None, f"/{DATA_ROUTE}" if data else None)
         attach_answers(app)
         return app
