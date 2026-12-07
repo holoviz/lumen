@@ -1,5 +1,6 @@
 """
-Bounds the native threads a test process holds.
+Bounds the native threads a test process holds, and collects garbage
+reliably while other threads run.
 
 Each in-memory DuckDB connection runs its own thread pool, one thread per
 core, and the sources holding them sit in reference cycles (param watchers,
@@ -9,6 +10,10 @@ runs. Between full collections one process running ``tests/evals`` reached
 reaches the limit fails with ``RuntimeError: can't start new thread``.
 """
 import gc
+import threading
+import time
+
+from collections.abc import Callable
 
 import pytest
 
@@ -24,11 +29,58 @@ _process = psutil.Process() if psutil else None
 _baseline = [0]
 
 
+# Full collections started per thread, counted by one callback registered at
+# import so that no thread adds to or removes from gc.callbacks while another
+# thread's collection iterates it.
+_full_collections: dict[int, int] = {}
+
+
+def _count_full_collection(phase, info):
+    if phase == "start" and info["generation"] == 2:
+        me = threading.get_ident()
+        _full_collections[me] = _full_collections.get(me, 0) + 1
+
+
+gc.callbacks.append(_count_full_collection)
+
+
+def _collect_here() -> bool:
+    """Run gc.collect() and report whether this thread really ran a full collection."""
+    me = threading.get_ident()
+    before = _full_collections.get(me, 0)
+    gc.collect()
+    return _full_collections.get(me, 0) > before
+
+
+def collect(until: Callable[[], bool] | None = None, timeout: float = 5) -> bool:
+    """
+    Collect garbage until ``until()`` holds or, without it, until this thread
+    has really run a full collection. Returns whether that happened in time.
+
+    ``gc.collect()`` returns at once without collecting anything while another
+    thread is mid-collection, and Lumen's executor and event loop threads run
+    Python code that triggers automatic collections at any moment, so a single
+    call does not guarantee that earlier garbage is gone. Objects freed by
+    another thread's collection run their finalizers on that thread, so a
+    test waiting on a finalizer passes ``until`` rather than asserting right
+    after one collection.
+    """
+    deadline = time.monotonic() + timeout
+    while True:
+        collected = _collect_here()
+        done = until() if until is not None else collected
+        if done:
+            return True
+        if time.monotonic() > deadline:
+            return False
+        time.sleep(0.01)
+
+
 @pytest.fixture(autouse=True)
 def collect_unreachable_threads():
     yield
     if _process is None:
         return
     if _process.num_threads() - _baseline[0] >= THREAD_GROWTH:
-        gc.collect()
+        collect()
         _baseline[0] = _process.num_threads()
