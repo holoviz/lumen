@@ -855,7 +855,7 @@ class MetricsSettings(Viewer):
                 for status in statuses if self._filter_passes(status)
             ]
             self._row_ids = {row["id"] for row in rows}
-            self._table.rows = rows
+            self._table.object = rows
             self._render_banner(failing, usage)
             if self._general:
                 self._alert.param.update(

@@ -251,7 +251,7 @@ def test_the_section_escapes_what_the_file_says(project):
     with using_app(Admin(store=MemoryAssetStore())):
         view = MetricsSettings(project)
     # The table's cells are text, which the browser never reads as HTML.
-    assert view._table.rows[0]["name"]["secondary"] == "<img src=x onerror=alert(1)>"
+    assert view._table.object[0]["name"]["secondary"] == "<img src=x onerror=alert(1)>"
     assert all(c.get("kind", "text") != "html" for c in view._table.columns)
 
 
@@ -538,7 +538,7 @@ def test_the_table_flags_a_metric_a_hand_edit_broke(project, tmp_path):
         + "  capacity:\n    source: turbines\n    sql: SELECT SUM(p_cap) AS capacity_mw FROM turbines\n"
     )
     view, _ = _settings(project)
-    rows = {row["id"]: row for row in view._table.rows}
+    rows = {row["id"]: row for row in view._table.object}
     assert list(rows) == list(raw_section(project))
     check = rows["fleet"]["check"]
     assert check["label"] == "Column missing" and check["tone"] == "error" and "Unknown column 'nope'" in check["title"]
@@ -547,7 +547,7 @@ def test_the_table_flags_a_metric_a_hand_edit_broke(project, tmp_path):
     # The banner says which metric cannot run, and the filter finds it.
     assert view._banner.visible and "fleet can" in view._banner[0][0].object
     view.filter = "problems"
-    assert [row["id"] for row in view._table.rows] == ["fleet"]
+    assert [row["id"] for row in view._table.object] == ["fleet"]
 
 
 def test_clicking_a_metrics_row_opens_it_and_its_menu_acts_on_it(project, monkeypatch):
@@ -561,7 +561,7 @@ def test_clicking_a_metrics_row_opens_it_and_its_menu_acts_on_it(project, monkey
     assert asked == ["fleet"]
     # The search runs in the browser and the query follows it.
     view._table.search = "fleet"
-    assert view.query == "fleet" and len(view._table.rows) == len(raw_section(project))
+    assert view.query == "fleet" and len(view._table.object) == len(raw_section(project))
 
 
 def test_the_table_ignores_rows_and_actions_it_does_not_show(project, monkeypatch):
@@ -582,7 +582,7 @@ def test_the_table_ignores_rows_and_actions_it_does_not_show(project, monkeypatc
     statuses = view.statuses
     monkeypatch.setattr(view, "statuses", lambda: [replace(s, origin="dbt") for s in statuses()])
     view.refresh()
-    assert "menu" not in view._table.rows[0]
+    assert "menu" not in view._table.object[0]
     monkeypatch.setattr(view, "open_metric", lambda name, *args, **kwargs: opened.append(name))
     view._table._handle_msg({"type": "action", "row": "fleet", "action": "edit"})
     assert opened == []

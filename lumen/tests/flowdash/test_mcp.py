@@ -1,6 +1,5 @@
 """Unit tests for MCP integrations in Lumen's Data section."""
 import getpass
-import sys
 
 import pytest
 
@@ -12,7 +11,7 @@ from panel.io.state import set_curdoc
 from panel_flowdash import MemoryAssetStore
 from panel_flowdash.auth import Identity
 
-from lumen.flowdash import METRICS_KEY, SOURCES_KEY
+from lumen.flowdash import METRICS_KEY, SOURCES_KEY, mcp as lumen_mcp
 from lumen.flowdash.app import build_routes
 from lumen.flowdash.data_section import (
     MOVED, DataPage, data_section, data_view,
@@ -110,9 +109,8 @@ def _serve(tmp_path, monkeypatch, yaml_text=None, **params):
 
 
 def test_without_mcp_support_lumen_behaves_like_branch_2_0(tmp_path, monkeypatch):
-    monkeypatch.setitem(sys.modules, "panel_flowdash.mcp", None)
-    monkeypatch.setitem(sys.modules, "panel_flowdash.admin.mcp", None)
-    assert not mcp_supported()
+    # panel-flowdash's app imports its MCP modules itself, so the test turns off Lumen's check instead of hiding them.
+    monkeypatch.setattr(lumen_mcp, "mcp_supported", lambda: False)
     assert "mcp" not in MOVED
 
     project = _make_project(tmp_path)

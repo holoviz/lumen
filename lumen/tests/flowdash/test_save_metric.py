@@ -677,7 +677,7 @@ def test_deleting_a_metric_relabels_the_open_dashboards_views(ops):
 
     def chips(name):
         tile = editor._inspect_tiles[ops._instance(name)]
-        return [o.label for o in tile.filter_notes.objects if "flowdash-provenance-chip" in o.css_classes]
+        return [note["label"] for note in tile.notes if note["kind"] == "provenance"]
 
     assert chips("chart") == ["Metric: state_mw"]
     assert metrics_admin.delete_metric(project_of(ctx_of(ops)), "state_mw", app=_Admin(ctx_of(ops))) == []

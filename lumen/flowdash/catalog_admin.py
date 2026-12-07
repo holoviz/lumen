@@ -679,7 +679,7 @@ class CatalogSettings(Viewer):
         ]
         with pn.io.hold():
             self._chip_row[:] = chips
-            self._table.rows = table_rows
+            self._table.object = table_rows
 
     def _cells(self, row: dict[str, t.Any], section: dict[str, t.Any] | None = None) -> dict[str, t.Any]:
         """
