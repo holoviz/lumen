@@ -2,7 +2,7 @@
 A review of the SQL an LLM writes against maps and grids, for the mistakes
 that run without error and give a wrong answer: distances and areas in
 degrees, spatial joins without a spatial predicate, and temperatures
-compared in the wrong unit.
+compared in the wrong unit, and sums or averages repeated by a join.
 """
 from __future__ import annotations
 
@@ -48,6 +48,8 @@ class TableFacts:
     geometry: dict[str, bool] = field(default_factory=dict)
     #: CF units of the columns that declare them
     units: dict[str, str] = field(default_factory=dict)
+    #: Columns known to hold each value once: a primary key, or one with as many distinct values as rows
+    unique: set[str] = field(default_factory=set)
 
 
 def geographic_crs(column_type: str) -> bool:
@@ -98,7 +100,8 @@ def review_sql(sql: str, tables: dict[str, TableFacts], dialect: str | None = "d
     a buffer or distance in degrees on longitude and latitude, an area or
     length that comes out in degrees, a join of two geometry tables with no
     spatial predicate, and a Kelvin column compared with what looks like a
-    Celsius value or the other way round. Empty when nothing is found or the
+    Celsius value or the other way round, and a SUM, AVG or COUNT of a column
+    whose unique key is joined to many rows of another table. Empty when nothing is found or the
     query does not parse.
     """
     try:
@@ -142,6 +145,7 @@ def review_sql(sql: str, tables: dict[str, TableFacts], dialect: str | None = "d
             )
     findings += _unpredicated_joins(tree, tables)
     findings += _unit_mismatches(tree, tables)
+    findings += _fanouts(tree, tables)
     return findings
 
 
@@ -216,4 +220,48 @@ def _unit_mismatches(tree: exp.Expression, tables: dict[str, TableFacts]) -> lis
                 f"{column.name} is in {unit}, so {value:g} looks like Kelvin ({value - 273.15:g} °C). "
                 f"Compare with {value - 273.15:g} instead."
             )
+    return findings
+
+
+def _fanouts(tree: exp.Expression, tables: dict[str, TableFacts]) -> list[str]:
+    """A SUM, AVG or COUNT of a column of a table whose rows an equijoin on its unique key repeats."""
+    findings = []
+    for select in tree.find_all(exp.Select):
+        joins = select.args.get("joins") or []
+        # sqlglot 26 and later call it from_
+        from_ = select.args.get("from_") or select.args.get("from")
+        if not joins or from_ is None:
+            continue
+        # Alias, or the name itself, to table, for the tables the select reads directly
+        scope = {t.alias_or_name: t.name for t in [from_.this, *(j.this for j in joins)] if isinstance(t, exp.Table)}
+        # Tables each table is joined to by its unique column, on a column that is not unique there
+        repeated_by: dict[str, list[tuple[str, str]]] = {}
+        for join in joins:
+            if join.args.get("on") is None or (join.kind or "").upper() in ("SEMI", "ANTI"):
+                continue
+            for eq in join.args["on"].find_all(exp.EQ):
+                sides = [side for side in (eq.this, eq.expression) if isinstance(side, exp.Column) and side.table in scope]
+                if len(sides) != 2 or sides[0].table == sides[1].table:
+                    continue
+                for one, many in (sides, sides[::-1]):
+                    one_table, many_table = scope[one.table], scope[many.table]
+                    if one.name in tables.get(one_table, TableFacts()).unique and many.name not in tables.get(many_table, TableFacts()).unique:
+                        repeated_by.setdefault(one.table, []).append((one.name, many_table))
+        for aggregate in select.expressions:
+            for agg in aggregate.find_all(exp.Sum, exp.Avg, exp.Count):
+                columns = list(agg.this.find_all(exp.Column)) if agg.this is not None else []
+                if agg.find_ancestor(exp.Select) is not select or isinstance(agg.this, exp.Distinct) or not columns:
+                    continue
+                # Only an aggregate of one table's columns: one that mixes tables is at the grain of the join
+                if len({c.table for c in columns}) != 1 or columns[0].table not in repeated_by:
+                    continue
+                alias = columns[0].table
+                key = repeated_by[alias][0][0]
+                many = ", ".join(sorted({table for _, table in repeated_by[alias]}))
+                findings.append(
+                    f"{agg.sql()} may repeat {scope[alias]} rows: {scope[alias]}.{key} is unique, but each row "
+                    f"is joined to every matching row of {many}, so the aggregate counts it once per match. Verify "
+                    f"whether it should be per {scope[alias]} or per {many} row; for per {scope[alias]}, filter with "
+                    f"EXISTS instead of joining, or aggregate {many} first."
+                )
     return findings
