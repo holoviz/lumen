@@ -140,7 +140,7 @@ class BaseLumenAgent(Agent):
         if not spec or not spec.strip():
             return
 
-        spec_type = SPEC_TYPE_MAP.get(language, "code")
+        spec_type = SPEC_TYPE_MAP.get(language or "", "code")
 
         if instruction:
             user_content = f"Explain: {instruction}"

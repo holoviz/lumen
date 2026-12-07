@@ -12,7 +12,7 @@ from panel_material_ui.chat import ChatMessage
 from ...dashboard import Config
 from ...state import state
 from ..actor import ContextProvider
-from ..context import TContext
+from ..context import ContextModel, TContext
 from ..llm import Llm, Message
 from ..tools import ToolUser
 
@@ -121,7 +121,7 @@ class Agent(Viewer, ToolUser, ContextProvider):
         messages: list[Message],
         context: TContext,
         step_title: str | None = None,
-    ) -> tuple[list[Any], TContext]:
+    ) -> tuple[list[Any], ContextModel | TContext]:
         """
         Provides a response to the user query.
 

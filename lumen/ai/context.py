@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import sys
 
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping, MutableMapping
 from dataclasses import dataclass
 from typing import (
     TYPE_CHECKING, Annotated, Any, Literal, NotRequired, Required, TypedDict,
@@ -10,10 +10,12 @@ from typing import (
 )
 
 if TYPE_CHECKING:
-    from .actor import Actor
+    from .actor import ContextProvider
     from .report import Action
 
-TContext = Mapping[str, Any]
+# Runtime contexts are shared mutable dictionaries. ``ContextModel`` remains
+# the TypedDict base for the input/output schemas carried inside that context.
+TContext = MutableMapping[str, Any]
 
 
 class ContextModel(TypedDict):
@@ -122,7 +124,7 @@ class LWW(TypedDict):
 
 
 def merge_contexts(
-    schema: type[TypedDict],
+    schema: type[ContextModel],
     contexts: list[Mapping[str, Any]],
     *,
     lww_keys: Iterable[str] | None = None,   # override keys for last-write-wins
@@ -134,7 +136,7 @@ def merge_contexts(
 
     Parameters
     ----------
-    schema: type[TypedDict]
+    schema: type[ContextModel]
         The schema to merge the contexts according to.
     contexts: list[Mapping[str, Any]]
         The list of contexts to merge.
@@ -225,7 +227,7 @@ def unwrap_field_type(tp: Any) -> Any:
 def is_typed_dict(tp: Any) -> bool:
     return isinstance(tp, type) and issubclass(tp, dict) and hasattr(tp, "__required_keys__")
 
-def schema_fields(schema: type[TypedDict]) -> dict[str, dict[str, Any]]:
+def schema_fields(schema: type[ContextModel]) -> dict[str, dict[str, Any]]:
     """
     { key: { 'type': <inner type>, 'required': bool, 'meta': [...] } }
     """
@@ -244,7 +246,7 @@ def _accumulate_from_key(meta: list[Any]) -> str | None:
             return m[1]
     return None
 
-def input_dependency_keys(schema: type[TypedDict]) -> set[str]:
+def input_dependency_keys(schema: type[ContextModel]) -> set[str]:
     """
     Keys that, if invalidated, require rerunning a task with this inputs schema.
     Includes the field names themselves PLUS any ('accumulate','<from_key>') sources.
@@ -310,7 +312,7 @@ def isinstance_like(value: Any, tp: Any) -> bool:
     return True
 
 
-def collect_task_outputs(task: Action | Actor) -> dict[str, Any]:
+def collect_task_outputs(task: Action | ContextProvider) -> dict[str, Any]:
     """
     Returns {key: type} for what this task guarantees to add/enrich in context,
     based on task.output_schema (a TypedDict schema).
@@ -400,7 +402,10 @@ def _accumulate_alt_key(meta: list[Any]) -> str | None:
     return None
 
 def validate_task_inputs(
-    task: Action | Actor, value_ctx: Mapping[str, Any], available_types: dict[str, Any], path: str
+    task: Action | ContextProvider,
+    value_ctx: Mapping[str, Any],
+    available_types: dict[str, Any],
+    path: str | tuple[str, ...] | list[str],
 ) -> list[ValidationIssue]:
     """
     Validates that task.input_schema are satisfied by value_ctx or prior available_types.
@@ -664,7 +669,7 @@ def validate_taskgroup_exclusions(group, *, path: str = "TaskGroup") -> list[Val
             if not (i_blocks_j or j_blocks_i):
                 continue
 
-            pair_key = tuple(sorted((name_i, name_j)))
+            pair_key = (min(name_i, name_j), max(name_i, name_j))
             if pair_key in seen_pairs:
                 continue
             seen_pairs.add(pair_key)
