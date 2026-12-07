@@ -129,7 +129,12 @@ def test_an_answer_says_what_it_did_and_notices_data_outside_the_chat(
     _serve(page, tmp_path)
 
     expect(page.locator(".flowdash-home-ask")).to_be_visible(timeout=20000)
-    page.locator(".flowdash-home-chips .flowdash-home-chip", has_text="turbines").click()
+    # Keep the chat to turbines: the source's chip lists its tables, both picked at first.
+    local = page.locator(".flowdash-home-chips .flowdash-home-source").filter(has_text="local")
+    local.click()
+    page.locator(".flowdash-home-source-tables").get_by_text("readings", exact=True).click()
+    page.keyboard.press("Escape")
+    expect(local).to_contain_text("1 of 2 tables")
     composer = page.locator(".flowdash-home-ask textarea").first
     composer.fill(QUESTIONS["capacity"])
     composer.press("Enter")

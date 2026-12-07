@@ -3,6 +3,8 @@ Lumen's FlowDash app opens on the Ask home, with the data chips, suggested
 questions and Add data that Lumen gives it. Runs where pytest-playwright is
 installed and panel-flowdash has the Ask home.
 """
+import re
+
 from urllib.parse import urlsplit
 
 import pytest
@@ -48,11 +50,12 @@ def test_lumen_opens_on_ask_with_its_data_chips(page, tmp_path, monkeypatch):
     _serve(page, tmp_path, agent_model="test")
 
     expect(page.locator(".flowdash-home-ask")).to_be_visible(timeout=20000)
-    expect(page.locator(".flowdash-home-switch")).to_contain_text("Ask")
-    expect(page.locator(".flowdash-home-chip")).to_have_count(2)
+    # Home is the Ask landing; Browse is its own rail destination.
+    expect(page.locator(".flowdash-home-switch")).to_have_count(0)
+    # The source's two tables share one chip, which opens a list of them.
     chips = page.locator(".flowdash-home-chips")
-    expect(chips.get_by_text("local", exact=True)).to_be_visible()
-    expect(chips.locator(".flowdash-home-chip", has_text="turbines")).to_be_visible()
+    local = chips.locator(".flowdash-home-source").filter(has_text="local")
+    expect(local).to_have_text(re.compile("local · 2 tables"), timeout=15000)
     suggestions = page.locator(".flowdash-home-suggestions")
     expect(suggestions).to_contain_text("P cap over time in turbines", timeout=15000)
     expect(suggestions).to_contain_text("p_year · p_cap")
@@ -63,11 +66,24 @@ def test_lumen_opens_on_ask_with_its_data_chips(page, tmp_path, monkeypatch):
     expect(data).to_contain_text("readings")
     expect(data.get_by_text("Open Data")).to_be_visible()
 
-    chips.locator(".flowdash-home-chip", has_text="readings").click()
+    local.click()
+    tables = page.locator(".flowdash-home-source-tables")
+    expect(tables.get_by_text("turbines", exact=True)).to_be_visible()
+    tables.get_by_text("turbines", exact=True).click()
+    page.keyboard.press("Escape")
+    expect(local).to_have_text(re.compile("local · 1 of 2 tables"))
     expect(suggestions).not_to_contain_text(" in readings", timeout=15000)
     expect(suggestions).to_contain_text("Power kw by p name")
     expect(suggestions).to_contain_text("p_name · power_kw")
     expect(suggestions).not_to_contain_text("P cap")
+
+    nav = page.get_by_role("navigation")
+    nav.get_by_role("button", name="Browse", exact=True).click()
+    expect(page.locator(".flowdash-launcher")).to_be_visible(timeout=20000)
+    assert urlsplit(page.url).path == "/browse"
+    expect(page.locator(".flowdash-home-composer")).to_have_count(0)
+    nav.get_by_role("button", name="Home", exact=True).click()
+    expect(page.locator(".flowdash-home-ask")).to_be_visible(timeout=20000)
 
     chips.get_by_text("Add data", exact=True).click()
     expect(page.locator(".flowdash-upload-file")).to_be_visible(timeout=20000)

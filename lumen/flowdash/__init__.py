@@ -17,6 +17,9 @@ upload are read by the handlers of ``lumen.flowdash.uploads``.
 
 Importing ``lumen`` does not import this package or panel-flowdash.
 """
+from . import (  # noqa: F401  (registers the decisions: section)
+    decisions as _decisions,
+)
 from .access import (
     attach_access, authorized_analyses, authorized_metrics, authorized_sources,
     authorized_tables, can_access_analysis, can_access_metric,
