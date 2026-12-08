@@ -10,7 +10,7 @@ from functools import partial
 from textwrap import dedent, indent
 from types import FunctionType
 from typing import (
-    TYPE_CHECKING, Any, Self, get_type_hints,
+    TYPE_CHECKING, Any, Self, cast, get_type_hints,
 )
 
 import param
@@ -33,7 +33,7 @@ from ..config import PROMPTS_DIR, ROADMAP_TAG, MissingContextError
 from ..context import TContext
 from ..llm import LlamaCpp, Llm, Message
 from ..models import ThinkingYesNo
-from ..report import ActorTask, Section, TaskGroup
+from ..report import ActorTask, Section, Task, TaskGroup
 from ..tools import (
     MetadataLookup, SourceLookup, Tool, VectorLookupToolUser,
 )
@@ -98,7 +98,7 @@ class Plan(Section):
     def _edges(self) -> list[tuple[int, int, str]]:
         """graph's edges by step index, which stay apart when titles repeat."""
         edges = []
-        tasks = list(self)
+        tasks = list(self._tasks)
         for j, task in enumerate(tasks):
             for key in sorted(task.input_schema.__required_keys__ | task.input_schema.__optional_keys__):
                 provider = next((
@@ -168,7 +168,12 @@ class Plan(Section):
                     )
         return rendered_history, todos
 
-    async def _run_task(self, i: int, task: Self | Actor, context: TContext, **kwargs):
+    async def _run_task(
+        self, i: int, task: Task | Actor, context: TContext | None, **kwargs
+    ) -> tuple[list[Any], TContext]:
+        task = cast(ActorTask, task)
+        if context is None:
+            context = self.context
         if task.status == "success":
             # A rerun, e.g. from explore, skips the step, so its timing stands
             return await self._run_actor_task(i, task, context, **kwargs)
@@ -182,7 +187,9 @@ class Plan(Section):
                 calls = None if usage is None else len(usage.records)
                 self._runs = {**self._runs, i: (time.monotonic() - start, calls)}
 
-    async def _run_actor_task(self, i: int, task: Self | Actor, context: TContext, **kwargs):
+    async def _run_actor_task(
+        self, i: int, task: ActorTask, context: TContext, **kwargs
+    ) -> tuple[list[Any], TContext]:
         if task.status == "success":
             return task.views, task.out_context
 
@@ -221,7 +228,7 @@ class Plan(Section):
             log_debug(f"\033[96mCompleted: {task.title}\033[0m", show_length=False)
         return outputs, task_context
 
-    async def _handle_task_execution_error(self, e: Exception, task: Self | Actor, context: TContext, step: ChatStep, i: int) -> tuple[list[Any], TContext]:
+    async def _handle_task_execution_error(self, e: Exception, task: ActorTask, context: TContext, step: ChatStep, i: int) -> tuple[list[Any], TContext]:
         """
         Handle exceptions that occur during task execution.
         Returns outputs if the error was handled successfully, None if the error should be re-raised.
@@ -317,7 +324,7 @@ class Plan(Section):
                 retry_step.success_title = f"✅ {task.title} successfully completed on retry"
         return outputs, out_context
 
-    async def execute(self, context: TContext = None, **kwargs) -> tuple[list[Any], TContext]:
+    async def execute(self, context: TContext | None = None, **kwargs) -> tuple[list[Any], TContext]:
         context = context or self.context
         if "__error__" in context:
             del context["__error__"]
@@ -483,7 +490,7 @@ class Coordinator(Viewer, VectorLookupToolUser):
         llm: Llm | None = None,
         interface: ChatFeed | None = None,
         agents: list[Agent | type[Agent]] | None = None,
-        tools: list[Tool | type[Tool]] | None = None,
+        tools: list[Tool | type[Tool] | FunctionType] | None = None,
         llm_tools: list[Tool | type[Tool] | Callable[[TContext], list[Tool]]] | None = None,
         context: TContext | None = None,
         vector_store: VectorStore | None = None,
@@ -555,7 +562,7 @@ class Coordinator(Viewer, VectorLookupToolUser):
         log_debug(f"New Message: \033[91m{contents!r}\033[0m", show_sep="above")
         return await self.respond(contents, self.context)
 
-    def _process_tools(self, tools: list[type[Tool] | Tool] | None) -> list[type[Tool] | Tool | FunctionType]:
+    def _process_tools(self, tools: list[type[Tool] | Tool | FunctionType] | None) -> list[type[Tool] | Tool | FunctionType]:
         tools = list(tools) if tools else []
 
         def _schema_provides(tool, key: str) -> bool:
@@ -592,7 +599,11 @@ class Coordinator(Viewer, VectorLookupToolUser):
             tools += [SourceLookup]
         return tools
 
-    def _process_prompts(self, prompts: dict[str, dict[str, Any]], tools: list[type[Tool] | Tool]) -> dict[str, dict[str, Any]]:
+    def _process_prompts(
+        self,
+        prompts: dict[str, dict[str, Any]] | None,
+        tools: list[type[Tool] | Tool | FunctionType],
+    ) -> dict[str, dict[str, Any]]:
         # Add user-provided tools to the list of tools of the coordinator
         if prompts is None:
             prompts = {}
@@ -633,7 +644,7 @@ class Coordinator(Viewer, VectorLookupToolUser):
         tools = {tool_name: tool for (tool_name, tool), tapply in zip(tools.items(), applies, strict=False) if tapply}
         return agents, tools, {}
 
-    async def _compute_plan(self, messages: list[Message], context: TContext, agents: dict[str, Agent], tools: dict[str, Tool], pre_plan_output: dict) -> Plan:
+    async def _compute_plan(self, messages: list[Message], context: TContext, agents: dict[str, Agent], tools: dict[str, Tool], pre_plan_output: dict) -> Plan | None:
         """
         Compute the execution graph for the given messages and agents.
         The graph is a list of ExecutionNode objects that represent
@@ -695,7 +706,7 @@ class Coordinator(Viewer, VectorLookupToolUser):
                 obj = [re.sub(r"password:.*\n", "", item) if isinstance(item, str) else item for item in obj]
         return obj
 
-    async def respond(self, messages: list[Message], context: TContext, **kwargs: dict[str, Any]) -> Plan | None:
+    async def respond(self, messages: list[Message], context: TContext, **kwargs: Any) -> Plan | None:
         """
         Plan a response to the conversation.
 

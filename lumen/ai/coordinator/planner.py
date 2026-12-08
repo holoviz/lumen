@@ -6,7 +6,7 @@ import traceback
 
 from functools import partial
 from typing import (
-    TYPE_CHECKING, Any, ClassVar, Literal,
+    TYPE_CHECKING, Any, ClassVar, Literal, cast,
 )
 
 import param
@@ -435,35 +435,35 @@ class Planner(Coordinator):
         step: ChatStep,
         follow_up_type: str = "new",
     ) -> BaseModel:
-        agents = list(agents.values())
-        tools = list(tools.values())
+        agent_list = list(agents.values())
+        tool_list = list(tools.values())
         all_provides = set()
-        for provider in agents + tools:
+        for provider in agent_list + tool_list:
             all_provides |= set(provider.output_schema.__annotations__)
         all_provides |= set(context)
 
         # filter agents using applies
-        agents = [agent for agent in agents if await agent.applies(context)]
+        agent_list = [agent for agent in agent_list if await agent.applies(context)]
 
         # ensure these candidates are satisfiable
         # e.g. DbtslAgent is unsatisfiable if DbtslLookup was used in planning
         # but did not provide dbtsl_metaset
         # also filter out agents where excluded keys exist in context
         excluded = self._excluded_actors(messages, context)
-        agents = [
-            agent for agent in agents
+        agent_list = [
+            agent for agent in agent_list
             if len(set(agent.input_schema.__required_keys__) - all_provides) == 0
             and type(agent).__name__ not in excluded
         ]
-        tools = [tool for tool in tools if len(set(tool.input_schema.__required_keys__) - all_provides) == 0]
+        tool_list = [tool for tool in tool_list if len(set(tool.input_schema.__required_keys__) - all_provides) == 0]
         llm_tools = list(_merge_prompt_tools(self.llm_tools, None, context) or [])
         if self._clarification_enabled:
             llm_tools.append(make_clarification_llm_tool(self.interface, context))
 
         # candidates = agents and tools that can provide
         # the unmet dependencies
-        agent_candidates = [agent for agent in agents if not unmet_dependencies or set(agent.output_schema.__annotations__) & unmet_dependencies]
-        tool_candidates = [tool for tool in tools if not unmet_dependencies or set(tool.output_schema.__annotations__) & unmet_dependencies]
+        agent_candidates = [agent for agent in agent_list if not unmet_dependencies or set(agent.output_schema.__annotations__) & unmet_dependencies]
+        tool_candidates = [tool for tool in tool_list if not unmet_dependencies or set(tool.output_schema.__annotations__) & unmet_dependencies]
         model_spec = self.prompts["main"].get("llm_spec", self.llm_spec_key)
         system = await self._render_prompt(
             "main",
@@ -471,8 +471,8 @@ class Planner(Coordinator):
             context,
             model_spec=model_spec,
             response_model=plan_model,
-            agents=agents,
-            tools=tools,
+            agents=agent_list,
+            tools=tool_list,
             llm_tools=llm_tools,
             unmet_dependencies=unmet_dependencies,
             candidates=agent_candidates + tool_candidates,
@@ -507,7 +507,7 @@ class Planner(Coordinator):
         """Stream a plan from the LLM, rendering the partial checklist as it arrives."""
         raw_plan = None
         try:
-            async for raw_plan in self.llm.stream(
+            async for chunk in self.llm.stream(
                 messages=messages,
                 system=system,
                 model_spec=model_spec,
@@ -515,6 +515,9 @@ class Planner(Coordinator):
                 max_retries=3,
                 tools=llm_tools,
             ):
+                # Llm.stream's iterator type does not express the response model
+                # supplied above, whose chunks are RawPlan instances here.
+                raw_plan = cast(RawPlan, chunk)
                 if raw_plan.chain_of_thought:
                     step.stream(raw_plan.chain_of_thought, replace=True)
                 partial_todos = self._render_partial_todos(raw_plan)
