@@ -333,6 +333,14 @@ def test_the_tables_page_is_a_centred_wide_column_with_filter_chips(page, tmp_pa
     assert chip.bounding_box()["height"] == pytest.approx(28, abs=0.5)
     # The full radius: at least half the chip's height.
     assert float(chip.evaluate("e => getComputedStyle(e).borderRadius").removesuffix("px")) >= 14
+    # On, it is the primary tint, and in dark mode its label takes the lighter primary text to stay readable.
+    color, background = chip.evaluate("e => [getComputedStyle(e).color, getComputedStyle(e).backgroundColor]")
+    label, tint = ([float(v) for v in c[c.index("(") + 1:-1].split(",")] for c in (color, background))
+    assert len(tint) == 4 and 0 < tint[3] < 0.2, background
+    if theme == "dark":
+        assert sum(label[:3]) > sum(tint[:3]) + 100, (color, background)
+    else:
+        assert label[:3] == tint[:3], (color, background)
 
 
 USED_PROJECT = """\

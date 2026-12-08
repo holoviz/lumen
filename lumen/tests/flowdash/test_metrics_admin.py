@@ -6,6 +6,7 @@ pytest.importorskip("panel_flowdash.admin.wizard")
 
 from panel_flowdash import AssetItem, MemoryAssetStore
 from panel_flowdash.admin import using_app
+from panel_flowdash.ui import WIDTH
 
 from lumen.flowdash import METRICS_KEY, SOURCES_KEY
 from lumen.flowdash.app import build_routes
@@ -268,7 +269,7 @@ def test_the_section_refuses_to_save_for_someone_no_longer_admin(project):
 
 def test_the_wizard_step_writes_nothing_when_left_blank(project):
     step = KeyNumbersStep(project)
-    assert step.view().styles["max-width"] == "960px"
+    assert step.view().styles["max-width"] == f"var(--fd-width-reading, {WIDTH['reading']}px)"
     assert step.changes() == {}
     assert step.summary() == ["No metric defined"]
     step.editor.load("capacity", CAPACITY)

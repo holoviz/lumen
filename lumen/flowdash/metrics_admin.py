@@ -1311,7 +1311,7 @@ class KeyNumbersStep(WizardStep):
             self.editor,
             margin=0,
             sizing_mode="stretch_width",
-            styles={"max-width": f"{WIDTH['reading']}px"},
+            styles={"max-width": f"var(--fd-width-reading, {WIDTH['reading']}px)"},
             css_classes=["flowdash-wizard-metrics"],
         )
 

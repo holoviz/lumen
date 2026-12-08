@@ -428,7 +428,7 @@ class DataPage(Viewer):
         return pn.Column(
             *objects, margin=0, sizing_mode="stretch_width", min_width=0,
             styles={**page_column("wide"), "padding-top": "24px", "padding-bottom": "48px", "gap": "0"},
-            stylesheets=[f"@media (max-width: {_WIDE - 0.05}px) {{ :host {{ padding-top: 16px !important; }} }}"],
+            stylesheets=[f"@media (max-width: {_WIDE - 0.05}px) {{ :host {{ padding-top: 16px !important; padding-bottom: 16px !important; }} }}"],
             css_classes=["lumen-data-column"],
         )
 

@@ -99,12 +99,11 @@ _HEAD_CSS = """
 .label { color: var(--mui-palette-text-primary); font-size: 1rem; margin-top: 4px; }
 .chips { margin-top: 8px; display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; }
 .chips .chip { margin: 0; }
-.origin { color: var(--mui-palette-text-secondary); font-size: 0.75rem; line-height: 1.66; letter-spacing: 0.4px; }
 """
 
 # Below this width Try it goes under the definition: beside the rail and the Data nav, the definition
 # would get less than 500 px.
-_STACKED = BREAKPOINTS["lg"] - 0.05
+_STACKED = BREAKPOINTS["lg"]
 
 # How each kind of failure stops Try it.
 _BLOCKED = {
@@ -220,7 +219,7 @@ class MetricPage(Viewer):
             margin=0, sizing_mode="stretch_width", min_width=0,
             styles={"padding": "24px 32px 48px 32px", "box-sizing": "border-box", "min-width": "0", "gap": "12px",
                     "flex": "1 1 auto"},
-            stylesheets=[f"@media (max-width: {_STACKED}px) {{ :host {{ padding: 16px !important; }} }}"],
+            stylesheets=[f"@media (max-width: {_STACKED - 0.05}px) {{ :host {{ padding: 16px !important; }} }}"],
             css_classes=["lumen-metric-definition"],
         )
         side = pn.Column(
@@ -229,7 +228,7 @@ class MetricPage(Viewer):
             styles={"flex": "0 0 380px", "max-width": "380px", "padding": "24px 20px 48px 20px",
                     "box-sizing": "border-box", "border-left": "1px solid var(--mui-palette-divider)",
                     "min-height": "calc(100vh - 56px)", "gap": "12px"},
-            stylesheets=[f"@media (max-width: {_STACKED}px) {{ :host {{ max-width: none !important; "
+            stylesheets=[f"@media (max-width: {_STACKED - 0.05}px) {{ :host {{ max-width: none !important; "
                          "border-left: none !important; min-height: 0 !important; }} }}"],
             css_classes=["lumen-metric-try"],
         )
@@ -240,7 +239,7 @@ class MetricPage(Viewer):
         self._layout = pn.Row(
             *parts, margin=0, sizing_mode="stretch_width", min_width=0, css_classes=["lumen-metric-page"],
             styles={"align-items": "stretch"},
-            stylesheets=[f"@media (max-width: {_STACKED}px) {{ :host {{ flex-direction: column !important; }} }}"],
+            stylesheets=[f"@media (max-width: {_STACKED - 0.05}px) {{ :host {{ flex-direction: column !important; }} }}"],
         )
 
     # ------------------------------------------------------------------
@@ -261,7 +260,7 @@ class MetricPage(Viewer):
         head = cell(
             f'<div class="head"><div class="icon">Σ</div><div><div class="name">{esc(status.name)}</div>'
             + (f'<div class="label">{esc(description)}</div>' if description else "")
-            + f'<div class="chips">{check}<span class="origin">{esc(origin)}</span></div></div></div>',
+            + f'<div class="chips">{check}<span class="origin muted small">{esc(origin)}</span></div></div></div>',
             stylesheets=[_HEAD_CSS], css_classes=["lumen-metric-head"],
         )
         actions = []

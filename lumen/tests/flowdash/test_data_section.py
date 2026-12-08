@@ -13,6 +13,7 @@ from panel.io.state import set_curdoc
 from panel_flowdash import AssetItem, MemoryAssetStore
 from panel_flowdash.admin import admin_sections
 from panel_flowdash.auth import Identity
+from panel_flowdash.ui import page_column
 
 from lumen.flowdash import METRICS_KEY, SOURCES_KEY
 from lumen.flowdash.app import build_routes
@@ -184,11 +185,9 @@ def test_the_section_opens_the_page_its_path_names(project):
 
 @pytest.mark.parametrize("path", ["", "metrics"])
 def test_the_tables_and_metrics_sit_in_a_wide_page_column(project, path):
-    columns = [
-        obj for obj in page(project, path, admin=True).__panel__().select(pn.Column)
-        if "--fd-width-wide" in obj.styles.get("max-width", "")
-    ]
-    assert len(columns) == 1 and columns[0].styles["margin"] == "0 auto"
+    columns = [obj for obj in page(project, path, admin=True).__panel__().select(pn.Column)
+               if "lumen-data-column" in obj.css_classes]
+    assert len(columns) == 1 and page_column("wide").items() <= columns[0].styles.items()
 
 
 # ---------------------------------------------------------------------------
@@ -415,7 +414,7 @@ def test_the_metric_page_names_the_project_file_under_windows_path_semantics(pro
 def test_the_metric_page_says_where_a_metric_is_defined_as_caption_text(project):
     view = page(project, "metrics/paid")
     text = _text(view)
-    assert f'<span class="origin">{PROJECT_FILE}</span>' in text and "chip outlined" not in text
+    assert f'<span class="origin muted small">{PROJECT_FILE}</span>' in text and "chip outlined" not in text
     # Try it goes under the definition below MUI's lg breakpoint.
     assert "max-width: 1199.95px" in view.metric._layout.stylesheets[0]
 
