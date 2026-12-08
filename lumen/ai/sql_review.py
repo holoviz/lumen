@@ -194,18 +194,79 @@ def _unpredicated_joins(tree: exp.Expression, tables: dict[str, TableFacts]) -> 
     return findings
 
 
+_UNIT_PRESERVING = (
+    exp.Avg, exp.Min, exp.Max, exp.Median, exp.Quantile, exp.PercentileCont, exp.PercentileDisc,
+)
+# Parsed as anonymous functions outside duckdb
+_UNIT_PRESERVING_FUNCS = {"quantile_cont", "quantile_disc"}
+
+
+def _unit_column(node: exp.Expression | None) -> exp.Column | None:
+    """The column whose unit `node` carries: a bare column, or one under
+    rounding, casts, windows and unit-preserving aggregates, e.g.
+    ROUND(AVG(air), 1). Anything else (arithmetic, COUNT, ...) returns None,
+    so converted values are never flagged."""
+    while isinstance(node, (exp.Paren, exp.Cast, exp.Round, exp.Window)):
+        node = node.this
+    if isinstance(node, exp.Column):
+        return node
+    if isinstance(node, _UNIT_PRESERVING):
+        return _unit_column(node.this)
+    if isinstance(node, exp.Anonymous) and node.name.lower() in _UNIT_PRESERVING_FUNCS and node.expressions:
+        return _unit_column(node.expressions[0])
+    return None
+
+
+def _with_alias_units(tree: exp.Expression, units: dict[str, str]) -> dict[str, str]:
+    """Extend `units` with aliases that carry a unit, e.g. AVG(air) AS mean_air.
+
+    Repeats until nothing changes so chained aliases (a CTE built on another
+    CTE) resolve too. Aliases are matched by name, not scope, so a name defined
+    with different units, e.g. AVG(air) AS v in one CTE and COUNT(*) AS v in
+    another, or AVG(air) - 273.15 AS air, is dropped rather than guessed."""
+    units = dict(units)
+    aliases = list(tree.find_all(exp.Alias))
+
+    def alias_units() -> dict[str, set[str | None]]:
+        found: dict[str, set[str | None]] = {}
+        for alias in aliases:
+            column = _unit_column(alias.this)
+            found.setdefault(alias.alias, set()).add(None if column is None else units.get(column.name))
+        return found
+
+    # Before resolving, so no alias copies the unit of a name that is then dropped
+    for name, found in alias_units().items():
+        if name in units and found != {units[name]}:
+            del units[name]
+    changed = True
+    while changed:
+        changed = False
+        for name, found in alias_units().items():
+            if name not in units and len(found) == 1 and None not in found:
+                units[name] = found.pop()
+                changed = True
+    return units
+
+
 def _unit_mismatches(tree: exp.Expression, tables: dict[str, TableFacts]) -> list[str]:
     """A Kelvin column compared with a value that looks like Celsius, or the other way round."""
     # str: a units attribute need not be a string
     units = {col: str(unit).lower() for facts in tables.values() for col, unit in facts.units.items()}
+    units = _with_alias_units(tree, units)
+    pairs = []
+    for comparison in tree.find_all(exp.GT, exp.GTE, exp.LT, exp.LTE, exp.EQ, exp.NEQ):
+        column, value = _unit_column(comparison.this), _number(comparison.expression)
+        if column is None:
+            # Written the other way round, e.g. 25 < air
+            column, value = _unit_column(comparison.expression), _number(comparison.this)
+        pairs.append((column, value))
+    for between in tree.find_all(exp.Between):
+        column = _unit_column(between.this)
+        pairs += [(column, _number(between.args["low"])), (column, _number(between.args["high"]))]
     findings = []
     seen = set()
-    for comparison in tree.find_all(exp.GT, exp.GTE, exp.LT, exp.LTE, exp.EQ, exp.NEQ):
-        column, value = comparison.this, _number(comparison.expression)
-        if not isinstance(column, exp.Column):
-            # Written the other way round, e.g. 25 < air
-            column, value = comparison.expression, _number(comparison.this)
-        if not isinstance(column, exp.Column) or value is None or column.name not in units:
+    for column, value in pairs:
+        if column is None or value is None or column.name not in units:
             continue
         unit = units[column.name]
         if unit in _KELVIN and -90 <= value <= 60 and column.name not in seen:
