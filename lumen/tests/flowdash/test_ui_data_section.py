@@ -15,7 +15,7 @@ pytest.importorskip("pytest_playwright")
 pytest.importorskip("panel_flowdash.sidebar")
 
 from panel.tests.util import serve_component
-from panel_flowdash.asset_store import AssetItem, AssetStore
+from panel_flowdash import AssetItem, AssetStore
 from playwright.sync_api import expect
 
 from lumen.flowdash.app import build_routes
@@ -240,11 +240,6 @@ def test_the_table_drawer_stacks_the_first_rows_below_the_columns(page, tmp_path
     below_the_columns(sample)
 
 
-@pytest.mark.xfail(reason=(
-    "panel-material-ui resolves the shims of a component with its own bundle, like panel-flowdash's DataTable, "
-    "against the URL the page had when the first one rendered, so after fd redirects /admin/catalog to /data "
-    "in the page they are fetched from /admin/static and the page stays blank."
-), strict=False)
 def test_the_old_catalog_route_opens_the_data_sections_tables(page, tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     (tmp_path / "turbines.csv").write_text("p_name,t_cap\nA,1\n")
@@ -255,7 +250,7 @@ def test_the_old_catalog_route_opens_the_data_sections_tables(page, tmp_path, mo
 
     expect(page.locator(".lumen-data-title")).to_have_text("Tables", timeout=20000)
     assert _path(page) == "/data"
-    expect(page.locator(".flowdash-admin-row-local--turbines")).to_contain_text("2 columns", timeout=15000)
+    expect(page.locator(".flowdash-admin-row-turbines--turbines")).to_contain_text("2 columns", timeout=15000)
 
 
 def _menu_items(page):

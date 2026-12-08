@@ -27,9 +27,8 @@ import panel_material_ui as pmui
 import param
 
 from panel.viewable import Viewer
-from panel_flowdash.admin.form import current_app
-from panel_flowdash.admin.kit import (
-    caption, cell, chip, esc,
+from panel_flowdash.admin import (
+    caption, cell, chip, current_app,
 )
 from panel_flowdash.project import Problem, Project, ProjectError
 from panel_flowdash.ui.data_table import DataTable
@@ -47,6 +46,7 @@ from .catalog import (
     raw_section, remember_info, safe_error, set_assistant, set_table_access,
     table_detail, table_info, unlisted_refs,
 )
+from .markup import esc
 from .metadata import (
     NO_MODEL, NO_STORE, NOT_ADMIN_ENRICH, NOT_ADMIN_REFRESH, EnrichmentModel,
     TableEnrichment, _is_admin, configured_model, description_store,
@@ -679,7 +679,7 @@ class CatalogSettings(Viewer):
         ]
         with pn.io.hold():
             self._chip_row[:] = chips
-            self._table.rows = table_rows
+            self._table.object = table_rows
 
     def _cells(self, row: dict[str, t.Any], section: dict[str, t.Any] | None = None) -> dict[str, t.Any]:
         """

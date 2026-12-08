@@ -51,7 +51,7 @@ def dashboard(source, **editor_params):
 
 
 def rendered(ops, name="chart"):
-    return ops.editor._component_instances[ops._instance(name)]._object.spec
+    return ops.editor.node_component(ops.instance_id(name))._object.spec
 
 
 def write(spec, key, value):
@@ -210,7 +210,7 @@ def edit_spec_button(editor):
 async def test_the_code_panel_edits_the_spec_through_the_form(source):
     ops = dashboard(source, history_coalesce=0)
     editor = ops.editor
-    node = ops._instance("chart")
+    node = ops.instance_id("chart")
     select_on_canvas(editor._flow, node_id=node)
     assert not list(pn.Column(*editor._inspector._body).select(SpecEditor))
     edit_spec_button(editor).clicks += 1

@@ -528,7 +528,7 @@ metrics:
     assert "origin:dbt" in ms._chips
     # Only the local YAML metric gets an Edit/Duplicate/Delete menu.
     assert set(ms._menus) == {"local_orders"}
-    assert [row["id"] for row in ms._table.rows if row.get("menu")] == ["local_orders"]
+    assert [row["id"] for row in ms._table.object if row.get("menu")] == ["local_orders"]
 
     # Filtering by origin:dbt shows only dbt metrics.
     ms.filter = "origin:dbt"

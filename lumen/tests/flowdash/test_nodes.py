@@ -21,7 +21,7 @@ from lumen.flowdash import (
     COMPONENTS, DATA_ID, FILTER_ID, NODE_TIMEOUT, PREVIEW_ROWS, RESULT_LIMIT,
     SOURCE_ID, SQL_ID, TABLE_ID, VIEW_ID, SQLNode, ViewNode, bind_source,
     check_chart, check_query, compile_sql, nodes as flowdash_nodes,
-    primed_result, result_sql, set_row_ceiling,
+    primed_result, result_sql, set_row_ceiling, unbind_source,
 )
 from lumen.flowdash.nodes import responsive_spec
 from lumen.pipeline import Pipeline
@@ -33,7 +33,7 @@ SPEC = {"mark": "bar", "encoding": {"x": {"field": "category", "type": "nominal"
 
 
 def output(ops, name, port):
-    return getattr(ops.editor.graph.get_state(ops._instance(name)), port)
+    return getattr(ops.editor.graph.get_state(ops.instance_id(name)), port)
 
 
 def failure(ops, name, port="data"):
@@ -49,13 +49,13 @@ def without_turns(text):
 
 
 def view_error(ops, name):
-    return ops.editor._component_instances[ops._instance(name)]._error or ""
+    return ops.editor.node_component(ops.instance_id(name))._error or ""
 
 
 def place_unchecked(ops, component, config, name):
     """Place a node with a config its check would refuse, as a dashboard saved before the check existed has."""
     ops.add_node(component, {}, name=name)
-    ops.editor._apply_config_patch(ops._instance(name), config)
+    ops.editor._apply_config_patch(ops.instance_id(name), config)
 
 
 def editor_with(source, ref="data"):
@@ -105,7 +105,7 @@ def test_sql_node_limit_caps_rows(source):
 
 def test_a_sql_node_tile_leaves_out_the_row_numbers_pandas_made_up(source):
     ops = dashboard(source, "SELECT * FROM sales")
-    table = ops.editor._component_instances[ops._instance("by_category")]._body()
+    table = ops.editor.node_component(ops.instance_id("by_category"))._body()
     assert table.show_index is False
     assert list(table.value.columns) == list(output(ops, "by_category", "data").columns)
 
@@ -206,9 +206,9 @@ def test_sql_node_refuses_unsafe_queries_on_every_path(source, executed, sql, er
     with pytest.raises(OperationError, match="was not changed") as refused:
         ops.set_config("by_category", {"sql": sql})
     assert error in str(refused.value)
-    assert ops._item(ops._instance("by_category"))["config"]["sql"] == QUERY
+    assert ops.tile_item(ops.instance_id("by_category"))["config"]["sql"] == QUERY
     assert len(output(ops, "by_category", "data")) == 2
-    ops.editor._apply_config_patch(ops._instance("by_category"), {"sql": sql})
+    ops.editor._apply_config_patch(ops.instance_id("by_category"), {"sql": sql})
     assert error in failure(ops, "by_category")
     assert any(error in issue.message for issue in ops.validate())
 
@@ -305,7 +305,7 @@ def test_view_node_checks_spec_on_every_path(source, spec, error):
     with pytest.raises(OperationError, match="was not changed") as refused:
         ops.set_config("chart", {"spec": spec})
     assert error in str(refused.value)
-    ops.editor._apply_config_patch(ops._instance("chart"), {"spec": spec})
+    ops.editor._apply_config_patch(ops.instance_id("chart"), {"spec": spec})
     assert error in view_error(ops, "chart")
 
     ops.add_node(VIEW_ID, {"spec": spec}, name="other_chart")
@@ -339,7 +339,7 @@ def test_source_node_picks_up_a_binding_made_after_import(source):
 def test_view_node_drops_named_data(source):
     ops = dashboard(source)
     ops.set_config("chart", {"spec": {**SPEC, "data": {"name": "by_category"}}})
-    view = ops.editor._component_instances[ops._instance("chart")]._object
+    view = ops.editor.node_component(ops.instance_id("chart"))._object
     assert "data" not in view.spec
 
 
@@ -353,7 +353,7 @@ def test_view_node_fills_its_tile_unless_the_spec_sets_a_size(source, size, rend
     ops = dashboard(source)
     ops.set_config("chart", {"spec": {**SPEC, **size}})
 
-    pane = ops.editor._component_instances[ops._instance("chart")]._object.panel
+    pane = ops.editor.node_component(ops.instance_id("chart"))._object.panel
     assert {key: pane.object[key] for key in ("width", "height")} == rendered
     assert pane.get_root().sizing_mode == sizing_mode
     assert ops.node_config("chart")["spec"] == {**SPEC, **size}
@@ -405,7 +405,7 @@ def test_a_sql_node_refuses_a_pipeline_on_its_source_input(source):
 
 
 def _instance(ops, name):
-    return ops.editor._component_instances[ops._instance(name)]
+    return ops.editor.node_component(ops.instance_id(name))
 
 
 def test_source_node_preview_uses_cached_schema_without_querying(source, executed):
@@ -838,7 +838,7 @@ def test_sql_node_value_is_the_cell_of_a_one_by_one_result(source, sql, value):
     ops = dashboard(source, sql)
     result = output(ops, "by_category", "value")
     assert result is None if value is None else result == pytest.approx(value)
-    node = ops.editor._component_instances[ops._instance("by_category")]
+    node = ops.editor.node_component(ops.instance_id("by_category"))
     assert node.__flowdash_preview__("value") == result
 
 
@@ -850,7 +850,7 @@ def test_sql_node_value_is_empty_for_other_results(source, sql, reason):
     ops = dashboard(source, sql)
     assert output(ops, "by_category", "value") is None
     assert isinstance(output(ops, "by_category", "pipeline"), Pipeline)
-    node = ops.editor._component_instances[ops._instance("by_category")]
+    node = ops.editor.node_component(ops.instance_id("by_category"))
     assert reason in node.__flowdash_preview__("value")
 
 
@@ -858,8 +858,18 @@ def test_sql_node_value_feeds_a_kpi(source):
     ops = dashboard(source, "SELECT SUM(amount) AS total FROM sales")
     ops.add_node("Widgets/KPI", {"label": "Total"}, name="kpi")
     ops.connect("by_category.value", "kpi.value")
-    assert ops.editor._component_instances[ops._instance("kpi")].value == 35
+    assert ops.editor.node_component(ops.instance_id("kpi")).value == 35
 
 
 def test_sql_field_is_labelled_sql():
     assert SQLNode.param.sql.label == "SQL"
+
+
+def test_binding_a_source_tells_the_editor_its_context_changed():
+    editor = FlowDash(components=COMPONENTS, notifications=False)
+    changes = []
+    editor.param.watch(changes.append, "context")
+    source = InMemorySource(tables={"items": pd.DataFrame({"a": [1]})})
+    bind_source(editor, source, "extra")
+    unbind_source(editor, "extra")
+    assert len(changes) == 2 and "extra" not in editor.context.get(flowdash_nodes.SOURCES_KEY, {})

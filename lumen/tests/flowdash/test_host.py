@@ -12,12 +12,11 @@ import pytest
 
 pytest.importorskip("duckdb")
 
-from panel_flowdash import FlowDash
+from panel_flowdash import AssetStore, FlowDash
 from panel_flowdash.agent import (
     DashboardOps, OperationError, dashboard_to_yaml,
 )
 from panel_flowdash.app import FlowDashApp
-from panel_flowdash.asset_store import AssetStore
 from panel_flowdash.ui.status_bar import select_on_canvas
 
 from lumen.flowdash import (
@@ -35,7 +34,7 @@ BROKEN = "SELECT category, SUM(price) AS total FROM sales GROUP BY category"
 
 
 def output(ops, name, port):
-    return getattr(ops.editor.graph.get_state(ops._instance(name)), port)
+    return getattr(ops.editor.graph.get_state(ops.instance_id(name)), port)
 
 
 def failure(ops, name, port):
@@ -47,7 +46,7 @@ def failure(ops, name, port):
 def place_unchecked(ops, component, config, name):
     """Place a node with a config its check would refuse, as a dashboard saved before the check existed has."""
     ops.add_node(component, {}, name=name)
-    ops.editor._apply_config_patch(ops._instance(name), config)
+    ops.editor._apply_config_patch(ops.instance_id(name), config)
 
 
 def query_dashboard(editor):
@@ -105,7 +104,7 @@ def test_preview_scratch_editor_resolves_the_hosts_sources(source):
 
     assert preview["status"] == "ok", preview
     assert preview["nodes"]["by_category"]["outputs"]["data"]["type"] != "failure"
-    assert "MAX" not in ops._item(ops._instance("by_category"))["config"]["sql"]
+    assert "MAX" not in ops.tile_item(ops.instance_id("by_category"))["config"]["sql"]
 
 
 def test_preview_does_not_change_the_editors_sources(source):
@@ -170,7 +169,7 @@ def test_set_config_refuses_sql_the_engine_rejects(source, executed):
     with pytest.raises(OperationError, match="price"):
         ops.set_config("by_category", {"sql": BROKEN})
 
-    assert ops._item(ops._instance("by_category"))["config"]["sql"] == QUERY
+    assert ops.tile_item(ops.instance_id("by_category"))["config"]["sql"] == QUERY
     assert len(output(ops, "by_category", "data")) == 2
     assert executed == [" ".join(f"{BROKEN} LIMIT 0".split())]
 
@@ -199,20 +198,20 @@ async def test_flowdash_agent_set_config_refuses_broken_sql(source):
     assert isinstance(result, ToolReturnPart) and result.outcome == "retried"
     assert "was not changed" in result.content and "price" in result.content
     assert "Updated the config" not in result.content
-    assert ops._item(ops._instance("by_category"))["config"]["sql"] == QUERY
+    assert ops.tile_item(ops.instance_id("by_category"))["config"]["sql"] == QUERY
 
 
 async def test_the_code_panel_holds_back_sql_the_engine_rejects(source):
     editor = FlowDash(components=COMPONENTS, context={SOURCES_KEY: {"data": source}}, notifications=False)
     ops = query_dashboard(editor)
-    node = ops._instance("by_category")
+    node = ops.instance_id("by_category")
     assert editor.edit_spec(node)
     panel = editor.code_panel
     assert (panel.instance_id, panel.field) == (node, "sql")
 
     panel.run(BROKEN)
     await ran(panel)
-    assert editor._component_instances[node].sql == QUERY
+    assert editor.node_component(node).sql == QUERY
     assert panel.dirty
     [problem] = panel.tools.diagnostics
     assert "price" in problem["text"] and BROKEN[problem["column"]:problem["end_column"]] == "price"
@@ -220,7 +219,7 @@ async def test_the_code_panel_holds_back_sql_the_engine_rejects(source):
     fixed = QUERY.replace("SUM", "MAX")
     panel.run(fixed)
     await ran(panel)
-    assert editor._component_instances[node].sql == fixed
+    assert editor.node_component(node).sql == fixed
     assert panel.tools.diagnostics == []
 
 

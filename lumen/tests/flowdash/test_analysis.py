@@ -95,11 +95,11 @@ class AsyncAnalysis(Analysis):
 
 
 def _output(ops, name, port):
-    return getattr(ops.editor.graph.get_state(ops._instance(name)), port)
+    return getattr(ops.editor.graph.get_state(ops.instance_id(name)), port)
 
 
 def _component(ops, name):
-    return ops.editor._component_instances[ops._instance(name)]
+    return ops.editor.node_component(ops.instance_id(name))
 
 
 @pytest.fixture
@@ -226,7 +226,7 @@ def test_bind_and_unbind_analysis_refreshes_waiting_node(duck):
     editor, ops = _setup(duck)
     try:
         ops.add_node(ANALYSIS_ID, {}, name="late")
-        ops.editor._apply_config_patch(ops._instance("late"), {"analysis": "ScaleAmount"})
+        ops.editor._apply_config_patch(ops.instance_id("late"), {"analysis": "ScaleAmount"})
         ops.connect("sales.pipeline", "late.pipeline")
         assert _component(ops, "late")._error is not None
 
@@ -325,9 +325,9 @@ def test_build_routes_accepts_analyses_without_marking_sensitive(tmp_path):
     app = routes["/"]()
     try:
         assert ANALYSIS_ID not in app.agent_sensitive_components
-        assert "ScaleAmount" in bound_analyses(app._editor)
+        assert "ScaleAmount" in bound_analyses(app.editor)
     finally:
-        app._editor.dispose()
+        app.editor.dispose()
 
 
 class RankByName(Analysis):
@@ -391,8 +391,8 @@ def test_an_analysis_on_a_capped_input_says_so(duck):
         ops.connect("sales.pipeline", "summary.pipeline")
         node = _component(ops, "summary")
         assert not isinstance(node._body(), pn.Column)
-        provenance, by = editor.node_provenance(ops._instance("summary"))
-        assert by == ops._instance("summary")
+        provenance, by = editor.node_provenance(ops.instance_id("summary"))
+        assert by == ops.instance_id("summary")
         assert (provenance.label, provenance.kind) == ("First 2 rows", "capped") and _warns(provenance)
         assert "ran on the first 2 rows" in node.__flowdash_preview__()
     finally:
@@ -414,12 +414,12 @@ def test_a_chart_fed_from_a_capped_analysis_is_labelled_with_the_cap(duck):
         ops.add_node(VIEW_ID, {"spec": spec}, name="chart")
         ops.connect("scaled.result", "chart.pipeline")
         assert _component(ops, "scaled").__flowdash_provenance__() is None
-        assert editor.node_provenance(ops._instance("chart")) is None
+        assert editor.node_provenance(ops.instance_id("chart")) is None
 
         set_row_ceiling(editor, 2)
         ops.set_config("scaled", {"params": {"factor": 3.0}})
-        provenance, by = editor.node_provenance(ops._instance("chart"))
-        assert by == ops._instance("scaled")
+        provenance, by = editor.node_provenance(ops.instance_id("chart"))
+        assert by == ops.instance_id("scaled")
         assert (provenance.label, provenance.kind, provenance.icon) == ("First 2 rows", "capped", "warning")
         assert _warns(provenance)
         assert "ScaleAmount analysis ran on only the first 2 rows" in provenance.detail
@@ -459,13 +459,13 @@ def test_a_capped_analysis_keeps_the_label_of_its_input(duck):
                                             "y": {"field": "scaled", "type": "quantitative"}}}
         ops.add_node(VIEW_ID, {"spec": spec}, name="chart")
         ops.connect("scaled.result", "chart.pipeline")
-        upstream, _ = editor.node_provenance(ops._instance("totals"))
+        upstream, _ = editor.node_provenance(ops.instance_id("totals"))
         assert upstream.label == "Ad hoc"
 
         set_row_ceiling(editor, 1)
         ops.set_config("scaled", {"params": {"factor": 3.0}})
-        provenance, by = editor.node_provenance(ops._instance("chart"))
-        assert by == ops._instance("scaled")
+        provenance, by = editor.node_provenance(ops.instance_id("chart"))
+        assert by == ops.instance_id("scaled")
         assert (provenance.label, provenance.kind, provenance.icon) == ("Ad hoc, first 1 rows", "capped", "warning")
         assert _warns(provenance)
         assert provenance.detail.startswith(upstream.detail.rstrip())
@@ -501,8 +501,8 @@ def test_an_analysis_returning_more_rows_than_the_ceiling_says_its_output_is_cut
         ops.add_node(VIEW_ID, {"spec": spec}, name="chart")
         ops.connect("repeated.result", "chart.pipeline")
         assert len(_output(ops, "repeated", "data")) == 5
-        provenance, by = editor.node_provenance(ops._instance("chart"))
-        assert by == ops._instance("repeated")
+        provenance, by = editor.node_provenance(ops.instance_id("chart"))
+        assert by == ops.instance_id("repeated")
         assert (provenance.label, provenance.kind, provenance.icon) == ("First 5 rows", "capped", "warning")
         assert _warns(provenance)
         assert provenance.detail == ("The Repeat analysis returned more than 5 rows, of which only the first 5 "
@@ -754,10 +754,10 @@ def test_build_routes_analysis_access_and_unknown_key_warning(tmp_path, caplog):
     assert any("ScaleAmont" in rec.getMessage() for rec in caplog.records)
     app = routes["/"]()
     try:
-        stored = app._editor.context[ANALYSES_ACCESS_KEY]
+        stored = app.editor.context[ANALYSES_ACCESS_KEY]
         assert stored == {"ScaleAmount": Permission.from_spec(allow_groups=["hr"])}
-        assert not can_access_analysis("ScaleAmount", app._editor.context, identity=sales_user)
-        assert can_access_analysis("ScaleAmount", app._editor.context, identity=hr_user)
-        assert can_access_analysis("SummaryView", app._editor.context, identity=sales_user)
+        assert not can_access_analysis("ScaleAmount", app.editor.context, identity=sales_user)
+        assert can_access_analysis("ScaleAmount", app.editor.context, identity=hr_user)
+        assert can_access_analysis("SummaryView", app.editor.context, identity=sales_user)
     finally:
-        app._editor.dispose()
+        app.editor.dispose()

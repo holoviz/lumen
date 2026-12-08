@@ -1,6 +1,5 @@
 """Unit tests for MCP integrations in Lumen's Data section."""
 import getpass
-import sys
 
 import pytest
 
@@ -12,7 +11,7 @@ from panel.io.state import set_curdoc
 from panel_flowdash import MemoryAssetStore
 from panel_flowdash.auth import Identity
 
-from lumen.flowdash import METRICS_KEY, SOURCES_KEY
+from lumen.flowdash import METRICS_KEY, SOURCES_KEY, mcp as lumen_mcp
 from lumen.flowdash.app import build_routes
 from lumen.flowdash.data_section import (
     MOVED, DataPage, data_section, data_view,
@@ -110,9 +109,8 @@ def _serve(tmp_path, monkeypatch, yaml_text=None, **params):
 
 
 def test_without_mcp_support_lumen_behaves_like_branch_2_0(tmp_path, monkeypatch):
-    monkeypatch.setitem(sys.modules, "panel_flowdash.mcp", None)
-    monkeypatch.setitem(sys.modules, "panel_flowdash.admin.mcp", None)
-    assert not mcp_supported()
+    # rc29's app imports panel_flowdash.mcp itself, so hiding the module would break fd; turn off Lumen's check instead.
+    monkeypatch.setattr(lumen_mcp, "mcp_supported", lambda: False)
     assert "mcp" not in MOVED
 
     project = _make_project(tmp_path)
@@ -137,7 +135,7 @@ def test_without_mcp_support_lumen_behaves_like_branch_2_0(tmp_path, monkeypatch
 
 @needs_mcp
 def test_data_section_relocates_mcp_out_of_admin_view(tmp_path, monkeypatch):
-    from panel_flowdash.admin.page import AdminPage
+    from panel_flowdash.admin import AdminPage
 
     assert "mcp" not in MOVED
     routes = _serve(tmp_path, monkeypatch)
@@ -152,7 +150,7 @@ def test_data_section_relocates_mcp_out_of_admin_view(tmp_path, monkeypatch):
 @needs_mcp
 @pytest.mark.parametrize("params", [{"nav_variant": "left"}, {"sections": "own"}])
 def test_without_data_section_mcp_stays_in_admin_view(tmp_path, monkeypatch, params):
-    from panel_flowdash.admin.page import AdminPage
+    from panel_flowdash.admin import AdminPage
     from panel_flowdash.sidebar import SidebarSection
 
     if params.get("sections") == "own":

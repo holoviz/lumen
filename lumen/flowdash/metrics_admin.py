@@ -35,13 +35,11 @@ import param
 
 from panel.util import edit_readonly
 from panel.viewable import Viewer
-from panel_flowdash.admin.form import current_app
-from panel_flowdash.admin.kit import (
-    caption, cell, esc, heading,
+from panel_flowdash.admin import (
+    WizardStep, caption, cell, current_app, heading,
 )
-from panel_flowdash.admin.wizard import WizardStep
 from panel_flowdash.project import (
-    Problem, Project, ProjectError, _parse,
+    Problem, Project, ProjectError, parse_project_data,
 )
 from panel_flowdash.ui.data_table import DataTable
 from panel_flowdash.value_text import error_text
@@ -55,6 +53,7 @@ from .data import (
     CHECKS, DashboardRef, MetricStatus, metric_statuses, metric_usage,
     visible_dashboards,
 )
+from .markup import esc
 from .metrics import (
     DBT_KEY, DBT_ORIGIN, SECTION, metrics_page,
 )
@@ -150,7 +149,7 @@ def join_spec(form: Mapping[str, t.Any], text: str) -> tuple[dict[str, t.Any], l
     if (refusal := _yaml_refusal(text)) is not None:
         return spec, [Problem(refusal, section=SECTION, keys=("", "yaml"))], {}
     try:
-        data, positions = _parse(text, None)
+        data, positions = parse_project_data(text, None)
     except ProjectError as exc:
         return spec, [Problem(f"Line {p.line}: {p.message}" if p.line else p.message, section=SECTION,
                               keys=("", "yaml")) for p in exc.problems], {}
@@ -855,7 +854,7 @@ class MetricsSettings(Viewer):
                 for status in statuses if self._filter_passes(status)
             ]
             self._row_ids = {row["id"] for row in rows}
-            self._table.rows = rows
+            self._table.object = rows
             self._render_banner(failing, usage)
             if self._general:
                 self._alert.param.update(

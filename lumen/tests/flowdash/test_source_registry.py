@@ -7,8 +7,7 @@ import pytest
 pytest.importorskip("duckdb")
 pytest.importorskip("panel_flowdash.sources")
 
-from panel_flowdash import FlowDash, MemoryAssetStore
-from panel_flowdash.asset_store import AssetItem
+from panel_flowdash import AssetItem, FlowDash, MemoryAssetStore
 from panel_flowdash.auth import Identity
 from panel_flowdash.sources import SourceError, SourceRequest, form_fields
 
@@ -287,4 +286,4 @@ def test_a_served_lumen_app_offers_its_sources_in_admin(tmp_path, monkeypatch, c
     routes = build_routes([str(csv_file)], db_path=tmp_path / "dash.db", project=tmp_path / PROJECT_FILE)
     app = routes["/"]()
     assert isinstance(app.source_registry, SourceRegistry)
-    assert app.source_registry.uploads is app._editor.context[UPLOADS_KEY]
+    assert app.source_registry.uploads is app.editor.context[UPLOADS_KEY]

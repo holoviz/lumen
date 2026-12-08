@@ -9,10 +9,9 @@ from collections.abc import Collection
 from typing import Any
 
 from panel_flowdash.agent import (
-    FlowDashDeps, create_agent as create_flowdash_agent,
-    tools as _flowdash_tools,
+    LAYOUT_TOOLS, TOOLS as FLOWDASH_TOOLS, FlowDashDeps,
+    create_agent as create_flowdash_agent,
 )
-from panel_flowdash.agent.tools import TOOLS as FLOWDASH_TOOLS
 from pydantic_ai import Agent, ModelRetry, RunContext
 from pydantic_ai.capabilities import AbstractCapability, ProcessHistory
 from pydantic_ai.exceptions import (
@@ -348,7 +347,7 @@ RUN_PENDING_INSTRUCTIONS = """
 """
 # FlowDash's own set for an assistant that lays out a dashboard, with its report, title and filter
 # tools, where FlowDash has one.
-FLOWDASH_LAYOUT_TOOLS: tuple[str, ...] | None = getattr(_flowdash_tools, "LAYOUT_TOOLS", None)
+FLOWDASH_LAYOUT_TOOLS: tuple[str, ...] | None = LAYOUT_TOOLS
 # Where FlowDash's create_agent takes it, add_filter(scope="local") points the model to
 # add_filter_control in the runs of the agents create_agent gives that tool.
 ROUTES_LOCAL_FILTER = "local_filter" in inspect.signature(create_flowdash_agent).parameters

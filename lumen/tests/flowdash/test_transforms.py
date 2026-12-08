@@ -160,7 +160,7 @@ def test_a_filter_after_a_top_n_filters_the_rows_kept(tmp_path):
     ops.connect("step0.result", "by_category.pipeline")
     ops.connect("pick.selected", "by_category.value")
     ops.connect("by_category.filtered", "rows.pipeline")
-    ops.editor._component_instances[ops._instance("pick")]._widget.value = "A"
+    ops.editor.node_component(ops.instance_id("pick"))._widget.value = "A"
     assert rows(ops) == [("A", "north", 10)]
 
 
@@ -235,7 +235,7 @@ def test_expression_type_falls_back_to_unknown():
 
 async def test_columns_are_offered_from_the_input_schema(tmp_path):
     ops = chain(duckdb_source(tmp_path), (DERIVE_ID, {"column": "double", "expression": "amount * 2"}), (AGGREGATE_ID, {}))
-    choices = await config_choices.node_choices(ops.editor, ops._instance("step1"))
+    choices = await config_choices.node_choices(ops.editor, ops.instance_id("step1"))
     assert choices["by"].values() == ["category", "region", "amount", "double"]
     assert choices["columns"].values() == ["category", "region", "amount", "double"]
 
@@ -247,7 +247,7 @@ def test_incomplete_config_waits_without_an_error(tmp_path):
 
 def test_card_preview_shows_the_transformed_rows(tmp_path):
     ops = chain(duckdb_source(tmp_path), (AGGREGATE_ID, {"by": ["region"], "columns": ["amount"]}))
-    node = ops.editor._component_instances[ops._instance("step0")]
+    node = ops.editor.node_component(ops.instance_id("step0"))
     preview = node.__flowdash_preview__("result")
     assert preview.values.tolist() == [["north", 11], ["south", 25]]
 

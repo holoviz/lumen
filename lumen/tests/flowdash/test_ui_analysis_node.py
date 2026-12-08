@@ -64,13 +64,13 @@ def test_an_analysis_dragged_from_the_palette_shows_its_view(page):
     item = page.locator(".MuiListItemButton-root", has=primary)
     expect(item).to_be_visible(timeout=20000)
     item.drag_to(page.locator(".react-flow__pane"), target_position={"x": 400, "y": 300})
-    wait_until(lambda: any(i["component_id"] == ANALYSIS_ID for i in editor._tile_items), page, timeout=10000)
+    wait_until(lambda: bool(ops.nodes(ANALYSIS_ID)), page, timeout=10000)
 
-    (placed,) = [i for i in editor._tile_items if i["component_id"] == ANALYSIS_ID]
-    assert placed["config"]["analysis"] == "TotalCard"
-    name = next(n["name"] for n in ops.nodes() if n["component"] == ANALYSIS_ID)
+    (placed,) = ops.nodes(ANALYSIS_ID)
+    name = placed["name"]
+    assert ops.node_config(name)["analysis"] == "TotalCard"
     ops.connect("sales.pipeline", f"{name}.pipeline")
-    node = editor._component_instances[placed["instance_id"]]
+    node = editor.node_component(ops.instance_id(name))
     wait_until(lambda: node._object is not None and node._error is None, page, timeout=10000)
     expect(page.locator(".react-flow__node", has_text="view: Panel Markdown")).to_be_visible(timeout=10000)
 

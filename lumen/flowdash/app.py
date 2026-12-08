@@ -19,9 +19,9 @@ from urllib.parse import urlsplit
 
 import param
 
-from panel_flowdash.agent.models import parse_models
+from panel_flowdash import AssetStore
+from panel_flowdash.agent import parse_models
 from panel_flowdash.app import FlowDashApp
-from panel_flowdash.asset_store import AssetStore
 from panel_flowdash.project import parse_project_data
 
 from ..sources.base import Source

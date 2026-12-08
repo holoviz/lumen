@@ -60,7 +60,7 @@ def map_of(source, spec, **editor_params):
 
 
 def node(ops, name="map"):
-    return ops.editor._component_instances[ops._instance(name)]
+    return ops.editor.node_component(ops.instance_id(name))
 
 
 def test_the_node_is_a_registered_view_with_a_json_spec():
@@ -312,7 +312,7 @@ def test_the_card_previews_rows_and_says_what_the_map_shows(turbines):
     assert node(ops)._summary(two, None) == "Map of 2 layers (Scatterplot, Hexagon) of xlong and ylat"
     arcs = {"layers": [{"@@type": "ArcLayer", "getWidth": "@@=capacity"}]}
     assert node(ops)._summary(arcs, [1]) == "Arc map of capacity, 1 row"
-    ops.editor._open_card_popout(ops._instance("map"))
+    ops.editor._open_card_popout(ops.instance_id("map"))
 
 
 def test_fitting_skips_rows_off_the_globe_and_maps_without_positions():

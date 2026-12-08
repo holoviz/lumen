@@ -43,7 +43,6 @@ with ``build_routes(upload_handlers={"h5ad": handler})``.
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import datetime as dt
 import functools
 import hashlib
@@ -273,8 +272,12 @@ def _valid_formats(value: t.Any, section: Section) -> str | None:
     return f"`formats` lists extensions such as csv; not {', '.join(map(repr, bad))}." if bad else None
 
 
-def _settings_groups():
-    from panel_flowdash.admin.form import Group, Setting
+def _settings_groups(groups: t.Any = None, formats: t.Any = None):
+    """
+    The settings of the ``uploads:`` section. The admin form passes the
+    ``groups`` and ``formats`` to choose from, as ``Setting.options``.
+    """
+    from panel_flowdash.admin import Group, Setting
 
     return (
         Group(
@@ -297,11 +300,12 @@ def _settings_groups():
                 Setting(
                     "groups", "Who can upload",
                     "Members of these groups, and admins. Without groups, everyone who can open the app.",
-                    kind="names", unit="a group", default=[],
+                    kind="names", unit="a group", default=[], options=groups, placeholder="Everyone",
                 ),
                 Setting(
                     "formats", "File types", "The types of file people may upload.",
                     kind="names", unit="a file type", default=None, allow_none=True, validate=_valid_formats,
+                    options=formats, placeholder="None",
                 ),
             ),
         ),
@@ -310,7 +314,7 @@ def _settings_groups():
 
 def load_section(section: Section) -> dict[str, t.Any]:
     """The loader of the ``uploads:`` section: its settings, checked, as the admin view's form edits them."""
-    from panel_flowdash.admin.form import settings_loader
+    from panel_flowdash.admin import settings_loader
 
     return settings_loader(_settings_groups())(section)
 
@@ -1384,21 +1388,12 @@ def _bind(editor: t.Any, source: Source, ref: str) -> None:
     from .nodes import bind_source
 
     bind_source(editor, source, ref)
-    _refresh_palette(editor)
 
 
 def _unbind(editor: t.Any, ref: str) -> None:
     from .nodes import unbind_source
 
     unbind_source(editor, ref)
-    _refresh_palette(editor)
-
-
-def _refresh_palette(editor: t.Any) -> None:
-    palette = getattr(editor, "_palette_panel", None)
-    if palette is not None:
-        with contextlib.suppress(Exception):
-            palette.refresh()
 
 
 _register()

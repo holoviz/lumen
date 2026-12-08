@@ -8,8 +8,7 @@ import yaml
 pytest.importorskip("duckdb")
 
 from panel_flowdash import FlowDash
-from panel_flowdash.agent import OperationError
-from panel_flowdash.agent.tools import TOOLS as FLOWDASH_TOOLS
+from panel_flowdash.agent import TOOLS as FLOWDASH_TOOLS, OperationError
 from pydantic_ai import ModelRetry
 from pydantic_ai.messages import (
     ModelResponse, RetryPromptPart, TextPart, ToolCallPart,
@@ -98,7 +97,7 @@ def ctx(session):
 
 
 def instance(ops, name):
-    return ops.editor._component_instances[ops._instance(name)]
+    return ops.editor.node_component(ops.instance_id(name))
 
 
 def graph(session):
@@ -497,7 +496,7 @@ def test_a_kpi_caption_of_a_sql_value_says_how_its_query_computes_it(ctx, sessio
     add_kpi(ctx, "capacity_total", "kpi")
     caption = _graph.config_of(session.ops, "kpi")["caption"]
     assert caption == "Ad hoc: Sum of t_cap over all rows of turbines, computed by its own SQL query; no metric was used."
-    provenance = session.ops.editor.node_provenance(session.ops._instance("kpi"))[0]
+    provenance = session.ops.editor.node_provenance(session.ops.instance_id("kpi"))[0]
     assert caption == f"{provenance.label}: {provenance.detail}"
 
 

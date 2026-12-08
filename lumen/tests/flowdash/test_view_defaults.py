@@ -54,11 +54,11 @@ def editor_with(source, table="sales", **editor_params):
 
 
 def instance(ops, name):
-    return ops.editor._component_instances[ops._instance(name)]
+    return ops.editor.node_component(ops.instance_id(name))
 
 
 def config(ops, name):
-    return next(item["config"] for item in ops.editor._tile_items if item["instance_id"] == ops._instance(name))
+    return ops.node_config(name)
 
 
 def test_schema_kinds_sort_columns_and_skip_ids_and_nulls():
@@ -196,7 +196,7 @@ def test_a_new_view_starts_from_the_default_when_connected(source):
     assert isinstance(node._object, VegaLiteView) and node._error is None
     assert config(ops, "chart")["spec"] == node.spec
     saved = ops.editor.export_dashboard()
-    item = next(item for item in saved["items"] if item["instance_id"] == ops._instance("chart"))
+    item = next(item for item in saved["items"] if item["instance_id"] == ops.instance_id("chart"))
     assert item["config"]["spec"] == node.spec
 
 
@@ -291,7 +291,7 @@ def test_a_view_without_a_default_offers_to_edit_its_spec(source, monkeypatch):
     assert "No chart yet" in message.object
     assert button.label == "Edit spec"
     button.clicks += 1
-    assert opened == [(ops._instance("chart"), "spec")]
+    assert opened == [(ops.instance_id("chart"), "spec")]
 
 
 def test_the_edit_spec_button_opens_the_code_panel(source):
@@ -301,7 +301,7 @@ def test_the_edit_spec_button_opens_the_code_panel(source):
     node = instance(ops, "chart")
     assert node.edit_spec()
     panel = ops.editor.code_panel
-    assert panel.instance_id == ops._instance("chart")
+    assert panel.instance_id == ops.instance_id("chart")
 
 
 def test_the_edit_spec_button_hides_while_the_code_panel_shows_the_view(source):
@@ -387,4 +387,4 @@ def test_the_edit_spec_button_follows_the_code_panel_without_creating_it(duckdb_
     _, button = node._body().objects
     assert button.visible and ops.editor._code_panel is None
     assert node.edit_spec()
-    assert ops.editor.code_panel_node == ops._instance("chart") and not button.visible
+    assert ops.editor.code_panel_node == ops.instance_id("chart") and not button.visible

@@ -124,22 +124,18 @@ def scenario_agent(model: Any) -> Any:
     return create_agent(model, dashboard_tools="layout")
 
 
-def tiles_of(editor: Any) -> tuple[dict[str, Tile], list[str], list[str]]:
-    """Each node's tile as the editor shows it, and the visible grid and top bar tiles in their order."""
-    from panel_flowdash.ui import tile_layout
+def tiles_of(ops: Any) -> tuple[dict[str, Tile], list[str], list[str]]:
+    """Each node's tile as the dashboard shows it, and the visible grid and top bar tiles in their order."""
+    from .. import _graph
 
-    entries = tile_layout._entries(editor)
     tiles = {}
-    for item in editor._tile_items:
-        name = item["instance_id"]
-        entry = entries.get(name, {})
-        area = tile_layout.area_of(editor, item, entries)
-        height = entry.get("height")
-        shown = height if height is not None else getattr(editor, "_fill_heights", {}).get(name)
-        tiles[name] = Tile(area, area is not None and entry.get("visible") is not False,
-                           entry.get("width"), height, shown)
-    grid, top = ([item["instance_id"] for item in tile_layout.area_items(editor, area, entries)
-                  if tiles[item["instance_id"]].visible] for area in (tile_layout.GRID, tile_layout.TOP))
+    for name in _graph.nodes(ops):
+        tile = ops.tile(name)
+        tiles[name] = Tile(None, False) if tile is None else Tile(
+            tile.area, tile.visible, tile.width, tile.height, tile.shown_height
+        )
+    grid, top = ([name for name in ops.area_nodes(area) if name in tiles and tiles[name].visible]
+                 for area in ("grid", "top"))
     return tiles, grid, top
 
 
@@ -148,7 +144,7 @@ def turn_state(session: Any, result: Any, before: str) -> TurnState:
     from .. import _graph
     from ..evals import tool_calls
 
-    tiles, grid, top = tiles_of(session.editor)
+    tiles, grid, top = tiles_of(session.ops)
 
     def port(ref: str) -> Any:
         try:

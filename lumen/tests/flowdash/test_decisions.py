@@ -112,7 +112,7 @@ def _editor(duck, service, sql="SELECT * FROM genes", **config):
 
 
 def _node(ops, name="decide"):
-    return ops.editor._component_instances[ops._instance(name)]
+    return ops.editor.node_component(ops.instance_id(name))
 
 
 @pytest.mark.parametrize(("question", "expected"), [
@@ -157,8 +157,8 @@ async def test_a_decide_node_in_a_lumen_app_asks_the_configured_decision_model(t
     app = routes["/"]()
     try:
         assert isinstance(app.decision_provider, LumenDecisionProvider)
-        ops = DashboardOps(app._editor)
-        ref = next(iter(app._editor.context["lumen.sources"]))
+        ops = DashboardOps(app.editor)
+        ref = next(iter(app.editor.context["lumen.sources"]))
         ops.add_node("Lumen/source", {"ref": ref}, name="src")
         ops.add_node(SQL_ID, {"sql": "SELECT * FROM genes"}, name="rows")
         ops.connect("src.source", "rows.source")
@@ -168,7 +168,7 @@ async def test_a_decide_node_in_a_lumen_app_asks_the_configured_decision_model(t
         await node.regenerate()
         decision, table = node.decision, node.table
     finally:
-        app._editor.dispose()
+        app.editor.dispose()
 
     assert node.message == ""
     assert list(table["p_yes"]) == pytest.approx([0.95, 0.55])
@@ -278,7 +278,7 @@ async def test_without_a_decision_model_the_nodes_model_answers_uncalibrated(tmp
     try:
         assert app.decision_provider is None
     finally:
-        app._editor.dispose()
+        app.editor.dispose()
 
     calls = []
     editor, ops = _editor(duck, _service(calls=calls), per_row=True)

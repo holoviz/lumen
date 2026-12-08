@@ -21,15 +21,14 @@ import panel as pn
 import panel_material_ui as pmui
 
 from panel.viewable import Viewer
-from panel_flowdash.admin.kit import (
-    caption, cell, chip, esc,
-)
+from panel_flowdash.admin import caption, cell, chip
 from panel_flowdash.project import Problem, ProjectError
 
 from .access import effective_metric_access
 from .access_editor import (
     ACCESS_CSS, build_access_editor, effective_access_html, load_access_editor,
 )
+from .markup import esc
 from .metrics import DBT_ORIGIN
 from .metrics_edit import (
     NOT_ADMIN_ACCESS, PREVIEW_ROWS, PREVIEW_TIMEOUT, UNSET, set_metric_access,

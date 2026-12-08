@@ -26,7 +26,7 @@ BY_REGION = "SELECT region, SUM(amount) AS total FROM paid GROUP BY region ORDER
 
 
 def output(ops, name, port):
-    return getattr(ops.editor.graph.get_state(ops._instance(name)), port)
+    return getattr(ops.editor.graph.get_state(ops.instance_id(name)), port)
 
 
 def rows(ops, name):

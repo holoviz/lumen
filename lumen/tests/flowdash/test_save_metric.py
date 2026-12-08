@@ -10,7 +10,6 @@ import yaml
 from panel_flowdash import FlowDash
 from panel_flowdash.agent import DashboardOps, dashboard_to_yaml
 from panel_flowdash.node_actions import NodeActionContext
-from panel_flowdash.ui import tile_layout
 
 from lumen.flowdash import (
     AGGREGATE_ID, COMPONENTS, DATA_ID, FILTER_ID, METRIC_ID, METRICS_KEY,
@@ -80,11 +79,11 @@ def ctx_of(ops, name=None):
         name = "any_source"
         if name not in [n["name"] for n in ops.nodes()]:
             ops.add_node("Lumen/source", {"ref": ops.ref}, name=name)
-    return NodeActionContext(ops.editor, ops._instance(name))
+    return NodeActionContext(ops.editor, ops.instance_id(name))
 
 
 def output(ops, name, port):
-    return getattr(ops.editor.graph.get_state(ops._instance(name)), port)
+    return getattr(ops.editor.graph.get_state(ops.instance_id(name)), port)
 
 
 def ad_hoc_kpi(ops):
@@ -98,7 +97,7 @@ def ad_hoc_kpi(ops):
     ops.connect("total_capacity_value.data", "total_capacity.value",
                 [{"op": "column", "column": "p_cap"}, {"op": "aggregate", "how": "last"}])
     ops.place_tile("total_capacity", area="top")
-    return ops._instance("total_capacity")
+    return ops.instance_id("total_capacity")
 
 
 # Labels
@@ -120,11 +119,11 @@ def test_views_read_ad_hoc_or_metric_labels_from_the_nodes_they_read(ops):
     provenance, by = ops.editor.node_provenance(kpi)
     assert provenance.label == "Ad hoc" and provenance.kind == "ad hoc"
     assert provenance.detail.startswith("Sum of p_cap over all rows")
-    assert by == ops._instance("total_capacity_agg")
+    assert by == ops.instance_id("total_capacity_agg")
     ops.add_node(SQL_ID, {"sql": "SELECT SUM(t_cap) AS turbines_mw FROM turbines"}, name="sql_total")
     ops.add_node("Lumen/source", {"ref": ops.ref}, name="src")
     ops.connect("src.source", "sql_total.source")
-    provenance, _ = ops.editor.node_provenance(ops._instance("sql_total"))
+    provenance, _ = ops.editor.node_provenance(ops.instance_id("sql_total"))
     assert provenance.detail.startswith("Sum of t_cap over all rows of turbines")
 
 
@@ -157,7 +156,7 @@ def test_a_kpi_over_an_aggregate_derives_a_structured_metric(ops):
     assert draft.structured and draft.notes == []
     assert draft.definition == {"source": ops.ref, "table": "turbines", "measures": {"p_cap": 'SUM("p_cap")'}}
     assert draft.measure == "p_cap"
-    assert draft.node == ops._instance("total_capacity_agg")
+    assert draft.node == ops.instance_id("total_capacity_agg")
     assert draft.current == INFLATED
 
 
@@ -165,7 +164,7 @@ def test_a_sql_node_with_a_filter_derives_a_sql_metric_and_says_what_to_adjust(o
     ops.add_node("Lumen/source", {"ref": ops.ref}, name="src")
     ops.add_node(SQL_ID, {"sql": "SELECT SUM(t_cap) AS mw FROM turbines WHERE t_state = 'TX'"}, name="texas")
     ops.connect("src.source", "texas.source")
-    draft = derive_draft(ctx_of(ops, ops._instance("texas")))
+    draft = derive_draft(ctx_of(ops, ops.instance_id("texas")))
     assert not draft.structured
     assert draft.definition == {"source": ops.ref, "sql": "SELECT SUM(t_cap) AS mw FROM turbines WHERE t_state = 'TX'"}
     assert "filters rows with WHERE" in draft.notes[0]
@@ -175,7 +174,7 @@ def test_a_sql_node_with_a_filter_derives_a_sql_metric_and_says_what_to_adjust(o
 def test_nothing_is_derived_from_a_node_without_a_query(ops):
     ops.add_node(TABLE_ID, {"ref": ops.ref, "table": "turbines"}, name="turbines")
     with pytest.raises(ValueError, match="do not come from a Lumen SQL or aggregate node"):
-        derive_draft(ctx_of(ops, ops._instance("turbines")))
+        derive_draft(ctx_of(ops, ops.instance_id("turbines")))
 
 
 # Previewing
@@ -254,8 +253,8 @@ def test_only_admins_are_offered_the_action_and_only_on_nodes_with_a_query(ops, 
     editor = ops.editor
     kpi = ad_hoc_kpi(ops)
     assert ACTION_KEY in [a.key for a in editor.node_actions(kpi)]
-    assert ACTION_KEY in [a.key for a in editor.node_actions(ops._instance("total_capacity_agg"))]
-    assert ACTION_KEY not in [a.key for a in editor.node_actions(ops._instance("turbines"))]
+    assert ACTION_KEY in [a.key for a in editor.node_actions(ops.instance_id("total_capacity_agg"))]
+    assert ACTION_KEY not in [a.key for a in editor.node_actions(ops.instance_id("turbines"))]
     admin["value"] = False
     assert ACTION_KEY not in [a.key for a in editor.node_actions(kpi)]
     with pytest.raises(PermissionError):
@@ -284,7 +283,7 @@ def test_pointing_a_kpi_at_the_metric_keeps_its_slot_and_undo_restores_it(ops):
     names = {n["name"] for n in ops.nodes()}
     assert {"total_capacity_agg", "total_capacity_value"}.isdisjoint(names)
     assert {"turbines", "total_capacity", "capacity_metric"} <= names
-    assert [i["instance_id"] for i in tile_layout.area_items(editor, tile_layout.TOP)] == [kpi]
+    assert [ops.instance_id(n) for n in ops.area_nodes("top")] == [kpi]
     provenance, _ = editor.node_provenance(kpi)
     assert provenance.label == "Metric: capacity"
 
@@ -306,19 +305,17 @@ def test_pointing_a_sql_node_at_the_metric_gives_the_metric_node_its_tile(ops):
         "x": {"field": "t_state", "type": "nominal"}, "y": {"field": "mw", "type": "quantitative"}}}}, name="chart")
     ops.connect("by_state.pipeline", "chart.pipeline")
     ops.place_tile("by_state", visible=True, index=0, width=50)
-    draft = derive_draft(ctx_of(ops, ops._instance("by_state")))
+    draft = derive_draft(ctx_of(ops, ops.instance_id("by_state")))
     assert draft.structured and draft.dimensions == ["t_state"]
     save_metric(editor, "state_mw", draft.definition)
     assert editor.save()
-    slot_before = [i["instance_id"] for i in tile_layout.area_items(editor, tile_layout.GRID)].index(
-        ops._instance("by_state"))
+    slot_before = ops.area_nodes("grid").index("by_state")
     name = point_at_metric(ctx_of(ops, draft.target), draft, "state_mw", draft.measure)
-    grid = [i["instance_id"] for i in tile_layout.area_items(editor, tile_layout.GRID)]
-    assert grid.index(ops._instance(name)) == slot_before
-    assert tile_layout.tile_entry(editor, ops._instance(name)).get("width") == 50
+    assert ops.area_nodes("grid").index(name) == slot_before
+    assert ops.tile(name).width == 50
     assert "by_state" not in {n["name"] for n in ops.nodes()}
     assert sorted(output(ops, name, "data")["mw"].tolist()) == [1.0, 2.0, 3.0]
-    assert editor.node_provenance(ops._instance("chart"))[0].label == "Metric: state_mw"
+    assert editor.node_provenance(ops.instance_id("chart"))[0].label == "Metric: state_mw"
     assert editor.undo()
     assert "by_state" in {n["name"] for n in ops.nodes()} and name not in {n["name"] for n in ops.nodes()}
 
@@ -329,7 +326,7 @@ def test_a_node_reading_the_sql_node_as_a_source_is_not_rewired(ops):
     ops.connect("src.source", "projects.source")
     ops.add_node(SQL_ID, {"sql": "SELECT SUM(p_cap) AS capacity FROM projects"}, name="later")
     ops.connect("projects.result", "later.source")
-    draft = derive_draft(ctx_of(ops, ops._instance("projects")))
+    draft = derive_draft(ctx_of(ops, ops.instance_id("projects")))
     save_metric(ctx_of(ops), "projects_cap", draft.definition)
     with pytest.raises(ValueError, match="reads the SQL node as a source"):
         point_at_metric(ctx_of(ops, draft.target), draft, "projects_cap")
@@ -425,21 +422,21 @@ def test_rows_from_ad_hoc_queries_are_labelled_ad_hoc(ops):
     ops.add_node("Lumen/view", {"spec": {"mark": "bar", "encoding": {
         "x": {"field": "t_state", "type": "nominal"}, "y": {"field": "mw", "type": "quantitative"}}}}, name="chart")
     ops.connect("by_state.pipeline", "chart.pipeline")
-    provenance, by = ops.editor.node_provenance(ops._instance("chart"))
-    assert by == ops._instance("by_state") and provenance.kind == "ad hoc"
+    provenance, by = ops.editor.node_provenance(ops.instance_id("chart"))
+    assert by == ops.instance_id("by_state") and provenance.kind == "ad hoc"
     assert f"{provenance.label}: {provenance.detail}" == (
         "Ad hoc: Sum of t_cap by t_state of turbines, computed by its own SQL query; no metric was used.")
     ops.add_node(AGGREGATE_ID, {"columns": ["mw"], "method": "sum", "by": ["t_state"]}, name="regrouped")
     ops.connect("by_state.pipeline", "regrouped.pipeline")
-    assert ops.editor.node_provenance(ops._instance("regrouped"))[0].detail == (
+    assert ops.editor.node_provenance(ops.instance_id("regrouped"))[0].detail == (
         "Sum of mw by t_state of by_state (Sum of t_cap by t_state of turbines, computed by its own SQL query); "
         "no metric was used.")
     ops.add_node(TABLE_ID, {"ref": ops.ref, "table": "turbines"}, name="rows")
     ops.add_node(AGGREGATE_ID, {"columns": ["p_cap"], "method": "sum", "by": ["t_state"]}, name="per_state")
     ops.connect("rows.pipeline", "per_state.pipeline")
-    provenance, _ = ops.editor.node_provenance(ops._instance("per_state"))
+    provenance, _ = ops.editor.node_provenance(ops.instance_id("per_state"))
     assert (provenance.label, provenance.detail) == ("Ad hoc", "Sum of p_cap by t_state of rows; no metric was used.")
-    assert ops.editor.node_provenance(ops._instance("rows")) is None
+    assert ops.editor.node_provenance(ops.instance_id("rows")) is None
 
 
 def test_rows_a_query_only_picks_are_not_labelled(ops):
@@ -448,16 +445,16 @@ def test_rows_a_query_only_picks_are_not_labelled(ops):
     ops.connect("src.source", "picked.source")
     ops.add_node("Lumen/table_view", {}, name="table")
     ops.connect("picked.pipeline", "table.pipeline")
-    assert ops.editor.node_provenance(ops._instance("table")) is None
+    assert ops.editor.node_provenance(ops.instance_id("table")) is None
     ops.add_node("Widgets/KPI", {"label": "Total"}, name="total")
     ops.connect("picked.data", "total.value", [{"op": "column", "column": "t_cap"}, {"op": "aggregate", "how": "sum"}])
-    assert ops.editor.node_provenance(ops._instance("total"))[0].detail.startswith(
+    assert ops.editor.node_provenance(ops.instance_id("total"))[0].detail.startswith(
         "Sum of t_cap, taken on the dashboard over the rows of: Rows of turbines picked by its own SQL query")
     ops.add_node(SQL_ID, {"sql": "SELECT t_cap FROM turbines WHERE p_name = 'Story'"}, name="one")
     ops.connect("src.source", "one.source")
     ops.add_node("Widgets/KPI", {"label": "Story"}, name="story")
     ops.connect("one.value", "story.value")
-    assert ops.editor.node_provenance(ops._instance("story"))[0].label == "Ad hoc"
+    assert ops.editor.node_provenance(ops.instance_id("story"))[0].label == "Ad hoc"
 
 
 @pytest.mark.parametrize("port", ["value", "data"])
@@ -473,10 +470,10 @@ def test_a_query_controlling_a_filter_does_not_label_what_it_passes_on(ops, port
     ops.add_node("Lumen/view", {"spec": {"mark": "bar", "encoding": {
         "x": {"field": "t_state", "type": "nominal"}, "y": {"field": "mw", "type": "quantitative"}}}}, name="chart")
     ops.connect("pick.filtered", "chart.pipeline")
-    assert ops.editor.node_provenance(ops._instance("chart"))[0].label == "Metric: state_mw"
+    assert ops.editor.node_provenance(ops.instance_id("chart"))[0].label == "Metric: state_mw"
     ops.add_node(AGGREGATE_ID, {"columns": ["mw"], "method": "mean"}, name="mean_mw")
     ops.connect("pick.filtered", "mean_mw.pipeline")
-    provenance, _ = ops.editor.node_provenance(ops._instance("mean_mw"))
+    provenance, _ = ops.editor.node_provenance(ops.instance_id("mean_mw"))
     assert (provenance.kind, provenance.label) == ("derived", "Derived: average of state_mw")
 
 
@@ -489,7 +486,7 @@ def test_a_query_that_ran_offers_its_label_anew(ops, monkeypatch):
     ops.connect("src.source", "by_state.source")
     refreshed.clear()
     ops.set_config("by_state", {"sql": "SELECT t_state, SUM(p_cap) AS mw FROM turbines GROUP BY t_state"})
-    assert [ops._instance("by_state")] in refreshed
+    assert [ops.instance_id("by_state")] in refreshed
 
 
 def test_an_edge_aggregating_ad_hoc_rows_says_so(ops):
@@ -498,7 +495,7 @@ def test_an_edge_aggregating_ad_hoc_rows_says_so(ops):
     ops.connect("src.source", "by_state.source")
     ops.add_node("Widgets/KPI", {"label": "Mean MW"}, name="mean_mw")
     ops.connect("by_state.data", "mean_mw.value", [{"op": "column", "column": "mw"}, {"op": "aggregate", "how": "mean"}])
-    provenance, _ = ops.editor.node_provenance(ops._instance("mean_mw"))
+    provenance, _ = ops.editor.node_provenance(ops.instance_id("mean_mw"))
     assert provenance.label == "Ad hoc"
     assert provenance.detail == ("Average of mw, taken on the dashboard over the rows of: Sum of t_cap by t_state of "
                                  "turbines, computed by its own SQL query; no metric was used.")
@@ -546,17 +543,17 @@ def test_an_aggregate_over_a_metric_is_labelled_derived_from_it(ops):
     ops.connect("total_mw.result", "total_mw_value.pipeline")
     ops.add_node("Widgets/KPI", {"label": "Total MW"}, name="total")
     ops.connect("total_mw_value.data", "total.value", [{"op": "column", "column": "mw"}, {"op": "aggregate", "how": "last"}])
-    provenance, by = ops.editor.node_provenance(ops._instance("total"))
-    assert by == ops._instance("total_mw")
+    provenance, by = ops.editor.node_provenance(ops.instance_id("total"))
+    assert by == ops.instance_id("total_mw")
     assert provenance.label == "Derived: sum of state_mw" and provenance.kind == "derived"
     assert provenance.detail.startswith("Sum of mw over metric state_mw")
     assert "no metric was used" not in provenance.detail
     ops.add_node(AGGREGATE_ID, {"columns": ["mw"], "method": "max"}, name="peak")
     ops.connect("total_mw.result", "peak.pipeline")
-    assert ops.editor.node_provenance(ops._instance("peak"))[0].label == "Derived: highest of state_mw"
+    assert ops.editor.node_provenance(ops.instance_id("peak"))[0].label == "Derived: highest of state_mw"
     ops.add_node(AGGREGATE_ID, {"columns": ["mw"], "method": "sum", "by": ["t_state"]}, name="regrouped")
     ops.connect(f"{metric}.pipeline", "regrouped.pipeline")
-    assert ops.editor.node_provenance(ops._instance("regrouped"))[0].kind == "derived"
+    assert ops.editor.node_provenance(ops.instance_id("regrouped"))[0].kind == "derived"
 
 
 def test_a_kpi_aggregating_a_grouped_metric_on_its_edge_is_labelled_derived(ops):
@@ -564,13 +561,13 @@ def test_a_kpi_aggregating_a_grouped_metric_on_its_edge_is_labelled_derived(ops)
     ops.add_node("Widgets/KPI", {"label": "Mean MW"}, name="mean_mw")
     ops.connect(f"{metric}.data", "mean_mw.value", [{"op": "column", "column": "mw"}, {"op": "aggregate", "how": "mean"}])
     assert output(ops, "mean_mw", "value") == 2.0
-    provenance, _ = ops.editor.node_provenance(ops._instance("mean_mw"))
+    provenance, _ = ops.editor.node_provenance(ops.instance_id("mean_mw"))
     assert provenance.label == "Derived: average of state_mw" and provenance.kind == "derived"
     assert provenance.detail.startswith("Average of mw over the rows of metric state_mw")
     ops.add_node("Widgets/KPI", {"label": "Last MW"}, name="last_mw")
     ops.connect(f"{metric}.data", "last_mw.value", [{"op": "column", "column": "mw"}, {"op": "aggregate", "how": "last"}])
     assert output(ops, "last_mw", "value") in (1.0, 2.0, 3.0)
-    provenance, _ = ops.editor.node_provenance(ops._instance("last_mw"))
+    provenance, _ = ops.editor.node_provenance(ops.instance_id("last_mw"))
     assert provenance.label == "Derived: last row of state_mw" and provenance.kind == "derived"
     assert "one group's value" in provenance.detail
 
@@ -580,13 +577,13 @@ def test_a_kpi_summing_a_one_row_metric_keeps_the_metric_label(ops):
     ops.add_node(METRIC_ID, {"metric": "total_mw", "measures": ["mw"]}, name="total_mw_metric")
     ops.add_node("Widgets/KPI", {"label": "MW"}, name="mw")
     ops.connect("total_mw_metric.data", "mw.value", [{"op": "column", "column": "mw"}, {"op": "aggregate", "how": "sum"}])
-    assert ops.editor.node_provenance(ops._instance("mw"))[0].label == "Metric: total_mw"
+    assert ops.editor.node_provenance(ops.instance_id("mw"))[0].label == "Metric: total_mw"
     ops.add_node("Widgets/KPI", {"label": "Last"}, name="last")
     ops.connect("total_mw_metric.data", "last.value", [{"op": "column", "column": "mw"}, {"op": "aggregate", "how": "last"}])
-    assert ops.editor.node_provenance(ops._instance("last"))[0].label == "Metric: total_mw"
+    assert ops.editor.node_provenance(ops.instance_id("last"))[0].label == "Metric: total_mw"
     ops.add_node("Widgets/KPI", {"label": "Rows"}, name="rows")
     ops.connect("total_mw_metric.data", "rows.value", [{"op": "column", "column": "mw"}, {"op": "aggregate", "how": "count"}])
-    assert ops.editor.node_provenance(ops._instance("rows"))[0].label == "Derived: count of total_mw"
+    assert ops.editor.node_provenance(ops.instance_id("rows"))[0].label == "Derived: count of total_mw"
 
 
 def test_a_deleted_metric_is_labelled_missing(ops):
@@ -595,9 +592,9 @@ def test_a_deleted_metric_is_labelled_missing(ops):
 
     save_metric(ctx_of(ops), "gone", {"source": ops.ref, "sql": STATE_MW_SQL})
     ops.add_node(METRIC_ID, {"metric": "gone"}, name="gone_metric")
-    assert ops.editor.node_provenance(ops._instance("gone_metric"))[0].label == "Metric: gone"
+    assert ops.editor.node_provenance(ops.instance_id("gone_metric"))[0].label == "Metric: gone"
     assert metrics_admin.delete_metric(project_of(ctx_of(ops)), "gone", app=_Admin(ctx_of(ops))) == []
-    provenance, _ = ops.editor.node_provenance(ops._instance("gone_metric"))
+    provenance, _ = ops.editor.node_provenance(ops.instance_id("gone_metric"))
     assert provenance.label == "Missing metric: gone" and provenance.kind == "missing"
     assert "no longer defines the gone metric" in provenance.detail
 
@@ -606,7 +603,7 @@ def test_a_table_nodes_limit_and_a_sql_nodes_global_filters_are_noted(ops):
     ops.add_node(TABLE_ID, {"ref": ops.ref, "table": "turbines", "limit": 3}, name="some")
     ops.add_node(AGGREGATE_ID, {"columns": ["p_cap"], "method": "sum"}, name="some_sum")
     ops.connect("some.pipeline", "some_sum.pipeline")
-    notes = " ".join(derive_draft(ctx_of(ops, ops._instance("some_sum"))).notes)
+    notes = " ".join(derive_draft(ctx_of(ops, ops.instance_id("some_sum"))).notes)
     assert "The table node's limit of 3 rows is left out" in notes
     ops.add_node("Lumen/source", {"ref": ops.ref}, name="src")
     ops.add_node(SQL_ID, {"sql": STATE_MW_SQL}, name="by_state")
@@ -615,7 +612,7 @@ def test_a_table_nodes_limit_and_a_sql_nodes_global_filters_are_noted(ops):
     output(ops, "by_state", "data")
     ops.add_filter("t_state")
     assert "by_state" in ops.filter_reach("t_state")[0]
-    notes = " ".join(derive_draft(ctx_of(ops, ops._instance("by_state"))).notes)
+    notes = " ".join(derive_draft(ctx_of(ops, ops.instance_id("by_state"))).notes)
     assert "The dashboard's global filter on t_state is left out" in notes
 
 
@@ -676,8 +673,8 @@ def test_deleting_a_metric_relabels_the_open_dashboards_views(ops):
     editor._rebuild_tile_grid()
 
     def chips(name):
-        tile = editor._inspect_tiles[ops._instance(name)]
-        return [o.label for o in tile.filter_notes.objects if "flowdash-provenance-chip" in o.css_classes]
+        tile = editor._inspect_tiles[ops.instance_id(name)]
+        return [note["label"] for note in tile.notes if note["kind"] == "provenance"]
 
     assert chips("chart") == ["Metric: state_mw"]
     assert metrics_admin.delete_metric(project_of(ctx_of(ops)), "state_mw", app=_Admin(ctx_of(ops))) == []

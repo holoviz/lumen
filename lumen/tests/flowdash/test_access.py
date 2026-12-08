@@ -102,9 +102,12 @@ class FakeApp:
     def __init__(self, user: str = "ana", groups: tuple[str, ...] = (), *, admin: bool = False):
         self.identity = Identity(user=user, groups=frozenset(groups))
         self.admin = admin
-        self.is_admin = admin
         self.store = None
         self.editor = None
+
+    @property
+    def is_admin(self) -> bool:
+        return self.admin
 
     def still_admin(self) -> bool:
         return self.admin
@@ -441,14 +444,14 @@ def test_build_routes_attaches_session_access(tmp_path):
     routes = build_routes([str(csv)], db_path=tmp_path / "dash.db")
     app = routes["/"]()
     try:
-        assert app._editor.context[IDENTITY_KEY] == app.identity
-        assert callable(app._editor.context[ADMIN_KEY])
+        assert app.editor.context[IDENTITY_KEY] == app.identity
+        assert callable(app.editor.context[ADMIN_KEY])
     finally:
-        app._editor.dispose()
+        app.editor.dispose()
 
 
 def _instance(ops, name):
-    return ops.editor._component_instances[ops._instance(name)]
+    return ops.editor.node_component(ops.instance_id(name))
 
 
 FINANCE = Identity("bob", groups=frozenset({"finance"}))

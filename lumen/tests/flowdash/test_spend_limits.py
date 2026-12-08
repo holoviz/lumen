@@ -68,7 +68,7 @@ def _app(tmp_path, monkeypatch, limit):
 async def test_an_ask_is_recorded_against_its_model_and_the_person(tmp_path, monkeypatch, scripted):
     app = _app(tmp_path, monkeypatch, "monthly_limit: 1")
 
-    await app._editor.explore_feed.chat.submit("How many rows?")
+    await app.editor.explore_feed.chat.submit("How many rows?")
 
     assert scripted.calls == 1
     ledger = ledger_for(tmp_path)

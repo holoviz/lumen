@@ -35,7 +35,7 @@ def _loaded(source, dashboard):
 
 
 def _view(ops, name):
-    return ops.editor._component_instances[ops._instance(name)]
+    return ops.editor.node_component(ops.instance_id(name))
 
 
 def _as_saved(saved, exported):

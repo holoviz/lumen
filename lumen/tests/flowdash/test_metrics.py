@@ -9,8 +9,9 @@ import pytest
 pytest.importorskip("duckdb")
 
 from panel_flowdash import FlowDash
-from panel_flowdash.agent import DashboardOps, OperationError
-from panel_flowdash.agent.ops import OutputUnavailable
+from panel_flowdash.agent import (
+    DashboardOps, OperationError, OutputUnavailable,
+)
 from panel_flowdash.selection import Predicate
 
 from lumen.flowdash import (
@@ -371,11 +372,11 @@ def test_query_fields_are_checked(duck):
 # The node in a dashboard
 
 def output(ops, name, port):
-    return getattr(ops.editor.graph.get_state(ops._instance(name)), port)
+    return getattr(ops.editor.graph.get_state(ops.instance_id(name)), port)
 
 
 def instance(ops, name):
-    return ops.editor._component_instances[ops._instance(name)]
+    return ops.editor.node_component(ops.instance_id(name))
 
 
 @pytest.fixture
@@ -445,18 +446,18 @@ def test_a_view_of_a_metric_cut_at_its_own_limit_says_so(dashboard):
         name="chart")
     ops.connect("top.pipeline", "chart.pipeline")
     assert len(output(ops, "top", "data")) == 2
-    provenance, _ = ops.editor.node_provenance(ops._instance("chart"))
+    provenance, _ = ops.editor.node_provenance(ops.instance_id("chart"))
     assert (provenance.label, provenance.icon) == ("Metric: top_projects, first 2 rows", "warning")
     # FlowDash takes it for a warning by its level, or by its icon before it had levels.
     assert getattr(provenance, "level", provenance.icon) == "warning"
-    top = ops.editor._component_instances[ops._instance("top")]
+    top = ops.editor.node_component(ops.instance_id("top"))
     assert top.__flowdash_provenance__()["level"] == "warning"
     assert provenance.detail == ("Projects ranked by capacity. Its results stop at the metric's limit of 2 rows, "
                                  "so any rows past those are left out.")
 
     ops.set_inputs("top", {"parameters": {"n": 2}})
     assert len(output(ops, "top", "data")) == 2
-    provenance, _ = ops.editor.node_provenance(ops._instance("chart"))
+    provenance, _ = ops.editor.node_provenance(ops.instance_id("chart"))
     assert (provenance.label, provenance.icon) == ("Metric: top_projects", None)
 
 
@@ -652,14 +653,14 @@ async def test_metric_choices_and_presets(dashboard):
     assert [p["title"] for p in presets] == ["capacity (metric)", "top_projects (metric)"]
     assert presets[0]["config"] == {"metric": "capacity", "measures": ["capacity_mw"]}
     ops.add_node(METRIC_ID, {"metric": "capacity", "measures": ["turbines"], "dimensions": ["online"]}, name="m")
-    choices = await node_choices(ops.editor, ops._instance("m"))
+    choices = await node_choices(ops.editor, ops.instance_id("m"))
     assert choices["metric"].values() == ["capacity", "top_projects"]
     assert choices["dimensions"].values() == ["state", "year", "online"]
     assert choices["grain"].values() == ["", "year", "quarter", "month", "week", "day"]
     assert choices["order_by"].labelled()["turbines (descending)"] == "-turbines"
     ops.add_node(FILTER_ID, {}, name="f")
     ops.connect("m.pipeline", "f.pipeline")
-    field = (await node_choices(ops.editor, ops._instance("f")))["field"].values()
+    field = (await node_choices(ops.editor, ops.instance_id("f")))["field"].values()
     assert field == ["online", "turbines", "p_name", "t_state", "p_year", "t_cap"]
 
 
@@ -962,9 +963,9 @@ def test_parameter_tiles_start_hidden_and_duplicates_warn(dashboard):
         ops.set_inputs(name, {"value": 1 if name == "a" else 3})
         ops.connect(f"{name}.parameters", "top.parameters")
     hidden = {e["instance_id"] for e in ops.editor.layout if e.get("visible") is False}
-    assert {ops._instance("a"), ops._instance("b"), ops._instance("top")} <= hidden
+    assert {ops.instance_id("a"), ops.instance_id("b"), ops.instance_id("top")} <= hidden
     assert len(output(ops, "top", "data")) == 3
     from panel_flowdash.config_check import check_node_sync
 
-    result = check_node_sync(ops.editor, ops._instance("top"))
+    result = check_node_sync(ops.editor, ops.instance_id("top"))
     assert result.warnings == ["More than one Lumen Parameter node sets 'n'; the one wired last wins."]

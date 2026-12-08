@@ -28,7 +28,9 @@ import panel as pn
 import panel_material_ui as pmui
 
 from panel.viewable import Viewer
-from panel_flowdash.admin.kit import cell, esc
+from panel_flowdash.admin import cell
+
+from .markup import esc
 
 logger = logging.getLogger(__name__)
 

@@ -53,7 +53,7 @@ def editor(sources, **context):
 
 
 def instance(ops, name):
-    return ops.editor._component_instances[ops._instance(name)]
+    return ops.editor.node_component(ops.instance_id(name))
 
 
 def test_a_table_node_reads_a_table_of_the_source_its_ref_names(source):
@@ -96,7 +96,7 @@ def test_a_table_node_names_a_source_by_an_alias(source):
 def test_a_table_node_picks_up_a_source_bound_later(source):
     ops = editor({})
     ops.add_node(TABLE_ID, {}, name="sales")
-    ops.editor._apply_config_patch(ops._instance("sales"), {"ref": "late", "table": "sales"})
+    ops.editor._apply_config_patch(ops.instance_id("sales"), {"ref": "late", "table": "sales"})
     assert "The app provides no Lumen sources" in instance(ops, "sales")._error
     bind_source(ops.editor, source, "late")
     assert instance(ops, "sales")._error is None

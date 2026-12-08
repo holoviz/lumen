@@ -114,5 +114,5 @@ def test_too_many_averages_draw_the_first_bars_and_say_how_many_are_left_out(pag
     shown = _hovered(page, canvas, "gene", downwards=True)
     assert set(shown) == {f"G{i:02d}" for i in range(5, 25)}
     assert OTHER not in shown and shown["G24"] == "\u221224.25"
-    node = editor._component_instances[DashboardOps(editor)._instance("chart")]
+    node = editor.node_component(DashboardOps(editor).instance_id("chart"))
     assert node._object.spec["title"] == {"text": "Gene effect", "subtitle": "5 more not shown"}

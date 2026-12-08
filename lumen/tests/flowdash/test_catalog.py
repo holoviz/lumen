@@ -4,7 +4,7 @@ import pytest
 pytest.importorskip("duckdb")
 pytest.importorskip("panel_flowdash.admin.wizard")
 
-from panel_flowdash.admin.form import using_app
+from panel_flowdash.admin import using_app
 
 from lumen.flowdash import (
     CATALOG_KEY, SOURCE_ALIASES_KEY, SOURCES_KEY, Catalog, ProjectCatalog,
@@ -174,7 +174,7 @@ def test_build_routes_gives_the_app_the_catalog_the_admin_view_writes(tmp_path, 
     (tmp_path / PROJECT_FILE).write_text(YAML.replace("shop", "local").replace("raw_events", "readings"))
     app = build_routes(["turbines.csv", "readings.csv"], db_path=tmp_path / "dash.db",
                        project=tmp_path / PROJECT_FILE)["/"]()
-    context = app._editor.context
+    context = app.editor.context
     source = context[SOURCES_KEY]["local"]
     assert assistant_tables(source, context) == ["turbines"]
     assert set_assistant(app.settings_project(), "local", "readings", True, app=Admin()) == []
@@ -222,7 +222,7 @@ def test_the_section_lists_every_table_with_its_rows_and_columns(project):
     assert list(rows) == [("shop", "orders"), ("shop", "customers"), ("shop", "raw_events")]
     assert [r["assistant"] for r in rows.values()] == [True, True, False]
     assert rows[("shop", "orders")]["info"].rows == 3
-    texts = [_row_text(row) for row in view._table.rows]
+    texts = [_row_text(row) for row in view._table.object]
     assert "orders" in texts[0] and "3 columns" in texts[0] and "order_id, status, amount" in texts[0]
     assert "DuckDB" in texts[0]
     assert [c.label for c in view._chip_row] == ["All 3", "Assistant off 1"]
@@ -230,7 +230,7 @@ def test_the_section_lists_every_table_with_its_rows_and_columns(project):
 
 def test_the_switch_turns_a_table_off_for_everyone(project, context, source):
     view = _settings(project)
-    assert view._table.rows[0]["assistant"]["value"]
+    assert view._table.object[0]["assistant"]["value"]
     view._table._handle_msg({"type": "edit", "row": "shop--orders", "key": "assistant", "value": False})
     assert raw_section(project)["shop"]["tables"]["orders"] == {"assistant": False}
     assert hidden_tables(source, _app_context(context, project)) == {"orders", "raw_events"}
@@ -249,7 +249,7 @@ def test_the_switch_refuses_someone_no_longer_admin(project, monkeypatch):
     # Someone who may not change it sees each table's status instead of a switch.
     viewer = _settings(project, editable=False)
     assert [c["kind"] for c in viewer._table.columns if c["key"] == "assistant"] == ["chip"]
-    assert "On" in _row_text(viewer._table.rows[0]) and "Off" in _row_text(viewer._table.rows[2])
+    assert "On" in _row_text(viewer._table.object[0]) and "Off" in _row_text(viewer._table.object[2])
 
 
 def test_search_and_chips_filter_the_tables(project):
@@ -257,13 +257,13 @@ def test_search_and_chips_filter_the_tables(project):
     view.query = "customer_id"
     assert [r["table"] for r in view.visible_rows()] == ["customers"]
     # The browser searches the rows it holds; the query reaches it as the table's search.
-    assert view._table.search == "customer_id" and len(view._table.rows) == 3
-    assert "customer_id" in view._table.rows[1]["_search"]
+    assert view._table.search == "customer_id" and len(view._table.object) == 3
+    assert "customer_id" in view._table.object[1]["_search"]
     view._table.search = ""
     assert view.query == ""
     view.filter = "off"
     assert [r["table"] for r in view.visible_rows()] == ["raw_events"]
-    assert len(view._table.rows) == 1
+    assert len(view._table.object) == 1
 
 
 def test_several_sources_get_a_chip_each(tmp_path, source):
@@ -295,14 +295,14 @@ def test_a_long_list_is_paged_in_the_browser(tmp_path, monkeypatch):
     path = tmp_path / PROJECT_FILE
     path.write_text("")
     view = _settings(load_project(path, {SOURCES_KEY: {"many": source}}))
-    assert len(view._table.rows) == 5 and view._table.page_size == catalog_admin.PAGE_SIZE
+    assert len(view._table.object) == 5 and view._table.page_size == catalog_admin.PAGE_SIZE
 
 
 def test_clicking_a_row_opens_its_drawer_and_its_menu_acts_on_it(project, monkeypatch):
     view = _settings(project)
     view._table._handle_msg({"type": "click", "row": "shop--customers"})
     assert view._drawer.open and view.selected == ("shop", "customers")
-    assert [item["action"] for item in view._table.rows[0]["menu"]] == ["refresh", "enrich", "describe", "access"]
+    assert [item["action"] for item in view._table.object[0]["menu"]] == ["refresh", "enrich", "describe", "access"]
     ran = []
     monkeypatch.setattr(view, "run", lambda action, ref, table: ran.append((action, ref, table)))
     view._table._handle_msg({"type": "action", "row": "shop--orders", "action": "describe"})
@@ -315,9 +315,9 @@ def test_tables_still_being_read_say_so_in_their_cells(project):
     view = _settings(project)
     view._infos[("shop", "orders")] = TableInfo(loading=True)
     view.refresh()
-    row = view._table.rows[0]
+    row = view._table.object[0]
     assert row["rows"] == row["columns"] == {"text": "Reading…", "muted": True}
-    assert view._table.rows[1]["rows"] == 2
+    assert view._table.object[1]["rows"] == 2
 
 
 def test_a_source_that_cannot_list_its_tables_says_so(tmp_path, source):
@@ -329,7 +329,7 @@ def test_a_source_that_cannot_list_its_tables_says_so(tmp_path, source):
     path.write_text("")
     view = _settings(load_project(path, {SOURCES_KEY: {"shop": source, "remote": Broken(uri=":memory:", tables={})}}))
     assert [r["ref"] for r in view.rows()] == ["shop"] * 3
-    assert "connection refused" in _row_text(view._table.rows[-1])
+    assert "connection refused" in _row_text(view._table.object[-1])
 
 
 def test_the_section_escapes_what_the_source_says(tmp_path):
@@ -343,7 +343,7 @@ def test_the_section_escapes_what_the_source_says(tmp_path):
     html = view._columns.object + view._sample.object + view._details.object
     assert "&lt;img src=x onerror=alert(1)&gt;" in html and "<img" not in html
     # The table's cells are text, which the browser never reads as HTML.
-    assert hostile in _row_text(view._table.rows[0])
+    assert hostile in _row_text(view._table.object[0])
     assert all(c.get("kind", "text") != "html" for c in view._table.columns)
 
 
@@ -365,11 +365,11 @@ def test_an_admin_sees_the_own_access_rule_of_a_table(tmp_path, source):
         "        access:\n          allow_users: [ana]\n"
     )
     project = load_project(path, {SOURCES_KEY: {"shop": source}})
-    rows = {row["id"]: row for row in _settings(project)._table.rows}
+    rows = {row["id"]: row for row in _settings(project)._table.object}
     assert rows["shop--orders"]["name"]["badges"] == [{"lock": "Access: Allow user ana", "title": "Allow user ana"}]
     assert "badges" not in rows["shop--customers"]["name"]
     # Someone who may not edit access rules does not see them.
-    viewer = {row["id"]: row for row in _settings(project, editable=False)._table.rows}
+    viewer = {row["id"]: row for row in _settings(project, editable=False)._table.object}
     assert "badges" not in viewer["shop--orders"]["name"]
 
 

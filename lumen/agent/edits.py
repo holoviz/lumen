@@ -812,21 +812,17 @@ class _Slot:
 
 def _area_names(ops, area: str) -> list[str]:
     """The nodes of ``area`` in their order there, hidden tiles included."""
-    from panel_flowdash.ui import tile_layout
-    names = {node_id: name for name, node_id in ((n, ops.instance_id(n)) for n in _graph.nodes(ops))}
-    return [names[i["instance_id"]] for i in tile_layout.area_items(ops.editor, area) if i["instance_id"] in names]
+    names = set(_graph.nodes(ops))
+    return [name for name in ops.area_nodes(area) if name in names]
 
 
 def _slot(ops, name: str) -> _Slot | None:
     """Where node ``name``'s visible tile is, or None if it has none."""
     try:
-        from panel_flowdash.ui import tile_layout
-        instance = ops.instance_id(name)
-        area = tile_layout.area_of(ops.editor, ops.tile_item(instance))
-        entry = tile_layout.tile_entry(ops.editor, instance)
-        if area is None or entry.get("visible") is False:
+        tile = ops.tile(name)
+        if tile is None or not tile.visible:
             return None
-        return _Slot(_graph.component_of(ops, name), area, entry.get("width"), entry.get("height"))
+        return _Slot(_graph.component_of(ops, name), tile.area, tile.width, tile.height)
     except Exception:
         return None
 

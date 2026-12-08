@@ -9,9 +9,8 @@ pytest.importorskip("panel_flowdash.admin.wizard")
 
 from bokeh.document import Document
 from panel.io.state import set_curdoc
-from panel_flowdash import MemoryAssetStore
-from panel_flowdash.admin.page import admin_sections
-from panel_flowdash.asset_store import AssetItem
+from panel_flowdash import AssetItem, MemoryAssetStore
+from panel_flowdash.admin import admin_sections
 from panel_flowdash.auth import Identity
 
 from lumen.flowdash import METRICS_KEY, SOURCES_KEY
@@ -195,7 +194,7 @@ def _switches(view):
     """The assistant switches of the catalog's rows; a session that may not change them sees chips."""
     if [c["kind"] for c in view._table.columns if c["key"] == "assistant"] != ["switch"]:
         return []
-    return [row["assistant"] for row in view._table.rows if "assistant" in row]
+    return [row["assistant"] for row in view._table.object if "assistant" in row]
 
 
 def _cells_text(value):
@@ -282,7 +281,7 @@ def test_a_tables_row_menu_offers_what_the_session_may_do(project):
         return [item["action"] for item in view.catalog.table_actions(view.catalog._row(ref, table))]
 
     def row_menus(view):
-        return [row["menu"] for row in view.catalog._table.rows if row.get("menu")]
+        return [row["menu"] for row in view.catalog._table.object if row.get("menu")]
 
     admin = page(project, admin=True, user="cy")
     assert actions(admin, "shop", "orders") == ["refresh", "enrich", "describe", "access"]
@@ -471,9 +470,9 @@ def test_a_file_outside_the_project_is_shown_by_its_name(project, tmp_path):
 
     set_served_files(project.context[SOURCES_KEY]["shop"], {"orders": "/srv/data/orders.parquet"})
     admin, viewer = page(project, admin=True).catalog, page(project).catalog
-    name = admin._table.rows[0]["name"]
+    name = admin._table.object[0]["name"]
     assert name["secondary"] == "orders.parquet" and name["title"] == "/srv/data/orders.parquet"
-    viewer_text = _cells_text(viewer._table.rows[0])
+    viewer_text = _cells_text(viewer._table.object[0])
     assert "orders.parquet" in viewer_text and "/srv/data" not in viewer_text
 
 
@@ -616,7 +615,7 @@ def jobs(monkeypatch):
 
 
 def _row_text(view, table):
-    return _cells_text(next(row for row in view.catalog._table.rows if row["id"].endswith(f"--{table}")))
+    return _cells_text(next(row for row in view.catalog._table.object if row["id"].endswith(f"--{table}")))
 
 
 def test_the_tables_page_draws_before_a_source_lists_or_counts_its_tables(slow_project, jobs):
@@ -625,7 +624,7 @@ def test_the_tables_page_draws_before_a_source_lists_or_counts_its_tables(slow_p
     # Drawn without a query: the source's card and the table say its tables are being listed.
     assert source.reads == []
     assert "Listing its tables" in _text(view)
-    assert "Listing its tables" in _cells_text(view.catalog._table.rows)
+    assert "Listing its tables" in _cells_text(view.catalog._table.object)
     assert view.n_tables == 0 and jobs
 
     jobs.run()
@@ -677,7 +676,7 @@ def test_a_source_that_cannot_list_its_tables_says_why_without_listing_again(slo
     view = page(project, admin=True)
     jobs.run()
     assert source.reads == ["tables"]
-    assert "Could not list its tables" in _cells_text(view.catalog._table.rows)
+    assert "Could not list its tables" in _cells_text(view.catalog._table.object)
     page(project, admin=True)
     assert not jobs and source.reads == ["tables"]
 
@@ -695,7 +694,7 @@ def test_a_source_the_user_may_not_access_is_not_named_while_it_lists_or_fails(t
     project.context[METRICS_KEY] = ProjectMetrics(project)
 
     def table_text(view):
-        return _cells_text(view.catalog._table.rows)
+        return _cells_text(view.catalog._table.object)
 
     view = page(project, user="bo")
     assert "warehouse" in table_text(view) and "secret" not in table_text(view)

@@ -486,13 +486,13 @@ def test_a_table_with_its_own_rule_says_so_in_the_tables_list(tmp_path):
     admin_session = FakeSession(project, user="ana", groups=("admins",), admin=True)
     catalog = DataPage(admin_session, project, admin=True, navigate=lambda _url: None).catalog
     catalog.refresh()
-    locks = [badge["lock"] for row in catalog._table.rows for badge in row["name"].get("badges", [])]
+    locks = [badge["lock"] for row in catalog._table.object for badge in row["name"].get("badges", [])]
     assert locks == ["Access: Allow group hr (+ inherited)"]
 
     viewer_session = FakeSession(project, user="alice", groups=("hr",), admin=False)
     viewer = DataPage(viewer_session, project, admin=False, navigate=lambda _url: None).catalog
     viewer.refresh()
-    assert not [row for row in viewer._table.rows if row.get("name", {}).get("badges")]
+    assert not [row for row in viewer._table.object if row.get("name", {}).get("badges")]
 
 
 @needs_permission_editor
