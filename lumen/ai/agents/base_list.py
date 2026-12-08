@@ -1,9 +1,11 @@
+from collections.abc import Callable
 from functools import partial
-from typing import Any
+from typing import Any, cast
 
 import pandas as pd
 import panel as pn
 import param
+from panel.viewable import Viewable
 
 from panel_material_ui import Tabs
 
@@ -22,9 +24,10 @@ class BaseListAgent(Agent):
 
     _extensions = ("tabulator",)
 
-    _column_name = None
+    _column_name: str
 
-    _message_format = None
+    _message_format: str
+    _tabs: Tabs
 
     __abstract = True
 
@@ -36,7 +39,7 @@ class BaseListAgent(Agent):
         if event.column != "show":
             return
 
-        tabulator = self._tabs[self._tabs.active]
+        tabulator = cast(pn.widgets.Tabulator, self._tabs[self._tabs.active])
         item = tabulator.value.iloc[event.row, 0]
 
         if self._message_format is None:
@@ -45,7 +48,9 @@ class BaseListAgent(Agent):
         message = self._message_format.format(item=repr(item))
         interface.send(message)
 
-    def _create_row_content(self, context: TContext, source_name: str):
+    def _create_row_content(
+        self, context: TContext, source_name: str
+    ) -> Callable[[dict[str, Any]], Viewable] | None:
         """Create row content function that displays more info collapsed under each row."""
         return
 

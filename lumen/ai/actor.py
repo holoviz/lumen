@@ -2,7 +2,7 @@ import datetime
 import inspect
 
 from abc import abstractmethod
-from collections.abc import Callable
+from collections.abc import AsyncIterator, Callable
 from contextlib import contextmanager
 from contextvars import ContextVar
 from logging import getLogger
@@ -216,7 +216,7 @@ class LLMUser(param.Parameterized):
                     "Valid keys are 'template', 'response_model', 'tools', and 'llm_spec'."
                 )
 
-    def _lookup_prompt_key(self, prompt_name: str, key: str):
+    def _lookup_prompt_key(self, prompt_name: str, key: str) -> Any:
         """Look up a specific key in a prompt template, with inheritance."""
         if prompt_name in self.prompts and key in self.prompts[prompt_name]:
             prompt_spec = self.prompts[prompt_name]
@@ -392,7 +392,7 @@ class LLMUser(param.Parameterized):
         field: str | None = None,
         tools: list | None = None,
         **kwargs
-    ):
+    ) -> AsyncIterator[Any]:
         """
         Render a prompt and stream responses from the LLM.
 
@@ -500,8 +500,8 @@ class Actor(LLMUser):
 
     @abstractmethod
     async def respond(
-        self, messages: list[Message], context: TContext, **kwargs: dict[str, Any]
-    ) -> tuple[list[Any], ContextModel]:
+        self, messages: list[Message], context: TContext, **kwargs: Any
+    ) -> tuple[list[Any], ContextModel | TContext]:
         """
         Responds to the provided messages and context, returning
         a list of visual outputs and a ContextModel containing

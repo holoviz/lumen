@@ -1,11 +1,12 @@
 import traceback
 
-from typing import Any, NotRequired
+from typing import Any, ClassVar, NotRequired
 
 import param
 
 from ...config import dump_yaml, load_yaml
 from ...pipeline import Pipeline
+from ...views import View
 from ..config import PROMPTS_DIR, SOURCE_TABLE_SEPARATOR, MissingContextError
 from ..context import ContextModel, TContext
 from ..llm import Message
@@ -35,6 +36,9 @@ class ViewOutputs(ContextModel):
 
 class BaseViewAgent(BaseLumenAgent):
 
+    view_type: ClassVar[type[View]]
+    _last_output: dict[str, Any] | None
+
     prompts = param.Dict(
         default={
             "main": {"template": PROMPTS_DIR / "BaseViewAgent" / "main.jinja2"},
@@ -51,11 +55,14 @@ class BaseViewAgent(BaseLumenAgent):
     def _build_errors_context(self, pipeline: Pipeline, context: TContext, errors: list[str] | None) -> dict:
         errors_context = {}
         if errors:
-            errors = ("\n".join(f"{i + 1}. {error}" for i, error in enumerate(errors))).strip()
-            try:
-                last_output = load_yaml(self._last_output["yaml_spec"])
-            except Exception:
+            errors_text = "\n".join(f"{i + 1}. {error}" for i, error in enumerate(errors)).strip()
+            if self._last_output is None:
                 last_output = ""
+            else:
+                try:
+                    last_output = load_yaml(self._last_output["yaml_spec"])
+                except Exception:
+                    last_output = ""
 
             catalog = None
             if "metaset" in context:
@@ -71,7 +78,7 @@ class BaseViewAgent(BaseLumenAgent):
                         columns = [col.name for col in catalog_entry.columns]
                         columns_context += f"\nSQL: {catalog_entry.sql_expr}\nColumns: {', '.join(columns)}\n\n"
             errors_context = {
-                "errors": errors,
+                "errors": errors_text,
                 "last_output": last_output,
                 "columns_context": columns_context,
             }
@@ -167,7 +174,7 @@ class BaseViewAgent(BaseLumenAgent):
         messages: list[Message],
         context: TContext,
         step_title: str | None = None,
-    ) -> tuple[list[Any], ViewOutputs]:
+    ) -> tuple[list[Any], ContextModel | TContext]:
         """
         Generates a visualization based on user messages and the current data pipeline.
         """
