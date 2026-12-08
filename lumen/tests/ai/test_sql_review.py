@@ -1,3 +1,8 @@
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
+import numpy as np
+import pandas as pd
 import pytest
 
 try:
@@ -5,7 +10,15 @@ try:
 except ModuleNotFoundError:
     pytest.skip("lumen.ai could not be imported, skipping tests.", allow_module_level=True)
 
-from lumen.ai.sql_review import TableFacts, review_sql
+from lumen.ai.agents.sql import SQLAgent, make_sql_model
+from lumen.ai.editors import SQLEditor
+from lumen.ai.sharing import sharing
+from lumen.ai.sql_review import (
+    CoordinateAxis, TableFacts, geographic_crs, review_sql, table_facts,
+)
+from lumen.pipeline import Pipeline
+from lumen.sources.duckdb import DuckDBSource
+from lumen.sources.xarray_sql import XArraySQLSource
 
 PLACES = {"places": TableFacts(geometry={"geometry": True}), "parks": TableFacts(geometry={"geometry": True})}
 PROJECTED = {"places": TableFacts(geometry={"geometry": False})}
@@ -62,17 +75,12 @@ def test_a_celsius_column_compared_with_kelvin():
 ])
 def test_geographic_crs_reads_the_column_type(column_type, expected):
     pytest.importorskip("pyproj")
-    from lumen.ai.sql_review import geographic_crs
     assert geographic_crs(column_type) is expected
 
 
 def _north_america_grid():
     xr = pytest.importorskip("xarray")
     pytest.importorskip("xarray_sql")
-    import numpy as np
-    import pandas as pd
-
-    from lumen.sources.xarray_sql import XArraySQLSource
 
     # Matches xr.tutorial "air_temperature" conventions: descending regular lat,
     # 0..360 regular lon, and 6-hourly regular datetime64 time.
@@ -96,10 +104,8 @@ def _north_america_grid():
 
 
 def _grid_facts(source=None, tables=("air",)):
-    from lumen.ai.agents.sql import SQLAgent
-
     src = source or _north_america_grid()
-    return SQLAgent._table_facts(src, list(tables))
+    return table_facts(src, list(tables))
 
 
 @pytest.mark.parametrize("sql, expected_parts", [
@@ -163,7 +169,7 @@ def test_grid_coordinate_numeric_outside_min_max(sql, expected_parts):
     ),
     (
         "SELECT * FROM air WHERE \"time\" = '2013-01-01 03:00:00'",
-        ("time", "not on", "step 6 hours", "nearest", "2013-01-01"),
+        ("time", "not on", "step 0 days 06:00:00", "nearest", "2013-01-01"),
     ),
     (
         "SELECT * FROM air WHERE \"time\" BETWEEN '1990-01-01' AND '1990-01-02'",
@@ -175,7 +181,7 @@ def test_grid_coordinate_numeric_outside_min_max(sql, expected_parts):
     ),
     (
         "SELECT * FROM air WHERE \"time\" BETWEEN '2013-01-01 01:00:00' AND '2013-01-01 05:00:00'",
-        ("time BETWEEN", "misses every point", "step 6 hours", "2013-01-01"),
+        ("time BETWEEN", "misses every point", "step 0 days 06:00:00", "2013-01-01"),
     ),
     (
         "SELECT * FROM air WHERE \"time\" BETWEEN '2013-01-02' AND '2013-01-01'",
@@ -189,8 +195,6 @@ def test_grid_coordinate_time_bounds_and_regular_step(sql, expected_parts):
 
 
 def test_grid_coordinate_paris_1990_and_longitude_conventions():
-    from lumen.ai.sql_review import CoordinateAxis
-
     facts = _grid_facts()
     paris_sql = (
         'SELECT "time", "lat", "lon", "air" FROM air '
@@ -262,17 +266,30 @@ def test_grid_coordinate_off_regular_grid_suggests_nearest(sql, expected_count, 
         assert part in joined
 
 
+@pytest.mark.parametrize("sql, expected", [
+    ("SELECT * FROM air WHERE \"time\" >= '2013-01-01T01:00:00' AND \"time\" < '2013-01-01T05:00:00'",
+     "time >= '2013-01-01T01:00:00' AND time < '2013-01-01T05:00:00' misses every point"),
+    ("SELECT * FROM air WHERE lat > 41 AND lat < 42 AND lat > 40", "lat > 41 AND lat < 42 misses every point"),
+    ("SELECT * FROM air WHERE 41 < lat AND lat <= 42", "lat > 41 AND lat <= 42 misses every point"),
+])
+def test_grid_coordinate_range_of_two_filters_between_grid_points(sql, expected):
+    (finding,) = review_sql(sql, _grid_facts(), dialect=None)
+    assert expected in finding
+
+
+def test_grid_coordinate_range_of_two_filters_on_a_grid_point_is_left_alone():
+    # 40 is a grid point; a strict bound on it is not flagged, since the check reads both ends as inclusive
+    assert review_sql("SELECT * FROM air WHERE lat >= 40 AND lat <= 41", _grid_facts(), dialect=None) == []
+    assert review_sql("SELECT * FROM air WHERE lat > 40 AND lat < 42", _grid_facts(), dialect=None) == []
+
+
 def test_grid_coordinate_float32_axis_accepts_on_grid_and_flags_off_grid():
     xr = pytest.importorskip("xarray")
     pytest.importorskip("xarray_sql")
-    import numpy as np
-
-    from lumen.ai.agents.sql import SQLAgent
-    from lumen.sources.xarray_sql import XArraySQLSource
 
     lats = np.linspace(40.0, 40.4, 5, dtype=np.float32)  # step 0.1 in float32
     ds = xr.Dataset({"temp": (["lat"], np.zeros(5))}, coords={"lat": lats})
-    facts = SQLAgent._table_facts(XArraySQLSource(_dataset=ds), ["temp"])
+    facts = table_facts(XArraySQLSource(_dataset=ds), ["temp"])
 
     assert review_sql("SELECT * FROM temp WHERE lat = 40.1", facts, dialect=None) == []
     (finding,) = review_sql("SELECT * FROM temp WHERE lat = 40.15", facts, dialect=None)
@@ -355,11 +372,6 @@ def test_grid_coordinate_joined_non_grid_table_column_is_not_flagged():
 def test_grid_coordinate_irregular_and_cftime_axes_are_conservative():
     xr = pytest.importorskip("xarray")
     pytest.importorskip("xarray_sql")
-    import numpy as np
-    import pandas as pd
-
-    from lumen.ai.agents.sql import SQLAgent
-    from lumen.sources.xarray_sql import XArraySQLSource
 
     lats = np.array([0.0, 1.0, 5.0, 12.0])
     times = pd.to_datetime(["2026-01-01", "2026-02-01", "2026-03-01", "2026-04-01"]).values
@@ -367,7 +379,7 @@ def test_grid_coordinate_irregular_and_cftime_axes_are_conservative():
         {"precip": (["time", "lat"], np.ones((4, 4)))},
         coords={"time": times, "lat": lats},
     )
-    facts = SQLAgent._table_facts(XArraySQLSource(_dataset=ds), ["precip"])
+    facts = table_facts(XArraySQLSource(_dataset=ds), ["precip"])
 
     # Out-of-range values on irregular axes are still caught
     (lat_out,) = review_sql("SELECT * FROM precip WHERE lat = 20.0", facts, dialect=None)
@@ -383,23 +395,19 @@ def test_grid_coordinate_irregular_and_cftime_axes_are_conservative():
     cftime = pytest.importorskip("cftime")
     cf_times = np.array([cftime.DatetimeNoLeap(2026, 1, d) for d in (1, 2, 3, 4)], dtype=object)
     cf_ds = xr.Dataset({"t": (["time"], np.ones(4))}, coords={"time": cf_times})
-    cf_facts = SQLAgent._table_facts(XArraySQLSource(_dataset=cf_ds), ["t"])
+    cf_facts = table_facts(XArraySQLSource(_dataset=cf_ds), ["t"])
     assert review_sql("SELECT * FROM t WHERE \"time\" = '2026-01-02'", cf_facts, dialect=None) == []
 
 
 def test_grid_coordinate_singleton_and_two_point_axes():
     xr = pytest.importorskip("xarray")
     pytest.importorskip("xarray_sql")
-    import numpy as np
-
-    from lumen.ai.agents.sql import SQLAgent
-    from lumen.sources.xarray_sql import XArraySQLSource
 
     ds = xr.Dataset(
         {"u": (["level", "lat"], np.ones((1, 2)))},
         coords={"level": [500.0], "lat": [12.34, 48.91]},
     )
-    facts = SQLAgent._table_facts(XArraySQLSource(_dataset=ds), ["u"])
+    facts = table_facts(XArraySQLSource(_dataset=ds), ["u"])
 
     assert review_sql("SELECT * FROM u WHERE level = 500", facts, dialect=None) == []
     (lvl_finding,) = review_sql("SELECT * FROM u WHERE level = 850", facts, dialect=None)
@@ -412,22 +420,14 @@ def test_grid_coordinate_singleton_and_two_point_axes():
 
 
 def test_grid_coordinate_incomplete_metadata_and_non_gridded_sources():
-    import pandas as pd
-
-    from lumen.ai.agents.sql import SQLAgent
-    from lumen.sources.duckdb import DuckDBSource
-
     # Non-gridded tabular source has no coordinate grid constraints
     tabular = DuckDBSource.from_df({"stations": pd.DataFrame({"lat": [40.0, 50.0], "lon": [2.0, 10.0]})})
-    tab_facts = SQLAgent._table_facts(tabular, ["stations"])
+    tab_facts = table_facts(tabular, ["stations"])
     assert review_sql("SELECT * FROM stations WHERE lat = 48.86 AND lon = 2.35", tab_facts) == []
 
     # Empty or malformed/incomplete coordinate metadata is handled conservatively without crashing
     xr = pytest.importorskip("xarray")
     pytest.importorskip("xarray_sql")
-    import numpy as np
-
-    from lumen.sources.xarray_sql import XArraySQLSource
 
     # Dataset with NaN coordinate on 'bad', unindexed dim 'idx', and valid regular 'lon'
     ds = xr.Dataset(
@@ -438,16 +438,15 @@ def test_grid_coordinate_incomplete_metadata_and_non_gridded_sources():
         },
     )
     src = XArraySQLSource(_dataset=ds)
-    facts = SQLAgent._table_facts(src, ["v"])
+    facts = table_facts(src, ["v"])
     (finding,) = review_sql("SELECT * FROM v WHERE idx = 99 AND bad = 1.5 AND lon = 25", facts, dialect=None)
     assert "lon = 25" in finding and "bad" not in finding and "idx" not in finding
 
     # Derived query table on XArraySQLSource returns empty facts conservatively
     derived = src.create_sql_expr_source({"sub": "SELECT lon, v FROM v"})
-    assert SQLAgent._table_facts(derived, ["sub"])["sub"] == TableFacts()
+    assert table_facts(derived, ["sub"])["sub"] == TableFacts()
 
     # Sub-second / singular-day datetime formatting and scientific-notation numeric bounds
-    from lumen.ai.sql_review import CoordinateAxis
 
     day_low = int(np.datetime64("2020-01-01", "us").astype("int64"))
     day_high = int(np.datetime64("2020-01-10", "us").astype("int64"))
@@ -469,16 +468,13 @@ def test_grid_coordinate_incomplete_metadata_and_non_gridded_sources():
     assert "step 1 day" in day_off
 
     (subsec_off,) = review_sql("SELECT * FROM obs WHERE subsec = '2020-01-01T00:00:00.250000'", direct_facts)
-    assert "500000 microseconds" in subsec_off and "2020-01-01T00:00:01.5" in subsec_off
+    assert "step 0 days 00:00:00.500000" in subsec_off and "2020-01-01T00:00:01.5" in subsec_off
 
     (sci_out,) = review_sql("SELECT * FROM obs WHERE wl = 1e-7", direct_facts)
     assert "1e-07" in sci_out and "1e-08 to 5e-08" in sci_out
 
 
 async def test_empty_grid_answer_context_distinguishes_coverage_miss_from_in_range_gap():
-    from lumen.ai.editors import SQLEditor
-    from lumen.pipeline import Pipeline
-
     source = _north_america_grid()
     paris_sql = (
         'SELECT "time", "lat", "lon", "air" FROM air '
@@ -507,11 +503,6 @@ async def test_empty_grid_answer_context_distinguishes_coverage_miss_from_in_ran
 
 
 async def test_sql_agent_validate_sql_reviews_off_grid_and_preserves_unchanged_out_of_coverage():
-    from types import SimpleNamespace
-    from unittest.mock import AsyncMock
-
-    from lumen.ai.agents.sql import SQLAgent
-
     source = _north_america_grid()
     step = SimpleNamespace(stream=lambda msg: None)
 
@@ -549,11 +540,6 @@ async def test_sql_agent_validate_sql_reviews_off_grid_and_preserves_unchanged_o
 
 
 async def test_sql_agent_submit_sql_tool_and_sharing_privacy_gates():
-    from lumen.ai.agents.sql import SQLAgent, make_sql_model
-    from lumen.ai.editors import SQLEditor
-    from lumen.ai.sharing import sharing
-    from lumen.pipeline import Pipeline
-
     source = _north_america_grid()
     agent = SQLAgent()
     sources = {(source.name, "air"): source}
@@ -581,7 +567,7 @@ async def test_sql_agent_submit_sql_tool_and_sharing_privacy_gates():
     try:
         for mode in ("schema", "none"):
             sharing.share = mode
-            gated_facts = SQLAgent._table_facts(source, ["air"])
+            gated_facts = table_facts(source, ["air"])
             assert gated_facts["air"].coordinates == {}
             paris_src = source.create_sql_expr_source({"paris": paris_sql})
             ctx = await SQLEditor(
