@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any, TypedDict
+from typing import TYPE_CHECKING, Any, TypedDict, cast
 
 import param
 
@@ -17,6 +17,7 @@ from .utils import describe_data
 
 if TYPE_CHECKING:
     from .context import TContext
+    from narwhals.stable.v2.typing import Frame, IntoFrame
 
 
 class SQLQueryInputs(TypedDict):
@@ -27,7 +28,7 @@ class SQLQueryInputs(TypedDict):
 class SQLQueryOutputs(TypedDict):
     source: BaseSQLSource
     pipeline: Pipeline
-    data: dict
+    data: str
     metaset: Metaset
     table: str
 
@@ -107,19 +108,21 @@ class SQLQuery(Action):
 
         # Pass table_params if provided
         params = {self.table: self.table_params} if self.table_params else None
-        source = source.create_sql_expr_source({self.table: self.sql_expr}, params=params)
+        source = source.create_sql_expr_source(
+            {self.table: self.sql_expr}, params=cast(dict[str, list | dict] | None, params)
+        )
         pipeline = Pipeline(source=source, table=self.table)
-        out_context = {
+        out_context: SQLQueryOutputs = {
             "source": source,
             "pipeline": pipeline,
-            "data": await describe_data(pipeline.data),
+            "data": await describe_data(cast(IntoFrame | Frame, pipeline.data)),
             "metaset": await get_metaset([source], [self.table]),
             "table": self.table,
         }
-        outputs = [SQLEditor(component=pipeline, spec=self.sql_expr)]
+        outputs: list[Any] = [SQLEditor(component=pipeline, spec=self.sql_expr)]
         if self.generate_caption:
             caption_out, _ = await ChatAgent(llm=self.llm).respond(
-                [{"role": "user", "content": self.user_content}], out_context
+                [{"role": "user", "content": self.user_content}], cast(TContext, out_context)
             )
             caption = caption_out[0]
             outputs.append(Typography(caption.object))

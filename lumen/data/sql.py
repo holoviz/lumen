@@ -9,6 +9,8 @@ import typing as t
 import narwhals.stable.v2 as nw
 import pandas as pd
 import sqlglot
+from sqlglot import exp
+from sqlglot.errors import ParseError, TokenError
 
 from sqlglot.dialects.tsql import TSQL
 
@@ -36,32 +38,32 @@ EXPLORATION_MAX_ROWS = 1000
 DISTINCT_VALUES_LIMIT = 50
 
 
-def validate_read_only_sql(sql_query: str, dialect: str) -> None:
+def validate_read_only_sql(sql_query: str, dialect: str | None) -> None:
     # A comment after the final ";" parses as an empty Semicolon statement.
     statements = [
         statement for statement in sqlglot.parse(sql_query, read=None if dialect == "any" else dialect)
-        if statement is not None and not isinstance(statement, sqlglot.exp.Semicolon)
+        if statement is not None and not isinstance(statement, exp.Semicolon)
     ]
     # DuckDB's top-level PIVOT/UNPIVOT parses as a Pivot rather than a Query.
-    if len(statements) != 1 or not isinstance(statements[0], (sqlglot.exp.Query, sqlglot.exp.Pivot)) or any(
+    if len(statements) != 1 or not isinstance(statements[0], (exp.Query, exp.Pivot)) or any(
         statements[0].find(kind) for kind in (
-            sqlglot.exp.Insert, sqlglot.exp.Update, sqlglot.exp.Delete,
-            sqlglot.exp.Create, sqlglot.exp.Drop, sqlglot.exp.Command, sqlglot.exp.Into,
+            exp.Insert, exp.Update, exp.Delete,
+            exp.Create, exp.Drop, exp.Command, exp.Into,
         )
     ):
         raise ValueError("Only one read-only SELECT query is allowed.")
 
 
-def _with_of(query: sqlglot.exp.Expression) -> sqlglot.exp.With | None:
-    return next((arg for arg in query.iter_expressions() if isinstance(arg, sqlglot.exp.With)), None)
+def _with_of(query: exp.Expr) -> exp.With | None:
+    return next((arg for arg in query.iter_expressions() if isinstance(arg, exp.With)), None)
 
 
-def _binding(table: sqlglot.exp.Table) -> sqlglot.exp.CTE | None:
+def _binding(table: exp.Table) -> exp.CTE | None:
     """The CTE that ``table`` reads, following SQL's scoping: a CTE sees the ones before it, a recursive one itself too."""
     name = table.name.lower()
     child, node = table, table.parent
     while node is not None:
-        if isinstance(node, sqlglot.exp.With):
+        if isinstance(node, exp.With):
             index = node.expressions.index(child)
             visible = node.expressions[:index + 1] if node.args.get("recursive") else node.expressions[:index]
             if cte := next((c for c in visible if c.alias_or_name.lower() == name), None):
@@ -76,24 +78,24 @@ def _binding(table: sqlglot.exp.Table) -> sqlglot.exp.CTE | None:
     return None
 
 
-def _table_refs(tree: sqlglot.exp.Expression) -> list[tuple[sqlglot.exp.Table, sqlglot.exp.CTE | None]]:
+def _table_refs(tree: exp.Expr) -> list[tuple[exp.Table, exp.CTE | None]]:
     """Each unqualified table name ``tree`` reads, with the CTE it is bound to, if any."""
     return [
-        (table, _binding(table)) for table in tree.find_all(sqlglot.exp.Table)
-        if isinstance(table.this, sqlglot.exp.Identifier) and not table.args.get("db") and not table.args.get("catalog")
+        (table, _binding(table)) for table in tree.find_all(exp.Table)
+        if isinstance(table.this, exp.Identifier) and not table.args.get("db") and not table.args.get("catalog")
     ]
 
 
-def _rename_ref(table: sqlglot.exp.Table, name: sqlglot.exp.Identifier) -> None:
+def _rename_ref(table: exp.Table, name: exp.Identifier) -> None:
     if table.name == name.name and bool(table.this.quoted) == bool(name.quoted):
         return
     if not table.alias:
         # Columns qualified with the old name keep resolving.
-        table.set("alias", sqlglot.exp.TableAlias(this=table.this.copy()))
+        table.set("alias", exp.TableAlias(this=table.this.copy()))
     table.set("this", name.copy())
 
 
-def _legal_order(query: sqlglot.exp.Expression, dialect: str | None) -> None:
+def _legal_order(query: exp.Expr, dialect: str | None) -> None:
     """
     Make the ORDER BY of a query that will be a CTE legal on SQL Server,
     which refuses one there unless TOP, OFFSET or FETCH depends on it, by
@@ -110,7 +112,7 @@ def _legal_order(query: sqlglot.exp.Expression, dialect: str | None) -> None:
     if not sql_server:
         return
     if not any(query.args.get(key) for key in ("limit", "offset", "fetch")):
-        query.set("offset", sqlglot.exp.Offset(expression=sqlglot.exp.Literal.number(0)))
+        query.set("offset", exp.Offset(expression=exp.Literal.number(0)))
 
 
 def _unique(name: str, taken: set[str]) -> str:
@@ -145,11 +147,11 @@ def inline_tables(sql: str, tables: t.Mapping[str, str], dialect: str | None = N
     read = None if dialect in (None, "any") else dialect
     definitions = {name.lower(): (name, text) for name, text in tables.items()}
 
-    def parse(text: str) -> sqlglot.exp.Expression:
+    def parse(text: str) -> exp.Expr:
         tree = sqlglot.parse_one(text, read=read)
-        if not isinstance(tree, sqlglot.exp.Query):
+        if not isinstance(tree, exp.Query):
             # DuckDB's top-level PIVOT takes no WITH clause; as a subquery it can follow one.
-            tree = sqlglot.select("*").from_(tree.subquery())
+            tree = sqlglot.select("*").from_(getattr(tree, "subquery")())
         return tree
 
     # References in a definition to its own name, which read the table of that name.
@@ -163,7 +165,7 @@ def inline_tables(sql: str, tables: t.Mapping[str, str], dialect: str | None = N
     if not any(inlined(table, cte) for table, cte in query_refs):
         return sql
 
-    trees: dict[str, sqlglot.exp.Expression] = {}
+    trees: dict[str, exp.Expr] = {}
     refs: dict[str, list] = {}
     order: list[str] = []
     active: list[str] = []
@@ -201,7 +203,7 @@ def inline_tables(sql: str, tables: t.Mapping[str, str], dialect: str | None = N
         if inlined(table, cte) and table.this.quoted
     }
     names = {
-        key: sqlglot.exp.to_identifier(_unique(definitions[key][0], taken), quoted=key in quoted or None)
+        key: exp.to_identifier(_unique(definitions[key][0], taken), quoted=key in quoted or None)
         for key in order
     }
 
@@ -213,7 +215,7 @@ def inline_tables(sql: str, tables: t.Mapping[str, str], dialect: str | None = N
             recursive = recursive or bool(with_.args.get("recursive"))
             for cte in with_.expressions:
                 original = cte.args["alias"].this
-                hoisted[id(cte)] = sqlglot.exp.to_identifier(
+                hoisted[id(cte)] = exp.to_identifier(
                     _unique(cte.alias_or_name, taken), quoted=original.quoted or None
                 )
         for table, cte in refs[key]:
@@ -228,8 +230,8 @@ def inline_tables(sql: str, tables: t.Mapping[str, str], dialect: str | None = N
                 ctes.append(cte.pop())
             with_.pop()
         _legal_order(tree, read)
-        alias = sqlglot.exp.TableAlias(this=names[key].copy())
-        ctes.append(sqlglot.exp.CTE(this=tree, alias=alias))
+        alias = exp.TableAlias(this=names[key].copy())
+        ctes.append(exp.CTE(this=tree, alias=alias))
 
     for table, cte in query_refs:
         if inlined(table, cte):
@@ -238,7 +240,7 @@ def inline_tables(sql: str, tables: t.Mapping[str, str], dialect: str | None = N
         ctes.extend(cte.pop() for cte in list(own.expressions))
         own.pop()
     key = "with_" if "with_" in query.arg_types else "with"
-    query.set(key, sqlglot.exp.With(expressions=ctes, recursive=recursive))
+    query.set(key, exp.With(expressions=ctes, recursive=recursive))
     return query.sql(dialect=read, pretty=pretty)
 
 
@@ -364,7 +366,7 @@ async def execute_exploration_sql(
         sql_clean = clean_sql(sql_query.strip(), base.dialect, prettify=False)
         validate_read_only_sql(sql_clean, base.dialect)
         limited = SQLLimit(limit=EXPLORATION_MAX_ROWS + 1, write=base.dialect).apply(sql_clean)
-    except (ValueError, sqlglot.errors.ParseError, sqlglot.errors.TokenError) as e:
+    except (ValueError, ParseError, TokenError) as e:
         return f"SQL parse/clean error: {format_error(e)}"
 
     try:
@@ -388,25 +390,25 @@ def _known_columns(metaset: Metaset | None, source: BaseSQLSource, table: str) -
 
 
 def build_distinct_values_sql(
-    table_expr: str, column: str, dialect: str, like: str | None = None, limit: int = DISTINCT_VALUES_LIMIT
+    table_expr: str, column: str, dialect: str | None, like: str | None = None, limit: int = DISTINCT_VALUES_LIMIT
 ) -> str:
     """Top ``limit + 1`` values of ``column`` by frequency; the extra row reveals truncation."""
     read = None if dialect == "any" else dialect
-    col = sqlglot.exp.column(column, quoted=True)
-    count = sqlglot.exp.Count(this=sqlglot.exp.Star())
+    col = exp.column(column, quoted=True)
+    count = exp.Count(this=exp.Star())
     query = (
         sqlglot.select(col.as_("value", quoted=True), count.as_("count", quoted=True))
-        .from_(sqlglot.parse_one(table_expr, read=read).subquery("_t"))
+        .from_(getattr(sqlglot.parse_one(table_expr, read=read), "subquery")("_t"))
         .group_by(col.copy())
         .order_by(
-            sqlglot.exp.Ordered(this=sqlglot.exp.column("count", quoted=True), desc=True),
-            sqlglot.exp.Ordered(this=sqlglot.exp.column("value", quoted=True)),
+            exp.Ordered(this=exp.column("count", quoted=True), desc=True),
+            exp.Ordered(this=exp.column("value", quoted=True)),
         )
         .limit(limit + 1)
     )
     if like:
-        text = sqlglot.exp.Cast(this=col.copy(), to=sqlglot.exp.DataType.build("text"))
-        query = query.where(sqlglot.exp.ILike(this=text, expression=sqlglot.exp.Literal.string(f"%{like}%")))
+        text = exp.Cast(this=col.copy(), to=exp.DataType.build("text"))
+        query = query.where(exp.ILike(this=text, expression=exp.Literal.string(f"%{like}%")))
     return query.sql(dialect=read)
 
 

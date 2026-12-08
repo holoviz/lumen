@@ -1,9 +1,13 @@
 import asyncio
 import typing as t
 
+from collections.abc import Awaitable, Callable
+
 import pandas as pd
 import param
 import sqlglot
+from sqlglot import exp
+from sqlglot.errors import ParseError, TokenError
 
 from panel.chat import ChatStep
 from pydantic import (
@@ -31,10 +35,11 @@ from ..config import (
     DeterministicQueryError, EmptyResultError, MissingContextError, QueryError,
     RequestBudgetExceededError,
 )
+from ..actor import NullStep
 from ..context import ContextModel, TContext
 from ..data_quality import lint_data
 from ..editors import LumenEditor, SQLEditor
-from ..llm import Message, SubmitTool
+from ..llm import Llm, Message, SubmitTool
 from ..models import RetrySpec
 from ..schemas import Metaset, resolve_table_slug
 from ..sharing import shares_values, sharing
@@ -99,10 +104,17 @@ def _table_reference_resolver(sources: list[tuple[str, str]]):
     return resolve
 
 
+class SQLSourceTableRef(BaseModel):
+    """A source/table pair in a structured SQL model."""
+
+    source: str
+    table: str
+
+
 def make_source_table_model(sources: list[tuple[str, str]]):
     resolve = _table_reference_resolver(sources)
 
-    class LiteralSourceTable(BaseModel):
+    class LiteralSourceTable(SQLSourceTableRef):
         source: t.Literal[tuple(sorted(set(src for src, _ in sources)))]
         table: t.Literal[tuple(sorted(set(table for _, table in sources)))]
 
@@ -297,19 +309,30 @@ def make_run_exploration_sql_tool(
         "    One read-only SELECT or WITH statement. Reference tables by name "
         "(SELECT * FROM my_table), not with read_csv() or read_parquet()."
     )
+    run_exploration_sql: Callable[..., Awaitable[str]]
     if len(names) > 1:
-        async def run_exploration_sql(sql_query: str, source: str | None = None) -> str:
+        async def _run_exploration_sql_with_source(sql_query: str, source: str | None = None) -> str:
             return await execute_exploration_sql(source, sql_query, sources=sources, timeout=timeout)
 
+        _run_exploration_sql_with_source.__name__ = "run_exploration_sql"
+        _run_exploration_sql_with_source.__qualname__ = (
+            "make_run_exploration_sql_tool.<locals>.run_exploration_sql"
+        )
+        run_exploration_sql = _run_exploration_sql_with_source
         params_doc = (
             f"{query_doc}\n"
             "source : str | None\n"
             f"    The source the tables belong to: one of {', '.join(f'`{n}`' for n in names)}."
         )
     else:
-        async def run_exploration_sql(sql_query: str) -> str:
+        async def _run_exploration_sql_single_source(sql_query: str) -> str:
             return await execute_exploration_sql(None, sql_query, sources=sources, timeout=timeout)
 
+        _run_exploration_sql_single_source.__name__ = "run_exploration_sql"
+        _run_exploration_sql_single_source.__qualname__ = (
+            "make_run_exploration_sql_tool.<locals>.run_exploration_sql"
+        )
+        run_exploration_sql = _run_exploration_sql_single_source
         params_doc = query_doc
 
     run_exploration_sql.__doc__ = (
@@ -495,12 +518,12 @@ def sql_contains_aggregates(sql_query: str, dialect: str | None = None) -> bool:
         parsed = sqlglot.parse_one(sql_query, read=None if dialect in (None, "any") else dialect)
     except Exception:
         return False
-    return bool(parsed.find(sqlglot.exp.Group) or parsed.find(sqlglot.exp.AggFunc))
+    return bool(parsed.find(exp.Group) or parsed.find(exp.AggFunc))
 
 
 # Postgres' generate_series returns a row per value; DuckDB's returns one list,
 # which sqlglot keeps apart as GenerateSeries
-ROW_GENERATING_FUNCTIONS = (sqlglot.exp.Unnest, sqlglot.exp.Explode, sqlglot.exp.ExplodingGenerateSeries)
+ROW_GENERATING_FUNCTIONS = (exp.Unnest, exp.Explode, exp.ExplodingGenerateSeries)
 
 
 def sql_is_scalar_aggregate(sql_query: str, dialect: str | None = None) -> bool:
@@ -520,20 +543,20 @@ def sql_is_scalar_aggregate(sql_query: str, dialect: str | None = None) -> bool:
         parsed = sqlglot.parse_one(sql_query, read=None if dialect in (None, "any") else dialect)
     except Exception:
         return False
-    if not isinstance(parsed, sqlglot.exp.Select) or parsed.args.get("group"):
+    if not isinstance(parsed, exp.Select) or parsed.args.get("group"):
         return False
 
-    def collapses(proj: sqlglot.exp.Expression) -> bool:
-        if proj.find(sqlglot.exp.Window, *ROW_GENERATING_FUNCTIONS) is not None:
+    def collapses(proj: exp.Expr) -> bool:
+        if proj.find(exp.Window, *ROW_GENERATING_FUNCTIONS) is not None:
             return False
-        return any(agg.find_ancestor(sqlglot.exp.Select) is parsed for agg in proj.find_all(sqlglot.exp.AggFunc))
+        return any(agg.find_ancestor(exp.Select) is parsed for agg in proj.find_all(exp.AggFunc))
 
-    def constant(proj: sqlglot.exp.Expression) -> bool:
+    def constant(proj: exp.Expr) -> bool:
         # A label or CURRENT_DATE reads no rows, so it adds none. A function sqlglot
         # does not know (Anonymous), such as regexp_split_to_table, may return rows.
         return proj.find(
-            sqlglot.exp.Column, sqlglot.exp.Star, sqlglot.exp.Subquery, sqlglot.exp.Window,
-            sqlglot.exp.Anonymous, *ROW_GENERATING_FUNCTIONS
+            exp.Column, exp.Star, exp.Subquery, exp.Window,
+            exp.Anonymous, *ROW_GENERATING_FUNCTIONS
         ) is None
 
     projections = parsed.expressions
@@ -553,13 +576,13 @@ def referenced_columns(sql_query: str, dialect: str | None = None) -> set[str] |
         parsed = sqlglot.parse_one(sql_query, read=None if dialect in (None, "any") else dialect)
     except Exception:
         return None
-    for select in parsed.find_all(sqlglot.exp.Select):
+    for select in parsed.find_all(exp.Select):
         for proj in select.expressions:
-            if isinstance(proj, sqlglot.exp.Star) or (
-                isinstance(proj, sqlglot.exp.Column) and isinstance(proj.this, sqlglot.exp.Star)
+            if isinstance(proj, exp.Star) or (
+                isinstance(proj, exp.Column) and isinstance(proj.this, exp.Star)
             ):
                 return None
-    return {col.name.lower() for col in parsed.find_all(sqlglot.exp.Column) if col.name}
+    return {col.name.lower() for col in parsed.find_all(exp.Column) if col.name}
 
 
 # How to turn numeric text into numbers without failing on the rows that are
@@ -581,10 +604,9 @@ NUMERIC_CAST_EDITS = {
 }
 
 
-def numeric_cast_edit(dialect: str) -> str:
-    return NUMERIC_CAST_EDITS.get(dialect, (
-        '`CAST("col" AS DOUBLE)` where numbers are stored as text, only when every value is numeric'
-    ))
+def numeric_cast_edit(dialect: str | None) -> str:
+    fallback = '`CAST("col" AS DOUBLE)` where numbers are stored as text, only when every value is numeric'
+    return fallback if dialect is None else NUMERIC_CAST_EDITS.get(dialect, fallback)
 
 
 _RANGE_FIELD_TYPES = ("number", "integer")
@@ -840,7 +862,7 @@ class SQLAgent(BaseLumenAgent):
         expr_slug: str,
         source: BaseSQLSource,
         messages: list[Message],
-        step: ChatStep,
+        step: ChatStep | NullStep,
         max_retries: int = 2,
         discovery_context: str | None = None,
         tools: list[FunctionTool] | None = None,
@@ -865,7 +887,7 @@ class SQLAgent(BaseLumenAgent):
                 # Reject non-query statements before clean_sql can discard trailing statements.
                 try:
                     validate_read_only_sql(sql_query, source.dialect)
-                except (sqlglot.errors.ParseError, sqlglot.errors.TokenError):
+                except (ParseError, TokenError):
                     # clean_sql may still repair fences, backticks or source separators.
                     pass
                 try:
@@ -873,7 +895,7 @@ class SQLAgent(BaseLumenAgent):
                 except Exception as e:
                     step.stream(f"\n\n❌ SQL cleaning failed: {e}")
                 validate_read_only_sql(sql_query, source.dialect)
-            except (ValueError, sqlglot.errors.ParseError, sqlglot.errors.TokenError) as e:
+            except (ValueError, ParseError, TokenError) as e:
                 if i == attempts - 1:
                     raise
                 sql_query = await self.revise(
@@ -887,7 +909,7 @@ class SQLAgent(BaseLumenAgent):
                 reviewed = True
                 read = None if source.dialect == "any" else source.dialect
                 read_tables = {
-                    table.name for table in sqlglot.parse_one(sql_query, read=read).find_all(sqlglot.exp.Table)
+                    table.name for table in sqlglot.parse_one(sql_query, read=read).find_all(exp.Table)
                 } & set(source.get_tables())
                 if findings := review_sql(sql_query, self._table_facts(source, sorted(read_tables)), read):
                     attempts += 1
@@ -904,7 +926,7 @@ class SQLAgent(BaseLumenAgent):
                 result = await source.execute_with_timeout(validated, self.query_timeout)
                 step.stream("\n\n✅ SQL validation successful")
                 # A source may return its native frame (e.g. pyarrow), which lint_data cannot read.
-                return sql_query, as_pandas(result)
+                return sql_query, t.cast(pd.DataFrame, as_pandas(result))
             except Exception as e:
                 feedback = format_error(e)
                 # Rewriting the query cannot make a listed table resolvable, and
@@ -976,7 +998,7 @@ class SQLAgent(BaseLumenAgent):
                 # the query it feeds has already run successfully.
                 log_debug(f"Could not profile source table {table!r}: {e}")
                 continue
-            sample = as_pandas(sample)
+            sample = t.cast(pd.DataFrame, as_pandas(sample))
             if columns is not None and not any(str(col).lower() in columns for col in sample.columns):
                 continue
             findings.extend(
@@ -993,7 +1015,7 @@ class SQLAgent(BaseLumenAgent):
         source: BaseSQLSource,
         messages: list[Message],
         context: TContext,
-        step: ChatStep,
+        step: ChatStep | NullStep,
     ) -> str:
         """Rewrite ``sql_query`` to fix the data-quality problems in ``findings``.
 
@@ -1045,11 +1067,12 @@ class SQLAgent(BaseLumenAgent):
 
     async def _execute_query(
         self, source: BaseSQLSource, context: TContext, expr_slug: str, sql_query: str, tables: list[str],
-        is_final: bool, should_materialize: bool, step: ChatStep, raise_if_empty: bool = False
+        is_final: bool, should_materialize: bool, step: ChatStep | NullStep, raise_if_empty: bool = False
     ) -> tuple[Pipeline, str]:
         """Execute SQL query and return pipeline and summary."""
         # Create SQL source
-        source_tables = source.tables if source.tables is not None else {}
+        source_tables = getattr(source, "tables")
+        source_tables = source_tables if source_tables is not None else {}
         if isinstance(source_tables, list):
             source_tables = {t: source.get_sql_expr(t) for t in source_tables}
         table_defs = {table: source_tables[table] for table in tables if table in source_tables}
@@ -1149,7 +1172,7 @@ class SQLAgent(BaseLumenAgent):
         return view
 
     def _merge_sources(
-        self, sources: dict[tuple[str, str], BaseSQLSource], tables: list[tuple[str, str]]
+        self, sources: dict[tuple[str, str], BaseSQLSource], tables: list[SQLSourceTableRef]
     ) -> tuple[BaseSQLSource, list[str]]:
         if not tables:
             raise ValueError("Select at least one source table for the SQL query.")
@@ -1297,7 +1320,7 @@ class SQLAgent(BaseLumenAgent):
             if stats is not None:
                 # Cached, so the review costs no query: GEOMETRY('EPSG:4326') and the like
                 geometry = {
-                    column.name: geographic_crs(column.type) for column in stats.columns
+                    column.name: geographic_crs(column.type or "") for column in stats.columns
                     if (column.type or "").upper().startswith("GEOMETRY")
                 }
             else:
@@ -1330,7 +1353,7 @@ class SQLAgent(BaseLumenAgent):
             source, tables = self._resolve_output_tables(sources, output)
             validate_read_only_sql(output.query, source.dialect)
             read = None if source.dialect == "any" else source.dialect
-            if sqlglot.parse_one(output.query, read=read).find(sqlglot.exp.Table) is None:
+            if sqlglot.parse_one(output.query, read=read).find(exp.Table) is None:
                 # Seen after repeated errors: the model hardcodes the answer it
                 # expects, which executes fine but no longer comes from the data.
                 raise ValueError(
@@ -1403,7 +1426,7 @@ class SQLAgent(BaseLumenAgent):
             metaset = context.get("metaset")
             tool_list = self._sql_tools(sources, metaset)
             checked: dict[str, t.Any] = {}
-            with self.llm.trace() as events:
+            with t.cast(Llm, self.llm).trace() as events:
                 try:
                     output = await self._invoke_prompt(
                         "main",
@@ -1465,9 +1488,9 @@ class SQLAgent(BaseLumenAgent):
             actionable: list[str] = []
             # The extra fetched row only reveals that the preview is a prefix of a longer result.
             capped = preview is not None and len(preview) > VALIDATION_MAX_ROWS
-            if capped:
-                preview = preview.head(VALIDATION_MAX_ROWS)
             if preview is not None:
+                if capped:
+                    preview = preview.head(VALIDATION_MAX_ROWS)
                 findings = lint_data(preview, capped=capped)
                 # Only the actionable subset justifies (and is shown to) the
                 # rewriting pass. Constant columns and outliers are reported but
@@ -1535,7 +1558,7 @@ class SQLAgent(BaseLumenAgent):
         )
         if view is None:
             return result
-        dialect = view.component.source.dialect
+        dialect = t.cast(BaseSQLSource, t.cast(Pipeline, view.component).source).dialect
         revise_language = view.language
         for i in range(max_retries):
             try:
@@ -1581,10 +1604,11 @@ class SQLAgent(BaseLumenAgent):
         await metaset.ensure_stats(metaset.get_top_tables(self.schema_tables_shown), timeout=self.stats_wait)
 
         attempts: list[dict[str, t.Any]] = []
-        with self.llm.trace() as events:
+        deadline = asyncio.timeout(self.request_timeout)
+        with t.cast(Llm, self.llm).trace() as events:
             budget = RequestBudget(events, self.max_request_llm_calls, attempts)
             try:
-                async with asyncio.timeout(self.request_timeout) as deadline:
+                async with deadline:
                     out = await self._render_execute_query(
                         messages,
                         context,

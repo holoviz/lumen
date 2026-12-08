@@ -10,21 +10,22 @@ import weakref
 from contextlib import (
     AbstractContextManager, ExitStack, contextmanager, nullcontext, suppress,
 )
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 from panel.io.state import state as pn_state
-from panel_material_ui.chat import ChatMessage
+from panel_material_ui import ChatMessage
 from pydantic import TypeAdapter, ValidationError, create_model
 
 from ..config import SOURCE_TABLE_SEPARATOR
 from ..sources import Source
 from ..util import as_pandas, log
-from ..views import View
+from ..views import VegaLiteView, View
 from .agents import VegaLiteAgent
 from .config import QueryError, RetriesExceededError
 from .coordinator import Plan, Planner
-from .editors import LumenEditor
-from .llm import Llm, quiet_retries
+from .context import TContext
+from .editors import LumenEditor, VegaLiteEditor
+from .llm import Llm, Message, quiet_retries
 from .models import _fingerprint
 from .report import ActorTask, TaskGroup
 from .sharing import mask_frame, sharing
@@ -60,7 +61,7 @@ class LegacyBackend:
     async def respond(
         self, question: str, messages: list[dict[str, str]], state: dict[str, Any] | None = None, *,
         data: DataT | Pipeline | None = None, agents: list | None = None, confirm: bool = False,
-    ) -> tuple[Answer, dict[str, Any]]:
+    ) -> tuple[Answer, TContext]:
         """
         Run one question through the Planner, returning the Answer and the
         context it left. A planning or execution failure gives an Answer with status "error".
@@ -73,7 +74,7 @@ class LegacyBackend:
         with _asking(planner), _counting(planner) as usage:
             await planner.sync(context)
             try:
-                plan = await planner.respond(messages, context)
+                plan = await planner.respond(cast(list[Message], messages), context)
             except MissingRecording:
                 raise
             except Exception as e:
@@ -93,10 +94,11 @@ class LegacyBackend:
             ), context
         return await _execute(planner, plan, question, context, data, agents, usage, backend=self)
 
-    async def run(self, answer: Answer, state: dict[str, Any]) -> tuple[Answer, dict[str, Any]]:
+    async def run(self, answer: Answer, state: dict[str, Any]) -> tuple[Answer, TContext]:
         """Execute the plan of a planned answer from the context its planning left."""
         return await _execute(
-            self.planner, answer.plan, answer.question, state, answer._data, answer._agents, answer.usage,
+            self.planner, cast(Plan, answer.plan), answer.question, state, answer._data, answer._agents,
+            cast(UsageCollector, answer.usage),
             backend=self,
         )
 
@@ -104,14 +106,14 @@ class LegacyBackend:
         return await _refine(answer, instruction)
 
     async def typed(self, answer: Answer, returns: Any) -> None:
-        await _typed(answer, returns, self.planner.llm)
+        await _typed(answer, returns, cast(Llm, self.planner.llm))
 
     def explore(self, answer: Answer, **params) -> ExplorerUI:
         return _explore(answer, **params)
 
     def fingerprint(self) -> str:
         """The Planner's LLM, its model settings and each agent's settings."""
-        llm = self.planner.llm
+        llm = cast(Llm, self.planner.llm)
         return "\0".join((
             _fingerprint(llm), json.dumps(llm.model_kwargs, sort_keys=True, default=str),
             *(_fingerprint(agent) for agent in self.planner.agents),
@@ -169,7 +171,7 @@ def _counting(planner: Planner):
 async def _execute(
     planner: Planner, plan: Plan, question: str, context: dict[str, Any], data: DataT | Pipeline,
     agents: list | None, usage: UsageCollector, backend: LegacyBackend | None = None,
-) -> tuple[Answer, dict[str, Any]]:
+) -> tuple[Answer, TContext]:
     """Run a plan and build its Answer, adding the run's usage to the planning's."""
     with _asking(planner), _counting(planner) as run_usage:
         outputs, out_context = ([], context) if plan.unanswerable else await plan.execute()
@@ -192,7 +194,7 @@ def _drop_exceptions(group: TaskGroup) -> None:
 
 
 def _build_answer(
-    question: str, plan: Plan, outputs: list, context: dict[str, Any], source: Source, llm: Llm,
+    question: str, plan: Plan, outputs: list, context: TContext, source: Source, llm: Llm | None,
     data: DataT | Pipeline, agents: list | None, visible_slugs: set[str] | None = None,
     backend: LegacyBackend | None = None,
 ) -> Answer:
@@ -230,9 +232,11 @@ def _build_answer(
             value=f"Lumen could not answer {question!r}: {failed!r} failed.",
         )
     messages = [out for out in outputs if isinstance(out, ChatMessage)]
-    editors = [out for out in outputs if isinstance(out, LumenEditor) and isinstance(out.component, View)]
-    editor = editors[-1] if editors else None
-    view = None if editor is None else editor.component
+    editor = None
+    view = None
+    for output in outputs:
+        if isinstance(output, LumenEditor) and isinstance(output.component, View):
+            editor, view = output, output.component
     if view is not None and (dense := _density_view(view, context.get("pipeline"))) is not view:
         # The Vega-Lite editor cannot edit the hvPlot chart that replaced it
         view, editor = dense, None
@@ -248,7 +252,7 @@ def _build_answer(
     return Answer(
         agents=agents,
         backend=backend,
-        context=context,
+        context=cast(dict[str, Any], context),
         data=data,
         editor=editor,
         llm=llm,
@@ -256,7 +260,7 @@ def _build_answer(
         pipeline=context.get("pipeline"),
         plan=plan,
         question=question,
-        spec=view.spec if view is not None and view.view_type == "vegalite" else None,
+        spec=cast(VegaLiteView, view).spec if view is not None and view.view_type == "vegalite" else None,
         source=source,
         sql=context.get("sql"),
         status=plan.status,
@@ -279,20 +283,20 @@ async def _refine(answer: Answer, instruction: str) -> Answer:
     if answer.spec is None or answer._editor is None or actor is None:
         raise ValueError("refine changes a Vega-Lite chart, and this answer has none.")
     # A copy, so this answer and its card keep the chart they show
-    editor = type(answer._editor)(component=answer.view)
-    messages = [{"role": "user", "content": answer.question}]
+    editor = cast(VegaLiteEditor, type(answer._editor)(component=answer.view))
+    messages = cast(list[Message], [{"role": "user", "content": answer.question}])
     # The Planner only sets the agent's LLM while a plan runs
-    llm = actor.llm or answer._llm
+    llm = cast(Llm, actor.llm or answer._llm)
     with actor.param.update(llm=llm), llm.capture_usage() as usage:
         editor.spec = await actor.revise(instruction, messages, answer._context, view=editor)
     refined = Answer(
         agents=answer._agents, backend=answer._backend, context=answer._context, data=answer._data, editor=editor,
         llm=answer._llm, pipeline=answer.pipeline, plan=answer.plan, question=answer.question,
-        source=answer.source, spec=editor.component.spec, sql=answer.sql, status=answer.status,
+        source=answer.source, spec=cast(VegaLiteView, editor.component).spec, sql=answer.sql, status=answer.status,
         usage=usage, value=answer.value, view=editor.component, visible_slugs=answer._visible_slugs,
     )
     refined._conversation, refined._history = answer._conversation, answer._history
-    views = answer.plan.views if answer._views is None else answer._views
+    views = cast(Plan, answer.plan).views if answer._views is None else answer._views
     refined._views = [editor if view is answer._editor else view for view in views]
     if answer._editor not in views:
         refined._views.append(editor)
@@ -304,14 +308,14 @@ def _explore(answer: Answer, **params) -> ExplorerUI:
     if answer._visible_slugs is not None:
         # Keep a pipeline's answer scoped to its table. ExplorerUI shows
         # every table it has not seen yet, so mark them all as seen.
-        source = answer.source
+        source = cast(Source, answer.source)
         known = {f"{source.name}{SOURCE_TABLE_SEPARATOR}{t}" for t in source.get_tables()}
         params["context"] = {"visible_slugs": set(answer._visible_slugs), "_known_slugs": known, **params.get("context", {})}
     ui = ExplorerUI(data=answer.source, llm=answer._llm, **params)
 
     async def seed():
         ui.interface.send(answer.question, respond=False)
-        await ui.add_plan_exploration(answer.plan, views=answer._views)
+        await ui.add_plan_exploration(cast(Plan, answer.plan), views=answer._views)
 
     # onload runs it inside the served session once the page is up, so
     # the browser receives the changes; state.execute ran it outside the

@@ -11,6 +11,7 @@ from dataclasses import dataclass, field
 import sqlglot
 
 from sqlglot import exp
+from sqlglot.errors import ParseError
 
 #: Functions whose result is in the units of the geometry's CRS
 _MEASURES = {"ST_AREA", "ST_LENGTH", "ST_PERIMETER", "ST_DISTANCE"}
@@ -67,28 +68,28 @@ def geographic_crs(column_type: str) -> bool:
         return False
 
 
-def _name(node: exp.Expression) -> str:
+def _name(node: exp.Expr) -> str:
     if isinstance(node, exp.StDistance):
         return "ST_DISTANCE"
     return node.name.upper() if isinstance(node, exp.Anonymous) else ""
 
 
-def _args(node: exp.Expression) -> list[exp.Expression]:
+def _args(node: exp.Expr) -> list[exp.Expr]:
     if isinstance(node, exp.StDistance):
         return [node.this, node.expression]
     return list(node.expressions)
 
 
-def _geographic_column(arg: exp.Expression, geographic: set[str]) -> str | None:
+def _geographic_column(arg: exp.Expr, geographic: set[str]) -> str | None:
     """The geographic geometry column an argument is, as it is, not transformed."""
     return arg.name if isinstance(arg, exp.Column) and arg.name in geographic else None
 
 
-def _number(node: exp.Expression | None) -> float | None:
+def _number(node: exp.Expr | None) -> float | None:
     if isinstance(node, exp.Neg) and isinstance(node.this, exp.Literal) and node.this.is_number:
-        return -float(node.this.this)
+        return -float(str(node.this.this))
     if isinstance(node, exp.Literal) and node.is_number:
-        return float(node.this)
+        return float(str(node.this))
     return None
 
 
@@ -103,7 +104,7 @@ def review_sql(sql: str, tables: dict[str, TableFacts], dialect: str | None = "d
     """
     try:
         tree = sqlglot.parse_one(sql, read=dialect)
-    except sqlglot.errors.ParseError:
+    except ParseError:
         return []
     geographic = {col for facts in tables.values() for col, is_geo in facts.geometry.items() if is_geo}
     findings: list[str] = []
@@ -145,7 +146,7 @@ def review_sql(sql: str, tables: dict[str, TableFacts], dialect: str | None = "d
     return findings
 
 
-def _spatial(condition: exp.Expression | None) -> bool:
+def _spatial(condition: exp.Expr | None) -> bool:
     """Whether a join condition relates geometries: a spatial predicate, or a distance compared with a threshold."""
     if condition is None:
         return False
@@ -159,7 +160,7 @@ def _spatial(condition: exp.Expression | None) -> bool:
     )
 
 
-def _unpredicated_joins(tree: exp.Expression, tables: dict[str, TableFacts]) -> list[str]:
+def _unpredicated_joins(tree: exp.Expr, tables: dict[str, TableFacts]) -> list[str]:
     """Joins of two tables that both have geometry, with neither a key nor a spatial predicate."""
     with_geometry = {name for name, facts in tables.items() if facts.geometry}
     findings = []
@@ -190,7 +191,7 @@ def _unpredicated_joins(tree: exp.Expression, tables: dict[str, TableFacts]) -> 
     return findings
 
 
-def _unit_mismatches(tree: exp.Expression, tables: dict[str, TableFacts]) -> list[str]:
+def _unit_mismatches(tree: exp.Expr, tables: dict[str, TableFacts]) -> list[str]:
     """A Kelvin column compared with a value that looks like Celsius, or the other way round."""
     # str: a units attribute need not be a string
     units = {col: str(unit).lower() for facts in tables.values() for col, unit in facts.units.items()}
