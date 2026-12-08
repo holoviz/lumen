@@ -31,7 +31,9 @@ from panel_flowdash.admin import (
     caption, cell, chip, current_app,
 )
 from panel_flowdash.project import Problem, Project, ProjectError
-from panel_flowdash.ui.data_table import DataTable
+from panel_flowdash.ui import (
+    BREAKPOINTS, DataTable, chip as ui_chip, style_chip,
+)
 from panel_flowdash.value_text import error_text
 
 from ..sources.base import Source
@@ -69,8 +71,6 @@ SOURCE_CHIPS = 6
 USED_SHOWN = 8
 # The columns past which a drawer folds the table's first rows.
 FOLD_COLUMNS = 8
-
-_CHIP_SX = {"fontSize": "0.875rem"}
 
 # A ⋮ button opening a table's menu, as the source cards and metrics have.
 _MENU = {
@@ -213,8 +213,8 @@ def used_icons(kind: str, names: Sequence[str]) -> list[dict[str, t.Any]]:
     return [{"icon": icon, "label": str(len(names)), "off": not names, "title": title}]
 
 
-# Below this width the table drops its Source and Columns columns.
-_NARROW = 760
+# Below this width of its own the table drops its Source and Columns columns, as Browse's list does.
+_NARROW = BREAKPOINTS["sm"]
 
 # The DataTable rows a page shows; search, sort and paging run in the browser.
 PAGE_SIZE = 50
@@ -599,7 +599,7 @@ class CatalogSettings(Viewer):
     def _chip(self, key: str) -> pmui.Chip:
         if key not in self._chips:
             css = "".join(c if c.isalnum() else "-" for c in key).lower()
-            widget = pmui.Chip(label=key, size="medium", margin=0, sx=_CHIP_SX, css_classes=[f"filter-{css}"])
+            widget = ui_chip(key, "filter", css_classes=[f"filter-{css}"])
             widget.on_click(partial(self._set_filter, key))
             self._chips[key] = widget
         return self._chips[key]
@@ -651,12 +651,7 @@ class CatalogSettings(Viewer):
             if key == "off" and not counts[key] and not active:
                 continue
             widget = self._chip(key)
-            widget.param.update(
-                label=f"{label} {counts.get(key, 0)}",
-                icon="check" if active else None,
-                variant="filled" if active else "outlined",
-                color="primary" if active else "default",
-            )
+            style_chip(widget, "filter", selected=active, label=f"{label} {counts.get(key, 0)}")
             chips.append(widget)
         # The chips filter here and the search in the browser, so the table holds every row of the chip.
         # Each change resends them all; a DataTable that could update one row would spare large sources that.

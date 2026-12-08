@@ -277,6 +277,17 @@ def test_several_sources_get_a_chip_each(tmp_path, source):
     assert [r["table"] for r in view.visible_rows()] == ["t"]
 
 
+def test_the_filter_chips_take_flowdashs_filter_role(project):
+    view = _settings(project)
+    view.filter = "off"
+    all_, off = view._chip_row
+    for widget in (all_, off):
+        assert "fd-chip-filter" in widget.css_classes and widget.sx["height"] == "28px"
+    assert (off.variant, off.icon) == ("filled", "check") and (all_.variant, all_.icon) == ("outlined", None)
+    view.filter = "all"
+    assert (all_.variant, all_.icon) == ("filled", "check") and (off.variant, off.icon) == ("outlined", None)
+
+
 def test_the_drawer_shows_a_tables_columns_and_first_rows(project):
     view = _settings(project)
     view.open_table("shop", "orders")

@@ -313,6 +313,28 @@ def test_the_table_menus_hover_without_a_light_square_in_dark_mode(page, tmp_pat
     assert background.startswith("rgba(") and float(background.rstrip(")").split(",")[-1]) < 0.2, background
 
 
+@pytest.mark.parametrize("theme", ["default", "dark"])
+def test_the_tables_page_is_a_centred_wide_column_with_filter_chips(page, tmp_path, monkeypatch, theme):
+    routes = _wide(tmp_path, monkeypatch, getpass.getuser())
+    page.set_viewport_size({"width": 1920, "height": 900})
+    serve_component(page, routes, suffix=f"/data?theme={theme}")
+
+    column = page.locator(".lumen-data-column")
+    expect(column).to_contain_text("30 columns", timeout=20000)
+    # FlowDash's wide token (1280) plus its 24 px gutter either side, centred beside the Data nav.
+    box = column.bounding_box()
+    nav = page.locator(".lumen-data-nav").bounding_box()
+    assert box["width"] == pytest.approx(1280 + 48, abs=1)
+    left, right = box["x"] - (nav["x"] + nav["width"]), 1920 - (box["x"] + box["width"])
+    assert left == pytest.approx(right, abs=2)
+
+    chip = column.locator(".fd-chip-filter .MuiChip-root").first
+    expect(chip).to_contain_text("All")
+    assert chip.bounding_box()["height"] == pytest.approx(28, abs=0.5)
+    # The full radius: at least half the chip's height.
+    assert float(chip.evaluate("e => getComputedStyle(e).borderRadius").removesuffix("px")) >= 14
+
+
 USED_PROJECT = """\
 general:
   admins: [{user}]

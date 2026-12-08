@@ -2,6 +2,7 @@
 import getpass
 import sys
 
+import panel as pn
 import pytest
 
 pytest.importorskip("duckdb")
@@ -179,6 +180,15 @@ def test_the_section_opens_the_page_its_path_names(project):
     assert data_view(context, "metrics").page == "metrics"
     assert data_view(context, "metrics/paid").page == "metric"
     assert data_view(context, "nothing/here").page == "tables"
+
+
+@pytest.mark.parametrize("path", ["", "metrics"])
+def test_the_tables_and_metrics_sit_in_a_wide_page_column(project, path):
+    columns = [
+        obj for obj in page(project, path, admin=True).__panel__().select(pn.Column)
+        if "--fd-width-wide" in obj.styles.get("max-width", "")
+    ]
+    assert len(columns) == 1 and columns[0].styles["margin"] == "0 auto"
 
 
 # ---------------------------------------------------------------------------
@@ -400,6 +410,14 @@ def test_the_metric_page_names_the_project_file_under_windows_path_semantics(pro
     project.path = r"C:\Users\ana\Documents\project.yaml"
     text = _text(page(project, "metrics/paid"))
     assert "project.yaml" in text and "C:\\Users" not in text
+
+
+def test_the_metric_page_says_where_a_metric_is_defined_as_caption_text(project):
+    view = page(project, "metrics/paid")
+    text = _text(view)
+    assert f'<span class="origin">{PROJECT_FILE}</span>' in text and "chip outlined" not in text
+    # Try it goes under the definition below MUI's lg breakpoint.
+    assert "max-width: 1199.95px" in view.metric._layout.stylesheets[0]
 
 
 def test_a_failing_metric_page_says_why_and_try_it_waits(project):

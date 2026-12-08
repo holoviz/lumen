@@ -29,6 +29,7 @@ import panel_material_ui as pmui
 
 from panel.viewable import Viewer
 from panel_flowdash.admin import cell
+from panel_flowdash.ui import BREAKPOINTS, page_column
 
 from .markup import esc
 
@@ -38,7 +39,7 @@ SECTION_ID = "data"
 ROUTE = "data"
 
 # Below this width the section's nav gives way to buttons above the page, as the admin view's does.
-_WIDE = 900
+_WIDE = BREAKPOINTS["md"]
 
 # The admin view's sections that moved here, by the Data page each leads to.
 MOVED = {"catalog": f"/{ROUTE}", "metrics": f"/{ROUTE}/metrics"}
@@ -143,7 +144,7 @@ def _heading(title: str, description: str, *actions: t.Any) -> pn.Column:
             margin=0, sizing_mode="stretch_width", styles={"align-items": "center", "gap": "8px"},
         ),
         pmui.Typography(description, variant="body2", margin=(6, 0, 0, 0),
-                        sx={"color": "text.secondary", "maxWidth": "760px", "letterSpacing": "0.25px"}),
+                        sx={"color": "text.secondary", "letterSpacing": "0.25px"}),
         margin=(0, 0, 16, 0), sizing_mode="stretch_width",
     )
 
@@ -426,8 +427,9 @@ class DataPage(Viewer):
     def _content(self, *objects: t.Any) -> pn.Column:
         return pn.Column(
             *objects, margin=0, sizing_mode="stretch_width", min_width=0,
-            styles={"padding": "24px 32px 48px 32px", "box-sizing": "border-box", "gap": "0"},
-            stylesheets=[f"@media (max-width: {_WIDE - 0.05}px) {{ :host {{ padding: 16px !important; }} }}"],
+            styles={**page_column("wide"), "padding-top": "24px", "padding-bottom": "48px", "gap": "0"},
+            stylesheets=[f"@media (max-width: {_WIDE - 0.05}px) {{ :host {{ padding-top: 16px !important; }} }}"],
+            css_classes=["lumen-data-column"],
         )
 
     def _empty(self) -> pmui.Paper:

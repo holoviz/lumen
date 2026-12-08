@@ -23,6 +23,7 @@ import panel_material_ui as pmui
 from panel.viewable import Viewer
 from panel_flowdash.admin import caption, cell, chip
 from panel_flowdash.project import Problem, ProjectError
+from panel_flowdash.ui import BREAKPOINTS
 
 from .access import effective_metric_access
 from .access_editor import (
@@ -96,11 +97,14 @@ _HEAD_CSS = """
 .name { font-family: "Roboto Mono", ui-monospace, monospace; font-size: 1.625rem; line-height: 1.25;
   color: var(--mui-palette-text-primary); }
 .label { color: var(--mui-palette-text-primary); font-size: 1rem; margin-top: 4px; }
-.chips { margin-top: 8px; }
+.chips { margin-top: 8px; display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; }
+.chips .chip { margin: 0; }
+.origin { color: var(--mui-palette-text-secondary); font-size: 0.75rem; line-height: 1.66; letter-spacing: 0.4px; }
 """
 
-# Below this width Try it goes under the definition.
-_STACKED = 1180
+# Below this width Try it goes under the definition: beside the rail and the Data nav, the definition
+# would get less than 500 px.
+_STACKED = BREAKPOINTS["lg"] - 0.05
 
 # How each kind of failure stops Try it.
 _BLOCKED = {
@@ -252,14 +256,12 @@ class MetricPage(Viewer):
         # so a Windows project path still shows just its file name in the breadcrumb.
         where = PureWindowsPath(self.project.path).name if self.project.path else "the project file"
         description = status.description
-        if status.origin:
-            origin_chips = f'{chip(f"From {status.origin}", "outlined")}{chip("Read-only", "outlined")}'
-        else:
-            origin_chips = chip(where, "outlined")
+        # Where the metric is defined is metadata, so it is caption text beside the check's status chip.
+        origin = f"From {status.origin} · Read-only" if status.origin else where
         head = cell(
             f'<div class="head"><div class="icon">Σ</div><div><div class="name">{esc(status.name)}</div>'
             + (f'<div class="label">{esc(description)}</div>' if description else "")
-            + f'<div class="chips">{check}{origin_chips}</div></div></div>',
+            + f'<div class="chips">{check}<span class="origin">{esc(origin)}</span></div></div></div>',
             stylesheets=[_HEAD_CSS], css_classes=["lumen-metric-head"],
         )
         actions = []
