@@ -46,7 +46,7 @@ from .config import FORMAT_ICONS, FORMAT_LABELS
 from .controls import (
     AnnotationControls, CopyControls, ExplainControls, RetryControls,
 )
-from .sql_review import referenced_tables, review_sql, table_facts
+from .sql_review import TableFacts, referenced_tables, review_sql
 from .utils import column_tooltips, describe_data, get_frame
 
 if TYPE_CHECKING:
@@ -816,7 +816,11 @@ class SQLEditor(LumenEditor):
         source = self.component.source
         if len(df) == 0 and self.spec and isinstance(source, XArraySQLSource) and shares_values():
             read = None if source.dialect == "any" else source.dialect
-            facts = table_facts(source, referenced_tables(self.spec, source))
+            # Coordinates only, so the findings are about coverage and no schema is queried
+            facts = {
+                table: TableFacts(coordinates=source.column_coordinates(table))
+                for table in referenced_tables(self.spec, source)
+            }
             if coverage_findings := review_sql(self.spec, facts, read):
                 data += dump_yaml({"grid_coverage": coverage_findings})
         return {

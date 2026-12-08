@@ -13,6 +13,7 @@ from math import ceil, isfinite
 from typing import Literal, TypeVar
 
 import numpy as np
+import pandas as pd
 import sqlglot
 
 from sqlglot import exp
@@ -50,11 +51,6 @@ _KELVIN = {"k", "degk", "kelvin", "kelvins", "deg_k"}
 _CELSIUS = {"degc", "celsius", "deg_c", "c", "°c", "degree_celsius", "degrees_celsius"}
 _LON_UNITS = {"degrees_east", "degree_east", "degrees_e", "deg_e"}
 _LON_NAMES = {"lon", "longitude"}
-
-_DAY_US = 86_400_000_000
-_HOUR_US = 3_600_000_000
-_MINUTE_US = 60_000_000
-_SECOND_US = 1_000_000
 
 _DONT_REWRITE = "Do not change a location or time the user asked for to fit the dataset."
 
@@ -186,7 +182,7 @@ def _parse_literal(
 ) -> tuple[float | int, str] | None:
     if kind == "number":
         val = _number(node)
-        return (val, _fmt_num(val)) if val is not None else None
+        return (val, _fmt_value(val, "number")) if val is not None else None
     inner = _unwrap_cast(node)
     if isinstance(inner, exp.Literal) and inner.is_string:
         us = _parse_iso_us(inner.this)
@@ -195,44 +191,15 @@ def _parse_literal(
     return None
 
 
-def _fmt_num(value: float) -> str:
-    if value == 0:
-        return "0"
-    if abs(value) < 1e-6 or abs(value) >= 1e15:
-        return f"{value:g}"
-    rounded = round(value, 10)
-    if rounded.is_integer():
-        return str(int(rounded))
-    return f"{rounded:.10f}".rstrip("0").rstrip(".")
-
-
-def _fmt_dt(us: int) -> str:
-    if us % _DAY_US == 0:
-        return str(np.datetime_as_string(np.datetime64(us, "us"), unit="D"))
-    if us % _SECOND_US == 0:
-        return str(np.datetime_as_string(np.datetime64(us, "us"), unit="s"))
-    return str(np.datetime_as_string(np.datetime64(us, "us"), unit="us")).rstrip("0").rstrip(".")
-
-
-def _fmt_step_dt(us: int) -> str:
-    for unit_us, singular, plural in (
-        (_DAY_US, "day", "days"),
-        (_HOUR_US, "hour", "hours"),
-        (_MINUTE_US, "minute", "minutes"),
-        (_SECOND_US, "second", "seconds"),
-    ):
-        if us % unit_us == 0:
-            count = us // unit_us
-            return f"{count} {singular if count == 1 else plural}"
-    return f"{us} microseconds"
-
-
 def _fmt_value(value: float | int, kind: Literal["number", "datetime"]) -> str:
-    return _fmt_dt(int(value)) if kind == "datetime" else _fmt_num(float(value))
+    if kind == "number":
+        return f"{value:.10g}"
+    ts = pd.Timestamp(int(value), unit="us")
+    return ts.date().isoformat() if ts == ts.normalize() else ts.isoformat()
 
 
 def _fmt_step(step: float | int, kind: Literal["number", "datetime"]) -> str:
-    return _fmt_step_dt(int(step)) if kind == "datetime" else _fmt_num(float(step))
+    return str(pd.Timedelta(int(step), unit="us")) if kind == "datetime" else f"{step:.10g}"
 
 
 def review_sql(sql: str, tables: dict[str, TableFacts], dialect: str | None = "duckdb") -> list[str]:
@@ -482,8 +449,8 @@ def _lon_wrap_hint(col_name: str, unit: str | None, axis: CoordinateAxis, val: f
     if axis.step is not None:
         nearest = _nearest(axis, axis.step, shifted)
         if abs(shifted - nearest) > _grid_tol("number", axis.step):
-            nearest_hint = f", nearest grid value {_fmt_num(float(nearest))}"
-    return f"; on this {label} longitude axis {_fmt_num(val)}° corresponds to {_fmt_num(shifted)}{nearest_hint}"
+            nearest_hint = f", nearest grid value {_fmt_value(nearest, 'number')}"
+    return f"; on this {label} longitude axis {_fmt_value(val, 'number')}° corresponds to {_fmt_value(shifted, 'number')}{nearest_hint}"
 
 
 def _coverage_label(axis: CoordinateAxis) -> str:
@@ -493,7 +460,7 @@ def _coverage_label(axis: CoordinateAxis) -> str:
 
 def _coverage_detail(axis: CoordinateAxis, coverage: str, below: bool, hint: str = "") -> str:
     if axis.kind == "datetime":
-        edge = _fmt_dt(int(axis.low if below else axis.high))
+        edge = _fmt_value(axis.low if below else axis.high, axis.kind)
         return f"{'before' if below else 'after'} {edge}; valid range {coverage}"
     return f"{coverage}{hint}"
 
@@ -570,16 +537,22 @@ def _check_between(
             f"({detail}). {_DONT_REWRITE}"
         )
 
-    if axis.step is not None and _range_misses_grid(axis, axis.step, lo, hi):
-        mid = (lo + hi) // 2 if axis.kind == "datetime" else 0.5 * (lo + hi)
-        nearest_s = _fmt_value(_nearest(axis, axis.step, mid), axis.kind)
-        step_s = _fmt_step(axis.step, axis.kind)
-        return (
-            f"{col_name} BETWEEN {lo_s} AND {hi_s} misses every point on {table_name}'s "
-            f"regular {col_name} grid ({coverage}, step {step_s}; nearest grid value is "
-            f"{nearest_s}). {_DONT_REWRITE}"
-        )
-    return None
+    return _grid_miss(table_name, col_name, f"{col_name} BETWEEN {lo_s} AND {hi_s}", lo, hi, axis)
+
+
+def _grid_miss(
+    table_name: str, col_name: str, text: str, lo: float | int, hi: float | int, axis: CoordinateAxis
+) -> str | None:
+    """A range inside the axis's coverage that falls between two of its grid points, or None."""
+    if axis.step is None or not _range_misses_grid(axis, axis.step, lo, hi):
+        return None
+    mid = (lo + hi) // 2 if axis.kind == "datetime" else 0.5 * (lo + hi)
+    nearest_s = _fmt_value(_nearest(axis, axis.step, mid), axis.kind)
+    return (
+        f"{text} misses every point on {table_name}'s regular {col_name} grid "
+        f"({_coverage_label(axis)}, step {_fmt_step(axis.step, axis.kind)}; nearest grid value is "
+        f"{nearest_s}). {_DONT_REWRITE}"
+    )
 
 
 _COMPARISON_OPS: dict[type[exp.Expression], tuple[str, str]] = {
@@ -613,6 +586,8 @@ def _coordinate_mismatches(tree: exp.Expression, tables: dict[str, TableFacts]) 
         aliases = _select_aliases(select, tables, cte_names)
         if not aliases:
             continue
+        # A column's tightest lower and upper bound, as in time >= a AND time < b
+        bounds: dict[tuple[str, str], list] = {}
         for cond in _conjuncts(where.this):
             if ops := _COMPARISON_OPS.get(type(cond)):
                 if isinstance(cond.this, exp.Column):
@@ -623,7 +598,15 @@ def _coordinate_mismatches(tree: exp.Expression, tables: dict[str, TableFacts]) 
                     continue
                 if resolved := _resolve_axis(col, aliases):
                     tname, cname, axis, unit = resolved
-                    record(_check_scalar_comparison(tname, cname, op, rhs, axis, unit))
+                    if (finding := _check_scalar_comparison(tname, cname, op, rhs, axis, unit)):
+                        record(finding)
+                    elif op != "=" and (parsed := _parse_literal(rhs, axis.kind)):
+                        # [axis, (low, text), (high, text)]
+                        entry = bounds.setdefault((tname, cname), [axis, None, None])
+                        side = 1 if op.startswith(">") else 2
+                        current = entry[side]
+                        if current is None or (parsed[0] > current[0] if side == 1 else parsed[0] < current[0]):
+                            entry[side] = (parsed[0], f"{cname} {op} {parsed[1]}")
             elif isinstance(cond, exp.Between) and isinstance(cond.this, exp.Column):
                 if resolved := _resolve_axis(cond.this, aliases):
                     tname, cname, axis, _ = resolved
@@ -633,4 +616,8 @@ def _coordinate_mismatches(tree: exp.Expression, tables: dict[str, TableFacts]) 
                     tname, cname, axis, unit = resolved
                     for item in cond.expressions:
                         record(_check_scalar_comparison(tname, cname, "=", item, axis, unit))
+        for (tname, cname), (axis, low, high) in bounds.items():
+            if low is not None and high is not None and low[0] <= high[0]:
+                # Both ends taken as inclusive, so a strict bound on a grid point is not flagged
+                record(_grid_miss(tname, cname, f"{low[1]} AND {high[1]}", low[0], high[0], axis))
     return findings

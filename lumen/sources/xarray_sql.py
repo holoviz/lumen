@@ -485,56 +485,35 @@ class XArraySQLSource(BaseSQLSource):
         return {column: unit for column, unit in units.items() if unit}
 
     def column_coordinates(self, table: str) -> dict[str, CoordinateAxis]:
-        """Bounds and regular grid spacing (when proven) of a table's 1D dimension coordinates."""
+        """The range of a table's 1D dimension coordinates, and their step when evenly spaced."""
         if self._dataset is None or table not in self._dataset.data_vars:
             return {}
-        ds = self._dataset
-        var = ds[table]
-        coordinates: dict[str, CoordinateAxis] = {}
-        for dim in var.dims:
-            if dim not in ds.coords:
+        coordinates = {}
+        for dim in self._dataset[table].dims:
+            if dim not in self._dataset.coords:
+                # A dimension with no coordinate; reading it would make up a 0..n index
                 continue
-            coord = ds.coords[dim]
+            coord = self._dataset.coords[dim]
             if coord.ndim != 1 or coord.size == 0 or coord.chunks is not None:
                 continue
             if _calendar(coord) not in (None, "standard", "gregorian", "proleptic_gregorian"):
                 continue
-            arr = np.asarray(coord.values)
-            if np.issubdtype(arr.dtype, np.datetime64):
-                if np.isnat(arr).any():
-                    continue
-                ints = arr.astype("datetime64[us]").astype("int64")
-                low_us, high_us = int(ints.min()), int(ints.max())
-                step_us: int | None = None
-                if ints.size >= 3:
-                    diffs = np.diff(ints)
-                    if ((diffs > 0).all() or (diffs < 0).all()) and (diffs == diffs[0]).all():
-                        step_us = int(abs(diffs[0]))
-                coordinates[dim] = CoordinateAxis(
-                    low=low_us, high=high_us, step=step_us, kind="datetime"
-                )
-            elif arr.dtype.kind in "fiu":
-                farr = arr.astype("float64")
-                if not np.isfinite(farr).all():
-                    continue
-                low_f, high_f = float(farr.min()), float(farr.max())
-                step_f: float | None = None
-                if farr.size >= 3:
-                    diffs = np.diff(farr)
-                    if (diffs > 0).all() or (diffs < 0).all():
-                        rtol = 1e-4 if arr.dtype == np.float32 else 1e-6
-                        signed_step = (farr[-1] - farr[0]) / (farr.size - 1)
-                        step_mag = float(abs(signed_step))
-                        expected = farr[0] + np.arange(farr.size) * signed_step
-                        if (
-                            step_mag > 0
-                            and np.allclose(diffs, signed_step, rtol=rtol, atol=0.0)
-                            and float(np.max(np.abs(farr - expected))) <= max(rtol * step_mag, 1e-9)
-                        ):
-                            step_f = step_mag
-                coordinates[dim] = CoordinateAxis(
-                    low=low_f, high=high_f, step=step_f, kind="number"
-                )
+            values = np.asarray(coord.values)
+            if np.issubdtype(values.dtype, np.datetime64) and not np.isnat(values).any():
+                # Microseconds since the epoch, so a time step compares exactly
+                kind, values, rtol = "datetime", values.astype("datetime64[us]").astype("int64"), 0
+            elif values.dtype.kind in "fiu" and np.isfinite(values).all():
+                # float32 coordinates, e.g. 0.1 degree cells, are only nearly even
+                kind, values, rtol = "number", values.astype("float64"), 1e-4 if values.dtype == np.float32 else 1e-6
+            else:
+                continue
+            step = None
+            diffs = np.diff(values)
+            if values.size >= 3 and diffs[0] != 0:
+                mean = (values[-1] - values[0]) / (values.size - 1)
+                if np.allclose(diffs, mean, rtol=rtol, atol=0):
+                    step = int(abs(mean)) if kind == "datetime" else float(abs(mean))
+            coordinates[dim] = CoordinateAxis(low=values.min().item(), high=values.max().item(), step=step, kind=kind)
         return coordinates
 
     def _format_aux_coords(self, var: Any) -> str:

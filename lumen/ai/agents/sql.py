@@ -886,7 +886,7 @@ class SQLAgent(BaseLumenAgent):
                 reviewed = True
                 read = None if source.dialect == "any" else source.dialect
                 read_tables = referenced_tables(sql_query, source)
-                if findings := review_sql(sql_query, self._table_facts(source, read_tables), read):
+                if findings := review_sql(sql_query, table_facts(source, read_tables), read):
                     attempts += 1
                     step.stream("\n\n⚠️ " + " ".join(findings))
                     sql_query = await self.revise(
@@ -1285,8 +1285,6 @@ class SQLAgent(BaseLumenAgent):
                 raise ValueError(f"Unknown source/table pair: {source.name!r}/{table!r}")
         return source, tables
 
-    _table_facts = staticmethod(table_facts)
-
     def _submit_sql_tool(
         self, sources: dict[tuple[str, str], BaseSQLSource], checked: dict[str, t.Any]
     ) -> SubmitTool:
@@ -1309,7 +1307,7 @@ class SQLAgent(BaseLumenAgent):
                     "The query reads no table. Select from the tables listed in `tables` "
                     "instead of returning literal values."
                 )
-            findings = review_sql(output.query, self._table_facts(source, tables), read)
+            findings = review_sql(output.query, table_facts(source, tables), read)
             if findings and checked.get("review") != output.query:
                 # Asked once, like the empty result: the model may know better,
                 # e.g. a buffer in degrees on purpose, and resubmits unchanged
@@ -1338,13 +1336,11 @@ class SQLAgent(BaseLumenAgent):
                     checked["timed_out"] = True
                 raise ValueError(feedback) from None
             if not len(preview) and checked.get("empty") != sql_query:
-                if checked.get("review") == output.query:
-                    # The model already reviewed this exact query and submitted it unchanged.
-                    checked["empty"] = sql_query
-                else:
+                checked["empty"] = sql_query
+                if checked.get("review") != output.query:
                     # Asked once, since an empty answer is often correct and a model
                     # pushed to find rows tends to loosen the filters the user asked for.
-                    checked["empty"] = sql_query
+                    # Not after a review the model answered by resubmitting unchanged.
                     check_values = (
                         "the literal values (distinct_values)" if shares_values() else "the filters against the schema"
                     )
