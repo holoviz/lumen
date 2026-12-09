@@ -18,7 +18,7 @@ from lumen.flowdash.connectors import SNOWFLAKE
 from lumen.flowdash.contracts import SOURCE_ID
 from lumen.flowdash.project import PROJECT_FILE, load_project
 from lumen.flowdash.source_registry import (
-    SourceRegistry, attach_source_registry, schema,
+    _LOCKS, SourceRegistry, attach_source_registry, schema,
 )
 from lumen.flowdash.uploads import UPLOADS_KEY, Uploads
 from lumen.sources.duckdb import DuckDBSource
@@ -248,6 +248,57 @@ def test_listing_sources_never_queries_them_and_keeps_what_a_check_found(uploads
 
 
 # ---------------------------------------------------------------------------
+# Sources served without an admin connecting them
+
+needs_locks = pytest.mark.skipif(not _LOCKS, reason="needs a panel-flowdash that lists locked sources")
+
+
+@needs_locks
+def test_a_source_given_in_code_is_listed_locked_and_checked(uploads, csv_file, monkeypatch):
+    uploads.sources["warehouse"] = DuckDBSource(uri=":memory:", tables={"orders": "SELECT 1 AS id"})
+    registry = SourceRegistry(uploads, App())
+    registry.connect(_request("location", "turbines", {"location": str(csv_file)}))
+    calls = []
+    monkeypatch.setattr("lumen.flowdash.nodes.listed_tables", lambda source: calls.append(source) or ["orders"])
+
+    connected, served = registry.sources()
+    assert (connected.name, connected.defined_in, connected.locked) == ("turbines", None, False)
+    assert (served.name, served.kind, served.defined_in, served.locked) == ("warehouse", "DuckDB", "code", True)
+    assert (served.status, served.tables, served.checked_at) == ("unknown", (), None)
+    assert served.can_check and not served.can_refresh
+    assert calls == []
+
+    check = registry.check("warehouse")
+    assert check.ok and check.tables == ("orders",)
+    (_, served) = registry.sources()
+    assert (served.status, served.tables) == ("connected", ("orders",)) and served.checked_at
+    assert len(calls) == 1
+
+
+@needs_locks
+def test_an_upload_is_listed_locked_as_defined_in_data(uploads):
+    uploads.add(b"region,revenue\nNorth,1\n", "sales.csv", app=App())
+    (source,) = SourceRegistry(uploads, App()).sources()
+    assert (source.name, source.kind, source.location) == ("sales", "Upload", "sales.csv")
+    assert (source.defined_in, source.added_by, source.tables) == ("Data", "ana", ("sales",))
+
+
+@needs_locks
+def test_a_served_lumen_app_lists_the_sources_it_was_given(tmp_path, monkeypatch, csv_file):
+    from lumen.flowdash.app import build_routes
+
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / PROJECT_FILE).write_text("uploads:\n  enabled: true\n")
+    routes = build_routes([str(csv_file)], db_path=tmp_path / "dash.db", project=tmp_path / PROJECT_FILE)
+    registry = routes["/"]().source_registry
+    (source,) = registry.sources()
+    assert (source.name, source.defined_in) == ("turbines", "code")
+    assert registry.check("turbines").ok
+    (source,) = registry.sources()
+    assert (source.tables, source.location) == (("turbines",), "turbines.csv")
+
+
+# ---------------------------------------------------------------------------
 # The rest
 
 
@@ -258,6 +309,23 @@ def test_used_by_names_the_dashboards_reading_the_source(uploads):
     store.save_asset(dashboard)
     store.create_asset("ana", "Empty")
     assert SourceRegistry(uploads, App(store=store)).used_by("sales") == ["Sales overview"]
+
+
+def test_lineage_reads_the_ref_of_each_lumen_node(uploads):
+    from panel_flowdash.lineage import DataRead
+
+    from lumen.flowdash.source_registry import lineage_reads
+
+    store = MemoryAssetStore()
+    dashboard = store.create_asset("ana", "Sales overview")
+    dashboard.items += [
+        AssetItem("n1", SOURCE_ID, config={"ref": "sales"}),
+        AssetItem("n2", "Lumen/table", config={"ref": "sales", "table": "orders"}),
+        AssetItem("n3", "Other/reader", config={"source": "files", "table": "a.csv"}),
+    ]
+    assert lineage_reads(dashboard) == [
+        DataRead("sales", None, "n1"), DataRead("sales", "orders", "n2"), DataRead("files", "a.csv", "n3"),
+    ]
 
 
 def test_a_check_lists_the_tables_again(uploads, csv_file):
@@ -287,3 +355,7 @@ def test_a_served_lumen_app_offers_its_sources_in_admin(tmp_path, monkeypatch, c
     app = routes["/"]()
     assert isinstance(app.source_registry, SourceRegistry)
     assert app.source_registry.uploads is app.editor.context[UPLOADS_KEY]
+    if "lineage_reads" in type(app).param:
+        from lumen.flowdash.source_registry import lineage_reads
+
+        assert app.lineage_reads is lineage_reads
