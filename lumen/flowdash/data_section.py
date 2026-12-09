@@ -60,6 +60,11 @@ _NAV_SX = {
         "borderLeft": "none", "ml": 0, "boxShadow": "inset 3px 0 0 var(--mui-palette-primary-main)",
         "bgcolor": "rgba(var(--mui-palette-primary-mainChannel) / 0.12)",
     },
+    # pmui draws keyboard focus as borders, which would shift the item's contents; an inset
+    # outline marks it in place. The tripled class outranks pmui's focused, selected rule.
+    "& .MuiListItemButton-root.MuiListItemButton-root.MuiListItemButton-root.Mui-focusVisible": {
+        "border": "none", "outline": "2px solid var(--mui-palette-secondary-main)", "outlineOffset": "-2px",
+    },
     "& .MuiListItemButton-root.Mui-selected .MuiListItemText-primary": {"fontWeight": 500},
 }
 
