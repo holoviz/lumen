@@ -78,6 +78,12 @@ DOWNLOAD_FORMATS = ['csv', 'xlsx', 'json', 'parquet']
 
 _JSON_TYPES = (str, int, float, list, dict, type(None))
 
+# Parameters whose deserializers treat a string as a file path and read it,
+# with pandas.read_pickle or numpy.load among the readers.
+_PATH_DESERIALIZERS = tuple({
+    param.Array, param.DataFrame, getattr(param, 'DataFrameLike', param.DataFrame)
+})
+
 # Safety cap on a pivoted hvPlot grid. 10M cells is ~80MB for float64;
 # anything larger is rejected rather than risking OOM.
 GRIDDED_MAX_CELLS = 10_000_000
@@ -291,12 +297,20 @@ class View(MultiTypeComponent, Viewer):
     def _normalize_params(self, params):
         if self._panel_type is None:
             return params
-        # Only values read from a spec are JSON; objects such as the data a view
-        # computed are already deserialized, and some deserializers reject them.
-        return {
-            p: self._panel_type.param[p].deserialize(v) if isinstance(v, _JSON_TYPES) else v
-            for p, v in params.items()
-        }
+        # Spec values are JSON and may need deserializing; objects a view computed,
+        # such as its data, are already deserialized and some deserializers reject
+        # them. A string for a data parameter would be read as a server-side file,
+        # so it is refused rather than deserialized.
+        normalized = {}
+        for p, v in params.items():
+            pobj = self._panel_type.param[p]
+            if isinstance(v, str) and isinstance(pobj, _PATH_DESERIALIZERS):
+                raise ValueError(
+                    f"{type(self).__name__} cannot read {p!r} from a file path; "
+                    "its data comes from the pipeline."
+                )
+            normalized[p] = pobj.deserialize(v) if isinstance(v, _JSON_TYPES) else v
+        return normalized
 
     def _update_ref(self, pname: str, ref: str, *events: param.parameterized.Event) -> None:
         # Note: Do not trigger update in View if Pipeline references

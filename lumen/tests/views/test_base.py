@@ -2,6 +2,7 @@ import asyncio
 import importlib.util
 import itertools
 import json
+import pickle
 
 from pathlib import Path
 
@@ -257,7 +258,7 @@ def test_table_layout_defaults(set_root):
 
 def test_table_passes_its_data_to_tabulator_without_deserializing_it(set_root):
     # Panel 1.12 declares Tabulator.value as a DataFrameLike, whose deserializer
-    # only accepts JSON and raises on a DataFrame.
+    # compares its input to 'null' and so raises on a DataFrame.
     set_root(str(Path(__file__).parent.parent))
     source = FileSource(tables={'test': 'sources/test.csv'})
     table = Table(pipeline=Pipeline(source=source, table='test'))
@@ -266,6 +267,37 @@ def test_table_passes_its_data_to_tabulator_without_deserializing_it(set_root):
     assert params['value'] is df and params['page_size'] == 10
     assert table.get_panel().value.equals(df)
 
+
+
+def test_table_deserializes_json_values_from_a_spec(set_root):
+    set_root(str(Path(__file__).parent.parent))
+    source = FileSource(tables={'test': 'sources/test.csv'})
+    table = Table(pipeline=Pipeline(source=source, table='test'))
+    records = [{'A': 1, 'B': 'x'}, {'A': 2, 'B': 'y'}]
+    params = table._normalize_params({'value': records})
+    assert isinstance(params['value'], pd.DataFrame)
+    assert params['value'].to_dict('records') == records
+
+
+@pytest.mark.parametrize('suffix', ['.csv', '.pkl'])
+def test_table_refuses_a_file_path_as_its_value(set_root, tmp_path, suffix):
+    set_root(str(Path(__file__).parent.parent))
+    marker = tmp_path / 'PWNED'
+
+    class Payload:
+        def __reduce__(self):
+            return (Path.touch, (marker,))
+
+    path = tmp_path / f'data{suffix}'
+    if suffix == '.pkl':
+        path.write_bytes(pickle.dumps(Payload()))
+    else:
+        path.write_text('secret\n42\n')
+    source = FileSource(tables={'test': 'sources/test.csv'})
+    view = View.from_spec({'type': 'table', 'table': 'test', 'value': str(path)}, source)
+    with pytest.raises(ValueError, match="cannot read 'value' from a file path"):
+        view.get_panel()
+    assert not marker.exists()
 
 def test_table_user_configuration_merges(set_root):
     set_root(str(Path(__file__).parent.parent))
