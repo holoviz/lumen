@@ -101,7 +101,7 @@ _CODE_EDITOR_STYLES = """
 
 class LumenEditor(Viewer):
 
-    component = param.ClassSelector(class_=Component)
+    component: param.ClassSelector[Component | None] = param.ClassSelector(class_=Component)
 
     loading = param.Boolean()
 
@@ -160,7 +160,7 @@ class LumenEditor(Viewer):
         editor.link(self, bidirectional=True, value='spec')
         return editor
 
-    def _render_editor(self):
+    def _render_editor(self) -> Viewable | None:
         self._editor = self._code_editor()
         self._icons = Row(
             *self.footer,
@@ -179,7 +179,7 @@ class LumenEditor(Viewer):
         name = re.sub(r'([A-Z]+)([A-Z][a-z])', r'\1_\2', cls.__name__)
         return re.sub(r'([a-z\d])([A-Z])', r'\1_\2', name).lower() + f'.{fmt}'
 
-    def render_controls(self, task: Task, interface: ChatFeed):
+    def render_controls(self, task: Task, interface: ChatFeed) -> Viewable | list[Viewable]:
         export_menu = MenuButton(
             label=f"Export {self._label} as", variant='text', icon="file_download", margin=0,
             items=[
@@ -217,7 +217,9 @@ class LumenEditor(Viewer):
             return StringIO(self.spec)
 
     @classmethod
-    def _serialize_component(cls, component: Component, spec_dict: dict[str, Any] | None = None) -> str:
+    def _serialize_component(
+        cls, component: Component, spec_dict: dict[str, Any] | None = None
+    ) -> tuple[str, dict[str, Any]]:
         component_spec = spec_dict or component.to_spec()
         if isinstance(component, Panel):
             object_spec = component_spec["object"]
@@ -228,7 +230,7 @@ class LumenEditor(Viewer):
     @classmethod
     def _deserialize_component(
         cls, component: Component, yaml_spec: str, spec_dict: dict[str, Any], pipeline: Pipeline | None = None
-    ) -> str:
+    ) -> Component:
         spec = load_yaml(yaml_spec)
         cls.validate_spec(spec)
         if isinstance(component, Panel):
@@ -398,7 +400,7 @@ class VegaLiteEditor(LumenEditor):
     @classmethod
     def _deserialize_component(
         cls, component: Component, yaml_spec: str, spec_dict: dict[str, Any], pipeline: Pipeline | None = None
-    ) -> str:
+    ) -> Component:
         spec = load_yaml(yaml_spec)
         cls.validate_spec(spec)
         spec_dict = dict(spec_dict, spec=spec)
@@ -565,11 +567,11 @@ class DeckGLEditor(LumenEditor):
 
 class AnalysisOutput(LumenEditor):
 
-    analysis = param.ClassSelector(class_=Analysis)
+    analysis: param.ClassSelector[Analysis | None] = param.ClassSelector(class_=Analysis)
 
     context = param.Dict()
 
-    pipeline = param.ClassSelector(class_=Pipeline)
+    pipeline: param.ClassSelector[Pipeline | None] = param.ClassSelector(class_=Pipeline)
 
     def __init__(self, **params):
         if 'title' not in params or params['title'] is None:
@@ -825,7 +827,7 @@ class SQLEditor(LumenEditor):
     @classmethod
     def _deserialize_component(
         cls, component: Component, sql_spec: str, spec_dict: dict[str, Any], pipeline: Pipeline | None = None
-    ) -> str:
+    ) -> Component:
         spec_dict = deepcopy(spec_dict)
         spec_dict["source"]["tables"][component.table] = sql_spec
         return type(component).from_spec(spec_dict)
@@ -978,7 +980,7 @@ class DocumentEditor(LumenEditor):
     def _render_editor(self):
         return None
 
-    def render_controls(self, task, interface):
+    def render_controls(self, task: Task, interface: ChatFeed) -> Viewable | list[Viewable]:
         controls = super().render_controls(task, interface)
         return Column(controls, FloatInput.from_param(self.param.min_similarity))
 

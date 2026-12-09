@@ -5,7 +5,7 @@ import asyncio
 import param
 
 from panel.pane.markup import HTML
-from panel.viewable import Viewer
+from panel.viewable import Viewable, Viewer
 from panel_material_ui import Button, Column as MuiColumn, Tabs
 
 from ....sources.duckdb import DuckDBSource
@@ -111,7 +111,7 @@ class BaseSourceControls(Viewer):
     def _render_progress(self) -> Progress:
         return Progress()
 
-    def _render_layout(self) -> Viewer:
+    def _render_layout(self) -> Viewable:
         controls = self._render_controls()
         components = list(controls)
         if self.load_mode == "button":

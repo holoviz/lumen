@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import sys
 
-from collections.abc import Callable, Iterable, Mapping, MutableMapping
+from collections.abc import Callable, Iterable, Mapping, MutableMapping, Sequence
 from dataclasses import dataclass
 from typing import (
     TYPE_CHECKING, Annotated, Any, Literal, NotRequired, Required, TypedDict,
@@ -125,7 +125,7 @@ class LWW(TypedDict):
 
 def merge_contexts(
     schema: type[ContextModel],
-    contexts: list[Mapping[str, Any]],
+    contexts: Sequence[Mapping[str, Any]],
     *,
     lww_keys: Iterable[str] | None = None,   # override keys for last-write-wins
 ) -> dict[str, Any]:
@@ -138,7 +138,7 @@ def merge_contexts(
     ----------
     schema: type[ContextModel]
         The schema to merge the contexts according to.
-    contexts: list[Mapping[str, Any]]
+    contexts: Sequence[Mapping[str, Any]]
         The list of contexts to merge.
 
     Returns

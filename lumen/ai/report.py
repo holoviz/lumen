@@ -4,10 +4,10 @@ import asyncio
 import io
 
 from abc import abstractmethod
-from collections.abc import Iterable, Iterator
+from collections.abc import Iterable, Iterator, Mapping
 from functools import partial
 from types import FunctionType
-from typing import Any, Self, final
+from typing import TYPE_CHECKING, Any, cast, final
 
 import panel as pn
 import param
@@ -130,6 +130,10 @@ class Task(Viewer):
 
     _header = param.List()
 
+    if TYPE_CHECKING:
+        # Concrete tasks provide the heading level used by the report renderer.
+        level: int
+
     def __init_subclass__(cls, **kwargs):
         """
         Apply wrap_logfire to all the subclasses' execute automatically
@@ -185,7 +189,7 @@ class Task(Viewer):
             ),
         ]
 
-    def _render_message_history(self, context: TContext) -> list[Message]:
+    def _render_message_history(self, context: TContext | None) -> list[Message]:
         messages = list(self.history)
         if not self.instruction or any(self.instruction in content_to_text(msg.get("content")) for msg in messages):
             return messages
@@ -221,7 +225,7 @@ class Task(Viewer):
         elif isinstance(out, (Viewable, View, LumenEditor)):
             return out
 
-    def __panel__(self):
+    def __panel__(self) -> Viewable:
         return self._container
 
     @abstractmethod
@@ -382,7 +386,7 @@ class TaskGroup(Task):
         self._view[:] = self._header + self._tasks
 
     async def _run_task(
-        self, i: int, task: Self | Actor, context: TContext, **kwargs
+        self, i: int, task: Task, context: TContext | None, **kwargs
     ) -> tuple[list[Any], TContext]:
         if task.status == "success":
             return task.views, task.out_context
@@ -418,16 +422,17 @@ class TaskGroup(Task):
         return tasks
 
     def _get_context(
-        self, i: int, context: TContext | None, task: Task | ContextProvider
+        self, i: int, context: TContext | None, task: Task
     ) -> TContext | None:
         contexts = ([self.context] if self.context else []) + ([context] if context else [])
         contexts += [task.out_context for task in self[:i]]
         if isinstance(task, ContextProvider):
             return merge_contexts(task.input_schema, contexts)
         elif isinstance(task, TaskGroup):
+            task_group = cast(TaskGroup, task)
             # Accumulate contexts requested by subtasks and merge based
             subcontexts = []
-            for subtask in task:
+            for subtask in task_group:
                 subtask_context = self._get_context(i, context, subtask)
                 if subtask_context is not None:
                     subcontexts.append(subtask_context)
@@ -560,7 +565,7 @@ class TaskGroup(Task):
 
     def invalidate(
         self, keys: Iterable[str], start: int = 0, propagate: bool = True
-    ) -> tuple[list[Task], set[str]]:
+    ) -> tuple[list[Task], set[str]] | None:
         """
         Invalidates tasks and propagates context dependencies within a TaskGroup.
 
@@ -839,7 +844,9 @@ class Section(TaskGroup):
             visible=task._view.param['objects'].rx().rx.bool(),
         )
 
-    async def _run_task(self, i: int, task: Task | Actor, context: TContext | None, **kwargs) -> list[Any]:
+    async def _run_task(
+        self, i: int, task: Task, context: TContext | None, **kwargs
+    ) -> tuple[list[Any], TContext]:
         if context is not None:
             instructions = "\n".join(
                 f"{i+1}. {task.instruction}" if hasattr(task, 'instruction') else f"{i+1}. <no instruction>"
@@ -1331,7 +1338,9 @@ class Report(TaskGroup):
         else:
             self._view.active = list(range(len(objects))) if objects else []
 
-    async def _run_task(self, i: int, task: Section, context: TContext, **kwargs):
+    async def _run_task(
+        self, i: int, task: Task, context: TContext | None, **kwargs
+    ) -> tuple[list[Any], TContext]:
         self._view.active = self._view.active + [i]
         outputs = await super()._run_task(i, task, context, **kwargs)
         return outputs
@@ -1365,7 +1374,7 @@ class ExecutableTask(Task, ContextProvider):
 
     def invalidate(
         self, keys: Iterable[str], start: int = 0, propagate: bool = True
-    ) -> tuple[list[Task], set[str]]:
+    ) -> tuple[list[Task], set[str]] | None:
         """
         Invalidates tasks and propagates context dependencies within a TaskGroup.
 
@@ -1467,7 +1476,7 @@ class ActorTask(ExecutableTask):
     it possible to track its outputs.
     """
 
-    actor = param.ClassSelector(class_=Actor)
+    actor: param.ClassSelector[Actor | None] = param.ClassSelector(class_=Actor)
 
     level = 3
 
@@ -1480,11 +1489,11 @@ class ActorTask(ExecutableTask):
 
     @property
     def input_schema(self):
-        return self.actor.input_schema
+        return cast(ContextProvider, self.actor).input_schema
 
     @property
     def output_schema(self):
-        return self.actor.output_schema
+        return cast(ContextProvider, self.actor).output_schema
 
     async def _update_spec(self, *events: param.parameterized.Event):
         # Watches both `spec` and `_context_updated`; a batched update can
@@ -1492,9 +1501,10 @@ class ActorTask(ExecutableTask):
         editor = events[0].obj
         self.out_context = dict(self.out_context, **(await editor.render_context()))
 
-    def _add_outputs(self, views: list, context: TContext):
+    def _add_outputs(self, views: list, context: Mapping[str, Any]):
+        actor = cast(Actor, self.actor)
         # Handle Tool specific behaviors
-        if isinstance(self.actor, Tool):
+        if isinstance(actor, Tool):
             # Handle View/Viewable results regardless of agent type
             rendered = []
             for o in views:
@@ -1506,7 +1516,7 @@ class ActorTask(ExecutableTask):
                 o = LumenEditor(
                     component=o, title=self.title
                 )
-                message_kwargs = dict(value=o, user=self.actor.name)
+                message_kwargs = dict(value=o, user=actor.name)
                 if self.interface:
                     self.interface.stream(**message_kwargs)
                 rendered.append(o)
@@ -1527,6 +1537,8 @@ class ActorTask(ExecutableTask):
         self._view.extend(rendered)
 
     async def _execute(self, context: TContext, **kwargs) -> tuple[list[Any], TContext]:
+        actor = cast(Actor, self.actor)
+        context_provider = cast(ContextProvider, actor)
         views = []
         if self.title and not self._header:
             title = Typography(f"{'#'*self.level} {self.title}", margin=(10, 10, 0, 10))
@@ -1535,14 +1547,14 @@ class ActorTask(ExecutableTask):
 
         messages = self._render_message_history(context)
         subcontext = merge_contexts(self.input_schema, [self.context, context])
-        with self.actor.param.update(
+        with actor.param.update(
             interface=self.interface,
-            llm=self.actor.llm or self.llm,
+            llm=actor.llm or self.llm,
             steps_layout=self.steps_layout
         ):
             try:
                 kwargs["step_title"] = self.title
-                outputs, out_context = await self.actor.respond(messages, subcontext, **kwargs)
+                outputs, out_context = await actor.respond(messages, subcontext, **kwargs)
             except MissingContextError:
                 # Re-raise MissingContextError to allow retry logic at Plan level
                 raise
@@ -1552,11 +1564,11 @@ class ActorTask(ExecutableTask):
             self._add_outputs(outputs, out_context)
         self.status = "success"
         unprovided = [
-            p for p in self.output_schema.__required_keys__
+            p for p in context_provider.output_schema.__required_keys__
             if p not in out_context
         ]
         if unprovided:
-            raise RuntimeError(f"{self.actor.__class__.__name__} failed to provide declared context: {', '.join(unprovided)}.")
+            raise RuntimeError(f"{actor.__class__.__name__} failed to provide declared context: {', '.join(unprovided)}.")
         contexts = [self.context, out_context] if self.context else [out_context]
         return outputs, merge_contexts(LWW, contexts)
 
@@ -1599,7 +1611,7 @@ class ActorTask(ExecutableTask):
         return layout
 
     async def prepare(self, context: TContext):
-        await self.actor.prepare(context)
+        await cast(ContextProvider, self.actor).prepare(context)
         self._prepared = True
 
     def editor(self, show_title=True):
@@ -1615,11 +1627,12 @@ class ActorTask(ExecutableTask):
         -------
         The editor for the tasks.
         """
-        task_type = type(self.actor).__name__
-        if isinstance(self.actor, FunctionTool):
-            title, prompt = f"{task_type}: {self.actor.function.__name__}", ''
+        actor = cast(Actor, self.actor)
+        task_type = type(actor).__name__
+        if isinstance(actor, FunctionTool):
+            title, prompt = f"{task_type}: {actor.function.__name__}", ''
         else:
-            title, prompt = task_type, self._actor_prompt(self.actor)
+            title, prompt = task_type, self._actor_prompt(actor)
         return Column(
             *self._render_controls(),
             Divider(sizing_mode="stretch_width", margin=(10, 0)),

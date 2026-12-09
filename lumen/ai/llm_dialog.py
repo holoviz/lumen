@@ -6,6 +6,8 @@ Similar to the SourceCatalog but for LLM management.
 Uses param.concrete_descendents to automatically detect all agent types.
 """
 
+from typing import cast
+
 import param
 
 from panel.layout import Column, HSpacer, Row
@@ -54,7 +56,7 @@ class LLMModelCard(Viewer):
 
     description = param.String(default="The description of the model type", doc="Description of the model type")
 
-    llm = param.ClassSelector(class_=Llm, doc="The LLM instance to configure")
+    llm: param.ClassSelector[Llm | None] = param.ClassSelector(class_=Llm, doc="The LLM instance to configure")
 
     llm_choices = param.List(default=[], doc="Available model choices for this card")
 
@@ -62,9 +64,10 @@ class LLMModelCard(Viewer):
 
     def __init__(self, **params):
         super().__init__(**params)
+        llm = cast(Llm, self.llm)
 
         # Get available models for this type
-        current_config = self.llm.model_kwargs.get(self.model_type, {})
+        current_config = llm.model_kwargs.get(self.model_type, {})
         current_model = current_config.get("model", "unknown")
 
         # Use provided llm_choices or get defaults
@@ -97,10 +100,11 @@ class LLMModelCard(Viewer):
         Read from the instance, not the class, so a ``select_models`` list
         passed at construction is what the dropdown offers.
         """
-        available = list(self.llm.select_models)
+        llm = cast(Llm, self.llm)
+        available = list(llm.select_models)
 
         # Get current model to ensure it's included
-        current_config = self.llm.model_kwargs.get(self.model_type, {})
+        current_config = llm.model_kwargs.get(self.model_type, {})
         current_model = current_config.get("model", "")
 
         # Ensure current model is in the list if it exists and is not "unknown"
@@ -111,12 +115,13 @@ class LLMModelCard(Viewer):
 
     def _on_model_change(self, event):
         """Handle model selection change."""
+        llm = cast(Llm, self.llm)
         new_model = event.new
         if new_model and new_model not in {event.old, "No models available"}:
             # Update the LLM model_kwargs
-            if self.model_type not in self.llm.model_kwargs:
-                self.llm.model_kwargs[self.model_type] = {}
-            self.llm.model_kwargs[self.model_type]["model"] = new_model
+            if self.model_type not in llm.model_kwargs:
+                llm.model_kwargs[self.model_type] = {}
+            llm.model_kwargs[self.model_type]["model"] = new_model
 
     def __panel__(self):
         return Column(Markdown(f"**{self.description}**", margin=0), self.model_select)
@@ -135,7 +140,7 @@ class LLMConfigDialog(Viewer):
 
     agent_types = param.List(default=[], doc="Available agents in the UI")
 
-    llm = param.ClassSelector(class_=Llm, doc="The LLM instance to configure")
+    llm: param.ClassSelector[Llm | None] = param.ClassSelector(class_=Llm, doc="The LLM instance to configure")
 
     llm_choices = param.List(default=[], doc="Available model choices to display in dropdowns")
 
@@ -145,18 +150,19 @@ class LLMConfigDialog(Viewer):
 
     def __init__(self, **params):
         super().__init__(**params)
+        llm = cast(Llm, self.llm)
 
         # Store original values for cancellation; None means the LLM omits temperature.
-        self._original_temp = getattr(self.llm, "temperature", DEFAULT_TEMPERATURE)
-        self._original_models = dict(self.llm.model_kwargs)
-        self._original_provider = type(self.llm).__name__
+        self._original_temp = getattr(llm, "temperature", DEFAULT_TEMPERATURE)
+        self._original_models = dict(llm.model_kwargs)
+        self._original_provider = type(llm).__name__
 
         # Auto-detect available providers if not provided
         if not self.provider_choices:
             self.provider_choices = self._get_available_providers()
 
         # Provider selection
-        current_provider_class = type(self.llm)
+        current_provider_class = type(llm)
         self._provider_select = Select(
             label="LLM Provider",
             value=current_provider_class,
@@ -243,7 +249,7 @@ class LLMConfigDialog(Viewer):
         # Expose agent descriptions to the LLM so the routing prompt can use
         # them even when model_kwargs entries lack a 'description' key.
         # Descriptions set on the LLM win, so explicit config is not clobbered.
-        self.llm.spec_descriptions = {**self._get_all_agent_types(), **self.llm.spec_descriptions}
+        llm.spec_descriptions = {**self._get_all_agent_types(), **llm.spec_descriptions}
 
         # Flag to prevent update loops during provider changes
         self._updating_provider = False
@@ -284,7 +290,8 @@ class LLMConfigDialog(Viewer):
                 self._updating_provider = True
 
                 # Preserve current temperature if possible
-                current_temp = getattr(self.llm, 'temperature', DEFAULT_TEMPERATURE)
+                llm = cast(Llm, self.llm)
+                current_temp = getattr(llm, 'temperature', DEFAULT_TEMPERATURE)
 
                 # Create new LLM instance - it will use its default model_kwargs
                 new_llm = new_provider_class(temperature=current_temp)
@@ -348,13 +355,14 @@ class LLMConfigDialog(Viewer):
 
     def _refresh_model_cards(self):
         """Create cards for each model type, including all agent types."""
+        llm = cast(Llm, self.llm)
         cards = []
 
         # Get all possible agent types (not just those in model_kwargs)
         all_agent_types = self._get_all_agent_types()
 
         # Combine existing model_kwargs with all agent types
-        all_model_types = set(self.llm.model_kwargs.keys())
+        all_model_types = set(llm.model_kwargs.keys())
         all_model_types.update(all_agent_types.keys())
 
         # Sort model types with predefined types first, then alphabetically
@@ -376,15 +384,15 @@ class LLMConfigDialog(Viewer):
                 continue
 
             # Ensure this model type exists in model_kwargs
-            if model_type not in self.llm.model_kwargs:
+            if model_type not in llm.model_kwargs:
                 # Use the default model from model_kwargs if available, otherwise use first select_models
-                default_model_config = self.llm.model_kwargs.get("default", {}).copy()
-                if not default_model_config and self.llm.select_models:
-                    default_model_config = {"model": self.llm.select_models[0]}
-                self.llm.model_kwargs[model_type] = default_model_config
+                default_model_config = llm.model_kwargs.get("default", {}).copy()
+                if not default_model_config and llm.select_models:
+                    default_model_config = {"model": llm.select_models[0]}
+                llm.model_kwargs[model_type] = default_model_config
 
             # Create a temporary card to get provider-specific defaults
-            temp_card = LLMModelCard(llm=self.llm, model_type=model_type, llm_choices=[], description="")
+            temp_card = LLMModelCard(llm=llm, model_type=model_type, llm_choices=[], description="")
             provider_defaults = temp_card._get_default_models()
 
             # For provider-specific filtering, only use llm_choices if they're compatible
@@ -404,16 +412,16 @@ class LLMConfigDialog(Viewer):
                 llm_choices = ["No models available"]
 
             # Get current model for this type
-            current_config = self.llm.model_kwargs.get(model_type, {})
+            current_config = llm.model_kwargs.get(model_type, {})
             current_model = current_config.get("model", "")
 
             # If current model is not in available choices, update to first choice
             if current_model not in llm_choices and llm_choices[0] != "No models available":
-                self.llm.model_kwargs[model_type]["model"] = llm_choices[0]
+                llm.model_kwargs[model_type]["model"] = llm_choices[0]
                 current_model = llm_choices[0]
 
             card = LLMModelCard(
-                llm=self.llm,
+                llm=llm,
                 model_type=model_type,
                 llm_choices=llm_choices,
                 description=all_agent_types[model_type],
@@ -432,10 +440,11 @@ class LLMConfigDialog(Viewer):
         return DEFAULT_TEMPERATURE if temperature is None else temperature
 
     def _set_temperature(self, temperature):
-        if not hasattr(self.llm, "temperature") or self.llm.temperature == temperature:
+        llm = cast(Llm, self.llm)
+        if not hasattr(llm, "temperature") or llm.temperature == temperature:
             return
-        with param.edit_constant(self.llm):
-            self.llm.temperature = temperature
+        with param.edit_constant(llm):
+            llm.temperature = temperature
 
     def _apply_slider_temperature(self):
         """
@@ -444,37 +453,40 @@ class LLMConfigDialog(Viewer):
         some models reject any temperature.
         """
         value = self._temperature_slider.value
-        if getattr(self.llm, "temperature", None) is None and value == DEFAULT_TEMPERATURE:
+        llm = cast(Llm, self.llm)
+        if getattr(llm, "temperature", None) is None and value == DEFAULT_TEMPERATURE:
             return
         self._set_temperature(value)
 
     def _apply_changes(self, event):
         """Apply the configuration changes."""
+        llm = cast(Llm, self.llm)
         self._apply_slider_temperature()
 
         # Store new original values
-        self._original_temp = getattr(self.llm, "temperature", DEFAULT_TEMPERATURE)
-        self._original_models = dict(self.llm.model_kwargs)
-        self._original_provider = type(self.llm).__name__
+        self._original_temp = getattr(llm, "temperature", DEFAULT_TEMPERATURE)
+        self._original_models = dict(llm.model_kwargs)
+        self._original_provider = type(llm).__name__
 
         # Notify parent UI of any changes
         if self.on_llm_change:
-            self.on_llm_change(self.llm)
+            self.on_llm_change(llm)
 
         # Close dialog
         self._dialog.open = False
 
     def _reset_to_defaults(self, event):
         """Reset all settings to default values."""
+        llm = cast(Llm, self.llm)
         # Reset temperature to default
         self._temperature_slider.value = DEFAULT_TEMPERATURE
 
         # Reset to original LLM class defaults
-        llm_class = type(self.llm)
+        llm_class = type(llm)
         default_models = llm_class.param.model_kwargs.default
 
-        self.llm.model_kwargs.clear()
-        self.llm.model_kwargs.update(default_models)
+        llm.model_kwargs.clear()
+        llm.model_kwargs.update(default_models)
 
         self._apply_slider_temperature()
 
@@ -483,8 +495,9 @@ class LLMConfigDialog(Viewer):
 
     def _cancel_changes(self, event):
         """Cancel changes and reset to original values."""
+        llm = cast(Llm, self.llm)
         # Reset provider if changed
-        current_provider_class = type(self.llm)
+        current_provider_class = type(llm)
         original_provider_class = None
 
         # Find the original provider class
@@ -496,6 +509,7 @@ class LLMConfigDialog(Viewer):
         if current_provider_class != original_provider_class and original_provider_class:
             # Revert to original provider
             self.llm = original_provider_class(temperature=self._original_temp)
+            llm = cast(Llm, self.llm)
             self._provider_select.value = original_provider_class
 
         # Reset temperature slider
@@ -503,8 +517,8 @@ class LLMConfigDialog(Viewer):
         self._set_temperature(self._original_temp)
 
         # Reset model configurations
-        self.llm.model_kwargs.clear()
-        self.llm.model_kwargs.update(self._original_models)
+        llm.model_kwargs.clear()
+        llm.model_kwargs.update(self._original_models)
 
         # Refresh model cards to original state
         self._refresh_model_cards()
