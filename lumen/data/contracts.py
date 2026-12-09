@@ -18,7 +18,7 @@ import re
 
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, TypeGuard
 
 import pandas as pd
 import sqlglot
@@ -248,7 +248,7 @@ class QueryColumns:
             self.coverage, self.reason = PARTIAL, reason
 
 
-def _is_table(source: Any) -> bool:
+def _is_table(source: Any) -> TypeGuard[exp.Table]:
     return isinstance(source, exp.Table) and isinstance(source.this, exp.Identifier)
 
 
@@ -361,7 +361,7 @@ class _Resolver:
         self.found.unresolved.add(column.name)
 
 
-def _scopes(parsed: exp.Expression, schema: dict, dialect: str | None) -> tuple[list[Scope], bool]:
+def _scopes(parsed: sqlglot.Expr, schema: dict[str, object], dialect: str | None) -> tuple[list[Scope], bool]:
     """
     The query levels of ``parsed``, qualified as far as the schema allows,
     and whether its columns are left as written because qualify gave up.
@@ -370,14 +370,17 @@ def _scopes(parsed: exp.Expression, schema: dict, dialect: str | None) -> tuple[
     # without the schema it is kept as written, so a check can say it is missing.
     # Without a schema, output aliases in HAVING or GROUP BY make qualify give up,
     # and the columns are then resolved as written.
-    attempts = [{"schema": schema}] if schema else []
-    attempts += [{"schema": None}, {"schema": None, "qualify_columns": False}]
+    attempts: list[tuple[dict[str, object] | None, bool]] = (
+        [(schema, True)] if schema else []
+    )
+    attempts += [(None, True), (None, False)]
     error: Exception | None = None
-    for options in attempts:
+    for known_schema, qualify_columns in attempts:
         try:
             qualified = qualify(parsed.copy(), dialect=dialect, expand_stars=False,
-                                validate_qualify_columns=False, quote_identifiers=False, **options)
-            return traverse_scope(qualified), options.get("qualify_columns") is False
+                                validate_qualify_columns=False, quote_identifiers=False,
+                                schema=known_schema, qualify_columns=qualify_columns)
+            return traverse_scope(qualified), not qualify_columns
         except (OptimizeError, SqlglotError) as exc:
             error = exc
     raise OptimizeError(str(error))
@@ -446,6 +449,8 @@ def query_columns(sql: str, schema: Schema | None = None, dialect: str | None = 
             resolver.resolve(scope, column, outputs)
         for alias in _projected_star(scope):
             source = scope.sources[alias]
+            if not _is_table(source):
+                continue
             found.add(resolver.table(source))
             found.partly(f"It reads {source.name} with *.")
     if found.unresolved:

@@ -19,7 +19,7 @@ from itertools import product
 from os.path import basename
 from pathlib import Path
 from typing import (
-    TYPE_CHECKING, Any, ClassVar, Literal,
+    TYPE_CHECKING, Any, Callable, ClassVar, Literal, ParamSpec, TypeVar, cast,
 )
 from urllib.parse import quote, urlparse
 
@@ -52,6 +52,9 @@ from ..util import (
     is_lazyframe, is_narwhals, is_ref, merge_schemas, to_backend,
 )
 from ..validation import ValidationError, match_suggestion_message
+
+_SchemaT = TypeVar("_SchemaT")
+_P = ParamSpec("_P")
 
 if TYPE_CHECKING:
     from dask.dataframe import DataFrame as dDataFrame, Series as dSeries
@@ -165,9 +168,10 @@ def cached(method, locks=None):
     return wrapped
 
 
-def cached_schema(method, locks=None):
+def cached_schema(method: Callable[_P, _SchemaT], locks=None) -> Callable[_P, _SchemaT]:
     if locks is None:
         locks = weakref.WeakKeyDictionary()
+    schema_method = cast(Callable[..., _SchemaT], method)
     @wraps(method)
     def wrapped(self, table: str | None = None, limit: int | None = None, shuffle: bool = False):
         if self in locks:
@@ -194,11 +198,11 @@ def cached_schema(method, locks=None):
                 if missing in new_schema and limit is None and not shuffle:
                     schema[missing] = new_schema[missing]
                 else:
-                    schema[missing] = method(self, missing, limit, shuffle)
+                    schema[missing] = schema_method(self, missing, limit, shuffle)
             with main_lock:
                 self._set_schema_cache(schema)
-        return schema if table is None else schema[table]
-    return wrapped
+        return cast(_SchemaT, schema if table is None else schema[table])
+    return cast(Callable[_P, _SchemaT], wrapped)
 
 
 def _is_empty_metadata(value) -> bool:
@@ -310,7 +314,7 @@ class Source(MultiTypeComponent):
     cache_per_query = param.Boolean(default=True, doc="""
         Whether to query the whole dataset or individual queries.""")
 
-    cache_dir = param.String(default=None, doc="""
+    cache_dir: param.String[str | None] = param.String(default=None, doc="""
         Whether to enable local cache and write file to disk.""")
 
     cache_data = param.Boolean(default=True, doc="""
@@ -333,7 +337,7 @@ class Source(MultiTypeComponent):
         May be used to override the default _get_table_metadata
         implementation of the Source.""")
 
-    root = param.ClassSelector(class_=Path, precedence=-1, doc="""
+    root: param.ClassSelector[Path | None] = param.ClassSelector(class_=Path, precedence=-1, doc="""
         Root folder of the cache_dir, default is config.root""")
 
     shared = param.Boolean(default=False, doc="""
@@ -449,7 +453,7 @@ class Source(MultiTypeComponent):
 
         spec = spec.copy()
         src_type_name = spec.pop('type', None)
-        source_type = Source._get_type(src_type_name)
+        source_type = cast(type[Source], Source._get_type(src_type_name))
         if cls is Source:
             spec['type'] = src_type_name
             return source_type.from_spec(spec)
@@ -484,7 +488,7 @@ class Source(MultiTypeComponent):
             sha.update(_generate_hash(v))
         return sha.hexdigest()
 
-    def _get_metadata_cache(self) -> dict[str, dict[str, Any]]:
+    def _get_metadata_cache(self) -> dict[str, dict[str, Any]] | None:
         metadata = self._metadata_cache if self._metadata_cache else None
         sha = self._get_source_hash()
         if self.cache_dir:
@@ -500,7 +504,7 @@ class Source(MultiTypeComponent):
                     metadata[table] = table_metadata
         return metadata
 
-    def _get_schema_cache(self) -> dict[str, dict[str, Any]]:
+    def _get_schema_cache(self) -> dict[str, dict[str, Any]] | None:
         schema = self._schema_cache if self._schema_cache else None
         sha = self._get_source_hash()
         if self.cache_dir:
@@ -973,7 +977,7 @@ class RESTSource(Source):
 
     url = param.String(doc="URL of the REST endpoint to monitor.")
 
-    source_type: ClassVar[str] = 'rest'
+    source_type: ClassVar[str | None] = 'rest'
 
     @cached_schema
     def get_schema(
@@ -1102,7 +1106,7 @@ class FileSource(Source):
 
     _template_re = re.compile(r'(\$\{[\w.]+\})')
 
-    source_type: ClassVar[str] = 'file'
+    source_type: ClassVar[str | None] = 'file'
 
     def __init__(self, **params):
         if 'files' in params:
@@ -1725,7 +1729,7 @@ class JSONSource(FileSource):
         ```
     """)
 
-    source_type: ClassVar[str] = 'json'
+    source_type: ClassVar[str | None] = 'json'
 
     def _resolve_template_vars(self, template: str) -> list[str]:
         template_vars = self._template_re.findall(template)
@@ -1769,7 +1773,7 @@ class WebsiteSource(Source):
 
     urls = param.List(doc="URLs of the websites to monitor.")
 
-    source_type: ClassVar[str] = 'live'
+    source_type: ClassVar[str | None] = 'live'
 
     @cached_schema
     def get_schema(
@@ -1818,7 +1822,7 @@ class PanelSessionSource(Source):
 
     timeout = param.Parameter(default=5)
 
-    source_type: ClassVar[str] = 'session_info'
+    source_type: ClassVar[str | None] = 'session_info'
 
     @cached_schema
     def get_schema(
@@ -1957,7 +1961,7 @@ class JoinedSource(Source):
         ```
         """)
 
-    source_type: ClassVar[str] = 'join'
+    source_type: ClassVar[str | None] = 'join'
 
     def get_tables(self) -> list[str]:
         return list(self.tables)
@@ -2086,7 +2090,7 @@ class DerivedSource(Source):
     transforms = param.List(doc="""
         A list of transforms to apply to all tables of this source.""")
 
-    source_type: ClassVar[str] = 'derived'
+    source_type: ClassVar[str | None] = 'derived'
 
     @classmethod
     def _validate_filters(cls, *args, **kwargs) -> list[dict[str, Any] | str]:  # type: ignore
