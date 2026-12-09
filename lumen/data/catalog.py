@@ -4,7 +4,8 @@ import asyncio
 import warnings
 
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any
+from re import Match
+from typing import TYPE_CHECKING, Any, cast
 
 import yaml
 
@@ -23,6 +24,7 @@ if TYPE_CHECKING:
     from collections.abc import Iterable
 
     from ..sources import Source
+    from ..sources.base import BaseSQLSource
 
 # Separators models use between a source and a table name.
 _SLUG_DELIMITERS = ("/", ".", SOURCE_TABLE_SEPARATOR.strip())
@@ -49,10 +51,13 @@ def resolve_table_slug(reference: str, slugs: Iterable[str]) -> str:
     if raw in slugs:
         return raw
     target = raw.lower()
-    parts = [
-        (slug, *(slug.split(SOURCE_TABLE_SEPARATOR, 1) if SOURCE_TABLE_SEPARATOR in slug else (None, slug)))
-        for slug in slugs
-    ]
+    parts: list[tuple[str, str | None, str]] = []
+    for slug in slugs:
+        if SOURCE_TABLE_SEPARATOR in slug:
+            source, table = slug.split(SOURCE_TABLE_SEPARATOR, 1)
+        else:
+            source, table = None, slug
+        parts.append((slug, source, table))
     # Every split point, since table names may themselves contain dots.
     suffixes = {raw[i + 1:].strip().lower() for i, char in enumerate(raw) if char in _SLUG_DELIMITERS}
     tiers = (
@@ -405,7 +410,8 @@ class Metaset:
             if label in by_name:
                 groups.append((None, [by_name[label]]))
                 continue
-            stem = INDEXED_COLUMN_RE.match(label.split("..", 1)[0]).group("stem")
+            match = cast(Match[str], INDEXED_COLUMN_RE.match(label.split("..", 1)[0]))
+            stem = match.group("stem")
             members = [
                 c for c in columns
                 if (m := INDEXED_COLUMN_RE.match(c.name)) and m.group("stem") == stem
@@ -448,6 +454,7 @@ class Metaset:
         # Tables are in relevance order, so once one table had to drop
         # detail no less relevant table gets more.
         details = ("full", "types", "names")
+        detail = "full"
         for slug in primary_slugs:
             entry = self.catalog[slug]
             rendered = None
@@ -748,7 +755,7 @@ async def get_metaset(
             catalog_entry.source = source
         else:
             try:
-                metadata = source.get_metadata(table_name)
+                metadata = cast(Source, source).get_metadata(table_name)
             except Exception as e:
                 log_debug(f"Failed to get metadata for table {table_name} in source {source_name}: {e}")
                 metadata = {}
@@ -765,7 +772,9 @@ async def get_metaset(
                     for col_name, col_values in metadata.get("columns", {}).items()
                 ],
                 source=source,
-                sql_expr=source.get_sql_expr(source.normalize_table(table_name)),
+                sql_expr=cast("BaseSQLSource", source).get_sql_expr(
+                    cast("BaseSQLSource", source).normalize_table(table_name)
+                ),
                 description=metadata.get("description"),
             )
         catalog_data[table_slug] = catalog_entry
@@ -792,7 +801,7 @@ class DbtslMetadata:
     name: str
     similarity: float
     description: str | None = None
-    dimensions: dict[str, list] = field(default_factory=dict)
+    dimensions: dict[str, dict[str, Any]] = field(default_factory=dict)
     queryable_granularities: list[str] = field(default_factory=list)
 
     def __str__(self) -> str:

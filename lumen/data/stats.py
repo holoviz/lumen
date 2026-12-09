@@ -45,7 +45,7 @@ from concurrent.futures import (
 )
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 from urllib.parse import unquote
 
 import numpy as np
@@ -61,6 +61,16 @@ from .sharing import shares_values, sharing
 from .utils import log_debug
 
 if TYPE_CHECKING:
+    import duckdb
+    from google.cloud.bigquery import Client as BigQueryClient
+    from snowflake.connector.connection import SnowflakeConnection
+    from sqlalchemy.engine import Engine
+
+    from ..sources.base import BaseSQLSource
+    from ..sources.bigquery import BigQuerySource
+    from ..sources.duckdb import DuckDBSource
+    from ..sources.snowflake import SnowflakeSource
+    from ..sources.sqlalchemy import SQLAlchemySource
     from ..sources.base import Source
 
 #: Bumped whenever the computed statistics change meaning, which invalidates
@@ -386,7 +396,7 @@ class StatsAdapter:
         if isinstance(tables, dict) and isinstance(tables.get(table), str):
             return tables[table]
         try:
-            return self.source.get_sql_expr(table)
+            return cast("BaseSQLSource", self.source).get_sql_expr(table)
         except Exception:
             return table
 
@@ -426,7 +436,7 @@ class StatsAdapter:
         """A FROM-clause item for `table`."""
         if name := self.bare_name(table):
             return _quote_qualified(name, self.dialect)
-        return f"({self.source.get_sql_expr(table)}) {self.alias('lumen_t')}"
+        return f"({cast('BaseSQLSource', self.source).get_sql_expr(table)}) {self.alias('lumen_t')}"
 
     def params(self, table: str):
         return (getattr(self.source, "table_params", None) or {}).get(table) or None
@@ -451,7 +461,7 @@ class StatsAdapter:
         # Sources without a stable identity share a pool per type rather
         # than leaking one per instance.
         pool = self.identity() or type(self.source).__name__
-        return _run_abandonable(lambda: self.source.execute(sql, params), timeout, pool)
+        return _run_abandonable(lambda: cast("BaseSQLSource", self.source).execute(sql, params), timeout, pool)
 
     # Metadata ------------------------------------------------------------------
 
@@ -524,7 +534,9 @@ class DuckDBStatsAdapter(StatsAdapter):
                 )
             except Exception:
                 return None
-            tokens.append(";".join(f"{name}:{oid}:{size}" for name, oid, size in df.itertuples(index=False)))
+            tokens.append(
+                ";".join(f"{name}:{oid}:{size}" for name, oid, size in df.itertuples(index=False, name=None))
+            )
         return "|".join(tokens) or None
 
     def _referenced_tables(self, table: str) -> list[str]:
@@ -540,7 +552,7 @@ class DuckDBStatsAdapter(StatsAdapter):
 
     def execute(self, sql: str, params=None, timeout: float | None = None) -> pd.DataFrame:
         # A cursor per statement so interrupt() only stops this one.
-        cursor = self.source._connection.cursor()
+        cursor = cast("duckdb.DuckDBPyConnection", cast("DuckDBSource", self.source)._connection).cursor()
 
         def run():
             return (cursor.execute(sql, params) if params else cursor.execute(sql)).fetch_df()
@@ -568,14 +580,16 @@ class DuckDBStatsAdapter(StatsAdapter):
         except Exception:
             return set(), {}
         pk, fks = set(), {}
-        for row in df.itertuples(index=False):
-            cols = list(row.constraint_column_names)
-            if row.constraint_type == "PRIMARY KEY" and len(cols) == 1:
+        for constraint_type, constraint_columns, referenced_table, referenced_columns in df.itertuples(
+            index=False, name=None
+        ):
+            cols = list(constraint_columns)
+            if constraint_type == "PRIMARY KEY" and len(cols) == 1:
                 pk.add(cols[0])
-            elif row.constraint_type == "FOREIGN KEY":
-                refs = list(row.referenced_column_names)
+            elif constraint_type == "FOREIGN KEY":
+                refs = list(referenced_columns)
                 for col, ref in zip(cols, refs, strict=False):
-                    fks[col] = f"{row.referenced_table}.{ref}"
+                    fks[col] = f"{referenced_table}.{ref}"
         return pk, fks
 
     def exact_row_count(self, table):
@@ -618,19 +632,23 @@ class DuckDBStatsAdapter(StatsAdapter):
             )
         except Exception:
             return False
-        by_name = {str(row.col): row for row in df.itertuples(index=False)}
+        by_name = {
+            str(col): (nulls, mins, maxs)
+            for col, nulls, mins, maxs in df.itertuples(index=False, name=None)
+        }
         found = False
         for col in columns:
             row = by_name.get(col.name)
             if row is None:
                 continue
             found = True
-            if rows and row.nulls is not None and not pd.isna(row.nulls):
-                col.nulls = float(row.nulls) / rows
+            nulls, row_mins, row_maxs = row
+            if rows and nulls is not None and not pd.isna(nulls):
+                col.nulls = float(nulls) / rows
             if col.kind in ("numeric", "temporal"):
                 caster = _caster(col)
-                mins = [caster(v) for v in row.mins if v is not None]
-                maxs = [caster(v) for v in row.maxs if v is not None]
+                mins = [caster(v) for v in row_mins if v is not None]
+                maxs = [caster(v) for v in row_maxs if v is not None]
                 mins = [v for v in mins if v is not None]
                 maxs = [v for v in maxs if v is not None]
                 if mins and maxs:
@@ -687,7 +705,7 @@ class SQLAlchemyStatsAdapter(StatsAdapter):
         )
 
     def identity(self) -> str | None:
-        url = getattr(self.source, "_url", None)
+        url = getattr(cast("SQLAlchemySource", self.source), "_url", None)
         if url is None:
             return None
         if url.get_backend_name() == "sqlite":
@@ -696,7 +714,7 @@ class SQLAlchemyStatsAdapter(StatsAdapter):
         return url.render_as_string(hide_password=True)
 
     def _sqlite_path(self) -> str | None:
-        database = self.source._url.database or ""
+        database = cast("SQLAlchemySource", self.source)._url.database or ""
         if database in ("", ":memory:"):
             return None
         database = database.split("?", 1)[0].removeprefix("file:")
@@ -724,7 +742,7 @@ class SQLAlchemyStatsAdapter(StatsAdapter):
             try:
                 cols = inspector.get_columns(split[1], schema=split[0])
                 if cols:
-                    return [(col["name"], str(col["type"]) or None) for col in cols]
+                    return [(str(col["name"]), str(col["type"]) or None) for col in cols]
             except Exception as e:
                 log_debug(f"[table_stats] inspector failed for {table!r}: {e}")
         return super().columns(table, relation, timeout)
@@ -757,7 +775,7 @@ class SQLAlchemyStatsAdapter(StatsAdapter):
     def _execute_sqlite(self, sql, params, timeout):
         # SQLite has no statement timeout, but a progress handler can abort
         # the statement from inside the engine rather than abandoning a thread.
-        raw = self.source._engine.raw_connection()
+        raw = cast("Engine", cast("SQLAlchemySource", self.source)._engine).raw_connection()
         try:
             conn = getattr(raw, "driver_connection", None) or raw.connection
             deadline = time.monotonic() + timeout if timeout else None
@@ -787,7 +805,7 @@ class SQLAlchemyStatsAdapter(StatsAdapter):
         try:
             # SET LOCAL ends with the transaction, so nothing has to run
             # after a timeout has aborted it.
-            with self.source._engine.connect() as conn, conn.begin():
+            with cast("Engine", cast("SQLAlchemySource", self.source)._engine).connect() as conn, conn.begin():
                 conn.exec_driver_sql(f"SET LOCAL statement_timeout = {max(1, int(timeout * 1000))}")
                 result = conn.execute(stmt, params or {})
                 return pd.DataFrame(result.fetchall(), columns=list(result.keys()))
@@ -836,24 +854,29 @@ class SQLAlchemyStatsAdapter(StatsAdapter):
             return False
         if df.empty:
             return False
-        by_name = {row.attname: row for row in df.itertuples(index=False)}
+        by_name = {
+            attname: (null_frac, n_distinct, mcv, mcf, hist)
+            for attname, null_frac, n_distinct, mcv, mcf, hist
+            in df.itertuples(index=False, name=None)
+        }
         for col in columns:
             row = by_name.get(col.name)
             if row is None:
                 continue
-            col.nulls = float(row.null_frac)
-            n_distinct = float(row.n_distinct)
+            null_frac, distinct_value, mcv_value, mcf_value, hist_value = row
+            col.nulls = float(null_frac)
+            n_distinct = float(distinct_value)
             if n_distinct < 0 and rows:
                 col.distinct = round(-n_distinct * rows)
             elif n_distinct > 0:
                 col.distinct = int(n_distinct)
-            mcv = _parse_pg_array(row.mcv)
-            freqs = [float(f) for f in _parse_pg_array(row.mcf)]
+            mcv = _parse_pg_array(mcv_value)
+            freqs = [float(f) for f in _parse_pg_array(mcf_value)]
             caster = _caster(col) if col.kind in ("numeric", "temporal") else (lambda v: v)
             if mcv and len(mcv) == len(freqs):
                 col.values = [[_to_python(caster(v)), f] for v, f in zip(mcv, freqs, strict=False)]
                 col.values_complete = bool(col.distinct and len(mcv) >= col.distinct)
-            hist = _parse_pg_array(row.hist)
+            hist = _parse_pg_array(hist_value)
             if col.kind in ("numeric", "temporal"):
                 bounds = [caster(v) for v in hist + mcv]
                 bounds = [b for b in bounds if b is not None]
@@ -931,7 +954,7 @@ class SnowflakeStatsAdapter(StatsAdapter):
         from snowflake.connector.constants import (  # type: ignore[import-not-found]
             FIELD_ID_TO_NAME,
         )
-        cursor = self.source._conn.cursor()
+        cursor = cast("SnowflakeConnection", cast("SnowflakeSource", self.source)._conn).cursor()
         try:
             meta = cursor.describe(f"SELECT * FROM {relation}")
         except Exception as e:
@@ -946,7 +969,7 @@ class SnowflakeStatsAdapter(StatsAdapter):
         return columns
 
     def identity(self):
-        src = self.source
+        src = cast("SnowflakeSource", self.source)
         if not getattr(src, "account", None):
             return None
         # Stats computed under one role must not be served to another.
@@ -960,7 +983,7 @@ class SnowflakeStatsAdapter(StatsAdapter):
     def execute(self, sql, params=None, timeout=None):
         # The source's shared cursor would interleave with user queries, and
         # a cursor-level timeout cancels the query server-side.
-        cursor = self.source._conn.cursor()
+        cursor = cast("SnowflakeConnection", cast("SnowflakeSource", self.source)._conn).cursor()
         kwargs = {"timeout": max(1, math.ceil(timeout))} if timeout else {}
         start = time.monotonic()
         try:
@@ -1034,7 +1057,7 @@ class BigQueryStatsAdapter(StatsAdapter):
         if not (name := self.bare_name(table)):
             return None
         try:
-            return self.source._get_table(name.replace("`", ""))
+            return cast("BigQuerySource", self.source)._get_table(name.replace("`", ""))
         except Exception:
             return None
 
@@ -1042,7 +1065,7 @@ class BigQueryStatsAdapter(StatsAdapter):
         bq_table = self._table(table)
         return str(bq_table.modified) if bq_table is not None and bq_table.modified else None
 
-    def columns(self, table, relation, timeout):
+    def columns(self, table, relation, timeout) -> list[tuple[str, str | None]]:
         from google.cloud import bigquery  # type: ignore[import-not-found]
 
         # A LIMIT 0 result carries no SQL types. Tables have a schema; any
@@ -1051,7 +1074,7 @@ class BigQueryStatsAdapter(StatsAdapter):
             fields = bq_table.schema
         else:
             try:
-                job = self.source._sql_client.query(
+                job = cast("BigQueryClient", cast("BigQuerySource", self.source)._sql_client).query(
                     f"SELECT * FROM {relation}",
                     job_config=bigquery.QueryJobConfig(dry_run=True, use_query_cache=False),
                 )
@@ -1059,21 +1082,21 @@ class BigQueryStatsAdapter(StatsAdapter):
             except Exception as e:
                 log_debug(f"[table_stats] dry run failed for {table!r}: {e}")
                 return super().columns(table, relation, timeout)
-        return [(field.name, _bigquery_type(field)) for field in fields]
+        return [(str(field.name), _bigquery_type(field)) for field in fields]
 
     def execute(self, sql, params=None, timeout=None):
         from google.cloud import bigquery  # type: ignore[import-not-found]
 
         # Built here rather than by source.execute, which replaces any
         # job_config when it binds parameters and would drop the caps.
-        config = self.source._build_query_config(params) if params else bigquery.QueryJobConfig()
+        config = cast("BigQuerySource", self.source)._build_query_config(params) if params else bigquery.QueryJobConfig()
         if self.max_bytes_billed:
             config.maximum_bytes_billed = int(self.max_bytes_billed)
         if timeout:
             config.job_timeout_ms = max(1, int(timeout * 1000))
         start = time.monotonic()
         try:
-            return self.source.execute(sql, None, job_config=config)
+            return cast("BigQuerySource", self.source).execute(sql, None, job_config=config)
         except Exception as e:
             if timeout and time.monotonic() - start >= timeout:
                 raise StatementTimeout(f"statement exceeded {timeout:g}s") from e
@@ -1521,7 +1544,10 @@ class TableProfiler(param.Parameterized):
             if col.kind == "other" or nonnull.empty:
                 continue
             try:
-                distinct = int(nonnull.astype(str).nunique()) if nonnull.dtype == object else int(nonnull.nunique())
+                distinct = (
+                    int(cast(int, nonnull.astype(str).nunique()))
+                    if nonnull.dtype == object else int(cast(int, nonnull.nunique()))
+                )
             except Exception:
                 continue
             if col.distinct is None:

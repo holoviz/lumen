@@ -13,6 +13,9 @@ call does in 38ms, and column loops were what made DuckDB look competitive.
 """
 from __future__ import annotations
 
+from collections.abc import Hashable, Mapping
+from typing import cast
+
 import pandas as pd
 
 from .utils import PROFILE_SAMPLE_ROWS, format_float, log_debug
@@ -41,7 +44,7 @@ LINT_MAX_NAMED_COLUMNS = 8
 LINT_NUMERIC_PROBE_ROWS = 20
 
 
-def _format_column_hits(hits: dict[str, str]) -> str:
+def _format_column_hits(hits: Mapping[Hashable, str]) -> str:
     """Render ``{column: detail}`` pairs for a finding, truncated to a readable length."""
     listed = list(hits.items())[:LINT_MAX_NAMED_COLUMNS]
     rendered = [f'"{col}" ({detail})' for col, detail in listed]
@@ -51,8 +54,8 @@ def _format_column_hits(hits: dict[str, str]) -> str:
 
 
 def _lint_nulls(df: pd.DataFrame) -> list[str]:
-    fractions = df.isnull().mean()
-    dirty = fractions[fractions > LINT_NULL_THRESHOLD]
+    fractions = cast(pd.Series, df.isnull().mean())
+    dirty = cast(pd.Series, fractions[fractions > LINT_NULL_THRESHOLD])
     if dirty.empty:
         return []
     hits = {col: f"{frac:.1%} null" for col, frac in dirty.items()}
@@ -67,22 +70,23 @@ def _lint_duplicates(df: pd.DataFrame) -> list[str]:
 
 
 def _lint_sentinels(df: pd.DataFrame) -> list[str]:
-    numeric = df.select_dtypes(include="number")
+    numeric = cast(pd.DataFrame, df.select_dtypes(include="number"))
     if numeric.empty:
         return []
     hits, found = {}, set()
-    for col, values in numeric.items():
+    for col, raw_values in numeric.items():
+        values = cast(pd.Series, raw_values)
         sentinel = values.isin(LINT_SENTINELS)
         if not sentinel.any():
             continue
         # A placeholder sits outside the range of the real values; one inside
         # it is ordinary data, e.g. customer 9999 among ids 1 to 21,390.
-        others = values[~sentinel].dropna()
+        others = cast(pd.Series, values[~sentinel]).dropna()
         if not others.empty:
             sentinel &= (values < others.min()) | (values > others.max())
         if count := int(sentinel.sum()):
             hits[col] = f"{count} rows"
-            found.update(values[sentinel].unique().tolist())
+            found.update(cast(pd.Series, values[sentinel]).unique().tolist())
     if not hits:
         return []
     return [
@@ -113,9 +117,11 @@ def _lint_numeric_text(df: pd.DataFrame) -> list[str]:
         values = df[col].dropna()
         if values.empty:
             continue
-        if pd.to_numeric(values.head(LINT_NUMERIC_PROBE_ROWS), errors="coerce").isna().any():
+        probe = cast(pd.Series, pd.to_numeric(values.head(LINT_NUMERIC_PROBE_ROWS), errors="coerce"))
+        if probe.isna().any():
             continue
-        if pd.to_numeric(values, errors="coerce").notna().all():
+        converted = cast(pd.Series, pd.to_numeric(values, errors="coerce"))
+        if converted.notna().all():
             hits[col] = "every value parses as a number"
     if not hits:
         return []
@@ -134,7 +140,7 @@ def _lint_constant(df: pd.DataFrame) -> list[str]:
 
 
 def _lint_outliers(df: pd.DataFrame) -> list[str]:
-    numeric = df.select_dtypes(include="number")
+    numeric = cast(pd.DataFrame, df.select_dtypes(include="number"))
     if numeric.empty:
         return []
     numeric = numeric.loc[:, numeric.count() >= LINT_MIN_QUANTILE_ROWS]
@@ -211,11 +217,11 @@ def lint_data(
     if sampled:
         # Fixed seed so the same result always yields the same findings; a
         # profiler that reported different problems on each run would be noise.
-        df = df.sample(PROFILE_SAMPLE_ROWS, random_state=0)
+        df = cast(pd.DataFrame, df.sample(PROFILE_SAMPLE_ROWS, random_state=0))
 
     rows = df
     if columns is not None:
-        df = df[[col for col in df.columns if str(col).lower() in columns]]
+        df = cast(pd.DataFrame, df[[col for col in df.columns if str(col).lower() in columns]])
 
     findings = []
     for check in checks:

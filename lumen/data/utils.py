@@ -12,7 +12,7 @@ import math
 import re
 
 from shutil import get_terminal_size
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 import pandas as pd
 import sqlglot
@@ -23,6 +23,9 @@ from ..sources.base import Source
 from ..transforms import SQLRemoveSourceSeparator
 from ..util import log
 from .sharing import shares_values, sharing
+
+if TYPE_CHECKING:
+    from ..sources.base import BaseSQLSource
 
 # Rows beyond which a frame is sampled before being profiled. Shared by
 # describe_data_sync and lint_data so the summary an LLM reads and the findings
@@ -191,7 +194,7 @@ async def get_schema(
     reduce_enums: bool = True,
     shuffle: bool = True,
     **get_kwargs
-):
+) -> dict[str, Any]:
     if not shares_values():
         include_min_max = include_enum = False
         include_type = include_type and sharing.share != "none"
@@ -201,7 +204,7 @@ async def get_schema(
         if "limit" not in get_kwargs:
             get_kwargs["limit"] = 100
         schema = await asyncio.to_thread(source.get_schema, table, shuffle=shuffle, **get_kwargs)
-    schema = dict(schema)
+    schema: dict[str, Any] = dict(schema)
 
     # first pop regardless to prevent
     # argument of type 'numpy.int64' is not iterable
@@ -434,7 +437,7 @@ def parse_table_slug(table: str, sources: list[Source], normalize: bool = True) 
         a_source_obj = sources[0] if sources else None
         a_table = table
     if normalize:
-        a_table = a_source_obj.normalize_table(a_table)
+        a_table = cast("BaseSQLSource", a_source_obj).normalize_table(a_table)
     return a_source_obj, a_table
 
 

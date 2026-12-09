@@ -13,6 +13,7 @@ from functools import partial, wraps
 from logging import getLogger
 from pathlib import Path
 from subprocess import check_output
+from typing import TYPE_CHECKING, Any, TypeGuard, TypeVar, cast, overload
 
 import bokeh
 import narwhals as narwhals_any
@@ -29,6 +30,11 @@ from jinja2 import DebugUndefined, Environment, Undefined
 from packaging.version import Version
 from pandas.core.dtypes.dtypes import CategoricalDtype
 from panel.io.state import state
+
+if TYPE_CHECKING:
+    from narwhals.stable.v2.typing import Frame, IntoDataFrame, IntoFrame, IntoLazyFrame
+
+_T = TypeVar("_T")
 
 log = getLogger(__name__)
 
@@ -62,7 +68,7 @@ class NumpyDumper(yaml.SafeDumper):
             data = str(data)
         return super().represent_data(data)
 
-def is_narwhals(obj):
+def is_narwhals(obj: object) -> TypeGuard[narwhals_any.DataFrame | narwhals_any.LazyFrame]:
     """Return True if obj is a narwhals DataFrame or LazyFrame.
 
     Tested against the bare namespace on purpose: narwhals.stable.v1 and v2
@@ -72,7 +78,7 @@ def is_narwhals(obj):
     return isinstance(obj, (narwhals_any.DataFrame, narwhals_any.LazyFrame))
 
 
-def is_lazyframe(obj):
+def is_lazyframe(obj: object) -> TypeGuard[narwhals_any.LazyFrame]:
     """Return True if obj is a narwhals LazyFrame, from any narwhals namespace.
 
     Callers need this before len(), slicing or item access, none of which a
@@ -81,7 +87,27 @@ def is_lazyframe(obj):
     return isinstance(obj, narwhals_any.LazyFrame)
 
 
-def as_narwhals(df):
+@overload
+def as_narwhals(df: Frame) -> Frame: ...
+
+
+@overload
+def as_narwhals(df: IntoDataFrame) -> nw.DataFrame[Any]: ...
+
+
+@overload
+def as_narwhals(df: IntoLazyFrame) -> nw.LazyFrame[Any]: ...
+
+
+@overload
+def as_narwhals(df: IntoFrame) -> Frame: ...
+
+
+@overload
+def as_narwhals(df: _T) -> _T: ...
+
+
+def as_narwhals(df: object) -> object:
     """Return df wrapped as a narwhals frame, or df unchanged if it cannot be.
 
     Wrapping a pandas DataFrame is lossless and free: to_native() returns the
@@ -94,7 +120,7 @@ def as_narwhals(df):
     dd = try_import('dask.dataframe', load=False)
     if dd is not None and isinstance(df, dd.DataFrame):
         return df
-    return nw.from_native(df, pass_through=True)
+    return nw.from_native(cast("IntoFrame", df), pass_through=True)
 
 
 def collect_lazy(df):
@@ -211,6 +237,7 @@ def to_backend(df, backend):
         return df
     if is_lazyframe(narwhals_df):
         narwhals_df = narwhals_df.collect()
+    narwhals_df = cast("nw.DataFrame[Any]", narwhals_df)
     if narwhals_df.implementation.name.lower() == backend:
         return df
     if backend == 'pandas':
@@ -220,7 +247,23 @@ def to_backend(df, backend):
     return narwhals_df.to_arrow()
 
 
-def as_pandas(df):
+@overload
+def as_pandas(df: pd.DataFrame) -> pd.DataFrame: ...
+
+
+@overload
+def as_pandas(df: Frame | IntoFrame) -> pd.DataFrame: ...
+
+
+@overload
+def as_pandas(df: narwhals_any.DataFrame | narwhals_any.LazyFrame) -> pd.DataFrame: ...
+
+
+@overload
+def as_pandas(df: _T) -> _T: ...
+
+
+def as_pandas(df: object) -> object:
     """Return df as a pandas DataFrame, collecting it first if it is lazy.
 
     The boundary for consumers that need real pandas: hvplot's accessor,
@@ -235,6 +278,7 @@ def as_pandas(df):
         return df
     if is_lazyframe(narwhals_df):
         narwhals_df = narwhals_df.collect()
+    narwhals_df = cast("nw.DataFrame[Any]", narwhals_df)
     return _to_pandas(narwhals_df)
 
 

@@ -259,6 +259,7 @@ def format_exploration_result(df: "IntoFrame | Frame", *, capped: bool = False) 
     frame = as_narwhals(df)
     if is_lazyframe(frame):
         frame = frame.collect()
+    frame = t.cast(nw.DataFrame[t.Any], frame)
     n_rows, n_cols = frame.shape
     parts = [f"{'at least ' if capped else ''}{n_rows} rows x {n_cols} columns"]
 
@@ -375,7 +376,7 @@ async def execute_exploration_sql(
         return format_error(e)
 
     # A pyarrow Table has no .head(); narwhals gives every backend one.
-    frame = as_narwhals(df)
+    frame = t.cast(nw.DataFrame[t.Any], as_narwhals(df))
     capped = len(frame) > EXPLORATION_MAX_ROWS
     return format_exploration_result(frame.head(EXPLORATION_MAX_ROWS) if capped else frame, capped=capped)
 
