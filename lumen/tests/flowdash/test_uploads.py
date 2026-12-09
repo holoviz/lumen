@@ -16,6 +16,9 @@ from panel_flowdash import FlowDash
 from panel_flowdash.admin import using_app
 from panel_flowdash.agent import DashboardOps, FlowDashDeps
 from panel_flowdash.auth import Identity
+from panel_flowdash.ui import (
+    EDIT_COMPACT_BREAKPOINT, ICON_ONLY_WHEN_COMPACT, icon_only_below,
+)
 
 from lumen.agent.data import list_tables
 from lumen.flowdash import (
@@ -380,9 +383,10 @@ def test_the_add_data_button_shows_on_dashboards_for_someone_who_may_upload(proj
     button = uploads.attach(app)
     assert button._layout in app.editor.toolbar_extra and button._layout.visible
     app.editor.editable = False
-    assert button._layout.visible and "1023.95px" in button.button.stylesheets[0]
+    # The label goes where the dashboard bar's own view and edit actions drop theirs.
+    assert button._layout.visible and button.button.stylesheets == [ICON_ONLY_WHEN_COMPACT]
     app.editor.editable = True
-    assert button._layout.visible and "1599.95px" in button.button.stylesheets[0]
+    assert button._layout.visible and button.button.stylesheets == [icon_only_below(EDIT_COMPACT_BREAKPOINT)]
     project.set("uploads", {})
     button.sync()
     assert not button._layout.visible

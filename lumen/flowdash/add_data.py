@@ -543,19 +543,19 @@ class AddDataDialog(Viewer):
 # The dialog of #2427 that uploads a file, by the name it had.
 UploadDialog = AddDataDialog
 
-# While editing, the dashboard bar's breadcrumb needs the room of the button's label below this width.
-_EDIT_LABEL_WIDTH = 1600
-
 
 def _icon_only(editing: bool) -> list[str]:
     """
     The stylesheet that shows only the button's icon, with its name as a
     tooltip: on narrow screens, as the dashboard bar's Share does, and
-    below ``_EDIT_LABEL_WIDTH`` while editing.
+    below the width where the dashboard bar's own edit actions do while
+    editing.
     """
-    from panel_flowdash.ui import ICON_ONLY_WHEN_COMPACT, icon_only_below
+    from panel_flowdash.ui import (
+        EDIT_COMPACT_BREAKPOINT, ICON_ONLY_WHEN_COMPACT, icon_only_below,
+    )
 
-    return [icon_only_below(_EDIT_LABEL_WIDTH) if editing else ICON_ONLY_WHEN_COMPACT]
+    return [icon_only_below(EDIT_COMPACT_BREAKPOINT) if editing else ICON_ONLY_WHEN_COMPACT]
 
 
 class UploadButton(Viewer):
