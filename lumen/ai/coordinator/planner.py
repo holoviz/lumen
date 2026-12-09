@@ -29,6 +29,7 @@ from ..llm import Message
 from ..models import FollowUpClassification, ThinkingYesNo
 from ..report import ActorTask
 from ..sharing import shares_values
+from ..translate import UnwrappedValues
 from ..tools import MetadataLookup, SourceLookup, Tool
 from ..tools.clarification_llm_tool import make_clarification_llm_tool
 from ..utils import (
@@ -79,7 +80,7 @@ def _coerce_string_step(step: str, actors: tuple[str, ...]) -> dict[str, str] | 
     return {"actor": actor, "instruction": instruction}
 
 
-class RawStep(BaseModel):
+class RawStep(UnwrappedValues):
     actor: str
     instruction: str = Field(
         description="""
@@ -120,7 +121,7 @@ class RawStep(BaseModel):
         return self
 
 
-class RawPlan(BaseModel):
+class RawPlan(UnwrappedValues):
     chain_of_thought: str = Field(description="Summarize the user's goal and categorize the question type in 1-2 sentences.")
     title: str = Field(description="A title that describes this plan, up to three words.")
     unanswerable: str | None = Field(default=None, description="""

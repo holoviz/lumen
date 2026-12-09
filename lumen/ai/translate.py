@@ -140,6 +140,15 @@ class UnwrappedValues(BaseModel):
     one. Without this the same wrapped reply fails validation on every retry.
     """
 
+    @staticmethod
+    def _unwrap_dict(value: Any) -> Any:
+        if isinstance(value, dict) and len(value) == 2 and "type" in value and ({"value", "text"} & set(value)):
+            return value.get("value", value.get("text"))
+        if isinstance(value, dict) and len(value) == 1 and next(iter(value.items()))[0] == next(iter(value.values())):
+            # {"polygons": "polygons"}
+            return next(iter(value))
+        return value
+
     @model_validator(mode="before")
     @classmethod
     def _unwrap(cls, data: Any) -> Any:
@@ -148,16 +157,12 @@ class UnwrappedValues(BaseModel):
         unwrapped = {}
         for key, value in data.items():
             field = cls.model_fields.get(key)
-            if isinstance(value, dict) and len(value) == 2 and "type" in value and ({"value", "text"} & set(value)):
-                value = value.get("value", value.get("text"))
-            elif isinstance(value, dict) and len(value) == 1 and next(iter(value.items()))[0] == next(iter(value.values())):
-                # {"polygons": "polygons"}
-                value = next(iter(value))
+            value = cls._unwrap_dict(value)
             if field is not None and isinstance(value, list) and not _takes_list(field.annotation):
                 if len(value) != 1:
                     # Often every allowed option at once; say so, or the retry repeats it
                     raise ValueError(f"{key!r} takes one value, not a list of {len(value)}; choose the one that fits.")
-                value = value[0]
+                value = cls._unwrap_dict(value[0])
             unwrapped[key] = value
         return unwrapped
 

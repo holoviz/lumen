@@ -1150,3 +1150,20 @@ async def test_planner_keeps_its_reasoning_on_the_plan(llm):
     ])
     plan = await Planner(llm=llm).respond([{'role': 'user', 'content': 'Hello?'}], {})
     assert plan.reasoning == "A greeting, so chat back."
+
+def test_plan_unwraps_wrapped_field_values():
+    plan_model = make_plan_model(["SQLAgent", "hvPlotAgent"], [])
+    plan = plan_model.model_validate({
+        "chain_of_thought": ["Query then plot."],
+        "title": {"type": "text", "text": "Air Temp"},
+        "steps": [{
+            "actor": [{"type": "text", "text": "SQLAgent"}],
+            "instruction": ["Aggregate daily mean temperature."],
+            "title": {"Query": "Query"},
+        }],
+    })
+    assert plan.chain_of_thought == "Query then plot."
+    assert plan.title == "Air Temp"
+    assert plan.steps[0].actor == "SQLAgent"
+    assert plan.steps[0].instruction == "Aggregate daily mean temperature."
+    assert plan.steps[0].title == "Query"
