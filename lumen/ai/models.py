@@ -4,9 +4,9 @@ import re
 
 from contextvars import ContextVar
 from dataclasses import dataclass
-from typing import (
-    TYPE_CHECKING, Annotated, Any, Literal,
-)
+from typing import TYPE_CHECKING, Annotated, Any, Literal, cast
+
+from typing_extensions import TypeIs
 
 import param
 
@@ -196,7 +196,7 @@ class RetrySpec(BaseModel):
 
 Backend = Literal["auto", "legacy", "agent"]
 
-BACKENDS = ("auto", "legacy", "agent")
+BACKENDS: tuple[Backend, ...] = ("auto", "legacy", "agent")
 
 # Lumen provider names that pydantic-ai also knows, so "openai:gpt-5" goes to
 # the agent backend under "auto" whether or not pydantic-ai is installed. The
@@ -239,15 +239,15 @@ def _fingerprint(obj: param.Parameterized) -> str:
     return type(obj).__name__ + json.dumps(settings, sort_keys=True, default=str) + own_llm
 
 
-def resolve_backend(backend: str | None = None) -> str:
+def resolve_backend(backend: str | None = None) -> Backend:
     """The backend to use: the one given, else LUMEN_AI_BACKEND, else "auto"."""
     backend = (backend or os.environ.get("LUMEN_AI_BACKEND") or "auto").lower()
     if backend not in BACKENDS:
         raise ValueError(f"backend must be one of {BACKENDS}, not {backend!r}.")
-    return backend
+    return cast(Backend, backend)
 
 
-def _is_llm(obj: Any) -> bool:
+def _is_llm(obj: Any) -> TypeIs["Llm"]:
     from .llm import Llm
     return isinstance(obj, Llm)
 
@@ -365,7 +365,7 @@ def builds_lumen_llm(spec: str, backend: Backend | None = None) -> bool:
     return resolve_backend(backend) == "legacy" or (provider not in PYDANTIC_AI_PROVIDERS and provider in LLM_PROVIDERS)
 
 
-def _is_pydantic_ai_model(obj: Any) -> bool:
+def _is_pydantic_ai_model(obj: Any) -> TypeIs["Model"]:
     try:
         from pydantic_ai.models import Model
     except ImportError:

@@ -20,7 +20,7 @@ from dataclasses import dataclass, field, replace
 from functools import lru_cache, partial
 from pathlib import Path
 from typing import (
-    TYPE_CHECKING, Any, Literal, NotRequired, TypedDict,
+    TYPE_CHECKING, Any, Literal, NotRequired, TypedDict, cast,
 )
 from urllib.parse import urlsplit
 
@@ -462,6 +462,14 @@ class Llm(param.Parameterized):
 
     __abstract = True
 
+    if TYPE_CHECKING:
+        async def get_client(
+            self,
+            model_spec: str | dict,
+            response_model: type[BaseModel] | None = None,
+            **kwargs: Any,
+        ) -> Callable[..., Awaitable[Any]]: ...
+
     def models(self) -> set[str]:
         """
         Return the set of available model identifiers from this provider.
@@ -703,17 +711,19 @@ class Llm(param.Parameterized):
         for message in messages:
             content = message.get("content")
             if isinstance(content, Image):
+                image = cast(Image, content)
                 message["content"] = [{
                     "type": "image_url",
-                    "image_url": {"url": f"data:{content.media_type};base64,{content.source}"},
+                    "image_url": {"url": f"data:{image.media_type};base64,{image.source}"},
                 }]
             elif isinstance(content, list):
                 new_content = []
                 for item in content:
                     if isinstance(item, Image):
+                        image = cast(Image, item)
                         new_content.append({
                             "type": "image_url",
-                            "image_url": {"url": f"data:{item.media_type};base64,{item.source}"},
+                            "image_url": {"url": f"data:{image.media_type};base64,{image.source}"},
                         })
                     elif isinstance(item, str):
                         new_content.append({"type": "text", "text": item})
@@ -1022,7 +1032,10 @@ class Llm(param.Parameterized):
         Without this, an answer the submit tool would reject, or one the model
         never got to correct after the budget ran out, is returned as if accepted.
         """
-        if state.submit is None or not isinstance(output, state.submit.model):
+        if state.submit is None:
+            return output
+        submit_model = cast(type[BaseModel], state.submit.model)
+        if not isinstance(output, submit_model):
             return output
         if (rejection := await self._accept_submission(state, output)) is not None:
             raise ValueError(rejection)
@@ -1050,7 +1063,8 @@ class Llm(param.Parameterized):
 
     @classmethod
     def _submit_tool_spec(cls, submit: SubmitTool) -> dict[str, Any]:
-        schema = inline_schema_refs(submit.model.model_json_schema())
+        model = cast(type[BaseModel], submit.model)
+        schema = inline_schema_refs(model.model_json_schema())
         schema.pop("title", None)
         return {
             "type": "function",
@@ -1383,15 +1397,17 @@ class Llm(param.Parameterized):
 
     async def _check_submission(self, state: ToolLoopState, arguments: dict[str, Any]) -> str | None:
         """Accept a submission into ``state.answer`` or return why it was rejected."""
-        name = state.submit.name
+        submit = cast(SubmitTool, state.submit)
+        model = cast(type[BaseModel], submit.model)
+        name = submit.name
         try:
-            answer = state.submit.model.model_validate(arguments)
+            answer = model.model_validate(arguments)
         except ValidationError as e:
             return f"Invalid {name} arguments: {format_validation_error(e)}. Fix them and call {name} again."
         return await self._accept_submission(state, answer)
 
     async def _accept_submission(self, state: ToolLoopState, answer: BaseModel) -> str | None:
-        submit = state.submit
+        submit = cast(SubmitTool, state.submit)
         if submit.validate is not None:
             try:
                 result = submit.validate(answer)
@@ -1738,7 +1754,7 @@ class Llm(param.Parameterized):
                 continue
             content = message.get("content") if isinstance(message, dict) else None
             if not content and "tool_calls" in message:
-                content = truncate_string(json.dumps(message["tool_calls"], indent=2), max_length=10000)
+                content = truncate_string(json.dumps(message.get("tool_calls"), indent=2), max_length=10000)
             role_char = role[0]
             log_debug(f"Message \033[95m{i} ({role_char})\033[0m: {format_msg_content(content)}")
             if previous_role == role and not role.startswith("tool"):
@@ -2439,7 +2455,7 @@ class LlamaCpp(Llm, LlamaCppMixin):
             model_kwargs['default'] = cls.model_kwargs['default']
         cls._warmup_models(model_kwargs)
 
-    async def get_client(self, model_spec: str | dict, response_model: BaseModel | None = None, **kwargs):
+    async def get_client(self, model_spec: str | dict, response_model: type[BaseModel] | None = None, **kwargs):
         model_kwargs = self._get_model_kwargs(model_spec)
         mode = model_kwargs.pop("mode", self.mode)
 
@@ -3123,7 +3139,7 @@ class Anthropic(Llm, AnthropicMixin):
                 continue
 
             # Assistant message with tool_calls → assistant with tool_use content blocks
-            if role == "assistant" and msg.get("tool_calls"):
+            if role == "assistant" and (tool_calls := msg.get("tool_calls")):
                 # Flush pending tool results first
                 if pending_tool_results:
                     filtered.append({"role": "user", "content": pending_tool_results})
@@ -3131,7 +3147,7 @@ class Anthropic(Llm, AnthropicMixin):
                 content_blocks: list[dict[str, Any]] = []
                 if msg.get("content"):
                     content_blocks.append({"type": "text", "text": msg["content"]})
-                for tc in msg["tool_calls"]:
+                for tc in tool_calls:
                     name, args, call_id = self._parse_tool_call(tc)
                     content_blocks.append({
                         "type": "tool_use",
@@ -3168,7 +3184,7 @@ class Anthropic(Llm, AnthropicMixin):
             input_kwargs["system"] = system
         return messages, input_kwargs
 
-    async def get_client(self, model_spec: str | dict, response_model: BaseModel | None = None, **kwargs):
+    async def get_client(self, model_spec: str | dict, response_model: type[BaseModel] | None = None, **kwargs):
         if self.interceptor:
             raise NotImplementedError("Interceptors are not supported for Anthropic.")
 
@@ -3586,7 +3602,7 @@ class Bedrock(Llm, BedrockMixin):
             return chunk["contentBlockDelta"]["delta"].get("text", "")
         return ""
 
-    async def get_client(self, model_spec: str | dict, response_model: BaseModel | None = None, **kwargs):
+    async def get_client(self, model_spec: str | dict, response_model: type[BaseModel] | None = None, **kwargs):
         model_kwargs = self._get_model_kwargs(model_spec)
         model = model_kwargs.pop("model")
         log_debug(f"LLM Model: \033[96m{model!r}\033[0m")
@@ -3705,9 +3721,9 @@ class Google(Llm, GenAIMixin):
                 continue
 
             # Model message containing tool calls → function_call parts
-            if role == "model" and message.get("tool_calls"):
+            if role == "model" and (tool_calls := message.get("tool_calls")):
                 parts = []
-                for tc in message["tool_calls"]:
+                for tc in tool_calls:
                     name, args, _ = cls._parse_tool_call(tc)
                     part: dict[str, Any] = {"function_call": {"name": name, "args": args}}
                     # Preserve thought_signature required by Gemini 3 models
@@ -3750,7 +3766,7 @@ class Google(Llm, GenAIMixin):
 
         return contents, system_instruction, instructor_messages
 
-    async def get_client(self, model_spec: str | dict, response_model: BaseModel | None = None, **kwargs):
+    async def get_client(self, model_spec: str | dict, response_model: type[BaseModel] | None = None, **kwargs):
         model_kwargs = self._get_model_kwargs(model_spec)
         model = model_kwargs.pop("model")
         log_debug(f"LLM Model: \033[96m{model!r}\033[0m")
@@ -4327,7 +4343,7 @@ class WebLLM(Llm):
             return Response(choices=[Choice(message=msg, delta=None, finish_reason=reason)])
         return generator()
 
-    async def get_client(self, model_spec: str | dict, response_model: BaseModel | None = None, **kwargs):
+    async def get_client(self, model_spec: str | dict, response_model: type[BaseModel] | None = None, **kwargs):
         model_kwargs = self._get_model_kwargs(model_spec)
         mode = model_kwargs.pop("mode", self.mode)
 
