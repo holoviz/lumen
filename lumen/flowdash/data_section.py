@@ -47,22 +47,25 @@ MOVED = {"catalog": f"/{ROUTE}", "metrics": f"/{ROUTE}/metrics"}
 
 _NAV_SX = {
     "py": 0,
-    "& .MuiListItemButton-root": {"pl": "21px", "pr": 2, "py": 0.75, "borderLeft": "3px solid transparent"},
+    "& .MuiListItemButton-root.MuiListItemButton-root": {"ml": 0, "pl": 3, "pr": 2, "py": 1},
     "& .MuiListItemIcon-root": {"minWidth": "34px"},
     "& .MuiListItemText-root": {"display": "flex", "justifyContent": "space-between", "alignItems": "baseline",
                                 "gap": "8px", "my": 0},
-    "& .MuiListItemText-primary": {"fontSize": "0.9375rem", "letterSpacing": "0.15px", "overflow": "hidden",
+    "& .MuiListItemText-primary": {"fontSize": "0.875rem", "letterSpacing": "0.15px", "overflow": "hidden",
                                    "textOverflow": "ellipsis", "whiteSpace": "nowrap"},
     "& .MuiListItemText-secondary": {"fontSize": "0.8125rem", "flex": "0 0 auto"},
-    "& .MuiListItemButton-root.Mui-selected": {
-        "borderLeftColor": "primary.main", "bgcolor": "rgba(var(--mui-palette-primary-mainChannel) / 0.12)",
+    # The stripe is an inset shadow in place of pmui's 6 px left border, and the items drop pmui's
+    # margins around it, so every label sits 24 px in; the doubled class outranks pmui's own rules.
+    "& .MuiListItemButton-root.MuiListItemButton-root.Mui-selected": {
+        "borderLeft": "none", "ml": 0, "boxShadow": "inset 3px 0 0 var(--mui-palette-primary-main)",
+        "bgcolor": "rgba(var(--mui-palette-primary-mainChannel) / 0.12)",
     },
     "& .MuiListItemButton-root.Mui-selected .MuiListItemText-primary": {"fontWeight": 500},
 }
 
 _SOURCES_SX = {
     **_NAV_SX,
-    "& .MuiListItemButton-root": {"pl": "21px", "pr": 2, "py": 0.5, "borderLeft": "3px solid transparent"},
+    "& .MuiListItemButton-root.MuiListItemButton-root": {"ml": 0, "pl": 3, "pr": 2, "py": 0.5},
     "& .MuiListItemText-primary": {"fontSize": "0.875rem", "overflow": "hidden", "textOverflow": "ellipsis",
                                    "whiteSpace": "nowrap"},
 }
@@ -73,12 +76,12 @@ _TITLE_SX = {"fontWeight": 400, "fontSize": "1.75rem", "lineHeight": 1.3, "lette
 
 _CARD_CSS = """
 :host { min-width: 0; }
-.card { display: flex; gap: 14px; align-items: flex-start; min-width: 0; }
-.icon { flex: 0 0 32px; height: 32px; border-radius: 8px; display: flex; align-items: center; justify-content: center;
+.card { display: flex; gap: 12px; align-items: flex-start; min-width: 0; }
+.icon { flex: 0 0 32px; height: 32px; border-radius: var(--fd-radius-md, 8px); display: flex; align-items: center; justify-content: center;
   background: rgba(var(--mui-palette-primary-mainChannel) / 0.1); color: var(--mui-palette-primary-main); }
 .icon svg { width: 18px; height: 18px; fill: currentColor; }
 .text { min-width: 0; }
-.name { font-family: "Roboto Mono", ui-monospace, monospace; font-size: 0.9375rem; font-weight: 500; }
+.name { font-family: "Roboto Mono", ui-monospace, monospace; font-size: 0.875rem; font-weight: 500; }
 .line { font-size: 0.8125rem; color: var(--mui-palette-text-secondary); overflow: hidden; text-overflow: ellipsis;
   white-space: nowrap; margin-top: 2px; }
 .line.problem { color: var(--mui-palette-error-main, #d32f2f); }
@@ -143,7 +146,7 @@ def _heading(title: str, description: str, *actions: t.Any) -> pn.Column:
             *actions,
             margin=0, sizing_mode="stretch_width", styles={"align-items": "center", "gap": "8px"},
         ),
-        pmui.Typography(description, variant="body2", margin=(6, 0, 0, 0),
+        pmui.Typography(description, variant="body2", margin=(4, 0, 0, 0),
                         sx={"color": "text.secondary", "letterSpacing": "0.25px"}),
         margin=(0, 0, 16, 0), sizing_mode="stretch_width",
     )
@@ -346,11 +349,11 @@ class DataPage(Viewer):
         else:
             sources = pmui.Typography("No sources yet", variant="body2", margin=(4, 24))
         return pn.Column(
-            pmui.Typography("Data", variant="h6", margin=(20, 24, 0, 24), sx={"fontWeight": 400}),
+            pmui.Typography("Data", variant="h6", margin=(24, 24, 0, 24), sx={"fontWeight": 400}),
             pmui.Typography(self._summary(), variant="caption", margin=(2, 24, 16, 24), sx=_CAPTION_SX,
                             css_classes=["lumen-data-summary"]),
             pages,
-            pmui.Typography("Sources", variant="body2", margin=(20, 24, 4, 24),
+            pmui.Typography("Sources", variant="body2", margin=(24, 24, 4, 24),
                             sx={"color": "text.secondary", "fontSize": "0.8125rem", "letterSpacing": "0.4px"}),
             sources,
             pn.layout.VSpacer(),
@@ -444,14 +447,14 @@ class DataPage(Viewer):
         else:
             text, actions = "An admin can add files or connect a database.", []
         note = (
-            '<p style="font-size: 0.8125rem; margin-top: 20px">Files given on the command line, like '
+            '<p style="font-size: 0.8125rem; margin-top: 24px">Files given on the command line, like '
             "<code>lumen serve turbines.csv</code>, show up here too.</p>" if self.admin else ""
         )
         return pmui.Paper(
             cell(f'<div class="empty">{DATABASE_SVG}<h3>No data yet</h3><p>{esc(text)}</p></div>',
                  stylesheets=[_EMPTY_CSS]),
             *actions,
-            cell(f'<div class="empty" style="padding: 0 24px 40px 24px">{note}</div>', stylesheets=[_EMPTY_CSS]),
+            cell(f'<div class="empty" style="padding: 0 24px 32px 24px">{note}</div>', stylesheets=[_EMPTY_CSS]),
             variant="outlined", margin=0, sizing_mode="stretch_width", css_classes=["lumen-data-empty"],
         )
 
@@ -534,7 +537,7 @@ class DataPage(Viewer):
                 pn.Row(*parts, margin=0, sizing_mode="stretch_width", styles={"align-items": "flex-start"}),
                 variant="outlined", margin=0, sizing_mode="stretch_width",
                 styles={"flex": "1 1 280px", "min-width": "0", "max-width": "100%"},
-                sx={"p": "16px 12px 16px 16px", "borderRadius": "8px"},
+                sx={"p": "16px 12px 16px 16px", "borderRadius": 2},
                 css_classes=["lumen-data-source", f"lumen-data-source-{summary.ref}"],
             ))
         return cards

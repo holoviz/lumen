@@ -85,14 +85,14 @@ _PREVIEW_CSS = """
 .k .result { margin: 0 0 12px 0; }
 .k .label { font-size: 0.75rem; letter-spacing: 0.4px; color: var(--mui-palette-text-secondary);
   margin: 0 0 4px 0; }
-.k .numbers { display: flex; flex-wrap: wrap; gap: 8px 24px; margin: 0 0 6px 0; }
+.k .numbers { display: flex; flex-wrap: wrap; gap: 8px 24px; margin: 0 0 8px 0; }
 .k .number small { display: block; font-size: 0.75rem; color: var(--mui-palette-text-secondary); }
-.k .number span { font-size: 1.375rem; line-height: 1.3; font-variant-numeric: tabular-nums; }
-.k table { border-collapse: collapse; width: 100%; font-size: 0.8125rem; margin: 0 0 6px 0; }
+.k .number span { font-size: 1.25rem; line-height: 1.3; font-variant-numeric: tabular-nums; }
+.k table { border-collapse: collapse; width: 100%; font-size: 0.8125rem; margin: 0 0 8px 0; }
 .k th { text-align: left; font-weight: 500; color: var(--mui-palette-text-secondary); }
 .k th, .k td { padding: 4px 8px 4px 0; border-bottom: 1px solid var(--mui-palette-divider); }
 .k td.n { text-align: right; font-variant-numeric: tabular-nums; }
-.k pre { margin: 0; padding: 8px 10px; border-radius: 4px; overflow-x: auto; white-space: pre-wrap;
+.k pre { margin: 0; padding: 8px 12px; border-radius: var(--fd-radius-sm, 4px); overflow-x: auto; white-space: pre-wrap;
   font-family: "Roboto Mono", ui-monospace, monospace; font-size: 0.75rem; line-height: 1.5;
   background: rgba(var(--mui-palette-text-primaryChannel) / 0.06); color: var(--mui-palette-text-primary); }
 """
@@ -344,7 +344,7 @@ class MetricEditor(Viewer):
             self._preview,
             margin=0,
             sizing_mode="stretch_width",
-            styles={"gap": "14px"},
+            styles={"gap": "12px"},
             css_classes=["flowdash-metric-editor"],
         )
         self._preview_parts = list(self._layout[4:])
@@ -686,7 +686,7 @@ class MetricsSettings(Viewer):
             margin=0,
             sizing_mode="stretch_width",
             styles={
-                "padding": "10px 12px", "align-items": "center", "gap": "8px", "flex-wrap": "wrap",
+                "padding": "8px 12px", "align-items": "center", "gap": "8px", "flex-wrap": "wrap",
                 "border-bottom": "1px solid var(--mui-palette-divider)",
             },
         )
@@ -981,7 +981,7 @@ class MetricsSettings(Viewer):
             margin=0,
             sizing_mode="stretch_width",
             styles={
-                "align-items": "flex-start", "gap": "8px", "padding": "20px 20px 12px 20px",
+                "align-items": "flex-start", "gap": "8px", "padding": "16px 24px 12px 24px",
                 "box-sizing": "border-box", "flex": "0 0 auto",
             },
         )
@@ -991,7 +991,7 @@ class MetricsSettings(Viewer):
             margin=0,
             sizing_mode="stretch_width",
             styles={
-                "gap": "12px", "padding": "8px 20px 20px 20px", "overflow-y": "auto", "flex": "1 1 auto",
+                "gap": "12px", "padding": "8px 24px 24px 24px", "overflow-y": "auto", "flex": "1 1 auto",
                 "min-height": "0", "box-sizing": "border-box",
             },
         )
@@ -1002,7 +1002,7 @@ class MetricsSettings(Viewer):
             margin=0,
             sizing_mode="stretch_width",
             styles={
-                "gap": "8px", "border-top": "1px solid var(--mui-palette-divider)", "padding": "16px 20px",
+                "gap": "8px", "border-top": "1px solid var(--mui-palette-divider)", "padding": "16px 24px",
                 "box-sizing": "border-box", "flex": "0 0 auto",
             },
         )
@@ -1278,7 +1278,7 @@ class KeyNumbersStep(WizardStep):
             items.append(f"<li><b>{esc(ref)}</b>: {shown or '<span class=muted>no tables</span>'}</li>")
         if not items:
             return '<span class="muted">The app serves no data yet.</span>'
-        return f'<ul style="margin:0;padding-left:18px">{"".join(items)}</ul>'
+        return f'<ul style="margin:0;padding-left:16px">{"".join(items)}</ul>'
 
     def changes(self) -> dict[str, t.Any]:
         """The ``metrics:`` section with the form's metric added, or nothing for a blank form."""

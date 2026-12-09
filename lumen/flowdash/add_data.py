@@ -40,10 +40,10 @@ _PREVIEW_CSS = """
 .k { font-size: 0.875rem; color: var(--mui-palette-text-primary); }
 .k .overline { color: var(--mui-palette-text-secondary); font-size: 0.75rem; font-weight: 500;
   letter-spacing: 1.2px; text-transform: uppercase; margin: 4px 0 8px 0; }
-.k .scroll { overflow-x: auto; border: 1px solid var(--mui-palette-divider); border-radius: 4px; }
+.k .scroll { overflow-x: auto; border: 1px solid var(--mui-palette-divider); border-radius: var(--fd-radius-sm, 4px); }
 .k table { border-collapse: collapse; width: 100%; font-size: 0.8125rem; }
 .k th { text-align: left; font-weight: 500; color: var(--mui-palette-text-secondary); white-space: nowrap; }
-.k th, .k td { padding: 6px 10px; border-bottom: 1px solid var(--mui-palette-divider); vertical-align: top; }
+.k th, .k td { padding: 8px 12px; border-bottom: 1px solid var(--mui-palette-divider); vertical-align: top; }
 .k tr:last-child td { border-bottom: none; }
 .k td.v { max-width: 340px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .k code, .k .col { font-family: "Roboto Mono", ui-monospace, monospace; font-size: 0.8125rem; }
@@ -209,7 +209,7 @@ class AddDataDialog(Viewer):
                 assistant,
                 pn.Row(self._note, self._cancel, self._submit, margin=0, sizing_mode="stretch_width",
                        styles={"gap": "8px", "align-items": "center"}),
-                margin=0, sizing_mode="stretch_width", styles={"gap": "14px", "min-width": "min(560px, 80vw)"},
+                margin=0, sizing_mode="stretch_width", styles={"gap": "12px", "min-width": "min(560px, 80vw)"},
                 css_classes=["flowdash-upload-dialog"],
             ),
             title="Add data", open=False, show_close_button=True, close_on_click=False, width_option="md",
@@ -567,7 +567,7 @@ class UploadButton(Viewer):
         self._app = app
         self.dialog = AddDataDialog(uploads, app)
         self.button = pmui.Button(
-            label="Add data", icon="upload_file", variant="text", size="small", margin=(5, 2),
+            label="Add data", icon="upload_file", variant="text", size="small", margin=(4, 2),
             description="Add data: upload a file as a table for everyone", css_classes=["flowdash-add-data"],
         )
         self.button.on_click(lambda _event: self.open())

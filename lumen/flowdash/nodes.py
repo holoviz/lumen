@@ -2953,7 +2953,7 @@ class LumenViewNode(GlobalFilterTarget, LumenNode):
 
     def _empty_state(self) -> pn.viewable.Viewable:
         """What a view without a spec shows: ``_empty``, and a button opening the spec while it can be edited."""
-        message = pn.pane.Markdown(self._empty, margin=(0, 5))
+        message = pn.pane.Markdown(self._empty, margin=(0, 4))
         editor = self.editor
         if editor is None or not callable(getattr(editor, "edit_spec", None)):
             return message
