@@ -255,6 +255,18 @@ def test_table_layout_defaults(set_root):
     assert panel._configuration.get('columnDefaults', {}).get('maxInitialWidth') == 300
 
 
+def test_table_passes_its_data_to_tabulator_without_deserializing_it(set_root):
+    # Panel 1.12 declares Tabulator.value as a DataFrameLike, whose deserializer
+    # only accepts JSON and raises on a DataFrame.
+    set_root(str(Path(__file__).parent.parent))
+    source = FileSource(tables={'test': 'sources/test.csv'})
+    table = Table(pipeline=Pipeline(source=source, table='test'))
+    df = table.get_data()
+    params = table._normalize_params({'value': df, 'page_size': 10})
+    assert params['value'] is df and params['page_size'] == 10
+    assert table.get_panel().value.equals(df)
+
+
 def test_table_user_configuration_merges(set_root):
     set_root(str(Path(__file__).parent.parent))
     source = FileSource(tables={'test': 'sources/test.csv'})

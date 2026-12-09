@@ -76,6 +76,8 @@ if TYPE_CHECKING:
 
 DOWNLOAD_FORMATS = ['csv', 'xlsx', 'json', 'parquet']
 
+_JSON_TYPES = (str, int, float, list, dict, type(None))
+
 # Safety cap on a pivoted hvPlot grid. 10M cells is ~80MB for float64;
 # anything larger is rejected rather than risking OOM.
 GRIDDED_MAX_CELLS = 10_000_000
@@ -289,7 +291,12 @@ class View(MultiTypeComponent, Viewer):
     def _normalize_params(self, params):
         if self._panel_type is None:
             return params
-        return {p: self._panel_type.param[p].deserialize(v) for p, v in params.items()}
+        # Only values read from a spec are JSON; objects such as the data a view
+        # computed are already deserialized, and some deserializers reject them.
+        return {
+            p: self._panel_type.param[p].deserialize(v) if isinstance(v, _JSON_TYPES) else v
+            for p, v in params.items()
+        }
 
     def _update_ref(self, pname: str, ref: str, *events: param.parameterized.Event) -> None:
         # Note: Do not trigger update in View if Pipeline references
