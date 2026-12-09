@@ -11,6 +11,7 @@ from hvplot.ui import hvDataFrameExplorer, hvGridExplorer
 xr = pytest.importorskip("xarray")
 pytest.importorskip("xarray_sql")
 
+from lumen.ai.answer import Answer
 from lumen.ai.config import PROMPTS_DIR
 from lumen.ai.utils import (
     _spec_field_references, get_gridded_metadata, render_template,
@@ -344,12 +345,13 @@ def test_subset_skips_collapse_when_spec_aggregates(simple_dataset_3d_pipeline):
     assert sub.data["lon"].nunique() > 1
 
 
-def test_subset_collapses_cftime_dim():
-    """A cftime time dim must still collapse: the raw cftime coord value can't
-    match the materialized (datetime64) column, so the pin comes from the data."""
+@pytest.mark.parametrize("calendar", ["standard", "noleap", "360_day", "julian"])
+def test_subset_collapses_cftime_dim(calendar):
+    """A cftime time dim must collapse to exactly one slice in every calendar:
+    the pin has to match how xarray-sql encodes the column."""
     cftime = pytest.importorskip("cftime")
     times = np.array(
-        [cftime.DatetimeGregorian(2026, m, 1) for m in (1, 2, 3)], dtype=object
+        [cftime.datetime(2026, m, 1, calendar=calendar) for m in (1, 2, 3)], dtype=object
     )
     ds = xr.Dataset(
         {"air": (["time", "lat", "lon"], np.arange(3 * 3 * 4, dtype=float).reshape(3, 3, 4))},
@@ -358,7 +360,7 @@ def test_subset_collapses_cftime_dim():
     pipeline = Pipeline(source=XArraySQLSource(_dataset=ds), table="air")
     spec = {"encoding": {"x": {"field": "lon"}, "y": {"field": "lat"}}}  # collapse time
     sub = subset_gridded_to_2d(pipeline, spec, "vega-lite")
-    assert len(sub.data) < len(pipeline.data)
+    assert len(sub.data) == 3 * 4
     assert sub.data["time"].nunique() == 1
 
 
@@ -434,3 +436,27 @@ def test_hvplotuiview_uses_dataframe_explorer_for_tabular(tabular_pipeline):
     """A non-xarray pipeline still uses the dataframe explorer."""
     view = hvPlotUIView(pipeline=tabular_pipeline, kind="scatter", x="x", y="y")
     assert isinstance(view.get_panel(), hvDataFrameExplorer)
+
+
+def test_tweak_opens_a_gridded_answer_in_the_grid_explorer(xarray_pipeline):
+    view = hvPlotView(pipeline=xarray_pipeline, kind="quadmesh", x="lon", y="lat", z="air", cmap="fire", grid=True)
+    explorer = Answer(question="?", view=view, status="success").tweak()
+    assert isinstance(explorer, hvGridExplorer)
+    assert (explorer.kind, explorer.x, explorer.y) == ("quadmesh", "lon", "lat")
+    assert explorer.colormapping.cmap == "fire"
+    assert isinstance(explorer.hvplot(), hv.QuadMesh)
+
+
+def test_the_explorer_opens_on_the_variable_the_chart_shows(xarray_source):
+    source = xarray_source.create_sql_expr_source({"derived": "SELECT lat, lon, air AS first_air, air - 5 AS air_change FROM air"})
+    pipeline = Pipeline(source=source, table="derived")
+    assert set(pipeline.get_dataset().data_vars) == {"first_air", "air_change"}
+    explorer = hvPlotUIView(pipeline=pipeline, kind="quadmesh", x="lon", y="lat", z="air_change").get_panel()
+    assert explorer.hvplot().vdims[0].name == "air_change"
+
+
+def test_tweak_frames_a_map_on_its_data(xarray_pipeline):
+    view = hvPlotView(pipeline=xarray_pipeline, kind="quadmesh", x="lon", y="lat", z="air", geo=True, coastline=True)
+    settings = Answer(question="?", view=view, status="success").tweak().settings()
+    assert settings["projection"] == "PlateCarree"
+    assert settings.get("global_extent") in (None, False)

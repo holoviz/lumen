@@ -10,7 +10,7 @@ from lumen.ai.evals.bird import BirdExecution, database_path, execute_read_only
 from lumen.ai.evals.harness import (
     CheckResult, Expected, Inputs, Output,
 )
-from lumen.ai.schemas import DocumentChunk
+from lumen.data.catalog import DocumentChunk
 from lumen.sources.duckdb import DuckDBSource
 
 SUITE_INSTRUCTIONS = {
@@ -72,7 +72,7 @@ DATASET = Dataset[Inputs, Output, Expected](name="lumen_ai_behavior_v3", cases=[
     Case(name="sales_data", inputs=Inputs(["What data is available?"]),
          metadata=Expected(answer_contains="sales")),
     Case(name="sales_chart", inputs=Inputs(["Plot the total amount by category as a bar chart."]),
-         metadata=Expected(view_type="VegaLiteEditor")),
+         metadata=Expected(view_type="VegaLiteEditor", chart_mark="bar")),
     Case(name="agent_sql_total", inputs=Inputs(["Calculate the overall sum of amount in sales."], agents=("SQLAgent",)),
          metadata=Expected(actors=["SQLAgent"], rows=[[35]])),
     Case(name="agent_sql_filter", inputs=Inputs(["Sum amount for category A in sales."], agents=("SQLAgent",)),
@@ -145,6 +145,19 @@ DATASET = Dataset[Inputs, Output, Expected](name="lumen_ai_behavior_v3", cases=[
         "Only show the west region, returning region and total_amount."
     ], fixture="commerce", agents=("SQLAgent",)),
          metadata=Expected(actors=["SQLAgent"], rows=[["west", 40]], turn_rows=[[["east", 65], ["west", 40]], [["west", 40]]])),
+    Case(name="followup_aggregate", inputs=Inputs([
+        "List paid orders, returning only customer, region and amount.",
+        "Now total those by region, returning region and total_amount."
+    ], fixture="commerce"),
+         metadata=Expected(rows=[["east", 65], ["west", 40]], turn_reads=[None, 0], stable_turns=True, turn_rows=[
+             [["Ada", "east", 30], ["Ada", "east", 20], ["Bo", "west", 40], ["Cy", "east", 15]], [["east", 65], ["west", 40]],
+         ])),
+    Case(name="followup_threshold", inputs=Inputs([
+        "Total paid amount per customer, for customers with paid orders, returning only customer and total.",
+        "Which of those are above 30? Return customer and total."
+    ], fixture="commerce"),
+         metadata=Expected(rows=[["Ada", 50], ["Bo", 40]], turn_reads=[None, 0], stable_turns=True,
+                           turn_rows=[[["Ada", 50], ["Bo", 40], ["Cy", 15]], [["Ada", 50], ["Bo", 40]]])),
     Case(name="planner_commerce_join", inputs=Inputs([
         "For every customer, show their name and total paid order amount, including customers with no paid orders."
     ], fixture="commerce"),

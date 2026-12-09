@@ -15,10 +15,12 @@ from pathlib import Path
 
 from lumen.ai.evals.bird import bird_source, database_path, download_questions
 from lumen.ai.evals.harness import (
-    DECISION_MODELS, EvalOpenAI, case_fingerprint, decision_params, evaluate,
+    APPLICABILITY, DEFAULT_SCORING, DEFAULT_SUBJECT, SUBJECTS, artifacts_path,
+    case_fingerprint, effective_scoring, evaluate, resolve_subject,
+    run_settings, subject_spec,
 )
 
-from .bird_runner import run_bird_case_process
+from .bird_runner import default_api, failed_bird_case, run_bird_case_process
 from .cases import (
     BIRD_STRATIFIED_IDS, DATASET, QUESTION_IDS, QUESTION_URL,
     SUITE_INSTRUCTIONS, bird_dataset, documents, source,
@@ -32,6 +34,8 @@ def main():
     parser = argparse.ArgumentParser(description="Run Lumen's AI evaluations")
     parser.add_argument("--model", default="gpt-4.1-mini")
     parser.add_argument("--provider", choices=["openai", "openrouter"], default="openai")
+    parser.add_argument("--api", choices=["chat_completions", "responses"],
+                        help="API primitive (default: responses for openai, chat_completions for openrouter)")
     parser.add_argument("--suite", choices=["local", "bird"], default="local")
     parser.add_argument("--bird-questions", type=Path, help="Pinned BIRD Mini-Dev SQLite JSON file")
     parser.add_argument("--bird-databases", type=Path, help="Extracted BIRD Mini-Dev database directory")
@@ -43,10 +47,12 @@ def main():
     parser.add_argument("--no-sql-cleanup", action="store_true", help="Disable automatic SQL cleanup in evaluation cases")
     parser.add_argument("--output", type=Path, help="Result file (defaults to a timestamped file in tests/evals/results)")
     parser.add_argument("--resume", action="store_true", help="Resume an interrupted parallel BIRD run using --output")
-    parser.add_argument("--decision-model", choices=sorted(DECISION_MODELS), help="Route closed-choice decisions through a decision model")
-    parser.add_argument("--decision-threshold", action="append", default=[], metavar="SITE=VALUE",
-                        help="Override a decision site's minimum certainty, e.g. planner.clarification=0.6")
     parser.add_argument("--workers", type=int, default=18, help="Concurrent isolated BIRD workers (default: 18)")
+    parser.add_argument("--subject", default=DEFAULT_SUBJECT,
+                        help=f"Subject under evaluation: a registered name ({', '.join(sorted(SUBJECTS))}) "
+                             f"or package.module:Class (default: {DEFAULT_SUBJECT})")
+    parser.add_argument("--scoring", choices=["all", "outcome"], default=DEFAULT_SCORING,
+                        help="Score all checks, or outcome checks only with architecture checks as diagnostics (default: all)")
     args = parser.parse_args()
     if args.download_bird_questions:
         download_questions(args.download_bird_questions, QUESTION_URL)
@@ -59,18 +65,12 @@ def main():
         parser.error("--resume requires parallel BIRD case selection and --output")
     if not 1 <= args.workers <= 64:
         parser.error("--workers must be between 1 and 64")
-    if args.decision_threshold and not args.decision_model:
-        parser.error("--decision-threshold requires --decision-model")
-    settings = {}
-    if args.decision_model:
-        thresholds = {}
-        for item in args.decision_threshold:
-            site, _, value = item.partition("=")
-            try:
-                thresholds[site] = float(value)
-            except ValueError:
-                parser.error(f"--decision-threshold expects SITE=VALUE, got {item!r}")
-        settings = {"decision_model": args.decision_model, "decision_thresholds": thresholds}
+    try:
+        subject = resolve_subject(args.subject, **subject_options(args.no_sql_cleanup))
+    except (ImportError, AttributeError, ValueError, TypeError) as exc:
+        parser.error(f"Invalid --subject: {exc}")
+    scoring = effective_scoring(subject, args.scoring)
+    settings = run_settings(subject=subject.name, scoring=scoring)
 
     instructions, instruction_version = SUITE_INSTRUCTIONS[args.suite]
     if args.no_sql_cleanup:
@@ -101,54 +101,57 @@ def main():
         fixtures = {case.inputs.fixture: source(case.inputs).tables for case in dataset.cases}
 
     key = os.environ.get("OPENROUTER_API_KEY" if args.provider == "openrouter" else "OPENAI_API_KEY")
-    if not key:
+    if not key and getattr(subject, "requires_api_key", True):
         parser.error(f"A {args.provider} API key is required for live evaluations")
 
-    llm = EvalOpenAI(
-        suite_instructions=instructions,
-        api="chat_completions" if args.provider == "openrouter" else "responses",
-        temperature=None, api_key=key,
-        endpoint="https://openrouter.ai/api/v1" if args.provider == "openrouter" else None,
-        model_kwargs={"default": {"model": args.model}, "ui": {"model": args.model}},
-    )
-    llm.disable_sql_cleanup = args.no_sql_cleanup
+    llm = subject.build_model(args.model, provider=args.provider, api_key=key, api=args.api, instructions=instructions)
     output = args.output or RESULTS / f"{args.model.replace('/', '-')}-{datetime.now(UTC):%Y%m%d-%H%M%S}.json"
     if args.bird_all or args.bird_stratified or args.bird_ids:
         summary = run_all_bird(dataset, output, args.bird_questions, args.bird_databases,
                                args.model, args.provider, key, args.resume, args.workers,
                                instructions=instructions, instruction_version=instruction_version,
-                               disable_sql_cleanup=args.no_sql_cleanup, settings=settings)
+                               disable_sql_cleanup=args.no_sql_cleanup, settings=settings, api=args.api,
+                               subject=subject_spec(subject))
         LOG.warning("BIRD run summary: %s", summary)
         if summary["failed"] or summary["unscorable"]:
             raise SystemExit(1)
         return
-    params = decision_params(settings)
     report = asyncio.run(evaluate(llm, dataset, source_factory, output, args.case, documents_factory,
-                                  fixtures, instruction_version=instruction_version, ui_params=params,
-                                  agent_params=params, settings=settings))
+                                  fixtures, instruction_version=instruction_version, settings=settings,
+                                  subject=subject, scoring=scoring, instructions=instructions))
     report.print()
+    not_applicable = [case.name for case in report.cases if APPLICABILITY in case.labels]
+    if not_applicable:
+        LOG.warning("Not applicable to subject %r with %s scoring: %s", subject.name, scoring, ", ".join(not_applicable))
     if report.failures or any(not all(result.value for result in case.assertions.values()) for case in report.cases):
         raise SystemExit(1)
 
 
 def run_all_bird(dataset, output, questions, databases, model, provider, key, resume, workers,
                  worker=run_bird_case_process, case_timeout=240, instructions="", instruction_version="",
-                 disable_sql_cleanup=False, settings=None):
+                 disable_sql_cleanup=False, settings=None, api=None, subject=None):
     """
     Checkpoint a contiguous prefix while evaluating cases in separate workers.
 
     ``settings`` is passed to each worker and is part of the fingerprint, so a
     resumed run cannot mix results produced with different settings.
+    ``subject`` is a registered name or ``package.module:Class`` spec, by
+    default the subject named in ``settings``; workers import it by spec.
     """
+    api = api or default_api(provider)
+    settings = settings or {}
+    resolved = resolve_subject(subject or settings.get("subject"), **subject_options(disable_sql_cleanup))
+    settings = run_settings(settings, resolved.name, effective_scoring(resolved, settings.get("scoring")))
+    spec = subject_spec(resolved)
+    subject_fingerprint = resolved.fingerprint()
     fingerprint = case_fingerprint(dataset.cases, {"bird_questions_sha256": hashlib.sha256(questions.read_bytes()).hexdigest()},
-                                   instructions, instruction_version, settings)
+                                   instructions, instruction_version, settings, subject_fingerprint)
     previous = None
     if output.exists():
         if not resume:
             raise FileExistsError(f"Result exists: {output}; pass --resume to continue")
         previous = json.loads(output.read_text(encoding="utf-8"))
         meta = previous["run"]
-        api = "chat_completions" if provider == "openrouter" else "responses"
         if meta["case_fingerprint"] != fingerprint or meta["model"] != model or meta["api"] != api or meta.get("provider") != provider:
             raise ValueError("Existing result has a different case set, settings, model, or API")
         expected = [case.name for case in dataset.cases]
@@ -168,7 +171,7 @@ def run_all_bird(dataset, output, questions, databases, model, provider, key, re
                 receiver, sender = context.Pipe(duplex=False)
                 case = dataset.cases[next_start - 1]
                 args = (next_start, case, databases, model, provider, key, output, instructions, instruction_version,
-                        disable_sql_cleanup, settings or {})
+                        disable_sql_cleanup, settings, api, spec)
                 process = context.Process(target=worker, args=(args, sender))
                 process.start()
                 sender.close()
@@ -185,9 +188,9 @@ def run_all_bird(dataset, output, questions, databases, model, provider, key, re
                     try:
                         result = receiver.recv()
                     except EOFError:
-                        result = _failed_bird_case(dataset.cases[index - 1].name, "Worker exited without a result")
+                        result = failed_bird_case(dataset.cases[index - 1].name, "Worker exited without a result")
                 else:
-                    result = _failed_bird_case(dataset.cases[index - 1].name, f"Case exceeded the {case_timeout:g}s wall-clock limit" if process.is_alive() else "Worker exited without a result")
+                    result = failed_bird_case(dataset.cases[index - 1].name, f"Case exceeded the {case_timeout:g}s wall-clock limit" if process.is_alive() else "Worker exited without a result")
                     if process.is_alive():
                         process.terminate()
                 receiver.close()
@@ -207,8 +210,12 @@ def run_all_bird(dataset, output, questions, databases, model, provider, key, re
                     previous["run"].update(dataset=dataset.name, case_fingerprint=fingerprint,
                                            question_count=len(dataset.cases), suite_instructions=instructions,
                                            instruction_version=instruction_version, model=model,
-                                           api="chat_completions" if provider == "openrouter" else "responses",
-                                           provider=provider, settings=settings or {})
+                                           api=api, provider=provider, settings=settings,
+                                           subject=resolved.name, subject_fingerprint=subject_fingerprint,
+                                           scoring=settings.get("scoring", DEFAULT_SCORING))
+                if result.get("artifacts"):
+                    with artifacts_path(output).open("a", encoding="utf-8") as sidecar:
+                        sidecar.writelines(json.dumps(line, default=str) + "\n" for line in result["artifacts"])
                 previous["cases"].extend(result["cases"])
                 previous["failures"].extend(result["failures"])
                 output.parent.mkdir(parents=True, exist_ok=True)
@@ -235,9 +242,8 @@ def run_all_bird(dataset, output, questions, databases, model, provider, key, re
              "failed": len(previous["failures"]) if previous else 0}
 
 
-def _failed_bird_case(name, message):
-    return {"run": {}, "cases": [{"name": name, "turns": [], "usage": None, "assertions": {},
-                                    "duration": None, "error": message}], "failures": []}
+def subject_options(disable_sql_cleanup):
+    return {"sql_cleanup": False} if disable_sql_cleanup else {}
 
 
 if __name__ == "__main__":

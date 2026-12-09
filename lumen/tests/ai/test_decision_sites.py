@@ -10,6 +10,7 @@ from lumen.ai.agents import SQLAgent, ValidationAgent
 from lumen.ai.agents.sql import drop_projections
 from lumen.ai.coordinator import Coordinator
 from lumen.ai.decisions import DecisionResult, Jev
+from lumen.ai.sharing import sharing
 from lumen.ai.tool_trace import DecisionCall
 from lumen.sources.duckdb import DuckDBSource
 
@@ -78,6 +79,26 @@ async def test_projection_handles_duplicate_column_names(llm, jev):
     assert (pruned, frame) == (sql, preview)
     state, _ = invoke.await_args.args
     assert [c["sample_values"] for c in state["result_columns"]] == [["'x'"], ["1"], ["2"]]
+
+
+@pytest.mark.parametrize(("share", "mask_pii", "expected"), [
+    ("sample", False, [["'a@b.com'"], ["1"]]),
+    ("sample", True, [None, ["1"]]),
+    ("schema", False, [None, None]),
+])
+async def test_projection_shares_sample_values_only_as_allowed(llm, jev, share, mask_pii, expected):
+    model, invoke = jev
+    invoke.return_value = nouls("sql.projection", {"0": 0.5, "1": 0.5})
+    source = DuckDBSource(tables={"t": "SELECT 1 AS id"})
+    preview = pd.DataFrame([["a@b.com", 1]], columns=["email", "n"])
+
+    with sharing.param.update(share=share, mask_pii=mask_pii):
+        await SQLAgent(llm=llm, decision_model=model)._prune_projection(
+            MESSAGES, "SELECT email, n FROM t", preview, source, Step()
+        )
+
+    state, _ = invoke.await_args.args
+    assert [c.get("sample_values") for c in state["result_columns"]] == expected
 
 
 async def test_projection_drops_confident_no_and_keeps_the_rest(llm, jev):
