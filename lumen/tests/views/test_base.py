@@ -2,11 +2,13 @@ import asyncio
 import importlib.util
 import itertools
 import json
+import pickle
 
 from pathlib import Path
 
 import pandas as pd
 import panel as pn
+import param
 import pytest
 
 from bokeh.core.serialization import Serializer
@@ -19,8 +21,8 @@ from lumen.state import state
 from lumen.tests.utils import Polygon, gpd, requires_geopandas
 from lumen.variables.base import Variables
 from lumen.views.base import (
-    DeckGLView, Table, VegaLiteView, View, _force_light_theme, hvOverlayView,
-    hvPlotView,
+    _PATH_DESERIALIZERS, DeckGLView, Table, VegaLiteView, View,
+    _force_light_theme, hvOverlayView, hvPlotView,
 )
 
 # duckdb is a core dependency but the minimal test-core env omits it, and the
@@ -253,6 +255,75 @@ def test_table_layout_defaults(set_root):
     assert panel.sizing_mode == 'stretch_width'
     assert panel.layout == 'fit_data_stretch'
     assert panel._configuration.get('columnDefaults', {}).get('maxInitialWidth') == 300
+
+
+def test_table_passes_its_data_to_tabulator_without_deserializing_it(set_root):
+    # Panel 1.12 declares Tabulator.value as a DataFrameLike, whose deserializer
+    # compares its input to 'null' and so raises on a DataFrame.
+    set_root(str(Path(__file__).parent.parent))
+    source = FileSource(tables={'test': 'sources/test.csv'})
+    table = Table(pipeline=Pipeline(source=source, table='test'))
+    df = table.get_data()
+    params = table._normalize_params({'value': df, 'page_size': 10})
+    assert params['value'] is df and params['page_size'] == 10
+    assert table.get_panel().value.equals(df)
+
+
+def test_view_deserializes_json_values_from_a_spec(set_root):
+    class _DataPanel(param.Parameterized):
+        value = param.DataFrame()
+
+    class _DataView(View):
+        _panel_type = _DataPanel
+
+    set_root(str(Path(__file__).parent.parent))
+    source = FileSource(tables={'test': 'sources/test.csv'})
+    records = [{'A': 1, 'B': 'x'}, {'A': 2, 'B': 'y'}]
+    view = _DataView(pipeline=Pipeline(source=source, table='test'))
+    params = view._normalize_params({'value': records})
+    assert isinstance(params['value'], pd.DataFrame)
+    assert params['value'].to_dict('records') == records
+
+    if isinstance(Table._panel_type.param['value'], _PATH_DESERIALIZERS):
+        table = Table(pipeline=Pipeline(source=source, table='test'))
+        tparams = table._normalize_params({'value': records})
+        assert isinstance(tparams['value'], pd.DataFrame)
+        assert tparams['value'].to_dict('records') == records
+
+
+@pytest.mark.parametrize('suffix', ['.csv', '.pkl'])
+def test_view_refuses_a_file_path_as_its_data_value(set_root, tmp_path, suffix):
+    class _DataPanel(param.Parameterized):
+        value = param.DataFrame()
+        array = param.Array()
+
+    class _DataView(View):
+        _panel_type = _DataPanel
+
+    set_root(str(Path(__file__).parent.parent))
+    marker = tmp_path / 'PWNED'
+
+    class Payload:
+        def __reduce__(self):
+            return (Path.touch, (marker,))
+
+    path = tmp_path / f'data{suffix}'
+    if suffix == '.pkl':
+        path.write_bytes(pickle.dumps(Payload()))
+    else:
+        path.write_text('secret\n42\n')
+    source = FileSource(tables={'test': 'sources/test.csv'})
+    data_view = _DataView(pipeline=Pipeline(source=source, table='test'))
+    for pname in ('value', 'array'):
+        with pytest.raises(ValueError, match=f"cannot read '{pname}' from a file path"):
+            data_view._normalize_params({pname: str(path)})
+    assert not marker.exists()
+
+    if isinstance(Table._panel_type.param['value'], _PATH_DESERIALIZERS):
+        view = View.from_spec({'type': 'table', 'table': 'test', 'value': str(path)}, source)
+        with pytest.raises(ValueError, match="cannot read 'value' from a file path"):
+            view.get_panel()
+        assert not marker.exists()
 
 
 def test_table_user_configuration_merges(set_root):
