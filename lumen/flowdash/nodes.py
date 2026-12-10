@@ -1263,8 +1263,6 @@ def _source_summary(node: LumenNode, source: Source, tables: list[str] | None = 
     return overview
 
 
-# The key naming the kind of a ``__flowdash_preview__`` dict, e.g. a chart.
-PREVIEW_KIND_KEY = "__flowdash_preview_kind__"
 # A card preview fetches one row more than it shows, to tell whether the pipeline has more.
 _PREVIEW_FETCH = PREVIEW_ROWS + 1
 
@@ -1477,11 +1475,9 @@ def _pipeline_preview(node: LumenNode, pipeline: Pipeline) -> Any:
 
 def _preview_kinds() -> set[str]:
     """The preview kinds the installed panel-flowdash draws from a ``__flowdash_preview__`` dict."""
-    from panel_flowdash import ui
+    from panel_flowdash.ui import preview_kinds
 
-    if ui.PREVIEW_KIND_KEY != PREVIEW_KIND_KEY:
-        return set()
-    return set(ui.preview_kinds())
+    return set(preview_kinds())
 
 
 def _sample_rows(data: Any, limit: int) -> Any:
@@ -3088,6 +3084,8 @@ class ViewNode(LumenViewNode):
         # A host that does not draw charts would list the dict's keys, so it gets a line of text.
         if "chart" not in _preview_kinds():
             return self._summary(spec, data)
+        from panel_flowdash.ui import PREVIEW_KIND_KEY
+
         return {
             PREVIEW_KIND_KEY: "chart",
             "format": "vega-lite",
