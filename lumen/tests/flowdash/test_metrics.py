@@ -12,7 +12,7 @@ from panel_flowdash import FlowDash
 from panel_flowdash.agent import (
     DashboardOps, OperationError, OutputUnavailable,
 )
-from panel_flowdash.selection import Predicate
+from panel_flowdash.selection import Predicate, Selection
 
 from lumen.flowdash import (
     COMPONENTS, DATA_ID, FILTER_ID, METRIC_ID, METRICS_KEY, SOURCES_KEY,
@@ -345,11 +345,15 @@ def test_time_grains(request, engine, grain, expected, order_by):
 @pytest.mark.parametrize("grain", ["year", "quarter", "month", "week", "day"])
 @pytest.mark.parametrize("engine", ["duck", "lite"])
 def test_a_range_over_all_rows_on_a_truncated_time_dimension_keeps_every_bucket(request, engine, grain):
+    if engine == "lite":
+        request.applymarker(pytest.mark.xfail(strict=True, reason=(
+            "SQLite compares TEXT dates with the range's start as text, '2001-05-17' < '2001-05-17 00:00:00' (T528)"
+        )))
     source = request.getfixturevalue(engine)
     capacity = metrics_for(source)["capacity"]
-    pipeline = metric_pipeline(capacity, source, Query(["turbines"], ["online"], grain=grain, parameters={"since": 1990}))
-    # Alta's year and quarter start before the range, though its row is inside it.
-    everything = filtered_pipeline(pipeline, "online", (dt.date(1999, 1, 15), dt.date(2015, 8, 9)))
+    pipeline = metric_pipeline(capacity, source, Query(["turbines"], ["online"], grain=grain, parameters={"since": 2001}))
+    # The range starts on Roscoe's day, after the start of its year, quarter, month and week.
+    everything = filtered_pipeline(pipeline, "online", (dt.date(2001, 5, 17), dt.date(2015, 8, 9)))
     assert run(everything) == run(pipeline)
 
 
@@ -363,6 +367,20 @@ def test_a_range_on_a_truncated_time_dimension_filters_the_rows_before_aggregati
     sql = " ".join(pipeline_sql(ranged).split())
     assert sql.index("BETWEEN") < sql.index("GROUP BY")
     assert [(str(week)[:10], n) for week, n in run(ranged)] == [("2001-05-14", 1), ("2010-03-29", 1)]
+
+
+def test_a_range_on_a_time_dimension_defined_by_an_expr_selects_buckets(duck):
+    text = PROJECT.replace(
+        "      online: {column: online, type: time, grains: [year, quarter, month, week, day]}\n",
+        "      online: {expr: \"CAST(online AS DATE)\", type: time, grains: [week]}\n",
+    )
+    capacity = metrics_for(duck, text)["capacity"]
+    by_week = metric_pipeline(capacity, duck, Query(["turbines"], ["online"], grain="week", parameters={"since": 1990}))
+    ranged = filtered_pipeline(by_week, "online", (dt.date(2001, 5, 15), dt.date(2010, 11, 1)))
+    sql = " ".join(pipeline_sql(ranged).split())
+    # The week of 2001-05-14 starts before the range and is dropped; that of 2010-11-01 starts inside it.
+    assert sql.index("GROUP BY") < sql.index("BETWEEN")
+    assert [(str(week)[:10], n) for week, n in run(ranged)] == [("2010-03-29", 1), ("2010-11-01", 1)]
 
 
 def test_a_value_on_a_truncated_time_dimension_selects_its_bucket(duck):
@@ -491,6 +509,21 @@ def test_a_view_of_a_metric_cut_at_its_own_limit_says_so(dashboard):
     assert len(output(ops, "top", "data")) == 2
     provenance, _ = ops.editor.node_provenance(ops.instance_id("chart"))
     assert (provenance.label, provenance.icon) == ("Metric: top_projects", None)
+
+
+def test_a_brush_on_a_truncated_time_dimension_keeps_the_buckets_it_highlights(dashboard):
+    ops = dashboard
+    ops.add_node(METRIC_ID, {"metric": "capacity", "measures": ["turbines"], "dimensions": ["online"],
+                             "grain": "month"}, name="monthly")
+    ops.set_inputs("monthly", {"parameters": {"since": 1990}})
+    ops.add_node(FILTER_ID, {}, name="brushed")
+    ops.connect("monthly.pipeline", "brushed.pipeline")
+    # A chart highlights the bars whose start is inside the brush: November but not March of 2010.
+    instance(ops, "brushed").selection = Selection((
+        Predicate("online", "range", (dt.datetime(2010, 3, 15), dt.datetime(2010, 11, 15))),
+    ))
+    frame = fetch(output(ops, "brushed", "filtered"), 1000)
+    assert [(str(month)[:10], n) for month, n in frame.values.tolist()] == [("2010-11-01", 1)]
 
 
 def test_metric_node_in_a_dashboard(dashboard):
