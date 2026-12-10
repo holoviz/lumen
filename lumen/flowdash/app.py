@@ -517,7 +517,7 @@ def build_routes(
     editor_options["context"] = context
     # Lumen opens on a question about the data; Browse keeps the dashboards a click away.
     params.setdefault("home", "explore")
-    if _has_source_registry() and "lineage_reads" in FlowDashApp.param:
+    if "lineage_reads" in FlowDashApp.param:
         from .source_registry import lineage_reads
 
         params.setdefault("lineage_reads", lineage_reads)

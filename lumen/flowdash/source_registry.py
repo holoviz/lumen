@@ -67,7 +67,7 @@ def schema(connector: Connector) -> dict[str, t.Any]:
 
 
 # Whether panel-flowdash lists a source locked, as defined elsewhere; an older one would offer to edit it.
-_LOCKS = "defined_in" in getattr(ConnectedSource, "__dataclass_fields__", {})
+_FD_LISTS_LOCKED = "defined_in" in getattr(ConnectedSource, "__dataclass_fields__", {})
 
 # When each source served without an admin connecting it was last checked here, as an ISO 8601 time.
 _CHECKED: weakref.WeakKeyDictionary[Source, str] = weakref.WeakKeyDictionary()
@@ -229,14 +229,18 @@ class SourceRegistry(_SourceRegistry):
 
     def _served(self) -> dict[str, Source]:
         """The sources the app serves that no admin connected here, by ref: given in code, or uploaded."""
-        connected = {connection.ref for connection in self.uploads.connections()}
-        return {ref: source for ref, source in list(self.uploads.sources.items()) if ref not in connected}
+        with self.uploads._lock:
+            connected = {connection.ref for connection in self.uploads.connections()}
+            served = list(self.uploads.sources.items())
+        return {ref: source for ref, source in served if ref not in connected}
 
     def _defined(self, ref: str, source: Source) -> ConnectedSource:
         """
         The locked row of ``ref``, served without an admin connecting it,
         from the tables it listed last; never queried here.
         """
+        from panel_flowdash.value_text import redact_secrets
+
         from .catalog import known_tables, listing_error
         from .data import (
             _location, data_roots, display_path, source_kind,
@@ -261,7 +265,8 @@ class SourceRegistry(_SourceRegistry):
             status="error" if error else ("unknown" if tables is None else "connected"),
             message=error or "",
             tables=tuple(tables or ()),
-            location=location,
+            # A location given in code may carry a credential, e.g. DuckDB's md:db?motherduck_token=...
+            location=redact_secrets(location),
             added_by=(upload.uploaded_by or None) if upload is not None else None,
             added_at=upload.uploaded_at if upload is not None else None,
             checked_at=_CHECKED.get(source),
@@ -271,7 +276,7 @@ class SourceRegistry(_SourceRegistry):
 
     def sources(self) -> list[ConnectedSource]:
         connected = [self._source(connection) for connection in self.uploads.connections()]
-        if not _LOCKS:
+        if not _FD_LISTS_LOCKED:
             return connected
         return connected + [self._defined(ref, source) for ref, source in self._served().items()]
 
@@ -294,15 +299,13 @@ class SourceRegistry(_SourceRegistry):
 
     @staticmethod
     def _check_served(source: Source) -> SourceCheck:
-        from panel_flowdash.value_text import error_text, redact_secrets
-
-        from .catalog import list_tables
+        from .catalog import list_tables, safe_error
 
         _CHECKED[source] = dt.datetime.now(dt.UTC).isoformat(timespec="seconds")
         try:
             tables = list_tables(source)
         except Exception as exc:
-            return SourceCheck(False, f"Could not read it: {redact_secrets(error_text(exc))}")
+            return SourceCheck(False, f"Could not read it: {safe_error(exc)}")
         return SourceCheck(True, "Connected.", tuple(tables))
 
     def used_by(self, name: str) -> Sequence[str]:
@@ -320,10 +323,18 @@ def dashboards_using(store: t.Any, ref: str) -> list[str]:
         return []
     return [
         model.title for model in assets
-        if model.kind != "chat" and any(
-            item.component_id.startswith("Lumen/") and (item.config or {}).get("ref") == ref for item in model.items
-        )
+        if model.kind != "chat" and any((read := _lumen_read(item)) and read[0] == ref for item in model.items)
     ]
+
+
+def _lumen_read(item: t.Any) -> tuple[str, str | None] | None:
+    """The source ``ref`` and ``table`` a stored Lumen node reads, or None for any other node."""
+    config = item.config or {}
+    ref = config.get("ref")
+    if not item.component_id.startswith("Lumen/") or not isinstance(ref, str) or not ref:
+        return None
+    table = config.get("table")
+    return ref, table if isinstance(table, str) and table else None
 
 
 def lineage_reads(model: t.Any) -> list[t.Any]:
@@ -335,13 +346,7 @@ def lineage_reads(model: t.Any) -> list[t.Any]:
     """
     from panel_flowdash.lineage import DataRead, config_reads
 
-    reads = []
-    for item in model.items:
-        config = item.config or {}
-        ref = config.get("ref")
-        if item.component_id.startswith("Lumen/") and isinstance(ref, str) and ref:
-            table = config.get("table")
-            reads.append(DataRead(ref, table if isinstance(table, str) and table else None, item.instance_id))
+    reads = [DataRead(*read, item.instance_id) for item in model.items if (read := _lumen_read(item))]
     return reads + config_reads(model)
 
 

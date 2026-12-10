@@ -18,7 +18,7 @@ from lumen.flowdash.connectors import SNOWFLAKE
 from lumen.flowdash.contracts import SOURCE_ID
 from lumen.flowdash.project import PROJECT_FILE, load_project
 from lumen.flowdash.source_registry import (
-    _LOCKS, SourceRegistry, attach_source_registry, schema,
+    _FD_LISTS_LOCKED, SourceRegistry, attach_source_registry, schema,
 )
 from lumen.flowdash.uploads import UPLOADS_KEY, Uploads
 from lumen.sources.duckdb import DuckDBSource
@@ -250,7 +250,7 @@ def test_listing_sources_never_queries_them_and_keeps_what_a_check_found(uploads
 # ---------------------------------------------------------------------------
 # Sources served without an admin connecting them
 
-needs_locks = pytest.mark.skipif(not _LOCKS, reason="needs a panel-flowdash that lists locked sources")
+needs_locks = pytest.mark.skipif(not _FD_LISTS_LOCKED, reason="needs a panel-flowdash that lists locked sources")
 
 
 @needs_locks
@@ -273,6 +273,39 @@ def test_a_source_given_in_code_is_listed_locked_and_checked(uploads, csv_file, 
     (_, served) = registry.sources()
     assert (served.status, served.tables) == ("connected", ("orders",)) and served.checked_at
     assert len(calls) == 1
+
+
+@needs_locks
+def test_a_failed_check_of_a_source_given_in_code_shows_no_credential(uploads, monkeypatch):
+    uploads.sources["warehouse"] = DuckDBSource(uri=":memory:", tables={"orders": "SELECT 1 AS id"})
+    registry = SourceRegistry(uploads, App())
+
+    def fail(source):
+        raise RuntimeError("could not connect to postgresql://u:hunter2@h/db\nat /srv/app/driver.py")
+
+    monkeypatch.setattr("lumen.flowdash.nodes.listed_tables", fail)
+    check = registry.check("warehouse")
+    assert not check.ok and "hunter2" not in check.message and "/srv" not in check.message
+    (served,) = registry.sources()
+    assert (served.status, served.tables) == ("error", ()) and served.checked_at
+    assert "hunter2" not in served.message and served.message in check.message
+
+
+@needs_locks
+def test_the_location_of_a_source_given_in_code_shows_no_credential(uploads):
+    source = DuckDBSource(uri=":memory:", tables={"orders": "SELECT 1 AS id"})
+    uploads.sources["warehouse"] = source
+    source.uri = "md:analytics?motherduck_token=SECRET123"
+    (served,) = SourceRegistry(uploads, App()).sources()
+    assert served.location.startswith("md:analytics") and "SECRET123" not in served.location
+
+
+def test_an_older_panel_flowdash_lists_only_the_connected_sources(uploads, csv_file, monkeypatch):
+    monkeypatch.setattr("lumen.flowdash.source_registry._FD_LISTS_LOCKED", False)
+    uploads.sources["warehouse"] = DuckDBSource(uri=":memory:", tables={"orders": "SELECT 1 AS id"})
+    registry = SourceRegistry(uploads, App())
+    registry.connect(_request("location", "turbines", {"location": str(csv_file)}))
+    assert [source.name for source in registry.sources()] == ["turbines"]
 
 
 @needs_locks
