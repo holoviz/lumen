@@ -68,6 +68,7 @@ python = "3.14.*"
 [feature.py314.activation.env]
 COVERAGE_CORE = "sysmon"
 
+# lumen.ai imports instructor: every env with "ai" also needs "instructor" or "pydantic-ai".
 [feature.ai.dependencies]
 chardet = "*"
 duckdb = ">=1.2.0"
@@ -89,15 +90,17 @@ panel-graphic-walker = ">=0.6.4"
 instructor = ">=1.14.3"
 
 # pydantic-ai's provider models need openai>=3.50, which conda-forge's instructor
-# (<1.18) does not allow yet, so this feature takes instructor from PyPI.
+# (<1.18) does not allow yet, so this feature takes instructor from PyPI. Drop the
+# PyPI instructor once conda-forge ships >=1.18 (conda-forge/instructor-feedstock#57).
+# The SDK bounds mirror pydantic-ai-slim 2.80's provider extras.
 [feature.pydantic-ai.dependencies]
 anthropic = ">=1.15.0,<3"
 boto3 = ">=1.42.63,<2"
-google-genai = ">=2.34.0,<3"
+google-genai = ">=2.34.0"
 jiter = "<0.19"  # instructor 1.18.0 caps jiter
 mistralai = ">=3.1.0,<4"
 openai = ">=3.50.0,<4"
-pydantic-ai-slim = ">=2.60"
+pydantic-ai-slim = ">=2.80"
 
 [feature.pydantic-ai.pypi-dependencies]
 instructor = ">=1.18.0"
