@@ -136,6 +136,30 @@ def test_agent_model_gives_the_app_lumens_agent(csv):
     assert {"list_tables", "add_sql", "add_chart"} <= tools
 
 
+def test_agent_toolsets_reach_lumens_assistant_and_explore_agent(csv):
+    pytest.importorskip("pydantic_ai")
+    import panel_flowdash.agent
+
+    from pydantic_ai import FunctionToolset
+
+    AgentTools = getattr(panel_flowdash.agent, "AgentTools", None)
+    if AgentTools is None:
+        pytest.skip("panel-flowdash without agent toolsets")
+
+    def count_cells() -> str:
+        """Count the cells."""
+        return "42"
+
+    tools = AgentTools(FunctionToolset([count_cells]), instructions="Cells are rows.")
+    routes = build_routes(
+        [str(csv)], db_path=csv.parent / "dash.db", agent_model="test", agent_toolsets=[tools],
+    )
+    session = routes["/"]().agent_session
+    for runner in session.runners:
+        (toolset,) = session.extensions.for_run(runner._surface, runner.agent)
+        assert {tool for child in toolset.toolsets for tool in getattr(child, "tools", {})} == {"count_cells"}
+
+
 def test_agent_model_gives_get_report_lumens_context(csv):
     pytest.importorskip("pydantic_ai")
     from lumen.agent.report import report_context

@@ -447,6 +447,10 @@ def build_routes(
         Further ``FlowDashApp`` parameters. A Lumen component matching
         ``agent_sensitive_components`` also needs approval for the agent
         tool that places it, e.g. ``"Lumen/analysis"`` for ``add_analysis``.
+        ``agent_toolsets`` and ``agent_instructions`` reach Lumen's
+        assistant and Explore agent, as do the agent tools a library in
+        ``component_libraries`` declares in ``__flowdash_agent_tools__``,
+        so a library such as lumen-anndata needs no agent factory of its own.
     """
     sources = source_refs(resolve_sources(data))
     aliases = source_aliases(sources)
