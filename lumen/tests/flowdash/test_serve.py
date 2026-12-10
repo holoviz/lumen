@@ -138,6 +138,16 @@ def test_agent_model_gives_the_app_lumens_agent(csv):
     assert {"list_tables", "add_sql", "add_chart"} <= tools
 
 
+def _tool_names(toolset) -> set[str]:
+    # FlowDash may wrap the toolset it runs (to guard what its tools place), so look through wrappers.
+    names = set(getattr(toolset, "tools", None) or {})
+    for child in getattr(toolset, "toolsets", None) or ():
+        names |= _tool_names(child)
+    if (wrapped := getattr(toolset, "wrapped", None)) is not None:
+        names |= _tool_names(wrapped)
+    return names
+
+
 def test_agent_toolsets_reach_lumens_assistant_and_explore_agent(csv):
     pytest.importorskip("pydantic_ai")
     import panel_flowdash.agent
@@ -159,7 +169,7 @@ def test_agent_toolsets_reach_lumens_assistant_and_explore_agent(csv):
     session = routes["/"]().agent_session
     for runner in session.runners:
         (toolset,) = session.extensions.for_run(runner._surface, runner.agent)
-        assert {tool for child in toolset.toolsets for tool in getattr(child, "tools", {})} == {"count_cells"}
+        assert _tool_names(toolset) == {"count_cells"}
 
 
 def test_agent_model_gives_get_report_lumens_context(csv):
