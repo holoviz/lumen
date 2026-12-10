@@ -21,8 +21,8 @@ from lumen.state import state
 from lumen.tests.utils import Polygon, gpd, requires_geopandas
 from lumen.variables.base import Variables
 from lumen.views.base import (
-    _PATH_DESERIALIZERS, DeckGLView, Table, VegaLiteView, View,
-    _force_light_theme, hvOverlayView, hvPlotView,
+    DeckGLView, Table, VegaLiteView, View, _force_light_theme, hvOverlayView,
+    hvPlotView,
 )
 
 # duckdb is a core dependency but the minimal test-core env omits it, and the
@@ -257,12 +257,48 @@ def test_table_layout_defaults(set_root):
     assert panel._configuration.get('columnDefaults', {}).get('maxInitialWidth') == 300
 
 
-def test_table_passes_its_data_to_tabulator_without_deserializing_it(set_root):
-    # Panel 1.12 declares Tabulator.value as a DataFrameLike, whose deserializer
-    # compares its input to 'null' and so raises on a DataFrame.
+class _DataPanel(param.Parameterized):
+    value = param.DataFrame()
+    array = param.Array()
+
+
+class _DataView(View):
+    _panel_type = _DataPanel
+
+
+# Panel 1.12 declares Tabulator.value as a DataFrameLike, whose deserializer
+# compares its input to 'null' and reads a string as a file path.
+requires_dataframelike_tabulator = pytest.mark.skipif(
+    not isinstance(pn.widgets.Tabulator.param['value'], getattr(param, 'DataFrameLike', ())),
+    reason="Tabulator.value is not a DataFrameLike before Panel 1.12",
+)
+
+_RECORDS = [{'A': 1, 'B': 'x'}, {'A': 2, 'B': 'y'}]
+
+
+def _test_source(set_root):
     set_root(str(Path(__file__).parent.parent))
-    source = FileSource(tables={'test': 'sources/test.csv'})
-    table = Table(pipeline=Pipeline(source=source, table='test'))
+    return FileSource(tables={'test': 'sources/test.csv'})
+
+
+@pytest.fixture
+def data_file(tmp_path, request):
+    marker = tmp_path / 'PWNED'
+
+    class Payload:
+        def __reduce__(self):
+            return (Path.touch, (marker,))
+
+    path = tmp_path / f'data{request.param}'
+    if request.param == '.pkl':
+        path.write_bytes(pickle.dumps(Payload()))
+    else:
+        path.write_text('secret\n42\n')
+    return path, marker
+
+
+def test_table_passes_its_data_to_tabulator_without_deserializing_it(set_root):
+    table = Table(pipeline=Pipeline(source=_test_source(set_root), table='test'))
     df = table.get_data()
     params = table._normalize_params({'value': df, 'page_size': 10})
     assert params['value'] is df and params['page_size'] == 10
@@ -270,60 +306,39 @@ def test_table_passes_its_data_to_tabulator_without_deserializing_it(set_root):
 
 
 def test_view_deserializes_json_values_from_a_spec(set_root):
-    class _DataPanel(param.Parameterized):
-        value = param.DataFrame()
-
-    class _DataView(View):
-        _panel_type = _DataPanel
-
-    set_root(str(Path(__file__).parent.parent))
-    source = FileSource(tables={'test': 'sources/test.csv'})
-    records = [{'A': 1, 'B': 'x'}, {'A': 2, 'B': 'y'}]
-    view = _DataView(pipeline=Pipeline(source=source, table='test'))
-    params = view._normalize_params({'value': records})
+    view = _DataView(pipeline=Pipeline(source=_test_source(set_root), table='test'))
+    params = view._normalize_params({'value': _RECORDS})
     assert isinstance(params['value'], pd.DataFrame)
-    assert params['value'].to_dict('records') == records
-
-    if isinstance(Table._panel_type.param['value'], _PATH_DESERIALIZERS):
-        table = Table(pipeline=Pipeline(source=source, table='test'))
-        tparams = table._normalize_params({'value': records})
-        assert isinstance(tparams['value'], pd.DataFrame)
-        assert tparams['value'].to_dict('records') == records
+    assert params['value'].to_dict('records') == _RECORDS
 
 
-@pytest.mark.parametrize('suffix', ['.csv', '.pkl'])
-def test_view_refuses_a_file_path_as_its_data_value(set_root, tmp_path, suffix):
-    class _DataPanel(param.Parameterized):
-        value = param.DataFrame()
-        array = param.Array()
+@requires_dataframelike_tabulator
+def test_table_deserializes_json_values_from_a_spec(set_root):
+    table = Table(pipeline=Pipeline(source=_test_source(set_root), table='test'))
+    params = table._normalize_params({'value': _RECORDS})
+    assert isinstance(params['value'], pd.DataFrame)
+    assert params['value'].to_dict('records') == _RECORDS
 
-    class _DataView(View):
-        _panel_type = _DataPanel
 
-    set_root(str(Path(__file__).parent.parent))
-    marker = tmp_path / 'PWNED'
-
-    class Payload:
-        def __reduce__(self):
-            return (Path.touch, (marker,))
-
-    path = tmp_path / f'data{suffix}'
-    if suffix == '.pkl':
-        path.write_bytes(pickle.dumps(Payload()))
-    else:
-        path.write_text('secret\n42\n')
-    source = FileSource(tables={'test': 'sources/test.csv'})
-    data_view = _DataView(pipeline=Pipeline(source=source, table='test'))
+@pytest.mark.parametrize('data_file', ['.csv', '.pkl'], indirect=True)
+def test_view_refuses_a_file_path_as_its_data_value(set_root, data_file):
+    path, marker = data_file
+    view = _DataView(pipeline=Pipeline(source=_test_source(set_root), table='test'))
     for pname in ('value', 'array'):
         with pytest.raises(ValueError, match=f"cannot read '{pname}' from a file path"):
-            data_view._normalize_params({pname: str(path)})
+            view._normalize_params({pname: str(path)})
     assert not marker.exists()
 
-    if isinstance(Table._panel_type.param['value'], _PATH_DESERIALIZERS):
-        view = View.from_spec({'type': 'table', 'table': 'test', 'value': str(path)}, source)
-        with pytest.raises(ValueError, match="cannot read 'value' from a file path"):
-            view.get_panel()
-        assert not marker.exists()
+
+@requires_dataframelike_tabulator
+@pytest.mark.parametrize('data_file', ['.csv', '.pkl'], indirect=True)
+def test_table_refuses_a_file_path_as_its_value(set_root, data_file):
+    path, marker = data_file
+    source = _test_source(set_root)
+    view = View.from_spec({'type': 'table', 'table': 'test', 'value': str(path)}, source)
+    with pytest.raises(ValueError, match="cannot read 'value' from a file path"):
+        view.get_panel()
+    assert not marker.exists()
 
 
 def test_table_user_configuration_merges(set_root):
