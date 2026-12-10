@@ -96,18 +96,18 @@ _OVERLINE_SX = {
 }
 
 _DETAILS_CSS = """
-.k dl { display: grid; grid-template-columns: 120px 1fr; gap: 10px 16px; margin: 0; }
+.k dl { display: grid; grid-template-columns: 120px 1fr; gap: 12px 16px; margin: 0; }
 .k dt { color: var(--mui-palette-text-secondary); font-size: 0.8125rem; letter-spacing: 0.25px; }
 .k dd { margin: 0; min-width: 0; overflow-wrap: anywhere; }
-.k .scroll { overflow-x: auto; border: 1px solid var(--mui-palette-divider); border-radius: 4px; }
+.k .scroll { overflow-x: auto; border: 1px solid var(--mui-palette-divider); border-radius: var(--fd-radius-sm, 4px); }
 .k table { border-collapse: collapse; width: 100%; font-size: 0.8125rem; }
 .k th { text-align: left; font-weight: 500; color: var(--mui-palette-text-secondary); white-space: nowrap; }
-.k th, .k td { padding: 6px 10px; border-bottom: 1px solid var(--mui-palette-divider); vertical-align: top; }
+.k th, .k td { padding: 8px 12px; border-bottom: 1px solid var(--mui-palette-divider); vertical-align: top; }
 .k tr:last-child td { border-bottom: none; }
 .k td.n { text-align: right; font-variant-numeric: tabular-nums; }
 .k .sample td { white-space: nowrap; max-width: 220px; overflow: hidden; text-overflow: ellipsis; }
 .k .col { font-family: "Roboto Mono", ui-monospace, monospace; font-size: 0.75rem; white-space: nowrap; }
-.k .badge { display: inline-block; margin-left: 6px; padding: 0 5px; border-radius: 4px; font-size: 0.6875rem;
+.k .badge { display: inline-block; margin-left: 4px; padding: 0 4px; border-radius: var(--fd-radius-sm, 4px); font-size: 0.6875rem;
   font-weight: 500; background: rgba(var(--mui-palette-primary-mainChannel) / 0.12);
   color: var(--mui-palette-primary-main); vertical-align: middle; }
 .k .sub { font-size: 0.75rem; margin-top: 2px; }
@@ -288,7 +288,7 @@ class CatalogSettings(Viewer):
             margin=0,
             sizing_mode="stretch_width",
             styles={
-                "padding": "10px 12px", "align-items": "center", "gap": "8px", "flex-wrap": "wrap",
+                "padding": "8px 12px", "align-items": "center", "gap": "8px", "flex-wrap": "wrap",
                 "border-bottom": "1px solid var(--mui-palette-divider)",
             },
         )
@@ -841,7 +841,7 @@ class CatalogSettings(Viewer):
         )
         self._used_links = pn.Row(margin=0, sizing_mode="stretch_width", styles={"flex-wrap": "wrap", "gap": "0 4px"})
         self._used_row = pn.Row(
-            pmui.Typography("Used by", variant="body2", margin=(6, 0, 0, 0), sx={"color": "text.secondary"},
+            pmui.Typography("Used by", variant="body2", margin=(4, 0, 0, 0), sx={"color": "text.secondary"},
                             width=120, styles={"flex": "0 0 120px"}),
             self._used_links,
             margin=0, sizing_mode="stretch_width", styles={"gap": "16px", "align-items": "flex-start"},
@@ -918,7 +918,7 @@ class CatalogSettings(Viewer):
             margin=0,
             sizing_mode="stretch_width",
             styles={
-                "align-items": "flex-start", "gap": "8px", "padding": "20px 20px 12px 20px",
+                "align-items": "flex-start", "gap": "8px", "padding": "16px 24px 12px 24px",
                 "box-sizing": "border-box", "flex": "0 0 auto",
             },
         )
@@ -935,7 +935,7 @@ class CatalogSettings(Viewer):
             margin=0,
             sizing_mode="stretch_width",
             styles={
-                "gap": "12px", "padding": "4px 20px 20px 20px", "overflow-y": "auto", "flex": "1 1 auto",
+                "gap": "12px", "padding": "4px 24px 24px 24px", "overflow-y": "auto", "flex": "1 1 auto",
                 "min-height": "0", "box-sizing": "border-box",
             },
         )
@@ -945,7 +945,7 @@ class CatalogSettings(Viewer):
             margin=0,
             sizing_mode="stretch_width",
             styles={
-                "gap": "8px", "border-top": "1px solid var(--mui-palette-divider)", "padding": "16px 20px",
+                "gap": "8px", "border-top": "1px solid var(--mui-palette-divider)", "padding": "16px 24px",
                 "box-sizing": "border-box", "flex": "0 0 auto",
             },
         )
@@ -1022,7 +1022,7 @@ class CatalogSettings(Viewer):
                 margin=0, sizing_mode="stretch_width",
             ),
             variant="outlined", visible=False, margin=0, sizing_mode="stretch_width", styles=_GROW,
-            sx={"p": "14px 16px", "borderRadius": "8px"},
+            sx={"p": 2, "borderRadius": 2},
             css_classes=["flowdash-catalog-enrich-review"],
         )
 
@@ -1459,8 +1459,8 @@ class CatalogSettings(Viewer):
             button.on_click(lambda _event, url=url: self._on_open(url) if self._on_open is not None else None)
             buttons.append(button)
         if len(links) > USED_SHOWN:
-            buttons.append(caption(f"and {len(links) - USED_SHOWN} more", margin=(6, 4, 0, 4)))
-        self._used_links[:] = buttons or [caption("Nothing yet", margin=(6, 0, 0, 0))]
+            buttons.append(caption(f"and {len(links) - USED_SHOWN} more", margin=(4, 4, 0, 4)))
+        self._used_links[:] = buttons or [caption("Nothing yet", margin=(4, 0, 0, 0))]
 
     def _render_detail(self):
         detail = self._detail

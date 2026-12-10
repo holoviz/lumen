@@ -395,3 +395,47 @@ def test_the_used_by_column_keeps_each_kind_in_its_own_column(page, tmp_path, mo
         expect(header.get_by_text(title, exact=True)).to_be_visible(visible=width > 760)
         expect(page.locator(".flowdash-admin-row-local--turbines").get_by_text(
             "local" if title == "Source" else "2 columns", exact=True)).to_be_visible(visible=width > 760)
+
+
+def test_the_data_nav_lines_up_its_icons_with_or_without_focus(page, tmp_path, monkeypatch):
+    routes = _wide(tmp_path, monkeypatch, getpass.getuser())
+    page.set_viewport_size({"width": 1440, "height": 900})
+    serve_component(page, routes, suffix="/data")
+
+    selected = page.locator(".lumen-data-nav .MuiListItemButton-root.Mui-selected")
+    expect(selected).to_contain_text("Tables", timeout=20000)
+    unselected = page.locator(".lumen-data-nav .MuiListItemButton-root:not(.Mui-selected)").first
+    nav = page.locator(".lumen-data-nav").bounding_box()
+
+    def icons_sit_24_px_in():
+        for item in page.locator(".lumen-data-nav .MuiListItemButton-root").all():
+            assert item.bounding_box()["x"] == pytest.approx(nav["x"], abs=0.5)
+            icon = item.locator(".MuiListItemIcon-root").bounding_box()
+            assert icon["x"] - nav["x"] == pytest.approx(24, abs=0.5)
+
+    def pixel(item, dx):
+        box = item.bounding_box()
+        return page.screenshot(clip={"x": box["x"] + dx, "y": box["y"] + box["height"] / 2, "width": 1, "height": 1})
+
+    # The selected page's stripe sits inside its left edge, so its icon lines up with the others.
+    icons_sit_24_px_in()
+    assert pixel(selected, 1) != pixel(selected, 12)
+    assert pixel(unselected, 1) == pixel(unselected, 12)
+    # Keyboard focus marks an item without moving its contents.
+    for item in (selected, unselected):
+        page.keyboard.press("Shift")
+        item.focus()
+        expect(item).to_have_class(re.compile("Mui-focusVisible"))
+        icons_sit_24_px_in()
+
+
+def test_the_table_drawer_spaces_its_contents_on_the_scale(page, tmp_path, monkeypatch):
+    routes = _wide(tmp_path, monkeypatch, getpass.getuser())
+    page.set_viewport_size({"width": 1440, "height": 900})
+    serve_component(page, routes, suffix="/data?table=wide.wide")
+
+    drawer = page.locator(".flowdash-admin-catalog-drawer")
+    columns = drawer.locator(".flowdash-catalog-detail .k").first
+    expect(columns).to_contain_text("c29", timeout=20000)
+    paper = page.locator(".MuiDrawer-paper").filter(has=columns)
+    assert columns.bounding_box()["x"] - paper.bounding_box()["x"] == pytest.approx(24, abs=0.5)

@@ -39,7 +39,7 @@ _MONO_SX = {"fontFamily": '"Roboto Mono", ui-monospace, monospace', "fontSize": 
 
 _BANNER_CSS = """
 .banner { display: flex; gap: 12px; font-family: inherit; color: var(--mui-palette-text-primary); }
-.banner svg { flex: 0 0 20px; width: 20px; height: 20px; fill: var(--mui-palette-error-main, #d32f2f); margin-top: 1px; }
+.banner svg { flex: 0 0 20px; width: 20px; height: 20px; fill: var(--mui-palette-error-main, #d32f2f); margin-top: 2px; }
 .banner b { display: block; font-weight: 500; margin-bottom: 4px; }
 .banner p { margin: 0; font-size: 0.875rem; line-height: 1.5; }
 """
@@ -55,10 +55,10 @@ def problem_banner(title: str, text: str, actions: t.Sequence[t.Any] = (), **par
     body = cell(f'<div class="banner">{_ERROR_SVG}<div><b>{esc(title)}</b><p>{esc(text)}</p></div></div>',
                 stylesheets=[_BANNER_CSS])
     return pn.Column(
-        body, *([pn.Row(*actions, margin=(4, 0, 0, 28), styles={"gap": "8px"})] if actions else []),
+        body, *([pn.Row(*actions, margin=(4, 0, 0, 24), styles={"gap": "8px"})] if actions else []),
         margin=0, sizing_mode="stretch_width",
-        styles={"background": "rgba(var(--mui-palette-error-mainChannel) / 0.08)", "border-radius": "8px",
-                "padding": "14px 16px 10px 16px", "box-sizing": "border-box"},
+        styles={"background": "rgba(var(--mui-palette-error-mainChannel) / 0.08)", "border-radius": "var(--fd-radius-md, 8px)",
+                "padding": "12px 16px 8px 16px", "box-sizing": "border-box"},
         **params,
     )
 
@@ -72,29 +72,29 @@ _PAGE_CSS = """
 .k dl { display: grid; grid-template-columns: 120px 1fr; gap: 8px 16px; margin: 0; }
 .k dt { color: var(--mui-palette-text-secondary); font-size: 0.8125rem; }
 .k dd { margin: 0; min-width: 0; overflow-wrap: anywhere; }
-.k .scroll { overflow-x: auto; border: 1px solid var(--mui-palette-divider); border-radius: 4px; }
+.k .scroll { overflow-x: auto; border: 1px solid var(--mui-palette-divider); border-radius: var(--fd-radius-sm, 4px); }
 .k table { border-collapse: collapse; width: 100%; font-size: 0.8125rem; }
 .k th { text-align: left; font-weight: 400; color: var(--mui-palette-text-secondary); white-space: nowrap; }
-.k th, .k td { padding: 6px 10px; border-bottom: 1px solid var(--mui-palette-divider); vertical-align: top; }
+.k th, .k td { padding: 8px 12px; border-bottom: 1px solid var(--mui-palette-divider); vertical-align: top; }
 .k tr:last-child td { border-bottom: none; }
 .k td.n { text-align: right; font-variant-numeric: tabular-nums; }
 .k code, .k .mono { font-family: "Roboto Mono", ui-monospace, monospace; font-size: 0.8125rem; }
-.k pre { margin: 0; padding: 10px 12px; border-radius: 4px; white-space: pre-wrap; overflow-x: auto;
+.k pre { margin: 0; padding: 8px 12px; border-radius: var(--fd-radius-sm, 4px); white-space: pre-wrap; overflow-x: auto;
   font-family: "Roboto Mono", ui-monospace, monospace; font-size: 0.75rem; line-height: 1.55;
   background: rgba(var(--mui-palette-text-primaryChannel) / 0.06); color: var(--mui-palette-text-primary); }
 .k .muted { color: var(--mui-palette-text-secondary); }
 .k .error-text { color: var(--mui-palette-error-main, #d32f2f); }
 .k .note { color: var(--mui-palette-text-secondary); font-size: 0.8125rem; }
-.k .blocked { border: 1px dashed var(--mui-palette-divider); border-radius: 6px; padding: 14px 16px;
+.k .blocked { border: 1px dashed var(--mui-palette-divider); border-radius: var(--fd-radius-md, 8px); padding: 16px;
   color: var(--mui-palette-text-secondary); }
 """
 
 _HEAD_CSS = """
 .head { display: flex; gap: 16px; align-items: flex-start; font-family: inherit; }
-.icon { flex: 0 0 44px; height: 44px; border-radius: 10px; display: flex; align-items: center; justify-content: center;
+.icon { flex: 0 0 44px; height: 44px; border-radius: var(--fd-radius-lg, 12px); display: flex; align-items: center; justify-content: center;
   background: rgba(var(--mui-palette-primary-mainChannel) / 0.1); color: var(--mui-palette-primary-main);
   font-size: 1.25rem; font-weight: 500; }
-.name { font-family: "Roboto Mono", ui-monospace, monospace; font-size: 1.625rem; line-height: 1.25;
+.name { font-family: "Roboto Mono", ui-monospace, monospace; font-size: 1.75rem; line-height: 1.25;
   color: var(--mui-palette-text-primary); }
 .label { color: var(--mui-palette-text-primary); font-size: 1rem; margin-top: 4px; }
 .chips { margin-top: 8px; display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; }
@@ -225,7 +225,7 @@ class MetricPage(Viewer):
         side = pn.Column(
             *self._try_it(),
             margin=0, sizing_mode="stretch_width", min_width=0,
-            styles={"flex": "0 0 380px", "max-width": "380px", "padding": "24px 20px 48px 20px",
+            styles={"flex": "0 0 380px", "max-width": "380px", "padding": "24px 24px 48px 24px",
                     "box-sizing": "border-box", "border-left": "1px solid var(--mui-palette-divider)",
                     "min-height": "calc(100vh - 56px)", "gap": "12px"},
             stylesheets=[f"@media (max-width: {_STACKED - 0.05}px) {{ :host {{ max-width: none !important; "
@@ -319,7 +319,7 @@ class MetricPage(Viewer):
             pmui.Typography(label, variant="body2", margin=0,
                             sx={"color": "text.secondary"}, styles={"flex": "0 0 120px", "width": "120px"}),
             pn.Row(*value, margin=0, sizing_mode="stretch_width",
-                   styles={"flex-wrap": "wrap", "align-items": "center", "gap": "0 6px", "min-height": "30px"}),
+                   styles={"flex-wrap": "wrap", "align-items": "center", "gap": "0 8px", "min-height": "30px"}),
             margin=0, sizing_mode="stretch_width", styles={"gap": "16px", "align-items": "center"},
         )
 

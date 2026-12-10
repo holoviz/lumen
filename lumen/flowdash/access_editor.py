@@ -24,8 +24,8 @@ from .access import (
 from .markup import esc
 
 ACCESS_CSS = """
-.k .access-head { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
-.k .access-rules { margin: 6px 0 4px 0; padding-left: 18px; font-size: 0.8125rem;
+.k .access-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.k .access-rules { margin: 8px 0 4px 0; padding-left: 16px; font-size: 0.8125rem;
   color: var(--mui-palette-text-primary); }
 .k .access-rules li { margin: 2px 0; }
 .k .access-rules b { font-weight: 500; }
