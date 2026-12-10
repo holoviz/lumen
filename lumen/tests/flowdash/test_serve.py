@@ -961,6 +961,19 @@ def test_a_title_saved_in_admin_names_an_app_that_started_as_lumen(csv):
     assert served_title(routes["/"]()) == "Flights"
 
 
+def test_new_sessions_read_lumen_again_once_an_admin_clears_the_title(csv):
+    project = csv.parent / "flowdash.yaml"
+    project.write_text("theme:\n  title: Flights\n")
+    routes = build_routes([str(csv)], db_path=csv.parent / "dash.db", project=project)
+    open_app = routes["/"]()
+    assert served_title(open_app) == "Flights"
+
+    open_app.settings_project().set("theme", {})
+
+    assert served_title(routes["/"]()) == "Lumen"
+    assert served_title(routes["/"](), "Host App") == "Host App"
+
+
 def test_lumen_serve_flowdash_serves_the_project_files_title_or_lumen(csv):
     from panel.io import application
 

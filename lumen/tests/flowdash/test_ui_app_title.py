@@ -34,6 +34,7 @@ def test_the_tab_reads_lumen_until_an_admin_saves_a_title(page, tmp_path, monkey
     expect(page).to_have_title("Theme · Admin · Lumen", timeout=20000)
 
     title = page.locator(".flowdash-setting-title input")
+    expect(title).to_be_editable()
     title.fill("Wind Fleet")
     title.press("Tab")
     page.get_by_role("button", name="Save").click()

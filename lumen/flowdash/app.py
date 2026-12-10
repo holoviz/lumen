@@ -637,6 +637,13 @@ def _serve_titled(app: Any, name: str) -> None:
     code nor the project file names it. Passing ``name`` as its title instead
     would count as a title given in code, which a title saved in
     Admin > Theme could no longer replace.
+
+    This relies on a panel-flowdash detail that isn't public API: since
+    fd#465, ``FlowDashApp.__init__`` replaces the page's bound ``server_doc``
+    with a wrapper that picks the served title, so wrapping it again here
+    runs first. If panel-flowdash moves that wrapping, embedded apps fall back
+    to "FlowDash". Replace this with the public fallback title planned for
+    panel-flowdash (a ``default_title`` parameter) once it ships.
     """
     from panel.io.resources import DEFAULT_TITLE
 
