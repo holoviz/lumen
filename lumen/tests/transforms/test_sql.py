@@ -503,7 +503,7 @@ def test_sql_filter_date():
     result = SQLFilter.apply_to(
         "SELECT * FROM TABLE", conditions=[("A", dt.date(2017, 4, 14))]
     )
-    expected = 'SELECT * FROM (SELECT * FROM TABLE) AS subquery WHERE "A" BETWEEN \'2017-04-14 00:00:00\' AND \'2017-04-14 23:59:59\''
+    expected = 'SELECT * FROM (SELECT * FROM TABLE) AS subquery WHERE "A" >= \'2017-04-14\' AND "A" < \'2017-04-15\''
     assert result == expected
 
 
@@ -512,7 +512,7 @@ def test_sql_filter_date_range():
         "SELECT * FROM TABLE",
         conditions=[("A", (dt.date(2017, 2, 22), dt.date(2017, 4, 14)))],
     )
-    expected = 'SELECT * FROM (SELECT * FROM TABLE) AS subquery WHERE "A" BETWEEN \'2017-02-22 00:00:00\' AND \'2017-04-14 23:59:59\''
+    expected = 'SELECT * FROM (SELECT * FROM TABLE) AS subquery WHERE "A" >= \'2017-02-22\' AND "A" < \'2017-04-15\''
     assert result == expected
 
 
@@ -541,7 +541,7 @@ def test_sql_filter_date_range_open_end():
     result = SQLFilter.apply_to(
         "SELECT * FROM TABLE", conditions=[("A", (dt.date(2017, 2, 22), None))]
     )
-    expected = 'SELECT * FROM (SELECT * FROM TABLE) AS subquery WHERE "A" >= \'2017-02-22 00:00:00\''
+    expected = 'SELECT * FROM (SELECT * FROM TABLE) AS subquery WHERE "A" >= \'2017-02-22\''
     assert result == expected
 
 
@@ -589,7 +589,7 @@ def test_sql_filter_slice_date():
         "SELECT * FROM TABLE",
         conditions=[("A", slice(dt.date(2017, 2, 22), dt.date(2017, 4, 14)))],
     )
-    expected = 'SELECT * FROM (SELECT * FROM TABLE) AS subquery WHERE "A" BETWEEN \'2017-02-22 00:00:00\' AND \'2017-04-14 23:59:59\''
+    expected = 'SELECT * FROM (SELECT * FROM TABLE) AS subquery WHERE "A" >= \'2017-02-22\' AND "A" < \'2017-04-15\''
     assert result == expected
 
 
@@ -609,7 +609,7 @@ def test_sql_filter_slice_date_open_start():
     result = SQLFilter.apply_to(
         "SELECT * FROM TABLE", conditions=[("A", slice(None, dt.date(2017, 4, 14)))]
     )
-    expected = 'SELECT * FROM (SELECT * FROM TABLE) AS subquery WHERE "A" <= \'2017-04-14 23:59:59\''
+    expected = 'SELECT * FROM (SELECT * FROM TABLE) AS subquery WHERE "A" < \'2017-04-15\''
     assert result == expected
 
 
@@ -718,7 +718,7 @@ def test_sql_prefilter_date_conditions():
         "SELECT * FROM events",
         conditions=[("events", [("event_date", dt.date(2023, 1, 15))])]
     )
-    expected = 'SELECT * FROM (SELECT * FROM "events" WHERE "event_date" BETWEEN \'2023-01-15 00:00:00\' AND \'2023-01-15 23:59:59\') AS events'
+    expected = 'SELECT * FROM (SELECT * FROM "events" WHERE "event_date" >= \'2023-01-15\' AND "event_date" < \'2023-01-16\') AS events'
     assert result == expected
 
 
@@ -738,7 +738,7 @@ def test_sql_prefilter_date_range_conditions():
         "SELECT * FROM events",
         conditions=[("events", [("event_date", (dt.date(2023, 1, 1), dt.date(2023, 1, 31)))])]
     )
-    expected = 'SELECT * FROM (SELECT * FROM "events" WHERE "event_date" BETWEEN \'2023-01-01 00:00:00\' AND \'2023-01-31 23:59:59\') AS events'
+    expected = 'SELECT * FROM (SELECT * FROM "events" WHERE "event_date" >= \'2023-01-01\' AND "event_date" < \'2023-02-01\') AS events'
     assert result == expected
 
 
@@ -759,8 +759,8 @@ def test_sql_prefilter_multiple_date_ranges():
         conditions=[("events", [("event_date", [(dt.date(2023, 1, 1), dt.date(2023, 1, 31)), (dt.date(2023, 6, 1), dt.date(2023, 6, 30))])])]
     )
     # Should use OR to combine multiple ranges
-    assert '"event_date" BETWEEN \'2023-01-01 00:00:00\' AND \'2023-01-31 23:59:59\'' in result
-    assert '"event_date" BETWEEN \'2023-06-01 00:00:00\' AND \'2023-06-30 23:59:59\'' in result
+    assert '"event_date" >= \'2023-01-01\' AND "event_date" < \'2023-02-01\'' in result
+    assert '"event_date" >= \'2023-06-01\' AND "event_date" < \'2023-07-01\'' in result
     assert ' OR ' in result
 
 
@@ -1533,7 +1533,7 @@ class TestSQLFilterBase:
         assert any('"col2" = 42' in sql for sql in filter_sqls)
         assert any('"col3" = 3.14' in sql for sql in filter_sqls)
         assert any('"col4" = \'string_value\'' in sql for sql in filter_sqls)
-        assert any("BETWEEN '2023-01-15 00:00:00' AND '2023-01-15 23:59:59'" in sql for sql in filter_sqls)
+        assert any(">= '2023-01-15' AND" in sql and "< '2023-01-16'" in sql for sql in filter_sqls)
         assert any('"col6" = \'2023-01-15 10:30:00\'' in sql for sql in filter_sqls)
         assert any("BETWEEN '1' AND '10'" in sql for sql in filter_sqls)
         assert any("IN ('a', 'b', 'c')" in sql for sql in filter_sqls)
@@ -1626,11 +1626,11 @@ def test_sql_filter_empty_list_conditions():
     (Range(np.int64(1), np.float64(2.5), closed="left"), '"A" >= \'1\' AND "A" < \'2.5\''),
     (
         Range(dt.date(2017, 2, 1), dt.date(2017, 3, 1), closed="left"),
-        '"A" >= \'2017-02-01 00:00:00\' AND "A" < \'2017-03-01 00:00:00\'',
+        '"A" >= \'2017-02-01\' AND "A" < \'2017-03-01\'',
     ),
     (
         Range(dt.date(2017, 2, 1), dt.date(2017, 3, 1)),
-        '"A" >= \'2017-02-01 00:00:00\' AND "A" < \'2017-03-02 00:00:00\'',
+        '"A" >= \'2017-02-01\' AND "A" < \'2017-03-02\'',
     ),
 ])
 def test_sql_filter_range_value(value, where):
@@ -1659,6 +1659,50 @@ def test_sql_filter_range_value_matches_pandas_filter(value):
     expected = lm.transforms.Filter.apply_to(df, conditions=[(column, value)])
     assert result["A"].tolist() == expected["A"].tolist()
     assert len(expected) not in (0, len(df))
+
+
+DAYS = ["2001-05-16 12:00:00", "2001-05-17", "2001-05-17 23:59:59.500", "2001-05-18", "2001-05-19 08:00:00"]
+
+DAY_CONDITIONS = [
+    (dt.date(2001, 5, 17), [1, 2]),
+    ((dt.date(2001, 5, 17), dt.date(2001, 5, 18)), [1, 2, 3]),
+    ((dt.date(2001, 5, 17), None), [1, 2, 3, 4]),
+    ((None, dt.date(2001, 5, 17)), [0, 1, 2]),
+    (slice(dt.date(2001, 5, 17), dt.date(2001, 5, 17)), [1, 2]),
+    ([(dt.date(2001, 5, 16), dt.date(2001, 5, 16)), (dt.date(2001, 5, 18), None)], [0, 3, 4]),
+    (Range(dt.date(2001, 5, 17), dt.date(2001, 5, 18)), [1, 2, 3]),
+    (Range(dt.date(2001, 5, 17), dt.date(2001, 5, 18), closed="left"), [1, 2]),
+    (Range(dt.date(2001, 5, 16), dt.date(2001, 5, 18), closed="neither"), [1, 2]),
+    (Range(dt.date(2001, 5, 16), dt.date(2001, 5, 18), closed="right"), [1, 2, 3]),
+    ((dt.date(2001, 5, 17), dt.datetime(2001, 5, 18, 12)), [1, 2, 3]),
+]
+
+
+@pytest.mark.parametrize("value, rows", DAY_CONDITIONS)
+def test_sql_filter_date_keeps_whole_days_of_sqlite_text_dates(value, rows):
+    import sqlite3
+    conn = sqlite3.connect(":memory:")
+    conn.execute("CREATE TABLE t (i INTEGER, d TEXT)")
+    conn.executemany("INSERT INTO t VALUES (?, ?)", list(enumerate(DAYS)))
+    sql = SQLFilter.apply_to("SELECT * FROM t", conditions=[("d", value)], write="sqlite")
+    assert [i for i, _ in conn.execute(f"{sql} ORDER BY i")] == rows
+
+
+@pytest.mark.skipif(DuckDBSource is None, reason="DuckDBSource not available")
+@pytest.mark.parametrize("dtype", ["DATE", "TIMESTAMP", "VARCHAR"])
+@pytest.mark.parametrize("value, rows", DAY_CONDITIONS)
+def test_sql_filter_date_keeps_whole_days_of_duckdb_columns(dtype, value, rows):
+    import duckdb
+    conn = duckdb.connect()
+    conn.execute(f"CREATE TABLE t (i INTEGER, d {dtype})")
+    value_sql = "?" if dtype == "VARCHAR" else f"CAST(CAST(? AS TIMESTAMP) AS {dtype})"
+    conn.executemany(f"INSERT INTO t VALUES (?, {value_sql})", list(enumerate(DAYS)))
+    sql = SQLFilter.apply_to("SELECT * FROM t", conditions=[("d", value)], write="duckdb")
+    if dtype == "DATE":
+        # A DATE column drops the times, and a datetime end compares with the day's midnight
+        days = [d[:10] for d in DAYS]
+        rows = [i for i, d in enumerate(days) if any(days[r] == d for r in rows)]
+    assert [i for i, *_ in conn.execute(f"{sql} ORDER BY i").fetchall()] == rows
 
 
 @pytest.mark.skipif(DuckDBSource is None, reason="DuckDBSource not available")
