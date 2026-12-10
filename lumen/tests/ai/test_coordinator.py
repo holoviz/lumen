@@ -1151,6 +1151,7 @@ async def test_planner_keeps_its_reasoning_on_the_plan(llm):
     plan = await Planner(llm=llm).respond([{'role': 'user', 'content': 'Hello?'}], {})
     assert plan.reasoning == "A greeting, so chat back."
 
+
 def test_plan_unwraps_wrapped_field_values():
     plan_model = make_plan_model(["SQLAgent", "hvPlotAgent"], [])
     plan = plan_model.model_validate({
