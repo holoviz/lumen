@@ -10,13 +10,13 @@ install = 'python -m pip install --no-deps --disable-pip-version-check -e .'
 PYTHONIOENCODING = "utf-8"
 
 [environments]
-test-311 = ["py311", "test-core", "test", "ai", "sql", "xarray", "geo", "docx", "evals"]
-test-312 = ["py312", "test-core", "test", "ai", "sql", "xarray", "geo", "docx", "evals"]
-test-313 = ["py313", "test-core", "test", "ai", "sql", "xarray", "geo", "docx", "evals"]
-test-314 = ["py314", "test-core", "test", "ai", "sql", "xarray", "geo", "docx", "evals"]
-evals = ["py314", "test-core", "ai", "sql", "evals"]
+test-311 = ["py311", "test-core", "test", "ai", "instructor", "sql", "xarray", "geo", "docx", "evals"]
+test-312 = ["py312", "test-core", "test", "ai", "instructor", "sql", "xarray", "geo", "docx", "evals"]
+test-313 = ["py313", "test-core", "test", "ai", "instructor", "sql", "xarray", "geo", "docx", "evals"]
+test-314 = ["py314", "test-core", "test", "ai", "pydantic-ai", "sql", "xarray", "geo", "docx", "evals"]
+evals = ["py314", "test-core", "ai", "instructor", "sql", "evals"]
 test-core = ["py313", "test-core"]
-docs = ["py312", "doc", "ai", "sql"]
+docs = ["py312", "doc", "ai", "instructor", "sql"]
 build = ["py312", "build"]
 lint = ["py312", "lint"]
 homepage = ["homepage"]
@@ -72,7 +72,6 @@ COVERAGE_CORE = "sysmon"
 chardet = "*"
 duckdb = ">=1.2.0"
 griffe = "<2"
-instructor = ">=1.14.3"
 markitdown = "!=0.1.1"
 nbformat = "*"
 openai = "*"
@@ -85,6 +84,23 @@ tabulate = "*"
 vl-convert-python = "*"
 panel-splitjs = ">=0.4.0"
 panel-graphic-walker = ">=0.6.4"
+
+[feature.instructor.dependencies]
+instructor = ">=1.14.3"
+
+# pydantic-ai's provider models need openai>=3.50, which conda-forge's instructor
+# (<1.18) does not allow yet, so this feature takes instructor from PyPI.
+[feature.pydantic-ai.dependencies]
+anthropic = ">=1.15.0,<3"
+boto3 = ">=1.42.63,<2"
+google-genai = ">=2.34.0,<3"
+jiter = "<0.19"  # instructor 1.18.0 caps jiter
+mistralai = ">=3.1.0,<4"
+openai = ">=3.50.0,<4"
+pydantic-ai-slim = ">=2.60"
+
+[feature.pydantic-ai.pypi-dependencies]
+instructor = ">=1.18.0"
 
 [feature.sql.dependencies]
 duckdb = "*"
