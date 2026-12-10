@@ -12,10 +12,18 @@ dialog: kept in the uploads manifest with its secrets encrypted by
 panel-flowdash's secret store, connected again when the app starts, and
 given to every open session at once, so its tables appear in Data, the
 Ask chips and the catalog without a restart.
+
+The registry also lists the sources the app serves that no admin
+connected, locked: those given to ``build_routes`` (in code or on the
+command line) as defined in code, and uploads as defined in Data. They
+can be checked, which lists their tables again, but not edited or
+disconnected here.
 """
 from __future__ import annotations
 
+import datetime as dt
 import typing as t
+import weakref
 
 from collections.abc import Mapping, Sequence
 
@@ -56,6 +64,13 @@ def schema(connector: Connector) -> dict[str, t.Any]:
         "properties": properties,
         "required": [f.name for f in connector.fields if f.required],
     }
+
+
+# Whether panel-flowdash lists a source locked, as defined elsewhere; an older one would offer to edit it.
+_FD_LISTS_LOCKED = "defined_in" in getattr(ConnectedSource, "__dataclass_fields__", {})
+
+# When each source served without an admin connecting it was last checked here, as an ISO 8601 time.
+_CHECKED: weakref.WeakKeyDictionary[Source, str] = weakref.WeakKeyDictionary()
 
 
 def _strings(values: Mapping[str, t.Any]) -> dict[str, str]:
@@ -212,15 +227,67 @@ class SourceRegistry(_SourceRegistry):
             values=values,
         )
 
+    def _served(self) -> dict[str, Source]:
+        """The sources the app serves that no admin connected here, by ref: given in code, or uploaded."""
+        with self.uploads._lock:
+            connected = {connection.ref for connection in self.uploads.connections()}
+            served = list(self.uploads.sources.items())
+        return {ref: source for ref, source in served if ref not in connected}
+
+    def _defined(self, ref: str, source: Source) -> ConnectedSource:
+        """
+        The locked row of ``ref``, served without an admin connecting it,
+        from the tables it listed last; never queried here.
+        """
+        from panel_flowdash.value_text import redact_secrets
+
+        from .catalog import known_tables, listing_error
+        from .data import (
+            _location, data_roots, display_path, source_kind,
+        )
+        from .nodes import served_file
+
+        upload = self.uploads.get(ref)
+        tables = known_tables(source)
+        if tables is None and upload is not None:
+            tables = upload.tables
+        error = listing_error(source)
+        if upload is not None:
+            kind, location = "Upload", upload.filename
+        else:
+            kind, location = source_kind(source), _location(source, data_roots(self.uploads.project))
+            if not location:
+                files = [path for table in tables or () if (path := served_file(source, table))]
+                location = ", ".join(dict.fromkeys(display_path(path).rsplit("/", 1)[-1] for path in files))
+        return ConnectedSource(
+            name=ref,
+            kind=kind,
+            status="error" if error else ("unknown" if tables is None else "connected"),
+            message=error or "",
+            tables=tuple(tables or ()),
+            # A location given in code may carry a credential, e.g. DuckDB's md:db?motherduck_token=...
+            location=redact_secrets(location),
+            added_by=(upload.uploaded_by or None) if upload is not None else None,
+            added_at=upload.uploaded_at if upload is not None else None,
+            checked_at=_CHECKED.get(source),
+            defined_in="Data" if upload is not None else "code",
+            can_refresh=False,
+        )
+
     def sources(self) -> list[ConnectedSource]:
-        return [self._source(connection) for connection in self.uploads.connections()]
+        connected = [self._source(connection) for connection in self.uploads.connections()]
+        if not _FD_LISTS_LOCKED:
+            return connected
+        return connected + [self._defined(ref, source) for ref, source in self._served().items()]
 
     def disconnect(self, name: str, person: str | None = None) -> None:
         if problems := self.uploads.disconnect(name, app=self.app):
             raise SourceError(" ".join(p.message for p in problems))
 
     def check(self, name: str) -> SourceCheck:
-        """List the tables of connected source ``name`` again."""
+        """List the tables of source ``name`` again, connected here or served by the app."""
+        if self.uploads.connection(name) is None and (source := self._served().get(name)) is not None:
+            return self._check_served(source)
         if problem := self.uploads.connection_problem(name):
             return SourceCheck(False, problem)
         listing = self.uploads.list_tables(name)
@@ -229,6 +296,17 @@ class SourceRegistry(_SourceRegistry):
         if listing.error:
             return SourceCheck(False, listing.error)
         return SourceCheck(True, "Connected.", listing.tables)
+
+    @staticmethod
+    def _check_served(source: Source) -> SourceCheck:
+        from .catalog import list_tables, safe_error
+
+        _CHECKED[source] = dt.datetime.now(dt.UTC).isoformat(timespec="seconds")
+        try:
+            tables = list_tables(source)
+        except Exception as exc:
+            return SourceCheck(False, f"Could not read it: {safe_error(exc)}")
+        return SourceCheck(True, "Connected.", tuple(tables))
 
     def used_by(self, name: str) -> Sequence[str]:
         """The titles of the dashboards and reports whose spec reads source ``name``."""
@@ -245,10 +323,31 @@ def dashboards_using(store: t.Any, ref: str) -> list[str]:
         return []
     return [
         model.title for model in assets
-        if model.kind != "chat" and any(
-            item.component_id.startswith("Lumen/") and (item.config or {}).get("ref") == ref for item in model.items
-        )
+        if model.kind != "chat" and any((read := _lumen_read(item)) and read[0] == ref for item in model.items)
     ]
+
+
+def _lumen_read(item: t.Any) -> tuple[str, str | None] | None:
+    """The source ``ref`` and ``table`` a stored Lumen node reads, or None for any other node."""
+    config = item.config or {}
+    ref = config.get("ref")
+    if not item.component_id.startswith("Lumen/") or not isinstance(ref, str) or not ref:
+        return None
+    table = config.get("table")
+    return ref, table if isinstance(table, str) and table else None
+
+
+def lineage_reads(model: t.Any) -> list[t.Any]:
+    """
+    What the nodes of the stored asset ``model`` read, for panel-flowdash's
+    lineage (``FlowDashApp.lineage_reads``), which shows them as "Used by"
+    in Admin, Sources: the source ``ref`` (and ``table``) of each Lumen
+    node, and the ``source`` and ``table`` of any other node.
+    """
+    from panel_flowdash.lineage import DataRead, config_reads
+
+    reads = [DataRead(*read, item.instance_id) for item in model.items if (read := _lumen_read(item))]
+    return reads + config_reads(model)
 
 
 def attach_source_registry(app: t.Any, uploads: Uploads | None) -> SourceRegistry | None:
@@ -260,4 +359,4 @@ def attach_source_registry(app: t.Any, uploads: Uploads | None) -> SourceRegistr
     return registry
 
 
-__all__ = ["SourceRegistry", "attach_source_registry", "dashboards_using", "schema"]
+__all__ = ["SourceRegistry", "attach_source_registry", "dashboards_using", "lineage_reads", "schema"]

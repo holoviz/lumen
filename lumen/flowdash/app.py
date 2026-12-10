@@ -410,10 +410,12 @@ def build_routes(
         column before the app serves; a metric over a source that is not
         served is left out with a warning.
     title
-        The app's title. By default the project file's ``theme.title``,
-        else "Lumen". Likewise the logo is Lumen's, which the favicon is
-        made from, unless ``page_options`` or the project file's
-        ``theme:`` give one; a favicon given there still wins.
+        The app's title, also over one saved in Admin > Theme. By default
+        the project file's ``theme.title``, which follows Admin > Theme
+        without a restart, then the title the app is served with, else
+        "Lumen". Likewise the logo is Lumen's, which the favicon is made
+        from, unless ``page_options`` or the project file's ``theme:`` give
+        one; a favicon given there still wins.
     analyses
         Host-registered Lumen ``Analysis`` subclasses or instances (a mapping by
         name or a sequence) available to ``Lumen/analysis`` nodes and the agent.
@@ -447,6 +449,10 @@ def build_routes(
         Further ``FlowDashApp`` parameters. A Lumen component matching
         ``agent_sensitive_components`` also needs approval for the agent
         tool that places it, e.g. ``"Lumen/analysis"`` for ``add_analysis``.
+        ``agent_toolsets`` and ``agent_instructions`` reach Lumen's
+        assistant and Explore agent, as do the agent tools a library in
+        ``component_libraries`` declares in ``__flowdash_agent_tools__``,
+        so a library such as lumen-anndata needs no agent factory of its own.
     """
     sources = source_refs(resolve_sources(data))
     aliases = source_aliases(sources)
@@ -495,11 +501,7 @@ def build_routes(
         context[ANALYSES_ACCESS_KEY] = rules
     if params.get("decision_provider") is None:
         params["decision_provider"] = decision_provider(project, decision_model)
-    if title is None:
-        # A title given in code would keep the project file's from applying, also once an admin changes it.
-        if not project_title(project):
-            params["title"] = "Lumen"
-    else:
+    if title is not None:
         params["title"] = title
     page_options = params.get("page_options") or {}
     # Like the title, a logo given in code would keep the project file's from applying;
@@ -517,6 +519,10 @@ def build_routes(
     editor_options["context"] = context
     # Lumen opens on a question about the data; Browse keeps the dashboards a click away.
     params.setdefault("home", "explore")
+    if "lineage_reads" in FlowDashApp.param:
+        from .source_registry import lineage_reads
+
+        params.setdefault("lineage_reads", lineage_reads)
     data = _with_data_section(params)
     if data:
         _with_moved_admin_sections(params)
@@ -530,7 +536,8 @@ def build_routes(
         project=project,
         **params,
     )
-    return {path: _lumen_session(factory, uploads, data) for path, factory in routes.items()}
+    default_title = "Lumen" if title is None else None
+    return {path: _lumen_session(factory, uploads, data, default_title) for path, factory in routes.items()}
 
 
 def project_theme(project: Project | str | os.PathLike | None) -> Mapping[str, Any]:
@@ -549,12 +556,6 @@ def project_theme(project: Project | str | os.PathLike | None) -> Mapping[str, A
         except ProjectError:
             return {}
     return theme if isinstance(theme, Mapping) else {}
-
-
-def project_title(project: Project | str | os.PathLike | None) -> str | None:
-    """The title the project file's ``theme:`` section gives the app, if any."""
-    title = project_theme(project).get("title")
-    return title if isinstance(title, str) and title.strip() else None
 
 
 def _with_data_section(params: dict[str, Any]) -> bool:
@@ -579,15 +580,12 @@ def _with_moved_admin_sections(params: dict[str, Any]) -> None:
     """
     Send the admin view's sections that moved to the Data section there, e.g.
     ``/admin/catalog`` from a bookmark, and panel-flowdash's ``/admin/mcp``
-    to its Integrations page when MCP support is active.
+    to its Integrations page.
     """
-    from .mcp import mcp_supported
-
     redirects = dict(params.get("admin_section_redirects") or {})
     for section, route in MOVED.items():
         redirects.setdefault(section, route)
-    if mcp_supported():
-        redirects.setdefault("mcp", f"/{DATA_ROUTE}/integrations")
+    redirects.setdefault("mcp", f"/{DATA_ROUTE}/integrations")
     params["admin_section_redirects"] = redirects
 
 
@@ -600,12 +598,15 @@ def _has_source_registry() -> bool:
         return False
 
 
-def _lumen_session(factory: Any, uploads: Uploads | None = None, data: bool = False) -> Any:
+def _lumen_session(
+    factory: Any, uploads: Uploads | None = None, data: bool = False, default_title: str | None = None,
+) -> Any:
     """
     ``factory`` marking each session it serves as a Lumen app's, which shows
     the Lumen admin sections, and with ``data`` as one with the Data
     section, which leaves the catalog and the metrics out of the admin
-    view; and giving it the app's uploads.
+    view; giving it the app's uploads; and serving it titled
+    ``default_title`` where the server gives no title.
     """
     if not callable(factory):
         return factory
@@ -617,6 +618,8 @@ def _lumen_session(factory: Any, uploads: Uploads | None = None, data: bool = Fa
         if data:
             serve_data(pn.state.curdoc)
         app = factory(*args, **kwargs)
+        if default_title:
+            _serve_titled(app, default_title)
         from .access import attach_access
 
         attach_access(app)
@@ -632,6 +635,33 @@ def _lumen_session(factory: Any, uploads: Uploads | None = None, data: bool = Fa
         return app
 
     return lumen_factory
+
+
+def _serve_titled(app: Any, name: str) -> None:
+    """
+    Serve ``app`` titled ``name`` where the server gives no title of its own.
+
+    FlowDash names an app after the title it is served with when neither
+    code nor the project file names it. Passing ``name`` as its title instead
+    would count as a title given in code, which a title saved in
+    Admin > Theme could no longer replace.
+
+    This relies on a panel-flowdash detail that isn't public API: since
+    fd#465, ``FlowDashApp.__init__`` replaces the page's bound ``server_doc``
+    with a wrapper that picks the served title, so wrapping it again here
+    runs first. If panel-flowdash moves that wrapping, embedded apps fall back
+    to "FlowDash". Replace this with the public fallback title planned for
+    panel-flowdash (a ``default_title`` parameter) once it ships.
+    """
+    from panel.io.resources import DEFAULT_TITLE
+
+    page = app.__panel__()
+    server_doc = page.server_doc
+
+    def titled(doc=None, title=None, location=True):
+        return server_doc(doc, title if title and title != DEFAULT_TITLE else name, location)
+
+    page.server_doc = titled
 
 
 def _add_data_action(app: Any, uploads: Uploads | None) -> Any:

@@ -183,6 +183,50 @@ def test_the_section_opens_the_page_its_path_names(project):
     assert data_view(context, "nothing/here").page == "tables"
 
 
+@needs_sidebar
+def test_a_visit_within_the_section_updates_the_sessions_page_in_place(project):
+    context = Context(Session(project, admin=True))
+    first = data_view(context, "")
+    layout = first.__panel__()
+    nav = layout[0]
+    parts = list(nav.objects)
+    pages = first._pages_menu
+    assert pages.active == (0,)
+
+    again = data_view(context, "metrics")
+
+    # A new page or nav would be mounted anew in the browser, blanking it for a frame.
+    assert again is first and again.page == "metrics"
+    assert again.__panel__() is layout and layout[0] is nav
+    assert list(nav.objects) == parts
+    assert pages.active == (1,)
+    assert data_view(Context(Session(project, admin=True)), "metrics") is not first
+    assert data_view(Context(context.app), "") is first
+    context.app.is_admin = False
+    assert data_view(Context(context.app), "").admin is False
+
+
+def test_picking_a_source_unmarks_the_pages_at_once(project):
+    view = page(project, admin=True)
+    pages, sources = view._pages_menu, view._sources_menu
+    assert pages.active == (0,)
+    sources._process_click({}, (0,), sources.items[0])
+    assert pages.active is None and sources.active == (0,)
+    assert view.opened == ["/data?source=shop"]
+    pages._process_click({}, (1,), pages.items[1])
+    assert sources.active is None and pages.active == (1,)
+
+
+def test_a_source_listing_its_tables_counts_them_in_the_same_nav(project):
+    view = page(project, "metrics", admin=True)
+    nav = view.__panel__()[0]
+    pages = view._pages_menu
+    view.n_tables = 0
+    view._listed()
+    assert view.__panel__()[0] is nav and view._pages_menu is pages
+    assert pages.items[0]["secondary"] == "1"
+
+
 @pytest.mark.parametrize("path", ["", "metrics"])
 def test_the_tables_and_metrics_sit_in_a_wide_page_column(project, path):
     columns = [obj for obj in page(project, path, admin=True).__panel__().select(pn.Column)

@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import logging
 import typing as t
+import weakref
 
 from functools import partial
 from urllib.parse import parse_qs, quote
@@ -143,6 +144,14 @@ def _query(search: str) -> dict[str, str]:
     return {key: values[-1] for key, values in parse_qs(search.lstrip("?")).items() if values}
 
 
+def _update_menu(menu: pmui.MenuList, items: list[dict[str, t.Any]], active: tuple[int, ...] | None) -> None:
+    """Give ``menu`` these items and this active one, leaving alone what did not change."""
+    if menu.items != items:
+        menu.items = items
+    if menu.active != active:
+        menu.active = active
+
+
 def _heading(title: str, description: str, *actions: t.Any) -> pn.Column:
     return pn.Column(
         pn.Row(
@@ -173,6 +182,7 @@ class DataPage(Viewer):
         self.project = project
         self.admin = admin
         self._navigate = navigate
+        self._nav_column: pn.Column | None = None
         self._path, self._search = path, search
         self._layout = self._build(path, search)
 
@@ -192,21 +202,20 @@ class DataPage(Viewer):
         except Exception:
             section = {}
         from .access import can_access_metric
-        from .mcp import mcp_supported, visible_mcp_servers
+        from .mcp import visible_mcp_servers
 
-        self._has_mcp = mcp_supported()
         self._read_sources(section)
         statuses, _ = metric_statuses(project)
         self.statuses = [
             status for status in statuses
             if can_access_metric(status, self.context, app=self.app)
         ]
-        self.integrations = visible_mcp_servers(project, self.app, admin=self.admin) if self._has_mcp else []
+        self.integrations = visible_mcp_servers(project, self.app, admin=self.admin)
         if self.page == "metrics":
             content = self._metrics_page()
         elif self.page == "metric":
             content = self._metric_page("/".join(parts[1:]))
-        elif self.page == "integrations" and self._has_mcp:
+        elif self.page == "integrations":
             content = self._integrations_page()
         else:
             self.page = "tables"
@@ -266,13 +275,21 @@ class DataPage(Viewer):
         if not hasattr(self, "_layout"):
             return  # Listed while the page is built, which then draws the nav and cards from these.
         with pn.io.hold():
-            self._layout[0] = self._nav(self._query.get("source"))
+            self._nav(self._query.get("source"))
             if hasattr(self, "_cards_box"):
                 self._cards_box[:] = self._card_items()
 
     def navigate(self, url: str):
         if self._navigate is not None:
             self._navigate(url)
+
+    def show(self, path: str = "", search: str = "") -> None:
+        """
+        Show ``/data/<path>?<search>`` in place, as a visit within the section
+        does: the nav stays and only what it shows changes.
+        """
+        self._path, self._search = path, search
+        self.reload()
 
     def reload(self) -> None:
         """Draw the page again from the app's sources and project file, e.g. after a source was added."""
@@ -314,74 +331,92 @@ class DataPage(Viewer):
         return "Admins add sources and define metrics. Adding files is open to some people in this app."
 
     def _nav(self, source: str | None) -> pn.Column:
+        """
+        The section's nav, built once and updated in place: a new nav on each
+        visit would be mounted anew in the browser, blanking it for a frame.
+        """
+        if self._nav_column is None:
+            self._pages_menu = pmui.MenuList(
+                items=[], dense=False, margin=0, sizing_mode="stretch_width", sx=_NAV_SX,
+                css_classes=["lumen-data-nav"],
+            )
+            self._pages_menu.on_click(partial(self._go, "pages"))
+            self._sources_menu = pmui.MenuList(
+                items=[], dense=True, margin=0, sizing_mode="stretch_width", sx=_SOURCES_SX,
+                css_classes=["lumen-data-nav-sources"],
+            )
+            self._sources_menu.on_click(partial(self._go, "sources"))
+            self._no_sources = pmui.Typography("No sources yet", variant="body2", margin=(4, 24))
+            self._summary_text = pmui.Typography(
+                "", variant="caption", margin=(2, 24, 16, 24), sx=_CAPTION_SX, css_classes=["lumen-data-summary"],
+            )
+            self._footer_text = pmui.Typography(
+                "", variant="caption", margin=0, sizing_mode="stretch_width",
+                sx={**_CAPTION_SX, "borderTop": 1, "borderColor": "divider", "display": "block", "px": 3, "py": 2},
+                css_classes=["lumen-data-footer"],
+            )
+            self._nav_column = pn.Column(
+                pmui.Typography("Data", variant="h6", margin=(24, 24, 0, 24), sx={"fontWeight": 400}),
+                self._summary_text,
+                self._pages_menu,
+                pmui.Typography("Sources", variant="body2", margin=(24, 24, 4, 24),
+                                sx={"color": "text.secondary", "fontSize": "0.8125rem", "letterSpacing": "0.4px"}),
+                self._no_sources,
+                pn.layout.VSpacer(),
+                self._footer_text,
+                # Its width is CSS's alone: a width Panel knows would count towards the page's least width on phones.
+                margin=0, sizing_mode="stretch_height",
+                styles={"flex": "0 0 240px", "width": "240px", "border-right": "1px solid var(--mui-palette-divider)",
+                        "min-height": "calc(100vh - 56px)"},
+                stylesheets=[f"@media (max-width: {_WIDE - 0.05}px) {{ :host {{ display: none !important; }} }}"],
+            )
         nav_items = [
             {"label": "Tables", "icon": "table_chart", "secondary": str(self.n_tables), "url": f"/{ROUTE}"},
             {"label": "Metrics", "icon": "functions", "secondary": str(len(self.statuses)),
              "url": f"/{ROUTE}/metrics"},
+            {"label": "Integrations", "icon": "extension", "secondary": str(len(self.integrations)),
+             "url": f"/{ROUTE}/integrations"},
         ]
-        if self._has_mcp:
-            nav_items.append(
-                {"label": "Integrations", "icon": "extension", "secondary": str(len(self.integrations)),
-                 "url": f"/{ROUTE}/integrations"}
-            )
         if self.page in ("metrics", "metric"):
             active: tuple[int, ...] | None = (1,)
-        elif self.page == "integrations" and self._has_mcp:
+        elif self.page == "integrations":
             active = (2,)
         elif not source:
             active = (0,)
         else:
             active = None
-        pages = pmui.MenuList(
-            items=nav_items,
-            active=active,
-            dense=False, margin=0, sizing_mode="stretch_width", sx=_NAV_SX, css_classes=["lumen-data-nav"],
-        )
-        pages.on_click(lambda item: self.navigate(item["url"]))
-        if self.sources:
-            refs = [s.ref for s in self.sources]
-            sources = pmui.MenuList(
-                items=[
-                    {"label": s.ref, "icon": "upload_file" if s.upload is not None else "storage",
-                     "secondary": s.kind, "url": f"/{ROUTE}?source={quote(s.ref, safe='')}"}
-                    for s in self.sources
-                ],
-                active=(refs.index(source),) if source in refs and self.page == "tables" else None,
-                dense=True, margin=0, sizing_mode="stretch_width", sx=_SOURCES_SX,
-                css_classes=["lumen-data-nav-sources"],
+        refs = [s.ref for s in self.sources]
+        source_items = [
+            {"label": s.ref, "icon": "upload_file" if s.upload is not None else "storage",
+             "secondary": s.kind, "url": f"/{ROUTE}?source={quote(s.ref, safe='')}"}
+            for s in self.sources
+        ]
+        with pn.io.hold():
+            self._summary_text.object = self._summary()
+            self._footer_text.object = self._footer()
+            _update_menu(self._pages_menu, nav_items, active)
+            _update_menu(
+                self._sources_menu, source_items,
+                (refs.index(source),) if source in refs and self.page == "tables" else None,
             )
-            sources.on_click(lambda item: self.navigate(item["url"]))
-        else:
-            sources = pmui.Typography("No sources yet", variant="body2", margin=(4, 24))
-        return pn.Column(
-            pmui.Typography("Data", variant="h6", margin=(24, 24, 0, 24), sx={"fontWeight": 400}),
-            pmui.Typography(self._summary(), variant="caption", margin=(2, 24, 16, 24), sx=_CAPTION_SX,
-                            css_classes=["lumen-data-summary"]),
-            pages,
-            pmui.Typography("Sources", variant="body2", margin=(24, 24, 4, 24),
-                            sx={"color": "text.secondary", "fontSize": "0.8125rem", "letterSpacing": "0.4px"}),
-            sources,
-            pn.layout.VSpacer(),
-            pmui.Typography(
-                self._footer(), variant="caption", margin=0, sizing_mode="stretch_width",
-                sx={**_CAPTION_SX, "borderTop": 1, "borderColor": "divider", "display": "block", "px": 3, "py": 2},
-                css_classes=["lumen-data-footer"],
-            ),
-            # Its width is CSS's alone: a width Panel knows would count towards the page's least width on phones.
-            margin=0, sizing_mode="stretch_height",
-            styles={"flex": "0 0 240px", "width": "240px", "border-right": "1px solid var(--mui-palette-divider)",
-                    "min-height": "calc(100vh - 56px)"},
-            stylesheets=[f"@media (max-width: {_WIDE - 0.05}px) {{ :host {{ display: none !important; }} }}"],
-        )
+            listed = self._sources_menu if self.sources else self._no_sources
+            if self._nav_column[4] is not listed:
+                self._nav_column[4] = listed
+        return self._nav_column
+
+    def _go(self, menu: str, item: dict[str, t.Any]) -> None:
+        # Unmark the other list at once: it would stay marked beside the item clicked until the page changed.
+        other = self._sources_menu if menu == "pages" else self._pages_menu
+        other.active = None
+        self.navigate(item["url"])
 
     def _narrow_nav(self) -> pn.Row:
         """Tables, Metrics and Integrations as buttons above the page on narrow screens."""
         entries = [
             ("Tables", f"/{ROUTE}", self.page == "tables"),
             ("Metrics", f"/{ROUTE}/metrics", self.page in ("metrics", "metric")),
+            ("Integrations", f"/{ROUTE}/integrations", self.page == "integrations"),
         ]
-        if self._has_mcp:
-            entries.append(("Integrations", f"/{ROUTE}/integrations", self.page == "integrations"))
         buttons = []
         for label, url, current in entries:
             button = pmui.Button(label=label, variant="contained" if current else "outlined", size="small", margin=0)
@@ -699,10 +734,20 @@ class DataPage(Viewer):
         return self._layout
 
 
+#: Each session's Data page, so a visit within the section updates it rather than mounting a new one.
+_PAGES: weakref.WeakKeyDictionary[t.Any, DataPage] = weakref.WeakKeyDictionary()
+
+
 def data_view(ctx: t.Any, path: str) -> DataPage:
     """The page of ``/data/<path>`` for the session of ``ctx``, a ``panel_flowdash.SidebarContext``."""
     location = pn.state.location
     search = (location.search or "") if location is not None else ""
-    return DataPage(
-        ctx.app, ctx.app.settings_project(), path, search, admin=ctx.is_admin, navigate=ctx.navigate,
-    )
+    page = _PAGES.get(ctx.app)
+    if page is None or page.admin != ctx.is_admin:
+        page = _PAGES[ctx.app] = DataPage(
+            ctx.app, ctx.app.settings_project(), path, search, admin=ctx.is_admin, navigate=ctx.navigate,
+        )
+    else:
+        page.project = ctx.app.settings_project()
+        page.show(path, search)
+    return page

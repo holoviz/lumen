@@ -14,6 +14,9 @@ pytest.importorskip("duckdb")
 pytest.importorskip("pytest_playwright")
 pytest.importorskip("panel_flowdash.sidebar")
 
+import panel_flowdash
+
+from packaging.version import Version
 from panel.tests.util import serve_component
 from panel_flowdash import AssetItem, AssetStore
 from playwright.sync_api import expect
@@ -439,3 +442,41 @@ def test_the_table_drawer_spaces_its_contents_on_the_scale(page, tmp_path, monke
     expect(columns).to_contain_text("c29", timeout=20000)
     paper = page.locator(".MuiDrawer-paper").filter(has=columns)
     assert columns.bounding_box()["x"] - paper.bounding_box()["x"] == pytest.approx(24, abs=0.5)
+
+
+@pytest.mark.skipif(
+    Version(panel_flowdash.__version__) < Version("0.1.0rc36"),
+    reason="panel-flowdash keeps a section's page mounted across its paths from 0.1.0rc36 on",
+)
+def test_the_data_nav_stays_mounted_while_moving_between_its_pages(page, tmp_path, monkeypatch):
+    routes = _wide(tmp_path, monkeypatch, getpass.getuser())
+    page.set_viewport_size({"width": 1440, "height": 900})
+    serve_component(page, routes, suffix="/data")
+
+    nav = page.locator(".lumen-data-nav")
+    expect(nav.locator(".Mui-selected")).to_contain_text("Tables", timeout=20000)
+    # Watch every frame: a remount takes the nav out of the document for a frame or more.
+    nav.evaluate(
+        """el => {
+            window.dataNav = el;
+            window.navLostFrames = 0;
+            const watch = () => {
+                if (!window.dataNav.isConnected) window.navLostFrames += 1;
+                requestAnimationFrame(watch);
+            };
+            requestAnimationFrame(watch);
+        }"""
+    )
+    items = page.locator(".lumen-data-page .MuiListItemButton-root")
+    for label, path, title in [("Metrics", "/data/metrics", "Metrics"), ("wide", "/data", "Tables"), ("Tables", "/data", "Tables")]:
+        items.filter(has_text=label).click()
+        expect(page.locator(".lumen-data-title")).to_have_text(title, timeout=20000)
+        assert _path(page) == path
+        # Only the item clicked is marked, across the pages and the sources.
+        marked = page.locator(".lumen-data-page .MuiListItemButton-root.Mui-selected")
+        expect(marked).to_have_count(1)
+        expect(marked).to_contain_text(label)
+    # A remount came about 0.6 s after the click, once the new page was built.
+    page.wait_for_timeout(1200)
+    assert page.evaluate("window.navLostFrames") == 0
+    assert nav.evaluate("el => el === window.dataNav")
