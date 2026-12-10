@@ -450,6 +450,9 @@ EXPLORE_BUILD_ON = """\
   node, or a table with add_table when the user asks to see rows, and use set_config only
   to fix a node you placed for the current question. The user can add an answer to the
   dashboard from its card.
+- When the question is about what the user will select on a view, e.g. "for the cells I
+  lasso", place that view and build the rest on its selection in the same answer. The feed
+  shows the view with what follows its selection, and adds them to a dashboard together.
 """
 
 EXPLORE_FOLLOW_UPS = """\
