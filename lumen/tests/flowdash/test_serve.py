@@ -12,7 +12,9 @@ import pytest
 
 pytest.importorskip("duckdb")
 
+from bokeh.document import Document
 from panel.command import Serve
+from panel.io.resources import DEFAULT_TITLE
 from panel_flowdash import FlowDash
 from panel_flowdash.agent import DashboardOps, OperationError
 
@@ -918,27 +920,51 @@ def test_an_access_rule_for_an_unregistered_analysis_is_warned_about(csv, analys
     assert "No analysis 'Delays' is registered" in caplog.text
 
 
-@pytest.mark.parametrize("theme, title", [("theme:\n  title: Flights\n", "Flights"), ("", "Lumen")])
-def test_the_app_takes_the_project_files_title_or_lumen(csv, theme, title):
+def served_title(app, title=DEFAULT_TITLE):
+    """The title of ``app``'s document served by a server titled ``title``, Panel's default without one."""
+    return app.__panel__().server_doc(Document(), title).title
+
+
+@pytest.mark.parametrize("theme, served_as, title", [
+    ("", DEFAULT_TITLE, "Lumen"),
+    ("", "Host App", "Host App"),
+    ("theme:\n  title: Flights\n", DEFAULT_TITLE, "Flights"),
+    ("theme:\n  title: Flights\n", "Host App", "Flights"),
+], ids=["lumen", "server", "project", "project-over-server"])
+def test_the_app_takes_the_project_files_title_then_the_servers_then_lumen(csv, theme, served_as, title):
     project = csv.parent / "flowdash.yaml"
     project.write_text(theme or "general: {}\n")
     app = build_routes([str(csv)], db_path=csv.parent / "dash.db", project=project)["/"]()
 
+    assert served_title(app, served_as) == title
     assert app.title == title
 
 
-def test_a_title_given_in_code_wins_over_the_project_files(csv):
+def test_a_title_given_in_code_wins_over_the_project_files_and_the_servers(csv):
     project = csv.parent / "flowdash.yaml"
     project.write_text("theme:\n  title: Flights\n")
     app = build_routes([str(csv)], db_path=csv.parent / "dash.db", project=project, title="Ops")["/"]()
 
+    assert served_title(app, "Host App") == "Ops"
     assert app.title == "Ops"
 
 
-def test_lumen_serve_flowdash_takes_the_project_files_title(csv):
+def test_a_title_saved_in_admin_names_an_app_that_started_as_lumen(csv):
+    project = csv.parent / "flowdash.yaml"
+    project.write_text("general: {}\n")
+    routes = build_routes([str(csv)], db_path=csv.parent / "dash.db", project=project)
+    open_app = routes["/"]()
+    assert served_title(open_app) == "Lumen"
+
+    open_app.settings_project().set("theme", {"title": "Flights"})
+
+    assert served_title(routes["/"]()) == "Flights"
+
+
+def test_lumen_serve_flowdash_serves_the_project_files_title_or_lumen(csv):
     from panel.io import application
 
-    (csv.parent / "flowdash.yaml").write_text("theme:\n  title: Flights\n")
+    project = csv.parent / "flowdash.yaml"
     served = []
 
     def routes(*args, **kwargs):
@@ -949,9 +975,12 @@ def test_lumen_serve_flowdash_takes_the_project_files_title(csv):
          patch.object(application, "build_applications", wraps=application.build_applications) as built, \
          patch("lumen.flowdash.app.build_routes", side_effect=routes):
         LumenAIServe(argparse.ArgumentParser()).invoke(parse(str(csv), "--flowdash"))
+        project.write_text("theme:\n  title: Flights\n")
+        LumenAIServe(argparse.ArgumentParser()).invoke(parse(str(csv), "--flowdash"))
 
-    assert built.call_args.kwargs["title"] == "Flights"
-    assert served[0]["/"]().title == "Flights"
+    # Served without a title of its own, so a title saved in Admin > Theme later names new sessions too.
+    assert all("title" not in call.kwargs for call in built.call_args_list)
+    assert [served_title(routes["/"]()) for routes in served] == ["Lumen", "Flights"]
 
 
 def test_the_app_shows_lumens_logo_and_makes_its_favicon_from_it(csv):
