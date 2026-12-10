@@ -25,7 +25,8 @@ from sqlglot.optimizer import optimize
 from ..config import SOURCE_TABLE_SEPARATOR
 from ..util import detect_file_encoding
 from .base import (
-    Range, Transform, _is_day, _is_range, parse_conditions, spec_conditions,
+    Range, Transform, _day_bounds, _is_range, parse_conditions,
+    spec_conditions,
 )
 
 Dialect.classes['postgresql'] = Dialect.get('postgres')
@@ -723,10 +724,7 @@ class SQLFilterBase(SQLTransform):
         so '2001-05-17' sorts before '2001-05-17 00:00:00', while typed DATE
         and TIMESTAMP columns read the date as its midnight either way.
         """
-        if _is_day(start) and not start_in:
-            start, start_in = start + dt.timedelta(days=1), True
-        if _is_day(end) and end_in:
-            end, end_in = end + dt.timedelta(days=1), False
+        start, start_in, end, end_in = _day_bounds(start, start_in, end, end_in)
         lower = upper = None
         if start is not None:
             literal = SQLLiteral.string(str(start))

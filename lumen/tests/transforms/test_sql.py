@@ -1675,6 +1675,10 @@ DAY_CONDITIONS = [
     (Range(dt.date(2001, 5, 16), dt.date(2001, 5, 18), closed="neither"), [1, 2]),
     (Range(dt.date(2001, 5, 16), dt.date(2001, 5, 18), closed="right"), [1, 2, 3]),
     ((dt.date(2001, 5, 17), dt.datetime(2001, 5, 18, 12)), [1, 2, 3]),
+    ((dt.date(2001, 5, 17), dt.date.max), [1, 2, 3, 4]),
+    (dt.date.max, []),
+    (Range(dt.date(2001, 5, 17), dt.date.max), [1, 2, 3, 4]),
+    (Range(dt.date.max, None, closed="right"), []),
 ]
 
 
@@ -1698,10 +1702,6 @@ def test_sql_filter_date_keeps_whole_days_of_duckdb_columns(dtype, value, rows):
     value_sql = "?" if dtype == "VARCHAR" else f"CAST(CAST(? AS TIMESTAMP) AS {dtype})"
     conn.executemany(f"INSERT INTO t VALUES (?, {value_sql})", list(enumerate(DAYS)))
     sql = SQLFilter.apply_to("SELECT * FROM t", conditions=[("d", value)], write="duckdb")
-    if dtype == "DATE":
-        # A DATE column drops the times, and a datetime end compares with the day's midnight
-        days = [d[:10] for d in DAYS]
-        rows = [i for i, d in enumerate(days) if any(days[r] == d for r in rows)]
     assert [i for i, *_ in conn.execute(f"{sql} ORDER BY i").fetchall()] == rows
 
 

@@ -247,6 +247,13 @@ def test_filter_range_value_date_bounds_stand_for_whole_days(closed, expected):
     assert Filter.apply_to(df, conditions=[('A', value)])['A'].dt.day.tolist() == expected
 
 
+def test_filter_range_value_with_the_last_date_as_end_is_open_above():
+    df = pd.DataFrame({'A': pd.date_range('2017-01-31 12:00', periods=4)})
+    value = Range(dt.date(2017, 2, 1), dt.date.max)
+    assert Filter.apply_to(df, conditions=[('A', value)])['A'].dt.day.tolist() == [1, 2, 3]
+    assert Range(dt.date.max, None, closed="right").matches_nothing
+
+
 def test_filter_list_of_range_values_keeps_rows_in_any():
     df = pd.DataFrame({'A': [0, 1, 2, 3, 4, 5]})
     value = [Range(0, 2, closed="left"), (4, 5)]
