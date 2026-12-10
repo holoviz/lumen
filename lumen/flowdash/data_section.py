@@ -192,21 +192,20 @@ class DataPage(Viewer):
         except Exception:
             section = {}
         from .access import can_access_metric
-        from .mcp import mcp_supported, visible_mcp_servers
+        from .mcp import visible_mcp_servers
 
-        self._has_mcp = mcp_supported()
         self._read_sources(section)
         statuses, _ = metric_statuses(project)
         self.statuses = [
             status for status in statuses
             if can_access_metric(status, self.context, app=self.app)
         ]
-        self.integrations = visible_mcp_servers(project, self.app, admin=self.admin) if self._has_mcp else []
+        self.integrations = visible_mcp_servers(project, self.app, admin=self.admin)
         if self.page == "metrics":
             content = self._metrics_page()
         elif self.page == "metric":
             content = self._metric_page("/".join(parts[1:]))
-        elif self.page == "integrations" and self._has_mcp:
+        elif self.page == "integrations":
             content = self._integrations_page()
         else:
             self.page = "tables"
@@ -318,15 +317,12 @@ class DataPage(Viewer):
             {"label": "Tables", "icon": "table_chart", "secondary": str(self.n_tables), "url": f"/{ROUTE}"},
             {"label": "Metrics", "icon": "functions", "secondary": str(len(self.statuses)),
              "url": f"/{ROUTE}/metrics"},
+            {"label": "Integrations", "icon": "extension", "secondary": str(len(self.integrations)),
+             "url": f"/{ROUTE}/integrations"},
         ]
-        if self._has_mcp:
-            nav_items.append(
-                {"label": "Integrations", "icon": "extension", "secondary": str(len(self.integrations)),
-                 "url": f"/{ROUTE}/integrations"}
-            )
         if self.page in ("metrics", "metric"):
             active: tuple[int, ...] | None = (1,)
-        elif self.page == "integrations" and self._has_mcp:
+        elif self.page == "integrations":
             active = (2,)
         elif not source:
             active = (0,)
@@ -379,9 +375,8 @@ class DataPage(Viewer):
         entries = [
             ("Tables", f"/{ROUTE}", self.page == "tables"),
             ("Metrics", f"/{ROUTE}/metrics", self.page in ("metrics", "metric")),
+            ("Integrations", f"/{ROUTE}/integrations", self.page == "integrations"),
         ]
-        if self._has_mcp:
-            entries.append(("Integrations", f"/{ROUTE}/integrations", self.page == "integrations"))
         buttons = []
         for label, url, current in entries:
             button = pmui.Button(label=label, variant="contained" if current else "outlined", size="small", margin=0)

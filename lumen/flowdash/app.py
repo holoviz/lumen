@@ -579,15 +579,12 @@ def _with_moved_admin_sections(params: dict[str, Any]) -> None:
     """
     Send the admin view's sections that moved to the Data section there, e.g.
     ``/admin/catalog`` from a bookmark, and panel-flowdash's ``/admin/mcp``
-    to its Integrations page when MCP support is active.
+    to its Integrations page.
     """
-    from .mcp import mcp_supported
-
     redirects = dict(params.get("admin_section_redirects") or {})
     for section, route in MOVED.items():
         redirects.setdefault(section, route)
-    if mcp_supported():
-        redirects.setdefault("mcp", f"/{DATA_ROUTE}/integrations")
+    redirects.setdefault("mcp", f"/{DATA_ROUTE}/integrations")
     params["admin_section_redirects"] = redirects
 
 
