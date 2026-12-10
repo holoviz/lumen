@@ -342,6 +342,38 @@ def test_time_grains(request, engine, grain, expected, order_by):
     assert [str(online)[:10] for online, _ in run(descending)] == expected[::-1]
 
 
+@pytest.mark.parametrize("grain", ["year", "quarter", "month", "week", "day"])
+@pytest.mark.parametrize("engine", ["duck", "lite"])
+def test_a_range_over_all_rows_on_a_truncated_time_dimension_keeps_every_bucket(request, engine, grain):
+    source = request.getfixturevalue(engine)
+    capacity = metrics_for(source)["capacity"]
+    pipeline = metric_pipeline(capacity, source, Query(["turbines"], ["online"], grain=grain, parameters={"since": 1990}))
+    # Alta's year and quarter start before the range, though its row is inside it.
+    everything = filtered_pipeline(pipeline, "online", (dt.date(1999, 1, 15), dt.date(2015, 8, 9)))
+    assert run(everything) == run(pipeline)
+
+
+@pytest.mark.parametrize("engine", ["duck", "lite"])
+def test_a_range_on_a_truncated_time_dimension_filters_the_rows_before_aggregation(request, engine):
+    source = request.getfixturevalue(engine)
+    capacity = metrics_for(source)["capacity"]
+    by_week = metric_pipeline(capacity, source, Query(["turbines"], ["online"], grain="week", parameters={"since": 1990}))
+    # The week of 2001-05-14 starts before the range but holds Roscoe's row of the 17th; 2010-11-02 is after it.
+    ranged = filtered_pipeline(by_week, "online", (dt.date(2001, 5, 15), dt.date(2010, 11, 1)))
+    sql = " ".join(pipeline_sql(ranged).split())
+    assert sql.index("BETWEEN") < sql.index("GROUP BY")
+    assert [(str(week)[:10], n) for week, n in run(ranged)] == [("2001-05-14", 1), ("2010-03-29", 1)]
+
+
+def test_a_value_on_a_truncated_time_dimension_selects_its_bucket(duck):
+    capacity = metrics_for(duck)["capacity"]
+    by_week = metric_pipeline(capacity, duck, Query(["turbines"], ["online"], grain="week", parameters={"since": 1990}))
+    week = filtered_pipeline(by_week, "online", dt.date(2001, 5, 14))
+    sql = " ".join(pipeline_sql(week).split())
+    assert sql.index("GROUP BY") < sql.index("BETWEEN")
+    assert [(str(w)[:10], n) for w, n in run(week)] == [("2001-05-14", 1)]
+
+
 @pytest.mark.parametrize("engine", ["duck", "lite"])
 def test_a_time_dimension_orders_the_rows_unless_order_by_is_set(request, engine):
     source = request.getfixturevalue(engine)

@@ -14,7 +14,9 @@ from panel_flowdash import FlowDash
 from panel_flowdash.agent import DashboardOps
 from playwright.sync_api import expect
 
-from lumen.flowdash import COMPONENTS, SOURCES_KEY, TABLE_ID
+from lumen.flowdash import (
+    COMPONENTS, SOURCES_KEY, TABLE_ID, TABLE_VIEW_ID,
+)
 from lumen.flowdash.choices import palette_presets, table_presets
 from lumen.sources.duckdb import DuckDBSource
 
@@ -53,3 +55,21 @@ def test_a_table_dragged_from_the_palette_reads_its_source(page):
     wait_until(lambda: node._object is not None and node._error is None, page, timeout=10000)
     assert node._object.source is source
     expect(page.locator(".react-flow__node")).to_have_count(1)
+
+
+def test_a_number_formatter_leaves_a_null_cell_empty(page):
+    source = DuckDBSource(uri=":memory:", tables={
+        "cases": "SELECT * FROM (VALUES ('open', NULL::DOUBLE), ('closed', 1234.56::DOUBLE)) AS t(status, hours)",
+    })
+    editor = FlowDash(components=COMPONENTS, notifications=False, context={SOURCES_KEY: {"shop": source}})
+    ops = DashboardOps(editor)
+    ops.add_node(TABLE_ID, {"ref": "shop", "table": "cases"}, name="cases")
+    ops.add_node(TABLE_VIEW_ID, {"spec": {"formatters": {"hours": {"type": "number", "decimals": 1}}}}, name="rows")
+    ops.connect("cases.pipeline", "rows.pipeline")
+    editor.mode = "dashboard"
+    page.set_viewport_size({"width": 1400, "height": 900})
+    serve_component(page, editor)
+
+    cells = page.locator(".tabulator-row .tabulator-cell[tabulator-field='hours']")
+    expect(cells).to_have_count(2, timeout=20000)
+    expect(cells).to_have_text(["", "1,234.6"])

@@ -587,15 +587,25 @@ def filterable_columns(pipeline: Pipeline) -> list[str]:
     return list(dict.fromkeys([*columns, *base]))
 
 
+def _is_range(value: Any) -> bool:
+    """Whether the condition ``value`` keeps the rows within one or more ranges rather than equal to values."""
+    if isinstance(value, list):
+        return bool(value) and all(_is_range(v) for v in value)
+    return isinstance(value, (tuple, Range))
+
+
 def _pushed_down(pipeline: Pipeline, condition: list[tuple[str, Any]]) -> tuple[Pipeline, list[tuple[str, Any]]]:
     """
     ``pipeline`` with the conditions that filter a metric's rows before it
     aggregates them applied there, and the conditions left to filter its
     result. A condition on a column of the aggregated rows, or on a
-    dimension that is one, filters before the aggregation; one on a measure
-    or a truncated time dimension filters the result. On a SQL metric a
-    condition on a column of a table the query reads that the result does
-    not have filters that table inside the query.
+    dimension that is one, filters before the aggregation, and so does a
+    range on a time dimension truncated to a grain, on the times it
+    truncates: a bucket that starts before the range keeps its rows inside
+    it. A value or list of values on a truncated time dimension, e.g. a
+    clicked bar, selects buckets, and one on a measure filters the result.
+    On a SQL metric a condition on a column of a table the query reads that
+    the result does not have filters that table inside the query.
     """
     step = _metric_step(pipeline)
     if step is None:
@@ -604,15 +614,20 @@ def _pushed_down(pipeline: Pipeline, condition: list[tuple[str, Any]]) -> tuple[
     outputs = pipeline_columns(pipeline)
     before, after = [], []
     if isinstance(transform, MetricAggregate):
-        plain = {}
+        plain, truncated = {}, {}
+        dimensions = _METRIC_DIMENSIONS.get(pipeline, {})
         for name, expr in transform.dimensions:
             parsed = sqlglot.parse_one(expr, read=transform.read)
             if isinstance(parsed, sqlglot.exp.Column) and not parsed.table:
                 plain[name] = parsed.name
+            elif name in transform.temporal and dimensions.get(name, (None,))[0] in transform.columns:
+                truncated[name] = dimensions[name][0]
         for field, value in condition:
             column = isinstance(field, SourceColumn)
             if field in plain and not column:
                 before.append((plain[field], value))
+            elif field in truncated and not column and _is_range(value):
+                before.append((truncated[field], value))
             elif (column or field not in outputs) and field in transform.columns:
                 before.append((field, value))
             else:
