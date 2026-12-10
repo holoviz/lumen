@@ -54,7 +54,7 @@ nodes:
     config:
       table: sales
       limit: 100
-    position: [380.0, 192.0]
+    position: [380.0, 214.0]
   by_cat:
     component: Lumen/filter
     origin: te8ddd796
