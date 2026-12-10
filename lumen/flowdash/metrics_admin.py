@@ -41,7 +41,9 @@ from panel_flowdash.admin import (
 from panel_flowdash.project import (
     Problem, Project, ProjectError, parse_project_data,
 )
-from panel_flowdash.ui.data_table import DataTable
+from panel_flowdash.ui import (
+    BREAKPOINTS, WIDTH, DataTable, chip as ui_chip, style_chip,
+)
 from panel_flowdash.value_text import error_text
 from ruamel.yaml import YAML
 from ruamel.yaml.error import YAMLError
@@ -534,8 +536,9 @@ class MetricEditor(Viewer):
 # ---------------------------------------------------------------------------
 # The admin section
 
-# Below this width the table shows only a metric, what it reads, its check, where it is used and its menu.
-_NARROW = 760
+# Below this width of its own the table shows only a metric, what it reads, its check, where it is used
+# and its menu, as Browse's list drops its secondary columns.
+_NARROW = BREAKPOINTS["sm"]
 
 # The DataTable rows a page shows; search, sort and paging run in the browser.
 PAGE_SIZE = 50
@@ -800,8 +803,7 @@ class MetricsSettings(Viewer):
     def _chip(self, key: str) -> pmui.Chip:
         if key not in self._chips:
             css = "".join(c if c.isalnum() else "-" for c in key).lower()
-            widget = pmui.Chip(label=key, size="medium", margin=0, sx={"fontSize": "0.875rem"},
-                               css_classes=[f"filter-{css}"])
+            widget = ui_chip(key, "filter", css_classes=[f"filter-{css}"])
             widget.on_click(lambda *_args, key=key: setattr(self, "filter", key))
             self._chips[key] = widget
         return self._chips[key]
@@ -843,10 +845,7 @@ class MetricsSettings(Viewer):
                 if key == "problems" and not counts[key] and not active:
                     continue
                 widget = self._chip(key)
-                widget.param.update(
-                    label=f"{label} {counts.get(key, 0)}", icon="check" if active else None,
-                    variant="filled" if active else "outlined", color="primary" if active else "default",
-                )
+                style_chip(widget, "filter", selected=active, label=f"{label} {counts.get(key, 0)}")
                 chips.append(widget)
             self._chip_row[:] = chips
             rows = [
@@ -1312,7 +1311,7 @@ class KeyNumbersStep(WizardStep):
             self.editor,
             margin=0,
             sizing_mode="stretch_width",
-            styles={"max-width": "720px"},
+            styles={"max-width": f"var(--fd-width-reading, {WIDTH['reading']}px)"},
             css_classes=["flowdash-wizard-metrics"],
         )
 

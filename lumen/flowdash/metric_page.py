@@ -23,6 +23,7 @@ import panel_material_ui as pmui
 from panel.viewable import Viewer
 from panel_flowdash.admin import caption, cell, chip
 from panel_flowdash.project import Problem, ProjectError
+from panel_flowdash.ui import BREAKPOINTS
 
 from .access import effective_metric_access
 from .access_editor import (
@@ -96,11 +97,13 @@ _HEAD_CSS = """
 .name { font-family: "Roboto Mono", ui-monospace, monospace; font-size: 1.625rem; line-height: 1.25;
   color: var(--mui-palette-text-primary); }
 .label { color: var(--mui-palette-text-primary); font-size: 1rem; margin-top: 4px; }
-.chips { margin-top: 8px; }
+.chips { margin-top: 8px; display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; }
+.chips .chip { margin: 0; }
 """
 
-# Below this width Try it goes under the definition.
-_STACKED = 1180
+# Below this width Try it goes under the definition: beside the rail and the Data nav, the definition
+# would get less than 500 px.
+_STACKED = BREAKPOINTS["lg"]
 
 # How each kind of failure stops Try it.
 _BLOCKED = {
@@ -216,7 +219,7 @@ class MetricPage(Viewer):
             margin=0, sizing_mode="stretch_width", min_width=0,
             styles={"padding": "24px 32px 48px 32px", "box-sizing": "border-box", "min-width": "0", "gap": "12px",
                     "flex": "1 1 auto"},
-            stylesheets=[f"@media (max-width: {_STACKED}px) {{ :host {{ padding: 16px !important; }} }}"],
+            stylesheets=[f"@media (max-width: {_STACKED - 0.05}px) {{ :host {{ padding: 16px !important; }} }}"],
             css_classes=["lumen-metric-definition"],
         )
         side = pn.Column(
@@ -225,7 +228,7 @@ class MetricPage(Viewer):
             styles={"flex": "0 0 380px", "max-width": "380px", "padding": "24px 20px 48px 20px",
                     "box-sizing": "border-box", "border-left": "1px solid var(--mui-palette-divider)",
                     "min-height": "calc(100vh - 56px)", "gap": "12px"},
-            stylesheets=[f"@media (max-width: {_STACKED}px) {{ :host {{ max-width: none !important; "
+            stylesheets=[f"@media (max-width: {_STACKED - 0.05}px) {{ :host {{ max-width: none !important; "
                          "border-left: none !important; min-height: 0 !important; }} }}"],
             css_classes=["lumen-metric-try"],
         )
@@ -236,7 +239,7 @@ class MetricPage(Viewer):
         self._layout = pn.Row(
             *parts, margin=0, sizing_mode="stretch_width", min_width=0, css_classes=["lumen-metric-page"],
             styles={"align-items": "stretch"},
-            stylesheets=[f"@media (max-width: {_STACKED}px) {{ :host {{ flex-direction: column !important; }} }}"],
+            stylesheets=[f"@media (max-width: {_STACKED - 0.05}px) {{ :host {{ flex-direction: column !important; }} }}"],
         )
 
     # ------------------------------------------------------------------
@@ -252,14 +255,12 @@ class MetricPage(Viewer):
         # so a Windows project path still shows just its file name in the breadcrumb.
         where = PureWindowsPath(self.project.path).name if self.project.path else "the project file"
         description = status.description
-        if status.origin:
-            origin_chips = f'{chip(f"From {status.origin}", "outlined")}{chip("Read-only", "outlined")}'
-        else:
-            origin_chips = chip(where, "outlined")
+        # Where the metric is defined is metadata, so it is caption text beside the check's status chip.
+        origin = f"From {status.origin} · Read-only" if status.origin else where
         head = cell(
             f'<div class="head"><div class="icon">Σ</div><div><div class="name">{esc(status.name)}</div>'
             + (f'<div class="label">{esc(description)}</div>' if description else "")
-            + f'<div class="chips">{check}{origin_chips}</div></div></div>',
+            + f'<div class="chips">{check}<span class="origin muted small">{esc(origin)}</span></div></div></div>',
             stylesheets=[_HEAD_CSS], css_classes=["lumen-metric-head"],
         )
         actions = []
