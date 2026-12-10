@@ -357,8 +357,8 @@ class LumenAIServe(Serve):
         from panel.io.application import build_applications
 
         from ..flowdash.analysis import import_analyses
-        from ..flowdash.app import build_routes, project_title
-        from ..flowdash.project import PROJECT_FILE, project_beside
+        from ..flowdash.app import build_routes
+        from ..flowdash.project import project_beside
 
         data = [path for path in paths if path != "no_data"]
         # Configured as the base command configures it later, so the project file is logged now.
@@ -372,9 +372,7 @@ class LumenAIServe(Serve):
             data, db_path=args.db_path, agent_model=args.agent_model, project=project,
             upload_dir=getattr(args, "upload_dir", None), analyses=analyses,
         )
-        self._flowdash_apps = build_applications(
-            routes, title=project_title(project or Path.cwd() / PROJECT_FILE) or "Lumen", location=True,
-        )
+        self._flowdash_apps = build_applications(routes, location=True)
         if not _flowdash_admins(project):
             from panel_flowdash.admin import admin_token
 

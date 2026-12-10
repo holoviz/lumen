@@ -11,24 +11,16 @@ from panel.io.state import set_curdoc
 from panel_flowdash import MemoryAssetStore
 from panel_flowdash.auth import Identity
 
-from lumen.flowdash import METRICS_KEY, SOURCES_KEY, mcp as lumen_mcp
+from lumen.flowdash import METRICS_KEY, SOURCES_KEY
 from lumen.flowdash.app import build_routes
-from lumen.flowdash.data_section import (
-    MOVED, DataPage, data_section, data_view,
-)
-from lumen.flowdash.mcp import mcp_supported, visible_mcp_servers
+from lumen.flowdash.data_section import MOVED, DataPage, data_view
+from lumen.flowdash.mcp import visible_mcp_servers
 from lumen.flowdash.metrics import ProjectMetrics
 from lumen.flowdash.project import PROJECT_FILE, load_project
 from lumen.flowdash.uploads import UPLOADS_KEY, Uploads
 from lumen.sources.duckdb import DuckDBSource
 
 TABLES = {"orders": "SELECT 1 AS order_id"}
-
-needs_mcp = pytest.mark.skipif(
-    not mcp_supported() or data_section() is None,
-    reason="panel-flowdash has no MCP or sidebar section support",
-)
-
 
 class Session:
     """Minimal FlowDashApp session stub matching ``test_data_section.py``."""
@@ -105,35 +97,9 @@ def _serve(tmp_path, monkeypatch, yaml_text=None, **params):
 
 
 # ---------------------------------------------------------------------------
-# Feature detection without panel-flowdash MCP support
-
-
-def test_without_mcp_support_lumen_behaves_like_branch_2_0(tmp_path, monkeypatch):
-    # rc29's app imports panel_flowdash.mcp itself, so hiding the module would break fd; turn off Lumen's check instead.
-    monkeypatch.setattr(lumen_mcp, "mcp_supported", lambda: False)
-    assert "mcp" not in MOVED
-
-    project = _make_project(tmp_path)
-    assert visible_mcp_servers(project) == []
-
-    opened = []
-    session = Session(project, admin=True)
-    view = DataPage(session, project, "integrations", admin=True, navigate=opened.append)
-    assert view.page == "tables"
-    nav = next(o for o in view.__panel__().select() if "lumen-data-nav" in getattr(o, "css_classes", []))
-    assert [item["label"] for item in nav.items] == ["Tables", "Metrics"]
-
-    routes = _serve(tmp_path, monkeypatch)
-    with set_curdoc(Document()):
-        app = routes["/"]()
-        assert "mcp" not in getattr(app, "admin_section_redirects", {})
-
-
-# ---------------------------------------------------------------------------
 # Admin relocation, Data section nav, and Integrations page
 
 
-@needs_mcp
 def test_data_section_relocates_mcp_out_of_admin_view(tmp_path, monkeypatch):
     from panel_flowdash.admin import AdminPage
 
@@ -147,7 +113,6 @@ def test_data_section_relocates_mcp_out_of_admin_view(tmp_path, monkeypatch):
         assert "uploads" in admin_page._sections
 
 
-@needs_mcp
 @pytest.mark.parametrize("params", [{"nav_variant": "left"}, {"sections": "own"}])
 def test_without_data_section_mcp_stays_in_admin_view(tmp_path, monkeypatch, params):
     from panel_flowdash.admin import AdminPage
@@ -191,7 +156,6 @@ mcp:
 """
 
 
-@needs_mcp
 def test_admin_sees_integrations_nav_all_servers_and_add_drawer(tmp_path):
     from panel_flowdash.mcp import (
         MCPServerCheck, MCPToolInfo, clear_mcp_check, set_mcp_check,
@@ -233,7 +197,6 @@ def test_admin_sees_integrations_nav_all_servers_and_add_drawer(tmp_path):
         clear_mcp_check("github", project=project)
 
 
-@needs_mcp
 def test_denied_admin_still_sees_all_servers_in_editable_view(tmp_path):
     project = _make_project(tmp_path, MCP_YAML)
     # mallory is an admin explicitly listed in github's deny_users; the editable
@@ -253,7 +216,6 @@ def test_denied_admin_still_sees_all_servers_in_editable_view(tmp_path):
     }
 
 
-@needs_mcp
 def test_viewer_sees_read_only_integrations_filtered_by_access(tmp_path):
     from panel_flowdash.mcp import (
         MCPServerCheck, MCPToolInfo, clear_mcp_check, set_mcp_check,
