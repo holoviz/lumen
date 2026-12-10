@@ -94,3 +94,16 @@ def test_values_on_the_scales_and_outside_code_pass(text):
 ])
 def test_values_off_the_scales_are_found(text, finding):
     assert _found(text) == [finding]
+
+
+def test_the_lint_checks_against_flowdashs_own_scales():
+    import panel_flowdash.ui
+
+    from . import _design_lint
+    if "SPACE" not in getattr(panel_flowdash.ui, "__all__", ()):
+        pytest.skip("this panel-flowdash keeps its scales private")
+    for name in ("SPACE", "MUI_SPACING_UNIT", "RADIUS"):
+        assert getattr(_design_lint, name) is getattr(panel_flowdash.ui, name)
+    assert _design_lint.FONT_REM == {
+        float(step.size.removesuffix("rem")) for step in panel_flowdash.ui.TYPE.values()
+    }

@@ -1,7 +1,8 @@
 """Scan lumen/flowdash for styling values outside FlowDash's design token scales.
 
 A copy of panel-flowdash's ``tests/_design_lint.py``, which is test code and
-not part of its package; keep the two in step. Used by
+not part of its package; keep the two in step. The scales come from
+``panel_flowdash.ui``, so the lint follows FlowDash when they change. Used by
 ``test_design_tokens_lint.py``. A finding is one declaration in one file: a
 px font size, a radius, a spacing value, a viewport breakpoint or a page width
 that is not a step of FlowDash's token scales.
@@ -25,14 +26,22 @@ from pathlib import Path
 
 from panel_flowdash.ui import BREAKPOINTS, WIDTH
 
-SRC = Path(__file__).parents[2] / "flowdash"
+try:
+    from panel_flowdash.ui import (
+        MUI_SPACING_UNIT, RADIUS, SPACE, TYPE,
+    )
+except ImportError:
+    # panel-flowdash 0.1.0rc35 and older keep the scales private; these are
+    # rc35's values. Drop the fallback once Lumen requires a release that
+    # exports them (panel-extensions/panel-flowdash#469).
+    SPACE = (0, 2, 4, 8, 12, 16, 24, 32, 48)
+    MUI_SPACING_UNIT = 8
+    RADIUS = {"sm": 4, "md": 8, "lg": 12, "full": 999}
+    TYPE_REM = (0.6875, 0.75, 0.8125, 0.875, 1, 1.25, 1.75)
+else:
+    TYPE_REM = tuple(float(step.size.removesuffix("rem")) for step in TYPE.values())
 
-# panel_flowdash.ui exports the widths and breakpoints; the spacing, radius
-# and type scales below mirror the private panel_flowdash.ui.tokens.
-SPACE = (0, 2, 4, 8, 12, 16, 24, 32, 48)
-MUI_SPACING_UNIT = 8
-RADIUS = {"sm": 4, "md": 8, "lg": 12, "full": 999}
-TYPE_REM = (0.6875, 0.75, 0.8125, 0.875, 1, 1.25, 1.75)
+SRC = Path(__file__).parents[2] / "flowdash"
 
 _SKIP_FILES: set[str] = set()
 
