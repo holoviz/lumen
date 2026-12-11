@@ -4,6 +4,7 @@ import itertools
 import json
 import pickle
 
+from operator import itemgetter
 from pathlib import Path
 
 import pandas as pd
@@ -1043,6 +1044,43 @@ def test_vegalite_view_escapes_dotted_column_fields():
     assert encoding['tooltip'] == [{'field': 'nino3\\.4_anom'}, {'field': 'not.a.column'}]
     assert view.spec['layer'][0]['encoding']['y']['field'] == 'nino3.4_anom'
     assert view._get_params()['object']['transform'][0]['fold'] == ['nino3\\.4_anom']
+
+
+@pytest.mark.parametrize(
+    'sort_field',
+    ['pm25_sort', 'Average PM2.5 Annual Mean', r'Average PM2\.5 Annual Mean'],
+    ids=['plain-alias', 'dotted-field', 'escaped-field'],
+)
+def test_vegalite_view_sorts_bars_by_field(sort_field):
+    vl_convert = pytest.importorskip('vl_convert')
+    measure = 'Average PM2.5 Annual Mean'
+    df = pd.DataFrame({'station': ['B', 'A', 'C'], measure: [6, 4, 1]})
+    df['pm25_sort'] = df[measure]
+    pipeline = Pipeline(source=InMemorySource(tables={'readings': df}), table='readings')
+    view = VegaLiteView(pipeline=pipeline, spec={
+        'mark': 'bar',
+        'transform': [{'calculate': 'datum.pm25_sort', 'as': '_lumen_sort_0'}],
+        'encoding': {
+            'x': {
+                'field': 'station', 'type': 'nominal',
+                'sort': {'field': sort_field, 'order': 'ascending'},
+            },
+            'y': {'field': measure, 'type': 'quantitative'},
+        },
+    })
+    spec = view.get_panel().object
+    spec['data']['values'] = spec['data']['values'].to_dict(orient='records')
+    scene = vl_convert.vegalite_to_scenegraph(spec)['scenegraph']
+    marks = next(item for item in scene['items'][0]['items'] if item.get('role') == 'mark')
+    # Vega's mark list follows input row order. The x positions reflect the sort.
+    bars = sorted(marks['items'], key=itemgetter('x'))
+    stations = [bar['description'].split(';')[0].removeprefix('station: ') for bar in bars]
+
+    assert view.spec['encoding']['x']['sort']['field'] == sort_field
+    assert len(view.spec['transform']) == 1
+    aliases = [transform['as'] for transform in spec['transform']]
+    assert len(aliases) == len(set(aliases))
+    assert stations == ['C', 'A', 'B']
 
 
 @requires_geopandas
