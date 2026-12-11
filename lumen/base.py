@@ -24,8 +24,8 @@ from param.parameterized import bothmethod
 
 from .state import state
 from .util import (
-    VARIABLE_RE, cleanup_expr, is_ref, refuse_file_path,
-    resolve_module_reference,
+    VARIABLE_RE, check_class_value, cleanup_expr, is_ref, refuse_file_path,
+    resolve_class_reference, resolve_module_reference, resolve_rx_operation,
 )
 from .validation import (
     ValidationError, match_suggestion_message, reverse_match_suggestion,
@@ -216,7 +216,7 @@ class Component(Parameterized):
         for op_spec in chain[:-1][::-1]:
             op = op_spec['operation']
             if '.' in op['fn']:
-                fn = resolve_module_reference(op['fn'])
+                fn = resolve_rx_operation(op['fn'])
                 expr = expr._apply_operator(fn, *op['args'], reverse=op['reverse'], **op['kwargs'])
             else:
                 expr = getattr(expr, op['fn'])(*op['args'], **op['kwargs'])
@@ -332,19 +332,29 @@ class Component(Parameterized):
 
         spec = dict(spec)
         spec_type = spec.pop('type')
-        ptype = resolve_module_reference(spec_type, obj_type)
+        if spec.get('instance', True) is False and obj_type is None:
+            ptype = resolve_class_reference(spec_type)
+        else:
+            # A nested object is instantiated with the spec's parameters, so it
+            # must be Parameterized, never an arbitrary callable.
+            ptype = resolve_module_reference(spec_type, obj_type or Parameterized)
         params, refs = {}, {}
         for p, v in spec.items():
             if isinstance(v, dict) and 'type' in v:
                 vtype = v['type']
+                is_class = v.get('instance', True) is False
                 v = cls._materialize_object(v, objects=objects, unresolved=unresolved, depth=depth+1)
                 if vtype in ('param', 'rx') and v is None:
                     refs[p] = spec[p]
                     continue
+                if is_class:
+                    check_class_value(ptype, p, v)
             elif isinstance(v, list) and all(isinstance(o, dict) and 'type' in o for o in v):
                 resolved = []
                 for sv in v:
                     robj = cls._materialize_object(sv, objects=objects, unresolved=unresolved, depth=depth+1)
+                    if sv.get('instance', True) is False:
+                        check_class_value(None, p, robj)
                     resolved.append(robj)
                 v = resolved
             elif is_ref(v):
