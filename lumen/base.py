@@ -369,14 +369,17 @@ class Component(Parameterized):
                     v = objects['pipeline'].param.data
                 else:
                     v = state.resolve_reference(v)
+                if p in ptype.param:
+                    refuse_file_path(ptype.__name__, p, ptype.param[p], v, owner_type=ptype)
             else:
                 if p in ptype.param:
-                    # deserialize_value parses the value as JSON text first
+                    # deserialize_value parses a string as JSON first and
+                    # passes it on as is when that fails, so both are checked.
                     try:
                         decoded = json.loads(v) if isinstance(v, str) else v
                     except ValueError:
-                        decoded = None
-                    refuse_file_path(ptype.__name__, p, ptype.param[p], decoded)
+                        decoded = v
+                    refuse_file_path(ptype.__name__, p, ptype.param[p], decoded, owner_type=ptype)
                 try:
                     v = ptype.param.deserialize_value(p, v)
                 except Exception:
