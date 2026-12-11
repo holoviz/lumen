@@ -88,6 +88,7 @@ def test_untyped_parameter_refuses_a_class_outside_the_holoviz_packages(referenc
     target = tmp_path / 'written.csv'
     obj = {'type': reference}
     if 'DuckDB' in reference:
+        pytest.importorskip('duckdb')
         obj.update(uri=':memory:', initializers=[f"COPY (SELECT 42 AS a) TO '{target}'"])
     spec = {'type': 'panel', 'spec': {'type': 'panel.pane.Markdown', 'object': 'A', 'tags': [obj]}}
     with pytest.raises(ValueError, match=re.escape(f"{reference!r} is not a class from bokeh, geoviews, holoviews, panel, param")):
