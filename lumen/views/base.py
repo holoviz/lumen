@@ -298,7 +298,7 @@ class View(MultiTypeComponent, Viewer):
         normalized = {}
         for p, v in params.items():
             pobj = self._panel_type.param[p]
-            refuse_file_path(type(self).__name__, p, pobj, v)
+            refuse_file_path(type(self).__name__, p, pobj, v, owner_type=self._panel_type)
             normalized[p] = pobj.deserialize(v) if isinstance(v, _JSON_TYPES) else v
         return normalized
 
