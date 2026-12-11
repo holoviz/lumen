@@ -9,8 +9,9 @@ node only names one of them by ``analysis``; it never imports classes from
 dashboard YAML.
 
 Depending on what ``Analysis.__call__`` returns, the node populates either its
-``result`` (pipeline) and ``data`` outputs (for a ``Pipeline`` or ``DataFrame``)
-or its ``view`` output and tile body (for a Lumen ``View``, Panel ``Viewable``,
+``result`` output (a pipeline, for a ``Pipeline`` or ``DataFrame``, which
+FlowDash converts for inputs taking a DataFrame or a number) or its ``view``
+output and tile body (for a Lumen ``View``, Panel ``Viewable``,
 or renderable object).
 """
 
@@ -534,16 +535,16 @@ def _track_analysis(node: LumenNode) -> None:
     page=False,
     title="Lumen Analysis",
     icon="insights",
-    description="Runs a host Analysis on a pipeline.",
+    description=(
+        "Runs a host Analysis on a pipeline. Its `result` feeds a view, a table or a KPI as they take "
+        "it; `view` is the view the analysis draws, if it draws one."
+    ),
     config=["analysis", "params"],
     check_config=check_analysis_config,
     config_choices=analysis_choices,
     requires=[{"key": "pipeline", "type": PIPELINE_TYPE, "required": True}],
-    provides=[
-        {"key": "result", "type": PIPELINE_TYPE},
-        {"key": "data", "type": "DataFrame"},
-        {"key": "view"},
-    ],
+    provides=[{"key": "result", "type": PIPELINE_TYPE, "label": "Result"}, {"key": "view"}],
+    port_aliases={"data": ("result", "DataFrame")},
     **palette_presets(analysis_presets),
 )
 class AnalysisNode(GlobalFilterTarget, LumenNode):
@@ -593,18 +594,6 @@ class AnalysisNode(GlobalFilterTarget, LumenNode):
         if result is None or is_failure(result):
             return result
         return result.pipeline
-
-    @param.output(param.DataFrame)
-    @param.depends("_object", "_error")
-    def data(self):
-        result = self._value()
-        if result is None or is_failure(result):
-            return result
-        if result.data is not None:
-            return result.data
-        if result.pipeline is not None:
-            return fetch(result.pipeline, row_ceiling(self.editor))
-        return None
 
     @param.output(param.Parameter)
     @param.depends("_object", "_error")
@@ -712,7 +701,7 @@ class AnalysisNode(GlobalFilterTarget, LumenNode):
                 return None
             capped = f", ran on the first {result.capped_at} rows" if result.capped_at else ""
             return f"{self.analysis} view ({type(result.view).__name__}{capped})"
-        if output == "data" and result.data is not None:
+        if result.data is not None:
             return _preview_frame(result.data.head(PREVIEW_ROWS), len(result.data))
         if result.pipeline is not None:
             return _pipeline_preview(self, result.pipeline)

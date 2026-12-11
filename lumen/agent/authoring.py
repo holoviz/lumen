@@ -174,14 +174,14 @@ def _result_input(ops, source: str | list[str]) -> tuple[list[str], Any] | None:
             return None
         if missing := [name for name, port in zip(names, ports, strict=True) if port is None]:
             raise ModelRetry(f"To join, pass earlier SQL nodes; {', '.join(map(repr, missing))} is not one.")
-        return names, merge([_graph.output(ops, *port.rsplit(".", 1)) for port in ports])
+        return names, merge([_graph.source_of(ops, port) for port in ports])
     except (OperationError, ValueError) as exc:
         raise ModelRetry(str(exc)) from exc
 
 
 def _merged_input(ops, name: str) -> Any:
     """The source the SQL node ``name`` queries: its inputs merged; ``OperationError`` if one has no value."""
-    return merge([_graph.output(ops, *port.rsplit(".", 1)) for port in _graph.feeding_all(ops, f"{name}.source")])
+    return merge([_graph.source_of(ops, port) for port in _graph.feeding_all(ops, f"{name}.source")])
 
 
 async def _count(src: Any, table: str) -> int | None:

@@ -58,9 +58,13 @@ tqdm = "*"
 # so pixi ignores its mcp extra. The mcp extra of panel-flowdash brings panel-agents[pydantic-ai].
 [feature.flowdash.dependencies]
 fastmcp = ">=3.3.0,<4.2.6"
+# Building panel-flowdash from its branch below compiles its component bundles with esbuild.
+esbuild = "==0.28.1"
 
 [feature.flowdash.pypi-dependencies]
-panel-flowdash = { version = ">=0.1.0rc36", extras = ["agent", "mcp"] }
+# The one-output nodes need panel-flowdash's converters, not released yet:
+# https://github.com/panel-extensions/panel-flowdash/tree/fd-w3/one-output
+panel-flowdash = { git = "https://github.com/panel-extensions/panel-flowdash", branch = "fd-w3/one-output", extras = ["agent", "mcp"] }
 
 # dbt-sl-sdk requires Python <3.14, so test-314 runs without it.
 [feature.dbt.pypi-dependencies]

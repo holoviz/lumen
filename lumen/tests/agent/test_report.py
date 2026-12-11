@@ -113,7 +113,7 @@ async def test_view_hint_points_report_text_at_the_sql_node(ctx, session):
 
     assert hint.upstream == "pipeline"
     assert "SQL or metric node" in hint.note
-    with pytest.raises(OperationError, match=r"paid_by_region\.data"):
+    with pytest.raises(OperationError, match=r"paid_by_region\.result"):
         session.ops.edit_report([{"op": "insert", "block": {"text": "Top: {{ paid_chart.pipeline }}"}}])
 
 

@@ -28,12 +28,13 @@ from lumen.flowdash.app import (
     build_routes, resolve_sources, source_aliases, source_refs,
 )
 from lumen.sources.duckdb import DuckDBSource
+from lumen.tests.flowdash.util import read_output
 
 FIXTURES = Path(__file__).parent / "fixtures"
 
 
 def output(ops, name, port):
-    return getattr(ops.editor.graph.get_state(ops.instance_id(name)), port)
+    return read_output(ops, name, port)
 
 
 @pytest.fixture
@@ -807,6 +808,7 @@ from pathlib import Path
 import param
 
 from lumen.ai.analysis import Analysis
+from lumen.tests.flowdash.util import read_output
 
 sys.path.insert(0, str(Path(__file__).parent))
 from shared_analysis import Shared as ImportedHere

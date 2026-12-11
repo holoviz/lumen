@@ -25,6 +25,7 @@ from lumen.flowdash.nodes import set_row_ceiling
 from lumen.pipeline import Pipeline
 from lumen.sources.base import InMemorySource
 from lumen.sources.duckdb import DuckDBSource
+from lumen.tests.flowdash.util import read_output
 from lumen.transforms.base import Filter as FilterTransform
 from lumen.views import Panel as LumenPanelView
 
@@ -95,7 +96,7 @@ class AsyncAnalysis(Analysis):
 
 
 def _output(ops, name, port):
-    return getattr(ops.editor.graph.get_state(ops.instance_id(name)), port)
+    return read_output(ops, name, port)
 
 
 def _component(ops, name):

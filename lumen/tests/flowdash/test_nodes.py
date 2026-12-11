@@ -1,4 +1,5 @@
 import asyncio
+import re
 import threading
 import time
 
@@ -27,13 +28,14 @@ from lumen.flowdash.nodes import responsive_spec
 from lumen.pipeline import Pipeline
 from lumen.sources.base import InMemorySource
 from lumen.sources.duckdb import DuckDBSource
+from lumen.tests.flowdash.util import read_output
 
 QUERY = "SELECT category, SUM(amount) AS total FROM sales GROUP BY category"
 SPEC = {"mark": "bar", "encoding": {"x": {"field": "category", "type": "nominal"}, "y": {"field": "total", "type": "quantitative"}}}
 
 
 def output(ops, name, port):
-    return getattr(ops.editor.graph.get_state(ops.instance_id(name)), port)
+    return read_output(ops, name, port)
 
 
 def failure(ops, name, port="data"):
@@ -199,7 +201,7 @@ def test_sql_node_refuses_unsafe_queries_on_every_path(source, executed, sql, er
     place_unchecked(ops, SQL_ID, {"sql": sql, "table": "by_category"}, "by_category")
     ops.connect("data.source", "by_category.source")
     assert error in failure(ops, "by_category")
-    assert ops.preview()["nodes"]["by_category"]["outputs"]["data"]["type"] == "failure"
+    assert ops.preview()["nodes"]["by_category"]["outputs"]["result"]["type"] == "failure"
 
     ops.set_config("by_category", {"sql": QUERY})
     assert len(output(ops, "by_category", "data")) == 2
@@ -392,16 +394,12 @@ def test_responsive_spec_does_not_change_the_spec():
 
 def test_a_sql_node_refuses_a_pipeline_on_its_source_input(source):
     ops = dashboard(source)
+    ops.add_node(TABLE_ID, {"table": "sales"}, name="rows")
+    ops.connect("data.source", "rows.source")
     ops.add_node(SQL_ID, {"sql": "SELECT 1 AS x FROM sales"}, name="other")
 
-    # A panel-flowdash that type-checks the members of a multiple input refuses the edge;
-    # an earlier one connects it and the node refuses it.
-    try:
-        ops.connect("by_category.pipeline", "other.source")
-    except OperationError as exc:
-        assert "Type mismatch" in str(exc)
-        return
-    assert "source takes a Lumen SQL source or a SQL node's result; by_category.pipeline gives a Lumen pipeline." in failure(ops, "other")
+    with pytest.raises(OperationError, match="Only the result of a SQL or metric node can be queried"):
+        ops.connect("rows.pipeline", "other.source")
 
 
 def _instance(ops, name):
@@ -770,14 +768,11 @@ def test_sql_completions_offer_tables_and_columns(source):
     assert flowdash_nodes.sql_completions({}, {}) is None
 
 
-def test_sql_preview_follows_the_output(source):
+def test_sql_preview_shows_the_result_rows(source):
     ops = dashboard(source)
     node = _instance(ops, "by_category")
-    data = node.__flowdash_preview__(output="data")
-    assert data is node._object.data
-    pipeline = node.__flowdash_preview__(output="pipeline")
-    assert isinstance(pipeline, pd.DataFrame) and pipeline is not data
-    assert len(pipeline) == 2
+    assert node.__flowdash_preview__(output="result") is node._object.data
+    assert node.__flowdash_preview__() is node._object.data
 
 
 def test_sql_error_names_line_and_column_and_clears_on_a_fix(source):
@@ -838,26 +833,26 @@ def test_sql_node_value_is_the_cell_of_a_one_by_one_result(source, sql, value):
     ops = dashboard(source, sql)
     result = output(ops, "by_category", "value")
     assert result is None if value is None else result == pytest.approx(value)
-    node = ops.editor.node_component(ops.instance_id("by_category"))
-    assert node.__flowdash_preview__("value") == result
 
 
 @pytest.mark.parametrize("sql, reason", [
     (QUERY, "one row and one column, e.g. SELECT SUM(x) FROM t; this query returns 2 rows and 2 columns"),
-    ("SELECT MAX(category) FROM sales", "needs a number; the query's 'max(category)' is str 'B'"),
+    ("SELECT MAX(category) FROM sales", "needs a numeric result; the query's 'max(category)' is str 'B'"),
 ])
-def test_sql_node_value_is_empty_for_other_results(source, sql, reason):
+def test_sql_node_value_refuses_other_results(source, sql, reason):
     ops = dashboard(source, sql)
-    assert output(ops, "by_category", "value") is None
-    assert isinstance(output(ops, "by_category", "pipeline"), Pipeline)
-    node = ops.editor.node_component(ops.instance_id("by_category"))
-    assert reason in node.__flowdash_preview__("value")
+    with pytest.raises(ValueError, match=re.escape(reason)):
+        output(ops, "by_category", "value")
+    assert isinstance(output(ops, "by_category", "result"), Pipeline)
+    ops.add_node("Widgets/KPI", {"label": "Total"}, name="kpi")
+    with pytest.raises(OperationError, match=re.escape(reason)):
+        ops.connect("by_category.result", "kpi.value")
 
 
 def test_sql_node_value_feeds_a_kpi(source):
     ops = dashboard(source, "SELECT SUM(amount) AS total FROM sales")
     ops.add_node("Widgets/KPI", {"label": "Total"}, name="kpi")
-    ops.connect("by_category.value", "kpi.value")
+    ops.connect("by_category.result", "kpi.value")
     assert ops.editor.node_component(ops.instance_id("kpi")).value == 35
 
 

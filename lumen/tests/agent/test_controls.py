@@ -132,7 +132,7 @@ def test_add_kpi_reuses_the_value_of_a_one_cell_sql_node(ctx, session):
 
     assert result.startswith("Placed 1 KPI card(s) in the top bar")
     assert "'capacity_kpi': Installed capacity = 8.50 MW." in result
-    assert ("capacity.value", "capacity_kpi.value") in edges(session)
+    assert ("capacity.result", "capacity_kpi.value") in edges(session)
     assert top_bar(session) == ["capacity_kpi"]
     config = _graph.config_of(session.ops, "capacity_kpi")
     assert config == {"label": "Installed capacity", "format": ",.2f", "prefix": "", "suffix": " MW",
@@ -153,7 +153,7 @@ def test_add_kpi_splits_a_row_of_several_measures_into_one_kpi_each(ctx, session
     for name, column in zip(names, ["turbines", "capacity_kw", "avg_hub_height", "tx_share"], strict=True):
         assert _graph.config_of(session.ops, name)["label"]
         edge = next(e for e in graph(session)["edges"] if e["to"] == f"{name}.value")
-        assert edge["from"] == "headline.data"
+        assert edge["from"] == "headline.result"
         assert edge["transform"] == [{"op": "column", "column": column}, {"op": "aggregate", "how": "last"}]
     assert instance(session.ops, "kpi_tx_share").value == pytest.approx(0.4)
 
@@ -467,7 +467,7 @@ def test_add_kpi_aggregates_a_filter_node_over_every_row_of_a_sql_node(limit):
             session.ops.set_config("rows", {"limit": limit})
         session.ops.add_node(FILTER_ID, {"field": "g"}, name="g0")
         session.ops.set_inputs("g0", {"value": 0})
-        session.ops.connect("rows.pipeline", "g0.pipeline")
+        session.ops.connect("rows.result", "g0.pipeline")
         add_kpi(ctx, "g0", "fares", column="fare", aggregate="sum")
         value = instance(session.ops, "fares").value
     finally:
@@ -555,9 +555,9 @@ def test_add_filter_control_filters_only_the_listed_views(ctx, session):
         "Unfiltered: 'all_rows'."
     )
     wired = edges(session)
-    assert {("rows.pipeline", "state_filter.pipeline"), ("state.selected", "state_filter.value"),
+    assert {("rows.result", "state_filter.pipeline"), ("state.selected", "state_filter.value"),
             ("state_filter.filtered", "by_state.pipeline"), ("state_filter.filtered", "capacity_agg.pipeline"),
-            ("rows.pipeline", "all_rows.pipeline")} <= wired
+            ("rows.result", "all_rows.pipeline")} <= wired
     assert _graph.component_of(session.ops, "state_filter") == FILTER_ID
     assert _graph.config_of(session.ops, "state")["default_options"] == ["CA", "IA", "TX"]
     tiles = [t["node"] for t in graph(session)["layout"]["tiles"] if t.get("visible", True) and "area" not in t]
@@ -581,8 +581,8 @@ def test_a_click_on_a_chart_of_other_rows_filters_the_listed_table(ctx, session)
 
     assert result.startswith("Gave 'by_state' the selection 'state_click' on 't_state', picked by clicking its marks")
     assert "Reading 'state_click_filter' now: 'all_rows'." in result
-    assert {("by_state.selection", "state_click_filter.selection"), ("rows.pipeline", "state_click_filter.pipeline"),
-            ("state_click_filter.filtered", "all_rows.pipeline"), ("totals.pipeline", "by_state.pipeline")} <= edges(session)
+    assert {("by_state.selection", "state_click_filter.selection"), ("rows.result", "state_click_filter.pipeline"),
+            ("state_click_filter.filtered", "all_rows.pipeline"), ("totals.result", "by_state.pipeline")} <= edges(session)
     assert "state_click" not in _graph.nodes(session.ops)
     spec = _graph.config_of(session.ops, "by_state")["spec"]
     assert spec["params"] == [{"name": "state_click", "select": {"type": "point", "fields": ["t_state"]}}]
@@ -619,14 +619,14 @@ def test_a_chart_link_refuses_a_chart_without_the_column_or_fed_by_its_own_filte
     with pytest.raises(ModelRetry, match="is a layered chart"):
         add_filter_control(ctx, "rows", "t_state", "pick", chart="layered", views=["all_rows"])
     assert "params" not in _graph.config_of(session.ops, "by_state")["spec"]
-    assert ("rows.pipeline", "all_rows.pipeline") in edges(session)
+    assert ("rows.result", "all_rows.pipeline") in edges(session)
     assert not [n for n in _graph.nodes(session.ops) if n.startswith("pick") or n.startswith("state-click")]
 
 
 def test_a_chart_link_refuses_a_chart_its_filtered_views_feed(ctx, session):
     session.add_sql("rows", "SELECT * FROM turbines")
     session.ops.add_node("Lumen/select", {"columns": ["t_state", "t_cap"]}, name="picked")
-    session.ops.connect("rows.pipeline", "picked.pipeline")
+    session.ops.connect("rows.result", "picked.pipeline")
     add_chart(ctx, "picked", "by_state", BAR)
     with pytest.raises(ModelRetry, match="would read the rows its own selection filters"):
         add_filter_control(ctx, "rows", "t_state", "pick", chart="by_state", views=["picked"])
@@ -766,7 +766,7 @@ def test_a_second_local_filter_filters_only_its_own_views(ctx, session):
 
     assert "Reading 'state_filter' now: 'table_b'." in result
     wired = edges(session)
-    assert ("rows.pipeline", "years_filter.pipeline") in wired
+    assert ("rows.result", "years_filter.pipeline") in wired
     assert {("years_filter.filtered", "state_filter.pipeline"), ("state_filter.filtered", "table_b.pipeline"),
             ("years_filter.filtered", "table_a.pipeline")} <= wired
     instance(session.ops, "state")._widget.value = ["TX"]
@@ -784,7 +784,7 @@ def test_a_local_filter_on_views_that_read_different_inputs_gets_a_filter_node_f
 
     assert "filter nodes 'state_filter', 'state_filter_2' (one per input the views read)" in result
     wired = edges(session)
-    assert {("years_filter.filtered", "state_filter.pipeline"), ("rows.pipeline", "state_filter_2.pipeline"),
+    assert {("years_filter.filtered", "state_filter.pipeline"), ("rows.result", "state_filter_2.pipeline"),
             ("state_filter.filtered", "table_b.pipeline"), ("state_filter_2.filtered", "table_c.pipeline"),
             ("years_filter.filtered", "table_a.pipeline"), ("state.selected", "state_filter_2.value")} <= wired
 

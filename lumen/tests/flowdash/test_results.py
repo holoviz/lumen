@@ -12,10 +12,11 @@ from lumen.flowdash import (
     COMPONENTS, DATA_ID, SOURCE_ID, SQL_ID, TABLE_ID, bind_source,
     check_sql_config, set_row_ceiling,
 )
-from lumen.flowdash.nodes import sql_completions
+from lumen.flowdash.nodes import pipeline_source, sql_completions
 from lumen.flowdash.results import expand, is_derived, root_of
 from lumen.sources.duckdb import DuckDBSource
 from lumen.sources.sqlalchemy import SQLAlchemySource
+from lumen.tests.flowdash.util import read_output
 
 ORDERS = [
     (1, "Ada", "east", 50, "paid"), (2, "Bo", "east", 15, "paid"),
@@ -26,7 +27,12 @@ BY_REGION = "SELECT region, SUM(amount) AS total FROM paid GROUP BY region ORDER
 
 
 def output(ops, name, port):
-    return getattr(ops.editor.graph.get_state(ops.instance_id(name)), port)
+    return read_output(ops, name, port)
+
+
+def source_of(ops, name):
+    """A SQL node's result as another SQL node's ``source`` receives it."""
+    return pipeline_source(output(ops, name, "result"))
 
 
 def rows(ops, name):
@@ -71,7 +77,7 @@ def test_a_sql_node_queries_an_earlier_result_by_table_name(orders):
     ops = chain(orders, ("paid", PAID), ("by_region", BY_REGION))
 
     assert rows(ops, "by_region") == [("east", 65), ("west", 40)]
-    result = output(ops, "paid", "result")
+    result = source_of(ops, "paid")
     assert is_derived(result) and root_of(result) is orders
     assert "paid" in result.get_tables() and "orders" in result.get_tables()
 
@@ -137,7 +143,7 @@ def test_a_follower_cannot_read_a_result_it_is_not_connected_to(orders):
 async def test_check_sql_config_probes_a_follower_on_the_root_source():
     source = duckdb_source()
     ops = chain(source, ("paid", PAID))
-    result = output(ops, "paid", "result")
+    result = source_of(ops, "paid")
 
     assert await check_sql_config({"sql": BY_REGION}, {"source": result}) is None
     problem = await check_sql_config({"sql": "SELECT nope FROM paid"}, {"source": result})
@@ -162,7 +168,7 @@ def test_a_refresh_runs_each_query_of_a_chain_once(executed):
 
 def test_completions_offer_a_results_columns_without_running_it(executed):
     ops = chain(duckdb_source(), ("by_region", "SELECT region, SUM(amount) AS total FROM orders GROUP BY region"))
-    result = output(ops, "by_region", "result")
+    result = source_of(ops, "by_region")
     executed.clear()
 
     words = sql_completions({"sql": ""}, {"source": result})["sql"]
@@ -202,7 +208,7 @@ def test_a_result_table_is_renamed_from_a_table_differing_only_in_case(tmp_path)
 
 def test_the_stored_result_schema_keeps_types_but_no_values():
     ops = chain(duckdb_source(), ("paid", PAID))
-    stored = output(ops, "paid", "result")._get_schema_cache()["paid"]
+    stored = source_of(ops, "paid")._get_schema_cache()["paid"]
     assert set(stored) == {"customer", "region", "amount"}
     assert all(set(spec) <= {"type", "format"} for spec in stored.values())
 
@@ -229,7 +235,7 @@ def test_a_sql_node_joins_two_earlier_results(orders):
     ops = joined(orders)
 
     assert rows(ops, "joined") == [("east", 2, 65), ("west", 1, 40)]
-    assert {"by_region", "customers_per_region", "paid", "orders"} <= set(output(ops, "joined", "result").get_tables())
+    assert {"by_region", "customers_per_region", "paid", "orders"} <= set(source_of(ops, "joined").get_tables())
 
 
 def test_a_refresh_runs_a_join_once_per_input_and_the_rest_once(executed):
@@ -276,27 +282,12 @@ def test_joining_two_results_with_one_table_name_is_refused():
 
 async def test_the_config_check_and_completions_see_every_joined_result():
     ops = joined(duckdb_source())
-    inputs = {"source": [output(ops, "by_region", "result"), output(ops, "customers_per_region", "result")]}
+    inputs = {"source": [source_of(ops, "by_region"), source_of(ops, "customers_per_region")]}
 
     assert await check_sql_config({"sql": JOIN}, inputs) is None
     assert "nope" in str(await check_sql_config({"sql": "SELECT nope FROM by_region"}, inputs))
     words = sql_completions({"sql": ""}, inputs)["sql"]
     assert {"by_region", "customers_per_region", "customers", "total"} <= set(words.values())
-
-
-def test_a_pipeline_on_the_source_input_is_refused_naming_its_edge():
-    ops = chain(duckdb_source(), ("paid", PAID))
-    ops.add_node(SQL_ID, {"sql": "SELECT * FROM paid", "table": "both"}, name="both")
-    ops.connect("paid.result", "both.source")
-    try:
-        ops.connect("paid.pipeline", "both.source")
-    except OperationError as exc:
-        # panel-flowdash type-checks the members of a multiple input itself.
-        assert "Type mismatch" in str(exc)
-        return
-
-    error = str(getattr(output(ops, "both", "data"), "exception", ""))
-    assert "source takes a Lumen SQL source or a SQL node's result; paid.pipeline gives a Lumen pipeline." in error
 
 
 @pytest.mark.parametrize("table", ["Sales Data", "paid-orders", "_paid"])

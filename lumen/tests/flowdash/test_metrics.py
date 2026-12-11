@@ -30,6 +30,7 @@ from lumen.flowdash.project import (
 )
 from lumen.sources.duckdb import DuckDBSource
 from lumen.sources.sqlalchemy import SQLAlchemySource
+from lumen.tests.flowdash.util import read_output
 
 ROWS = [
     ("Alta", "CA", 1999, "1999-02-01", 3000),
@@ -372,7 +373,7 @@ def test_query_fields_are_checked(duck):
 # The node in a dashboard
 
 def output(ops, name, port):
-    return getattr(ops.editor.graph.get_state(ops.instance_id(name)), port)
+    return read_output(ops, name, port)
 
 
 def instance(ops, name):

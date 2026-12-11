@@ -272,10 +272,10 @@ async def test_add_chart_with_a_taken_name_can_show_other_data(ctx, session):
     text = add_chart(ctx, "monthly_quakes_rolling", "quakes_chart", layered)
 
     assert text == "Changed chart 'quakes_chart' (bar, line) of 'monthly_quakes_rolling'."
-    assert _graph.feeding_all(session.ops, "quakes_chart.pipeline") == ["monthly_quakes_rolling.pipeline"]
+    assert _graph.feeding_all(session.ops, "quakes_chart.pipeline") == ["monthly_quakes_rolling.result"]
     with pytest.raises(ModelRetry, match="quakes_3_month_avg"):
         add_chart(ctx, "monthly_quakes", "quakes_chart", layered)
-    assert _graph.feeding_all(session.ops, "quakes_chart.pipeline") == ["monthly_quakes_rolling.pipeline"]
+    assert _graph.feeding_all(session.ops, "quakes_chart.pipeline") == ["monthly_quakes_rolling.result"]
 
 
 async def test_add_tools_refuse_a_name_taken_by_another_kind(ctx, session):

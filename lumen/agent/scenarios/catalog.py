@@ -115,7 +115,7 @@ def dashboard(queries: dict[str, str], views: dict[str, tuple[str, str, dict]],
     for name, (component, upstream, config) in views.items():
         nodes[name] = {"component": component, "config": config}
         port = "value" if component == KPI_ID else "pipeline"
-        edges.append({"from": f"{upstream}.{port}", "to": f"{name}.{port}"})
+        edges.append({"from": f"{upstream}.result", "to": f"{name}.{port}"})
     layout = [{"node": tile[0], "width": tile[1], **(tile[2] if len(tile) > 2 else {})} for tile in tiles]
     layout += [{"node": name, "visible": False} for name in ["data", *queries]]
     doc = {"flowdash": 1, "title": title or "Untitled", "nodes": nodes, "edges": edges, "layout": {"tiles": layout}}

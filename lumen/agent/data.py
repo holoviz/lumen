@@ -345,7 +345,7 @@ def resolve_input(deps: FlowDashDeps, name: str | None) -> tuple[str, BaseSQLSou
         port = _graph.input_port(deps.ops, name) if name else None
         if port is None:
             return resolve_source(deps, name)
-        value = _graph.output(deps.ops, *port.rsplit(".", 1))
+        value = _graph.source_of(deps.ops, port)
     except OperationError as exc:
         raise ModelRetry(str(exc)) from exc
     if not isinstance(value, BaseSQLSource):
