@@ -203,7 +203,8 @@ async def test_kpis_of_a_multi_column_summary_read_the_value_through_the_edge_tr
         names = ["kpi_turbines", "kpi_capacity_mw", "kpi_projects"]
         wired = {e["to"].split(".")[0]: e for e in state.edges if e["to"].endswith(".value")}
         assert sorted(wired) == sorted(names)
-        assert all(e["transform"] and isinstance(state.port(e["from"]), pd.DataFrame) for e in wired.values())
+        assert all(e["from"] == "totals.result" and e["transform"] for e in wired.values())
+        assert all(isinstance(state.edge_input(e), pd.DataFrame) for e in wired.values())
         assert state.kpi_value("kpi_turbines") == state.reference("SELECT COUNT(*) FROM turbines").iloc[0, 0]
         assert kpis(3).run(state) == (True, "")
         assert kpi_values(TURBINES, PROJECTS, CAPACITY_MW).run(state) == (True, "")
