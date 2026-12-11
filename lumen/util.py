@@ -557,10 +557,67 @@ def resolve_module_reference(reference, component_type=None):
             f"Module {module!r} has no member {ctype}."
         )
     component = getattr(module, ctype)
-    if component_type and not (isinstance(component, component_type) or issubclass(component, component_type)):
+    if component_type and not (
+        isinstance(component, component_type) or
+        (isinstance(component, type) and issubclass(component, component_type))
+    ):
         raise ValueError(f"{cls_name} reference {reference!r} did not resolve "
                          f"to a {cls_name!r} subclass.")
     return component
+
+# Functions a serialized rx expression may apply: the operators, math and the
+# builtins param.reactive applies, so a spec cannot name e.g. os.system.
+_RX_MODULES = ('operator', '_operator', 'math')
+_RX_BUILTINS = {
+    'abs', 'bool', 'dict', 'divmod', 'float', 'int', 'len', 'list', 'max',
+    'min', 'next', 'pow', 'round', 'set', 'sorted', 'str', 'sum', 'tuple',
+}
+
+
+def resolve_rx_operation(reference: str):
+    """Resolve the function of a serialized rx operation, if it is allowed."""
+    module, _, name = reference.rpartition('.')
+    if module not in _RX_MODULES and not (module == 'builtins' and name in _RX_BUILTINS):
+        raise ValueError(
+            f"rx operation {reference!r} is not allowed in a specification; "
+            "only operator, math and basic builtin functions are."
+        )
+    return resolve_module_reference(reference)
+
+
+def resolve_class_reference(reference: str) -> type:
+    """Resolve a class a specification refers to without instantiating it."""
+    cls = resolve_module_reference(reference)
+    if not isinstance(cls, type):
+        raise ValueError(f"Reference {reference!r} did not resolve to a class.")
+    return cls
+
+
+# Packages whose classes a specification may pass as a parameter value
+_SPEC_CLASS_PACKAGES = {'bokeh', 'builtins', 'geoviews', 'holoviews', 'lumen', 'panel', 'param'}
+
+
+def check_class_value(owner, pname: str, cls: type) -> None:
+    """
+    Raise unless a specification may pass ``cls`` to parameter ``pname``.
+
+    The receiving parameter may call the class, so only Parameterized classes,
+    builtin types and classes from the HoloViz packages are allowed, unless the
+    parameter is a ClassSelector for classes, which validates the class itself.
+    """
+    if issubclass(cls, param.Parameterized) or cls.__module__.split('.')[0] in _SPEC_CLASS_PACKAGES:
+        return
+    parameter = None
+    if isinstance(owner, type) and issubclass(owner, param.Parameterized) and pname in owner.param:
+        parameter = owner.param[pname]
+    if isinstance(parameter, param.ClassSelector) and not parameter.is_instance:
+        return
+    raise ValueError(
+        f"{getattr(owner, '__name__', owner)}.{pname} cannot be given the class "
+        f"{cls.__module__}.{cls.__name__} by a specification; only Parameterized "
+        "classes, builtin types and classes from HoloViz packages are allowed."
+    )
+
 
 # Parameters whose deserializers treat a string as a file path and read it,
 # with pandas.read_pickle or numpy.load among the readers.

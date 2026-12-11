@@ -66,8 +66,8 @@ from ..transforms.base import Transform
 from ..transforms.sql import SQLLimit, SQLTransform
 from ..util import (
     VARIABLE_RE, as_pandas, catch_and_notify, geometry_to_geojson,
-    geometry_to_wkt, is_geodataframe, is_ref, log, resolve_module_reference,
-    try_import_xarray, widen_nullable,
+    geometry_to_wkt, is_geodataframe, is_ref, log, resolve_class_reference,
+    resolve_module_reference, try_import_xarray, widen_nullable,
 )
 from ..validation import ValidationError
 
@@ -496,10 +496,10 @@ class View(MultiTypeComponent, Viewer):
     def _materialize_holoviews(cls, spec, objects=None, unresolved=None, depth=0, obj_type=None):
         spec = dict(spec)
         spec_type = spec.pop('type')
-        obj_type = resolve_module_reference(spec_type)
         if not spec.get("instance", True):
-            return obj_type
-        elif issubclass(obj_type, Dataset):
+            return resolve_class_reference(spec_type)
+        obj_type = resolve_module_reference(spec_type, param.Parameterized)
+        if issubclass(obj_type, Dataset):
             data_spec = spec.pop('data')
             data = objects['pipeline'].data if data_spec == '$data' else data_spec
             operation = spec.pop('operation', None)
@@ -637,7 +637,7 @@ class View(MultiTypeComponent, Viewer):
                 if isinstance(value, dict) and 'type' in value:
                     func_spec = dict(value)
                     module_ref = func_spec.pop('type')
-                    func = resolve_module_reference(module_ref)
+                    func = resolve_module_reference(module_ref, param.ParameterizedFunction)
                     value = func.instance(**func_spec)
             if view_type._is_list_param_function(p):
                 new_value = value.copy()
@@ -645,7 +645,7 @@ class View(MultiTypeComponent, Viewer):
                     if isinstance(v, dict) and 'type' in v:
                         func_spec = dict(v)
                         module_ref = func_spec.pop('type')
-                        func = resolve_module_reference(module_ref)
+                        func = resolve_module_reference(module_ref, param.ParameterizedFunction)
                         new_value[i] = func.instance(**func_spec)
                 value = new_value
             if view_type._is_list_component_key(p):
