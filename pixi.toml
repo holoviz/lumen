@@ -94,6 +94,9 @@ sqlalchemy = "*"
 [feature.evals.dependencies]
 pydantic-evals = ">=2.60"
 
+[feature.evals.pypi-dependencies]
+typesafe-sdk = "*"
+
 [feature.docx.dependencies]
 python-docx = "*"
 
