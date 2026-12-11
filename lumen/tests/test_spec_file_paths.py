@@ -39,7 +39,12 @@ class _Payload:
 
 @pytest.fixture
 def payloads(tmp_path, monkeypatch):
-    """A pickle and an .npy file whose loading would touch a marker file."""
+    """
+    A pickle and an .npy file whose loading would touch a marker file.
+
+    The loaders are patched to record calls, which is what the tests check;
+    the marker only fires if a loader is reached some other way.
+    """
     marker = tmp_path / 'PWNED'
     pkl = tmp_path / 'data.pkl'
     pkl.write_bytes(pickle.dumps(_Payload(marker)))
