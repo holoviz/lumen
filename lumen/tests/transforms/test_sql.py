@@ -508,7 +508,7 @@ def test_sql_filter_datetime_non_midnight():
 
 
 def test_sql_filter_datetime_tz_aware_and_nanosecond_not_stripped():
-    aware = dt.datetime(2017, 4, 14, tzinfo=dt.timezone.utc)
+    aware = dt.datetime(2017, 4, 14, tzinfo=dt.UTC)
     assert SQLFilter.apply_to("SELECT * FROM TABLE", conditions=[("A", aware)]) == (
         'SELECT * FROM (SELECT * FROM TABLE) AS subquery WHERE "A" = \'2017-04-14 00:00:00+00:00\''
     )
@@ -1791,7 +1791,8 @@ def test_sql_filter_midnight_datetime_on_sqlite_text(value, rows):
 def test_sql_filter_midnight_datetime_on_sqlite_timestamp(value, rows):
     import sqlite3
 
-    # Pure timestamp strings (as pandas.to_sql writes) omit the bare-date rows 1 and 5.
+    # Pure timestamp strings (as sqlite3's datetime adapter, and so pandas.to_sql over a
+    # sqlite3 connection, writes) omit the bare-date rows 1 and 5.
     ts_rows = [(i, v) for i, v in enumerate(MIDNIGHT_TIMES) if " " in v]
     expected = [i for i in rows if i not in (1, 5)]
     conn = sqlite3.connect(":memory:")

@@ -697,6 +697,20 @@ def _is_midnight(value) -> bool:
     )
 
 
+def _midnight_literals(value) -> list[SQLLiteral]:
+    """
+    The string literals of ``value``, lowest first.
+
+    A naive midnight datetime has two spellings, the bare date and the date
+    with ``00:00:00``, which sort apart as TEXT ('2001-05-17' sorts before
+    '2001-05-17 00:00:00') but parse to the same instant on typed columns.
+    Any other value has one.
+    """
+    if _is_midnight(value):
+        return [SQLLiteral.string(str(value.date())), SQLLiteral.string(str(value))]
+    return [SQLLiteral.string(str(value))]
+
+
 class SQLFilterBase(SQLTransform):
     """
     Base class for SQL filtering transforms that provides common filtering logic.
@@ -727,18 +741,14 @@ class SQLFilterBase(SQLTransform):
 
     @staticmethod
     def _bound_literal(value, bare_date_if_midnight: bool) -> SQLLiteral:
-        if bare_date_if_midnight and _is_midnight(value):
-            return SQLLiteral.string(str(value.date()))
-        return SQLLiteral.string(str(value))
+        """The literal of a range bound: a midnight bound on ``>=``/``<`` is the bare date."""
+        literals = _midnight_literals(value)
+        return literals[0] if bare_date_if_midnight else literals[-1]
 
     @staticmethod
     def _in_literals(values: list) -> list[SQLLiteral]:
-        literals = []
-        for value in values:
-            if _is_midnight(value):
-                literals.append(SQLLiteral.string(str(value.date())))
-            literals.append(SQLLiteral.string(str(value)))
-        return literals
+        """The literals an equality match on ``values`` accepts, both spellings of a midnight."""
+        return [literal for value in values for literal in _midnight_literals(value)]
 
     @classmethod
     def _bounds_condition(
@@ -763,8 +773,11 @@ class SQLFilterBase(SQLTransform):
         end_lit = cls._bound_literal(end, not end_in) if end is not None else None
         if start_lit is not None and end_lit is not None and start_in and end_in:
             return column_expr.between(start_lit, end_lit)
-        lower = (column_expr >= start_lit if start_in else column_expr > start_lit) if start_lit is not None else None
-        upper = (column_expr <= end_lit if end_in else column_expr < end_lit) if end_lit is not None else None
+        lower = upper = None
+        if start_lit is not None:
+            lower = column_expr >= start_lit if start_in else column_expr > start_lit
+        if end_lit is not None:
+            upper = column_expr <= end_lit if end_in else column_expr < end_lit
         if lower is not None and upper is not None:
             return and_(lower, upper)
         return lower if lower is not None else upper
@@ -822,13 +835,8 @@ class SQLFilterBase(SQLTransform):
             elif isinstance(val, str):
                 filters.append(column_expr.eq(SQLLiteral.string(val)))
             elif isinstance(val, dt.datetime):
-                if _is_midnight(val):
-                    filters.append(column_expr.isin(
-                        SQLLiteral.string(str(val.date())),
-                        SQLLiteral.string(str(val)),
-                    ))
-                else:
-                    filters.append(column_expr.eq(SQLLiteral.string(str(val))))
+                literals = self._in_literals([val])
+                filters.append(column_expr.isin(*literals) if len(literals) > 1 else column_expr.eq(literals[0]))
             elif isinstance(val, dt.date):
                 filters.append(self._range_condition(column_expr, val, val))
             elif isinstance(val, tuple) and len(val) == 2:
