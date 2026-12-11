@@ -260,7 +260,7 @@ def add_kpi(
     elif aggregate:
         helpers = [*([f"{name}_per_key"] if keys else []), f"{name}_agg", f"{name}_value"]
     else:
-        helpers = [] if component == SQL_ID or "data" in _outputs(ops, data) else [f"{name}_rows"]
+        helpers = [] if component in (SQL_ID, METRIC_ID) or "data" in _outputs(ops, data) else [f"{name}_rows"]
     _free(ops, *names, *helpers)
 
     placed = _Placed(ops)
@@ -303,7 +303,7 @@ def add_kpi(
                       "caption": _provenance(ops, data, component, col, aggregate, keys, len(columns))}
             placed.node(KPI_ID, config, kpi)
             if component == SQL_ID and not aggregate and len(columns) == 1:
-                value_port = f"{data}.value"
+                value_port = f"{data}.result"
             if value_port is not None:
                 placed.connect(value_port, f"{kpi}.value")
             else:

@@ -259,6 +259,21 @@ def _port(ref: str) -> str:
     return ref.rsplit(".", 1)[1]
 
 
+def _input_type(ctx: Any, ref: str) -> str | None:
+    """The type the input ``ref``, as ``node.port``, takes, None if it does not say."""
+    component = ctx.component(_node(ref))
+    for schema in ctx.ops.list_components(component or ""):
+        if schema["component"] == component:
+            return next((p["type"] for p in schema["inputs"] if p["name"] == _port(ref)), None)
+    return None
+
+
+def _is_type(port_type: str | None, of: str) -> bool:
+    from panel_flowdash import normalize_port_type
+
+    return port_type is not None and normalize_port_type(port_type) == normalize_port_type(of)
+
+
 def _column_of(transform: list[dict[str, Any]] | None) -> str | None:
     return next((step.get("column") for step in transform or [] if step.get("op") == "column"), None)
 
@@ -749,7 +764,7 @@ def point_at_metric(ctx: Any, draft: MetricDraft, metric_name: str, column: str 
     Raises ``ValueError`` when the metric is unknown or a node reads the
     SQL node as a source, which a metric node is not.
     """
-    from .nodes import host_metrics
+    from .nodes import SOURCE_TYPE, host_metrics
 
     metric = host_metrics(ctx.context).get(metric_name)
     if metric is None:
@@ -759,14 +774,12 @@ def point_at_metric(ctx: Any, draft: MetricDraft, metric_name: str, column: str 
         raise ValueError(f"{draft.target!r} no longer reads {draft.node!r}.")
 
     def rewire(edge: dict[str, Any]) -> tuple[str, list[dict[str, Any]] | None]:
-        port = _port(edge["from"])
-        if port == "result" and ctx.component(_node(edge["from"])) == SQL_ID:
+        takes = _input_type(ctx, edge["to"])
+        if ctx.component(_node(edge["from"])) == SQL_ID and _is_type(takes, SOURCE_TYPE):
             raise ValueError(f"{_node(edge['to'])!r} reads the SQL node as a source, which a metric node is not.")
-        if port == "value" or _column_of(edge["transform"]) is not None:
-            return "data", _reading(edge["transform"], column)
-        if port == "data":
-            return "data", edge["transform"]
-        return "pipeline", edge["transform"]
+        if _is_type(takes, "Number") or _column_of(edge["transform"]) is not None:
+            return "result", _reading(edge["transform"], column)
+        return "result", edge["transform"]
 
     with ctx.edit():
         name = ctx.replace_node(chain[0], METRIC_ID, _metric_config(metric, draft, column),

@@ -61,8 +61,8 @@ import yaml
 from panel.viewable import Viewer
 from panel_flowdash import (
     Choices, current_dashboard, current_node_id, dashboard_context,
-    placement_context, preview_off_loop, register, register_port_type,
-    request_filters,
+    placement_context, preview_off_loop, register, register_converter,
+    register_port_type, request_filters,
 )
 from panel_flowdash.dataflow_engine import failure_text
 from panel_flowdash.report import PlaceholderHint
@@ -139,6 +139,14 @@ SOURCE_TYPE = _register_port_type("lumen.Source", color=SOURCE_COLOR)
 PIPELINE_TYPE = _register_port_type(
     "lumen.Pipeline", color=PIPELINE_COLOR, columns=pipeline_column_types
 )
+
+# The forms a query's or metric's result had as outputs of their own, which
+# saved dashboards may still connect; FlowDash converts the result to each.
+RESULT_FORMS = {
+    "pipeline": "result",
+    "data": ("result", "DataFrame"),
+    "value": ("result", "Number"),
+}
 
 # The key of the editor context the host puts its sources in, by ref.
 SOURCES_KEY = "lumen.sources"
@@ -1794,7 +1802,7 @@ def single_number(data: Any) -> float | int | None:
     rows, columns = data.shape
     if (rows, columns) != (1, 1):
         raise ValueError(
-            f"The value output needs a result of one row and one column, e.g. SELECT SUM(x) FROM t; "
+            f"A number needs a result of one row and one column, e.g. SELECT SUM(x) FROM t; "
             f"this query returns {rows:,} row{'' if rows == 1 else 's'} and "
             f"{columns:,} column{'' if columns == 1 else 's'}."
         )
@@ -1805,10 +1813,47 @@ def single_number(data: Any) -> float | int | None:
         value = float(value)
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise ValueError(
-            f"The value output needs a number; the query's {data.columns[0]!r} is "
+            f"A number needs a numeric result; the query's {data.columns[0]!r} is "
             f"{type(value).__name__} {value!r}."
         )
     return value
+
+
+def _editor_of(node: Any) -> Any:
+    return getattr(node, "editor", None)
+
+
+def pipeline_frame(pipeline: Pipeline, node: Any = None) -> Any:
+    """A pipeline's rows, at most the row ceiling of the source node's editor, for an input taking a DataFrame."""
+    return fetch(pipeline, row_ceiling(_editor_of(node)))
+
+
+def pipeline_number(pipeline: Pipeline, node: Any = None) -> float | int | None:
+    """The number of a pipeline of one row of one number, for an input taking a number, e.g. a KPI."""
+    return single_number(pipeline_frame(pipeline, node))
+
+
+def pipeline_source(pipeline: Pipeline) -> BaseSQLSource:
+    """A SQL or metric node's source plus its result as a table, for another SQL node's ``source``."""
+    source = result_source(pipeline)
+    if source is None:
+        raise ValueError(
+            "Only the result of a SQL or metric node can be queried by another SQL node; "
+            "connect the source instead."
+        )
+    return source
+
+
+def _describe_source(source: Any) -> str:
+    for (_, table, *_rest), derived in list(_RESULT_SOURCES.values()):
+        if derived is source:
+            return f"it as table `{table}`"
+    return "it as a source"
+
+
+register_converter(PIPELINE_TYPE, "DataFrame", pipeline_frame)
+register_converter(PIPELINE_TYPE, "Number", pipeline_number)
+register_converter(PIPELINE_TYPE, SOURCE_TYPE, pipeline_source, describe=_describe_source)
 
 
 def sql_completions(config: dict[str, Any], inputs: dict[str, Any]) -> dict[str, Any] | None:
@@ -1845,20 +1890,17 @@ def sql_completions(config: dict[str, Any], inputs: dict[str, Any]) -> dict[str,
 @register(
     component=True, page=False, title="Lumen SQL", icon="code",
     description=(
-        "A read-only SQL query run by the source. Outputs the result as a pipeline, as a DataFrame, as "
-        "`result` (the source plus the result as table `table`, for another SQL node) and, for one row "
-        "of one number such as SELECT SUM(x) FROM t, as `value` for a KPI. Connect several results of "
-        "one source to `source` to join them."
+        "A read-only SQL query run by the source. Its `result` feeds what it is connected to in the "
+        "form the input takes: a Lumen view or transform reads the query, a table its rows, a KPI its "
+        "number when it is one row of one number such as SELECT SUM(x) FROM t, and another SQL node's "
+        "`source` the source plus the result as table `table`. Connect several results of one source "
+        "to `source` to join them."
     ),
     config=["sql", "table", "limit"],
     check_config=check_sql_config,
     requires=[{"key": "source", "type": SOURCE_TYPE, "required": True, "multiple": True}],
-    provides=[
-        {"key": "pipeline", "type": PIPELINE_TYPE},
-        {"key": "data", "type": "DataFrame"},
-        {"key": "value", "type": "Number"},
-        {"key": "result", "type": SOURCE_TYPE},
-    ],
+    provides=[{"key": "result", "type": PIPELINE_TYPE, "label": "Result"}],
+    port_aliases=RESULT_FORMS,
     config_completions=sql_completions,
 )
 class SQLNode(GlobalFilterTarget, LumenNode):
@@ -1991,32 +2033,8 @@ class SQLNode(GlobalFilterTarget, LumenNode):
 
     @param.output(param.Parameter)
     @param.depends("_object", "_error")
-    def pipeline(self):
-        return self._value()
-
-    @param.output(param.DataFrame)
-    @param.depends("_object", "_error")
-    def data(self):
-        pipeline = self._value()
-        return pipeline if pipeline is None or is_failure(pipeline) else pipeline.data
-
-    @param.output(param.Parameter)
-    @param.depends("_object", "_error")
-    def value(self):
-        pipeline = self._value()
-        if pipeline is None or is_failure(pipeline):
-            return pipeline
-        # Every SQL node has this output, so a result it does not fit leaves it empty rather than failing the node.
-        try:
-            return single_number(pipeline.data)
-        except ValueError:
-            return None
-
-    @param.output(param.Parameter)
-    @param.depends("_object", "_error")
     def result(self):
-        pipeline = self._value()
-        return pipeline if pipeline is None or is_failure(pipeline) else result_source(pipeline)
+        return self._value()
 
     def _body(self):
         pipeline = self._object
@@ -2029,14 +2047,7 @@ class SQLNode(GlobalFilterTarget, LumenNode):
         if self._error is not None or self._object is None:
             return None
         data = self._object.data
-        if output == "value":
-            try:
-                return single_number(data)
-            except ValueError as exc:
-                return f"No value: {exc}"
-        if output == "pipeline" or data is None:
-            return _pipeline_preview(self, self._object)
-        return data
+        return _pipeline_preview(self, self._object) if data is None else data
 
     def __flowdash_provenance__(self, via: Sequence[Mapping[str, Any]] = ()) -> dict[str, str] | None:
         """
@@ -2386,18 +2397,15 @@ def check_metric_config(config: dict[str, Any], inputs: dict[str, Any]) -> Any:
     description=(
         "An app metric, a named query over a source: pick measures, dimensions and a time grain; "
         "parameters takes parameter values and dimension filters, e.g. {\"n\": 5}. A filter downstream "
-        "applies before aggregation. `result` is the source plus the metric's rows as a table named "
-        "after the node, for a SQL node."
+        "applies before aggregation. Its `result` feeds a view, a table or a KPI as they take it, and "
+        "a SQL node's `source` as the source plus the metric's rows as a table named after the node."
     ),
     config=["metric", "measures", "dimensions", "grain", "order_by", "limit"],
     check_config=check_metric_config,
     config_choices=metric_choices,
     requires=[{"key": "parameters", "required": False, "blocking": False, "multiple": True}],
-    provides=[
-        {"key": "pipeline", "type": PIPELINE_TYPE},
-        {"key": "data", "type": "DataFrame"},
-        {"key": "result", "type": SOURCE_TYPE},
-    ],
+    provides=[{"key": "result", "type": PIPELINE_TYPE, "label": "Result"}],
+    port_aliases=RESULT_FORMS,
     **palette_presets(metric_presets),
 )
 class MetricNode(PipelineNode):
@@ -2487,20 +2495,8 @@ class MetricNode(PipelineNode):
 
     @param.output(param.Parameter)
     @param.depends("_object", "_error")
-    def pipeline(self):
-        return self._value()
-
-    @param.output(param.DataFrame)
-    @param.depends("_object", "_error")
-    def data(self):
-        pipeline = self._value()
-        return pipeline if pipeline is None or is_failure(pipeline) else fetch(pipeline, row_ceiling(self.editor))
-
-    @param.output(param.Parameter)
-    @param.depends("_object", "_error")
     def result(self):
-        pipeline = self._value()
-        return pipeline if pipeline is None or is_failure(pipeline) else result_source(pipeline)
+        return self._value()
 
     def __flowdash_provenance__(self, via: Sequence[Mapping[str, Any]] = ()) -> dict[str, str] | None:
         """
@@ -2792,7 +2788,7 @@ class LumenViewNode(GlobalFilterTarget, LumenNode):
 
     # What the agent is told when report text should cite what the view shows.
     _placeholder_note = (
-        "A view's pipeline is not data: cite the data or value output of the SQL or metric node it reads, "
+        "A view's pipeline is not data: cite the `result` of the SQL or metric node it reads, "
         "and put a total, share or ranking the text needs in a SQL or metric node first.")
 
     # Whether a pipeline is connected, so the body says what the view waits for when nothing is drawn.

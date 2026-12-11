@@ -177,9 +177,38 @@ def feeding_all(ops: DashboardOps, target: str) -> list[str]:
     return [edge["from"] for edge in _edges(ops) if edge["to"] == target]
 
 
+def _resolved(ops: DashboardOps, output: str) -> str:
+    """``output`` (``node.port``) under its port's current name, e.g. a SQL node's former ``data`` as ``result``."""
+    name, _, port = output.rpartition(".")
+    try:
+        spec = ops.editor.component_specs[component_of(ops, name)]
+    except Exception:
+        return output
+    return f"{name}.{spec.resolve_name(port)}"
+
+
 def reading(ops: DashboardOps, output: str) -> list[str]:
     """The nodes whose inputs read the output port ``output`` (``node.port``)."""
+    output = _resolved(ops, output)
     return list(dict.fromkeys(edge["to"].split(".")[0] for edge in _edges(ops) if edge["from"] == output))
+
+
+def source_of(ops: DashboardOps, ref: str) -> Any:
+    """
+    The output ``ref`` (``node.port``) as a SQL node's ``source`` input
+    receives it: a SQL or metric node's result as its source plus the
+    result as a table, a source as it is.
+    """
+    from lumen.flowdash.nodes import pipeline_source
+    from lumen.pipeline import Pipeline
+
+    value = output(ops, *ref.rsplit(".", 1))
+    if not isinstance(value, Pipeline):
+        return value
+    try:
+        return pipeline_source(value)
+    except ValueError as exc:
+        raise OperationError(str(exc)) from exc
 
 
 def input_port(ops: DashboardOps, name: str) -> str | None:
@@ -201,7 +230,7 @@ def input_port(ops: DashboardOps, name: str) -> str | None:
 
 # The output port that carries a Lumen pipeline, by component.
 PIPELINE_PORTS = {
-    "Lumen/table": "pipeline", "Lumen/filter": "filtered", "Lumen/sql": "pipeline", "Lumen/metric": "pipeline",
+    "Lumen/table": "pipeline", "Lumen/filter": "filtered", "Lumen/sql": "result", "Lumen/metric": "result",
     "Lumen/aggregate": "result", "Lumen/sort": "result", "Lumen/select": "result", "Lumen/derive": "result",
     ANALYSIS_ID: "result",
 }

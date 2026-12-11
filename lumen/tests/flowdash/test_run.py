@@ -73,7 +73,7 @@ def declared(files):
 
 
 def rows(report, node="by_region"):
-    return [[r["region"], r["total"]] for r in report.nodes[node]["outputs"]["data"]["head"]]
+    return [[r["region"], r["total"]] for r in report.nodes[node]["outputs"]["result"]["head"]]
 
 
 def test_a_declared_parameter_records_the_contract(declared):
@@ -121,7 +121,7 @@ def test_a_single_file_takes_the_name_of_the_one_table_read(files):
     text = yaml.safe_dump(dashboard("SELECT SUM(amount) AS total FROM orders"))
     report = run_dashboard(text, sources={"data": files["more"]})
     assert report.exit_code == OK
-    assert report.nodes["by_region"]["outputs"]["data"]["head"] == [{"total": 110}]
+    assert report.nodes["by_region"]["outputs"]["result"]["head"] == [{"total": 110}]
 
 
 def test_usage_errors(files):
