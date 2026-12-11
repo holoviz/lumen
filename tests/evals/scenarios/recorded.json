@@ -1,5 +1,5 @@
 {
- "commit": "da325ab9a6a503e70a113fa06195a4a6f8618997",
+ "commit": "df0e30456ccaab605cf3106a7bba4374a4ec49e7",
  "model": "openai/gpt-6-luna",
- "panel_flowdash": "0.1.0rc16"
+ "panel_flowdash": "0.1.0rc37.post1.dev17+g2d89ac835"
 }
