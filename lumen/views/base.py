@@ -66,8 +66,9 @@ from ..transforms.base import Transform
 from ..transforms.sql import SQLLimit, SQLTransform
 from ..util import (
     VARIABLE_RE, as_pandas, catch_and_notify, geometry_to_geojson,
-    geometry_to_wkt, is_geodataframe, is_ref, log, resolve_module_reference,
-    try_import_xarray, widen_nullable,
+    geometry_to_wkt, is_class_spec, is_geodataframe, is_ref, log,
+    refuse_file_path, resolve_class_spec, resolve_module_reference,
+    resolve_spec_class, try_import_xarray, widen_nullable,
 )
 from ..validation import ValidationError
 
@@ -77,12 +78,6 @@ if TYPE_CHECKING:
 DOWNLOAD_FORMATS = ['csv', 'xlsx', 'json', 'parquet']
 
 _JSON_TYPES = (str, int, float, list, dict, type(None))
-
-# Parameters whose deserializers treat a string as a file path and read it,
-# with pandas.read_pickle or numpy.load among the readers.
-_PATH_DESERIALIZERS = tuple({
-    param.Array, param.DataFrame, getattr(param, 'DataFrameLike', param.DataFrame)
-})
 
 # Safety cap on a pivoted hvPlot grid. 10M cells is ~80MB for float64;
 # anything larger is rejected rather than risking OOM.
@@ -304,11 +299,7 @@ class View(MultiTypeComponent, Viewer):
         normalized = {}
         for p, v in params.items():
             pobj = self._panel_type.param[p]
-            if isinstance(v, str) and isinstance(pobj, _PATH_DESERIALIZERS):
-                raise ValueError(
-                    f"{type(self).__name__} cannot read {p!r} from a file path; "
-                    "its data comes from the pipeline."
-                )
+            refuse_file_path(type(self).__name__, p, pobj, v)
             normalized[p] = pobj.deserialize(v) if isinstance(v, _JSON_TYPES) else v
         return normalized
 
@@ -494,12 +485,12 @@ class View(MultiTypeComponent, Viewer):
 
     @classmethod
     def _materialize_holoviews(cls, spec, objects=None, unresolved=None, depth=0, obj_type=None):
+        if is_class_spec(spec):
+            return resolve_class_spec(spec)
         spec = dict(spec)
         spec_type = spec.pop('type')
-        obj_type = resolve_module_reference(spec_type)
-        if not spec.get("instance", True):
-            return obj_type
-        elif issubclass(obj_type, Dataset):
+        obj_type = resolve_spec_class(spec_type, obj_type)
+        if issubclass(obj_type, Dataset):
             data_spec = spec.pop('data')
             data = objects['pipeline'].data if data_spec == '$data' else data_spec
             operation = spec.pop('operation', None)
@@ -522,14 +513,14 @@ class View(MultiTypeComponent, Viewer):
             data = spec.pop('data')
             obj = obj_type(*data, **spec) if isinstance(data, (list, tuple)) else obj_type(data, **spec)
         else:
-            obj = cls._materialize_object(dict(spec, type=spec_type), objects, unresolved, depth, obj_type=obj_type)
+            obj = super()._materialize_object(dict(spec, type=spec_type), objects, unresolved, depth, obj_type=obj_type)
         if obj_type and issubclass(obj_type, Viewable):
             obj = HoloViewsPane(obj)
         return obj
 
     @classmethod
     def _materialize_object(cls, spec, objects=None, unresolved=None, depth=0, obj_type=None):
-        if spec and spec.get("type", "").startswith(("holoviews", "geoviews")) and obj_type is None:
+        if spec and spec.get("type", "").startswith(("holoviews", "geoviews")):
             return cls._materialize_holoviews(spec, objects, unresolved, depth=depth, obj_type=obj_type)
         return super()._materialize_object(spec, objects, unresolved, depth, obj_type)
 
@@ -637,7 +628,7 @@ class View(MultiTypeComponent, Viewer):
                 if isinstance(value, dict) and 'type' in value:
                     func_spec = dict(value)
                     module_ref = func_spec.pop('type')
-                    func = resolve_module_reference(module_ref)
+                    func = resolve_module_reference(module_ref, param.ParameterizedFunction)
                     value = func.instance(**func_spec)
             if view_type._is_list_param_function(p):
                 new_value = value.copy()
@@ -645,7 +636,7 @@ class View(MultiTypeComponent, Viewer):
                     if isinstance(v, dict) and 'type' in v:
                         func_spec = dict(v)
                         module_ref = func_spec.pop('type')
-                        func = resolve_module_reference(module_ref)
+                        func = resolve_module_reference(module_ref, param.ParameterizedFunction)
                         new_value[i] = func.instance(**func_spec)
                 value = new_value
             if view_type._is_list_component_key(p):
