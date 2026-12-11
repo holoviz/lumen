@@ -38,8 +38,7 @@ from ..llm import Message, SubmitTool
 from ..models import RetrySpec
 from ..schemas import Metaset, resolve_table_slug
 from ..sharing import shares_values, sharing
-from ..sql_review import TableFacts, geographic_crs, review_sql
-from ..table_stats import get_stats_store
+from ..sql_review import referenced_tables, review_sql, table_facts
 from ..tool_trace import ModelCall, ToolCall
 from ..tools import FunctionTool
 from ..tools.gridded import gridded_sql_tools
@@ -886,10 +885,8 @@ class SQLAgent(BaseLumenAgent):
                 # Once, as in submit_sql: the revision is accepted as it comes back
                 reviewed = True
                 read = None if source.dialect == "any" else source.dialect
-                read_tables = {
-                    table.name for table in sqlglot.parse_one(sql_query, read=read).find_all(sqlglot.exp.Table)
-                } & set(source.get_tables())
-                if findings := review_sql(sql_query, self._table_facts(source, sorted(read_tables)), read):
+                read_tables = referenced_tables(sql_query, source)
+                if findings := review_sql(sql_query, table_facts(source, read_tables), read):
                     attempts += 1
                     step.stream("\n\n⚠️ " + " ".join(findings))
                     sql_query = await self.revise(
@@ -1288,33 +1285,6 @@ class SQLAgent(BaseLumenAgent):
                 raise ValueError(f"Unknown source/table pair: {source.name!r}/{table!r}")
         return source, tables
 
-    @staticmethod
-    def _table_facts(source: BaseSQLSource, tables: list[str]) -> dict[str, TableFacts]:
-        """The geometry CRSs and CF units the SQL review checks a query against."""
-        facts = {}
-        for table in tables:
-            stats = get_stats_store().get(source, table)
-            if stats is not None:
-                # Cached, so the review costs no query: GEOMETRY('EPSG:4326') and the like
-                geometry = {
-                    column.name: geographic_crs(column.type) for column in stats.columns
-                    if (column.type or "").upper().startswith("GEOMETRY")
-                }
-            else:
-                try:
-                    # One row is enough for the CRS; the full schema would scan the table
-                    schema = source.get_schema(table, limit=1)
-                except Exception:
-                    # The review is advice; a table it cannot describe is skipped
-                    continue
-                geometry = {
-                    column: bool(props.get("geographic")) for column, props in schema.items()
-                    if isinstance(props, dict) and props.get("format") == "geometry"
-                }
-            units = source.column_units(table) if isinstance(source, XArraySQLSource) else {}
-            facts[table] = TableFacts(geometry=geometry, units=units)
-        return facts
-
     def _submit_sql_tool(
         self, sources: dict[tuple[str, str], BaseSQLSource], checked: dict[str, t.Any]
     ) -> SubmitTool:
@@ -1337,7 +1307,7 @@ class SQLAgent(BaseLumenAgent):
                     "The query reads no table. Select from the tables listed in `tables` "
                     "instead of returning literal values."
                 )
-            findings = review_sql(output.query, self._table_facts(source, tables), read)
+            findings = review_sql(output.query, table_facts(source, tables), read)
             if findings and checked.get("review") != output.query:
                 # Asked once, like the empty result: the model may know better,
                 # e.g. a buffer in degrees on purpose, and resubmits unchanged
@@ -1366,17 +1336,19 @@ class SQLAgent(BaseLumenAgent):
                     checked["timed_out"] = True
                 raise ValueError(feedback) from None
             if not len(preview) and checked.get("empty") != sql_query:
-                # Asked once, since an empty answer is often correct and a model
-                # pushed to find rows tends to loosen the filters the user asked for.
                 checked["empty"] = sql_query
-                check_values = (
-                    "the literal values (distinct_values)" if shares_values() else "the filters against the schema"
-                )
-                raise ValueError(
-                    "The query returned no rows. If its filters match the question, submit "
-                    "it again unchanged; an empty result is a valid answer. Otherwise check "
-                    f"{check_values} and fix the filters."
-                )
+                if checked.get("review") != output.query:
+                    # Asked once, since an empty answer is often correct and a model
+                    # pushed to find rows tends to loosen the filters the user asked for.
+                    # Not after a review the model answered by resubmitting unchanged.
+                    check_values = (
+                        "the literal values (distinct_values)" if shares_values() else "the filters against the schema"
+                    )
+                    raise ValueError(
+                        "The query returned no rows. If its filters match the question, submit "
+                        "it again unchanged; an empty result is a valid answer. Otherwise check "
+                        f"{check_values} and fix the filters."
+                    )
             checked.update(output=output, source=source, tables=tables, sql=sql_query, preview=preview)
 
         return SubmitTool("submit_sql", SUBMIT_SQL_DESCRIPTION, check)

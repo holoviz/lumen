@@ -8,15 +8,31 @@ the dataset is exposed as a separate SQL table with coordinate columns.
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, ClassVar
+from typing import Any, ClassVar, Literal
 
+import numpy as np
 import param
 
 from ..transforms.sql import SQLFilter
 from ..util import try_import_xarray
 from .base import BaseSQLSource, cached
 from .duckdb import DuckDBSource
+
+
+@dataclass(frozen=True)
+class CoordinateAxis:
+    """Bounds and optional regular spacing of a 1D coordinate axis.
+
+    Numeric axes store finite floats; datetime axes store integer
+    microseconds since the Unix epoch.
+    """
+
+    low: float | int
+    high: float | int
+    step: float | int | None = None
+    kind: Literal["number", "datetime"] = "number"
 
 #: File extensions xarray reads (NetCDF, HDF5, Zarr and GRIB)
 XARRAY_EXTENSIONS = (
@@ -460,13 +476,45 @@ class XArraySQLSource(BaseSQLSource):
 
     def column_units(self, table: str) -> dict[str, str]:
         """The CF units of a table's columns that declare them, by column name."""
-        if table not in self._dataset.data_vars:
+        if self._dataset is None or table not in self._dataset.data_vars:
             # A table derived by a query, e.g. a follow-up's result, has no variable of its own
             return {}
         var = self._dataset[table]
         units = {dim: self._dataset.coords[dim].attrs.get("units") for dim in var.dims if dim in self._dataset.coords}
         units[table] = var.attrs.get("units")
         return {column: unit for column, unit in units.items() if unit}
+
+    def column_coordinates(self, table: str) -> dict[str, CoordinateAxis]:
+        """The range of a table's 1D dimension coordinates, and their step when evenly spaced."""
+        if self._dataset is None or table not in self._dataset.data_vars:
+            return {}
+        coordinates = {}
+        for dim in self._dataset[table].dims:
+            if dim not in self._dataset.coords:
+                # A dimension with no coordinate; reading it would make up a 0..n index
+                continue
+            coord = self._dataset.coords[dim]
+            if coord.ndim != 1 or coord.size == 0 or coord.chunks is not None:
+                continue
+            if _calendar(coord) not in (None, "standard", "gregorian", "proleptic_gregorian"):
+                continue
+            values = np.asarray(coord.values)
+            if np.issubdtype(values.dtype, np.datetime64) and not np.isnat(values).any():
+                # Microseconds since the epoch, so a time step compares exactly
+                kind, values, rtol = "datetime", values.astype("datetime64[us]").astype("int64"), 0
+            elif values.dtype.kind in "fiu" and np.isfinite(values).all():
+                # float32 coordinates, e.g. 0.1 degree cells, are only nearly even
+                kind, values, rtol = "number", values.astype("float64"), 1e-4 if values.dtype == np.float32 else 1e-6
+            else:
+                continue
+            step = None
+            diffs = np.diff(values)
+            if values.size >= 3 and diffs[0] != 0:
+                mean = (values[-1] - values[0]) / (values.size - 1)
+                if np.allclose(diffs, mean, rtol=rtol, atol=0):
+                    step = int(abs(mean)) if kind == "datetime" else float(abs(mean))
+            coordinates[dim] = CoordinateAxis(low=values.min().item(), high=values.max().item(), step=step, kind=kind)
+        return coordinates
 
     def _format_aux_coords(self, var: Any) -> str:
         """Format auxiliary coordinate labels for a data variable."""
