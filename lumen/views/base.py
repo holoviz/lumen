@@ -66,9 +66,9 @@ from ..transforms.base import Transform
 from ..transforms.sql import SQLLimit, SQLTransform
 from ..util import (
     VARIABLE_RE, as_pandas, catch_and_notify, geometry_to_geojson,
-    geometry_to_wkt, is_geodataframe, is_ref, log, refuse_file_path,
-    resolve_class_reference, resolve_module_reference, try_import_xarray,
-    widen_nullable,
+    geometry_to_wkt, is_class_spec, is_geodataframe, is_ref, log,
+    refuse_file_path, resolve_class_spec, resolve_module_reference,
+    resolve_spec_class, try_import_xarray, widen_nullable,
 )
 from ..validation import ValidationError
 
@@ -485,11 +485,11 @@ class View(MultiTypeComponent, Viewer):
 
     @classmethod
     def _materialize_holoviews(cls, spec, objects=None, unresolved=None, depth=0, obj_type=None):
+        if is_class_spec(spec):
+            return resolve_class_spec(spec)
         spec = dict(spec)
         spec_type = spec.pop('type')
-        if not spec.get("instance", True):
-            return resolve_class_reference(spec_type)
-        obj_type = resolve_module_reference(spec_type, param.Parameterized)
+        obj_type = resolve_spec_class(spec_type, obj_type)
         if issubclass(obj_type, Dataset):
             data_spec = spec.pop('data')
             data = objects['pipeline'].data if data_spec == '$data' else data_spec
@@ -513,14 +513,14 @@ class View(MultiTypeComponent, Viewer):
             data = spec.pop('data')
             obj = obj_type(*data, **spec) if isinstance(data, (list, tuple)) else obj_type(data, **spec)
         else:
-            obj = cls._materialize_object(dict(spec, type=spec_type), objects, unresolved, depth, obj_type=obj_type)
+            obj = super()._materialize_object(dict(spec, type=spec_type), objects, unresolved, depth, obj_type=obj_type)
         if obj_type and issubclass(obj_type, Viewable):
             obj = HoloViewsPane(obj)
         return obj
 
     @classmethod
     def _materialize_object(cls, spec, objects=None, unresolved=None, depth=0, obj_type=None):
-        if spec and spec.get("type", "").startswith(("holoviews", "geoviews")) and obj_type is None:
+        if spec and spec.get("type", "").startswith(("holoviews", "geoviews")):
             return cls._materialize_holoviews(spec, objects, unresolved, depth=depth, obj_type=obj_type)
         return super()._materialize_object(spec, objects, unresolved, depth, obj_type)
 

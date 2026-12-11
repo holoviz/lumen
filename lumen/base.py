@@ -24,8 +24,10 @@ from param.parameterized import bothmethod
 
 from .state import state
 from .util import (
-    VARIABLE_RE, check_class_value, cleanup_expr, is_ref, refuse_file_path,
-    resolve_class_reference, resolve_module_reference, resolve_rx_operation,
+    VARIABLE_RE, check_class_value, check_rx_method, cleanup_expr,
+    is_class_spec, is_ref, parameter_class_bound, refuse_file_path,
+    resolve_class_spec, resolve_module_reference, resolve_rx_operation,
+    resolve_spec_class,
 )
 from .validation import (
     ValidationError, match_suggestion_message, reverse_match_suggestion,
@@ -219,7 +221,7 @@ class Component(Parameterized):
                 fn = resolve_rx_operation(op['fn'])
                 expr = expr._apply_operator(fn, *op['args'], reverse=op['reverse'], **op['kwargs'])
             else:
-                expr = getattr(expr, op['fn'])(*op['args'], **op['kwargs'])
+                expr = getattr(expr, check_rx_method(op['fn']))(*op['args'], **op['kwargs'])
         return expr
 
     @bothmethod
@@ -330,31 +332,36 @@ class Component(Parameterized):
         if unresolved is None:
             unresolved = []
 
+        if is_class_spec(spec):
+            return resolve_class_spec(spec)
+
         spec = dict(spec)
         spec_type = spec.pop('type')
-        if spec.get('instance', True) is False and obj_type is None:
-            ptype = resolve_class_reference(spec_type)
-        else:
-            # A nested object is instantiated with the spec's parameters, so it
-            # must be Parameterized, never an arbitrary callable.
-            ptype = resolve_module_reference(spec_type, obj_type or Parameterized)
+        # The object is instantiated with the spec's parameters, so it must be
+        # a Parameterized class of the kind its position takes.
+        ptype = resolve_spec_class(spec_type, obj_type)
         params, refs = {}, {}
         for p, v in spec.items():
             if isinstance(v, dict) and 'type' in v:
                 vtype = v['type']
-                is_class = v.get('instance', True) is False
-                v = cls._materialize_object(v, objects=objects, unresolved=unresolved, depth=depth+1)
+                v = cls._materialize_object(
+                    v, objects=objects, unresolved=unresolved, depth=depth+1,
+                    obj_type=parameter_class_bound(ptype, p)
+                )
                 if vtype in ('param', 'rx') and v is None:
                     refs[p] = spec[p]
                     continue
-                if is_class:
+                if is_class_spec(spec[p]):
                     check_class_value(ptype, p, v)
             elif isinstance(v, list) and all(isinstance(o, dict) and 'type' in o for o in v):
+                bound = parameter_class_bound(ptype, p)
                 resolved = []
                 for sv in v:
-                    robj = cls._materialize_object(sv, objects=objects, unresolved=unresolved, depth=depth+1)
-                    if sv.get('instance', True) is False:
-                        check_class_value(None, p, robj)
+                    robj = cls._materialize_object(
+                        sv, objects=objects, unresolved=unresolved, depth=depth+1, obj_type=bound
+                    )
+                    if is_class_spec(sv):
+                        check_class_value(ptype, p, robj)
                     resolved.append(robj)
                 v = resolved
             elif is_ref(v):
@@ -363,7 +370,7 @@ class Component(Parameterized):
                 else:
                     v = state.resolve_reference(v)
             else:
-                if isinstance(ptype, type) and issubclass(ptype, Parameterized) and p in ptype.param:
+                if p in ptype.param:
                     # deserialize_value parses the value as JSON text first
                     try:
                         decoded = json.loads(v) if isinstance(v, str) else v
@@ -375,14 +382,11 @@ class Component(Parameterized):
                 except Exception:
                     pass
             params[p] = v
-        if spec == {"instance": False}:
-            obj = ptype
+        if issubclass(ptype, ParameterizedFunction):
+            obj = ptype.instance(**params)
         else:
-            if issubclass(ptype, ParameterizedFunction):
-                obj = ptype.instance(**params)
-            else:
-                obj = ptype(**params)
-            objects[obj.name] = obj
+            obj = ptype(**params)
+        objects[obj.name] = obj
         if refs:
             unresolved.append((obj, refs))
         if depth == 0:

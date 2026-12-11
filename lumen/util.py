@@ -24,11 +24,13 @@ import param
 import pyarrow as pa
 import yaml
 
+from holoviews.core.dimension import Dimensioned
 from hvplot.utilities import hvplot_extension  # type: ignore
 from jinja2 import DebugUndefined, Environment, Undefined
 from packaging.version import Version
 from pandas.core.dtypes.dtypes import CategoricalDtype
 from panel.io.state import state
+from panel.viewable import Child, Children, Viewable
 
 log = getLogger(__name__)
 
@@ -573,6 +575,26 @@ _RX_BUILTINS = {
     'min', 'next', 'pow', 'round', 'set', 'sorted', 'str', 'sum', 'tuple',
 }
 
+# Builtin types a specification may pass as a class value
+_SPEC_BUILTIN_TYPES = (bool, bytes, complex, dict, float, frozenset, int, list, set, str, tuple)
+
+# Methods a serialized rx expression may call on its value by name: those of
+# the builtin value types and pandas methods that only compute or select.
+# Writers such as DataFrame.to_csv or ndarray.dump, and methods that look up
+# another method by name (agg, apply, pipe, query, eval), are not among them.
+_RX_METHODS = {
+    name for t in _SPEC_BUILTIN_TYPES for name in dir(t) if not name.startswith('_')
+} | {
+    'abs', 'all', 'any', 'astype', 'between', 'clip', 'count', 'cummax',
+    'cummin', 'cumprod', 'cumsum', 'describe', 'diff', 'drop',
+    'drop_duplicates', 'dropna', 'duplicated', 'fillna', 'head', 'idxmax',
+    'idxmin', 'isin', 'isna', 'isnull', 'max', 'mean', 'median', 'min',
+    'nlargest', 'nsmallest', 'notna', 'notnull', 'nunique', 'pct_change',
+    'prod', 'quantile', 'rank', 'reset_index', 'round', 'sample', 'set_index',
+    'shift', 'sort_index', 'sort_values', 'std', 'sum', 'tail', 'tolist',
+    'unique', 'value_counts', 'var',
+}
+
 
 def resolve_rx_operation(reference: str):
     """Resolve the function of a serialized rx operation, if it is allowed."""
@@ -585,27 +607,113 @@ def resolve_rx_operation(reference: str):
     return resolve_module_reference(reference)
 
 
-def resolve_class_reference(reference: str) -> type:
-    """Resolve a class a specification refers to without instantiating it."""
+def check_rx_method(name: str) -> str:
+    """Raise unless a serialized rx operation may call the method ``name``."""
+    if name not in _RX_METHODS:
+        raise ValueError(
+            f"rx method {name!r} is not allowed in a specification; only "
+            "methods of builtin types and pandas methods that compute or "
+            "select are."
+        )
+    return name
+
+
+# Packages whose classes a specification may instantiate or pass as a value
+# where the receiving parameter does not declare which classes it takes.
+_SPEC_PACKAGES = ('bokeh', 'geoviews', 'holoviews', 'panel', 'param')
+
+# Functions a specification may refer to like a class: the hvPlot options
+# helper Lumen substitutes when it serializes an hvPlot plot.
+_SPEC_FUNCTIONS = ('lumen.util._set_backend_opts',)
+
+
+def _from_spec_package(cls: type) -> bool:
+    return cls.__module__.split('.')[0] in _SPEC_PACKAGES
+
+
+def is_class_spec(spec) -> bool:
+    """Whether a nested specification refers to a class rather than an instance."""
+    return isinstance(spec, dict) and spec.get('instance', True) is False
+
+
+def resolve_class_spec(spec: dict):
+    """Resolve a class reference ``{'type': ..., 'instance': False}`` without instantiating it."""
+    reference = spec['type']
+    extra = sorted(set(spec) - {'type', 'instance'})
+    if extra:
+        raise ValueError(
+            f"Class reference {reference!r} cannot be given parameters "
+            f"({', '.join(map(str, extra))})."
+        )
     cls = resolve_module_reference(reference)
-    if not isinstance(cls, type):
+    if not isinstance(cls, type) and reference not in _SPEC_FUNCTIONS:
         raise ValueError(f"Reference {reference!r} did not resolve to a class.")
     return cls
 
 
-# Packages whose classes a specification may pass as a parameter value
-_SPEC_CLASS_PACKAGES = {'bokeh', 'builtins', 'geoviews', 'holoviews', 'lumen', 'panel', 'param'}
+def _class_names(bound) -> str:
+    bounds = bound if isinstance(bound, tuple) else (bound,)
+    return ' or '.join(repr(b.__name__) for b in bounds)
 
 
-def check_class_value(owner, pname: str, cls: type) -> None:
+def parameter_class_bound(owner, pname: str):
+    """
+    The classes a nested specification passed to ``owner.pname`` may
+    instantiate, as the parameter declares them, or None if it does not.
+    """
+    if not (isinstance(owner, type) and issubclass(owner, param.Parameterized) and pname in owner.param):
+        return None
+    parameter = owner.param[pname]
+    if isinstance(parameter, (Child, Children)):
+        bound = parameter.class_ if isinstance(parameter, Child) else parameter.item_type
+        # Panel renders a HoloViews object it is given with its HoloViews pane
+        return (*(bound if isinstance(bound, tuple) else (bound or Viewable,)), Dimensioned)
+    if isinstance(parameter, param.ClassSelector) and parameter.is_instance:
+        bound = parameter.class_
+    elif isinstance(parameter, param.List):
+        bound = parameter.item_type
+    else:
+        return None
+    return None if bound in (None, object, param.Parameterized) else bound
+
+
+def resolve_spec_class(reference: str, bound=None) -> type:
+    """
+    Resolve the class a nested specification instantiates.
+
+    It must be Parameterized and a subclass of ``bound``, the classes the
+    receiving parameter declares; where it declares none, the class must
+    come from a HoloViz package.
+    """
+    cls = resolve_module_reference(reference)
+    if not (isinstance(cls, type) and issubclass(cls, param.Parameterized)):
+        raise ValueError(f"Reference {reference!r} did not resolve to a 'Parameterized' subclass.")
+    if bound is None:
+        if not _from_spec_package(cls):
+            raise ValueError(
+                f"Reference {reference!r} is not a class from {', '.join(_SPEC_PACKAGES)} "
+                "and the parameter it is given to does not declare the classes it takes."
+            )
+    elif not issubclass(cls, bound):
+        raise ValueError(f"Reference {reference!r} did not resolve to a {_class_names(bound)} subclass.")
+    return cls
+
+
+def check_class_value(owner, pname: str, cls) -> None:
     """
     Raise unless a specification may pass ``cls`` to parameter ``pname``.
 
     The receiving parameter may call the class, so only Parameterized classes,
-    builtin types and classes from the HoloViz packages are allowed, unless the
-    parameter is a ClassSelector for classes, which validates the class itself.
+    basic builtin types and classes from the HoloViz packages are allowed,
+    unless the parameter is a ClassSelector for classes, which validates the
+    class itself.
     """
-    if issubclass(cls, param.Parameterized) or cls.__module__.split('.')[0] in _SPEC_CLASS_PACKAGES:
+    owner_name = getattr(owner, '__name__', owner)
+    if callable(cls) and f'{cls.__module__}.{cls.__name__}' in _SPEC_FUNCTIONS:
+        return
+    if not isinstance(cls, type):
+        raise ValueError(f"{owner_name}.{pname} was given {cls!r} where a class reference was expected.")
+    if issubclass(cls, param.Parameterized) or cls in _SPEC_BUILTIN_TYPES or _from_spec_package(cls):
         return
     parameter = None
     if isinstance(owner, type) and issubclass(owner, param.Parameterized) and pname in owner.param:
@@ -613,7 +721,7 @@ def check_class_value(owner, pname: str, cls: type) -> None:
     if isinstance(parameter, param.ClassSelector) and not parameter.is_instance:
         return
     raise ValueError(
-        f"{getattr(owner, '__name__', owner)}.{pname} cannot be given the class "
+        f"{owner_name}.{pname} cannot be given the class "
         f"{cls.__module__}.{cls.__name__} by a specification; only Parameterized "
         "classes, builtin types and classes from HoloViz packages are allowed."
     )

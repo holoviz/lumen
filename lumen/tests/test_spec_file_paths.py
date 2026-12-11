@@ -16,7 +16,6 @@ import pytest
 
 from panel.widgets import Widget
 
-from lumen.util import refuse_file_path
 from lumen.variables.base import Variable
 from lumen.views.base import View
 
@@ -101,6 +100,8 @@ def test_panel_view_deserializes_inline_json_records():
 
 @pytest.mark.parametrize('ptype', [param.DataFrame, param.Array, getattr(param, 'DataFrameLike', param.DataFrame)])
 def test_refuse_file_path_only_refuses_strings_for_file_loading_parameters(ptype):
+    from lumen.util import refuse_file_path
+
     with pytest.raises(ValueError, match="Owner cannot read 'p' from a file path"):
         refuse_file_path('Owner', 'p', ptype(), '/tmp/data.pkl')
     refuse_file_path('Owner', 'p', ptype(), [{'A': 1}])
