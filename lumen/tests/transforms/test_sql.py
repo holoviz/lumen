@@ -365,7 +365,7 @@ def test_sql_filter_numpy_datetime():
     result = SQLFilter.apply_to(
         "SELECT * FROM TABLE", conditions=[("A", np.datetime64("2017-04-14T00:00:00"))]
     )
-    expected = 'SELECT * FROM (SELECT * FROM TABLE) AS subquery WHERE "A" = \'2017-04-14 00:00:00\''
+    expected = 'SELECT * FROM (SELECT * FROM TABLE) AS subquery WHERE "A" IN (\'2017-04-14\', \'2017-04-14 00:00:00\')'
     assert result == expected
 
 
@@ -379,10 +379,10 @@ NS_STAMP = np.datetime64("2017-04-15T00:00:00.000000000")
 
 
 @pytest.mark.parametrize("value, where", [
-    (NS_STAMP, '"A" = \'2017-04-15 00:00:00\''),
-    ((NS_STAMP, None), '"A" >= \'2017-04-15 00:00:00\''),
-    ((np.datetime64("2017-04-14T00:00:00.000000000"), NS_STAMP), '"A" BETWEEN \'2017-04-14 00:00:00\' AND \'2017-04-15 00:00:00\''),
-    ([NS_STAMP], '"A" IN (\'2017-04-15 00:00:00\')'),
+    (NS_STAMP, '"A" IN (\'2017-04-15\', \'2017-04-15 00:00:00\')'),
+    ((NS_STAMP, None), '"A" >= \'2017-04-15\''),
+    ((np.datetime64("2017-04-14T00:00:00.000000000"), NS_STAMP), '"A" BETWEEN \'2017-04-14\' AND \'2017-04-15 00:00:00\''),
+    ([NS_STAMP], '"A" IN (\'2017-04-15\', \'2017-04-15 00:00:00\')'),
     ((np.int64(1), np.int64(3)), '"A" BETWEEN \'1\' AND \'3\''),
 ])
 def test_sql_filter_nanosecond_datetimes_and_numpy_values_in_ranges_and_lists(value, where):
@@ -495,8 +495,33 @@ def test_sql_filter_datetime():
     result = SQLFilter.apply_to(
         "SELECT * FROM TABLE", conditions=[("A", dt.datetime(2017, 4, 14))]
     )
-    expected = 'SELECT * FROM (SELECT * FROM TABLE) AS subquery WHERE "A" = \'2017-04-14 00:00:00\''
+    expected = 'SELECT * FROM (SELECT * FROM TABLE) AS subquery WHERE "A" IN (\'2017-04-14\', \'2017-04-14 00:00:00\')'
     assert result == expected
+
+
+def test_sql_filter_datetime_non_midnight():
+    result = SQLFilter.apply_to(
+        "SELECT * FROM TABLE", conditions=[("A", dt.datetime(2017, 4, 14, 10, 30))]
+    )
+    expected = 'SELECT * FROM (SELECT * FROM TABLE) AS subquery WHERE "A" = \'2017-04-14 10:30:00\''
+    assert result == expected
+
+
+def test_sql_filter_datetime_tz_aware_and_nanosecond_not_stripped():
+    aware = dt.datetime(2017, 4, 14, tzinfo=dt.timezone.utc)
+    assert SQLFilter.apply_to("SELECT * FROM TABLE", conditions=[("A", aware)]) == (
+        'SELECT * FROM (SELECT * FROM TABLE) AS subquery WHERE "A" = \'2017-04-14 00:00:00+00:00\''
+    )
+    assert SQLFilter.apply_to("SELECT * FROM TABLE", conditions=[("A", (aware, None))]) == (
+        'SELECT * FROM (SELECT * FROM TABLE) AS subquery WHERE "A" >= \'2017-04-14 00:00:00+00:00\''
+    )
+    ns = pd.Timestamp("2017-04-14 00:00:00.000000001")
+    assert SQLFilter.apply_to("SELECT * FROM TABLE", conditions=[("A", ns)]) == (
+        'SELECT * FROM (SELECT * FROM TABLE) AS subquery WHERE "A" = \'2017-04-14 00:00:00.000000001\''
+    )
+    assert SQLFilter.apply_to("SELECT * FROM TABLE", conditions=[("A", (ns, None))]) == (
+        'SELECT * FROM (SELECT * FROM TABLE) AS subquery WHERE "A" >= \'2017-04-14 00:00:00.000000001\''
+    )
 
 
 def test_sql_filter_date():
@@ -521,7 +546,7 @@ def test_sql_filter_datetime_range():
         "SELECT * FROM TABLE",
         conditions=[("A", (dt.datetime(2017, 2, 22), dt.datetime(2017, 4, 14)))],
     )
-    expected = 'SELECT * FROM (SELECT * FROM TABLE) AS subquery WHERE "A" BETWEEN \'2017-02-22 00:00:00\' AND \'2017-04-14 00:00:00\''
+    expected = 'SELECT * FROM (SELECT * FROM TABLE) AS subquery WHERE "A" BETWEEN \'2017-02-22\' AND \'2017-04-14 00:00:00\''
     assert result == expected
 
 
@@ -623,7 +648,7 @@ def test_sql_filter_slice_datetime():
         "SELECT * FROM TABLE",
         conditions=[("A", slice(dt.datetime(2017, 2, 22), dt.datetime(2017, 4, 14)))],
     )
-    expected = 'SELECT * FROM (SELECT * FROM TABLE) AS subquery WHERE "A" BETWEEN \'2017-02-22 00:00:00\' AND \'2017-04-14 00:00:00\''
+    expected = 'SELECT * FROM (SELECT * FROM TABLE) AS subquery WHERE "A" BETWEEN \'2017-02-22\' AND \'2017-04-14 00:00:00\''
     assert result == expected
 
 
@@ -1703,6 +1728,133 @@ def test_sql_filter_date_keeps_whole_days_of_duckdb_columns(dtype, value, rows):
     conn.executemany(f"INSERT INTO t VALUES (?, {value_sql})", list(enumerate(DAYS)))
     sql = SQLFilter.apply_to("SELECT * FROM t", conditions=[("d", value)], write="duckdb")
     assert [i for i, *_ in conn.execute(f"{sql} ORDER BY i").fetchall()] == rows
+
+
+MIDNIGHT_TIMES = [
+    "2001-05-16 12:00:00",
+    "2001-05-17",
+    "2001-05-17 00:00:00",
+    "2001-05-17 00:00:01",
+    "2001-05-17 23:59:59.500",
+    "2001-05-18",
+    "2001-05-18 00:00:00",
+    "2001-05-19 08:00:00",
+]
+
+MIDNIGHT_CONDITIONS = [
+    (dt.datetime(2001, 5, 17), [1, 2]),
+    ([dt.datetime(2001, 5, 17), dt.datetime(2001, 5, 19, 8)], [1, 2, 7]),
+    ([None, dt.datetime(2001, 5, 17)], [1, 2]),
+    ((dt.datetime(2001, 5, 17), dt.datetime(2001, 5, 18)), [1, 2, 3, 4, 5, 6]),
+    ((dt.datetime(2001, 5, 17), dt.datetime(2001, 5, 17)), [1, 2]),
+    ((dt.datetime(2001, 5, 17), None), [1, 2, 3, 4, 5, 6, 7]),
+    ((None, dt.datetime(2001, 5, 17)), [0, 1, 2]),
+    (slice(dt.datetime(2001, 5, 17), dt.datetime(2001, 5, 18)), [1, 2, 3, 4, 5, 6]),
+    ([(dt.datetime(2001, 5, 17), dt.datetime(2001, 5, 17)), (dt.datetime(2001, 5, 18), None)], [1, 2, 5, 6, 7]),
+    (Range(dt.datetime(2001, 5, 17), dt.datetime(2001, 5, 18), closed="both"), [1, 2, 3, 4, 5, 6]),
+    (Range(dt.datetime(2001, 5, 17), dt.datetime(2001, 5, 18), closed="left"), [1, 2, 3, 4]),
+    (Range(dt.datetime(2001, 5, 17), dt.datetime(2001, 5, 18), closed="right"), [3, 4, 5, 6]),
+    (Range(dt.datetime(2001, 5, 17), dt.datetime(2001, 5, 18), closed="neither"), [3, 4]),
+    (Range(None, dt.datetime(2001, 5, 17), closed="left"), [0]),
+    (Range(dt.datetime(2001, 5, 17), None, closed="right"), [3, 4, 5, 6, 7]),
+    ((dt.datetime(2001, 5, 17), dt.datetime(2001, 5, 17, 12)), [1, 2, 3]),
+    ((dt.datetime(2001, 5, 17, 0, 0, 1), dt.datetime(2001, 5, 18)), [3, 4, 5, 6]),
+    (np.datetime64("2001-05-17"), [1, 2]),
+    ((np.datetime64("2001-05-17"), np.datetime64("2001-05-18")), [1, 2, 3, 4, 5, 6]),
+    (pd.Timestamp("2001-05-17"), [1, 2]),
+]
+
+
+@pytest.mark.parametrize("closed, where", [
+    ("both", '"A" BETWEEN \'2017-02-01\' AND \'2017-03-01 00:00:00\''),
+    ("left", '"A" >= \'2017-02-01\' AND "A" < \'2017-03-01\''),
+    ("right", '"A" > \'2017-02-01 00:00:00\' AND "A" <= \'2017-03-01 00:00:00\''),
+    ("neither", '"A" > \'2017-02-01 00:00:00\' AND "A" < \'2017-03-01\''),
+])
+def test_sql_filter_midnight_datetime_range_sql(closed, where):
+    value = Range(dt.datetime(2017, 2, 1), dt.datetime(2017, 3, 1), closed=closed)
+    result = SQLFilter.apply_to("SELECT * FROM TABLE", conditions=[("A", value)])
+    assert result == f"SELECT * FROM (SELECT * FROM TABLE) AS subquery WHERE {where}"
+
+
+@pytest.mark.parametrize("value, rows", MIDNIGHT_CONDITIONS)
+def test_sql_filter_midnight_datetime_on_sqlite_text(value, rows):
+    import sqlite3
+    conn = sqlite3.connect(":memory:")
+    conn.execute("CREATE TABLE t (i INTEGER, d TEXT)")
+    conn.executemany("INSERT INTO t VALUES (?, ?)", list(enumerate(MIDNIGHT_TIMES)))
+    sql = SQLFilter.apply_to("SELECT * FROM t", conditions=[("d", value)], write="sqlite")
+    assert [i for i, _ in conn.execute(f"{sql} ORDER BY i")] == rows
+
+
+@pytest.mark.parametrize("value, rows", MIDNIGHT_CONDITIONS)
+def test_sql_filter_midnight_datetime_on_sqlite_timestamp(value, rows):
+    import sqlite3
+
+    # Pure timestamp strings (as pandas.to_sql writes) omit the bare-date rows 1 and 5.
+    ts_rows = [(i, v) for i, v in enumerate(MIDNIGHT_TIMES) if " " in v]
+    expected = [i for i in rows if i not in (1, 5)]
+    conn = sqlite3.connect(":memory:")
+    conn.execute("CREATE TABLE t (i INTEGER, d TIMESTAMP)")
+    conn.executemany("INSERT INTO t VALUES (?, ?)", ts_rows)
+    sql = SQLFilter.apply_to("SELECT * FROM t", conditions=[("d", value)], write="sqlite")
+    assert [i for i, _ in conn.execute(f"{sql} ORDER BY i")] == expected
+
+
+@pytest.mark.skipif(DuckDBSource is None, reason="DuckDBSource not available")
+@pytest.mark.parametrize("dtype", ["TIMESTAMP", "TIMESTAMPTZ", "VARCHAR"])
+@pytest.mark.parametrize("value, rows", MIDNIGHT_CONDITIONS)
+def test_sql_filter_midnight_datetime_on_duckdb_columns(dtype, value, rows):
+    import duckdb
+    conn = duckdb.connect()
+    conn.execute(f"CREATE TABLE t (i INTEGER, d {dtype})")
+    value_sql = "?" if dtype == "VARCHAR" else f"CAST(CAST(? AS TIMESTAMP) AS {dtype})"
+    conn.executemany(f"INSERT INTO t VALUES (?, {value_sql})", list(enumerate(MIDNIGHT_TIMES)))
+    sql = SQLFilter.apply_to("SELECT * FROM t", conditions=[("d", value)], write="duckdb")
+    assert [i for i, in conn.execute(f"SELECT i FROM ({sql}) ORDER BY i").fetchall()] == rows
+
+
+@pytest.mark.skipif(DuckDBSource is None, reason="DuckDBSource not available")
+@pytest.mark.parametrize("value, rows", [
+    (dt.datetime(2001, 5, 17), [1]),
+    ((dt.datetime(2001, 5, 17), dt.datetime(2001, 5, 18)), [1, 2]),
+    ((dt.datetime(2001, 5, 17), None), [1, 2, 3]),
+    ((None, dt.datetime(2001, 5, 17)), [0, 1]),
+    (Range(dt.datetime(2001, 5, 17), dt.datetime(2001, 5, 18), closed="left"), [1]),
+    (Range(dt.datetime(2001, 5, 17), dt.datetime(2001, 5, 18), closed="right"), [2]),
+    (Range(dt.datetime(2001, 5, 17), dt.datetime(2001, 5, 18), closed="neither"), []),
+])
+def test_sql_filter_midnight_datetime_on_duckdb_date_and_sqlite_bare_dates(value, rows):
+    import sqlite3
+
+    import duckdb
+    bare_dates = ["2001-05-16", "2001-05-17", "2001-05-18", "2001-05-19"]
+
+    sconn = sqlite3.connect(":memory:")
+    sconn.execute("CREATE TABLE t (i INTEGER, d TEXT)")
+    sconn.executemany("INSERT INTO t VALUES (?, ?)", list(enumerate(bare_dates)))
+    ssql = SQLFilter.apply_to("SELECT * FROM t", conditions=[("d", value)], write="sqlite")
+    assert [i for i, _ in sconn.execute(f"{ssql} ORDER BY i")] == rows
+
+    dconn = duckdb.connect()
+    dconn.execute("CREATE TABLE t (i INTEGER, d DATE)")
+    dconn.executemany("INSERT INTO t VALUES (?, CAST(? AS DATE))", list(enumerate(bare_dates)))
+    dsql = SQLFilter.apply_to("SELECT * FROM t", conditions=[("d", value)], write="duckdb")
+    assert [i for i, *_ in dconn.execute(f"{dsql} ORDER BY i").fetchall()] == rows
+
+
+def test_sql_prefilter_midnight_datetime_on_sqlite_text():
+    import sqlite3
+    conn = sqlite3.connect(":memory:")
+    conn.execute("CREATE TABLE t (i INTEGER, d TEXT)")
+    conn.executemany("INSERT INTO t VALUES (?, ?)", list(enumerate(MIDNIGHT_TIMES)))
+    for value, rows in [
+        (dt.datetime(2001, 5, 17), [1, 2]),
+        ((dt.datetime(2001, 5, 17), dt.datetime(2001, 5, 18)), [1, 2, 3, 4, 5, 6]),
+        (Range(dt.datetime(2001, 5, 17), dt.datetime(2001, 5, 18), closed="left"), [1, 2, 3, 4]),
+    ]:
+        sql = SQLPreFilter.apply_to("SELECT i FROM t", conditions=[("t", [("d", value)])], write="sqlite")
+        assert [i for i, in conn.execute(f"{sql} ORDER BY i")] == rows
 
 
 @pytest.mark.skipif(DuckDBSource is None, reason="DuckDBSource not available")

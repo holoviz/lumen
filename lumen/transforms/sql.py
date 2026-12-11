@@ -683,6 +683,20 @@ def _python_value(value):
     return value
 
 
+def _is_midnight(value) -> bool:
+    """Whether ``value`` is a naive datetime at exact midnight (00:00:00)."""
+    return (
+        isinstance(value, dt.datetime)
+        and value is not pd.NaT
+        and value.tzinfo is None
+        and value.hour == 0
+        and value.minute == 0
+        and value.second == 0
+        and value.microsecond == 0
+        and getattr(value, "nanosecond", 0) == 0
+    )
+
+
 class SQLFilterBase(SQLTransform):
     """
     Base class for SQL filtering transforms that provides common filtering logic.
@@ -712,8 +726,23 @@ class SQLFilterBase(SQLTransform):
         return spec
 
     @staticmethod
+    def _bound_literal(value, bare_date_if_midnight: bool) -> SQLLiteral:
+        if bare_date_if_midnight and _is_midnight(value):
+            return SQLLiteral.string(str(value.date()))
+        return SQLLiteral.string(str(value))
+
+    @staticmethod
+    def _in_literals(values: list) -> list[SQLLiteral]:
+        literals = []
+        for value in values:
+            if _is_midnight(value):
+                literals.append(SQLLiteral.string(str(value.date())))
+            literals.append(SQLLiteral.string(str(value)))
+        return literals
+
+    @classmethod
     def _bounds_condition(
-        column_expr: Column, start, start_in: bool, end, end_in: bool
+        cls, column_expr: Column, start, start_in: bool, end, end_in: bool
     ) -> Expression | None:
         """
         Build the condition of a range whose None bounds leave that side open.
@@ -723,18 +752,20 @@ class SQLFilterBase(SQLTransform):
         23:59:59: a date stored as TEXT (as SQLite does) compares as a string,
         so '2001-05-17' sorts before '2001-05-17 00:00:00', while typed DATE
         and TIMESTAMP columns read the date as its midnight either way.
+
+        For the same reason, a naive midnight datetime bound is written as the
+        bare date on ``>=`` and ``<`` and with ``00:00:00`` on ``<=`` and
+        ``>``, so both bare-date TEXT rows and timestamp TEXT rows compare
+        identically to typed DATE and TIMESTAMP columns.
         """
         start, start_in, end, end_in = _day_bounds(start, start_in, end, end_in)
-        lower = upper = None
-        if start is not None:
-            literal = SQLLiteral.string(str(start))
-            lower = column_expr >= literal if start_in else column_expr > literal
-        if end is not None:
-            literal = SQLLiteral.string(str(end))
-            upper = column_expr <= literal if end_in else column_expr < literal
+        start_lit = cls._bound_literal(start, start_in) if start is not None else None
+        end_lit = cls._bound_literal(end, not end_in) if end is not None else None
+        if start_lit is not None and end_lit is not None and start_in and end_in:
+            return column_expr.between(start_lit, end_lit)
+        lower = (column_expr >= start_lit if start_in else column_expr > start_lit) if start_lit is not None else None
+        upper = (column_expr <= end_lit if end_in else column_expr < end_lit) if end_lit is not None else None
         if lower is not None and upper is not None:
-            if start_in and end_in:
-                return column_expr.between(SQLLiteral.string(str(start)), SQLLiteral.string(str(end)))
             return and_(lower, upper)
         return lower if lower is not None else upper
 
@@ -791,7 +822,13 @@ class SQLFilterBase(SQLTransform):
             elif isinstance(val, str):
                 filters.append(column_expr.eq(SQLLiteral.string(val)))
             elif isinstance(val, dt.datetime):
-                filters.append(column_expr.eq(SQLLiteral.string(str(val))))
+                if _is_midnight(val):
+                    filters.append(column_expr.isin(
+                        SQLLiteral.string(str(val.date())),
+                        SQLLiteral.string(str(val)),
+                    ))
+                else:
+                    filters.append(column_expr.eq(SQLLiteral.string(str(val))))
             elif isinstance(val, dt.date):
                 filters.append(self._range_condition(column_expr, val, val))
             elif isinstance(val, tuple) and len(val) == 2:
@@ -837,11 +874,11 @@ class SQLFilterBase(SQLTransform):
                     elif has_none:
                         # Mix of None and non-None values
                         none_filter = column_expr.is_(Null())
-                        in_filter = column_expr.isin(*[SQLLiteral.string(str(v)) for v in non_none_values])
+                        in_filter = column_expr.isin(*self._in_literals(non_none_values))
                         filters.append(or_(none_filter, in_filter))
                     else:
                         # No None values
-                        filters.append(column_expr.isin(*[SQLLiteral.string(str(v)) for v in val]))
+                        filters.append(column_expr.isin(*self._in_literals(val)))
             elif isinstance(val, slice):
                 range_filter = self._range_condition(column_expr, val.start, val.stop)
                 if range_filter is not None:
