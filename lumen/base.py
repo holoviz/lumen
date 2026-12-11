@@ -6,6 +6,7 @@ to dynamically resolve Source and Variable references.
 """
 from __future__ import annotations
 
+import json
 import warnings
 
 from functools import partial
@@ -23,7 +24,8 @@ from param.parameterized import bothmethod
 
 from .state import state
 from .util import (
-    VARIABLE_RE, cleanup_expr, is_ref, resolve_module_reference,
+    VARIABLE_RE, cleanup_expr, is_ref, refuse_file_path,
+    resolve_module_reference,
 )
 from .validation import (
     ValidationError, match_suggestion_message, reverse_match_suggestion,
@@ -351,6 +353,13 @@ class Component(Parameterized):
                 else:
                     v = state.resolve_reference(v)
             else:
+                if isinstance(ptype, type) and issubclass(ptype, Parameterized) and p in ptype.param:
+                    # deserialize_value parses the value as JSON text first
+                    try:
+                        decoded = json.loads(v) if isinstance(v, str) else v
+                    except ValueError:
+                        decoded = None
+                    refuse_file_path(ptype.__name__, p, ptype.param[p], decoded)
                 try:
                     v = ptype.param.deserialize_value(p, v)
                 except Exception:

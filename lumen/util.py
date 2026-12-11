@@ -562,6 +562,28 @@ def resolve_module_reference(reference, component_type=None):
                          f"to a {cls_name!r} subclass.")
     return component
 
+# Parameters whose deserializers treat a string as a file path and read it,
+# with pandas.read_pickle or numpy.load among the readers.
+PATH_DESERIALIZERS = tuple({
+    param.Array, param.DataFrame, getattr(param, 'DataFrameLike', param.DataFrame)
+})
+
+
+def refuse_file_path(owner: str, pname: str, parameter: param.Parameter, value) -> None:
+    """
+    Raise if deserializing ``value`` would make ``parameter`` read a file.
+
+    Spec values come from YAML files, URLs, saved dashboards and LLMs, so a
+    string must never reach a deserializer that loads it from the server's
+    disk, which for a pickle means running code.
+    """
+    if isinstance(value, str) and isinstance(parameter, PATH_DESERIALIZERS):
+        raise ValueError(
+            f"{owner} cannot read {pname!r} from a file path; spec values "
+            "are never loaded from files on the server."
+        )
+
+
 def is_ref(value):
     """
     Whether the value is a reference.
