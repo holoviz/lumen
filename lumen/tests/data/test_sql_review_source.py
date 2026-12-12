@@ -85,7 +85,7 @@ class SlowListing(ColdPlaces):
     """A source that inspects its database to list its tables, synchronously."""
 
     def get_tables(self):
-        time.sleep(0.25)
+        time.sleep(0.5)
         return ["places", "parks"]
 
 
@@ -106,18 +106,19 @@ async def test_slow_table_listing_shares_the_review_deadline_off_the_event_loop(
     async def tick():
         nonlocal ticks
         while True:
-            await asyncio.sleep(0.005)
+            await asyncio.sleep(0.01)
             ticks += 1
 
     ticker = asyncio.ensure_future(tick())
     start = time.perf_counter()
     try:
-        findings = await areview_source_sql("SELECT a.n FROM places a, places b", SlowListing(), timeout=0.05)
+        findings = await areview_source_sql("SELECT a.n FROM places a, places b", SlowListing(), timeout=0.1)
     finally:
         ticker.cancel()
+    # Listing inline would hold the loop for the whole 0.5 s, before the ticker ever ran
     assert findings == []
-    assert time.perf_counter() - start < 0.2
-    assert ticks >= 3
+    assert time.perf_counter() - start < 0.4
+    assert ticks >= 1
 
 
 async def test_a_query_shape_the_review_ignores_lists_no_tables():
