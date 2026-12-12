@@ -226,7 +226,9 @@ class DataPage(Viewer):
             self._nav(query.get("source")),
             pn.Column(
                 self._narrow_nav(), content, margin=0, sizing_mode="stretch_width", min_width=0,
-                styles={"flex": "1 1 auto"},
+                # The page fills the window and its content scrolls on its own, so the nav beside it
+                # keeps its full height and stays put.
+                styles={"flex": "1 1 auto", "max-height": "100%", "overflow-y": "auto"},
             ),
             sizing_mode="stretch_both", margin=0, min_width=0,
             styles={"min-height": "100%", "align-items": "stretch"},
@@ -367,7 +369,7 @@ class DataPage(Viewer):
                 # Its width is CSS's alone: a width Panel knows would count towards the page's least width on phones.
                 margin=0, sizing_mode="stretch_height",
                 styles={"flex": "0 0 240px", "width": "240px", "border-right": "1px solid var(--mui-palette-divider)",
-                        "min-height": "calc(100vh - 56px)"},
+                        "height": "100%"},
                 stylesheets=[f"@media (max-width: {_WIDE - 0.05}px) {{ :host {{ display: none !important; }} }}"],
             )
         nav_items = [
