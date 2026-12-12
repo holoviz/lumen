@@ -480,12 +480,40 @@ llm = lmai.llm.AzureOpenAI(
     endpoint="https://your-resource.openai.azure.com/",
     model_kwargs={
         "default": {
-            "model": "gpt4o-mini",
+            "model": "gpt-5.4-mini",  # your Azure deployment name
             "azure_ad_token_provider": token_provider
         }
     }
 )
 ```
+
+### Choosing models for Azure OpenAI
+
+Unlike `OpenAI`, `AzureOpenAI` cannot list available models dynamically (`AzureOpenAI.models()` returns an empty set), and the `"model"` field in `model_kwargs` must match your **Azure deployment name**.
+
+**Recommended deployments:**
+
+- **`gpt-5.4-mini`** (default for `default`) — Best balance of speed and cost for general routing, chat, and orchestration.
+- **`gpt-5.4`** (default for `edit`, also recommended for `sql`, `vega_lite`, and `analysis`) — Stronger reasoning for complex SQL queries, visualization specs, and error recovery.
+- **`gpt-5.4-nano`** — Lightweight option for simple, low-latency tasks.
+
+``` py title="Configure Azure deployments by task"
+llm = lmai.llm.AzureOpenAI(
+    endpoint="https://your-resource.openai.azure.com/",
+    api_version="2024-02-15-preview",
+    model_kwargs={
+        "default": {"model": "my-gpt-5-4-mini-deployment"},
+        "sql": {"model": "my-gpt-5-4-deployment"},
+        "edit": {"model": "my-gpt-5-4-deployment"},
+    },
+)
+```
+
+**Model requirements and limitations:**
+
+- **Tool/function calling support:** `AzureOpenAI` defaults to `Mode.TOOLS`, so your deployed model must support function calling and structured outputs.
+- **Avoid `gpt-5.6` and `gpt-6` deployments:** Those models reject function tools on Chat Completions unless `reasoning_effort="none"` is set, which Lumen only applies automatically for the direct `OpenAI` provider.
+- **Fixed temperature (`1`):** `AzureOpenAI` locks `temperature=1` so reasoning deployments that reject custom temperature values do not raise HTTP 400 errors.
 
 ### Prompt caching (Anthropic)
 
