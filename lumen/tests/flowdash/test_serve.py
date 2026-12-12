@@ -836,7 +836,6 @@ NOT_AN_ANALYSIS = param.Parameterized
 
 @pytest.fixture
 def analyses_file(csv):
-    pytest.importorskip("lumen.ai.analysis")
     (csv.parent / "shared_analysis.py").write_text(
         "from lumen.analysis import Analysis\n\n\nclass Shared(Analysis):\n    pass\n"
     )

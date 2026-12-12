@@ -60,10 +60,28 @@ def test_lumen_data_imports_no_llm_library_or_lumen_ai():
     assert result.stdout.strip().endswith("ok")
 
 
+def _is_type_checking(test: ast.expr) -> bool:
+    return (
+        (isinstance(test, ast.Name) and test.id == "TYPE_CHECKING")
+        or (isinstance(test, ast.Attribute) and test.attr == "TYPE_CHECKING")
+    )
+
+
+def _runtime_nodes(node: ast.AST):
+    """Walk ``node`` like ``ast.walk``, skipping ``if TYPE_CHECKING:`` bodies."""
+    yield node
+    if isinstance(node, ast.If) and _is_type_checking(node.test):
+        children = node.orelse
+    else:
+        children = ast.iter_child_nodes(node)
+    for child in children:
+        yield from _runtime_nodes(child)
+
+
 def _imported_modules(path: Path, package: str) -> set[str]:
-    """The absolute names of the modules ``path`` imports, lazily or not."""
+    """The absolute names of the modules ``path`` imports at runtime, lazily or not."""
     names: set[str] = set()
-    for node in ast.walk(ast.parse(path.read_text())):
+    for node in _runtime_nodes(ast.parse(path.read_text(encoding="utf-8"))):
         if isinstance(node, ast.Import):
             names.update(alias.name for alias in node.names)
         elif isinstance(node, ast.ImportFrom):
@@ -81,7 +99,8 @@ def _within(name: str, packages: tuple[str, ...]) -> bool:
     return any(name == p or name.startswith(p + ".") for p in packages)
 
 
-def legacy_ai_imports(package: str, allowed: tuple[str, ...] = ()) -> dict[str, list[str]]:
+def legacy_ai_imports(package: str, allowed: dict[str, tuple[str, ...]] | None = None) -> dict[str, list[str]]:
+    allowed = allowed or {}
     root = Path(importlib.util.find_spec(package).origin).parent
     found = {}
     for path in sorted(root.rglob("*.py")):
@@ -89,7 +108,7 @@ def legacy_ai_imports(package: str, allowed: tuple[str, ...] = ()) -> dict[str, 
         parent = module.rsplit(".", 1)[0] if path.name != "__init__.py" else module.removesuffix(".__init__")
         legacy = sorted(
             name for name in _imported_modules(path, parent)
-            if _within(name, ("lumen.ai",)) and not _within(name, allowed)
+            if _within(name, ("lumen.ai",)) and not _within(name, allowed.get(module, ()))
         )
         if legacy:
             found[module] = legacy
@@ -98,7 +117,7 @@ def legacy_ai_imports(package: str, allowed: tuple[str, ...] = ()) -> dict[str, 
 
 # Source.ask, .chat, .overview and .check are the notebook API, which lives in
 # lumen.ai until it moves out; nothing else in lumen.sources may use lumen.ai.
-NOTEBOOK_API = ("lumen.ai.answer", "lumen.ai.checks", "lumen.ai.llm", "lumen.ai.overview")
+NOTEBOOK_API = {"lumen.sources.base": ("lumen.ai.answer", "lumen.ai.checks", "lumen.ai.overview")}
 
 
 def test_lumen_sources_imports_nothing_from_lumen_ai_but_the_notebook_api():
@@ -122,7 +141,7 @@ SOURCES_SCRIPT = textwrap.dedent("""
 
     import lumen.sources
 
-    for info in pkgutil.iter_modules(lumen.sources.__path__, "lumen.sources."):
+    for info in pkgutil.walk_packages(lumen.sources.__path__, "lumen.sources.", onerror=lambda name: None):
         try:
             importlib.import_module(info.name)
         except ImportError:
@@ -142,3 +161,23 @@ def test_lumen_sources_loads_no_lumen_ai_module():
     )
     assert result.returncode == 0, result.stderr
     assert result.stdout.strip().endswith("ok")
+
+
+def test_imported_modules_skips_type_checking_imports_only(tmp_path):
+    path = tmp_path / "mod.py"
+    path.write_text(textwrap.dedent("""
+        from typing import TYPE_CHECKING
+
+        if TYPE_CHECKING:
+            from ..ai.llm import Llm
+        else:
+            from ..ai.answer import Answer
+
+        def ask():
+            from ..ai.overview import overview
+    """), encoding="utf-8")
+
+    names = _imported_modules(path, "lumen.sources")
+
+    assert "lumen.ai.llm" not in names
+    assert {"lumen.ai.answer", "lumen.ai.overview"} <= names

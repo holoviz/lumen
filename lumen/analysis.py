@@ -52,7 +52,7 @@ class Analysis(param.ParameterizedFunction):
         static list of context key names), this is a live map of values that can
         change on each interaction.""")
 
-     # Whether to allow the analysis to be called multiple times in a row
+    # Whether to allow the analysis to be called multiple times in a row
     _consecutive_calls = False
 
     _callable_by_llm = True

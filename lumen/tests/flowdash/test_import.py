@@ -101,7 +101,7 @@ FLOWDASH_SCRIPT = textwrap.dedent("""
 
     import lumen.flowdash
 
-    for info in pkgutil.iter_modules(lumen.flowdash.__path__, "lumen.flowdash."):
+    for info in pkgutil.walk_packages(lumen.flowdash.__path__, "lumen.flowdash."):
         importlib.import_module(info.name)
 
     from lumen.flowdash.analysis import _analysis_base

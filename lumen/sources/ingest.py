@@ -187,8 +187,9 @@ def read_geo_file(
 ) -> FileReadResult:
     """Parse a geospatial file, returning WKB geometry + conversion SQL."""
     if extension == "zip":
-        zf = zipfile.ZipFile(file_obj)
-        if not any(f.filename.endswith("shp") for f in zf.filelist):
+        with zipfile.ZipFile(file_obj) as zf:
+            has_shapefile = any(f.filename.endswith("shp") for f in zf.filelist)
+        if not has_shapefile:
             raise ValueError("ZIP file does not contain a shapefile (.shp)")
         file_obj.seek(0)
 

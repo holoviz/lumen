@@ -14,7 +14,6 @@ from ....sources.ingest import (  # noqa: F401
     FileReadResult, read_file_to_dataframes, read_geo_file, read_html_tables,
     read_json_to_dataframe,
 )
-from ....util import detect_file_encoding, normalize_table_name  # noqa: F401
 from .constants import (
     CONTENT_TYPE_TO_EXTENSION, METADATA_EXTENSIONS, TABLE_EXTENSIONS,
     DownloadConfig,
