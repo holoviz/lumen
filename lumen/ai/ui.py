@@ -11,7 +11,7 @@ from functools import partial
 from io import StringIO
 from pathlib import Path
 from types import SimpleNamespace
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 import param
 
@@ -20,11 +20,13 @@ from panel.config import panel_extension
 from panel.io.document import hold
 from panel.io.state import state
 from panel.layout import Column, FlexBox
-from panel.pane import SVG, Image, Markdown
-from panel.util import edit_readonly
+from panel.pane import SVG, Markdown
+from panel.pane.image import Image
+from panel.util.parameters import edit_readonly
 from panel.viewable import (
     Child, Children, Viewable, Viewer,
 )
+from panel_material_ui.chat.input import ChatAreaInput
 from panel_material_ui import (
     Alert, Breadcrumbs, Button, ChatFeed, ChatInterface, ChatMessage,
     Column as MuiColumn, Dialog, Divider, Drawer, FileDownload, IconButton,
@@ -503,6 +505,11 @@ class UI(Viewer):
 
     __abstract = True
 
+    @property
+    def _chat_feed(self) -> ChatFeed:
+        """Return the configured chat feed after UI initialization."""
+        return cast(ChatFeed, self.interface)
+
     def __init__(
         self,
         data: DataT | list[DataT] | dict[str, DataT] | None = None,
@@ -572,13 +579,13 @@ class UI(Viewer):
         context = self.context if context is None else context
         await self._coordinator.respond(messages, context)
 
-    def _configure_context(self, data: DataT | list[DataT] | dict[DataT] | None):
+    def _configure_context(self, data: DataT | list[DataT] | dict[str, DataT] | None):
         """
         Configure the context with the resolved data.
 
         Parameters
         ----------
-        data: DataT | list[DataT] | dict[DataT] | None
+        data: DataT | list[DataT] | dict[str, DataT] | None
             The data to resolve.
         """
         self.context["provenance_chain"] = ["global"]
@@ -607,7 +614,7 @@ class UI(Viewer):
             await self.llm.initialize(log_level=self.log_level)
             self._llm_status = 'connected'
             self._chat_input.disabled = False
-            self.interface.disabled = False
+            self._chat_feed.disabled = False
         except Exception as e:
             traceback.print_exc()
             self._llm_status = str(e)
@@ -757,8 +764,8 @@ class UI(Viewer):
         else:
             exploration = self._get_current_exploration()
             if exploration is self._home:
-                if self.interface.objects:
-                    main_content = self.interface
+                if self._chat_feed.objects:
+                    main_content = self._chat_feed
                 else:
                     main_content = self._splash
                 self._output[1:] = []
@@ -766,7 +773,7 @@ class UI(Viewer):
                 main_content = self._split
                 self._output[1:] = [exploration]
             else:
-                main_content = self.interface
+                main_content = self._chat_feed
                 self._output[1:] = []
             self._current_mode = "Exploration"
             self._navigation_caption.object = EXPLORATION_CAPTION
@@ -901,7 +908,7 @@ class UI(Viewer):
                 image_data = file_info["value"]
                 image_panes.append(Image(image_data, alt_text=filename, width=300))
 
-            with self.interface.param.update(disabled=True, loading=True), hold():
+            with self._chat_feed.param.update(disabled=True, loading=True), hold():
                 self._update_main_view()
                 if image_panes:
                     # Send a Column with text + images so the chat shows both
@@ -909,9 +916,9 @@ class UI(Viewer):
                     if user_prompt:
                         msg_parts.append(user_prompt)
                     msg = Column(*msg_parts) if len(msg_parts) > 1 else msg_parts[0]
-                    self.interface.send(msg, respond=bool(user_prompt or image_panes))
+                    self._chat_feed.send(msg, respond=bool(user_prompt or image_panes))
                 else:
-                    self.interface.send(user_prompt, respond=bool(user_prompt))
+                    self._chat_feed.send(user_prompt, respond=bool(user_prompt))
                 with edit_readonly(self._chat_input):
                     self._chat_input.param.update(
                         value_input="",
@@ -936,7 +943,6 @@ class UI(Viewer):
                 sizing_mode="stretch_both"
             )
         else:
-            interface = self.interface
             interface.callback = self._chat_invoke
             interface.edit_callback = on_edit
             interface.on_submit = on_submit
@@ -946,7 +952,7 @@ class UI(Viewer):
             "clear": {"callback": on_clear},
         }
         interface.disabled = False
-        self._chat_input = interface.active_widget
+        self._chat_input = cast(ChatAreaInput, interface.active_widget)
 
         existing_actions = self._chat_input.actions
         self._chat_input.enable_upload = any(
@@ -1036,7 +1042,7 @@ class UI(Viewer):
 
         self._update_main_view()
         msg = Column(user_prompt, source_view) if source_view else user_prompt
-        self.interface.send(msg, respond=True)
+        self._chat_feed.send(msg, respond=True)
 
     def _on_sources_dialog_close(self, event):
         """Handle sources dialog close - restore pending query to input if user closed without adding files."""
@@ -1077,7 +1083,7 @@ class UI(Viewer):
             agents=agents,
             context=self.context,
             document_vector_store=self.document_vector_store,
-            interface=self.interface,
+            interface=self._chat_feed,
             llm=self.llm,
             llm_tools=llm_tools,
             tools=self.tools,
@@ -1573,7 +1579,7 @@ class UI(Viewer):
         context: TContext | None = None
     ):
         async def hide_suggestions(_=None):
-            if len(self.interface.objects) > num_objects:
+            if len(self._chat_feed.objects) > num_objects:
                 suggestion_buttons.visible = False
 
         async def use_suggestion(event):
@@ -1630,7 +1636,7 @@ class UI(Viewer):
                     return
             with self._chat_input.param.update(loading=True), self._busy():
                 for demo_message in self.demo_inputs:
-                    while self.interface.disabled:
+                    while self._chat_feed.disabled:
                         await asyncio.sleep(1.25)
                     self._chat_input.value = demo_message
                     await asyncio.sleep(2)
@@ -1643,7 +1649,7 @@ class UI(Viewer):
                     variant="outlined",
                     on_click=use_suggestion,
                     margin=5 if i else (5, 5, 5, 5),
-                    disabled=self.interface.param.loading
+                    disabled=self._chat_feed.param.loading
                 )
                 for i, suggestion in enumerate(suggestions)
             ],
@@ -1658,14 +1664,14 @@ class UI(Viewer):
                 variant="outlined",
                 on_click=run_demo,
                 margin=5,
-                disabled=self.interface.param.loading
+                disabled=self._chat_feed.param.loading
             ))
         disable_js = "cb_obj.origin.disabled = true; setTimeout(() => cb_obj.origin.disabled = false, 3000)"
         for b in suggestion_buttons:
             b.js_on_click(code=disable_js)
 
-        if len(self.interface):
-            message = self.interface.objects[-1]
+        if len(self._chat_feed):
+            message = self._chat_feed.objects[-1]
             self._ensure_model_label(message)
             if inplace:
                 footer_objects = list(message.footer_objects or [])
@@ -1674,7 +1680,7 @@ class UI(Viewer):
                     prev_suggestions[0][:] = list(suggestion_buttons)
                 else:
                     message.footer_objects = footer_objects + [suggestion_buttons]
-            self.interface.param.watch(hide_suggestions, "objects")
+            self._chat_feed.param.watch(hide_suggestions, "objects")
         else:
             self._splash[0][2].append(suggestion_buttons)
 
@@ -1700,7 +1706,7 @@ class UI(Viewer):
             analysis=True,
             context=plan.out_context,
             hide_after_use=False,
-            num_objects=len(self.interface.objects),
+            num_objects=len(self._chat_feed.objects),
         )
 
     def __panel__(self):
@@ -2041,7 +2047,7 @@ class ExplorerUI(UI):
             sizing_mode="stretch_both"
         )
         self._split = HSplit(
-            self.interface,
+            self._chat_feed,
             self._output,
             collapsed=None,
             expanded_sizes=(40, 60),
@@ -2173,7 +2179,7 @@ class ExplorerUI(UI):
 
         table = self._explorer.table_slug.split(SOURCE_TABLE_SEPARATOR)[0]
         self._update_main_view()
-        self.interface.send(f"Explore the `{table}` table", respond=False)
+        self._chat_feed.send(f"Explore the `{table}` table", respond=False)
 
         # Flush UI
         await asyncio.sleep(0.01)
@@ -2230,7 +2236,7 @@ class ExplorerUI(UI):
         self._home = self._last_synced = Exploration(
             context=self.context,
             title='Home',
-            conversation=self.interface.objects
+            conversation=self._chat_feed.objects
         )
         self._exploration = {'label': 'New Exploration', 'icon': "add_circle_outline", 'view': self._home, 'items': []}
         super()._configure_session()
@@ -2285,7 +2291,7 @@ class ExplorerUI(UI):
                 parent = item["parent"]
                 self._explorations.update_item(parent, items=[it for it in parent["items"] if it is not item])
                 self._explorations.value = parent
-            self.interface.objects = []
+            self._chat_feed.objects = []
 
     async def _export_exploration(self, item):
         """Export a single exploration as a Jupyter notebook."""
@@ -2330,7 +2336,7 @@ class ExplorerUI(UI):
 
             # If conversation was already updated, resync conversation
             if self._last_synced is exploration:
-                exploration.conversation = list(self.interface.objects)
+                exploration.conversation = list(self._chat_feed.objects)
             elif self._last_synced is not None:
                 # Otherwise snapshot the conversation
                 self._last_synced.conversation = self._snapshot_messages()
@@ -2338,14 +2344,14 @@ class ExplorerUI(UI):
         with hold():
             self._set_conversation(exploration.conversation)
             self._update_main_view()
-            self.interface._chat_log.scroll_to_latest()
+            self._chat_feed._chat_log.scroll_to_latest()
         self._last_synced = exploration
 
     def _set_conversation(self, conversation: list[Any]):
-        feed = self.interface._chat_log
+        feed = self._chat_feed._chat_log
         with edit_readonly(feed):
             feed.visible_range = None
-        self.interface.objects = conversation
+        self._chat_feed.objects = conversation
 
     async def _cleanup_explorations(self, event):
         if len(event.new) <= len(event.old):
@@ -2364,7 +2370,7 @@ class ExplorerUI(UI):
     def _snapshot_messages(self, new=False):
         to = -2 if new else None
         messages = []
-        for msg in self.interface.objects[:to]:
+        for msg in self._chat_feed.objects[:to]:
             if isinstance(msg, ChatMessage):
                 avatar = msg.avatar
                 if isinstance(avatar, SVG) and avatar.object is PLACEHOLDER_SVG:
@@ -2385,7 +2391,7 @@ class ExplorerUI(UI):
             parent.conversation = []
         else:
             parent.conversation = self._snapshot_messages(new=True)
-        conversation = [msg for msg in self.interface.objects if plan.is_followup or msg not in parent.conversation]
+        conversation = [msg for msg in self._chat_feed.objects if plan.is_followup or msg not in parent.conversation]
         has_data = any("pipeline" in step.actor.output_schema.__required_keys__ for step in plan)
         if has_data:
             initialized = False
@@ -2424,7 +2430,7 @@ class ExplorerUI(UI):
         }
         is_busy = not self._idle.is_set()
         with hold():
-            self.interface.objects = conversation
+            self._chat_feed.objects = conversation
             # Temporarily un-idle to allow exploration to be rendered
             self._idle.set()
             if is_home or not plan.is_followup:
@@ -2518,7 +2524,7 @@ class ExplorerUI(UI):
             title = f"{title[:25]}..."
 
         task = next(task for task in exploration.plan if view in task.views)
-        controls = view.render_controls(task, self.interface)
+        controls = view.render_controls(task, self._chat_feed)
         editor = view.editor
         # Last in the tab, so the pop-out lookups still find the body at index 1
         box = [self._ask_box(view)] if isinstance(view.component, View) else []
@@ -2568,7 +2574,7 @@ class ExplorerUI(UI):
         view._click_streams = watch_clicks(view.component, lambda rows: setattr(selected, "selection", rows))
 
         async def ask(question: str):
-            self.interface.send(about(question, selected.selection), respond=True)
+            self._chat_feed.send(about(question, selected.selection), respond=True)
 
         return ask_box(selected, ask)
 
@@ -2727,7 +2733,7 @@ class ExplorerUI(UI):
                 watcher = None
 
         try:
-            with plan.param.update(interface=self.interface):
+            with plan.param.update(interface=self._chat_feed):
                 await plan.execute()
         finally:
             if watcher:
@@ -2750,7 +2756,7 @@ class ExplorerUI(UI):
     async def _postprocess_exploration(
         self, plan: Plan, exploration: Exploration, prev: dict, is_new: bool = False, partial_plan: Plan | None = None
     ):
-        exploration.conversation = self.interface.objects
+        exploration.conversation = self._chat_feed.objects
         if "__error__" not in plan.out_context and plan.status != "error":
             # Propagate sources produced by the plan (out_context) into
             # the global UI context so the source catalog and CTA update.
@@ -2758,8 +2764,8 @@ class ExplorerUI(UI):
             if "pipeline" in plan.out_context:
                 await self._add_analysis_suggestions(plan)
 
-            if self.interface.objects:
-                last_message = self.interface.objects[-1]
+            if self._chat_feed.objects:
+                last_message = self._chat_feed.objects[-1]
                 self._ensure_model_label(last_message)
 
             if is_new:
@@ -2768,7 +2774,7 @@ class ExplorerUI(UI):
 
         # On error we have to sync the conversation, unwatch the plan,
         # and remove the exploration if it was newly create
-        last_message = self.interface.objects[-1]
+        last_message = self._chat_feed.objects[-1]
         self._ensure_model_label(last_message)
         buttons = []
         if is_new:
