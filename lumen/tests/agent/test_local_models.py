@@ -40,6 +40,7 @@ def ollama_context(monkeypatch):
     ("openai:gpt-6-luna", ("openai", "gpt-6-luna")),
     ("openai/gpt-6-luna", ("openrouter", "openai/gpt-6-luna")),
     ("~typesafe/jev:latest", ("openrouter", "~typesafe/jev:latest")),
+    ("ollama:", ("openrouter", "ollama:")),
 ])
 def test_a_model_id_names_its_provider_or_defaults_to_openrouter(model, expected):
     assert split_model(model) == expected
@@ -57,7 +58,19 @@ def test_a_model_without_a_provider_prefix_keeps_the_given_provider():
 ])
 def test_the_ollama_endpoint_is_its_openai_compatible_url(base, expected, monkeypatch):
     monkeypatch.delenv("OLLAMA_BASE_URL", raising=False)
+    monkeypatch.delenv("OLLAMA_HOST", raising=False)
     assert ollama_endpoint(base) == expected
+
+
+@pytest.mark.parametrize("host, expected", [
+    ("gpu-box", "http://gpu-box:11434/v1"),
+    ("gpu-box:8080", "http://gpu-box:8080/v1"),
+    ("https://gpu-box", "https://gpu-box:11434/v1"),
+])
+def test_the_ollama_endpoint_falls_back_to_ollama_host(host, expected, monkeypatch):
+    monkeypatch.delenv("OLLAMA_BASE_URL", raising=False)
+    monkeypatch.setenv("OLLAMA_HOST", host)
+    assert ollama_endpoint() == expected
 
 
 def test_the_ollama_endpoint_comes_from_the_environment(monkeypatch):
@@ -259,7 +272,7 @@ async def test_the_tool_of_a_call_ollama_cannot_parse_is_found_from_its_argument
 
 @needs_ollama
 async def test_a_model_that_keeps_sending_malformed_tool_calls_still_ends_its_run():
-    model, bodies = malformed_ollama(['{"table":"t"'] * 100)
+    model, bodies = malformed_ollama(['{"table":"t","columns":null'] * 100)
     result = await ask_once(model)
 
     assert result.error is not None
@@ -267,12 +280,97 @@ async def test_a_model_that_keeps_sending_malformed_tool_calls_still_ends_its_ru
 
 
 @needs_ollama
-async def test_a_malformed_call_that_fits_no_tool_ends_the_run_as_before():
-    model, bodies = malformed_ollama(['{"no_such_parameter":1'])
+@pytest.mark.parametrize("status", [200, 500])
+async def test_a_malformed_call_that_fits_no_tool_ends_the_run_as_before(status):
+    model, bodies = malformed_ollama(['{"no_such_parameter":1'], status)
     result = await ask_once(model)
 
     assert "error parsing tool call" in result.error
     assert len(bodies) == 1
+
+
+@needs_ollama
+@pytest.mark.parametrize("raw", [
+    '{"name":"bill_scatter"',
+    '{"column":"species"',
+    '{"sql":"SELECT 1","source":"local"',
+])
+async def test_a_malformed_call_that_several_tools_fit_is_not_handed_to_one_of_them(raw):
+    from lumen.agent import create_agent
+    from lumen.agent.headless import AgentSession
+    from lumen.sources.duckdb import DuckDBSource
+
+    model, bodies = malformed_ollama([raw])
+    agent = create_agent(model, dashboard_tools="layout")
+    session = AgentSession(DuckDBSource(uri=":memory:", tables={"t": "SELECT 1 AS a"}), model, agent=agent)
+    try:
+        result = await session.ask("Hi")
+    finally:
+        session.close()
+
+    assert "error parsing tool call" in result.error
+    assert len(bodies) == 1
+
+
+@pytest.mark.parametrize("raw, expected", [
+    ('{"name":"x"', None),
+    ('{"name":"x","changes":{', ("update_chart", '{"name":"x","changes":{')),
+    ('{"other":1', None),
+    ("", None),
+])
+def test_a_malformed_call_names_the_one_tool_its_keys_fit(raw, expected):
+    from lumen.agent.local import malformed_call
+
+    tools = {"remove_node": {"name"}, "update_chart": {"name", "changes"}, "add_chart": {"name", "spec"}}
+    assert malformed_call(f"error parsing tool call: raw='{raw}', err=bad", tools) == expected
+
+
+def tool_call_error(raw):
+    import json
+
+    return f"data: {json.dumps(parse_error(raw))}".encode()
+
+
+def test_a_repaired_call_comes_after_the_calls_already_streamed():
+    import json
+
+    from lumen.agent.local import _RepairedStream
+
+    stream = _RepairedStream(None, {"describe_table": {"table", "columns"}}, "gpt-oss:20b")
+    for index in (0, None, 1):
+        delta = {"tool_calls": [{"index": index, "function": {"name": "x", "arguments": "{}"}}]}
+        event = f"data: {json.dumps({'choices': [{'index': 0, 'delta': delta}]})}".encode()
+        assert stream._event(event) == event
+
+    repaired = stream._event(tool_call_error('{"table":"t","columns":null'))
+    chunk = json.loads(repaired.split(b"\n\n")[0][6:])
+    call = chunk["choices"][0]["delta"]["tool_calls"][0]
+    assert (call["index"], call["function"]["name"]) == (2, "describe_table")
+
+
+@needs_ollama
+@pytest.mark.parametrize("raw, status, name", [
+    ('{"table":"t","columns":null', 200, "describe_table"),
+    ('{"other":1', 400, None),
+])
+async def test_a_request_without_streaming_gets_the_malformed_call_back_as_a_completion(raw, status, name):
+    import json
+
+    from lumen.agent.local import OllamaTransport, httpx
+
+    transport = OllamaTransport(httpx.MockTransport(lambda request: httpx.Response(400, json=parse_error(raw))))
+    tools = [{"type": "function", "function": {"name": "describe_table", "parameters": {
+        "type": "object", "properties": {"table": {}, "columns": {}}}}}]
+    async with httpx.AsyncClient(transport=transport) as client:
+        response = await client.post("http://ollama.test/v1/chat/completions",
+                                     json={"model": "gpt-oss:20b", "stream": False, "tools": tools})
+
+    assert response.status_code == status
+    if name is None:
+        assert "error parsing tool call" in response.text
+    else:
+        message = json.loads(response.content)["choices"][0]["message"]
+        assert message["tool_calls"][0]["function"] == {"name": name, "arguments": raw}
 
 
 @pytest.mark.parametrize("raw, keys", [
@@ -308,6 +406,29 @@ async def test_a_large_enough_context_is_read_from_the_server_once(ollama_contex
 
 
 @needs_ollama
+async def test_a_context_raised_after_a_refusal_is_used_without_restarting_the_app(ollama_context):
+    ollama_context["context"] = 4096
+    model, _ = ollama("qwen3.6:35b-a3b")
+    assert "context of 4,096 tokens" in (await ask_once(model)).error
+
+    ollama_context["context"] = 32768
+    assert (await ask_once(model)).output == "ok"
+    assert (await ask_once(model)).output == "ok"
+    assert ollama_context["asked"] == 2
+
+
+async def test_a_model_without_a_server_url_is_not_checked(ollama_context):
+    from types import SimpleNamespace
+
+    from lumen.agent.local import OllamaContext
+
+    ollama_context["context"] = 4096
+    context = SimpleNamespace(model=SimpleNamespace(system="ollama", base_url=None, model_name="m"))
+    assert await OllamaContext().after_model_request(None, request_context=context, response="r") == "r"
+    assert ollama_context["asked"] == 0
+
+
+@needs_ollama
 async def test_a_server_that_does_not_report_its_context_is_not_refused(ollama_context):
     model, _ = ollama("qwen3.6:35b-a3b")
 
@@ -319,6 +440,8 @@ async def test_a_server_that_does_not_report_its_context_is_not_refused(ollama_c
     ("gpt-oss", [{"name": "gpt-oss:latest", "context_length": 8192}], 8192),
     ("gpt-oss:20b", [{"name": "qwen3.6:35b-a3b", "context_length": 32768}], None),
     ("gpt-oss:20b", [], None),
+    ("gpt-oss:20b", ["gpt-oss:20b", {"name": "gpt-oss:20b", "context_length": "many"}], None),
+    ("gpt-oss:20b", [{"name": "gpt-oss:20b", "context_length": None}], None),
 ])
 async def test_the_loaded_context_is_that_of_the_named_model(name, loaded, expected, monkeypatch):
     from lumen.agent.local import httpx
@@ -334,3 +457,20 @@ async def test_the_loaded_context_is_that_of_the_named_model(name, loaded, expec
 
     assert await loaded_context("http://gpu-box:11434/v1/", name) == expected
     assert urls == ["http://gpu-box:11434/api/ps"]
+
+
+@pytest.mark.parametrize("status, payload", [
+    (500, {"models": [{"name": "gpt-oss:20b", "context_length": 4096}]}),
+    (200, []),
+    (200, None),
+    (200, "busy"),
+    (200, {"models": "gpt-oss:20b"}),
+])
+async def test_an_unexpected_answer_about_the_loaded_context_is_no_context(status, payload, monkeypatch):
+    from lumen.agent.local import httpx
+
+    real = httpx.AsyncClient
+    respond = lambda request: httpx.Response(status, json=payload)
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: real(transport=httpx.MockTransport(respond), **kw))
+
+    assert await loaded_context("http://gpu-box:11434/v1", "gpt-oss:20b") is None

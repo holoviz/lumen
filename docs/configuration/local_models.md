@@ -21,7 +21,7 @@ Name the model with the `ollama:` prefix:
 lumen serve penguins.csv --flowdash --agent-model ollama:gpt-oss:20b
 ```
 
-The assistant talks to the server at `$OLLAMA_BASE_URL`, or `http://127.0.0.1:11434` when it is not set. A server on another machine is named the same way, e.g. `OLLAMA_BASE_URL=http://gpu-box:11434`. Local and hosted models can be offered side by side in the model picker:
+The assistant talks to the server at `$OLLAMA_BASE_URL`, else `$OLLAMA_HOST` as Ollama's own client reads it, else `http://127.0.0.1:11434`. A server on another machine is named the same way, e.g. `OLLAMA_BASE_URL=http://gpu-box:11434`. Local and hosted models can be offered side by side in the model picker:
 
 ``` bash
 lumen serve penguins.csv --flowdash \
@@ -29,7 +29,7 @@ lumen serve penguins.csv --flowdash \
   --agent-model openrouter:openai/gpt-6-luna=Luna
 ```
 
-In a project file, the `ai:` section's `providers` take the server's URL:
+In a project file, the `ai:` section lists the models and its `providers` take the server's URL:
 
 ``` yaml
 ai:
@@ -37,6 +37,8 @@ ai:
   providers:
     ollama:
       base_url: http://gpu-box:11434
+  models:
+    - id: ollama:gpt-oss:20b
 ```
 
 From Python, `lumen.agent.create_agent("ollama:gpt-oss:20b")` builds the assistant on the same model.

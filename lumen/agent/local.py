@@ -7,6 +7,7 @@ import re
 
 from collections.abc import AsyncIterator
 from typing import Any
+from urllib.parse import urlsplit
 
 try:
     # pydantic-ai's OpenAI-compatible providers take an httpx2 client and deprecate httpx ones.
@@ -26,9 +27,31 @@ MIN_CONTEXT = 16384
 
 
 def ollama_endpoint(base_url: str | None = None) -> str:
-    """The OpenAI-compatible URL of an Ollama server: ``base_url``, ``$OLLAMA_BASE_URL`` or the local default."""
-    base = (base_url or os.environ.get("OLLAMA_BASE_URL") or OLLAMA_ENDPOINT).rstrip("/")
+    """
+    The OpenAI-compatible URL of an Ollama server: ``base_url``,
+    ``$OLLAMA_BASE_URL``, ``$OLLAMA_HOST`` (as Ollama's own client reads it)
+    or the local default.
+    """
+    base = base_url or os.environ.get("OLLAMA_BASE_URL")
+    if not base and (host := os.environ.get("OLLAMA_HOST")):
+        url = urlsplit(host if "://" in host else f"http://{host}")
+        base = f"{url.scheme}://{url.hostname}:{url.port or 11434}"
+    base = (base or OLLAMA_ENDPOINT).rstrip("/")
     return base if base.endswith("/v1") else f"{base}/v1"
+
+
+TOO_SMALL = (
+    "The Ollama server runs {model} with a context of {context:,} tokens, too small for the assistant, "
+    "which needs {needed:,}: Ollama cuts a longer prompt without saying so. Restart it with "
+    "OLLAMA_CONTEXT_LENGTH={needed} or more, or give the model a larger num_ctx in a Modelfile."
+)
+
+# The context each Ollama model was loaded with, by server and model, once known to be large enough.
+CONTEXTS: dict[tuple[str, str], int] = {}
+
+
+def _ollama_name(name: str) -> str:
+    return name if ":" in name else f"{name}:latest"
 
 
 # How Ollama refuses a response whose tool call arguments are not valid JSON, e.g. gpt-oss
@@ -62,23 +85,75 @@ def malformed_call(message: str, tools: dict[str, set[str]]) -> tuple[str, str] 
     The tool and raw arguments of the call an Ollama error ``message`` says
     it could not parse, if they name one of ``tools`` (each tool's parameter
     names): Ollama leaves the tool's name out, so it is the one tool whose
-    parameters take every key of the arguments, or, of several, the one with
-    the fewest parameters besides.
+    parameters take every key of the arguments. Keys that several tools
+    take, e.g. the ``name`` of a cut-off chart edit, name none of them, as
+    the call must not be handed back as one to another tool.
     """
     found = TOOL_CALL_ERROR.search(message)
     if found is None:
         return None
     raw = found["raw"]
     keys = _top_level_keys(raw)
-    fits = sorted((len(params - keys), name) for name, params in tools.items() if keys and keys <= params)
-    if not fits or (len(fits) > 1 and fits[0][0] == fits[1][0]):
+    fits = [name for name, params in tools.items() if keys and keys <= params]
+    if len(fits) != 1:
         return None
-    return fits[0][1], raw
+    return fits[0], raw
 
 
 def _tool_call(name: str, raw: str, index: int) -> dict[str, Any]:
     return {"index": index, "id": f"call_malformed_{index}", "type": "function",
             "function": {"name": name, "arguments": raw}}
+
+
+def ollama_model(name: str, *, base_url: str | None = None, api_key: str | None = None) -> Any:
+    """
+    A pydantic-ai chat model for Ollama model ``name``, e.g.
+    ``"gpt-oss:20b"``, on the server at ``ollama_endpoint(base_url)``, whose
+    tool calls Ollama cannot parse go back to the model (see ``OllamaTransport``).
+    """
+    from pydantic_ai.providers.ollama import OllamaProvider
+    try:
+        from pydantic_ai.models.ollama import OllamaModel
+    except ImportError:
+        from pydantic_ai.models.openai import OpenAIChatModel as OllamaModel
+
+    client = httpx.AsyncClient(transport=OllamaTransport(), timeout=httpx.Timeout(600, connect=10))
+    provider = OllamaProvider(base_url=ollama_endpoint(base_url), api_key=api_key, http_client=client)
+    return OllamaModel(name, provider=provider)
+
+
+def resolve_model(model: Any) -> Any:
+    """
+    ``model``, with an ``"ollama:<name>"`` id made into an ``ollama_model``
+    on the server ``ollama_endpoint()`` names, where pydantic-ai needs
+    ``$OLLAMA_BASE_URL`` set. Other ids and model objects
+    are returned as they are.
+    """
+    if isinstance(model, str):
+        provider, sep, name = model.partition(":")
+        if sep and provider == "ollama" and name:
+            return ollama_model(name)
+    return model
+
+
+async def loaded_context(base_url: str, name: str) -> int | None:
+    """The context length Ollama loaded model ``name`` with, from its ``/api/ps``; None if it is not loaded or the server does not say."""
+    base = base_url.rstrip("/").removesuffix("/v1")
+    try:
+        async with httpx.AsyncClient(timeout=5) as client:
+            response = await client.get(f"{base}/api/ps")
+        payload = response.json() if response.is_success else None
+    except (httpx.HTTPError, ValueError):
+        return None
+    loaded = payload.get("models") if isinstance(payload, dict) else None
+    name = _ollama_name(name)
+    for entry in loaded if isinstance(loaded, list) else ():
+        if isinstance(entry, dict) and name in (entry.get("name"), entry.get("model")):
+            try:
+                return int(entry["context_length"]) or None
+            except (KeyError, TypeError, ValueError):
+                return None
+    return None
 
 
 class _RepairedStream(httpx.AsyncByteStream):
@@ -100,7 +175,7 @@ class _RepairedStream(httpx.AsyncByteStream):
         if not isinstance(message, str):
             for choice in data.get("choices") or []:
                 calls = (choice.get("delta") or {}).get("tool_calls") or []
-                self.calls = max([self.calls, *(call.get("index", 0) + 1 for call in calls)])
+                self.calls = max([self.calls, *((call.get("index") or 0) + 1 for call in calls)])
             return event
         if (call := malformed_call(message, self.tools)) is None:
             return event
@@ -179,70 +254,14 @@ class OllamaTransport(httpx.AsyncBaseTransport):
         await self.transport.aclose()
 
 
-def ollama_model(name: str, *, base_url: str | None = None, api_key: str | None = None) -> Any:
-    """
-    A pydantic-ai chat model for Ollama model ``name``, e.g.
-    ``"gpt-oss:20b"``, on the server at ``ollama_endpoint(base_url)``, whose
-    tool calls Ollama cannot parse go back to the model (see ``OllamaTransport``).
-    """
-    from pydantic_ai.models.openai import OpenAIChatModel
-    from pydantic_ai.providers.ollama import OllamaProvider
-
-    client = httpx.AsyncClient(transport=OllamaTransport(), timeout=httpx.Timeout(600, connect=10))
-    provider = OllamaProvider(base_url=ollama_endpoint(base_url), api_key=api_key, http_client=client)
-    return OpenAIChatModel(name, provider=provider)
-
-
-def resolve_model(model: Any) -> Any:
-    """
-    ``model``, with an ``"ollama:<name>"`` id made into an ``ollama_model``
-    on the server at ``$OLLAMA_BASE_URL`` or the local default, where
-    pydantic-ai needs ``$OLLAMA_BASE_URL`` set. Other ids and model objects
-    are returned as they are.
-    """
-    if isinstance(model, str):
-        provider, sep, name = model.partition(":")
-        if sep and provider == "ollama" and name:
-            return ollama_model(name)
-    return model
-
-
-TOO_SMALL = (
-    "The Ollama server runs {model} with a context of {context:,} tokens, too small for the assistant, "
-    "which needs {needed:,}: Ollama cuts a longer prompt without saying so. Restart it with "
-    "OLLAMA_CONTEXT_LENGTH={needed} or more, or give the model a larger num_ctx in a Modelfile."
-)
-
-# The context each Ollama model was loaded with, by server and model, once known.
-CONTEXTS: dict[tuple[str, str], int] = {}
-
-
-def _ollama_name(name: str) -> str:
-    return name if ":" in name else f"{name}:latest"
-
-
-async def loaded_context(base_url: str, name: str) -> int | None:
-    """The context length Ollama loaded model ``name`` with, from its ``/api/ps``; None if it is not loaded or the server does not say."""
-    base = base_url.rstrip("/").removesuffix("/v1")
-    try:
-        async with httpx.AsyncClient(timeout=5) as client:
-            loaded = (await client.get(f"{base}/api/ps")).json().get("models") or []
-    except (httpx.HTTPError, ValueError):
-        return None
-    name = _ollama_name(name)
-    for entry in loaded:
-        if name in (entry.get("name"), entry.get("model")) and entry.get("context_length"):
-            return int(entry["context_length"])
-    return None
-
-
 class OllamaContext(AbstractCapability[Any]):
     """
     Ends a run on an Ollama model loaded with a context below ``needed``
     tokens, with how to raise it, since Ollama would otherwise cut the
     assistant's prompt and the model answer without its instructions or
-    tools. The context is read from the server once per model, after the
-    first response, when the model is loaded.
+    tools. The context is read from the server after the first response,
+    when the model is loaded, and again while it is too small, so a server
+    restarted with a larger one is used without restarting the app.
     """
 
     def __init__(self, needed: int = MIN_CONTEXT):
@@ -252,12 +271,16 @@ class OllamaContext(AbstractCapability[Any]):
         model = request_context.model
         if getattr(model, "system", None) != "ollama":
             return response
-        key = (str(model.base_url), model.model_name)
-        if key not in CONTEXTS:
-            context = await loaded_context(*key)
-            if context is None:
-                return response
-            CONTEXTS[key] = context
-        if CONTEXTS[key] < self.needed:
-            raise UserError(TOO_SMALL.format(model=model.model_name, context=CONTEXTS[key], needed=self.needed))
+        base_url = getattr(model, "base_url", None)
+        if not base_url:
+            return response
+        key = (str(base_url), model.model_name)
+        if key in CONTEXTS:
+            return response
+        context = await loaded_context(*key)
+        if context is None:
+            return response
+        if context < self.needed:
+            raise UserError(TOO_SMALL.format(model=model.model_name, context=context, needed=self.needed))
+        CONTEXTS[key] = context
         return response

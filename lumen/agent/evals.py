@@ -51,7 +51,7 @@ def split_model(model: str, provider: str | None = None) -> tuple[str, str]:
     by default) serves the name as given, e.g. ``"openai/gpt-6-luna"``.
     """
     prefix, sep, name = model.partition(":")
-    if sep and prefix in PROVIDERS:
+    if sep and prefix in PROVIDERS and name:
         return prefix, name
     return provider or "openrouter", model
 
