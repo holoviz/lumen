@@ -681,9 +681,9 @@ class TestFiltersAreNeverDropped:
         assert [(u.column, u.reason) for u in unapplied] == [("f", "no column 'f'")]
 
     def test_prefilter_on_table_the_query_does_not_read_is_unapplied(self):
+        p_raw = _make_duckdb_pipeline()
         from lumen.flowdash.metrics import MetricPreFilter
 
-        p_raw = _make_duckdb_pipeline()
         src = p_raw.source.create_sql_expr_source(
             {"by_state": "SELECT state, SUM(mw) AS total_mw FROM fleet GROUP BY state"}
         )
