@@ -1,0 +1,636 @@
+"""Tests for lean public lumen.Pipeline implementing FlowDash's Queryable protocol."""
+
+from __future__ import annotations
+
+import datetime as dt
+import sqlite3
+
+import narwhals as nw
+import numpy as np
+import pandas as pd
+import pytest
+
+from panel_flowdash import (
+    ColumnMeta, Predicate, Queryable, Selection, UnappliedFilter, as_queryable,
+    columns_of, is_queryable,
+)
+from panel_flowdash.global_filters import (
+    column_options, column_span, filter_frame_checked,
+)
+from panel_flowdash.port_types import single_number
+from panel_flowdash.queryable import (
+    deliver_for_port, queryable_dataset, queryable_span, to_pandas_frame,
+)
+
+from lumen.data.predicates import (
+    And, Between, Compare, Contains, Eq, In, IsNull, Not, Or,
+)
+from lumen.pipeline import Pipeline, clear_query_cache
+from lumen.sources.base import InMemorySource
+from lumen.transforms.sql import MetricAggregate, SQLGroupBy, SQLLimit
+
+BASE_ROWS = {
+    "state": ["TX", "OK", "TX", "CA", None],
+    "year": [2001, 2005, 2010, 2020, 2021],
+    "mw": [1.0, 2.5, 3.0, 4.5, 5.0],
+    "active": [True, False, True, True, False],
+    "day": [
+        dt.date(2025, 1, 1),
+        dt.date(2025, 1, 2),
+        dt.date(2025, 1, 3),
+        dt.date(2025, 1, 4),
+        dt.date(2025, 1, 5),
+    ],
+    "ts": [
+        dt.datetime(2025, 1, 1, 0, 0),
+        dt.datetime(2025, 1, 2, 0, 0),
+        dt.datetime(2025, 1, 3, 0, 0),
+        dt.datetime(2025, 1, 4, 0, 0),
+        dt.datetime(2025, 1, 5, 0, 0),
+    ],
+}
+
+
+def _make_duckdb_pipeline() -> Pipeline:
+    pytest.importorskip("duckdb")
+    from lumen.sources.duckdb import DuckDBSource
+
+    df = pd.DataFrame(BASE_ROWS)
+    df["ts"] = pd.to_datetime(df["ts"])
+    src = DuckDBSource(uri=":memory:", tables={"fleet": "SELECT * FROM fleet"})
+    src._connection.register("_fleet_df", df)
+    src._connection.execute(
+        "CREATE TABLE fleet AS SELECT "
+        "state::VARCHAR AS state, "
+        "year::INTEGER AS year, "
+        "mw::DOUBLE AS mw, "
+        "active::BOOLEAN AS active, "
+        "CAST(day AS DATE) AS day, "
+        "CAST(ts AS TIMESTAMP) AS ts "
+        "FROM _fleet_df"
+    )
+    src._connection.unregister("_fleet_df")
+    src.metadata = {
+        "fleet": {
+            "columns": {
+                "mw": {"label": "Capacity", "units": "MW", "description": "Rated capacity"},
+                "state": {"description": "Two-letter state code"},
+            }
+        }
+    }
+    return Pipeline(source=src, table="fleet")
+
+
+def _make_sqlite_pipeline(tmp_path) -> Pipeline:
+    sqlalchemy = pytest.importorskip("sqlalchemy")
+    assert sqlalchemy is not None
+    from lumen.sources.sqlalchemy import SQLAlchemySource
+
+    db_path = tmp_path / "fleet.db"
+    conn = sqlite3.connect(db_path)
+    conn.execute(
+        "CREATE TABLE fleet ("
+        "state TEXT, year INTEGER, mw REAL, active BOOLEAN, day TEXT, ts TEXT)"
+    )
+    rows = [
+        (
+            BASE_ROWS["state"][i],
+            BASE_ROWS["year"][i],
+            BASE_ROWS["mw"][i],
+            int(BASE_ROWS["active"][i]),
+            BASE_ROWS["day"][i].isoformat(),
+            BASE_ROWS["ts"][i].isoformat(sep=" "),
+        )
+        for i in range(5)
+    ]
+    conn.executemany("INSERT INTO fleet VALUES (?, ?, ?, ?, ?, ?)", rows)
+    conn.commit()
+    conn.close()
+
+    src = SQLAlchemySource(url=f"sqlite:///{db_path}", tables=["fleet"])
+    # SQLite stores booleans as 0/1 ints; tag schema so Queryable sees boolean cleanly
+    schema = src.get_schema("fleet")
+    schema["active"] = {"type": "boolean"}
+    return Pipeline(source=src, table="fleet", schema=schema)
+
+
+def _make_pandas_pipeline() -> Pipeline:
+    df = pd.DataFrame(BASE_ROWS)
+    df["ts"] = pd.to_datetime(df["ts"])
+    src = InMemorySource(tables={"fleet": df})
+    return Pipeline(source=src, table="fleet")
+
+
+@pytest.fixture(params=["duckdb", "sqlite", "pandas"])
+def backend_pipeline(request, tmp_path):
+    if request.param == "duckdb":
+        return request.param, _make_duckdb_pipeline()
+    if request.param == "sqlite":
+        return request.param, _make_sqlite_pipeline(tmp_path)
+    return request.param, _make_pandas_pipeline()
+
+
+# ---------------------------------------------------------------------------
+# Protocol conformance across DuckDB, SQLite, and pandas
+# ---------------------------------------------------------------------------
+
+
+class TestPipelineQueryableConformance:
+    def test_protocol_and_dual_schema_and_metadata(self):
+        p = _make_duckdb_pipeline()
+        assert isinstance(p, Queryable)
+        assert is_queryable(p)
+        assert as_queryable(p) is p
+        assert p.to_dataset() is None
+        assert queryable_dataset(p) is None
+
+        # Legacy dict access still works
+        assert "state" in p.schema
+        assert isinstance(p.schema, dict)
+        assert list(c for c in p.schema if c != "__len__") == [
+            "state", "year", "mw", "active", "day", "ts"
+        ]
+
+        # Queryable callable schema() returns ColumnMeta with catalog labels/units/descriptions
+        meta = p.schema()
+        assert list(meta) == ["state", "year", "mw", "active", "day", "ts"]
+        assert all(isinstance(v, ColumnMeta) for v in meta.values())
+        assert meta["state"].kind == "string"
+        assert meta["state"].attrs["description"] == "Two-letter state code"
+        assert meta["year"].kind == "integer"
+        assert meta["mw"].kind == "number"
+        assert meta["mw"].label == "Capacity"
+        assert meta["mw"].units == "MW"
+        assert meta["mw"].attrs["description"] == "Rated capacity"
+        assert meta["active"].kind == "boolean"
+        # DuckDB's pandas schema exposes DATE columns as datetime64
+        assert meta["day"].kind == "datetime"
+        assert meta["ts"].kind == "datetime"
+
+    def test_distinct_values_and_column_span(self, backend_pipeline):
+        name, p = backend_pipeline
+        assert p.distinct_values("state") == ["CA", "OK", "TX"]
+        assert len(p.distinct_values("year", limit=2)) == 2
+        assert p.distinct_values("year", limit=0) == []
+        with pytest.raises(KeyError):
+            p.distinct_values("missing")
+
+        assert p.column_span("year") == (2001, 2021)
+        assert p.column_span("mw") == (1.0, 5.0)
+        if name == "duckdb":
+            assert p.column_span("day") == (dt.datetime(2025, 1, 1), dt.datetime(2025, 1, 5))
+        else:
+            assert p.column_span("day") == (dt.date(2025, 1, 1), dt.date(2025, 1, 5))
+        assert p.column_span("ts") == (dt.datetime(2025, 1, 1), dt.datetime(2025, 1, 5))
+        assert p.column_span("state") is None
+        assert p.column_span("active") is None
+        assert queryable_span(p, "year") == (2001, 2021)
+
+    def test_all_flowdash_predicates_and_immutability(self, backend_pipeline):
+        _, p = backend_pipeline
+
+        def years(preds):
+            fq, unapplied = p.apply_filters(preds)
+            assert unapplied == [], f"Unexpected unapplied: {unapplied}"
+            frame = fq.to_frame()
+            assert isinstance(frame, nw.DataFrame)
+            return sorted(frame["year"].to_list())
+
+        assert years([Predicate("state", "eq", "TX")]) == [2001, 2010]
+        assert years([Predicate("state", "ne", "TX")]) == [2005, 2020]
+        assert years([Predicate("state", "eq", None)]) == [2021]
+        assert years([Predicate("state", "ne", None)]) == [2001, 2005, 2010, 2020]
+        assert years([Predicate("state", "in", ("OK", "CA"))]) == [2005, 2020]
+        assert years([Predicate("state", "in", ())]) == []
+        assert years([Predicate("state", "in", ("TX", None))]) == [2001, 2010, 2021]
+        assert years([Predicate("state", "in", (None,))]) == [2021]
+        assert years([Predicate("state", "not_in", ())]) == [2001, 2005, 2010, 2020, 2021]
+        assert years([Predicate("state", "not_in", ("TX", "OK"))]) == [2020]
+        assert years([Predicate("state", "not_in", ("TX", None))]) == [2005, 2020]
+        assert years([Predicate("state", "not_in", (None,))]) == [2001, 2005, 2010, 2020]
+        assert years([Predicate("state", "is_null")]) == [2021]
+        assert years([Predicate("state", "is_not_null")]) == [2001, 2005, 2010, 2020]
+        assert years([Predicate("state", "contains", "T")]) == [2001, 2010]
+        assert years([Predicate("year", "lt", 2010)]) == [2001, 2005]
+        assert years([Predicate("year", "le", 2010)]) == [2001, 2005, 2010]
+        assert years([Predicate("year", "gt", 2010)]) == [2020, 2021]
+        assert years([Predicate("year", "ge", 2010)]) == [2010, 2020, 2021]
+        assert years([Predicate("year", "range", (2005, 2020), closed="both")]) == [2005, 2010, 2020]
+        assert years([Predicate("year", "range", (2005, 2020), closed="left")]) == [2005, 2010]
+        assert years([Predicate("year", "range", (2005, 2020), closed="right")]) == [2010, 2020]
+        assert years([Predicate("year", "range", (2005, 2020), closed="neither")]) == [2010]
+        assert years([Predicate("year", "range", (None, 2005))]) == [2001, 2005]
+        assert years([Predicate("year", "range", (2020, None))]) == [2020, 2021]
+        assert years([Predicate("year", "range", ("2005", "2010"))]) == [2005, 2010]
+        assert years([Predicate("active", "eq", True)]) == [2001, 2010, 2020]
+        assert years([Predicate("day", "range", ("2025-01-02", "2025-01-04"))]) == [2005, 2010, 2020]
+        assert years([Predicate("ts", "range", ("2025-01-02", "2025-01-04"))]) == [2005, 2010, 2020]
+
+        # Typed boolean combinators (And / Or / Not), including SQL 3-valued NULL semantics
+        combo = And((Or((Eq("state", "TX"), Eq("state", "CA"))), Not(Compare("year", "<", 2010))))
+        assert years([combo]) == [2010, 2020]
+        # NULL state row (2021) is excluded by NOT (state = 'TX') on all 3 backends
+        assert years([Not(Eq("state", "TX"))]) == [2005, 2020]
+        assert years([Not(In("state", ("TX", None)))]) == [2005, 2020]
+        assert years([Not(Contains("state", "T"))]) == [2005, 2020]
+
+        # Original pipeline was never mutated; per-view branching is completely independent
+        p_tx, _ = p.apply_filters([Predicate("state", "eq", "TX")])
+        p_ca, _ = p.apply_filters([Predicate("state", "eq", "CA")])
+        assert len(p.to_frame()) == 5
+        assert sorted(p_tx.to_frame()["year"].to_list()) == [2001, 2010]
+        assert sorted(p_ca.to_frame()["year"].to_list()) == [2020]
+        assert p.predicates == ()
+
+        # limit handling (including limit=0)
+        limited = p.to_frame(limit=2)
+        assert isinstance(limited, nw.DataFrame)
+        assert len(limited) == 2
+        empty = p.to_frame(limit=0)
+        assert isinstance(empty, nw.DataFrame)
+        assert len(empty) == 0
+        assert list(empty.columns) == ["state", "year", "mw", "active", "day", "ts"]
+        with pytest.raises(ValueError, match="non-negative"):
+            p.to_frame(limit=-1)
+
+    def test_unapplied_filters_returned_with_reasons(self, backend_pipeline):
+        _, p = backend_pipeline
+        filtered, unapplied = p.apply_filters(
+            [
+                Predicate("state", "in", ("TX",)),
+                Predicate("missing_col", "eq", 1),
+                Predicate("state", "range", (1, 10)),
+                Predicate("year", "eq", 2001, nearest=True),
+                Predicate("year", "lt", None),
+                Predicate("active", "range", (False, True)),
+                Predicate("year", "contains", "20"),
+            ]
+        )
+        assert sorted(filtered.to_frame()["year"].to_list()) == [2001, 2010]
+        reasons = {u.column: u.reason for u in unapplied}
+        assert len(unapplied) == 6
+        assert reasons["missing_col"] == "no column 'missing_col'"
+        assert "cannot compare" in reasons["state"]
+        assert "no range" in reasons["active"]
+        assert any("gridded" in u.reason for u in unapplied if u.column == "year")
+
+
+# ---------------------------------------------------------------------------
+# SQLite TEXT dates & midnight bounds end-to-end on Pipeline
+# ---------------------------------------------------------------------------
+
+
+class TestSQLiteTextDatesOnPipeline:
+    def test_sqlite_text_date_range_and_midnight_bounds(self, tmp_path):
+        pytest.importorskip("sqlalchemy")
+        from lumen.sources.sqlalchemy import SQLAlchemySource
+
+        db_path = tmp_path / "dates.db"
+        conn = sqlite3.connect(db_path)
+        conn.execute("CREATE TABLE events (id INTEGER, d TEXT)")
+        conn.executemany(
+            "INSERT INTO events VALUES (?, ?)",
+            [
+                (1, "2001-05-16 12:00:00"),
+                (2, "2001-05-17"),
+                (3, "2001-05-17 00:00:00"),
+                (4, "2001-05-17 23:59:59.500"),
+                (5, "2001-05-18"),
+                (6, "2001-05-19 08:00:00"),
+            ],
+        )
+        conn.commit()
+        conn.close()
+
+        src = SQLAlchemySource(url=f"sqlite:///{db_path}", tables=["events"])
+        p = Pipeline(source=src, table="events")
+
+        # Whole-day date range keeps bare '2001-05-17', midnight, fractional last second, and '2001-05-18'
+        p_range, unapplied = p.apply_filters([Predicate("d", "range", (dt.date(2001, 5, 17), dt.date(2001, 5, 18)))])
+        assert unapplied == []
+        assert sorted(p_range.to_frame()["id"].to_list()) == [2, 3, 4, 5]
+
+        # Midnight datetime equality matches both '2001-05-17' and '2001-05-17 00:00:00'
+        p_eq, unapplied = p.apply_filters([Predicate("d", "eq", dt.datetime(2001, 5, 17, 0, 0))])
+        assert unapplied == []
+        assert sorted(p_eq.to_frame()["id"].to_list()) == [2, 3]
+
+        # Midnight >= includes bare date '2001-05-17'
+        p_ge, unapplied = p.apply_filters([Predicate("d", "ge", dt.datetime(2001, 5, 17, 0, 0))])
+        assert unapplied == []
+        assert sorted(p_ge.to_frame()["id"].to_list()) == [2, 3, 4, 5, 6]
+
+        # Midnight <= includes bare date '2001-05-17' and '2001-05-17 00:00:00'
+        p_le, unapplied = p.apply_filters([Predicate("d", "le", dt.datetime(2001, 5, 17, 0, 0))])
+        assert unapplied == []
+        assert sorted(p_le.to_frame()["id"].to_list()) == [1, 2, 3]
+
+
+# ---------------------------------------------------------------------------
+# Push-down below GROUP BY, MetricAggregate, and time-grain truncation
+# ---------------------------------------------------------------------------
+
+
+class TestAggregationAndMetricPushdown:
+    def test_metric_aggregate_pushes_dimensions_grain_ranges_and_base_columns(self):
+        pytest.importorskip("duckdb")
+        from lumen.sources.duckdb import DuckDBSource
+
+        df = pd.DataFrame({
+            "state": ["TX", "TX", "CA", "CA"],
+            "online_date": pd.to_datetime(["2025-01-01", "2025-01-03", "2025-01-08", "2025-01-15"]),
+            "mw": [10.0, 20.0, 30.0, 40.0],
+        })
+        src = DuckDBSource(uri=":memory:", tables={"turbines": "SELECT * FROM turbines"})
+        src._connection.register("_t", df)
+        src._connection.execute("CREATE TABLE turbines AS SELECT * FROM _t")
+        src._connection.unregister("_t")
+
+        metric_agg = MetricAggregate(
+            dimensions=[("online", "DATE_TRUNC('week', online_date)")],
+            measures=[("total_mw", "SUM(mw)")],
+            columns=["state", "online_date", "mw"],
+            temporal=["online"],
+            read="duckdb",
+            write="duckdb",
+        )
+        # Deliberately omit explicit schema= to verify auto-narrowing from MetricAggregate
+        p = Pipeline(
+            source=src,
+            table="turbines",
+            sql_transforms=[metric_agg, SQLLimit(limit=100, write="duckdb")],
+        )
+        assert list(p.schema()) == ["online", "total_mw"]
+
+        # 1. Unselected base column ("state") pushes BEFORE MetricAggregate
+        p_tx, unapplied = p.apply_filters([Predicate("state", "eq", "TX")])
+        assert unapplied == []
+        sql_tx = p_tx.compiled_sql()
+        assert sql_tx is not None
+        assert sql_tx.upper().index("WHERE") < sql_tx.upper().index("GROUP BY")
+        assert p_tx.to_frame()["total_mw"].sum() == 30.0
+
+        # 2. Full-span round trip on truncated time dimension must NOT drop the last bucket (2025-01-15)
+        span = p.column_span("online")
+        assert span == (dt.datetime(2025, 1, 1), dt.datetime(2025, 1, 15))
+        p_span, unapplied = p.apply_filters([Predicate("online", "range", span)])
+        assert unapplied == []
+        assert p_span.to_frame()["total_mw"].sum() == 100.0
+        # Filtered span also respects pre-aggregation predicates
+        assert p_tx.column_span("online") == (dt.datetime(2025, 1, 1), dt.datetime(2025, 1, 3))
+
+        # 3. Mid-range filter keeps only in-range rows of the partial first week
+        p_mid, unapplied = p.apply_filters(
+            [Predicate("online", "range", (dt.date(2025, 1, 2), dt.date(2025, 1, 10)))]
+        )
+        assert unapplied == []
+        assert p_mid.to_frame()["total_mw"].sum() == 50.0
+
+        # 4. Aggregate measure filters post-aggregation
+        p_big, unapplied = p.apply_filters([Predicate("total_mw", "ge", 35.0)])
+        assert unapplied == []
+        assert p_big.to_frame()["total_mw"].to_list() == [40.0]
+
+    def test_raw_sql_truncated_time_column_span_round_trip(self):
+        pytest.importorskip("duckdb")
+        from lumen.sources.duckdb import DuckDBSource
+
+        df = pd.DataFrame({
+            "online_date": pd.to_datetime(["2025-01-01", "2025-01-03", "2025-01-08", "2025-01-15"]),
+            "mw": [10.0, 20.0, 30.0, 40.0],
+        })
+        src = DuckDBSource(
+            uri=":memory:",
+            tables={"weekly": "SELECT DATE_TRUNC('week', online_date) AS online, SUM(mw) AS total_mw FROM turbines GROUP BY 1"},
+        )
+        src._connection.register("_t", df)
+        src._connection.execute("CREATE TABLE turbines AS SELECT * FROM _t")
+        src._connection.unregister("_t")
+
+        p = Pipeline(source=src, table="weekly")
+        span = p.column_span("online")
+        assert span == (dt.datetime(2025, 1, 1), dt.datetime(2025, 1, 15))
+        p_full, unapplied = p.apply_filters([Predicate("online", "range", span)])
+        assert unapplied == []
+        assert p_full.to_frame()["total_mw"].sum() == 100.0
+
+    def test_sql_groupby_pushes_grouping_key_and_base_column_without_explicit_schema(self):
+        p_raw = _make_duckdb_pipeline()
+        gb = SQLGroupBy(by=["state"], aggregates={"SUM": "mw"}, read="duckdb", write="duckdb")
+        # Omit explicit schema= to verify SQLGroupBy auto-narrowing and pre-aggregation pushdown
+        p = Pipeline(
+            source=p_raw.source,
+            table="fleet",
+            sql_transforms=[gb],
+        )
+        assert list(p.schema()) == ["state", "mw"]
+        # Grouping key pushes below GROUP BY
+        p_tx, unapplied = p.apply_filters([Predicate("state", "eq", "TX")])
+        assert unapplied == []
+        assert p_tx.compiled_sql().upper().index("WHERE") < p_tx.compiled_sql().upper().index("GROUP BY")
+        assert p_tx.to_frame()["mw"].to_list() == [4.0]
+
+        # Unselected base column ("year") pushes below GROUP BY
+        p_recent, unapplied = p.apply_filters([Predicate("year", "ge", 2010)])
+        assert unapplied == []
+        df_recent = p_recent.to_frame().to_pandas().set_index("state")["mw"].to_dict()
+        assert df_recent["TX"] == 3.0
+        assert df_recent["CA"] == 4.5
+
+    def test_cte_query_pipeline_supports_filters_distinct_and_span(self):
+        p_raw = _make_duckdb_pipeline()
+        cte_src = p_raw.source.create_sql_expr_source(
+            {
+                "cte_agg": (
+                    "WITH valid AS (SELECT state, mw FROM fleet WHERE state IS NOT NULL) "
+                    "SELECT state, SUM(mw) AS total_mw FROM valid GROUP BY state"
+                )
+            }
+        )
+        p = Pipeline(source=cte_src, table="cte_agg")
+        assert p.distinct_values("state") == ["CA", "OK", "TX"]
+        assert p.column_span("total_mw") == (2.5, 4.5)
+        p_big, unapplied = p.apply_filters([Predicate("total_mw", "ge", 4.0)])
+        assert unapplied == []
+        assert sorted(p_big.to_frame()["state"].to_list()) == ["CA", "TX"]
+
+    def test_blocked_column_past_raw_sql_aggregation_reports_unapplied(self):
+        p_raw = _make_duckdb_pipeline()
+        agg_src = p_raw.source.create_sql_expr_source(
+            {"by_state": "SELECT state, SUM(mw) AS total_mw FROM fleet GROUP BY state"}
+        )
+        p = Pipeline(source=agg_src, table="by_state")
+
+        # Grouping key pushes below GROUP BY
+        p_tx, unapplied = p.apply_filters([Predicate("state", "eq", "TX")])
+        assert unapplied == []
+        assert p_tx.compiled_sql().upper().index("WHERE") < p_tx.compiled_sql().upper().index("GROUP BY")
+        assert p_tx.to_frame()["total_mw"].to_list() == [4.0]
+
+        # Base-table column "year" not in output is reported as UnappliedFilter past aggregation
+        p_same, unapplied = p.apply_filters([Predicate("year", "ge", 2010)])
+        assert p_same is p
+        assert len(unapplied) == 1
+        assert unapplied[0].column == "year"
+        assert "aggregation" in unapplied[0].reason
+
+
+# ---------------------------------------------------------------------------
+# Query-hash caching & deduplication
+# ---------------------------------------------------------------------------
+
+
+class TestQueryHashCaching:
+    def test_shared_upstream_and_identical_filters_execute_sql_once(self, monkeypatch):
+        p = _make_duckdb_pipeline()
+        clear_query_cache(p.source)
+
+        calls: list[str] = []
+        orig_fetch = p.source.fetch
+
+        def counting_fetch(sql, params=None):
+            calls.append(sql)
+            return orig_fetch(sql, params)
+
+        monkeypatch.setattr(p.source, "fetch", counting_fetch)
+
+        # Two independent branches with identical filter share one cache entry
+        v1, _ = p.apply_filters([Predicate("state", "eq", "TX")])
+        v2, _ = p.apply_filters([Predicate("state", "eq", "TX")])
+        assert v1.query_key() == v2.query_key()
+        assert v1.query_key()[0] == id(p.source)
+
+        f1 = v1.to_frame()
+        f2 = v2.to_frame()
+        assert len(calls) == 1
+        assert f1["year"].to_list() == f2["year"].to_list()
+
+        # Requesting a smaller limit reuses the cached full frame without re-running SQL
+        f_head = v1.to_frame(limit=1)
+        assert len(f_head) == 1
+        assert len(calls) == 1
+
+        # Different filter runs SQL again
+        v3, _ = p.apply_filters([Predicate("state", "eq", "CA")])
+        assert v3.query_key() != v1.query_key()
+        v3.to_frame()
+        assert len(calls) == 2
+
+        # Clearing source cache invalidates the pipeline query cache
+        p.source.clear_cache()
+        v1.to_frame()
+        assert len(calls) == 3
+
+        # Disabling source.cache_data bypasses the query cache
+        p.source.cache_data = False
+        calls.clear()
+        v1.to_frame()
+        v1.to_frame()
+        assert len(calls) == 2
+
+
+# ---------------------------------------------------------------------------
+# XArraySQLSource: to_dataset(), coordinate pruning, and nearest=True
+# ---------------------------------------------------------------------------
+
+
+class TestXArrayPipelineQueryable:
+    @pytest.mark.parametrize("sql_engine", ["duckdb", "datafusion"])
+    def test_xarray_pipeline_schema_pruning_nearest_and_to_dataset(self, sql_engine):
+        xr = pytest.importorskip("xarray")
+        pytest.importorskip("xarray_sql")
+        from lumen.sources.xarray_sql import XArraySQLSource
+
+        ds = xr.Dataset(
+            {
+                "air": (
+                    ("time", "lat", "lon"),
+                    np.arange(24, dtype=float).reshape(2, 3, 4),
+                    {"long_name": "Air Temperature", "units": "K"},
+                )
+            },
+            coords={
+                "time": pd.date_range("2025-01-01", periods=2),
+                "lat": ("lat", [10.0, 20.0, 30.0], {"long_name": "Latitude", "units": "degN"}),
+                "lon": ("lon", [-100.0, -90.0, -80.0, -70.0], {"long_name": "Longitude", "units": "degE"}),
+            },
+        )
+        src = XArraySQLSource.from_dataset(ds, sql_engine=sql_engine)
+        p = Pipeline(source=src, table="air")
+        assert isinstance(p, Queryable)
+
+        meta = p.schema()
+        assert meta["lat"].role == "dimension"
+        assert meta["lat"].label == "Latitude"
+        assert meta["lat"].units == "degN"
+        assert meta["air"].role == "variable"
+        assert meta["air"].label == "Air Temperature"
+        assert meta["air"].units == "K"
+
+        # Coordinate range pruning -> pruned xr.Dataset via to_dataset()
+        pruned, unapplied = p.apply_filters([
+            Predicate("lat", "range", (10.0, 20.0)),
+            Predicate("lon", "eq", -91.2, nearest=True),
+        ])
+        assert unapplied == []
+        out_ds = pruned.to_dataset()
+        assert out_ds is not None
+        assert list(out_ds.coords["lat"].values) == [10.0, 20.0]
+        assert list(out_ds.coords["lon"].values) == [-90.0]
+        assert out_ds.sizes == {"time": 2, "lat": 2, "lon": 1}
+
+        # Original pipeline still returns the full grid
+        full_ds = p.to_dataset()
+        assert full_ds.sizes == {"time": 2, "lat": 3, "lon": 4}
+        assert queryable_dataset(pruned) is not None
+
+
+# ---------------------------------------------------------------------------
+# FlowDash Queryable integration helpers
+# ---------------------------------------------------------------------------
+
+
+class TestFlowDashIntegration:
+    def test_pipeline_works_with_flowdash_global_filters_and_delivery(self):
+        p = _make_duckdb_pipeline()
+
+        assert columns_of(p) == [
+            ("state", "string"),
+            ("year", "integer"),
+            ("mw", "number"),
+            ("active", "boolean"),
+            ("day", "datetime"),
+            ("ts", "datetime"),
+        ]
+        assert column_options([p], "state") == ["CA", "OK", "TX"]
+        assert column_span([p], "year") == (2001, 2021)
+
+        filtered, problems = filter_frame_checked(
+            p,
+            {
+                "state": Predicate("state", "in", ("TX",)),
+                "mw": Predicate("mw", "range", (2.0, 5.0)),
+            },
+        )
+        assert isinstance(filtered, Pipeline)
+        assert problems == {}
+        assert filtered.to_frame()["year"].to_list() == [2010]
+
+        # Selection.filter works directly on Pipeline
+        sel = Selection((Predicate("state", "eq", "CA"),))
+        sel_out = sel.filter(p)
+        assert isinstance(sel_out, Pipeline)
+        assert sel_out.to_frame()["year"].to_list() == [2020]
+
+        # Port delivery: DataFrame port gets pandas, Queryable port keeps Pipeline lazy
+        import param
+        assert deliver_for_port(p, parameter=param.Parameter(), port_type="Queryable") is p
+        as_pd = deliver_for_port(p, parameter=param.DataFrame())
+        assert isinstance(as_pd, pd.DataFrame)
+        assert len(as_pd) == 5
+        assert isinstance(to_pandas_frame(p), pd.DataFrame)
+
+        # single_number on a 1-row, 1-column SQL Pipeline
+        one_src = p.source.create_sql_expr_source({"total": "SELECT SUM(mw) AS total FROM fleet"})
+        one_p = Pipeline(source=one_src, table="total")
+        assert single_number(one_p) == 16.0
