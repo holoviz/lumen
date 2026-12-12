@@ -545,6 +545,7 @@ def test_file_path_detection():
     assert source._is_file_path('SELECT * FROM READ_CSV(\'data.csv\')') == False
     assert source._is_file_path('WITH cte AS (SELECT * FROM orders) SELECT * FROM cte') == False
     assert source._is_file_path('INSERT INTO customers VALUES (1, \'John\')') == False
+    assert source._is_file_path('SELECT * FROM gpt-4o-mini.csv') == False
 
     # Edge cases - these could go either way depending on SQLGlot parsing
     # Just ensure they don't crash
@@ -804,6 +805,28 @@ def test_table_key_naming():
     # check_dtype=False because DuckDB may return strings as object dtype
     # while the original DataFrame might use the Arrow-backed StringDtype
     pd.testing.assert_frame_equal(result, df, check_dtype=False)
+
+
+def test_from_df_normalizes_table_names_and_roundtrips():
+    df = pd.DataFrame({
+        'model_type': ['LLM', 'Embedding'],
+        'input_tokens': [10, 5],
+        'output_tokens': [20, 0],
+    })
+    source = DuckDBSource.from_df({'gpt-4o-mini.csv': df})
+    assert source.get_tables() == ['gpt_4o_mini_csv']
+
+    sql = (
+        'SELECT AVG("input_tokens" + "output_tokens") '
+        'AS "avg_total_tokens" '
+        'FROM "gpt_4o_mini_csv" '
+        "WHERE \"model_type\" = 'LLM'"
+    )
+    derived = source.create_sql_expr_source(tables={'query': sql})
+    reloaded = DuckDBSource.from_spec(derived.to_spec())
+    assert reloaded.get_tables() == ['gpt_4o_mini_csv', 'query']
+    res = reloaded.get('query')['avg_total_tokens'].tolist()
+    assert res == [30.0]
 
 
 def test_absolute_vs_relative_paths(sample_csv_files):
