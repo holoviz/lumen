@@ -595,15 +595,44 @@ def filterable_columns(pipeline: Pipeline) -> list[str]:
     return list(dict.fromkeys([*columns, *base]))
 
 
-def _pushed_down(pipeline: Pipeline, condition: list[tuple[str, Any]]) -> tuple[Pipeline, list[tuple[str, Any]]]:
+def _truncated_columns(pipeline: Pipeline) -> dict[str, str]:
+    """
+    The time dimensions of a structured metric pipeline that truncate a
+    column of the rows it aggregates to a grain, by name, with that column.
+    """
+    step = _metric_step(pipeline)
+    if step is None or not isinstance(step[1], MetricAggregate):
+        return {}
+    transform = step[1]
+    dimensions = _METRIC_DIMENSIONS.get(pipeline, {})
+    truncated = {}
+    for name, expr in transform.dimensions:
+        column = dimensions.get(name, (None,))[0]
+        if name not in transform.temporal or column not in transform.columns:
+            continue
+        parsed = sqlglot.parse_one(expr, read=transform.read)
+        if not (isinstance(parsed, sqlglot.exp.Column) and not parsed.table):
+            truncated[name] = column
+    return truncated
+
+
+def _pushed_down(pipeline: Pipeline, condition: list[tuple[str, Any]],
+                 buckets: bool = False) -> tuple[Pipeline, list[tuple[str, Any]]]:
     """
     ``pipeline`` with the conditions that filter a metric's rows before it
     aggregates them applied there, and the conditions left to filter its
     result. A condition on a column of the aggregated rows, or on a
-    dimension that is one, filters before the aggregation; one on a measure
-    or a truncated time dimension filters the result. On a SQL metric a
-    condition on a column of a table the query reads that the result does
-    not have filters that table inside the query.
+    dimension that is one, filters before the aggregation, and so does a
+    range on a time dimension that truncates a column to a grain, on the
+    column's times: a bucket that starts before the range keeps its rows
+    inside it. With ``buckets``, as for a chart's selection, which
+    highlights the bars whose start is in the brush, such a range selects
+    whole buckets instead. A value or list of values on a truncated time
+    dimension, e.g. a clicked bar, selects buckets, and so does any
+    condition on a time dimension defined by an ``expr``; one on a measure
+    filters the result. On a SQL metric a condition on a column of a table
+    the query reads that the result does not have filters that table
+    inside the query.
     """
     step = _metric_step(pipeline)
     if step is None:
@@ -617,10 +646,13 @@ def _pushed_down(pipeline: Pipeline, condition: list[tuple[str, Any]]) -> tuple[
             parsed = sqlglot.parse_one(expr, read=transform.read)
             if isinstance(parsed, sqlglot.exp.Column) and not parsed.table:
                 plain[name] = parsed.name
+        truncated = {} if buckets else _truncated_columns(pipeline)
         for field, value in condition:
             column = isinstance(field, SourceColumn)
             if field in plain and not column:
                 before.append((plain[field], value))
+            elif field in truncated and not column and isinstance(value, (tuple, Range)):
+                before.append((truncated[field], value))
             elif (column or field not in outputs) and field in transform.columns:
                 before.append((field, value))
             else:
@@ -655,11 +687,13 @@ def _pushed_down(pipeline: Pipeline, condition: list[tuple[str, Any]]) -> tuple[
 
 
 def conditioned_pipeline(pipeline: Pipeline, conditions: list[tuple[str, Any]],
-                         limit: int = RESULT_LIMIT) -> Pipeline:
+                         limit: int = RESULT_LIMIT, buckets: bool = False) -> Pipeline:
     """
     ``pipeline`` keeping the rows that match every ``(field, value)``
     condition, as one filter step. On a metric pipeline a condition on the
-    rows it aggregates is applied before the aggregation, see ``_pushed_down``.
+    rows it aggregates is applied before the aggregation, and ``buckets``
+    keeps a range on a truncated time dimension on whole buckets, see
+    ``_pushed_down``.
     """
     _check_pipeline(pipeline)
     columns = filterable_columns(pipeline)
@@ -669,7 +703,7 @@ def conditioned_pipeline(pipeline: Pipeline, conditions: list[tuple[str, Any]],
     condition = [(field, filter_condition(value)) for field, value in conditions if filter_value(value)]
     if not condition:
         return pipeline
-    pipeline, condition = _pushed_down(pipeline, condition)
+    pipeline, condition = _pushed_down(pipeline, condition, buckets)
     if not condition:
         return pipeline
     if pipeline.pipeline is not None:
@@ -993,7 +1027,8 @@ def column_values(pipeline: Any, column: str, limit: int = FILTER_OPTIONS, span:
     so no rows are fetched; otherwise they come from the fetched rows.
     Dates are given in ISO format, as panel-flowdash offers them. A metric
     dimension its result lacks offers the values of its column in the rows
-    the metric aggregates, see ``metric_dimensions``.
+    the metric aggregates, see ``metric_dimensions``, and the span of a time
+    dimension that truncates a column is that column's, see ``_pushed_down``.
     """
     if not isinstance(pipeline, Pipeline):
         return None
@@ -1001,6 +1036,8 @@ def column_values(pipeline: Any, column: str, limit: int = FILTER_OPTIONS, span:
     field = column if dimension is None else SourceColumn(dimension[0])
     if dimension is None and column not in pipeline_columns(pipeline):
         return None
+    if span and dimension is None and (raw := _truncated_columns(pipeline).get(column)):
+        field = SourceColumn(raw)
     source = pipeline.source
     sql = input_rows_sql(pipeline, field)
     if sql is not None:
@@ -2212,7 +2249,7 @@ class FilterNode(PipelineNode):
         if self.field:
             pipeline = filtered_pipeline(pipeline, self.field, self.value, limit)
         if self.selection is not None and not self.selection.empty:
-            pipeline = conditioned_pipeline(pipeline, selection_conditions(self.selection), limit)
+            pipeline = conditioned_pipeline(pipeline, selection_conditions(self.selection), limit, buckets=True)
         return pipeline
 
     @param.output(param.Parameter)

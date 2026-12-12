@@ -21,7 +21,8 @@ from lumen.flowdash import (
 )
 from lumen.flowdash.contracts import usages
 from lumen.flowdash.table_view import (
-    TABLE_SETTINGS, check_table, table_fields, tabulator_options,
+    _EMPTY_WHEN_MISSING as EMPTY, TABLE_SETTINGS, check_table, table_fields,
+    tabulator_options,
 )
 from lumen.views.base import Table
 
@@ -83,7 +84,7 @@ def test_spec_options_become_tabulator_options(source):
     assert table.show_index and table.layout == "fit_columns" and table.header_filters
     assert table.frozen_columns == ["category"] and table.hidden_columns == ["amount"]
     assert table.sorters == [{"field": "amount", "dir": "desc"}]
-    assert table.formatters == {"amount": {"type": "progress", "max": 20}}
+    assert table.formatters == {"amount": {"type": EMPTY["progress"], "max": 20}}
     assert table.titles == {"category": "Category"} and table.widths == {"category": 120}
 
 
@@ -260,12 +261,21 @@ def test_number_formatter_becomes_money_without_a_symbol():
     assert check_table(spec, ["count", "mass", "price"]) == spec
     options = tabulator_options(spec, whole_columns=["count"])
     assert options["formatters"] == {
-        "count": {"type": "money", "symbol": "", "precision": 0},
-        "mass": {"type": "money", "symbol": "", "precision": 1},
-        "price": {"type": "money", "symbol": "$", "precision": 0},
+        "count": {"type": EMPTY["money"], "symbol": "", "precision": 0},
+        "mass": {"type": EMPTY["money"], "symbol": "", "precision": 1},
+        "price": {"type": EMPTY["money"], "symbol": "$", "precision": 0},
     }
     assert tabulator_options({"formatters": {"mass": "number"}})["formatters"] == {
-        "mass": {"type": "money", "symbol": "", "precision": 2},
+        "mass": {"type": EMPTY["money"], "symbol": "", "precision": 2},
+    }
+
+
+def test_formatters_of_numbers_leave_a_missing_value_empty():
+    spec = {"formatters": {"done": "progress", "stars": {"type": "star", "stars": 3}, "level": "traffic",
+                           "name": "plaintext", "ok": {"type": "tickCross", "allowEmpty": True}}}
+    assert tabulator_options(spec)["formatters"] == {
+        "done": {"type": EMPTY["progress"]}, "stars": {"type": EMPTY["star"], "stars": 3},
+        "level": {"type": EMPTY["traffic"]}, "name": "plaintext", "ok": {"type": "tickCross", "allowEmpty": True},
     }
 
 
