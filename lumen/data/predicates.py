@@ -745,7 +745,14 @@ def from_lumen_condition(
             if not parts:
                 return None
             return parts[0] if len(parts) == 1 else Or(tuple(parts))
-        return In(column, tuple(val), column_type=column_type)
+        if any(_is_range_like(v) for v in val):
+            raise PredicateError(f"Condition {value!r} on {column!r} mixes ranges with other values.")
+        unwrapped = [unwrap_scalar(v) for v in val]
+        if any(isinstance(v, bool) for v in unwrapped):
+            if not all(isinstance(v, bool) for v in unwrapped):
+                raise PredicateError(f"Condition {value!r} on {column!r} mixes booleans with other values.")
+            return In(column, tuple(unwrapped), column_type=column_type or "boolean")
+        return In(column, tuple(unwrapped), column_type=column_type)
     raise PredicateError(f"Unsupported condition {value!r} on column {column!r}.")
 
 
@@ -1158,30 +1165,6 @@ def compile_predicates(
     )
 
 
-def predicate_to_sql(
-    predicate: SQLPredicate,
-    *,
-    dialect: str | None = None,
-    table: str | None = None,
-    column_types: Mapping[str, ColumnType] | None = None,
-    column_map: Mapping[str, str | exp.Expression] | None = None,
-) -> str | None:
-    """Compile *predicate* directly to a SQL fragment string in *dialect*."""
-    norm_dialect = normalize_dialect(dialect)
-    expr = compile_predicate(
-        predicate,
-        dialect=norm_dialect,
-        table=table,
-        column_types=column_types,
-        column_map=column_map,
-    )
-    if expr is None:
-        return None
-    return expr.sql(dialect=norm_dialect)
-
-
-
-
 def _unwrap_cast_column(node: exp.Expression | None) -> exp.Column | None:
     while node is not None:
         if isinstance(node, exp.Column):
@@ -1486,7 +1469,6 @@ __all__ = [
     "from_lumen_condition",
     "normalize_column_type",
     "normalize_dialect",
-    "predicate_to_sql",
     "push_predicates_into_sql",
     "unwrap_scalar",
     "wrap_query_as_subquery",

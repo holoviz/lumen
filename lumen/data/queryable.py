@@ -24,7 +24,9 @@ import sqlglot
 
 from sqlglot import exp
 
-from ..transforms.sql import MetricAggregate, SQLGroupBy, SQLTransform
+from ..transforms.sql import (
+    MetricAggregate, SQLGroupBy, SQLLimit, SQLTransform,
+)
 from . import predicates as P
 
 if TYPE_CHECKING:
@@ -141,17 +143,45 @@ def _source_column_metadata(source: Source | None, table: str | None) -> dict[st
     return out
 
 
+def _source_sql_column_types(
+    source: Source | None,
+    table: str | None,
+    dialect: str | None,
+) -> dict[str, str]:
+    """Read native SQL column types for *table* without scanning rows.
+
+    ``BaseSQLSource.get_schema`` runs ``execute()``, which on DuckDB converts
+    ``DATE`` columns to ``datetime64`` and reports ``format='datetime'``.
+    """
+    if source is None or not table:
+        return {}
+    conn = getattr(source, "_connection", None)
+    if conn is not None and hasattr(source, "_execute_resolving_tables") and hasattr(source, "get_sql_expr"):
+        try:
+            sql_expr = source.get_sql_expr(table)
+            schema_sql = SQLLimit(limit=0, read=dialect, write=dialect).apply(sql_expr)
+            params = getattr(source, "table_params", {}).get(table)
+            with conn.cursor() as cur:
+                res = source._execute_resolving_tables(cur, schema_sql, params)
+                return {str(d[0]): str(d[1]) for d in (res.description or ())}
+        except Exception:
+            return {}
+    return {}
+
+
 def json_schema_to_column_meta(
     raw_schema: Mapping[str, Any],
     *,
     source: Source | None,
     table: str | None,
+    skip_sql_types: set[str] | frozenset[str] = frozenset(),
 ) -> dict[str, ColumnMeta]:
     from panel_flowdash.queryable import ColumnMeta
 
     dialect = P.normalize_dialect(getattr(source, "dialect", None)) if source is not None else None
     col_meta_map = _source_column_metadata(source, table)
     ds = getattr(source, "dataset", None) if source is not None else None
+    sql_types: dict[str, str] | None = None
 
     result: dict[str, ColumnMeta] = {}
     for col, spec in raw_schema.items():
@@ -159,7 +189,24 @@ def json_schema_to_column_meta(
             continue
         col_name = str(col)
         spec_dict = spec if isinstance(spec, Mapping) else {}
+        meta_entry = col_meta_map.get(col_name, {})
         col_type = P.normalize_column_type(spec_dict, dialect=dialect)
+
+        if col_name not in skip_sql_types:
+            raw_dt = meta_entry.get("data_type")
+            if isinstance(raw_dt, str) and raw_dt:
+                meta_type = P.normalize_column_type(raw_dt, dialect=dialect)
+                if col_type == "timestamp" and meta_type == "date":
+                    col_type = "date"
+                elif dialect == "sqlite" and col_type == "string" and meta_type == "text_date":
+                    col_type = "text_date"
+            if col_type == "timestamp":
+                if sql_types is None:
+                    sql_types = _source_sql_column_types(source, table, dialect)
+                if (native_dt := sql_types.get(col_name)) and (
+                    P.normalize_column_type(native_dt, dialect=dialect) == "date"
+                ):
+                    col_type = "date"
 
         if col_type == "timestamp":
             kind = "datetime"
@@ -167,7 +214,9 @@ def json_schema_to_column_meta(
             # Detect whether SQLite TEXT dates include time components.
             enums = [v for v in (spec_dict.get("enum") or ()) if isinstance(v, str)]
             has_time = any((" " in v or "T" in v) for v in enums[:20])
-            kind = "datetime" if (has_time or spec_dict.get("format") == "datetime") else "date"
+            raw_dt = meta_entry.get("data_type")
+            meta_is_date = isinstance(raw_dt, str) and P.normalize_column_type(raw_dt, dialect=None) == "date"
+            kind = "datetime" if (has_time or (spec_dict.get("format") == "datetime" and not meta_is_date)) else "date"
         elif col_type in ("integer", "number", "boolean", "date", "categorical", "string", "other"):
             kind = col_type
         else:
@@ -186,7 +235,6 @@ def json_schema_to_column_meta(
                 "other": "object",
             }.get(kind, "object")
 
-        meta_entry = col_meta_map.get(col_name, {})
         label = spec_dict.get("label") or spec_dict.get("title") or meta_entry.get("label") or meta_entry.get("long_name")
         units = spec_dict.get("units") or meta_entry.get("units")
         role: Literal["column", "dimension", "coordinate", "variable"] = "column"
@@ -279,6 +327,63 @@ def _narwhals_align_temporal(value: Any, dtype: nw.dtypes.DType) -> Any:
     return value
 
 
+def _str_temporal_spellings(value: Any) -> list[Any]:
+    """Return ISO string spelling(s) matching SQLite TEXT date semantics."""
+    if P._is_naive_midnight(value):
+        return [value.date().isoformat(), value.isoformat(sep=" ")]
+    if isinstance(value, dt.datetime):
+        return [value.isoformat(sep=" ")]
+    if P._is_bare_date(value):
+        return [value.isoformat()]
+    return [value]
+
+
+def _str_bound_value(value: Any, *, bare_date_if_midnight: bool) -> Any:
+    """Return an ISO string bound for a SQLite TEXT date column."""
+    if P._is_naive_midnight(value):
+        return value.date().isoformat() if bare_date_if_midnight else value.isoformat(sep=" ")
+    if isinstance(value, dt.datetime):
+        return value.isoformat(sep=" ")
+    if P._is_bare_date(value):
+        return value.isoformat()
+    return value
+
+
+def _always_false_expr(schema: Mapping[str, nw.dtypes.DType]) -> nw.Expr:
+    """Return a length-preserving all-False Narwhals mask (``nw.lit(False)`` fails ``filter``)."""
+    col = nw.col(next(iter(schema)))
+    return col.is_null() & (~col.is_null())
+
+
+def _eval_columnless(pred: SQLPredicate) -> bool:
+    """Evaluate boolean combinators when a frame has zero columns."""
+    if isinstance(pred, P.And):
+        return all(_eval_columnless(p) for p in pred.predicates)
+    if isinstance(pred, P.Or):
+        return any(_eval_columnless(p) for p in pred.predicates)
+    if isinstance(pred, P.Not):
+        return not _eval_columnless(pred.predicate)
+    return True
+
+
+def _resolve_object_date_schema(
+    frame: nw.DataFrame[Any] | nw.LazyFrame[Any],
+    nw_schema: Mapping[str, nw.dtypes.DType],
+    columns: set[str],
+) -> dict[str, nw.dtypes.DType]:
+    """Treat ``nw.Object`` columns holding Python ``datetime.date`` values as ``nw.Date``."""
+    resolved = dict(nw_schema)
+    if not isinstance(frame, nw.DataFrame) or len(frame) == 0:
+        return resolved
+    for col_name in columns:
+        if resolved.get(col_name) != nw.Object:
+            continue
+        series = frame[col_name].drop_nulls()
+        if len(series) > 0 and P._is_bare_date(series[0]):
+            resolved[col_name] = nw.Date
+    return resolved
+
+
 def _negate_predicate_to_narwhals_expr(
     pred: SQLPredicate,
     schema: Mapping[str, nw.dtypes.DType],
@@ -322,8 +427,7 @@ def _negate_predicate_to_narwhals_expr(
     if isinstance(pred, P.In):
         if not pred.values:
             if pred.negated:
-                first_col = next(iter(schema))
-                return nw.col(first_col).is_null() & (~nw.col(first_col).is_null())
+                return _always_false_expr(schema)
             return None
         col = nw.col(pred.column)
         non_null = [v for v in pred.values if v is not None]
@@ -340,8 +444,7 @@ def _negate_predicate_to_narwhals_expr(
         )
     inner = _predicate_to_narwhals_expr(pred, schema)
     if inner is None:
-        first_col = next(iter(schema))
-        return nw.col(first_col).is_null() & (~nw.col(first_col).is_null())
+        return _always_false_expr(schema)
     return (~inner) & (~nw.col(pred.column).is_null())
 
 
@@ -360,8 +463,7 @@ def _predicate_to_narwhals_expr(
         return expr
     if isinstance(pred, P.Or):
         if not pred.predicates:
-            first_col = next(iter(schema))
-            return nw.col(first_col).is_null() & (~nw.col(first_col).is_null())
+            return _always_false_expr(schema)
         parts = []
         for p in pred.predicates:
             e = _predicate_to_narwhals_expr(p, schema)
@@ -377,6 +479,8 @@ def _predicate_to_narwhals_expr(
 
     col = nw.col(pred.column)
     dtype = schema[pred.column]
+    is_dt_col = isinstance(dtype, nw.Datetime) or dtype == nw.Datetime
+    is_str_col = dtype == nw.String
 
     if isinstance(pred, P.IsNull):
         return (~col.is_null()) if pred.negated else col.is_null()
@@ -391,11 +495,16 @@ def _predicate_to_narwhals_expr(
         val = pred.value
         if val is None:
             return col.is_null()
-        if P._is_bare_date(val) and (isinstance(dtype, nw.Datetime) or dtype == nw.Datetime):
+        if P._is_bare_date(val) and (is_dt_col or is_str_col):
             return _predicate_to_narwhals_expr(
                 P.Between(pred.column, val, val, closed="both", column_type=pred.column_type),
                 schema,
             )
+        if is_str_col and isinstance(val, dt.datetime):
+            spellings = _str_temporal_spellings(val)
+            if len(spellings) > 1:
+                return col.is_in(spellings).fill_null(False)
+            return (col == spellings[0]).fill_null(False)
         aligned = _narwhals_align_temporal(val, dtype)
         return (col == aligned).fill_null(False)
 
@@ -407,27 +516,38 @@ def _predicate_to_narwhals_expr(
         if op == "!=":
             if val is None:
                 return ~col.is_null()
-            if P._is_bare_date(val) and (isinstance(dtype, nw.Datetime) or dtype == nw.Datetime):
-                lo = _narwhals_align_temporal(val, dtype)
+            if P._is_bare_date(val) and (is_dt_col or is_str_col):
+                lo = val.isoformat() if is_str_col else _narwhals_align_temporal(val, dtype)
                 lower = col < lo
                 if val == dt.date.max:
                     return lower.fill_null(False)
-                hi = _narwhals_align_temporal(val + dt.timedelta(days=1), dtype)
+                next_day = val + dt.timedelta(days=1)
+                hi = next_day.isoformat() if is_str_col else _narwhals_align_temporal(next_day, dtype)
                 return (lower | (col >= hi)).fill_null(False)
+            if is_str_col and isinstance(val, dt.datetime):
+                spellings = _str_temporal_spellings(val)
+                if len(spellings) > 1:
+                    return (~col.is_in(spellings).fill_null(False)) & (~col.is_null())
+                return ((col != spellings[0]) & (~col.is_null())).fill_null(False)
             aligned = _narwhals_align_temporal(val, dtype)
             return ((col != aligned) & (~col.is_null())).fill_null(False)
-        if P._is_bare_date(val) and (isinstance(dtype, nw.Datetime) or dtype == nw.Datetime):
+        if P._is_bare_date(val) and (is_dt_col or is_str_col):
             if op == "<=":
                 if val == dt.date.max:
                     return None
-                next_day = _narwhals_align_temporal(val + dt.timedelta(days=1), dtype)
-                return (col < next_day).fill_null(False)
+                next_day = val + dt.timedelta(days=1)
+                hi = next_day.isoformat() if is_str_col else _narwhals_align_temporal(next_day, dtype)
+                return (col < hi).fill_null(False)
             if op == ">":
                 if val == dt.date.max:
-                    return col.is_null() & (~col.is_null())
-                next_day = _narwhals_align_temporal(val + dt.timedelta(days=1), dtype)
-                return (col >= next_day).fill_null(False)
-        aligned = _narwhals_align_temporal(val, dtype)
+                    return _always_false_expr(schema)
+                next_day = val + dt.timedelta(days=1)
+                hi = next_day.isoformat() if is_str_col else _narwhals_align_temporal(next_day, dtype)
+                return (col >= hi).fill_null(False)
+        if is_str_col:
+            aligned = _str_bound_value(val, bare_date_if_midnight=(op in (">=", "<")))
+        else:
+            aligned = _narwhals_align_temporal(val, dtype)
         if op == "<":
             return (col < aligned).fill_null(False)
         if op == "<=":
@@ -442,16 +562,24 @@ def _predicate_to_narwhals_expr(
             return None
         start_in = pred.closed in ("both", "left")
         end_in = pred.closed in ("both", "right")
-        if isinstance(dtype, nw.Datetime) or dtype in (nw.Datetime, nw.String):
+        if is_dt_col or is_str_col:
             start, start_in, end, end_in, empty = P._day_bounds(start, start_in, end, end_in)
             if empty:
-                return col.is_null() & (~col.is_null())
+                return _always_false_expr(schema)
         parts = []
         if start is not None:
-            lo = _narwhals_align_temporal(start, dtype)
+            lo = (
+                _str_bound_value(start, bare_date_if_midnight=start_in)
+                if is_str_col
+                else _narwhals_align_temporal(start, dtype)
+            )
             parts.append((col >= lo) if start_in else (col > lo))
         if end is not None:
-            hi = _narwhals_align_temporal(end, dtype)
+            hi = (
+                _str_bound_value(end, bare_date_if_midnight=not end_in)
+                if is_str_col
+                else _narwhals_align_temporal(end, dtype)
+            )
             parts.append((col <= hi) if end_in else (col < hi))
         if not parts:
             return None
@@ -463,9 +591,19 @@ def _predicate_to_narwhals_expr(
     if isinstance(pred, P.In):
         vals = pred.values
         if not vals:
-            return None if pred.negated else (col.is_null() & (~col.is_null()))
+            return None if pred.negated else _always_false_expr(schema)
         has_null = any(v is None for v in vals)
-        non_null = [_narwhals_align_temporal(v, dtype) for v in vals if v is not None]
+        if is_str_col:
+            non_null: list[Any] = []
+            for v in vals:
+                if v is None:
+                    continue
+                if P._is_bare_date(v):
+                    non_null.extend(_str_temporal_spellings(dt.datetime.combine(v, dt.time())))
+                else:
+                    non_null.extend(_str_temporal_spellings(v))
+        else:
+            non_null = [_narwhals_align_temporal(v, dtype) for v in vals if v is not None]
         if not non_null:
             return (~col.is_null()) if pred.negated else col.is_null()
         if pred.negated:
@@ -483,7 +621,11 @@ def filter_frame(
     if not predicates:
         return frame
     nw_schema = frame.collect_schema()
-    expr = _predicate_to_narwhals_expr(P.And(tuple(predicates)), nw_schema)
+    combined = P.And(tuple(predicates))
+    if not nw_schema:
+        return frame if _eval_columnless(combined) else frame.head(0)
+    resolved_schema = _resolve_object_date_schema(frame, nw_schema, set(combined.columns))
+    expr = _predicate_to_narwhals_expr(combined, resolved_schema)
     if expr is None:
         return frame
     return frame.filter(expr)

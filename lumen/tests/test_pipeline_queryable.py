@@ -160,12 +160,11 @@ class TestPipelineQueryableConformance:
         assert meta["mw"].units == "MW"
         assert meta["mw"].attrs["description"] == "Rated capacity"
         assert meta["active"].kind == "boolean"
-        # DuckDB's pandas schema exposes DATE columns as datetime64
-        assert meta["day"].kind == "datetime"
+        assert meta["day"].kind == "date"
         assert meta["ts"].kind == "datetime"
 
     def test_distinct_values_and_column_span(self, backend_pipeline):
-        name, p = backend_pipeline
+        _, p = backend_pipeline
         assert p.distinct_values("state") == ["CA", "OK", "TX"]
         assert len(p.distinct_values("year", limit=2)) == 2
         assert p.distinct_values("year", limit=0) == []
@@ -174,10 +173,7 @@ class TestPipelineQueryableConformance:
 
         assert p.column_span("year") == (2001, 2021)
         assert p.column_span("mw") == (1.0, 5.0)
-        if name == "duckdb":
-            assert p.column_span("day") == (dt.datetime(2025, 1, 1), dt.datetime(2025, 1, 5))
-        else:
-            assert p.column_span("day") == (dt.date(2025, 1, 1), dt.date(2025, 1, 5))
+        assert p.column_span("day") == (dt.date(2025, 1, 1), dt.date(2025, 1, 5))
         assert p.column_span("ts") == (dt.datetime(2025, 1, 1), dt.datetime(2025, 1, 5))
         assert p.column_span("state") is None
         assert p.column_span("active") is None
@@ -589,7 +585,7 @@ class TestFlowDashIntegration:
             ("year", "integer"),
             ("mw", "number"),
             ("active", "boolean"),
-            ("day", "datetime"),
+            ("day", "date"),
             ("ts", "datetime"),
         ]
         assert column_options([p], "state") == ["CA", "OK", "TX"]
@@ -718,5 +714,170 @@ class TestFiltersAreNeverDropped:
         p = _make_sqlite_pipeline(tmp_path)
         kind = p.schema()["day"].kind
         values = p.distinct_values("day")
-        assert all(isinstance(v, dt.date) for v in values)
-        assert values[0] == (dt.date(2025, 1, 1) if kind == "date" else dt.datetime(2025, 1, 1))
+        assert kind == "date"
+        assert all(type(v) is dt.date for v in values)
+        assert values[0] == dt.date(2025, 1, 1)
+
+    @pytest.mark.parametrize("backend", ["duckdb", "sqlite"])
+    def test_non_lean_date_column_matches_lean_pipeline(self, backend, tmp_path):
+        """Non-lean pipelines on SQL DATE/TEXT-date columns must match lean SQL for eq, in, range."""
+        from lumen.transforms.base import Transform
+
+        class _NoopTransform(Transform):
+            def apply(self, df):
+                return df
+
+        lean = _make_duckdb_pipeline() if backend == "duckdb" else _make_sqlite_pipeline(tmp_path)
+        non_lean = Pipeline(
+            source=lean.source,
+            table=lean.table,
+            schema=dict(lean.schema),
+            transforms=[_NoopTransform()],
+        )
+
+        assert lean.schema()["day"].kind == "date"
+        assert non_lean.schema()["day"].kind == "date"
+        assert non_lean.compiled_sql() is None
+
+        lean_vals = lean.distinct_values("day")
+        non_lean_vals = non_lean.distinct_values("day")
+        assert all(type(v) is dt.date for v in lean_vals)
+        assert non_lean_vals == lean_vals
+        assert non_lean.column_span("day") == lean.column_span("day")
+
+        v = lean_vals[1]
+        v_midnight = dt.datetime.combine(v, dt.time())
+        pred_cases = [
+            [Predicate("day", "eq", v)],
+            [Predicate("day", "eq", v_midnight)],
+            [Predicate("day", "in", (lean_vals[0], lean_vals[2]))],
+            [Predicate("day", "range", (v, v))],
+            [Predicate("day", "range", (v_midnight, v_midnight))],
+            [Predicate("day", "range", (lean_vals[0], lean_vals[2]))],
+        ]
+        for preds in pred_cases:
+            lean_f, lean_unapplied = lean.apply_filters(preds)
+            non_lean_f, non_lean_unapplied = non_lean.apply_filters(preds)
+            assert lean_unapplied == []
+            assert non_lean_unapplied == []
+            expected_years = sorted(lean_f.to_frame()["year"].to_list())
+            assert expected_years, f"expected non-empty result for {preds}"
+            assert sorted(non_lean_f.to_frame()["year"].to_list()) == expected_years
+            assert sorted(non_lean_f.data["year"].tolist()) == expected_years
+
+    def test_filter_frame_empty_schema_does_not_raise(self):
+        from lumen.data.predicates import Or
+        from lumen.data.queryable import filter_frame
+
+        empty = nw.from_native(pd.DataFrame())
+        assert len(filter_frame(empty, [And(())])) == 0
+        assert len(filter_frame(empty, [Or(())])) == 0
+
+    def test_base_sql_source_without_execute_falls_back_to_get(self):
+        """A BaseSQLSource subclass implementing only get() (like IntakeSQLSource) must not call execute()."""
+        from lumen.sources.base import BaseSQLSource
+
+        df = pd.DataFrame({"state": ["TX", "CA", "TX"], "year": [2001, 2020, 2010]})
+
+        class _GetOnlySQLSource(BaseSQLSource):
+            source_type = "_test_get_only_sql"
+
+            def get_tables(self):
+                return ["fleet"]
+
+            def get_schema(self, table=None, limit=None, shuffle=False):
+                from lumen.util import get_dataframe_schema
+                schema = get_dataframe_schema(df)["items"]["properties"]
+                return {"fleet": schema} if table is None else schema
+
+            def get(self, table, **query):
+                return df.copy()
+
+        src = _GetOnlySQLSource()
+        p = Pipeline(source=src, table="fleet")
+        assert p.compiled_sql() is None
+        assert len(p.to_frame()) == 3
+        assert p.distinct_values("state") == ["CA", "TX"]
+        assert p.column_span("year") == (2001, 2020)
+
+        p_tx, unapplied = p.apply_filters([Predicate("state", "eq", "TX")])
+        assert unapplied == []
+        assert p_tx.to_frame()["year"].to_list() == [2001, 2010]
+        assert p_tx.data["year"].tolist() == [2001, 2010]
+
+    def test_base_sql_widget_filter_handles_sqlite_text_dates(self, tmp_path):
+        """Pipeline filters on SQLite TEXT date columns use typed predicates (whole-day & midnight bounds)."""
+        sqlalchemy = pytest.importorskip("sqlalchemy")
+        assert sqlalchemy is not None
+        from lumen.filters.base import ConstantFilter
+        from lumen.sources.sqlalchemy import SQLAlchemySource
+
+        db_path = tmp_path / "text_dates.db"
+        conn = sqlite3.connect(db_path)
+        conn.execute("CREATE TABLE events (id INTEGER, d TEXT)")
+        conn.executemany(
+            "INSERT INTO events VALUES (?, ?)",
+            [
+                (1, "2025-01-01"),
+                (2, "2025-01-01 00:00:00"),
+                (3, "2025-01-01 14:30:00"),
+                (4, "2025-01-02"),
+                (5, "2025-01-03"),
+            ],
+        )
+        conn.commit()
+        conn.close()
+
+        src = SQLAlchemySource(url=f"sqlite:///{db_path}", tables=["events"])
+
+        # Whole-day date range must include the bare-date row '2025-01-01' and afternoon timestamps.
+        p_range = Pipeline(
+            source=src,
+            table="events",
+            filters=[ConstantFilter(field="d", value=(dt.date(2025, 1, 1), dt.date(2025, 1, 1)))],
+        )
+        assert sorted(p_range.to_frame()["id"].to_list()) == [1, 2, 3]
+
+        # Naive midnight datetime equality must match both bare '2025-01-01' and '2025-01-01 00:00:00'.
+        p_mid = Pipeline(
+            source=src,
+            table="events",
+            filters=[ConstantFilter(field="d", value=dt.datetime(2025, 1, 1, 0, 0))],
+        )
+        assert sorted(p_mid.to_frame()["id"].to_list()) == [1, 2]
+
+    def test_to_dataset_returns_none_when_predicates_cannot_compile(self):
+        """to_dataset() must return None rather than silently dropping predicates when SQL cannot compile."""
+        xr = pytest.importorskip("xarray")
+        pytest.importorskip("xarray_sql")
+        pytest.importorskip("duckdb")
+        from lumen.filters.base import ConstantFilter
+        from lumen.sources.xarray_sql import XArraySQLSource
+
+        ds = xr.Dataset(
+            {"air": (("lat", "lon"), np.arange(6, dtype=float).reshape(2, 3))},
+            coords={"lat": [10.0, 20.0], "lon": [-100.0, -90.0, -80.0]},
+        )
+
+        # Case 1: table in table_params disables lean SQL compilation
+        src_params = XArraySQLSource(_dataset=ds, sql_engine="duckdb")
+        src_params.table_params = {"air": []}
+        p_params = Pipeline(source=src_params, table="air")
+        p_filtered, unapplied = p_params.apply_filters([Predicate("lat", "eq", 10.0)])
+        assert unapplied == []
+        assert p_filtered.compiled_sql(include_limit=False) is None
+        assert p_filtered.to_dataset() is None
+        assert p_filtered.to_frame()["lat"].to_list() == [10.0, 10.0, 10.0]
+
+        # Case 2: filter_in_sql=False with an active filter disables lean SQL compilation
+        src_nofilt = XArraySQLSource(_dataset=ds, sql_engine="duckdb")
+        src_nofilt.filter_in_sql = False
+        p_nofilt = Pipeline(
+            source=src_nofilt,
+            table="air",
+            filters=[ConstantFilter(field="lon", value=-90.0)],
+        )
+        p_nofilt_pred, unapplied = p_nofilt.apply_filters([Predicate("lat", "eq", 20.0)])
+        assert unapplied == []
+        assert p_nofilt_pred.compiled_sql(include_limit=False) is None
+        assert p_nofilt_pred.to_dataset() is None

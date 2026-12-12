@@ -20,9 +20,15 @@ from lumen.data.predicates import (
     And, Between, Compare, Contains, Eq, In, IsNull, Not, Or, PredicateError,
     coerce_predicate, compile_predicate, extract_truncated_column,
     from_flowdash_predicate, from_lumen_condition, normalize_column_type,
-    predicate_to_sql, push_predicates_into_sql,
+    normalize_dialect, push_predicates_into_sql,
 )
 from lumen.transforms.base import Range
+
+
+def predicate_to_sql(predicate, *, dialect=None, **kwargs):
+    norm_dialect = normalize_dialect(dialect)
+    expr = compile_predicate(predicate, dialect=norm_dialect, **kwargs)
+    return None if expr is None else expr.sql(dialect=norm_dialect)
 
 
 def apply_predicates_to_sql(sql, predicates, **kwargs):
