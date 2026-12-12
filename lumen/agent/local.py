@@ -75,7 +75,7 @@ class MalformedToolCall(AbstractCapability[Any]):
 
 TOO_SMALL = (
     "The Ollama server runs {model} with a context of {context:,} tokens, too small for the assistant, "
-    "whose requests take up to {needed:,}: Ollama cuts a longer prompt without saying so. Restart it with "
+    "which needs {needed:,}: Ollama cuts a longer prompt without saying so. Restart it with "
     "OLLAMA_CONTEXT_LENGTH={needed} or more, or give the model a larger num_ctx in a Modelfile."
 )
 
