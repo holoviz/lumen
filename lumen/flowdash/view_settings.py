@@ -132,7 +132,7 @@ def _pixels(key: str):
 
 
 def _compound(spec: dict) -> bool:
-    from ..ai.utils import is_compound_vegalite
+    from .._vegalite import is_compound_vegalite
 
     return is_compound_vegalite(spec)
 

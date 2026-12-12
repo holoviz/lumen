@@ -1421,17 +1421,25 @@ def check_metric(metric: Metric, source: Source) -> None:
                                        ("parameters", name, "column"))
         times = [d for d in metric.dimensions.values() if d.time]
         query = Query(list(metric.measures), [d for d in metric.dimensions if not metric.dimensions[d].time])
-        transforms = [aggregate(metric, query, values, dialect)]
-        transforms += [aggregate(metric, Query(list(metric.measures), [d.name], grain), {}, dialect)
-                       for d in times for grain in d.grains]
+        checks: list[tuple[MetricAggregate, bool]] = [(aggregate(metric, query, values, dialect), True)]
+        for d in times:
+            # Non-SQLite dialects compile all standard grains to DATE_TRUNC(<GRAIN>, expr),
+            # so probing the first grain validates the time column across all of them.
+            same_trunc = dialect != "sqlite" and all(grain in GRAINS for grain in d.grains)
+            for i, grain in enumerate(d.grains):
+                checks.append((
+                    aggregate(metric, Query(list(metric.measures), [d.name], grain), {}, dialect),
+                    not same_trunc or i == 0,
+                ))
         base = table_sql(metric.table, dialect)
-        for transform in transforms:
+        for transform, should_probe in checks:
             try:
                 sql = transform.apply(base)
                 check_query(sql, source)
             except (ValueError, sqlglot.errors.SqlglotError) as exc:
                 raise MetricCheckError(f"Metric {metric.name!r}: {exc}") from None
-            _probe(source, sql, metric)
+            if should_probe:
+                _probe(source, sql, metric)
 
 
 def table_sql(table: str, dialect: str | None) -> str:

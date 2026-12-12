@@ -44,9 +44,23 @@ class NumpyEmbeddings(Embeddings):
 
     def __init__(self, **params):
         super().__init__(**params)
-        self._projection = np.random.Generator(np.random.PCG64(seed=self.seed)).normal(
-            0, 1, (self.vocab_size, self.embedding_dim)
-        )
+        self._projection_matrix = None
+        self._projection_key = None
+
+    @property
+    def _projection(self) -> np.ndarray:
+        key = (self.seed, self.vocab_size, self.embedding_dim)
+        if self._projection_matrix is None or self._projection_key != key:
+            self._projection_matrix = np.random.Generator(np.random.PCG64(seed=self.seed)).normal(
+                0, 1, (self.vocab_size, self.embedding_dim)
+            )
+            self._projection_key = key
+        return self._projection_matrix
+
+    @_projection.setter
+    def _projection(self, value: np.ndarray) -> None:
+        self._projection_matrix = value
+        self._projection_key = (self.seed, self.vocab_size, self.embedding_dim)
 
     def get_char_ngrams(self, text, n=3):
         text = re.sub(r"\W+", "", text.lower())
@@ -55,6 +69,9 @@ class NumpyEmbeddings(Embeddings):
         return [text[i : i + n] for i in range(len(text) - n + 1)]
 
     async def embed(self, texts: list[str]) -> list[list[float]]:
+        if not texts:
+            return []
+        projection = self._projection
         embeddings = []
         for text in texts:
             filtered_text = STOP_WORDS_RE.sub("", text)
@@ -67,7 +84,7 @@ class NumpyEmbeddings(Embeddings):
                 index = self.hash_func(ngram) % self.vocab_size
                 vector[index] += 1
 
-            dense_vector = np.dot(vector, self._projection)
+            dense_vector = np.dot(vector, projection)
             norm = np.linalg.norm(dense_vector)
             if norm > 0:
                 dense_vector /= norm

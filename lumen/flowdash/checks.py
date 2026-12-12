@@ -22,6 +22,10 @@ from sqlglot.errors import OptimizeError
 from sqlglot.optimizer.qualify import qualify
 from sqlglot.tokens import TokenType
 
+from .._vegalite import (
+    extract_transform_as_keys, is_compound_vegalite, validate_vegalite_spec,
+    vegalite_field_references,
+)
 from ..data.sql import validate_read_only_sql
 from ..data.sql_names import nearest
 from ..data.utils import ANSI_ESCAPE, format_tool_error
@@ -527,12 +531,10 @@ def check_query(
 
 
 def _transform_fields(spec: Any) -> set[str]:
-    from ..ai.agents.vega_lite import VegaLiteAgent
-
     fields: set[str] = set()
     if isinstance(spec, dict):
         if isinstance(spec.get("transform"), list):
-            fields.update(VegaLiteAgent._extract_as_keys(spec["transform"]))
+            fields.update(extract_transform_as_keys(spec["transform"]))
         for value in spec.values():
             fields |= _transform_fields(value)
     elif isinstance(spec, list):
@@ -558,8 +560,6 @@ def check_chart(spec: dict[str, Any], columns: list[str]) -> dict[str, Any]:
     any other ``data`` or ``datasets``, at any depth, is refused, as is any
     ``url``, ``href`` or ``baseURL``; ``usermeta`` (embed options) is dropped.
     """
-    from ..ai.utils import _spec_field_references, normalize_vegalite_spec
-
     if not isinstance(spec, dict):
         raise ValueError("The spec must be a Vega-Lite JSON object.")
     spec = copy.deepcopy(spec)
@@ -570,7 +570,7 @@ def check_chart(spec: dict[str, Any], columns: list[str]) -> dict[str, Any]:
         raise ValueError("The chart's data comes from the data node; remove `data` and `datasets` from the spec.")
     if _has_key(spec, URL_KEYS):
         raise ValueError("Charts may not load or link to URLs; remove `url` and `href` from the spec.")
-    references = {field_column(name) for name in _spec_field_references(spec, "vega-lite")}
+    references = {field_column(name) for name in vegalite_field_references(spec)}
     unknown = references - set(columns) - _transform_fields(spec)
     if unknown:
         raise ValueError(
@@ -578,7 +578,17 @@ def check_chart(spec: dict[str, Any], columns: list[str]) -> dict[str, Any]:
             f"Its columns are: {', '.join(columns)}."
         )
     try:
-        normalize_vegalite_spec(copy.deepcopy(spec))
+        checked = copy.deepcopy(spec)
+        for key in ("sizing_mode", "min_height", "type"):
+            checked.pop(key, None)
+        checked.setdefault("$schema", "https://vega.github.io/schema/vega-lite/v5.json")
+        if is_compound_vegalite(checked):
+            checked.pop("width", None)
+            checked.pop("height", None)
+        else:
+            checked.setdefault("width", "container")
+            checked.setdefault("height", "container")
+        validate_vegalite_spec(checked)
     except Exception as exc:
         raise ValueError(f"Invalid Vega-Lite spec: {exc}") from exc
     return spec
