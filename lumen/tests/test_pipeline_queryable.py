@@ -405,7 +405,12 @@ class TestAggregationAndMetricPushdown:
 
         p = Pipeline(source=src, table="weekly")
         span = p.column_span("online")
-        assert span == (dt.datetime(2024, 12, 30), dt.datetime(2025, 1, 13))
+        expected = (
+            (dt.date(2024, 12, 30), dt.date(2025, 1, 13))
+            if p.schema()["online"].kind == "date"
+            else (dt.datetime(2024, 12, 30), dt.datetime(2025, 1, 13))
+        )
+        assert span == expected
         p_full, unapplied = p.apply_filters([Predicate("online", "range", span)])
         assert unapplied == []
         assert p_full.to_frame()["total_mw"].sum() == 100.0
@@ -519,6 +524,46 @@ class TestQueryHashCaching:
         v1.to_frame()
         v1.to_frame()
         assert len(calls) == 2
+
+    def test_base_column_meta_is_cached_across_sql_compilations(self, monkeypatch):
+        """Base-column native type lookup runs at most once until schema invalidation."""
+        pytest.importorskip("duckdb")
+        from lumen.data import queryable as Q
+        from lumen.sources.duckdb import DuckDBSource
+
+        src = DuckDBSource(uri=":memory:", tables={"t": "SELECT * FROM events"})
+        src._connection.execute(
+            "CREATE TABLE events AS "
+            "SELECT DATE '2025-01-01' AS day, 'TX' AS state, 10.0 AS mw "
+            "UNION ALL SELECT DATE '2025-01-02', 'CA', 20.0"
+        )
+        gb = SQLGroupBy(by=["state"], aggregates={"SUM": "mw"}, read="duckdb", write="duckdb")
+        p = Pipeline(source=src, table="t", sql_transforms=[gb])
+
+        calls = 0
+        orig = Q._source_sql_column_types
+
+        def counting(*args, **kwargs):
+            nonlocal calls
+            calls += 1
+            return orig(*args, **kwargs)
+
+        monkeypatch.setattr(Q, "_source_sql_column_types", counting)
+
+        assert p.compiled_sql() is not None
+        assert len(p.to_frame()) == 2
+        assert p.distinct_values("state") == ["CA", "TX"]
+        assert p.column_span("mw") == (10.0, 20.0)
+        p_day, unapplied = p.apply_filters([Predicate("day", "eq", dt.date(2025, 1, 1))])
+        assert unapplied == []
+        assert p_day.to_frame()["state"].to_list() == ["TX"]
+        assert calls == 1
+
+        # Mutating schema invalidates both output and base column meta caches
+        p.schema["extra"] = {"type": "string"}
+        assert p._base_column_meta_cache is None
+        assert p.compiled_sql() is not None
+        assert calls == 2
 
 
 
@@ -806,7 +851,7 @@ class TestFiltersAreNeverDropped:
         assert p_tx.data["year"].tolist() == [2001, 2010]
 
     def test_base_sql_widget_filter_handles_sqlite_text_dates(self, tmp_path):
-        """Pipeline filters on SQLite TEXT date columns use typed predicates (whole-day & midnight bounds)."""
+        """Widget filters on SQLite TEXT date columns agree between to_frame() and Pipeline.data."""
         sqlalchemy = pytest.importorskip("sqlalchemy")
         assert sqlalchemy is not None
         from lumen.filters.base import ConstantFilter
@@ -830,21 +875,64 @@ class TestFiltersAreNeverDropped:
 
         src = SQLAlchemySource(url=f"sqlite:///{db_path}", tables=["events"])
 
-        # Whole-day date range must include the bare-date row '2025-01-01' and afternoon timestamps.
-        p_range = Pipeline(
-            source=src,
-            table="events",
-            filters=[ConstantFilter(field="d", value=(dt.date(2025, 1, 1), dt.date(2025, 1, 1)))],
-        )
-        assert sorted(p_range.to_frame()["id"].to_list()) == [1, 2, 3]
+        cases = [
+            ((dt.date(2025, 1, 1), dt.date(2025, 1, 1)), [1, 2, 3]),
+            (dt.datetime(2025, 1, 1, 0, 0), [1, 2]),
+            (dt.date(2025, 1, 1), [1, 2, 3]),
+            ([dt.date(2025, 1, 1), dt.date(2025, 1, 2)], [1, 2, 4]),
+            ((dt.datetime(2025, 1, 1, 0, 0), dt.datetime(2025, 1, 2, 0, 0)), [1, 2, 3, 4]),
+        ]
+        for value, expected in cases:
+            p = Pipeline(
+                source=src,
+                table="events",
+                filters=[ConstantFilter(field="d", value=value)],
+            )
+            frame_ids = sorted(p.to_frame()["id"].to_list())
+            data_ids = sorted(p.data["id"].tolist())
+            assert frame_ids == expected, f"to_frame mismatch for {value!r}"
+            assert data_ids == frame_ids, f"Pipeline.data mismatch for {value!r}"
+            assert p.distinct_values("id") == expected
+            assert p.column_span("id") == (expected[0], expected[-1])
 
-        # Naive midnight datetime equality must match both bare '2025-01-01' and '2025-01-01 00:00:00'.
-        p_mid = Pipeline(
-            source=src,
-            table="events",
-            filters=[ConstantFilter(field="d", value=dt.datetime(2025, 1, 1, 0, 0))],
+    def test_unsupported_widget_filter_falls_back_without_dropping_filter(self, tmp_path):
+        """A widget filter rejected by from_lumen_condition must disable lean SQL rather than being dropped."""
+        sqlalchemy = pytest.importorskip("sqlalchemy")
+        assert sqlalchemy is not None
+        from lumen.filters.base import ConstantFilter
+        from lumen.sources.sqlalchemy import SQLAlchemySource
+
+        db_path = tmp_path / "mixed_filter.db"
+        conn = sqlite3.connect(db_path)
+        conn.execute("CREATE TABLE nums (id INTEGER, n REAL)")
+        conn.executemany(
+            "INSERT INTO nums VALUES (?, ?)",
+            [(1, 1.0), (2, 2.0), (3, 3.0), (4, 4.0), (5, 5.0)],
         )
-        assert sorted(p_mid.to_frame()["id"].to_list()) == [1, 2]
+        conn.commit()
+        conn.close()
+
+        src = SQLAlchemySource(url=f"sqlite:///{db_path}", tables=["nums"])
+
+        # Mixed range and scalar condition is rejected by from_lumen_condition
+        p = Pipeline(
+            source=src,
+            table="nums",
+            filters=[ConstantFilter(field="n", value=[1.0, (4.0, 5.0)])],
+        )
+        assert p.compiled_sql() is None
+        data_ids = sorted(p.data["id"].tolist())
+        assert data_ids == [1]
+        assert sorted(p.to_frame()["id"].to_list()) == data_ids
+        assert p.distinct_values("id") == data_ids
+        assert p.column_span("id") == (1, 1)
+
+        # Predicates layered on top still apply consistently on both APIs
+        p_pred, unapplied = p.apply_filters([Predicate("id", "eq", 1)])
+        assert unapplied == []
+        assert p_pred.compiled_sql() is None
+        assert sorted(p_pred.to_frame()["id"].to_list()) == [1]
+        assert sorted(p_pred.data["id"].tolist()) == [1]
 
     def test_to_dataset_returns_none_when_predicates_cannot_compile(self):
         """to_dataset() must return None rather than silently dropping predicates when SQL cannot compile."""

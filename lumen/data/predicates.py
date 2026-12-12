@@ -736,7 +736,8 @@ def from_lumen_condition(
         return _from_range_like(column, val, column_type=column_type)
     if isinstance(val, list):
         if not val:
-            return In(column, (), column_type=column_type)
+            # In Lumen filter conditions (e.g. an empty MultiSelect), [] leaves data unfiltered.
+            return None
         if all(_is_range_like(v) for v in val):
             parts = [
                 p for p in (_from_range_like(column, v, column_type=column_type) for v in val)

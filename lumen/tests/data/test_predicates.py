@@ -452,6 +452,7 @@ class TestConversionsAndCoercion:
         assert from_lumen_condition("x", slice(1, 5)) == Between("x", 1, 5, closed="both")
         assert from_lumen_condition("x", Range(1, 5, closed="left")) == Between("x", 1, 5, closed="left")
         assert from_lumen_condition("x", (None, None)) is None
+        assert from_lumen_condition("x", []) is None
         assert from_lumen_condition("x", [(1, 2), Range(4, 5, closed="right")]) == Or((
             Between("x", 1, 2, closed="both"),
             Between("x", 4, 5, closed="right"),

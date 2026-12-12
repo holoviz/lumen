@@ -70,6 +70,7 @@ class _PipelineSchema(dict):
         owner = self._owner() if self._owner is not None else None
         if owner is not None:
             owner._column_meta_cache = None
+            owner._base_column_meta_cache = None
 
     def __call__(self) -> dict[str, ColumnMeta]:
         owner = self._owner() if self._owner is not None else None
@@ -121,6 +122,7 @@ class _SchemaParam(param.Dict):
         super().__set__(obj, val)
         if obj is not None:
             obj._column_meta_cache = None
+            obj._base_column_meta_cache = None
 
 
 
@@ -293,6 +295,7 @@ class Pipeline(Viewer, Component):
         self._loading = False
         self._initialized = False
         self._column_meta_cache: dict[str, ColumnMeta] | None = None
+        self._base_column_meta_cache: dict[str, ColumnMeta] | None = None
         super().__init__(source=source, table=table, filters=filters, schema=schema, **params)
         self._initialized = True
         if not _lean:
@@ -333,6 +336,8 @@ class Pipeline(Viewer, Component):
             self.pipeline.param.watch(self._update_data, 'data')
 
     def _sync_source(self, event):
+        self._column_meta_cache = None
+        self._base_column_meta_cache = None
         event.old.param.unwatch(self._source_watcher)
         self._source_watcher = self.source.param.watch(self._update_data, self.source._reload_params)
         self._update_data()
@@ -551,44 +556,62 @@ class Pipeline(Viewer, Component):
         except Exception:
             return {}
 
+    def _base_column_meta(self) -> dict[str, ColumnMeta]:
+        if self._base_column_meta_cache is None:
+            output_names = set(self._queryable_schema())
+            base_raw = self._source_base_schema()
+            missing = {
+                k: v for k, v in base_raw.items()
+                if k != "__len__" and str(k) not in output_names
+            }
+            self._base_column_meta_cache = (
+                Q.json_schema_to_column_meta(missing, source=self.source, table=self.table)
+                if missing
+                else {}
+            )
+        return self._base_column_meta_cache
+
     def _column_types(self, dialect: str | None) -> dict[str, ColumnType]:
         """Column types of the pipeline's output, then of the base table's other columns."""
         col_types: dict[str, ColumnType] = {}
-        out_meta = self._queryable_schema()
-        for col, spec in out_meta.items():
+        for col, spec in self._queryable_schema().items():
             if (ctype := P.normalize_column_type(spec, dialect=dialect)) is not None:
                 col_types[str(col)] = ctype
-        base_raw = self._source_base_schema()
-        missing = {k: v for k, v in base_raw.items() if k != "__len__" and str(k) not in col_types}
-        if missing:
-            base_meta = Q.json_schema_to_column_meta(missing, source=self.source, table=self.table)
-            for col, spec in base_meta.items():
-                if (ctype := P.normalize_column_type(spec, dialect=dialect)) is not None:
-                    col_types[str(col)] = ctype
+        for col, spec in self._base_column_meta().items():
+            if str(col) not in col_types and (ctype := P.normalize_column_type(spec, dialect=dialect)) is not None:
+                col_types[str(col)] = ctype
         return col_types
 
-    def _base_sql(self, dialect: str | None) -> str:
-        """The table's SQL with the pipeline's own filters compiled as typed predicates."""
+    def _base_sql(
+        self,
+        dialect: str | None,
+        col_types: Mapping[str, ColumnType] | None = None,
+    ) -> str | None:
+        """The table's SQL with the pipeline's own filters compiled as typed predicates.
+
+        Returns ``None`` when any filter condition cannot be converted to a
+        typed predicate, so callers fall back to ``Pipeline.data``.
+        """
         sql = self.source.get_sql_expr(self.table)
         conditions = list(self._filter_query().items())
         if not conditions:
             return sql
-        col_types = self._column_types(dialect)
+        if col_types is None:
+            col_types = self._column_types(dialect)
         preds: list[SQLPredicate] = []
         for col, val in conditions:
             try:
                 pred = P.from_lumen_condition(col, val, column_type=col_types.get(col))
-            except P.PredicateError as exc:
-                self.param.warning(
-                    f"Condition {val!r} on {col!r} column not understood ({exc}). "
-                    "Filter query will not be applied."
-                )
-                continue
+            except P.PredicateError:
+                return None
             if pred is not None:
                 preds.append(pred)
         if not preds:
             return sql
-        where_expr = P.compile_predicates(preds, dialect=dialect, column_types=col_types)
+        try:
+            where_expr = P.compile_predicates(preds, dialect=dialect, column_types=col_types)
+        except P.PredicateError:
+            return None
         if where_expr is None:
             return sql
         ast = sqlglot.parse_one(sql, read=dialect)
@@ -606,18 +629,10 @@ class Pipeline(Viewer, Component):
         """Return ``(pushable_col_types, blocked_cols)`` for columns absent from output."""
         pushable: dict[str, ColumnType | None] = {}
         blocked: set[str] = set()
-        if not self._is_lean_sql():
+        if not self._is_lean_sql() or self._base_sql(dialect) is None:
             return pushable, blocked
 
-        base_schema = self._source_base_schema()
-        base_missing = {
-            k: v for k, v in base_schema.items() if k != "__len__" and str(k) not in output_names
-        }
-        base_meta = (
-            Q.json_schema_to_column_meta(base_missing, source=self.source, table=self.table)
-            if base_missing
-            else {}
-        )
+        base_meta = self._base_column_meta()
         for transform in self.sql_transforms:
             if isinstance(transform, MetricAggregate):
                 for col in transform.columns:
@@ -667,9 +682,11 @@ class Pipeline(Viewer, Component):
             return None, []
 
         dialect = P.normalize_dialect(getattr(self.source, "dialect", None))
-        sql = self._base_sql(dialect)
         output_names = set(self._queryable_schema())
         col_types = self._column_types(dialect)
+        sql = self._base_sql(dialect, col_types)
+        if sql is None:
+            return None, []
         pending: list[SQLPredicate] = list(self.predicates)
         unapplied: list[tuple[SQLPredicate, str]] = []
 
@@ -733,7 +750,7 @@ class Pipeline(Viewer, Component):
         ``data`` is computed on first access and it does not update when the
         filters or transforms it shares with this pipeline change.
         """
-        return type(self)(
+        child = type(self)(
             source=self.source,
             table=self.table,
             schema=dict(self.schema or {}),
@@ -747,6 +764,11 @@ class Pipeline(Viewer, Component):
             predicates=predicates,
             _lean=True,
         )
+        if self._column_meta_cache is not None:
+            child._column_meta_cache = dict(self._column_meta_cache)
+        if self._base_column_meta_cache is not None:
+            child._base_column_meta_cache = dict(self._base_column_meta_cache)
+        return child
 
     def _coerce_compound(
         self, pred: SQLPredicate, col_types: Mapping[str, ColumnType | None],
@@ -1113,8 +1135,9 @@ class Pipeline(Viewer, Component):
         return SQLColumns(columns=columns)
 
     def _compute_data(self, *, include_predicates: bool = True):
-        if include_predicates and self.predicates and self._is_lean_sql():
-            return to_backend(self.to_frame().to_native(), self.dataframe_backend)
+        if include_predicates and (self.predicates or self._filter_query()) and self._is_lean_sql():
+            if self.compiled_sql() is not None:
+                return to_backend(self.to_frame().to_native(), self.dataframe_backend)
 
         query = self._filter_query()
 
@@ -1432,6 +1455,8 @@ class Pipeline(Viewer, Component):
                 transform.param[fparam].objects = fields
         if isinstance(transform, SQLTransform):
             self.sql_transforms.append(transform)
+            self._column_meta_cache = None
+            self._base_column_meta_cache = None
         else:
             self.transforms.append(transform)
         transform.param.watch(self._update_data, list(transform.param))
