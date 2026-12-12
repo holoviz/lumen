@@ -221,6 +221,25 @@ def test_several_agent_models_offer_a_picker(csv):
     assert chat_params["model_id"] == "test"
 
 
+def test_ollama_models_beside_others_are_offered_without_ollama_base_url(csv, monkeypatch):
+    pytest.importorskip("pydantic_ai.providers.ollama")
+    for name in ("OLLAMA_BASE_URL", "OLLAMA_HOST"):
+        monkeypatch.delenv(name, raising=False)
+    routes = build_routes(
+        [str(csv)], db_path=csv.parent / "dash.db",
+        agent_model=["ollama:gpt-oss:20b=Local", "ollama:qwen3.6:35b-a3b", "test=Test"],
+    )
+    app = routes["/"]()
+    picker = app.agent_session.drawer.chat._model_picker
+
+    assert [m.id for m in app.agent_session.drawer.chat_params["models"]] == [
+        "ollama:gpt-oss:20b", "ollama:qwen3.6:35b-a3b", "test",
+    ]
+    assert not set(picker.unavailable) & {"ollama:gpt-oss:20b", "ollama:qwen3.6:35b-a3b"}
+    model = app.agent_models[0]["model"]
+    assert (model.system, str(model.base_url)) == ("ollama", "http://127.0.0.1:11434/v1/")
+
+
 def test_agent_model_without_an_id_is_refused(csv):
     with pytest.raises(ValueError, match="names no model"):
         build_routes([str(csv)], db_path=csv.parent / "dash.db", agent_model=["test", "=Luna"])
