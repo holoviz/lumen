@@ -157,7 +157,11 @@ def _sanitize_tool_callable(
                 filtered_annotations[p.name] = p.annotation
         filtered_doc = getattr(func, "__doc__", None)
 
-    if param.parameterized.iscoroutinefunction(func):
+    iscoroutinefunction = t.cast(
+        t.Callable[[object], bool],
+        getattr(param.parameterized, "iscoroutinefunction"),
+    )
+    if iscoroutinefunction(func):
         async def wrapped_async(**kwargs):
             result = await func(**kwargs)
             if result_store is not None:
@@ -252,7 +256,7 @@ class SourceAgent(Agent):
     def _build_tools(
         context: TContext,
         source_actions: dict[str, t.Any] | None = None,
-        result_store: dict[str, t.Any] | None = None,
+        result_store: list[dict[str, t.Any]] | None = None,
     ) -> list[FunctionTool]:
         """
         Build FunctionTool instances from source controls.

@@ -3,12 +3,11 @@ from typing import Any, NotRequired
 import param
 
 from panel_material_ui import Button
-from pydantic import Field, PrivateAttr, computed_field
+from pydantic import BaseModel, Field, PrivateAttr, computed_field
 
 from ..config import PROMPTS_DIR, ROADMAP_TAG
 from ..context import ContextModel, TContext, input_dependency_keys
 from ..llm import Message
-from ..models import BaseModel
 from ..utils import content_to_text, log_debug
 from .base import Agent
 

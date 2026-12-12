@@ -13,13 +13,13 @@ from typing import TYPE_CHECKING, Any
 
 import param
 
-from pydantic import Field
+from pydantic import BaseModel, Field
 
 from ...views.base import DeckGLView
 from ..code_executor import CodeSafetyCheck, PyDeckExecutor
 from ..config import PROMPTS_DIR, UserCancelledError
 from ..editors import DeckGLEditor
-from ..models import BaseModel, EscapeBaseModel, RetrySpec
+from ..models import EscapeBaseModel, RetrySpec
 from ..utils import (
     get_data, get_gridded_metadata, get_schema, retry_llm_output,
     sanitize_column_names, subset_gridded_to_2d,

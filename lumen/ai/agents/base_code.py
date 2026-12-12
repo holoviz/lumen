@@ -58,7 +58,7 @@ class BaseCodeAgent(BaseViewAgent):
     )
 
     # Subclasses MUST override this with the appropriate executor class
-    _executor_class: type[CodeExecutor] = None
+    _executor_class: type[CodeExecutor] | None = None
 
     # --------------------------------------------------------------------------
     # Abstract methods - subclasses must implement
