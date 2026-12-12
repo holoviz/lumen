@@ -598,3 +598,33 @@ def test_has_geometry_counts_only_the_tables_of_the_sources():
     here, elsewhere = DuckDBSource(uri=":memory:", name="src"), DuckDBSource(uri=":memory:", name="other")
     assert has_geometry(metaset, {("src", "t"): here}) is True
     assert has_geometry(metaset, {("other", "u"): elsewhere}) is False
+
+
+def test_sql_model_raises_missing_context_error():
+    model = make_sql_model([("src", "orders")])
+    with pytest.raises(MissingContextError, match="Column 'discount' does not exist"):
+        model(
+            insufficient_context=True,
+            insufficient_context_reason="Column 'discount' does not exist in 'orders'.",
+        )
+    with pytest.raises(MissingContextError, match="not available in the provided data"):
+        model(insufficient_context=True)
+
+
+async def test_sql_agent_raises_missing_context_when_column_missing(sql_context, test_messages, monkeypatch):
+    llm = OpenAI(model_kwargs={"default": {"model": "gpt-test"}})
+    reason = "Requested column 'salary' does not exist in 'people'; available columns are id, score."
+    arguments = json.dumps({"insufficient_context": True, "insufficient_context_reason": reason})
+    call = {"id": "call_1", "type": "function", "function": {"name": "submit_sql", "arguments": arguments}}
+    response = SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content=None, tool_calls=[call]))])
+    requests = []
+
+    async def run_client(model_spec, messages, **kwargs):
+        requests.append(messages)
+        return response
+
+    monkeypatch.setattr(llm, "run_client", run_client)
+    with pytest.raises(MissingContextError, match=re.escape(reason)):
+        await SQLAgent(llm=llm, clean_data=False).respond(test_messages, await sql_context())
+
+    assert len(requests) == 1
