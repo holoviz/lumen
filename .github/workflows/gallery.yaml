@@ -75,7 +75,13 @@ jobs:
           ae5 deployment stop lumen-gallery-dev --yes || :
           ae5 project delete lumen-gallery-dev --yes || :
           ae5 project upload examples/gallery --name lumen-gallery-dev --tag "${TAG}"
-          ae5 deployment start lumen-gallery-dev --endpoint lumen-gallery-dev --command default --public --command default --resource-profile default --wait
+          for _ in $(seq 1 12); do
+            if ae5 project revision list lumen-gallery-dev; then
+              break
+            fi
+            sleep 5
+          done
+          ae5 deployment start lumen-gallery-dev --endpoint lumen-gallery-dev --command default --public --resource-profile large --wait
       - name: Upload and deploy prod gallery
         if: |
           github.event_name != 'schedule' &&
@@ -91,4 +97,10 @@ jobs:
           ae5 deployment stop lumen-gallery --yes || :
           ae5 project delete lumen-gallery --yes || :
           ae5 project upload examples/gallery --name lumen-gallery --tag "${TAG}"
-          ae5 deployment start lumen-gallery --endpoint lumen-gallery --command default --public --command default --resource-profile large --wait
+          for _ in $(seq 1 12); do
+            if ae5 project revision list lumen-gallery; then
+              break
+            fi
+            sleep 5
+          done
+          ae5 deployment start lumen-gallery --endpoint lumen-gallery --command default --public --resource-profile large --wait
