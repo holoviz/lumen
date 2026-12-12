@@ -50,8 +50,9 @@ def test_lumen_opens_on_ask_with_its_data_chips(page, tmp_path, monkeypatch):
     _serve(page, tmp_path, agent_model="test")
 
     expect(page.locator(".flowdash-home-ask")).to_be_visible(timeout=20000)
-    # Home is the Ask landing; Browse is its own rail destination.
-    expect(page.locator(".flowdash-home-switch")).to_have_count(0)
+    # Home opens on Ask with the Ask | Browse switch to view assets in place.
+    switch = page.locator(".flowdash-home-switch")
+    expect(switch).to_be_visible()
     # The source's two tables share one chip, which opens a list of them.
     chips = page.locator(".flowdash-home-chips")
     local = chips.locator(".flowdash-home-source").filter(has_text="local")
@@ -78,9 +79,10 @@ def test_lumen_opens_on_ask_with_its_data_chips(page, tmp_path, monkeypatch):
     expect(suggestions).not_to_contain_text("P cap")
 
     nav = page.get_by_role("navigation")
-    nav.get_by_role("button", name="Browse", exact=True).click()
+    expect(nav.get_by_role("button", name="Browse", exact=True)).to_have_count(0)
+    switch.get_by_role("button", name="Browse", exact=True).click()
     expect(page.locator(".flowdash-launcher")).to_be_visible(timeout=20000)
-    assert urlsplit(page.url).path == "/browse"
+    expect(page).to_have_url(re.compile(r"/\?view=browse$"))
     expect(page.locator(".flowdash-home-composer")).to_have_count(0)
     nav.get_by_role("button", name="Home", exact=True).click()
     expect(page.locator(".flowdash-home-ask")).to_be_visible(timeout=20000)

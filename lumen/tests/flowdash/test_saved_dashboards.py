@@ -8,6 +8,7 @@ stored model (version 4) of the same dashboard of source, SQL, table, filter
 and Vega-Lite view nodes.
 """
 import json
+import uuid
 
 from pathlib import Path
 
@@ -39,10 +40,51 @@ def _view(ops, name):
     return ops.editor.node_component(ops.instance_id(name))
 
 
+def _pop_minted_uid(saved_node, node, minted):
+    copy = dict(node)
+    if "uid" not in (saved_node or {}) and "uid" in copy:
+        uid = copy.pop("uid")
+        assert isinstance(uid, str) and uuid.UUID(uid).version == 4
+        minted.append(uid)
+    return copy
+
+
+def _without_minted_uids(saved, exported):
+    """
+    Drop UUIDv4 ``uid``s FlowDash adds on load for saved fixtures that predate
+    stable node uids (panel-flowdash#505), asserting that if any uid is minted,
+    every node lacking a saved uid gets a valid, unique UUIDv4.
+    """
+    minted = []
+    if "nodes" in exported:
+        saved_nodes = saved.get("nodes") or {}
+        expected_without_uid = sum("uid" not in (saved_nodes.get(name) or {}) for name in exported["nodes"])
+        nodes = {
+            name: _pop_minted_uid(saved_nodes.get(name), node, minted)
+            for name, node in exported["nodes"].items()
+        }
+        result = {**exported, "nodes": nodes}
+    else:
+        saved_items = {item["instance_id"]: item for item in saved.get("items") or ()}
+        expected_without_uid = sum(
+            "uid" not in (saved_items.get(item["instance_id"]) or {}) for item in exported["items"]
+        )
+        items = [
+            _pop_minted_uid(saved_items.get(item["instance_id"]), item, minted)
+            for item in exported["items"]
+        ]
+        result = {**exported, "items": items}
+    if minted:
+        assert len(minted) == expected_without_uid
+        assert len(set(minted)) == len(minted)
+    return result
+
+
 def _as_saved(saved, exported):
     """
     ``exported`` without the turn loading ``saved`` adds after the turns it
-    kept, and without settings newer FlowDash releases added at their defaults.
+    kept, without settings newer FlowDash releases added at their defaults,
+    and without per-node ``uid``s minted on load for pre-uid fixtures.
     """
     turns = exported["turns"]
     assert turns[:-1] == saved["turns"]
@@ -50,7 +92,7 @@ def _as_saved(saved, exported):
     settings = dict(exported["settings"])
     for name in set(settings) - set(saved["settings"]):
         assert settings.pop(name) == DashboardSettings.param[name].default
-    return {**exported, "turns": turns[:-1], "settings": settings}
+    return _without_minted_uids(saved, {**exported, "turns": turns[:-1], "settings": settings})
 
 
 def _renamed(saved):

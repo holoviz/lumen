@@ -2,6 +2,7 @@ import asyncio
 import re
 import threading
 import time
+import uuid
 
 from pathlib import Path
 from types import SimpleNamespace
@@ -44,10 +45,15 @@ def failure(ops, name, port="data"):
     return str(getattr(value, "exception", value))
 
 
-def without_turns(text):
-    data = yaml.safe_load(text)
-    data.pop("turns", None)
-    return data
+def without_transient_fields(doc):
+    """Return a dashboard YAML dict without transient turns or per-node ``uid``s."""
+    cleaned = {k: v for k, v in doc.items() if k != "turns"}
+    if cleaned.get("nodes") is not None:
+        cleaned["nodes"] = {
+            name: {k: v for k, v in node.items() if k != "uid"}
+            for name, node in cleaned["nodes"].items()
+        }
+    return cleaned
 
 
 def view_error(ops, name):
@@ -288,8 +294,21 @@ def test_yaml_round_trip_reruns_pushed_down_query(source, executed):
     editor.import_dashboard(dashboard_from_yaml(text))
     ops = DashboardOps(editor)
 
-    assert without_turns(dashboard_to_yaml(editor)) == without_turns(text)
-    data_node = yaml.safe_load(text)["nodes"]["data"]
+    exported = dashboard_to_yaml(editor)
+    before_doc = yaml.safe_load(text)
+    after_doc = yaml.safe_load(exported)
+    assert without_transient_fields(after_doc) == without_transient_fields(before_doc)
+    # Importing onto a fresh editor allocates fresh UUIDv4 node uids (panel-flowdash#505).
+    before_nodes = before_doc["nodes"]
+    after_nodes = after_doc["nodes"]
+    if any("uid" in node for node in before_nodes.values()) or any("uid" in node for node in after_nodes.values()):
+        before_uids = {name: node.get("uid") for name, node in before_nodes.items()}
+        after_uids = {name: node.get("uid") for name, node in after_nodes.items()}
+        for uids in (before_uids, after_uids):
+            assert all(isinstance(uid, str) and uuid.UUID(uid).version == 4 for uid in uids.values())
+            assert len(set(uids.values())) == len(uids)
+        assert set(after_uids.values()).isdisjoint(before_uids.values())
+    data_node = before_nodes["data"]
     assert (data_node["component"], data_node["config"]) == (SOURCE_ID, {"ref": "data"})
     assert output(ops, "chart", "pipeline") is output(ops, "by_category", "pipeline")
     assert len(output(ops, "by_category", "data")) == 2
