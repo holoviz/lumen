@@ -1421,17 +1421,33 @@ def check_metric(metric: Metric, source: Source) -> None:
                                        ("parameters", name, "column"))
         times = [d for d in metric.dimensions.values() if d.time]
         query = Query(list(metric.measures), [d for d in metric.dimensions if not metric.dimensions[d].time])
-        transforms = [aggregate(metric, query, values, dialect)]
-        transforms += [aggregate(metric, Query(list(metric.measures), [d.name], grain), {}, dialect)
-                       for d in times for grain in d.grains]
         base = table_sql(metric.table, dialect)
-        for transform in transforms:
-            try:
-                sql = transform.apply(base)
-                check_query(sql, source)
-            except (ValueError, sqlglot.errors.SqlglotError) as exc:
-                raise MetricCheckError(f"Metric {metric.name!r}: {exc}") from None
-            _probe(source, sql, metric)
+        # The engine checks each grain of a time dimension, all in one statement.
+        probes = [[aggregate(metric, query, values, dialect)]]
+        probes += [[aggregate(metric, Query(list(metric.measures), [d.name], grain), {}, dialect)
+                    for grain in d.grains] for d in times]
+        for transforms in probes:
+            sqls = []
+            for transform in transforms:
+                try:
+                    sql = transform.apply(base)
+                    check_query(sql, source)
+                except (ValueError, sqlglot.errors.SqlglotError) as exc:
+                    raise MetricCheckError(f"Metric {metric.name!r}: {exc}") from None
+                sqls.append(sql)
+            if sqls:
+                _probe(source, _union_all(sqls, dialect), metric)
+
+
+def _union_all(sqls: list[str], dialect: str | None) -> str:
+    """One statement returning the rows of each of ``sqls``, which return the same columns."""
+    if len(sqls) == 1:
+        return sqls[0]
+    selects = [
+        exp.select("*").from_(exp.paren(sqlglot.parse_one(sql, read=dialect)).as_(f"grain_{i}"))
+        for i, sql in enumerate(sqls)
+    ]
+    return exp.union(*selects, distinct=False).sql(dialect=dialect)
 
 
 def table_sql(table: str, dialect: str | None) -> str:

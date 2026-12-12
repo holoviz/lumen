@@ -47,6 +47,33 @@ def test_format_exploration_result_reports_shape_and_sample():
     assert "Sample (all rows):" in result
 
 
+PEOPLE = pd.DataFrame({"email": ["zed@quarry.example", "ann@vane.example"], "team": ["Xylo", "Quokka"], "pay": [7331, 8642]})
+
+
+@pytest.mark.parametrize("share", ["schema", "none"])
+def test_format_exploration_result_shows_no_values_unless_the_sharing_level_shares_them(monkeypatch, share):
+    from lumen.data.sharing import sharing
+
+    monkeypatch.setattr(sharing, "share", share)
+    result = format_exploration_result(PEOPLE, capped=True)
+    assert result.startswith("at least 2 rows x 3 columns")
+    assert not any(value in result for value in ("quarry", "vane", "Xylo", "Quokka", "7331", "8642"))
+    assert f"Data sharing is set to {share!r}" in result
+    assert ("pay: int64" in result) is (share == "schema")
+
+
+def test_format_exploration_result_masks_personal_data(monkeypatch):
+    pytest.importorskip("tabulate")
+    from lumen.data.sharing import MASK, sharing
+
+    monkeypatch.setattr(sharing, "mask_pii", True)
+    result = format_exploration_result(PEOPLE)
+    assert "quarry" not in result and "vane" not in result
+    assert "email: str" in result and "pay: int64" in result
+    assert f"email look like personal data, so their values are masked as {MASK}" in result
+    assert "Xylo" in result and "7331" in result
+
+
 @pytest.fixture
 def duckdb_sources():
     pytest.importorskip("duckdb")
