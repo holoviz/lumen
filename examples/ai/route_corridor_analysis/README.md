@@ -1,12 +1,14 @@
-# Route & Corridor Geospatial Analysis
+# Global Transport Corridor & Hub Geospatial Analysis
 
-This example demonstrates how to use **Lumen AI** with geospatial data (`LineString` and `Point` geometries) alongside tabular operational metrics for freight route and logistics hub analysis.
+This example demonstrates how to use **Lumen AI** with real-world, publicly hosted geospatial datasets (`LineString` rail corridors and `Point` airport hubs) joined with large-scale tabular operational metadata.
 
-## Dataset
+## Datasets (Public Domain)
 
-- **`routes.geojson`** — Freight corridor routes represented as GeoJSON `LineString` features (`route_id`, `corridor_type`, etc.).
-- **`hubs.geojson`** — Logistics hubs represented as GeoJSON `Point` features.
-- **`route_metrics.csv`** — Operational performance metrics per route (`route_id`, `daily_shipments`, `cost_per_km`, `on_time_pct`, `status`, etc.) for joining with spatial data.
+All datasets are fetched automatically from public URLs via `download_data.py` (not committed to the repository):
+
+- **`railroads.geojson`** ([Natural Earth 1:10m Railroads](https://github.com/nvkelso/natural-earth-vector)) — Global rail corridor networks represented as `LineString` geometries (25,413 features).
+- **`airports_hubs.geojson`** ([Natural Earth 1:10m Airports](https://github.com/nvkelso/natural-earth-vector)) — Major global airport hubs represented as `Point` geometries (893 features) with `iata_code`, `type`, `name`, and `scalerank`.
+- **`airports_metrics.csv`** ([OurAirports Open Data](https://ourairports.com/data/)) — Tabular airport operational metadata (86,517 rows) including `iata_code`, `elevation_ft`, `iso_country`, `continent`, `type`, and `name`, joinable with `airports_hubs.geojson` on `iata_code`.
 
 ## Prerequisites
 
@@ -18,12 +20,18 @@ pip install geopandas
 
 ## How to Run
 
-Launch Lumen AI with all three files:
+1. Download the public datasets into the local `data/` directory:
 
 ```bash
-lumen-ai serve examples/ai/route_corridor_analysis/routes.geojson \
-  examples/ai/route_corridor_analysis/hubs.geojson \
-  examples/ai/route_corridor_analysis/route_metrics.csv \
+python examples/ai/route_corridor_analysis/download_data.py
+```
+
+2. Launch Lumen AI with all three datasets:
+
+```bash
+lumen-ai serve examples/ai/route_corridor_analysis/data/railroads.geojson \
+  examples/ai/route_corridor_analysis/data/airports_hubs.geojson \
+  examples/ai/route_corridor_analysis/data/airports_metrics.csv \
   --provider kilo --show
 ```
 
@@ -31,9 +39,9 @@ lumen-ai serve examples/ai/route_corridor_analysis/routes.geojson \
 
 ## Sample Prompts
 
-Try these prompts in the Lumen AI chat interface:
+Try these prompts in the Lumen AI chat interface (start a **New Exploration** for each prompt):
 
-1. `Show a bar chart of daily_shipments by route_id`
-2. `Plot routes on a map colored by corridor_type`
-3. `Plot hubs on a map`
-4. `Join routes and route_metrics on route_id`
+1. `Show a bar chart of the top 10 countries by total number of airports in airports_metrics`
+2. `Plot airports_hubs on a map colored by type`
+3. `Plot a sample of 2000 railroads on a map colored by category`
+4. `Join airports_hubs and airports_metrics on iata_code and show the top 15 highest-elevation airports`
