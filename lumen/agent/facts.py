@@ -28,6 +28,7 @@ from sqlglot.optimizer.qualify import qualify
 from sqlglot.optimizer.scope import Scope, traverse_scope
 
 from ..data.sharing import shares_values, sharing
+from ..data.sql import Disclosure
 from ..data.stats import (
     EXACT, ColumnStats, TableStats, format_name, format_value, get_adapter,
     get_stats_store, quote_identifier,
@@ -403,31 +404,43 @@ def _number(value: Any) -> str:
     return "NULL" if pd.isna(value) else format_value(value, "numeric")
 
 
-def answer_notes(frame: Any) -> list[str]:
+def answer_notes(frame: Any, shown: Disclosure | None = None) -> list[str]:
     """
     A plain statement when a result answers nothing as it stands: it has no
     rows, its one row holds only zeros or NULLs, or a number column of
     several rows is all zero or NULL, or every number column holds one value.
+    Only the columns whose values ``shown`` shares are checked; when it
+    withholds values, a column counts as empty when it is all NULL, which
+    reveals no value, and no number is named.
     """
     df = as_pandas(frame)
+    shown = shown or Disclosure(values=shares_values())
+    if not shown.labels:
+        return []
     if df.empty:
         return ["The query returned no rows, so this is not an answer yet: check its filters, dates and joins "
                 "against the data before presenting it."]
     numbers = df.select_dtypes(include="number")
+    numbers = numbers[[c for c in numbers.columns if c not in shown.masked]]
     if numbers.empty:
         return []
-    empty = [str(c) for c in numbers.columns if (numbers[c].fillna(0) == 0).all()]
+    if shown.values:
+        empty = [str(c) for c in numbers.columns if (numbers[c].fillna(0) == 0).all()]
+        nothing = "zero or NULL"
+    else:
+        empty = [str(c) for c in numbers.columns if numbers[c].isna().all()]
+        nothing = "NULL"
     if len(df) == 1:
         if len(empty) < len(numbers.columns):
             return []
-        values = f" ({', '.join(f'{c} = {_number(numbers[c].iloc[0])}' for c in empty)})" if shares_values() else ""
-        return [f"The result's only numbers are zero or NULL{values}, which usually means its filters or dates "
+        values = f" ({', '.join(f'{c} = {_number(numbers[c].iloc[0])}' for c in empty)})" if shown.values else ""
+        return [f"The result's only numbers are {nothing}{values}, which usually means its filters or dates "
                 "matched no rows: check them before presenting this as the answer."]
     if empty:
-        facts = f"{_join(empty)} {'is' if len(empty) == 1 else 'are'} zero or NULL in all {len(df)} rows"
+        facts = f"{_join(empty)} {'is' if len(empty) == 1 else 'are'} {nothing} in all {len(df)} rows"
     elif all(numbers[c].nunique(dropna=False) == 1 for c in numbers.columns):
         values = (f" ({', '.join(f'{c} = {_number(numbers[c].iloc[0])}' for c in numbers.columns)})"
-                  if shares_values() else "")
+                  if shown.values else "")
         facts = f"all {len(df)} rows hold the same numbers{values}"
     else:
         return []
@@ -790,7 +803,7 @@ async def stored_values(source: Source, table: str, column: ColumnStats,
 
 
 async def query_notes(source: Source, sql: str, frame: Any,
-                      stats_of: Callable[[str], TableStats | None]) -> list[str]:
+                      stats_of: Callable[[str], TableStats | None], shown: Disclosure | None = None) -> list[str]:
     """
     The facts a query's result is reported with, beyond ``answer_notes``:
     where the dates it reads end, when it reads today's date, and which of
@@ -808,11 +821,12 @@ async def query_notes(source: Source, sql: str, frame: Any,
     tables = _read_tables(tree, source)
     stats = {table: found for table in set(tables.values()) if (found := stats_of(table)) is not None}
     lineage = Lineage(tree, source, stats, dialect)
+    if sharing.share == "none" or (shown is not None and not shown.labels):
+        return []
     notes = []
-    if sharing.share != "none":
-        # Date spans are shown from "schema" on, as under list_tables' headers
+    if shares_values():
         notes += relative_date_notes(tree, lineage)
-        if not notes and answer_notes(frame):
+        if not notes and answer_notes(frame, shown):
             notes += span_notes(lineage)
     by_column: dict[tuple[str, str], list[TextFilter]] = {}
     for found in text_filters(tree, lineage, dialect):

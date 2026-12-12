@@ -192,7 +192,8 @@ async def test_filter_notes_are_withheld_when_the_sharing_level_hides_values(con
     await list_tables(ctx)
     monkeypatch.setattr(sharing, "share", share)
     text = await run_sql(ctx, TEXAS_SHARE.format("Texas"))
-    assert "zero or NULL" in text and "No row" not in text and "'TX'" not in text
+    # Nor does it say the share is zero, which is a value
+    assert "zero or NULL" not in text and "No row" not in text and "'TX'" not in text
 
 
 async def test_filter_notes_are_withheld_for_personal_data(context, monkeypatch):

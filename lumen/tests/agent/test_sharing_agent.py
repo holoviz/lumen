@@ -29,6 +29,10 @@ TABLES = {
         "AS t(full_name, email, employer, salary, score)"
     ),
     "air": "SELECT * FROM (VALUES (1, 290.5), (2, 301.25)) AS t(id, air)",
+    "contacts": (
+        "SELECT * FROM (VALUES (85371, -999, 'Xylograph Ltd'), (85371, 523456789, 'Quokka Works')) "
+        "AS t(zipcode, ssn, employer)"
+    ),
 }
 
 PROJECT = """\
@@ -40,6 +44,13 @@ metrics:
       total_salary: "SUM(salary)"
     dimensions:
       employer: employer
+  staff:
+    source: data
+    table: people
+    measures:
+      headcount: "COUNT(*)"
+    dimensions:
+      person: full_name
 """
 
 # Strings and numbers that only reach the model as row values
@@ -56,12 +67,14 @@ class GridSource(DuckDBSource):
 
 
 @pytest.fixture
-def session():
+def source():
+    return GridSource(uri=":memory:", tables=TABLES)
+
+
+@pytest.fixture
+def session(source):
     metrics = read_metrics(parse_project(PROJECT, "flowdash.yaml"))
-    session = AgentSession(
-        GridSource(uri=":memory:", tables=TABLES), FunctionModel(lambda m, i: ModelResponse([TextPart("")])),
-        metrics=metrics,
-    )
+    session = AgentSession(source, FunctionModel(lambda m, i: ModelResponse([TextPart("")])), metrics=metrics)
     yield session
     session.close()
 
@@ -127,7 +140,7 @@ async def test_every_tool_path_shares_rows_only_at_sample(ctx, share):
 async def test_schema_keeps_the_column_types_and_none_keeps_only_the_row_count(ctx, share):
     await list_tables(ctx)
     text = await run_sql(ctx, "SELECT * FROM people")
-    assert text.startswith("3 rows x 5 columns")
+    assert text.startswith("3 rows\n" if share == "none" else "3 rows x 5 columns")
     if share == "none":
         assert "salary" not in text and "Columns" not in text
     else:
@@ -139,7 +152,7 @@ async def test_masking_masks_the_personal_columns_on_every_tool_path(ctx, monkey
     for tool, text in (await tool_returns(ctx)).items():
         assert leaked(text, PERSONAL) == [], (tool, text)
         if tool not in ("add_metric", "check_data", "run_sql_aggregate"):
-            assert MASK in text and "look like personal data" in text, tool
+            assert MASK in text and "masked columns: full_name, email" in text, tool
     # Columns that are not personal data are shown as before
     text = await run_sql(ctx, "SELECT employer, salary FROM people")
     assert "Xylograph" in text and "7331" in text and MASK not in text
@@ -234,3 +247,203 @@ def test_a_review_of_a_source_reads_the_geometry_crs_of_the_tables_it_reads():
     assert review_source_sql("WITH places AS (SELECT 1 AS geometry) SELECT ST_Area(geometry) FROM places", source) == []
     assert review_source_sql("SELECT name FROM places", source) == []
     assert review_source_sql("SELECT FROM WHERE", source) == []
+
+
+def withheld(share, labels=True):
+    kept = "its row values are" if labels else "its columns and values are"
+    return (f"Data sharing is set to {share!r}, so {kept} withheld from you. Do not guess, invent or state values "
+            "from it. Only a table or chart shows the user the numbers: place one if they need to see this result.")
+
+
+@pytest.fixture(params=[("share", "schema"), ("share", "none"), ("mask_pii", True)])
+def restricted(request, monkeypatch):
+    monkeypatch.setattr(sharing, *request.param)
+    return request.param
+
+
+async def test_a_failed_query_sends_no_row_values_back(ctx, restricted):
+    await list_tables(ctx)
+    sql = "SELECT CAST(full_name AS INTEGER) AS n FROM people"
+    text = await run_sql(ctx, sql)
+    assert "Zebulon" not in text and "could not be converted" in text
+    with pytest.raises(ModelRetry) as retry:
+        await add_sql(ctx, "data", "bad", sql)
+    assert "Zebulon" not in str(retry.value) and "could not be converted" in str(retry.value)
+    await add_sql(ctx, "data", "everyone", "SELECT full_name, salary FROM people")
+    with pytest.raises(ModelRetry) as retry:
+        await add_sql(ctx, "everyone", "bad_follower", "SELECT CAST(full_name AS INTEGER) AS n FROM everyone")
+    assert "Zebulon" not in str(retry.value)
+
+
+async def test_an_engine_error_quoting_a_credential_is_redacted(ctx, source, monkeypatch):
+    await list_tables(ctx)
+
+    async def failing(sql, timeout, fetch=False):
+        raise RuntimeError("IO Error: HTTP 403 for https://user:hunter2@data.example/people.csv?token=s3cr3t")
+
+    monkeypatch.setattr(source, "execute_with_timeout", failing)
+    text = await run_sql(ctx, "SELECT employer FROM people")
+    assert "HTTP 403" in text and "hunter2" not in text and "s3cr3t" not in text
+    with pytest.raises(ModelRetry) as retry:
+        await add_sql(ctx, "data", "employers", "SELECT employer FROM people")
+    assert "HTTP 403" in str(retry.value) and "hunter2" not in str(retry.value) and "s3cr3t" not in str(retry.value)
+    monkeypatch.setattr(sharing, "mask_pii", True)
+    with pytest.raises(ModelRetry) as retry:
+        await add_sql(ctx, "data", "employers", "SELECT employer FROM people")
+    assert "data.example" not in str(retry.value)
+
+
+def test_a_failed_node_reports_no_row_values():
+    from panel_flowdash.agent import OperationError, OutputUnavailable
+
+    from lumen.agent import _graph
+
+    class Ops:
+        def node_output(self, ref):
+            raise OutputUnavailable("people", "failed", "Could not convert string 'Zebulon Quarry' to INT32")
+
+    with pytest.raises(OperationError, match="Zebulon"):
+        _graph.output(Ops(), "people", "data")
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(sharing, "mask_pii", True)
+        with pytest.raises(OperationError) as error:
+            _graph.output(Ops(), "people", "data")
+    assert "Zebulon" not in str(error.value) and "'people' has failed" in str(error.value)
+
+
+@pytest.mark.parametrize("sql", [
+    "SELECT full_name AS person FROM people",
+    "WITH named AS (SELECT full_name AS who, employer FROM people) SELECT upper(who) AS person, employer FROM named",
+])
+async def test_masking_follows_a_renamed_personal_column(ctx, monkeypatch, sql):
+    monkeypatch.setattr(sharing, "mask_pii", True)
+    await list_tables(ctx)
+    texts = [await run_sql(ctx, sql), await add_sql(ctx, "data", "renamed", sql),
+             await add_sql(ctx, "renamed", "follower", "SELECT person FROM renamed"), check_data(ctx, "renamed")]
+    for text in texts:
+        assert leaked(text, PERSONAL + ["ZEBULON", "OTTILIE"]) == [], text
+    assert "masked columns: person" in texts[0] and "masked columns: person" in texts[2]
+
+
+@pytest.mark.parametrize("setting", [("share", "schema"), ("mask_pii", True)])
+async def test_a_pivot_over_withheld_values_sends_only_the_row_count(ctx, monkeypatch, setting):
+    monkeypatch.setattr(sharing, *setting)
+    await list_tables(ctx)
+    sql = "PIVOT people ON full_name USING count(*)"
+    text = await run_sql(ctx, sql)
+    assert leaked(text, PERSONAL) == [], text
+    assert text.startswith("3 rows\n\n") and "columns and values are withheld" in text
+    text = await add_sql(ctx, "data", "pivoted", sql)
+    assert leaked(text, PERSONAL) == [] and "Data checks" not in text, text
+    assert text.startswith("Placed SQL node 'pivoted': 3 rows\n\n")
+    assert leaked(check_data(ctx, "pivoted"), PERSONAL) == []
+
+
+async def test_checks_and_notes_name_no_masked_values(ctx, monkeypatch):
+    monkeypatch.setattr(sharing, "mask_pii", True)
+    await list_tables(ctx)
+    for text in (await run_sql(ctx, "SELECT zipcode FROM contacts"),
+                 await add_sql(ctx, "data", "zips", "SELECT zipcode FROM contacts"),
+                 check_data(ctx, "zips")):
+        assert "85371" not in text, text
+    for text in (await run_sql(ctx, "SELECT ssn, employer FROM contacts"),
+                 await add_sql(ctx, "data", "ssns", "SELECT ssn, employer FROM contacts"),
+                 check_data(ctx, "ssns")):
+        assert "-999" not in text and "523456789" not in text, text
+    # Unmasked columns are still checked and quoted
+    text = await add_sql(ctx, "data", "scores", "SELECT employer, score FROM people")
+    assert "Placeholder numbers [-999]" in text and "Placeholder numbers [-999]" in check_data(ctx, "scores")
+
+
+async def test_none_sends_only_success_the_row_count_and_the_notice(ctx, monkeypatch):
+    monkeypatch.setattr(sharing, "share", "none")
+    await list_tables(ctx)
+    sql = "SELECT 0 AS undisclosed, employer FROM people"
+    assert await run_sql(ctx, sql) == f"3 rows\n\n{withheld('none', labels=False)}"
+    assert await add_sql(ctx, "data", "unrelated_name", sql) == (
+        f"Placed SQL node 'unrelated_name': 3 rows\n\n{withheld('none', labels=False)}")
+    assert await add_sql(ctx, "data", "unrelated_name", sql + " LIMIT 2") == (
+        f"Changed SQL node 'unrelated_name': 2 rows\n\n{withheld('none', labels=False)}")
+    assert await add_sql(ctx, "unrelated_name", "another_name", "SELECT undisclosed FROM unrelated_name") == (
+        f"Placed SQL node 'another_name' on the result of 'unrelated_name'. 2 rows\n\n{withheld('none', labels=False)}")
+    assert await set_sql(ctx, "unrelated_name", sql) == f"ok\n\nResult: 3 rows\n\n{withheld('none', labels=False)}"
+    assert await add_metric(ctx, "pay", "zero_pay", ["total_salary"], ["employer"]) == (
+        f"Placed metric node 'zero_pay': 2 rows\n\n{withheld('none', labels=False)}")
+    assert check_data(ctx, "unrelated_name") == "Withheld: data sharing is set to 'none'."
+
+
+async def test_schema_asserts_no_zero_values(ctx, monkeypatch):
+    monkeypatch.setattr(sharing, "share", "schema")
+    await list_tables(ctx)
+    for text in (await run_sql(ctx, "SELECT 0 AS undisclosed, employer FROM people"),
+                 await add_sql(ctx, "data", "zeros", "SELECT 0 AS undisclosed FROM people LIMIT 1")):
+        assert "zero or NULL" not in text, text
+    text = await run_sql(ctx, "SELECT NULL::INTEGER AS missing, employer FROM people")
+    assert "missing is NULL in all 3 rows" in text
+
+
+@pytest.mark.parametrize("share", ["schema", "none"])
+async def test_the_notice_does_not_say_the_user_sees_the_result(ctx, monkeypatch, share):
+    monkeypatch.setattr(sharing, "share", share)
+    await list_tables(ctx)
+    for text in (await run_sql(ctx, "SELECT * FROM people"), await add_sql(ctx, "data", "everyone", "SELECT * FROM people")):
+        assert "the user sees" not in text and "in full" not in text
+        assert "place one if they need to see this result" in text
+
+
+async def test_masking_reaches_a_metric_dimension_and_an_analysis(session, ctx, monkeypatch):
+    pytest.importorskip("instructor")
+    from lumen.agent.authoring import add_analysis
+    from lumen.ai.analysis import Analysis
+
+    monkeypatch.setattr(sharing, "mask_pii", True)
+    await list_tables(ctx)
+    text = await add_metric(ctx, "staff", "headcount_by_person", ["headcount"], ["person"])
+    assert text.startswith("Placed metric node 'headcount_by_person'") and "1 |" in text
+    assert leaked(text, PERSONAL) == [] and "masked columns: person" in text
+
+    class Passthrough(Analysis):
+        """Return the rows as they are."""
+
+        def __call__(self, pipeline, context):
+            return pipeline.data
+
+    analysis = AgentSession(
+        DuckDBSource(uri=":memory:", tables=TABLES), FunctionModel(lambda m, i: ModelResponse([TextPart("")])),
+        analyses=[Passthrough],
+    )
+    try:
+        analysis.add_sql("everyone", "SELECT full_name AS person, email, salary FROM people")
+        text = await add_analysis(SimpleNamespace(deps=analysis.deps), "everyone", "Passthrough", "copied")
+    finally:
+        analysis.close()
+    assert text.startswith("Placed analysis node 'copied'") and "8642" in text
+    assert leaked(text, PERSONAL) == [] and "masked columns: person, email" in text
+
+
+@pytest.fixture
+def places():
+    pytest.importorskip("geopandas")
+    import geopandas as gpd
+
+    from shapely.geometry import Point
+
+    from lumen.sources.data import read
+
+    source = read({"places": gpd.GeoDataFrame({"n": ["a", "b"]}, geometry=[Point(13.4, 52.5), Point(2.35, 48.86)],
+                                              crs="EPSG:4326")})
+    session = AgentSession(source, FunctionModel(lambda m, i: ModelResponse([TextPart("")])))
+    yield SimpleNamespace(deps=session.deps)
+    session.close()
+
+
+async def test_a_spatial_self_join_without_a_predicate_is_reviewed_once(places):
+    await list_tables(places)
+    sql = "SELECT a.n FROM places a, places b"
+    review = await run_sql(places, sql)
+    assert review.startswith("Check this query before it runs") and "without a spatial predicate" in review
+    assert (await run_sql(places, sql)).startswith("4 rows")
+    with pytest.raises(ModelRetry, match="without a spatial predicate"):
+        await add_sql(places, "data", "pairs", "SELECT a.n, b.n AS m FROM places a JOIN places b ON TRUE")
+    assert (await add_sql(places, "data", "pairs", "SELECT a.n, b.n AS m FROM places a JOIN places b ON TRUE")
+            ).startswith("Placed SQL node 'pairs'")

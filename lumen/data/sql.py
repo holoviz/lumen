@@ -7,11 +7,15 @@ import math
 import re
 import typing as t
 
+from dataclasses import dataclass
+
 import narwhals.stable.v2 as nw
 import pandas as pd
 import sqlglot
 
+from sqlglot import exp
 from sqlglot.dialects.tsql import TSQL
+from sqlglot.lineage import Node, lineage
 
 from ..config import SOURCE_TABLE_SEPARATOR
 from ..sources.base import BaseSQLSource
@@ -19,11 +23,12 @@ from ..transforms.sql import SQLLimit
 from ..util import as_narwhals, as_pandas, is_lazyframe
 from .catalog import Metaset, resolve_table_slug
 from .sharing import (
-    MASK, pii_columns, shares_values, sharing,
+    MASK, looks_like_pii, masked, shares_values, sharing,
 )
+from .stats import get_stats_store
 from .utils import (
-    clean_sql, format_error, format_unknown_name, normalize_object_dtypes,
-    truncate_to_tokens,
+    clean_sql, format_error, format_unknown_name, model_error,
+    normalize_object_dtypes, truncate_to_tokens,
 )
 
 if t.TYPE_CHECKING:
@@ -245,50 +250,184 @@ def inline_tables(sql: str, tables: t.Mapping[str, str], dialect: str | None = N
     return query.sql(dialect=read, pretty=pretty)
 
 
-# The shape ``format_exploration_result`` opens with, e.g. "at least 50 rows x 3 columns".
+# The shape ``format_exploration_result`` opens with, e.g. "at least 50 rows x 3 columns",
+# or only the rows, e.g. "50 rows", when the columns are withheld.
 EXPLORATION_SHAPE = "{least}{rows} rows x {columns} columns"
-_EXPLORATION_SHAPE = re.compile(
-    re.escape(EXPLORATION_SHAPE)
-    .replace(re.escape("{least}"), "(at least )?")
-    .replace(re.escape("{rows}"), r"(\d+)")
-    .replace(re.escape("{columns}"), r"(\d+)")
-)
+EXPLORATION_ROWS = "{least}{rows} rows"
+_EXPLORATION_SHAPE = re.compile(r"(at least )?(\d+) rows x (\d+) columns")
+_EXPLORATION_ROWS = re.compile(r"(?:^|: )(at least )?(\d+) rows()$", re.MULTILINE)
 
 
-def exploration_shape(text: str) -> tuple[int, int, bool] | None:
-    """The rows, columns and whether the rows were capped, as ``format_exploration_result`` reports them in ``text``."""
-    if (found := _EXPLORATION_SHAPE.search(text)) is None:
+def exploration_shape(text: str) -> tuple[int, int | None, bool] | None:
+    """
+    The rows, columns and whether the rows were capped, as
+    ``format_exploration_result`` reports them in ``text``; the columns are
+    None when the result withheld them.
+    """
+    if (found := _EXPLORATION_SHAPE.search(text) or _EXPLORATION_ROWS.search(text)) is None:
         return None
-    return int(found.group(2)), int(found.group(3)), bool(found.group(1))
+    columns = found.group(3) or None
+    return int(found.group(2)), None if columns is None else int(columns), bool(found.group(1))
 
 
-def withheld_note(subject: str = "the result") -> str | None:
+@dataclass(frozen=True)
+class Disclosure:
     """
-    What the model is told when the sharing level keeps ``subject``'s values
-    from it, so it neither guesses them nor reports numbers it never saw;
-    None when values are shared.
+    What of a query's result the model may read, as :func:`disclosure`
+    decides it from :data:`lumen.data.sharing.sharing` and the query.
     """
+
+    #: Whether its column names and types may be shown
+    labels: bool = True
+    #: Whether any row values may be shown
+    values: bool = True
+    #: The columns whose values are masked, when values are shown
+    masked: frozenset = frozenset()
+
+    def shares(self, column: t.Any) -> bool:
+        """Whether the values of ``column`` may be shown."""
+        return self.values and column not in self.masked
+
+
+def _table_columns(source: t.Any, table: str) -> dict[str, str] | None:
+    """The columns of ``source``'s ``table`` known without a query: its cached stats or schema."""
+    try:
+        if (stats := get_stats_store().get(source, table)) is not None:
+            return {col.name: col.type or "TEXT" for col in stats.columns}
+        cached = source._get_schema_cache() or {}
+    except Exception:
+        return None
+    if isinstance(schema := cached.get(table), dict):
+        return {col: "TEXT" for col in schema if col != "__len__"}
+    return None
+
+
+def _counted(node: Node) -> bool:
+    expression = node.expression.unalias() if isinstance(node.expression, exp.Expression) else None
+    return isinstance(expression, (exp.Count, exp.ApproxDistinct))
+
+
+def _personal(node: Node) -> bool:
+    """Whether the lineage ``node`` reads a column that looks like personal data, other than to count it."""
+    if _counted(node):
+        return False
+    if not node.downstream:
+        # A source column, named as "table.column"
+        return looks_like_pii(node.name.rsplit(".", 1)[-1])
+    return any(_personal(found) for found in node.downstream)
+
+
+def _personal_outputs(tree: exp.Expression, columns: list, source: t.Any, dialect: str | None) -> set | None:
+    """
+    The ``columns`` of ``tree``'s result that carry the values of a column
+    whose name looks like personal data under another name, e.g.
+    ``full_name AS person``; None when a pivot turns them into column names.
+    Columns whose origin cannot be traced while the query reads personal
+    data count as personal.
+    """
+    refs = [col for col in tree.find_all(exp.Column) if looks_like_pii(col.name)]
+    renamed = any(alias.columns for alias in tree.find_all(exp.TableAlias))
+    if not refs and not renamed:
+        return set()
+    if _value_headings(tree):
+        return None
+    ctes = {cte.alias_or_name for cte in tree.find_all(exp.CTE)}
+    schema = {}
+    for table in {table.name for table in tree.find_all(exp.Table) if table.name not in ctes}:
+        if (found := _table_columns(source, table)) is not None:
+            schema[table] = found
+    try:
+        traced = lineage(None, tree, schema=schema, dialect=dialect)
+    except Exception:
+        traced = {}
+    traced = {str(name).lower(): node for name, node in traced.items()}
+    selects = tree.selects if isinstance(tree, exp.Query) else []
+    positional = len(selects) == len(columns) and not any(isinstance(sel, exp.Star) or sel.is_star for sel in selects)
+    personal = set()
+    for i, column in enumerate(columns):
+        if positional and isinstance(selects[i].unalias(), (exp.Count, exp.ApproxDistinct)):
+            continue
+        node = traced.get(str(column).lower())
+        if node is None or _personal(node):
+            personal.add(column)
+    return personal
+
+
+def _value_headings(tree: exp.Expression) -> bool:
+    """Whether ``tree`` pivots, so that row values become its column names."""
+    return any(not pivot.args.get("unpivot") for pivot in tree.find_all(exp.Pivot))
+
+
+def disclosure(frame: t.Any = None, sql: str | None = None, source: t.Any = None) -> Disclosure:
+    """
+    What of the result ``frame`` of the query ``sql`` on ``source`` the
+    model may read. At "none" nothing but its row count; at "schema" its
+    columns but no values, unless a pivot makes values its column names;
+    at "sample" everything unless ``mask_pii`` is on, which masks the
+    columns whose name or values look like personal data and those the
+    query computes from such columns under another name, and withholds
+    the columns of a pivot over them.
+    """
+    if sharing.share == "none":
+        return Disclosure(labels=False, values=False)
+    dialect = getattr(source, "dialect", None)
+    tree = None
+    if sql:
+        try:
+            tree = sqlglot.parse_one(sql, read=None if dialect in (None, "any") else dialect)
+        except Exception:
+            tree = None
+    if sharing.share == "schema":
+        return Disclosure(labels=tree is None or not _value_headings(tree), values=False)
+    if not sharing.mask_pii:
+        return Disclosure()
+    columns, labels = [], set()
+    if frame is not None:
+        frame = as_narwhals(frame)
+        if is_lazyframe(frame):
+            frame = frame.head(50).collect()
+        columns = list(frame.columns)
+        sample = as_pandas(frame.head(50))
+        labels = set(masked(sample)[1])
+    if tree is not None:
+        if (personal := _personal_outputs(tree, columns, source, dialect)) is None:
+            return Disclosure(labels=False, values=False)
+        labels |= personal
+    return Disclosure(masked=frozenset(labels))
+
+
+def withheld_note(shown: Disclosure | None = None) -> str | None:
+    """
+    What the model is told when its result's values are withheld, so it
+    neither guesses them nor reports numbers it never saw; None when they
+    are shared. It does not say whether the user sees the result: a check
+    of the model's own is shown to nobody.
+    """
+    shown = shown or Disclosure(labels=sharing.share != "none", values=sharing.share == "sample")
+    if shown.values:
+        return None
     if sharing.share == "sample":
-        return None
-    kept = "its columns and values are" if sharing.share == "none" else "its row values are"
-    return (
-        f"Data sharing is set to {sharing.share!r}, so {kept} withheld from you, but it ran and the user sees "
-        f"{subject} in full. Do not guess, invent or state values from it: describe what it holds and point the "
-        "user to the table or chart for the numbers."
-    )
+        reason = "Personal-data masking is on and its column names come from personal data"
+    else:
+        reason = f"Data sharing is set to {sharing.share!r}"
+    kept = "its row values are" if shown.labels else "its columns and values are"
+    return (f"{reason}, so {kept} withheld from you. Do not guess, invent or state values from it. Only a table "
+            "or chart shows the user the numbers: place one if they need to see this result.")
 
 
-def format_exploration_result(df: "IntoFrame | Frame", *, capped: bool = False) -> str:
+def format_exploration_result(
+    df: "IntoFrame | Frame", *, capped: bool = False, shown: Disclosure | None = None,
+) -> str:
     """
     Render an exploration query result as a compact preview for the LLM.
 
     Reports the fetched row count (or a lower bound if capped), column dtypes,
     and a few example rows. Markdown omits index and alignment padding.
 
-    What it shows follows :data:`lumen.data.sharing.sharing`: at "schema"
-    the row count and column types but no rows, at "none" the row count
-    only, and with ``mask_pii`` the values of columns that look like
-    personal data masked.
+    What it shows follows ``shown``, by default :func:`disclosure` of the
+    result alone: at "schema" the row count and column types but no rows,
+    at "none" the row count only, and with ``mask_pii`` the values of
+    columns that look like personal data masked.
 
     Only the handful of cells actually rendered is converted to pandas, so a
     polars or pyarrow result reaches the model without the whole frame being
@@ -298,10 +437,12 @@ def format_exploration_result(df: "IntoFrame | Frame", *, capped: bool = False) 
     frame = as_narwhals(df)
     if is_lazyframe(frame):
         frame = frame.collect()
+    shown = shown or disclosure(frame)
     n_rows, n_cols = frame.shape
-    parts = [EXPLORATION_SHAPE.format(least="at least " if capped else "", rows=n_rows, columns=n_cols)]
-    if sharing.share == "none":
-        return "\n\n".join([*parts, withheld_note()])
+    least = "at least " if capped else ""
+    if not shown.labels:
+        return "\n\n".join([EXPLORATION_ROWS.format(least=least, rows=n_rows), withheld_note(shown)])
+    parts = [EXPLORATION_SHAPE.format(least=least, rows=n_rows, columns=n_cols)]
 
     # Normalised because which columns land on object varies by library:
     # pandas converts a DECIMAL to float itself, polars and pyarrow keep it,
@@ -320,15 +461,15 @@ def format_exploration_result(df: "IntoFrame | Frame", *, capped: bool = False) 
 
     if not n_rows:
         parts.append("The query returned no rows.")
-    elif not shares_values():
-        parts.append(withheld_note())
+    elif not shown.values:
+        parts.append(withheld_note(shown))
     else:
-        shown = min(n_rows, EXPLORATION_PREVIEW_ROWS)
-        label = "all rows" if shown == n_rows else f"first {shown} of {n_rows} rows"
-        if sharing.mask_pii and (masked := pii_columns(as_pandas(selected.head(50)))):
-            preview = preview.astype({col: object for col in masked})
-            preview[masked] = MASK
-            label += f"; {', '.join(map(str, masked))} look like personal data, so their values are masked as {MASK}; do not guess them"
+        shown_rows = min(n_rows, EXPLORATION_PREVIEW_ROWS)
+        label = "all rows" if shown_rows == n_rows else f"first {shown_rows} of {n_rows} rows"
+        preview, hidden = masked(preview, also=shown.masked)
+        if hidden:
+            label += (f"; masked columns: {', '.join(map(str, hidden))}, whose values are withheld as personal "
+                      f"data and shown as {MASK}; do not guess them")
         parts.append(f"Sample ({label}):\n" + preview.to_markdown(index=False))
 
     return truncate_to_tokens("\n\n".join(parts), EXPLORATION_MAX_TOKENS)
@@ -405,7 +546,7 @@ async def fetch_exploration_result(
     try:
         df = await base.execute_with_timeout(limited, timeout, fetch=True)
     except Exception as e:
-        raise ExplorationError(format_error(e)) from e
+        raise ExplorationError(model_error(e)) from e
 
     # A pyarrow Table has no .head(); narwhals gives every backend one.
     frame = as_narwhals(df)

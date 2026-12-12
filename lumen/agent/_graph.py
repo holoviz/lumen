@@ -14,6 +14,7 @@ from panel_flowdash.agent import (
     DashboardOps, OperationError, OutputUnavailable,
 )
 
+from ..data.utils import model_error
 from ..flowdash import (
     ANALYSIS_ID, COMPONENTS, METRIC_ID, LumenViewNode, bound_sources,
     host_analyses, host_metrics,
@@ -123,11 +124,15 @@ def output(ops: DashboardOps, name: str, port: str) -> Any:
     """
     The current value of a node's output port. A node that is waiting or
     failed raises ``OperationError`` with the reason, which the authoring
-    tools pass to the model to fix.
+    tools pass to the model to fix; a failure's message as ``model_error``
+    renders it.
     """
     try:
         return ops.node_output(f"{name}.{port}")
     except OutputUnavailable as exc:
+        if getattr(exc, "status", None) == "failed":
+            # The node's error can be an engine message quoting row values
+            raise OperationError(f"{exc.name!r} has failed: {model_error(exc.message)}") from exc
         raise OperationError(str(exc)) from exc
 
 

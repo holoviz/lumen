@@ -111,20 +111,29 @@ def shares_values(column: str | None = None, values: Iterable[Any] = ()) -> bool
     return column is None or not (sharing.mask_pii and looks_like_pii(column, values))
 
 
-def pii_columns(df: pd.DataFrame) -> list:
-    """The columns of df whose name or first values look like personal data."""
-    sample = df.head(50)
+def masked(df: pd.DataFrame, also: Iterable[Any] = (), sample: pd.DataFrame | None = None) -> tuple[pd.DataFrame, list]:
+    """
+    df with the values of its personal-data columns masked, if masking is
+    on, and the labels of the columns masked. A column is personal data
+    when its name or the first 50 values of ``sample`` (df by default) look
+    like it, or it is in ``also``, e.g. a renamed column read from one.
+    """
+    if not sharing.mask_pii:
+        return df, []
+    sample = (df if sample is None else sample).head(50)
+    also = set(also)
     # Every column: personal data also sits in pandas string and category columns
-    return [col for col in df.columns if looks_like_pii(col, sample[col].dropna().tolist())]
+    labels = [
+        col for col in df.columns
+        if col in also or looks_like_pii(col, sample[col].dropna().tolist() if col in sample else ())
+    ]
+    if not labels:
+        return df, []
+    df = df.astype({col: object for col in labels})
+    df[labels] = MASK
+    return df, labels
 
 
 def mask_frame(df: pd.DataFrame) -> pd.DataFrame:
     """A copy of df with the values of personal-data columns masked, if masking is on."""
-    if not sharing.mask_pii:
-        return df
-    masked = pii_columns(df)
-    if not masked:
-        return df
-    df = df.copy()
-    df[masked] = MASK
-    return df
+    return masked(df)[0]

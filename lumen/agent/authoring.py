@@ -17,7 +17,8 @@ from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.messages import ToolReturn
 
 from ..ai.utils import clean_sql, format_error
-from ..data.sql import format_exploration_result
+from ..data.sql import Disclosure
+from ..data.utils import model_error
 from ..flowdash import (
     ANALYSIS_ID, DECKGL_ID, METRIC_ID, QUERY_TIMEOUT, SQL_ID, TABLE_VIEW_ID,
     VIEW_ID, CheckDiagnostic, check_query, check_sql_config, effective_limit,
@@ -46,8 +47,9 @@ from ._graph import (
     DIVIDER_ID, HEADING_ID, MARKDOWN_ID, TEXT_FIELDS,
 )
 from .data import (
-    _sources_by_name, lint, looked_at, name_problems, refuse_reads,
-    resolve_source, result_notes, review_once, source_output,
+    _sources_by_name, looked_at, metric_shown, name_problems, node_shown,
+    preview, refuse_reads, resolve_source, result_notes, review_once, shown_of,
+    source_output,
 )
 from .edits import (
     PATCH_DEPTH, changed_layers, depth, kind, merge_chart_layers, merge_patch,
@@ -122,11 +124,11 @@ async def _test_run(
     Clean, check and run ``sql`` as a SQL node with ``limit`` rows would,
     returning the cleaned query, the statement run (on a result source, the
     expanded statement, run on the root) and its result; any problem is
-    raised as ``ModelRetry`` with the engine's error. Every caller is an
-    agent tool, so names the assistant can't read stay out of the check's
-    hints. With ``context``, the editor's, a query reading a table the user
-    can't access or the catalog turns off is refused;
-    with ``seen``, one reading a table outside it, see ``looked_at``; with
+    raised as ``ModelRetry`` with the engine's error as ``model_error``
+    renders it. Every caller is an agent tool, so names the assistant can't
+    read stay out of the check's hints. With ``context``, the editor's, a
+    query reading a table the user can't access or the catalog turns off is
+    refused; with ``seen``, one reading a table outside it, see ``looked_at``; with
     ``scope``, the chat's, one reading a table outside the chat's data;
     with ``ops``, the SQL review's findings are raised once per query, see
     ``review_once``.
@@ -148,7 +150,7 @@ async def _test_run(
         root, statement = expand(sql, src)
     except (ValueError, sqlglot.errors.SqlglotError) as exc:
         raise ModelRetry(format_error(exc)) from exc
-    if ops is not None and (review := review_once(ops, root, statement)):
+    if ops is not None and (review := await review_once(ops, root, statement)):
         raise ModelRetry(review)
     try:
         statement = result_sql(root, statement, limit)
@@ -157,7 +159,7 @@ async def _test_run(
     try:
         frame = await root.execute_with_timeout(statement, QUERY_TIMEOUT)
     except Exception as exc:
-        raise ModelRetry(format_error(exc)) from exc
+        raise ModelRetry(model_error(exc)) from exc
     return sql, statement, frame
 
 
@@ -235,14 +237,19 @@ async def _add_follower(ops, upstreams: list[str], src: Any, name: str, sql: str
         raise ModelRetry(str(exc)) from exc
     capped = f" (capped at {limit} rows)" if len(frame) >= limit else ""
     read = " and ".join(repr(upstream) for upstream in upstreams)
+    shown = shown_of(src, sql, frame)
     return (
         f"Placed SQL node {name!r} on the result{'s' * (len(upstreams) > 1)} of {read}{capped}.{notes} "
-        f"{format_exploration_result(frame)}\n\nData checks:\n{lint(frame)}"
-    ) + _notes(await result_notes(src, sql, frame))
+        f"{preview(frame, shown)}"
+    ) + _notes(await result_notes(src, sql, frame, shown)) + _sql_notes(ops, name, shown)
 
 
-def _view_problems(ops, name: str) -> list[str]:
-    """What the charts, tables and maps reading node ``name``'s rows now refuse, checked against its new columns."""
+def _view_problems(ops, name: str, shown: Disclosure | None = None) -> list[str]:
+    """
+    What the charts, tables and maps reading node ``name``'s rows now
+    refuse, checked against its new columns; only which ones when
+    ``shown`` withholds the columns.
+    """
     try:
         columns = pipeline_columns(_graph.output(ops, name, "pipeline"))
     except (OperationError, AttributeError):
@@ -257,19 +264,21 @@ def _view_problems(ops, name: str) -> list[str]:
         try:
             view.check_spec(_graph.config_of(ops, reader).get("spec") or {}, columns)
         except ValueError as exc:
-            problems.append(f"View {reader!r} now fails: {exc} Change it with update_chart, or the query back.")
+            why = f" {exc}" if shown is None or shown.labels else ""
+            problems.append(f"View {reader!r} now fails:{why} Change it with update_chart, or the query back.")
     return problems
 
 
-async def _follower_problems(ops, name: str) -> list[str]:
+async def _follower_problems(ops, name: str, shown: Disclosure | None = None) -> list[str]:
     """
     What the SQL nodes reading ``name``'s result directly and the views
     showing its rows now refuse, checked against its new result. A node
     reading one of those in turn is not checked: it fails, and reports it,
-    once that one does.
+    once that one does. A follower's error goes as ``model_error`` renders
+    it, and only which views fail when ``shown`` withholds the columns.
     """
     followers = [f for f in _graph.reading(ops, f"{name}.result") if _graph.component_of(ops, f) == SQL_ID]
-    problems = _view_problems(ops, name)
+    problems = _view_problems(ops, name, shown)
     for follower in followers:
         try:
             result = _merged_input(ops, follower)
@@ -277,7 +286,7 @@ async def _follower_problems(ops, name: str) -> list[str]:
             continue
         problem = await check_sql_config({"sql": _graph.config_of(ops, follower).get("sql") or ""}, {"source": result})
         if isinstance(problem, CheckDiagnostic):
-            problems.append(f"Follower {follower!r} now fails: {problem}")
+            problems.append(f"Follower {follower!r} now fails: {model_error(str(problem))}")
     return problems
 
 
@@ -297,8 +306,7 @@ async def add_sql(ctx: RunContext[FlowDashDeps], source: str | list[str], name: 
     if _taken(ops, name, SQL_ID):
         return await _change_sql(ctx, source, name, sql)
     if (upstream := _result_input(ctx.deps.ops, source)) is not None:
-        text = await _add_follower(ctx.deps.ops, *upstream, name, sql)
-        return text + _sql_notes(ops, name)
+        return await _add_follower(ctx.deps.ops, *upstream, name, sql)
     _, src = resolve_source(ctx.deps, source)
     limit = effective_limit(ops.editor, None)
     sql, statement, frame = await _test_run(src, sql, limit, ops.editor.context, looked_at(ctx, src), scope_of(ops), ops)
@@ -317,12 +325,15 @@ async def add_sql(ctx: RunContext[FlowDashDeps], source: str | list[str], name: 
             ops.remove_node(placed)
         raise
     capped = f" (capped at {limit} rows)" if len(frame) >= limit else ""
-    return (f"Placed SQL node {name!r}{capped}: {format_exploration_result(frame)}\n\nData checks:\n{lint(frame)}"
-            + _notes(await result_notes(src, sql, frame)) + _sql_notes(ops, name))
+    shown = shown_of(src, sql, frame)
+    return (f"Placed SQL node {name!r}{capped}: {preview(frame, shown)}"
+            + _notes(await result_notes(src, sql, frame, shown)) + _sql_notes(ops, name, shown))
 
 
-def _sql_notes(ops, name: str) -> str:
-    """Notes on the names of SQL node ``name`` and of the columns its query computes."""
+def _sql_notes(ops, name: str, shown: Disclosure) -> str:
+    """Notes on the names of SQL node ``name`` and of the columns its query computes, unless ``shown`` withholds them."""
+    if not shown.labels:
+        return ""
     try:
         frame = _graph.output(ops, name, "data")
         dialect = getattr(_graph.output(ops, name, "pipeline").source, "dialect", None)
@@ -373,9 +384,10 @@ async def _change_sql(ctx: RunContext[FlowDashDeps], source: str | list[str], na
             ops.remove_node(placed_source)
         raise ModelRetry(str(exc)) from exc
     capped = f" (capped at {limit} rows)" if len(frame) >= limit else ""
-    problems = "".join(f"\n\n{problem}" for problem in await _follower_problems(ops, target))
-    return (f"Changed SQL node {target!r}{capped}: {format_exploration_result(frame)}\n\nData checks:\n{lint(frame)}"
-            f"{problems}" + _notes(await result_notes(src, sql, frame)) + _sql_notes(ops, target))
+    shown = shown_of(src, sql, frame)
+    problems = "".join(f"\n\n{problem}" for problem in await _follower_problems(ops, target, shown))
+    return (f"Changed SQL node {target!r}{capped}: {preview(frame, shown)}"
+            f"{problems}" + _notes(await result_notes(src, sql, frame, shown)) + _sql_notes(ops, target, shown))
 
 
 def place_view(ctx: RunContext[FlowDashDeps], component: str, data: str, name: str,
@@ -510,8 +522,9 @@ async def add_metric(
     else:
         capped = f" (capped at {ceiling} rows)" if len(frame) >= ceiling else ""
     verb = "Changed" if existing else "Placed"
-    return (f"{verb} metric node {target!r}{capped}: {format_exploration_result(frame)}\n\nData checks:\n{lint(frame)}"
-            + _notes(answer_notes(frame)) + ungrained)
+    shown = metric_shown(metrics[metric], frame)
+    return (f"{verb} metric node {target!r}{capped}: {preview(frame, shown)}"
+            + _notes(answer_notes(frame, shown)) + ungrained)
 
 
 async def add_analysis(
@@ -566,7 +579,7 @@ async def add_analysis(
     try:
         bounded = _bounded_pipeline(pipeline, limit, QUERY_TIMEOUT)
     except Exception as exc:
-        raise ModelRetry(format_error(exc)) from exc
+        raise ModelRetry(model_error(exc)) from exc
     on = f"the first {limit} rows of {data!r}" if len(bounded.data) >= limit else repr(data)
 
     change = _taken(ops, name, ANALYSIS_ID)
@@ -610,7 +623,7 @@ async def add_analysis(
         capped = f" (capped at {ceiling} rows)" if len(frame) >= ceiling else ""
         return (
             f"{verb} analysis node {target!r} ({analysis}) on {on}{capped}: "
-            f"{format_exploration_result(frame)}\n\nData checks:\n{lint(frame)}"
+            f"{preview(frame, node_shown(ops, target, frame))}"
         )
     return f"{verb} analysis node {target!r} ({analysis}) on {on}."
 
@@ -727,7 +740,7 @@ def add_map(ctx: RunContext[FlowDashDeps], data: str, name: str, spec: dict[str,
             ops.remove_node(name)
         else:
             ops.set_config(target, {"spec": before.get("spec")})
-        raise ModelRetry(format_error(exc)) from exc
+        raise ModelRetry(model_error(exc)) from exc
     placed = f"{'Changed' if change else 'Placed'} map {target!r} of {data!r}: {map_summary(spec, rows)}."
     view = spec.get("initialViewState")
     notes = []
@@ -1107,11 +1120,12 @@ class CheckedConfig(AbstractCapability[FlowDashDeps]):
             copied = f" The change went to {target!r}, a copy of {name!r}, which is back as it was." if target != name else ""
             raise ModelRetry(f"{exc}{copied}") from exc
         capped = f" (capped at {limit} rows)" if len(frame) >= limit else ""
-        preview = f"\n\nResult{capped}: {format_exploration_result(frame)}\n\nData checks:\n{lint(frame)}"
-        preview += _notes(await result_notes(src, sql, frame))
-        preview += "".join(f"\n\n{problem}" for problem in await _follower_problems(ops, target))
+        shown = shown_of(src, sql, frame)
+        text = f"\n\nResult{capped}: {preview(frame, shown)}"
+        text += _notes(await result_notes(src, sql, frame, shown))
+        text += "".join(f"\n\n{problem}" for problem in await _follower_problems(ops, target, shown))
         if isinstance(result, str):
-            return result + preview
+            return result + text
         if isinstance(result, ToolReturn) and isinstance(result.return_value, str):
-            return dataclasses.replace(result, return_value=result.return_value + preview)
+            return dataclasses.replace(result, return_value=result.return_value + text)
         return result

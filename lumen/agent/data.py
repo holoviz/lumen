@@ -22,12 +22,13 @@ from ..ai.schemas import Metaset, get_metaset
 from ..ai.utils import clean_sql, format_error
 from ..config import SOURCE_TABLE_SEPARATOR
 from ..data.catalog import DEGRADED_NOTE
-from ..data.sharing import shares_values, sharing
+from ..data.sharing import looks_like_pii, sharing
 from ..data.sql import (
-    ExplorationError, fetch_exploration_result, format_exploration_result,
+    Disclosure, ExplorationError, disclosure, fetch_exploration_result,
+    format_exploration_result,
 )
 from ..data.sql_names import check_names, describe, source_schema
-from ..data.sql_review import review_source_sql
+from ..data.sql_review import areview_source_sql
 from ..data.stats import get_stats_store
 from ..data.utils import log_debug, slug_to_table_name
 from ..flowdash import (
@@ -45,7 +46,7 @@ from ..flowdash.catalog import hidden_reads, turned_off
 from ..flowdash.home import scope_of
 from ..flowdash.metrics import Metric
 from ..flowdash.nodes import effective_limit, result_table
-from ..flowdash.results import expand, results_of
+from ..flowdash.results import expand, merge, results_of
 from ..flowdash.transforms import TRANSFORM_COMPONENTS
 from ..sources.base import BaseSQLSource, Source
 from ..util import as_pandas
@@ -317,33 +318,115 @@ def _stats_of(source: Source):
     return lambda table: store.get(source, table)
 
 
-async def result_notes(source: BaseSQLSource, sql: str, frame) -> list[str]:
+def shown_of(source: BaseSQLSource, sql: str, frame) -> Disclosure:
+    """
+    What the model may read of ``frame``, the result of ``sql`` on
+    ``source``, the source or earlier result it runs on: the query is
+    expanded onto the root source, so a column renamed in an earlier
+    result is traced to the column it reads.
+    """
+    try:
+        root, statement = expand(sql, source)
+    except (ValueError, sqlglot.errors.SqlglotError):
+        root, statement = source, sql
+    return disclosure(frame, statement, root)
+
+
+def metric_shown(metric: Metric, frame) -> Disclosure:
+    """What the model may read of ``frame``, a result of ``metric``, whose columns are its measures and dimensions."""
+    shown = disclosure(frame)
+    if not (shown.values and sharing.mask_pii):
+        return shown
+    exprs = {**{name: m.expr for name, m in metric.measures.items()},
+             **{name: d.expr for name, d in metric.dimensions.items()}}
+    personal = set(shown.masked)
+    for column in getattr(frame, "columns", []):
+        if (expr := exprs.get(column)) is None:
+            continue
+        try:
+            tree = sqlglot.parse_one(expr)
+        except Exception:
+            personal.add(column)
+            continue
+        counted = isinstance(tree.unalias(), (sqlglot.exp.Count, sqlglot.exp.ApproxDistinct))
+        if not counted and any(looks_like_pii(col.name) for col in tree.find_all(sqlglot.exp.Column)):
+            personal.add(column)
+    if metric.sql and (from_sql := disclosure(frame, metric.sql)).masked:
+        personal |= from_sql.masked
+    return Disclosure(masked=frozenset(personal))
+
+
+def node_shown(ops, name: str, frame, depth: int = 0) -> Disclosure:
+    """
+    What the model may read of ``frame``, node ``name``'s result: a SQL
+    node's as its query decides, a metric node's as its metric's
+    definitions do, and an analysis node's also masks what its input masks.
+    """
+    shown = disclosure(frame)
+    if not (shown.labels and shown.values) or depth > 8:
+        return shown
+    try:
+        component = _graph.component_of(ops, name)
+        if component == SQL_ID:
+            source = merge([_graph.source_of(ops, port) for port in _graph.feeding_all(ops, f"{name}.source")])
+            return shown_of(source, _graph.config_of(ops, name).get("sql") or "", frame)
+        if component == METRIC_ID:
+            metric = _graph.metrics(ops).get(_graph.config_of(ops, name).get("metric"))
+            return shown if metric is None else metric_shown(metric, frame)
+        if component != ANALYSIS_ID or not (feeding := _graph.feeding_all(ops, f"{name}.pipeline")):
+            return shown
+        node = feeding[0].split(".", 1)[0]
+        inherited = node_shown(ops, node, _graph.output(ops, node, "data"), depth + 1)
+    except (OperationError, ValueError, KeyError, AttributeError, StopIteration):
+        return shown
+    if not inherited.labels:
+        return inherited
+    return Disclosure(masked=shown.masked | (inherited.masked & set(getattr(frame, "columns", []))))
+
+
+def preview(frame, shown: Disclosure, capped: bool = False, checks: bool = True) -> str:
+    """
+    The preview of ``frame`` the model reads, with its data checks when
+    ``checks``; only its row count and why the rest is withheld when
+    ``shown`` withholds its columns.
+    """
+    text = format_exploration_result(frame, capped=capped, shown=shown)
+    if checks and shown.labels:
+        text += f"\n\nData checks:\n{lint(frame, shown)}"
+    return text
+
+
+async def result_notes(source: BaseSQLSource, sql: str, frame, shown: Disclosure | None = None) -> list[str]:
     """
     The facts a query's result is reported with: whether it answers
     anything, where the dates it reads end when it reads today's date, and
     which of its text filters miss stored values. ``source`` is the source
-    or earlier result the query ``sql`` runs on.
+    or earlier result the query ``sql`` runs on. Empty when ``shown``
+    withholds the result's columns.
     """
-    notes = answer_notes(frame)
+    if shown is not None and not shown.labels:
+        return []
+    notes = answer_notes(frame, shown)
     try:
         root, statement = expand(sql, source)
     except (ValueError, sqlglot.errors.SqlglotError):
         return notes
-    return notes + await query_notes(root, statement, frame, _stats_of(root))
+    return notes + await query_notes(root, statement, frame, _stats_of(root), shown)
 
 
 _REVIEWED: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
 
 
-def review_once(ops, source: BaseSQLSource, sql: str) -> str | None:
+async def review_once(ops, source: BaseSQLSource, sql: str) -> str | None:
     """
     The SQL review's findings on ``sql`` (distances and areas in degrees,
     spatial joins without a predicate, Kelvin compared with Celsius) as a
     request to fix it, or None when there are none or the same query was
     reviewed before in this session: the model may know better, e.g. a
-    buffer in degrees on purpose, and sends it again unchanged.
+    buffer in degrees on purpose, and sends it again unchanged. Tables
+    without cached metadata are read off the event loop, briefly.
     """
-    findings = review_source_sql(sql, source)
+    findings = await areview_source_sql(sql, source)
     if not findings:
         return None
     try:
@@ -777,22 +860,36 @@ async def run_sql(ctx: RunContext[FlowDashDeps], sql: str, source: str | None = 
         root, statement = expand(cleaned, src)
     except (ValueError, sqlglot.errors.SqlglotError) as exc:
         return f"SQL parse/clean error: {format_error(exc)}"
-    if review := review_once(ctx.deps.ops, root, statement):
+    if review := await review_once(ctx.deps.ops, root, statement):
         return review
     try:
         frame, capped = await fetch_exploration_result(None, statement, sources=_sources(root), timeout=QUERY_TIMEOUT)
     except ExplorationError as exc:
         return str(exc)
     record_query(root, statement, context=context, tool="run_sql")
-    notes = [] if capped else answer_notes(frame)
-    notes += await query_notes(root, statement, frame, _stats_of(root))
-    return format_exploration_result(frame, capped=capped) + "".join(f"\nNote: {note}" for note in notes)
+    shown = disclosure(frame, statement, root)
+    text = preview(frame, shown, capped=capped, checks=False)
+    if not shown.labels:
+        return text
+    notes = [] if capped else answer_notes(frame, shown)
+    notes += await query_notes(root, statement, frame, _stats_of(root), shown)
+    return text + "".join(f"\nNote: {note}" for note in notes)
 
 
-def lint(frame) -> str:
+def lint(frame, shown: Disclosure | None = None) -> str:
+    """
+    The data checks of ``frame`` as the model reads them: none of the
+    columns ``shown`` masks, and none that quote values unless it shares
+    them.
+    """
+    shown = shown or disclosure(frame)
     if sharing.share == "none":
         return "Withheld: data sharing is set to 'none'."
-    findings = lint_data(as_pandas(frame), values=shares_values())
+    if not shown.labels:
+        return "Withheld: this result's column names come from values that data sharing keeps from you."
+    df = as_pandas(frame)
+    columns = {str(col).lower() for col in df.columns if col not in shown.masked} if shown.masked else None
+    findings = lint_data(df, values=shown.values, columns=columns)
     return "\n".join(f"- {finding}" for finding in findings) if findings else "No data-quality problems found."
 
 
@@ -808,7 +905,7 @@ def check_data(ctx: RunContext[FlowDashDeps], node: str) -> str:
         raise ModelRetry(str(exc)) from exc
     if frame is None:
         return f"{node!r} has no result yet."
-    return lint(frame)
+    return lint(frame, node_shown(ctx.deps.ops, node, frame))
 
 
 def data_toolset(check: bool = False) -> FunctionToolset[FlowDashDeps]:

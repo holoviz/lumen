@@ -56,7 +56,7 @@ def test_format_exploration_result_shows_no_values_unless_the_sharing_level_shar
 
     monkeypatch.setattr(sharing, "share", share)
     result = format_exploration_result(PEOPLE, capped=True)
-    assert result.startswith("at least 2 rows x 3 columns")
+    assert result.startswith("at least 2 rows x 3 columns" if share == "schema" else "at least 2 rows\n")
     assert not any(value in result for value in ("quarry", "vane", "Xylo", "Quokka", "7331", "8642"))
     assert f"Data sharing is set to {share!r}" in result
     assert ("pay: int64" in result) is (share == "schema")
@@ -70,8 +70,113 @@ def test_format_exploration_result_masks_personal_data(monkeypatch):
     result = format_exploration_result(PEOPLE)
     assert "quarry" not in result and "vane" not in result
     assert "email: str" in result and "pay: int64" in result
-    assert f"email look like personal data, so their values are masked as {MASK}" in result
+    assert f"masked columns: email, whose values are withheld as personal data and shown as {MASK}" in result
     assert "Xylo" in result and "7331" in result
+
+
+@pytest.fixture
+def masking(monkeypatch):
+    from lumen.data.sharing import sharing
+
+    monkeypatch.setattr(sharing, "mask_pii", True)
+
+
+@pytest.mark.parametrize("sql", [
+    "SELECT full_name AS person, pay FROM people",
+    "WITH e AS (SELECT full_name AS p, pay FROM people) SELECT upper(p) AS person, pay FROM e",
+    "SELECT * FROM (SELECT full_name AS person, pay FROM people)",
+])
+def test_a_column_renamed_from_personal_data_is_masked(masking, sql):
+    from lumen.data.sql import disclosure
+
+    frame = pd.DataFrame({"person": ["Zebulon Quarry"], "pay": [7331]})
+    shown = disclosure(frame, sql)
+    assert shown.labels and shown.masked == {"person"}
+    result = format_exploration_result(frame, shown=shown)
+    assert "Zebulon" not in result and "7331" in result
+    assert "masked columns: person" in result
+
+
+def test_a_count_of_personal_data_is_not_masked(masking):
+    from lumen.data.sql import disclosure
+
+    frame = pd.DataFrame({"team": ["Xylo"], "people": [3]})
+    shown = disclosure(frame, "SELECT team, COUNT(DISTINCT email) AS people FROM staff GROUP BY team")
+    assert shown.masked == set()
+
+
+@pytest.mark.parametrize("sql", [
+    "PIVOT people ON full_name USING count(*)",
+    "SELECT * FROM people PIVOT (count(*) FOR full_name IN ('Zebulon Quarry'))",
+])
+def test_a_pivot_over_personal_data_withholds_its_columns(masking, sql):
+    from lumen.data.sql import disclosure
+
+    frame = pd.DataFrame({"Zebulon Quarry": [1], "Ottilie Vane": [1]})
+    shown = disclosure(frame, sql)
+    assert not shown.labels
+    result = format_exploration_result(frame, shown=shown)
+    assert result.startswith("1 rows\n") and "Zebulon" not in result and "Ottilie" not in result
+
+
+def test_a_pivot_withholds_its_columns_at_schema(monkeypatch):
+    from lumen.data.sharing import sharing
+    from lumen.data.sql import disclosure, exploration_shape
+
+    monkeypatch.setattr(sharing, "share", "schema")
+    frame = pd.DataFrame({"Xylograph Ltd": [2], "Quokka Works": [1]})
+    result = format_exploration_result(frame, shown=disclosure(frame, "PIVOT people ON employer USING count(*)"))
+    assert "Xylograph" not in result and "Quokka" not in result
+    assert exploration_shape(result) == (1, None, False)
+    assert exploration_shape(f"Placed SQL node 'x' (capped at 50 rows): {result}") == (1, None, False)
+    assert exploration_shape("Placed SQL node 'x' (capped at 50 rows): 50 rows x 2 columns") == (50, 2, False)
+    # An unpivot or no pivot keeps the columns, whose names come from the query
+    assert disclosure(frame, "SELECT employer FROM people").labels
+
+
+@pytest.mark.parametrize("share", ["schema", "none"])
+def test_the_withheld_note_does_not_claim_the_user_sees_the_result(monkeypatch, share):
+    from lumen.data.sharing import sharing
+
+    monkeypatch.setattr(sharing, "share", share)
+    result = format_exploration_result(PEOPLE)
+    assert "the user sees" not in result and "in full" not in result
+    assert "place one if they need to see this result" in result
+
+
+def test_model_error_redacts_urls_and_keeps_the_message_while_values_are_shared():
+    from lumen.data.utils import model_error
+
+    error = RuntimeError("HTTP 403 for https://user:hunter2@data.example/x.csv?key=s3cr3t")
+    text = model_error(error)
+    assert "hunter2" not in text and "s3cr3t" not in text and "HTTP 403" in text
+    assert len(model_error(RuntimeError("x" * 5000))) <= 1000
+
+
+@pytest.mark.parametrize("setting", [("share", "schema"), ("share", "none"), ("mask_pii", True)])
+def test_model_error_withholds_the_engine_message_when_values_are_withheld(monkeypatch, setting):
+    from lumen.data.sharing import sharing
+    from lumen.data.utils import model_error
+
+    monkeypatch.setattr(sharing, *setting)
+    text = model_error(RuntimeError("Conversion Error: Could not convert string 'Zebulon Quarry' to INT32 "
+                                    "reading https://user:hunter2@data.example/x.csv"))
+    assert "Zebulon" not in text and "hunter2" not in text and "data.example" not in text
+    assert "could not be converted" in text
+
+
+@pytest.mark.parametrize("setting", [("share", "schema"), ("share", "none"), ("mask_pii", True)])
+async def test_a_failed_exploration_query_quotes_no_values_when_values_are_withheld(duckdb_sources, monkeypatch,
+                                                                                   setting):
+    from lumen.data.sharing import sharing
+    from lumen.data.sql import ExplorationError, fetch_exploration_result
+
+    monkeypatch.setattr(sharing, *setting)
+    with pytest.raises(ExplorationError) as error:
+        await fetch_exploration_result(
+            None, "SELECT CAST(gender AS INTEGER) FROM people", sources=duckdb_sources, timeout=10
+        )
+    assert "Female" not in str(error.value) and "could not be converted" in str(error.value)
 
 
 @pytest.fixture
