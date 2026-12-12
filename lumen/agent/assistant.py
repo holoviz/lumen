@@ -31,7 +31,7 @@ from .explore import OwnNodesOnly
 from .history import stub_superseded_lookups
 from .honesty import REVIEW_MARK, TurnGuard
 from .labels import register_tool_labels
-from .local import MalformedToolCall, resolve_model
+from .local import MalformedToolCall, OllamaContext, resolve_model
 from .notices import register as register_notices
 from .report import HAS_REPORT_HOOKS, REPORT_INSTRUCTIONS
 from .step_text import register as register_step_text
@@ -563,7 +563,7 @@ def create_agent(model: Any = None, *, instructions: str | None = None, model_se
     capabilities = [
         ProcessHistory(stub_superseded_lookups), ProcessHistory(add_dashboard_state), guard, calls,
         *kwargs.pop("capabilities", []), KeepTileSlots(name for name in authoring.tools if name != "update_chart"),
-        CheckedConfig(), ReasoningRequired(), MalformedToolCall(), *([ReasoningBudget()] if model_settings is None else []),
+        CheckedConfig(), ReasoningRequired(), MalformedToolCall(), OllamaContext(), *([ReasoningBudget()] if model_settings is None else []),
     ]
     # set_config now runs the SQL it is given, so fixing a query may take a few tries, and a
     # second cut-off answer or the review after an unplaced one would otherwise end the run.

@@ -3,7 +3,9 @@ import pytest
 pytest.importorskip("duckdb")
 
 from lumen.agent.evals import build_model, split_model
-from lumen.agent.local import OLLAMA_ENDPOINT, ollama_endpoint, resolve_model
+from lumen.agent.local import (
+    OLLAMA_ENDPOINT, loaded_context, ollama_endpoint, resolve_model,
+)
 
 try:
     from pydantic_ai.models.openai import OpenAIChatModel
@@ -13,6 +15,22 @@ except ImportError:
     OLLAMA_AVAILABLE = False
 
 needs_ollama = pytest.mark.skipif(not OLLAMA_AVAILABLE, reason="pydantic-ai's openai support is not installed")
+
+
+@pytest.fixture(autouse=True)
+def ollama_context(monkeypatch):
+    """Sets the context the mock Ollama server says its model was loaded with."""
+    from lumen.agent import local
+
+    monkeypatch.setattr(local, "CONTEXTS", {})
+    loaded = {"context": None, "asked": 0}
+
+    async def loaded_context(base_url, name):
+        loaded["asked"] += 1
+        return loaded["context"]
+
+    monkeypatch.setattr(local, "loaded_context", loaded_context)
+    return loaded
 
 
 @pytest.mark.parametrize("model, expected", [
@@ -214,3 +232,52 @@ def test_other_model_errors_are_not_retried():
     error = ModelAPIError("gpt-oss:20b", "model requires more system memory")
     with pytest.raises(ModelAPIError):
         asyncio.run(MalformedToolCall().on_model_request_error(None, request_context=None, error=error))
+
+
+@needs_ollama
+async def test_a_run_on_an_ollama_model_with_too_small_a_context_ends_with_how_to_raise_it(ollama_context):
+    ollama_context["context"] = 4096
+    model, _ = ollama("qwen3.6:35b-a3b")
+    result = await ask_once(model)
+
+    assert "context of 4,096 tokens" in result.error
+    assert "OLLAMA_CONTEXT_LENGTH=16384" in result.error
+
+
+@needs_ollama
+async def test_a_large_enough_context_is_read_from_the_server_once(ollama_context):
+    ollama_context["context"] = 32768
+    model, _ = ollama("qwen3.6:35b-a3b")
+
+    assert (await ask_once(model)).output == "ok"
+    assert (await ask_once(model)).output == "ok"
+    assert ollama_context["asked"] == 1
+
+
+@needs_ollama
+async def test_a_server_that_does_not_report_its_context_is_not_refused(ollama_context):
+    model, _ = ollama("qwen3.6:35b-a3b")
+
+    assert (await ask_once(model)).output == "ok"
+
+
+@pytest.mark.parametrize("name, loaded, expected", [
+    ("gpt-oss:20b", [{"name": "gpt-oss:20b", "context_length": 32768}], 32768),
+    ("gpt-oss", [{"name": "gpt-oss:latest", "context_length": 8192}], 8192),
+    ("gpt-oss:20b", [{"name": "qwen3.6:35b-a3b", "context_length": 32768}], None),
+    ("gpt-oss:20b", [], None),
+])
+async def test_the_loaded_context_is_that_of_the_named_model(name, loaded, expected, monkeypatch):
+    import httpx
+
+    urls = []
+
+    def respond(request):
+        urls.append(str(request.url))
+        return httpx.Response(200, json={"models": loaded})
+
+    real = httpx.AsyncClient
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: real(transport=httpx.MockTransport(respond), **kw))
+
+    assert await loaded_context("http://gpu-box:11434/v1/", name) == expected
+    assert urls == ["http://gpu-box:11434/api/ps"]

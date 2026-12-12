@@ -8,9 +8,14 @@ from typing import Any
 
 from pydantic_ai import ModelRetry
 from pydantic_ai.capabilities import AbstractCapability
-from pydantic_ai.exceptions import ModelAPIError
+from pydantic_ai.exceptions import ModelAPIError, UserError
 
 OLLAMA_ENDPOINT = "http://127.0.0.1:11434/v1"
+
+# The assistant's requests take 8,000 to 11,000 tokens and a reasoning answer up to
+# REASONING_MAX_TOKENS more, while Ollama gives a model 4,096 tokens on a GPU with less than
+# 24 GB and silently cuts a longer prompt, instructions and tools first.
+MIN_CONTEXT = 16384
 
 
 def ollama_endpoint(base_url: str | None = None) -> str:
@@ -66,3 +71,61 @@ class MalformedToolCall(AbstractCapability[Any]):
             if found:
                 raise ModelRetry(MALFORMED_TOOL_CALL.format(err=found["err"].strip(), raw=found["raw"][:2000]))
         raise error
+
+
+TOO_SMALL = (
+    "The Ollama server runs {model} with a context of {context:,} tokens, too small for the assistant, "
+    "whose requests take up to {needed:,}: Ollama cuts a longer prompt without saying so. Restart it with "
+    "OLLAMA_CONTEXT_LENGTH={needed} or more, or give the model a larger num_ctx in a Modelfile."
+)
+
+# The context each Ollama model was loaded with, by server and model, once known.
+CONTEXTS: dict[tuple[str, str], int] = {}
+
+
+def _ollama_name(name: str) -> str:
+    return name if ":" in name else f"{name}:latest"
+
+
+async def loaded_context(base_url: str, name: str) -> int | None:
+    """The context length Ollama loaded model ``name`` with, from its ``/api/ps``; None if it is not loaded or the server does not say."""
+    import httpx
+
+    base = base_url.rstrip("/").removesuffix("/v1")
+    try:
+        async with httpx.AsyncClient(timeout=5) as client:
+            loaded = (await client.get(f"{base}/api/ps")).json().get("models") or []
+    except (httpx.HTTPError, ValueError):
+        return None
+    name = _ollama_name(name)
+    for entry in loaded:
+        if name in (entry.get("name"), entry.get("model")) and entry.get("context_length"):
+            return int(entry["context_length"])
+    return None
+
+
+class OllamaContext(AbstractCapability[Any]):
+    """
+    Ends a run on an Ollama model loaded with a context below ``needed``
+    tokens, with how to raise it, since Ollama would otherwise cut the
+    assistant's prompt and the model answer without its instructions or
+    tools. The context is read from the server once per model, after the
+    first response, when the model is loaded.
+    """
+
+    def __init__(self, needed: int = MIN_CONTEXT):
+        self.needed = needed
+
+    async def after_model_request(self, ctx, *, request_context, response):
+        model = request_context.model
+        if getattr(model, "system", None) != "ollama":
+            return response
+        key = (str(model.base_url), model.model_name)
+        if key not in CONTEXTS:
+            context = await loaded_context(*key)
+            if context is None:
+                return response
+            CONTEXTS[key] = context
+        if CONTEXTS[key] < self.needed:
+            raise UserError(TOO_SMALL.format(model=model.model_name, context=CONTEXTS[key], needed=self.needed))
+        return response
