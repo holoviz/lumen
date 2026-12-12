@@ -25,9 +25,6 @@ from sqlglot.tokens import TokenType
 from ..data.sql import validate_read_only_sql
 from ..data.sql_names import nearest
 from ..data.utils import ANSI_ESCAPE, format_tool_error
-from ..data.vegalite import (
-    _spec_field_references, extract_as_keys, normalize_vegalite_spec,
-)
 from ..sources.base import BaseSQLSource, QueryTimeoutError
 from ..transforms.sql import SQLLimit
 from ..util import normalize_table_name
@@ -530,10 +527,12 @@ def check_query(
 
 
 def _transform_fields(spec: Any) -> set[str]:
+    from ..ai.agents.vega_lite import VegaLiteAgent
+
     fields: set[str] = set()
     if isinstance(spec, dict):
         if isinstance(spec.get("transform"), list):
-            fields.update(extract_as_keys(spec["transform"]))
+            fields.update(VegaLiteAgent._extract_as_keys(spec["transform"]))
         for value in spec.values():
             fields |= _transform_fields(value)
     elif isinstance(spec, list):
@@ -559,6 +558,8 @@ def check_chart(spec: dict[str, Any], columns: list[str]) -> dict[str, Any]:
     any other ``data`` or ``datasets``, at any depth, is refused, as is any
     ``url``, ``href`` or ``baseURL``; ``usermeta`` (embed options) is dropped.
     """
+    from ..ai.utils import _spec_field_references, normalize_vegalite_spec
+
     if not isinstance(spec, dict):
         raise ValueError("The spec must be a Vega-Lite JSON object.")
     spec = copy.deepcopy(spec)
