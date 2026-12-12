@@ -99,7 +99,7 @@ def test_a_running_step_says_what_it_is_doing():
     assert step.sql == "SELECT 1"
 
 
-@pytest.mark.parametrize(("tool", "args", "title"), [
+_TOOL_WORDS = [
     ("describe_table", {"table": "orders"}, "Read orders"),
     ("describe_table", {"table": "orders", "columns": ["amount"]}, "Read amount of orders"),
     ("distinct_values", {"table": "orders", "column": "status"}, "Looked up the values of status in orders"),
@@ -119,9 +119,35 @@ def test_a_running_step_says_what_it_is_doing():
     ("add_filter_control", {"data": "paid", "column": "status", "name": "f"}, "Added a filter on status"),
     ("add_filter_control", {"data": "paid", "column": "status", "name": "f", "chart": "c"}, "Made c filter by clicking"),
     ("check_data", {"node": "paid"}, "Checked paid for problems"),
-])
+    ("add_sql", {"source": "data", "name": "paid", "sql": "SELECT 1"}, "Ran a query"),
+    ("run_sql", {"sql": "SELECT 1"}, "Ran a query to check the data"),
+    ("list_tables", {}, "Looked at the tables"),
+]
+
+
+@pytest.mark.parametrize(("tool", "args", "title"), _TOOL_WORDS)
 def test_each_lumen_tool_has_its_own_words(tool, args, title):
     assert describe(call(tool, args)).title == title
+
+
+@pytest.mark.parametrize(("tool", "args", "title"), _TOOL_WORDS)
+def test_a_lumen_step_that_failed_says_what_it_could_not_do(tool, args, title):
+    from panel_flowdash.agent.step_text import StepText
+
+    if "failed" not in StepText.__dataclass_fields__:
+        pytest.skip("panel-flowdash words a failed step from its gerund")
+    failed = describe(call(tool, args, status="failed")).failed
+    first, verb, *_ = failed.split()
+    assert first == "Couldn't" and verb == verb.lower() and not verb.endswith("ing"), failed
+
+
+def test_a_metric_that_failed_says_it_could_not_read_it():
+    from panel_flowdash.agent.step_text import StepText
+
+    if "failed" not in StepText.__dataclass_fields__:
+        pytest.skip("panel-flowdash words a failed step from its gerund")
+    step = describe(call("add_metric", {"metric": "transactions", "name": "rates"}, status="failed"))
+    assert step.failed == "Couldn't read the metric transactions"
 
 
 async def test_a_check_query_says_its_rows_and_links_to_no_card(ctx):

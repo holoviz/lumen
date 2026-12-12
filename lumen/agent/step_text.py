@@ -7,6 +7,7 @@ its SQL, which links the step to the SQL tab of the answer's card.
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+from dataclasses import fields
 from typing import Any
 
 from panel_flowdash.agent import StepText, register_step_text
@@ -14,6 +15,16 @@ from panel_flowdash.agent import StepText, register_step_text
 from ..data.sql import exploration_shape
 
 TIMES = "\u00d7"
+
+# Older panel-flowdash words a failed step from its gerund, so it gets no ``failed`` of its own.
+_WORDS_FAILURES = "failed" in {f.name for f in fields(StepText)}
+
+
+def _step(*args: Any, failed: str = "", **kwargs: Any) -> StepText:
+    """A ``StepText``, saying what the step could not do as ``failed`` where panel-flowdash takes it."""
+    if failed and _WORDS_FAILURES:
+        kwargs["failed"] = failed
+    return StepText(*args, **kwargs)
 
 # Vega-Lite marks in words, for "Drew a line chart".
 _MARKS = {
@@ -61,10 +72,13 @@ def _joined(names: Sequence[Any]) -> str:
 
 def list_tables(args: Mapping[str, Any], _result: Any) -> StepText:
     if node := args.get("node"):
-        return StepText(f"Looked at {node}", summary=f"looked at {node}", running=f"Looking at {node}")
-    return StepText(
+        return _step(
+            f"Looked at {node}", summary=f"looked at {node}", running=f"Looking at {node}",
+            failed=f"Couldn't look at {node}",
+        )
+    return _step(
         "Looked at the tables", _name(args.get("source"), ""), "looked at the tables",
-        running="Looking at the tables",
+        running="Looking at the tables", failed="Couldn't look at the tables",
     )
 
 
@@ -77,8 +91,9 @@ def describe_table(args: Mapping[str, Any], _result: Any) -> StepText:
         title = f"Read {columns[0]} of {table}"
     else:
         title = f"Read {len(columns)} columns of {table}"
-    return StepText(
+    return _step(
         title, ", ".join(columns) if len(columns) > 1 else "", f"looked at {table}", running=f"Reading {table}",
+        failed=f"Couldn't read {table}",
     )
 
 
@@ -86,16 +101,19 @@ def distinct_values(args: Mapping[str, Any], _result: Any) -> StepText:
     column = _name(args.get("column"), "a column")
     where = f" in {args['table']}" if args.get("table") else ""
     detail = f"containing {args['like']!r}" if args.get("like") else ""
-    return StepText(
+    return _step(
         f"Looked up the values of {column}{where}", detail, "looked up values",
-        running=f"Looking up the values of {column}",
+        running=f"Looking up the values of {column}", failed=f"Couldn't look up the values of {column}",
     )
 
 
 def run_sql(args: Mapping[str, Any], result: Any) -> StepText:
     # A check of the agent's own: its query is on no card, so the step does not link to one.
     rows, _ = _shape(result)
-    return StepText("Ran a query to check the data", rows, "checked the data", running="Checking the data")
+    return _step(
+        "Ran a query to check the data", rows, "checked the data", running="Checking the data",
+        failed="Couldn't check the data",
+    )
 
 
 def add_sql(args: Mapping[str, Any], result: Any) -> StepText:
@@ -103,7 +121,7 @@ def add_sql(args: Mapping[str, Any], result: Any) -> StepText:
     _, shape = _shape(result)
     detail = f"{name}: {shape}" if name and shape else name or shape
     sql = args.get("sql") if isinstance(args.get("sql"), str) else ""
-    return StepText("Ran a query", detail, running="Running a query", sql=sql or "")
+    return _step("Ran a query", detail, running="Running a query", sql=sql or "", failed="Couldn't run the query")
 
 
 def _fields(spec: Any) -> tuple[str, str]:
@@ -139,19 +157,22 @@ def add_chart(args: Mapping[str, Any], _result: Any) -> StepText:
     spec = args.get("spec")
     y, x = _fields(spec)
     detail = f"{y} by {x}" if y and x else y or x or _name(args.get("name"), "")
-    return StepText(f"Drew {_mark(spec)}", detail, "drew a chart", running="Drawing a chart")
+    return _step(
+        f"Drew {_mark(spec)}", detail, "drew a chart", running="Drawing a chart", failed=f"Couldn't draw {_mark(spec)}",
+    )
 
 
 def add_table(args: Mapping[str, Any], _result: Any) -> StepText:
-    return StepText(
+    return _step(
         "Showed a table", f"of {args['data']}" if args.get("data") else "", "showed a table",
-        running="Making a table",
+        running="Making a table", failed="Couldn't make the table",
     )
 
 
 def add_map(args: Mapping[str, Any], _result: Any) -> StepText:
-    return StepText(
+    return _step(
         "Drew a map", f"of {args['data']}" if args.get("data") else "", "drew a map", running="Drawing a map",
+        failed="Couldn't draw the map",
     )
 
 
@@ -160,42 +181,61 @@ def add_text(args: Mapping[str, Any], _result: Any) -> StepText:
     if kind == "divider":
         return StepText("Added a divider")
     what = "a heading" if kind == "heading" else "a note"
-    return StepText(f"Wrote {what}", _name(args.get("text"), "")[:60], f"wrote {what}", running=f"Writing {what}")
+    return _step(
+        f"Wrote {what}", _name(args.get("text"), "")[:60], f"wrote {what}", running=f"Writing {what}",
+        failed=f"Couldn't write {what}",
+    )
 
 
 def update_chart(args: Mapping[str, Any], _result: Any) -> StepText:
     name = _name(args.get("name"), "the chart")
-    return StepText(f"Changed {name}", summary="changed the chart", running=f"Changing {name}")
+    return _step(
+        f"Changed {name}", summary="changed the chart", running=f"Changing {name}", failed=f"Couldn't change {name}",
+    )
 
 
 def add_metric(args: Mapping[str, Any], _result: Any) -> StepText:
     metric = _name(args.get("metric"), "a metric")
     dimensions = [d for d in args.get("dimensions") or [] if isinstance(d, str)]
     detail = f"by {_joined(dimensions)}" if dimensions else ""
-    return StepText(f"Used the metric {metric}", detail, "used a metric", running=f"Reading the metric {metric}")
+    return _step(
+        f"Used the metric {metric}", detail, "used a metric", running=f"Reading the metric {metric}",
+        failed=f"Couldn't read the metric {metric}",
+    )
 
 
 def add_analysis(args: Mapping[str, Any], _result: Any) -> StepText:
     analysis = _name(args.get("analysis"), "an analysis")
     detail = f"on {args['data']}" if args.get("data") else ""
-    return StepText(f"Ran {analysis}", detail, "ran an analysis", running=f"Running {analysis}")
+    return _step(f"Ran {analysis}", detail, "ran an analysis", running=f"Running {analysis}", failed=f"Couldn't run {analysis}")
 
 
 def add_kpi(args: Mapping[str, Any], _result: Any) -> StepText:
     label = _name(args.get("label"), "") or _name(args.get("column"), "") or _name(args.get("name"), "")
-    return StepText(f"Added the KPI {label}" if label else "Added a KPI", summary="added a KPI", running="Adding a KPI")
+    return _step(
+        f"Added the KPI {label}" if label else "Added a KPI", summary="added a KPI", running="Adding a KPI",
+        failed=f"Couldn't add the KPI {label}" if label else "Couldn't add a KPI",
+    )
 
 
 def add_filter_control(args: Mapping[str, Any], _result: Any) -> StepText:
     if chart := args.get("chart"):
-        return StepText(f"Made {chart} filter by clicking", summary="added a filter")
+        return _step(
+            f"Made {chart} filter by clicking", summary="added a filter", failed=f"Couldn't make {chart} filter by clicking",
+        )
     column = _name(args.get("label"), "") or _name(args.get("column"), "a column")
-    return StepText(f"Added a filter on {column}", summary="added a filter", running="Adding a filter")
+    return _step(
+        f"Added a filter on {column}", summary="added a filter", running="Adding a filter",
+        failed=f"Couldn't add a filter on {column}",
+    )
 
 
 def check_data(args: Mapping[str, Any], _result: Any) -> StepText:
     node = _name(args.get("node"), "the data")
-    return StepText(f"Checked {node} for problems", summary="checked the data", running="Checking the data")
+    return _step(
+        f"Checked {node} for problems", summary="checked the data", running="Checking the data",
+        failed=f"Couldn't check {node} for problems",
+    )
 
 
 STEP_TEXT = {

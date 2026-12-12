@@ -115,6 +115,22 @@ def component_of(ops: DashboardOps, name: str) -> str:
     return next(node["component"] for node in ops.nodes() if node["name"] == name)
 
 
+def component_label(ops: DashboardOps, name: str) -> str:
+    """What the node ``name`` is, as its component's title says, e.g. ``"SQL"``."""
+    component = component_of(ops, name)
+    spec = ops.editor.component_specs.get(component)
+    return spec.title if spec is not None and spec.title else component.split("/")[-1]
+
+
+def free_name(ops: DashboardOps, stem: str) -> str:
+    """``stem``, or ``stem_2``, ``stem_3`` and so on, whichever no node has."""
+    taken = set(nodes(ops))
+    name, n = stem, 2
+    while name in taken:
+        name, n = f"{stem}_{n}", n + 1
+    return name
+
+
 def config_of(ops: DashboardOps, name: str) -> dict[str, Any]:
     return ops.node_config(name)
 
@@ -165,6 +181,29 @@ def _edges(ops: DashboardOps) -> list[dict[str, str]]:
 def upstream(ops: DashboardOps, name: str) -> str | None:
     """The node feeding ``name``'s first connected input."""
     return next((edge["from"].split(".")[0] for edge in _edges(ops) if edge["to"].split(".")[0] == name), None)
+
+
+def input_status(ops: DashboardOps, name: str) -> str | None:
+    """
+    What keeps node ``name`` from showing anything, as list_tables says it:
+    a required input with nothing connected, or one whose node has no value
+    yet, e.g. a query still running or failing. None when every required
+    input has a value.
+    """
+    spec = ops.editor.component_specs.get(component_of(ops, name))
+    state = ops.editor.graph.get_state(ops.instance_id(name))
+    if spec is None or state is None:
+        return None
+    literals = {spec.resolve_name(key) for key in inputs_of(ops, name)}
+    edges = _edges(ops)
+    for port in spec.inputs:
+        if not port.required or port.name in literals or getattr(state, port.name, None) is not None:
+            continue
+        sources = [edge["from"] for edge in edges if edge["to"] in (f"{name}.{port.name}", name)]
+        if not sources:
+            return f"input {port.name} is not connected, so it shows nothing"
+        return f"input {port.name} waits for {', '.join(sources)}, which has no value yet"
+    return None
 
 
 def feeding(ops: DashboardOps, target: str) -> str | None:

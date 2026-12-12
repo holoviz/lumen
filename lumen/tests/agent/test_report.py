@@ -12,6 +12,7 @@ from lumen.agent import AgentSession, _graph, assistant
 from lumen.agent.authoring import (
     add_chart, add_metric, add_sql, add_table,
 )
+from lumen.agent.data import list_tables
 from lumen.agent.report import (
     HAS_REPORT_HOOKS, MAX_CONTEXT, REPORT_INSTRUCTIONS, report_context,
 )
@@ -71,6 +72,29 @@ async def test_add_metric_waits_for_the_metric_node_to_settle_before_reading_it(
     await add_metric(ctx, "revenue", "rev_by_status", measures=["total_amount"], dimensions=["status"])
     await add_metric(ctx, "revenue", "rev_by_status", measures=["total_amount"])
     assert waited == [(["rev_by_status"], True), (["rev_by_status"], True)]
+
+
+async def test_add_metric_under_a_query_nodes_name_places_it_under_a_free_one(ctx, session):
+    await add_sql(ctx, "data", "rev_by_status", "SELECT status, SUM(amount) AS total FROM orders GROUP BY status")
+    result = await add_metric(ctx, "revenue", "rev_by_status", measures=["total_amount"], dimensions=["status"])
+    assert result.startswith("Placed metric node 'rev_by_status_2'")
+    assert "'rev_by_status' is the Lumen SQL node of that name, so the metric went in as 'rev_by_status_2'" in result
+    assert _graph.component_of(session.ops, "rev_by_status") == "Lumen/sql"
+    assert _graph.component_of(session.ops, "rev_by_status_2") == "Lumen/metric"
+
+
+async def test_list_tables_says_when_a_charts_input_is_not_connected(ctx, session):
+    await add_sql(ctx, "data", "paid_by_region", BY_REGION)
+    add_chart(ctx, "paid_by_region", "paid_chart", BAR)
+    connected = await list_tables(ctx, node="paid_chart")
+    assert connected.startswith("- paid_chart (chart of paid_by_region;") and "[" not in connected
+
+    session.ops.disconnect("paid_by_region.result", "paid_chart.pipeline")
+
+    assert await list_tables(ctx, node="paid_chart") == (
+        "- paid_chart (chart of nothing; bar; x=region, y=total) "
+        "[input pipeline is not connected, so it shows nothing]"
+    )
 
 
 async def test_report_context_says_what_views_show_and_what_metrics_mean(ctx, session):

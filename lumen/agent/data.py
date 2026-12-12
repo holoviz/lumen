@@ -414,6 +414,18 @@ def earlier_results(ops) -> str | None:
 
 
 def _node_line(ops, name: str, sql_chars: int | None) -> str | None:
+    line = _describe_node(ops, name, sql_chars)
+    if line is None or _graph.component_of(ops, name) in (SQL_ID, METRIC_ID):
+        return line
+    try:
+        status = _graph.input_status(ops, name)
+    except Exception as exc:
+        log_debug(f"Could not tell whether {name!r} has its inputs: {exc!r}")
+        status = None
+    return f"{line} [{status}]" if status else line
+
+
+def _describe_node(ops, name: str, sql_chars: int | None) -> str | None:
     component = _graph.component_of(ops, name)
     config = _graph.config_of(ops, name)
     if component == SQL_ID:
@@ -438,7 +450,7 @@ def _node_line(ops, name: str, sql_chars: int | None) -> str | None:
             f"{channel}={definition['field']}" for channel, definition in (spec.get("encoding") or {}).items()
             if isinstance(definition, dict) and "field" in definition
         )
-        return f"- {name} (chart of {_graph.upstream(ops, name)}; {mark or 'composite'}; {fields})"
+        return f"- {name} (chart of {_graph.upstream(ops, name) or 'nothing'}; {mark or 'composite'}; {fields})"
     if (view := _graph.view_class(component)) is not None:
         spec = json.dumps(config.get("spec") or {}, separators=(",", ":"))
         if sql_chars is not None and len(spec) > sql_chars:
