@@ -240,7 +240,7 @@ class View(MultiTypeComponent, Viewer):
         self._updates = None
         self._object_data_id = None
         refs = params.pop('refs', {})
-        self.kwargs = {k: v for k, v in params.items() if k not in self.param}
+        extra_kwargs = {k: v for k, v in params.items() if k not in self.param}
 
         # Populate field selector parameters
         params = {k: v for k, v in params.items() if k in self.param}
@@ -260,6 +260,8 @@ class View(MultiTypeComponent, Viewer):
             if self.loading_indicator:
                 pipeline._update_widget.param.watch(self._update_loading, 'loading')
         super().__init__(pipeline=pipeline, refs=refs, **params)
+        if 'kwargs' not in self.param:
+            self.kwargs = extra_kwargs
         self.param.watch(self.update, [p for p in self.param if p not in ('rerender', 'selection_expr', 'name')])
         self.download.view = self
         if self.selection_group:
@@ -299,7 +301,7 @@ class View(MultiTypeComponent, Viewer):
         normalized = {}
         for p, v in params.items():
             pobj = self._panel_type.param[p]
-            refuse_file_path(type(self).__name__, p, pobj, v)
+            refuse_file_path(type(self).__name__, p, pobj, v, owner_type=self._panel_type)
             normalized[p] = pobj.deserialize(v) if isinstance(v, _JSON_TYPES) else v
         return normalized
 

@@ -13,6 +13,7 @@ from functools import partial, wraps
 from logging import getLogger
 from pathlib import Path
 from subprocess import check_output
+from urllib.parse import urlparse
 
 import bokeh
 import narwhals as narwhals_any
@@ -30,7 +31,21 @@ from jinja2 import DebugUndefined, Environment, Undefined
 from packaging.version import Version
 from pandas.core.dtypes.dtypes import CategoricalDtype
 from panel.io.state import state
-from panel.viewable import Child, Children, Viewable
+from panel.viewable import (
+    Child, ChildDict, Children, Viewable,
+)
+
+# Panel and Param internals used by the spec file-path checks (as of Panel
+# 1.11). They are imported here so that a rename fails at import time instead
+# of silently disabling a check.
+from panel.chat.feed import ChatFeed  # isort: skip
+from panel.chat.message import ChatMessage  # isort: skip
+from panel.pane.base import ReplacementPane  # isort: skip
+from panel.pane.image import FileBase  # isort: skip
+from panel.pane.media import _MediaBase  # isort: skip
+from panel.param import ReactiveExpr  # isort: skip
+from panel.widgets.file_selector import BaseFileSelector  # isort: skip
+from param.parameterized import transform_reference  # isort: skip
 
 log = getLogger(__name__)
 
@@ -733,20 +748,184 @@ PATH_DESERIALIZERS = tuple({
     param.Array, param.DataFrame, getattr(param, 'DataFrameLike', param.DataFrame)
 })
 
+def _is_http_url(value: str) -> bool:
+    parsed = urlparse(value)
+    return parsed.scheme.lower() in ('http', 'https') and bool(parsed.netloc)
 
-def refuse_file_path(owner: str, pname: str, parameter: param.Parameter, value) -> None:
+
+def _is_inline_svg(value: str) -> bool:
+    s = value.lstrip()
+    if s.startswith('<?xml'):
+        end = s.find('?>')
+        if end == -1:
+            return False
+        s = s[end + 2:].lstrip()
+    return s.startswith('<svg')
+
+
+def _is_reactive_ref(value, *, include_widgets: bool = False) -> bool:
+    if isinstance(value, (param.rx, param.Parameter)) or hasattr(value, '_dinfo'):
+        return True
+    if include_widgets:
+        return transform_reference(value) is not value
+    return False
+
+
+def _file_reading_panes() -> tuple[type, ...]:
+    panes: list[type] = [FileBase, _MediaBase]
+    vtk_mod = sys.modules.get('panel.pane.vtk.vtk')
+    if vtk_mod is not None:
+        vtkjs = getattr(vtk_mod, 'VTKJS', None)
+        if isinstance(vtkjs, type):
+            panes.append(vtkjs)
+    return tuple(panes)
+
+
+def _is_allowed_media_object(owner_type: type, value) -> bool:
+    if isinstance(value, os.PathLike) or _is_reactive_ref(value, include_widgets=True):
+        return False
+    if not isinstance(value, str):
+        return True
+    if not value or _is_http_url(value):
+        return True
+    if issubclass(owner_type, (pn.pane.SVG, pn.pane.Image)) and _is_inline_svg(value):
+        return True
+    return False
+
+
+def _refuse_child_file_path(value, msg: str) -> None:
+    if isinstance(value, os.PathLike) or _is_reactive_ref(value):
+        raise ValueError(msg)
+    if not isinstance(value, str) or not value:
+        return
+    if _is_http_url(value) or _is_inline_svg(value):
+        return
+    pane_type = pn.pane.PaneBase.get_pane_type(value)
+    if pane_type is not None and issubclass(pane_type, _file_reading_panes()):
+        raise ValueError(msg)
+
+
+def _refuse_avatar_file_path(value, msg: str) -> None:
+    if isinstance(value, os.PathLike) or _is_reactive_ref(value, include_widgets=True):
+        raise ValueError(msg)
+    if not isinstance(value, str) or len(value) <= 1:
+        return
+    if _is_http_url(value) or _is_inline_svg(value):
+        return
+    if pn.pane.Image.applies(value):
+        raise ValueError(msg)
+    pane_type = pn.pane.PaneBase.get_pane_type(value)
+    if pane_type is not None and issubclass(pane_type, _file_reading_panes()):
+        raise ValueError(msg)
+
+
+def _pmui_page_type() -> type | None:
+    # Looked up rather than imported so Lumen does not import
+    # panel_material_ui eagerly; a spec naming a Page has imported it.
+    pmui = sys.modules.get('panel_material_ui')
+    page = getattr(pmui, 'Page', None)
+    return page if isinstance(page, type) else None
+
+
+def _refuse_page_file_path(pname: str, value, msg: str) -> None:
+    if pname == 'template':
+        # A string is either a file path or a Jinja template compiled with an
+        # unsandboxed environment, so neither may come from a spec.
+        if value is not None:
+            raise ValueError(msg)
+    elif pname == 'logo':
+        if _is_reactive_ref(value, include_widgets=True):
+            raise ValueError(msg)
+        for icon in (value.values() if isinstance(value, dict) else [value]):
+            _refuse_avatar_file_path(icon, msg)
+    elif pname in ('favicon', 'apple_touch_icon'):
+        _refuse_avatar_file_path(value, msg)
+    elif pname == 'meta':
+        if _is_reactive_ref(value, include_widgets=True):
+            raise ValueError(msg)
+        if isinstance(value, param.Parameterized):
+            for key in ('icon', 'apple_touch_icon'):
+                _refuse_avatar_file_path(getattr(value, key, None), msg)
+
+
+def refuse_file_reading_type(owner: str, cls: type) -> None:
     """
-    Raise if deserializing ``value`` would make ``parameter`` read a file.
+    Raise if ``cls`` exposes the server's filesystem whatever its parameters.
+
+    A FileSelector lists the server's working directory by default, so no
+    check on its parameters can make it safe to build from a spec.
+    """
+    if isinstance(cls, type) and issubclass(cls, BaseFileSelector):
+        raise ValueError(
+            f"{owner} cannot use {cls.__name__}; spec components may not "
+            "browse files on the server."
+        )
+
+
+def refuse_file_path(
+    owner: str,
+    pname: str,
+    parameter: param.Parameter,
+    value,
+    owner_type: type | None = None,
+) -> None:
+    """
+    Raise if deserializing or passing ``value`` to ``parameter`` would read a file.
 
     Spec values come from YAML files, URLs, saved dashboards and LLMs, so a
-    string must never reach a deserializer that loads it from the server's
-    disk, which for a pickle means running code.
+    string, path, or reactive reference must never reach a deserializer or
+    Panel component that loads it from the server's disk.
     """
-    if isinstance(value, str) and isinstance(parameter, PATH_DESERIALIZERS):
-        raise ValueError(
-            f"{owner} cannot read {pname!r} from a file path; spec values "
-            "are never loaded from files on the server."
-        )
+    msg = (
+        f"{owner} cannot read {pname!r} from a file path; spec values "
+        "are never loaded from files on the server."
+    )
+    if isinstance(value, (str, os.PathLike)) and isinstance(parameter, PATH_DESERIALIZERS):
+        raise ValueError(msg)
+
+    cls = owner_type if owner_type is not None else getattr(parameter, 'owner', None)
+    page_type = _pmui_page_type()
+    if isinstance(cls, type):
+        if page_type is not None and issubclass(cls, page_type):
+            _refuse_page_file_path(pname, value, msg)
+        elif pname == 'file' and issubclass(cls, pn.widgets.FileDownload):
+            if isinstance(value, (str, os.PathLike)) or _is_reactive_ref(value, include_widgets=True):
+                raise ValueError(msg)
+        elif pname == 'object' and issubclass(cls, _file_reading_panes()):
+            if not _is_allowed_media_object(cls, value):
+                raise ValueError(msg)
+        elif pname == 'object' and issubclass(cls, (ReplacementPane, ReactiveExpr, ChatMessage)):
+            _refuse_child_file_path(value, msg)
+        elif pname == 'avatar' and issubclass(cls, (ChatMessage, ChatFeed)):
+            _refuse_avatar_file_path(value, msg)
+        elif pname == 'callback_avatar' and issubclass(cls, ChatFeed):
+            _refuse_avatar_file_path(value, msg)
+        elif pname == 'message_params' and issubclass(cls, ChatFeed):
+            if _is_reactive_ref(value):
+                raise ValueError(msg)
+            if isinstance(value, dict):
+                if 'avatar' in value:
+                    _refuse_avatar_file_path(value['avatar'], msg)
+                for key in ('object', 'value'):
+                    if key in value:
+                        _refuse_child_file_path(value[key], msg)
+
+    if isinstance(parameter, Child):
+        _refuse_child_file_path(value, msg)
+    elif isinstance(parameter, Children):
+        if _is_reactive_ref(value):
+            raise ValueError(msg)
+        if isinstance(value, (list, tuple)):
+            for item in value:
+                # Tabs/Accordion accept (title, child) pairs alongside plain children.
+                child = item[1] if isinstance(item, (list, tuple)) and len(item) == 2 else item
+                _refuse_child_file_path(child, msg)
+    elif isinstance(parameter, ChildDict):
+        if _is_reactive_ref(value):
+            raise ValueError(msg)
+        if isinstance(value, dict):
+            for child in value.values():
+                _refuse_child_file_path(child, msg)
 
 
 def is_ref(value):
