@@ -92,6 +92,7 @@ def test_a_column_renamed_from_personal_data_is_masked(masking, sql):
     frame = pd.DataFrame({"person": ["Zebulon Quarry"], "pay": [7331]})
     shown = disclosure(frame, sql)
     assert shown.labels and shown.masked == {"person"}
+    pytest.importorskip("tabulate")
     result = format_exploration_result(frame, shown=shown)
     assert "Zebulon" not in result and "7331" in result
     assert "masked columns: person" in result
