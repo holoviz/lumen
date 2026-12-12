@@ -90,7 +90,7 @@ from .access import (
     can_access_source, can_access_table, restricted_tables, sql_access_denied,
 )
 from .audit import (
-    in_session, reads_from, record_query, session_document,
+    in_session, query_source_of, reads_from, record_query, session_document,
 )
 from .chart_design import drawn as drawn_chart
 from .checks import (
@@ -187,36 +187,78 @@ _METRIC_DIMENSIONS: weakref.WeakKeyDictionary[Pipeline, dict[str, tuple[str, str
 # Rows and filter options shared by the pipelines of one session that run the same SQL
 # on one source, e.g. sibling views under a global filter. They are held per session
 # document, so they go with the session and a new session queries afresh; outside a
-# session nothing is shared. Each source's entries reset when it reloads or its tables change.
+# session nothing is shared, and neither is anything read from a source with
+# ``cache_data`` off or one that reads such a source. Each source's entries reset when
+# it or a source it reads reloads, redefines its tables or is forgotten.
 _COLUMN_VALUES_CACHE_SIZE = 128
 _FETCHED_SQL_CACHE_SIZE = 32
+# Bytes of shared rows a session keeps per source; a larger result is not shared.
+_FETCHED_SQL_CACHE_BYTES = 64 * 2**20
 _SOURCE_CACHE_LOCK = threading.Lock()
 _COLUMN_VALUES = "column_values"
 _FETCHED_SQL = "fetched_sql"
 _SESSION_CACHES: weakref.WeakKeyDictionary[Any, dict[str, weakref.WeakKeyDictionary]] = (
     weakref.WeakKeyDictionary()
 )
+# Bumped when a source's shared entries are dropped, so a read that started earlier
+# cannot store its rows afterwards.
+_GENERATIONS: weakref.WeakKeyDictionary[Source, int] = weakref.WeakKeyDictionary()
+# The shared entries each pipeline's rows went into or came from, so replacing the
+# pipeline drops them without rebuilding its SQL on what may be an obsolete source.
+_SHARED_KEYS: weakref.WeakKeyDictionary[Pipeline, list[tuple[weakref.ref, Any]]] = (
+    weakref.WeakKeyDictionary()
+)
 
 
-def _source_tokens(source: Source) -> tuple[Any, Any]:
+def _lineage(source: Any) -> list[Source]:
+    """``source``, the host source it derives from and the source its query runs on."""
+    if not isinstance(source, Source):
+        return []
+    found = {id(source): source}
+    upstream = query_source_of(source)
+    for item in (root_of(source), upstream, root_of(upstream)):
+        if isinstance(item, Source):
+            found.setdefault(id(item), item)
+    return list(found.values())
+
+
+def _tables_token(source: Source) -> Any:
     tables = getattr(source, "tables", None)
     if isinstance(tables, dict):
-        tables_token: Any = tuple((k, v if isinstance(v, str) else id(v)) for k, v in tables.items())
-    elif isinstance(tables, list):
-        tables_token = tuple(tables)
-    else:
-        tables_token = tables
-    return getattr(source, "_cache", None), tables_token
+        return tuple((k, v if isinstance(v, str) else id(v)) for k, v in tables.items())
+    if isinstance(tables, list):
+        return tuple(tables)
+    return tables
 
 
-def _source_cache(kind: str, source: Any, create: bool = True) -> OrderedDict | None:
+def _cache_state(source: Any) -> tuple | None:
     """
-    The current session's ``kind`` cache for ``source``, reset when the
-    source reloads or redefines its tables, or None outside a session.
-    Call it holding ``_SOURCE_CACHE_LOCK``.
+    What the shared entries of ``source`` are valid for: the generation,
+    data cache and tables of each source in its lineage. None when one of
+    them has ``cache_data`` off, so nothing is shared. Call it holding
+    ``_SOURCE_CACHE_LOCK``.
+    """
+    lineage = _lineage(source)
+    if not lineage or not all(getattr(s, "cache_data", True) for s in lineage):
+        return None
+    return tuple((_GENERATIONS.get(s, 0), getattr(s, "_cache", None), _tables_token(s)) for s in lineage)
+
+
+def _same_state(a: tuple | None, b: tuple | None) -> bool:
+    if a is None or b is None or len(a) != len(b):
+        return False
+    # The data cache by identity: a source that reloads replaces it.
+    return all(x[0] == y[0] and x[1] is y[1] and x[2] == y[2] for x, y in zip(a, b, strict=True))
+
+
+def _source_cache(kind: str, source: Any, state: tuple | None, create: bool = False) -> OrderedDict | None:
+    """
+    The current session's ``kind`` cache for ``source`` while it is valid
+    for ``state``, see ``_cache_state``, or None outside a session or with
+    caching off. Call it holding ``_SOURCE_CACHE_LOCK``.
     """
     doc = session_document()
-    if doc is None or not isinstance(source, Source):
+    if doc is None or state is None or not _same_state(state, _cache_state(source)):
         return None
     stores = _SESSION_CACHES.get(doc)
     if stores is None:
@@ -224,15 +266,22 @@ def _source_cache(kind: str, source: Any, create: bool = True) -> OrderedDict | 
             return None
         stores = _SESSION_CACHES[doc] = {}
     store = stores.setdefault(kind, weakref.WeakKeyDictionary())
-    token, tables_token = _source_tokens(source)
     entry = store.get(source)
-    if entry is None or entry[0] is not token or entry[1] != tables_token:
+    if entry is None or not _same_state(entry[0], state):
+        if entry is not None:
+            del store[source]
         if not create:
             return None
         cache: OrderedDict = OrderedDict()
-        store[source] = (token, tables_token, cache)
+        store[source] = (state, cache)
         return cache
-    return entry[2]
+    return entry[1]
+
+
+def _remember_shared(pipeline: Pipeline, cache: OrderedDict, key: Any) -> None:
+    keys = _SHARED_KEYS.setdefault(pipeline, [])
+    if not any(ref() is cache and k == key for ref, k in keys):
+        keys.append((weakref.ref(cache), key))
 
 
 def _bounded_set(cache: OrderedDict, key: Any, value: Any, max_size: int) -> None:
@@ -242,22 +291,44 @@ def _bounded_set(cache: OrderedDict, key: Any, value: Any, max_size: int) -> Non
         cache.popitem(last=False)
 
 
-def _forget_source_caches(source: Any) -> None:
-    """Drop every session's cached rows and filter options of ``source`` and the source it reads."""
-    targets = {id(source): source}
+def _copy_on_write() -> bool:
+    if int(pd.__version__.split(".")[0]) >= 3:
+        return True
     try:
-        root = root_of(source)
+        return pd.get_option("mode.copy_on_write") is True
     except Exception:
-        root = None
-    if root is not None:
-        targets[id(root)] = root
-    targets = {key: target for key, target in targets.items() if isinstance(target, Source)}
-    if not targets:
+        return False
+
+
+def _isolated(frame: Any) -> Any:
+    """
+    ``frame`` as a pandas DataFrame of its own, so changing it changes no
+    other reader's rows: a lazy copy where pandas copies on write, else a
+    deep one. Other frames come back as they are.
+    """
+    if isinstance(frame, pd.DataFrame):
+        return frame.copy(deep=not _copy_on_write())
+    return frame
+
+
+def _frame_bytes(frame: Any) -> int:
+    try:
+        return int(frame.memory_usage(index=True, deep=True).sum())
+    except Exception:
+        return 0
+
+
+def _forget_source_caches(source: Any) -> None:
+    """Drop every session's cached rows and filter options of ``source`` and the sources it reads."""
+    lineage = _lineage(source)
+    if not lineage:
         return
     with _SOURCE_CACHE_LOCK:
+        for target in lineage:
+            _GENERATIONS[target] = _GENERATIONS.get(target, 0) + 1
         for stores in list(_SESSION_CACHES.values()):
             for store in stores.values():
-                for target in targets.values():
+                for target in lineage:
                     store.pop(target, None)
 
 
@@ -870,19 +941,44 @@ def _pipeline_sql_parts(
     return sql, executed_sql, effective_limit, (cache_sql, temporal)
 
 
-def _forget_pipeline_sql(pipeline: Pipeline, limit: int = RESULT_LIMIT) -> None:
-    parts = _pipeline_sql_parts(pipeline, limit)
-    if parts is None:
-        return
-    keys = [parts[3]]
-    if limit != PREVIEW_ROWS:
-        preview_parts = _pipeline_sql_parts(pipeline, PREVIEW_ROWS)
-        if preview_parts is not None and preview_parts[3] != keys[0]:
-            keys.append(preview_parts[3])
+def _forget_pipeline_sql(pipeline: Pipeline) -> None:
+    """Drop the shared rows ``pipeline`` stored or read, by the keys ``fetch`` used."""
     with _SOURCE_CACHE_LOCK:
-        cache = _source_cache(_FETCHED_SQL, pipeline.source, create=False)
-        for key in keys if cache is not None else ():
-            cache.pop(key, None)
+        for ref, key in _SHARED_KEYS.pop(pipeline, ()):
+            if (cache := ref()) is not None:
+                cache.pop(key, None)
+
+
+def _covers(entry: tuple[int, Any, int], limit: float) -> bool:
+    """Whether shared rows fetched under ``entry``'s limit hold the first ``limit`` rows."""
+    fetched_limit, rows, _ = entry
+    return fetched_limit >= limit or len(rows) < fetched_limit
+
+
+def _share_rows(pipeline: Pipeline, source: Source, state: tuple | None, key: Any, limit: int, data: Any) -> None:
+    """
+    Keep a copy of ``data``, fetched under ``limit`` by a query that began
+    in ``state``, for the session's other pipelines that run ``key``: one
+    result per key, the one holding the most rows, within the session's
+    count and byte budget for ``source``.
+    """
+    if state is None or session_document() is None:
+        return
+    size = _frame_bytes(data)
+    if size > _FETCHED_SQL_CACHE_BYTES:
+        return
+    with _SOURCE_CACHE_LOCK:
+        sql_cache = _source_cache(_FETCHED_SQL, source, state, create=True)
+        if sql_cache is None:
+            return
+        _remember_shared(pipeline, sql_cache, key)
+        entry = sql_cache.get(key)
+        if entry is not None and _covers(entry, math.inf if len(data) < limit else limit):
+            sql_cache.move_to_end(key)
+            return
+        _bounded_set(sql_cache, key, (limit, _isolated(data), size), _FETCHED_SQL_CACHE_SIZE)
+        while len(sql_cache) > 1 and sum(e[2] for e in sql_cache.values()) > _FETCHED_SQL_CACHE_BYTES:
+            sql_cache.popitem(last=False)
 
 
 def fetch(pipeline: Pipeline, limit: int = RESULT_LIMIT, timeout: float = NODE_TIMEOUT) -> Any:
@@ -910,32 +1006,28 @@ def fetch(pipeline: Pipeline, limit: int = RESULT_LIMIT, timeout: float = NODE_T
         sql, executed_sql, effective_limit, sql_key = parts
         # A table the source defines by an expression, e.g. a file it reads, is named for itself.
         tables = sql_tables(sql, source.dialect) or [pipeline.table]
-        if (id(source), executed_sql) not in _RESULTS:
-            with _SOURCE_CACHE_LOCK:
-                sql_cache = _source_cache(_FETCHED_SQL, source, create=False)
-                bucket = sql_cache.get(sql_key) if sql_cache is not None else None
-                if bucket is not None:
-                    sql_cache.move_to_end(sql_key)
-                    cached = next((rows for size, rows in bucket.items() if size >= effective_limit), None)
-            if bucket is not None and cached is not None:
-                # Rows shared with another pipeline are still a read of its tables.
-                record_query(source, tables=tables)
-                result = cached if len(cached) <= effective_limit else cached.head(effective_limit)
-                fetched[limit] = result
-                return result
+        primed = (id(source), executed_sql) in _RESULTS
+        with _SOURCE_CACHE_LOCK:
+            # Taken before the query runs, so rows read across a refresh are not shared after it.
+            state = _cache_state(source)
+            sql_cache = None if primed else _source_cache(_FETCHED_SQL, source, state)
+            entry = sql_cache.get(sql_key) if sql_cache is not None else None
+            if entry is not None and _covers(entry, effective_limit):
+                sql_cache.move_to_end(sql_key)
+                _remember_shared(pipeline, sql_cache, sql_key)
+                cached = entry[1]
+                result = _isolated(cached if len(cached) <= effective_limit else cached.head(effective_limit))
+            else:
+                result = None
+        if result is not None:
+            # Rows shared with another pipeline are still a read of its tables.
+            record_query(source, tables=tables)
+            fetched[limit] = result
+            return result
         data = execute(source, executed_sql, timeout)
         record_query(source, tables=tables)
         data = _parse_temporal(pipeline, data if len(data) <= limit else data.head(limit))
-        with _SOURCE_CACHE_LOCK:
-            sql_cache = _source_cache(_FETCHED_SQL, source)
-            if sql_cache is not None:
-                bucket = sql_cache.get(sql_key)
-                if bucket is None:
-                    bucket = {}
-                    _bounded_set(sql_cache, sql_key, bucket, _FETCHED_SQL_CACHE_SIZE)
-                else:
-                    sql_cache.move_to_end(sql_key)
-                bucket[effective_limit] = data
+        _share_rows(pipeline, source, state, sql_key, effective_limit, data)
         fetched[limit] = data
         return data
     else:
@@ -1158,9 +1250,12 @@ def column_values(pipeline: Any, column: str, limit: int = FILTER_OPTIONS, span:
     source = pipeline.source
     sql = input_rows_sql(pipeline, field)
     cache_key = (sql, str(field), limit, span) if sql is not None else None
+    state = None
     if cache_key is not None:
         with _SOURCE_CACHE_LOCK:
-            col_cache = _source_cache(_COLUMN_VALUES, source, create=False)
+            # Taken before the query runs, so values read across a refresh are not shared after it.
+            state = _cache_state(source)
+            col_cache = _source_cache(_COLUMN_VALUES, source, state)
             if col_cache is not None and cache_key in col_cache:
                 col_cache.move_to_end(cache_key)
                 cached = col_cache[cache_key]
@@ -1193,7 +1288,7 @@ def column_values(pipeline: Any, column: str, limit: int = FILTER_OPTIONS, span:
             result = sorted(values, key=str)
     if cache_key is not None:
         with _SOURCE_CACHE_LOCK:
-            col_cache = _source_cache(_COLUMN_VALUES, source)
+            col_cache = _source_cache(_COLUMN_VALUES, source, state, create=True)
             if col_cache is not None:
                 stored = list(result) if isinstance(result, list) else result
                 _bounded_set(col_cache, cache_key, stored, _COLUMN_VALUES_CACHE_SIZE)
@@ -2270,7 +2365,7 @@ class PipelineNode(GlobalFilterTarget, LumenNode):
         super()._refresh(*events)
         # Drop the replaced pipeline's SQL entry so toggling a filter value back re-runs fresh SQL.
         if isinstance(old, Pipeline) and old is not self._object and old is not getattr(self, "pipeline", None):
-            _forget_pipeline_sql(old, row_ceiling(self.editor))
+            _forget_pipeline_sql(old)
 
     def _body(self):
         pipeline = self._object

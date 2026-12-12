@@ -57,11 +57,6 @@ class NumpyEmbeddings(Embeddings):
             self._projection_key = key
         return self._projection_matrix
 
-    @_projection.setter
-    def _projection(self, value: np.ndarray) -> None:
-        self._projection_matrix = value
-        self._projection_key = (self.seed, self.vocab_size, self.embedding_dim)
-
     def get_char_ngrams(self, text, n=3):
         text = re.sub(r"\W+", "", text.lower())
         if len(text) < n:

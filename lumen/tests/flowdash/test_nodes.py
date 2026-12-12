@@ -951,3 +951,66 @@ def test_view_node_projects_only_referenced_columns():
     }
     assert chart._view_rows(full, repeat_spec) is full
     ops.editor.dispose()
+
+
+@pytest.mark.parametrize("selection", [
+    {"params": [{"name": "pick", "select": "point"}], "config": {"selection": {"point": {"fields": ["id"]}}}},
+    {"selection": {"pick": {"type": "single", "fields": ["id"]}}},
+], ids=["config_selection", "vega_lite_4_selection"])
+def test_view_node_keeps_the_columns_a_selection_projects(selection):
+    vl_convert = pytest.importorskip("vl_convert")
+    source = DuckDBSource(uri=":memory:", tables={
+        "sales": "SELECT 1 AS id, 'A' AS category, 10 AS amount, 'note' AS unused "
+                 "UNION ALL SELECT 2, 'B', 20, 'other'"
+    })
+    spec = {
+        "mark": "bar",
+        "encoding": {
+            "x": {"field": "category", "type": "nominal"},
+            "y": {"field": "amount", "type": "quantitative"},
+        },
+        **selection,
+    }
+    ops = editor_with(source)
+    ops.add_node(TABLE_ID, {"table": "sales"}, name="sales")
+    ops.connect("data.source", "sales.source")
+    ops.add_node(VIEW_ID, {"spec": spec}, name="chart")
+    ops.connect("sales.pipeline", "chart.pipeline")
+
+    chart = _instance(ops, "chart")
+    assert chart._error is None
+    view = chart._object
+    rows = view.pipeline.data
+    assert list(rows.columns) == ["id", "category", "amount"]
+    drawn = {**view.spec, "data": {"values": rows.to_dict("records")}}
+    if "selection" in selection:
+        # vl-convert compiles Vega-Lite 5, which reads a named selection as a point parameter.
+        drawn = {**drawn, "params": [{"name": "pick", "select": {"type": "point", "fields": ["id"]}}]}
+        del drawn["selection"]
+    compiled = vl_convert.vegalite_to_vega(drawn)
+    fields = next(s for s in compiled["signals"] if s["name"] == "pick_tuple_fields")["value"]
+    assert [f["field"] for f in fields] == ["id"]
+    values = next(d["values"] for d in compiled["data"] if "values" in d)
+    assert [row["id"] for row in values] == [1, 2]
+    ops.editor.dispose()
+
+
+def test_a_table_node_switches_tables_after_the_source_drops_the_old_one():
+    source = DuckDBSource(uri=":memory:", tables={
+        "t": "SELECT 'A' AS category, 10 AS amount",
+        "u": "SELECT 'B' AS category, 20 AS amount UNION ALL SELECT 'C', 30",
+    })
+    ops = editor_with(source)
+    ops.add_node(TABLE_ID, {"table": "t"}, name="table")
+    ops.connect("data.source", "table.source")
+    ops.add_node(VIEW_ID, {"spec": {"mark": "bar", "encoding": {"x": {"field": "category", "type": "nominal"}}}}, name="chart")
+    ops.connect("table.pipeline", "chart.pipeline")
+    assert len(flowdash_nodes.fetch(_instance(ops, "table")._object)) == 1
+
+    del source.tables["t"]
+    node = _instance(ops, "table")
+    # Set on the node, since the editor reports what a change raises rather than raising it.
+    node.table = "u"
+    assert node._error is None
+    assert len(flowdash_nodes.fetch(node._object)) == 2
+    ops.editor.dispose()
