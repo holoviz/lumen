@@ -704,18 +704,29 @@ class Pipeline(Viewer, Component):
         trailing = self.sql_transforms[len(chain):]
 
         for transform in chain:
-            before: list[SQLPredicate] = []
-            col_map: dict[str, exp.Expression] = {}
             if isinstance(transform, MetricAggregate) and pending:
-                before, col_map, pending = Q.split_metric_predicates(transform, pending, dialect)
+                groups, pending = Q.split_metric_predicates(transform, pending, dialect)
+                for before, col_map in groups:
+                    push_types = {
+                        **col_types,
+                        **{
+                            k: col_types[v.name]
+                            for k, v in col_map.items()
+                            if isinstance(v, exp.Column) and v.name in col_types
+                        },
+                    }
+                    sql, dropped = P.push_predicates_into_sql(
+                        sql, before, dialect=dialect, column_types=push_types,
+                        pre_aggregation_columns=col_map or None,
+                    )
+                    unapplied += dropped
             elif isinstance(transform, SQLGroupBy) and pending:
                 before, pending = Q.split_groupby_predicates(transform, pending)
-            if before:
-                sql, dropped = P.push_predicates_into_sql(
-                    sql, before, dialect=dialect, column_types=col_types,
-                    pre_aggregation_columns=col_map or None,
-                )
-                unapplied += dropped
+                if before:
+                    sql, dropped = P.push_predicates_into_sql(
+                        sql, before, dialect=dialect, column_types=col_types,
+                    )
+                    unapplied += dropped
             sql = transform.apply(sql)
             if isinstance(transform, SQLPreFilter) and transform.prefilter_tables and pending:
                 sql, pending, dropped = Q.apply_prefilter_predicates(
@@ -979,6 +990,62 @@ class Pipeline(Viewer, Component):
 
         return list(self._cached_query("distinct", query, run))
 
+    def _metric_span_sql(self, col: str, dialect: str | None) -> tuple[str, str] | None:
+        """Return ``(input_rows_sql, raw_col)`` when *col* is a grain-truncated
+        column time dimension of a trailing ``MetricAggregate`` with no
+        post-aggregation predicates, so ``column_span`` spans the rows' own times.
+        """
+        n_trailing = 0
+        for transform in reversed(self.sql_transforms):
+            if not isinstance(transform, SQLLimit):
+                break
+            n_trailing += 1
+        chain = self.sql_transforms[:len(self.sql_transforms) - n_trailing]
+        if not chain or not isinstance(chain[-1], MetricAggregate):
+            return None
+        metric_agg = chain[-1]
+        raw_col = Q.truncated_metric_column(metric_agg, col, dialect)
+        if raw_col is None:
+            return None
+
+        col_types = self._column_types(dialect)
+        sql = self._base_sql(dialect, col_types)
+        if sql is None:
+            return None
+        pending: list[SQLPredicate] = list(self.predicates)
+        output_names = set(self._queryable_schema())
+        for transform in chain[:-1]:
+            if isinstance(transform, SQLGroupBy) and pending:
+                before, pending = Q.split_groupby_predicates(transform, pending)
+                if before:
+                    sql, _ = P.push_predicates_into_sql(
+                        sql, before, dialect=dialect, column_types=col_types,
+                    )
+            sql = transform.apply(sql)
+            if isinstance(transform, SQLPreFilter) and transform.prefilter_tables and pending:
+                sql, pending, _ = Q.apply_prefilter_predicates(
+                    sql, transform.prefilter_tables, pending, dialect, col_types, output_names
+                )
+        if pending:
+            groups, remaining = Q.split_metric_predicates(metric_agg, pending, dialect)
+            if remaining:
+                return None
+            for before, col_map in groups:
+                push_types = {
+                    **col_types,
+                    **{
+                        k: col_types[v.name]
+                        for k, v in col_map.items()
+                        if isinstance(v, exp.Column) and v.name in col_types
+                    },
+                }
+                sql, _ = P.push_predicates_into_sql(
+                    sql, before, dialect=dialect, column_types=push_types,
+                    pre_aggregation_columns=col_map or None,
+                )
+        rows_sql = metric_agg.input_rows(raw_col, sql)
+        return (rows_sql, raw_col) if rows_sql is not None else None
+
     def column_span(self, col: str) -> tuple[Any, Any] | None:
         """Return ``(min, max)`` for a numeric or temporal column, or ``None``."""
         meta = self._queryable_schema().get(col)
@@ -1006,9 +1073,13 @@ class Pipeline(Viewer, Component):
             return None
 
         dialect = P.normalize_dialect(getattr(self.source, "dialect", None))
-        col_expr = exp.Column(this=exp.Identifier(this=col, quoted=True))
+        if (metric_span := self._metric_span_sql(col, dialect)) is not None:
+            span_sql, span_col = metric_span
+        else:
+            span_sql, span_col = sql, col
+        col_expr = exp.Column(this=exp.Identifier(this=span_col, quoted=True))
         query = self._wrap_select(
-            sql, "_lumen_span",
+            span_sql, "_lumen_span",
             exp.Min(this=col_expr.copy()).as_(exp.Identifier(this="__lo", quoted=True)),
             exp.Max(this=col_expr.copy()).as_(exp.Identifier(this="__hi", quoted=True)),
         ).sql(dialect=dialect)

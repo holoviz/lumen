@@ -648,47 +648,96 @@ def parse_temporal_frame(sql_transforms: Sequence[SQLTransform], data: Any) -> A
     return data
 
 
+def truncated_metric_column(
+    transform: MetricAggregate,
+    col: str,
+    dialect: str | None,
+) -> str | None:
+    """Return the base column name if *col* is a grain-truncated column time dimension of *transform*."""
+    if col not in transform.temporal:
+        return None
+    read_dialect = P.normalize_dialect(transform.read or dialect)
+    base_cols = set(transform.columns)
+    for name, expr_text in transform.dimensions:
+        if name != col:
+            continue
+        try:
+            parsed = sqlglot.parse_one(expr_text, read=read_dialect).unalias()
+        except Exception:
+            return None
+        if isinstance(parsed, exp.Column) and not parsed.table:
+            return None
+        raw_col = P.extract_truncated_column(parsed, unwrap_cast=False)
+        if raw_col is not None and not raw_col.table and raw_col.name in base_cols:
+            return raw_col.name
+    return None
+
+
+def _is_range_predicate(pred: SQLPredicate) -> bool:
+    return isinstance(pred, P.Between) or (isinstance(pred, P.Compare) and pred.op in ("<", "<=", ">", ">="))
+
+
 def split_metric_predicates(
     transform: MetricAggregate,
     predicates: Sequence[SQLPredicate],
     dialect: str | None,
-) -> tuple[list[SQLPredicate], dict[str, exp.Expression], list[SQLPredicate]]:
-    """Split *predicates* into those filtering the rows a ``MetricAggregate``
-    reads, with the expression each dimension stands for, and those filtering
-    its result.
+) -> tuple[list[tuple[list[SQLPredicate], dict[str, exp.Expression]]], list[SQLPredicate]]:
+    """Split *predicates* into pre-aggregation push groups and post-aggregation predicates.
 
-    A predicate on a plain or grain-truncated dimension filters on the
-    dimension's expression below ``GROUP BY``, which keeps or drops whole
-    groups exactly as filtering the result would.
+    A range predicate on a grain-truncated column time dimension filters the
+    raw column's own times before aggregation, so a range spanning the column
+    keeps every bucket and partial weeks keep their in-range rows. Point/set
+    predicates and expression-based dimensions filter on the truncation
+    expression below ``GROUP BY`` so whole buckets are kept.
     """
     read_dialect = P.normalize_dialect(transform.read or dialect)
     dims: dict[str, exp.Expression] = {}
+    trunc_raw: dict[str, exp.Column] = {}
+    base_cols = set(transform.columns)
+    temporal = set(transform.temporal)
     for name, expr_text in transform.dimensions:
         try:
             parsed = sqlglot.parse_one(expr_text, read=read_dialect).unalias()
         except Exception:
             continue
-        if (isinstance(parsed, exp.Column) and not parsed.table) or P.extract_truncated_column(parsed) is not None:
+        if isinstance(parsed, exp.Column) and not parsed.table:
             dims[name] = parsed
+        elif P.extract_truncated_column(parsed) is not None:
+            dims[name] = parsed
+            if name in temporal:
+                raw_col = P.extract_truncated_column(parsed, unwrap_cast=False)
+                if raw_col is not None and not raw_col.table and raw_col.name in base_cols:
+                    trunc_raw[name] = exp.Column(this=exp.Identifier(this=raw_col.name, quoted=True))
 
     outputs = {name for name, _ in transform.dimensions} | {name for name, _ in transform.measures}
-    base_cols = set(transform.columns)
-    before: list[SQLPredicate] = []
-    col_map: dict[str, exp.Expression] = {}
+    before_raw: list[SQLPredicate] = []
+    raw_map: dict[str, exp.Expression] = {}
+    before_dim: list[SQLPredicate] = []
+    dim_map: dict[str, exp.Expression] = {}
     after: list[SQLPredicate] = []
     for pred in predicates:
         cols = pred.columns
         if len(cols) == 1:
             col = next(iter(cols))
+            if col in trunc_raw and _is_range_predicate(pred):
+                before_raw.append(pred)
+                raw_map[col] = trunc_raw[col]
+                continue
             if col in dims:
-                before.append(pred)
-                col_map[col] = dims[col]
+                before_dim.append(pred)
+                dim_map[col] = dims[col]
                 continue
             if col not in outputs and col in base_cols:
-                before.append(pred)
+                before_dim.append(pred)
                 continue
         after.append(pred)
-    return before, col_map, after
+
+    groups: list[tuple[list[SQLPredicate], dict[str, exp.Expression]]] = []
+    if before_raw:
+        groups.append((before_raw, raw_map))
+    if before_dim:
+        groups.append((before_dim, dim_map))
+    return groups, after
 
 
 def split_groupby_predicates(

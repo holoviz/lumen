@@ -357,35 +357,74 @@ class TestAggregationAndMetricPushdown:
         assert sql_tx.upper().index("WHERE") < sql_tx.upper().index("GROUP BY")
         assert p_tx.to_frame()["total_mw"].sum() == 30.0
 
-        # 2. The span of a truncated time dimension is the span of its buckets,
-        #    and a range over it keeps every bucket
+        # 2. The span of a grain-truncated column time dimension is the raw
+        #    column's own span (matching #2552), while distinct_values offers
+        #    bucket starts, and a range over the span keeps every bucket.
         span = p.column_span("online")
-        assert span == (dt.datetime(2024, 12, 30), dt.datetime(2025, 1, 13))
-        assert span == (p.distinct_values("online")[0], p.distinct_values("online")[-1])
+        assert span == (dt.datetime(2025, 1, 1), dt.datetime(2025, 1, 15))
+        assert p.distinct_values("online") == [
+            dt.datetime(2024, 12, 30),
+            dt.datetime(2025, 1, 6),
+            dt.datetime(2025, 1, 13),
+        ]
         p_span, unapplied = p.apply_filters([Predicate("online", "range", span)])
         assert unapplied == []
         assert p_span.to_frame()["total_mw"].sum() == 100.0
-        assert p_tx.column_span("online") == (dt.datetime(2024, 12, 30), dt.datetime(2024, 12, 30))
+        assert p_tx.column_span("online") == (dt.datetime(2025, 1, 1), dt.datetime(2025, 1, 3))
 
-        # 3. Predicates on a bucket filter below GROUP BY on the truncation
-        #    expression, so a one-bucket range and eq keep the same whole bucket
+        # 3. Point / IN predicates on a truncated time dimension filter on the
+        #    truncation expression (whole buckets), while range predicates filter
+        #    the raw column's rows before aggregation.
         first = dt.datetime(2024, 12, 30)
-        for pred in (Predicate("online", "eq", first), Predicate("online", "range", (first, first))):
-            p_week, unapplied = p.apply_filters([pred])
-            assert unapplied == []
-            sql = p_week.compiled_sql().upper()
-            assert sql.index("WHERE") < sql.index("GROUP BY")
-            assert p_week.to_frame()["total_mw"].to_list() == [30.0]
+        p_week, unapplied = p.apply_filters([Predicate("online", "eq", first)])
+        assert unapplied == []
+        sql = p_week.compiled_sql().upper()
+        assert sql.index("WHERE") < sql.index("GROUP BY")
+        assert p_week.to_frame()["total_mw"].to_list() == [30.0]
+
         p_mid, unapplied = p.apply_filters(
             [Predicate("online", "range", (dt.date(2025, 1, 2), dt.date(2025, 1, 10)))]
         )
         assert unapplied == []
-        assert p_mid.to_frame()["total_mw"].to_list() == [30.0]
+        sql_mid = p_mid.compiled_sql().upper()
+        assert sql_mid.index("WHERE") < sql_mid.index("GROUP BY")
+        assert sorted(p_mid.to_frame()["total_mw"].to_list()) == [20.0, 30.0]
 
-        # 4. Aggregate measure filters post-aggregation
+        # 4. MetricAggregate.where is respected by column_span on the raw column.
+        metric_filtered = MetricAggregate(
+            dimensions=[("online", "DATE_TRUNC('week', online_date)")],
+            measures=[("total_mw", "SUM(mw)")],
+            where=["online_date >= DATE '2025-01-03'"],
+            columns=["state", "online_date", "mw"],
+            temporal=["online"],
+            read="duckdb",
+            write="duckdb",
+        )
+        p_where = Pipeline(source=src, table="turbines", sql_transforms=[metric_filtered])
+        assert p_where.column_span("online") == (dt.datetime(2025, 1, 3), dt.datetime(2025, 1, 15))
+
+        # 5. An expression-defined time dimension (e.g. CAST) keeps bucket span and bucket ranges.
+        metric_expr = MetricAggregate(
+            dimensions=[("online", "DATE_TRUNC('week', CAST(online_date AS DATE))")],
+            measures=[("total_mw", "SUM(mw)")],
+            columns=["state", "online_date", "mw"],
+            temporal=["online"],
+            read="duckdb",
+            write="duckdb",
+        )
+        p_expr = Pipeline(source=src, table="turbines", sql_transforms=[metric_expr])
+        assert p_expr.column_span("online") == (dt.datetime(2024, 12, 30), dt.datetime(2025, 1, 13))
+        p_expr_mid, unapplied = p_expr.apply_filters(
+            [Predicate("online", "range", (dt.date(2025, 1, 2), dt.date(2025, 1, 10)))]
+        )
+        assert unapplied == []
+        assert p_expr_mid.to_frame()["total_mw"].to_list() == [30.0]
+
+        # 6. Aggregate measure filters post-aggregation
         p_big, unapplied = p.apply_filters([Predicate("total_mw", "ge", 35.0)])
         assert unapplied == []
         assert p_big.to_frame()["total_mw"].to_list() == [40.0]
+        assert p_big.column_span("online") == (dt.datetime(2025, 1, 13), dt.datetime(2025, 1, 13))
 
     def test_raw_sql_truncated_time_column_span_round_trip(self):
         pytest.importorskip("duckdb")

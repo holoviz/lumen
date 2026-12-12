@@ -1166,18 +1166,23 @@ def compile_predicates(
     )
 
 
-def _unwrap_cast_column(node: exp.Expression | None) -> exp.Column | None:
+def _unwrap_cast_column(node: exp.Expression | None, *, unwrap_cast: bool = True) -> exp.Column | None:
+    wrappers: tuple[type[exp.Expression], ...] = (
+        (exp.Cast, exp.TryCast, exp.TsOrDsToTimestamp, exp.TsOrDsToDate, exp.Paren)
+        if unwrap_cast
+        else (exp.TsOrDsToTimestamp, exp.TsOrDsToDate, exp.Paren)
+    )
     while node is not None:
         if isinstance(node, exp.Column):
             return node
-        if isinstance(node, (exp.Cast, exp.TryCast, exp.TsOrDsToTimestamp, exp.TsOrDsToDate, exp.Paren)):
+        if isinstance(node, wrappers):
             node = node.this
             continue
         break
     return None
 
 
-def extract_truncated_column(expr: exp.Expression) -> exp.Column | None:
+def extract_truncated_column(expr: exp.Expression, *, unwrap_cast: bool = True) -> exp.Column | None:
     """If *expr* is a time-grain truncation of a single column, return that ``Column``.
 
     Recognizes ``DATE_TRUNC(...)``, ``TIMESTAMP_TRUNC(...)``, SQLite
@@ -1186,21 +1191,21 @@ def extract_truncated_column(expr: exp.Expression) -> exp.Column | None:
     unaliased = expr.unalias()
     # DATE_TRUNC('week', col) / TIMESTAMP_TRUNC
     if isinstance(unaliased, (exp.TimestampTrunc, exp.DateTrunc)):
-        return _unwrap_cast_column(unaliased.this)
+        return _unwrap_cast_column(unaliased.this, unwrap_cast=unwrap_cast)
     # STRFTIME('%Y-%m-01', col) parsed by sqlglot as TimeToStr
     if isinstance(unaliased, exp.TimeToStr):
-        return _unwrap_cast_column(unaliased.this)
+        return _unwrap_cast_column(unaliased.this, unwrap_cast=unwrap_cast)
     # DATE(col)
     if isinstance(unaliased, exp.Date):
-        return _unwrap_cast_column(unaliased.this)
+        return _unwrap_cast_column(unaliased.this, unwrap_cast=unwrap_cast)
     # SQLite DATE(col, 'start of month', ...) or STRFTIME(fmt, col) or DATE_TRUNC(unit, col)
     if isinstance(unaliased, exp.Anonymous):
         fname = str(unaliased.this).lower()
         args = unaliased.expressions
         if fname == "date" and args:
-            return _unwrap_cast_column(args[0])
+            return _unwrap_cast_column(args[0], unwrap_cast=unwrap_cast)
         if fname in ("strftime", "date_trunc", "timestamp_trunc") and len(args) >= 2:
-            return _unwrap_cast_column(args[1])
+            return _unwrap_cast_column(args[1], unwrap_cast=unwrap_cast)
     return None
 
 
