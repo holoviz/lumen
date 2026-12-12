@@ -154,39 +154,46 @@ async def test_requests_to_an_ollama_model_turn_reasoning_off(name):
     assert bodies[0]["max_tokens"] == 1000
 
 
-PARSE_ERROR = {"error": {"message": "error parsing tool call: raw='{\"table\":\"t\"', err=unexpected end of JSON input",
-                         "type": "api_error", "param": None, "code": None}}
+def parse_error(raw):
+    return {"error": {"message": f"error parsing tool call: raw='{raw}', err=unexpected end of JSON input",
+                      "type": "api_error", "param": None, "code": None}}
 
 
-def refusing_ollama(refusals, status=200):
+def malformed_ollama(raws, status=200):
     """
-    A model on a mock Ollama endpoint that refuses its first ``refusals``
-    requests with Ollama's tool call parse error, in the stream or as an
-    HTTP ``status``, then answers "ok".
+    A model on a mock Ollama endpoint, behind ``OllamaTransport``, that
+    answers its first requests with Ollama's error for a tool call it could
+    not parse, one for each of ``raws``: after some reasoning in the stream,
+    or as an HTTP ``status``. Then it answers "ok".
     """
     import json
 
-    import httpx
-
     from openai import AsyncOpenAI
+
+    from lumen.agent.local import OllamaTransport, httpx
 
     bodies = []
 
+    def event(data):
+        return f"data: {json.dumps(data)}\n\n"
+
+    def chunk(delta, finish=None):
+        return {"id": "x", "object": "chat.completion.chunk", "created": 0, "model": "gpt-oss:20b",
+                "choices": [{"index": 0, "finish_reason": finish, "delta": {"role": "assistant", **delta}}]}
+
     def respond(request):
         bodies.append(json.loads(request.content))
-        if len(bodies) <= refusals:
+        if len(bodies) <= len(raws):
+            error = parse_error(raws[len(bodies) - 1])
             if status != 200:
-                return httpx.Response(status, json=PARSE_ERROR)
+                return httpx.Response(status, json=error)
             return httpx.Response(200, headers={"content-type": "text/event-stream"},
-                                  content=f"data: {json.dumps(PARSE_ERROR)}\n\n")
-        chunk = {"id": "x", "object": "chat.completion.chunk", "created": 0, "model": "gpt-oss:20b",
-                 "choices": [{"index": 0, "finish_reason": "stop", "delta": {"role": "assistant", "content": "ok"}}],
-                 "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2}}
+                                  content=event(chunk({"content": "", "reasoning": "Call it."})) + event(error))
         return httpx.Response(200, headers={"content-type": "text/event-stream"},
-                              content=f"data: {json.dumps(chunk)}\n\ndata: [DONE]\n\n")
+                              content=event(chunk({"content": "ok"}, "stop")) + "data: [DONE]\n\n")
 
     client = AsyncOpenAI(api_key="x", base_url="http://ollama.test/v1", max_retries=0,
-                         http_client=httpx.AsyncClient(transport=httpx.MockTransport(respond)))
+                         http_client=httpx.AsyncClient(transport=OllamaTransport(httpx.MockTransport(respond))))
     return OpenAIChatModel("gpt-oss:20b", provider=OllamaProvider(openai_client=client)), bodies
 
 
@@ -201,37 +208,83 @@ async def ask_once(model):
         session.close()
 
 
+def retried_call(body):
+    """The tool call the model is shown it made, and what it is told, in request ``body``."""
+    call, result = body["messages"][-2:]
+    return call["tool_calls"][0]["function"], result["content"]
+
+
 @needs_ollama
 @pytest.mark.parametrize("status", [200, 500])
-async def test_a_tool_call_ollama_cannot_parse_is_sent_back_to_the_model(status):
-    model, bodies = refusing_ollama(1, status)
+async def test_a_tool_call_ollama_cannot_parse_goes_back_to_the_model(status):
+    model, bodies = malformed_ollama(['{"table":"t","columns":null'], status)
     result = await ask_once(model)
 
     assert result.error is None and result.output == "ok"
-    feedback = bodies[1]["messages"][-1]["content"]
-    assert "not valid JSON (unexpected end of JSON input)" in feedback
-    assert '{"table":"t"' in feedback
+    function, told = retried_call(bodies[1])
+    assert function["name"] == "describe_table"
+    assert "Invalid JSON" in told
+
+
+# Tool calls gpt-oss:20b made in the scenarios that Ollama could not parse, and the tools they were for.
+SEEN = [
+    ('{"data":"earthquakes_summary","aggregate":null,"column":"total_quakes","decimals":0,"distinct_by":null,'
+     '"format":"","label":"Total quakes","name":"total_quakes_kpi","unit":"","}', "add_kpi"),
+    ('{"name":"bill_scatter","changes":{"encoding":{"x":{"field":"bill_depth_mm"},"y":{"field":"bill_length_mm"}}}',
+     "update_chart"),
+    ('{"add_layers":[{"mark":"line","encoding":{"y":{"field":"rolling_avg","title":"3-month rolling avg",'
+     '"type":"quantitative"}},"transform":[{"window":[{"op":"mean","field":"quakes"}],"frame":[-2,0],'
+     '"as":"rolling_avg"}]},"name":"quakes_monthly_chart"}', "update_chart"),
+]
+
+
+@needs_ollama
+@pytest.mark.parametrize("raw, tool", SEEN)
+async def test_the_tool_of_a_call_ollama_cannot_parse_is_found_from_its_arguments(raw, tool):
+    from lumen.agent import create_agent
+    from lumen.agent.headless import AgentSession
+    from lumen.sources.duckdb import DuckDBSource
+
+    model, bodies = malformed_ollama([raw])
+    agent = create_agent(model, dashboard_tools="layout")
+    session = AgentSession(DuckDBSource(uri=":memory:", tables={"t": "SELECT 1 AS a"}), model, agent=agent)
+    try:
+        result = await session.ask("Hi")
+    finally:
+        session.close()
+
+    assert result.error is None
+    assert retried_call(bodies[1])[0]["name"] == tool
 
 
 @needs_ollama
 async def test_a_model_that_keeps_sending_malformed_tool_calls_still_ends_its_run():
-    model, bodies = refusing_ollama(100)
+    model, bodies = malformed_ollama(['{"table":"t"'] * 100)
     result = await ask_once(model)
 
     assert result.error is not None
     assert len(bodies) < 10
 
 
-def test_other_model_errors_are_not_retried():
-    import asyncio
+@needs_ollama
+async def test_a_malformed_call_that_fits_no_tool_ends_the_run_as_before():
+    model, bodies = malformed_ollama(['{"no_such_parameter":1'])
+    result = await ask_once(model)
 
-    from pydantic_ai.exceptions import ModelAPIError
+    assert "error parsing tool call" in result.error
+    assert len(bodies) == 1
 
-    from lumen.agent.local import MalformedToolCall
 
-    error = ModelAPIError("gpt-oss:20b", "model requires more system memory")
-    with pytest.raises(ModelAPIError):
-        asyncio.run(MalformedToolCall().on_model_request_error(None, request_context=None, error=error))
+@pytest.mark.parametrize("raw, keys", [
+    ('{"a":{"b":1},"c":"x:y","d":[1,{"e":2}],"f":', {"a", "c", "d", "f"}),
+    ('{"say \\"hi\\"":1,"g":"}"', {'say \\"hi\\"', "g"}),
+    ('{"a":1', {"a"}),
+    ("", set()),
+])
+def test_the_keys_of_cut_off_json_are_found(raw, keys):
+    from lumen.agent.local import _top_level_keys
+
+    assert _top_level_keys(raw) == keys
 
 
 @needs_ollama
@@ -268,7 +321,7 @@ async def test_a_server_that_does_not_report_its_context_is_not_refused(ollama_c
     ("gpt-oss:20b", [], None),
 ])
 async def test_the_loaded_context_is_that_of_the_named_model(name, loaded, expected, monkeypatch):
-    import httpx
+    from lumen.agent.local import httpx
 
     urls = []
 
