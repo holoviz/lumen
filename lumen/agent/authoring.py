@@ -16,8 +16,8 @@ from pydantic_ai import FunctionToolset, ModelRetry, RunContext
 from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.messages import ToolReturn
 
-from ..ai.agents.sql import format_exploration_result
-from ..ai.utils import clean_sql, format_error
+from ..data.sql import format_exploration_result
+from ..data.utils import clean_sql, format_error
 from ..flowdash import (
     ANALYSIS_ID, DECKGL_ID, METRIC_ID, QUERY_TIMEOUT, SQL_ID, TABLE_VIEW_ID,
     VIEW_ID, CheckDiagnostic, check_query, check_sql_config, effective_limit,
