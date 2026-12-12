@@ -1,18 +1,16 @@
 #!/usr/bin/env python3
 """Reproducible performance and memory benchmark suite for Lumen and FlowDash."""
+# ruff: noqa: T201
 from __future__ import annotations
 
 import argparse
 import asyncio
 import cProfile
-import ctypes
 import dataclasses
 import datetime as dt
 import gc
 import json
-import os
 import pstats
-import resource
 import shutil
 import statistics
 import subprocess
@@ -31,62 +29,22 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 
-# ---------------------------------------------------------------------------
-# Process RSS & Memory Measurement Helpers
-# ---------------------------------------------------------------------------
-
-
 def _get_current_rss_bytes() -> int:
-    """Return current resident set size (RSS) of this process in bytes."""
-    if sys.platform == "darwin":
-        try:
-            class _MachTaskBasicInfo(ctypes.Structure):
-                _fields_ = [
-                    ("virtual_size", ctypes.c_uint64),
-                    ("resident_size", ctypes.c_uint64),
-                    ("resident_size_max", ctypes.c_uint64),
-                    ("user_time", ctypes.c_uint64),
-                    ("system_time", ctypes.c_uint64),
-                    ("policy", ctypes.c_int32),
-                    ("suspend_count", ctypes.c_int32),
-                ]
+    import psutil
 
-            libc = ctypes.CDLL(None)
-            mach_task_self = libc.mach_task_self
-            mach_task_self.restype = ctypes.c_uint32
-            task_info = libc.task_info
-            task_info.argtypes = [
-                ctypes.c_uint32,
-                ctypes.c_uint32,
-                ctypes.c_void_p,
-                ctypes.POINTER(ctypes.c_uint32),
-            ]
-            task_info.restype = ctypes.c_int32
-            info = _MachTaskBasicInfo()
-            count = ctypes.c_uint32(ctypes.sizeof(info) // 4)
-            kr = task_info(mach_task_self(), 20, ctypes.byref(info), ctypes.byref(count))
-            if kr == 0 and info.resident_size > 0:
-                return int(info.resident_size)
-        except Exception:
-            pass
-    elif sys.platform.startswith("linux"):
-        try:
-            statm = Path("/proc/self/statm").read_text(encoding="utf-8").split()
-            if len(statm) >= 2:
-                return int(statm[1]) * os.sysconf("SC_PAGE_SIZE")
-        except Exception:
-            pass
-
-    out = subprocess.check_output(
-        ["ps", "-o", "rss=", "-p", str(os.getpid())], text=True, stderr=subprocess.DEVNULL
-    ).strip()
-    return int(out) * 1024
+    return psutil.Process().memory_info().rss
 
 
 def _get_peak_rss_bytes() -> int:
-    """Return process high-water mark RSS in bytes (OS-unit normalized)."""
+    """Return the process lifetime RSS high-water mark in bytes."""
+    if sys.platform == "win32":
+        import psutil
+
+        return psutil.Process().memory_info().peak_wset
+    import resource
+
     maxrss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
-    # macOS reports ru_maxrss in bytes; Linux reports it in KiB.
+    # macOS reports ru_maxrss in bytes, Linux in KiB.
     return int(maxrss if sys.platform == "darwin" else maxrss * 1024)
 
 
@@ -180,20 +138,20 @@ class BenchDataset:
 
     @classmethod
     def create(cls, directory: Path, rows: int = 100_000, dim_rows: int = 2_000) -> BenchDataset:
+        directory = directory / f"orders_{rows}_customers_{dim_rows}"
+        orders_pq = directory / "orders.parquet"
+        customers_pq = directory / "customers.parquet"
+        project_yaml = directory / "flowdash.yaml"
+        if orders_pq.exists() and customers_pq.exists() and project_yaml.exists():
+            return cls(directory, orders_pq, customers_pq, project_yaml, rows, dim_rows)
+
         import numpy as np
         import pandas as pd
 
         directory.mkdir(parents=True, exist_ok=True)
-        orders_pq = directory / "orders.parquet"
-        customers_pq = directory / "customers.parquet"
-        project_yaml = directory / "flowdash.yaml"
-
-        if orders_pq.exists() and customers_pq.exists() and project_yaml.exists():
-            return cls(directory, orders_pq, customers_pq, project_yaml, rows, dim_rows)
 
         rng = np.random.default_rng(42)
 
-        # Dimension table: customers
         segments = np.array(["Enterprise", "MidMarket", "SMB", "Consumer"])
         countries = np.array(["US", "CA", "UK", "DE", "FR", "JP", "AU", "NL", "SE", "BR"])
         tier_vals = rng.integers(1, 6, size=dim_rows).astype("float64")
@@ -217,7 +175,7 @@ class BenchDataset:
         )
         customers.to_parquet(customers_pq, index=False)
 
-        # Fact table: orders (16 columns covering numeric, nullable int/bool, string, datetime)
+        # 16 columns covering numeric, nullable int/bool, string and datetime dtypes
         categories = np.array(["Electronics", "Apparel", "Home", "Grocery", "Books", "Sports", "Beauty", "Toys"])
         regions = np.array(["North", "South", "East", "West", "Central"])
         statuses = np.array(["completed", "pending", "cancelled", "returned"])
@@ -271,6 +229,10 @@ class BenchDataset:
         return cls(directory, orders_pq, customers_pq, project_yaml, rows, dim_rows)
 
 
+def _sql_path(path: Path) -> str:
+    return "'" + str(path).replace("'", "''") + "'"
+
+
 def _duckdb_source(dataset: BenchDataset, name: str = "local") -> Any:
     from lumen.sources.duckdb import DuckDBSource
 
@@ -278,8 +240,8 @@ def _duckdb_source(dataset: BenchDataset, name: str = "local") -> Any:
         uri=":memory:",
         name=name,
         tables={
-            "orders": f"SELECT * FROM read_parquet('{dataset.orders_parquet}')",
-            "customers": f"SELECT * FROM read_parquet('{dataset.customers_parquet}')",
+            "orders": f"SELECT * FROM read_parquet({_sql_path(dataset.orders_parquet)})",
+            "customers": f"SELECT * FROM read_parquet({_sql_path(dataset.customers_parquet)})",
         },
     )
 
@@ -295,11 +257,6 @@ def _load_metrics_into_editor(editor: Any, source: Any, dataset: BenchDataset) -
     return project
 
 
-# ---------------------------------------------------------------------------
-# Benchmark Implementations
-# ---------------------------------------------------------------------------
-
-
 def bench_duckdb_source_init_and_schema(dataset: BenchDataset) -> dict[str, Any]:
     """Benchmark DuckDBSource init, cold/warm get_schema, and dataframe schemas."""
     import narwhals.stable.v2 as nw
@@ -307,19 +264,16 @@ def bench_duckdb_source_init_and_schema(dataset: BenchDataset) -> dict[str, Any]
 
     from lumen.util import _narwhals_dataframe_schema, get_dataframe_schema
 
-    # 1. Source initialization & get_tables()
     t0 = time.perf_counter()
     source = _duckdb_source(dataset)
     tables = source.get_tables()
     init_ms = (time.perf_counter() - t0) * 1000.0
 
-    # 2. Cold get_schema() on fact + dimension tables
     t1 = time.perf_counter()
     orders_schema = source.get_schema("orders")
     customers_schema = source.get_schema("customers")
     cold_schema_ms = (time.perf_counter() - t1) * 1000.0
 
-    # 3. Warm get_schema() repeated lookups
     t2 = time.perf_counter()
     for _ in range(10):
         source.get_schema("orders")
@@ -328,7 +282,6 @@ def bench_duckdb_source_init_and_schema(dataset: BenchDataset) -> dict[str, Any]
 
     source.close()
 
-    # 4. DataFrame schema extraction on 100k-row frames across backends
     pa_table = pq.read_table(dataset.orders_parquet)
     pd_df = pa_table.to_pandas()
     import polars as pl
@@ -374,7 +327,6 @@ def _make_conversion_fixtures(dataset: BenchDataset) -> dict[str, Any]:
     pl_nulls = pl.from_arrow(pa_nulls)
     pd_raw = pa_nulls.to_pandas()
 
-    # Variant without nulls in nullable int/bool columns + categorical column
     pd_nonulls = pd_raw.copy()
     pd_nonulls["quantity"] = pd_nonulls["quantity"].fillna(1).astype("int64")
     pd_nonulls["priority_score"] = pd_nonulls["priority_score"].fillna(50).astype("int32")
@@ -387,9 +339,8 @@ def _make_conversion_fixtures(dataset: BenchDataset) -> dict[str, Any]:
     pa_nonulls = pa.Table.from_pandas(pd_nonulls, preserve_index=False)
     pl_nonulls = pl.from_arrow(pa_nonulls)
 
-    # Also keep a DuckDB connection fetching Arrow results
     con = duckdb.connect(":memory:")
-    duck_pa = con.sql(f"SELECT * FROM read_parquet('{dataset.orders_parquet}')").to_arrow_table()
+    duck_pa = con.sql(f"SELECT * FROM read_parquet({_sql_path(dataset.orders_parquet)})").to_arrow_table()
     con.close()
 
     import narwhals.stable.v2 as nw
@@ -497,7 +448,7 @@ def bench_flowdash_app_startup_and_data_page(dataset: BenchDataset) -> dict[str,
 
         with set_curdoc(doc):
             t1 = time.perf_counter()
-            app = routes["/"]( )
+            app = routes["/"]()
             session_init_ms = (time.perf_counter() - t1) * 1000.0
 
             t2 = time.perf_counter()
@@ -512,14 +463,13 @@ def bench_flowdash_app_startup_and_data_page(dataset: BenchDataset) -> dict[str,
         assert page.n_tables == 2
         assert page.catalog is not None
 
-        # Close sources opened by build_routes
         sources = (app.editor.context or {}).get(SOURCES_KEY, {})
         for src in sources.values():
             if hasattr(src, "close"):
                 src.close()
 
         return {
-            "bokeh_model_count": len(doc.models._models),
+            "bokeh_model_count": len(doc.models),
             "sub_ms": {
                 "build_routes_ms": round(build_routes_ms, 2),
                 "session_init_ms": round(session_init_ms, 2),
@@ -535,7 +485,7 @@ def bench_flowdash_app_startup_and_data_page(dataset: BenchDataset) -> dict[str,
 
 
 def _hydrate_realistic_dashboard(dataset: BenchDataset) -> tuple[Any, Any, Any, dict[str, Any]]:
-    """Build and hydrate a 12-node FlowDash dashboard attached to a live Bokeh Document."""
+    """Build and hydrate a 13-node FlowDash dashboard attached to a live Bokeh Document."""
     from bokeh.core.json_encoder import serialize_json
     from bokeh.document import Document
     from bokeh.embed.bundle import bundle_for_objs_and_resources
@@ -548,6 +498,7 @@ def _hydrate_realistic_dashboard(dataset: BenchDataset) -> tuple[Any, Any, Any, 
         COMPONENTS, FILTER_ID, METRIC_ID, SOURCE_ID, SQL_ID, TABLE_ID,
         TABLE_VIEW_ID, VIEW_ID, bind_source,
     )
+    from lumen.flowdash.save_metric import KPI_ID
 
     doc = Document()
     source = _duckdb_source(dataset, name="local")
@@ -558,7 +509,6 @@ def _hydrate_realistic_dashboard(dataset: BenchDataset) -> tuple[Any, Any, Any, 
         _load_metrics_into_editor(editor, source, dataset)
         ops = DashboardOps(editor)
 
-        # 1 Source + 1 Table + 2 Filters
         ops.add_node(SOURCE_ID, {"ref": "local"}, name="local")
         ops.add_node(TABLE_ID, {"table": "orders", "limit": 10_000}, name="orders_tbl")
         ops.connect("local.source", "orders_tbl.source")
@@ -569,7 +519,6 @@ def _hydrate_realistic_dashboard(dataset: BenchDataset) -> tuple[Any, Any, Any, 
         ops.add_node(FILTER_ID, {"field": "region"}, name="region_filter")
         ops.connect("cat_filter.filtered", "region_filter.pipeline")
 
-        # 2 SQL nodes + 1 Metric node
         ops.add_node(
             SQL_ID,
             {
@@ -610,7 +559,6 @@ def _hydrate_realistic_dashboard(dataset: BenchDataset) -> tuple[Any, Any, Any, 
             name="region_metric",
         )
 
-        # 2 Vega-Lite chart nodes + 1 Table view node (with tile placement)
         ops.add_node(
             VIEW_ID,
             {
@@ -651,8 +599,7 @@ def _hydrate_realistic_dashboard(dataset: BenchDataset) -> tuple[Any, Any, Any, 
         ops.connect("region_filter.filtered", "orders_table.pipeline")
         ops.place_tile("orders_table", area="grid", width=100, height=380)
 
-        # 3 KPI nodes in top bar reading Metric / SQL aggregates
-        ops.add_node("Widgets/KPI", {"label": "Total Revenue", "format": ",.0f", "prefix": "$"}, name="kpi_revenue")
+        ops.add_node(KPI_ID, {"label": "Total Revenue", "format": ",.0f", "prefix": "$"}, name="kpi_revenue")
         ops.connect(
             "region_metric.result",
             "kpi_revenue.value",
@@ -660,7 +607,7 @@ def _hydrate_realistic_dashboard(dataset: BenchDataset) -> tuple[Any, Any, Any, 
         )
         ops.place_tile("kpi_revenue", area="top")
 
-        ops.add_node("Widgets/KPI", {"label": "Total Orders", "format": ",.0f"}, name="kpi_orders")
+        ops.add_node(KPI_ID, {"label": "Total Orders", "format": ",.0f"}, name="kpi_orders")
         ops.connect(
             "region_metric.result",
             "kpi_orders.value",
@@ -668,7 +615,7 @@ def _hydrate_realistic_dashboard(dataset: BenchDataset) -> tuple[Any, Any, Any, 
         )
         ops.place_tile("kpi_orders", area="top")
 
-        ops.add_node("Widgets/KPI", {"label": "Monthly Units", "format": ",.0f"}, name="kpi_units")
+        ops.add_node(KPI_ID, {"label": "Monthly Units", "format": ",.0f"}, name="kpi_units")
         ops.connect(
             "monthly_trend.result",
             "kpi_units.value",
@@ -676,7 +623,6 @@ def _hydrate_realistic_dashboard(dataset: BenchDataset) -> tuple[Any, Any, Any, 
         )
         ops.place_tile("kpi_units", area="top")
 
-        # Global filter bar (1 categorical + 1 numeric range)
         editor.set_filters(
             [
                 {"column": "category", "label": "Category"},
@@ -684,17 +630,16 @@ def _hydrate_realistic_dashboard(dataset: BenchDataset) -> tuple[Any, Any, Any, 
             ]
         )
 
-        # Build Bokeh Document root & serialize JSON + bundles
         import panel as pn
 
         root = editor.__panel__().get_root(doc)
         doc.add_root(root)
         doc_json_bytes = len(serialize_json(doc.to_json()).encode("utf-8"))
         bundle = bundle_for_objs_and_resources(doc.roots, Resources(mode="cdn"))
-        loaded_extensions = sorted(pn.extension._loaded_extensions)
+        loaded_extensions = sorted(set(pn.extension._loaded_extensions))
 
     meta = {
-        "bokeh_model_count": len(doc.models._models),
+        "bokeh_model_count": len(doc.models),
         "doc_json_bytes": doc_json_bytes,
         "loaded_extensions": loaded_extensions,
         "js_bundle_count": len(bundle.js_files),
@@ -706,7 +651,7 @@ def _hydrate_realistic_dashboard(dataset: BenchDataset) -> tuple[Any, Any, Any, 
 
 
 def bench_lumen_flowdash_hydrate_dashboard(dataset: BenchDataset) -> dict[str, Any]:
-    """Benchmark hydrating a realistic 12-node FlowDash dashboard + Document serialization."""
+    """Benchmark hydrating a realistic 13-node FlowDash dashboard + Document serialization."""
     editor, _ops, (doc, source), meta = _hydrate_realistic_dashboard(dataset)
     try:
         assert meta["bokeh_model_count"] > 100
@@ -916,7 +861,7 @@ BENCHMARKS: list[BenchmarkSpec] = [
     ),
     BenchmarkSpec(
         name="lumen_flowdash_hydrate_dashboard",
-        description="Hydrate 12-node FlowDash dashboard + Document root, to_json(), and JS/CSS bundles.",
+        description="Hydrate 13-node FlowDash dashboard + Document root, to_json(), and JS/CSS bundles.",
         fn=bench_lumen_flowdash_hydrate_dashboard,
     ),
     BenchmarkSpec(
@@ -936,57 +881,72 @@ BENCHMARKS: list[BenchmarkSpec] = [
 BENCHMARKS_BY_NAME = {spec.name: spec for spec in BENCHMARKS}
 
 
-# ---------------------------------------------------------------------------
-# Subprocess Memory Worker & Profiling Helpers
-# ---------------------------------------------------------------------------
+def _run_spec(spec: BenchmarkSpec, dataset: BenchDataset, state: Any) -> dict[str, Any]:
+    return spec.fn(dataset, state) if state is not None else spec.fn(dataset)
 
 
-def _run_subprocess_memory_worker(spec: BenchmarkSpec, dataset: BenchDataset) -> dict[str, Any]:
-    """Measure clean-process OS RSS without tracemalloc overhead, then operation Python heap."""
-    # Pass 1: measure true OS RSS high-water mark and retained RSS without tracemalloc active.
-    state = spec.make_state(dataset) if spec.make_state else None
+def _measure_warm_rss(spec: BenchmarkSpec, dataset: BenchDataset, state: Any) -> dict[str, float]:
     gc.collect()
     gc.collect()
     rss_before = _get_current_rss_bytes()
+    _run_spec(spec, dataset, state)
+    gc.collect()
+    gc.collect()
+    return {"rss_delta_mb": _bytes_to_mb(_get_current_rss_bytes() - rss_before)}
+
+
+def _measure_tracemalloc(spec: BenchmarkSpec, dataset: BenchDataset) -> dict[str, float]:
+    state = spec.make_state(dataset) if spec.make_state else None
+    gc.collect()
+    tracemalloc.start(1)
     try:
-        result = spec.fn(dataset, state) if state is not None else spec.fn(dataset)
-        meta = dict(result)
-        del result
+        try:
+            result = _run_spec(spec, dataset, state)
+            py_current, py_peak = tracemalloc.get_traced_memory()
+            del result
+        finally:
+            if state is not None and spec.cleanup_state is not None:
+                spec.cleanup_state(state)
+            state = None
+        gc.collect()
+        gc.collect()
+        py_retained, _ = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    return {
+        "py_alloc_kb": _bytes_to_kb(py_current),
+        "py_peak_mb": _bytes_to_mb(py_peak),
+        "py_retained_kb": _bytes_to_kb(py_retained),
+    }
+
+
+def _run_subprocess_memory_worker(spec: BenchmarkSpec, dataset: BenchDataset) -> dict[str, Any]:
+    """Measure OS RSS in a fresh process without tracemalloc, then the Python heap."""
+    # The cold run includes the scenario's imports and make_state, which is what a
+    # user pays for the first dashboard or page in a new server process.
+    gc.collect()
+    rss_start = _get_current_rss_bytes()
+    state = spec.make_state(dataset) if spec.make_state else None
+    try:
+        meta = dict(_run_spec(spec, dataset, state))
+        peak_rss = _get_peak_rss_bytes()
+        gc.collect()
+        gc.collect()
+        rss_cold = _get_current_rss_bytes()
+        # The warm run measures what one more operation keeps resident.
+        warm = _measure_warm_rss(spec, dataset, state)
     finally:
         if state is not None and spec.cleanup_state is not None:
             spec.cleanup_state(state)
         state = None
-    peak_rss = _get_peak_rss_bytes()
-    gc.collect()
-    gc.collect()
-    rss_after = _get_current_rss_bytes()
-
-    # Pass 2: measure per-operation Python heap peak and post-GC retention via tracemalloc.
-    state2 = spec.make_state(dataset) if spec.make_state else None
-    gc.collect()
-    tracemalloc.start(1)
-    try:
-        result2 = spec.fn(dataset, state2) if state2 is not None else spec.fn(dataset)
-        py_current, py_peak = tracemalloc.get_traced_memory()
-        del result2
-    finally:
-        if state2 is not None and spec.cleanup_state is not None:
-            spec.cleanup_state(state2)
-        state2 = None
-    gc.collect()
-    gc.collect()
-    py_retained, _ = tracemalloc.get_traced_memory()
-    tracemalloc.stop()
 
     return {
-        "rss_before_mb": _bytes_to_mb(rss_before),
-        "rss_after_mb": _bytes_to_mb(rss_after),
-        "rss_delta_mb": round(_bytes_to_mb(rss_after - rss_before), 3),
+        "rss_start_mb": _bytes_to_mb(rss_start),
+        "cold_rss_delta_mb": _bytes_to_mb(rss_cold - rss_start),
         "peak_rss_mb": _bytes_to_mb(peak_rss),
-        "peak_rss_delta_mb": round(_bytes_to_mb(peak_rss - rss_before), 3),
-        "py_alloc_kb": _bytes_to_kb(py_current),
-        "py_peak_mb": _bytes_to_mb(py_peak),
-        "py_retained_kb": _bytes_to_kb(py_retained),
+        "peak_rss_delta_mb": _bytes_to_mb(peak_rss - rss_start),
+        **warm,
+        **_measure_tracemalloc(spec, dataset),
         "metadata": meta,
     }
 
@@ -998,15 +958,13 @@ def _measure_memory_in_subprocess(spec: BenchmarkSpec, dataset: BenchDataset) ->
         "--_subprocess-bench",
         spec.name,
         "--_dataset-dir",
-        str(dataset.directory),
+        str(dataset.directory.parent),
         "--_rows",
         str(dataset.rows),
         "--_dim-rows",
         str(dataset.dim_rows),
     ]
-    env = os.environ.copy()
-    env.setdefault("PYTHONPATH", f"{REPO_ROOT}{os.pathsep}{env.get('PYTHONPATH', '')}".rstrip(os.pathsep))
-    proc = subprocess.run(cmd, capture_output=True, text=True, check=True, env=env)
+    proc = subprocess.run(cmd, capture_output=True, text=True, check=True)
     for line in reversed(proc.stdout.splitlines()):
         if line.startswith("__MEM_JSON__"):
             return json.loads(line[len("__MEM_JSON__") :])
@@ -1086,60 +1044,40 @@ def run_suite(
             state = spec.make_state(dataset) if spec.make_state else None
             last_meta: dict[str, Any] = {}
             samples_ms: list[float] = []
+            profile_data = None
             try:
-                # 1 warm-up iteration excluded from timing statistics
+                # One warm-up iteration, excluded from the timing statistics.
                 gc.collect()
-                spec.fn(dataset, state) if state is not None else spec.fn(dataset)
+                _run_spec(spec, dataset, state)
 
                 for _ in range(n_repeats):
                     gc.collect()
                     t0 = time.perf_counter()
-                    meta = spec.fn(dataset, state) if state is not None else spec.fn(dataset)
-                    elapsed_ms = (time.perf_counter() - t0) * 1000.0
-                    samples_ms.append(elapsed_ms)
-                    last_meta = meta
+                    last_meta = _run_spec(spec, dataset, state)
+                    samples_ms.append((time.perf_counter() - t0) * 1000.0)
 
-                profile_data = None
                 if profile:
                     prof = cProfile.Profile()
                     prof.enable()
-                    spec.fn(dataset, state) if state is not None else spec.fn(dataset)
+                    _run_spec(spec, dataset, state)
                     prof.disable()
                     profile_data = _extract_profile(prof)
+
+                if not mem_info:
+                    # In-process, the peak RSS and the cold delta would include every
+                    # scenario that ran before, so only the warm delta is meaningful.
+                    mem_info = {
+                        "rss_start_mb": None,
+                        "cold_rss_delta_mb": None,
+                        "peak_rss_mb": None,
+                        "peak_rss_delta_mb": None,
+                        **_measure_warm_rss(spec, dataset, state),
+                    }
             finally:
                 if state is not None and spec.cleanup_state is not None:
                     spec.cleanup_state(state)
-
-            if not mem_info:
-                # Fallback single-process tracemalloc + current RSS estimate when --no-isolate-rss
-                gc.collect()
-                rss_before = _get_current_rss_bytes()
-                tracemalloc.start(10)
-                st = spec.make_state(dataset) if spec.make_state else None
-                try:
-                    res = spec.fn(dataset, st) if st is not None else spec.fn(dataset)
-                    py_current, py_peak = tracemalloc.get_traced_memory()
-                finally:
-                    if st is not None and spec.cleanup_state is not None:
-                        spec.cleanup_state(st)
-                    st = None
-                peak_rss = _get_peak_rss_bytes()
-                del res
-                gc.collect()
-                py_retained, _ = tracemalloc.get_traced_memory()
-                tracemalloc.stop()
-                rss_after = _get_current_rss_bytes()
-                mem_info = {
-                    "rss_before_mb": _bytes_to_mb(rss_before),
-                    "rss_after_mb": _bytes_to_mb(rss_after),
-                    "rss_delta_mb": round(_bytes_to_mb(rss_after - rss_before), 3),
-                    "peak_rss_mb": _bytes_to_mb(peak_rss),
-                    "peak_rss_delta_mb": round(_bytes_to_mb(peak_rss - rss_before), 3),
-                    "py_alloc_kb": _bytes_to_kb(py_current),
-                    "py_peak_mb": _bytes_to_mb(py_peak),
-                    "py_retained_kb": _bytes_to_kb(py_retained),
-                    "metadata": last_meta,
-                }
+            if "py_peak_mb" not in mem_info:
+                mem_info.update(_measure_tracemalloc(spec, dataset))
 
             # Prefer isolated clean-process metadata when available for loaded extensions/bundles
             merged_meta = dict(last_meta)
@@ -1152,14 +1090,7 @@ def run_suite(
             entry = {
                 "description": spec.description,
                 **stats,
-                "alloc_kb": mem_info["py_alloc_kb"],
-                "py_peak_mb": mem_info["py_peak_mb"],
-                "py_retained_kb": mem_info["py_retained_kb"],
-                "rss_before_mb": mem_info["rss_before_mb"],
-                "rss_after_mb": mem_info["rss_after_mb"],
-                "rss_delta_mb": mem_info["rss_delta_mb"],
-                "peak_rss_mb": mem_info["peak_rss_mb"],
-                "peak_rss_delta_mb": mem_info["peak_rss_delta_mb"],
+                **{key: value for key, value in mem_info.items() if key != "metadata"},
                 "metadata": merged_meta,
             }
             if profile_data is not None:
@@ -1167,8 +1098,8 @@ def run_suite(
             results[spec.name] = entry
 
     return {
-        "schema_version": 1,
-        "timestamp": dt.datetime.now(dt.timezone.utc).isoformat(),
+        "schema_version": 2,
+        "timestamp": dt.datetime.now(dt.UTC).isoformat(),
         "environment": {
             "python": sys.version.split()[0],
             "platform": sys.platform,
@@ -1186,6 +1117,15 @@ def run_suite(
     }
 
 
+def _fmt(value: float | None, spec: str) -> str:
+    width = spec.lstrip("<>^+").split(".")[0]
+    return format(value, spec) if value is not None else format("n/a", f">{width}")
+
+
+def _diff(base: float | None, cand: float | None) -> float | None:
+    return None if base is None or cand is None else cand - base
+
+
 def print_summary(report: dict[str, Any], *, show_profile: bool = False) -> None:
     cfg = report["config"]
     env = report["environment"]
@@ -1198,11 +1138,11 @@ def print_summary(report: dict[str, Any], *, show_profile: bool = False) -> None
     print()
     header = (
         f"{'Benchmark':<36} {'Median':>8} {'p95':>8} {'Min':>8} {'IQR':>7} "
-        f"{'PeakRSS':>8} {'RSSd':>7} {'PyPeak':>7} {'PyRet':>8}"
+        f"{'PeakRSS':>8} {'ColdRSSd':>8} {'RSSd':>7} {'PyPeak':>7} {'PyRet':>8}"
     )
     units = (
         f"{'':<36} {'(ms)':>8} {'(ms)':>8} {'(ms)':>8} {'(ms)':>7} "
-        f"{'(MB)':>8} {'(MB)':>7} {'(MB)':>7} {'(KB)':>8}"
+        f"{'(MB)':>8} {'(MB)':>8} {'(MB)':>7} {'(MB)':>7} {'(KB)':>8}"
     )
     print(header)
     print(units)
@@ -1210,8 +1150,11 @@ def print_summary(report: dict[str, Any], *, show_profile: bool = False) -> None
     for name, b in report["benchmarks"].items():
         print(
             f"{name:<36} {b['median_ms']:>8.1f} {b['p95_ms']:>8.1f} {b['min_ms']:>8.1f} {b['iqr_ms']:>7.1f} "
-            f"{b['peak_rss_mb']:>8.1f} {b['rss_delta_mb']:>+7.1f} {b['py_peak_mb']:>7.2f} {b['py_retained_kb']:>8.1f}"
+            f"{_fmt(b.get('peak_rss_mb'), '>8.1f')} {_fmt(b.get('cold_rss_delta_mb'), '>+8.1f')} "
+            f"{_fmt(b.get('rss_delta_mb'), '>+7.1f')} {b['py_peak_mb']:>7.2f} {b['py_retained_kb']:>8.1f}"
         )
+    if not report["config"]["isolate_rss"]:
+        print("\nPeakRSS and ColdRSSd need a fresh process per scenario; run without --no-isolate-rss.")
 
     hydrate = report["benchmarks"].get("lumen_flowdash_hydrate_dashboard")
     if hydrate and "metadata" in hydrate:
@@ -1249,6 +1192,7 @@ def compare_reports(baseline_path: Path, candidate_path: Path) -> None:
         f"{'Benchmark':<34} {'Base med':>9} {'Cand med':>9} {'Delta':>9} {'Speedup':>8} "
         f"{'BaseRSS':>8} {'CandRSS':>8} {'RSSd':>7} {'PyPeakD':>8}"
     )
+    print(f"{'':<34} {'(ms)':>9} {'(ms)':>9} {'':>9} {'':>8} {'(MB)':>8} {'(MB)':>8} {'(MB)':>7} {'(MB)':>8}")
     print(header)
     print("-" * len(header))
     for name in names:
@@ -1257,17 +1201,17 @@ def compare_reports(baseline_path: Path, candidate_path: Path) -> None:
         b_med, c_med = b["median_ms"], c["median_ms"]
         pct = ((c_med - b_med) / b_med * 100.0) if b_med else 0.0
         speedup = (b_med / c_med) if c_med else 0.0
-        rss_diff = c["peak_rss_mb"] - b["peak_rss_mb"]
+        b_rss, c_rss = b.get("peak_rss_mb"), c.get("peak_rss_mb")
         py_diff = c["py_peak_mb"] - b["py_peak_mb"]
         print(
             f"{name:<34} {b_med:>8.1f}m {c_med:>8.1f}m {pct:>+8.1f}% {speedup:>7.2f}x "
-            f"{b['peak_rss_mb']:>7.1f}M {c['peak_rss_mb']:>7.1f}M {rss_diff:>+6.1f}M {py_diff:>+7.2f}M"
+            f"{_fmt(b_rss, '>8.1f')} {_fmt(c_rss, '>8.1f')} {_fmt(_diff(b_rss, c_rss), '>+7.1f')} {py_diff:>+8.2f}"
         )
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Run or compare Lumen FlowDash benchmarks.")
-    parser.add_argument("--quick", action="store_true", help="Run small/fast configuration for CI smoke checks.")
+    parser.add_argument("--quick", action="store_true", help="Run a small, fast configuration (5k rows, 2 repeats).")
     parser.add_argument("--repeats", type=int, default=None, help="Timed repeats per benchmark (after 1 warm-up).")
     parser.add_argument("--filter", default=None, help="Only run benchmarks matching this substring.")
     parser.add_argument("--profile", action="store_true", help="Collect and print cProfile top functions.")
@@ -1283,9 +1227,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--no-isolate-rss",
         action="store_true",
-        help="Skip spawning a clean subprocess per benchmark for Peak RSS measurement.",
+        help="Skip the fresh subprocess per benchmark; peak and cold RSS are then not reported.",
     )
-    # Internal worker arguments for isolated RSS measurement
     parser.add_argument("--_subprocess-bench", default=None, help=argparse.SUPPRESS)
     parser.add_argument("--_dataset-dir", type=Path, default=None, help=argparse.SUPPRESS)
     parser.add_argument("--_rows", type=int, default=100_000, help=argparse.SUPPRESS)
@@ -1311,7 +1254,7 @@ def main(argv: list[str] | None = None) -> int:
         repeats=args.repeats,
         filter_substr=args.filter,
         profile=args.profile,
-        isolate_rss=(not args.quick) and (not args.no_isolate_rss),
+        isolate_rss=not args.no_isolate_rss,
     )
     print_summary(report, show_profile=args.profile)
     if args.output is not None:
