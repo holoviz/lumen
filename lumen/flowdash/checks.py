@@ -23,7 +23,7 @@ from sqlglot.optimizer.qualify import qualify
 from sqlglot.tokens import TokenType
 
 from .._vegalite import (
-    extract_transform_as_keys, is_compound_vegalite, validate_vegalite_spec,
+    extract_transform_as_keys, prepare_vegalite_spec, validate_vegalite_spec,
     vegalite_field_references,
 )
 from ..data.sql import validate_read_only_sql
@@ -578,17 +578,7 @@ def check_chart(spec: dict[str, Any], columns: list[str]) -> dict[str, Any]:
             f"Its columns are: {', '.join(columns)}."
         )
     try:
-        checked = copy.deepcopy(spec)
-        for key in ("sizing_mode", "min_height", "type"):
-            checked.pop(key, None)
-        checked.setdefault("$schema", "https://vega.github.io/schema/vega-lite/v5.json")
-        if is_compound_vegalite(checked):
-            checked.pop("width", None)
-            checked.pop("height", None)
-        else:
-            checked.setdefault("width", "container")
-            checked.setdefault("height", "container")
-        validate_vegalite_spec(checked)
+        validate_vegalite_spec(prepare_vegalite_spec(copy.deepcopy(spec)))
     except Exception as exc:
         raise ValueError(f"Invalid Vega-Lite spec: {exc}") from exc
     return spec

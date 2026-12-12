@@ -920,6 +920,17 @@ def test_view_node_projects_only_referenced_columns():
     ops.set_config("chart", {"spec": sel_spec})
     assert list(chart._object.pipeline.data.columns) == ["category", "amount", "extra"]
 
+    # An argmax aggregate reads the column it picks the row by.
+    argmax_spec = {
+        "mark": "bar",
+        "encoding": {
+            "x": {"field": "category", "type": "nominal"},
+            "y": {"field": "unused", "aggregate": {"argmax": "amount"}},
+        },
+    }
+    full = flowdash_nodes.fetch(chart.pipeline)
+    assert list(chart._view_rows(full, argmax_spec).columns) == ["category", "amount", "unused"]
+
     # Specs with transform or repeat keep every column so arbitrary datum expressions work.
     transform_spec = {
         **spec,
@@ -938,6 +949,5 @@ def test_view_node_projects_only_referenced_columns():
             },
         },
     }
-    full = flowdash_nodes.fetch(chart.pipeline)
     assert chart._view_rows(full, repeat_spec) is full
     ops.editor.dispose()

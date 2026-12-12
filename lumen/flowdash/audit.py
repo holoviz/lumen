@@ -37,12 +37,17 @@ def reads_from(query_source: Any, source: Any) -> None:
     _QUERY_SOURCES[query_source] = source
 
 
+def session_document() -> Any:
+    """The document of the session the code runs for, on a worker ``in_session`` binds too, else None."""
+    return _DOCUMENT.get() or pn.state.curdoc
+
+
 def in_session(work: Callable[..., Any]) -> Callable[..., Any]:
     """
     ``work`` run in the current session as far as ``record_query`` is
     concerned, for a worker thread, where Panel has no current document.
     """
-    doc = _DOCUMENT.get() or pn.state.curdoc
+    doc = session_document()
     if doc is None:
         return work
 

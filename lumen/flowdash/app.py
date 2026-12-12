@@ -623,10 +623,6 @@ def _lumen_session(
         if data:
             serve_data(pn.state.curdoc)
         app = factory(*args, **kwargs)
-        if app.agent_session is not None and app.agent_report_context is _report_context:
-            from ..agent.report import report_context
-
-            app.agent_report_context = report_context
         if default_title:
             _serve_titled(app, default_title)
         from .access import attach_access

@@ -979,16 +979,18 @@ def test_parameter_tiles_start_hidden_and_duplicates_warn(dashboard):
     assert result.warnings == ["More than one Lumen Parameter node sets 'n'; the one wired last wins."]
 
 
-def test_check_metric_probes_standard_grains_once(duck, executed):
+def test_check_metric_probes_every_grain_of_a_time_dimension_in_one_statement(duck, executed):
     from lumen.flowdash.metrics import check_metric
 
     capacity = metrics_for(duck)["capacity"]
+    times = [d for d in capacity.dimensions.values() if d.time]
     executed.clear()
     check_metric(capacity, duck)
     probes = [q for q in executed if q.endswith("LIMIT 0")]
-    trunc_probes = [q for q in probes if "DATE_TRUNC" in q]
-    assert len(trunc_probes) == 1
-    assert len(probes) == 2
+    assert len(probes) == 1 + len(times)
+    for d in times:
+        probe = next(q for q in probes if "DATE_TRUNC" in q)
+        assert all(f"DATE_TRUNC('{grain.upper()}'" in probe for grain in d.grains)
 
     bad = dataclasses.replace(
         capacity,

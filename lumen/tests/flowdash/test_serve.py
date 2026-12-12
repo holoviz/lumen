@@ -179,7 +179,8 @@ def test_agent_model_gives_get_report_lumens_context(csv):
 
     app = build_routes([str(csv)], db_path=csv.parent / "dash.db", agent_model="test")["/"]()
 
-    assert app.agent_report_context is report_context
+    ops = DashboardOps(app.editor)
+    assert app.agent_report_context(ops) == report_context(ops)
 
 
 def test_repeated_agent_model_flags_reach_the_app(csv):
@@ -286,7 +287,8 @@ def test_a_projects_configured_model_gives_get_report_lumens_context(csv, projec
 
     app = build_routes([str(csv)], db_path=csv.parent / "dash.db", project=project_models)["/"]()
 
-    assert app.agent_report_context is report_context
+    ops = DashboardOps(app.editor)
+    assert app.agent_report_context(ops) == report_context(ops)
 
 
 def test_a_model_offered_only_to_explore_is_left_out_of_the_assistant(csv, project_models):

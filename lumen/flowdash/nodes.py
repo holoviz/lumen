@@ -89,7 +89,9 @@ from .access import (
     authorized_metrics, authorized_tables, can_access_metric,
     can_access_source, can_access_table, restricted_tables, sql_access_denied,
 )
-from .audit import in_session, reads_from, record_query
+from .audit import (
+    in_session, reads_from, record_query, session_document,
+)
 from .chart_design import drawn as drawn_chart
 from .checks import (
     CheckDiagnostic, _engine_error, _read, _unverified, check_chart,
@@ -107,7 +109,7 @@ from .contracts import (
     VIEW_ID, SourceContract, spec_fields as contract_spec_fields,
 )
 from .data import sql_tables
-from .defaults import field_column, vega_lite_default
+from .defaults import vega_lite_default
 from .metrics import (
     METRICS_KEY, Metric, MetricError, MetricPreFilter, Query, aggregate,
     bind_sql, coerce_dimension_values, column_kind, default_limit,
@@ -173,15 +175,27 @@ _RESULTS: dict[tuple[int, str], Any] = {}
 # Rows fetched per pipeline, by the limit they were fetched under, so the nodes that
 # read one pipeline (a data node and a chart, say) run its query once.
 _FETCHED: weakref.WeakKeyDictionary[Pipeline, dict[float, Any]] = weakref.WeakKeyDictionary()
+# What a SQL or metric node's result source is made of, ``derive``'s arguments, by its
+# pipeline, and the source once it is first read.
+_RESULT_SOURCES: weakref.WeakKeyDictionary[Pipeline, list] = weakref.WeakKeyDictionary()
+# The column dimensions of a structured metric pipeline, by name: the column each one
+# is and its kind, so a global filter on one its result lacks filters the rows it aggregates.
+_METRIC_DIMENSIONS: weakref.WeakKeyDictionary[Pipeline, dict[str, tuple[str, str | None]]] = (
+    weakref.WeakKeyDictionary()
+)
+
+# Rows and filter options shared by the pipelines of one session that run the same SQL
+# on one source, e.g. sibling views under a global filter. They are held per session
+# document, so they go with the session and a new session queries afresh; outside a
+# session nothing is shared. Each source's entries reset when it reloads or its tables change.
 _COLUMN_VALUES_CACHE_SIZE = 128
 _FETCHED_SQL_CACHE_SIZE = 32
 _SOURCE_CACHE_LOCK = threading.Lock()
-_COLUMN_VALUES: weakref.WeakKeyDictionary[
-    Source, tuple[Any, Any, OrderedDict[tuple[str, str, int, bool], Any]]
-] = weakref.WeakKeyDictionary()
-_FETCHED_SQL: weakref.WeakKeyDictionary[
-    Source, tuple[Any, Any, OrderedDict[tuple[str, tuple[str, ...]], dict[int, Any]]]
-] = weakref.WeakKeyDictionary()
+_COLUMN_VALUES = "column_values"
+_FETCHED_SQL = "fetched_sql"
+_SESSION_CACHES: weakref.WeakKeyDictionary[Any, dict[str, weakref.WeakKeyDictionary]] = (
+    weakref.WeakKeyDictionary()
+)
 
 
 def _source_tokens(source: Source) -> tuple[Any, Any]:
@@ -195,11 +209,26 @@ def _source_tokens(source: Source) -> tuple[Any, Any]:
     return getattr(source, "_cache", None), tables_token
 
 
-def _source_cache(store: weakref.WeakKeyDictionary, source: Source) -> OrderedDict:
-    """Return the per-source cache in ``store``, resetting when the source reloads or redefines tables."""
+def _source_cache(kind: str, source: Any, create: bool = True) -> OrderedDict | None:
+    """
+    The current session's ``kind`` cache for ``source``, reset when the
+    source reloads or redefines its tables, or None outside a session.
+    Call it holding ``_SOURCE_CACHE_LOCK``.
+    """
+    doc = session_document()
+    if doc is None or not isinstance(source, Source):
+        return None
+    stores = _SESSION_CACHES.get(doc)
+    if stores is None:
+        if not create:
+            return None
+        stores = _SESSION_CACHES[doc] = {}
+    store = stores.setdefault(kind, weakref.WeakKeyDictionary())
     token, tables_token = _source_tokens(source)
     entry = store.get(source)
     if entry is None or entry[0] is not token or entry[1] != tables_token:
+        if not create:
+            return None
         cache: OrderedDict = OrderedDict()
         store[source] = (token, tables_token, cache)
         return cache
@@ -214,29 +243,22 @@ def _bounded_set(cache: OrderedDict, key: Any, value: Any, max_size: int) -> Non
 
 
 def _forget_source_caches(source: Any) -> None:
-    targets = [source]
+    """Drop every session's cached rows and filter options of ``source`` and the source it reads."""
+    targets = {id(source): source}
     try:
         root = root_of(source)
     except Exception:
         root = None
-    if root is not None and root is not source:
-        targets.append(root)
+    if root is not None:
+        targets[id(root)] = root
+    targets = {key: target for key, target in targets.items() if isinstance(target, Source)}
+    if not targets:
+        return
     with _SOURCE_CACHE_LOCK:
-        for target in targets:
-            if target is not None:
-                try:
-                    _COLUMN_VALUES.pop(target, None)
-                    _FETCHED_SQL.pop(target, None)
-                except TypeError:
-                    pass
-# What a SQL or metric node's result source is made of, ``derive``'s arguments, by its
-# pipeline, and the source once it is first read.
-_RESULT_SOURCES: weakref.WeakKeyDictionary[Pipeline, list] = weakref.WeakKeyDictionary()
-# The column dimensions of a structured metric pipeline, by name: the column each one
-# is and its kind, so a global filter on one its result lacks filters the rows it aggregates.
-_METRIC_DIMENSIONS: weakref.WeakKeyDictionary[Pipeline, dict[str, tuple[str, str | None]]] = (
-    weakref.WeakKeyDictionary()
-)
+        for stores in list(_SESSION_CACHES.values()):
+            for store in stores.values():
+                for target in targets.values():
+                    store.pop(target, None)
 
 
 # Marks a table that only keeps a name an earlier release gave a served file, so
@@ -857,15 +879,10 @@ def _forget_pipeline_sql(pipeline: Pipeline, limit: int = RESULT_LIMIT) -> None:
         preview_parts = _pipeline_sql_parts(pipeline, PREVIEW_ROWS)
         if preview_parts is not None and preview_parts[3] != keys[0]:
             keys.append(preview_parts[3])
-    source = pipeline.source
     with _SOURCE_CACHE_LOCK:
-        try:
-            entry = _FETCHED_SQL.get(source)
-            if entry is not None:
-                for key in keys:
-                    entry[2].pop(key, None)
-        except TypeError:
-            pass
+        cache = _source_cache(_FETCHED_SQL, pipeline.source, create=False)
+        for key in keys if cache is not None else ():
+            cache.pop(key, None)
 
 
 def fetch(pipeline: Pipeline, limit: int = RESULT_LIMIT, timeout: float = NODE_TIMEOUT) -> Any:
@@ -891,27 +908,27 @@ def fetch(pipeline: Pipeline, limit: int = RESULT_LIMIT, timeout: float = NODE_T
     parts = _pipeline_sql_parts(pipeline, limit)
     if parts is not None:
         sql, executed_sql, effective_limit, sql_key = parts
+        # A table the source defines by an expression, e.g. a file it reads, is named for itself.
+        tables = sql_tables(sql, source.dialect) or [pipeline.table]
         if (id(source), executed_sql) not in _RESULTS:
             with _SOURCE_CACHE_LOCK:
-                try:
-                    sql_cache = _source_cache(_FETCHED_SQL, source)
-                    bucket = sql_cache.get(sql_key)
-                    if bucket is not None:
-                        sql_cache.move_to_end(sql_key)
-                        for fetched_limit, cached in list(bucket.items()):
-                            if fetched_limit >= effective_limit:
-                                result = cached if len(cached) <= effective_limit else cached.head(effective_limit)
-                                fetched[limit] = result
-                                return result
-                except TypeError:
-                    pass
+                sql_cache = _source_cache(_FETCHED_SQL, source, create=False)
+                bucket = sql_cache.get(sql_key) if sql_cache is not None else None
+                if bucket is not None:
+                    sql_cache.move_to_end(sql_key)
+                    cached = next((rows for size, rows in bucket.items() if size >= effective_limit), None)
+            if bucket is not None and cached is not None:
+                # Rows shared with another pipeline are still a read of its tables.
+                record_query(source, tables=tables)
+                result = cached if len(cached) <= effective_limit else cached.head(effective_limit)
+                fetched[limit] = result
+                return result
         data = execute(source, executed_sql, timeout)
-        # A table the source defines by an expression, e.g. a file it reads, is named for itself.
-        record_query(source, tables=sql_tables(sql, source.dialect) or [pipeline.table])
+        record_query(source, tables=tables)
         data = _parse_temporal(pipeline, data if len(data) <= limit else data.head(limit))
         with _SOURCE_CACHE_LOCK:
-            try:
-                sql_cache = _source_cache(_FETCHED_SQL, source)
+            sql_cache = _source_cache(_FETCHED_SQL, source)
+            if sql_cache is not None:
                 bucket = sql_cache.get(sql_key)
                 if bucket is None:
                     bucket = {}
@@ -919,8 +936,6 @@ def fetch(pipeline: Pipeline, limit: int = RESULT_LIMIT, timeout: float = NODE_T
                 else:
                     sql_cache.move_to_end(sql_key)
                 bucket[effective_limit] = data
-            except TypeError:
-                pass
         fetched[limit] = data
         return data
     else:
@@ -1145,14 +1160,11 @@ def column_values(pipeline: Any, column: str, limit: int = FILTER_OPTIONS, span:
     cache_key = (sql, str(field), limit, span) if sql is not None else None
     if cache_key is not None:
         with _SOURCE_CACHE_LOCK:
-            try:
-                col_cache = _source_cache(_COLUMN_VALUES, source)
-                if cache_key in col_cache:
-                    col_cache.move_to_end(cache_key)
-                    cached = col_cache[cache_key]
-                    return list(cached) if isinstance(cached, list) else cached
-            except TypeError:
-                pass
+            col_cache = _source_cache(_COLUMN_VALUES, source, create=False)
+            if col_cache is not None and cache_key in col_cache:
+                col_cache.move_to_end(cache_key)
+                cached = col_cache[cache_key]
+                return list(cached) if isinstance(cached, list) else cached
     if sql is not None:
         dialect = source.dialect
         if span:
@@ -1181,12 +1193,10 @@ def column_values(pipeline: Any, column: str, limit: int = FILTER_OPTIONS, span:
             result = sorted(values, key=str)
     if cache_key is not None:
         with _SOURCE_CACHE_LOCK:
-            try:
-                col_cache = _source_cache(_COLUMN_VALUES, source)
+            col_cache = _source_cache(_COLUMN_VALUES, source)
+            if col_cache is not None:
                 stored = list(result) if isinstance(result, list) else result
                 _bounded_set(col_cache, cache_key, stored, _COLUMN_VALUES_CACHE_SIZE)
-            except TypeError:
-                pass
     return result
 
 
@@ -3176,38 +3186,25 @@ class LumenViewNode(GlobalFilterTarget, LumenNode):
         return self._preview(spec, data)
 
 
-def _view_spec_columns(spec: Any) -> set[str] | None:
+def _reads_any_column(spec: Any) -> bool:
     """
-    Columns read by a Vega-Lite ``spec``, or None when any column may be read
-    (e.g. specs with ``transform``, ``repeat``, data tooltips or datum expressions).
+    Whether a Vega-Lite ``spec`` may read columns it names nowhere under a
+    ``field``: through a ``transform``, a ``repeat``, a tooltip of the whole
+    row or a ``datum`` expression.
     """
-    needed: set[str] = set()
-
-    def walk(node: Any) -> bool:
-        if isinstance(node, dict):
-            if "transform" in node or "repeat" in node:
-                return False
-            tooltip = node.get("tooltip")
-            if isinstance(tooltip, dict) and tooltip.get("content") == "data":
-                return False
-            for key, val in node.items():
-                if key in ("test", "expr") and isinstance(val, str) and "datum" in val:
-                    return False
-                if key == "field" and isinstance(val, str):
-                    needed.add(field_column(val))
-                elif key == "fields" and isinstance(val, list):
-                    for item in val:
-                        if isinstance(item, str):
-                            needed.add(field_column(item))
-                elif not walk(val):
-                    return False
-        elif isinstance(node, list):
-            for item in node:
-                if not walk(item):
-                    return False
-        return True
-
-    return needed if walk(spec) else None
+    if isinstance(spec, dict):
+        if "transform" in spec or "repeat" in spec:
+            return True
+        tooltip = spec.get("tooltip")
+        if isinstance(tooltip, dict) and tooltip.get("content") == "data":
+            return True
+        return any(
+            (key in ("test", "expr") and isinstance(value, str) and "datum" in value) or _reads_any_column(value)
+            for key, value in spec.items()
+        )
+    if isinstance(spec, list):
+        return any(_reads_any_column(item) for item in spec)
+    return False
 
 
 @register_view(
@@ -3255,9 +3252,9 @@ class ViewNode(LumenViewNode):
     def _view_rows(self, rows: Any, spec: dict[str, Any]) -> Any:
         if not isinstance(rows, pd.DataFrame) or rows.empty:
             return rows
-        needed = _view_spec_columns(spec)
-        if not needed:
+        if _reads_any_column(spec):
             return rows
+        needed = self.spec_fields(spec)
         keep = [c for c in rows.columns if c in needed]
         if not keep or len(keep) == len(rows.columns):
             return rows

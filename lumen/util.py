@@ -42,6 +42,8 @@ REF_RE = re.compile(r'\$[a-zA-Z_]\w*')
 
 
 def __getattr__(name: str):
+    # Nothing in Lumen imports these from here any more; they stay importable for
+    # code outside it without importing HoloViews and hvPlot with this module.
     if name == 'Dimensioned':
         from holoviews.core.dimension import Dimensioned
         globals()['Dimensioned'] = Dimensioned

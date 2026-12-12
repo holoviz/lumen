@@ -7,6 +7,8 @@ import sqlglot
 
 pytest.importorskip("duckdb")
 
+from bokeh.document import Document
+from panel.io.state import set_curdoc
 from panel_flowdash import FlowDash
 from panel_flowdash.agent import DashboardOps
 from panel_flowdash.selection import Predicate
@@ -70,6 +72,14 @@ def sqlite_source(tmp_path):
     source = SQLAlchemySource(url=url)
     yield source
     source.close()
+
+
+@pytest.fixture
+def session():
+    """A session's document, current while the test runs."""
+    doc = Document()
+    with set_curdoc(doc):
+        yield doc
 
 
 def rows(frame):
@@ -188,7 +198,7 @@ class TestColumnValues:
             from panel_flowdash.global_filters import MAX_OPTIONS
             assert FILTER_OPTIONS == MAX_OPTIONS
 
-    def test_column_values_caches_per_source_and_forgets(self, duckdb_source, executed):
+    def test_column_values_are_shared_within_a_session_and_forgotten(self, duckdb_source, executed, session):
         from lumen.flowdash import forget
 
         p1 = globally_filtered(table_pipeline(duckdb_source, "sales"), {
@@ -224,7 +234,7 @@ class TestColumnValues:
         assert column_values(p2, "amount", span=True) == (5, 10)
         assert len([q for q in executed if "MIN(" in q]) == 2
 
-    def test_fetch_shares_sql_across_cloned_filtered_pipelines_and_forgets(self, duckdb_source, executed):
+    def test_fetch_shares_sql_across_cloned_filtered_pipelines_and_forgets(self, duckdb_source, executed, session):
         from lumen.flowdash import forget
 
         p1 = globally_filtered(table_pipeline(duckdb_source, "sales"), {
@@ -253,6 +263,34 @@ class TestColumnValues:
         df3 = fetch(p3)
         assert df3 is not df1
         assert len([q for q in executed if "FROM" in q and "LIMIT 0" not in q]) == 2
+
+    def test_a_new_session_reads_rows_and_options_afresh(self, executed):
+        source = DuckDBSource(
+            uri=":memory:", initializers=["CREATE TABLE sales AS SELECT 'A' AS category, 10 AS amount"],
+            tables=["sales"],
+        )
+        with set_curdoc(Document()):
+            assert len(fetch(table_pipeline(source, "sales"))) == 1
+            assert column_values(table_pipeline(source, "sales"), "category") == ["A"]
+        source._connection.execute("INSERT INTO sales VALUES ('B', 20)")
+        with set_curdoc(Document()):
+            assert len(fetch(table_pipeline(source, "sales"))) == 2
+            assert column_values(table_pipeline(source, "sales"), "category") == ["A", "B"]
+
+    def test_outside_a_session_pipelines_share_no_rows(self, duckdb_source, executed):
+        fetch(table_pipeline(duckdb_source, "sales"))
+        fetch(table_pipeline(duckdb_source, "sales"))
+        assert len([q for q in executed if q.endswith("LIMIT 100000")]) == 2
+
+    def test_every_fetch_is_audited_even_when_rows_are_shared(self, duckdb_source, executed, session, monkeypatch):
+        from lumen.flowdash import nodes
+
+        reads = []
+        monkeypatch.setattr(nodes, "record_query", lambda source, **kwargs: reads.append(kwargs["tables"]))
+        fetch(table_pipeline(duckdb_source, "sales"))
+        fetch(table_pipeline(duckdb_source, "sales"))
+        assert len([q for q in executed if q.endswith("LIMIT 100000")]) == 1
+        assert reads == [["sales"], ["sales"]]
 
 
 def dashboard(source):
