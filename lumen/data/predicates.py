@@ -1,33 +1,17 @@
 """Typed ``sqlglot`` AST predicates for dialect-aware SQL filtering.
 
-Replaces untyped ``{column: value}`` string formatting with an immutable
-discriminated union of typed predicates (:class:`Eq`, :class:`In`,
-:class:`Between`, :class:`Compare`, :class:`IsNull`, :class:`Contains`,
-:class:`And`, :class:`Or`, :class:`Not`) that compile directly to ``sqlglot``
-AST expressions.
-
-Key guarantees:
-- **Dialect-aware literals**: numeric values stay numeric, booleans respect
-  dialects without ``TRUE``/``FALSE`` literals (SQL Server, Oracle), and
-  ``Contains`` escapes ``LIKE`` wildcards (using ``INSTR`` on SQLite for
-  case-sensitive substring matching).
-- **SQLite TEXT date and midnight safety**: date bounds represent whole days
-  as half-open intervals (``>= 'YYYY-MM-DD' AND < 'next_day'``), handling
-  ``datetime.date.max`` without overflow. Naive midnight ``datetime`` bounds
-  use the bare date on ``>=``/``<`` and ``00:00:00`` on ``<=``/``>``, while
-  equality and ``IN`` match both spellings so bare-date TEXT rows and typed
-  ``DATE``/``TIMESTAMP`` columns agree.
-- **Pre-aggregation push-down**: grouping columns and range predicates on
-  grain-truncated time dimensions (``DATE_TRUNC``, SQLite ``DATE(...)`` and
-  ``STRFTIME(...)``) can be pushed into ``WHERE`` below ``GROUP BY``.
+Predicates (:class:`Eq`, :class:`In`, :class:`Between`, :class:`Compare`,
+:class:`IsNull`, :class:`Contains`, :class:`And`, :class:`Or`, :class:`Not`)
+are coerced against the column's catalog type and compiled to ``sqlglot``
+expressions for the source's dialect. On SQLite TEXT date columns a bare date
+bound covers the whole day as a half-open interval, and a naive midnight
+datetime matches both the bare date and the ``00:00:00`` spelling.
 """
 
 from __future__ import annotations
 
 import datetime as dt
 import decimal
-import hashlib
-import json
 import math
 import re
 
@@ -38,6 +22,8 @@ from typing import TYPE_CHECKING, Any, Literal
 import sqlglot
 
 from sqlglot import exp
+
+from ..transforms.sql import NO_BOOLEAN_LITERALS
 
 if TYPE_CHECKING:
     from panel_flowdash.queryable import Predicate as FlowDashPredicate
@@ -57,8 +43,6 @@ ColumnType = Literal[
 CompareOp = Literal["=", "!=", "<", "<=", ">", ">="]
 RangeClosed = Literal["both", "left", "right", "neither"]
 
-#: Dialects without ``TRUE``/``FALSE`` boolean literals in WHERE comparisons.
-NO_BOOLEAN_LITERALS = frozenset({"mssql", "tsql", "oracle"})
 
 _DIALECT_ALIASES: dict[str, str] = {
     "postgresql": "postgres",
@@ -82,6 +66,9 @@ _COMPARE_OP_ALIASES: dict[str, CompareOp] = {
     "ge": ">=",
 }
 
+# sqlglot 28 renamed the WITH arg of a query from "with" to "with_".
+WITH_KEY = "with_" if "with_" in exp.Select.arg_types else "with"
+
 _VALID_CLOSED = frozenset({"both", "left", "right", "neither"})
 _ISO_DATE_ONLY_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 _ISO_TEXT_DATE_RE = re.compile(
@@ -99,9 +86,6 @@ class PredicateError(ValueError):
     """Raised when a predicate cannot be coerced or applied to a column."""
 
 
-# ---------------------------------------------------------------------------
-# Scalar & dialect helpers
-# ---------------------------------------------------------------------------
 
 
 def normalize_dialect(dialect: str | None) -> str | None:
@@ -264,9 +248,6 @@ def normalize_column_type(spec: Any, *, dialect: str | None = None) -> ColumnTyp
     return None
 
 
-# ---------------------------------------------------------------------------
-# Typed predicate structs (discriminated union)
-# ---------------------------------------------------------------------------
 
 
 @dataclass(frozen=True)
@@ -444,9 +425,6 @@ class Not:
 SQLPredicate = Eq | In | Between | Compare | IsNull | Contains | And | Or | Not
 
 
-# ---------------------------------------------------------------------------
-# Value coercion against column types
-# ---------------------------------------------------------------------------
 
 
 def _coerce_number(value: Any) -> int | float | None:
@@ -648,9 +626,6 @@ def coerce_predicate(
     raise PredicateError(f"Unsupported predicate type {type(predicate).__name__}.")
 
 
-# ---------------------------------------------------------------------------
-# Conversions from FlowDash Predicate and legacy Lumen conditions
-# ---------------------------------------------------------------------------
 
 
 def from_flowdash_predicate(
@@ -774,9 +749,6 @@ def from_lumen_condition(
     raise PredicateError(f"Unsupported condition {value!r} on column {column!r}.")
 
 
-# ---------------------------------------------------------------------------
-# Compilation to sqlglot AST
-# ---------------------------------------------------------------------------
 
 
 def _always_false() -> exp.Expression:
@@ -1208,9 +1180,6 @@ def predicate_to_sql(
     return expr.sql(dialect=norm_dialect)
 
 
-# ---------------------------------------------------------------------------
-# Pre-aggregation & grain-truncation push-down on SQL ASTs
-# ---------------------------------------------------------------------------
 
 
 def _unwrap_cast_column(node: exp.Expression | None) -> exp.Column | None:
@@ -1268,14 +1237,6 @@ def _has_top_level_node(select_ast: exp.Select, node_types: tuple[type[exp.Expre
     return False
 
 
-def _is_range_predicate(pred: SQLPredicate) -> bool:
-    if isinstance(pred, Between):
-        return True
-    if isinstance(pred, Compare) and pred.op in ("<", "<=", ">", ">="):
-        return True
-    return False
-
-
 def _matches_group_expr(
     group_exprs: Sequence[exp.Expression],
     proj_index: int,
@@ -1297,7 +1258,7 @@ def _matches_group_expr(
 
 def analyze_select_pushdown(
     select_ast: exp.Expression,
-) -> tuple[bool, bool, bool, dict[str, exp.Column], dict[str, exp.Column], set[str]]:
+) -> tuple[bool, bool, bool, dict[str, exp.Column], dict[str, exp.Expression], set[str]]:
     """Inspect a parsed SQL statement for safe pre-aggregation predicate push-down.
 
     Returns ``(can_push, has_agg, has_star, plain_columns, truncated_columns, output_names)``:
@@ -1305,8 +1266,10 @@ def analyze_select_pushdown(
     - ``has_agg``: whether ``select_ast`` contains a ``GROUP BY`` or aggregate function.
     - ``has_star``: whether ``select_ast`` projects ``*``.
     - ``plain_columns``: output alias -> underlying ``exp.Column`` safe to push into ``WHERE``.
-    - ``truncated_columns``: output alias -> underlying raw time ``exp.Column`` for
-      grain-truncated time dimensions (safe for range predicates before ``GROUP BY``).
+    - ``truncated_columns``: output alias -> the grain truncation expression of a
+      time dimension (e.g. ``DATE_TRUNC('week', col)``), which predicates on the
+      bucket filter in ``WHERE`` before ``GROUP BY`` with the same result as
+      filtering the buckets afterwards.
     - ``output_names``: set of explicit output column names (empty if only ``SELECT *``).
     """
     if not isinstance(select_ast, exp.Select):
@@ -1323,7 +1286,7 @@ def analyze_select_pushdown(
     has_agg = bool(group_exprs) or _has_top_level_node(select_ast, (exp.AggFunc,))
 
     plain: dict[str, exp.Column] = {}
-    truncated: dict[str, exp.Column] = {}
+    truncated: dict[str, exp.Expression] = {}
     outputs: set[str] = set()
     has_star = False
 
@@ -1340,9 +1303,9 @@ def analyze_select_pushdown(
         if isinstance(unaliased, exp.Column):
             if not has_agg or _matches_group_expr(group_exprs, idx, alias, unaliased):
                 plain[alias] = unaliased
-        elif (raw_col := extract_truncated_column(unaliased)) is not None:
+        elif extract_truncated_column(unaliased) is not None:
             if not has_agg or _matches_group_expr(group_exprs, idx, alias, unaliased):
-                truncated[alias] = raw_col
+                truncated[alias] = unaliased
 
     if has_blockers:
         return False, has_agg, has_star, {}, {}, outputs
@@ -1368,7 +1331,7 @@ def wrap_query_as_subquery(
             None,
         )
     inner = ast.copy()
-    with_clause = inner.args.pop("with_", None) if isinstance(inner, exp.Select) else None
+    with_clause = inner.args.pop(WITH_KEY, None) if isinstance(inner, exp.Select) else None
     safe_alias = alias
     if with_clause is not None:
         cte_names = {cte.alias_or_name.lower() for cte in with_clause.expressions}
@@ -1384,7 +1347,6 @@ def push_predicates_into_sql(
     dialect: str | None = None,
     column_types: Mapping[str, ColumnType] | None = None,
     pre_aggregation_columns: Mapping[str, str | exp.Expression] | None = None,
-    push_grain_ranges: bool = True,
 ) -> tuple[str, list[tuple[SQLPredicate, str]]]:
     """Apply typed *predicates* to *sql*, pushing valid predicates below ``GROUP BY``.
 
@@ -1422,9 +1384,9 @@ def push_predicates_into_sql(
                     pre_exprs.append(expr)
                 continue
 
-            # 2. Grain-truncated time dimension: push range predicates below GROUP BY (T522);
-            #    keep point/set bucket picks on the aggregated output.
-            if can_push and push_grain_ranges and col_name in trunc_cols and _is_range_predicate(pred):
+            # 2. Grain-truncated time dimension: filter on the truncation expression
+            #    below GROUP BY, so every op selects whole buckets.
+            if can_push and col_name in trunc_cols:
                 expr = compile_predicate(
                     pred,
                     dialect=norm_dialect,
@@ -1493,97 +1455,14 @@ def push_predicates_into_sql(
         subquery, with_clause = wrap_query_as_subquery(result_ast, "_lumen_filtered")
         outer = exp.select("*").from_(subquery)
         if with_clause is not None:
-            outer.set("with_", with_clause)
+            outer.set(WITH_KEY, with_clause)
         outer = outer.where(exp.and_(*post_exprs) if len(post_exprs) > 1 else post_exprs[0])
         result_ast = outer
 
     return result_ast.sql(dialect=norm_dialect), unapplied
 
 
-def apply_predicates_to_sql(
-    sql: str,
-    predicates: Sequence[SQLPredicate],
-    *,
-    dialect: str | None = None,
-    column_types: Mapping[str, ColumnType] | None = None,
-    pre_aggregation_columns: Mapping[str, str | exp.Expression] | None = None,
-    push_grain_ranges: bool = True,
-) -> str:
-    """Compile and apply *predicates* to *sql*, returning the updated SQL string."""
-    new_sql, _ = push_predicates_into_sql(
-        sql,
-        predicates,
-        dialect=dialect,
-        column_types=column_types,
-        pre_aggregation_columns=pre_aggregation_columns,
-        push_grain_ranges=push_grain_ranges,
-    )
-    return new_sql
-
-
-# ---------------------------------------------------------------------------
-# Deterministic predicate hashing (for query deduplication)
-# ---------------------------------------------------------------------------
-
-
-def _canonical_value(value: Any) -> Any:
-    value = unwrap_scalar(value)
-    if value is None or isinstance(value, (bool, int, float, str)):
-        return [type(value).__name__, value]
-    if isinstance(value, dt.datetime):
-        return ["datetime", value.isoformat()]
-    if isinstance(value, dt.date):
-        return ["date", value.isoformat()]
-    return [type(value).__name__, repr(value)]
-
-
-def _canonical_predicate(pred: SQLPredicate) -> Any:
-    if isinstance(pred, Eq):
-        return ["eq", pred.column, _canonical_value(pred.value), pred.column_type, pred.nearest]
-    if isinstance(pred, In):
-        return [
-            "not_in" if pred.negated else "in",
-            pred.column,
-            [_canonical_value(v) for v in pred.values],
-            pred.column_type,
-            pred.nearest,
-        ]
-    if isinstance(pred, Between):
-        return [
-            "between",
-            pred.column,
-            _canonical_value(pred.start),
-            _canonical_value(pred.end),
-            pred.closed,
-            pred.column_type,
-        ]
-    if isinstance(pred, Compare):
-        return ["compare", pred.column, pred.op, _canonical_value(pred.value), pred.column_type]
-    if isinstance(pred, IsNull):
-        return ["is_not_null" if pred.negated else "is_null", pred.column]
-    if isinstance(pred, Contains):
-        return ["contains", pred.column, pred.value, pred.case_sensitive]
-    if isinstance(pred, And):
-        return ["and", [_canonical_predicate(p) for p in pred.predicates]]
-    if isinstance(pred, Or):
-        return ["or", [_canonical_predicate(p) for p in pred.predicates]]
-    if isinstance(pred, Not):
-        return ["not", _canonical_predicate(pred.predicate)]
-    raise TypeError(f"Unsupported predicate type {type(pred).__name__}.")
-
-
-def predicate_hash(predicates: Sequence[SQLPredicate]) -> str:
-    """Return a deterministic SHA-256 hex digest for *predicates*."""
-    payload = json.dumps(
-        [_canonical_predicate(p) for p in predicates],
-        separators=(",", ":"),
-        sort_keys=False,
-    )
-    return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
-
-
 __all__ = [
-    "NO_BOOLEAN_LITERALS",
     "And",
     "Between",
     "ColumnType",
@@ -1599,7 +1478,6 @@ __all__ = [
     "RangeClosed",
     "SQLPredicate",
     "analyze_select_pushdown",
-    "apply_predicates_to_sql",
     "coerce_predicate",
     "compile_predicate",
     "compile_predicates",
@@ -1608,7 +1486,6 @@ __all__ = [
     "from_lumen_condition",
     "normalize_column_type",
     "normalize_dialect",
-    "predicate_hash",
     "predicate_to_sql",
     "push_predicates_into_sql",
     "unwrap_scalar",

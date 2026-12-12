@@ -18,16 +18,16 @@ from panel_flowdash.queryable import Predicate
 
 from lumen.data.predicates import (
     And, Between, Compare, Contains, Eq, In, IsNull, Not, Or, PredicateError,
-    apply_predicates_to_sql, coerce_predicate, compile_predicate,
-    extract_truncated_column, from_flowdash_predicate, from_lumen_condition,
-    normalize_column_type, predicate_hash, predicate_to_sql,
-    push_predicates_into_sql,
+    coerce_predicate, compile_predicate, extract_truncated_column,
+    from_flowdash_predicate, from_lumen_condition, normalize_column_type,
+    predicate_to_sql, push_predicates_into_sql,
 )
 from lumen.transforms.base import Range
 
-# ---------------------------------------------------------------------------
-# Struct validation & basic compilation
-# ---------------------------------------------------------------------------
+
+def apply_predicates_to_sql(sql, predicates, **kwargs):
+    return push_predicates_into_sql(sql, predicates, **kwargs)[0]
+
 
 
 class TestPredicateStructsAndDialects:
@@ -162,20 +162,8 @@ class TestPredicateStructsAndDialects:
             Compare("ts", ">=", dt.datetime(2025, 1, 2, 0, 0), column_type="timestamp"), dialect="bigquery"
         ) == "`ts` >= CAST('2025-01-02 00:00:00' AS DATETIME)"
 
-    def test_predicate_hash_is_deterministic_and_sensitive(self):
-        p1 = [Eq("a", 1), Between("b", dt.date(2025, 1, 1), dt.date(2025, 1, 3))]
-        p2 = [Eq("a", 1), Between("b", dt.date(2025, 1, 1), dt.date(2025, 1, 3))]
-        p3 = [Eq("a", 1), Between("b", dt.date(2025, 1, 1), dt.date(2025, 1, 4))]
-        assert predicate_hash(p1) == predicate_hash(p2)
-        assert predicate_hash(p1) != predicate_hash(p3)
-        # int 1 vs bool True vs str "1" must not collide
-        assert predicate_hash([Eq("a", 1)]) != predicate_hash([Eq("a", True)])
-        assert predicate_hash([Eq("a", 1)]) != predicate_hash([Eq("a", "1")])
 
 
-# ---------------------------------------------------------------------------
-# SQLite TEXT dates, whole-day date bounds (#2553) and midnight bounds (#2560)
-# ---------------------------------------------------------------------------
 
 
 DATE_ROWS = [
@@ -326,9 +314,6 @@ class TestTemporalBoundsAcrossDialects:
             assert _run_temporal(backend, pred) == expected
 
 
-# ---------------------------------------------------------------------------
-# Pre-aggregation & grain-truncated time dimension push-down (T522 / #2552)
-# ---------------------------------------------------------------------------
 
 
 class TestPreAggregationAndGrainPushdown:
@@ -379,57 +364,49 @@ class TestPreAggregationAndGrainPushdown:
         assert "(WITH " not in rewritten.upper()
         assert '"total_mw" > 100' in rewritten
 
-    def test_weekly_grain_range_pushes_below_group_by_in_duckdb_and_sqlite(self):
-        # T522 / #2552: 2025-01-01 is a Wednesday; its week starts on Monday 2024-12-30.
-        # Filtering the weekly series over its full data range (2025-01-01 .. 2025-01-15)
-        # must keep the first week (by filtering raw `online_date` before GROUP BY).
+    def test_weekly_bucket_predicates_filter_whole_buckets_below_group_by(self):
+        # 2025-01-01 is a Wednesday, so its week starts on Monday 2024-12-30 and
+        # the buckets are 2024-12-30 (10 + 20), 2025-01-06 (30) and 2025-01-13 (40).
         rows = [
             ("2025-01-01", 10.0),
             ("2025-01-03", 20.0),
             ("2025-01-08", 30.0),
             ("2025-01-15", 40.0),
         ]
-        full_range = Between("online", dt.date(2025, 1, 1), dt.date(2025, 1, 15))
+        cases = [
+            (Between("online", dt.date(2024, 12, 30), dt.date(2025, 1, 13)), 100.0),
+            (Between("online", dt.date(2024, 12, 30), dt.date(2024, 12, 30)), 30.0),
+            (Eq("online", dt.date(2024, 12, 30)), 30.0),
+            # Bounds inside a bucket keep only the buckets that start within them
+            (Between("online", dt.date(2025, 1, 2), dt.date(2025, 1, 10)), 30.0),
+            (Compare("online", ">=", dt.date(2025, 1, 6)), 70.0),
+        ]
 
-        # SQLite (TEXT dates + DATE(..., 'weekday 0', '-6 days') Monday week start)
+        def check(sql, dialect, execute):
+            for pred, expected in cases:
+                pushed, unapplied = push_predicates_into_sql(sql, [pred], dialect=dialect)
+                assert unapplied == []
+                assert "_lumen_filtered" not in pushed
+                assert pushed.upper().index("WHERE") < pushed.upper().index("GROUP BY")
+                assert execute(pushed) == expected, f"{dialect} {pred}: {pushed}"
+
         scon = sqlite3.connect(":memory:")
         scon.execute("CREATE TABLE t (online_date TEXT, mw REAL)")
         scon.executemany("INSERT INTO t VALUES (?, ?)", rows)
-        sqlite_sql = "SELECT DATE(online_date, 'weekday 0', '-6 days') AS online, SUM(mw) AS total FROM t GROUP BY 1"
-        pushed_sqlite, unapplied_s = push_predicates_into_sql(sqlite_sql, [full_range], dialect="sqlite")
-        assert unapplied_s == []
-        assert "online_date" in pushed_sqlite.split("GROUP BY")[0]
-        total_s = sum(r[1] for r in scon.execute(pushed_sqlite).fetchall())
-        assert total_s == 100.0
+        check(
+            "SELECT DATE(online_date, 'weekday 0', '-6 days') AS online, SUM(mw) AS total FROM t GROUP BY 1",
+            "sqlite", lambda q: sum(r[1] for r in scon.execute(q).fetchall()),
+        )
 
         if duckdb is None:
             return
-
-        # DuckDB
         dcon = duckdb.connect(":memory:")
         dcon.execute("CREATE TABLE t (online_date DATE, mw DOUBLE)")
         dcon.executemany("INSERT INTO t VALUES (?, ?)", rows)
-        duck_sql = "SELECT DATE_TRUNC('week', online_date) AS online, SUM(mw) AS total FROM t GROUP BY 1"
-        pushed_duck, unapplied = push_predicates_into_sql(duck_sql, [full_range], dialect="duckdb")
-        assert unapplied == []
-        assert "online_date" in pushed_duck.split("GROUP BY")[0]
-        assert dcon.execute(pushed_duck).df()["total"].sum() == 100.0
-
-        # Mid-range filter keeps only in-range rows of a partial week (2025-01-03 only, not 2025-01-01)
-        mid_range = Between("online", dt.date(2025, 1, 2), dt.date(2025, 1, 10))
-        pushed_mid, _ = push_predicates_into_sql(duck_sql, [mid_range], dialect="duckdb")
-        assert dcon.execute(pushed_mid).df()["total"].sum() == 50.0
-
-        # Point bucket selection stays post-aggregation and selects the whole bucket
-        bucket_eq = Eq("online", dt.datetime(2024, 12, 30, 0, 0))
-        pushed_eq, _ = push_predicates_into_sql(duck_sql, [bucket_eq], dialect="duckdb")
-        assert "_lumen_filtered" in pushed_eq
-        assert dcon.execute(pushed_eq).df()["total"].sum() == 30.0
-
-
-# ---------------------------------------------------------------------------
-# Conversions from FlowDash Predicate and legacy Lumen conditions
-# ---------------------------------------------------------------------------
+        check(
+            "SELECT DATE_TRUNC('week', online_date) AS online, SUM(mw) AS total FROM t GROUP BY 1",
+            "duckdb", lambda q: dcon.execute(q).df()["total"].sum(),
+        )
 
 
 class TestConversionsAndCoercion:

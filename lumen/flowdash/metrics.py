@@ -936,6 +936,10 @@ class MetricPreFilter(SQLPreFilter):
 
     transform_type: ClassVar[str] = "sql_metric_prefilter"
 
+    @property
+    def prefilter_tables(self) -> dict[str, list[str]]:
+        return self.tables
+
     @staticmethod
     def top_level_tables(parsed: exp.Expression) -> list[exp.Table]:
         """The tables in the FROM and JOINs of the SELECTs whose rows are the result, see ``outermost_selects``."""

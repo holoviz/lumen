@@ -11,8 +11,8 @@ import pandas as pd
 import pytest
 
 from panel_flowdash import (
-    ColumnMeta, Predicate, Queryable, Selection, UnappliedFilter, as_queryable,
-    columns_of, is_queryable,
+    ColumnMeta, Predicate, Queryable, Selection, as_queryable, columns_of,
+    is_queryable,
 )
 from panel_flowdash.global_filters import (
     column_options, column_span, filter_frame_checked,
@@ -23,9 +23,9 @@ from panel_flowdash.queryable import (
 )
 
 from lumen.data.predicates import (
-    And, Between, Compare, Contains, Eq, In, IsNull, Not, Or,
+    And, Compare, Contains, Eq, In, Not, Or,
 )
-from lumen.pipeline import Pipeline, clear_query_cache
+from lumen.pipeline import Pipeline
 from lumen.sources.base import InMemorySource
 from lumen.transforms.sql import MetricAggregate, SQLGroupBy, SQLLimit
 
@@ -130,9 +130,6 @@ def backend_pipeline(request, tmp_path):
     return request.param, _make_pandas_pipeline()
 
 
-# ---------------------------------------------------------------------------
-# Protocol conformance across DuckDB, SQLite, and pandas
-# ---------------------------------------------------------------------------
 
 
 class TestPipelineQueryableConformance:
@@ -275,9 +272,6 @@ class TestPipelineQueryableConformance:
         assert any("gridded" in u.reason for u in unapplied if u.column == "year")
 
 
-# ---------------------------------------------------------------------------
-# SQLite TEXT dates & midnight bounds end-to-end on Pipeline
-# ---------------------------------------------------------------------------
 
 
 class TestSQLiteTextDatesOnPipeline:
@@ -326,9 +320,6 @@ class TestSQLiteTextDatesOnPipeline:
         assert sorted(p_le.to_frame()["id"].to_list()) == [1, 2, 3]
 
 
-# ---------------------------------------------------------------------------
-# Push-down below GROUP BY, MetricAggregate, and time-grain truncation
-# ---------------------------------------------------------------------------
 
 
 class TestAggregationAndMetricPushdown:
@@ -370,21 +361,30 @@ class TestAggregationAndMetricPushdown:
         assert sql_tx.upper().index("WHERE") < sql_tx.upper().index("GROUP BY")
         assert p_tx.to_frame()["total_mw"].sum() == 30.0
 
-        # 2. Full-span round trip on truncated time dimension must NOT drop the last bucket (2025-01-15)
+        # 2. The span of a truncated time dimension is the span of its buckets,
+        #    and a range over it keeps every bucket
         span = p.column_span("online")
-        assert span == (dt.datetime(2025, 1, 1), dt.datetime(2025, 1, 15))
+        assert span == (dt.datetime(2024, 12, 30), dt.datetime(2025, 1, 13))
+        assert span == (p.distinct_values("online")[0], p.distinct_values("online")[-1])
         p_span, unapplied = p.apply_filters([Predicate("online", "range", span)])
         assert unapplied == []
         assert p_span.to_frame()["total_mw"].sum() == 100.0
-        # Filtered span also respects pre-aggregation predicates
-        assert p_tx.column_span("online") == (dt.datetime(2025, 1, 1), dt.datetime(2025, 1, 3))
+        assert p_tx.column_span("online") == (dt.datetime(2024, 12, 30), dt.datetime(2024, 12, 30))
 
-        # 3. Mid-range filter keeps only in-range rows of the partial first week
+        # 3. Predicates on a bucket filter below GROUP BY on the truncation
+        #    expression, so a one-bucket range and eq keep the same whole bucket
+        first = dt.datetime(2024, 12, 30)
+        for pred in (Predicate("online", "eq", first), Predicate("online", "range", (first, first))):
+            p_week, unapplied = p.apply_filters([pred])
+            assert unapplied == []
+            sql = p_week.compiled_sql().upper()
+            assert sql.index("WHERE") < sql.index("GROUP BY")
+            assert p_week.to_frame()["total_mw"].to_list() == [30.0]
         p_mid, unapplied = p.apply_filters(
             [Predicate("online", "range", (dt.date(2025, 1, 2), dt.date(2025, 1, 10)))]
         )
         assert unapplied == []
-        assert p_mid.to_frame()["total_mw"].sum() == 50.0
+        assert p_mid.to_frame()["total_mw"].to_list() == [30.0]
 
         # 4. Aggregate measure filters post-aggregation
         p_big, unapplied = p.apply_filters([Predicate("total_mw", "ge", 35.0)])
@@ -409,7 +409,7 @@ class TestAggregationAndMetricPushdown:
 
         p = Pipeline(source=src, table="weekly")
         span = p.column_span("online")
-        assert span == (dt.datetime(2025, 1, 1), dt.datetime(2025, 1, 15))
+        assert span == (dt.datetime(2024, 12, 30), dt.datetime(2025, 1, 13))
         p_full, unapplied = p.apply_filters([Predicate("online", "range", span)])
         assert unapplied == []
         assert p_full.to_frame()["total_mw"].sum() == 100.0
@@ -475,15 +475,12 @@ class TestAggregationAndMetricPushdown:
         assert "aggregation" in unapplied[0].reason
 
 
-# ---------------------------------------------------------------------------
-# Query-hash caching & deduplication
-# ---------------------------------------------------------------------------
 
 
 class TestQueryHashCaching:
     def test_shared_upstream_and_identical_filters_execute_sql_once(self, monkeypatch):
         p = _make_duckdb_pipeline()
-        clear_query_cache(p.source)
+        p.source.clear_cache()
 
         calls: list[str] = []
         orig_fetch = p.source.fetch
@@ -497,8 +494,7 @@ class TestQueryHashCaching:
         # Two independent branches with identical filter share one cache entry
         v1, _ = p.apply_filters([Predicate("state", "eq", "TX")])
         v2, _ = p.apply_filters([Predicate("state", "eq", "TX")])
-        assert v1.query_key() == v2.query_key()
-        assert v1.query_key()[0] == id(p.source)
+        assert v1.compiled_sql() == v2.compiled_sql()
 
         f1 = v1.to_frame()
         f2 = v2.to_frame()
@@ -512,7 +508,7 @@ class TestQueryHashCaching:
 
         # Different filter runs SQL again
         v3, _ = p.apply_filters([Predicate("state", "eq", "CA")])
-        assert v3.query_key() != v1.query_key()
+        assert v3.compiled_sql() != v1.compiled_sql()
         v3.to_frame()
         assert len(calls) == 2
 
@@ -529,9 +525,6 @@ class TestQueryHashCaching:
         assert len(calls) == 2
 
 
-# ---------------------------------------------------------------------------
-# XArraySQLSource: to_dataset(), coordinate pruning, and nearest=True
-# ---------------------------------------------------------------------------
 
 
 class TestXArrayPipelineQueryable:
@@ -585,9 +578,6 @@ class TestXArrayPipelineQueryable:
         assert queryable_dataset(pruned) is not None
 
 
-# ---------------------------------------------------------------------------
-# FlowDash Queryable integration helpers
-# ---------------------------------------------------------------------------
 
 
 class TestFlowDashIntegration:
@@ -634,3 +624,99 @@ class TestFlowDashIntegration:
         one_src = p.source.create_sql_expr_source({"total": "SELECT SUM(mw) AS total FROM fleet"})
         one_p = Pipeline(source=one_src, table="total")
         assert single_number(one_p) == 16.0
+
+
+class TestFiltersAreNeverDropped:
+    def test_mid_chain_limit_applies_in_place(self):
+        p_raw = _make_duckdb_pipeline()
+        p = Pipeline(
+            source=p_raw.source,
+            table="fleet",
+            sql_transforms=[
+                SQLLimit(limit=2, write="duckdb"),
+                SQLGroupBy(by=["state"], aggregates={"SUM": "mw"}, read="duckdb", write="duckdb"),
+            ],
+        )
+        expected = p.data.sort_values("state").to_dict("list")
+        assert p.to_frame().to_pandas().sort_values("state").to_dict("list") == expected
+        assert p.distinct_values("state") == sorted(expected["state"])
+
+    def test_trailing_limit_applies_after_predicates(self):
+        p_raw = _make_duckdb_pipeline()
+        p = Pipeline(source=p_raw.source, table="fleet", sql_transforms=[SQLLimit(limit=1, write="duckdb")])
+        p_ca, _ = p.apply_filters([Predicate("state", "eq", "CA")])
+        assert p_ca.to_frame()["state"].to_list() == ["CA"]
+        assert p.distinct_values("state") == ["CA", "OK", "TX"]
+
+    def test_pipeline_filters_apply_when_source_filters_outside_sql(self, tmp_path):
+        from lumen.filters.base import ConstantFilter
+
+        p_sql = _make_sqlite_pipeline(tmp_path)
+        p_sql.source.filter_in_sql = False
+        p = Pipeline(
+            source=p_sql.source, table="fleet",
+            filters=[ConstantFilter(field="state", value="TX")],
+        )
+        assert p.to_frame()["year"].to_list() == [2001, 2010]
+        assert p.distinct_values("state") == ["TX"]
+        assert p.column_span("year") == (2001, 2010)
+        p_new, unapplied = p.apply_filters([Predicate("year", "ge", 2005)])
+        assert unapplied == []
+        assert p_new.to_frame()["year"].to_list() == [2010]
+
+    def test_select_from_in_chain_is_not_treated_as_prefilter(self):
+        from lumen.transforms.sql import SQLSelectFrom
+
+        p_raw = _make_duckdb_pipeline()
+        p = Pipeline(
+            source=p_raw.source, table="fleet",
+            sql_transforms=[SQLSelectFrom(tables={"fleet": "fleet"}, write="duckdb")],
+        )
+        p_tx, unapplied = p.apply_filters([Predicate("state", "eq", "TX")])
+        assert unapplied == []
+        assert p_tx.to_frame()["year"].to_list() == [2001, 2010]
+        # SQLSelectFrom.tables maps names to SQL, not to columns
+        p_same, unapplied = p.apply_filters([Predicate("f", "eq", "x")])
+        assert p_same is p
+        assert [(u.column, u.reason) for u in unapplied] == [("f", "no column 'f'")]
+
+    def test_prefilter_on_table_the_query_does_not_read_is_unapplied(self):
+        from lumen.flowdash.metrics import MetricPreFilter
+
+        p_raw = _make_duckdb_pipeline()
+        src = p_raw.source.create_sql_expr_source(
+            {"by_state": "SELECT state, SUM(mw) AS total_mw FROM fleet GROUP BY state"}
+        )
+        prefilter = MetricPreFilter(tables={"other": ["year"]}, write="duckdb")
+        p = Pipeline(source=src, table="by_state", sql_transforms=[prefilter])
+        p_new, unapplied = p.apply_filters([Predicate("year", "ge", 2010)])
+        assert p_new is p
+        assert [u.column for u in unapplied] == ["year"]
+        assert "tables the query reads" in unapplied[0].reason
+
+    def test_compound_predicates_coerce_each_leaf(self):
+        p = _make_duckdb_pipeline()
+        p_new, unapplied = p.apply_filters([And((Eq("state", "TX"), Compare("year", ">=", "2005")))])
+        assert unapplied == []
+        assert p_new.to_frame()["year"].to_list() == [2010]
+        p_bad, unapplied = p.apply_filters([And((Eq("state", "TX"), Eq("year", "abc")))])
+        assert p_bad is p
+        assert [u.column for u in unapplied] == ["state"]
+
+    def test_cached_frames_are_copies(self):
+        p = _make_duckdb_pipeline()
+        p_tx, _ = p.apply_filters([Predicate("state", "eq", "TX")])
+        native = p_tx.to_frame().to_native()
+        native.loc[:, "mw"] = -1.0
+        again, _ = p.apply_filters([Predicate("state", "eq", "TX")])
+        assert again.to_frame()["mw"].to_list() == [1.0, 3.0]
+        data = again.data
+        data.loc[:, "mw"] = -1.0
+        assert again.to_frame()["mw"].to_list() == [1.0, 3.0]
+
+    def test_sqlite_text_date_distinct_values_are_dates(self, tmp_path):
+        p = _make_sqlite_pipeline(tmp_path)
+        kind = p.schema()["day"].kind
+        values = p.distinct_values("day")
+        assert all(isinstance(v, dt.date) for v in values)
+        assert values[0] == (dt.date(2025, 1, 1) if kind == "date" else dt.datetime(2025, 1, 1))

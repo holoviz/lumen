@@ -11,10 +11,8 @@ from .contracts import (
 )
 from .predicates import (
     And, Between, ColumnType, Compare, Contains, Eq, In, IsNull, Not, Or,
-    PredicateError, SQLPredicate, apply_predicates_to_sql, coerce_predicate,
-    compile_predicate, compile_predicates, from_flowdash_predicate,
-    from_lumen_condition, predicate_hash, predicate_to_sql,
-    push_predicates_into_sql,
+    PredicateError, SQLPredicate, compile_predicate, compile_predicates,
+    from_flowdash_predicate, from_lumen_condition,
 )
 from .quality import lint_data
 from .sql import (
@@ -43,10 +41,8 @@ __all__ = [
     "QueryColumns",
     "SQLPredicate",
     "TableCatalogEntry",
-    "apply_predicates_to_sql",
     "build_distinct_values_sql",
     "clean_sql",
-    "coerce_predicate",
     "compile_predicate",
     "compile_predicates",
     "execute_distinct_values",
@@ -59,9 +55,6 @@ __all__ = [
     "get_stats_store",
     "inline_tables",
     "lint_data",
-    "predicate_hash",
-    "predicate_to_sql",
-    "push_predicates_into_sql",
     "query_columns",
     "schema_problems",
     "source_schema",
