@@ -139,18 +139,18 @@ def test_an_answer_says_what_it_did_and_notices_data_outside_the_chat(
     composer.fill(QUESTIONS["capacity"])
     composer.press("Enter")
 
-    summary = page.locator(".fd-what-i-did-summary button").first
+    summary = page.locator(".pa-step-list-summary button").first
     expect(summary).to_contain_text("Looked at the tables", timeout=30000)
     expect(summary).to_contain_text("ran 1 query")
     summary.click()
-    steps = page.get_by_role("list", name="What I did").first
+    steps = page.locator(".pa-step-list [role='list']").first
     for text in ("Looked at the tables", "Read 2 columns of turbines", "Ran a query", "Drew a bar chart"):
         expect(steps.get_by_text(text, exact=True)).to_be_visible()
     expect(steps.get_by_text("capacity_by_state: 2 rows × 2 columns")).to_be_visible()
     expect(page.get_by_role("button", name="SQL on the card").first).to_be_visible()
 
-    card = page.locator(".answer-card").first
-    expect(card.locator(".answer-card-tabs").get_by_role("button", name="SQL")).to_be_visible()
+    card = page.locator(".pa-answer-card").first
+    expect(card.locator(".pa-answer-card-tabs").get_by_role("button", name="SQL")).to_be_visible()
     # A card shows a Lumen SQL node's data, and so its labels, in a Data tab from panel-flowdash
     # 0.1.0rc21 (panel-flowdash#384); until then the labels are checked on the session's feed.
     (app,) = apps
@@ -160,7 +160,7 @@ def test_an_answer_says_what_it_did_and_notices_data_outside_the_chat(
     follow_up = page.locator(".flowdash-explore textarea").first
     follow_up.fill(QUESTIONS["readings"])
     follow_up.press("Enter")
-    notice = page.locator(".fd-chat-notice.info")
+    notice = page.locator(".pa-notice.info")
     expect(notice.get_by_text("Needs local › readings, outside this chat")).to_be_visible(timeout=30000)
     expect(notice.get_by_role("button", name="Add readings to this chat")).to_be_visible()
     expect(notice.get_by_role("button", name="Ask in a new chat")).to_be_visible()
@@ -170,4 +170,4 @@ def test_an_answer_says_what_it_did_and_notices_data_outside_the_chat(
     follow_up.fill(QUESTIONS["readings"])
     follow_up.press("Enter")
     expect(page.get_by_text("The readings are outside this chat's data.")).to_have_count(2, timeout=30000)
-    expect(page.locator(".fd-chat-notice")).to_have_count(1)
+    expect(page.locator(".pa-notice")).to_have_count(1)
