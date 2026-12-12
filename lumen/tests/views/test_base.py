@@ -1161,3 +1161,51 @@ def test_hvplot_view_without_geoviews_draws_plain_axes(monkeypatch, caplog):
     plot = view.get_plot(view.get_data())
     assert type(plot).__name__ == "Points"
     assert "needs geoviews" in caplog.text
+
+
+def test_hvplot_view_widget_type_and_location_panel():
+    from lumen.sources.base import InMemorySource
+    from lumen.views.base import hvPlotView
+
+    df = pd.DataFrame({"x": [1, 2, 1, 2], "y": [3, 4, 5, 6], "g": ["a", "a", "b", "b"]})
+    pipeline = Pipeline(source=InMemorySource(tables={"t": df}), table="t")
+    view = hvPlotView(
+        pipeline=pipeline,
+        kind="scatter",
+        x="x",
+        y="y",
+        groupby="g",
+        widget_type="scrubber",
+        widget_location="bottom",
+    )
+    pane = view.get_panel()
+    assert pane.widget_type == "scrubber"
+    assert pane.widget_location == "bottom"
+
+
+def test_hvplot_view_widget_params_spec_roundtrip(set_root):
+    set_root(str(Path(__file__).parent.parent))
+    source = FileSource(tables={"test": "sources/test.csv"})
+    spec = {
+        "type": "hvplot",
+        "table": "test",
+        "x": "A",
+        "y": "B",
+        "groupby": ["C"],
+        "widget_type": "scrubber",
+        "widget_location": "bottom",
+    }
+    view = View.from_spec(spec, source, [])
+    dumped = view.to_spec()
+    assert dumped["widget_type"] == "scrubber"
+    assert dumped["widget_location"] == "bottom"
+    reloaded = View.from_spec(dumped, source, [])
+    assert reloaded.widget_type == "scrubber"
+    assert reloaded.widget_location == "bottom"
+
+
+def test_hvplot_view_rejects_invalid_widget_params():
+    with pytest.raises(ValueError):
+        _points_view(widget_type="invalid_widget")
+    with pytest.raises(ValueError):
+        _points_view(widget_location="invalid_location")
