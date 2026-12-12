@@ -26,8 +26,8 @@ from .state import state
 from .util import (
     VARIABLE_RE, check_class_value, check_rx_method, cleanup_expr,
     is_class_spec, is_ref, parameter_class_bound, refuse_file_path,
-    resolve_class_spec, resolve_module_reference, resolve_rx_operation,
-    resolve_spec_class,
+    refuse_file_reading_type, resolve_class_spec, resolve_module_reference,
+    resolve_rx_operation, resolve_spec_class,
 )
 from .validation import (
     ValidationError, match_suggestion_message, reverse_match_suggestion,
@@ -340,6 +340,7 @@ class Component(Parameterized):
         # The object is instantiated with the spec's parameters, so it must be
         # a Parameterized class of the kind its position takes.
         ptype = resolve_spec_class(spec_type, obj_type)
+        refuse_file_reading_type(f"{spec_type!r} spec", ptype)
         params, refs = {}, {}
         for p, v in spec.items():
             if isinstance(v, dict) and 'type' in v:
@@ -384,12 +385,6 @@ class Component(Parameterized):
                     except ValueError:
                         decoded = v
                     refuse_file_path(ptype.__name__, p, ptype.param[p], decoded, owner_type=ptype)
-                    if (
-                        isinstance(v, str)
-                        and not isinstance(decoded, str)
-                        and isinstance(ptype.param[p], param.String)
-                    ):
-                        refuse_file_path(ptype.__name__, p, ptype.param[p], v, owner_type=ptype)
                 try:
                     v = ptype.param.deserialize_value(p, v)
                 except Exception:

@@ -260,7 +260,7 @@ class View(MultiTypeComponent, Viewer):
             if self.loading_indicator:
                 pipeline._update_widget.param.watch(self._update_loading, 'loading')
         super().__init__(pipeline=pipeline, refs=refs, **params)
-        if 'kwargs' not in self.param or (extra_kwargs and 'kwargs' not in params):
+        if 'kwargs' not in self.param:
             self.kwargs = extra_kwargs
         self.param.watch(self.update, [p for p in self.param if p not in ('rerender', 'selection_expr', 'name')])
         self.download.view = self

@@ -13,7 +13,8 @@ from panel.widgets.base import WidgetBase
 from ..base import MultiTypeComponent
 from ..state import state
 from ..util import (
-    disallow_refs, is_ref, refuse_file_path, resolve_module_reference,
+    disallow_refs, is_ref, refuse_file_path, refuse_file_reading_type,
+    resolve_module_reference,
 )
 
 if TYPE_CHECKING:
@@ -319,6 +320,8 @@ class Widget(Variable):
             widget_type = resolve_module_reference(self.kind, WidgetBase)
         else:
             widget_type = getattr(pn.widgets, self.kind)
+        if widget is None:
+            refuse_file_reading_type(f"Widget variable {self.name!r}", widget_type)
         if 'value' not in params and default is not None:
             params['value'] = default
 

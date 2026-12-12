@@ -30,17 +30,22 @@ from hvplot.utilities import hvplot_extension  # type: ignore
 from jinja2 import DebugUndefined, Environment, Undefined
 from packaging.version import Version
 from pandas.core.dtypes.dtypes import CategoricalDtype
-from panel.chat.feed import ChatFeed
-from panel.chat.message import ChatMessage
 from panel.io.state import state
-from panel.pane.base import ReplacementPane
-from panel.pane.image import FileBase
-from panel.pane.media import _MediaBase
-from panel.param import ReactiveExpr
 from panel.viewable import (
     Child, ChildDict, Children, Viewable,
 )
-from param.parameterized import transform_reference
+
+# Panel and Param internals used by the spec file-path checks (as of Panel
+# 1.11). They are imported here so that a rename fails at import time instead
+# of silently disabling a check.
+from panel.chat.feed import ChatFeed  # isort: skip
+from panel.chat.message import ChatMessage  # isort: skip
+from panel.pane.base import ReplacementPane  # isort: skip
+from panel.pane.image import FileBase  # isort: skip
+from panel.pane.media import _MediaBase  # isort: skip
+from panel.param import ReactiveExpr  # isort: skip
+from panel.widgets.file_selector import BaseFileSelector  # isort: skip
+from param.parameterized import transform_reference  # isort: skip
 
 log = getLogger(__name__)
 
@@ -814,6 +819,49 @@ def _refuse_avatar_file_path(value, msg: str) -> None:
         raise ValueError(msg)
 
 
+def _pmui_page_type() -> type | None:
+    # Looked up rather than imported so Lumen does not import
+    # panel_material_ui eagerly; a spec naming a Page has imported it.
+    pmui = sys.modules.get('panel_material_ui')
+    page = getattr(pmui, 'Page', None)
+    return page if isinstance(page, type) else None
+
+
+def _refuse_page_file_path(pname: str, value, msg: str) -> None:
+    if pname == 'template':
+        # A string is either a file path or a Jinja template compiled with an
+        # unsandboxed environment, so neither may come from a spec.
+        if value is not None:
+            raise ValueError(msg)
+    elif pname == 'logo':
+        if _is_reactive_ref(value, include_widgets=True):
+            raise ValueError(msg)
+        for icon in (value.values() if isinstance(value, dict) else [value]):
+            _refuse_avatar_file_path(icon, msg)
+    elif pname in ('favicon', 'apple_touch_icon'):
+        _refuse_avatar_file_path(value, msg)
+    elif pname == 'meta':
+        if _is_reactive_ref(value, include_widgets=True):
+            raise ValueError(msg)
+        if isinstance(value, param.Parameterized):
+            for key in ('icon', 'apple_touch_icon'):
+                _refuse_avatar_file_path(getattr(value, key, None), msg)
+
+
+def refuse_file_reading_type(owner: str, cls: type) -> None:
+    """
+    Raise if ``cls`` exposes the server's filesystem whatever its parameters.
+
+    A FileSelector lists the server's working directory by default, so no
+    check on its parameters can make it safe to build from a spec.
+    """
+    if isinstance(cls, type) and issubclass(cls, BaseFileSelector):
+        raise ValueError(
+            f"{owner} cannot use {cls.__name__}; spec components may not "
+            "browse files on the server."
+        )
+
+
 def refuse_file_path(
     owner: str,
     pname: str,
@@ -836,8 +884,11 @@ def refuse_file_path(
         raise ValueError(msg)
 
     cls = owner_type if owner_type is not None else getattr(parameter, 'owner', None)
+    page_type = _pmui_page_type()
     if isinstance(cls, type):
-        if pname == 'file' and issubclass(cls, pn.widgets.FileDownload):
+        if page_type is not None and issubclass(cls, page_type):
+            _refuse_page_file_path(pname, value, msg)
+        elif pname == 'file' and issubclass(cls, pn.widgets.FileDownload):
             if isinstance(value, (str, os.PathLike)) or _is_reactive_ref(value, include_widgets=True):
                 raise ValueError(msg)
         elif pname == 'object' and issubclass(cls, _file_reading_panes()):
