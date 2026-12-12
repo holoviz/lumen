@@ -30,13 +30,14 @@ from lumen.flowdash.transforms import (
 from lumen.pipeline import Pipeline
 from lumen.sources.base import InMemorySource
 from lumen.sources.duckdb import DuckDBSource
+from lumen.tests.flowdash.util import read_output
 from lumen.tests.threads import collect
 
 SPEC = {"mark": "bar", "encoding": {"x": {"field": "category", "type": "nominal"}, "y": {"field": "amount", "type": "quantitative"}}}
 
 
 def output(ops, name, port):
-    return getattr(ops.editor.graph.get_state(ops.instance_id(name)), port)
+    return read_output(ops, name, port)
 
 
 def failure(ops, name, port):

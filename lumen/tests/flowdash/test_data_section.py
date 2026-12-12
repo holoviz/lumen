@@ -132,7 +132,7 @@ def test_the_data_section_takes_the_catalog_and_metrics_out_of_the_admin_view(tm
     with set_curdoc(Document()):
         app = routes["/"]()
         # Lumen opens on Ask, which lists chats beside the dashboards and reports.
-        assert [s.id for s in app.sections] == ["chats", "dashboards", "reports", SECTION_ID]
+        assert [s.id for s in app.sections] == ["dashboards", "chats", "reports", SECTION_ID]
         names = _admin_names()
         assert "catalog" not in names and "metrics" not in names
         assert "uploads" in names

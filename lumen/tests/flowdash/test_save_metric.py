@@ -23,6 +23,7 @@ from lumen.flowdash.save_metric import (
     save_metric, scrub, structured_form,
 )
 from lumen.sources.duckdb import DuckDBSource
+from lumen.tests.flowdash.util import read_output
 
 # Each turbine row repeats its project's capacity, so summing p_cap over the rows counts a project once per turbine.
 TURBINES = [
@@ -83,7 +84,7 @@ def ctx_of(ops, name=None):
 
 
 def output(ops, name, port):
-    return getattr(ops.editor.graph.get_state(ops.instance_id(name)), port)
+    return read_output(ops, name, port)
 
 
 def ad_hoc_kpi(ops):
@@ -457,7 +458,8 @@ def test_rows_a_query_only_picks_are_not_labelled(ops):
     assert ops.editor.node_provenance(ops.instance_id("story"))[0].label == "Ad hoc"
 
 
-@pytest.mark.parametrize("port", ["value", "data"])
+# A query of strings has no number to give, so its former `value` is not wired here.
+@pytest.mark.parametrize("port", ["data"])
 def test_a_query_controlling_a_filter_does_not_label_what_it_passes_on(ops, port):
     ops.add_node("Lumen/source", {"ref": ops.ref}, name="src")
     ops.add_node(SQL_ID, {"sql": "SELECT DISTINCT t_state FROM turbines WHERE t_state = 'CA'"}, name="states")

@@ -170,7 +170,7 @@ async def test_check_data_lints_result(ctx):
 async def test_add_chart_places_view(ctx, session):
     await add_sql(ctx, "data", "paid_by_region", BY_REGION)
     assert add_chart(ctx, "paid_by_region", "paid_chart", BAR) == "Placed chart 'paid_chart' (bar) of 'paid_by_region'."
-    assert "from: paid_by_region.pipeline\n    to: paid_chart.pipeline" in session.graph()
+    assert "from: paid_by_region.result\n    to: paid_chart.pipeline" in session.graph()
 
 
 def test_check_chart():
@@ -1248,7 +1248,7 @@ async def test_a_placeholder_is_allowed_once_the_value_input_is_connected(ctx, s
     text = {"text": "Totals: {{ value }}"}
     with pytest.raises(ModelRetry, match="nothing is connected"):
         check_text(session.ops, "Text/Markdown", text, "intro")
-    session.ops.connect("paid_by_region.data", "intro.value")
+    session.ops.connect("paid_by_region.result", "intro.value")
     check_text(session.ops, "Text/Markdown", text, "intro")
     session.ops.set_config("intro", text)
     assert _graph.config_of(session.ops, "intro")["text"] == "Totals: {{ value }}"
@@ -1269,7 +1269,7 @@ async def test_add_table_shows_a_nodes_rows_and_checks_its_spec(ctx, session):
     await add_sql(ctx, "data", "paid_by_region", BY_REGION)
 
     assert add_table(ctx, "paid_by_region", "paid_rows") == "Placed table 'paid_rows' of 'paid_by_region' (default options)."
-    assert "from: paid_by_region.pipeline\n    to: paid_rows.pipeline" in session.graph()
+    assert "from: paid_by_region.result\n    to: paid_rows.pipeline" in session.graph()
     spec = {"sorters": [{"field": "total", "dir": "desc"}], "formatters": {"total": "money"}}
     placed = add_table(ctx, "paid_by_region", "sorted_rows", spec)
     assert placed == "Placed table 'sorted_rows' of 'paid_by_region' (formatters, sorters)."
@@ -1355,7 +1355,7 @@ async def test_add_map_places_a_checked_map_and_previews_it(turbines):
     assert add_map(ctx, "all_turbines", "pixel_map", pixels).endswith("zoom 4.1.")
     assert _graph.component_of(turbines.ops, "turbine_map") == DECKGL_ID
     assert _graph.config_of(turbines.ops, "turbine_map")["spec"] == POINTS
-    assert "from: all_turbines.pipeline\n    to: turbine_map.pipeline" in turbines.graph()
+    assert "from: all_turbines.result\n    to: turbine_map.pipeline" in turbines.graph()
     hexagons = {"layers": [{"@@type": "HexagonLayer", "getPosition": "@@=[xlong, ylat]", "radius": 20000, "extruded": True}],
                 "initialViewState": {"longitude": -100, "latitude": 38, "zoom": 3}}
     assert add_map(ctx, "all_turbines", "hexagons", hexagons) == (

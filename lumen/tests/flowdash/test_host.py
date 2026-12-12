@@ -27,13 +27,14 @@ from lumen.flowdash.app import build_routes
 from lumen.pipeline import Pipeline
 from lumen.sources.base import QueryTimeoutError
 from lumen.sources.duckdb import DuckDBSource
+from lumen.tests.flowdash.util import read_output
 
 QUERY = "SELECT category, SUM(amount) AS total FROM sales GROUP BY category"
 BROKEN = "SELECT category, SUM(price) AS total FROM sales GROUP BY category"
 
 
 def output(ops, name, port):
-    return getattr(ops.editor.graph.get_state(ops.instance_id(name)), port)
+    return read_output(ops, name, port)
 
 
 def failure(ops, name, port):
@@ -102,7 +103,7 @@ def test_preview_scratch_editor_resolves_the_hosts_sources(source):
     preview = ops.preview(changed)
 
     assert preview["status"] == "ok", preview
-    assert preview["nodes"]["by_category"]["outputs"]["data"]["type"] != "failure"
+    assert preview["nodes"]["by_category"]["outputs"]["result"]["type"] != "failure"
     assert "MAX" not in ops.tile_item(ops.instance_id("by_category"))["config"]["sql"]
 
 

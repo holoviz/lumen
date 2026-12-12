@@ -152,6 +152,12 @@ def turn_state(session: Any, result: Any, before: str) -> TurnState:
         except Exception:
             return None
 
+    def edge_input(edge: dict[str, Any]) -> Any:
+        (source, source_port), (target, target_port) = (end.rsplit(".", 1) for end in (edge["from"], edge["to"]))
+        ops = session.ops
+        return ops.editor.graph.edge_input(
+            ops.instance_id(source), source_port, ops.instance_id(target), target_port, edge.get("transform"))
+
     def reference(sql: str):
         return session.source.execute(sql)
 
@@ -169,7 +175,7 @@ def turn_state(session: Any, result: Any, before: str) -> TurnState:
         calls=tool_calls(result.messages, result.tool_results), errors=len(set(result.tool_errors)),
         requests=len(result.responses), input_tokens=sum(u.input_tokens for u in usage),
         output_tokens=sum(u.output_tokens for u in usage), cached_tokens=sum(u.cache_read_tokens for u in usage),
-        output=result.output, error=result.error, model=next((r.model_name for r in result.responses), None), tiles=tiles, grid=grid, top=top, port=port, reference=reference,
+        output=result.output, error=result.error, model=next((r.model_name for r in result.responses), None), tiles=tiles, grid=grid, top=top, port=port, edge_input=edge_input, reference=reference,
         provenance=provenance,
     )
 

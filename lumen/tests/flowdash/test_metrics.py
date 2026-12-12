@@ -33,6 +33,7 @@ from lumen.flowdash.project import (
 )
 from lumen.sources.duckdb import DuckDBSource
 from lumen.sources.sqlalchemy import SQLAlchemySource
+from lumen.tests.flowdash.util import read_output
 
 ROWS = [
     ("Alta", "CA", 1999, "1999-02-01", 3000),
@@ -484,7 +485,7 @@ def test_query_fields_are_checked(duck):
 # The node in a dashboard
 
 def output(ops, name, port):
-    return getattr(ops.editor.graph.get_state(ops.instance_id(name)), port)
+    return read_output(ops, name, port)
 
 
 def instance(ops, name):
@@ -689,6 +690,13 @@ def test_a_metric_result_reads_every_row_its_limit_asks_for_over_the_row_ceiling
 
 
 KPI_SPEC = {"mark": "text", "encoding": {"text": {"field": "capacity_mw", "type": "quantitative"}}}
+STATE_SPEC = {
+    "mark": "bar",
+    "encoding": {
+        "x": {"field": "state", "type": "nominal"},
+        "y": {"field": "capacity_mw", "type": "quantitative"},
+    },
+}
 
 
 def test_a_global_filter_on_a_dimension_reaches_a_view_of_an_aggregated_metric(dashboard, executed):
@@ -723,7 +731,7 @@ def test_a_global_filter_on_a_dimension_the_metric_groups_by_filters_before_it_a
     ops = dashboard
     ops.add_node(METRIC_ID, {"metric": "capacity", "measures": ["capacity_mw"], "dimensions": ["state"],
                              "order_by": ["state"]}, name="by_state")
-    ops.add_node(VIEW_ID, {"spec": KPI_SPEC}, name="chart")
+    ops.add_node(VIEW_ID, {"spec": STATE_SPEC}, name="chart")
     ops.connect("by_state.pipeline", "chart.pipeline")
     chart = instance(ops, "chart")
     assert chart.__flowdash_columns__() == ["state", "capacity_mw", "year", "online"]
@@ -754,7 +762,7 @@ def test_a_global_filter_on_a_dimension_filters_its_own_column_though_another_di
     try:
         ops.add_node(METRIC_ID, {"metric": "capacity", "measures": ["capacity_mw"], "dimensions": ["state"],
                                  "order_by": ["state"]}, name="by_state")
-        ops.add_node(VIEW_ID, {"spec": KPI_SPEC}, name="chart")
+        ops.add_node(VIEW_ID, {"spec": STATE_SPEC}, name="chart")
         ops.connect("by_state.pipeline", "chart.pipeline")
         chart = instance(ops, "chart")
         assert chart.__flowdash_column_values__("region") == ["north", "south"]
@@ -1096,3 +1104,27 @@ def test_parameter_tiles_start_hidden_and_duplicates_warn(dashboard):
 
     result = check_node_sync(ops.editor, ops.instance_id("top"))
     assert result.warnings == ["More than one Lumen Parameter node sets 'n'; the one wired last wins."]
+
+
+def test_check_metric_probes_every_grain_of_a_time_dimension_in_one_statement(duck, executed):
+    from lumen.flowdash.metrics import check_metric
+
+    capacity = metrics_for(duck)["capacity"]
+    times = [d for d in capacity.dimensions.values() if d.time]
+    executed.clear()
+    check_metric(capacity, duck)
+    probes = [q for q in executed if q.endswith("LIMIT 0")]
+    assert len(probes) == 1 + len(times)
+    for d in times:
+        probe = next(q for q in probes if "DATE_TRUNC" in q)
+        assert all(f"DATE_TRUNC('{grain.upper()}'" in probe for grain in d.grains)
+
+    bad = dataclasses.replace(
+        capacity,
+        dimensions={
+            **capacity.dimensions,
+            "online": dataclasses.replace(capacity.dimensions["online"], expr="CAST(online AS VARCHAR)"),
+        },
+    )
+    with pytest.raises(ValueError, match="refused its query"):
+        check_metric(bad, duck)

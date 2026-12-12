@@ -9,8 +9,6 @@ import param
 
 from pydantic import BaseModel, Field, TypeAdapter
 
-from .services import PROVIDER_ENV_VARS
-
 
 class Noul(BaseModel):
     type: Literal["noul"] = "noul"
@@ -163,9 +161,9 @@ class OpenRouterDecisionModel(DecisionModel):
     model_kwargs = param.Dict(default={"default": {"model": "~typesafe/jev-latest"}})
 
     def _create_base_client(self) -> httpx.AsyncClient:
-        api_key = self.api_key or os.environ.get(PROVIDER_ENV_VARS["openrouter"])
+        api_key = self.api_key or os.environ.get("OPENROUTER_API_KEY")
         if not api_key:
-            raise ValueError(f"Set {PROVIDER_ENV_VARS['openrouter']} or pass api_key to use OpenRouterDecisionModel.")
+            raise ValueError("Set OPENROUTER_API_KEY or pass api_key to use OpenRouterDecisionModel.")
         return httpx.AsyncClient(
             base_url=self.base_url, headers={"Authorization": f"Bearer {api_key}"}, timeout=self.timeout
         )

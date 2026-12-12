@@ -11,7 +11,7 @@ from panel_flowdash.agent import (
     DashboardOps, OperationError, dashboard_from_yaml, dashboard_to_yaml,
 )
 
-from lumen.ai.analysis import Analysis
+from lumen.analysis import Analysis
 from lumen.flowdash import (
     AGGREGATE_ID, ANALYSES_KEY, ANALYSIS_ID, COMPONENTS, TABLE_ID, VIEW_ID,
     AnalysisNode, bind_analysis, bind_source, bound_analyses,
@@ -25,6 +25,7 @@ from lumen.flowdash.nodes import set_row_ceiling
 from lumen.pipeline import Pipeline
 from lumen.sources.base import InMemorySource
 from lumen.sources.duckdb import DuckDBSource
+from lumen.tests.flowdash.util import read_output
 from lumen.transforms.base import Filter as FilterTransform
 from lumen.views import Panel as LumenPanelView
 
@@ -95,7 +96,7 @@ class AsyncAnalysis(Analysis):
 
 
 def _output(ops, name, port):
-    return getattr(ops.editor.graph.get_state(ops.instance_id(name)), port)
+    return read_output(ops, name, port)
 
 
 def _component(ops, name):

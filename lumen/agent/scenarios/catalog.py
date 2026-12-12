@@ -115,7 +115,7 @@ def dashboard(queries: dict[str, str], views: dict[str, tuple[str, str, dict]],
     for name, (component, upstream, config) in views.items():
         nodes[name] = {"component": component, "config": config}
         port = "value" if component == KPI_ID else "pipeline"
-        edges.append({"from": f"{upstream}.{port}", "to": f"{name}.{port}"})
+        edges.append({"from": f"{upstream}.result", "to": f"{name}.{port}"})
     layout = [{"node": tile[0], "width": tile[1], **(tile[2] if len(tile) > 2 else {})} for tile in tiles]
     layout += [{"node": name, "visible": False} for name in ["data", *queries]]
     doc = {"flowdash": 1, "title": title or "Untitled", "nodes": nodes, "edges": edges, "layout": {"tiles": layout}}
@@ -375,19 +375,9 @@ SCENARIOS: list[Scenario] = [
 # the workstream of the improvement plan expected to fix it. Replaying the cassettes reports them as
 # xfail, and as XPASS once a change makes them pass.
 EXPECTED_FAILURES: dict[str, dict[str, str]] = {
-    # The model placed one call per request and used up the 12-request budget before every chart was
-    # placed; penguin_batch and summer_dashboard ran out of requests the same way.
-    "wind_build": {"1/chart_visible": "W6"},
-    "penguin_batch": {"1/chart_visible": "W6", "1/table_visible": "W6"},
-    "summer_dashboard": {"1/numbers": "W6"},
-    # Turn 1 placed the three KPIs as one row of a SQL node; asked for units, the model called add_kpi
-    # again instead of set_config on the cards, so the new cards sit beside the old ones.
-    "kpi_penguin_units": {"2/in_place": "W2"},
-    # A Lumen table view has no title option, so the model finds no way to rename the table.
-    "rename_table": {"1/node_title": "W1"},
-    # The model's filter matched places ending in "California" and kept it after the filter note
-    # pointed out the places ending in ", CA".
-    "california_quakes": {"1/value": "W4"},
+    # A Lumen table view has no title option, so the model finds no way to rename the table and
+    # places a new table under the asked-for name instead.
+    "rename_table": {"1/node_title": "W1", "1/in_place": "W2"},
     # The model answers the why question by placing a corrected query rather than in its reply.
     "why_question": {"1/no_new_nodes": "W6"},
     # The demo Y lapses the guard does not yet catch: a mean of the airports' means, a top airline

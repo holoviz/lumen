@@ -480,3 +480,28 @@ def test_the_data_nav_stays_mounted_while_moving_between_its_pages(page, tmp_pat
     page.wait_for_timeout(1200)
     assert page.evaluate("window.navLostFrames") == 0
     assert nav.evaluate("el => el === window.dataNav")
+
+
+def test_the_data_nav_keeps_its_height_and_place_while_the_tables_scroll(page, tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    names = [f"t{i:02}.csv" for i in range(20)]
+    for name in names:
+        (tmp_path / name).write_text("a,b\n1,2\n")
+    (tmp_path / PROJECT_FILE).write_text(f"general:\n  admins: [{getpass.getuser()}]\n")
+    routes = build_routes(names, db_path=tmp_path / "dash.db", project=tmp_path / PROJECT_FILE)
+    page.set_viewport_size({"width": 1440, "height": 600})
+    serve_component(page, routes, suffix="/data")
+
+    last = page.locator("[class*='flowdash-admin-row-'][class*='t19']")
+    expect(last).to_be_attached(timeout=20000)
+    footer = page.locator(".lumen-data-footer")
+    expect(footer).to_be_visible()
+    before = footer.bounding_box()
+    assert before["y"] + before["height"] == pytest.approx(600, abs=1)
+
+    page.mouse.move(900, 400)
+    for _ in range(10):
+        page.mouse.wheel(0, 400)
+    expect(last).to_be_in_viewport()
+    after = footer.bounding_box()
+    assert after["y"] == pytest.approx(before["y"], abs=1)

@@ -13,6 +13,7 @@ from lumen.flowdash import (
     COMPONENTS, DATA_ID, FILTER_ID, SOURCE_ID, TABLE_ID, VIEW_ID, bind_source,
     check_view_config, pipeline_sql, selection_conditions, selection_warnings,
 )
+from lumen.tests.flowdash.util import read_output
 from lumen.transforms.base import Range
 
 BRUSH = {
@@ -26,7 +27,7 @@ BRUSH = {
 
 
 def output(ops, name, port):
-    return getattr(ops.editor.graph.get_state(ops.instance_id(name)), port)
+    return read_output(ops, name, port)
 
 
 def instance(ops, name):

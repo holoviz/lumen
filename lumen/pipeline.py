@@ -15,7 +15,6 @@ import panel as pn
 import param  # type: ignore
 import tqdm  # type: ignore
 
-from holoviews import Dataset  # type: ignore
 from panel.io.document import unlocked
 from panel.io.state import state as pn_state
 from panel.layout import Column, Row
@@ -459,6 +458,8 @@ class Pipeline(Viewer, Component):
             if not isinstance(filt, ParamFilter):
                 continue
             if filt.value is not None:
+                from holoviews import Dataset  # type: ignore
+
                 # HoloViews only learned to read narwhals frames in 1.22 and the
                 # floor is lower than that, so hand it pandas.
                 ds = Dataset(as_pandas(data))

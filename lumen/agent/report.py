@@ -31,8 +31,8 @@ _ENTRY = 200
 
 # Added to the instructions of an agent with FlowDash's report writing tools, which carry the story rules.
 REPORT_INSTRUCTIONS = """
-- In a report, cite numbers from the data or value output of a SQL or metric node; a view's
-  pipeline is not data. Place a total, share or ranking the text needs with add_sql or
+- In a report, cite numbers from the `result` of a SQL or metric node of one row of one number,
+  which a placeholder writes as that number; a view's pipeline is not data. Place a total, share or ranking the text needs with add_sql or
   add_metric first.
 """
 

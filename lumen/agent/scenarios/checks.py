@@ -97,6 +97,9 @@ class TurnState:
     """The visible tiles of the top bar, one row, in their order."""
     port: Callable[[str], Any] = lambda port: None
     """The current value of an output port, ``node.port``, or None when it has none."""
+    edge_input: Callable[[dict[str, Any]], Any] | None = None
+    """The value an edge's transform receives, its output converted to what the edge carries, e.g. a SQL node's
+    result as rows; None reads the output port as it is."""
     reference: Callable[[str], pd.DataFrame] | None = None
     """Runs SQL on the fixture's own tables, for the numbers a check expects."""
     provenance: Callable[[str], str | None] = lambda name: None
@@ -185,7 +188,8 @@ class TurnState:
 
     def received(self, edge: dict[str, Any]) -> Any:
         """The value an edge delivers: its source port's output run through the edge's transform, as FlowDash does."""
-        return apply_transform(parse_transform(edge.get("transform")), self.port(edge["from"]))
+        value = self.edge_input(edge) if self.edge_input is not None else self.port(edge["from"])
+        return apply_transform(parse_transform(edge.get("transform")), value)
 
     def kpi_value(self, name: str) -> Any:
         """The number a KPI shows: its wired value, with the edge's transform applied, or its literal one."""

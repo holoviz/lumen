@@ -40,6 +40,7 @@ import threading
 import time
 import weakref
 
+from collections import OrderedDict
 from collections.abc import (
     Callable, Iterator, Mapping, Sequence,
 )
@@ -61,8 +62,8 @@ import yaml
 from panel.viewable import Viewer
 from panel_flowdash import (
     Choices, current_dashboard, current_node_id, dashboard_context,
-    placement_context, preview_off_loop, register, register_port_type,
-    request_filters,
+    placement_context, preview_off_loop, register, register_converter,
+    register_port_type, request_filters,
 )
 from panel_flowdash.dataflow_engine import failure_text
 from panel_flowdash.report import PlaceholderHint
@@ -71,6 +72,7 @@ from panel_flowdash.selection import (
 )
 from panel_flowdash.util import is_failure
 
+from .._vegalite import is_compound_vegalite
 from ..data.sql import _legal_order
 from ..data.utils import ANSI_ESCAPE
 from ..pipeline import Pipeline
@@ -87,7 +89,9 @@ from .access import (
     authorized_metrics, authorized_tables, can_access_metric,
     can_access_source, can_access_table, restricted_tables, sql_access_denied,
 )
-from .audit import in_session, reads_from, record_query
+from .audit import (
+    in_session, reads_from, record_query, session_document,
+)
 from .chart_design import drawn as drawn_chart
 from .checks import (
     CheckDiagnostic, _engine_error, _read, _unverified, check_chart,
@@ -140,6 +144,14 @@ PIPELINE_TYPE = _register_port_type(
     "lumen.Pipeline", color=PIPELINE_COLOR, columns=pipeline_column_types
 )
 
+# The forms a query's or metric's result had as outputs of their own, which
+# saved dashboards may still connect; FlowDash converts the result to each.
+RESULT_FORMS = {
+    "pipeline": "result",
+    "data": ("result", "DataFrame"),
+    "value": ("result", "Number"),
+}
+
 # The key of the editor context the host puts its sources in, by ref.
 SOURCES_KEY = "lumen.sources"
 # The key of further names of those sources, ``{alias: ref}``, e.g. the positional
@@ -171,6 +183,82 @@ _RESULT_SOURCES: weakref.WeakKeyDictionary[Pipeline, list] = weakref.WeakKeyDict
 _METRIC_DIMENSIONS: weakref.WeakKeyDictionary[Pipeline, dict[str, tuple[str, str | None]]] = (
     weakref.WeakKeyDictionary()
 )
+
+# Rows and filter options shared by the pipelines of one session that run the same SQL
+# on one source, e.g. sibling views under a global filter. They are held per session
+# document, so they go with the session and a new session queries afresh; outside a
+# session nothing is shared. Each source's entries reset when it reloads or its tables change.
+_COLUMN_VALUES_CACHE_SIZE = 128
+_FETCHED_SQL_CACHE_SIZE = 32
+_SOURCE_CACHE_LOCK = threading.Lock()
+_COLUMN_VALUES = "column_values"
+_FETCHED_SQL = "fetched_sql"
+_SESSION_CACHES: weakref.WeakKeyDictionary[Any, dict[str, weakref.WeakKeyDictionary]] = (
+    weakref.WeakKeyDictionary()
+)
+
+
+def _source_tokens(source: Source) -> tuple[Any, Any]:
+    tables = getattr(source, "tables", None)
+    if isinstance(tables, dict):
+        tables_token: Any = tuple((k, v if isinstance(v, str) else id(v)) for k, v in tables.items())
+    elif isinstance(tables, list):
+        tables_token = tuple(tables)
+    else:
+        tables_token = tables
+    return getattr(source, "_cache", None), tables_token
+
+
+def _source_cache(kind: str, source: Any, create: bool = True) -> OrderedDict | None:
+    """
+    The current session's ``kind`` cache for ``source``, reset when the
+    source reloads or redefines its tables, or None outside a session.
+    Call it holding ``_SOURCE_CACHE_LOCK``.
+    """
+    doc = session_document()
+    if doc is None or not isinstance(source, Source):
+        return None
+    stores = _SESSION_CACHES.get(doc)
+    if stores is None:
+        if not create:
+            return None
+        stores = _SESSION_CACHES[doc] = {}
+    store = stores.setdefault(kind, weakref.WeakKeyDictionary())
+    token, tables_token = _source_tokens(source)
+    entry = store.get(source)
+    if entry is None or entry[0] is not token or entry[1] != tables_token:
+        if not create:
+            return None
+        cache: OrderedDict = OrderedDict()
+        store[source] = (token, tables_token, cache)
+        return cache
+    return entry[2]
+
+
+def _bounded_set(cache: OrderedDict, key: Any, value: Any, max_size: int) -> None:
+    cache[key] = value
+    cache.move_to_end(key)
+    while len(cache) > max_size:
+        cache.popitem(last=False)
+
+
+def _forget_source_caches(source: Any) -> None:
+    """Drop every session's cached rows and filter options of ``source`` and the source it reads."""
+    targets = {id(source): source}
+    try:
+        root = root_of(source)
+    except Exception:
+        root = None
+    if root is not None:
+        targets[id(root)] = root
+    targets = {key: target for key, target in targets.items() if isinstance(target, Source)}
+    if not targets:
+        return
+    with _SOURCE_CACHE_LOCK:
+        for stores in list(_SESSION_CACHES.values()):
+            for store in stores.values():
+                for target in targets.values():
+                    store.pop(target, None)
 
 
 # Marks a table that only keeps a name an earlier release gave a served file, so
@@ -796,6 +884,52 @@ def input_rows_sql(pipeline: Pipeline, field: str) -> str | None:
     return None if missing else sql
 
 
+def _pipeline_sql_parts(
+    pipeline: Pipeline, limit: int
+) -> tuple[str, str, int, tuple[str, tuple[str, ...]]] | None:
+    sql = pipeline_sql(pipeline)
+    source = pipeline.source
+    if sql is None or pipeline.table in getattr(source, "table_params", {}) or pipeline.transforms:
+        return None
+    executed_sql = SQLLimit(limit=limit, write=source.dialect).apply(sql)
+    step = next((t for t in pipeline.sql_transforms if isinstance(t, MetricAggregate)), None)
+    temporal = tuple(step.temporal) if step is not None else ()
+    # Key by SQL without trailing SQLLimit so sibling globally-filtered pipelines and previews share one fetch.
+    trailing = True
+    seen_limit = False
+    sql_limits = [limit]
+    for transform in pipeline.sql_transforms:
+        if isinstance(transform, SQLLimit):
+            seen_limit = True
+            if transform.limit is not None:
+                sql_limits.append(transform.limit)
+        elif seen_limit:
+            trailing = False
+            break
+    if trailing:
+        cache_sql = pipeline_sql(pipeline, limits=False) or sql
+        effective_limit = min(sql_limits)
+    else:
+        cache_sql = executed_sql
+        effective_limit = limit
+    return sql, executed_sql, effective_limit, (cache_sql, temporal)
+
+
+def _forget_pipeline_sql(pipeline: Pipeline, limit: int = RESULT_LIMIT) -> None:
+    parts = _pipeline_sql_parts(pipeline, limit)
+    if parts is None:
+        return
+    keys = [parts[3]]
+    if limit != PREVIEW_ROWS:
+        preview_parts = _pipeline_sql_parts(pipeline, PREVIEW_ROWS)
+        if preview_parts is not None and preview_parts[3] != keys[0]:
+            keys.append(preview_parts[3])
+    with _SOURCE_CACHE_LOCK:
+        cache = _source_cache(_FETCHED_SQL, pipeline.source, create=False)
+        for key in keys if cache is not None else ():
+            cache.pop(key, None)
+
+
 def fetch(pipeline: Pipeline, limit: int = RESULT_LIMIT, timeout: float = NODE_TIMEOUT) -> Any:
     """
     The rows of ``pipeline``, at most ``limit``, raising what the source
@@ -815,18 +949,46 @@ def fetch(pipeline: Pipeline, limit: int = RESULT_LIMIT, timeout: float = NODE_T
     for fetched_limit, data in list(fetched.items()):
         if fetched_limit >= limit:
             return data if len(data) <= limit else data.head(limit)
-    sql = pipeline_sql(pipeline)
     source = pipeline.source
-    if sql is not None and pipeline.table not in getattr(source, "table_params", {}) and not pipeline.transforms:
-        data = execute(source, SQLLimit(limit=limit, write=source.dialect).apply(sql), timeout)
+    parts = _pipeline_sql_parts(pipeline, limit)
+    if parts is not None:
+        sql, executed_sql, effective_limit, sql_key = parts
         # A table the source defines by an expression, e.g. a file it reads, is named for itself.
-        record_query(source, tables=sql_tables(sql, source.dialect) or [pipeline.table])
+        tables = sql_tables(sql, source.dialect) or [pipeline.table]
+        if (id(source), executed_sql) not in _RESULTS:
+            with _SOURCE_CACHE_LOCK:
+                sql_cache = _source_cache(_FETCHED_SQL, source, create=False)
+                bucket = sql_cache.get(sql_key) if sql_cache is not None else None
+                if bucket is not None:
+                    sql_cache.move_to_end(sql_key)
+                    cached = next((rows for size, rows in bucket.items() if size >= effective_limit), None)
+            if bucket is not None and cached is not None:
+                # Rows shared with another pipeline are still a read of its tables.
+                record_query(source, tables=tables)
+                result = cached if len(cached) <= effective_limit else cached.head(effective_limit)
+                fetched[limit] = result
+                return result
+        data = execute(source, executed_sql, timeout)
+        record_query(source, tables=tables)
+        data = _parse_temporal(pipeline, data if len(data) <= limit else data.head(limit))
+        with _SOURCE_CACHE_LOCK:
+            sql_cache = _source_cache(_FETCHED_SQL, source)
+            if sql_cache is not None:
+                bucket = sql_cache.get(sql_key)
+                if bucket is None:
+                    bucket = {}
+                    _bounded_set(sql_cache, sql_key, bucket, _FETCHED_SQL_CACHE_SIZE)
+                else:
+                    sql_cache.move_to_end(sql_key)
+                bucket[effective_limit] = data
+        fetched[limit] = data
+        return data
     else:
         data = _compute(pipeline, timeout)
         record_query(source, tables=[pipeline.table])
-    data = _parse_temporal(pipeline, data if len(data) <= limit else data.head(limit))
-    fetched[limit] = data
-    return data
+        data = _parse_temporal(pipeline, data if len(data) <= limit else data.head(limit))
+        fetched[limit] = data
+        return data
 
 
 # FlowDash's global filters (panel-flowdash releases after 0.1.0rc7) hand a view the
@@ -1053,6 +1215,14 @@ def column_values(pipeline: Any, column: str, limit: int = FILTER_OPTIONS, span:
         field = SourceColumn(raw)
     source = pipeline.source
     sql = input_rows_sql(pipeline, field)
+    cache_key = (sql, str(field), limit, span) if sql is not None else None
+    if cache_key is not None:
+        with _SOURCE_CACHE_LOCK:
+            col_cache = _source_cache(_COLUMN_VALUES, source, create=False)
+            if col_cache is not None and cache_key in col_cache:
+                col_cache.move_to_end(cache_key)
+                cached = col_cache[cache_key]
+                return list(cached) if isinstance(cached, list) else cached
     if sql is not None:
         dialect = source.dialect
         if span:
@@ -1070,14 +1240,22 @@ def column_values(pipeline: Any, column: str, limit: int = FILTER_OPTIONS, span:
         return None
     series = series.dropna()
     if series.empty:
-        return None
-    if span:
-        return _bound(series.min()), _bound(series.max(), upper=True)
-    values = list(dict.fromkeys(_plain(v) for v in series))[:limit]
-    try:
-        return sorted(values)
-    except TypeError:
-        return sorted(values, key=str)
+        result: list | tuple | None = None
+    elif span:
+        result = _bound(series.min()), _bound(series.max(), upper=True)
+    else:
+        values = list(dict.fromkeys(_plain(v) for v in series))[:limit]
+        try:
+            result = sorted(values)
+        except TypeError:
+            result = sorted(values, key=str)
+    if cache_key is not None:
+        with _SOURCE_CACHE_LOCK:
+            col_cache = _source_cache(_COLUMN_VALUES, source)
+            if col_cache is not None:
+                stored = list(result) if isinstance(result, list) else result
+                _bounded_set(col_cache, cache_key, stored, _COLUMN_VALUES_CACHE_SIZE)
+    return result
 
 
 def _parse_temporal(pipeline: Pipeline, data: Any) -> Any:
@@ -1158,6 +1336,7 @@ def forget(pipeline: Any) -> None:
         _FETCHED.pop(pipeline, None)
         _PREVIEW_FAILED.pop(pipeline, None)
         forget_distinct(pipeline)
+        _forget_source_caches(pipeline.source)
 
 
 def _compute(pipeline: Pipeline, timeout: float) -> Any:
@@ -1656,6 +1835,7 @@ class LumenNode(Viewer):
         for source in inputs:
             if isinstance(source, Source):
                 source.clear_cache()
+                _forget_source_caches(source)
             if isinstance(source, BaseSQLSource):
                 forget_probes(source)
         self._refresh()
@@ -1852,7 +2032,7 @@ def single_number(data: Any) -> float | int | None:
     rows, columns = data.shape
     if (rows, columns) != (1, 1):
         raise ValueError(
-            f"The value output needs a result of one row and one column, e.g. SELECT SUM(x) FROM t; "
+            f"A number needs a result of one row and one column, e.g. SELECT SUM(x) FROM t; "
             f"this query returns {rows:,} row{'' if rows == 1 else 's'} and "
             f"{columns:,} column{'' if columns == 1 else 's'}."
         )
@@ -1863,10 +2043,47 @@ def single_number(data: Any) -> float | int | None:
         value = float(value)
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise ValueError(
-            f"The value output needs a number; the query's {data.columns[0]!r} is "
+            f"A number needs a numeric result; the query's {data.columns[0]!r} is "
             f"{type(value).__name__} {value!r}."
         )
     return value
+
+
+def _editor_of(node: Any) -> Any:
+    return getattr(node, "editor", None)
+
+
+def pipeline_frame(pipeline: Pipeline, node: Any = None) -> Any:
+    """A pipeline's rows, at most the row ceiling of the source node's editor, for an input taking a DataFrame."""
+    return fetch(pipeline, row_ceiling(_editor_of(node)))
+
+
+def pipeline_number(pipeline: Pipeline, node: Any = None) -> float | int | None:
+    """The number of a pipeline of one row of one number, for an input taking a number, e.g. a KPI."""
+    return single_number(pipeline_frame(pipeline, node))
+
+
+def pipeline_source(pipeline: Pipeline) -> BaseSQLSource:
+    """A SQL or metric node's source plus its result as a table, for another SQL node's ``source``."""
+    source = result_source(pipeline)
+    if source is None:
+        raise ValueError(
+            "Only the result of a SQL or metric node can be queried by another SQL node; "
+            "connect the source instead."
+        )
+    return source
+
+
+def _describe_source(source: Any) -> str:
+    for (_, table, *_rest), derived in list(_RESULT_SOURCES.values()):
+        if derived is source:
+            return f"it as table `{table}`"
+    return "it as a source"
+
+
+register_converter(PIPELINE_TYPE, "DataFrame", pipeline_frame)
+register_converter(PIPELINE_TYPE, "Number", pipeline_number)
+register_converter(PIPELINE_TYPE, SOURCE_TYPE, pipeline_source, describe=_describe_source)
 
 
 def sql_completions(config: dict[str, Any], inputs: dict[str, Any]) -> dict[str, Any] | None:
@@ -1903,20 +2120,17 @@ def sql_completions(config: dict[str, Any], inputs: dict[str, Any]) -> dict[str,
 @register(
     component=True, page=False, title="Lumen SQL", icon="code",
     description=(
-        "A read-only SQL query run by the source. Outputs the result as a pipeline, as a DataFrame, as "
-        "`result` (the source plus the result as table `table`, for another SQL node) and, for one row "
-        "of one number such as SELECT SUM(x) FROM t, as `value` for a KPI. Connect several results of "
-        "one source to `source` to join them."
+        "A read-only SQL query run by the source. Its `result` feeds what it is connected to in the "
+        "form the input takes: a Lumen view or transform reads the query, a table its rows, a KPI its "
+        "number when it is one row of one number such as SELECT SUM(x) FROM t, and another SQL node's "
+        "`source` the source plus the result as table `table`. Connect several results of one source "
+        "to `source` to join them."
     ),
     config=["sql", "table", "limit"],
     check_config=check_sql_config,
     requires=[{"key": "source", "type": SOURCE_TYPE, "required": True, "multiple": True}],
-    provides=[
-        {"key": "pipeline", "type": PIPELINE_TYPE},
-        {"key": "data", "type": "DataFrame"},
-        {"key": "value", "type": "Number"},
-        {"key": "result", "type": SOURCE_TYPE},
-    ],
+    provides=[{"key": "result", "type": PIPELINE_TYPE, "label": "Result"}],
+    port_aliases=RESULT_FORMS,
     config_completions=sql_completions,
 )
 class SQLNode(GlobalFilterTarget, LumenNode):
@@ -2049,32 +2263,8 @@ class SQLNode(GlobalFilterTarget, LumenNode):
 
     @param.output(param.Parameter)
     @param.depends("_object", "_error")
-    def pipeline(self):
-        return self._value()
-
-    @param.output(param.DataFrame)
-    @param.depends("_object", "_error")
-    def data(self):
-        pipeline = self._value()
-        return pipeline if pipeline is None or is_failure(pipeline) else pipeline.data
-
-    @param.output(param.Parameter)
-    @param.depends("_object", "_error")
-    def value(self):
-        pipeline = self._value()
-        if pipeline is None or is_failure(pipeline):
-            return pipeline
-        # Every SQL node has this output, so a result it does not fit leaves it empty rather than failing the node.
-        try:
-            return single_number(pipeline.data)
-        except ValueError:
-            return None
-
-    @param.output(param.Parameter)
-    @param.depends("_object", "_error")
     def result(self):
-        pipeline = self._value()
-        return pipeline if pipeline is None or is_failure(pipeline) else result_source(pipeline)
+        return self._value()
 
     def _body(self):
         pipeline = self._object
@@ -2087,14 +2277,7 @@ class SQLNode(GlobalFilterTarget, LumenNode):
         if self._error is not None or self._object is None:
             return None
         data = self._object.data
-        if output == "value":
-            try:
-                return single_number(data)
-            except ValueError as exc:
-                return f"No value: {exc}"
-        if output == "pipeline" or data is None:
-            return _pipeline_preview(self, self._object)
-        return data
+        return _pipeline_preview(self, self._object) if data is None else data
 
     def __flowdash_provenance__(self, via: Sequence[Mapping[str, Any]] = ()) -> dict[str, str] | None:
         """
@@ -2139,6 +2322,13 @@ class PipelineNode(GlobalFilterTarget, LumenNode):
     __abstract = True
 
     _waiting = ""
+
+    def _refresh(self, *events):
+        old = self._object
+        super()._refresh(*events)
+        # Drop the replaced pipeline's SQL entry so toggling a filter value back re-runs fresh SQL.
+        if isinstance(old, Pipeline) and old is not self._object and old is not getattr(self, "pipeline", None):
+            _forget_pipeline_sql(old, row_ceiling(self.editor))
 
     def _body(self):
         pipeline = self._object
@@ -2444,18 +2634,15 @@ def check_metric_config(config: dict[str, Any], inputs: dict[str, Any]) -> Any:
     description=(
         "An app metric, a named query over a source: pick measures, dimensions and a time grain; "
         "parameters takes parameter values and dimension filters, e.g. {\"n\": 5}. A filter downstream "
-        "applies before aggregation. `result` is the source plus the metric's rows as a table named "
-        "after the node, for a SQL node."
+        "applies before aggregation. Its `result` feeds a view, a table or a KPI as they take it, and "
+        "a SQL node's `source` as the source plus the metric's rows as a table named after the node."
     ),
     config=["metric", "measures", "dimensions", "grain", "order_by", "limit"],
     check_config=check_metric_config,
     config_choices=metric_choices,
     requires=[{"key": "parameters", "required": False, "blocking": False, "multiple": True}],
-    provides=[
-        {"key": "pipeline", "type": PIPELINE_TYPE},
-        {"key": "data", "type": "DataFrame"},
-        {"key": "result", "type": SOURCE_TYPE},
-    ],
+    provides=[{"key": "result", "type": PIPELINE_TYPE, "label": "Result"}],
+    port_aliases=RESULT_FORMS,
     **palette_presets(metric_presets),
 )
 class MetricNode(PipelineNode):
@@ -2545,20 +2732,8 @@ class MetricNode(PipelineNode):
 
     @param.output(param.Parameter)
     @param.depends("_object", "_error")
-    def pipeline(self):
-        return self._value()
-
-    @param.output(param.DataFrame)
-    @param.depends("_object", "_error")
-    def data(self):
-        pipeline = self._value()
-        return pipeline if pipeline is None or is_failure(pipeline) else fetch(pipeline, row_ceiling(self.editor))
-
-    @param.output(param.Parameter)
-    @param.depends("_object", "_error")
     def result(self):
-        pipeline = self._value()
-        return pipeline if pipeline is None or is_failure(pipeline) else result_source(pipeline)
+        return self._value()
 
     def __flowdash_provenance__(self, via: Sequence[Mapping[str, Any]] = ()) -> dict[str, str] | None:
         """
@@ -2744,8 +2919,6 @@ def responsive_spec(spec: dict[str, Any]) -> dict[str, Any]:
     ``autosize`` is ``"pad"`` or ``"none"``. A compound chart, which
     Vega-Lite cannot size to a container, is returned as it is.
     """
-    from ..ai.utils import is_compound_vegalite
-
     autosize = spec.get("autosize")
     if isinstance(autosize, dict):
         autosize = autosize.get("type")
@@ -2850,7 +3023,7 @@ class LumenViewNode(GlobalFilterTarget, LumenNode):
 
     # What the agent is told when report text should cite what the view shows.
     _placeholder_note = (
-        "A view's pipeline is not data: cite the data or value output of the SQL or metric node it reads, "
+        "A view's pipeline is not data: cite the `result` of the SQL or metric node it reads, "
         "and put a total, share or ranking the text needs in a SQL or metric node first.")
 
     # Whether a pipeline is connected, so the body says what the view waits for when nothing is drawn.
@@ -3071,6 +3244,27 @@ class LumenViewNode(GlobalFilterTarget, LumenNode):
         return self._preview(spec, data)
 
 
+def _reads_any_column(spec: Any) -> bool:
+    """
+    Whether a Vega-Lite ``spec`` may read columns it names nowhere under a
+    ``field``: through a ``transform``, a ``repeat``, a tooltip of the whole
+    row or a ``datum`` expression.
+    """
+    if isinstance(spec, dict):
+        if "transform" in spec or "repeat" in spec:
+            return True
+        tooltip = spec.get("tooltip")
+        if isinstance(tooltip, dict) and tooltip.get("content") == "data":
+            return True
+        return any(
+            (key in ("test", "expr") and isinstance(value, str) and "datum" in value) or _reads_any_column(value)
+            for key, value in spec.items()
+        )
+    if isinstance(spec, list):
+        return any(_reads_any_column(item) for item in spec)
+    return False
+
+
 @register_view(
     title="Lumen Vega-Lite view", icon="bar_chart",
     description=(
@@ -3112,6 +3306,17 @@ class ViewNode(LumenViewNode):
     def __init__(self, **params):
         self._link = None
         super().__init__(**params)
+
+    def _view_rows(self, rows: Any, spec: dict[str, Any]) -> Any:
+        if not isinstance(rows, pd.DataFrame) or rows.empty:
+            return rows
+        if _reads_any_column(spec):
+            return rows
+        needed = self.spec_fields(spec)
+        keep = [c for c in rows.columns if c in needed]
+        if not keep or len(keep) == len(rows.columns):
+            return rows
+        return rows[keep]
 
     def _drawn(self, spec: dict[str, Any], rows: Any) -> tuple[dict[str, Any], Any]:
         return drawn_chart(spec, rows)
