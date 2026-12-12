@@ -1,7 +1,7 @@
 import asyncio
 
 from types import FunctionType
-from typing import Any, TypedDict
+from typing import Any, Callable, TypedDict, cast
 
 import param
 
@@ -144,12 +144,18 @@ class FunctionTool(Tool):
         self._model = model
 
     @property
+    def _function(self) -> Callable[..., Any]:
+        """Return the callable required by a configured FunctionTool."""
+        return cast(Callable[..., Any], self.function)
+
+    @property
     def inputs(self):
-        return TypedDict(f"{self.function.__name__}Inputs", {f: Any for f in self.requires})
+        typed_dict_factory = cast(Callable[[str, dict[str, Any]], type[ContextModel]], TypedDict)
+        return typed_dict_factory(f"{self._function.__name__}Inputs", {f: Any for f in self.requires})
 
     async def respond(
         self, messages: list[Message], context: TContext, **kwargs: dict[str, Any]
-    ) -> tuple[list[Any], ContextModel]:
+    ) -> tuple[list[Any], TContext]:
         # step_title is passed to every actor in a plan; only forward it
         # if the wrapped function actually accepts it
         if "step_title" not in self._model.model_fields:
@@ -158,12 +164,12 @@ class FunctionTool(Tool):
         if any(field not in self.requires and field not in kwargs for field in self._model.model_fields):
             model_kwargs = await self._invoke_prompt("main", messages, context, response_model=self._model, max_retries=3)
         arguments = dict(model_kwargs, **{k: context[k] for k in self.requires}, **kwargs)
-        if param.parameterized.iscoroutinefunction(self.function):
-            result = await self.function(**arguments)
+        if cast(Callable[[object], bool], getattr(param.parameterized, "iscoroutinefunction"))(self._function):
+            result = await self._function(**arguments)
         elif self.run_in_thread:
-            result = await asyncio.to_thread(self.function, **arguments)
+            result = await asyncio.to_thread(self._function, **arguments)
         else:
-            result = self.function(**arguments)
+            result = self._function(**arguments)
         if isinstance(result, (View, Viewable)):
             return [result], {}
         elif self.render_output:
@@ -171,14 +177,14 @@ class FunctionTool(Tool):
             if isinstance(p, HoloViewsPanel):
                 p = HoloViews(object=p.object)
             return [p], {}
-        out_model = {}
+        out_model: dict[str, Any] = {}
         if self.provides:
             if len(self.provides) == 1 and not isinstance(result, dict):
                 out_model[self.provides[0]] = result
             else:
                 out_model.update({key: result[key] for key in self.provides})
         return [self.formatter.format(
-            function=self.function.__name__,
+            function=self._function.__name__,
             arguments=', '.join(f'{k}={v!r}' for k, v in arguments.items()),
             output=result
         )], out_model

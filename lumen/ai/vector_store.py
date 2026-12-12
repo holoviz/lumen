@@ -8,10 +8,10 @@ import os
 import typing as t
 
 from abc import abstractmethod
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from fnmatch import fnmatch
 from pathlib import Path
-from typing import IO, Any
+from typing import IO, Any, Protocol, cast
 
 import duckdb
 import numpy as np
@@ -66,6 +66,40 @@ def _metadata_matches_filters(metadata: dict[str, Any], filters: dict[str, Any] 
         if key not in metadata or not _metadata_value_matches_filter(metadata.get(key), value):
             return False
     return True
+
+
+def _vector_item_text(item: Mapping[str, Any]) -> str:
+    """Read the required text field from the dynamically shaped item record."""
+    return cast(str, item["text"])
+
+
+class _ChromaCollection(Protocol):
+    """Minimal runtime API used from the optional Chroma collection."""
+
+    def add(self, **kwargs: Any) -> None: ...
+
+    def count(self) -> int: ...
+
+    def delete(self, **kwargs: Any) -> None: ...
+
+    def get(self, **kwargs: Any) -> dict[str, Any]: ...
+
+    def query(self, **kwargs: Any) -> dict[str, Any]: ...
+
+    def update(self, **kwargs: Any) -> None: ...
+
+
+class _ChromaClient(Protocol):
+    """Minimal runtime API used from the optional Chroma client."""
+
+    def delete_collection(self, name: str) -> None: ...
+
+    def get_or_create_collection(self, **kwargs: Any) -> _ChromaCollection: ...
+
+
+def _chunk_text_fn(chunker: object) -> Callable[..., list[str]]:
+    """Expose the cached bound chunker with its original callable contract."""
+    return cast(Callable[..., list[str]], chunker)
 
 
 class VectorStore(LLMUser):
@@ -144,6 +178,11 @@ class VectorStore(LLMUser):
             self.chunk_func = semchunk.chunkerify(
                 self.chunk_tokenizer, chunk_size=self.chunk_size
             )
+
+    @property
+    def _embedding_model(self) -> Embeddings:
+        """Return the configured embeddings for backends that require one."""
+        return cast(Embeddings, self.embeddings)
 
     def _format_metadata_value(self, value) -> str:
         """Format a metadata value appropriately based on its type.
@@ -238,7 +277,7 @@ class VectorStore(LLMUser):
         if chunk_size is None:
             chunk_size = self.chunk_size
         if chunk_func is None:
-            chunk_func = self.chunk_func
+            chunk_func = cast(Callable[..., list[str]], self.chunk_func)
 
         # Simple case: no chunking needed
         if chunk_size is None or len(text) <= chunk_size:
@@ -281,7 +320,7 @@ class VectorStore(LLMUser):
 
     async def _prepare_items_for_embedding(
         self,
-        items: list[dict],
+        items: list[dict[str, Any]],
         situate: bool | None = None,
     ) -> tuple[list[str], list[dict], list[str]]:
         """
@@ -289,7 +328,7 @@ class VectorStore(LLMUser):
 
         Parameters
         ----------
-        items: list[dict]
+        items: list[dict[str, Any]]
             List of dictionaries containing 'text' and optional 'metadata'.
         situate: bool | None
             Whether to add LLM context to chunks. If None, uses self.situate.
@@ -305,10 +344,11 @@ class VectorStore(LLMUser):
         use_situate = self.situate if situate is None else situate
 
         for item in items:
-            text = item["text"]
+            text = _vector_item_text(item)
             metadata = item.get("metadata", {}) or {}
 
-            content_chunks = self._chunk_text(
+            chunk_text = cast(Callable[..., list[str]], self._chunk_text)
+            content_chunks = chunk_text(
                 text, self.chunk_size, self.chunk_func, **self.chunk_func_kwargs
             )
 
@@ -340,7 +380,7 @@ class VectorStore(LLMUser):
 
     async def add(
         self,
-        items: list[dict],
+        items: list[dict[str, Any]],
         force_ids: list[int] | None = None,
         situate: bool | None = None,
     ) -> list[int]:
@@ -349,7 +389,7 @@ class VectorStore(LLMUser):
 
         Parameters
         ----------
-        items: list[dict]
+        items: list[dict[str, Any]]
             List of dictionaries containing 'text' and optional 'metadata'.
         force_ids: list[int] = None
             Optional list of IDs to use instead of generating new ones.
@@ -366,7 +406,7 @@ class VectorStore(LLMUser):
         if not all_texts:
             return []
 
-        embeddings = await self.embeddings.embed(text_and_metadata_list)
+        embeddings = await self._embedding_model.embed(text_and_metadata_list)
         embeddings_array = np.array(embeddings, dtype=np.float32)
 
         return await self._add_items(all_texts, all_metadata, embeddings_array, force_ids)
@@ -398,14 +438,14 @@ class VectorStore(LLMUser):
         List of assigned IDs for the added items.
         """
 
-    async def upsert(self, items: list[dict], situate: bool | None = None) -> list[int]:
+    async def upsert(self, items: list[dict[str, Any]], situate: bool | None = None) -> list[int]:
         """
         Add items to the vector store if similar items don't exist,
         update them if they do.
 
         Parameters
         ----------
-        items: list[dict]
+        items: list[dict[str, Any]]
             List of dictionaries containing 'text' and optional 'metadata'.
         situate: bool | None
             Whether to insert a `llm_context` key in the metadata containing
@@ -853,7 +893,7 @@ class NumpyVectorStore(VectorStore):
         """
         if self.vectors is None:
             return []
-        query_embedding = np.array((await self.embeddings.embed([text]))[0], dtype=np.float32)
+        query_embedding = np.array((await self._embedding_model.embed([text]))[0], dtype=np.float32)
         similarities = self._cosine_similarity(query_embedding, self.vectors)
 
         if filters and len(self.vectors) > 0:
@@ -986,7 +1026,7 @@ class NumpyVectorStore(VectorStore):
             text_to_indices[text].append(idx)
 
         for item in items:
-            text = item["text"]
+            text = _vector_item_text(item)
             metadata = item.get("metadata", {}) or {}
 
             # Check for exact text match (whole document stored as single entry)
@@ -995,7 +1035,8 @@ class NumpyVectorStore(VectorStore):
             # If no exact match found, check for chunked text match
             # Collect ALL matching chunk indices
             if not match_indices:
-                chunks = self._chunk_text(text, self.chunk_size, self.chunk_func, **self.chunk_func_kwargs)
+                chunk_text = cast(Callable[..., list[str]], self._chunk_text)
+                chunks = chunk_text(text, self.chunk_size, self.chunk_func, **self.chunk_func_kwargs)
                 for chunk in chunks:
                     if chunk in text_to_indices:
                         match_indices.extend(text_to_indices[chunk])
@@ -1119,6 +1160,8 @@ class DuckDBVectorStore(VectorStore):
         Default is 1 for DuckDB due to VSS extension limitations with concurrent writes.""",
     )
 
+    connection: duckdb.DuckDBPyConnection | None
+
     embeddings = param.ClassSelector(
         class_=Embeddings,
         default=None,
@@ -1163,10 +1206,15 @@ class DuckDBVectorStore(VectorStore):
         pn_state.on_session_destroyed(lambda session_context: self.close())
         self._resolve_state()
 
+    @property
+    def _db_connection(self) -> duckdb.DuckDBPyConnection:
+        """Return the open DuckDB connection used by this store."""
+        return cast(duckdb.DuckDBPyConnection, self.connection)
+
     def _resolve_state(self):
         """Set _initialized and resolve embeddings from the active connection."""
         self._initialized = (
-            self.connection.execute(
+            self._db_connection.execute(
                 "SELECT COUNT(*) FROM information_schema.tables WHERE table_name = 'documents';"
             ).fetchone()[0]
             > 0
@@ -1185,9 +1233,9 @@ class DuckDBVectorStore(VectorStore):
 
     def _setup_database(self, embedding_dim: int) -> None:
         """Set up the DuckDB database with necessary tables and indexes."""
-        self.connection.execute("CREATE SEQUENCE IF NOT EXISTS documents_id_seq;")
+        self._db_connection.execute("CREATE SEQUENCE IF NOT EXISTS documents_id_seq;")
 
-        self.connection.execute(
+        self._db_connection.execute(
             f"""
             CREATE TABLE IF NOT EXISTS documents (
                 id BIGINT DEFAULT NEXTVAL('documents_id_seq') PRIMARY KEY,
@@ -1198,7 +1246,7 @@ class DuckDBVectorStore(VectorStore):
             """
         )
 
-        self.connection.execute(
+        self._db_connection.execute(
             """
             CREATE TABLE IF NOT EXISTS vector_store_metadata (
                 key VARCHAR PRIMARY KEY,
@@ -1212,15 +1260,15 @@ class DuckDBVectorStore(VectorStore):
             "class": self.embeddings.__class__.__module__ + "." + self.embeddings.__class__.__name__,
             "params": {}
         }
-        for param_name in self.embeddings.param:
+        for param_name in self._embedding_model.param:
             if param_name == "api_key":
                 continue
             if param_name not in ['name']:
-                value = getattr(self.embeddings, param_name)
+                value = getattr(self._embedding_model, param_name)
                 if isinstance(value, (str, int, float, bool, list, dict)) or value is None:
                     embedding_info["params"][param_name] = value
 
-        self.connection.execute(
+        self._db_connection.execute(
             """
             INSERT OR REPLACE INTO vector_store_metadata (key, value)
             VALUES ('embeddings', ?::JSON);
@@ -1228,7 +1276,7 @@ class DuckDBVectorStore(VectorStore):
             [json.dumps(embedding_info)]
         )
 
-        self.connection.execute(
+        self._db_connection.execute(
             """
             CREATE INDEX IF NOT EXISTS embedding_index
             ON documents USING HNSW (embedding) WITH (metric = 'cosine');
@@ -1273,7 +1321,7 @@ class DuckDBVectorStore(VectorStore):
         if not self._initialized:
             return []
         return [
-            json.loads(row[0]) for row in self.connection.execute("SELECT metadata FROM documents").fetchall()
+            json.loads(row[0]) for row in self._db_connection.execute("SELECT metadata FROM documents").fetchall()
         ]
 
     def _get_embeddings_config(self):
@@ -1290,7 +1338,7 @@ class DuckDBVectorStore(VectorStore):
 
         # Check if metadata table exists
         has_metadata = (
-            self.connection.execute(
+            self._db_connection.execute(
                 "SELECT COUNT(*) FROM information_schema.tables WHERE table_name = 'vector_store_metadata';"
             ).fetchone()[0]
             > 0
@@ -1300,7 +1348,7 @@ class DuckDBVectorStore(VectorStore):
             return None
 
         try:
-            result = self.connection.execute(
+            result = self._db_connection.execute(
                 "SELECT value FROM vector_store_metadata WHERE key = 'embeddings';"
             ).fetchone()
 
@@ -1417,7 +1465,7 @@ class DuckDBVectorStore(VectorStore):
         if not self._initialized:
             return []
         query_embedding = np.array(
-            (await self.embeddings.embed([text]))[0], dtype=np.float32
+            (await self._embedding_model.embed([text]))[0], dtype=np.float32
         ).tolist()
         vector_dim = len(query_embedding)
 
@@ -1440,7 +1488,7 @@ class DuckDBVectorStore(VectorStore):
         """
 
         try:
-            result = self.connection.execute(base_query, params).fetchall()
+            result = self._db_connection.execute(base_query, params).fetchall()
             results = [
                 {
                     "id": row[0],
@@ -1487,7 +1535,7 @@ class DuckDBVectorStore(VectorStore):
 
         base_query += ";"
 
-        result = self.connection.execute(base_query, params).fetchall()
+        result = self._db_connection.execute(base_query, params).fetchall()
 
         output = [
             {
@@ -1516,7 +1564,7 @@ class DuckDBVectorStore(VectorStore):
 
         placeholders = ", ".join(["?"] * len(ids))
         query = f"DELETE FROM documents WHERE id IN ({placeholders});"
-        self.connection.execute(query, ids)
+        self._db_connection.execute(query, ids)
 
     def clear(self) -> None:
         """
@@ -1526,8 +1574,8 @@ class DuckDBVectorStore(VectorStore):
         """
         if not self._initialized:
             return
-        self.connection.execute("DROP TABLE IF EXISTS documents;")
-        self.connection.execute("DROP SEQUENCE IF EXISTS documents_id_seq;")
+        self._db_connection.execute("DROP TABLE IF EXISTS documents;")
+        self._db_connection.execute("DROP SEQUENCE IF EXISTS documents_id_seq;")
         self._initialized = False
 
     async def upsert(self, items: list[dict], situate: bool | None = None) -> list[int]:
@@ -1578,7 +1626,7 @@ class DuckDBVectorStore(VectorStore):
                 # Collect ALL matching chunk results
                 if not result:
                     chunked_results = []
-                    chunks = self._chunk_text(text, self.chunk_size, self.chunk_func, **self.chunk_func_kwargs)
+                    chunks = _chunk_text_fn(self._chunk_text)(text, self.chunk_size, self.chunk_func, **self.chunk_func_kwargs)
                     for chunk in chunks:
                         chunk_results = await asyncio.to_thread(
                             self._execute_query, query, [chunk], fetchall=True
@@ -1624,7 +1672,7 @@ class DuckDBVectorStore(VectorStore):
                             )
                             if all_texts:
                                 embeddings = np.array(
-                                    await self.embeddings.embed(text_and_metadata_list), dtype=np.float32
+                                    await self._embedding_model.embed(text_and_metadata_list), dtype=np.float32
                                 )
                                 new_ids = await self._add_items_unlocked(all_texts, all_metadata, embeddings)
                                 assigned_ids.extend(new_ids)
@@ -1642,7 +1690,7 @@ class DuckDBVectorStore(VectorStore):
 
                 if all_texts:
                     embeddings = np.array(
-                        await self.embeddings.embed(text_and_metadata_list), dtype=np.float32
+                        await self._embedding_model.embed(text_and_metadata_list), dtype=np.float32
                     )
                     new_ids = await self._add_items_unlocked(all_texts, all_metadata, embeddings)
                     assigned_ids.extend(new_ids)
@@ -1666,7 +1714,7 @@ class DuckDBVectorStore(VectorStore):
         -------
         Query results based on the fetchall parameter
         """
-        result = self.connection.execute(query, params)
+        result = self._db_connection.execute(query, params)
         if fetchall:
             return result.fetchall()
         return result.fetchone()[0]
@@ -1674,7 +1722,7 @@ class DuckDBVectorStore(VectorStore):
     def __len__(self) -> int:
         if not self._initialized:
             return 0
-        result = self.connection.execute("SELECT COUNT(*) FROM documents;").fetchone()
+        result = self._db_connection.execute("SELECT COUNT(*) FROM documents;").fetchone()
         return result[0]
 
     def close(self) -> None:
@@ -1713,6 +1761,17 @@ class ChromaDBVectorStore(VectorStore):
         vector_store.upsert([{'text': 'Hello!', 'metadata': {'source': 'greeting'}}])
     """
 
+    _client: _ChromaClient | None
+    _collection: _ChromaCollection | None
+
+    @property
+    def _chroma_client(self) -> _ChromaClient:
+        return cast(_ChromaClient, self._client)
+
+    @property
+    def _chroma_collection(self) -> _ChromaCollection:
+        return cast(_ChromaCollection, self._collection)
+
     embeddings = param.ClassSelector(
         class_=Embeddings,
         default=None,
@@ -1746,15 +1805,15 @@ class ChromaDBVectorStore(VectorStore):
         self._create_collection()
 
         # Recover current ID counter from existing data
-        if self._collection.count() > 0:
-            result = self._collection.get(include=[])
+        if self._chroma_collection.count() > 0:
+            result = self._chroma_collection.get(include=[])
             self._current_id = max(int(id_) for id_ in result["ids"])
         else:
             self._current_id = 0
 
     def _create_collection(self):
         kwargs = {"embedding_function": None} if self.embeddings else {}
-        self._collection = self._client.get_or_create_collection(
+        self._collection = self._chroma_client.get_or_create_collection(
             name=self.collection_name,
             metadata={"hnsw:space": "cosine"},
             **kwargs
@@ -1763,7 +1822,7 @@ class ChromaDBVectorStore(VectorStore):
 
     @property
     def metadata(self):
-        items = self._collection.get(include=["metadatas"])
+        items = self._chroma_collection.get(include=["metadatas"])
         metadatas = []
         for item in items["metadatas"]:
             metadatas.append(
@@ -1815,7 +1874,7 @@ class ChromaDBVectorStore(VectorStore):
         -------
         ChromaDB-compatible metadata dictionary.
         """
-        chroma_meta = {
+        chroma_meta: dict[str, str | int | float | bool] = {
             "_metadata_json": json.dumps(metadata),
             "_text_hash": self._text_hash(text),
         }
@@ -1899,7 +1958,7 @@ class ChromaDBVectorStore(VectorStore):
         if self.embeddings is None:
             embeddings_array = None
         else:
-            embeddings = await self.embeddings.embed(text_and_metadata_list)
+            embeddings = await self._embedding_model.embed(text_and_metadata_list)
             embeddings_array = np.array(embeddings, dtype=np.float32)
 
         return await self._add_items(all_texts, all_metadata, embeddings_array, force_ids)
@@ -1947,7 +2006,7 @@ class ChromaDBVectorStore(VectorStore):
             for m, t in zip(metadata, texts, strict=False)
         ]
 
-        self._collection.add(
+        self._chroma_collection.add(
             ids=str_ids,
             embeddings=None if embeddings is None else embeddings.tolist(),
             documents=texts,
@@ -1981,7 +2040,7 @@ class ChromaDBVectorStore(VectorStore):
         -------
         List of results with 'id', 'text', 'metadata', and 'similarity' score.
         """
-        count = self._collection.count()
+        count = self._chroma_collection.count()
         if count == 0:
             return []
 
@@ -1997,13 +2056,13 @@ class ChromaDBVectorStore(VectorStore):
         if self.embeddings is None:
             kwargs["query_texts"] = [text]
         else:
-            kwargs["query_embeddings"] = (await self.embeddings.embed([text]))[0]
+            kwargs["query_embeddings"] = (await self._embedding_model.embed([text]))[0]
 
         if where is not None:
             kwargs["where"] = where
 
         try:
-            results = self._collection.query(**kwargs)
+            results = self._chroma_collection.query(**kwargs)
         except Exception as e:
             log_debug(f"Error during ChromaDB query: {e}")
             return []
@@ -2050,7 +2109,7 @@ class ChromaDBVectorStore(VectorStore):
         -------
         List of results with 'id', 'text', and 'metadata'.
         """
-        if self._collection.count() == 0:
+        if self._chroma_collection.count() == 0:
             return []
 
         kwargs: dict[str, t.Any] = {"include": ["documents", "metadatas"]}
@@ -2064,7 +2123,7 @@ class ChromaDBVectorStore(VectorStore):
         if offset:
             kwargs["offset"] = offset
 
-        result = self._collection.get(**kwargs)
+        result = self._chroma_collection.get(**kwargs)
 
         output = [
             {
@@ -2090,10 +2149,10 @@ class ChromaDBVectorStore(VectorStore):
         ids : list[int]
             List of IDs to delete.
         """
-        if not ids or self._collection.count() == 0:
+        if not ids or self._chroma_collection.count() == 0:
             return
         str_ids = [str(id_) for id_ in ids]
-        self._collection.delete(ids=str_ids)
+        self._chroma_collection.delete(ids=str_ids)
 
     async def upsert(self, items: list[dict], situate: bool | None = None) -> list[int]:
         """
@@ -2115,7 +2174,7 @@ class ChromaDBVectorStore(VectorStore):
         if not items:
             return []
 
-        if self._collection.count() == 0:
+        if self._chroma_collection.count() == 0:
             return await self.add(items, situate=situate)
 
         assigned_ids = []
@@ -2131,7 +2190,7 @@ class ChromaDBVectorStore(VectorStore):
             match_metadatas: list[dict] = []
 
             try:
-                result = self._collection.get(
+                result = self._chroma_collection.get(
                     where={"_text_hash": {"$eq": text_hash}},
                     include=["documents", "metadatas"],
                 )
@@ -2147,13 +2206,13 @@ class ChromaDBVectorStore(VectorStore):
 
             # If no exact match, check for chunked text match
             if not match_ids:
-                chunks = self._chunk_text(
+                chunks = _chunk_text_fn(self._chunk_text)(
                     text, self.chunk_size, self.chunk_func, **self.chunk_func_kwargs
                 )
                 for chunk in chunks:
                     chunk_hash = self._text_hash(chunk)
                     try:
-                        chunk_result = self._collection.get(
+                        chunk_result = self._chroma_collection.get(
                             where={"_text_hash": {"$eq": chunk_hash}},
                             include=["documents", "metadatas"],
                         )
@@ -2224,12 +2283,12 @@ class ChromaDBVectorStore(VectorStore):
 
         Deletes and recreates the underlying ChromaDB collection.
         """
-        self._client.delete_collection(self.collection_name)
+        self._chroma_client.delete_collection(self.collection_name)
         self._create_collection()
         self._current_id = 0
 
     def __len__(self) -> int:
-        return self._collection.count()
+        return self._chroma_collection.count()
 
     def close(self) -> None:
         """Close the vector store.

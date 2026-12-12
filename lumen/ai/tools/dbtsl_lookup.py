@@ -4,7 +4,7 @@ from typing import Any
 
 import param
 
-from panel.io import cache as pn_cache
+from panel import cache as pn_cache
 
 from ..config import PROMPTS_DIR
 from ..context import ContextModel, TContext
@@ -94,7 +94,7 @@ class DbtslLookup(VectorLookupTool, DbtslMixin):
 
         # Make a single upsert call with all metrics
         if items_to_upsert:
-            await self.vector_store.upsert(items_to_upsert)
+            await self._vector_store.upsert(items_to_upsert)
 
     async def respond(
         self, messages: list[Message], context: TContext, **kwargs: dict[str, Any]

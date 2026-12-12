@@ -153,7 +153,7 @@ class SourceLookup(VectorLookupTool):
 
         if entries:
             log_debug(f"[SourceLookup] Upserting {len(entries)} action entries")
-            await self.vector_store.upsert(entries)
+            await self._vector_store.upsert(entries)
 
         self._ready = True
 
@@ -201,7 +201,7 @@ class SourceLookup(VectorLookupTool):
         )
 
         if total_actions < 5:
-            results = await self.vector_store.query(query, top_k=self.n, filters=filters)
+            results = await self._vector_store.query(query, top_k=self.n, filters=filters)
         else:
             results = await self._perform_search_with_refinement(
                 query, context, filters=filters

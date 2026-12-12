@@ -1,16 +1,15 @@
 import traceback
 
-from typing import Any
+from typing import Any, cast
 
 import param
 
-from pydantic import Field, create_model
+from pydantic import BaseModel, Field, create_model
 
 from ..config import PROMPTS_DIR
 from ..context import ContextModel, TContext
 from ..embeddings import NumpyEmbeddings
 from ..llm import Message
-from ..models import BaseModel
 from ..utils import log_debug, stream_details
 from ..vector_store import NumpyVectorStore, VectorStore
 from .base import Tool, ToolUser
@@ -92,7 +91,7 @@ class VectorLookupTool(Tool):
         constant=True,
         doc="""\n        Separate vector store for documents. If None, uses the same vector store as tables.\n        This allows for different embedding strategies or storage backends for documents vs tables.""")
 
-    _item_type_name: str = None
+    _item_type_name: str | None = None
 
     # Class variable to track which sources are currently being processed
     _sources_in_progress = {}
@@ -105,6 +104,11 @@ class VectorLookupTool(Tool):
         if 'vector_store' not in params:
             params['vector_store'] = NumpyVectorStore(embeddings=NumpyEmbeddings())
         super().__init__(**params)
+
+    @property
+    def _vector_store(self) -> VectorStore:
+        """Return the store configured by this tool's constructor."""
+        return cast(VectorStore, self.vector_store)
 
     async def prepare(self, context: TContext):
         if "tables_metadata" not in context:
@@ -211,7 +215,7 @@ class VectorLookupTool(Tool):
         if self._item_type_name and "type" not in filters:
             filters["type"] = self._item_type_name
         kwargs["filters"] = filters
-        results = await self.vector_store.query(query, top_k=self.n, **kwargs)
+        results = await self._vector_store.query(query, top_k=self.n, **kwargs)
 
         # check if all metadata is the same; if so, skip
         if all(result.get('metadata') == results[0].get('metadata') for result in results) or self.llm is None:
@@ -243,7 +247,7 @@ class VectorLookupTool(Tool):
                     break
 
                 current_query = refined_query
-                new_results = await self.vector_store.query(refined_query, top_k=self.n, **kwargs)
+                new_results = await self._vector_store.query(refined_query, top_k=self.n, **kwargs)
                 new_best_similarity = max([result.get('similarity', 0) for result in new_results], default=0)
 
                 improvement = new_best_similarity - best_similarity
@@ -279,7 +283,9 @@ class VectorLookupTool(Tool):
 
         return best_results
 
-    async def respond(self, messages: list[Message], context: TContext, **kwargs: Any) -> tuple[list[Any], ]:
+    async def respond(
+        self, messages: list[Message], context: TContext, **kwargs: Any
+    ) -> str | tuple[list[Any], ContextModel | TContext]:
         """
         Respond to a user query using the vector store.
 

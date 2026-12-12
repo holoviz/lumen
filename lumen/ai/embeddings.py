@@ -2,12 +2,16 @@ import re
 
 from abc import abstractmethod
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import numpy as np
 import param
 
 from .services import AzureOpenAIMixin, LlamaCppMixin, OpenAIMixin
 from .utils import deterministic_hash
+
+if TYPE_CHECKING:
+    from openai import AsyncOpenAI
 
 STOP_WORDS = (Path(__file__).parent / "embeddings_stop_words.txt").read_text().splitlines()
 STOP_WORDS_RE = re.compile(r"\b(?:{})\b".format("|".join(re.escape(w) for w in STOP_WORDS)), re.IGNORECASE)
@@ -86,6 +90,8 @@ class BaseOpenAIEmbeddings(Embeddings):
     """
 
     model = param.String(doc="The embedding model to use.")
+
+    client: "AsyncOpenAI"
 
     async def embed(self, texts: list[str]) -> list[list[float]]:
         texts = [text.replace("\n", " ").strip() for text in texts]

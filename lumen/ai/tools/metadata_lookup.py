@@ -263,7 +263,7 @@ class MetadataLookup(VectorLookupTool):
         provenance_chain = tuple(self._get_provenance_chain(context))
 
         # Use class variable to track which sources are currently being processed
-        store = self.vector_store
+        store = self._vector_store
 
         async with self._progress_lock:
             if store not in self._sources_in_progress:
@@ -325,7 +325,7 @@ class MetadataLookup(VectorLookupTool):
                     )
                     tasks.append(task)
             else:
-                await self.vector_store.upsert(
+                await self._vector_store.upsert(
                     [{
                         "text": table_name,
                         "metadata": {
@@ -423,7 +423,7 @@ class MetadataLookup(VectorLookupTool):
                 log_debug(f"[MetadataLookup] Upserting {len(enriched_entries)} enriched entries")
                 # Add timeout to the upsert operation to prevent deadlock
                 try:
-                    await asyncio.wait_for(self.vector_store.upsert(enriched_entries), timeout=60)
+                    await asyncio.wait_for(self._vector_store.upsert(enriched_entries), timeout=60)
                     log_debug(f"[MetadataLookup] Successfully upserted {len(enriched_entries)} entries")
                 except TimeoutError:
                     log_debug("[MetadataLookup] Timeout during upsert operation (60 seconds)")
@@ -469,7 +469,7 @@ class MetadataLookup(VectorLookupTool):
             doc_store = self.document_vector_store
             filters = {}
         else:
-            doc_store = self.vector_store
+            doc_store = self._vector_store
             filters = {"type": "document"}
 
         # Get all document filenames from vector store
@@ -530,7 +530,7 @@ class MetadataLookup(VectorLookupTool):
         all_docs.sort(key=lambda c: c.similarity, reverse=True)
         return all_docs[:self.n_documents * 2]  # Return top chunks across all files
 
-    async def _gather_info(self, messages: list[dict[str, str]], context: TContext) -> MetadataLookupOutputs:
+    async def _gather_info(self, messages: list[Message], context: TContext) -> MetadataLookupOutputs:
         """Gather relevant information about the tables based on the user query."""
         query = messages[-1]["content"]
         query_filters = {
@@ -546,7 +546,7 @@ class MetadataLookup(VectorLookupTool):
         # Skip query refinement if there are fewer than 5 tables
         if total_tables < 5:
             # Perform search without refinement
-            results = await self.vector_store.query(query, top_k=self.n, filters=query_filters)
+            results = await self._vector_store.query(query, top_k=self.n, filters=query_filters)
         else:
             results = await self._perform_search_with_refinement(query, context, filters=query_filters)
 
@@ -558,7 +558,7 @@ class MetadataLookup(VectorLookupTool):
             fallback_filters = {**query_filters, "provenance_chain": provenance_chain}
             log_debug(f"[MetadataLookup] No results with provenance {query_filters['provenance_chain']}, retrying with {provenance_chain}")
             if total_tables < 5:
-                results = await self.vector_store.query(query, top_k=self.n, filters=fallback_filters)
+                results = await self._vector_store.query(query, top_k=self.n, filters=fallback_filters)
             else:
                 results = await self._perform_search_with_refinement(query, context, filters=fallback_filters)
 
