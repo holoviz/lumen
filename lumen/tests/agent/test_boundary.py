@@ -10,15 +10,13 @@ import ast
 
 from pathlib import Path
 
-import lumen.agent
-
 LEGACY = (
     "llm", "actor", "agents", "coordinator", "tools", "ui", "editors",
     "controls", "report", "story", "vector_store", "embeddings",
 )
 BLOCKED = tuple(f"lumen.ai.{name}" for name in LEGACY)
 
-ROOT = Path(lumen.agent.__file__).parent
+ROOT = Path(__file__).parents[2] / "agent"
 
 
 def _blocked(name):
