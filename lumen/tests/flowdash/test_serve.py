@@ -807,7 +807,7 @@ from pathlib import Path
 
 import param
 
-from lumen.ai.analysis import Analysis
+from lumen.analysis import Analysis
 from lumen.tests.flowdash.util import read_output
 
 sys.path.insert(0, str(Path(__file__).parent))
@@ -836,7 +836,7 @@ NOT_AN_ANALYSIS = param.Parameterized
 def analyses_file(csv):
     pytest.importorskip("lumen.ai.analysis")
     (csv.parent / "shared_analysis.py").write_text(
-        "from lumen.ai.analysis import Analysis\n\n\nclass Shared(Analysis):\n    pass\n"
+        "from lumen.analysis import Analysis\n\n\nclass Shared(Analysis):\n    pass\n"
     )
     path = csv.parent / "my_analyses.py"
     path.write_text(ANALYSES_PY)

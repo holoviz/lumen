@@ -117,16 +117,6 @@ def test_grains_fall_back_to_queryable_granularities_of_older_dbtsl_releases():
     assert _queryable_grains(None) is None
 
 
-def test_dbtsl_lookup_names_the_grains_of_either_dbtsl_release():
-    import enum
-
-    from lumen.ai.tools.dbtsl_lookup import _grain_names
-
-    grain = enum.Enum("TimeGranularity", {"MONTH": "MONTH"})
-    assert _grain_names(types.SimpleNamespace(queryable_time_granularities=["DAY", "fiscal_quarter"])) == ["DAY", "fiscal_quarter"]
-    assert _grain_names(types.SimpleNamespace(queryable_granularities=[grain.MONTH])) == ["MONTH"]
-
-
 # ---------------------------------------------------------------------------
 # Config validation & secret handling
 

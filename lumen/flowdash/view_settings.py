@@ -15,6 +15,8 @@ import copy
 
 from typing import Any
 
+from ..data.vegalite import is_compound_vegalite
+
 try:
     from panel_flowdash import SpecSetting
 except ImportError:  # panel-flowdash without spec settings
@@ -132,8 +134,6 @@ def _pixels(key: str):
 
 
 def _compound(spec: dict) -> bool:
-    from ..ai.utils import is_compound_vegalite
-
     return is_compound_vegalite(spec)
 
 

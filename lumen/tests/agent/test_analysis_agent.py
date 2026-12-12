@@ -15,7 +15,7 @@ from lumen.agent import AgentSession, _graph
 from lumen.agent.authoring import add_analysis, add_chart
 from lumen.agent.data import list_tables
 from lumen.agent.edits import dashboard_state
-from lumen.ai.analysis import Analysis
+from lumen.analysis import Analysis
 from lumen.flowdash import ANALYSIS_ID
 from lumen.pipeline import Pipeline
 from lumen.sources.base import InMemorySource

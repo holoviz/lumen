@@ -73,6 +73,7 @@ from panel_flowdash.util import is_failure
 
 from ..data.sql import _legal_order
 from ..data.utils import ANSI_ESCAPE
+from ..data.vegalite import is_compound_vegalite
 from ..pipeline import Pipeline
 from ..sources.base import BaseSQLSource, QueryTimeoutError, Source
 from ..sources.duckdb import DuckDBSource
@@ -2682,8 +2683,6 @@ def responsive_spec(spec: dict[str, Any]) -> dict[str, Any]:
     ``autosize`` is ``"pad"`` or ``"none"``. A compound chart, which
     Vega-Lite cannot size to a container, is returned as it is.
     """
-    from ..ai.utils import is_compound_vegalite
-
     autosize = spec.get("autosize")
     if isinstance(autosize, dict):
         autosize = autosize.get("type")

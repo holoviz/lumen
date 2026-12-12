@@ -11,7 +11,7 @@ from panel_flowdash.agent import (
     DashboardOps, OperationError, dashboard_from_yaml, dashboard_to_yaml,
 )
 
-from lumen.ai.analysis import Analysis
+from lumen.analysis import Analysis
 from lumen.flowdash import (
     AGGREGATE_ID, ANALYSES_KEY, ANALYSIS_ID, COMPONENTS, TABLE_ID, VIEW_ID,
     AnalysisNode, bind_analysis, bind_source, bound_analyses,
