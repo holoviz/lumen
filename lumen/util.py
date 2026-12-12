@@ -36,14 +36,16 @@ from panel.viewable import (
 # Panel and Param internals used by the spec file-path checks (as of Panel
 # 1.11). They are imported here so that a rename fails at import time instead
 # of silently disabling a check.
-from panel.chat.feed import ChatFeed  # isort: skip
-from panel.chat.message import ChatMessage  # isort: skip
-from panel.pane.base import ReplacementPane  # isort: skip
-from panel.pane.image import FileBase  # isort: skip
-from panel.pane.media import _MediaBase  # isort: skip
-from panel.param import ReactiveExpr  # isort: skip
-from panel.widgets.file_selector import BaseFileSelector  # isort: skip
-from param.parameterized import transform_reference  # isort: skip
+# isort: off
+from panel.chat.feed import ChatFeed
+from panel.chat.message import ChatMessage
+from panel.pane.base import ReplacementPane
+from panel.pane.image import FileBase
+from panel.pane.media import _MediaBase
+from panel.param import ReactiveExpr
+from panel.widgets.file_selector import BaseFileSelector
+from param.parameterized import transform_reference
+# isort: on
 
 log = getLogger(__name__)
 
@@ -785,13 +787,19 @@ def _is_reactive_ref(value, *, include_widgets: bool = False) -> bool:
     return False
 
 
+def _vtkjs_type() -> type | None:
+    vtk_mod = sys.modules.get('panel.pane.vtk.vtk')
+    if vtk_mod is None:
+        return None
+    vtkjs = getattr(vtk_mod, 'VTKJS', None)
+    return vtkjs if isinstance(vtkjs, type) else None
+
+
 def _file_reading_panes() -> tuple[type, ...]:
     panes: list[type] = [FileBase, _MediaBase]
-    vtk_mod = sys.modules.get('panel.pane.vtk.vtk')
-    if vtk_mod is not None:
-        vtkjs = getattr(vtk_mod, 'VTKJS', None)
-        if isinstance(vtkjs, type):
-            panes.append(vtkjs)
+    vtkjs = _vtkjs_type()
+    if vtkjs is not None:
+        panes.append(vtkjs)
     return tuple(panes)
 
 
@@ -800,48 +808,84 @@ def _is_allowed_media_object(owner_type: type, value) -> bool:
         return False
     if not isinstance(value, str):
         return True
-    if not value or _is_http_url(value):
+    if not value:
         return True
+    if _is_http_url(value):
+        vtkjs = _vtkjs_type()
+        return not (vtkjs is not None and issubclass(owner_type, vtkjs))
     if issubclass(owner_type, (pn.pane.SVG, pn.pane.Image)) and _is_inline_svg(value):
         return True
     return False
 
 
-def _refuse_child_file_path(value, msg: str) -> None:
+def _refuse_child_file_path(value, msg: str, *, url_msg: str | None = None) -> None:
     if isinstance(value, os.PathLike) or _is_reactive_ref(value):
         raise ValueError(msg)
-    if not isinstance(value, str) or not value:
-        return
-    if _is_http_url(value) or _is_inline_svg(value):
+    if not isinstance(value, str) or not value or _is_inline_svg(value):
         return
     pane_type = pn.pane.PaneBase.get_pane_type(value)
     if pane_type is not None and issubclass(pane_type, _file_reading_panes()):
-        raise ValueError(msg)
+        if not _is_allowed_media_object(pane_type, value):
+            raise ValueError(url_msg if (url_msg and _is_http_url(value)) else msg)
 
 
-def _refuse_avatar_file_path(value, msg: str) -> None:
+def _refuse_avatar_file_path(
+    value,
+    msg: str,
+    *,
+    allow_url: bool = True,
+    url_msg: str | None = None,
+) -> None:
     if isinstance(value, os.PathLike) or _is_reactive_ref(value, include_widgets=True):
         raise ValueError(msg)
+    if (
+        not allow_url
+        and isinstance(value, FileBase)
+        and isinstance(value.object, str)
+        and _is_http_url(value.object)
+    ):
+        raise ValueError(url_msg or msg)
     if not isinstance(value, str) or len(value) <= 1:
         return
-    if _is_http_url(value) or _is_inline_svg(value):
-        return
-    if pn.pane.Image.applies(value):
+    if _is_http_url(value):
+        if not allow_url:
+            raise ValueError(url_msg or msg)
+    elif not _is_inline_svg(value) and pn.pane.Image.applies(value):
         raise ValueError(msg)
-    pane_type = pn.pane.PaneBase.get_pane_type(value)
-    if pane_type is not None and issubclass(pane_type, _file_reading_panes()):
-        raise ValueError(msg)
+    _refuse_child_file_path(value, msg, url_msg=url_msg)
 
 
-def _pmui_page_type() -> type | None:
+def _refuse_avatar_mapping(
+    value,
+    msg: str,
+    *,
+    allow_url: bool = True,
+    url_msg: str | None = None,
+) -> None:
+    if _is_reactive_ref(value, include_widgets=True):
+        raise ValueError(msg)
+    if isinstance(value, dict):
+        for avatar in value.values():
+            _refuse_avatar_file_path(avatar, msg, allow_url=allow_url, url_msg=url_msg)
+
+
+def _pmui_type(name: str) -> type | None:
     # Looked up rather than imported so Lumen does not import
-    # panel_material_ui eagerly; a spec naming a Page has imported it.
+    # panel_material_ui eagerly; a spec naming a pmui component has imported it.
     pmui = sys.modules.get('panel_material_ui')
-    page = getattr(pmui, 'Page', None)
-    return page if isinstance(page, type) else None
+    cls = getattr(pmui, name, None)
+    return cls if isinstance(cls, type) else None
 
 
-def _refuse_page_file_path(pname: str, value, msg: str) -> None:
+def _is_pmui_chat_type(cls: type) -> bool:
+    chat_types = tuple(
+        t for name in ('ChatMessage', 'ChatFeed')
+        if (t := _pmui_type(name)) is not None
+    )
+    return bool(chat_types) and issubclass(cls, chat_types)
+
+
+def _refuse_page_file_path(pname: str, value, msg: str, *, url_msg: str | None = None) -> None:
     if pname == 'template':
         # A string is either a file path or a Jinja template compiled with an
         # unsandboxed environment, so neither may come from a spec.
@@ -851,15 +895,15 @@ def _refuse_page_file_path(pname: str, value, msg: str) -> None:
         if _is_reactive_ref(value, include_widgets=True):
             raise ValueError(msg)
         for icon in (value.values() if isinstance(value, dict) else [value]):
-            _refuse_avatar_file_path(icon, msg)
-    elif pname in ('favicon', 'apple_touch_icon'):
-        _refuse_avatar_file_path(value, msg)
+            _refuse_avatar_file_path(icon, msg, url_msg=url_msg)
+    elif pname == 'favicon':
+        _refuse_avatar_file_path(value, msg, url_msg=url_msg)
     elif pname == 'meta':
         if _is_reactive_ref(value, include_widgets=True):
             raise ValueError(msg)
         if isinstance(value, param.Parameterized):
             for key in ('icon', 'apple_touch_icon'):
-                _refuse_avatar_file_path(getattr(value, key, None), msg)
+                _refuse_avatar_file_path(getattr(value, key, None), msg, url_msg=url_msg)
 
 
 def refuse_file_reading_type(owner: str, cls: type) -> None:
@@ -879,53 +923,82 @@ def refuse_file_reading_type(owner: str, cls: type) -> None:
 def refuse_file_path(
     owner: str,
     pname: str,
-    parameter: param.Parameter,
+    parameter: param.Parameter | None,
     value,
     owner_type: type | None = None,
 ) -> None:
     """
-    Raise if deserializing or passing ``value`` to ``parameter`` would read a file.
+    Raise if deserializing or passing ``value`` to ``parameter`` would read a
+    server file or fetch a remote URL on the server.
 
     Spec values come from YAML files, URLs, saved dashboards and LLMs, so a
     string, path, or reactive reference must never reach a deserializer or
-    Panel component that loads it from the server's disk.
+    Panel component that loads it from the server's disk or fetches a URL
+    server-side.
     """
     msg = (
         f"{owner} cannot read {pname!r} from a file path; spec values "
         "are never loaded from files on the server."
     )
+    url_msg = (
+        f"{owner} cannot fetch {pname!r} from a URL on the server; spec values "
+        "may not trigger server-side requests."
+    )
     if isinstance(value, (str, os.PathLike)) and isinstance(parameter, PATH_DESERIALIZERS):
         raise ValueError(msg)
 
     cls = owner_type if owner_type is not None else getattr(parameter, 'owner', None)
-    page_type = _pmui_page_type()
+    page_type = _pmui_type('Page')
     if isinstance(cls, type):
         if page_type is not None and issubclass(cls, page_type):
-            _refuse_page_file_path(pname, value, msg)
+            _refuse_page_file_path(pname, value, msg, url_msg=url_msg)
         elif pname == 'file' and issubclass(cls, pn.widgets.FileDownload):
             if isinstance(value, (str, os.PathLike)) or _is_reactive_ref(value, include_widgets=True):
                 raise ValueError(msg)
+        elif pname == 'embed' and issubclass(cls, _file_reading_panes() + (ChatMessage, ChatFeed)):
+            if _is_reactive_ref(value, include_widgets=True) or value:
+                raise ValueError(url_msg)
         elif pname == 'object' and issubclass(cls, _file_reading_panes()):
             if not _is_allowed_media_object(cls, value):
-                raise ValueError(msg)
-        elif pname == 'object' and issubclass(cls, (ReplacementPane, ReactiveExpr, ChatMessage)):
-            _refuse_child_file_path(value, msg)
+                raise ValueError(url_msg if isinstance(value, str) and _is_http_url(value) else msg)
+        elif (
+            (pname == 'object' and issubclass(cls, (ReplacementPane, ReactiveExpr, ChatMessage, ChatFeed)))
+            or (pname == 'value' and issubclass(cls, ChatFeed))
+        ):
+            _refuse_child_file_path(value, msg, url_msg=url_msg)
         elif pname == 'avatar' and issubclass(cls, (ChatMessage, ChatFeed)):
-            _refuse_avatar_file_path(value, msg)
+            _refuse_avatar_file_path(
+                value, msg, allow_url=not _is_pmui_chat_type(cls), url_msg=url_msg,
+            )
         elif pname == 'callback_avatar' and issubclass(cls, ChatFeed):
-            _refuse_avatar_file_path(value, msg)
+            _refuse_avatar_file_path(
+                value, msg, allow_url=not _is_pmui_chat_type(cls), url_msg=url_msg,
+            )
+        elif pname == 'default_avatars' and issubclass(cls, (ChatMessage, ChatFeed)):
+            _refuse_avatar_mapping(
+                value, msg, allow_url=not _is_pmui_chat_type(cls), url_msg=url_msg,
+            )
         elif pname == 'message_params' and issubclass(cls, ChatFeed):
             if _is_reactive_ref(value):
                 raise ValueError(msg)
             if isinstance(value, dict):
+                allow_url = not _is_pmui_chat_type(cls)
+                if _is_reactive_ref(value.get('embed'), include_widgets=True) or value.get('embed'):
+                    raise ValueError(url_msg)
                 if 'avatar' in value:
-                    _refuse_avatar_file_path(value['avatar'], msg)
+                    _refuse_avatar_file_path(
+                        value['avatar'], msg, allow_url=allow_url, url_msg=url_msg,
+                    )
+                if 'default_avatars' in value:
+                    _refuse_avatar_mapping(
+                        value['default_avatars'], msg, allow_url=allow_url, url_msg=url_msg,
+                    )
                 for key in ('object', 'value'):
                     if key in value:
-                        _refuse_child_file_path(value[key], msg)
+                        _refuse_child_file_path(value[key], msg, url_msg=url_msg)
 
     if isinstance(parameter, Child):
-        _refuse_child_file_path(value, msg)
+        _refuse_child_file_path(value, msg, url_msg=url_msg)
     elif isinstance(parameter, Children):
         if _is_reactive_ref(value):
             raise ValueError(msg)
@@ -933,13 +1006,13 @@ def refuse_file_path(
             for item in value:
                 # Tabs/Accordion accept (title, child) pairs alongside plain children.
                 child = item[1] if isinstance(item, (list, tuple)) and len(item) == 2 else item
-                _refuse_child_file_path(child, msg)
+                _refuse_child_file_path(child, msg, url_msg=url_msg)
     elif isinstance(parameter, ChildDict):
         if _is_reactive_ref(value):
             raise ValueError(msg)
         if isinstance(value, dict):
             for child in value.values():
-                _refuse_child_file_path(child, msg)
+                _refuse_child_file_path(child, msg, url_msg=url_msg)
 
 
 def is_ref(value):

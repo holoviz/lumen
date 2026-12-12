@@ -354,8 +354,7 @@ class Component(Parameterized):
                     continue
                 if is_class_spec(spec[p]):
                     check_class_value(ptype, p, v)
-                if p in ptype.param:
-                    refuse_file_path(ptype.__name__, p, ptype.param[p], v, owner_type=ptype)
+                refuse_file_path(ptype.__name__, p, ptype.param[p] if p in ptype.param else None, v, owner_type=ptype)
             elif isinstance(v, list) and all(isinstance(o, dict) and 'type' in o for o in v):
                 bound = parameter_class_bound(ptype, p)
                 resolved = []
@@ -367,24 +366,21 @@ class Component(Parameterized):
                         check_class_value(ptype, p, robj)
                     resolved.append(robj)
                 v = resolved
-                if p in ptype.param:
-                    refuse_file_path(ptype.__name__, p, ptype.param[p], v, owner_type=ptype)
+                refuse_file_path(ptype.__name__, p, ptype.param[p] if p in ptype.param else None, v, owner_type=ptype)
             elif is_ref(v):
                 if v == '$data':
                     v = objects['pipeline'].param.data
                 else:
                     v = state.resolve_reference(v)
-                if p in ptype.param:
-                    refuse_file_path(ptype.__name__, p, ptype.param[p], v, owner_type=ptype)
+                refuse_file_path(ptype.__name__, p, ptype.param[p] if p in ptype.param else None, v, owner_type=ptype)
             else:
-                if p in ptype.param:
-                    # deserialize_value parses a string as JSON first and
-                    # passes it on as is when that fails, so both are checked.
-                    try:
-                        decoded = json.loads(v) if isinstance(v, str) else v
-                    except ValueError:
-                        decoded = v
-                    refuse_file_path(ptype.__name__, p, ptype.param[p], decoded, owner_type=ptype)
+                # deserialize_value parses a string as JSON first and
+                # passes it on as is when that fails, so both are checked.
+                try:
+                    decoded = json.loads(v) if isinstance(v, str) else v
+                except ValueError:
+                    decoded = v
+                refuse_file_path(ptype.__name__, p, ptype.param[p] if p in ptype.param else None, decoded, owner_type=ptype)
                 try:
                     v = ptype.param.deserialize_value(p, v)
                 except Exception:
@@ -403,8 +399,7 @@ class Component(Parameterized):
                 obj_cls = type(obj)
                 for p, ref in refs.items():
                     val = cls._materialize_object(ref, objects=objects, depth=depth+1)
-                    if p in obj_cls.param:
-                        refuse_file_path(obj_cls.__name__, p, obj_cls.param[p], val, owner_type=obj_cls)
+                    refuse_file_path(obj_cls.__name__, p, obj_cls.param[p] if p in obj_cls.param else None, val, owner_type=obj_cls)
                     param_refs[p] = val
                 obj.param.update(param_refs)
         return obj

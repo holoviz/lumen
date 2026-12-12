@@ -264,19 +264,46 @@ def test_audio_and_video_allow_bytesio_and_empty():
         assert empty.object.object is None
 
 
-def test_vtkjs_pane_refuses_local_path_and_allows_url_and_bytesio(tmp_path):
+def test_vtkjs_pane_refuses_local_path_and_url_and_allows_bytesio(tmp_path):
     local = tmp_path / 'scene.vtkjs'
     local.write_bytes(b'PK\x03\x04')
     with pytest.raises(ValueError, match="VTKJS cannot read 'object' from a file path"):
         View.from_spec({'type': 'panel', 'spec': {'type': 'panel.pane.vtk.vtk.VTKJS', 'object': str(local)}})
 
     url = 'https://example.com/scene.vtkjs'
-    view = View.from_spec({'type': 'panel', 'spec': {'type': 'panel.pane.vtk.vtk.VTKJS', 'object': url}})
-    assert view.object.object == url
+    with pytest.raises(ValueError, match="VTKJS cannot fetch 'object' from a URL on the server"):
+        View.from_spec({'type': 'panel', 'spec': {'type': 'panel.pane.vtk.vtk.VTKJS', 'object': url}})
+    with pytest.raises(ValueError, match="Column cannot fetch 'objects' from a URL on the server"):
+        View.from_spec({'type': 'panel', 'spec': {'type': 'panel.layout.Column', 'objects': [url]}})
 
     buf = io.BytesIO(b'PK\x03\x04')
     buf_view = View.from_spec({'type': 'panel', 'spec': {'type': 'panel.pane.vtk.vtk.VTKJS', 'object': buf}})
     assert buf_view.object.object is buf
+
+
+@pytest.mark.parametrize('pane_type,url', [
+    ('panel.pane.Image', 'http://127.0.0.1:9/a.png'),
+    ('panel.pane.PNG', 'http://127.0.0.1:9/a.png'),
+    ('panel.pane.SVG', 'http://127.0.0.1:9/a.svg'),
+    ('panel.pane.PDF', 'http://127.0.0.1:9/a.pdf'),
+])
+def test_file_reading_panes_refuse_embed(pane_type, url):
+    cls_name = pane_type.rsplit('.', 1)[-1]
+    for bad_embed in (
+        True,
+        'true',
+        1,
+        {'type': 'rx', 'input_obj': False},
+        {'type': 'panel.widgets.Checkbox', 'value': True},
+        {'type': 'panel.widgets.Checkbox', 'value': False},
+    ):
+        spec = {'type': 'panel', 'spec': {'type': pane_type, 'object': url, 'embed': bad_embed}}
+        with pytest.raises(ValueError, match=f"{cls_name} cannot fetch 'embed' from a URL on the server"):
+            View.from_spec(spec)
+
+    ok = View.from_spec({'type': 'panel', 'spec': {'type': pane_type, 'object': url, 'embed': False}})
+    assert ok.object.object == url
+    assert ok.object.embed is False
 
 
 def test_layout_children_refuse_auto_dispatched_local_paths(tmp_path):
@@ -468,9 +495,12 @@ def test_gridspec_and_placeholder_refuse_auto_dispatched_local_paths(tmp_path):
 
 
 @pytest.mark.parametrize('chat_type', ['panel.chat.ChatMessage', 'panel_material_ui.ChatMessage'])
-def test_chat_message_refuses_local_paths_in_object_and_avatar(tmp_path, chat_type):
+def test_chat_message_refuses_local_paths_in_object_and_avatar(tmp_path, monkeypatch, chat_type):
     if chat_type.startswith('panel_material_ui'):
         pytest.importorskip('panel_material_ui')
+    import requests
+    monkeypatch.setattr(requests, 'request', lambda *a, **k: pytest.fail(f'unexpected server fetch: {a} {k}'))
+
     svg = tmp_path / 'secret.svg'
     svg.write_text(_SVG_STR)
     png = tmp_path / 'secret.png'
@@ -482,6 +512,11 @@ def test_chat_message_refuses_local_paths_in_object_and_avatar(tmp_path, chat_ty
     for bad_avatar in (str(svg), str(png), png, f'file://{svg}'):
         with pytest.raises(ValueError, match="ChatMessage cannot read 'avatar' from a file path"):
             View.from_spec({'type': 'panel', 'spec': {'type': chat_type, 'object': 'hi', 'avatar': bad_avatar}})
+        with pytest.raises(ValueError, match="ChatMessage cannot read 'default_avatars' from a file path"):
+            View.from_spec({
+                'type': 'panel',
+                'spec': {'type': chat_type, 'object': 'hi', 'default_avatars': {'user': bad_avatar}},
+            })
 
     ok = View.from_spec({
         'type': 'panel',
@@ -489,11 +524,35 @@ def test_chat_message_refuses_local_paths_in_object_and_avatar(tmp_path, chat_ty
     })
     assert ok.object.avatar == '🤖'
 
-    ok_url = View.from_spec({
-        'type': 'panel',
-        'spec': {'type': chat_type, 'object': 'Hello chat', 'avatar': 'https://example.com/avatar.png'},
-    })
-    assert ok_url.object.avatar == 'https://example.com/avatar.png'
+    url = 'https://example.com/avatar.png'
+    if chat_type.startswith('panel_material_ui'):
+        # panel-material-ui ChatMessage fetches URL avatars server-side unconditionally.
+        with pytest.raises(ValueError, match="ChatMessage cannot fetch 'avatar' from a URL on the server"):
+            View.from_spec({'type': 'panel', 'spec': {'type': chat_type, 'object': 'hi', 'avatar': url}})
+        with pytest.raises(ValueError, match="ChatMessage cannot fetch 'avatar' from a URL on the server"):
+            View.from_spec({
+                'type': 'panel',
+                'spec': {
+                    'type': chat_type, 'object': 'hi',
+                    'avatar': {'type': 'panel.pane.PNG', 'object': url},
+                },
+            })
+        with pytest.raises(ValueError, match="ChatMessage cannot fetch 'default_avatars' from a URL on the server"):
+            View.from_spec({
+                'type': 'panel',
+                'spec': {'type': chat_type, 'object': 'hi', 'default_avatars': {'user': url}},
+            })
+        ok_svg = View.from_spec({
+            'type': 'panel',
+            'spec': {'type': chat_type, 'object': 'Hello chat', 'avatar': _SVG_STR},
+        })
+        assert ok_svg.object.avatar == _SVG_STR
+    else:
+        ok_url = View.from_spec({
+            'type': 'panel',
+            'spec': {'type': chat_type, 'object': 'Hello chat', 'avatar': url},
+        })
+        assert ok_url.object.avatar == url
 
 
 def test_chat_feed_and_interface_refuse_local_paths_in_avatar_and_message_params(tmp_path):
@@ -508,12 +567,38 @@ def test_chat_feed_and_interface_refuse_local_paths_in_avatar_and_message_params
     with pytest.raises(ValueError, match="ChatFeed cannot read 'message_params' from a file path"):
         View.from_spec({
             'type': 'panel',
+            'spec': {'type': 'panel.chat.ChatFeed', 'message_params': {'default_avatars': {'user': str(svg)}}},
+        })
+    with pytest.raises(ValueError, match="ChatFeed cannot fetch 'message_params' from a URL on the server"):
+        View.from_spec({
+            'type': 'panel',
+            'spec': {'type': 'panel.chat.ChatFeed', 'message_params': {'embed': True}},
+        })
+    with pytest.raises(ValueError, match="ChatFeed cannot read 'message_params' from a file path"):
+        View.from_spec({
+            'type': 'panel',
             'spec': {'type': 'panel.chat.ChatFeed', 'message_params': {'object': str(svg)}},
         })
     with pytest.raises(ValueError, match="ChatFeed cannot read 'callback_avatar' from a file path"):
         View.from_spec({
             'type': 'panel',
             'spec': {'type': 'panel.chat.ChatFeed', 'callback_avatar': str(svg)},
+        })
+    # ChatFeed forwards unknown kwargs into message_params at init time.
+    with pytest.raises(ValueError, match="ChatFeed cannot read 'avatar' from a file path"):
+        View.from_spec({
+            'type': 'panel',
+            'spec': {'type': 'panel.chat.ChatFeed', 'avatar': str(svg)},
+        })
+    with pytest.raises(ValueError, match="ChatFeed cannot read 'default_avatars' from a file path"):
+        View.from_spec({
+            'type': 'panel',
+            'spec': {'type': 'panel.chat.ChatFeed', 'default_avatars': {'user': str(svg)}},
+        })
+    with pytest.raises(ValueError, match="ChatFeed cannot fetch 'embed' from a URL on the server"):
+        View.from_spec({
+            'type': 'panel',
+            'spec': {'type': 'panel.chat.ChatFeed', 'embed': True},
         })
     with pytest.raises(ValueError, match="ChatInterface cannot read 'avatar' from a file path"):
         View.from_spec({
@@ -530,6 +615,27 @@ def test_chat_feed_and_interface_refuse_local_paths_in_avatar_and_message_params
         },
     })
     assert ok_feed.object.callback_avatar == 'Bot'
+
+
+def test_pmui_chat_feed_and_interface_refuse_url_avatars():
+    pytest.importorskip('panel_material_ui')
+    url = 'https://example.com/avatar.png'
+    with pytest.raises(ValueError, match="ChatFeed cannot fetch 'callback_avatar' from a URL on the server"):
+        View.from_spec({'type': 'panel', 'spec': {'type': 'panel_material_ui.ChatFeed', 'callback_avatar': url}})
+    with pytest.raises(ValueError, match="ChatFeed cannot fetch 'avatar' from a URL on the server"):
+        View.from_spec({'type': 'panel', 'spec': {'type': 'panel_material_ui.ChatFeed', 'avatar': url}})
+    with pytest.raises(ValueError, match="ChatFeed cannot fetch 'default_avatars' from a URL on the server"):
+        View.from_spec({
+            'type': 'panel',
+            'spec': {'type': 'panel_material_ui.ChatFeed', 'default_avatars': {'user': url}},
+        })
+    with pytest.raises(ValueError, match="ChatFeed cannot fetch 'message_params' from a URL on the server"):
+        View.from_spec({
+            'type': 'panel',
+            'spec': {'type': 'panel_material_ui.ChatFeed', 'message_params': {'avatar': url}},
+        })
+    with pytest.raises(ValueError, match="ChatInterface cannot fetch 'avatar' from a URL on the server"):
+        View.from_spec({'type': 'panel', 'spec': {'type': 'panel_material_ui.ChatInterface', 'avatar': url}})
 
 
 def test_inline_svg_with_xml_prolog_and_data_uri_edge_cases():
@@ -560,11 +666,11 @@ def test_download_view_drops_unknown_spec_keys(tmp_path):
 
 
 @pytest.mark.parametrize('pname,make_value', [
-    ('template', lambda path: str(path)),
+    ('template', str),
     ('template', lambda path: "{{ self.__init__.__globals__.__builtins__.__import__('os').getpid() }}"),
-    ('logo', lambda path: str(path)),
+    ('logo', str),
     ('logo', lambda path: {'default': 'https://example.com/logo.png', 'sm': str(path)}),
-    ('favicon', lambda path: str(path)),
+    ('favicon', str),
     ('meta', lambda path: {'type': 'panel_material_ui.template.base.Meta', 'icon': str(path)}),
     ('meta', lambda path: {'type': 'panel_material_ui.template.base.Meta', 'apple_touch_icon': str(path)}),
 ], ids=['template-path', 'template-jinja', 'logo', 'logo-breakpoint', 'favicon', 'meta-icon', 'meta-apple-touch-icon'])
