@@ -534,7 +534,10 @@ class DuckDBSource(BaseSQLSource):
         for name, df in tables.items():
             if isinstance(df, pd.DataFrame):
                 # DuckDB occasionally has issues with the new pandas string dtype
-                for col in df.select_dtypes(include=['string']).columns:
+                string_columns = df.select_dtypes(include=['string']).columns
+                if len(string_columns):
+                    df = df.copy(deep=False)
+                for col in string_columns:
                     df[col] = df[col].astype(object)
                 source._ingest_table(name, df)
             else:
