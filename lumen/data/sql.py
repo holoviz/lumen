@@ -18,7 +18,9 @@ from ..sources.base import BaseSQLSource
 from ..transforms.sql import SQLLimit
 from ..util import as_narwhals, as_pandas, is_lazyframe
 from .catalog import Metaset, resolve_table_slug
-from .sharing import shares_values, sharing
+from .sharing import (
+    MASK, pii_columns, shares_values, sharing,
+)
 from .utils import (
     clean_sql, format_error, format_unknown_name, normalize_object_dtypes,
     truncate_to_tokens,
@@ -260,12 +262,33 @@ def exploration_shape(text: str) -> tuple[int, int, bool] | None:
     return int(found.group(2)), int(found.group(3)), bool(found.group(1))
 
 
+def withheld_note(subject: str = "the result") -> str | None:
+    """
+    What the model is told when the sharing level keeps ``subject``'s values
+    from it, so it neither guesses them nor reports numbers it never saw;
+    None when values are shared.
+    """
+    if sharing.share == "sample":
+        return None
+    kept = "its columns and values are" if sharing.share == "none" else "its row values are"
+    return (
+        f"Data sharing is set to {sharing.share!r}, so {kept} withheld from you, but it ran and the user sees "
+        f"{subject} in full. Do not guess, invent or state values from it: describe what it holds and point the "
+        "user to the table or chart for the numbers."
+    )
+
+
 def format_exploration_result(df: "IntoFrame | Frame", *, capped: bool = False) -> str:
     """
     Render an exploration query result as a compact preview for the LLM.
 
     Reports the fetched row count (or a lower bound if capped), column dtypes,
     and a few example rows. Markdown omits index and alignment padding.
+
+    What it shows follows :data:`lumen.data.sharing.sharing`: at "schema"
+    the row count and column types but no rows, at "none" the row count
+    only, and with ``mask_pii`` the values of columns that look like
+    personal data masked.
 
     Only the handful of cells actually rendered is converted to pandas, so a
     polars or pyarrow result reaches the model without the whole frame being
@@ -277,14 +300,15 @@ def format_exploration_result(df: "IntoFrame | Frame", *, capped: bool = False) 
         frame = frame.collect()
     n_rows, n_cols = frame.shape
     parts = [EXPLORATION_SHAPE.format(least="at least " if capped else "", rows=n_rows, columns=n_cols)]
+    if sharing.share == "none":
+        return "\n\n".join([*parts, withheld_note()])
 
     # Normalised because which columns land on object varies by library:
     # pandas converts a DECIMAL to float itself, polars and pyarrow keep it,
     # and an object column is reported as str by the dtype line below.
     names = frame.columns[:EXPLORATION_PREVIEW_COLS]
-    preview = normalize_object_dtypes(as_pandas(
-        frame.select(*[nw.col(name) for name in names]).head(EXPLORATION_PREVIEW_ROWS)
-    ))
+    selected = frame.select(*[nw.col(name) for name in names])
+    preview = normalize_object_dtypes(as_pandas(selected.head(EXPLORATION_PREVIEW_ROWS)))
     if n_cols > EXPLORATION_PREVIEW_COLS:
         parts[0] += f" (showing the first {EXPLORATION_PREVIEW_COLS} columns)"
 
@@ -294,12 +318,18 @@ def format_exploration_result(df: "IntoFrame | Frame", *, capped: bool = False) 
     dtypes = ", ".join(f"{col}: {_dtype_name(dtype)}" for col, dtype in preview.dtypes.items())
     parts.append(f"Columns — {dtypes}")
 
-    if n_rows:
+    if not n_rows:
+        parts.append("The query returned no rows.")
+    elif not shares_values():
+        parts.append(withheld_note())
+    else:
         shown = min(n_rows, EXPLORATION_PREVIEW_ROWS)
         label = "all rows" if shown == n_rows else f"first {shown} of {n_rows} rows"
+        if sharing.mask_pii and (masked := pii_columns(as_pandas(selected.head(50)))):
+            preview = preview.astype({col: object for col in masked})
+            preview[masked] = MASK
+            label += f"; {', '.join(map(str, masked))} look like personal data, so their values are masked as {MASK}; do not guess them"
         parts.append(f"Sample ({label}):\n" + preview.to_markdown(index=False))
-    else:
-        parts.append("The query returned no rows.")
 
     return truncate_to_tokens("\n\n".join(parts), EXPLORATION_MAX_TOKENS)
 

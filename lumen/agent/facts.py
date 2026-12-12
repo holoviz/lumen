@@ -420,14 +420,15 @@ def answer_notes(frame: Any) -> list[str]:
     if len(df) == 1:
         if len(empty) < len(numbers.columns):
             return []
-        values = ", ".join(f"{c} = {_number(numbers[c].iloc[0])}" for c in empty)
-        return [f"The result's only numbers are zero or NULL ({values}), which usually means its filters or dates "
+        values = f" ({', '.join(f'{c} = {_number(numbers[c].iloc[0])}' for c in empty)})" if shares_values() else ""
+        return [f"The result's only numbers are zero or NULL{values}, which usually means its filters or dates "
                 "matched no rows: check them before presenting this as the answer."]
     if empty:
         facts = f"{_join(empty)} {'is' if len(empty) == 1 else 'are'} zero or NULL in all {len(df)} rows"
     elif all(numbers[c].nunique(dropna=False) == 1 for c in numbers.columns):
-        values = ", ".join(f"{c} = {_number(numbers[c].iloc[0])}" for c in numbers.columns)
-        facts = f"all {len(df)} rows hold the same numbers ({values})"
+        values = (f" ({', '.join(f'{c} = {_number(numbers[c].iloc[0])}' for c in numbers.columns)})"
+                  if shares_values() else "")
+        facts = f"all {len(df)} rows hold the same numbers{values}"
     else:
         return []
     return [f"In this result, {facts}, which usually means a filter, date range or join matched less than "
@@ -807,9 +808,12 @@ async def query_notes(source: Source, sql: str, frame: Any,
     tables = _read_tables(tree, source)
     stats = {table: found for table in set(tables.values()) if (found := stats_of(table)) is not None}
     lineage = Lineage(tree, source, stats, dialect)
-    notes = relative_date_notes(tree, lineage)
-    if not notes and answer_notes(frame):
-        notes += span_notes(lineage)
+    notes = []
+    if sharing.share != "none":
+        # Date spans are shown from "schema" on, as under list_tables' headers
+        notes += relative_date_notes(tree, lineage)
+        if not notes and answer_notes(frame):
+            notes += span_notes(lineage)
     by_column: dict[tuple[str, str], list[TextFilter]] = {}
     for found in text_filters(tree, lineage, dialect):
         if stats[found.table].method == EXACT and shares_values(found.column.name):
