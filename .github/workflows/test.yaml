@@ -136,6 +136,13 @@ jobs:
     env:
       ENV: ${{ matrix.environment }}
     steps:
+      # Building panel-flowdash from git invokes panel.io.compile, which requires esbuild on PATH.
+      # On Windows, conda installs esbuild.exe into Library/bin, which uv's build step omits from PATH.
+      - name: Install esbuild on Windows
+        if: runner.os == 'Windows'
+        run: |
+          npm install -g esbuild@0.28.1
+          echo "$(npm prefix -g)" >> "${GITHUB_PATH}"
       - uses: holoviz-dev/holoviz_tasks/pixi-install@ffddda04b2894fea39b407f64d3622d2f19e5a9f # v1
         with:
           environments: ${{ matrix.environment }}
