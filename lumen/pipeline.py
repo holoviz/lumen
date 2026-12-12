@@ -600,8 +600,11 @@ class Pipeline(Viewer, Component):
             col_types = self._column_types(dialect)
         preds: list[SQLPredicate] = []
         for col, val in conditions:
+            col_type = col_types.get(col)
             try:
-                pred = P.from_lumen_condition(col, val, column_type=col_types.get(col))
+                pred = P.from_lumen_condition(col, val, column_type=col_type)
+                if pred is not None:
+                    pred = P.coerce_predicate(pred, col_type)
             except P.PredicateError:
                 return None
             if pred is not None:
@@ -1023,6 +1026,14 @@ class Pipeline(Viewer, Component):
 
         return self._cached_query("span", query, run)
 
+    def _fetch_frame(self, sql: str) -> nw.DataFrame[Any]:
+        def run() -> nw.DataFrame[Any]:
+            raw = Q.parse_temporal_frame(self.sql_transforms, self.source.fetch(sql))
+            frame = nw.from_native(raw)
+            return frame.collect() if isinstance(frame, nw.LazyFrame) else frame
+
+        return self._cached_query("frame", sql, run)
+
     def to_frame(self, *, limit: int | None = None) -> nw.DataFrame[Any]:
         """Materialize rows as an eager Narwhals :class:`~narwhals.DataFrame`.
 
@@ -1033,28 +1044,27 @@ class Pipeline(Viewer, Component):
         if limit is not None and limit < 0:
             raise ValueError(f"limit must be non-negative, got {limit!r}.")
 
-        sql = self.compiled_sql(limit=limit)
-        if sql is None:
+        unbounded = self.compiled_sql()
+        if unbounded is None:
             frame = nw.from_native(self._compute_data(include_predicates=False))
             frame = Q.filter_frame(frame, self.predicates)
             if limit is not None:
                 frame = frame.head(limit)
             return frame.collect() if isinstance(frame, nw.LazyFrame) else frame
 
-        if limit is not None and getattr(self.source, "cache_data", True):
-            unbounded = self.compiled_sql()
-            hit, full = Q.source_query_cache(self.source).get(
-                ("frame", Q.sql_digest(unbounded)), getattr(self.source, "_cache_generation", 0)
-            )
-            if hit:
-                return full.head(limit)
+        if limit is not None:
+            if getattr(self.source, "cache_data", True):
+                hit, full = Q.source_query_cache(self.source).get(
+                    ("frame", Q.sql_digest(unbounded)), getattr(self.source, "_cache_generation", 0)
+                )
+                if hit:
+                    return full.head(limit)
+            dialect = P.normalize_dialect(getattr(self.source, "dialect", None))
+            sql = SQLLimit(limit=limit, read=dialect, write=dialect).apply(unbounded)
+        else:
+            sql = unbounded
 
-        def run() -> nw.DataFrame[Any]:
-            raw = Q.parse_temporal_frame(self.sql_transforms, self.source.fetch(sql))
-            frame = nw.from_native(raw)
-            return frame.collect() if isinstance(frame, nw.LazyFrame) else frame
-
-        return self._cached_query("frame", sql, run)
+        return self._fetch_frame(sql)
 
     def to_dataset(self):
         """Return the pipeline data as a gridded ``xarray.Dataset`` when backed by
@@ -1136,8 +1146,8 @@ class Pipeline(Viewer, Component):
 
     def _compute_data(self, *, include_predicates: bool = True):
         if include_predicates and (self.predicates or self._filter_query()) and self._is_lean_sql():
-            if self.compiled_sql() is not None:
-                return to_backend(self.to_frame().to_native(), self.dataframe_backend)
+            if (sql := self.compiled_sql()) is not None:
+                return to_backend(self._fetch_frame(sql).to_native(), self.dataframe_backend)
 
         query = self._filter_query()
 

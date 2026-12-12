@@ -969,3 +969,75 @@ class TestFiltersAreNeverDropped:
         assert unapplied == []
         assert p_nofilt_pred.compiled_sql(include_limit=False) is None
         assert p_nofilt_pred.to_dataset() is None
+
+    def test_widget_filter_coerces_values_to_column_type(self):
+        """Widget filters on lean SQL pipelines coerce values against the column type (e.g. ints on VARCHAR)."""
+        pytest.importorskip("duckdb")
+        from lumen.filters.base import ConstantFilter
+        from lumen.sources.duckdb import DuckDBSource
+
+        src = DuckDBSource(uri=":memory:", tables={"t": "SELECT * FROM t"})
+        src._connection.execute("CREATE TABLE t (fips VARCHAR, v INT)")
+        src._connection.execute("INSERT INTO t VALUES ('06', 1), ('48', 2), ('XX', 3)")
+
+        p_list = Pipeline(
+            source=src,
+            table="t",
+            filters=[ConstantFilter(field="fips", value=[6, 48])],
+        )
+        assert p_list.data["fips"].tolist() == ["48"]
+        assert p_list.to_frame()["fips"].to_list() == ["48"]
+
+        p_scalar = Pipeline(
+            source=src,
+            table="t",
+            filters=[ConstantFilter(field="fips", value=48)],
+        )
+        assert p_scalar.data["fips"].tolist() == ["48"]
+        assert p_scalar.to_frame()["fips"].to_list() == ["48"]
+
+        p_str_int = Pipeline(
+            source=src,
+            table="t",
+            filters=[ConstantFilter(field="v", value=["1", "2"])],
+        )
+        assert sorted(p_str_int.data["v"].tolist()) == [1, 2]
+        assert sorted(p_str_int.to_frame()["v"].to_list()) == [1, 2]
+
+        p_bad = Pipeline(
+            source=src,
+            table="t",
+            filters=[ConstantFilter(field="v", value=["not_an_int"])],
+        )
+        assert p_bad.compiled_sql() is None
+
+    def test_lean_pipeline_compiles_sql_once_per_fetch(self, monkeypatch):
+        """Pipeline.data and to_frame(limit=...) should each compile SQL once rather than re-compiling."""
+        from lumen.filters.base import ConstantFilter
+
+        p_raw = _make_duckdb_pipeline()
+        p = Pipeline(
+            source=p_raw.source,
+            table="fleet",
+            filters=[ConstantFilter(field="state", value="TX")],
+        )
+
+        calls = 0
+        orig = Pipeline._compile_sql
+
+        def counting_compile(self, *args, **kwargs):
+            nonlocal calls
+            calls += 1
+            return orig(self, *args, **kwargs)
+
+        monkeypatch.setattr(Pipeline, "_compile_sql", counting_compile)
+
+        calls = 0
+        df = p.data
+        assert sorted(df["year"].tolist()) == [2001, 2010]
+        assert calls == 1
+
+        calls = 0
+        limited = p.to_frame(limit=1)
+        assert len(limited) == 1
+        assert calls == 1
