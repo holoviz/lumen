@@ -26,8 +26,8 @@ from .state import state
 from .util import (
     VARIABLE_RE, check_class_value, check_rx_method, cleanup_expr,
     is_class_spec, is_ref, parameter_class_bound, refuse_file_path,
-    resolve_class_spec, resolve_module_reference, resolve_rx_operation,
-    resolve_spec_class,
+    refuse_file_reading_type, resolve_class_spec, resolve_module_reference,
+    resolve_rx_operation, resolve_spec_class,
 )
 from .validation import (
     ValidationError, match_suggestion_message, reverse_match_suggestion,
@@ -340,6 +340,7 @@ class Component(Parameterized):
         # The object is instantiated with the spec's parameters, so it must be
         # a Parameterized class of the kind its position takes.
         ptype = resolve_spec_class(spec_type, obj_type)
+        refuse_file_reading_type(f"{spec_type!r} spec", ptype)
         params, refs = {}, {}
         for p, v in spec.items():
             if isinstance(v, dict) and 'type' in v:
@@ -353,6 +354,7 @@ class Component(Parameterized):
                     continue
                 if is_class_spec(spec[p]):
                     check_class_value(ptype, p, v)
+                refuse_file_path(ptype.__name__, p, ptype.param[p] if p in ptype.param else None, v, owner_type=ptype)
             elif isinstance(v, list) and all(isinstance(o, dict) and 'type' in o for o in v):
                 bound = parameter_class_bound(ptype, p)
                 resolved = []
@@ -364,19 +366,21 @@ class Component(Parameterized):
                         check_class_value(ptype, p, robj)
                     resolved.append(robj)
                 v = resolved
+                refuse_file_path(ptype.__name__, p, ptype.param[p] if p in ptype.param else None, v, owner_type=ptype)
             elif is_ref(v):
                 if v == '$data':
                     v = objects['pipeline'].param.data
                 else:
                     v = state.resolve_reference(v)
+                refuse_file_path(ptype.__name__, p, ptype.param[p] if p in ptype.param else None, v, owner_type=ptype)
             else:
-                if p in ptype.param:
-                    # deserialize_value parses the value as JSON text first
-                    try:
-                        decoded = json.loads(v) if isinstance(v, str) else v
-                    except ValueError:
-                        decoded = None
-                    refuse_file_path(ptype.__name__, p, ptype.param[p], decoded)
+                # deserialize_value parses a string as JSON first and
+                # passes it on as is when that fails, so both are checked.
+                try:
+                    decoded = json.loads(v) if isinstance(v, str) else v
+                except ValueError:
+                    decoded = v
+                refuse_file_path(ptype.__name__, p, ptype.param[p] if p in ptype.param else None, decoded, owner_type=ptype)
                 try:
                     v = ptype.param.deserialize_value(p, v)
                 except Exception:
@@ -392,8 +396,11 @@ class Component(Parameterized):
         if depth == 0:
             for obj, refs in unresolved:
                 param_refs = {}
+                obj_cls = type(obj)
                 for p, ref in refs.items():
-                     param_refs[p] = cls._materialize_object(ref, objects=objects, depth=depth+1)
+                    val = cls._materialize_object(ref, objects=objects, depth=depth+1)
+                    refuse_file_path(obj_cls.__name__, p, obj_cls.param[p] if p in obj_cls.param else None, val, owner_type=obj_cls)
+                    param_refs[p] = val
                 obj.param.update(param_refs)
         return obj
 

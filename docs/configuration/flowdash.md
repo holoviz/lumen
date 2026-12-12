@@ -25,7 +25,7 @@ lumen serve penguins.csv --flowdash \
   --agent-model anthropic:claude-haiku-4-5=Haiku
 ```
 
-A model whose provider package or API key is missing is listed disabled. With one model there is no picker.
+A model whose provider package or API key is missing is listed disabled. With one model there is no picker. To run the assistant on a model on your own machine, see [Running with local models](local_models.md).
 
 Lumen YAML dashboards are served without `--flowdash`, as before. The Lumen AI options (`--provider`, `--api-key`, `--model`, `--temperature` and the like) configure the explorer and are refused with `--flowdash`.
 

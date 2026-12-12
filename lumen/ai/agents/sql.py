@@ -13,11 +13,11 @@ from pydantic.fields import FieldInfo
 
 from ...data.sql import (  # noqa: F401
     DISTINCT_VALUES_LIMIT, EXPLORATION_MAX_ROWS, EXPLORATION_MAX_TOKENS,
-    EXPLORATION_PREVIEW_COLS, EXPLORATION_PREVIEW_ROWS, _format_value,
-    _known_columns, _source_slugs, build_distinct_values_sql,
-    execute_distinct_values, execute_exploration_sql,
-    format_exploration_result, resolve_exploration_source,
-    resolve_source_table, validate_read_only_sql,
+    EXPLORATION_PREVIEW_COLS, EXPLORATION_PREVIEW_ROWS, PROMPT_OTHER_TABLES,
+    SCHEMA_MAX_TOKENS, _format_value, _known_columns, _source_slugs,
+    build_distinct_values_sql, execute_distinct_values,
+    execute_exploration_sql, format_exploration_result,
+    resolve_exploration_source, resolve_source_table, validate_read_only_sql,
 )
 from ...data.sql_names import (
     check_names, describe as describe_names, source_schema,
@@ -53,15 +53,9 @@ from ..utils import (
 from .base_lumen import BaseLumenAgent
 
 VALIDATION_MAX_ROWS = PROFILE_SAMPLE_ROWS
-# Schema YAML is dense (nested keys, enum lists) and tokenizes near 2.5
-# chars/token, so the previous 12k-character cap admitted ~4.5k tokens.
-SCHEMA_MAX_TOKENS = 3000
 # Source tables profiled for one query. Each costs a query, and a join across
 # more inputs than this is not worth the round trips.
 SOURCE_PROFILE_MAX_TABLES = 3
-# Tables the data summary lists by name only, after the described ones. The
-# catalog browsing tool is only worth offering when the catalog exceeds both.
-PROMPT_OTHER_TABLES = 25
 # Accuracy falls as exploration grows (74% with 1-2 tool calls, 37% with 11+
 # on BIRD), so a small budget the model is told about beats a large one.
 MAIN_TOOL_ROUNDS = 6

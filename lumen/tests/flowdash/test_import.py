@@ -2,6 +2,7 @@ import importlib.metadata
 import os
 import subprocess
 import sys
+import textwrap
 import tomllib
 
 from pathlib import Path
@@ -74,3 +75,61 @@ def test_lumen_does_not_import_flowdash_or_agent():
     )
     result = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True)
     assert result.stdout.strip() == "[]"
+
+
+def test_lumen_flowdash_imports_nothing_from_lumen_ai():
+    from lumen.tests.data.test_boundary import legacy_ai_imports
+
+    assert legacy_ai_imports("lumen.flowdash") == {}
+
+
+FLOWDASH_SCRIPT = textwrap.dedent("""
+    import importlib
+    import importlib.abc
+    import os
+    import pkgutil
+    import sys
+    import types
+
+    class Blocker(importlib.abc.MetaPathFinder):
+        def find_spec(self, name, path=None, target=None):
+            if name == "lumen.ai" or name.startswith("lumen.ai."):
+                raise AssertionError(f"{name} was imported")
+            return None
+
+    sys.meta_path.insert(0, Blocker())
+
+    import lumen.flowdash
+
+    for info in pkgutil.walk_packages(lumen.flowdash.__path__, "lumen.flowdash."):
+        importlib.import_module(info.name)
+
+    from lumen.flowdash.analysis import _analysis_base
+    from lumen.flowdash.checks import check_chart
+    from lumen.flowdash.dbt_metrics import DbtConfig, _make_client
+    from lumen.flowdash.nodes import responsive_spec
+    from lumen.flowdash.view_settings import _compound
+
+    assert _analysis_base().__module__ == "lumen.analysis"
+    spec = {"mark": "bar", "transform": [{"calculate": "datum.a", "as": "b"}],
+            "encoding": {"x": {"field": "a", "type": "nominal"}, "y": {"field": "b", "type": "quantitative"}}}
+    check_chart(spec, ["a"])
+    assert responsive_spec({"hconcat": []}) == {"hconcat": []}
+    assert _compound({"hconcat": []})
+
+    dbtsl = types.ModuleType("dbtsl.asyncio")
+    dbtsl.AsyncSemanticLayerClient = lambda **kwargs: kwargs
+    sys.modules["dbtsl"] = types.ModuleType("dbtsl")
+    sys.modules["dbtsl.asyncio"] = dbtsl
+    os.environ["DBT_AUTH_TOKEN"] = "token"
+    client = _make_client(DbtConfig(source="s", environment_id=1))
+    assert client == {"environment_id": 1, "auth_token": "token", "host": "semantic-layer.cloud.getdbt.com"}
+    print("ok")
+""")
+
+
+def test_lumen_flowdash_loads_no_lumen_ai_module():
+    pytest.importorskip("duckdb")
+    result = subprocess.run([sys.executable, "-c", FLOWDASH_SCRIPT], capture_output=True, text=True, timeout=180)
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip().endswith("ok")

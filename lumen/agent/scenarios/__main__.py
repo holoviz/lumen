@@ -9,7 +9,11 @@ was asked.
 
 Live runs read the OpenRouter key from ``$OPENROUTER_API_KEY`` or a
 ``--env-file`` and write each scenario's model trace to the cassette
-directory, so the run can be replayed offline.
+directory, so the run can be replayed offline. A model named
+``ollama:<model>`` runs on a local Ollama server instead, at
+``$OLLAMA_BASE_URL`` or http://127.0.0.1:11434, and needs no key:
+
+    python -m lumen.agent.scenarios --live --model ollama:gpt-oss:20b --cassettes runs/gpt-oss
 """
 from __future__ import annotations
 
@@ -67,13 +71,14 @@ def stale_message(names: list[str], everything: bool) -> str:
 
 
 async def run(args) -> tuple[list, list[str]]:
-    from ..evals import build_model
+    from ..evals import build_model, split_model
 
     names = args.scenario or [s.name for s in SCENARIOS]
     cassettes = Path(args.cassettes)
     results, stale = [], []
-    key = api_key(args.env_file) if args.live else None
-    if args.live and not key:
+    provider, model = split_model(args.model)
+    key = api_key(args.env_file) if args.live and provider == "openrouter" else None
+    if args.live and provider == "openrouter" and not key:
         sys.exit("No OpenRouter key: set OPENROUTER_API_KEY or pass --env-file.")
     for name in names:
         scenario = BY_NAME[name]
@@ -81,7 +86,7 @@ async def run(args) -> tuple[list, list[str]]:
             cassettes.mkdir(parents=True, exist_ok=True)
             with tempfile.TemporaryDirectory() as tmp:
                 trace = Path(tmp) / f"{name}.trace.jsonl"
-                result = await run_scenario(scenario, build_model(args.model, provider="openrouter", api_key=key),
+                result = await run_scenario(scenario, build_model(model, provider=provider, api_key=key),
                                             trace=trace)
                 if args.record and trace.exists():
                     compress(trace, cassette_path(cassettes, name))
@@ -124,7 +129,7 @@ def main(argv: list[str] | None = None):
     parser.add_argument("--live", action="store_true", help="Call the model instead of replaying cassettes.")
     parser.add_argument("--no-record", dest="record", action="store_false",
                         help="In a live run, keep the existing cassettes.")
-    parser.add_argument("--model", default=DEFAULT_MODEL, help="OpenRouter model id of a live run.")
+    parser.add_argument("--model", default=DEFAULT_MODEL, help="OpenRouter model id of a live run, or ollama:<model> for a local Ollama model.")
     parser.add_argument("--env-file", help="Env file holding OPENROUTER_API_KEY, if it is not set.")
     parser.add_argument("--cassettes", default=str(CASSETTES), help="Directory of the recorded cassettes.")
     parser.add_argument("--scenario", action="append", choices=sorted(BY_NAME), help="Run only this scenario.")

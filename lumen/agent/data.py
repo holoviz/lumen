@@ -14,23 +14,21 @@ from panel_flowdash.agent import FlowDashDeps, OperationError
 from pydantic_ai import FunctionToolset, ModelRetry, RunContext
 from pydantic_ai.messages import ModelRequest, ToolReturnPart, UserPromptPart
 
-from ..ai.agents.sql import (
-    PROMPT_OTHER_TABLES, SCHEMA_MAX_TOKENS, execute_distinct_values,
-)
-from ..ai.data_quality import lint_data
-from ..ai.schemas import Metaset, get_metaset
-from ..ai.utils import clean_sql, format_error
 from ..config import SOURCE_TABLE_SEPARATOR
-from ..data.catalog import DEGRADED_NOTE
+from ..data.catalog import DEGRADED_NOTE, Metaset, get_metaset
+from ..data.quality import lint_data
 from ..data.sharing import looks_like_pii, sharing
 from ..data.sql import (
-    Disclosure, ExplorationError, disclosure, fetch_exploration_result,
+    PROMPT_OTHER_TABLES, SCHEMA_MAX_TOKENS, Disclosure, ExplorationError,
+    disclosure, execute_distinct_values, fetch_exploration_result,
     format_exploration_result,
 )
 from ..data.sql_names import check_names, describe, source_schema
 from ..data.sql_review import areview_source_sql
 from ..data.stats import get_stats_store
-from ..data.utils import log_debug, slug_to_table_name
+from ..data.utils import (
+    clean_sql, format_error, log_debug, slug_to_table_name,
+)
 from ..flowdash import (
     AGGREGATE_ID, ANALYSIS_ID, DATA_ID, FILTER_ID, METRIC_ID, QUERY_TIMEOUT,
     SELECT_ID, SORT_ID, SOURCE_ID, SQL_ID, TABLE_ID, VIEW_ID, assistant_tables,

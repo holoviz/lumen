@@ -1173,6 +1173,36 @@ def test_cli_runs_offline_subject_without_key(monkeypatch, tmp_path):
     assert "actors" not in saved["cases"][0]["assertions"]
 
 
+
+def test_cli_runs_the_ollama_provider_only_for_the_flowdash_subject(monkeypatch, capsys):
+    import tests.evals.__main__ as runner
+
+    class Built(Exception):
+        pass
+
+    built = []
+
+    class Subject:
+        name = "flowdash"
+        supports_architecture = False
+
+        def build_model(self, model, **kwargs):
+            built.append((model, kwargs))
+            raise Built
+
+    for name in ("OPENAI_API_KEY", "OPENROUTER_API_KEY"):
+        monkeypatch.delenv(name, raising=False)
+    assert _run_cli(monkeypatch, "--subject", "fake", "--provider", "ollama") == 2
+    assert "--provider ollama needs --subject flowdash" in capsys.readouterr().err
+
+    monkeypatch.setattr(runner, "resolve_subject", lambda spec, **kwargs: Subject())
+    monkeypatch.setattr("sys.argv", ["tests.evals", "--subject", "flowdash", "--provider", "ollama",
+                                     "--model", "gpt-oss:20b"])
+    with pytest.raises(Built):
+        runner.main()
+    assert built[0][0] == "gpt-oss:20b"
+    assert (built[0][1]["provider"], built[0][1]["api_key"]) == ("ollama", None)
+
 @pytest.mark.parametrize(("error", "message"), [
     (TimeoutError(), "Case exceeded the 240s evaluation limit"),
     (OSError("disk full"), "Harness failed: OSError: disk full"),

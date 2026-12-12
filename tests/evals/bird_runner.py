@@ -17,7 +17,7 @@ CASE_TIMEOUT = 240
 
 
 def default_api(provider):
-    return "chat_completions" if provider == "openrouter" else "responses"
+    return "chat_completions" if provider in ("openrouter", "ollama") else "responses"
 
 
 def run_bird_case(args):
