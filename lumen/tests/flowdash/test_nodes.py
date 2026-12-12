@@ -2,6 +2,7 @@ import asyncio
 import re
 import threading
 import time
+import uuid
 
 from pathlib import Path
 from types import SimpleNamespace
@@ -47,6 +48,8 @@ def failure(ops, name, port="data"):
 def without_turns(text):
     data = yaml.safe_load(text)
     data.pop("turns", None)
+    for node in (data.get("nodes") or {}).values():
+        node.pop("uid", None)
     return data
 
 
@@ -288,7 +291,15 @@ def test_yaml_round_trip_reruns_pushed_down_query(source, executed):
     editor.import_dashboard(dashboard_from_yaml(text))
     ops = DashboardOps(editor)
 
-    assert without_turns(dashboard_to_yaml(editor)) == without_turns(text)
+    exported = dashboard_to_yaml(editor)
+    assert without_turns(exported) == without_turns(text)
+    # Importing onto a fresh editor allocates fresh UUIDv4 node uids (panel-flowdash#505).
+    before_uids = {name: node.get("uid") for name, node in yaml.safe_load(text)["nodes"].items()}
+    after_uids = {name: node.get("uid") for name, node in yaml.safe_load(exported)["nodes"].items()}
+    if any(before_uids.values()):
+        assert all(isinstance(uid, str) and uuid.UUID(uid).version == 4 for uid in after_uids.values())
+        assert len(set(after_uids.values())) == len(after_uids)
+        assert set(after_uids.values()).isdisjoint(before_uids.values())
     data_node = yaml.safe_load(text)["nodes"]["data"]
     assert (data_node["component"], data_node["config"]) == (SOURCE_ID, {"ref": "data"})
     assert output(ops, "chart", "pipeline") is output(ops, "by_category", "pipeline")
