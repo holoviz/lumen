@@ -353,6 +353,8 @@ class Component(Parameterized):
                     continue
                 if is_class_spec(spec[p]):
                     check_class_value(ptype, p, v)
+                if p in ptype.param:
+                    refuse_file_path(ptype.__name__, p, ptype.param[p], v, owner_type=ptype)
             elif isinstance(v, list) and all(isinstance(o, dict) and 'type' in o for o in v):
                 bound = parameter_class_bound(ptype, p)
                 resolved = []
@@ -364,6 +366,8 @@ class Component(Parameterized):
                         check_class_value(ptype, p, robj)
                     resolved.append(robj)
                 v = resolved
+                if p in ptype.param:
+                    refuse_file_path(ptype.__name__, p, ptype.param[p], v, owner_type=ptype)
             elif is_ref(v):
                 if v == '$data':
                     v = objects['pipeline'].param.data
@@ -380,6 +384,12 @@ class Component(Parameterized):
                     except ValueError:
                         decoded = v
                     refuse_file_path(ptype.__name__, p, ptype.param[p], decoded, owner_type=ptype)
+                    if (
+                        isinstance(v, str)
+                        and not isinstance(decoded, str)
+                        and isinstance(ptype.param[p], param.String)
+                    ):
+                        refuse_file_path(ptype.__name__, p, ptype.param[p], v, owner_type=ptype)
                 try:
                     v = ptype.param.deserialize_value(p, v)
                 except Exception:
@@ -395,8 +405,12 @@ class Component(Parameterized):
         if depth == 0:
             for obj, refs in unresolved:
                 param_refs = {}
+                obj_cls = type(obj)
                 for p, ref in refs.items():
-                     param_refs[p] = cls._materialize_object(ref, objects=objects, depth=depth+1)
+                    val = cls._materialize_object(ref, objects=objects, depth=depth+1)
+                    if p in obj_cls.param:
+                        refuse_file_path(obj_cls.__name__, p, obj_cls.param[p], val, owner_type=obj_cls)
+                    param_refs[p] = val
                 obj.param.update(param_refs)
         return obj
 

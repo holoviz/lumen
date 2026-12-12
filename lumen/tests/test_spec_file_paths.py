@@ -16,15 +16,19 @@ from pathlib import Path
 
 import numpy as np
 import pandas as pd
+import panel as pn
 import param
 import pytest
 
+from panel.pane.media import _MediaBase
 from panel.widgets import Widget
 
+from lumen.pipeline import Pipeline
+from lumen.sources.base import Source
 from lumen.state import state
 from lumen.util import refuse_file_path
 from lumen.variables.base import Variable, Variables
-from lumen.views.base import DownloadView, View
+from lumen.views.base import View
 
 
 class DataWidget(Widget):
@@ -125,10 +129,29 @@ def _minimal_png_bytes() -> bytes:
     return b'\x89PNG\r\n\x1a\n' + chunk(b'IHDR', ihdr) + chunk(b'IDAT', idat) + chunk(b'IEND', b'')
 
 
+class _InlineSource(Source):
+
+    def get(self, table, **query):
+        return pd.DataFrame({'a': [1, 2]})
+
+    def get_tables(self):
+        return ['t']
+
+
+class _StringMediaPane(_MediaBase):
+    """Subclass keeping `_MediaBase.object` as `param.String`."""
+
+    object = param.String(default=None, allow_None=True)
+
+
 _PNG_BYTES = _minimal_png_bytes()
 _JPG_BYTES = b'\xff\xd8\xff\xc0\x00\x0b\x08\x00\x01\x00\x01\x01\x01\x11\x00\xff\xd9'
 _GIF_BYTES = b'GIF89a\x01\x00\x01\x00\x00\x00\x00;'
+_ICO_BYTES = b'\x00\x00\x01\x00\x01\x00\x01\x01'
+_WEBP_BYTES = b'RIFF\x18\x00\x00\x00WEBPVP8L\x0c\x00\x00\x00\x2f\x00\x00\x00\x00'
+_AVIF_BYTES = b'\x00\x00\x00\x10ftypavif\x00\x00\x00\x00ispe\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x01'
 _SVG_STR = '<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"></svg>'
+_XML_SVG_STR = '<?xml version="1.0" encoding="UTF-8"?>\n' + _SVG_STR
 _PDF_BYTES = b'%PDF-1.4\n%%EOF\n'
 _AUDIO_BYTES = b'ID3'
 _VIDEO_BYTES = b'\x00\x00\x00\x18ftypmp42'
@@ -138,6 +161,9 @@ MEDIA_PANES = [
     ('panel.pane.PNG', 'img.png', 'https://example.com/img.png', _PNG_BYTES),
     ('panel.pane.JPG', 'img.jpg', 'https://example.com/img.jpg', _JPG_BYTES),
     ('panel.pane.GIF', 'img.gif', 'https://example.com/img.gif', _GIF_BYTES),
+    ('panel.pane.ICO', 'img.ico', 'https://example.com/img.ico', _ICO_BYTES),
+    ('panel.pane.WebP', 'img.webp', 'https://example.com/img.webp', _WEBP_BYTES),
+    ('panel.pane.AVIF', 'img.avif', 'https://example.com/img.avif', _AVIF_BYTES),
     ('panel.pane.SVG', 'img.svg', 'https://example.com/img.svg', _SVG_STR),
     ('panel.pane.PDF', 'doc.pdf', 'https://example.com/doc.pdf', _PDF_BYTES),
     ('panel.pane.Video', 'clip.mp4', 'https://example.com/clip.mp4', _VIDEO_BYTES),
@@ -198,9 +224,13 @@ def test_widget_variable_and_download_view_refuse_file_download_path(tmp_path):
             'type': 'widget', 'name': 'dl', 'kind': 'FileDownload', 'file': str(secret), 'embed': True,
         })
 
-    dummy = object.__new__(DownloadView)
+    pipeline = Pipeline(source=_InlineSource(), table='t')
+    view = View.from_spec(
+        {'type': 'download', 'format': 'csv', 'kwargs': {'file': str(secret), 'embed': True}},
+        pipeline=pipeline,
+    )
     with pytest.raises(ValueError, match="DownloadView cannot read 'file' from a file path"):
-        dummy._normalize_params({'file': str(secret), 'embed': True})
+        view.get_panel()
 
 
 @pytest.mark.parametrize('pane_type,filename,url,inline', MEDIA_PANES)
@@ -299,3 +329,277 @@ def test_variable_reference_cannot_bypass_file_path_check(tmp_path):
             })
     finally:
         state._variable = old_var
+
+
+def test_rx_and_param_refs_cannot_bypass_file_path_check(tmp_path):
+    secret_txt = tmp_path / 'secret.txt'
+    secret_txt.write_text('TOP_SECRET')
+    secret_svg = tmp_path / 'secret.svg'
+    secret_svg.write_text(_SVG_STR)
+
+    # rx directly into FileDownload.file
+    with pytest.raises(ValueError, match="FileDownload cannot read 'file' from a file path"):
+        View.from_spec({
+            'type': 'panel',
+            'spec': {
+                'type': 'panel.widgets.FileDownload',
+                'file': {'type': 'rx', 'input_obj': str(secret_txt)},
+                'embed': True,
+            },
+        })
+
+    # rx directly into media pane object
+    with pytest.raises(ValueError, match="SVG cannot read 'object' from a file path"):
+        View.from_spec({
+            'type': 'panel',
+            'spec': {
+                'type': 'panel.pane.SVG',
+                'object': {'type': 'rx', 'input_obj': str(secret_svg)},
+            },
+        })
+
+    # rx into Column.objects (both whole list and single item)
+    with pytest.raises(ValueError, match="Column cannot read 'objects' from a file path"):
+        View.from_spec({
+            'type': 'panel',
+            'spec': {
+                'type': 'panel.layout.Column',
+                'objects': {'type': 'rx', 'input_obj': [str(secret_svg)]},
+            },
+        })
+    with pytest.raises(ValueError, match="Column cannot read 'objects' from a file path"):
+        View.from_spec({
+            'type': 'panel',
+            'spec': {
+                'type': 'panel.layout.Column',
+                'objects': [{'type': 'rx', 'input_obj': str(secret_svg)}],
+            },
+        })
+
+    # rx into ParamRef / ReactiveExpr
+    with pytest.raises(ValueError, match="ParamRef cannot read 'object' from a file path"):
+        View.from_spec({
+            'type': 'panel',
+            'spec': {
+                'type': 'panel.param.ParamRef',
+                'object': {'type': 'rx', 'input_obj': str(secret_svg)},
+            },
+        })
+    with pytest.raises(ValueError, match="ReactiveExpr cannot read 'object' from a file path"):
+        View.from_spec({
+            'type': 'panel',
+            'spec': {
+                'type': 'panel.param.ReactiveExpr',
+                'object': {'type': 'rx', 'input_obj': str(secret_svg)},
+            },
+        })
+
+    # Backward param ref in Column.objects -> FileDownload.file
+    with pytest.raises(ValueError, match="FileDownload cannot read 'file' from a file path"):
+        View.from_spec({
+            'type': 'panel',
+            'spec': {
+                'type': 'panel.layout.Column',
+                'objects': [
+                    {'type': 'panel.widgets.TextInput', 'label': 'inp', 'value': str(secret_txt)},
+                    {
+                        'type': 'panel.widgets.FileDownload',
+                        'file': {'type': 'param', 'owner': 'inp', 'name': 'value'},
+                        'embed': True,
+                    },
+                ],
+            },
+        })
+
+    # Forward param ref via unresolved pass -> SVG.object and FileDownload.file
+    with pytest.raises(ValueError, match="SVG cannot read 'object' from a file path"):
+        View.from_spec({
+            'type': 'panel',
+            'spec': {
+                'type': 'panel.layout.Column',
+                'objects': [
+                    {'type': 'panel.pane.SVG', 'object': {'type': 'param', 'owner': 'inp2', 'name': 'value'}},
+                    {'type': 'panel.widgets.TextInput', 'label': 'inp2', 'value': str(secret_svg)},
+                ],
+            },
+        })
+    with pytest.raises(ValueError, match="FileDownload cannot read 'file' from a file path"):
+        View.from_spec({
+            'type': 'panel',
+            'spec': {
+                'type': 'panel.layout.Column',
+                'objects': [
+                    {
+                        'type': 'panel.widgets.FileDownload',
+                        'file': {'type': 'param', 'owner': 'inp3', 'name': 'value'},
+                        'embed': False,
+                    },
+                    {'type': 'panel.widgets.TextInput', 'label': 'inp3', 'value': str(secret_txt)},
+                ],
+            },
+        })
+
+    # Widget passed directly as a reactive ref into FileDownload.file / SVG.object / ChatMessage.avatar
+    with pytest.raises(ValueError, match="FileDownload cannot read 'file' from a file path"):
+        View.from_spec({
+            'type': 'panel',
+            'spec': {
+                'type': 'panel.widgets.FileDownload',
+                'file': {'type': 'panel.widgets.TextInput', 'value': str(secret_txt)},
+                'embed': True,
+            },
+        })
+    with pytest.raises(ValueError, match="SVG cannot read 'object' from a file path"):
+        View.from_spec({
+            'type': 'panel',
+            'spec': {
+                'type': 'panel.pane.SVG',
+                'object': {'type': 'panel.widgets.TextInput', 'value': str(secret_svg)},
+            },
+        })
+    with pytest.raises(ValueError, match="ChatMessage cannot read 'avatar' from a file path"):
+        View.from_spec({
+            'type': 'panel',
+            'spec': {
+                'type': 'panel.chat.ChatMessage',
+                'object': 'hi',
+                'avatar': {'type': 'rx', 'input_obj': str(secret_svg)},
+            },
+        })
+    with pytest.raises(ValueError, match="ChatMessage cannot read 'avatar' from a file path"):
+        refuse_file_path(
+            'ChatMessage', 'avatar', pn.chat.ChatMessage.param['avatar'],
+            pn.widgets.TextInput(value=str(secret_svg)), owner_type=pn.chat.ChatMessage,
+        )
+
+
+def test_gridspec_and_placeholder_refuse_auto_dispatched_local_paths(tmp_path):
+    svg = tmp_path / 'secret.svg'
+    svg.write_text(_SVG_STR)
+
+    with pytest.raises(ValueError, match="GridSpec cannot read 'objects' from a file path"):
+        View.from_spec({
+            'type': 'panel',
+            'spec': {'type': 'panel.layout.GridSpec', 'objects': {(0, 0, 1, 1): str(svg)}},
+        })
+
+    with pytest.raises(ValueError, match="GridSpec cannot read 'objects' from a file path"):
+        View.from_spec({
+            'type': 'panel',
+            'spec': {'type': 'panel.layout.GridSpec', 'objects': {'type': 'rx', 'input_obj': {(0, 0, 1, 1): str(svg)}}},
+        })
+
+    ok_grid = View.from_spec({
+        'type': 'panel',
+        'spec': {'type': 'panel.layout.GridSpec', 'objects': {(0, 0, 1, 1): 'Hello grid'}},
+    })
+    assert len(ok_grid.object.objects) == 1
+
+    with pytest.raises(ValueError, match="Placeholder cannot read 'object' from a file path"):
+        View.from_spec({
+            'type': 'panel',
+            'spec': {'type': 'panel.pane.Placeholder', 'object': str(svg)},
+        })
+
+    with pytest.raises(ValueError, match="Placeholder cannot read 'object' from a file path"):
+        View.from_spec({
+            'type': 'panel',
+            'spec': {'type': 'panel.pane.Placeholder', 'object': {'type': 'rx', 'input_obj': str(svg)}},
+        })
+
+    ok_placeholder = View.from_spec({
+        'type': 'panel',
+        'spec': {
+            'type': 'panel.pane.Placeholder',
+            'object': {'type': 'panel.widgets.TextInput', 'value': str(svg)},
+        },
+    })
+    assert isinstance(ok_placeholder.object.object, pn.widgets.TextInput)
+
+
+@pytest.mark.parametrize('chat_type', ['panel.chat.ChatMessage', 'panel_material_ui.ChatMessage'])
+def test_chat_message_refuses_local_paths_in_object_and_avatar(tmp_path, chat_type):
+    if chat_type.startswith('panel_material_ui'):
+        pytest.importorskip('panel_material_ui')
+    svg = tmp_path / 'secret.svg'
+    svg.write_text(_SVG_STR)
+    png = tmp_path / 'secret.png'
+    png.write_bytes(_PNG_BYTES)
+
+    with pytest.raises(ValueError, match="ChatMessage cannot read 'object' from a file path"):
+        View.from_spec({'type': 'panel', 'spec': {'type': chat_type, 'object': str(svg)}})
+
+    for bad_avatar in (str(svg), str(png), png, f'file://{svg}'):
+        with pytest.raises(ValueError, match="ChatMessage cannot read 'avatar' from a file path"):
+            View.from_spec({'type': 'panel', 'spec': {'type': chat_type, 'object': 'hi', 'avatar': bad_avatar}})
+
+    ok = View.from_spec({
+        'type': 'panel',
+        'spec': {'type': chat_type, 'object': 'Hello chat', 'avatar': '🤖'},
+    })
+    assert ok.object.avatar == '🤖'
+
+    ok_url = View.from_spec({
+        'type': 'panel',
+        'spec': {'type': chat_type, 'object': 'Hello chat', 'avatar': 'https://example.com/avatar.png'},
+    })
+    assert ok_url.object.avatar == 'https://example.com/avatar.png'
+
+
+def test_chat_feed_and_interface_refuse_local_paths_in_avatar_and_message_params(tmp_path):
+    svg = tmp_path / 'secret.svg'
+    svg.write_text(_SVG_STR)
+
+    with pytest.raises(ValueError, match="ChatFeed cannot read 'message_params' from a file path"):
+        View.from_spec({
+            'type': 'panel',
+            'spec': {'type': 'panel.chat.ChatFeed', 'message_params': {'avatar': str(svg)}},
+        })
+    with pytest.raises(ValueError, match="ChatFeed cannot read 'message_params' from a file path"):
+        View.from_spec({
+            'type': 'panel',
+            'spec': {'type': 'panel.chat.ChatFeed', 'message_params': {'object': str(svg)}},
+        })
+    with pytest.raises(ValueError, match="ChatFeed cannot read 'callback_avatar' from a file path"):
+        View.from_spec({
+            'type': 'panel',
+            'spec': {'type': 'panel.chat.ChatFeed', 'callback_avatar': str(svg)},
+        })
+    with pytest.raises(ValueError, match="ChatInterface cannot read 'avatar' from a file path"):
+        View.from_spec({
+            'type': 'panel',
+            'spec': {'type': 'panel.chat.ChatInterface', 'avatar': str(svg)},
+        })
+
+    ok_feed = View.from_spec({
+        'type': 'panel',
+        'spec': {
+            'type': 'panel.chat.ChatFeed',
+            'callback_avatar': 'Bot',
+            'message_params': {'avatar': 'https://example.com/a.png'},
+        },
+    })
+    assert ok_feed.object.callback_avatar == 'Bot'
+
+
+def test_inline_svg_with_xml_prolog_and_data_uri_edge_cases():
+    refuse_file_path('SVG', 'object', pn.pane.SVG.param['object'], _XML_SVG_STR, owner_type=pn.pane.SVG)
+    refuse_file_path('Image', 'object', pn.pane.Image.param['object'], _XML_SVG_STR, owner_type=pn.pane.Image)
+    refuse_file_path('Column', 'objects', pn.Column.param['objects'], [_XML_SVG_STR], owner_type=pn.Column)
+    refuse_file_path(
+        'ChatMessage', 'avatar', pn.chat.ChatMessage.param['avatar'], _XML_SVG_STR,
+        owner_type=pn.chat.ChatMessage,
+    )
+
+    # Unclosed <?xml prolog or data:-prefixed file-like strings are still refused.
+    for bad in ('<?xml version="1.0"<svg></svg>', 'data:image/png,secret.png'):
+        with pytest.raises(ValueError, match="SVG cannot read 'object' from a file path"):
+            refuse_file_path('SVG', 'object', pn.pane.SVG.param['object'], bad, owner_type=pn.pane.SVG)
+
+
+def test_json_literal_string_is_still_checked_on_param_string():
+    with pytest.raises(ValueError, match="_StringMediaPane cannot read 'object' from a file path"):
+        View.from_spec({
+            'type': 'panel',
+            'spec': {'type': f'{__name__}._StringMediaPane', 'object': '123'},
+        })

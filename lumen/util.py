@@ -30,10 +30,17 @@ from hvplot.utilities import hvplot_extension  # type: ignore
 from jinja2 import DebugUndefined, Environment, Undefined
 from packaging.version import Version
 from pandas.core.dtypes.dtypes import CategoricalDtype
+from panel.chat.feed import ChatFeed
+from panel.chat.message import ChatMessage
 from panel.io.state import state
+from panel.pane.base import ReplacementPane
 from panel.pane.image import FileBase
 from panel.pane.media import _MediaBase
-from panel.viewable import Child, Children, Viewable
+from panel.param import ReactiveExpr
+from panel.viewable import (
+    Child, ChildDict, Children, Viewable,
+)
+from param.parameterized import transform_reference
 
 log = getLogger(__name__)
 
@@ -736,14 +743,27 @@ PATH_DESERIALIZERS = tuple({
     param.Array, param.DataFrame, getattr(param, 'DataFrameLike', param.DataFrame)
 })
 
-_DATA_URI_RE = re.compile(
-    r'^data:[a-z0-9.+-]+/[a-z0-9.+-]+(?:;[a-z0-9.=+-]+)*,', re.IGNORECASE
-)
-
-
 def _is_http_url(value: str) -> bool:
     parsed = urlparse(value)
     return parsed.scheme.lower() in ('http', 'https') and bool(parsed.netloc)
+
+
+def _is_inline_svg(value: str) -> bool:
+    s = value.lstrip()
+    if s.startswith('<?xml'):
+        end = s.find('?>')
+        if end == -1:
+            return False
+        s = s[end + 2:].lstrip()
+    return s.startswith('<svg')
+
+
+def _is_reactive_ref(value, *, include_widgets: bool = False) -> bool:
+    if isinstance(value, (param.rx, param.Parameter)) or hasattr(value, '_dinfo'):
+        return True
+    if include_widgets:
+        return transform_reference(value) is not value
+    return False
 
 
 def _file_reading_panes() -> tuple[type, ...]:
@@ -757,24 +777,38 @@ def _file_reading_panes() -> tuple[type, ...]:
 
 
 def _is_allowed_media_object(owner_type: type, value) -> bool:
-    if isinstance(value, os.PathLike):
+    if isinstance(value, os.PathLike) or _is_reactive_ref(value, include_widgets=True):
         return False
     if not isinstance(value, str):
         return True
-    if not value or _is_http_url(value) or _DATA_URI_RE.match(value):
+    if not value or _is_http_url(value):
         return True
-    if issubclass(owner_type, (pn.pane.SVG, pn.pane.Image)) and value.lstrip().startswith('<svg'):
+    if issubclass(owner_type, (pn.pane.SVG, pn.pane.Image)) and _is_inline_svg(value):
         return True
     return False
 
 
-def _refuse_child_file_path(owner: str, pname: str, value, msg: str) -> None:
-    if isinstance(value, os.PathLike):
+def _refuse_child_file_path(value, msg: str) -> None:
+    if isinstance(value, os.PathLike) or _is_reactive_ref(value):
         raise ValueError(msg)
     if not isinstance(value, str) or not value:
         return
-    if _is_http_url(value) or _DATA_URI_RE.match(value) or value.lstrip().startswith('<svg'):
+    if _is_http_url(value) or _is_inline_svg(value):
         return
+    pane_type = pn.pane.PaneBase.get_pane_type(value)
+    if pane_type is not None and issubclass(pane_type, _file_reading_panes()):
+        raise ValueError(msg)
+
+
+def _refuse_avatar_file_path(value, msg: str) -> None:
+    if isinstance(value, os.PathLike) or _is_reactive_ref(value, include_widgets=True):
+        raise ValueError(msg)
+    if not isinstance(value, str) or len(value) <= 1:
+        return
+    if _is_http_url(value) or _is_inline_svg(value):
+        return
+    if pn.pane.Image.applies(value):
+        raise ValueError(msg)
     pane_type = pn.pane.PaneBase.get_pane_type(value)
     if pane_type is not None and issubclass(pane_type, _file_reading_panes()):
         raise ValueError(msg)
@@ -791,8 +825,8 @@ def refuse_file_path(
     Raise if deserializing or passing ``value`` to ``parameter`` would read a file.
 
     Spec values come from YAML files, URLs, saved dashboards and LLMs, so a
-    string or path must never reach a deserializer or Panel component that
-    loads it from the server's disk.
+    string, path, or reactive reference must never reach a deserializer or
+    Panel component that loads it from the server's disk.
     """
     msg = (
         f"{owner} cannot read {pname!r} from a file path; spec values "
@@ -804,19 +838,43 @@ def refuse_file_path(
     cls = owner_type if owner_type is not None else getattr(parameter, 'owner', None)
     if isinstance(cls, type):
         if pname == 'file' and issubclass(cls, pn.widgets.FileDownload):
-            if isinstance(value, (str, os.PathLike)):
+            if isinstance(value, (str, os.PathLike)) or _is_reactive_ref(value, include_widgets=True):
                 raise ValueError(msg)
         elif pname == 'object' and issubclass(cls, _file_reading_panes()):
             if not _is_allowed_media_object(cls, value):
                 raise ValueError(msg)
+        elif pname == 'object' and issubclass(cls, (ReplacementPane, ReactiveExpr, ChatMessage)):
+            _refuse_child_file_path(value, msg)
+        elif pname == 'avatar' and issubclass(cls, (ChatMessage, ChatFeed)):
+            _refuse_avatar_file_path(value, msg)
+        elif pname == 'callback_avatar' and issubclass(cls, ChatFeed):
+            _refuse_avatar_file_path(value, msg)
+        elif pname == 'message_params' and issubclass(cls, ChatFeed):
+            if _is_reactive_ref(value):
+                raise ValueError(msg)
+            if isinstance(value, dict):
+                if 'avatar' in value:
+                    _refuse_avatar_file_path(value['avatar'], msg)
+                for key in ('object', 'value'):
+                    if key in value:
+                        _refuse_child_file_path(value[key], msg)
 
     if isinstance(parameter, Child):
-        _refuse_child_file_path(owner, pname, value, msg)
-    elif isinstance(parameter, Children) and isinstance(value, (list, tuple)):
-        for item in value:
-            # Tabs/Accordion accept (title, child) pairs alongside plain children.
-            child = item[1] if isinstance(item, (list, tuple)) and len(item) == 2 else item
-            _refuse_child_file_path(owner, pname, child, msg)
+        _refuse_child_file_path(value, msg)
+    elif isinstance(parameter, Children):
+        if _is_reactive_ref(value):
+            raise ValueError(msg)
+        if isinstance(value, (list, tuple)):
+            for item in value:
+                # Tabs/Accordion accept (title, child) pairs alongside plain children.
+                child = item[1] if isinstance(item, (list, tuple)) and len(item) == 2 else item
+                _refuse_child_file_path(child, msg)
+    elif isinstance(parameter, ChildDict):
+        if _is_reactive_ref(value):
+            raise ValueError(msg)
+        if isinstance(value, dict):
+            for child in value.values():
+                _refuse_child_file_path(child, msg)
 
 
 def is_ref(value):
