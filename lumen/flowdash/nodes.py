@@ -208,6 +208,9 @@ _GENERATIONS: weakref.WeakKeyDictionary[Source, int] = weakref.WeakKeyDictionary
 _SHARED_KEYS: weakref.WeakKeyDictionary[Pipeline, list[tuple[weakref.ref, Any]]] = (
     weakref.WeakKeyDictionary()
 )
+# Bumped when a pipeline is replaced, so a fetch of it still running, e.g. a card's
+# preview, cannot share its rows after the replaced pipeline's entries were dropped.
+_PUBLISH_TOKENS: weakref.WeakKeyDictionary[Pipeline, int] = weakref.WeakKeyDictionary()
 
 
 def _lineage(source: Any) -> list[Source]:
@@ -311,11 +314,30 @@ def _isolated(frame: Any) -> Any:
     return frame
 
 
-def _frame_bytes(frame: Any) -> int:
+# What ``pd.api.types.infer_dtype`` calls a column of immutable scalars, which
+# ``memory_usage(deep=True)`` measures in full.
+_SCALAR_KINDS = frozenset({
+    "empty", "string", "bytes", "integer", "floating", "mixed-integer-float", "decimal",
+    "complex", "boolean", "datetime64", "datetime", "date", "timedelta64", "timedelta",
+    "time", "period", "interval",
+})
+
+
+def _frame_bytes(frame: Any) -> int | None:
+    """
+    The bytes ``frame`` holds, or None when they cannot be measured: a
+    column of lists, dicts or other objects, whose contents ``memory_usage``
+    does not count and which a lazy copy would share with every reader.
+    """
+    if not isinstance(frame, pd.DataFrame):
+        return None
     try:
+        for values in (frame.index, *(frame.iloc[:, i] for i in range(frame.shape[1]))):
+            if values.dtype == object and pd.api.types.infer_dtype(values, skipna=True) not in _SCALAR_KINDS:
+                return None
         return int(frame.memory_usage(index=True, deep=True).sum())
     except Exception:
-        return 0
+        return None
 
 
 def _forget_source_caches(source: Any) -> None:
@@ -944,6 +966,7 @@ def _pipeline_sql_parts(
 def _forget_pipeline_sql(pipeline: Pipeline) -> None:
     """Drop the shared rows ``pipeline`` stored or read, by the keys ``fetch`` used."""
     with _SOURCE_CACHE_LOCK:
+        _PUBLISH_TOKENS[pipeline] = _PUBLISH_TOKENS.get(pipeline, 0) + 1
         for ref, key in _SHARED_KEYS.pop(pipeline, ()):
             if (cache := ref()) is not None:
                 cache.pop(key, None)
@@ -955,19 +978,24 @@ def _covers(entry: tuple[int, Any, int], limit: float) -> bool:
     return fetched_limit >= limit or len(rows) < fetched_limit
 
 
-def _share_rows(pipeline: Pipeline, source: Source, state: tuple | None, key: Any, limit: int, data: Any) -> None:
+def _share_rows(
+    pipeline: Pipeline, source: Source, state: tuple | None, token: int, key: Any, limit: int, data: Any
+) -> None:
     """
     Keep a copy of ``data``, fetched under ``limit`` by a query that began
-    in ``state``, for the session's other pipelines that run ``key``: one
-    result per key, the one holding the most rows, within the session's
-    count and byte budget for ``source``.
+    in ``state`` while ``pipeline``'s publication token was ``token``, for
+    the session's other pipelines that run ``key``: one result per key,
+    the one holding the most rows, within the session's count and byte
+    budget for ``source``. Rows whose size cannot be measured are not kept.
     """
     if state is None or session_document() is None:
         return
     size = _frame_bytes(data)
-    if size > _FETCHED_SQL_CACHE_BYTES:
+    if size is None or size > _FETCHED_SQL_CACHE_BYTES:
         return
     with _SOURCE_CACHE_LOCK:
+        if _PUBLISH_TOKENS.get(pipeline, 0) != token:
+            return
         sql_cache = _source_cache(_FETCHED_SQL, source, state, create=True)
         if sql_cache is None:
             return
@@ -1010,6 +1038,7 @@ def fetch(pipeline: Pipeline, limit: int = RESULT_LIMIT, timeout: float = NODE_T
         with _SOURCE_CACHE_LOCK:
             # Taken before the query runs, so rows read across a refresh are not shared after it.
             state = _cache_state(source)
+            token = _PUBLISH_TOKENS.get(pipeline, 0)
             sql_cache = None if primed else _source_cache(_FETCHED_SQL, source, state)
             entry = sql_cache.get(sql_key) if sql_cache is not None else None
             if entry is not None and _covers(entry, effective_limit):
@@ -1027,7 +1056,7 @@ def fetch(pipeline: Pipeline, limit: int = RESULT_LIMIT, timeout: float = NODE_T
         data = execute(source, executed_sql, timeout)
         record_query(source, tables=tables)
         data = _parse_temporal(pipeline, data if len(data) <= limit else data.head(limit))
-        _share_rows(pipeline, source, state, sql_key, effective_limit, data)
+        _share_rows(pipeline, source, state, token, sql_key, effective_limit, data)
         fetched[limit] = data
         return data
     else:
@@ -1374,6 +1403,8 @@ def forget(pipeline: Any) -> None:
         _PREVIEW_FAILED.pop(pipeline, None)
         forget_distinct(pipeline)
         _forget_source_caches(pipeline.source)
+        with _SOURCE_CACHE_LOCK:
+            _SHARED_KEYS.pop(pipeline, None)
 
 
 def _compute(pipeline: Pipeline, timeout: float) -> Any:

@@ -983,10 +983,6 @@ def test_view_node_keeps_the_columns_a_selection_projects(selection):
     rows = view.pipeline.data
     assert list(rows.columns) == ["id", "category", "amount"]
     drawn = {**view.spec, "data": {"values": rows.to_dict("records")}}
-    if "selection" in selection:
-        # vl-convert compiles Vega-Lite 5, which reads a named selection as a point parameter.
-        drawn = {**drawn, "params": [{"name": "pick", "select": {"type": "point", "fields": ["id"]}}]}
-        del drawn["selection"]
     compiled = vl_convert.vegalite_to_vega(drawn)
     fields = next(s for s in compiled["signals"] if s["name"] == "pick_tuple_fields")["value"]
     assert [f["field"] for f in fields] == ["id"]
@@ -1014,3 +1010,44 @@ def test_a_table_node_switches_tables_after_the_source_drops_the_old_one():
     assert node._error is None
     assert len(flowdash_nodes.fetch(node._object)) == 2
     ops.editor.dispose()
+
+
+def test_a_replaced_pipeline_s_late_preview_is_not_shared(monkeypatch):
+    from bokeh.document import Document
+    from panel.io.state import set_curdoc
+
+    from lumen.flowdash.audit import in_session
+
+    source = DuckDBSource(
+        uri=":memory:", initializers=["CREATE TABLE t AS SELECT 1 AS id", "CREATE TABLE u AS SELECT 3 AS id"],
+        tables=["t", "u"],
+    )
+    executing = flowdash_nodes.execute
+    returned, resume = threading.Event(), threading.Event()
+
+    def paused(*args, **kwargs):
+        result = executing(*args, **kwargs)
+        if threading.current_thread() is not threading.main_thread():
+            returned.set()
+            assert resume.wait(10)
+        return result
+
+    with set_curdoc(Document()):
+        ops = editor_with(source)
+        ops.add_node(TABLE_ID, {"table": "t"}, name="table")
+        ops.connect("data.source", "table.source")
+        node = _instance(ops, "table")
+        monkeypatch.setattr(flowdash_nodes, "execute", paused)
+        worker = threading.Thread(target=in_session(node.__flowdash_preview__))
+        worker.start()
+        assert returned.wait(10)
+        source._connection.execute("INSERT INTO t VALUES (2)")
+        node.table = "u"
+        resume.set()
+        worker.join(10)
+        assert not worker.is_alive()
+        monkeypatch.setattr(flowdash_nodes, "execute", executing)
+
+        node.table = "t"
+        assert flowdash_nodes.fetch(node._object)["id"].tolist() == [1, 2]
+        ops.editor.dispose()

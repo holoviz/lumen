@@ -398,6 +398,36 @@ class TestSharedRows:
         read(-200), read(-200)
         assert len([q for q in executed if "FROM" in q]) == 2
 
+    @pytest.mark.parametrize("column", [
+        "[1, 2] AS nested", "{'amount': 10} AS nested", "{'text': repeat('x', 1000000)} AS nested",
+    ], ids=["list", "struct", "large_struct"])
+    def test_rows_holding_objects_are_not_shared(self, session, monkeypatch, column):
+        # memory_usage counts only the container of a list or dict, and a lazy copy shares it.
+        monkeypatch.setattr(nodes, "_FETCHED_SQL_CACHE_BYTES", 2**20)
+        source = DuckDBSource(uri=":memory:", tables={"nested": f"SELECT 1 AS id, {column}"})
+        first = fetch(table_pipeline(source, "nested"))
+        if first["nested"].dtype != object:
+            pytest.skip("DuckDB returned the nested column as an Arrow-backed column")
+        nested = first.at[0, "nested"]
+        if isinstance(nested, dict):
+            nested[next(iter(nested))] = 999
+        else:
+            nested[0] = 999
+        second = fetch(table_pipeline(source, "nested"))
+        assert second.at[0, "nested"] is not nested
+        assert 999 not in (list(second.at[0, "nested"].values()) if isinstance(nested, dict)
+                           else list(second.at[0, "nested"]))
+        assert not nodes._SESSION_CACHES.get(session, {}).get(nodes._FETCHED_SQL, {}).get(source, (None, {}))[1]
+
+    def test_forgetting_a_pipeline_drops_the_entries_it_recorded(self, duckdb_source, executed, session):
+        from lumen.flowdash import forget
+
+        pipeline = table_pipeline(duckdb_source, "sales")
+        for _ in range(5):
+            fetch(pipeline)
+            forget(pipeline)
+        assert pipeline not in nodes._SHARED_KEYS
+
     def test_pipelines_sharing_rows_get_frames_of_their_own(self, duckdb_source, executed, session):
         first = fetch(table_pipeline(duckdb_source, "sales"))
         second = fetch(table_pipeline(duckdb_source, "sales"))
