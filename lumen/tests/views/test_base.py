@@ -1046,18 +1046,35 @@ def test_vegalite_view_escapes_dotted_column_fields():
     assert view._get_params()['object']['transform'][0]['fold'] == ['nino3\\.4_anom']
 
 
+@pytest.fixture
+def vegalite_sort_pipeline():
+    df = pd.DataFrame({'station': ['B', 'A', 'C'], 'Average PM2.5 Annual Mean': [6, 4, 1]})
+    df['pm25_sort'] = df['Average PM2.5 Annual Mean']
+    return Pipeline(source=InMemorySource(tables={'readings': df}), table='readings')
+
+
+def _vegalite_scene_marks(spec):
+    vl_convert = pytest.importorskip('vl_convert')
+    spec['data']['values'] = spec['data']['values'].to_dict(orient='records')
+    return vl_convert.vegalite_to_scenegraph(spec)['scenegraph']['items'][0]['items']
+
+
+def _station_order(mark):
+    # Vega's mark list follows input row order. The x positions reflect the sort.
+    return [
+        item['description'].split(';')[0].removeprefix('station: ')
+        for item in sorted(mark['items'], key=itemgetter('x'))
+    ]
+
+
 @pytest.mark.parametrize(
     'sort_field',
     ['pm25_sort', 'Average PM2.5 Annual Mean', r'Average PM2\.5 Annual Mean'],
     ids=['plain-alias', 'dotted-field', 'escaped-field'],
 )
-def test_vegalite_view_sorts_bars_by_field(sort_field):
-    vl_convert = pytest.importorskip('vl_convert')
+def test_vegalite_view_sorts_bars_by_field(vegalite_sort_pipeline, sort_field):
     measure = 'Average PM2.5 Annual Mean'
-    df = pd.DataFrame({'station': ['B', 'A', 'C'], measure: [6, 4, 1]})
-    df['pm25_sort'] = df[measure]
-    pipeline = Pipeline(source=InMemorySource(tables={'readings': df}), table='readings')
-    view = VegaLiteView(pipeline=pipeline, spec={
+    view = VegaLiteView(pipeline=vegalite_sort_pipeline, spec={
         'mark': 'bar',
         'transform': [{'calculate': 'datum.pm25_sort', 'as': '_lumen_sort_0'}],
         'encoding': {
@@ -1069,18 +1086,48 @@ def test_vegalite_view_sorts_bars_by_field(sort_field):
         },
     })
     spec = view.get_panel().object
-    spec['data']['values'] = spec['data']['values'].to_dict(orient='records')
-    scene = vl_convert.vegalite_to_scenegraph(spec)['scenegraph']
-    marks = next(item for item in scene['items'][0]['items'] if item.get('role') == 'mark')
-    # Vega's mark list follows input row order. The x positions reflect the sort.
-    bars = sorted(marks['items'], key=itemgetter('x'))
-    stations = [bar['description'].split(';')[0].removeprefix('station: ') for bar in bars]
-
-    assert view.spec['encoding']['x']['sort']['field'] == sort_field
-    assert len(view.spec['transform']) == 1
+    marks = next(item for item in _vegalite_scene_marks(spec) if item.get('role') == 'mark')
+    assert _station_order(marks) == ['C', 'A', 'B']
+    exported = view.to_spec()['spec']
+    assert exported['encoding']['x']['sort']['field'] == sort_field
+    assert exported['transform'] == [{'calculate': 'datum.pm25_sort', 'as': '_lumen_sort_0'}]
     aliases = [transform['as'] for transform in spec['transform']]
     assert len(aliases) == len(set(aliases))
-    assert stations == ['C', 'A', 'B']
+
+
+def test_vegalite_view_sorts_shared_layer_scale(vegalite_sort_pipeline):
+    measure = 'Average PM2.5 Annual Mean'
+    encoding = {'x': {'field': 'station', 'type': 'nominal', 'sort': {'field': measure}}}
+    view = VegaLiteView(pipeline=vegalite_sort_pipeline, spec={
+        'layer': [{'mark': mark, 'encoding': encoding} for mark in ('bar', 'point')],
+    })
+    marks = _vegalite_scene_marks(view.get_panel().object)
+    assert [_station_order(m) for m in marks if m.get('role') == 'mark'] == [['C', 'A', 'B']] * 2
+
+
+def test_vegalite_view_sorts_layer_with_own_data(vegalite_sort_pipeline):
+    measure = 'Average PM2.5 Annual Mean'
+    rows = [{'station': 'A', measure: 6}, {'station': 'B', measure: 1}, {'station': 'C', measure: 4}]
+    view = VegaLiteView(pipeline=vegalite_sort_pipeline, spec={
+        'encoding': {'x': {'field': 'station', 'type': 'nominal', 'sort': {'field': measure}}},
+        'resolve': {'scale': {'x': 'independent'}},
+        'layer': [{'mark': 'bar'}, {'mark': 'point', 'data': {'values': rows}}],
+    })
+    marks = _vegalite_scene_marks(view.get_panel().object)
+    assert [_station_order(m) for m in marks if m.get('role') == 'mark'] == [['C', 'A', 'B'], ['B', 'C', 'A']]
+
+
+@pytest.mark.parametrize('channel', ['facet', 'row', 'column'])
+def test_vegalite_view_sorts_facets(vegalite_sort_pipeline, channel):
+    facet = {'field': 'station', 'type': 'nominal', 'sort': {'field': 'Average PM2.5 Annual Mean'}}
+    view = VegaLiteView(pipeline=vegalite_sort_pipeline, spec={
+        'facet': facet if channel == 'facet' else {channel: facet},
+        'spec': {'mark': 'text', 'encoding': {'text': {'field': 'station', 'type': 'nominal'}}},
+    })
+    marks = _vegalite_scene_marks(view.get_panel().object)
+    cells = next(mark['items'] for mark in marks if mark.get('name') == 'cell')
+    ordered = sorted(cells, key=itemgetter('y' if channel == 'row' else 'x'))
+    assert [cell['items'][0]['items'][0]['text'] for cell in ordered] == ['C', 'A', 'B']
 
 
 @requires_geopandas

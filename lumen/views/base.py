@@ -1965,13 +1965,22 @@ class VegaLiteView(View):
         used_names = columns.copy()
         sorts = []
 
-        def visit(node, chart=False):
+        def visit(node, chart=False, inherited=None):
             if isinstance(node, list):
                 for item in node:
-                    visit(item, chart)
+                    visit(item, chart, inherited)
             elif isinstance(node, dict):
-                if chart and isinstance(encoding := node.get("encoding"), dict):
-                    for channel in encoding.values():
+                encoding = inherited or {}
+                if chart:
+                    if isinstance(local := node.get("encoding"), dict):
+                        encoding = {**encoding, **local}
+                    # Layers inherit encodings, but may supply their own data.
+                    # Calculate the sort field where the mark actually uses it.
+                    channels = [] if "layer" in node else list(encoding.values())
+                    facet = node.get("facet")
+                    if isinstance(facet, dict):
+                        channels.extend((facet, facet.get("row"), facet.get("column")))
+                    for channel in channels:
                         sort = channel.get("sort") if isinstance(channel, dict) else None
                         field = sort.get("field") if isinstance(sort, dict) else None
                         if isinstance(field, str) and field in escaped_fields:
@@ -1979,17 +1988,26 @@ class VegaLiteView(View):
                 for key, value in node.items():
                     if isinstance(key, str) and key.startswith(prefix):
                         used_names.add(key)
-                    visit(value, chart and key in ("spec", "layer", "concat", "hconcat", "vconcat"))
+                    visit(
+                        value, chart and key in ("spec", "layer", "concat", "hconcat", "vconcat"),
+                        encoding if key == "layer" else None,
+                    )
             elif isinstance(node, str) and node.startswith(prefix):
                 used_names.add(node)
 
         visit(spec, chart=True)
         names = (f"{prefix}{index}" for index in count())
+        aliases = {}
         for node, sort, field in sorts:
             # Vega-Lite accepts escaped fields in encodings but can ignore them
-            # when sorting a scale domain. Sort by a calculated copy instead.
-            alias = next(name for name in names if name not in used_names)
-            node.setdefault("transform", []).append({"calculate": f"datum[{json.dumps(field)}]", "as": alias})
+            # when sorting a scale domain. Shared scales need the same alias.
+            if field not in aliases:
+                aliases[field] = next(name for name in names if name not in used_names)
+            alias = aliases[field]
+            transform = {"calculate": f"datum[{json.dumps(field)}]", "as": alias}
+            transforms = node.setdefault("transform", [])
+            if transform not in transforms:
+                transforms.append(transform)
             sort["field"] = alias
 
     @staticmethod
@@ -2026,6 +2044,7 @@ class VegaLiteView(View):
         spec = self._coerce_temporal(spec, df)
         columns = set(df.columns)
         spec = self._escape_field_names(spec, columns)
+        # Only the render spec needs the aliases. to_spec() exports self.spec.
         self._alias_sort_fields(spec, columns)
 
         if self._declares_own_data(spec):
