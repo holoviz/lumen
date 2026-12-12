@@ -37,6 +37,12 @@ EXPLORATION_PREVIEW_COLS = 25
 EXPLORATION_MAX_TOKENS = 1200
 EXPLORATION_MAX_ROWS = 1000
 DISTINCT_VALUES_LIMIT = 50
+# Schema YAML is dense (nested keys, enum lists) and tokenizes near 2.5
+# chars/token, so the previous 12k-character cap admitted ~4.5k tokens.
+SCHEMA_MAX_TOKENS = 3000
+# Tables the data summary lists by name only, after the described ones. The
+# catalog browsing tool is only worth offering when the catalog exceeds both.
+PROMPT_OTHER_TABLES = 25
 
 
 def validate_read_only_sql(sql_query: str, dialect: str) -> None:
