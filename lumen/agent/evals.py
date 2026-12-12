@@ -34,25 +34,45 @@ from .headless import (
     AgentSession, TurnResult, answer_nodes, read_turn,
     tool_calls as _tool_calls,
 )
+from .local import ollama_model
 
 # Name of the SQL node a case's pre-seeded query is placed as.
 SEEDED_QUERY = "result"
 
 TRACES_ENV = "LUMEN_AGENT_TRACES"
 
+PROVIDERS = ("openai", "openrouter", "ollama")
 
-def build_model(model: str, *, provider: str = "openai", api_key: str | None = None, api: str | None = None) -> Any:
+
+def split_model(model: str, provider: str | None = None) -> tuple[str, str]:
     """
-    A pydantic-ai model for the harness's model options: OpenAI, or
-    OpenRouter's OpenAI-compatible endpoint. On OpenRouter's chat
-    completions it is an ``OpenRouterModel``, as an ``openrouter:`` model
-    picked in the app is, so it gets the same settings: the cache breakpoints
-    an Anthropic model needs, and reasoning at its lowest effort on a model
-    that cannot turn it off.
+    The provider and model name of ``model``: a ``"provider:name"`` id such as
+    ``"ollama:gpt-oss:20b"`` names its provider, else ``provider`` (OpenRouter
+    by default) serves the name as given, e.g. ``"openai/gpt-6-luna"``.
+    """
+    prefix, sep, name = model.partition(":")
+    if sep and prefix in PROVIDERS:
+        return prefix, name
+    return provider or "openrouter", model
+
+
+def build_model(model: str, *, provider: str = "openai", api_key: str | None = None, api: str | None = None,
+                base_url: str | None = None) -> Any:
+    """
+    A pydantic-ai model for the harness's model options: OpenAI,
+    OpenRouter's OpenAI-compatible endpoint or a local Ollama server. On
+    OpenRouter's chat completions it is an ``OpenRouterModel``, as an
+    ``openrouter:`` model picked in the app is, so it gets the same settings:
+    the cache breakpoints an Anthropic model needs, and reasoning at its
+    lowest effort on a model that cannot turn it off. An Ollama model goes
+    through pydantic-ai's ``OllamaProvider``, as an ``ollama:`` model picked
+    in the app does, at ``base_url`` (see ``ollama_endpoint``).
     """
     from pydantic_ai.models.openai import OpenAIChatModel, OpenAIResponsesModel
     from pydantic_ai.providers.openai import OpenAIProvider
 
+    if provider == "ollama":
+        return ollama_model(model, base_url=base_url, api_key=api_key)
     if provider == "openrouter" and (api or "chat_completions") == "chat_completions":
         from pydantic_ai.models.openrouter import OpenRouterModel
         from pydantic_ai.providers.openrouter import OpenRouterProvider
