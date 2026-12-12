@@ -83,7 +83,7 @@ from ..transforms.sql import (
     NO_BOOLEAN_LITERALS, MetricAggregate, SQLDistinct, SQLFilter, SQLLimit,
     SQLMinMax, SQLSort,
 )
-from ..util import get_dataframe_schema
+from ..util import geometry_columns, get_dataframe_schema
 from .access import (
     access_denied_metric, access_denied_source, access_denied_tables,
     authorized_metrics, authorized_tables, can_access_metric,
@@ -294,23 +294,16 @@ def _bounded_set(cache: OrderedDict, key: Any, value: Any, max_size: int) -> Non
         cache.popitem(last=False)
 
 
-def _copy_on_write() -> bool:
-    if int(pd.__version__.split(".")[0]) >= 3:
-        return True
-    try:
-        return pd.get_option("mode.copy_on_write") is True
-    except Exception:
-        return False
-
-
 def _isolated(frame: Any) -> Any:
     """
     ``frame`` as a pandas DataFrame of its own, so changing it changes no
-    other reader's rows: a lazy copy where pandas copies on write, else a
-    deep one. Other frames come back as they are.
+    other reader's rows. The copy is deep even where pandas copies on write:
+    ``Series.array`` and ``to_numpy`` hand out the shared storage itself,
+    and writing to it bypasses copy-on-write. Other frames come back as
+    they are.
     """
     if isinstance(frame, pd.DataFrame):
-        return frame.copy(deep=not _copy_on_write())
+        return frame.copy(deep=True)
     return frame
 
 
@@ -327,9 +320,10 @@ def _frame_bytes(frame: Any) -> int | None:
     """
     The bytes ``frame`` holds, or None when they cannot be measured: a
     column of lists, dicts or other objects, whose contents ``memory_usage``
-    does not count and which a lazy copy would share with every reader.
+    does not count and which a copy would share with every reader, or a
+    geometry column, which ``memory_usage`` counts as one pointer per row.
     """
-    if not isinstance(frame, pd.DataFrame):
+    if not isinstance(frame, pd.DataFrame) or geometry_columns(frame):
         return None
     try:
         for values in (frame.index, *(frame.iloc[:, i] for i in range(frame.shape[1]))):

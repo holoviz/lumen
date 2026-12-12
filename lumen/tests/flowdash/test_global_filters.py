@@ -402,7 +402,7 @@ class TestSharedRows:
         "[1, 2] AS nested", "{'amount': 10} AS nested", "{'text': repeat('x', 1000000)} AS nested",
     ], ids=["list", "struct", "large_struct"])
     def test_rows_holding_objects_are_not_shared(self, session, monkeypatch, column):
-        # memory_usage counts only the container of a list or dict, and a lazy copy shares it.
+        # memory_usage counts only the container of a list or dict, and a copy shares it.
         monkeypatch.setattr(nodes, "_FETCHED_SQL_CACHE_BYTES", 2**20)
         source = DuckDBSource(uri=":memory:", tables={"nested": f"SELECT 1 AS id, {column}"})
         first = fetch(table_pipeline(source, "nested"))
@@ -441,6 +441,39 @@ class TestSharedRows:
         preview = fetch(table_pipeline(duckdb_source, "sales"), 2)
         preview.loc[0, "amount"] = 999
         assert fetch(table_pipeline(duckdb_source, "sales"))["amount"].tolist() == [10, 20, 5, 7]
+
+    def test_writing_to_the_backing_array_changes_no_other_reader(self, duckdb_source, executed, session):
+        # Series.array hands out the column's storage, which copy-on-write does not guard.
+        first = fetch(table_pipeline(duckdb_source, "sales"))
+        first["amount"].array[0] = 555
+        second = fetch(table_pipeline(duckdb_source, "sales"))
+        assert second["amount"].tolist() == [10, 20, 5, 7]
+        second["amount"].array[1] = 555
+        third = fetch(table_pipeline(duckdb_source, "sales"))
+        assert third["amount"].tolist() == [10, 20, 5, 7]
+        assert first["amount"].tolist() == [555, 20, 5, 7]
+        assert second["amount"].tolist() == [10, 555, 5, 7]
+        assert len([q for q in executed if q.endswith("LIMIT 100000")]) == 1
+
+    def test_rows_holding_geometry_are_not_shared(self, executed, session, monkeypatch):
+        # memory_usage counts a geometry column as one pointer per row, whatever its shapes hold.
+        pytest.importorskip("geopandas")
+        monkeypatch.setattr(nodes, "_FETCHED_SQL_CACHE_BYTES", 2**20)
+        sql = "SELECT ST_MakeLine(list(ST_Point(i, i))) AS geom FROM range(100000) AS t(i)"
+        try:
+            source = DuckDBSource(
+                uri=":memory:", initializers=["INSTALL spatial;", "LOAD spatial;"], tables={"line": sql},
+            )
+        except Exception as e:
+            pytest.skip(f"duckdb spatial extension unavailable: {e}")
+        first = fetch(table_pipeline(source, "line"))
+        assert nodes.geometry_columns(first) == ["geom"]
+        assert first.memory_usage(deep=True).sum() < 2**20 < len(first["geom"].iloc[0].wkb)
+        assert nodes._frame_bytes(first) is None
+        executed.clear()
+        fetch(table_pipeline(source, "line"))
+        assert len([q for q in executed if q.endswith("LIMIT 100000")]) == 1
+        assert not nodes._SESSION_CACHES.get(session, {}).get(nodes._FETCHED_SQL, {}).get(source, (None, {}))[1]
 
 
 def dashboard(source):
