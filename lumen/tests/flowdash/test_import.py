@@ -129,6 +129,7 @@ FLOWDASH_SCRIPT = textwrap.dedent("""
 
 
 def test_lumen_flowdash_loads_no_lumen_ai_module():
+    pytest.importorskip("duckdb")
     result = subprocess.run([sys.executable, "-c", FLOWDASH_SCRIPT], capture_output=True, text=True, timeout=180)
     assert result.returncode == 0, result.stderr
     assert result.stdout.strip().endswith("ok")
