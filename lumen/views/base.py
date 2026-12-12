@@ -9,12 +9,14 @@ import contextvars
 import copy
 import html
 import importlib.util
+import json
 import re
 import sys
 import warnings
 
 from contextlib import contextmanager
 from io import BytesIO, StringIO
+from itertools import count
 from typing import (
     IO, TYPE_CHECKING, Any, ClassVar, Literal,
 )
@@ -1949,6 +1951,65 @@ class VegaLiteView(View):
             return re.sub(r"([.\[\]])", r"\\\1", field)
         return field
 
+    @classmethod
+    def _alias_sort_fields(cls, spec: dict, columns: set[str]) -> None:
+        """Give literal dotted or bracketed sort fields a plain name at render time."""
+        escaped_fields = {
+            escaped: field for field in columns
+            if isinstance(field, str) and (escaped := cls._escape_field(field, columns)) != field
+        }
+        if not escaped_fields:
+            return
+
+        prefix = "_lumen_sort_"
+        used_names = columns.copy()
+        sorts = []
+
+        def visit(node, chart=False, inherited=None):
+            if isinstance(node, list):
+                for item in node:
+                    visit(item, chart, inherited)
+            elif isinstance(node, dict):
+                encoding = inherited or {}
+                if chart:
+                    if isinstance(local := node.get("encoding"), dict):
+                        encoding = {**encoding, **local}
+                    # Layers inherit encodings, but may supply their own data.
+                    # Calculate the sort field where the mark actually uses it.
+                    channels = [] if "layer" in node else list(encoding.values())
+                    facet = node.get("facet")
+                    if isinstance(facet, dict):
+                        channels.extend((facet, facet.get("row"), facet.get("column")))
+                    for channel in channels:
+                        sort = channel.get("sort") if isinstance(channel, dict) else None
+                        field = sort.get("field") if isinstance(sort, dict) else None
+                        if isinstance(field, str) and field in escaped_fields:
+                            sorts.append((node, sort, escaped_fields[field]))
+                for key, value in node.items():
+                    if isinstance(key, str) and key.startswith(prefix):
+                        used_names.add(key)
+                    visit(
+                        value, chart and key in ("spec", "layer", "concat", "hconcat", "vconcat"),
+                        encoding if key == "layer" else None,
+                    )
+            elif isinstance(node, str) and node.startswith(prefix):
+                used_names.add(node)
+
+        visit(spec, chart=True)
+        names = (f"{prefix}{index}" for index in count())
+        aliases = {}
+        for node, sort, field in sorts:
+            # Vega-Lite accepts escaped fields in encodings but can ignore them
+            # when sorting a scale domain. Shared scales need the same alias.
+            if field not in aliases:
+                aliases[field] = next(name for name in names if name not in used_names)
+            alias = aliases[field]
+            transform = {"calculate": f"datum[{json.dumps(field)}]", "as": alias}
+            transforms = node.setdefault("transform", [])
+            if transform not in transforms:
+                transforms.append(transform)
+            sort["field"] = alias
+
     @staticmethod
     def _detect_theme() -> str:
         # A served dashboard sets its theme on the template, not on pn.config.
@@ -1981,7 +2042,10 @@ class VegaLiteView(View):
             spec["$schema"] = "https://vega.github.io/schema/vega-lite/v5.json"
 
         spec = self._coerce_temporal(spec, df)
-        spec = self._escape_field_names(spec, set(df.columns))
+        columns = set(df.columns)
+        spec = self._escape_field_names(spec, columns)
+        # Only the render spec needs the aliases. to_spec() exports self.spec.
+        self._alias_sort_fields(spec, columns)
 
         if self._declares_own_data(spec):
             # The spec brings its own data (e.g. map boundaries), so the pipeline
