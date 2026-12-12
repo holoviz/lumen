@@ -131,6 +131,16 @@ def _takes_list(annotation: Any) -> bool:
     return annotation is list or origin is list or (origin in (Union, UnionType) and any(_takes_list(arg) for arg in get_args(annotation)))
 
 
+def _unwrap_dict(value: Any) -> Any:
+    """Take the value out of a content block or a {value: value} dict."""
+    if isinstance(value, dict) and len(value) == 2 and "type" in value and ({"value", "text"} & set(value)):
+        return value.get("value", value.get("text"))
+    if isinstance(value, dict) and len(value) == 1 and next(iter(value.items()))[0] == next(iter(value.values())):
+        # {"polygons": "polygons"}
+        return next(iter(value))
+    return value
+
+
 class UnwrappedValues(BaseModel):
     """
     A response model that takes a field's value however some models wrap
@@ -148,16 +158,12 @@ class UnwrappedValues(BaseModel):
         unwrapped = {}
         for key, value in data.items():
             field = cls.model_fields.get(key)
-            if isinstance(value, dict) and len(value) == 2 and "type" in value and ({"value", "text"} & set(value)):
-                value = value.get("value", value.get("text"))
-            elif isinstance(value, dict) and len(value) == 1 and next(iter(value.items()))[0] == next(iter(value.values())):
-                # {"polygons": "polygons"}
-                value = next(iter(value))
+            value = _unwrap_dict(value)
             if field is not None and isinstance(value, list) and not _takes_list(field.annotation):
                 if len(value) != 1:
                     # Often every allowed option at once; say so, or the retry repeats it
                     raise ValueError(f"{key!r} takes one value, not a list of {len(value)}; choose the one that fits.")
-                value = value[0]
+                value = _unwrap_dict(value[0])
             unwrapped[key] = value
         return unwrapped
 

@@ -31,6 +31,7 @@ from ..report import ActorTask
 from ..sharing import shares_values
 from ..tools import MetadataLookup, SourceLookup, Tool
 from ..tools.clarification_llm_tool import make_clarification_llm_tool
+from ..translate import UnwrappedValues
 from ..utils import (
     content_to_text, get_root_exception, inline_schema_defs, log_debug,
     mutate_user_message, print_task_exception, wrap_logfire,
@@ -79,7 +80,7 @@ def _coerce_string_step(step: str, actors: tuple[str, ...]) -> dict[str, str] | 
     return {"actor": actor, "instruction": instruction}
 
 
-class RawStep(BaseModel):
+class RawStep(UnwrappedValues):
     actor: str
     instruction: str = Field(
         description="""
@@ -120,7 +121,7 @@ class RawStep(BaseModel):
         return self
 
 
-class RawPlan(BaseModel):
+class RawPlan(UnwrappedValues):
     chain_of_thought: str = Field(description="Summarize the user's goal and categorize the question type in 1-2 sentences.")
     title: str = Field(description="A title that describes this plan, up to three words.")
     unanswerable: str | None = Field(default=None, description="""
