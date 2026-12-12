@@ -14,6 +14,7 @@ from panel.layout import Column
 from panel.param import ParamFunction
 from pydantic import BaseModel, Field
 
+from ..._vegalite import extract_transform_as_keys
 from ...config import dump_yaml, load_yaml
 from ...pipeline import Pipeline
 from ...views import Panel, VegaLiteView
@@ -496,21 +497,7 @@ class VegaLiteAgent(BaseCodeAgent):
         list[str]
             A list of field names from 'as' keys (flattened, deduplicated).
         """
-        as_fields = []
-        for t in transforms:
-            # Top-level 'as'
-            if "as" in t:
-                if isinstance(t["as"], list):
-                    as_fields.extend(t["as"])
-                elif isinstance(t["as"], str):
-                    as_fields.append(t["as"])
-            for key in ("aggregate", "joinaggregate", "window"):
-                if key in t and isinstance(t[key], list):
-                    for entry in t[key]:
-                        if "as" in entry:
-                            as_fields.append(entry["as"])
-
-        return list(dict.fromkeys(as_fields))
+        return extract_transform_as_keys(transforms)
 
     @retry_llm_output()
     async def _generate_yaml_spec(

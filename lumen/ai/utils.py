@@ -39,6 +39,10 @@ from panel_material_ui import Details
 from sqlglot import exp
 from sqlglot.lineage import lineage
 
+from .._vegalite import (  # noqa: F401
+    FACET_CHANNELS, VIEW_COMPOSITION_KEYS, is_compound_vegalite,
+    prepare_vegalite_spec, vegalite_field_references,
+)
 from ..config import dump_yaml
 from ..data.sharing import mask_frame, shares_values, sharing
 from ..data.utils import (  # noqa: F401
@@ -1501,14 +1505,15 @@ def _spec_field_references(
     states which it is: a Vega-Lite spec names columns in encoding ``field``
     values, a deck.gl spec in ``@@=`` accessor expressions.
     """
+    if kind == 'vega-lite':
+        return vegalite_field_references(spec)
+
     refs: set[str] = set()
 
     def walk(node):
         if isinstance(node, dict):
-            for key, val in node.items():
-                if kind == 'vega-lite' and key == 'field' and isinstance(val, str):
-                    refs.add(val)
-                elif kind == 'deckgl' and isinstance(val, str) and val.startswith('@@='):
+            for val in node.values():
+                if isinstance(val, str) and val.startswith('@@='):
                     refs.update(re.findall(r'[A-Za-z_]\w*', val))
                 else:
                     walk(val)
@@ -1626,27 +1631,6 @@ def has_categorical_color(spec: Any) -> bool:
     return False
 
 
-VIEW_COMPOSITION_KEYS = ("concat", "hconcat", "vconcat", "facet", "repeat")
-
-FACET_CHANNELS = ("row", "column", "facet")
-
-
-def is_compound_vegalite(spec: dict[str, Any]) -> bool:
-    """
-    Whether a Vega-Lite spec lays out several views, by view composition or
-    by a row, column or facet encoding channel (on the spec or one of its
-    layers). Vega-Lite cannot size such a chart to its container: a
-    ``"container"`` width or height applies to each cell.
-    """
-    if any(key in spec for key in VIEW_COMPOSITION_KEYS):
-        return True
-    views = [spec, *(layer for layer in spec.get("layer") or [] if isinstance(layer, dict))]
-    return any(
-        isinstance(view.get("encoding"), dict) and any(channel in view["encoding"] for channel in FACET_CHANNELS)
-        for view in views
-    )
-
-
 def normalize_vegalite_spec(
     vega_spec: dict[str, Any], *, editor_type: type[VegaLiteEditor] | None = None
 ) -> dict[str, Any]:
@@ -1667,25 +1651,7 @@ def normalize_vegalite_spec(
         from .editors import VegaLiteEditor
         editor_type = VegaLiteEditor
 
-    # Remove wrapper properties that aren't part of Vega-Lite spec
-    for key in ['sizing_mode', 'min_height', 'type']:
-        vega_spec.pop(key, None)
-
-    if "$schema" not in vega_spec:
-        vega_spec["$schema"] = "https://vega.github.io/schema/vega-lite/v5.json"
-
-    if is_compound_vegalite(vega_spec):
-        # A top-level width/height is invalid on a composition and sizes each
-        # cell of a faceted chart, which the pane's stretch_both would turn
-        # into "container"; config.view.continuousWidth/Height sizes the cells.
-        vega_spec.pop('width', None)
-        vega_spec.pop('height', None)
-    else:
-        if "width" not in vega_spec:
-            vega_spec["width"] = "container"
-        if "height" not in vega_spec:
-            vega_spec["height"] = "container"
-
+    prepare_vegalite_spec(vega_spec)
     editor_type.validate_spec(vega_spec)
     _thin_band_labels(vega_spec)
     _fix_comma_number_formats(vega_spec)
