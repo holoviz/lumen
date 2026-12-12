@@ -1185,10 +1185,11 @@ def _bound(value: Any, upper: bool = False) -> Any:
     """
     if isinstance(value, (pd.Timestamp, np.datetime64)):
         time = pd.Timestamp(value)
-        bound = time.floor("us")
-        if upper and bound != time:
-            bound += pd.Timedelta(microseconds=1)
-        return bound.to_pydatetime()
+        # Shift by the nanoseconds rather than flooring: flooring a tz-aware
+        # time goes through its wall clock and fails in a DST fall-back hour.
+        if ns := time.nanosecond:
+            time += pd.Timedelta(1000 - ns if upper else -ns, unit="ns")
+        return time.to_pydatetime()
     return python_value(value)
 
 

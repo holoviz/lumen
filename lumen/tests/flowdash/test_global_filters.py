@@ -187,6 +187,28 @@ class TestColumnValues:
     def test_a_span(self, duckdb_source):
         assert column_values(table_pipeline(duckdb_source, "sales"), "amount", span=True) == (5, 20)
 
+    def test_a_span_of_zoned_times_ending_in_a_dst_fall_back_hour(self):
+        source = DuckDBSource(uri=":memory:", initializers=["SET TimeZone = 'Europe/Berlin'"], tables={
+            "events": "SELECT * FROM (VALUES (TIMESTAMPTZ '2025-10-20 10:00:00+00'), "
+                      "(TIMESTAMPTZ '2025-10-26 00:30:00+00')) AS t(ts)"
+        })
+        low, high = column_values(table_pipeline(source, "events"), "ts", span=True)
+        # A wall time the clock passes twice never equals one in another zone: compare in UTC.
+        assert low.astimezone(dt.timezone.utc) == dt.datetime(2025, 10, 20, 10, tzinfo=dt.timezone.utc)
+        assert high.astimezone(dt.timezone.utc) == dt.datetime(2025, 10, 26, 0, 30, tzinfo=dt.timezone.utc)
+
+    @pytest.mark.parametrize("upper", [False, True])
+    def test_a_zoned_bound_with_nanoseconds_in_a_dst_fall_back_hour(self, upper):
+        import pandas as pd
+
+        from lumen.flowdash.nodes import _bound
+
+        # The second 02:30 in Berlin, an hour the wall clock passes twice.
+        time = pd.Timestamp("2025-10-26 01:30:00.123456789+00:00").tz_convert("Europe/Berlin")
+        bound = _bound(time, upper=upper)
+        microsecond = 123457 if upper else 123456
+        assert bound.astimezone(dt.timezone.utc) == dt.datetime(2025, 10, 26, 1, 30, 0, microsecond, tzinfo=dt.timezone.utc)
+
     def test_nothing_for_a_column_the_pipeline_lacks(self, duckdb_source):
         assert column_values(table_pipeline(duckdb_source, "sales"), "region") is None
 
