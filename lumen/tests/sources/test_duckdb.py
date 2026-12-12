@@ -116,6 +116,105 @@ def test_duckdb_initializer_loads_extension_after_windows_install_lock(monkeypat
     ]
 
 
+def test_duckdb_initializer_loads_community_extension_after_windows_install_lock(monkeypatch):
+    class MockCursor:
+        def __init__(self):
+            self.calls = []
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            return False
+
+        def execute(self, sql):
+            self.calls.append(sql)
+            if sql == "INSTALL h3 FROM community;":
+                raise duckdb.IOException("IO Error: Could not move file: Access is denied.")
+
+    class MockConnection:
+        def __init__(self):
+            self.cursor_instance = MockCursor()
+
+        def cursor(self):
+            return self.cursor_instance
+
+    connection = MockConnection()
+    monkeypatch.setattr("lumen.sources.duckdb.sys.platform", "win32")
+
+    with patch("lumen.sources.duckdb.duckdb.connect", return_value=connection):
+        DuckDBSource(uri=":memory:", tables={}, initializers=["INSTALL h3 FROM community;", "LOAD h3;"])
+
+    assert connection.cursor_instance.calls == [
+        "INSTALL h3 FROM community;",
+        "LOAD h3;",
+        "LOAD h3;",
+    ]
+
+
+def test_duckdb_load_core_extension():
+    source = DuckDBSource(uri=":memory:", tables={})
+    source.load_extension("json")
+    assert source.initializers == ["INSTALL json;", "LOAD json;"]
+    assert source.execute("SELECT json_extract('{\"a\": 1}', '$.a') AS a").iloc[0, 0] == "1"
+
+
+@pytest.mark.parametrize("name", ["postgres", "sqlite3", "S3"])
+def test_duckdb_load_extension_alias_is_core(name):
+    source = DuckDBSource(uri=":memory:", tables={})
+    assert source._is_core_extension(name)
+
+
+def test_duckdb_load_community_extension_installs_from_community():
+    source = DuckDBSource(uri=":memory:", tables={})
+    with patch.object(DuckDBSource, "_run_initializer") as run:
+        source.load_extension("h3")
+    assert [c.args[0] for c in run.call_args_list] == ["INSTALL h3 FROM community;", "LOAD h3;"]
+    assert source.initializers == ["INSTALL h3 FROM community;", "LOAD h3;"]
+
+
+def test_duckdb_load_extension_twice_is_a_noop():
+    source = DuckDBSource(uri=":memory:", tables={})
+    source.load_extension("json")
+    with patch.object(DuckDBSource, "_run_initializer") as run:
+        source.load_extension("json")
+    run.assert_not_called()
+    assert source.initializers == ["INSTALL json;", "LOAD json;"]
+
+
+@pytest.mark.parametrize("name", ["h3; DROP TABLE t", "", "1abc", "h3 FROM community"])
+def test_duckdb_load_extension_rejects_invalid_name(name):
+    source = DuckDBSource(uri=":memory:", tables={})
+    with pytest.raises(ValueError, match="is not a DuckDB extension name"):
+        source.load_extension(name)
+    assert source.initializers == []
+
+
+def test_duckdb_loaded_extension_round_trips_through_spec():
+    source = DuckDBSource(uri=":memory:", tables={})
+    source.load_extension("json")
+    restored = DuckDBSource.from_spec(source.to_spec())
+    assert restored.initializers == ["INSTALL json;", "LOAD json;"]
+    assert restored.execute("SELECT json_extract('{\"a\": 1}', '$.a') AS a").iloc[0, 0] == "1"
+
+
+def test_duckdb_loaded_extension_is_kept_by_sql_expr_source(duckdb_source):
+    duckdb_source.load_extension("json")
+    table = duckdb_source.get_tables()[0]
+    derived = duckdb_source.create_sql_expr_source({"derived": f"SELECT * FROM {table}"})
+    assert derived.initializers[-2:] == ["INSTALL json;", "LOAD json;"]
+
+
+def test_duckdb_load_h3_extension_from_community():
+    source = DuckDBSource(uri=":memory:", tables={})
+    try:
+        source.load_extension("h3")
+    except (duckdb.IOException, duckdb.HTTPException) as e:
+        pytest.skip(f"DuckDB community extensions are unreachable: {e}")
+    cell = source.execute("SELECT h3_latlng_to_cell(37.77, -122.41, 7) AS cell").iloc[0, 0]
+    assert cell == 608692970719281151
+
+
 def test_duckdb_get_tables(duckdb_source, source_tables):
     tables = duckdb_source.get_tables()
     assert not len(set(tables) - set(source_tables.keys()))
