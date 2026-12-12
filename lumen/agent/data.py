@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import json
 import re
+import weakref
 
 from typing import Any
 
@@ -21,10 +22,12 @@ from ..ai.schemas import Metaset, get_metaset
 from ..ai.utils import clean_sql, format_error
 from ..config import SOURCE_TABLE_SEPARATOR
 from ..data.catalog import DEGRADED_NOTE
+from ..data.sharing import shares_values, sharing
 from ..data.sql import (
     ExplorationError, fetch_exploration_result, format_exploration_result,
 )
 from ..data.sql_names import check_names, describe, source_schema
+from ..data.sql_review import review_source_sql
 from ..data.stats import get_stats_store
 from ..data.utils import log_debug, slug_to_table_name
 from ..flowdash import (
@@ -327,6 +330,33 @@ async def result_notes(source: BaseSQLSource, sql: str, frame) -> list[str]:
     except (ValueError, sqlglot.errors.SqlglotError):
         return notes
     return notes + await query_notes(root, statement, frame, _stats_of(root))
+
+
+_REVIEWED: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
+
+
+def review_once(ops, source: BaseSQLSource, sql: str) -> str | None:
+    """
+    The SQL review's findings on ``sql`` (distances and areas in degrees,
+    spatial joins without a predicate, Kelvin compared with Celsius) as a
+    request to fix it, or None when there are none or the same query was
+    reviewed before in this session: the model may know better, e.g. a
+    buffer in degrees on purpose, and sends it again unchanged.
+    """
+    findings = review_source_sql(sql, source)
+    if not findings:
+        return None
+    try:
+        seen = _REVIEWED.setdefault(ops, set())
+    except TypeError:
+        # Without a session to remember it in, asking again could never end
+        return None
+    key = (getattr(source, "name", None), sql)
+    if key in seen:
+        return None
+    seen.add(key)
+    return ("Check this query before it runs: " + " ".join(findings)
+            + " If it is right as it is, send it again unchanged.")
 
 
 def _sources(source: BaseSQLSource) -> dict[tuple[str, str], BaseSQLSource]:
@@ -747,6 +777,8 @@ async def run_sql(ctx: RunContext[FlowDashDeps], sql: str, source: str | None = 
         root, statement = expand(cleaned, src)
     except (ValueError, sqlglot.errors.SqlglotError) as exc:
         return f"SQL parse/clean error: {format_error(exc)}"
+    if review := review_once(ctx.deps.ops, root, statement):
+        return review
     try:
         frame, capped = await fetch_exploration_result(None, statement, sources=_sources(root), timeout=QUERY_TIMEOUT)
     except ExplorationError as exc:
@@ -758,7 +790,9 @@ async def run_sql(ctx: RunContext[FlowDashDeps], sql: str, source: str | None = 
 
 
 def lint(frame) -> str:
-    findings = lint_data(as_pandas(frame))
+    if sharing.share == "none":
+        return "Withheld: data sharing is set to 'none'."
+    findings = lint_data(as_pandas(frame), values=shares_values())
     return "\n".join(f"- {finding}" for finding in findings) if findings else "No data-quality problems found."
 
 

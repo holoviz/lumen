@@ -100,8 +100,13 @@ def _spec_fields(spec: Any) -> set[str]:
         for key, value in spec.items():
             if key == "field" and isinstance(value, str):
                 fields.add(field_column(value))
-            else:
-                fields |= _spec_fields(value)
+                continue
+            if key == "aggregate" and isinstance(value, dict):
+                # {"argmax": "gross"} reads the gross column to pick the row.
+                fields |= {field_column(v) for k, v in value.items() if k in ("argmin", "argmax") and isinstance(v, str)}
+            elif key == "select" and isinstance(value, dict) and isinstance(value.get("fields"), list):
+                fields |= {field_column(v) for v in value["fields"] if isinstance(v, str)}
+            fields |= _spec_fields(value)
     elif isinstance(spec, list):
         for item in spec:
             fields |= _spec_fields(item)
@@ -109,7 +114,11 @@ def _spec_fields(spec: Any) -> set[str]:
 
 
 def spec_fields(spec: Any) -> set[str]:
-    """The columns a view spec reads: every string under a ``field`` key, at any depth."""
+    """
+    The columns a view spec reads: every string under a ``field`` key, at
+    any depth, the column an ``argmin`` or ``argmax`` aggregate picks by and
+    the ``fields`` a selection projects.
+    """
     return _spec_fields(spec)
 
 

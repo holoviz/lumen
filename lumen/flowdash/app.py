@@ -367,6 +367,13 @@ def lumen_explore_agent(model: Any, choice: Any = None, **kwargs: Any):
     return create_explore_agent(model, **kwargs)
 
 
+def _report_context(*args: Any, **kwargs: Any) -> Any:
+    # Deferred so build_routes does not eagerly import lumen.agent / pydantic_ai / lumen.ai.
+    from ..agent.report import report_context
+
+    return report_context(*args, **kwargs)
+
+
 def build_routes(
     data: Sequence[str | os.PathLike | Source] = (),
     *,
@@ -469,9 +476,7 @@ def build_routes(
     if params.get("explore_agent") in (None, True):
         params.setdefault("explore_agent_factory", partial(lumen_explore_agent, **checks))
     if "agent_report_context" not in params:
-        from ..agent.report import report_context
-
-        params["agent_report_context"] = report_context
+        params["agent_report_context"] = _report_context
     db_path = Path(db_path) if db_path else Path.cwd() / "dashboards.db"
     if isinstance(project, Project):
         project_dir = Path(project.path).resolve().parent if project.path else Path.cwd()
