@@ -24,7 +24,10 @@ from lumen.flowdash.choices import metric_presets
 from lumen.flowdash.metrics import (
     MetricError, Query, aggregate, bind_sql, default_limit, read_metrics,
 )
-from lumen.flowdash.nodes import result_source, result_table, set_row_ceiling
+from lumen.flowdash.nodes import (
+    column_values, globally_filtered, result_source, result_table,
+    set_row_ceiling,
+)
 from lumen.flowdash.project import (
     PROJECT_FILE, ProjectError, load_project, parse_project, project_beside,
 )
@@ -374,6 +377,7 @@ def test_a_range_on_a_time_dimension_defined_by_an_expr_selects_buckets(duck):
         "      online: {column: online, type: time, grains: [year, quarter, month, week, day]}\n",
         "      online: {expr: \"CAST(online AS DATE)\", type: time, grains: [week]}\n",
     )
+    assert text != PROJECT
     capacity = metrics_for(duck, text)["capacity"]
     by_week = metric_pipeline(capacity, duck, Query(["turbines"], ["online"], grain="week", parameters={"since": 1990}))
     ranged = filtered_pipeline(by_week, "online", (dt.date(2001, 5, 15), dt.date(2010, 11, 1)))
@@ -381,6 +385,40 @@ def test_a_range_on_a_time_dimension_defined_by_an_expr_selects_buckets(duck):
     # The week of 2001-05-14 starts before the range and is dropped; that of 2010-11-01 starts inside it.
     assert sql.index("GROUP BY") < sql.index("BETWEEN")
     assert [(str(week)[:10], n) for week, n in run(ranged)] == [("2010-03-29", 1), ("2010-11-01", 1)]
+
+
+@pytest.mark.parametrize("grain", ["year", "week"])
+@pytest.mark.parametrize("name", ["online", "when"])
+def test_a_global_range_over_the_span_of_a_truncated_time_dimension_keeps_every_bucket(duck, grain, name):
+    text = PROJECT.replace("      online: {column: online,", f"      {name}: {{column: online,")
+    assert ("online:" in text) == (name == "online")
+    capacity = metrics_for(duck, text)["capacity"]
+    pipeline = metric_pipeline(capacity, duck, Query(["turbines"], [name], grain=grain, parameters={"since": 1990}))
+    # The span is the column's, not the bucket starts', so the last bucket's rows after its start stay in.
+    span = column_values(pipeline, name, span=True)
+    assert [str(v)[:10] for v in span] == ["1999-02-01", "2015-08-09"]
+    assert column_values(pipeline, name)[-1].startswith("2015-01-01" if grain == "year" else "2015-08-03")
+    everything = globally_filtered(pipeline, {name: Predicate(name, "range", span)})
+    assert run(everything) == run(pipeline)
+
+
+def test_a_global_range_filter_on_a_truncated_time_dimension_offers_the_span_of_its_column(dashboard):
+    ops = dashboard
+    ops.add_node(METRIC_ID, {"metric": "capacity", "measures": ["turbines"], "dimensions": ["online"],
+                             "grain": "week"}, name="by_week")
+    spec = {"mark": "bar", "encoding": {"x": {"field": "online", "type": "temporal"},
+                                        "y": {"field": "turbines", "type": "quantitative"}}}
+    ops.add_node(VIEW_ID, {"spec": spec}, name="chart")
+    ops.connect("by_week.pipeline", "chart.pipeline")
+    chart = instance(ops, "chart")
+    everything = chart._object.pipeline.data.values.tolist()
+    editor = ops.editor
+    editor.set_filters([{"column": "online", "widget": "range"}])
+    span = editor._global_filters.span("online")
+    assert [str(v)[:10] for v in span] == ["2001-05-17", "2015-08-09"]
+    editor.set_filter_value("online", [v.isoformat() for v in span])
+    assert chart._object.pipeline.data.values.tolist() == everything
+    assert str(everything[-1][0])[:10] == "2015-08-03"
 
 
 def test_a_value_on_a_truncated_time_dimension_selects_its_bucket(duck):

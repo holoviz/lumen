@@ -59,7 +59,7 @@ def test_a_table_dragged_from_the_palette_reads_its_source(page):
 
 def serve_hours(page, formatter):
     source = DuckDBSource(uri=":memory:", tables={
-        "cases": "SELECT * FROM (VALUES ('open', NULL::DOUBLE), ('closed', 1234.56::DOUBLE)) AS t(status, hours)",
+        "cases": "SELECT * FROM (VALUES ('open', NULL::DOUBLE), ('closed', 1234.56::DOUBLE), ('new', 0.0::DOUBLE)) AS t(status, hours)",
     })
     editor = FlowDash(components=COMPONENTS, notifications=False, context={SOURCES_KEY: {"shop": source}})
     ops = DashboardOps(editor)
@@ -70,17 +70,18 @@ def serve_hours(page, formatter):
     page.set_viewport_size({"width": 1400, "height": 900})
     serve_component(page, editor)
     cells = page.locator(".tabulator-row .tabulator-cell[tabulator-field='hours']")
-    expect(cells).to_have_count(2, timeout=20000)
+    expect(cells).to_have_count(3, timeout=20000)
     return cells
 
 
 def test_a_number_formatter_leaves_a_null_cell_empty(page):
     cells = serve_hours(page, {"type": "number", "decimals": 1})
-    expect(cells).to_have_text(["", "1,234.6"])
+    expect(cells).to_have_text(["", "1,234.6", "0.0"])
 
 
-@pytest.mark.parametrize("formatter, drawn", [("progress", "div"), ("star", "svg")])
+@pytest.mark.parametrize("formatter, drawn", [("progress", "div"), ("star", "svg"), ("traffic", "span")])
 def test_a_drawing_formatter_leaves_a_null_cell_empty(page, formatter, drawn):
     cells = serve_hours(page, formatter)
     expect(cells.nth(1).locator(drawn)).not_to_have_count(0)
+    expect(cells.nth(2).locator(drawn)).not_to_have_count(0)
     expect(cells.nth(0).locator(drawn)).to_have_count(0)

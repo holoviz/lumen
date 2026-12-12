@@ -277,8 +277,6 @@ def test_formatters_of_numbers_leave_a_missing_value_empty():
         "done": {"type": EMPTY["progress"]}, "stars": {"type": EMPTY["star"], "stars": 3},
         "level": {"type": EMPTY["traffic"]}, "name": "plaintext", "ok": {"type": "tickCross", "allowEmpty": True},
     }
-    for name, code in EMPTY.items():
-        assert "isNaN(value)" in code.js_code and f"this.lookupFormatter('{name}')" in code.js_code
 
 
 def test_formatter_params_are_checked_per_formatter():

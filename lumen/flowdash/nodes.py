@@ -587,6 +587,27 @@ def filterable_columns(pipeline: Pipeline) -> list[str]:
     return list(dict.fromkeys([*columns, *base]))
 
 
+def _truncated_columns(pipeline: Pipeline) -> dict[str, str]:
+    """
+    The time dimensions of a structured metric pipeline that truncate a
+    column of the rows it aggregates to a grain, by name, with that column.
+    """
+    step = _metric_step(pipeline)
+    if step is None or not isinstance(step[1], MetricAggregate):
+        return {}
+    transform = step[1]
+    dimensions = _METRIC_DIMENSIONS.get(pipeline, {})
+    truncated = {}
+    for name, expr in transform.dimensions:
+        column = dimensions.get(name, (None,))[0]
+        if name not in transform.temporal or column not in transform.columns:
+            continue
+        parsed = sqlglot.parse_one(expr, read=transform.read)
+        if not (isinstance(parsed, sqlglot.exp.Column) and not parsed.table):
+            truncated[name] = column
+    return truncated
+
+
 def _pushed_down(pipeline: Pipeline, condition: list[tuple[str, Any]],
                  buckets: bool = False) -> tuple[Pipeline, list[tuple[str, Any]]]:
     """
@@ -612,14 +633,12 @@ def _pushed_down(pipeline: Pipeline, condition: list[tuple[str, Any]],
     outputs = pipeline_columns(pipeline)
     before, after = [], []
     if isinstance(transform, MetricAggregate):
-        plain, truncated = {}, {}
-        dimensions = _METRIC_DIMENSIONS.get(pipeline, {})
+        plain = {}
         for name, expr in transform.dimensions:
             parsed = sqlglot.parse_one(expr, read=transform.read)
             if isinstance(parsed, sqlglot.exp.Column) and not parsed.table:
                 plain[name] = parsed.name
-            elif not buckets and name in transform.temporal and dimensions.get(name, (None,))[0] in transform.columns:
-                truncated[name] = dimensions[name][0]
+        truncated = {} if buckets else _truncated_columns(pipeline)
         for field, value in condition:
             column = isinstance(field, SourceColumn)
             if field in plain and not column:
@@ -1000,7 +1019,8 @@ def column_values(pipeline: Any, column: str, limit: int = FILTER_OPTIONS, span:
     so no rows are fetched; otherwise they come from the fetched rows.
     Dates are given in ISO format, as panel-flowdash offers them. A metric
     dimension its result lacks offers the values of its column in the rows
-    the metric aggregates, see ``metric_dimensions``.
+    the metric aggregates, see ``metric_dimensions``, and the span of a time
+    dimension that truncates a column is that column's, see ``_pushed_down``.
     """
     if not isinstance(pipeline, Pipeline):
         return None
@@ -1008,6 +1028,8 @@ def column_values(pipeline: Any, column: str, limit: int = FILTER_OPTIONS, span:
     field = column if dimension is None else SourceColumn(dimension[0])
     if dimension is None and column not in pipeline_columns(pipeline):
         return None
+    if span and dimension is None and (raw := _truncated_columns(pipeline).get(column)):
+        field = SourceColumn(raw)
     source = pipeline.source
     sql = input_rows_sql(pipeline, field)
     if sql is not None:
