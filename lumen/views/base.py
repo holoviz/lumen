@@ -1793,7 +1793,7 @@ class VegaLiteView(View):
 
     @classmethod
     def _declares_own_data(cls, node: Any) -> bool:
-        """Whether the spec supplies its own data (a url or inline values) anywhere.
+        """Whether the spec supplies its own data (a url or inline ``values``) anywhere.
 
         A layered choropleth carries the boundary url on each layer rather than at
         the top level, so looking only at ``spec['data']`` would miss it, inject
@@ -1805,9 +1805,30 @@ class VegaLiteView(View):
         if not isinstance(node, dict):
             return False
         data = node.get("data")
-        if isinstance(data, dict) and ("url" in data or "inline" in data):
+        if isinstance(data, dict) and ("url" in data or "values" in data):
             return True
         return any(cls._declares_own_data(value) for value in node.values())
+
+    @classmethod
+    def _references_dataset(cls, node: Any, name: str) -> bool:
+        """Whether the spec references ``name`` as a dataset without defining it.
+
+        A layer may point at the table by name (``data: {name: <table>}``) instead
+        of carrying data of its own. The table then has to be registered under
+        that name, or Vega overrides the view's data with a dataset that was
+        never defined and draws nothing.
+        """
+        if isinstance(node, list):
+            return any(cls._references_dataset(item, name) for item in node)
+        if not isinstance(node, dict):
+            return False
+        data = node.get("data")
+        if (
+            isinstance(data, dict) and data.get("name") == name
+            and not {"url", "values"} & data.keys()
+        ):
+            return True
+        return any(cls._references_dataset(value, name) for value in node.values())
 
     @classmethod
     def _retarget_lookup_datasets(cls, node: Any, known: set[str], table: str) -> None:
@@ -1983,10 +2004,14 @@ class VegaLiteView(View):
         spec = self._coerce_temporal(spec, df)
         spec = self._escape_field_names(spec, set(df.columns))
 
-        if self._declares_own_data(spec):
-            # The spec brings its own data (e.g. map boundaries), so the pipeline
-            # travels as a named dataset for lookups to join against rather than
-            # replacing it.
+        references_table = (
+            not is_geodataframe(df)
+            and self._references_dataset(spec, self.pipeline.table)
+        )
+        if self._declares_own_data(spec) or references_table:
+            # The spec brings its own data (e.g. map boundaries) or names the
+            # table directly, so the pipeline travels as a named dataset rather
+            # than replacing it.
             # Copied rather than mutated in place: self.spec is reused across
             # renders, and growing its datasets dict would leak frames.
             datasets = dict(self.spec.get('datasets', {}))
