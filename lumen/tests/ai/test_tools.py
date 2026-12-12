@@ -204,6 +204,60 @@ async def test_metadata_lookup_source_keeps_first_provenance():
     assert entries[0]["metadata"]["provenance_chain"] == ["global"]
 
 
+async def test_metadata_lookup_second_sync_gives_its_context_the_table_metadata():
+    """A reused Planner syncs each question's own fresh context into the same
+    store. The source is already processed by then, so the sync is skipped,
+    but the question still needs its tables_metadata: without it the catalog
+    has no columns or descriptions and the planner sees no tables (#2492)."""
+    source = DuckDBSource(
+        uri=":memory:", tables={"weather": "SELECT 'A' AS city, 1.5 AS rain"}
+    )
+    store = NumpyVectorStore()
+    tool = MetadataLookup(vector_store=store)
+
+    first = {"vector_store": store, "source": source, "sources": [source]}
+    await tool.sync(first)
+    second = {"vector_store": store, "source": source, "sources": [source]}
+    await tool.sync(second)
+
+    slug = f"{source.name}{SOURCE_TABLE_SEPARATOR}weather"
+    assert list(first["tables_metadata"]) == [slug]
+    assert second["tables_metadata"] == first["tables_metadata"]
+    # the vector store was not filled twice
+    assert len(store.filter_by({"source": source.name, "type": "tables"})) == 1
+
+    messages = [{"role": "user", "content": "What is the mean rain in weather?"}]
+    _, outputs = await tool.respond(messages, second)
+    entry = outputs["metaset"].catalog[slug]
+    assert {column.name for column in entry.columns} == {"city", "rain"}
+
+
+async def test_metadata_lookup_second_sync_only_adds_its_own_sources():
+    """Only the sources a context asks about are copied into it."""
+    store = NumpyVectorStore()
+    tool = MetadataLookup(vector_store=store)
+    a = DuckDBSource(uri=":memory:", tables={"a_table": "SELECT 1 AS x"})
+    b = DuckDBSource(uri=":memory:", tables={"b_table": "SELECT 2 AS y"})
+    await tool.sync({"sources": [a, b]})
+
+    context = {"sources": [a]}
+    await tool.sync(context)
+    assert list(context["tables_metadata"]) == [f"{a.name}{SOURCE_TABLE_SEPARATOR}a_table"]
+
+
+async def test_metadata_lookup_forget_drops_the_kept_table_metadata():
+    source = DuckDBSource(uri=":memory:", tables={"t": "SELECT 1 AS x"})
+    store = NumpyVectorStore()
+    tool = MetadataLookup(vector_store=store)
+    await tool.sync({"sources": [source]})
+    MetadataLookup.forget(store)
+    assert store not in MetadataLookup._tables_metadata
+    # and the next sync reads the source in full again
+    context = {"sources": [source]}
+    await tool.sync(context)
+    assert list(context["tables_metadata"]) == [f"{source.name}{SOURCE_TABLE_SEPARATOR}t"]
+
+
 async def test_metadata_lookup_exploration_finds_global_tables():
     """Tables stored at global provenance should be discoverable from an exploration context."""
     source = DuckDBSource(uri=":memory:", tables={"test_table": "SELECT 1 as id"})
