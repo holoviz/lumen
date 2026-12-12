@@ -868,3 +868,57 @@ def test_binding_a_source_tells_the_editor_its_context_changed():
     bind_source(editor, source, "extra")
     unbind_source(editor, "extra")
     assert len(changes) == 2 and "extra" not in editor.context.get(flowdash_nodes.SOURCES_KEY, {})
+
+
+def test_view_node_projects_only_referenced_columns():
+    wide = DuckDBSource(uri=":memory:", tables={
+        "wide": "SELECT 'A' AS category, 10 AS amount, 1 AS extra, 'note' AS unused "
+                "UNION ALL SELECT 'B', 20, 2, 'other'"
+    })
+    spec = {
+        "mark": "bar",
+        "encoding": {
+            "x": {"field": "category", "type": "nominal"},
+            "y": {"field": "amount", "type": "quantitative"},
+        },
+    }
+    ops = editor_with(wide)
+    ops.add_node(TABLE_ID, {"table": "wide"}, name="wide")
+    ops.connect("data.source", "wide.source")
+    ops.add_node(VIEW_ID, {"spec": spec}, name="chart")
+    ops.connect("wide.pipeline", "chart.pipeline")
+
+    chart = _instance(ops, "chart")
+    assert chart._error is None
+    assert list(chart._object.pipeline.data.columns) == ["category", "amount"]
+    assert list(flowdash_nodes.fetch(chart.pipeline).columns) == ["category", "amount", "extra", "unused"]
+
+    # Selection fields list is also preserved.
+    sel_spec = {
+        **spec,
+        "params": [{"name": "pick", "select": {"type": "point", "fields": ["extra"]}}],
+    }
+    ops.set_config("chart", {"spec": sel_spec})
+    assert list(chart._object.pipeline.data.columns) == ["category", "amount", "extra"]
+
+    # Specs with transform or repeat keep every column so arbitrary datum expressions work.
+    transform_spec = {
+        **spec,
+        "transform": [{"calculate": "datum.extra * 2", "as": "doubled"}],
+    }
+    ops.set_config("chart", {"spec": transform_spec})
+    assert list(chart._object.pipeline.data.columns) == ["category", "amount", "extra", "unused"]
+
+    repeat_spec = {
+        "repeat": {"column": ["amount", "extra"]},
+        "spec": {
+            "mark": "bar",
+            "encoding": {
+                "x": {"field": "category", "type": "nominal"},
+                "y": {"field": {"repeat": "column"}, "type": "quantitative"},
+            },
+        },
+    }
+    full = flowdash_nodes.fetch(chart.pipeline)
+    assert chart._view_rows(full, repeat_spec) is full
+    ops.editor.dispose()

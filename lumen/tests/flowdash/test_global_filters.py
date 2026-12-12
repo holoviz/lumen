@@ -188,6 +188,72 @@ class TestColumnValues:
             from panel_flowdash.global_filters import MAX_OPTIONS
             assert FILTER_OPTIONS == MAX_OPTIONS
 
+    def test_column_values_caches_per_source_and_forgets(self, duckdb_source, executed):
+        from lumen.flowdash import forget
+
+        p1 = globally_filtered(table_pipeline(duckdb_source, "sales"), {
+            "state": Predicate("state", "in", ("TX", "NM")),
+        })
+        p2 = globally_filtered(table_pipeline(duckdb_source, "sales"), {
+            "state": Predicate("state", "in", ("TX", "NM")),
+        })
+        assert p1 is not p2
+        executed.clear()
+
+        vals1 = column_values(p1, "category")
+        vals2 = column_values(p2, "category")
+        assert vals1 == ["A", "C"] and vals2 == ["A", "C"]
+        # Returning a fresh list prevents callers from mutating the cache.
+        vals1.append("MUTATED")
+        assert column_values(p2, "category") == ["A", "C"]
+
+        span1 = column_values(p1, "amount", span=True)
+        span2 = column_values(p2, "amount", span=True)
+        assert span1 == (5, 10) and span2 == (5, 10)
+
+        distinct_queries = [q for q in executed if "SELECT DISTINCT" in q]
+        minmax_queries = [q for q in executed if "MIN(" in q]
+        assert len(distinct_queries) == 1
+        assert len(minmax_queries) == 1
+
+        forget(p1)
+        assert column_values(p2, "category") == ["A", "C"]
+        assert len([q for q in executed if "SELECT DISTINCT" in q]) == 2
+
+        duckdb_source.clear_cache()
+        assert column_values(p2, "amount", span=True) == (5, 10)
+        assert len([q for q in executed if "MIN(" in q]) == 2
+
+    def test_fetch_shares_sql_across_cloned_filtered_pipelines_and_forgets(self, duckdb_source, executed):
+        from lumen.flowdash import forget
+
+        p1 = globally_filtered(table_pipeline(duckdb_source, "sales"), {
+            "state": Predicate("state", "in", ("TX",)),
+        })
+        p2 = globally_filtered(table_pipeline(duckdb_source, "sales"), {
+            "state": Predicate("state", "in", ("TX",)),
+        })
+        assert p1 is not p2
+        executed.clear()
+
+        df1 = fetch(p1)
+        df2 = fetch(p2)
+        assert df1 is df2
+        assert len([q for q in executed if "FROM" in q and "LIMIT 0" not in q]) == 1
+
+        # A smaller preview fetch reuses the larger cached result.
+        preview_df = fetch(p2, limit=1)
+        assert len(preview_df) == 1
+        assert len([q for q in executed if "FROM" in q and "LIMIT 0" not in q]) == 1
+
+        forget(p1)
+        p3 = globally_filtered(table_pipeline(duckdb_source, "sales"), {
+            "state": Predicate("state", "in", ("TX",)),
+        })
+        df3 = fetch(p3)
+        assert df3 is not df1
+        assert len([q for q in executed if "FROM" in q and "LIMIT 0" not in q]) == 2
+
 
 def dashboard(source):
     editor = FlowDash(components=COMPONENTS, notifications=False)

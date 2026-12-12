@@ -24,8 +24,6 @@ import param
 import pyarrow as pa
 import yaml
 
-from holoviews.core.dimension import Dimensioned
-from hvplot.utilities import hvplot_extension  # type: ignore
 from jinja2 import DebugUndefined, Environment, Undefined
 from packaging.version import Version
 from pandas.core.dtypes.dtypes import CategoricalDtype
@@ -41,6 +39,18 @@ disallow_refs = {'allow_refs': False} if param2 else {}
 
 VARIABLE_RE = re.compile(r'\$variables\.([a-zA-Z_]\w*)')
 REF_RE = re.compile(r'\$[a-zA-Z_]\w*')
+
+
+def __getattr__(name: str):
+    if name == 'Dimensioned':
+        from holoviews.core.dimension import Dimensioned
+        globals()['Dimensioned'] = Dimensioned
+        return Dimensioned
+    if name == 'hvplot_extension':
+        from hvplot.utilities import hvplot_extension  # type: ignore
+        globals()['hvplot_extension'] = hvplot_extension
+        return hvplot_extension
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 class NumpyDumper(yaml.SafeDumper):
@@ -665,6 +675,8 @@ def parameter_class_bound(owner, pname: str):
         return None
     parameter = owner.param[pname]
     if isinstance(parameter, (Child, Children)):
+        from holoviews.core.dimension import Dimensioned
+
         bound = parameter.class_ if isinstance(parameter, Child) else parameter.item_type
         # Panel renders a HoloViews object it is given with its HoloViews pane
         return (*(bound if isinstance(bound, tuple) else (bound or Viewable,)), Dimensioned)
@@ -937,6 +949,8 @@ def detect_file_encoding(file_obj: Path | str | io.BytesIO | io.StringIO | bytes
 
 def _set_backend_opts(element, cur_opts, compat_opts):
     """Utility to make it possible to serialize hvPlot generated plots"""
+    from hvplot.utilities import hvplot_extension  # type: ignore
+
     element = element.opts(**cur_opts, backend='bokeh')
     if hvplot_extension.compatibility and compat_opts:
         element = element.opts(**compat_opts, backend=hvplot_extension.compatibility)

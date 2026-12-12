@@ -74,3 +74,27 @@ async def test_numpy_embeddings_longer_strings():
 def test_stop_words_re_literal_escaping():
     assert STOP_WORDS_RE.sub("", "co2") == "co2"
     assert STOP_WORDS_RE.sub("", "inco") == "inco"
+
+
+async def test_numpy_embeddings_lazy_projection():
+    emb = NumpyEmbeddings()
+    assert emb._projection_matrix is None
+
+    assert await emb.embed([]) == []
+    assert emb._projection_matrix is None
+
+    matrix = emb._projection
+    assert matrix.shape == (emb.vocab_size, emb.embedding_dim)
+    assert emb._projection_matrix is matrix
+
+    # Parameter changes invalidate and recompute the projection matrix cleanly.
+    emb.seed = 99
+    updated = emb._projection
+    assert updated.shape == (emb.vocab_size, emb.embedding_dim)
+    assert not np.array_equal(matrix, updated)
+
+    # Same parameters reproduce identical matrices and embeddings.
+    emb_a = NumpyEmbeddings(seed=42)
+    emb_b = NumpyEmbeddings(seed=42)
+    assert np.array_equal(emb_a._projection, emb_b._projection)
+    assert await emb_a.embed(["hello"]) == await emb_b.embed(["hello"])

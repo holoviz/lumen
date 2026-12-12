@@ -39,6 +39,9 @@ from panel_material_ui import Details
 from sqlglot import exp
 from sqlglot.lineage import lineage
 
+from .._vegalite import FACET_CHANNELS  # noqa: F401
+from .._vegalite import VIEW_COMPOSITION_KEYS  # noqa: F401
+from .._vegalite import is_compound_vegalite, vegalite_field_references
 from ..config import dump_yaml
 from ..data.sharing import mask_frame, shares_values, sharing
 from ..data.utils import (  # noqa: F401
@@ -1501,14 +1504,15 @@ def _spec_field_references(
     states which it is: a Vega-Lite spec names columns in encoding ``field``
     values, a deck.gl spec in ``@@=`` accessor expressions.
     """
+    if kind == 'vega-lite':
+        return vegalite_field_references(spec)
+
     refs: set[str] = set()
 
     def walk(node):
         if isinstance(node, dict):
-            for key, val in node.items():
-                if kind == 'vega-lite' and key == 'field' and isinstance(val, str):
-                    refs.add(val)
-                elif kind == 'deckgl' and isinstance(val, str) and val.startswith('@@='):
+            for val in node.values():
+                if isinstance(val, str) and val.startswith('@@='):
                     refs.update(re.findall(r'[A-Za-z_]\w*', val))
                 else:
                     walk(val)
@@ -1626,25 +1630,7 @@ def has_categorical_color(spec: Any) -> bool:
     return False
 
 
-VIEW_COMPOSITION_KEYS = ("concat", "hconcat", "vconcat", "facet", "repeat")
-
-FACET_CHANNELS = ("row", "column", "facet")
-
-
-def is_compound_vegalite(spec: dict[str, Any]) -> bool:
-    """
-    Whether a Vega-Lite spec lays out several views, by view composition or
-    by a row, column or facet encoding channel (on the spec or one of its
-    layers). Vega-Lite cannot size such a chart to its container: a
-    ``"container"`` width or height applies to each cell.
-    """
-    if any(key in spec for key in VIEW_COMPOSITION_KEYS):
-        return True
-    views = [spec, *(layer for layer in spec.get("layer") or [] if isinstance(layer, dict))]
-    return any(
-        isinstance(view.get("encoding"), dict) and any(channel in view["encoding"] for channel in FACET_CHANNELS)
-        for view in views
-    )
+# Re-exported from lumen._vegalite above for backwards compatibility.
 
 
 def normalize_vegalite_spec(

@@ -1065,3 +1065,51 @@ def test_a_logo_given_in_code_wins_over_lumens(csv):
     )["/"]()
 
     assert app._page.logo == "https://example.com/logo.png"
+
+
+def test_build_routes_and_hydration_do_not_import_agent_or_ai(tmp_path):
+    import subprocess
+
+    csv = tmp_path / "sales.csv"
+    csv.write_text("category,amount,extra\nA,10,1\nB,20,2\n")
+    project = tmp_path / "flowdash.yaml"
+    project.write_text("general: {}\n")
+    code = f"""
+import sys
+from bokeh.document import Document
+from panel.io.state import set_curdoc
+from panel_flowdash.agent import DashboardOps
+from lumen.flowdash import SOURCE_ID, TABLE_ID, VIEW_ID
+from lumen.flowdash.app import build_routes
+
+routes = build_routes([{str(csv)!r}], db_path={str(tmp_path / 'dash.db')!r}, project={str(project)!r})
+doc = Document()
+with set_curdoc(doc):
+    app = routes["/"]()
+    ops = DashboardOps(app.editor)
+    ops.add_node(SOURCE_ID, {{"ref": "sales"}}, name="src")
+    ops.add_node(TABLE_ID, {{"table": "sales"}}, name="tbl")
+    ops.connect("src.source", "tbl.source")
+    ops.add_node(
+        VIEW_ID,
+        {{"spec": {{"mark": "bar", "encoding": {{"x": {{"field": "category", "type": "nominal"}}, "y": {{"field": "amount", "type": "quantitative"}}}}}}}},
+        name="chart",
+    )
+    ops.connect("tbl.pipeline", "chart.pipeline")
+    assert len(app.editor.node_component(ops.instance_id("chart"))._object.pipeline.data) == 2
+
+loaded = [m for m in ("lumen.ai", "lumen.agent", "lumen.agent.assistant", "pydantic_ai", "openai") if m in sys.modules]
+assert not loaded, f"Unexpectedly imported: {{loaded}}"
+assert callable(app.agent_report_context)
+app.editor.dispose()
+"""
+    subprocess.run([sys.executable, "-c", code], check=True)
+
+
+def test_lazy_report_context_loads_on_first_call(csv):
+    from lumen.agent.report import report_context
+    from lumen.flowdash.app import _report_context
+
+    app = build_routes([str(csv)], db_path=csv.parent / "dash.db")["/"]()
+    assert app.agent_report_context is _report_context
+    assert _report_context(DashboardOps(app.editor)) == report_context(DashboardOps(app.editor))
