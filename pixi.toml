@@ -16,6 +16,7 @@ PYTHONIOENCODING = "utf-8"
 test-312 = ["py312", "flowdash", "dbt", "test-core", "test", "ai", "sql", "xarray", "geo", "docx", "evals"]
 test-313 = ["py313", "flowdash", "dbt", "test-core", "test", "ai", "sql", "xarray", "geo", "docx", "evals"]
 test-314 = ["py314", "flowdash", "test-core", "test", "ai", "sql", "xarray", "geo", "docx", "evals"]
+test-ui = ["py314", "flowdash", "test-core", "test", "ai", "sql", "test-ui"]
 evals = ["py314", "flowdash", "test-core", "ai", "sql", "evals"]
 test-core = ["py313", "flowdash", "test-core"]
 docs = ["py312", "flowdash", "doc", "ai", "sql"]
@@ -58,13 +59,20 @@ tqdm = "*"
 # so pixi ignores its mcp extra. The mcp extra of panel-flowdash brings panel-agents[pydantic-ai].
 [feature.flowdash.dependencies]
 fastmcp = ">=3.3.0,<4.2.6"
-# Building panel-flowdash from git below compiles its component bundles with esbuild.
+# Building panel-flowdash from git below compiles its component bundles with esbuild and npm
+# in the environment (no-build-isolation ensures Windows finds esbuild.exe in Library/bin).
 esbuild = "==0.28.1"
+nodejs = "*"
+hatchling = "*"
+hatch-vcs = "*"
 
 [feature.flowdash.pypi-dependencies]
 # The one-output nodes need panel-flowdash's converters (panel-extensions/panel-flowdash#493),
 # merged on main but not released yet.
 panel-flowdash = { git = "https://github.com/panel-extensions/panel-flowdash", branch = "main", extras = ["agent", "mcp"] }
+
+[pypi-options]
+no-build-isolation = ["panel-flowdash"]
 
 # dbt-sl-sdk requires Python <3.14, so test-314 runs without it.
 [feature.dbt.pypi-dependencies]
@@ -161,6 +169,14 @@ pyarrow = "*"
 matplotlib-base = ">=3.4" # Ubuntu + Python 3.9 installs old version matplotlib (3.3.2)
 msgpack-python = "*"
 toolz = "*"
+
+[feature.test-ui.dependencies]
+playwright = "*"
+pytest-playwright = "*"
+
+[feature.test-ui.tasks]
+_install-ui = 'playwright install chromium'
+test-ui = { cmd = 'pytest lumen/tests/flowdash/test_ui_*.py --browser chromium -n logical --dist loadgroup --reruns 2 --reruns-delay 2 -rR --durations=20', depends-on = ['_install-ui'] }
 
 # =============================================
 # =================== DOCS ====================
