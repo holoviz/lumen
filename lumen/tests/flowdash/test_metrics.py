@@ -402,6 +402,30 @@ def test_a_global_range_over_the_span_of_a_truncated_time_dimension_keeps_every_
     assert run(everything) == run(pipeline)
 
 
+def test_a_global_range_over_the_span_of_a_truncated_time_dimension_keeps_every_bucket_of_a_parameterized_table():
+    source = DuckDBSource(uri=":memory:", tables={"turbines": values_sql()}, table_params={"turbines": []})
+    capacity = metrics_for(source)["capacity"]
+    pipeline = metric_pipeline(capacity, source, Query(["turbines"], ["online"], grain="week", parameters={"since": 1990}))
+    # Without a statement for the aggregated rows the span is the buckets', and so is the range.
+    span = column_values(pipeline, "online", span=True)
+    assert [str(v)[:10] for v in span] == ["1999-02-01", "2015-08-03"]
+    everything = globally_filtered(pipeline, {"online": Predicate("online", "range", span)})
+    assert run(everything) == run(pipeline)
+
+
+def test_a_global_range_over_the_span_of_a_truncated_nanosecond_time_dimension_keeps_every_bucket():
+    sql = values_sql().replace("DATE '", "TIMESTAMP_NS '").replace("', ", " 10:00:00.123456789', ")
+    assert "TIMESTAMP_NS '2015-08-09 10:00:00.123456789'" in sql
+    source = DuckDBSource(uri=":memory:", tables={"turbines": sql})
+    capacity = metrics_for(source)["capacity"]
+    pipeline = metric_pipeline(capacity, source, Query(["turbines"], ["online"], grain="week", parameters={"since": 1990}))
+    span = column_values(pipeline, "online", span=True)
+    # A datetime holds microseconds: the upper bound is rounded up to still hold the last row.
+    assert span == (dt.datetime(1999, 2, 1, 10, 0, 0, 123456), dt.datetime(2015, 8, 9, 10, 0, 0, 123457))
+    everything = globally_filtered(pipeline, {"online": Predicate("online", "range", span)})
+    assert run(everything) == run(pipeline)
+
+
 def test_a_global_range_filter_on_a_truncated_time_dimension_offers_the_span_of_its_column(dashboard):
     ops = dashboard
     ops.add_node(METRIC_ID, {"metric": "capacity", "measures": ["turbines"], "dimensions": ["online"],
