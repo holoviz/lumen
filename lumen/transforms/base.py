@@ -1225,8 +1225,8 @@ class PivotTable(Transform):
     _field_params: ClassVar[list[str]] = ['values', 'index', 'columns']
 
     def apply(self, table: DataFrame) -> DataFrame:
-        values = self.values if len(self.values) > 1 else self.values[0]
-        columns = self.columns if len(self.columns) > 1 else self.columns[0]
+        values = self.values[0] if len(self.values) == 1 else self.values or None
+        columns = self.columns[0] if len(self.columns) == 1 else self.columns or None
         return pd.pivot_table(
             table, values=values, index=self.index, columns=columns,
             aggfunc=self.aggfunc
