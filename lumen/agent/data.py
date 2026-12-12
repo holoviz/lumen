@@ -331,10 +331,17 @@ def shown_of(source: BaseSQLSource, sql: str, frame) -> Disclosure:
 
 
 def metric_shown(metric: Metric, frame) -> Disclosure:
-    """What the model may read of ``frame``, a result of ``metric``, whose columns are its measures and dimensions."""
+    """
+    What the model may read of ``frame``, a result of ``metric``, whose
+    columns are its measures and dimensions, or those of its query when it
+    is a SQL metric.
+    """
     shown = disclosure(frame)
-    if not (shown.values and sharing.mask_pii):
+    if not shown.labels:
         return shown
+    from_sql = disclosure(frame, metric.sql) if metric.sql else shown
+    if not from_sql.labels or not (shown.values and sharing.mask_pii):
+        return from_sql
     exprs = {**{name: m.expr for name, m in metric.measures.items()},
              **{name: d.expr for name, d in metric.dimensions.items()}}
     personal = set(shown.masked)
@@ -349,21 +356,27 @@ def metric_shown(metric: Metric, frame) -> Disclosure:
         counted = isinstance(tree.unalias(), (sqlglot.exp.Count, sqlglot.exp.ApproxDistinct))
         if not counted and any(looks_like_pii(col.name) for col in tree.find_all(sqlglot.exp.Column)):
             personal.add(column)
-    if metric.sql and (from_sql := disclosure(frame, metric.sql)).masked:
-        personal |= from_sql.masked
-    return Disclosure(masked=frozenset(personal))
+    return Disclosure(masked=frozenset(personal | from_sql.masked))
 
 
 def node_shown(ops, name: str, frame, depth: int = 0) -> Disclosure:
     """
     What the model may read of ``frame``, node ``name``'s result: a SQL
     node's as its query decides, a metric node's as its metric's
-    definitions do, and an analysis node's also masks what its input masks.
+    definitions do, and an analysis node's withholds what its input
+    withholds: its columns when the input's come from values, and with
+    masking on, the values of every column it does not pass through
+    unchanged from an unmasked column of its input, e.g. a renamed one.
+    An analysis whose input cannot be traced shares nothing while sharing
+    is restricted.
     """
     shown = disclosure(frame)
-    if not (shown.labels and shown.values) or depth > 8:
+    if not shown.labels or (sharing.share == "sample" and not sharing.mask_pii):
         return shown
+    component = None
     try:
+        if depth > 8:
+            raise ValueError("too deep to trace")
         component = _graph.component_of(ops, name)
         if component == SQL_ID:
             source = merge([_graph.source_of(ops, port) for port in _graph.feeding_all(ops, f"{name}.source")])
@@ -374,12 +387,18 @@ def node_shown(ops, name: str, frame, depth: int = 0) -> Disclosure:
         if component != ANALYSIS_ID or not (feeding := _graph.feeding_all(ops, f"{name}.pipeline")):
             return shown
         node = feeding[0].split(".", 1)[0]
-        inherited = node_shown(ops, node, _graph.output(ops, node, "data"), depth + 1)
+        upstream = _graph.output(ops, node, "data")
+        inherited = node_shown(ops, node, upstream, depth + 1)
     except (OperationError, ValueError, KeyError, AttributeError, StopIteration):
+        if component in (None, ANALYSIS_ID):
+            return Disclosure(labels=False, values=False)
         return shown
-    if not inherited.labels:
-        return inherited
-    return Disclosure(masked=shown.masked | (inherited.masked & set(getattr(frame, "columns", []))))
+    if not (inherited.labels and inherited.values):
+        return Disclosure(labels=inherited.labels, values=False)
+    if not inherited.masked:
+        return shown
+    proven = set(getattr(upstream, "columns", [])) - inherited.masked
+    return Disclosure(masked=shown.masked | {column for column in getattr(frame, "columns", []) if column not in proven})
 
 
 def preview(frame, shown: Disclosure, capped: bool = False, checks: bool = True) -> str:
@@ -464,6 +483,19 @@ def resolve_input(deps: FlowDashDeps, name: str | None) -> tuple[str, BaseSQLSou
     return name, value
 
 
+WITHHELD_COLUMNS = "columns withheld by data sharing"
+
+
+def _labels_shown(ops, name: str) -> bool:
+    """Whether node ``name``'s column names may be listed: not when data sharing withholds them."""
+    frame = _graph.output(ops, name, "data")
+    return frame is None or node_shown(ops, name, frame).labels
+
+
+def _rows(n: int) -> str:
+    return f"{n} row{'s' * (n != 1)}"
+
+
 def _result_line(ops, name: str) -> str | None:
     """A SQL or metric node's result as a table a later query can read: its name, rows and typed columns."""
     try:
@@ -473,6 +505,8 @@ def _result_line(ops, name: str) -> str | None:
         return None
     if pipeline is None or frame is None:
         return None
+    if not node_shown(ops, name, frame).labels:
+        return f"- {name}: table {result_table(pipeline) or pipeline.table!r} ({_rows(len(frame))}); {WITHHELD_COLUMNS}"
     limit = _graph.config_of(ops, name).get("limit")
     ceiling = effective_limit(ops.editor, limit if isinstance(limit, int) else None)
     rows = f"{len(frame)} rows shown, the tile's limit; a query reads every row" if len(frame) >= ceiling else f"{len(frame)} row{'s' * (len(frame) != 1)}"
@@ -504,7 +538,12 @@ def _node_line(ops, name: str, sql_chars: int | None) -> str | None:
             names = [str(c) for c in frame.columns] if frame is not None else []
             if sql_chars is not None and len(names) > NODE_COLUMNS:
                 names = [*names[:NODE_COLUMNS], f"and {len(names) - NODE_COLUMNS} more"]
-            columns = f"columns: {', '.join(names)}" if frame is not None else "no result"
+            if frame is None:
+                columns = "no result"
+            elif not node_shown(ops, name, frame).labels:
+                columns = WITHHELD_COLUMNS
+            else:
+                columns = f"columns: {', '.join(names)}"
         except OperationError as exc:
             columns = str(exc)
         sql = " ".join(str(config.get("sql", "")).split())
@@ -549,6 +588,8 @@ def _node_line(ops, name: str, sql_chars: int | None) -> str | None:
         try:
             pipeline = _graph.output(ops, name, "pipeline")
             columns = f"columns: {', '.join(c for c in pipeline.schema if c != '__len__')}"
+            if not _labels_shown(ops, name):
+                columns = WITHHELD_COLUMNS
         except OperationError as exc:
             columns = str(exc)
         return f"- {name} (metric {config.get('metric')!r}; {'; '.join([*picked, columns])})"
@@ -563,6 +604,8 @@ def _node_line(ops, name: str, sql_chars: int | None) -> str | None:
             pipeline = _graph.output(ops, name, "result")
             if view is not None:
                 parts.append(f"view ({type(view).__name__})")
+            elif pipeline is not None and not _labels_shown(ops, name):
+                parts.append(WITHHELD_COLUMNS)
             elif pipeline is not None:
                 parts.append(f"columns: {', '.join(c for c in pipeline.schema if c != '__len__')}")
         except OperationError as exc:

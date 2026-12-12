@@ -124,7 +124,8 @@ def output(ops: DashboardOps, name: str, port: str) -> Any:
     """
     The current value of a node's output port. A node that is waiting or
     failed raises ``OperationError`` with the reason, which the authoring
-    tools pass to the model to fix; a failure's message as ``model_error``
+    tools pass to the model to fix; a failure's message, or the error of
+    a converter that runs the node's query on read, as ``model_error``
     renders it.
     """
     try:
@@ -134,6 +135,11 @@ def output(ops: DashboardOps, name: str, port: str) -> Any:
             # The node's error can be an engine message quoting row values
             raise OperationError(f"{exc.name!r} has failed: {model_error(exc.message)}") from exc
         raise OperationError(str(exc)) from exc
+    except (OperationError, PermissionError):
+        raise
+    except Exception as exc:
+        # A converter running the node's query on read, e.g. a SQL metric's failing cast
+        raise OperationError(f"{name!r} has failed: {model_error(exc)}") from exc
 
 
 async def settled(ops: DashboardOps, name: str) -> None:

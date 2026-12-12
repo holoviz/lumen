@@ -79,3 +79,56 @@ async def test_a_cold_review_gives_up_in_time_without_blocking_the_event_loop():
     assert findings == []
     assert time.perf_counter() - start < 2
     assert ticks >= 10
+
+
+class SlowListing(ColdPlaces):
+    """A source that inspects its database to list its tables, synchronously."""
+
+    def get_tables(self):
+        time.sleep(0.25)
+        return ["places", "parks"]
+
+
+class ThreadBound(ColdPlaces):
+    """A source bound to one thread, which runs its queries inline."""
+
+    _thread_bound = True
+    probed = False
+
+    async def execute_with_timeout(self, sql, timeout, fetch=False):
+        # Inline, so it would block the event loop
+        self.probed = True
+
+
+async def test_slow_table_listing_shares_the_review_deadline_off_the_event_loop():
+    ticks = 0
+
+    async def tick():
+        nonlocal ticks
+        while True:
+            await asyncio.sleep(0.005)
+            ticks += 1
+
+    ticker = asyncio.ensure_future(tick())
+    start = time.perf_counter()
+    try:
+        findings = await areview_source_sql("SELECT a.n FROM places a, places b", SlowListing(), timeout=0.05)
+    finally:
+        ticker.cancel()
+    assert findings == []
+    assert time.perf_counter() - start < 0.2
+    assert ticks >= 3
+
+
+async def test_a_query_shape_the_review_ignores_lists_no_tables():
+    class Unlisted(SlowListing):
+        def get_tables(self):
+            raise AssertionError("Nothing to review, so no tables to list")
+
+    assert await areview_source_sql("SELECT n FROM places", Unlisted()) == []
+
+
+async def test_a_thread_bound_source_is_not_probed():
+    source = ThreadBound()
+    assert await areview_source_sql("SELECT a.n FROM places a, places b", source, timeout=0.05) == []
+    assert not source.probed

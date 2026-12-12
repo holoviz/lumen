@@ -13,9 +13,11 @@ from pydantic_ai import ModelRetry
 from pydantic_ai.messages import ModelResponse, TextPart
 from pydantic_ai.models.function import FunctionModel
 
-from lumen.agent import AgentSession
+from lumen.agent import AgentSession, _graph
 from lumen.agent.authoring import CheckedConfig, add_metric, add_sql
-from lumen.agent.data import check_data, list_tables, run_sql
+from lumen.agent.data import (
+    check_data, distinct_values, earlier_results, list_tables, run_sql,
+)
 from lumen.data.sharing import MASK, sharing
 from lumen.flowdash.metrics import read_metrics
 from lumen.flowdash.project import parse_project
@@ -32,6 +34,9 @@ TABLES = {
     "contacts": (
         "SELECT * FROM (VALUES (85371, -999, 'Xylograph Ltd'), (85371, 523456789, 'Quokka Works')) "
         "AS t(zipcode, ssn, employer)"
+    ),
+    "mails": (
+        "SELECT * FROM (VALUES ('zebulon@quarry.example', 1), ('ottilie@vane.example', 2)) AS t(contact, n)"
     ),
 }
 
@@ -51,6 +56,12 @@ metrics:
       headcount: "COUNT(*)"
     dimensions:
       person: full_name
+  pivot_pay:
+    source: data
+    sql: "SELECT * FROM (PIVOT people ON full_name USING sum(salary))"
+  bad_cast:
+    source: data
+    sql: "SELECT CAST(full_name AS INTEGER) AS n FROM people"
 """
 
 # Strings and numbers that only reach the model as row values
@@ -447,3 +458,154 @@ async def test_a_spatial_self_join_without_a_predicate_is_reviewed_once(places):
         await add_sql(places, "data", "pairs", "SELECT a.n, b.n AS m FROM places a JOIN places b ON TRUE")
     assert (await add_sql(places, "data", "pairs", "SELECT a.n, b.n AS m FROM places a JOIN places b ON TRUE")
             ).startswith("Placed SQL node 'pairs'")
+
+
+@pytest.mark.parametrize("setting", [("share", "schema"), ("share", "none"), ("mask_pii", True)])
+async def test_withheld_pivot_headings_stay_withheld_in_every_later_call(ctx, monkeypatch, setting):
+    monkeypatch.setattr(sharing, *setting)
+    await list_tables(ctx)
+    await add_sql(ctx, "data", "pivoted", "PIVOT people ON full_name USING sum(salary)")
+    texts = [
+        await list_tables(ctx, node="pivoted"),
+        earlier_results(ctx.deps.ops),
+        check_data(ctx, "pivoted"),
+        await add_sql(ctx, "pivoted", "follower", "SELECT * FROM pivoted"),
+        check_data(ctx, "follower"),
+        await add_metric(ctx, "pivot_pay", "pivot_metric"),
+        await list_tables(ctx, node="pivot_metric"),
+        await list_tables(ctx),
+    ]
+    for text in texts:
+        assert leaked(text, PERSONAL) == [], text
+    assert "columns withheld" in texts[0] and "columns withheld" in texts[1]
+
+
+async def test_a_follower_of_a_pivot_inherits_its_columns_when_sharing_is_open(ctx):
+    await list_tables(ctx)
+    await add_sql(ctx, "data", "pivoted", "PIVOT people ON full_name USING count(*)")
+    text = await add_sql(ctx, "pivoted", "follower", "SELECT * FROM pivoted")
+    assert text.startswith("Placed SQL node 'follower'") and "Zebulon Quarry" in text
+
+
+@pytest.mark.parametrize("sql", [
+    "SELECT COLUMNS('full_name') AS person FROM people",
+    "SELECT count(*) AS person FROM people UNION ALL SELECT full_name FROM people",
+    "SELECT * FROM (SELECT count(*) AS person FROM people UNION ALL SELECT full_name FROM people)",
+])
+async def test_masking_follows_selectors_and_every_branch_of_a_union(ctx, monkeypatch, sql):
+    monkeypatch.setattr(sharing, "mask_pii", True)
+    await list_tables(ctx)
+    texts = [await run_sql(ctx, sql), await add_sql(ctx, "data", "picked", sql),
+             await add_sql(ctx, "picked", "follower", "SELECT person FROM picked"), check_data(ctx, "picked")]
+    for text in texts:
+        assert leaked(text, PERSONAL) == [], text
+    # Only what the model reads is masked, not the node's result
+    assert "Zebulon Quarry" in _graph.output(ctx.deps.ops, "picked", "data")["person"].astype(str).tolist()
+
+
+async def test_masking_follows_a_selector_into_notes_and_checks(ctx, monkeypatch):
+    monkeypatch.setattr(sharing, "mask_pii", True)
+    await list_tables(ctx)
+    for text in (await run_sql(ctx, "SELECT COLUMNS('zipcode') AS area FROM contacts"),
+                 await add_sql(ctx, "data", "areas", "SELECT COLUMNS('zipcode') AS area FROM contacts"),
+                 check_data(ctx, "areas")):
+        assert "85371" not in text, text
+    for text in (await run_sql(ctx, "SELECT COLUMNS('ssn') AS ident, employer FROM contacts"),
+                 await add_sql(ctx, "data", "idents", "SELECT COLUMNS('ssn') AS ident, employer FROM contacts"),
+                 check_data(ctx, "idents")):
+        assert "-999" not in text and "523456789" not in text, text
+
+
+async def test_a_pivot_over_values_that_look_personal_withholds_its_columns(ctx, monkeypatch):
+    monkeypatch.setattr(sharing, "mask_pii", True)
+    await list_tables(ctx)
+    assert "masked columns: contact" in await run_sql(ctx, "SELECT contact FROM mails")
+    for text in (await run_sql(ctx, "PIVOT mails ON contact USING count(*)"),
+                 await add_sql(ctx, "data", "by_mail", "PIVOT mails ON contact USING count(*)"),
+                 await list_tables(ctx, node="by_mail"), check_data(ctx, "by_mail")):
+        assert leaked(text, PERSONAL) == [], text
+    # A pivot over values that are not personal keeps its columns
+    assert "Xylograph Ltd" in await run_sql(ctx, "PIVOT people ON employer USING count(*)")
+
+
+@pytest.mark.parametrize("setting", [("share", "sample"), ("mask_pii", True)])
+async def test_distinct_values_errors_quote_no_values_or_credentials(ctx, source, monkeypatch, setting):
+    monkeypatch.setattr(sharing, *setting)
+    await list_tables(ctx)
+
+    async def failing(sql, timeout, fetch=False):
+        raise RuntimeError("Conversion Error: 'Zebulon Quarry' at https://user:hunter2@data.example/p.csv?token=s3cr3t")
+
+    monkeypatch.setattr(source, "execute_with_timeout", failing)
+    text = await distinct_values(ctx, "people", "employer")
+    assert "hunter2" not in text and "s3cr3t" not in text
+    if sharing.mask_pii:
+        assert "Zebulon" not in text and "data.example" not in text and "could not be converted" in text
+    else:
+        assert "Conversion Error" in text
+
+
+async def test_a_failing_sql_metric_is_retried_and_removed(ctx, restricted):
+    await list_tables(ctx)
+    with pytest.raises(ModelRetry) as retry:
+        await add_metric(ctx, "bad_cast", "bad")
+    assert "Zebulon" not in str(retry.value) and "could not be converted" in str(retry.value)
+    assert "bad" not in _graph.nodes(ctx.deps.ops)
+
+
+async def test_none_leaves_out_the_metric_advice(ctx, monkeypatch):
+    monkeypatch.setattr(sharing, "share", "none")
+    await list_tables(ctx)
+    assert await add_metric(ctx, "pay", "yearly", ["total_salary"], ["employer"], grain="year") == (
+        f"Placed metric node 'yearly': 2 rows\n\n{withheld('none', labels=False)}")
+
+
+@pytest.fixture
+def analysis_session():
+    pytest.importorskip("instructor")
+    from lumen.ai.analysis import Analysis
+
+    class Passthrough(Analysis):
+        """Return the rows as they are."""
+
+        def __call__(self, pipeline, context):
+            return pipeline.data
+
+    class Renamed(Analysis):
+        """Return the rows with a column renamed."""
+
+        def __call__(self, pipeline, context):
+            return pipeline.data.rename(columns={"full_name": "person"})
+
+    session = AgentSession(
+        DuckDBSource(uri=":memory:", tables=TABLES), FunctionModel(lambda m, i: ModelResponse([TextPart("")])),
+        analyses=[Passthrough, Renamed],
+    )
+    yield session
+    session.close()
+
+
+async def test_an_analysis_that_renames_a_masked_column_keeps_it_masked(analysis_session, monkeypatch):
+    from lumen.agent.authoring import add_analysis
+
+    monkeypatch.setattr(sharing, "mask_pii", True)
+    analysis_session.add_sql("everyone", "SELECT full_name, salary FROM people")
+    actx = SimpleNamespace(deps=analysis_session.deps)
+    text = await add_analysis(actx, "everyone", "Renamed", "renamed")
+    assert text.startswith("Placed analysis node 'renamed'") and "8642" in text
+    assert leaked(text, PERSONAL) == [] and "masked columns: person" in text
+    text = await add_analysis(actx, "everyone", "Passthrough", "copied")
+    assert "8642" in text and leaked(text, PERSONAL) == []
+
+
+@pytest.mark.parametrize("setting", [("share", "schema"), ("mask_pii", True)])
+async def test_an_analysis_of_a_pivot_withholds_its_columns(analysis_session, monkeypatch, setting):
+    from lumen.agent.authoring import add_analysis
+
+    monkeypatch.setattr(sharing, *setting)
+    analysis_session.add_sql("pivoted", "PIVOT people ON full_name USING sum(salary)")
+    actx = SimpleNamespace(deps=analysis_session.deps)
+    texts = [await add_analysis(actx, "pivoted", "Passthrough", "copied"), check_data(actx, "copied"),
+             await list_tables(actx, node="copied")]
+    for text in texts:
+        assert leaked(text, PERSONAL) == [], text

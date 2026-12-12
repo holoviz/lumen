@@ -124,10 +124,12 @@ async def source_table_facts(
     :func:`table_facts` without blocking the event loop: tables whose stats
     or schema are cached cost no query, and the others are read off the
     loop, one row each, for at most ``timeout`` seconds in all. A table not
-    described in time is reviewed by its units alone.
+    described in time is reviewed by its units alone, as is every uncached
+    table of a source bound to one thread, which can only query inline.
     """
     geometry = {table: _cached_geometry(source, table) for table in tables}
-    if missing := [table for table, found in geometry.items() if found is None]:
+    missing = [table for table, found in geometry.items() if found is None]
+    if missing and not getattr(source, "_thread_bound", False) and timeout > 0:
         probes = asyncio.gather(*(_probed_geometry(source, table, timeout) for table in missing),
                                 return_exceptions=True)
         try:
@@ -142,34 +144,50 @@ async def source_table_facts(
     }
 
 
-def _review_plan(sql: str, source: Any) -> tuple[list[str], str | None] | None:
+def _review_shape(sql: str, source: Any) -> tuple[exp.Expression, str | None] | None:
     """
-    The tables of ``source`` that ``sql`` reads and the dialect to review it
-    in, or None when the review could find nothing: the query does not
-    parse, or calls no spatial function, joins nothing and reads no columns
-    with units.
+    ``sql`` parsed in the dialect to review it in, or None when the review
+    could find nothing: the query does not parse, or calls no spatial
+    function, joins nothing and ``source`` knows no column units. It lists
+    no tables, so it costs no query.
     """
     dialect = getattr(source, "dialect", None)
     read = None if dialect in (None, "any") else dialect
     try:
         tree = sqlglot.parse_one(sql, read=read)
-        listed = {table.lower(): table for table in source.get_tables()}
     except Exception:
         return None
-    ctes = {cte.alias_or_name.lower() for cte in tree.find_all(exp.CTE)}
-    read_tables = sorted({
-        listed[table.name.lower()] for table in tree.find_all(exp.Table)
-        if table.name.lower() in listed and table.name.lower() not in ctes
-    })
     spatial = any(
         (node.name if isinstance(node, exp.Anonymous) else node.sql_name()).upper().startswith("ST_")
         for node in tree.find_all(exp.Func)
     )
     # A join, not the number of tables: a self-join reads one table twice
     joins = tree.find(exp.Join) is not None
-    if not read_tables or not (spatial or joins or callable(getattr(source, "column_units", None))):
+    if not (spatial or joins or callable(getattr(source, "column_units", None))):
         return None
-    return read_tables, read
+    return tree, read
+
+
+def _read_tables(tree: exp.Expression, tables: list[str]) -> list[str]:
+    """Which of a source's ``tables`` the query ``tree`` reads, other than through its CTEs."""
+    listed = {table.lower(): table for table in tables}
+    ctes = {cte.alias_or_name.lower() for cte in tree.find_all(exp.CTE)}
+    return sorted({
+        listed[table.name.lower()] for table in tree.find_all(exp.Table)
+        if table.name.lower() in listed and table.name.lower() not in ctes
+    })
+
+
+def _review_plan(sql: str, source: Any) -> tuple[list[str], str | None] | None:
+    """The tables of ``source`` that ``sql`` reads and the dialect to review it in, or None when the review could find nothing."""
+    if (shape := _review_shape(sql, source)) is None:
+        return None
+    tree, read = shape
+    try:
+        read_tables = _read_tables(tree, source.get_tables())
+    except Exception:
+        return None
+    return (read_tables, read) if read_tables else None
 
 
 def review_source_sql(sql: str, source: Any) -> list[str]:
@@ -186,11 +204,27 @@ def review_source_sql(sql: str, source: Any) -> list[str]:
 
 
 async def areview_source_sql(sql: str, source: Any, timeout: float = REVIEW_TIMEOUT) -> list[str]:
-    """:func:`review_source_sql` reading the tables' columns as :func:`source_table_facts` does."""
-    if (plan := _review_plan(sql, source)) is None:
+    """
+    :func:`review_source_sql` without blocking the event loop: the source's
+    tables are listed off the loop, e.g. by inspecting a database, and
+    their columns read as :func:`source_table_facts` does, within one
+    ``timeout`` for both. A source bound to one thread lists them inline.
+    """
+    if (shape := _review_shape(sql, source)) is None:
         return []
-    tables, read = plan
-    return review_sql(sql, await source_table_facts(source, tables, timeout), read)
+    tree, read = shape
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout
+    try:
+        if getattr(source, "_thread_bound", False):
+            listed = source.get_tables()
+        else:
+            listed = await asyncio.wait_for(asyncio.to_thread(source.get_tables), timeout)
+    except Exception:
+        return []
+    if not (tables := _read_tables(tree, listed)):
+        return []
+    return review_sql(sql, await source_table_facts(source, tables, max(deadline - loop.time(), 0)), read)
 
 
 def geographic_crs(column_type: str) -> bool:

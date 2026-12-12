@@ -163,7 +163,7 @@ def inline_tables(sql: str, tables: t.Mapping[str, str], dialect: str | None = N
         tree = sqlglot.parse_one(text, read=read)
         if not isinstance(tree, sqlglot.exp.Query):
             # DuckDB's top-level PIVOT takes no WITH clause; as a subquery it can follow one.
-            tree = sqlglot.select("*").from_(tree.subquery())
+            tree = sqlglot.select("*").from_(exp.Subquery(this=tree))
         return tree
 
     # References in a definition to its own name, which read the table of that name.
@@ -313,8 +313,28 @@ def _counted(node: Node) -> bool:
     return isinstance(expression, (exp.Count, exp.ApproxDistinct))
 
 
+def _selects(tree: exp.Expression) -> bool:
+    """Whether ``tree`` picks columns by pattern, e.g. DuckDB's ``COLUMNS('name')``, which lineage cannot trace."""
+    return tree.find(exp.Columns) is not None
+
+
+def _branches(tree: exp.Expression) -> list[list[exp.Expression]]:
+    """The select lists of every branch of a set operation, or of ``tree`` itself."""
+    if isinstance(tree, exp.SetOperation):
+        return _branches(tree.left) + _branches(tree.right)
+    return [tree.selects] if isinstance(tree, exp.Query) else []
+
+
 def _personal(node: Node) -> bool:
-    """Whether the lineage ``node`` reads a column that looks like personal data, other than to count it."""
+    """
+    Whether the lineage ``node`` reads a column that looks like personal
+    data, other than to count it, or picks its columns by a pattern.
+    """
+    if isinstance(node.expression, exp.Expression) and _selects(node.expression):
+        return True
+    if isinstance(node.source, exp.SetOperation):
+        # The node of a UNION carries its first branch's expression; each branch decides
+        return any(_personal(found) for found in node.downstream)
     if _counted(node):
         return False
     if not node.downstream:
@@ -333,10 +353,11 @@ def _personal_outputs(tree: exp.Expression, columns: list, source: t.Any, dialec
     """
     refs = [col for col in tree.find_all(exp.Column) if looks_like_pii(col.name)]
     renamed = any(alias.columns for alias in tree.find_all(exp.TableAlias))
-    if not refs and not renamed:
-        return set()
-    if _value_headings(tree):
+    selects = _selects(tree)
+    if _value_headings(tree) and (refs or selects or any(looks_like_pii("heading", [str(c)]) for c in columns)):
         return None
+    if not refs and not renamed and not selects:
+        return set()
     ctes = {cte.alias_or_name for cte in tree.find_all(exp.CTE)}
     schema = {}
     for table in {table.name for table in tree.find_all(exp.Table) if table.name not in ctes}:
@@ -347,11 +368,18 @@ def _personal_outputs(tree: exp.Expression, columns: list, source: t.Any, dialec
     except Exception:
         traced = {}
     traced = {str(name).lower(): node for name, node in traced.items()}
-    selects = tree.selects if isinstance(tree, exp.Query) else []
-    positional = len(selects) == len(columns) and not any(isinstance(sel, exp.Star) or sel.is_star for sel in selects)
+    branches = _branches(tree)
+    positional = bool(branches) and all(
+        len(selects) == len(columns) and not any(isinstance(sel, exp.Star) or sel.is_star for sel in selects)
+        for selects in branches
+    )
     personal = set()
     for i, column in enumerate(columns):
-        if positional and isinstance(selects[i].unalias(), (exp.Count, exp.ApproxDistinct)):
+        # A count is exempt only when every branch of a UNION counts in its place
+        if positional and all(
+            isinstance(selects[i].unalias(), (exp.Count, exp.ApproxDistinct)) and not _selects(selects[i])
+            for selects in branches
+        ):
             continue
         node = traced.get(str(column).lower())
         if node is None or _personal(node):
@@ -364,6 +392,9 @@ def _value_headings(tree: exp.Expression) -> bool:
     return any(not pivot.args.get("unpivot") for pivot in tree.find_all(exp.Pivot))
 
 
+_PIVOT = re.compile(r"\bpivot\b", re.IGNORECASE)
+
+
 def disclosure(frame: t.Any = None, sql: str | None = None, source: t.Any = None) -> Disclosure:
     """
     What of the result ``frame`` of the query ``sql`` on ``source`` the
@@ -372,7 +403,9 @@ def disclosure(frame: t.Any = None, sql: str | None = None, source: t.Any = None
     at "sample" everything unless ``mask_pii`` is on, which masks the
     columns whose name or values look like personal data and those the
     query computes from such columns under another name, and withholds
-    the columns of a pivot over them.
+    the columns of a pivot over them or over values that look like
+    personal data. A query that does not parse is taken to read personal
+    data in every column, and to pivot when it says PIVOT.
     """
     if sharing.share == "none":
         return Disclosure(labels=False, values=False)
@@ -383,6 +416,9 @@ def disclosure(frame: t.Any = None, sql: str | None = None, source: t.Any = None
             tree = sqlglot.parse_one(sql, read=None if dialect in (None, "any") else dialect)
         except Exception:
             tree = None
+    unparsed = bool(sql) and tree is None
+    if unparsed and _PIVOT.search(sql) and (sharing.share == "schema" or sharing.mask_pii):
+        return Disclosure(labels=False, values=False)
     if sharing.share == "schema":
         return Disclosure(labels=tree is None or not _value_headings(tree), values=False)
     if not sharing.mask_pii:
@@ -395,7 +431,9 @@ def disclosure(frame: t.Any = None, sql: str | None = None, source: t.Any = None
         columns = list(frame.columns)
         sample = as_pandas(frame.head(50))
         labels = set(masked(sample)[1])
-    if tree is not None:
+    if unparsed:
+        labels |= set(columns)
+    elif tree is not None:
         if (personal := _personal_outputs(tree, columns, source, dialect)) is None:
             return Disclosure(labels=False, values=False)
         labels |= personal
@@ -678,7 +716,7 @@ async def execute_distinct_values(
         sql = build_distinct_values_sql(expr, column, source.dialect, like, limit)
         df = as_pandas(await source.execute_with_timeout(sql, timeout))
     except Exception as e:
-        return format_error(e)
+        return model_error(e)
     if on_query is not None:
         on_query()
     rows = list(df.itertuples(index=False, name=None))

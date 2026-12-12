@@ -523,7 +523,7 @@ async def add_metric(
     verb = "Changed" if existing else "Placed"
     shown = metric_shown(metrics[metric], frame)
     return (f"{verb} metric node {target!r}{capped}: {preview(frame, shown)}"
-            + _notes(answer_notes(frame, shown)) + ungrained)
+            + _notes(answer_notes(frame, shown)) + (ungrained if shown.labels else ""))
 
 
 async def add_analysis(
