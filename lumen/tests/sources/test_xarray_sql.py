@@ -267,6 +267,21 @@ class TestBoundsVariables:
 
 class TestSQLExecution:
 
+    @pytest.mark.parametrize("sql_engine", ["datafusion", "duckdb"])
+    def test_variables_with_different_dask_chunks(self, synthetic_dataset, sql_engine):
+        pytest.importorskip("dask")
+        dataset = synthetic_dataset.chunk({"time": 2})
+        dataset["pressure"] = synthetic_dataset["pressure"].chunk({"time": 5})
+
+        source = XArraySQLSource.from_dataset(dataset, sql_engine=sql_engine)
+
+        for name in ("temperature", "pressure"):
+            result = source.execute(
+                f"SELECT {name} FROM {name} WHERE lat = 30 AND lon = 110 ORDER BY time"
+            )
+            expected = synthetic_dataset[name].sel(lat=30, lon=110)
+            np.testing.assert_allclose(result[name], expected)
+
     def test_select_all(self, synthetic_dataset):
         source = XArraySQLSource(_dataset=synthetic_dataset)
         df = source.execute("SELECT * FROM temperature LIMIT 5")
@@ -470,8 +485,9 @@ class TestSchemaMetadata:
         y = np.arange(5)
         x = np.arange(4)
         yy, xx = np.meshgrid(y, x, indexing="ij")
+        temperatures = np.random.default_rng(42).standard_normal((3, 5, 4), dtype=np.float32)
         ds = xr.Dataset(
-            {"Tair": (["time", "y", "x"], np.random.randn(3, 5, 4).astype("float32"))},
+            {"Tair": (["time", "y", "x"], temperatures)},
             coords={
                 "time": np.arange(3),
                 "y": y,
