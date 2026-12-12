@@ -1291,11 +1291,11 @@ class SQLAgent(BaseLumenAgent):
 
     @staticmethod
     def _table_facts(source: BaseSQLSource, tables: list[str]) -> dict[str, TableFacts]:
-        """The geometry CRSs, CF units and unique columns the SQL review checks a query against."""
+        """The geometry CRSs, CF units and unique or repeating columns the SQL review checks a query against."""
         facts = {}
         for table in tables:
             stats = get_stats_store().get(source, table)
-            unique = set()
+            unique, repeated = set(), set()
             if stats is not None:
                 # Cached too: a primary key, or exactly as many distinct values as rows, none of them null
                 unique = {
@@ -1303,6 +1303,12 @@ class SQLAgent(BaseLumenAgent):
                     if column.primary_key or (
                         stats.method == EXACT and stats.rows and column.distinct == stats.rows and column.nulls == 0
                     )
+                }
+                # Only exact statistics know a column repeats: sampled distinct counts are lower than the truth
+                repeated = {
+                    column.name for column in stats.columns
+                    if stats.method == EXACT and stats.rows and column.nulls is not None and column.distinct is not None
+                    and column.distinct < round(stats.rows * (1 - column.nulls))
                 }
                 # Cached, so the review costs no query: GEOMETRY('EPSG:4326') and the like
                 geometry = {
@@ -1321,7 +1327,7 @@ class SQLAgent(BaseLumenAgent):
                     if isinstance(props, dict) and props.get("format") == "geometry"
                 }
             units = source.column_units(table) if isinstance(source, XArraySQLSource) else {}
-            facts[table] = TableFacts(geometry=geometry, units=units, unique=unique)
+            facts[table] = TableFacts(geometry=geometry, units=units, unique=unique, repeated=repeated)
         return facts
 
     def _submit_sql_tool(
