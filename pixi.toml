@@ -61,7 +61,9 @@ tqdm = "*"
 fastmcp = ">=3.3.0,<4.2.6"
 # Building panel-flowdash from git below compiles its component bundles with esbuild.
 # On Windows, uv's build step does not add conda's Library/bin to PATH, so CI installs
-# esbuild@0.28.1 globally via npm before pixi-install until panel-flowdash is back on PyPI.
+# esbuild globally via npm before pixi-install (ESBUILD_VERSION in .github/workflows/test.yaml,
+# keep the two pins in step) until Lumen pins a released panel-flowdash wheel again (see the
+# git pin below). A local Windows `pixi install` still fails the same way.
 esbuild = "==0.28.1"
 
 [feature.flowdash.pypi-dependencies]
