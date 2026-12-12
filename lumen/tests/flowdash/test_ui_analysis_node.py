@@ -17,7 +17,7 @@ from panel_flowdash import FlowDash
 from panel_flowdash.agent import DashboardOps
 from playwright.sync_api import expect
 
-from lumen.ai.analysis import Analysis
+from lumen.analysis import Analysis
 from lumen.flowdash import (
     ANALYSES_KEY, ANALYSIS_ID, COMPONENTS, SOURCES_KEY, TABLE_ID,
 )

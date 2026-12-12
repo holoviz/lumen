@@ -68,6 +68,7 @@ import panel as pn
 import param
 
 from ..sources.base import Source
+from ..sources.ingest import read_file_to_dataframes
 from .access import is_admin
 from .project import (
     Problem, Project, ProjectError, ProjectSection, Section, register_section,
@@ -217,7 +218,6 @@ def read_frames(context: dict[str, t.Any], file: t.BinaryIO, alias: str, filenam
     per sheet of an Excel file unless ``context["sheet"]`` picks one, and
     stored as Parquet in the upload's directory for a DuckDB source to read.
     """
-    from ..ai.controls.ingest.utils import read_file_to_dataframes
     from ..sources.data import resolve_data
 
     result = read_file_to_dataframes(file, extension_of(filename), alias=alias, sheet_name=context.get("sheet") or None)

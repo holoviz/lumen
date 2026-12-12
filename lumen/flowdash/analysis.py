@@ -61,7 +61,7 @@ from .project import (
 )
 
 if TYPE_CHECKING:
-    from ..ai.analysis import Analysis
+    from ..analysis import Analysis
 
 ANALYSIS_ID = "Lumen/analysis"
 ANALYSES_KEY = "lumen.analyses"
@@ -80,8 +80,8 @@ _WARNED: set[tuple[str, int]] = set()
 
 
 def _analysis_base() -> type[Analysis]:
-    """Import ``Analysis`` lazily so importing ``lumen.flowdash`` needs no AI extras."""
-    from ..ai.analysis import Analysis
+    """Import ``Analysis`` lazily, since it pulls in Panel's chat components."""
+    from ..analysis import Analysis
 
     return Analysis
 
