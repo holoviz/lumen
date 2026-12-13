@@ -458,9 +458,9 @@ async def test_requests_to_an_anthropic_model_on_openrouter_turn_reasoning_off_a
     assert body["max_tokens"] == 1000
     breakpoints = {"type": "ephemeral", "ttl": "5m"}
     # FlowDash writes the instructions at each run, so pydantic-ai leaves the breakpoint off them.
-    # The one after the last message still covers them within a conversation, but they are no
-    # longer cached across conversations, nor on a follow-up turn once stubbing rewrites an earlier
-    # turn, until panel-flowdash gives them a stable form again.
+    # The one after the last message covers them within a turn, but not across turns, since
+    # stubbing rewrites an earlier turn, nor across conversations, until panel-flowdash gives them
+    # a stable form again.
     assert body["messages"][-1]["content"][-1]["cache_control"] == breakpoints
     assert body["tools"][-1]["cache_control"] == breakpoints
 

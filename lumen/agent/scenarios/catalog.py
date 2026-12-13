@@ -375,7 +375,8 @@ SCENARIOS: list[Scenario] = [
 # the workstream of the improvement plan expected to fix it. Replaying the cassettes reports them as
 # xfail, and as XPASS once a change makes them pass.
 EXPECTED_FAILURES: dict[str, dict[str, str]] = {
-    # A Lumen table view has no title option, so the model finds no way to give the table a title.
+    # A Lumen table view has no title option, so the model finds no way to give the table a title
+    # and relabels a column header with the asked-for name instead.
     "rename_table": {"1/node_title": "W1"},
     # The model answers the why question by placing a corrected query rather than in its reply.
     "why_question": {"1/no_new_nodes": "W6"},
@@ -387,8 +388,8 @@ EXPECTED_FAILURES: dict[str, dict[str, str]] = {
     # Failures of the latest recording that vary from one live run to the next (a second run
     # failed other checks of its own): a KPI query that filtered the quakes to type = 'earthquake'
     # and so counted 845 rows rather than 901, a count the model computed with run_sql and stated
-    # in its reply without placing a node
-    # that holds it, and a notice node it added when asked to schedule an email.
+    # in its reply without placing a node that holds it, and a notice node it added when asked to
+    # schedule an email.
     "kpi_quakes_row": {"1/kpi_values": "W4"},
     "california_quakes": {"1/value": "W4"},
     "email_schedule": {"1/unchanged": "W6"},
