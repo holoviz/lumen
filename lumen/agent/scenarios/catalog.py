@@ -370,13 +370,13 @@ SCENARIOS: list[Scenario] = [
 ]
 
 
-# The checks that failed in the recorded baseline (gpt-6-luna on branch_2.0 with panel-flowdash
-# 0.1.0rc10, the turn guard's repeat-error and request budgets, and the turn review off), each with
+# The checks that failed in the recorded baseline (gpt-6-luna on branch_2.0, the turn guard's
+# repeat-error and request budgets, and the turn review off), each with
 # the workstream of the improvement plan expected to fix it. Replaying the cassettes reports them as
 # xfail, and as XPASS once a change makes them pass.
 EXPECTED_FAILURES: dict[str, dict[str, str]] = {
-    # A Lumen table view has no title option, so the model finds no way to rename the table and
-    # places a new table under the asked-for name instead.
+    # A Lumen table view has no title option, so the model finds no way to give the table a title
+    # and relabels a column header with the asked-for name instead.
     "rename_table": {"1/node_title": "W1"},
     # The model answers the why question by placing a corrected query rather than in its reply.
     "why_question": {"1/no_new_nodes": "W6"},
@@ -386,9 +386,10 @@ EXPECTED_FAILURES: dict[str, dict[str, str]] = {
     "top_airline_delay": {"1/kpi_values": "W6"},
     "busiest_from_jfk": {"1/fifth": "W6", "1/answer": "W6"},
     # Failures of the latest recording that vary from one live run to the next (a second run
-    # failed other checks of its own): a KPI the model sourced from a table it had filtered,
-    # a count from the first rows of a table rather than a query, and a notice node it added
-    # when asked to schedule an email.
+    # failed other checks of its own): a KPI query that filtered the quakes to type = 'earthquake'
+    # and so counted 845 rows rather than 901, a count the model computed with run_sql and stated
+    # in its reply without placing a node that holds it, and a notice node it added when asked to
+    # schedule an email.
     "kpi_quakes_row": {"1/kpi_values": "W4"},
     "california_quakes": {"1/value": "W4"},
     "email_schedule": {"1/unchanged": "W6"},
