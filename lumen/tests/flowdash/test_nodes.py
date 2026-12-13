@@ -25,7 +25,7 @@ from lumen.flowdash import (
     check_chart, check_query, compile_sql, nodes as flowdash_nodes,
     primed_result, result_sql, set_row_ceiling, unbind_source,
 )
-from lumen.flowdash.nodes import responsive_spec
+from lumen.flowdash.nodes import rename_tables, responsive_spec
 from lumen.pipeline import Pipeline
 from lumen.sources.base import InMemorySource
 from lumen.sources.duckdb import DuckDBSource
@@ -1051,3 +1051,46 @@ def test_a_replaced_pipeline_s_late_preview_is_not_shared(monkeypatch):
         node.table = "t"
         assert flowdash_nodes.fetch(node._object)["id"].tolist() == [1, 2]
         ops.editor.dispose()
+
+
+@pytest.mark.parametrize("sql, expected", [
+    ("SELECT * FROM dist", "SELECT * FROM dist_2"),
+    ('SELECT dist.p_cap FROM "dist" WHERE dist.p_cap > 1', 'SELECT dist_2.p_cap FROM "dist_2" WHERE dist_2.p_cap > 1'),
+    ("select *\nfrom DIST d join turbines t on d.k = t.k", "select *\nfrom dist_2 d join turbines t on d.k = t.k"),
+    ("WITH dist AS (SELECT 1 AS x) SELECT * FROM dist", "WITH dist AS (SELECT 1 AS x) SELECT * FROM dist"),
+    ("SELECT * FROM other.dist", "SELECT * FROM other.dist"),
+    ("SELECT dist FROM turbines", "SELECT dist FROM turbines"),
+    ("not sql at all (", "not sql at all ("),
+])
+def test_rename_tables_renames_table_references_only(sql, expected):
+    assert rename_tables(sql, {"dist": "dist_2"}) == expected
+
+
+def _renamed(name, component, config, target_config=None):
+    """A node of a copy that FlowDash's ``copy_nodes`` renamed, as it tells the hook."""
+    return SimpleNamespace(name=name, component=component, config=config, target_config=target_config)
+
+
+def test_a_renamed_sql_copy_follows_its_name_and_the_tables_it_reads():
+    renamed = {
+        "turbines": _renamed("turbines_2", "Lumen/source", {"ref": "turbines"}),
+        "dist": _renamed("dist_2", "Lumen/sql", {"sql": "SELECT * FROM turbines", "table": "dist"}),
+        "peak": _renamed("peak_2", "Lumen/sql", {"sql": "SELECT * FROM dist", "table": "peak"}),
+        "hashed": _renamed("hashed_2", "Lumen/sql", {"sql": "SELECT 1", "table": ""}),
+        "reused": _renamed("kept", "Lumen/sql", {"sql": "SELECT 2", "table": "reused"}, {"sql": "SELECT 2", "table": "reused"}),
+        "earlier": _renamed("earlier_2", "Lumen/sql", {"sql": "SELECT 3", "table": "earlier"}, {"sql": "SELECT 3", "table": "earlier_2"}),
+    }
+    rename = SQLNode.__flowdash_renamed__
+    # A source's table keeps its name; a node named after its result takes the copy's name.
+    assert rename({"sql": "SELECT * FROM turbines", "table": "dist"}, "dist", renamed) == {
+        "sql": "SELECT * FROM turbines", "table": "dist_2",
+    }
+    assert rename({"sql": "SELECT * FROM dist JOIN reused USING (k)", "table": "peak"}, "peak", renamed) == {
+        "sql": "SELECT * FROM dist_2 JOIN reused USING (k)", "table": "peak_2",
+    }
+    # A node it reads that is an earlier copy reads by that copy's table.
+    assert rename({"sql": "SELECT * FROM earlier", "table": "q"}, "q", renamed) == {
+        "sql": "SELECT * FROM earlier_2", "table": "q",
+    }
+    assert rename({"sql": "SELECT 1", "table": ""}, "hashed", renamed) is None
+    assert rename({"sql": "SELECT * FROM turbines", "table": "custom"}, "dist", renamed) is None

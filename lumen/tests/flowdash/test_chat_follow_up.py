@@ -1,0 +1,125 @@
+"""
+A follow-up in a chat that changes an earlier answer's query changes a copy
+of it, and the assistant reads the copy by its name: it reads the source
+the earlier answer read, not a second one, and its result table is named
+after the copy.
+"""
+import pytest
+
+pytest.importorskip("duckdb")
+pytest.importorskip("pydantic_ai")
+
+import panel_flowdash.graph_ops
+
+from panel_flowdash import AssetStore
+from panel_flowdash.agent import FlowDashDeps
+from panel_flowdash.app import FlowDashApp
+from panel_flowdash.asset_store import CHAT_KIND
+from panel_flowdash.auth import AuthConfig, Identity
+from pydantic_ai import Agent
+from pydantic_ai.messages import ModelResponse, TextPart, ToolCallPart
+from pydantic_ai.models.function import FunctionModel
+
+from lumen.flowdash import SOURCES_KEY
+from lumen.sources.duckdb import DuckDBSource
+
+TABLES = {
+    "turbines": "SELECT * FROM (VALUES (1, 1.5), (2, 2.0), (3, 2.0), (4, 3.0)) AS t(case_id, p_cap)",
+}
+DISTRIBUTION = "SELECT p_cap, COUNT(*) AS n FROM turbines GROUP BY p_cap ORDER BY p_cap"
+FINER = "SELECT ROUND(p_cap, 1) AS p_cap, COUNT(*) AS n FROM turbines GROUP BY 1 ORDER BY 1"
+PEAK = "SELECT p_cap FROM p_cap_distribution_2 ORDER BY n DESC LIMIT 1"
+
+
+pytestmark = pytest.mark.skipif(
+    not hasattr(panel_flowdash.graph_ops, "RenamedNode"),
+    reason="needs panel-flowdash's renamed copy hook (panel-extensions/panel-flowdash#538)",
+)
+
+
+@pytest.fixture
+def store(tmp_path):
+    return AssetStore(tmp_path / "dashboards.db")
+
+
+def _scripted(*turns):
+    """A model making the calls of each turn in turn, one per request, then answering the turn."""
+    pending = [list(calls) for calls in turns]
+    made = []
+
+    def respond(messages, info):
+        calls = pending[0]
+        if not calls:
+            pending.pop(0)
+            return ModelResponse([TextPart("Done.")])
+        name, args = calls.pop(0)
+        made.append(name)
+        return ModelResponse([ToolCallPart(name, args, tool_call_id=f"call-{len(made)}")])
+
+    import lumen.agent
+
+    from lumen.agent.headless import streamable
+
+    return lumen.agent.create_explore_agent(streamable(FunctionModel(respond))), pending
+
+
+def _app(store, monkeypatch, explore):
+    identity = Identity(user="alice", oauth_user="alice")
+    monkeypatch.setattr("panel_flowdash.app.resolve_identity", lambda _config: identity)
+    source = DuckDBSource(uri=":memory:", tables=TABLES)
+    agent = Agent(FunctionModel(lambda m, i: ModelResponse([TextPart("")])), deps_type=FlowDashDeps)
+    return FlowDashApp(
+        registry={},
+        component_libraries=["lumen.flowdash"],
+        store=store,
+        auth_config=AuthConfig(),
+        notifications=False,
+        include_builtin_components=False,
+        editor_options={"context": {SOURCES_KEY: {"turbines": source}}},
+        agent=agent,
+        explore_agent=explore,
+        chats=True,
+    )
+
+
+def _result(runner, n):
+    """What the ``n``-th call the model made returned."""
+    return str(runner.state.tool_calls[f"call-{n}"].result)
+
+
+async def test_a_follow_up_reads_its_copy_of_an_earlier_query_by_name(store, monkeypatch):
+    explore, pending = _scripted(
+        [
+            ("describe_table", {"table": "turbines"}),
+            ("add_sql", {"source": "turbines", "name": "p_cap_distribution", "sql": DISTRIBUTION}),
+        ],
+        [
+            ("add_sql", {"source": "turbines", "name": "p_cap_distribution", "sql": FINER}),
+            ("describe_table", {"table": "turbines"}),
+            ("run_sql", {"source": "p_cap_distribution_2", "sql": "SELECT SUM(n) AS total FROM p_cap_distribution_2"}),
+            ("add_sql", {"source": "p_cap_distribution_2", "name": "p_cap_peak", "sql": PEAK}),
+        ],
+    )
+    chat = store.create_asset("alice", "How is p_cap distributed?", kind=CHAT_KIND)
+    app = _app(store, monkeypatch, explore)
+    app._load_dashboard_sync(chat.asset_id)
+    runner = app._agent_session.explore_runner
+    await runner.run("How is p_cap distributed?")
+    await runner.run("Where does it peak, rounded to one decimal?")
+    assert not pending
+
+    exploration = app._agent_session.explorations.exploration()
+    editor = exploration.editor
+    nodes = {item["instance_id"]: item for item in editor._tile_items}
+    assert sorted(nodes) == ["p_cap_distribution", "p_cap_distribution_2", "p_cap_peak", "turbines"]
+    assert nodes["p_cap_distribution"]["config"]["table"] == "p_cap_distribution"
+    assert nodes["p_cap_distribution_2"]["config"]["table"] == "p_cap_distribution_2"
+    edges = {(e["source"], e["target"]) for e in editor.graph.edges}
+    assert {("turbines", "p_cap_distribution_2"), ("p_cap_distribution_2", "p_cap_peak")} <= edges
+
+    assert _result(runner, 3).startswith("Changed SQL node 'p_cap_distribution_2'"), _result(runner, 3)
+    described = _result(runner, 4)
+    assert "No source" not in described and "p_cap" in described, described
+    assert "4" in _result(runner, 5), _result(runner, 5)
+    assert _result(runner, 6).startswith("Placed SQL node 'p_cap_peak'"), _result(runner, 6)
+    assert list(editor.graph.get_state("p_cap_peak").result.data["p_cap"]) == [2.0]

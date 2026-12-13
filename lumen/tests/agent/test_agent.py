@@ -116,6 +116,25 @@ async def test_unknown_source_with_several_source_nodes(ctx, session):
         await list_tables(ctx, "orders")
 
 
+async def test_a_table_read_without_a_source_is_found_on_source_nodes_of_one_source(ctx, session):
+    session.ops.add_node("Lumen/source", {"ref": "data"}, name="other")
+    assert "order_id" in await describe_table(ctx, "orders")
+
+
+async def test_a_table_of_several_sources_asks_for_the_source(ctx, monkeypatch):
+    sources = {
+        name: (name, DuckDBSource(uri=":memory:", tables=TABLES)) for name in ("turbines", "turbines_2")
+    }
+    monkeypatch.setattr("lumen.agent.data._sources_by_name", lambda deps: sources)
+    with pytest.raises(ModelRetry) as info:
+        await describe_table(ctx, "orders")
+    assert str(info.value) == (
+        "'orders' is a table of several sources: turbines, turbines_2. Pass the one to read as source."
+    )
+    with pytest.raises(ModelRetry, match="^There are several sources, so pass one as source: turbines, turbines_2"):
+        await run_sql(ctx, "SELECT 1")
+
+
 async def test_add_sql_waits_for_the_edited_node_to_settle_before_reading_it(ctx, session, monkeypatch):
     waited = []
 

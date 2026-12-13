@@ -36,6 +36,7 @@ import hashlib
 import inspect
 import logging
 import math
+import re
 import threading
 import time
 import weakref
@@ -1478,6 +1479,40 @@ def default_table(sql: str) -> str:
     return f"query_{hashlib.sha1(sql.encode()).hexdigest()[:8]}"
 
 
+def rename_tables(sql: str, tables: Mapping[str, str]) -> str:
+    """
+    ``sql`` reading each table ``old`` of ``tables`` as ``tables[old]``,
+    with columns qualified by its name too, and otherwise as written. A
+    name the query defines as a CTE is left alone, as is a query sqlglot
+    cannot parse.
+    """
+    try:
+        tree = sqlglot.parse_one(sql)
+    except sqlglot.errors.SqlglotError:
+        return sql
+    wanted = {old.lower(): new for old, new in tables.items()}
+    for cte in tree.find_all(sqlglot.exp.CTE):
+        wanted.pop(cte.alias_or_name.lower(), None)
+    spans = []
+    for table in tree.find_all(sqlglot.exp.Table):
+        if not table.args.get("db") and table.name.lower() in wanted:
+            spans.append((table.this, wanted[table.name.lower()]))
+    for column in tree.find_all(sqlglot.exp.Column):
+        qualifier = column.args.get("table")
+        if isinstance(qualifier, sqlglot.exp.Identifier) and not column.args.get("db") and qualifier.name.lower() in wanted:
+            spans.append((qualifier, wanted[qualifier.name.lower()]))
+    edits = []
+    for identifier, new in spans:
+        start, end = identifier.meta.get("start"), identifier.meta.get("end")
+        if start is None or end is None:
+            return sql
+        quoted = identifier.args.get("quoted") or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", new)
+        edits.append((start, end + 1, f'"{new}"' if quoted else new))
+    for start, end, text in sorted(set(edits), reverse=True):
+        sql = sql[:start] + text + sql[end:]
+    return sql
+
+
 # Column names an overview row lists before saying how many more there are.
 _OVERVIEW_NAMES = 6
 # Tables of a source whose schema a source's overview reads; the others are listed by name only.
@@ -2388,6 +2423,32 @@ class SQLNode(GlobalFilterTarget, LumenNode):
     @param.depends("_object", "_error")
     def result(self):
         return self._value()
+
+    @classmethod
+    def __flowdash_renamed__(cls, config: dict[str, Any], original: str, renamed: Mapping[str, Any]) -> dict[str, Any] | None:
+        """
+        The config of a copy of the node ``original`` whose copy put nodes
+        under new names: a result table named after its node takes the
+        copy's name, so a query reads the copy by its name, and the query
+        reads the renamed result tables of the SQL nodes it reads.
+        """
+        tables = {}
+        for old, node in renamed.items():
+            if node.component != SQL_ID:
+                continue
+            before = node.config.get("table") or ""
+            if node.target_config is not None:
+                after = node.target_config.get("table") or ""
+            else:
+                after = node.name if before == old else before
+            if before and after and before != after:
+                tables[before] = after
+        changed = dict(config)
+        if original in renamed and config.get("table") == original:
+            changed["table"] = renamed[original].name
+        if tables and isinstance(config.get("sql"), str):
+            changed["sql"] = rename_tables(config["sql"], tables)
+        return changed if changed != config else None
 
     def _body(self):
         pipeline = self._object

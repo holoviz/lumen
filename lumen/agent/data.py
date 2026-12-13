@@ -131,14 +131,29 @@ def _find(deps: FlowDashDeps, source: str | None, table: str | None = None) -> t
         found.setdefault(name, (None, value))
     else:
         named = list(found)
+        having = []
         if table is not None and len(found) > 1:
-            named = [
+            having = [
                 n for n, (_, v) in found.items()
                 if v is not None and table.strip() in authorized_tables(v, context)
-            ] or named
+            ]
+            named = having or named
+        # Without a name, source nodes that all show one source are that source.
+        values = [found[n][1] for n in named]
+        if source is None and named and None not in values and len({id(v) for v in values}) == 1:
+            named = named[:1]
         if len(named) != 1:
             listed = ", ".join(found) or "none"
-            raise ModelRetry(f"No source {source!r}. The sources are: {listed}.")
+            if source is not None:
+                raise ModelRetry(f"No source {source!r}. The sources are: {listed}.")
+            if not found:
+                raise ModelRetry("There is no source to read. The sources are: none.")
+            if len(having) > 1:
+                raise ModelRetry(
+                    f"{table.strip()!r} is a table of several sources: {', '.join(having)}. "
+                    "Pass the one to read as source."
+                )
+            raise ModelRetry(f"There are several sources, so pass one as source: {listed}.")
         name = named[0]
     node, value = found[name]
     if not isinstance(value, BaseSQLSource):
