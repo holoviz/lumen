@@ -6,6 +6,7 @@ and the compact text previews a language model reads back.
 import math
 import re
 import typing as t
+import weakref
 
 from dataclasses import dataclass
 
@@ -261,7 +262,7 @@ def inline_tables(sql: str, tables: t.Mapping[str, str], dialect: str | None = N
 EXPLORATION_SHAPE = "{least}{rows} rows x {columns} columns"
 EXPLORATION_ROWS = "{least}{rows} rows"
 _EXPLORATION_SHAPE = re.compile(r"(at least )?(\d+) rows x (\d+) columns")
-_EXPLORATION_ROWS = re.compile(r"(?:^|: )(at least )?(\d+) rows()$", re.MULTILINE)
+_EXPLORATION_ROWS = re.compile(r"(?:^|: |\. )(at least )?(\d+) rows()$", re.MULTILINE)
 
 
 def exploration_shape(text: str) -> tuple[int, int | None, bool] | None:
@@ -325,44 +326,107 @@ def _branches(tree: exp.Expression) -> list[list[exp.Expression]]:
     return [tree.selects] if isinstance(tree, exp.Query) else []
 
 
-def _personal(node: Node) -> bool:
+def _personal(node: Node, leaf: t.Callable[[Node], bool]) -> bool:
     """
     Whether the lineage ``node`` reads a column that looks like personal
-    data, other than to count it, or picks its columns by a pattern.
+    data, as ``leaf`` decides for a source column, other than to count it,
+    or picks its columns by a pattern.
     """
     if isinstance(node.expression, exp.Expression) and _selects(node.expression):
         return True
     if isinstance(node.source, exp.SetOperation):
         # The node of a UNION carries its first branch's expression; each branch decides
-        return any(_personal(found) for found in node.downstream)
+        return any(_personal(found, leaf) for found in node.downstream)
     if _counted(node):
         return False
     if not node.downstream:
-        # A source column, named as "table.column"
-        return looks_like_pii(node.name.rsplit(".", 1)[-1])
-    return any(_personal(found) for found in node.downstream)
+        return leaf(node)
+    return any(_personal(found, leaf) for found in node.downstream)
+
+
+_SAMPLES: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
+
+
+def _table_sample(source: t.Any, table: str) -> dict[str, list] | None:
+    """
+    The columns of ``source``'s ``table`` in order, each with up to 50 of
+    its values, read once per source; None when it cannot be read.
+    """
+    try:
+        cache = _SAMPLES.setdefault(source, {})
+    except TypeError:
+        cache = {}
+    if table in cache:
+        return cache[table]
+    try:
+        sql = SQLLimit(limit=50, read=getattr(source, "dialect", None)).apply(source.get_sql_expr(table))
+        frame = as_pandas(source.execute(sql))
+        sample = {str(col): frame[col].dropna().tolist() for col in frame.columns}
+    except Exception:
+        sample = None
+    cache[table] = sample
+    return sample
+
+
+def _source_leaf(samples: dict[str, dict[str, list]]) -> t.Callable[[Node], bool]:
+    """
+    Whether a lineage leaf, a column of a table the query reads, holds
+    personal data by its name or its sampled values. A table alias that
+    renames its columns, e.g. ``contacts AS c(area, ident)``, is resolved
+    by position to the table's own columns; a leaf that cannot be resolved
+    counts as personal.
+    """
+    personal = {
+        table.lower(): {col.lower() for col, values in sample.items() if looks_like_pii(col, values)}
+        for table, sample in samples.items()
+    }
+    order = {table.lower(): [col.lower() for col in sample] for table, sample in samples.items()}
+
+    def leaf(node: Node) -> bool:
+        column = node.name.rsplit(".", 1)[-1].lower()
+        table = node.source if isinstance(node.source, exp.Table) else None
+        alias = node.source.args.get("alias") if isinstance(node.source, exp.Expression) else None
+        if alias is not None and alias.columns:
+            names = [col.name.lower() for col in alias.columns]
+            columns = order.get(table.name.lower()) if table is not None else None
+            if columns is None or column not in names or names.index(column) >= len(columns):
+                return True
+            column = columns[names.index(column)]
+        return looks_like_pii(column) or (table is not None and column in personal.get(table.name.lower(), ()))
+
+    return leaf
 
 
 def _personal_outputs(tree: exp.Expression, columns: list, source: t.Any, dialect: str | None) -> set | None:
     """
     The ``columns`` of ``tree``'s result that carry the values of a column
-    whose name looks like personal data under another name, e.g.
-    ``full_name AS person``; None when a pivot turns them into column names.
-    Columns whose origin cannot be traced while the query reads personal
-    data count as personal.
+    that looks like personal data, by its name or its own sampled values,
+    under another name, e.g. ``full_name AS person`` or ``email || ''``;
+    None when a pivot turns them into column names. Columns whose origin
+    cannot be traced while the query reads personal data count as personal.
     """
-    refs = [col for col in tree.find_all(exp.Column) if looks_like_pii(col.name)]
+    ctes = {cte.alias_or_name for cte in tree.find_all(exp.CTE)}
+    tables = {table.name for table in tree.find_all(exp.Table) if table.name not in ctes}
+    samples = {table: sample for table in tables if (sample := _table_sample(source, table)) is not None}
+    leaf = _source_leaf(samples)
+    refs = any(looks_like_pii(col.name) for col in tree.find_all(exp.Column)) or any(
+        looks_like_pii(col, values) for sample in samples.values() for col, values in sample.items()
+    )
     renamed = any(alias.columns for alias in tree.find_all(exp.TableAlias))
     selects = _selects(tree)
-    if _value_headings(tree) and (refs or selects or any(looks_like_pii("heading", [str(c)]) for c in columns)):
+    if _value_headings(tree) and (
+        _personal_headings(tree, ctes, samples, refs) or selects
+        or any(looks_like_pii("heading", [str(c)]) for c in columns)
+    ):
         return None
     if not refs and not renamed and not selects:
         return set()
-    ctes = {cte.alias_or_name for cte in tree.find_all(exp.CTE)}
     schema = {}
-    for table in {table.name for table in tree.find_all(exp.Table) if table.name not in ctes}:
+    for table in tables:
         if (found := _table_columns(source, table)) is not None:
             schema[table] = found
+        elif table in samples:
+            schema[table] = dict.fromkeys(samples[table], "TEXT")
     try:
         traced = lineage(None, tree, schema=schema, dialect=dialect)
     except Exception:
@@ -382,9 +446,35 @@ def _personal_outputs(tree: exp.Expression, columns: list, source: t.Any, dialec
         ):
             continue
         node = traced.get(str(column).lower())
-        if node is None or _personal(node):
+        if node is None or _personal(node, leaf):
             personal.add(column)
     return personal
+
+
+def _personal_headings(tree: exp.Expression, ctes: set, samples: dict[str, dict[str, list]], refs: bool) -> bool:
+    """
+    Whether a pivot of ``tree`` makes column names of the values of a
+    column that looks like personal data, by its name or its sampled
+    values. A pivot of anything but a table, e.g. of a CTE that renames its
+    columns, counts as personal when the query reads personal data at all
+    (``refs``).
+    """
+    personal = {col.lower() for sample in samples.values() for col, values in sample.items() if looks_like_pii(col, values)}
+    for pivot in tree.find_all(exp.Pivot):
+        if pivot.args.get("unpivot"):
+            continue
+        simplified = "using" in pivot.args
+        table = pivot.this if simplified else pivot.parent
+        alias = table.args.get("alias") if isinstance(table, exp.Table) else None
+        if not isinstance(table, exp.Table) or table.name in ctes or (alias is not None and alias.columns):
+            if refs:
+                return True
+            continue
+        headings = pivot.expressions if simplified else pivot.args.get("fields") or []
+        names = [col.name for heading in headings for col in heading.find_all(exp.Column)]
+        if not names or any(looks_like_pii(name) or name.lower() in personal for name in names):
+            return True
+    return False
 
 
 def _value_headings(tree: exp.Expression) -> bool:

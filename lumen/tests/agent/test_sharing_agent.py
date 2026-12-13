@@ -14,7 +14,9 @@ from pydantic_ai.messages import ModelResponse, TextPart
 from pydantic_ai.models.function import FunctionModel
 
 from lumen.agent import AgentSession, _graph
-from lumen.agent.authoring import CheckedConfig, add_metric, add_sql
+from lumen.agent.authoring import (
+    CheckedConfig, add_chart, add_metric, add_sql,
+)
 from lumen.agent.data import (
     check_data, distinct_values, earlier_results, list_tables, run_sql,
 )
@@ -62,6 +64,15 @@ metrics:
   bad_cast:
     source: data
     sql: "SELECT CAST(full_name AS INTEGER) AS n FROM people"
+  top_pay:
+    source: data
+    table: people
+    measures:
+      total_salary: "SUM(salary)"
+    dimensions:
+      employer: employer
+    parameters:
+      limit: {type: integer, default: 1}
 """
 
 # Strings and numbers that only reach the model as row values
@@ -577,9 +588,29 @@ def analysis_session():
         def __call__(self, pipeline, context):
             return pipeline.data.rename(columns={"full_name": "person"})
 
+    class Disguised(Analysis):
+        """Return a personal column under the name of a column that is not."""
+
+        def __call__(self, pipeline, context):
+            return pipeline.data[["full_name"]].rename(columns={"full_name": "employer"})
+
+    class Spread(Analysis):
+        """Return the salaries with a column per person."""
+
+        def __call__(self, pipeline, context):
+            return pipeline.data.pivot_table(index="employer", columns="full_name", values="salary").reset_index()
+
+    class Amounts(Analysis):
+        """Needs an amount column."""
+
+        columns = ["amount"]
+
+        def __call__(self, pipeline, context):
+            return pipeline.data
+
     session = AgentSession(
         DuckDBSource(uri=":memory:", tables=TABLES), FunctionModel(lambda m, i: ModelResponse([TextPart("")])),
-        analyses=[Passthrough, Renamed],
+        analyses=[Passthrough, Renamed, Disguised, Spread, Amounts],
     )
     yield session
     session.close()
@@ -609,3 +640,106 @@ async def test_an_analysis_of_a_pivot_withholds_its_columns(analysis_session, mo
              await list_tables(actx, node="copied")]
     for text in texts:
         assert leaked(text, PERSONAL) == [], text
+
+
+@pytest.mark.parametrize(("sql", "values"), [
+    ("SELECT * FROM contacts AS c(area, ident, company)", ["85371", "523456789", "-999"]),
+    ("SELECT * FROM people AS p(person, mail, emp, income, points)", PERSONAL),
+])
+async def test_masking_follows_columns_renamed_by_position(ctx, monkeypatch, sql, values):
+    monkeypatch.setattr(sharing, "mask_pii", True)
+    await list_tables(ctx)
+    texts = [await run_sql(ctx, sql), await add_sql(ctx, "data", "aliased", sql),
+             await add_sql(ctx, "aliased", "follower", "SELECT * FROM aliased"),
+             check_data(ctx, "aliased"), check_data(ctx, "follower")]
+    for text in texts:
+        assert leaked(text, values) == [], text
+    # Only what the model reads is masked, not the node's result
+    output = _graph.output(ctx.deps.ops, "aliased", "data").astype(str).to_numpy().ravel().tolist()
+    assert any(values[0] in cell for cell in output)
+
+
+@pytest.mark.parametrize("sql", [
+    "SELECT contact || ' work' AS info FROM mails",
+    "SELECT contact AS info FROM mails UNION ALL SELECT employer FROM people",
+])
+async def test_masking_follows_values_that_look_personal_through_a_projection(ctx, monkeypatch, sql):
+    monkeypatch.setattr(sharing, "mask_pii", True)
+    await list_tables(ctx)
+    texts = [await run_sql(ctx, sql), await add_sql(ctx, "data", "projected", sql),
+             await add_sql(ctx, "projected", "follower", "SELECT * FROM projected"),
+             check_data(ctx, "projected"), check_data(ctx, "follower")]
+    for text in texts:
+        assert leaked(text, PERSONAL) == [], text
+    assert "masked columns: info" in texts[0]
+
+
+@pytest.mark.parametrize("setting", [("share", "schema"), ("share", "none"), ("mask_pii", True)])
+async def test_a_refused_call_on_withheld_pivot_headings_lists_no_columns(ctx, monkeypatch, setting):
+    monkeypatch.setattr(sharing, *setting)
+    await list_tables(ctx)
+    await add_sql(ctx, "data", "pivoted", "PIVOT people ON full_name USING sum(salary)")
+    with pytest.raises(ModelRetry) as retry:
+        add_chart(ctx, "pivoted", "chart", {"mark": "bar", "encoding": {"x": {"field": "nobody", "type": "nominal"}}})
+    assert leaked(str(retry.value), PERSONAL) == [] and "nobody" in str(retry.value), str(retry.value)
+    text = await run_sql(ctx, 'SELECT "Zebulon" FROM pivoted', source="pivoted")
+    assert "no column 'Zebulon'" in text and "Quarry" not in text and leaked(text, PERSONAL[1:]) == [], text
+
+
+@pytest.mark.parametrize("setting", [("share", "schema"), ("share", "none"), ("mask_pii", True)])
+async def test_a_refused_analysis_of_withheld_pivot_headings_lists_no_columns(analysis_session, monkeypatch, setting):
+    from lumen.agent.authoring import add_analysis
+
+    monkeypatch.setattr(sharing, *setting)
+    analysis_session.add_sql("pivoted", "PIVOT people ON full_name USING sum(salary)")
+    actx = SimpleNamespace(deps=analysis_session.deps)
+    with pytest.raises(ModelRetry) as retry:
+        await add_analysis(actx, "pivoted", "Amounts", "amounts")
+    assert leaked(str(retry.value), PERSONAL) == [] and "'amount'" in str(retry.value), str(retry.value)
+
+
+async def test_an_analysis_that_moves_a_masked_column_under_an_unmasked_name_keeps_it_masked(
+    analysis_session, monkeypatch,
+):
+    from lumen.agent.authoring import add_analysis
+
+    monkeypatch.setattr(sharing, "mask_pii", True)
+    analysis_session.add_sql("everyone", "SELECT full_name, employer, salary FROM people")
+    actx = SimpleNamespace(deps=analysis_session.deps)
+    texts = [await add_analysis(actx, "everyone", "Disguised", "disguised"), check_data(actx, "disguised")]
+    for text in texts:
+        assert leaked(text, PERSONAL) == [], text
+    # A column passed through unchanged keeps its values
+    assert "Xylograph" in await add_analysis(actx, "everyone", "Passthrough", "copied")
+
+
+@pytest.mark.parametrize("setting", [("share", "schema"), ("mask_pii", True)])
+async def test_an_analysis_that_pivots_withheld_values_into_headings_withholds_them(
+    analysis_session, monkeypatch, setting,
+):
+    from lumen.agent.authoring import add_analysis
+
+    monkeypatch.setattr(sharing, *setting)
+    analysis_session.add_sql("everyone", "SELECT full_name, employer, salary FROM people")
+    actx = SimpleNamespace(deps=analysis_session.deps)
+    texts = [await add_analysis(actx, "everyone", "Spread", "spread"), check_data(actx, "spread"),
+             await list_tables(actx, node="spread"), earlier_results(actx.deps.ops)]
+    for text in texts:
+        assert leaked(text, PERSONAL) == [], text
+
+
+async def test_none_leaves_out_the_advice_of_a_metric_cut_at_its_own_limit(ctx, monkeypatch):
+    monkeypatch.setattr(sharing, "share", "none")
+    await list_tables(ctx)
+    assert await add_metric(ctx, "top_pay", "top", ["total_salary"], ["employer"]) == (
+        f"Placed metric node 'top': at least 1 rows\n\n{withheld('none', labels=False)}")
+
+
+async def test_a_follower_step_reports_its_rows_when_its_columns_are_withheld(ctx, monkeypatch):
+    from lumen.agent.step_text import add_sql as add_sql_step
+
+    monkeypatch.setattr(sharing, "share", "none")
+    await list_tables(ctx)
+    await add_sql(ctx, "data", "everyone", "SELECT * FROM people")
+    result = await add_sql(ctx, "everyone", "follower", "SELECT * FROM everyone")
+    assert add_sql_step({"name": "follower"}, result).detail == "follower: 3 rows"

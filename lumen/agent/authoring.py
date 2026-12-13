@@ -46,9 +46,9 @@ from ._graph import (
     DIVIDER_ID, HEADING_ID, MARKDOWN_ID, TEXT_FIELDS,
 )
 from .data import (
-    _sources_by_name, looked_at, metric_shown, name_problems, node_shown,
-    preview, refuse_reads, resolve_source, result_notes, review_once, shown_of,
-    source_output,
+    _labels_shown, _sources_by_name, looked_at, metric_shown, name_problems,
+    node_shown, preview, refuse_reads, resolve_source, result_notes,
+    review_once, shown_of, source_output,
 )
 from .edits import (
     PATCH_DEPTH, changed_layers, depth, kind, merge_chart_layers, merge_patch,
@@ -243,6 +243,33 @@ async def _add_follower(ops, upstreams: list[str], src: Any, name: str, sql: str
     ) + _notes(await result_notes(src, sql, frame, shown)) + _sql_notes(ops, name, shown)
 
 
+def _lists_columns(ops, data: str) -> bool:
+    """Whether a refusal may list node ``data``'s columns: unless data sharing withholds them from its result."""
+    try:
+        return _labels_shown(ops, data)
+    except OperationError:
+        # A node without a result of its own, e.g. a filter, lists the columns of its pipeline as before
+        return True
+
+
+def _checked_spec(ops, data: str | None, view, spec: dict[str, Any], columns: list[str]) -> dict[str, Any]:
+    """
+    ``view.check_spec`` of ``spec`` against node ``data``'s ``columns``.
+    When data sharing withholds those columns, a refusal names only the
+    fields of the spec that ``data`` lacks, never the columns it has.
+    """
+    try:
+        return view.check_spec(spec, columns)
+    except ValueError:
+        if data is None or _lists_columns(ops, data):
+            raise
+        unknown = sorted(field for field in view.spec_fields(spec) if field not in columns)
+        lacks = f" It has no field {', '.join(map(repr, unknown))}." if unknown else ""
+        raise ValueError(
+            f"The spec does not fit {data!r}, whose columns data sharing withholds, so they cannot be listed.{lacks}"
+        ) from None
+
+
 def _view_problems(ops, name: str, shown: Disclosure | None = None) -> list[str]:
     """
     What the charts, tables and maps reading node ``name``'s rows now
@@ -410,7 +437,7 @@ def place_view(ctx: RunContext[FlowDashDeps], component: str, data: str, name: s
         raise ModelRetry(f"{data!r} has no Lumen pipeline output to show; pass the name of a SQL, metric, table or filter node.")
     view = _graph.view_class(component)
     try:
-        config = {**config, "spec": view.check_spec(config.get("spec") or {}, pipeline_columns(pipeline))}
+        config = {**config, "spec": _checked_spec(ops, data, view, config.get("spec") or {}, pipeline_columns(pipeline))}
     except ValueError as exc:
         raise ModelRetry(str(exc)) from exc
     if not change:
@@ -514,14 +541,18 @@ async def add_metric(
         raise ModelRetry(str(exc)) from exc
     ceiling = effective_limit(ops.editor, None)
     own = default_limit(metrics[metric], query)
-    if own is not None and own[0] < ceiling and len(frame) >= own[0]:
+    cut = own is not None and own[0] < ceiling and len(frame) >= own[0]
+    verb = "Changed" if existing else "Placed"
+    shown = metric_shown(metrics[metric], frame)
+    if not shown.labels:
+        # Only the row count, a lower bound when the rows were cut, and why the rest is withheld
+        return f"{verb} metric node {target!r}: {preview(frame, shown, capped=cut or len(frame) >= ceiling)}"
+    if cut:
         more = ("; pass limit for more" if metrics[metric].form == "structured"
                 else f"; set its parameter {own[1]} for more" if own[1] else "")
         capped = f" (cut at the metric's own limit of {own[0]} rows, there may be more{more})"
     else:
         capped = f" (capped at {ceiling} rows)" if len(frame) >= ceiling else ""
-    verb = "Changed" if existing else "Placed"
-    shown = metric_shown(metrics[metric], frame)
     return (f"{verb} metric node {target!r}{capped}: {preview(frame, shown)}"
             + _notes(answer_notes(frame, shown)) + (ungrained if shown.labels else ""))
 
@@ -564,14 +595,17 @@ async def add_analysis(
             "filter or analysis node that outputs a pipeline."
         )
     columns = pipeline_columns(pipeline)
+    listed = _lists_columns(ops, data)
     if missing := missing_columns(entry, columns):
-        raise ModelRetry(
-            f"Analysis {analysis!r} requires column(s) {', '.join(missing)}, "
-            f"not in {data!r}'s columns ({', '.join(columns) or 'none'})."
-        )
+        have = f"'s columns ({', '.join(columns) or 'none'})" if listed else ", whose columns data sharing withholds"
+        raise ModelRetry(f"Analysis {analysis!r} requires column(s) {', '.join(missing)}, not in {data!r}{have}.")
     try:
         build_analysis(entry, params, name=analysis, columns=columns)
     except ValueError as exc:
+        if not listed:
+            raise ModelRetry(
+                f"Analysis {analysis!r} does not fit {data!r} with these params, whose columns data sharing withholds."
+            ) from None
         raise ModelRetry(str(exc)) from exc
     # The node checks that the analysis applies when it runs, so only the input's size is read here.
     limit = row_ceiling(ops.editor)
@@ -971,7 +1005,7 @@ def update_chart(ctx: RunContext[FlowDashDeps], name: str, changes: dict[str, An
     # Without data to read, the spec's fields cannot be checked, but what it may hold still is.
     columns = pipeline_columns(pipeline) if isinstance(pipeline, Pipeline) else sorted(view.spec_fields(spec))
     try:
-        spec = view.check_spec(spec, columns)
+        spec = _checked_spec(ops, data, view, spec, columns)
     except ValueError as exc:
         hint = " To show another node's columns, call add_chart with this name and that node as data." if component == VIEW_ID else ""
         raise ModelRetry(f"{exc}{hint} The spec after your changes: {json.dumps(spec)}") from exc
@@ -1066,7 +1100,7 @@ class CheckedConfig(AbstractCapability[FlowDashDeps]):
                 pipeline = None
             if isinstance(pipeline, Pipeline):
                 try:
-                    config = {**config, "spec": view.check_spec(config["spec"], pipeline_columns(pipeline))}
+                    config = {**config, "spec": _checked_spec(ops, data, view, config["spec"], pipeline_columns(pipeline))}
                 except ValueError as exc:
                     raise ModelRetry(str(exc)) from exc
             return await handler({**args, "config": config})

@@ -110,37 +110,71 @@ def table_facts(source: Any, tables: list[str]) -> dict[str, TableFacts]:
     return facts
 
 
-async def _probed_geometry(source: Any, table: str, timeout: float) -> dict[str, bool]:
-    """The geometry columns of ``table`` read from its first row, without the row count ``get_schema`` adds."""
-    sql = SQLLimit(limit=1, read=source.dialect).apply(source.get_sql_expr(table))
+async def _probed_geometry(source: Any, sql: str, timeout: float) -> dict[str, bool]:
+    """The geometry columns read from the first row that ``sql``, a one-row query of a table, returns."""
     frame = await source.execute_with_timeout(sql, timeout)
     return _schema_geometry(get_dataframe_schema(frame)["items"]["properties"])
+
+
+def _known_facts(source: Any, tables: list[str]) -> tuple[dict[str, dict | None], dict[str, str]]:
+    """
+    The cached geometry of ``tables``, None for a table with none cached,
+    and the one-row query that reads the geometry of each of those. Both
+    may ask the source for its tables' SQL, so this runs off the event loop.
+    """
+    geometry, probes = {}, {}
+    for table in tables:
+        geometry[table] = _cached_geometry(source, table)
+        if geometry[table] is None:
+            try:
+                probes[table] = SQLLimit(limit=1, read=source.dialect).apply(source.get_sql_expr(table))
+            except Exception:
+                continue
+    return geometry, probes
 
 
 async def source_table_facts(
     source: Any, tables: list[str], timeout: float = REVIEW_TIMEOUT,
 ) -> dict[str, TableFacts]:
     """
-    :func:`table_facts` without blocking the event loop: tables whose stats
-    or schema are cached cost no query, and the others are read off the
-    loop, one row each, for at most ``timeout`` seconds in all. A table not
-    described in time is reviewed by its units alone, as is every uncached
-    table of a source bound to one thread, which can only query inline.
+    :func:`table_facts` without blocking the event loop, for at most
+    ``timeout`` seconds in all: cached stats and schemas are read and the
+    tables without them probed, one row each, off the loop. A table not
+    described in time is reviewed by its units alone. A source bound to one
+    thread can only query inline, so only its cached schema is read.
     """
-    geometry = {table: _cached_geometry(source, table) for table in tables}
-    missing = [table for table, found in geometry.items() if found is None]
-    if missing and not getattr(source, "_thread_bound", False) and timeout > 0:
-        probes = asyncio.gather(*(_probed_geometry(source, table, timeout) for table in missing),
-                                return_exceptions=True)
+    if getattr(source, "_thread_bound", False):
+        return _materialized_facts(source, tables)
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout
+    try:
+        geometry, probes = await asyncio.wait_for(asyncio.to_thread(_known_facts, source, tables), timeout)
+    except Exception:
+        geometry, probes = dict.fromkeys(tables), {}
+    if probes and (left := deadline - loop.time()) > 0:
+        gathered = asyncio.gather(*(_probed_geometry(source, sql, left) for sql in probes.values()),
+                                  return_exceptions=True)
         try:
-            probed = await asyncio.wait_for(probes, timeout)
+            probed = await asyncio.wait_for(gathered, left)
         except TimeoutError:
-            probed = [None] * len(missing)
-        for table, found in zip(missing, probed, strict=True):
+            probed = [None] * len(probes)
+        for table, found in zip(probes, probed, strict=True):
             geometry[table] = found if isinstance(found, dict) else None
     return {
         table: TableFacts(geometry=found or {}, units=_units(source, table))
         for table, found in geometry.items()
+    }
+
+
+def _materialized_facts(source: Any, tables: list[str]) -> dict[str, TableFacts]:
+    """The facts on ``tables`` that ``source``'s cached schema holds, without asking the source anything else."""
+    try:
+        cached = source._get_schema_cache() or {}
+    except Exception:
+        return {}
+    return {
+        table: TableFacts(geometry=_schema_geometry(cached[table]), units=_units(source, table))
+        for table in tables if isinstance(cached.get(table), dict)
     }
 
 
@@ -208,7 +242,8 @@ async def areview_source_sql(sql: str, source: Any, timeout: float = REVIEW_TIME
     :func:`review_source_sql` without blocking the event loop: the source's
     tables are listed off the loop, e.g. by inspecting a database, and
     their columns read as :func:`source_table_facts` does, within one
-    ``timeout`` for both. A source bound to one thread lists them inline.
+    ``timeout`` for both. A source bound to one thread can only query
+    inline, so it is reviewed against the tables its cached schema holds.
     """
     if (shape := _review_shape(sql, source)) is None:
         return []
@@ -217,7 +252,7 @@ async def areview_source_sql(sql: str, source: Any, timeout: float = REVIEW_TIME
     deadline = loop.time() + timeout
     try:
         if getattr(source, "_thread_bound", False):
-            listed = source.get_tables()
+            listed = list(source._get_schema_cache() or {})
         else:
             listed = await asyncio.wait_for(asyncio.to_thread(source.get_tables), timeout)
     except Exception:

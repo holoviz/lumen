@@ -133,3 +133,62 @@ async def test_a_thread_bound_source_is_not_probed():
     source = ThreadBound()
     assert await areview_source_sql("SELECT a.n FROM places a, places b", source, timeout=0.05) == []
     assert not source.probed
+
+
+class SlowExpression(ColdPlaces):
+    """A source that builds its tables' SQL synchronously and slowly, e.g. by inspecting a database."""
+
+    def get_sql_expr(self, table):
+        time.sleep(0.25)
+        return f"SELECT * FROM {table}"
+
+
+class SlowThreadBound(ThreadBound):
+    """A source bound to one thread whose table listing and table SQL block."""
+
+    def get_tables(self):
+        time.sleep(0.25)
+        return ["places", "parks"]
+
+    def get_sql_expr(self, table):
+        time.sleep(0.25)
+        return f"SELECT * FROM {table}"
+
+
+async def ticks_during(review):
+    ticks = 0
+
+    async def tick():
+        nonlocal ticks
+        while True:
+            await asyncio.sleep(0.01)
+            ticks += 1
+
+    ticker = asyncio.ensure_future(tick())
+    start = time.perf_counter()
+    try:
+        findings = await review
+    finally:
+        ticker.cancel()
+    return findings, time.perf_counter() - start, ticks
+
+
+async def test_slow_table_sql_shares_the_review_deadline_off_the_event_loop():
+    findings, elapsed, ticks = await ticks_during(
+        areview_source_sql("SELECT a.n FROM places a, places b", SlowExpression(), timeout=0.05))
+    assert elapsed < 0.2
+    assert ticks >= 2
+
+
+async def test_a_thread_bound_source_is_reviewed_from_its_cached_schema_alone():
+    findings, elapsed, ticks = await ticks_during(
+        areview_source_sql("SELECT a.n FROM places a, places b", SlowThreadBound(), timeout=0.05))
+    assert findings == [] and elapsed < 0.1
+
+    class CachedThreadBound(SlowThreadBound):
+        def _get_schema_cache(self):
+            return {"places": GEOMETRY}
+
+    source = CachedThreadBound()
+    findings = await areview_source_sql("SELECT a.n FROM places a, places b", source, timeout=0.05)
+    assert "without a spatial predicate" in findings[0] and not source.probed

@@ -6,6 +6,7 @@ import json
 import re
 import weakref
 
+from dataclasses import replace
 from typing import Any
 
 import sqlglot
@@ -305,10 +306,28 @@ def name_problems(sql: str, source: BaseSQLSource, seen: set[str] | None = None)
         return None
     if not problems:
         return None
+    if _reads_withheld(sql, source):
+        # A suggestion would name a column whose name data sharing withholds
+        problems = [replace(p, suggestion=None, hint=None) if p.kind == "column" else p for p in problems]
     text = describe(problems)
     if unseen := [p.name for p in problems if p.kind == "unseen"]:
         text += f"\nCall describe_table for {', '.join(map(repr, unseen))} first and write the query from its columns."
     return text
+
+
+def _reads_withheld(sql: str, source: BaseSQLSource) -> bool:
+    """Whether ``sql`` reads an earlier result of ``source`` whose column names data sharing withholds."""
+    if not (results := results_of(source)):
+        return False
+    try:
+        read = {table.name.lower() for table in sqlglot.parse_one(sql, read=source.dialect).find_all(sqlglot.exp.Table)}
+        root, _ = expand("SELECT 1", source)
+    except Exception:
+        return True
+    return any(
+        table.lower() in read and not disclosure(None, statement, root).labels
+        for table, statement in results.items()
+    )
 
 
 def _stats_of(source: Source):
@@ -393,12 +412,49 @@ def node_shown(ops, name: str, frame, depth: int = 0) -> Disclosure:
         if component in (None, ANALYSIS_ID):
             return Disclosure(labels=False, values=False)
         return shown
-    if not (inherited.labels and inherited.values):
-        return Disclosure(labels=inherited.labels, values=False)
+    if not inherited.labels:
+        return Disclosure(labels=False, values=False)
+    try:
+        before, after = as_pandas(upstream), as_pandas(frame)
+    except Exception:
+        return Disclosure(labels=False, values=False)
+    # Values the analysis may have turned into column names: every value the model may not read
+    hidden = list(before.columns) if not inherited.values else [c for c in before.columns if c in inherited.masked]
+    if _headings_from(after, before, hidden):
+        return Disclosure(labels=False, values=False)
+    if not inherited.values:
+        return Disclosure(values=False)
     if not inherited.masked:
         return shown
-    proven = set(getattr(upstream, "columns", [])) - inherited.masked
-    return Disclosure(masked=shown.masked | {column for column in getattr(frame, "columns", []) if column not in proven})
+    # Values are shared only of a column passed through from an unmasked column of the same name
+    proven = {
+        column for column in after.columns
+        if column in before.columns and column not in inherited.masked and _within(after[column], before[column])
+    }
+    return Disclosure(masked=shown.masked | {column for column in after.columns if column not in proven})
+
+
+def _headings_from(after, before, hidden: list) -> bool:
+    """
+    Whether a column of ``after``, an analysis result, that its input
+    ``before`` lacks is named after a value of a ``hidden`` column of the
+    input or looks like personal data, e.g. a pivot's headings.
+    """
+    new = [str(column) for column in after.columns if column not in before.columns]
+    if not new:
+        return False
+    if sharing.mask_pii and looks_like_pii("heading", new):
+        return True
+    values = {str(value) for column in hidden for value in before[column].dropna().tolist()}
+    return any(column in values for column in new)
+
+
+def _within(after, before) -> bool:
+    """Whether every value of the column ``after`` is one of the column ``before``."""
+    try:
+        return bool(after.dropna().isin(set(before.dropna().tolist())).all())
+    except TypeError:
+        return False
 
 
 def preview(frame, shown: Disclosure, capped: bool = False, checks: bool = True) -> str:
