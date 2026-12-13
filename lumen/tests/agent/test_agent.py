@@ -457,7 +457,8 @@ async def test_requests_to_an_anthropic_model_on_openrouter_turn_reasoning_off_a
     assert body["reasoning"] == {"effort": "none"} and "reasoning_effort" not in body
     assert body["max_tokens"] == 1000
     breakpoints = {"type": "ephemeral", "ttl": "5m"}
-    assert body["messages"][0]["content"][-1]["cache_control"] == breakpoints
+    # The instructions are written at each run, so pydantic-ai leaves a cache breakpoint off them
+    # and the one after the last message covers them.
     assert body["messages"][-1]["content"][-1]["cache_control"] == breakpoints
     assert body["tools"][-1]["cache_control"] == breakpoints
 
@@ -621,10 +622,6 @@ async def test_host_model_settings_replace_the_defaults():
 
 
 async def test_data_agent_leaves_out_flowdash_instructions_and_catalogue():
-    from panel_flowdash.agent.assistant import (
-        INSTRUCTIONS as FLOWDASH_INSTRUCTIONS,
-    )
-
     seen = []
 
     def respond(messages, info):
@@ -639,8 +636,11 @@ async def test_data_agent_leaves_out_flowdash_instructions_and_catalogue():
         finally:
             session.close()
     data, dashboard = seen
-    assert data.startswith(INSTRUCTIONS.strip()) and FLOWDASH_INSTRUCTIONS not in data and "Components you may place" not in data
-    assert FLOWDASH_INSTRUCTIONS in dashboard and "Components you may place" in dashboard
+    # FlowDash's own text, whatever it says, precedes Lumen's in the dashboard agent's instructions.
+    flowdash = dashboard.split(INSTRUCTIONS.strip(), 1)[0].strip()
+    assert flowdash and flowdash not in data
+    assert data.startswith(INSTRUCTIONS.strip()) and "Components you may place" not in data
+    assert "Components you may place" in dashboard
 
 
 async def test_lookups_are_stubbed_when_the_next_turn_starts():

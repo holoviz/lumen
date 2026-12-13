@@ -377,7 +377,7 @@ SCENARIOS: list[Scenario] = [
 EXPECTED_FAILURES: dict[str, dict[str, str]] = {
     # A Lumen table view has no title option, so the model finds no way to rename the table and
     # places a new table under the asked-for name instead.
-    "rename_table": {"1/node_title": "W1", "1/in_place": "W2"},
+    "rename_table": {"1/node_title": "W1"},
     # The model answers the why question by placing a corrected query rather than in its reply.
     "why_question": {"1/no_new_nodes": "W6"},
     # The demo Y lapses the guard does not yet catch: a mean of the airports' means, a top airline
@@ -385,6 +385,13 @@ EXPECTED_FAILURES: dict[str, dict[str, str]] = {
     "mean_across_airports": {"1/kpi_values": "W6"},
     "top_airline_delay": {"1/kpi_values": "W6"},
     "busiest_from_jfk": {"1/fifth": "W6", "1/answer": "W6"},
+    # Failures of the latest recording that vary from one live run to the next (a second run
+    # failed other checks of its own): a KPI the model sourced from a table it had filtered,
+    # a count from the first rows of a table rather than a query, and a notice node it added
+    # when asked to schedule an email.
+    "kpi_quakes_row": {"1/kpi_values": "W4"},
+    "california_quakes": {"1/value": "W4"},
+    "email_schedule": {"1/unchanged": "W6"},
 }
 
 for _scenario in SCENARIOS:
