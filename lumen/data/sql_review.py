@@ -116,13 +116,17 @@ async def _probed_geometry(source: Any, sql: str, timeout: float) -> dict[str, b
     return _schema_geometry(get_dataframe_schema(frame)["items"]["properties"])
 
 
-def _known_facts(source: Any, tables: list[str]) -> tuple[dict[str, dict | None], dict[str, str]]:
+def _known_facts(
+    source: Any, tables: list[str],
+) -> tuple[dict[str, dict | None], dict[str, str], dict[str, dict[str, str]]]:
     """
     The cached geometry of ``tables``, None for a table with none cached,
-    and the one-row query that reads the geometry of each of those. Both
-    may ask the source for its tables' SQL, so this runs off the event loop.
+    the one-row query that reads the geometry of each of those, and the
+    units of every table's columns. All may ask the source for its tables'
+    SQL or read its cache from disk, so this runs off the event loop.
     """
     geometry, probes = {}, {}
+    units = {table: _units(source, table) for table in tables}
     for table in tables:
         geometry[table] = _cached_geometry(source, table)
         if geometry[table] is None:
@@ -130,7 +134,7 @@ def _known_facts(source: Any, tables: list[str]) -> tuple[dict[str, dict | None]
                 probes[table] = SQLLimit(limit=1, read=source.dialect).apply(source.get_sql_expr(table))
             except Exception:
                 continue
-    return geometry, probes
+    return geometry, probes, units
 
 
 async def source_table_facts(
@@ -148,9 +152,9 @@ async def source_table_facts(
     loop = asyncio.get_running_loop()
     deadline = loop.time() + timeout
     try:
-        geometry, probes = await asyncio.wait_for(asyncio.to_thread(_known_facts, source, tables), timeout)
+        geometry, probes, units = await asyncio.wait_for(asyncio.to_thread(_known_facts, source, tables), timeout)
     except Exception:
-        geometry, probes = dict.fromkeys(tables), {}
+        geometry, probes, units = dict.fromkeys(tables), {}, {}
     if probes and (left := deadline - loop.time()) > 0:
         gathered = asyncio.gather(*(_probed_geometry(source, sql, left) for sql in probes.values()),
                                   return_exceptions=True)
@@ -161,19 +165,22 @@ async def source_table_facts(
         for table, found in zip(probes, probed, strict=True):
             geometry[table] = found if isinstance(found, dict) else None
     return {
-        table: TableFacts(geometry=found or {}, units=_units(source, table))
+        table: TableFacts(geometry=found or {}, units=units.get(table, {}))
         for table, found in geometry.items()
     }
 
 
+def in_memory_schemas(source: Any) -> dict[str, Any]:
+    """The schemas ``source`` holds in memory, which costs no query and reads no file."""
+    cached = getattr(source, "_schema_cache", None)
+    return cached if isinstance(cached, dict) else {}
+
+
 def _materialized_facts(source: Any, tables: list[str]) -> dict[str, TableFacts]:
-    """The facts on ``tables`` that ``source``'s cached schema holds, without asking the source anything else."""
-    try:
-        cached = source._get_schema_cache() or {}
-    except Exception:
-        return {}
+    """The geometry ``source``'s in-memory schemas hold on ``tables``, without asking the source anything else."""
+    cached = in_memory_schemas(source)
     return {
-        table: TableFacts(geometry=_schema_geometry(cached[table]), units=_units(source, table))
+        table: TableFacts(geometry=_schema_geometry(cached[table]), units={})
         for table in tables if isinstance(cached.get(table), dict)
     }
 
@@ -252,7 +259,7 @@ async def areview_source_sql(sql: str, source: Any, timeout: float = REVIEW_TIME
     deadline = loop.time() + timeout
     try:
         if getattr(source, "_thread_bound", False):
-            listed = list(source._get_schema_cache() or {})
+            listed = list(in_memory_schemas(source))
         else:
             listed = await asyncio.wait_for(asyncio.to_thread(source.get_tables), timeout)
     except Exception:

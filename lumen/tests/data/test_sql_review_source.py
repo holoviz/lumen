@@ -176,19 +176,50 @@ async def ticks_during(review):
 async def test_slow_table_sql_shares_the_review_deadline_off_the_event_loop():
     findings, elapsed, ticks = await ticks_during(
         areview_source_sql("SELECT a.n FROM places a, places b", SlowExpression(), timeout=0.05))
+    assert findings == []
     assert elapsed < 0.2
     assert ticks >= 2
 
 
 async def test_a_thread_bound_source_is_reviewed_from_its_cached_schema_alone():
-    findings, elapsed, ticks = await ticks_during(
+    findings, elapsed, _ = await ticks_during(
         areview_source_sql("SELECT a.n FROM places a, places b", SlowThreadBound(), timeout=0.05))
     assert findings == [] and elapsed < 0.1
 
     class CachedThreadBound(SlowThreadBound):
-        def _get_schema_cache(self):
-            return {"places": GEOMETRY}
+        _schema_cache = {"places": GEOMETRY}
 
     source = CachedThreadBound()
     findings = await areview_source_sql("SELECT a.n FROM places a, places b", source, timeout=0.05)
     assert "without a spatial predicate" in findings[0] and not source.probed
+
+
+class SlowUnits(ColdPlaces):
+    """A source whose column units are slow to read."""
+
+    def column_units(self, table):
+        time.sleep(0.25)
+        return {}
+
+
+class SlowSchemaCache(ThreadBound):
+    """A thread-bound source whose schema cache, read from disk, is slow."""
+
+    def get_tables(self):
+        return ["places"]
+
+    def _get_schema_cache(self):
+        time.sleep(0.25)
+        return {"places": GEOMETRY}
+
+
+async def test_slow_column_units_are_read_off_the_event_loop():
+    _, elapsed, ticks = await ticks_during(
+        areview_source_sql("SELECT a.n FROM places a, places b", SlowUnits(), timeout=0.05))
+    assert elapsed < 0.2 and ticks >= 2
+
+
+async def test_a_thread_bound_source_never_reads_its_schema_cache_from_disk():
+    findings, elapsed, _ = await ticks_during(
+        areview_source_sql("SELECT a.n FROM places a, places b", SlowSchemaCache(), timeout=0.05))
+    assert findings == [] and elapsed < 0.1

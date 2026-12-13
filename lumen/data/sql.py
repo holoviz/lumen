@@ -3,6 +3,7 @@ Model-free helpers for running model-written SQL against Lumen sources:
 read-only validation, bounded exploration queries, distinct-value listings
 and the compact text previews a language model reads back.
 """
+import asyncio
 import math
 import re
 import typing as t
@@ -26,6 +27,7 @@ from .catalog import Metaset, resolve_table_slug
 from .sharing import (
     MASK, looks_like_pii, masked, shares_values, sharing,
 )
+from .sql_review import in_memory_schemas
 from .stats import get_stats_store
 from .utils import (
     clean_sql, format_error, format_unknown_name, model_error,
@@ -301,7 +303,8 @@ def _table_columns(source: t.Any, table: str) -> dict[str, str] | None:
     try:
         if (stats := get_stats_store().get(source, table)) is not None:
             return {col.name: col.type or "TEXT" for col in stats.columns}
-        cached = source._get_schema_cache() or {}
+        # A source bound to one thread reads its cache from disk on the caller's thread
+        cached = in_memory_schemas(source) if getattr(source, "_thread_bound", False) else source._get_schema_cache() or {}
     except Exception:
         return None
     if isinstance(schema := cached.get(table), dict):
@@ -346,35 +349,96 @@ def _personal(node: Node, leaf: t.Callable[[Node], bool]) -> bool:
 
 _SAMPLES: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
 
+#: Seconds a query's tables are sampled for before the result is formatted
+SAMPLE_TIMEOUT = 5
 
-def _table_sample(source: t.Any, table: str) -> dict[str, list] | None:
+
+def _samples_of(source: t.Any) -> dict[str, dict[str, list]]:
+    """
+    The samples read of ``source``'s tables since it last dropped its
+    cached data: a refresh, which replaces the dict its cache lives in,
+    forgets them.
+    """
+    revision = getattr(source, "_cache", None)
+    try:
+        held = _SAMPLES.get(source)
+        if held is None or held[0] is not revision:
+            held = _SAMPLES[source] = (revision, {})
+    except TypeError:
+        return {}
+    return held[1]
+
+
+def _read_sample(source: t.Any, table: str) -> dict[str, list] | None:
     """
     The columns of ``source``'s ``table`` in order, each with up to 50 of
-    its values, read once per source; None when it cannot be read.
+    its values, queried now and remembered; None, remembered as nothing,
+    when it cannot be read.
     """
-    try:
-        cache = _SAMPLES.setdefault(source, {})
-    except TypeError:
-        cache = {}
-    if table in cache:
-        return cache[table]
+    cache = _samples_of(source)
     try:
         sql = SQLLimit(limit=50, read=getattr(source, "dialect", None)).apply(source.get_sql_expr(table))
         frame = as_pandas(source.execute(sql))
         sample = {str(col): frame[col].dropna().tolist() for col in frame.columns}
     except Exception:
-        sample = None
+        return None
     cache[table] = sample
     return sample
 
 
-def _source_leaf(samples: dict[str, dict[str, list]]) -> t.Callable[[Node], bool]:
+def _table_sample(source: t.Any, table: str) -> dict[str, list] | None:
+    """
+    The sample of ``source``'s ``table`` that was read, None when none was:
+    this runs no query, so a result is formatted without waiting on one.
+    """
+    return _samples_of(source).get(table)
+
+
+def _read_tables(tree: exp.Expression) -> list[str]:
+    ctes = {cte.alias_or_name for cte in tree.find_all(exp.CTE)}
+    return sorted({table.name for table in tree.find_all(exp.Table) if table.name and table.name not in ctes})
+
+
+async def prepare_disclosure(sql: str | None, source: t.Any, timeout: float = SAMPLE_TIMEOUT) -> None:
+    """
+    Sample the tables ``sql`` reads on ``source``, off the event loop and
+    for at most ``timeout`` seconds in all, so that :func:`disclosure` can
+    tell which of its columns carry personal data without running a query.
+    Only when masking is on; a source bound to one thread cannot be queried
+    off the loop and is not sampled, nor is a table that cannot be read in
+    time, and what :func:`disclosure` cannot resolve it masks.
+    """
+    if sharing.share != "sample" or not sharing.mask_pii or not sql or source is None:
+        return
+    if getattr(source, "_thread_bound", False):
+        return
+    dialect = getattr(source, "dialect", None)
+    try:
+        tree = sqlglot.parse_one(sql, read=None if dialect in (None, "any") else dialect)
+        missing = [table for table in _read_tables(tree) if _table_sample(source, table) is None]
+    except Exception:
+        return
+    if not missing:
+        return
+    reads = asyncio.gather(*(asyncio.to_thread(_read_sample, source, table) for table in missing), return_exceptions=True)
+    try:
+        await asyncio.wait_for(reads, timeout)
+    except Exception:
+        pass
+
+
+def _identifier(name: str) -> str:
+    """The column a lineage leaf's rendered name, e.g. ``mails."contact"``, ends in, unquoted."""
+    return name.rsplit(".", 1)[-1].strip("\"`[]'").lower()
+
+
+def _source_leaf(samples: dict[str, dict[str, list]], unread: frozenset = frozenset()) -> t.Callable[[Node], bool]:
     """
     Whether a lineage leaf, a column of a table the query reads, holds
     personal data by its name or its sampled values. A table alias that
     renames its columns, e.g. ``contacts AS c(area, ident)``, is resolved
-    by position to the table's own columns; a leaf that cannot be resolved
-    counts as personal.
+    by position to the table's own columns; a leaf that cannot be resolved,
+    or of a table that was not sampled (``unread``), counts as personal.
     """
     personal = {
         table.lower(): {col.lower() for col, values in sample.items() if looks_like_pii(col, values)}
@@ -383,8 +447,10 @@ def _source_leaf(samples: dict[str, dict[str, list]]) -> t.Callable[[Node], bool
     order = {table.lower(): [col.lower() for col in sample] for table, sample in samples.items()}
 
     def leaf(node: Node) -> bool:
-        column = node.name.rsplit(".", 1)[-1].lower()
+        column = _identifier(node.name)
         table = node.source if isinstance(node.source, exp.Table) else None
+        if table is not None and table.name.lower() in unread:
+            return True
         alias = node.source.args.get("alias") if isinstance(node.source, exp.Expression) else None
         if alias is not None and alias.columns:
             names = [col.name.lower() for col in alias.columns]
@@ -408,8 +474,10 @@ def _personal_outputs(tree: exp.Expression, columns: list, source: t.Any, dialec
     ctes = {cte.alias_or_name for cte in tree.find_all(exp.CTE)}
     tables = {table.name for table in tree.find_all(exp.Table) if table.name not in ctes}
     samples = {table: sample for table in tables if (sample := _table_sample(source, table)) is not None}
-    leaf = _source_leaf(samples)
-    refs = any(looks_like_pii(col.name) for col in tree.find_all(exp.Column)) or any(
+    # Without a source there is nothing to sample; with one, a table not sampled is not known to be safe
+    unread = frozenset(table.lower() for table in tables if table not in samples) if source is not None else frozenset()
+    leaf = _source_leaf(samples, unread)
+    refs = bool(unread) or any(looks_like_pii(col.name) for col in tree.find_all(exp.Column)) or any(
         looks_like_pii(col, values) for sample in samples.values() for col, values in sample.items()
     )
     renamed = any(alias.columns for alias in tree.find_all(exp.TableAlias))

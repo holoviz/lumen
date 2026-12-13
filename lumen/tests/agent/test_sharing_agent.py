@@ -3,6 +3,10 @@ The agent's tools keep row values out of what the model reads when the
 sharing level or personal-data masking says so, and send queries the SQL
 review flags back once.
 """
+import asyncio
+import inspect
+import time
+
 from types import SimpleNamespace
 
 import pytest
@@ -743,3 +747,204 @@ async def test_a_follower_step_reports_its_rows_when_its_columns_are_withheld(ct
     await add_sql(ctx, "data", "everyone", "SELECT * FROM people")
     result = await add_sql(ctx, "everyone", "follower", "SELECT * FROM everyone")
     assert add_sql_step({"name": "follower"}, result).detail == "follower: 3 rows"
+
+
+BENIGN = {
+    "contacts": "SELECT * FROM (VALUES ('Ltd', 4, 'ops')) AS t(employer, rating, dept)",
+    "mails": "SELECT * FROM (VALUES ('office', 1)) AS t(contact, n)",
+}
+PROJECTIONS = [
+    ("SELECT * FROM contacts AS c(area, ident, company)", ["85371", "523456789", "-999"]),
+    ("SELECT contact || ' work' AS info FROM mails", PERSONAL),
+]
+
+
+async def test_masking_survives_a_refresh_of_the_tables(session, ctx, source, monkeypatch):
+    monkeypatch.setattr(sharing, "mask_pii", True)
+    for table, sql in BENIGN.items():
+        source._connection.execute(f"CREATE OR REPLACE VIEW {table} AS {sql}")
+    source.clear_cache()
+    await list_tables(ctx)
+    for sql, _ in PROJECTIONS:
+        await run_sql(ctx, sql)
+    for table in BENIGN:
+        source._connection.execute(f"CREATE OR REPLACE VIEW {table} AS {TABLES[table]}")
+    source.clear_cache()
+    await list_tables(ctx)
+    for sql, values in PROJECTIONS:
+        for text in (await run_sql(ctx, sql), await add_sql(ctx, "data", "refreshed", sql)):
+            assert leaked(text, values) == [], text
+
+
+async def test_a_failed_sample_masks_the_projection_and_is_retried(ctx, source, monkeypatch):
+    monkeypatch.setattr(sharing, "mask_pii", True)
+    await list_tables(ctx)
+    execute, failing = source.execute, [True]
+
+    def flaky(sql, *args, **kwargs):
+        if failing[0] and "mails" in sql and "LIMIT 50" in sql.upper():
+            raise TimeoutError("sample timed out")
+        return execute(sql, *args, **kwargs)
+
+    monkeypatch.setattr(source, "execute", flaky)
+    sql = "SELECT contact || ' work' AS info FROM mails"
+    assert leaked(await run_sql(ctx, sql), PERSONAL) == []
+    failing[0] = False
+    assert leaked(await run_sql(ctx, sql), PERSONAL) == []
+    assert "masked columns: info" in await run_sql(ctx, sql)
+
+
+@pytest.mark.parametrize("sql", [
+    'SELECT "contact" || \' work\' AS info FROM mails',
+    'SELECT "contact" AS info FROM mails UNION ALL SELECT employer FROM people',
+    'SELECT mails."contact" || \' work\' AS info FROM mails',
+])
+async def test_masking_follows_quoted_identifiers(ctx, monkeypatch, sql):
+    monkeypatch.setattr(sharing, "mask_pii", True)
+    await list_tables(ctx)
+    texts = [await run_sql(ctx, sql), await add_sql(ctx, "data", "quoted", sql),
+             await add_sql(ctx, "quoted", "follower", "SELECT * FROM quoted")]
+    for text in texts:
+        assert leaked(text, PERSONAL) == [], text
+
+
+async def test_a_sql_metric_masks_what_the_same_query_masks(monkeypatch):
+    monkeypatch.setattr(sharing, "mask_pii", True)
+    sql = "SELECT contact || ' work' AS info FROM mails"
+    project = PROJECT + f'  mailing:\n    source: data\n    sql: "{sql}"\n'
+    session = AgentSession(
+        GridSource(uri=":memory:", tables=TABLES), FunctionModel(lambda m, i: ModelResponse([TextPart("")])),
+        metrics=read_metrics(parse_project(project, "flowdash.yaml")),
+    )
+    try:
+        mctx = SimpleNamespace(deps=session.deps)
+        await list_tables(mctx)
+        assert leaked(await run_sql(mctx, sql), PERSONAL) == []
+        text = await add_metric(mctx, "mailing", "mailing_node")
+        assert leaked(text, PERSONAL) == [] and "masked columns: info" in text, text
+    finally:
+        session.close()
+
+
+async def test_none_leaves_out_the_new_name_of_a_metric_that_took_a_node_name(ctx, monkeypatch):
+    monkeypatch.setattr(sharing, "share", "none")
+    await list_tables(ctx)
+    await add_sql(ctx, "data", "everyone", "SELECT * FROM people")
+    text = await add_metric(ctx, "top_pay", "everyone", ["total_salary"], ["employer"])
+    assert text == f"Placed metric node 'everyone_2': at least 1 rows\n\n{withheld('none', labels=False)}"
+
+
+@pytest.mark.parametrize("setting", [("share", "schema"), ("share", "none"), ("mask_pii", True)])
+async def test_refusals_beyond_a_pivot_list_no_headings(ctx, monkeypatch, setting):
+    monkeypatch.setattr(sharing, *setting)
+    await list_tables(ctx)
+    await add_sql(ctx, "data", "pivoted", "PIVOT people ON full_name USING sum(salary)")
+    await add_sql(ctx, "pivoted", "following", "SELECT * FROM pivoted")
+    from lumen.agent.controls import add_filter_control, add_kpi
+
+    text = await run_sql(ctx, 'SELECT "Zebulon" FROM following', source="following")
+    assert "no column 'Zebulon'" in text and "Quarry" not in text and leaked(text, PERSONAL[1:]) == [], text
+    for call in (lambda: add_kpi(ctx, "pivoted", "kpi", column="nobody", aggregate="sum"),
+                 lambda: add_filter_control(ctx, "pivoted", "nobody", "pick")):
+        with pytest.raises(ModelRetry) as retry:
+            result = call()
+            if inspect.isawaitable(result):
+                await result
+        assert "nobody" in str(retry.value) and leaked(str(retry.value), PERSONAL) == [], str(retry.value)
+    # A node with no rows of its own lists the columns of the node feeding it
+    ctx.deps.ops.add_node("Lumen/filter", {"field": "Zebulon Quarry"}, name="narrowed")
+    ctx.deps.ops.connect("pivoted.result", "narrowed.pipeline")
+    with pytest.raises(ModelRetry) as retry:
+        add_chart(ctx, "narrowed", "chart", {"mark": "bar", "encoding": {"x": {"field": "nobody", "type": "nominal"}}})
+    assert "nobody" in str(retry.value) and leaked(str(retry.value), PERSONAL) == [], str(retry.value)
+
+
+@pytest.mark.parametrize("setting", [("share", "schema"), ("mask_pii", True)])
+@pytest.mark.parametrize("transform", ["prefixed", "dummies"])
+async def test_an_analysis_that_builds_headings_from_withheld_values_withholds_them(
+    monkeypatch, setting, transform,
+):
+    pytest.importorskip("instructor")
+    from lumen.agent.authoring import add_analysis
+    from lumen.ai.analysis import Analysis
+
+    class Prefixed(Analysis):
+        """Pivot the salaries and prefix the headings."""
+
+        def __call__(self, pipeline, context):
+            wide = pipeline.data.pivot_table(index="employer", columns="full_name", values="salary")
+            return wide.add_prefix("pay_").reset_index()
+
+    class Dummies(Analysis):
+        """One-hot encode the names."""
+
+        def __call__(self, pipeline, context):
+            import pandas as pd
+            return pd.get_dummies(pipeline.data, columns=["full_name"])
+
+    monkeypatch.setattr(sharing, *setting)
+    session = AgentSession(
+        DuckDBSource(uri=":memory:", tables=TABLES), FunctionModel(lambda m, i: ModelResponse([TextPart("")])),
+        analyses=[Prefixed, Dummies],
+    )
+    try:
+        session.add_sql("everyone", "SELECT full_name, employer, salary FROM people")
+        actx = SimpleNamespace(deps=session.deps)
+        name = "Prefixed" if transform == "prefixed" else "Dummies"
+        texts = [await add_analysis(actx, "everyone", name, "built"), check_data(actx, "built"),
+                 await list_tables(actx, node="built")]
+        for text in texts:
+            assert leaked(text, PERSONAL) == [], text
+    finally:
+        session.close()
+
+
+class SlowSample(GridSource):
+    """A source whose first look at a table, 50 rows of it, takes a while."""
+
+    def execute(self, sql, *args, **kwargs):
+        if "LIMIT 50" in sql.upper():
+            time.sleep(0.25)
+        return super().execute(sql, *args, **kwargs)
+
+
+async def test_sampling_a_table_for_masking_leaves_the_event_loop_free(monkeypatch):
+    monkeypatch.setattr(sharing, "mask_pii", True)
+    session = AgentSession(
+        SlowSample(uri=":memory:", tables=TABLES), FunctionModel(lambda m, i: ModelResponse([TextPart("")])),
+    )
+    ticks = 0
+
+    async def tick():
+        nonlocal ticks
+        while True:
+            await asyncio.sleep(0.01)
+            ticks += 1
+
+    try:
+        sctx = SimpleNamespace(deps=session.deps)
+        await list_tables(sctx)
+        ticker = asyncio.ensure_future(tick())
+        try:
+            text = await run_sql(sctx, "SELECT contact || ' work' AS info FROM mails")
+        finally:
+            ticker.cancel()
+        assert leaked(text, PERSONAL) == [] and ticks >= 10
+    finally:
+        session.close()
+
+
+def test_a_listing_runs_no_query_and_masks_what_was_not_sampled():
+    import pandas as pd
+
+    from lumen.agent.data import shown_of
+
+    sharing_before = sharing.mask_pii
+    sharing.mask_pii = True
+    try:
+        source = SlowSample(uri=":memory:", tables=TABLES)
+        start = time.perf_counter()
+        shown = shown_of(source, "SELECT contact || ' work' AS info FROM mails", pd.DataFrame({"info": ["office work"]}))
+        assert time.perf_counter() - start < 0.2 and "info" in shown.masked
+    finally:
+        sharing.mask_pii = sharing_before

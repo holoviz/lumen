@@ -28,6 +28,7 @@ from ..flowdash.transforms import AGGREGATE_ID, COUNT_COLUMN
 from ..pipeline import Pipeline
 from . import _graph
 from .authoring import _upstream_port
+from .data import columns_clause
 
 KPI_ID = "Widgets/KPI"
 DATA_ID = "Lumen/data"
@@ -207,7 +208,7 @@ def add_kpi(
     types = _column_types(pipeline, rows)
     columns = pipeline_columns(pipeline)
     if column is not None and column not in columns:
-        raise ModelRetry(f"{data!r} has no column {column!r}; its columns are {', '.join(columns)}.")
+        raise ModelRetry(f"{data!r} has no column {column!r}; {columns_clause(ops, data, columns)}")
     if aggregate is None:
         if len(rows) != 1:
             raise ModelRetry(
@@ -244,7 +245,7 @@ def add_kpi(
             raise ModelRetry("distinct_by goes with an aggregate of a column; pass both.")
         if missing := [k for k in keys if k not in columns or k == column]:
             raise ModelRetry(f"distinct_by names other columns of {data!r}, not {', '.join(map(repr, missing))}; "
-                             f"its columns are {', '.join(columns)}.")
+                             f"{columns_clause(ops, data, columns)}")
     if label and len(picked) > 1:
         raise ModelRetry("label names one KPI; leave it out for one KPI per column, or pass column.")
     names = [name] if len(picked) == 1 else [f"{name}_{col}" for col in picked]
@@ -504,7 +505,7 @@ def add_filter_control(
     port = _upstream_port(ctx.deps, data)
     pipeline = _pipeline(ops, data, port)
     if column not in filterable_columns(pipeline):
-        raise ModelRetry(f"{data!r} has no column {column!r}; its columns are {', '.join(filterable_columns(pipeline))}.")
+        raise ModelRetry(f"{data!r} has no column {column!r}; {columns_clause(ops, data, filterable_columns(pipeline))}")
     source = f"{data}.{port}"
     if chart is not None and value is not None:
         raise ModelRetry("value sets where a control starts; a chart's selection starts with nothing selected.")

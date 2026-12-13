@@ -47,8 +47,9 @@ from ._graph import (
 )
 from .data import (
     _labels_shown, _sources_by_name, looked_at, metric_shown, name_problems,
-    node_shown, preview, refuse_reads, resolve_source, result_notes,
-    review_once, shown_of, source_output,
+    node_shown, prepare_metric, prepare_node, prepare_shown, preview,
+    refuse_reads, resolve_source, result_notes, review_once, shown_of,
+    source_output,
 )
 from .edits import (
     PATCH_DEPTH, changed_layers, depth, kind, merge_chart_layers, merge_patch,
@@ -236,20 +237,12 @@ async def _add_follower(ops, upstreams: list[str], src: Any, name: str, sql: str
         raise ModelRetry(str(exc)) from exc
     capped = f" (capped at {limit} rows)" if len(frame) >= limit else ""
     read = " and ".join(repr(upstream) for upstream in upstreams)
+    await prepare_shown(src, sql)
     shown = shown_of(src, sql, frame)
     return (
         f"Placed SQL node {name!r} on the result{'s' * (len(upstreams) > 1)} of {read}{capped}.{notes} "
         f"{preview(frame, shown)}"
     ) + _notes(await result_notes(src, sql, frame, shown)) + _sql_notes(ops, name, shown)
-
-
-def _lists_columns(ops, data: str) -> bool:
-    """Whether a refusal may list node ``data``'s columns: unless data sharing withholds them from its result."""
-    try:
-        return _labels_shown(ops, data)
-    except OperationError:
-        # A node without a result of its own, e.g. a filter, lists the columns of its pipeline as before
-        return True
 
 
 def _checked_spec(ops, data: str | None, view, spec: dict[str, Any], columns: list[str]) -> dict[str, Any]:
@@ -261,7 +254,7 @@ def _checked_spec(ops, data: str | None, view, spec: dict[str, Any], columns: li
     try:
         return view.check_spec(spec, columns)
     except ValueError:
-        if data is None or _lists_columns(ops, data):
+        if data is None or _labels_shown(ops, data):
             raise
         unknown = sorted(field for field in view.spec_fields(spec) if field not in columns)
         lacks = f" It has no field {', '.join(map(repr, unknown))}." if unknown else ""
@@ -351,6 +344,7 @@ async def add_sql(ctx: RunContext[FlowDashDeps], source: str | list[str], name: 
             ops.remove_node(placed)
         raise
     capped = f" (capped at {limit} rows)" if len(frame) >= limit else ""
+    await prepare_shown(src, sql)
     shown = shown_of(src, sql, frame)
     return (f"Placed SQL node {name!r}{capped}: {preview(frame, shown)}"
             + _notes(await result_notes(src, sql, frame, shown)) + _sql_notes(ops, name, shown))
@@ -410,6 +404,7 @@ async def _change_sql(ctx: RunContext[FlowDashDeps], source: str | list[str], na
             ops.remove_node(placed_source)
         raise ModelRetry(str(exc)) from exc
     capped = f" (capped at {limit} rows)" if len(frame) >= limit else ""
+    await prepare_shown(src, sql)
     shown = shown_of(src, sql, frame)
     problems = "".join(f"\n\n{problem}" for problem in await _follower_problems(ops, target, shown))
     return (f"Changed SQL node {target!r}{capped}: {preview(frame, shown)}"
@@ -548,10 +543,12 @@ async def add_metric(
     own = default_limit(metrics[metric], query)
     cut = own is not None and own[0] < ceiling and len(frame) >= own[0]
     verb = "Changed" if existing else "Placed"
-    shown = metric_shown(metrics[metric], frame)
+    pipeline = _graph.output(ops, target, "pipeline")
+    await prepare_metric(pipeline, metrics[metric])
+    shown = metric_shown(metrics[metric], frame, pipeline)
     if not shown.labels:
-        # Only the row count, a lower bound when the rows were cut, and why the rest is withheld
-        return f"{verb} metric node {target!r}: {preview(frame, shown, capped=cut or len(frame) >= ceiling)}{renamed}"
+        # Only the row count, a lower bound when the rows were cut, and why the rest is withheld; no advice, not even the new name
+        return f"{verb} metric node {target!r}: {preview(frame, shown, capped=cut or len(frame) >= ceiling)}"
     if cut:
         more = ("; pass limit for more" if metrics[metric].form == "structured"
                 else f"; set its parameter {own[1]} for more" if own[1] else "")
@@ -600,7 +597,7 @@ async def add_analysis(
             "filter or analysis node that outputs a pipeline."
         )
     columns = pipeline_columns(pipeline)
-    listed = _lists_columns(ops, data)
+    listed = _labels_shown(ops, data)
     if missing := missing_columns(entry, columns):
         have = f"'s columns ({', '.join(columns) or 'none'})" if listed else ", whose columns data sharing withholds"
         raise ModelRetry(f"Analysis {analysis!r} requires column(s) {', '.join(missing)}, not in {data!r}{have}.")
@@ -659,6 +656,7 @@ async def add_analysis(
     if frame is not None:
         ceiling = effective_limit(ops.editor, None)
         capped = f" (capped at {ceiling} rows)" if len(frame) >= ceiling else ""
+        await prepare_node(ops, target)
         return (
             f"{verb} analysis node {target!r} ({analysis}) on {on}{capped}: "
             f"{preview(frame, node_shown(ops, target, frame))}"
@@ -1158,6 +1156,7 @@ class CheckedConfig(AbstractCapability[FlowDashDeps]):
             copied = f" The change went to {target!r}, a copy of {name!r}, which is back as it was." if target != name else ""
             raise ModelRetry(f"{exc}{copied}") from exc
         capped = f" (capped at {limit} rows)" if len(frame) >= limit else ""
+        await prepare_shown(src, sql)
         shown = shown_of(src, sql, frame)
         text = f"\n\nResult{capped}: {preview(frame, shown)}"
         text += _notes(await result_notes(src, sql, frame, shown))
