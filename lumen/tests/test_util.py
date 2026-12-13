@@ -32,3 +32,16 @@ def test_geometry_columns_with_repeated_column_names():
                     geometry.rename("g"), geometry.rename("g")], axis=1)
     assert geometry_columns(df) == ["g"]
     assert geometry_columns(pd.DataFrame([[10, 50]], columns=["a", "a"])) == []
+
+
+def test_geometry_helpers_accept_native_polars_results():
+    import pytest
+
+    pytest.importorskip("geopandas")
+    pl = pytest.importorskip("polars")
+
+    from lumen.util import geometry_columns, geometry_to_wkt
+
+    df = pl.DataFrame({"amount": [10]})
+    assert geometry_columns(df) == []
+    assert geometry_to_wkt(df) is df

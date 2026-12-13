@@ -23,6 +23,7 @@ from lumen.flowdash import (
 )
 from lumen.sources.duckdb import DuckDBSource
 from lumen.transforms.sql import SQLFilter
+from lumen.util import geometry_columns
 
 GLOBAL_FILTERS = find_spec("panel_flowdash.global_filters") is not None
 needs_global_filters = pytest.mark.skipif(
@@ -467,7 +468,7 @@ class TestSharedRows:
         except Exception as e:
             pytest.skip(f"duckdb spatial extension unavailable: {e}")
         first = fetch(table_pipeline(source, "line"))
-        assert nodes.geometry_columns(first) == ["geom"]
+        assert geometry_columns(first) == ["geom"]
         assert first.memory_usage(deep=True).sum() < 2**20 < len(first["geom"].iloc[0].wkb)
         assert nodes._frame_bytes(first) is None
         executed.clear()

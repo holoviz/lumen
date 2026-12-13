@@ -1035,7 +1035,7 @@ def geometry_columns(df):
     gpd = try_import("geopandas", load=False)
     if gpd is None:
         return []
-    names = [c for c, dtype in df.dtypes.items() if isinstance(dtype, gpd.array.GeometryDtype)]
+    names = [c for c, dtype in zip(df.columns, df.dtypes, strict=True) if isinstance(dtype, gpd.array.GeometryDtype)]
     return list(dict.fromkeys(names))
 
 
