@@ -13,6 +13,7 @@ import yaml
 from panel_flowdash.agent import (
     DashboardOps, OperationError, OutputUnavailable,
 )
+from panel_flowdash.editor import MAX_NAME_LENGTH
 
 from ..flowdash import (
     ANALYSIS_ID, COMPONENTS, METRIC_ID, LumenViewNode, bound_sources,
@@ -123,12 +124,21 @@ def component_label(ops: DashboardOps, name: str) -> str:
 
 
 def free_name(ops: DashboardOps, stem: str) -> str:
-    """``stem``, or ``stem_2``, ``stem_3`` and so on, whichever no node has."""
+    """
+    ``stem``, or ``stem_2``, ``stem_3`` and so on, whichever no node has,
+    cut so it stays a valid node name: at most ``MAX_NAME_LENGTH``
+    characters and no ``__``.
+    """
     taken = set(nodes(ops))
-    name, n = stem, 2
-    while name in taken:
-        name, n = f"{stem}_{n}", n + 1
-    return name
+    if stem not in taken:
+        return stem
+    n = 2
+    while True:
+        suffix = f"_{n}"
+        name = f"{stem[:MAX_NAME_LENGTH - len(suffix)].rstrip('_') or 'node'}{suffix}"
+        if name not in taken:
+            return name
+        n += 1
 
 
 def config_of(ops: DashboardOps, name: str) -> dict[str, Any]:
@@ -194,10 +204,15 @@ def input_status(ops: DashboardOps, name: str) -> str | None:
     state = ops.editor.graph.get_state(ops.instance_id(name))
     if spec is None or state is None:
         return None
-    literals = {spec.resolve_name(key) for key in inputs_of(ops, name)}
-    edges = _edges(ops)
+    dashboard = yaml.safe_load(ops.get_dashboard())
+    node = (dashboard.get("nodes") or {}).get(name) or {}
+    literals = {spec.resolve_name(key) for key in node.get("inputs") or {}}
+    edges = dashboard.get("edges") or []
     for port in spec.inputs:
-        if not port.required or port.name in literals or getattr(state, port.name, None) is not None:
+        value = getattr(state, port.name, None)
+        # A port taking several connections holds an empty list when none has a value.
+        empty = value is None or (isinstance(value, list) and not value)
+        if not port.required or port.name in literals or not empty:
             continue
         sources = [edge["from"] for edge in edges if edge["to"] in (f"{name}.{port.name}", name)]
         if not sources:

@@ -3,6 +3,7 @@ A chat whose answer is a chart on a SQL node opens again with the chart on
 its query's result, whether the chat was saved by this build or, as in the
 fixture below, by an earlier one.
 """
+import panel as pn
 import pytest
 
 pytest.importorskip("duckdb")
@@ -96,7 +97,7 @@ def _shows_chart(feed, run, node):
 
     card = feed._render_answer(run, node)
     waiting = [p for p in card.select(WaitingPlaceholder) if p.visible]
-    return not waiting and "no longer live" not in str(card)
+    return not waiting and "no longer live" not in str(card) and bool(card.select(pn.pane.Vega))
 
 
 @pytest.fixture

@@ -20,12 +20,6 @@ TIMES = "\u00d7"
 _WORDS_FAILURES = "failed" in {f.name for f in fields(StepText)}
 
 
-def _step(*args: Any, failed: str = "", **kwargs: Any) -> StepText:
-    """A ``StepText``, saying what the step could not do as ``failed`` where panel-flowdash takes it."""
-    if failed and _WORDS_FAILURES:
-        kwargs["failed"] = failed
-    return StepText(*args, **kwargs)
-
 # Vega-Lite marks in words, for "Drew a line chart".
 _MARKS = {
     "line": "a line chart",
@@ -44,6 +38,13 @@ _MARKS = {
     "text": "a chart",
     "geoshape": "a map",
 }
+
+
+def _step(*args: Any, failed: str = "", **kwargs: Any) -> StepText:
+    """A ``StepText``, saying what the step could not do as ``failed`` where panel-flowdash takes it."""
+    if failed and _WORDS_FAILURES:
+        kwargs["failed"] = failed
+    return StepText(*args, **kwargs)
 
 
 def _name(value: Any, default: str) -> str:
@@ -179,7 +180,7 @@ def add_map(args: Mapping[str, Any], _result: Any) -> StepText:
 def add_text(args: Mapping[str, Any], _result: Any) -> StepText:
     kind = args.get("kind")
     if kind == "divider":
-        return StepText("Added a divider")
+        return _step("Added a divider", running="Adding a divider", failed="Couldn't add a divider")
     what = "a heading" if kind == "heading" else "a note"
     return _step(
         f"Wrote {what}", _name(args.get("text"), "")[:60], f"wrote {what}", running=f"Writing {what}",

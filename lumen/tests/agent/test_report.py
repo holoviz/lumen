@@ -10,7 +10,7 @@ from pydantic_ai.models.function import FunctionModel
 
 from lumen.agent import AgentSession, _graph, assistant
 from lumen.agent.authoring import (
-    add_chart, add_metric, add_sql, add_table,
+    add_chart, add_metric, add_sql, add_table, add_text,
 )
 from lumen.agent.data import list_tables
 from lumen.agent.report import (
@@ -83,6 +83,22 @@ async def test_add_metric_under_a_query_nodes_name_places_it_under_a_free_one(ct
     assert _graph.component_of(session.ops, "rev_by_status_2") == "Lumen/metric"
 
 
+async def test_add_metric_beside_a_query_with_the_longest_name_cuts_the_free_name(ctx, session):
+    taken = "r" * 64
+    await add_sql(ctx, "data", taken, "SELECT status, SUM(amount) AS total FROM orders GROUP BY status")
+    result = await add_metric(ctx, "revenue", taken, measures=["total_amount"], dimensions=["status"])
+    assert result.startswith(f"Placed metric node '{'r' * 62}_2'")
+    assert _graph.component_of(session.ops, f"{'r' * 62}_2") == "Lumen/metric"
+
+
+async def test_add_metric_beside_a_name_ending_in_an_underscore_takes_no_double_underscore(ctx, session):
+    taken, free = "sales_", "sales_2"
+    add_text(ctx, "heading", taken, "Sales")
+    result = await add_metric(ctx, "revenue", taken, measures=["total_amount"], dimensions=["status"])
+    assert result.startswith(f"Placed metric node '{free}'")
+    assert _graph.component_of(session.ops, free) == "Lumen/metric"
+
+
 async def test_list_tables_says_when_a_charts_input_is_not_connected(ctx, session):
     await add_sql(ctx, "data", "paid_by_region", BY_REGION)
     add_chart(ctx, "paid_by_region", "paid_chart", BAR)
@@ -94,6 +110,29 @@ async def test_list_tables_says_when_a_charts_input_is_not_connected(ctx, sessio
     assert await list_tables(ctx, node="paid_chart") == (
         "- paid_chart (chart of nothing; bar; x=region, y=total) "
         "[input pipeline is not connected, so it shows nothing]"
+    )
+
+
+async def test_list_tables_says_when_an_input_waits_for_a_node_without_a_value(ctx, session):
+    await add_sql(ctx, "data", "paid_by_region", BY_REGION)
+    add_chart(ctx, "paid_by_region", "paid_chart", BAR)
+
+    session.ops.disconnect("data.source", "paid_by_region.source")
+
+    listed = await list_tables(ctx)
+    assert "- paid_chart (chart of paid_by_region; bar; x=region, y=total) " \
+        "[input pipeline waits for paid_by_region.result, which has no value yet]" in listed
+    assert "[input source is not connected, so it shows nothing]" in listed
+
+
+async def test_list_tables_says_a_disconnected_table_view_shows_nothing(ctx, session):
+    await add_sql(ctx, "data", "paid_by_region", BY_REGION)
+    add_table(ctx, "paid_by_region", "paid_table")
+
+    session.ops.disconnect("paid_by_region.result", "paid_table.pipeline")
+
+    assert await list_tables(ctx, node="paid_table") == (
+        "- paid_table (table view of nothing; spec {}) [input pipeline is not connected, so it shows nothing]"
     )
 
 
