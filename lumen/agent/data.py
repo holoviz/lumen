@@ -586,6 +586,23 @@ def earlier_results(ops) -> str | None:
 
 
 def _node_line(ops, name: str, sql_chars: int | None) -> str | None:
+    line = _describe_node(ops, name, sql_chars)
+    if line is None or _graph.component_of(ops, name) == METRIC_ID:
+        return line
+    try:
+        status = _graph.input_status(ops, name)
+    except (AttributeError, KeyError, OperationError) as exc:
+        log_debug(f"Could not tell whether {name!r} has its inputs: {exc!r}")
+        status = None
+    return f"{line} [{status}]" if status else line
+
+
+def _feeder(ops, name: str) -> str:
+    """The node feeding ``name``, or "nothing" when no node is connected to it."""
+    return _graph.upstream(ops, name) or "nothing"
+
+
+def _describe_node(ops, name: str, sql_chars: int | None) -> str | None:
     component = _graph.component_of(ops, name)
     config = _graph.config_of(ops, name)
     if component == SQL_ID:
@@ -615,19 +632,20 @@ def _node_line(ops, name: str, sql_chars: int | None) -> str | None:
             f"{channel}={definition['field']}" for channel, definition in (spec.get("encoding") or {}).items()
             if isinstance(definition, dict) and "field" in definition
         )
-        return f"- {name} (chart of {_graph.upstream(ops, name)}; {mark or 'composite'}; {fields})"
+        return f"- {name} (chart of {_feeder(ops, name)}; {mark or 'composite'}; {fields})"
     if (view := _graph.view_class(component)) is not None:
         spec = json.dumps(config.get("spec") or {}, separators=(",", ":"))
         if sql_chars is not None and len(spec) > sql_chars:
             spec = f"{spec[:sql_chars]} [... {len(spec) - sql_chars} more characters]"
-        return f"- {name} ({view.view_type} view of {_graph.upstream(ops, name)}; spec {spec})"
+        return f"- {name} ({view.view_type} view of {_feeder(ops, name)}; spec {spec})"
     if component == TABLE_ID:
         limit = f", limit {config['limit']}" if config.get("limit") else ""
-        return f"- {name} (table {config.get('table')!r} of {_graph.upstream(ops, name) or config.get('ref')}{limit})"
+        feeder = _graph.upstream(ops, name) or config.get("ref") or "nothing"
+        return f"- {name} (table {config.get('table')!r} of {feeder}{limit})"
     if component == FILTER_ID:
-        return f"- {name} (filter on {config.get('field')!r} of {_graph.upstream(ops, name)})"
+        return f"- {name} (filter on {config.get('field')!r} of {_feeder(ops, name)})"
     if component == DATA_ID:
-        return f"- {name} (rows of {_graph.upstream(ops, name)})"
+        return f"- {name} (rows of {_feeder(ops, name)})"
     if component in _graph.TEXT_FIELDS:
         field = _graph.TEXT_FIELDS[component]
         text = " ".join(str(config.get(field) or "").split())
@@ -650,9 +668,9 @@ def _node_line(ops, name: str, sql_chars: int | None) -> str | None:
             columns = str(exc)
         return f"- {name} (metric {config.get('metric')!r}; {'; '.join([*picked, columns])})"
     if component in TRANSFORM_COMPONENTS:
-        return f"- {name} ({_transform_text(component, config)} of {_graph.upstream(ops, name)})"
+        return f"- {name} ({_transform_text(component, config)} of {_feeder(ops, name)})"
     if component == ANALYSIS_ID:
-        parts = [f"analysis {config.get('analysis')!r} of {_graph.upstream(ops, name)}"]
+        parts = [f"analysis {config.get('analysis')!r} of {_feeder(ops, name)}"]
         if params := config.get("params"):
             parts.append(f"params {params}")
         try:

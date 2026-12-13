@@ -18,6 +18,8 @@ from typing import Any
 
 import pandas as pd
 
+from panel.io.model import JSCode
+
 from .nodes import (
     LumenViewNode, _preview_frame, register_view, spec_param,
 )
@@ -49,6 +51,19 @@ FORMATTER_PARAMS = {
     "star": ("stars",), "tickCross": ("allowEmpty", "allowTruthy"), "traffic": ("min", "max"), "color": (),
 }
 FORMATTERS = tuple(FORMATTER_PARAMS)
+
+# Tabulator's formatters of numbers draw a missing value, which reaches the browser as NaN, as
+# "NaN", an empty bar or no stars; each is wrapped to leave the cell empty instead.
+_EMPTY_WHEN_MISSING = {
+    name: JSCode(
+        "function(cell, params, onRendered) {"
+        " const value = cell.getValue();"
+        " if (value == null || (typeof value === 'number' && isNaN(value))) { return ''; }"
+        f" return this.lookupFormatter({name!r}).call(this, cell, params, onRendered);"
+        " }"
+    )
+    for name in ("money", "progress", "star", "traffic")
+}
 NUMBER_HINT = 'for thousands separators and decimals use {"type": "number", "decimals": 1}'
 
 DIRECTIONS = ("asc", "desc")
@@ -177,14 +192,16 @@ def _tabulator_formatter(formatter: Any, whole: bool) -> Any:
     A checked formatter as Tabulator takes it: "number" becomes the money
     formatter without a symbol, by default with no decimals on a column of
     whole numbers (``whole``) and two otherwise, and ``decimals`` becomes
-    money's ``precision``.
+    money's ``precision``. A formatter of numbers leaves a missing value's
+    cell empty.
     """
     params = dict(formatter) if isinstance(formatter, dict) else {"type": formatter}
     if params["type"] == "number":
-        decimals = params.pop("decimals", 0 if whole else 2)
-        return {"type": "money", "symbol": "", "precision": decimals}
-    if params["type"] == "money" and "decimals" in params:
+        params = {"type": "money", "symbol": "", "precision": params.pop("decimals", 0 if whole else 2)}
+    elif params["type"] == "money" and "decimals" in params:
         params["precision"] = params.pop("decimals")
+    if params["type"] in _EMPTY_WHEN_MISSING:
+        return {**params, "type": _EMPTY_WHEN_MISSING[params["type"]]}
     return params if isinstance(formatter, dict) else formatter
 
 

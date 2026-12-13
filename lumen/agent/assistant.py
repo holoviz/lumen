@@ -38,7 +38,8 @@ from .step_text import register as register_step_text
 from .tool_calls import FlowDashToolCalls
 
 # The instructions stay the same for a whole conversation and for every
-# source, so the provider's prompt cache keeps them; what changes reaches the
+# source, so a provider that caches prompts by itself keeps them (for
+# Anthropic models see OTHER_MODEL_SETTINGS); what changes reaches the
 # model through tool results. The SQL guidance and dialect notes follow the
 # reference text of SQLAgent's prompt (prompts/SQLAgent/main.jinja2), except
 # that a question about the single highest or lowest row gets a LIMIT.
@@ -155,12 +156,13 @@ MODEL_SETTINGS = {"openai_reasoning_effort": "none", "max_tokens": MAX_TOKENS}
 # ``thinking``, including OpenAI's models through OpenRouter, which get the
 # same request this way. A model that cannot stop reasoning (e.g. Gemini Pro
 # or DeepSeek's reasoner) reasons at its lowest effort instead, under
-# REASONING_MAX_TOKENS. Anthropic models, directly or
-# through OpenRouter, cache a prompt only below explicit breakpoints, which
-# ``cache`` places after the instructions, the tool definitions and the last
-# message; models that cache by themselves or not at all ignore it. On the
-# OpenAI and Azure providers ``cache`` would change the requests to a longer,
-# priced retention, so their models keep MODEL_SETTINGS.
+# REASONING_MAX_TOKENS. Anthropic models, directly or through OpenRouter, cache
+# a prompt only below explicit breakpoints, which ``cache`` places after the
+# instructions, the tool definitions and the last message; models that cache by
+# themselves or not at all ignore it. FlowDash writes its instructions at each
+# run, so pydantic-ai places no breakpoint after them and only the other two
+# apply. On the OpenAI and Azure providers ``cache`` would change the requests
+# to a longer, priced retention, so their models keep MODEL_SETTINGS.
 OTHER_MODEL_SETTINGS = {"thinking": False, "max_tokens": MAX_TOKENS, "cache": True}
 # pydantic-ai sends nothing for ``thinking=False`` to an Ollama model, whose profile does not
 # declare ``reasoning_effort='none'``, so a Qwen model would reason at its default effort and spend
@@ -464,6 +466,10 @@ EXPLORE_FOLLOW_UPS = """\
 - Build every follow-up on the answer it is about, including narrowing it, e.g. to show
   only one region: query that answer by its table name with add_sql(source=<its SQL node>),
   and order that query yourself.
+- When the user says an earlier answer is broken, e.g. "the chart isn't connected" or "it's
+  empty", look at its nodes with list_tables(node=...) before anything else. list_tables
+  says when a node's input is not connected or still waits for a value; if its nodes are
+  connected and have data, tell the user so instead of placing the same answer again.
 """
 
 EXPLORE_INSTRUCTIONS = INSTRUCTIONS.replace(BUILD_ON, EXPLORE_BUILD_ON).replace(FOLLOW_UPS, EXPLORE_FOLLOW_UPS)

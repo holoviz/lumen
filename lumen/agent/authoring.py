@@ -513,9 +513,14 @@ async def add_metric(
         prepare(metrics[metric], query)
     except MetricError as exc:
         raise ModelRetry(str(exc)) from exc
+    renamed = ""
+    if name in _graph.nodes(ops) and _graph.component_of(ops, name) != METRIC_ID:
+        # The name is another kind of node's, e.g. an earlier answer's query, which a metric can't replace.
+        free = _graph.free_name(ops, name)
+        renamed = (f"\n\n{name!r} is the {_graph.component_label(ops, name)} node of that name, so the metric "
+                   f"went in as {free!r}; pass name={free!r} to change it.")
+        name = free
     existing = name in _graph.nodes(ops)
-    if existing and _graph.component_of(ops, name) != METRIC_ID:
-        raise ModelRetry(f"{name!r} is taken by a node that is not a metric; pick another name.")
     before = (_graph.config_of(ops, name), _graph.inputs_of(ops, name).get("parameters")) if existing else None
     placed = set(_graph.nodes(ops))
     target = name
@@ -546,7 +551,7 @@ async def add_metric(
     shown = metric_shown(metrics[metric], frame)
     if not shown.labels:
         # Only the row count, a lower bound when the rows were cut, and why the rest is withheld
-        return f"{verb} metric node {target!r}: {preview(frame, shown, capped=cut or len(frame) >= ceiling)}"
+        return f"{verb} metric node {target!r}: {preview(frame, shown, capped=cut or len(frame) >= ceiling)}{renamed}"
     if cut:
         more = ("; pass limit for more" if metrics[metric].form == "structured"
                 else f"; set its parameter {own[1]} for more" if own[1] else "")
@@ -554,7 +559,7 @@ async def add_metric(
     else:
         capped = f" (capped at {ceiling} rows)" if len(frame) >= ceiling else ""
     return (f"{verb} metric node {target!r}{capped}: {preview(frame, shown)}"
-            + _notes(answer_notes(frame, shown)) + (ungrained if shown.labels else ""))
+            + _notes(answer_notes(frame, shown)) + ungrained + renamed)
 
 
 async def add_analysis(
