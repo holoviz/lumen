@@ -94,6 +94,19 @@ def sql_usage(node: str, sql: str, schema: Mapping[str, Mapping[str, Any]],
     return NodeUsage(node, SQL_ID, found.coverage, found.tables, found.reason, found.unresolved)
 
 
+def _selection_fields(selection: dict[str, Any]) -> set[str]:
+    """
+    The ``fields`` a selection projects: a parameter's ``select``, a
+    Vega-Lite 4 ``selection`` by name or the defaults ``config.selection``
+    gives each selection type.
+    """
+    fields: set[str] = set()
+    for item in (selection, *selection.values()):
+        if isinstance(item, dict) and isinstance(item.get("fields"), list):
+            fields |= {field_column(v) for v in item["fields"] if isinstance(v, str)}
+    return fields
+
+
 def _spec_fields(spec: Any) -> set[str]:
     fields: set[str] = set()
     if isinstance(spec, dict):
@@ -104,8 +117,8 @@ def _spec_fields(spec: Any) -> set[str]:
             if key == "aggregate" and isinstance(value, dict):
                 # {"argmax": "gross"} reads the gross column to pick the row.
                 fields |= {field_column(v) for k, v in value.items() if k in ("argmin", "argmax") and isinstance(v, str)}
-            elif key == "select" and isinstance(value, dict) and isinstance(value.get("fields"), list):
-                fields |= {field_column(v) for v in value["fields"] if isinstance(v, str)}
+            elif key in ("select", "selection") and isinstance(value, dict):
+                fields |= _selection_fields(value)
             fields |= _spec_fields(value)
     elif isinstance(spec, list):
         for item in spec:
@@ -117,7 +130,8 @@ def spec_fields(spec: Any) -> set[str]:
     """
     The columns a view spec reads: every string under a ``field`` key, at
     any depth, the column an ``argmin`` or ``argmax`` aggregate picks by and
-    the ``fields`` a selection projects.
+    the ``fields`` a selection projects, including the defaults
+    ``config.selection`` sets and Vega-Lite 4's named ``selection``.
     """
     return _spec_fields(spec)
 

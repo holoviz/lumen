@@ -14,7 +14,6 @@ from panel.layout import Column
 from panel.param import ParamFunction
 from pydantic import BaseModel, Field
 
-from ..._vegalite import extract_transform_as_keys
 from ...config import dump_yaml, load_yaml
 from ...pipeline import Pipeline
 from ...views import Panel, VegaLiteView
@@ -481,23 +480,6 @@ class VegaLiteAgent(BaseCodeAgent):
             step.stream(f"Update:\n```yaml\n{result.yaml_update}\n```", replace=False)
             update_dict = load_yaml(result.yaml_update)
         return step_name, update_dict
-
-    @classmethod
-    def _extract_as_keys(cls, transforms: list[dict]) -> list[str]:
-        """
-        Extracts all 'as' field names from a list of Vega-Lite transform definitions.
-
-        Parameters
-        ----------
-        transforms : list[dict]
-            A list of Vega-Lite transform objects.
-
-        Returns
-        -------
-        list[str]
-            A list of field names from 'as' keys (flattened, deduplicated).
-        """
-        return extract_transform_as_keys(transforms)
 
     @retry_llm_output()
     async def _generate_yaml_spec(

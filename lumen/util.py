@@ -1287,7 +1287,8 @@ def geometry_columns(df):
     gpd = try_import("geopandas", load=False)
     if gpd is None:
         return []
-    return [c for c in df.columns if isinstance(df[c].dtype, gpd.array.GeometryDtype)]
+    names = [c for c, dtype in zip(df.columns, df.dtypes, strict=True) if isinstance(dtype, gpd.array.GeometryDtype)]
+    return list(dict.fromkeys(names))
 
 
 def geometry_to_wkt(df):
