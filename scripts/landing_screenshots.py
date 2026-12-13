@@ -105,7 +105,7 @@ def ask(page: Page, question: str, placeholder: str, answers: int, timeout: int 
     try:
         page.get_by_text(re.compile(rf"^{answers} answers? ·")).first.wait_for(timeout=timeout)
     except PlaywrightTimeout:
-        print(f"No answer to {question!r} after {timeout // 1000} s, going on without it", file=sys.stderr)
+        sys.stderr.write(f"No answer to {question!r} after {timeout // 1000} s, going on without it\n")
     page.wait_for_timeout(3000)
 
 
@@ -221,7 +221,7 @@ def main() -> None:
         for png in sorted(shots.glob("*.png")):
             webp = args.out / f"{png.stem}.webp"
             subprocess.run(["cwebp", "-quiet", "-q", "88", str(png), "-o", str(webp)], check=True)
-            print(webp)
+            sys.stdout.write(f"{webp}\n")
 
 
 if __name__ == "__main__":
