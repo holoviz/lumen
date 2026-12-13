@@ -136,7 +136,7 @@ def test_add_kpi_reuses_the_value_of_a_one_cell_sql_node(ctx, session):
     assert top_bar(session) == ["capacity_kpi"]
     config = _graph.config_of(session.ops, "capacity_kpi")
     assert config == {"label": "Installed capacity", "format": ",.2f", "prefix": "", "suffix": " MW",
-                      "caption": ("Ad hoc: SUM(t_cap) / 1000.0 over all rows of turbines, computed by its own SQL "
+                      "caption": ("Custom query: SUM(t_cap) / 1000.0 over all rows of turbines, computed by its own SQL "
                                   "query; no metric was used.")}
     assert instance(session.ops, "capacity_kpi").value == 8.5
 
@@ -211,7 +211,7 @@ def test_add_kpi_aggregates_every_row_of_a_sql_node_with_a_limit_of_its_own(ctx,
     assert instance(session.ops, "capacity").value == 8500
     assert instance(session.ops, "turbines").value == 5
     assert _graph.config_of(session.ops, "capacity")["caption"] == (
-        "Ad hoc: Sum of t_cap over all rows of turbine_rows; no metric was used.")
+        "Custom query: Sum of t_cap over all rows of turbine_rows; no metric was used.")
 
 
 def test_add_kpi_on_table_and_metric_nodes():
@@ -267,7 +267,7 @@ def test_add_kpi_aggregates_the_rows_as_they_are_and_says_how(ctx, session):
     result = add_kpi(ctx, "project_rows", "capacity", column="p_cap", aggregate="sum")
     assert instance(session.ops, "capacity").value == pytest.approx(frame.p_cap.sum())
     assert _graph.config_of(session.ops, "capacity")["caption"] == (
-        "Ad hoc: Sum of p_cap over all rows of project_rows; no metric was used.")
+        "Custom query: Sum of p_cap over all rows of project_rows; no metric was used.")
     assert "The number is computed ad hoc, not an agreed metric; each card's caption says so." in result
     assert "asking an admin" not in result
 
@@ -281,7 +281,7 @@ def test_add_kpi_distinct_by_takes_the_largest_value_per_key(ctx, session):
     assert ("of 'project_rows', taking the largest 'p_cap' of each p_name once through 'capacity_per_key', "
             "'capacity_agg', 'capacity_value'") in result
     caption = _graph.config_of(session.ops, "capacity")["caption"]
-    assert caption == "Ad hoc: Sum of p_cap over project_rows, taking the largest per p_name; no metric was used."
+    assert caption == "Custom query: Sum of p_cap over project_rows, taking the largest per p_name; no metric was used."
 
 
 def test_a_count_with_distinct_by_counts_the_keys(ctx, session):
@@ -289,7 +289,7 @@ def test_a_count_with_distinct_by_counts_the_keys(ctx, session):
     add_kpi(ctx, "project_rows", "projects", column="p_cap", aggregate="count", distinct_by="p_name")
     assert instance(session.ops, "projects").value == frame.p_name.nunique()
     assert _graph.config_of(session.ops, "projects")["caption"] == (
-        "Ad hoc: Count of p_name values with a p_cap in project_rows; no metric was used.")
+        "Custom query: Count of p_name values with a p_cap in project_rows; no metric was used.")
 
 
 def test_an_ad_hoc_kpi_lists_at_most_ten_of_the_apps_metrics(monkeypatch):
@@ -334,7 +334,7 @@ def test_a_kpi_of_a_metric_says_which_metric_and_others_point_to_an_admin():
         captions = [_graph.config_of(session.ops, n)["caption"] for n in ("total_kpi", "rows_kpi")]
     finally:
         session.close()
-    assert captions == ["Metric capacity", "Ad hoc: Sum of t_cap over all rows of rows; no metric was used."]
+    assert captions == ["Metric capacity", "Custom query: Sum of t_cap over all rows of rows; no metric was used."]
     assert "ad hoc" not in from_metric
     assert ("This app defines metrics: capacity. None was used for this number; use add_metric if one fits, or ask "
             "an admin to define one.") in ad_hoc
@@ -455,7 +455,7 @@ def test_a_kpi_of_a_sql_node_follows_its_result_past_the_row_ceiling():
     finally:
         session.close()
     assert values == (pytest.approx(1_500_000), 1_000_000)
-    assert caption == "Ad hoc: Sum of fare over all rows of rows; no metric was used."
+    assert caption == "Custom query: Sum of fare over all rows of rows; no metric was used."
 
 
 @pytest.mark.parametrize("limit", [None, 70])
@@ -495,7 +495,7 @@ def test_a_kpi_caption_of_a_sql_value_says_how_its_query_computes_it(ctx, sessio
     session.add_sql("capacity_total", "SELECT SUM(t_cap) AS capacity_kw FROM turbines")
     add_kpi(ctx, "capacity_total", "kpi")
     caption = _graph.config_of(session.ops, "kpi")["caption"]
-    assert caption == "Ad hoc: Sum of t_cap over all rows of turbines, computed by its own SQL query; no metric was used."
+    assert caption == "Custom query: Sum of t_cap over all rows of turbines, computed by its own SQL query; no metric was used."
     provenance = session.ops.editor.node_provenance(session.ops.instance_id("kpi"))[0]
     assert caption == f"{provenance.label}: {provenance.detail}"
 
@@ -506,8 +506,8 @@ def test_each_kpi_of_a_sql_row_is_captioned_by_its_own_column(ctx, session):
     add_kpi(ctx, "totals", "kpi")
     captions = {name: _graph.config_of(session.ops, name)["caption"] for name in ("kpi_turbines", "kpi_capacity_kw")}
     assert captions == {
-        "kpi_turbines": "Ad hoc: Value of turbines from totals; no metric was used.",
-        "kpi_capacity_kw": "Ad hoc: Value of capacity_kw from totals; no metric was used.",
+        "kpi_turbines": "Custom query: Value of turbines from totals; no metric was used.",
+        "kpi_capacity_kw": "Custom query: Value of capacity_kw from totals; no metric was used.",
     }
 
 

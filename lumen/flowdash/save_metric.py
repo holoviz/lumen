@@ -16,8 +16,8 @@ replaces the node's query by a ``Lumen/metric`` node wired the same, keeping
 its tile, as one edit that undo reverts.
 
 The provenance labels follow from the nodes: a metric node reports
-"Metric: <name>" and a SQL or aggregate node "Ad hoc" with how its number
-is computed (``describe_query``), which FlowDash shows on the views that read
+"Metric: <name>" and a SQL or aggregate node "Custom query" (``ADHOC_LABEL``),
+with how its number is computed (``describe_query``), which FlowDash shows on the views that read
 them, see ``panel_flowdash.node_actions``. A number aggregated from a
 metric's rows on the dashboard, by an aggregate node or an edge's
 ``aggregate`` step, is "Derived: <how> of <name>" instead (``derived_label``),
@@ -77,7 +77,10 @@ _METHOD_WORDS = {"SUM": "Sum", "AVG": "Average", "MIN": "Lowest", "MAX": "Highes
 
 
 # ---------------------------------------------------------------------------
-# Describing a node's query, for the "Ad hoc" label
+# Describing a node's query, for the "Custom query" label
+
+# The label of a number a node's own query computes, rather than a metric of the project.
+ADHOC_LABEL = "Custom query"
 
 @functools.lru_cache(maxsize=256)
 def describe_query(sql: str, dialect: str | None = None) -> str:
@@ -125,8 +128,8 @@ def picks_rows(sql: str, dialect: str | None = None) -> bool:
 
 
 def adhoc_caption(detail: str) -> str:
-    """The caption of an ad hoc number, e.g. "Ad hoc: Sum of p_cap over all rows of turbines; no metric was used"."""
-    return f"Ad hoc: {detail}"
+    """The caption of an ad hoc number, e.g. "Custom query: Sum of p_cap over all rows of turbines; no metric was used"."""
+    return f"{ADHOC_LABEL}: {detail}"
 
 
 def _describe_aggregate(expression: exp.Expression) -> str:
