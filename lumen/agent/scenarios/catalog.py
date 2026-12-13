@@ -389,6 +389,8 @@ EXPECTED_FAILURES: dict[str, dict[str, str]] = {
     # placed as a node holding 20 rather than 242, a top-quakes table filtered to 'Northern
     # California' that misses the strongest one, a layered chart without a colour legend, and
     # capacities left in MW when asked for GW.
+    # mean_across_airports (the mean of the airports' means) and email_schedule pass in this
+    # recording but still fail in other live runs, so the pass is not a fix.
     "california_quakes": {"1/value": "W4", "1/strongest": "W4"},
     "rolling_average": {"1/legend": "W5"},
     "units_gw": {"1/numbers": "W2"},
