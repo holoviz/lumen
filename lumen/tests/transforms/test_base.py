@@ -288,6 +288,7 @@ def test_filter_list_mixing_ranges_with_values_is_not_applied():
     df = pd.DataFrame({'A': [0, 1, 2, 3]})
     assert Filter.apply_to(df, conditions=[('A', [Range(0, 1), 3])])['A'].tolist() == [0, 1, 2, 3]
 
+
 def test_expand_transform_dicts():
     df = pd.DataFrame({
         'KCMI': [

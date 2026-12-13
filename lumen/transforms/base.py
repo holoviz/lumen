@@ -1085,6 +1085,7 @@ class Unstack(Transform):
     def apply(self, table: DataFrame) -> DataFrame:
         return table.unstack(level=self.level, fill_value=self.fill_value)
 
+
 class Expand(Transform):
     """
     `Expand` explodes list values into rows and normalizes dictionary
@@ -1133,6 +1134,7 @@ class Expand(Transform):
             return pd.concat(parts, axis=1) if len(parts) > 1 else expanded
 
         return table
+
 
 class Iloc(Transform):
     """
