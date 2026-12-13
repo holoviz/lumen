@@ -1,46 +1,95 @@
-# Lumen <img src="https://raw.githubusercontent.com/holoviz/lumen/main/docs/assets/logo.png" width="48">
+# Lumen <img src="https://raw.githubusercontent.com/holoviz/lumen/main/docs/assets/logo.png" width="40" alt="">
 
-*Illuminate your data*
+[![CI](https://img.shields.io/github/actions/workflow/status/holoviz/lumen/test.yaml?style=flat-square&branch=main&label=tests)](https://github.com/holoviz/lumen/actions/workflows/test.yaml)
+[![pypi-version](https://img.shields.io/pypi/v/lumen.svg?logo=pypi&logoColor=white&style=flat-square)](https://pypi.org/project/lumen)
+[![conda-forge](https://img.shields.io/conda/vn/conda-forge/lumen?logo=conda-forge&logoColor=white&style=flat-square)](https://anaconda.org/conda-forge/lumen)
+[![docs](https://img.shields.io/badge/docs-lumen.holoviz.org-1976D2?style=flat-square)](https://lumen.holoviz.org)
+[![license](https://img.shields.io/badge/license-BSD--3-blue?style=flat-square)](LICENSE)
+[![discourse](https://img.shields.io/badge/discourse-lumen-orange?style=flat-square)](https://discourse.holoviz.org/c/lumen/)
 
-|    |    |
-| --- | --- |
-| Build Status | [![Linux/MacOS/Windows Build Status](https://github.com/holoviz/lumen/actions/workflows/test.yaml/badge.svg)](https://github.com/holoviz/lumen/actions/workflows/test.yaml)
-| Coverage | [![codecov](https://codecov.io/gh/holoviz/lumen/branch/main/graph/badge.svg)](https://codecov.io/gh/holoviz/lumen) |
-| Latest dev release | [![Github tag](https://img.shields.io/github/v/tag/holoviz/lumen.svg?label=tag&colorB=11ccbb)](https://github.com/holoviz/lumen/tags) [![dev-site](https://img.shields.io/website-up-down-green-red/https/holoviz-dev.github.io/lumen.svg?label=dev%20website)](https://holoviz-dev.github.io/lumen/) |
-| Latest release | [![Github release](https://img.shields.io/github/release/holoviz/lumen.svg?label=tag&colorB=11ccbb)](https://github.com/holoviz/lumen/releases) [![PyPI version](https://img.shields.io/pypi/v/lumen.svg?colorB=cc77dd)](https://pypi.python.org/pypi/lumen) [![lumen version](https://img.shields.io/conda/v/pyviz/lumen.svg?colorB=4488ff&style=flat)](https://anaconda.org/pyviz/lumen) [![conda-forge version](https://img.shields.io/conda/v/conda-forge/lumen.svg?label=conda%7Cconda-forge&colorB=4488ff)](https://anaconda.org/conda-forge/lumen) [![defaults version](https://img.shields.io/conda/v/anaconda/lumen.svg?label=conda%7Cdefaults&style=flat&colorB=4488ff)](https://anaconda.org/anaconda/lumen) |
-| Docs | [![gh-pages](https://img.shields.io/github/last-commit/holoviz/lumen/gh-pages.svg)](https://github.com/holoviz/lumen/tree/gh-pages) [![site](https://img.shields.io/website-up-down-green-red/https/lumen.holoviz.org.svg)](https://lumen.holoviz.org) |
-| Support | [![Discourse](https://img.shields.io/discourse/status?server=https%3A%2F%2Fdiscourse.holoviz.org)](https://discourse.holoviz.org/) |
+**Ask questions about your data in plain words, check the SQL behind each answer, and turn the answers into dashboards and reports.**
+
+Lumen is the data and AI layer for [FlowDash](https://github.com/panel-extensions/panel-flowdash). It connects to your sources, runs SQL where the data lives and works with the LLM you choose. `lumen serve --flowdash` opens Explore over your data: answers come back as charts and tables, and you can add them to a dashboard or a report.
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/holoviz/lumen/main/docs/assets/ai-diagram-dark.png">
-  <img src="https://raw.githubusercontent.com/holoviz/lumen/main/docs/assets/ai-diagram.png" alt="Lumen AI Diagram" width="100%"/>
+  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/holoviz/lumen/90b39d346d53c711657621b66d1cc0f883f16b26/docs/assets/images/lumen-explore-dark.webp">
+  <img alt="Explore answering 'Which states added the most wind capacity since 2010?' with a bar chart of the top 10 states, with Chart, Data and SQL tabs and an Add to button" src="https://raw.githubusercontent.com/holoviz/lumen/90b39d346d53c711657621b66d1cc0f883f16b26/docs/assets/images/lumen-explore-light.webp">
 </picture>
 
-Lumen is a fully open-source and extensible agent based framework for chatting with data and for retrieval augmented generation (RAG). The declarative nature of Lumen's data model make it possible for LLMs to easily generate entire data transformation pipelines, visualizations and other many other types of output. Once generated the data pipelines and visual output can be easily serialized, making it possible to share them, to continue the analysis in a notebook and/or build entire dashboards.
+## Why Lumen
 
-- **Generate SQL**: Generate data pipelines on top of local or remote files, SQL databases or your data lake.
-- **Provide context and embeddings**: Give Lumen access to your documents to give the LLM the context it needs.
-- **Visualize your data**: Generate everything from charts to powerful data tables or entire **dashboards** using natural language.
-- **Inspect, validate and edit results**: All LLM outputs can easily be inspected for mistakes, refined, and manually edited if needed.
-- **Summarize results and key insights**: Have the LLM summarize key results and extract important insights.
-- **Custom analyses, agents and tools**: Extend Lumen custom agents, tools, and analyses to generate deep insights tailored to your domain.
+- **Answers you can check.** Each answer shows its chart or table, the rows behind it, the SQL it ran and the steps the agent took.
+- **From answers to dashboards.** Add an answer to a dashboard or a report, or make one from a whole chat. A dashboard is a graph of Lumen nodes you can open and edit on the canvas.
+- **Your data stays where it is.** DuckDB, Snowflake, BigQuery, PostgreSQL and other SQLAlchemy databases, or plain CSV and Parquet files. Filters and aggregations run in the source's own engine.
+- **Your model.** Any model pydantic-ai supports: OpenAI, Anthropic, OpenRouter, or a local model through Ollama. Without a model you still get dashboards and the data views.
+- **Open and inspectable.** Metrics are named queries in a YAML file, checked when the app starts. Analyses are plain Python, and the agent's evaluation suites replay recorded sessions.
 
-Lumen sets itself apart from other agent based frameworks in that it focuses on being fully open and extensible. With powerful internal primitives for expressing complex data transformations the LLM can gain insights into your datasets out-of-the box and can be further tailored with custom agents, analyses and tools to empower even non-programmers to perform complex analyses without having to code. The customization makes it possible to generate any type of output, allow the user and the LLM to perform analyses tailored to your domain and look up additional information and context easily. Since Lumen is built on [Panel](https://panel.holoviz.org) it can render almost any type of output with little to no effort, ensuring that even the most esoteric usecase is easily possible.
+## Install
 
-The declarative Lumen data model further sets it apart from other tools, making it easy for LLMs to populate custom components and making it easy for the user to share the results. Entire multi-step data transformation pipelines be they in SQL or Python can easily be captured and used to drive custom visualizations, interactive tables and more. Once generated the declarative nature of the Lumen specification allows them to be shared, reproducing them in a notebook or composing them through a drag-and-drop interface into a dashboard.
+```bash
+pip install lumen
+```
 
-## Getting started
+Lumen needs Python 3.12 or newer. Lumen 2.0, which this README describes, is not released yet and needs an unreleased FlowDash. Until both are out, run it from a clone of the `branch_2.0` branch with [pixi](https://pixi.sh), which installs FlowDash from its main branch:
 
-Lumen works with Python 3.12 and above on Linux, Windows, or Mac. The recommended way to install Lumen is using the [`conda`](https://conda.pydata.org/docs/) command provided by [Anaconda](https://docs.continuum.io/anaconda/install) or [`Miniconda`](https://conda.pydata.org/miniconda.html):
+```bash
+git clone -b branch_2.0 https://github.com/holoviz/lumen
+cd lumen
+pixi run -e test-314 install
+pixi run -e test-314 lumen serve ...  # the quickstart command below
+```
 
-    conda install -c conda-forge lumen
+## Quickstart
 
-or using PyPI:
+Serve a CSV file with an OpenAI model and open the browser:
 
-    pip install lumen
+```bash
+export OPENAI_API_KEY=sk-...
+lumen serve https://datasets.holoviz.org/penguins/v1/penguins.csv \
+  --flowdash --agent-model openai:gpt-6-luna --show
+```
 
-Once installed you will be able to start a Lumen Explorer server by running (replace `data.csv` with your data):
+Pass files, folders, URLs or connection strings such as `postgresql://user:pass@host/db`. Repeat `--agent-model` to offer several models, e.g. `anthropic:claude-sonnet-5-5` (with the `anthropic` package installed) or `ollama:gpt-oss:20b` for a model on your own machine.
 
-    lumen-ai serve data.csv
+From Python, `build_routes` gives the same app for `panel.serve`:
 
-Check out the [docs](https://lumen.holoviz.org/getting_started/using_lumen_ai/) for more details!
+```python
+import panel as pn
+from lumen.flowdash.app import build_routes
+
+pn.serve(build_routes(["penguins.csv"], agent_model="openai:gpt-6-luna"))
+```
+
+## A closer look
+
+<table>
+  <tr>
+    <td width="50%"><img alt="A dashboard made from four answers: turbine count and capacity KPIs, two bar charts and a table of the largest projects" src="https://raw.githubusercontent.com/holoviz/lumen/90b39d346d53c711657621b66d1cc0f883f16b26/docs/assets/images/lumen-dashboard-light.webp"><br><b>Dashboards</b> made from answers in a chat.</td>
+    <td width="50%"><img alt="The same dashboard in edit mode: a graph of Lumen Source, SQL, Vega-Lite, Aggregate and KPI nodes" src="https://raw.githubusercontent.com/holoviz/lumen/90b39d346d53c711657621b66d1cc0f883f16b26/docs/assets/images/lumen-editor-light.webp"><br><b>Edit</b> the graph of Lumen nodes behind each dashboard.</td>
+  </tr>
+  <tr>
+    <td width="50%"><img alt="The Data section listing two metrics from flowdash.yaml with their measures, dimensions, parameters and a Valid check" src="https://raw.githubusercontent.com/holoviz/lumen/90b39d346d53c711657621b66d1cc0f883f16b26/docs/assets/images/lumen-data-light.webp"><br><b>Data</b>: sources, tables and the metrics everyone shares.</td>
+    <td width="50%"><img alt="The Ask home page with a question box, a wind_turbines data chip, suggested questions and a Your data card" src="https://raw.githubusercontent.com/holoviz/lumen/90b39d346d53c711657621b66d1cc0f883f16b26/docs/assets/images/lumen-home-light.webp"><br><b>Ask</b> from the home page, with questions suggested from your tables.</td>
+  </tr>
+</table>
+
+## Learn more
+
+- [Documentation](https://lumen.holoviz.org) and the [examples gallery](https://lumen.holoviz.org/en/docs/latest/examples/gallery/)
+- [The FlowDash app](https://github.com/holoviz/lumen/blob/branch_2.0/docs/configuration/flowdash.md): options, sources, metrics and nodes
+- [Running with local models](https://github.com/holoviz/lumen/blob/branch_2.0/docs/configuration/local_models.md) through Ollama
+- Questions and ideas on [Discourse](https://discourse.holoviz.org/c/lumen/) and [Discord](https://discord.com/invite/rb6gPXbdAr)
+
+[FlowDash](https://github.com/panel-extensions/panel-flowdash) is the UI underneath: a [Panel](https://panel.holoviz.org) framework and app for dashboards, reports and Explore, whose components are plain Python with typed ports.
+
+## Contributing
+
+Contributions are welcome. Clone the repository and run the tests with [pixi](https://pixi.sh):
+
+```bash
+git clone https://github.com/holoviz/lumen
+cd lumen
+pixi run test-unit
+```
+
+The [contributing guide](https://lumen.holoviz.org/en/docs/latest/contributing/) covers the development setup. Lumen is BSD-3 licensed and part of the [HoloViz](https://holoviz.org) ecosystem.
