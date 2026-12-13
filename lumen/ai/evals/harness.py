@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import re
 import subprocess
 import warnings
 
@@ -10,6 +11,7 @@ from dataclasses import (
     asdict, dataclass, field, fields, replace,
 )
 from datetime import UTC, datetime
+from decimal import Decimal
 from importlib import import_module
 from pathlib import Path
 from typing import (
@@ -222,7 +224,7 @@ class Expected:
     rows: list[list[Any]] | None = field(default=None, metadata=_outcome("rows"))
     view_type: str | None = field(default=None, metadata=_architecture("view_type"))
     columns: list[str] | None = field(default=None, metadata=_outcome("columns"))
-    answer_contains: str | None = field(default=None, metadata=_outcome("answer"))
+    answer_contains: str | int | float | None = field(default=None, metadata=_outcome("answer"))
     listing_contains: str | None = field(default=None, metadata=_outcome("listing"))
     chart_mark: str | None = field(default=None, metadata=_outcome("chart_mark"))
     chart_fields: dict[str, str] | None = field(default=None, metadata=_outcome("chart_fields"))
@@ -267,6 +269,25 @@ def _rows_match(rows: list[list[Any]] | None, expected: list[list[Any]]) -> bool
 
 def _reads(value: int | list[int] | None) -> list[int]:
     return [] if value is None else [value] if isinstance(value, int) else sorted(value)
+
+
+_NUMBER_RE = re.compile(
+    r"(?<![\w.-])(?<!-\$)"
+    r"([+-]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?|[+-]?\.\d+)"
+    r"(?![\w]|,\d|\.\d)"
+)
+
+
+def _answer_contains(answer: str | None, expected: str | int | float) -> bool:
+    if isinstance(expected, bool) or not isinstance(expected, (str, int, float)):
+        raise TypeError(f"answer_contains expected str, int, or float, got {type(expected).__name__}")
+    text = answer or ""
+    if isinstance(expected, str):
+        return expected in text
+    target = Decimal(str(expected))
+    if not target.is_finite():
+        return False
+    return any(Decimal(match.replace(",", "")) == target for match in _NUMBER_RE.findall(text))
 
 
 ARCHITECTURE_CHECKS = frozenset(
@@ -640,7 +661,7 @@ class CheckResult(Evaluator[Inputs, Output, Expected]):
         if expected.view_type is not None:
             checks["view_type"] = expected.view_type in last.view_types
         if expected.answer_contains is not None:
-            checks["answer"] = expected.answer_contains in (last.answer or "")
+            checks["answer"] = _answer_contains(last.answer, expected.answer_contains)
         if expected.listing_contains is not None:
             checks["listing"] = expected.listing_contains in (last.listing or "")
         if expected.chart_mark is not None:

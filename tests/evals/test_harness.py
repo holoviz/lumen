@@ -772,7 +772,7 @@ class HangingSubject(FakeSubject):
 
 FAKE_DATASET = Dataset[Inputs, Output, Expected](name="fake_subject", cases=[
     Case(name="outcome", inputs=Inputs(["What is the total amount overall?"]),
-         metadata=Expected(rows=[[35]], sql_contains=["sum"], answer_contains="35")),
+         metadata=Expected(rows=[[35]], sql_contains=["sum"], answer_contains=35)),
     Case(name="mixed", inputs=Inputs(["What is the total amount overall?"]),
          metadata=Expected(actors=["SQLAgent"], tool_calls=["run_exploration_sql"], rows=[[35]])),
     Case(name="architecture_only", inputs=Inputs(["What is the total amount overall?"]),
@@ -1192,3 +1192,76 @@ def test_evals_without_extra_names_it(monkeypatch):
     monkeypatch.delitem(sys.modules, "lumen.ai.evals")
     with pytest.raises(ImportError, match=r"pip install \"lumen\[evals\]\""):
         importlib.import_module("lumen.ai.evals")
+
+
+@pytest.mark.parametrize(("answer", "passed"), [
+    ("The total is 35.", True),
+    ("The total is $35.00.", True),
+    ("The total is **35**.", True),
+    ("- 35", True),
+    ("The total is 135.", False),
+    ("The total is 350.", False),
+    ("The total is 35.75.", False),
+    ("The total is -35.", False),
+    ("The total is 35,000.", False),
+    ("The total is 1,035.", False),
+    ("The total is -$35.", False),
+    ("v35", False),
+    ("35a", False),
+    ("1.2.35", False),
+    ("", False),
+    (None, False),
+])
+@pytest.mark.asyncio
+async def test_sales_followup_numeric_answer_check(answer, passed):
+    case = next(case for case in DATASET.cases if case.name == "sales_followup")
+    first, second = case.inputs.prompts
+    output = Output([
+        Turn(first, "success", "A: 15, B: 20", [], [], None, None, None, None, []),
+        Turn(second, "success", answer, [], [], None, None, None, None, []),
+    ])
+    report = await Dataset(name="followup", cases=[case], evaluators=[CheckResult()]).evaluate(lambda inputs: output)
+    assert report.cases[0].assertions["answer"].value is passed
+
+
+@pytest.mark.parametrize(("answer", "passed"), [
+    ("Category A is 15 and category B is 20.", True),
+    ("Category A is 15 and category B is 120.", False),
+])
+@pytest.mark.asyncio
+async def test_agent_sql_chat_numeric_answer_check(answer, passed):
+    case = next(case for case in DATASET.cases if case.name == "agent_sql_chat")
+    output = Output([
+        Turn(case.inputs.prompts[0], "success", answer, ["SQLAgent", "ChatAgent"], ["success", "success"],
+             None, ["category", "amount"], [["A", 15], ["B", 20]], 2, []),
+    ])
+    report = await Dataset(name="sql_chat", cases=[case], evaluators=[CheckResult()]).evaluate(lambda inputs: output)
+    assert report.cases[0].assertions["answer"].value is passed
+
+
+@pytest.mark.parametrize(("expected_value", "answer", "passed"), [
+    (35.75, "The total is 35.75.", True),
+    (35.75, "The total is 35.", False),
+    (0.1, "The rate is 0.1.", True),
+    (0.1, "The rate is .1.", True),
+    (0.1, "The rate is 10.1.", False),
+    (-35, "The delta is -35.", True),
+    (-35, "The delta is 35.", False),
+    (0, "The count is 0.", True),
+    (0, "The count is 10.", False),
+    ("35", "The total is 135.", True),
+    ("sales", "Table sales is available.", True),
+])
+@pytest.mark.asyncio
+async def test_answer_contains_numeric_and_string_modes(expected_value, answer, passed):
+    case = Case(name="answer_check", inputs=Inputs(["q"]), metadata=Expected(answer_contains=expected_value))
+    output = Output([Turn("q", "success", answer, [], [], None, None, None, None, [])])
+    report = await Dataset(name="answer_modes", cases=[case], evaluators=[CheckResult()]).evaluate(lambda inputs: output)
+    assert report.cases[0].assertions["answer"].value is passed
+
+
+def test_answer_contains_rejects_bool():
+    from lumen.ai.evals.harness import _answer_contains
+
+    with pytest.raises(TypeError, match="expected str, int, or float"):
+        _answer_contains("1", True)
