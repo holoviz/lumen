@@ -323,9 +323,11 @@ def _frame_bytes(frame: Any) -> int | None:
     does not count and which a copy would share with every reader, or a
     geometry column, which ``memory_usage`` counts as one pointer per row.
     """
-    if not isinstance(frame, pd.DataFrame) or geometry_columns(frame):
+    if not isinstance(frame, pd.DataFrame):
         return None
     try:
+        if geometry_columns(frame):
+            return None
         for values in (frame.index, *(frame.iloc[:, i] for i in range(frame.shape[1]))):
             if values.dtype == object and pd.api.types.infer_dtype(values, skipna=True) not in _SCALAR_KINDS:
                 return None

@@ -475,6 +475,23 @@ class TestSharedRows:
         assert len([q for q in executed if q.endswith("LIMIT 100000")]) == 1
         assert not nodes._SESSION_CACHES.get(session, {}).get(nodes._FETCHED_SQL, {}).get(source, (None, {}))[1]
 
+    def test_rows_with_repeated_column_names_are_read_with_geopandas_loaded(self, tmp_path, session):
+        # geometry_columns looked each column up by label, which gives a frame for a repeated one.
+        pytest.importorskip("geopandas")
+        pytest.importorskip("sqlalchemy")
+        from lumen.sources.sqlalchemy import SQLAlchemySource
+
+        source = SQLAlchemySource(
+            url=f"sqlite:///{tmp_path / 'dupes.db'}", tables={"t": "SELECT 10 AS amount, 50 AS amount"},
+        )
+        try:
+            first = fetch(table_pipeline(source, "t"))
+            second = fetch(table_pipeline(source, "t"))
+        finally:
+            source.close()
+        assert first.values.tolist() == second.values.tolist() == [[10, 50]]
+        assert list(first.columns) == ["amount", "amount"]
+
 
 def dashboard(source):
     editor = FlowDash(components=COMPONENTS, notifications=False)
