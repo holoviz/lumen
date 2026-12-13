@@ -308,6 +308,19 @@ class Dimension:
     description: str = ""
 
 
+def dimension_types(dimensions: Mapping[str, Any]) -> dict[str, str]:
+    """
+    The type each of a metric's dimensions is shown with: a date and time
+    when it is a time dimension, else a category, as it groups the rows.
+    Takes the dimensions of a ``Metric`` or of a metric's definition.
+    """
+    def is_time(dimension: Any) -> bool:
+        if isinstance(dimension, Mapping):
+            return dimension.get("type") == "time" or bool(dimension.get("time"))
+        return bool(getattr(dimension, "time", False))
+    return {str(name): "datetime" if is_time(d) else "categorical" for name, d in dimensions.items()}
+
+
 @dataclass(frozen=True)
 class Metric:
     """One metric of the project file, in the structured form (``table``) or the SQL form (``sql``)."""

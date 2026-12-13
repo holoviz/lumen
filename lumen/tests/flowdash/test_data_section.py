@@ -446,6 +446,14 @@ def test_the_metric_page_shows_the_definition_and_runs_try_it(project):
     assert "LIMIT" in result.sql and metric._sql_card.visible
 
 
+def test_the_metric_page_shows_the_type_of_each_measure_and_dimension(project):
+    view = page(project, "metrics/paid")
+    text = _text(view)
+    assert 'title="Number">numbers</span>amount</span>' in text
+    assert 'title="Category">category</span>status</span>' in text
+    assert view.metric._group.options == {"Nothing": "", ":material/category@color=fdmuted: status": "status"}
+
+
 def test_the_metric_page_names_the_project_file_under_windows_path_semantics(project):
     # On Windows, project.path is a backslash-joined drive path; the breadcrumb must
     # still show just the file name instead of the raw path (rsplit("/", ...) alone

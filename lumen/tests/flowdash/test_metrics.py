@@ -791,6 +791,8 @@ async def test_metric_choices_and_presets(dashboard):
     choices = await node_choices(ops.editor, ops.instance_id("m"))
     assert choices["metric"].values() == ["capacity", "top_projects"]
     assert choices["dimensions"].values() == ["state", "year", "online"]
+    assert choices["dimensions"].types == {"state": "categorical", "year": "categorical", "online": "datetime"}
+    assert choices["measures"].types == dict.fromkeys(choices["measures"].values(), "number")
     assert choices["grain"].values() == ["", "year", "quarter", "month", "week", "day"]
     assert choices["order_by"].labelled()["turbines (descending)"] == "-turbines"
     ops.add_node(FILTER_ID, {}, name="f")
@@ -1128,3 +1130,12 @@ def test_check_metric_probes_every_grain_of_a_time_dimension_in_one_statement(du
     )
     with pytest.raises(ValueError, match="refused its query"):
         check_metric(bad, duck)
+
+
+def test_dimension_types_mark_time_dimensions_and_the_rest_as_categories():
+    from lumen.flowdash.metrics import Dimension, dimension_types
+
+    assert dimension_types({"online": {"column": "online", "type": "time"}, "state": {"column": "state"}}) == {
+        "online": "datetime", "state": "categorical",
+    }
+    assert dimension_types({"d": Dimension("d", "d", time=True)}) == {"d": "datetime"}
