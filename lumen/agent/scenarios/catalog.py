@@ -370,7 +370,8 @@ SCENARIOS: list[Scenario] = [
 ]
 
 
-# The checks that failed in the recorded baseline (gpt-6-luna on branch_2.0, the turn guard's repeat-error and request budgets, and the turn review off), each with
+# The checks that failed in the recorded baseline (gpt-6-luna on branch_2.0, the turn guard's
+# repeat-error and request budgets, and the turn review off), each with
 # the workstream of the improvement plan expected to fix it. Replaying the cassettes reports them as
 # xfail, and as XPASS once a change makes them pass.
 EXPECTED_FAILURES: dict[str, dict[str, str]] = {
@@ -384,8 +385,9 @@ EXPECTED_FAILURES: dict[str, dict[str, str]] = {
     "top_airline_delay": {"1/kpi_values": "W6"},
     "busiest_from_jfk": {"1/fifth": "W6", "1/answer": "W6"},
     # Failures of the latest recording that vary from one live run to the next (a second run
-    # failed other checks of its own): a KPI query that filtered the quakes to type = 'earthquake' and so
-    # counted 845 rows rather than 901, a count the model computed with run_sql and stated in its reply without placing a node
+    # failed other checks of its own): a KPI query that filtered the quakes to type = 'earthquake'
+    # and so counted 845 rows rather than 901, a count the model computed with run_sql and stated
+    # in its reply without placing a node
     # that holds it, and a notice node it added when asked to schedule an email.
     "kpi_quakes_row": {"1/kpi_values": "W4"},
     "california_quakes": {"1/value": "W4"},
