@@ -457,8 +457,10 @@ async def test_requests_to_an_anthropic_model_on_openrouter_turn_reasoning_off_a
     assert body["reasoning"] == {"effort": "none"} and "reasoning_effort" not in body
     assert body["max_tokens"] == 1000
     breakpoints = {"type": "ephemeral", "ttl": "5m"}
-    # The instructions are written at each run, so pydantic-ai leaves a cache breakpoint off them
-    # and the one after the last message covers them.
+    # FlowDash writes the instructions at each run, so pydantic-ai leaves the breakpoint off them.
+    # The one after the last message still covers them within a conversation, but they are no
+    # longer cached across conversations, nor on a follow-up turn once stubbing rewrites an earlier
+    # turn, until panel-flowdash gives them a stable form again.
     assert body["messages"][-1]["content"][-1]["cache_control"] == breakpoints
     assert body["tools"][-1]["cache_control"] == breakpoints
 
@@ -637,8 +639,9 @@ async def test_data_agent_leaves_out_flowdash_instructions_and_catalogue():
             session.close()
     data, dashboard = seen
     # FlowDash's own text, whatever it says, precedes Lumen's in the dashboard agent's instructions.
-    flowdash = dashboard.split(INSTRUCTIONS.strip(), 1)[0].strip()
-    assert flowdash and flowdash not in data
+    flowdash, lumen, _ = dashboard.partition(INSTRUCTIONS.strip())
+    flowdash = flowdash.strip()
+    assert lumen and flowdash and flowdash not in data
     assert data.startswith(INSTRUCTIONS.strip()) and "Components you may place" not in data
     assert "Components you may place" in dashboard
 

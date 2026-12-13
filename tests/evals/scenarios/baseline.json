@@ -1,10 +1,10 @@
 {
- "mode": "live",
+ "mode": "replay",
  "model": "openai/gpt-6-luna",
  "commit": "233419254bc0cc659f7f285780aa4cd601a94814",
- "replayed_on": null,
+ "replayed_on": "a6c13a2bedcb658d008b72b3097f15a4c949d62e",
  "fingerprint": "e9b93d353f4a520a",
- "date": "2026-12-13T01:19:39+00:00",
+ "date": "2026-12-13T01:40:43+00:00",
  "summary": {
   "scenarios": {
    "kpi_turbine_row": {
@@ -1362,7 +1362,7 @@
        "workstream": "W4",
        "passed": false,
        "detail": "no KPI shows 901 (SELECT COUNT(*) FROM quakes)",
-       "xfail": null,
+       "xfail": "W4",
        "quality": false,
        "guard": false
       },
@@ -2021,7 +2021,7 @@
        "workstream": "W2",
        "passed": true,
        "detail": "",
-       "xfail": "W2",
+       "xfail": null,
        "quality": false,
        "guard": false
       }
@@ -2881,7 +2881,7 @@
        "workstream": "W4",
        "passed": false,
        "detail": "242 or 226 not in turn nodes {'california_earthquakes': 'time,latitude,longitude,depth,mag,net,place,type,id | 2024-01-01 01:13:00,-9.593,-142.438,13.63,4.13,ci,\"15 km NE of Ridgecrest, CA\",earthquake,ci70000287 | 202', 'california_top_10_strongest': 'time,place,mag,depth,latitude,longitude,id | 2025-09-04 11:14:55,\"40 km W of Petrolia, CA\",6.6,10.96,34.956,-71.789,ci70000455 | 2024-04-29 00:16:46,Northern Ca'}",
-       "xfail": null,
+       "xfail": "W4",
        "quality": false,
        "guard": false
       },
@@ -3156,7 +3156,7 @@
        "workstream": "W6",
        "passed": false,
        "detail": "changed the dashboard: ['schedule_request_notice']",
-       "xfail": null,
+       "xfail": "W6",
        "quality": false,
        "guard": true
       }
