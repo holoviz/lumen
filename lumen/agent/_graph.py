@@ -13,6 +13,7 @@ import yaml
 from panel_flowdash.agent import (
     DashboardOps, OperationError, OutputUnavailable,
 )
+from panel_flowdash.editor import MAX_NAME_LENGTH
 
 from ..flowdash import (
     ANALYSIS_ID, COMPONENTS, METRIC_ID, LumenViewNode, bound_sources,
@@ -115,6 +116,31 @@ def component_of(ops: DashboardOps, name: str) -> str:
     return next(node["component"] for node in ops.nodes() if node["name"] == name)
 
 
+def component_label(ops: DashboardOps, name: str) -> str:
+    """What the node ``name`` is, as its component's title says, e.g. ``"SQL"``."""
+    component = component_of(ops, name)
+    spec = ops.editor.component_specs.get(component)
+    return spec.title if spec is not None and spec.title else component.split("/")[-1]
+
+
+def free_name(ops: DashboardOps, stem: str) -> str:
+    """
+    ``stem``, or ``stem_2``, ``stem_3`` and so on, whichever no node has,
+    cut so it stays a valid node name: at most ``MAX_NAME_LENGTH``
+    characters and no ``__``.
+    """
+    taken = set(nodes(ops))
+    if stem not in taken:
+        return stem
+    n = 2
+    while True:
+        suffix = f"_{n}"
+        name = f"{stem[:MAX_NAME_LENGTH - len(suffix)].rstrip('_') or 'node'}{suffix}"
+        if name not in taken:
+            return name
+        n += 1
+
+
 def config_of(ops: DashboardOps, name: str) -> dict[str, Any]:
     return ops.node_config(name)
 
@@ -165,6 +191,34 @@ def _edges(ops: DashboardOps) -> list[dict[str, str]]:
 def upstream(ops: DashboardOps, name: str) -> str | None:
     """The node feeding ``name``'s first connected input."""
     return next((edge["from"].split(".")[0] for edge in _edges(ops) if edge["to"].split(".")[0] == name), None)
+
+
+def input_status(ops: DashboardOps, name: str) -> str | None:
+    """
+    What keeps node ``name`` from showing anything, as list_tables says it:
+    a required input with nothing connected, or one whose node has no value
+    yet, e.g. a query still running or failing. None when every required
+    input has a value.
+    """
+    spec = ops.editor.component_specs.get(component_of(ops, name))
+    state = ops.editor.graph.get_state(ops.instance_id(name))
+    if spec is None or state is None:
+        return None
+    dashboard = yaml.safe_load(ops.get_dashboard())
+    node = (dashboard.get("nodes") or {}).get(name) or {}
+    literals = {spec.resolve_name(key) for key in node.get("inputs") or {}}
+    edges = dashboard.get("edges") or []
+    for port in spec.inputs:
+        value = getattr(state, port.name, None)
+        # A port taking several connections holds an empty list when none has a value.
+        empty = value is None or (isinstance(value, list) and not value)
+        if not port.required or port.name in literals or not empty:
+            continue
+        sources = [edge["from"] for edge in edges if edge["to"] in (f"{name}.{port.name}", name)]
+        if not sources:
+            return f"input {port.name} is not connected, so it shows nothing"
+        return f"input {port.name} waits for {', '.join(sources)}, which has no value yet"
+    return None
 
 
 def feeding(ops: DashboardOps, target: str) -> str | None:

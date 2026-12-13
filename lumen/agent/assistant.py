@@ -464,6 +464,10 @@ EXPLORE_FOLLOW_UPS = """\
 - Build every follow-up on the answer it is about, including narrowing it, e.g. to show
   only one region: query that answer by its table name with add_sql(source=<its SQL node>),
   and order that query yourself.
+- When the user says an earlier answer is broken, e.g. "the chart isn't connected" or "it's
+  empty", look at its nodes with list_tables(node=...) before anything else. list_tables
+  says when a node's input is not connected or still waits for a value; if its nodes are
+  connected and have data, tell the user so instead of placing the same answer again.
 """
 
 EXPLORE_INSTRUCTIONS = INSTRUCTIONS.replace(BUILD_ON, EXPLORE_BUILD_ON).replace(FOLLOW_UPS, EXPLORE_FOLLOW_UPS)
