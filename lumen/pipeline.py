@@ -990,10 +990,15 @@ class Pipeline(Viewer, Component):
 
         return list(self._cached_query("distinct", query, run))
 
-    def _metric_span_sql(self, col: str, dialect: str | None) -> tuple[str, str] | None:
-        """Return ``(input_rows_sql, raw_col)`` when *col* is a grain-truncated
-        column time dimension of a trailing ``MetricAggregate`` with no
-        post-aggregation predicates, so ``column_span`` spans the rows' own times.
+    def _metric_span_sql(
+        self, col: str, dialect: str | None, metric_sql: str,
+    ) -> tuple[str, str, exp.Expression | None] | None:
+        """Return ``(input_rows_sql, raw_col, where_expr)`` when *col* is a
+        grain-truncated column time dimension of a trailing ``MetricAggregate``.
+
+        When post-aggregation predicates are present, *where_expr* restricts
+        the input rows to buckets that survive the aggregated query so
+        ``column_span`` stays in raw-column units and matches range predicates.
         """
         n_trailing = 0
         for transform in reversed(self.sql_transforms):
@@ -1004,9 +1009,10 @@ class Pipeline(Viewer, Component):
         if not chain or not isinstance(chain[-1], MetricAggregate):
             return None
         metric_agg = chain[-1]
-        raw_col = Q.truncated_metric_column(metric_agg, col, dialect)
-        if raw_col is None:
+        truncated = Q.truncated_metric_column(metric_agg, col, dialect)
+        if truncated is None:
             return None
+        raw_col, trunc_expr = truncated
 
         col_types = self._column_types(dialect)
         sql = self._base_sql(dialect, col_types)
@@ -1026,10 +1032,9 @@ class Pipeline(Viewer, Component):
                 sql, pending, _ = Q.apply_prefilter_predicates(
                     sql, transform.prefilter_tables, pending, dialect, col_types, output_names
                 )
+        remaining: list[SQLPredicate] = []
         if pending:
             groups, remaining = Q.split_metric_predicates(metric_agg, pending, dialect)
-            if remaining:
-                return None
             for before, col_map in groups:
                 push_types = {
                     **col_types,
@@ -1044,7 +1049,14 @@ class Pipeline(Viewer, Component):
                     pre_aggregation_columns=col_map or None,
                 )
         rows_sql = metric_agg.input_rows(raw_col, sql)
-        return (rows_sql, raw_col) if rows_sql is not None else None
+        if rows_sql is None:
+            return None
+        where_expr: exp.Expression | None = None
+        if remaining:
+            bucket_col = exp.Column(this=exp.Identifier(this=col, quoted=True))
+            buckets = self._wrap_select(metric_sql, "_lumen_buckets", bucket_col)
+            where_expr = trunc_expr.copy().isin(query=buckets)
+        return rows_sql, raw_col, where_expr
 
     def column_span(self, col: str) -> tuple[Any, Any] | None:
         """Return ``(min, max)`` for a numeric or temporal column, or ``None``."""
@@ -1073,16 +1085,20 @@ class Pipeline(Viewer, Component):
             return None
 
         dialect = P.normalize_dialect(getattr(self.source, "dialect", None))
-        if (metric_span := self._metric_span_sql(col, dialect)) is not None:
-            span_sql, span_col = metric_span
+        where_expr: exp.Expression | None = None
+        if (metric_span := self._metric_span_sql(col, dialect, sql)) is not None:
+            span_sql, span_col, where_expr = metric_span
         else:
             span_sql, span_col = sql, col
         col_expr = exp.Column(this=exp.Identifier(this=span_col, quoted=True))
-        query = self._wrap_select(
+        select = self._wrap_select(
             span_sql, "_lumen_span",
             exp.Min(this=col_expr.copy()).as_(exp.Identifier(this="__lo", quoted=True)),
             exp.Max(this=col_expr.copy()).as_(exp.Identifier(this="__hi", quoted=True)),
-        ).sql(dialect=dialect)
+        )
+        if where_expr is not None:
+            select = select.where(where_expr)
+        query = select.sql(dialect=dialect)
 
         def run() -> tuple[Any, Any] | None:
             df = self.source.execute(query)

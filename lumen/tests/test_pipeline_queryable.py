@@ -382,6 +382,16 @@ class TestAggregationAndMetricPushdown:
         assert sql.index("WHERE") < sql.index("GROUP BY")
         assert p_week.to_frame()["total_mw"].to_list() == [30.0]
 
+        # A point range on the bucket start only matches raw rows at that instant.
+        p_bucket_start, unapplied = p.apply_filters([Predicate("online", "range", (first, first))])
+        assert unapplied == []
+        assert len(p_bucket_start.to_frame()) == 0
+        p_day_one, unapplied = p.apply_filters(
+            [Predicate("online", "range", (dt.datetime(2025, 1, 1), dt.datetime(2025, 1, 1)))]
+        )
+        assert unapplied == []
+        assert p_day_one.to_frame()["total_mw"].to_list() == [10.0]
+
         p_mid, unapplied = p.apply_filters(
             [Predicate("online", "range", (dt.date(2025, 1, 2), dt.date(2025, 1, 10)))]
         )
@@ -420,11 +430,69 @@ class TestAggregationAndMetricPushdown:
         assert unapplied == []
         assert p_expr_mid.to_frame()["total_mw"].to_list() == [30.0]
 
-        # 6. Aggregate measure filters post-aggregation
+        # 6. Aggregate measure filters post-aggregation; column_span stays in
+        #    raw-column units restricted to the surviving buckets so a range
+        #    over the reported span round-trips.
         p_big, unapplied = p.apply_filters([Predicate("total_mw", "ge", 35.0)])
         assert unapplied == []
         assert p_big.to_frame()["total_mw"].to_list() == [40.0]
-        assert p_big.column_span("online") == (dt.datetime(2025, 1, 13), dt.datetime(2025, 1, 13))
+        big_span = p_big.column_span("online")
+        assert big_span == (dt.datetime(2025, 1, 15), dt.datetime(2025, 1, 15))
+        p_big_span, unapplied = p_big.apply_filters([Predicate("online", "range", big_span)])
+        assert unapplied == []
+        assert p_big_span.to_frame()["total_mw"].to_list() == [40.0]
+
+        p_small, unapplied = p.apply_filters([Predicate("total_mw", "le", 30.0)])
+        assert unapplied == []
+        small_span = p_small.column_span("online")
+        assert small_span == (dt.datetime(2025, 1, 1), dt.datetime(2025, 1, 8))
+        p_small_span, unapplied = p_small.apply_filters([Predicate("online", "range", small_span)])
+        assert unapplied == []
+        assert p_small_span.to_frame()["total_mw"].to_list() == [30.0, 30.0]
+
+        p_empty, unapplied = p.apply_filters([Predicate("total_mw", "ge", 100.0)])
+        assert unapplied == []
+        assert p_empty.column_span("online") is None
+
+    def test_metric_aggregate_sqlite_post_agg_span_round_trip(self, tmp_path):
+        """SQLite truncated-time column_span stays in raw-column units with measure predicates."""
+        pytest.importorskip("sqlalchemy")
+        from lumen.sources.sqlalchemy import SQLAlchemySource
+
+        db_path = tmp_path / "turbines.db"
+        conn = sqlite3.connect(db_path)
+        conn.execute("CREATE TABLE turbines (online_date TEXT, mw REAL)")
+        conn.executemany(
+            "INSERT INTO turbines VALUES (?, ?)",
+            [
+                ("2025-01-01", 10.0),
+                ("2025-01-15", 20.0),
+                ("2025-02-10", 40.0),
+            ],
+        )
+        conn.commit()
+        conn.close()
+
+        src = SQLAlchemySource(
+            url=f"sqlite:///{db_path}",
+            tables={"turbines": "SELECT * FROM turbines"},
+        )
+        metric_agg = MetricAggregate(
+            dimensions=[("online", "STRFTIME('%Y-%m-01', online_date)")],
+            measures=[("total_mw", "SUM(mw)")],
+            columns=["online_date", "mw"],
+            temporal=["online"],
+            read="sqlite",
+            write="sqlite",
+        )
+        p = Pipeline(source=src, table="turbines", sql_transforms=[metric_agg])
+        p_big, unapplied = p.apply_filters([Predicate("total_mw", "ge", 35.0)])
+        assert unapplied == []
+        span = p_big.column_span("online")
+        assert span == (dt.datetime(2025, 2, 10), dt.datetime(2025, 2, 10))
+        p_rt, unapplied = p_big.apply_filters([Predicate("online", "range", span)])
+        assert unapplied == []
+        assert p_rt.to_frame()["total_mw"].to_list() == [40.0]
 
     def test_raw_sql_truncated_time_column_span_round_trip(self):
         pytest.importorskip("duckdb")

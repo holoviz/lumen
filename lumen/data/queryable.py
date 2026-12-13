@@ -652,8 +652,8 @@ def truncated_metric_column(
     transform: MetricAggregate,
     col: str,
     dialect: str | None,
-) -> str | None:
-    """Return the base column name if *col* is a grain-truncated column time dimension of *transform*."""
+) -> tuple[str, exp.Expression] | None:
+    """Return ``(base_column, trunc_expr)`` if *col* is a grain-truncated column time dimension."""
     if col not in transform.temporal:
         return None
     read_dialect = P.normalize_dialect(transform.read or dialect)
@@ -669,7 +669,7 @@ def truncated_metric_column(
             return None
         raw_col = P.extract_truncated_column(parsed, unwrap_cast=False)
         if raw_col is not None and not raw_col.table and raw_col.name in base_cols:
-            return raw_col.name
+            return raw_col.name, parsed
     return None
 
 
