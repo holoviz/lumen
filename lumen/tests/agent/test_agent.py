@@ -465,6 +465,15 @@ async def test_requests_to_an_anthropic_model_on_openrouter_turn_reasoning_off_a
     assert body["tools"][-1]["cache_control"] == breakpoints
 
 
+@pytest.mark.xfail(strict=True, reason="panel-flowdash writes its instructions at each run, so pydantic-ai places no cache breakpoint on them")
+@pytest.mark.skipif(not PYDANTIC_AI_OPENAI_AVAILABLE, reason="conda-forge's instructor caps openai<3.0, below what pydantic-ai's openai support needs")
+async def test_the_instructions_of_an_anthropic_model_on_openrouter_get_a_cache_mark_of_their_own():
+    model, bodies = openrouter("anthropic/claude-haiku-5.5")
+    await ask(model, "Hi")
+
+    assert bodies[0]["messages"][0]["content"][-1]["cache_control"] == {"type": "ephemeral", "ttl": "5m"}
+
+
 @pytest.mark.skipif(not PYDANTIC_AI_OPENAI_AVAILABLE, reason="conda-forge's instructor caps openai<3.0, below what pydantic-ai's openai support needs")
 async def test_a_model_known_to_always_reason_gets_its_lowest_effort_and_room_to_reason():
     model, bodies = openrouter("google/gemini-3.8-flash")

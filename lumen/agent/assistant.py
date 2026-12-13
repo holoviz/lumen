@@ -158,7 +158,8 @@ MODEL_SETTINGS = {"openai_reasoning_effort": "none", "max_tokens": MAX_TOKENS}
 # REASONING_MAX_TOKENS. Anthropic models, directly or
 # through OpenRouter, cache a prompt only below explicit breakpoints, which
 # ``cache`` places after the instructions, the tool definitions and the last
-# message; models that cache by themselves or not at all ignore it. On the
+# message (FlowDash currently writes its instructions at each run, which leaves
+# the one after the instructions off, see the xfail test in test_agent.py); models that cache by themselves or not at all ignore it. On the
 # OpenAI and Azure providers ``cache`` would change the requests to a longer,
 # priced retention, so their models keep MODEL_SETTINGS.
 OTHER_MODEL_SETTINGS = {"thinking": False, "max_tokens": MAX_TOKENS, "cache": True}
