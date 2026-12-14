@@ -29,6 +29,17 @@ class LumenServe(Serve):
 
     def __init__(self, parser: argparse.ArgumentParser) -> None:
         super().__init__(parser=parser)
+        for action in parser._actions:
+            if action.dest == "files":
+                action.metavar = "DATA-OR-PROJECT"
+                action.help = """
+                Data files, folders, URLs or connection strings to serve, and at most one
+                project file (flowdash.yaml). Without data the app serves the project's
+                catalog, saved dashboards and uploads.
+                """
+            elif action.dest == "args":
+                # Arguments for Bokeh's script handlers, which lumen serve does not use.
+                action.help = argparse.SUPPRESS
         group = parser.add_argument_group("Lumen")
         # FlowDash is what lumen serve serves; the flag is accepted so existing scripts keep working.
         group.add_argument("--flowdash", action="store_true", help=argparse.SUPPRESS)
@@ -38,12 +49,13 @@ class LumenServe(Serve):
         )
         group.add_argument(
             "--project",
+            action="append",
             metavar="FILE",
             help="""
             The project file (flowdash.yaml) whose sections configure the app: its catalog,
             metrics, analyses, access rules and models. A YAML file among the served paths
             is taken as the project file too. Defaults to flowdash.yaml next to the data
-            files, if there is one.
+            files, or else in the working directory, if there is one.
             """,
         )
         group.add_argument(
@@ -89,21 +101,25 @@ class LumenServe(Serve):
 
         from ..flowdash.analysis import import_analyses
         from ..flowdash.app import build_routes
-        from ..flowdash.project import project_beside
+        from ..flowdash.project import PROJECT_FILE, project_beside
 
         paths = [str(path) for path in args.files or []]
-        projects = [path for path in paths if Path(path).suffix.lower() in YAML_SUFFIXES]
-        data = [path for path in paths if path not in projects]
-        project = args.project
-        if len(projects) > 1 or (projects and project):
+        yaml_paths = [path for path in paths if Path(path).suffix.lower() in YAML_SUFFIXES]
+        data = [path for path in paths if path not in yaml_paths]
+        projects = [*(args.project or []), *yaml_paths]
+        if len(projects) > 1:
             raise ValueError("Serve one project file: give it as --project or as the one YAML path.")
-        project = project or (projects[0] if projects else None)
+        project = projects[0] if projects else None
         if project is not None and not Path(project).is_file():
             raise ValueError(f"The project file {project} does not exist.")
         # Configured as the base command configures it later, so the project file is logged now.
         logging.basicConfig(format=args.log_format, filename=args.log_file)
         logging.getLogger("lumen").setLevel(settings.py_log_level(args.log_level) or logging.INFO)
-        project = project or project_beside(data)
+        if project is None:
+            working = Path.cwd() / PROJECT_FILE
+            # Read like a given project file, so that one it can't read stops the server
+            # rather than serving the app without the access rules it sets.
+            project = project_beside(data) or (working if working.is_file() else None)
         if project is not None:
             logging.getLogger("lumen.flowdash").info("Reading the project file %s", project)
         analyses = import_analyses(args.analysis) if args.analysis else None
@@ -160,15 +176,13 @@ class LumenServe(Serve):
 
 
 def _project_admins(project: str | Path | None) -> list[str]:
-    """The admins the FlowDash project file names; the working directory's when none is given."""
+    """The admins the FlowDash project file names, none without one."""
     from panel_flowdash.admin import project_admins
-    from panel_flowdash.project import (
-        PROJECT_FILE, Project, ProjectError, parse_project_data,
-    )
+    from panel_flowdash.project import Project, parse_project_data
 
-    path = Path(project) if project is not None else Path.cwd() / PROJECT_FILE
-    try:
-        data, positions = parse_project_data(path.read_text(encoding="utf-8"), str(path))
-    except (OSError, UnicodeDecodeError, ProjectError):
+    if project is None:
         return []
+    path = Path(project)
+    # build_routes has loaded the file already; one that fails to parse now raises.
+    data, positions = parse_project_data(path.read_text(encoding="utf-8"), str(path))
     return project_admins(Project(str(path), data, positions, {}))

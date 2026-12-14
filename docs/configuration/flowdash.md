@@ -14,8 +14,8 @@ The data arguments are files, folders, URLs, `duckdb://` and SQLAlchemy connecti
 | Option | Meaning |
 | --- | --- |
 | `--db-path PATH` | The SQLite database dashboards are saved in; `dashboards.db` in the working directory by default. |
-| `--project FILE` | The project file whose sections configure the app, e.g. its [metrics](#metrics); the same as giving it as a YAML path. Without either, `flowdash.yaml` next to the data files is read, if there is one. |
-| `--agent-model MODEL[=LABEL]` | A pydantic-ai model, e.g. `openai:gpt-6-luna`, for Lumen's FlowDash agent. Repeat it to let people pick the model below the chat's input; the first is the default and `=LABEL` names it in the picker. Without it the app has no agent. |
+| `--project FILE` | The project file whose sections configure the app, e.g. its [metrics](#metrics); the same as giving it as a YAML path. Without either, `flowdash.yaml` next to the data files, or else in the working directory, is read if there is one. |
+| `--agent-model MODEL[=LABEL]` | A pydantic-ai model, e.g. `openai:gpt-6-luna`, for Lumen's FlowDash agent. Repeat it to let people pick the model below the chat's input; the first is the default and `=LABEL` names it in the picker. Without it, or models in the project file's `ai:` section, the app has no agent. |
 
 With two models the assistant's chat shows a model picker, and the browser remembers the pick:
 

@@ -45,7 +45,7 @@ from .metrics import (
 )
 from .nodes import SOURCE_ALIASES_KEY, SOURCES_KEY
 from .project import (
-    PROJECT_FILE, Project, ProjectError, load_project,
+    PROJECT_FILE, Project, ProjectError, load_project, reject_classic_spec,
 )
 from .uploads import (
     UPLOAD_DIR, UPLOADS_KEY, Uploads, upload_formats,
@@ -501,6 +501,7 @@ def build_routes(
     if project is None:
         project = _working_project(context)
     elif not isinstance(project, Project):
+        reject_classic_spec(project)
         project = load_project(project, {**context, "project_dir": Path(project).resolve().parent})
     _resolve_ollama_models(models, project)
     if analysis_access is None and (rules := project.get(ANALYSES_SECTION)):

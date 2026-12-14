@@ -38,7 +38,26 @@ def project_beside(data: Iterable[Any]) -> Path | None:
     return None
 
 
+def reject_classic_spec(path: str | os.PathLike) -> None:
+    """
+    Raise ``ValueError`` when ``path`` is a Lumen 1.x dashboard specification
+    (``sources:`` with ``layouts:`` or ``targets:``) rather than a project file.
+    A file that can't be read or parsed is left to the project loader to report.
+    """
+    import yaml
+
+    try:
+        spec = yaml.safe_load(Path(path).read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, yaml.YAMLError):
+        return
+    if isinstance(spec, dict) and "sources" in spec and ("layouts" in spec or "targets" in spec):
+        raise ValueError(
+            f"{path} is a Lumen 1.x dashboard specification, which Lumen 2 no longer serves. "
+            "Serve the data with 'lumen serve' and build its dashboards in the app."
+        )
+
+
 __all__ = [
     "KEY", "PROJECT_FILE", "Problem", "Project", "ProjectError", "ProjectSection", "Section",
-    "SectionError", "load_project", "parse_project", "project_beside", "register_section", "sections",
+    "SectionError", "load_project", "parse_project", "project_beside", "register_section", "reject_classic_spec", "sections",
 ]
