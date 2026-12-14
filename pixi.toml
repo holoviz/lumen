@@ -68,8 +68,11 @@ esbuild = "==0.28.1"
 
 [feature.flowdash.pypi-dependencies]
 # The one-output nodes need panel-flowdash's converters (panel-extensions/panel-flowdash#493),
-# merged on main but not released yet.
-panel-flowdash = { git = "https://github.com/panel-extensions/panel-flowdash", branch = "main", extras = ["agent", "mcp"] }
+# merged on main but not released yet. Pinned to a commit, not a branch: FlowDash's tools are part
+# of the dashboard agent, so the scenario cassettes in tests/evals/scenarios replay against this
+# exact revision. Bump the rev on purpose and re-record the cassettes in the same PR
+# (`python -m lumen.agent.scenarios --live`, see tests/evals/README.md).
+panel-flowdash = { git = "https://github.com/panel-extensions/panel-flowdash", rev = "223555f202227303c5243bae9771ef1b3e728f7f", extras = ["agent", "mcp"] }
 
 # dbt-sl-sdk requires Python <3.14, so test-314 runs without it.
 [feature.dbt.pypi-dependencies]
