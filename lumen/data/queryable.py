@@ -688,7 +688,8 @@ def split_metric_predicates(
     raw column's own times before aggregation, so a range spanning the column
     keeps every bucket and partial weeks keep their in-range rows. Point/set
     predicates and expression-based dimensions filter on the truncation
-    expression below ``GROUP BY`` so whole buckets are kept.
+    expression below ``GROUP BY`` so whole buckets are kept, as does a
+    ``Between`` with ``bucket`` set.
     """
     read_dialect = P.normalize_dialect(transform.read or dialect)
     dims: dict[str, exp.Expression] = {}
@@ -719,7 +720,7 @@ def split_metric_predicates(
         cols = pred.columns
         if len(cols) == 1:
             col = next(iter(cols))
-            if col in trunc_raw and _is_range_predicate(pred):
+            if col in trunc_raw and _is_range_predicate(pred) and not getattr(pred, "bucket", False):
                 before_raw.append(pred)
                 raw_map[col] = trunc_raw[col]
                 continue

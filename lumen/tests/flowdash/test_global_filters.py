@@ -15,14 +15,15 @@ from panel_flowdash import FlowDash
 from panel_flowdash.agent import DashboardOps
 from panel_flowdash.selection import Predicate
 
+from lumen.data.predicates import compile_predicates
 from lumen.flowdash import (
     COMPONENTS, DECKGL_ID, FILTER_OPTIONS, SOURCE_ID, SQL_ID, TABLE_ID,
     TABLE_VIEW_ID, VIEW_ID, FilterMismatch, bind_source, column_values, fetch,
     global_condition, global_conditions, globally_filtered, nodes,
     pipeline_sql, table_pipeline,
 )
+from lumen.flowdash.nodes import condition_predicate
 from lumen.sources.duckdb import DuckDBSource
-from lumen.transforms.sql import SQLFilter
 from lumen.util import geometry_columns
 
 GLOBAL_FILTERS = find_spec("panel_flowdash.global_filters") is not None
@@ -100,7 +101,7 @@ class TestPushdown:
         })
         sql = " ".join(pipeline_sql(pipeline).split())
         assert "\"category\" IN ('A', 'C')" in sql
-        assert "\"amount\" >= '6'" in sql
+        assert '"amount" >= 6' in sql
         assert sql.index("WHERE") < sql.index("LIMIT")
         assert rows(fetch(pipeline)) == [("A", 10), ("C", 7)]
 
@@ -110,7 +111,7 @@ class TestPushdown:
         pipeline = globally_filtered(table_pipeline(source, "sales"), {
             "amount": Predicate("amount", "range", ("5", "10")),
         })
-        assert "BETWEEN '5' AND '10'" in pipeline_sql(pipeline)
+        assert "BETWEEN 5 AND 10" in pipeline_sql(pipeline)
         assert rows(fetch(pipeline)) == [("A", 5), ("A", 10), ("C", 7)]
 
     @pytest.mark.parametrize("fixture", ["duckdb_source", "sqlite_source"])
@@ -132,7 +133,8 @@ class TestPushdown:
             ("state", global_condition(Predicate("state", "in", ("TX", INJECTION)), "string")),
             ("amount", global_condition(Predicate("amount", "range", (1, 10), closed="left"), "integer")),
         ]
-        sql = SQLFilter(conditions=conditions, write=dialect).apply("SELECT * FROM sales")
+        where = compile_predicates([condition_predicate(field, value) for field, value in conditions], dialect=dialect)
+        sql = sqlglot.select("*").from_("sales").where(where).sql(dialect=dialect)
         assert f"WHERE {state} IN ('TX', {literal}) AND" in sql
         statements = sqlglot.parse(sql, read=dialect)
         assert len(statements) == 1
@@ -593,7 +595,7 @@ class TestNodes:
         executed.clear()
         totals.__flowdash_apply_filters__({"amount": Predicate("amount", "range", (10, None))})
         assert sorted(totals._body().value["category"]) == ["A", "B"]
-        assert any("\"amount\" >= '10'" in q for q in executed)
+        assert any('"amount" >= 10' in q for q in executed)
         ops.editor.dispose()
 
     def test_column_values_of_a_node(self, duckdb_source):
@@ -687,7 +689,7 @@ class TestRefusedValues:
         pipeline = globally_filtered(table_pipeline(big, "ids"), {
             "id": Predicate("id", "in", ("9007199254740993",)),
         })
-        assert "'9007199254740993'" in pipeline_sql(pipeline)
+        assert "IN (9007199254740993)" in pipeline_sql(pipeline)
         assert fetch(pipeline)["id"].tolist() == [9007199254740993]
 
     def test_a_fraction_on_a_column_of_integers_is_refused(self):
