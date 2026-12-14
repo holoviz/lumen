@@ -2178,7 +2178,7 @@ class QueryablePipeline:
         return filter_columns(self._pipeline) or []
 
     def filter_values(self, column: str) -> list[Any] | tuple[Any, Any] | None:
-        """The ``(min, max)`` of a column its filter shows as a range, the distinct values of any other; unnamed, a number or time column is a range."""
+        """The ``(min, max)`` of a column its filter shows as a range, the distinct values of any other; unnamed, a number or time column of the result is a range; a metric dimension the result lacks lists its values."""
         dimension = metric_dimensions(self._pipeline).get(column)
         kind = dimension[1] if dimension else (pipeline_column_types(self._pipeline) or {}).get(column)
         widget = _filter_widget(self._editor, column)

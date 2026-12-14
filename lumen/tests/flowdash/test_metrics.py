@@ -325,10 +325,12 @@ def test_select_filter_on_a_metric_dimension_lists_its_values(duck):
 
 def test_dimension_filters_on_one_dimension_intersect(duck):
     capacity = metrics_for(duck)["capacity"]
-    by_state = metric_pipeline(capacity, duck, Query(["capacity_mw"], ["state"], order_by=["state"]))
-    filtered, _ = pipeline_queryable(by_state).apply_filters(
-        [Predicate("state", "in", ("IA", "TX")), Predicate("state", "in", ("TX",))])
-    assert run(filtered._pipeline) == [("TX", 6.0)]
+    total = metric_pipeline(capacity, duck, Query(["capacity_mw"]))
+    assert "state" in metric_dimensions(total)
+    filtered, unapplied = pipeline_queryable(total).apply_filters(
+        [Predicate("state", "in", ("TX",)), Predicate("state", "in", ("IA", "TX"))])
+    assert run(filtered._pipeline) == [(6.0,)]
+    assert not unapplied
 
 
 def test_filter_on_a_sql_metric_filters_the_tables_it_reads(duck):
