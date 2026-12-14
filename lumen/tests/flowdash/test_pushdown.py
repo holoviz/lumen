@@ -555,3 +555,13 @@ def test_a_bucket_predicate_keeps_its_flag_through_a_pipeline_round_trip():
     source = DuckDBSource.from_df({"t": pd.DataFrame({"d": pd.to_datetime(["2024-01-01"]), "v": [1]})})
     kept = Pipeline(source=source, table="t")._with_predicates((predicate,))
     assert kept.predicates == (predicate,) and kept.predicates[0].bucket
+
+
+def test_a_filter_on_a_sql_pipeline_with_transforms_runs_before_the_row_limit():
+    from lumen.transforms.base import Columns
+    from lumen.transforms.sql import SQLLimit
+
+    source = DuckDBSource.from_df({"t": pd.DataFrame({"i": range(10), "s": list("abcdefghij")})})
+    pipeline = Pipeline(source=source, table="t", transforms=[Columns(columns=["i", "s"])], sql_transforms=[SQLLimit(limit=5)])
+    filtered = conditioned_pipeline(pipeline, [("i", (7, 9))], limit=5)
+    assert sorted(fetch(filtered, 5)["i"].tolist()) == [7, 8, 9]

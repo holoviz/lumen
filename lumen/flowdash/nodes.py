@@ -844,6 +844,10 @@ def _metric_prefiltered(
     return _clone(pipeline, sql_transforms=sql_transforms), after
 
 
+def _is_legacy_range(value: Any) -> bool:
+    return f"{type(value).__module__}.{type(value).__qualname__}" == "lumen.transforms.base.Range"
+
+
 def condition_predicate(field: str, value: Any, buckets: bool = False) -> P.SQLPredicate | None:
     """
     The typed predicate (``lumen.data.predicates``) of the condition that
@@ -859,7 +863,7 @@ def condition_predicate(field: str, value: Any, buckets: bool = False) -> P.SQLP
     has ``bucket`` set, which ``Pipeline`` applies to the truncated values.
     """
     predicate = P.from_lumen_condition(str(field), value)
-    if isinstance(predicate, P.Between) and (buckets or not (isinstance(value, (tuple, Range)) or type(value).__name__ == "Range")):
+    if isinstance(predicate, P.Between) and (buckets or not (isinstance(value, (tuple, Range)) or _is_legacy_range(value))):
         predicate = dataclasses.replace(predicate, bucket=True)
     return predicate
 
@@ -918,6 +922,12 @@ def conditioned_pipeline(pipeline: Pipeline, conditions: list[tuple[str, Any]],
     else:
         # Narwhals filters the rows the pipeline computes, whose columns its steps may have changed.
         params["predicates"] = (*pipeline.predicates, *_coerced(pipeline, predicates))
+        if pipeline.pipeline is None and pipeline.source._supports_sql:
+            # The source would cut its rows at the limit before they are filtered; fetch cuts after the predicates.
+            sql_transforms = list(pipeline.sql_transforms)
+            while sql_transforms and isinstance(sql_transforms[-1], SQLLimit):
+                sql_transforms.pop()
+            params["sql_transforms"] = sql_transforms
     if straight and not any(isinstance(t, SQLLimit) for t in params.get("sql_transforms", pipeline.sql_transforms)):
         params["sql_transforms"] = [
             *params.get("sql_transforms", pipeline.sql_transforms), SQLLimit(limit=limit, write=pipeline.source.dialect),

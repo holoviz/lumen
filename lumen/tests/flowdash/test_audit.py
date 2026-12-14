@@ -286,7 +286,7 @@ async def test_distinct_values_logs_only_a_query_that_ran(source, session, monke
 def test_a_step_on_a_source_without_sql_names_the_source_it_reads(session, monkeypatch):
     import pandas as pd
 
-    from lumen.flowdash.transforms import SQLAggregate, frame_pipeline
+    from lumen.flowdash.transforms import frame_pipeline
     from lumen.sources.base import InMemorySource
 
     memory = InMemorySource(tables={"t": pd.DataFrame({"g": ["a", "b"], "v": [1, 2]})})
