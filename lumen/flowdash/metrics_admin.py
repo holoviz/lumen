@@ -42,7 +42,8 @@ from panel_flowdash.project import (
     Problem, Project, ProjectError, parse_project_data,
 )
 from panel_flowdash.ui import (
-    BREAKPOINTS, WIDTH, DataTable, chip as ui_chip, style_chip,
+    BREAKPOINTS, COLUMN_ICON_CSS, WIDTH, DataTable, chip as ui_chip,
+    column_label, style_chip,
 )
 from panel_flowdash.value_text import error_text
 from ruamel.yaml import YAML
@@ -57,7 +58,7 @@ from .data import (
 )
 from .markup import esc
 from .metrics import (
-    DBT_KEY, DBT_ORIGIN, SECTION, metrics_page,
+    DBT_KEY, DBT_ORIGIN, SECTION, dimension_types, metrics_page,
 )
 from .metrics_edit import (
     NAME_KEY, NOT_ADMIN_PREVIEW, PREVIEW_ROWS, PREVIEW_TIMEOUT, UNSET,
@@ -315,7 +316,7 @@ class MetricEditor(Viewer):
         self._table.param.watch(lambda _event: self._on_table(), "value")
         self._dimension = pmui.Select(
             label="By", options=[], width=200, margin=0, visible=False,
-            css_classes=["flowdash-metric-preview-by"],
+            css_classes=["flowdash-metric-preview-by"], stylesheets=[COLUMN_ICON_CSS],
         )
         self._run = pmui.Button(
             label="Run preview", icon="play_arrow", variant="outlined", margin=0,
@@ -510,9 +511,12 @@ class MetricEditor(Viewer):
         problems, results = preview_metric(self.project, self.metric_name or "preview", spec, self._dimension.value)
         general = self.show_problems(problems)
         _, dimensions = _fields(spec)
+        declared = spec.get("dimensions")
+        types = dimension_types(declared) if isinstance(declared, Mapping) else {}
         with pn.io.hold():
             self._dimension.param.update(
-                options=dimensions, visible=bool(dimensions) and "sql" not in spec,
+                options={column_label(d, types.get(d)): d for d in dimensions},
+                visible=bool(dimensions) and "sql" not in spec,
                 value=self._dimension.value if self._dimension.value in dimensions else (
                     dimensions[0] if dimensions else None),
             )

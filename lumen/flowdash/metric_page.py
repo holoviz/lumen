@@ -23,14 +23,16 @@ import panel_material_ui as pmui
 from panel.viewable import Viewer
 from panel_flowdash.admin import caption, cell, chip
 from panel_flowdash.project import Problem, ProjectError
-from panel_flowdash.ui import BREAKPOINTS
+from panel_flowdash.ui import (
+    BREAKPOINTS, COLUMN_ICON_CSS, column_icon_html, column_label,
+)
 
 from .access import effective_metric_access
 from .access_editor import (
     ACCESS_CSS, build_access_editor, effective_access_html, load_access_editor,
 )
 from .markup import esc
-from .metrics import DBT_ORIGIN
+from .metrics import DBT_ORIGIN, MEASURE_TYPE, dimension_types
 from .metrics_edit import (
     NOT_ADMIN_ACCESS, PREVIEW_ROWS, PREVIEW_TIMEOUT, UNSET, set_metric_access,
 )
@@ -124,6 +126,11 @@ def _table(head: t.Sequence[str], rows: t.Sequence[t.Sequence[str]]) -> str:
 
 def _code(text: t.Any) -> str:
     return f'<span class="mono">{esc(text)}</span>' if text not in (None, "") else '<span class="muted">-</span>'
+
+
+def _column(name: str, kind: str) -> str:
+    """A measure or dimension in code type, after the icon of its type."""
+    return f'<span class="mono">{column_icon_html(kind)}{esc(name)}</span>'
 
 
 def what_it_does(parameter: t.Any) -> str:
@@ -435,7 +442,7 @@ class MetricPage(Viewer):
 
         def section(title: str, html: str):
             parts.append(pmui.Typography(title, variant="overline", sx=_OVERLINE_SX, margin=(8, 0, 0, 0)))
-            parts.append(cell(f'<div class="k">{html}</div>', stylesheets=[_PAGE_CSS]))
+            parts.append(cell(f'<div class="k">{html}</div>', stylesheets=[_PAGE_CSS, COLUMN_ICON_CSS]))
 
         if metric is None:
             import yaml
@@ -446,13 +453,15 @@ class MetricPage(Viewer):
             section("Query", f"<pre>{esc(metric.sql.strip())}</pre>")
         else:
             section("Measures", _table(["Measure", "Expression", "Format"], [
-                [_code(m.name), _code(m.expr), _code(m.format)] for m in metric.measures.values()
+                [_column(m.name, MEASURE_TYPE), _code(m.expr), _code(m.format)]
+                for m in metric.measures.values()
             ]))
             if metric.dimensions:
+                types = dimension_types(metric.dimensions)
                 section("Dimensions", _table(["Dimension", "Column", "Kind"], [
-                    [_code(d.name), _code(d.column or d.expr),
+                    [_column(d.name, types[key]), _code(d.column or d.expr),
                      esc(f"time, by {' or '.join(d.grains)}" if d.time and d.grains else "time" if d.time else "value")]
-                    for d in metric.dimensions.values()
+                    for key, d in metric.dimensions.items()
                 ]))
         # A metric's limit and order_by are listed with the parameters it declares, as a metric node offers them.
         parameters = {**metric.parameters, **metric.knobs()} if metric.parameters else {}
@@ -485,9 +494,11 @@ class MetricPage(Viewer):
         self._inputs: dict[str, t.Any] = {}
         dimensions = list(metric.dimensions)
         if metric.form == "structured" and dimensions:
-            self._group = pmui.Select(label="Group by", options={"Nothing": "", **{d: d for d in dimensions}},
+            types = dimension_types(metric.dimensions)
+            options = {"Nothing": "", **{column_label(d, types[d]): d for d in dimensions}}
+            self._group = pmui.Select(label="Group by", options=options,
                                       value=dimensions[0], sizing_mode="stretch_width", margin=0,
-                                      css_classes=["lumen-try-group"])
+                                      css_classes=["lumen-try-group"], stylesheets=[COLUMN_ICON_CSS])
             self._group.param.watch(lambda _event: self._sync_filter(), "value")
             parts.append(self._group)
         else:

@@ -32,7 +32,8 @@ from panel_flowdash.admin import (
 )
 from panel_flowdash.project import Problem, Project, ProjectError
 from panel_flowdash.ui import (
-    BREAKPOINTS, DataTable, chip as ui_chip, style_chip,
+    BREAKPOINTS, COLUMN_ICON_CSS, DataTable, chip as ui_chip, column_icon_html,
+    column_type, style_chip,
 )
 from panel_flowdash.value_text import error_text
 
@@ -168,7 +169,10 @@ def _columns_html(columns: Sequence[ColumnInfo]) -> str:
     none = '<span class="muted">-</span>'
     rows = []
     for c in columns:
-        name_html = esc(c.name)
+        kind = column_type(c.type)
+        if kind == "unknown":
+            kind = column_type(c.sql_type)
+        name_html = column_icon_html(kind) + esc(c.name)
         if c.primary_key:
             name_html += '<span class="badge">PK</span>'
         if c.references:
@@ -828,7 +832,7 @@ class CatalogSettings(Viewer):
         close = pmui.IconButton(icon="close", description="Close", size="small", margin=0)
         close.on_click(lambda _event: self.close_table())
         self._details = cell("", stylesheets=[_DETAILS_CSS], styles=_GROW)
-        self._columns = cell("", stylesheets=[_DETAILS_CSS], styles=_GROW)
+        self._columns = cell("", stylesheets=[_DETAILS_CSS, COLUMN_ICON_CSS], styles=_GROW)
         self._sample = cell("", stylesheets=[_DETAILS_CSS], styles=_GROW)
         self._drawer_switch = pmui.Switch(value=True, margin=0, css_classes=["flowdash-catalog-drawer-assistant"])
         self._drawer_switch.param.watch(self._on_drawer_switch, "value")

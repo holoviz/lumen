@@ -103,6 +103,11 @@ def test_the_data_section_shows_the_tables_and_the_metrics(page, tmp_path, monke
     page.locator(".flowdash-admin-row-fleet .fd-cell-check").click()
     expect(page.locator(".lumen-metric-head")).to_contain_text("fleet", timeout=20000)
     assert _path(page) == "/data/metrics/fleet"
+    page.get_by_role("combobox", name="Group by").click()
+    option = page.get_by_role("option", name="state")
+    expect(option.locator(".MuiIcon-colorFdmuted")).to_be_visible()
+    expect(option).not_to_contain_text(":material/")
+    page.keyboard.press("Escape")
     page.locator(".lumen-try-run button").click()
     result = page.locator(".lumen-try-result")
     expect(result).to_contain_text("CA", timeout=15000)
