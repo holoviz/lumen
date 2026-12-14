@@ -24,10 +24,9 @@ import tqdm  # type: ignore
 
 from panel.io.document import unlocked
 from panel.io.state import state as pn_state
-from panel.layout import Column, Row
-from panel.param import Param
+from panel.layout import Column
 from panel.viewable import Viewer
-from panel.widgets import Tabulator, Widget
+from panel.widgets import Widget
 from sqlglot import exp
 
 from .base import Component
@@ -293,6 +292,8 @@ class Pipeline(Viewer, Component):
         self._update_widget_instance = None
         self._loading = False
         self._initialized = False
+        self._lean = _lean
+        self._component_watchers: list[tuple[param.Parameterized, param.parameterized.Watcher]] = []
         self._column_meta_cache: dict[str, ColumnMeta] | None = None
         self._base_column_meta_cache: dict[str, ColumnMeta] | None = None
         super().__init__(source=source, table=table, filters=filters, schema=schema, **params)
@@ -303,12 +304,17 @@ class Pipeline(Viewer, Component):
     @property
     def _update_widget(self):
         if self._update_widget_instance is None:
-            self._update_widget_instance = Param(
-                self.param['update'], widgets={'update': {'color': 'success'}}
-            )[0]
-            if self._stale:
-                self._update_widget_instance.color = 'warning'
+            from panel_material_ui import Button
+
+            # Setting the event directly: a Param button triggers it, which
+            # reads every parameter and so computes ``data`` before the watchers run.
+            button = Button(label=self.param['update'].label, color='warning' if self._stale else 'success')
+            button.on_click(self._apply_update)
+            self._update_widget_instance = button
         return self._update_widget_instance
+
+    def _apply_update(self, event=None):
+        self.update = True
 
     def _update_stale(self, event):
         if event.new:
@@ -320,19 +326,30 @@ class Pipeline(Viewer, Component):
             self._update_widget_instance.color = 'warning' if self._stale else 'success'
 
     def _init_callbacks(self):
+        self.param.watch(self._watch_components, ['filters', 'sql_transforms', 'transforms'])
         self.param.watch(self._update_data, ['filters', 'sql_transforms', 'transforms', 'table', 'update'])
         self.param.watch(self._sync_source, 'source')
         self._source_watcher = self.source.param.watch(self._update_data, self.source._reload_params)
-        for filt in self.filters:
-            filt.param.watch(self._update_data, ['value'])
-        for transform in self.transforms+self.sql_transforms:
-            transform.param.watch(self._update_data, list(transform.param))
-            for fp in transform._field_params:
-                if isinstance(transform.param[fp], param.Selector):
-                    transform.param[fp].objects = list(self.schema)
+        self._watch_components()
         if self.pipeline is not None:
             self.pipeline.param.watch(self._update_stale, '_stale')
             self.pipeline.param.watch(self._update_data, 'data')
+
+    def _watch_components(self, *events: param.parameterized.Event):
+        # Rebound whenever a list is replaced, so edits to the new filters
+        # and transforms update the data too.
+        for obj, watcher in self._component_watchers:
+            obj.param.unwatch(watcher)
+        self._component_watchers = []
+        for filt in self.filters:
+            self._component_watchers.append((filt, filt.param.watch(self._update_data, ['value'])))
+        for transform in self.transforms+self.sql_transforms:
+            self._component_watchers.append(
+                (transform, transform.param.watch(self._update_data, list(transform.param)))
+            )
+            for fp in transform._field_params:
+                if isinstance(transform.param[fp], param.Selector):
+                    transform.param[fp].objects = list(self.schema)
 
     def _sync_source(self, event):
         self._column_meta_cache = None
@@ -396,18 +413,35 @@ class Pipeline(Viewer, Component):
         from .ai.answer import aask_many
         return await aask_many(self, questions, llm=llm, agents=agents, returns=returns, concurrency=concurrency)
 
-    def __panel__(self) -> Row:
-        controls = self.control_panel
-        # Tabulator reads .index and .iloc, so it needs real pandas. This is
-        # the notebook and pn.panel(pipeline) path, which does not go through
-        # View.get_data where the other materialization lives.
-        table = Tabulator(
-            param.rx(as_pandas)(self.param.data), pagination='remote',
-            sizing_mode="stretch_both", min_height=200
-        )
-        if controls:
-            return Row(self.control_panel, table)
-        return table
+    def __panel__(self) -> Viewer:
+        """
+        The pipeline's inspector (provenance, schema, SQL, predicates, size
+        and a preview), beside the widgets of any filters and transforms
+        with controls.
+        """
+        from .pipeline_viewer import PipelineViewer
+
+        return PipelineViewer(pipeline=self, controls=True)
+
+    def _held_data(self):
+        """The data this pipeline holds, or None, without computing it as reading ``data`` does."""
+        if self._lean or self._stale:
+            return None
+        return self._param__private.values.get('data')
+
+    def _materialize(self):
+        """
+        The data this pipeline holds, else its result computed with those of
+        the pipelines it is chained on. Unlike reading ``data`` it raises a
+        failure instead of notifying it, and stores and publishes nothing.
+        """
+        held = self._held_data()
+        return self._compute_data(quiet=True) if held is None else held
+
+    def _repr_mimebundle_(self, include=None, exclude=None):
+        from .pipeline_viewer import mimebundle
+
+        return mimebundle(self, include, exclude)
 
     def to_spec(self, context: dict[str, Any] | None = None) -> dict[str, Any]:
         """
@@ -1007,6 +1041,23 @@ class Pipeline(Viewer, Component):
 
         return list(self._cached_query("distinct", query, run))
 
+    def row_count(self) -> int:
+        """
+        Return the number of rows the pipeline yields with its predicates and
+        limits applied, counted in SQL when the pipeline runs as one statement.
+        """
+        sql = self.compiled_sql()
+        if sql is None:
+            return len(self.to_frame())
+        dialect = P.normalize_dialect(getattr(self.source, "dialect", None))
+        query = self._wrap_select(sql, "_lumen_count", exp.Count(this=exp.Star())).sql(dialect=dialect)
+
+        def run() -> int:
+            df = self.source.execute(query)
+            return int(P.unwrap_scalar(df.iloc[0, 0])) if len(df) else 0
+
+        return self._cached_query("count", query, run)
+
     def _metric_span_sql(
         self, col: str, dialect: str | None, metric_sql: str,
     ) -> tuple[str, str, exp.Expression | None] | None:
@@ -1248,7 +1299,7 @@ class Pipeline(Viewer, Component):
             return None
         return SQLColumns(columns=columns)
 
-    def _compute_data(self, *, include_predicates: bool = True):
+    def _compute_data(self, *, include_predicates: bool = True, quiet: bool = False):
         if include_predicates and (self.predicates or self._filter_query()) and self._is_lean_sql():
             if (sql := self.compiled_sql()) is not None:
                 return to_backend(self._fetch_frame(sql).to_native(), self.dataframe_backend)
@@ -1269,6 +1320,8 @@ class Pipeline(Viewer, Component):
                 # see every column.
                 query['sql_transforms'] = [*query.get('sql_transforms', []), pushdown]
             data = self.source.get(self.table, **query)
+        elif quiet:
+            data = FilterTransform.apply_to(self.pipeline._materialize(), conditions=list(query.items()))
         else:
             pipelines = []
             current = self
@@ -1324,6 +1377,10 @@ class Pipeline(Viewer, Component):
     def _update_data(self, *events: param.parameterized.Event, force: bool = False):
         if not self._initialized or self._loading:
             return
+        if any(e.name in ('sql_transforms', 'table') or isinstance(e.obj, SQLTransform) for e in events):
+            # They change the columns the result has, not only its rows.
+            self._column_meta_cache = None
+            self._base_column_meta_cache = None
         if not force and not self.auto_update and not self.update:
             self._stale = True
             return
@@ -1548,7 +1605,7 @@ class Pipeline(Viewer, Component):
                 {self.table: self.schema}
             )
         self.filters.append(filt)
-        filt.param.watch(self._update_data, ['value'])
+        self._component_watchers.append((filt, filt.param.watch(self._update_data, ['value'])))
         self._stale = True
 
     def add_transform(self, transform: Transform, **kwargs):
@@ -1575,7 +1632,9 @@ class Pipeline(Viewer, Component):
             self._base_column_meta_cache = None
         else:
             self.transforms.append(transform)
-        transform.param.watch(self._update_data, list(transform.param))
+        self._component_watchers.append(
+            (transform, transform.param.watch(self._update_data, list(transform.param)))
+        )
         self._stale = True
 
     def chain(

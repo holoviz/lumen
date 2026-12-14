@@ -93,6 +93,19 @@ class NumpyDumper(yaml.SafeDumper):
             data = str(data)
         return super().represent_data(data)
 
+
+def in_kernel() -> bool:
+    """Whether code runs in a Jupyter kernel, where Panel output gets comms."""
+    try:
+        from IPython import get_ipython
+    except ImportError:
+        return False
+    try:
+        return get_ipython().kernel is not None
+    except AttributeError:  # no IPython at all, or a terminal IPython
+        return False
+
+
 def is_narwhals(obj):
     """Return True if obj is a narwhals DataFrame or LazyFrame.
 
