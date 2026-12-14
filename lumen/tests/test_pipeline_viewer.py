@@ -144,8 +144,10 @@ def test_viewer_unwatches_a_replaced_pipeline(pipeline, source):
 def test_a_dropped_viewer_stops_watching_its_pipeline(pipeline):
     import gc
 
+    # Without rendering, so nothing but the pipeline's watcher could keep the viewer alive.
     watchers = len(pipeline.param.watchers.get("data", {}).get("value", []))
-    viewer = PipelineViewer(pipeline=pipeline)
+    with patch.object(PipelineViewer, "_refresh"):
+        viewer = PipelineViewer(pipeline=pipeline)
     assert len(pipeline.param.watchers["data"]["value"]) == watchers + 1
     del viewer
     gc.collect()
