@@ -8,6 +8,7 @@ from functools import partial
 
 import panel as pn
 import param
+from panel.viewable import Viewable
 
 from markdown_it import MarkdownIt
 from panel.layout.base import Column, Row
@@ -445,7 +446,7 @@ class StoryReport(Report):
         if self._story.title:
             heading = Typography(self._story.title, variant="h4", margin=(10, 10, 0, 10))
             if editable and self.llm is not None:
-                controls = [heading]
+                controls: list[Viewable] = [heading]
                 if len(self._story.versions) > 1:
                     version = Select(
                         options={f"Version {i+1}": i for i in range(len(self._story.versions))},

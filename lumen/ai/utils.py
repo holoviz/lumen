@@ -19,7 +19,7 @@ from functools import reduce, wraps
 from operator import getitem
 from pathlib import Path
 from textwrap import dedent
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, Literal, cast
 from urllib.parse import parse_qs
 
 import numpy as np
@@ -872,7 +872,7 @@ def stream_details(content: Any, step: Any, title: str = "Expand for details", a
         language = match.group(1)
         code = match.group(2)
 
-        details = Details(
+        details = cast(Callable[..., Details], Details)(
             f"```{language}\n{code}```",
             title=title,
             collapsed=True,

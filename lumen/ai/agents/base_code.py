@@ -12,7 +12,8 @@ from __future__ import annotations
 import asyncio
 
 from abc import abstractmethod
-from typing import TYPE_CHECKING, Any
+from collections.abc import Callable
+from typing import TYPE_CHECKING, Any, cast
 
 import param
 
@@ -154,7 +155,7 @@ class BaseCodeAgent(BaseViewAgent):
             label="Accept",
             on_click=lambda _: approval_event.set()
         )
-        prompt_content = Details(
+        prompt_content = cast(Callable[..., Details], Details)(
             code_display,
             collapsed=False,
             header=Row(

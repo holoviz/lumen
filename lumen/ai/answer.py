@@ -24,7 +24,7 @@ from contextlib import suppress
 from dataclasses import dataclass
 from functools import cache
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 import hvplot.pandas  # noqa: F401  registers .hvplot, used by answer.map
 import nbformat
@@ -39,6 +39,7 @@ from panel.config import panel_extension
 from panel.pane import Markdown, Vega
 from panel.pane.vega import ds_to_records
 from panel.widgets import CodeEditor
+from panel.viewable import Viewable
 from panel_material_ui import (
     Alert, Button, Card, ChatInterface, Column, Row,
 )
@@ -1835,28 +1836,28 @@ class Answer(param.Parameterized):
         if self.status in ("error", "unanswerable"):
             # The data lacking what was asked is not a failure, so it is not red
             severity = "info" if self.status == "unanswerable" else "error"
-            parts = [Alert(object=self.error, severity=severity, title=self.value, sizing_mode="stretch_width")]
+            parts: list[Viewable | View | hvPlotView] = [Alert(object=self.error, severity=severity, title=self.value, sizing_mode="stretch_width")]
             if self.sql:
-                parts.append(Card(
+                parts.append(cast(Callable[..., Card], Card)(
                     Markdown(f"```sql\n{self.sql}\n```"), title="Failed SQL" if self._sql_failed else "SQL",
                     collapsed=not self._sql_failed, sizing_mode="stretch_width",
                 ))
         else:
-            parts = [Markdown(self.value, sizing_mode="stretch_width")] if self.value else []
+            parts: list[Viewable | View | hvPlotView] = [Markdown(self.value, sizing_mode="stretch_width")] if self.value else []
             if self.view is not None:
                 parts.append(self._chart_part(self.view))
                 parts.append(ask_box(self, self._ask_from_box))
             if self._cap_note:
                 parts.append(Alert(object=self._cap_note, severity="info", sizing_mode="stretch_width"))
             if self.sql:
-                parts.append(Card(
+                parts.append(cast(Callable[..., Card], Card)(
                     Markdown(f"```sql\n{self.sql}\n```"), title="SQL", collapsed=True,
                     sizing_mode="stretch_width",
                 ))
             if (chart_spec := self._chart_spec()) is not None:
                 parts.append(self._spec_card(*chart_spec, chart_index=1 if self.value else 0))
         if self._steps_text:
-            parts.append(Card(
+            parts.append(cast(Callable[..., Card], Card)(
                 Markdown(self._steps_text, sizing_mode="stretch_width"), title="Steps", collapsed=True,
                 sizing_mode="stretch_width",
             ))
@@ -1987,7 +1988,7 @@ class Answer(param.Parameterized):
         edit.on_click(start)
         redraw.on_click(apply)
         cancel.on_click(lambda event: editing(False))
-        return Card(code, edit, editor, error, actions, title="Spec", collapsed=True, sizing_mode="stretch_width")
+        return cast(Callable[..., Card], Card)(code, edit, editor, error, actions, title="Spec", collapsed=True, sizing_mode="stretch_width")
 
     def _chart_spec(self) -> tuple[str, str] | None:
         """

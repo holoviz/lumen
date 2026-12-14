@@ -4,7 +4,7 @@ import asyncio
 import io
 
 from abc import abstractmethod
-from collections.abc import Iterable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from functools import partial
 from types import FunctionType
 from typing import TYPE_CHECKING, Any, cast, final
@@ -1636,7 +1636,7 @@ class ActorTask(ExecutableTask):
         return Column(
             *self._render_controls(),
             Divider(sizing_mode="stretch_width", margin=(10, 0)),
-            Card(
+            cast(Callable[..., Card], Card)(
                 prompt, margin=(10, 0, 10, 0), title=title, title_variant="h4",
                 sizing_mode="stretch_width"
             )
