@@ -116,6 +116,14 @@ def test_a_preview_logs_once_and_a_second_read_of_its_rows_none(source, session)
     assert SECRET not in json.dumps(session.entries())
 
 
+def test_two_pipelines_sharing_one_query_each_log_their_read(source, session, executed):
+    fetch(table_pipeline(source, "customers"), 5)
+    fetch(table_pipeline(source, "customers"), 5)
+    assert len([q for q in executed if q.endswith("LIMIT 5")]) == 1
+    assert [entry["table"] for entry in _entries(session)] == ["customers", "customers"]
+    assert SECRET not in json.dumps(session.entries())
+
+
 def test_a_sql_nodes_downstream_read_of_its_result_is_not_logged_again(source, session):
     node = SQLNode(source=source, sql="SELECT * FROM orders")
     fetch(node._object, 100)

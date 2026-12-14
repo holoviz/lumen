@@ -481,37 +481,6 @@ class VegaLiteAgent(BaseCodeAgent):
             update_dict = load_yaml(result.yaml_update)
         return step_name, update_dict
 
-    @classmethod
-    def _extract_as_keys(cls, transforms: list[dict]) -> list[str]:
-        """
-        Extracts all 'as' field names from a list of Vega-Lite transform definitions.
-
-        Parameters
-        ----------
-        transforms : list[dict]
-            A list of Vega-Lite transform objects.
-
-        Returns
-        -------
-        list[str]
-            A list of field names from 'as' keys (flattened, deduplicated).
-        """
-        as_fields = []
-        for t in transforms:
-            # Top-level 'as'
-            if "as" in t:
-                if isinstance(t["as"], list):
-                    as_fields.extend(t["as"])
-                elif isinstance(t["as"], str):
-                    as_fields.append(t["as"])
-            for key in ("aggregate", "joinaggregate", "window"):
-                if key in t and isinstance(t[key], list):
-                    for entry in t[key]:
-                        if "as" in entry:
-                            as_fields.append(entry["as"])
-
-        return list(dict.fromkeys(as_fields))
-
     @retry_llm_output()
     async def _generate_yaml_spec(
         self,

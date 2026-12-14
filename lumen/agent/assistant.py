@@ -31,13 +31,15 @@ from .explore import OwnNodesOnly
 from .history import stub_superseded_lookups
 from .honesty import REVIEW_MARK, TurnGuard
 from .labels import register_tool_labels
+from .local import OllamaContext, resolve_model
 from .notices import register as register_notices
 from .report import HAS_REPORT_HOOKS, REPORT_INSTRUCTIONS
 from .step_text import register as register_step_text
 from .tool_calls import FlowDashToolCalls
 
 # The instructions stay the same for a whole conversation and for every
-# source, so the provider's prompt cache keeps them; what changes reaches the
+# source, so a provider that caches prompts by itself keeps them (for
+# Anthropic models see OTHER_MODEL_SETTINGS); what changes reaches the
 # model through tool results. The SQL guidance and dialect notes follow the
 # reference text of SQLAgent's prompt (prompts/SQLAgent/main.jinja2), except
 # that a question about the single highest or lowest row gets a LIMIT.
@@ -143,25 +145,30 @@ Use the dialect list_tables names for the source.
 # the cap, so a request that may reason gets REASONING_MAX_TOKENS instead (see
 # ``ReasoningBudget``); a host passing its own settings that turn reasoning on
 # must raise or drop the cap itself. These are the settings of models from the
-# OpenAI and Azure providers (OPENAI_SYSTEMS); other providers' models get OTHER_MODEL_SETTINGS. Model
+# OpenAI, Azure and Ollama providers (OPENAI_SYSTEMS); other providers' models get OTHER_MODEL_SETTINGS. Model
 # settings are recorded with the eval run settings, not in the agent
 # fingerprint a cassette checks.
 MAX_TOKENS = 1000
 MODEL_SETTINGS = {"openai_reasoning_effort": "none", "max_tokens": MAX_TOKENS}
 
-# ``openai_reasoning_effort`` only reaches the OpenAI and Azure providers'
-# models, so the others turn reasoning off with pydantic-ai's provider-neutral
+# ``openai_reasoning_effort`` only reaches the OpenAI-style providers' models,
+# so the others turn reasoning off with pydantic-ai's provider-neutral
 # ``thinking``, including OpenAI's models through OpenRouter, which get the
 # same request this way. A model that cannot stop reasoning (e.g. Gemini Pro
 # or DeepSeek's reasoner) reasons at its lowest effort instead, under
-# REASONING_MAX_TOKENS. Anthropic models, directly or
-# through OpenRouter, cache a prompt only below explicit breakpoints, which
-# ``cache`` places after the instructions, the tool definitions and the last
-# message; models that cache by themselves or not at all ignore it. On the
-# OpenAI and Azure providers ``cache`` would change the requests to a longer,
-# priced retention, so their models keep MODEL_SETTINGS.
+# REASONING_MAX_TOKENS. Anthropic models, directly or through OpenRouter, cache
+# a prompt only below explicit breakpoints, which ``cache`` places after the
+# instructions, the tool definitions and the last message; models that cache by
+# themselves or not at all ignore it. FlowDash writes its instructions at each
+# run, so pydantic-ai places no breakpoint after them and only the other two
+# apply. On the OpenAI and Azure providers ``cache`` would change the requests
+# to a longer, priced retention, so their models keep MODEL_SETTINGS.
 OTHER_MODEL_SETTINGS = {"thinking": False, "max_tokens": MAX_TOKENS, "cache": True}
-OPENAI_SYSTEMS = frozenset({"openai", "azure"})
+# pydantic-ai sends nothing for ``thinking=False`` to an Ollama model, whose profile does not
+# declare ``reasoning_effort='none'``, so a Qwen model would reason at its default effort and spend
+# the cap on it. Ollama's OpenAI endpoint takes ``reasoning_effort='none'``: it turns thinking
+# off where the model can, and to its lowest effort on models that always reason (gpt-oss).
+OPENAI_SYSTEMS = frozenset({"openai", "azure", "ollama"})
 
 
 def model_settings_for(model: Any) -> dict[str, Any]:
@@ -459,6 +466,10 @@ EXPLORE_FOLLOW_UPS = """\
 - Build every follow-up on the answer it is about, including narrowing it, e.g. to show
   only one region: query that answer by its table name with add_sql(source=<its SQL node>),
   and order that query yourself.
+- When the user says an earlier answer is broken, e.g. "the chart isn't connected" or "it's
+  empty", look at its nodes with list_tables(node=...) before anything else. list_tables
+  says when a node's input is not connected or still waits for a value; if its nodes are
+  connected and have data, tell the user so instead of placing the same answer again.
 """
 
 EXPLORE_INSTRUCTIONS = INSTRUCTIONS.replace(BUILD_ON, EXPLORE_BUILD_ON).replace(FOLLOW_UPS, EXPLORE_FOLLOW_UPS)
@@ -503,7 +514,9 @@ def create_agent(model: Any = None, *, instructions: str | None = None, model_se
     Parameters
     ----------
     model
-        A pydantic-ai model or model name, e.g. ``"openai:gpt-6-luna"``.
+        A pydantic-ai model or model name, e.g. ``"openai:gpt-6-luna"``, or
+        ``"ollama:gpt-oss:20b"`` for a model on a local Ollama server (see
+        ``lumen.agent.local``).
     instructions
         Extra instructions appended to Lumen's.
     model_settings
@@ -538,6 +551,7 @@ def create_agent(model: Any = None, *, instructions: str | None = None, model_se
     **kwargs
         Passed on to ``panel_flowdash.agent.create_agent``.
     """
+    model = resolve_model(model)
     settings: Any = (lambda ctx: model_settings_for(ctx.model)) if model_settings is None else dict(model_settings)
     if isinstance(dashboard_tools, str):
         dashboard_tools = DASHBOARD_TOOLS[dashboard_tools]
@@ -555,7 +569,7 @@ def create_agent(model: Any = None, *, instructions: str | None = None, model_se
     capabilities = [
         ProcessHistory(stub_superseded_lookups), ProcessHistory(add_dashboard_state), guard, calls,
         *kwargs.pop("capabilities", []), KeepTileSlots(name for name in authoring.tools if name != "update_chart"),
-        CheckedConfig(), ReasoningRequired(), *([ReasoningBudget()] if model_settings is None else []),
+        CheckedConfig(), ReasoningRequired(), OllamaContext(), *([ReasoningBudget()] if model_settings is None else []),
     ]
     # set_config now runs the SQL it is given, so fixing a query may take a few tries, and a
     # second cut-off answer or the review after an unplaced one would otherwise end the run.

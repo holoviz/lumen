@@ -40,6 +40,7 @@ import threading
 import time
 import weakref
 
+from collections import OrderedDict
 from collections.abc import (
     Callable, Iterator, Mapping, Sequence,
 )
@@ -71,6 +72,7 @@ from panel_flowdash.selection import (
 )
 from panel_flowdash.util import is_failure
 
+from .._vegalite import is_compound_vegalite
 from ..data.sql import _legal_order
 from ..data.utils import ANSI_ESCAPE
 from ..pipeline import Pipeline
@@ -81,13 +83,15 @@ from ..transforms.sql import (
     NO_BOOLEAN_LITERALS, MetricAggregate, SQLDistinct, SQLFilter, SQLLimit,
     SQLMinMax, SQLSort,
 )
-from ..util import get_dataframe_schema
+from ..util import geometry_columns, get_dataframe_schema
 from .access import (
     access_denied_metric, access_denied_source, access_denied_tables,
     authorized_metrics, authorized_tables, can_access_metric,
     can_access_source, can_access_table, restricted_tables, sql_access_denied,
 )
-from .audit import in_session, reads_from, record_query
+from .audit import (
+    in_session, query_source_of, reads_from, record_query, session_document,
+)
 from .chart_design import drawn as drawn_chart
 from .checks import (
     CheckDiagnostic, _engine_error, _read, _unverified, check_chart,
@@ -179,6 +183,171 @@ _RESULT_SOURCES: weakref.WeakKeyDictionary[Pipeline, list] = weakref.WeakKeyDict
 _METRIC_DIMENSIONS: weakref.WeakKeyDictionary[Pipeline, dict[str, tuple[str, str | None]]] = (
     weakref.WeakKeyDictionary()
 )
+
+# Rows and filter options shared by the pipelines of one session that run the same SQL
+# on one source, e.g. sibling views under a global filter. They are held per session
+# document, so they go with the session and a new session queries afresh; outside a
+# session nothing is shared, and neither is anything read from a source with
+# ``cache_data`` off or one that reads such a source. Each source's entries reset when
+# it or a source it reads reloads, redefines its tables or is forgotten.
+_COLUMN_VALUES_CACHE_SIZE = 128
+_FETCHED_SQL_CACHE_SIZE = 32
+# Bytes of shared rows a session keeps per source; a larger result is not shared.
+_FETCHED_SQL_CACHE_BYTES = 64 * 2**20
+_SOURCE_CACHE_LOCK = threading.Lock()
+_COLUMN_VALUES = "column_values"
+_FETCHED_SQL = "fetched_sql"
+_SESSION_CACHES: weakref.WeakKeyDictionary[Any, dict[str, weakref.WeakKeyDictionary]] = (
+    weakref.WeakKeyDictionary()
+)
+# Bumped when a source's shared entries are dropped, so a read that started earlier
+# cannot store its rows afterwards.
+_GENERATIONS: weakref.WeakKeyDictionary[Source, int] = weakref.WeakKeyDictionary()
+# The shared entries each pipeline's rows went into or came from, so replacing the
+# pipeline drops them without rebuilding its SQL on what may be an obsolete source.
+_SHARED_KEYS: weakref.WeakKeyDictionary[Pipeline, list[tuple[weakref.ref, Any]]] = (
+    weakref.WeakKeyDictionary()
+)
+# Bumped when a pipeline is replaced, so a fetch of it still running, e.g. a card's
+# preview, cannot share its rows after the replaced pipeline's entries were dropped.
+_PUBLISH_TOKENS: weakref.WeakKeyDictionary[Pipeline, int] = weakref.WeakKeyDictionary()
+
+
+def _lineage(source: Any) -> list[Source]:
+    """``source``, the host source it derives from and the source its query runs on."""
+    if not isinstance(source, Source):
+        return []
+    found = {id(source): source}
+    upstream = query_source_of(source)
+    for item in (root_of(source), upstream, root_of(upstream)):
+        if isinstance(item, Source):
+            found.setdefault(id(item), item)
+    return list(found.values())
+
+
+def _tables_token(source: Source) -> Any:
+    tables = getattr(source, "tables", None)
+    if isinstance(tables, dict):
+        return tuple((k, v if isinstance(v, str) else id(v)) for k, v in tables.items())
+    if isinstance(tables, list):
+        return tuple(tables)
+    return tables
+
+
+def _cache_state(source: Any) -> tuple | None:
+    """
+    What the shared entries of ``source`` are valid for: the generation,
+    data cache and tables of each source in its lineage. None when one of
+    them has ``cache_data`` off, so nothing is shared. Call it holding
+    ``_SOURCE_CACHE_LOCK``.
+    """
+    lineage = _lineage(source)
+    if not lineage or not all(getattr(s, "cache_data", True) for s in lineage):
+        return None
+    return tuple((_GENERATIONS.get(s, 0), getattr(s, "_cache", None), _tables_token(s)) for s in lineage)
+
+
+def _same_state(a: tuple | None, b: tuple | None) -> bool:
+    if a is None or b is None or len(a) != len(b):
+        return False
+    # The data cache by identity: a source that reloads replaces it.
+    return all(x[0] == y[0] and x[1] is y[1] and x[2] == y[2] for x, y in zip(a, b, strict=True))
+
+
+def _source_cache(kind: str, source: Any, state: tuple | None, create: bool = False) -> OrderedDict | None:
+    """
+    The current session's ``kind`` cache for ``source`` while it is valid
+    for ``state``, see ``_cache_state``, or None outside a session or with
+    caching off. Call it holding ``_SOURCE_CACHE_LOCK``.
+    """
+    doc = session_document()
+    if doc is None or state is None or not _same_state(state, _cache_state(source)):
+        return None
+    stores = _SESSION_CACHES.get(doc)
+    if stores is None:
+        if not create:
+            return None
+        stores = _SESSION_CACHES[doc] = {}
+    store = stores.setdefault(kind, weakref.WeakKeyDictionary())
+    entry = store.get(source)
+    if entry is None or not _same_state(entry[0], state):
+        if entry is not None:
+            del store[source]
+        if not create:
+            return None
+        cache: OrderedDict = OrderedDict()
+        store[source] = (state, cache)
+        return cache
+    return entry[1]
+
+
+def _remember_shared(pipeline: Pipeline, cache: OrderedDict, key: Any) -> None:
+    keys = _SHARED_KEYS.setdefault(pipeline, [])
+    if not any(ref() is cache and k == key for ref, k in keys):
+        keys.append((weakref.ref(cache), key))
+
+
+def _bounded_set(cache: OrderedDict, key: Any, value: Any, max_size: int) -> None:
+    cache[key] = value
+    cache.move_to_end(key)
+    while len(cache) > max_size:
+        cache.popitem(last=False)
+
+
+def _isolated(frame: Any) -> Any:
+    """
+    ``frame`` as a pandas DataFrame of its own, so changing it changes no
+    other reader's rows. The copy is deep even where pandas copies on write:
+    ``Series.array`` and ``to_numpy`` hand out the shared storage itself,
+    and writing to it bypasses copy-on-write. Other frames come back as
+    they are.
+    """
+    if isinstance(frame, pd.DataFrame):
+        return frame.copy(deep=True)
+    return frame
+
+
+# What ``pd.api.types.infer_dtype`` calls a column of immutable scalars, which
+# ``memory_usage(deep=True)`` measures in full.
+_SCALAR_KINDS = frozenset({
+    "empty", "string", "bytes", "integer", "floating", "mixed-integer-float", "decimal",
+    "complex", "boolean", "datetime64", "datetime", "date", "timedelta64", "timedelta",
+    "time", "period", "interval",
+})
+
+
+def _frame_bytes(frame: Any) -> int | None:
+    """
+    The bytes ``frame`` holds, or None when they cannot be measured: a
+    column of lists, dicts or other objects, whose contents ``memory_usage``
+    does not count and which a copy would share with every reader, or a
+    geometry column, which ``memory_usage`` counts as one pointer per row.
+    """
+    if not isinstance(frame, pd.DataFrame):
+        return None
+    try:
+        if geometry_columns(frame):
+            return None
+        for values in (frame.index, *(frame.iloc[:, i] for i in range(frame.shape[1]))):
+            if values.dtype == object and pd.api.types.infer_dtype(values, skipna=True) not in _SCALAR_KINDS:
+                return None
+        return int(frame.memory_usage(index=True, deep=True).sum())
+    except Exception:
+        return None
+
+
+def _forget_source_caches(source: Any) -> None:
+    """Drop every session's cached rows and filter options of ``source`` and the sources it reads."""
+    lineage = _lineage(source)
+    if not lineage:
+        return
+    with _SOURCE_CACHE_LOCK:
+        for target in lineage:
+            _GENERATIONS[target] = _GENERATIONS.get(target, 0) + 1
+        for stores in list(_SESSION_CACHES.values()):
+            for store in stores.values():
+                for target in lineage:
+                    store.pop(target, None)
 
 
 # Marks a table that only keeps a name an earlier release gave a served file, so
@@ -595,15 +764,59 @@ def filterable_columns(pipeline: Pipeline) -> list[str]:
     return list(dict.fromkeys([*columns, *base]))
 
 
-def _pushed_down(pipeline: Pipeline, condition: list[tuple[str, Any]]) -> tuple[Pipeline, list[tuple[str, Any]]]:
+def _plain_dimensions(transform: MetricAggregate) -> dict[str, str]:
+    """The dimensions of a structured metric that are a column of the rows it aggregates, by name, with that column."""
+    plain = {}
+    for name, expr in transform.dimensions:
+        parsed = sqlglot.parse_one(expr, read=transform.read)
+        if isinstance(parsed, sqlglot.exp.Column) and not parsed.table:
+            plain[name] = parsed.name
+    return plain
+
+
+def _truncated_columns(pipeline: Pipeline, plain: dict[str, str] | None = None) -> dict[str, str]:
+    """
+    The time dimensions of a structured metric pipeline that truncate a
+    column of the rows it aggregates to a grain, by name, with that column,
+    given its ``plain`` dimensions if known. Only a pipeline whose
+    aggregated rows ``input_rows_sql`` can read has them: the span of the
+    column is then read there, otherwise ``column_values`` could only offer
+    the bucket starts, and a range over those would drop the last bucket.
+    """
+    step = _metric_step(pipeline)
+    if step is None or not isinstance(step[1], MetricAggregate):
+        return {}
+    transform = step[1]
+    if plain is None:
+        plain = _plain_dimensions(transform)
+    dimensions = _METRIC_DIMENSIONS.get(pipeline, {})
+    truncated = {}
+    for name, _ in transform.dimensions:
+        column = dimensions.get(name, (None,))[0]
+        if name in plain or name not in transform.temporal or column not in transform.columns:
+            continue
+        if input_rows_sql(pipeline, SourceColumn(column)) is not None:
+            truncated[name] = column
+    return truncated
+
+
+def _pushed_down(pipeline: Pipeline, condition: list[tuple[str, Any]],
+                 buckets: bool = False) -> tuple[Pipeline, list[tuple[str, Any]]]:
     """
     ``pipeline`` with the conditions that filter a metric's rows before it
     aggregates them applied there, and the conditions left to filter its
     result. A condition on a column of the aggregated rows, or on a
-    dimension that is one, filters before the aggregation; one on a measure
-    or a truncated time dimension filters the result. On a SQL metric a
-    condition on a column of a table the query reads that the result does
-    not have filters that table inside the query.
+    dimension that is one, filters before the aggregation, and so does a
+    range on a time dimension that truncates a column to a grain, on the
+    column's times: a bucket that starts before the range keeps its rows
+    inside it. With ``buckets``, as for a chart's selection, which
+    highlights the bars whose start is in the brush, such a range selects
+    whole buckets instead. A value or list of values on a truncated time
+    dimension, e.g. a clicked bar, selects buckets, and so does any
+    condition on a time dimension defined by an ``expr``; one on a measure
+    filters the result. On a SQL metric a condition on a column of a table
+    the query reads that the result does not have filters that table
+    inside the query.
     """
     step = _metric_step(pipeline)
     if step is None:
@@ -612,15 +825,14 @@ def _pushed_down(pipeline: Pipeline, condition: list[tuple[str, Any]]) -> tuple[
     outputs = pipeline_columns(pipeline)
     before, after = [], []
     if isinstance(transform, MetricAggregate):
-        plain = {}
-        for name, expr in transform.dimensions:
-            parsed = sqlglot.parse_one(expr, read=transform.read)
-            if isinstance(parsed, sqlglot.exp.Column) and not parsed.table:
-                plain[name] = parsed.name
+        plain = _plain_dimensions(transform)
+        truncated = {} if buckets else _truncated_columns(pipeline, plain)
         for field, value in condition:
             column = isinstance(field, SourceColumn)
             if field in plain and not column:
                 before.append((plain[field], value))
+            elif field in truncated and not column and isinstance(value, (tuple, Range)):
+                before.append((truncated[field], value))
             elif (column or field not in outputs) and field in transform.columns:
                 before.append((field, value))
             else:
@@ -655,11 +867,13 @@ def _pushed_down(pipeline: Pipeline, condition: list[tuple[str, Any]]) -> tuple[
 
 
 def conditioned_pipeline(pipeline: Pipeline, conditions: list[tuple[str, Any]],
-                         limit: int = RESULT_LIMIT) -> Pipeline:
+                         limit: int = RESULT_LIMIT, buckets: bool = False) -> Pipeline:
     """
     ``pipeline`` keeping the rows that match every ``(field, value)``
     condition, as one filter step. On a metric pipeline a condition on the
-    rows it aggregates is applied before the aggregation, see ``_pushed_down``.
+    rows it aggregates is applied before the aggregation, and ``buckets``
+    keeps a range on a truncated time dimension on whole buckets, see
+    ``_pushed_down``.
     """
     _check_pipeline(pipeline)
     columns = filterable_columns(pipeline)
@@ -669,7 +883,7 @@ def conditioned_pipeline(pipeline: Pipeline, conditions: list[tuple[str, Any]],
     condition = [(field, filter_condition(value)) for field, value in conditions if filter_value(value)]
     if not condition:
         return pipeline
-    pipeline, condition = _pushed_down(pipeline, condition)
+    pipeline, condition = _pushed_down(pipeline, condition, buckets)
     if not condition:
         return pipeline
     if pipeline.pipeline is not None:
@@ -759,6 +973,83 @@ def input_rows_sql(pipeline: Pipeline, field: str) -> str | None:
     return None if missing else sql
 
 
+def _pipeline_sql_parts(
+    pipeline: Pipeline, limit: int
+) -> tuple[str, str, int, tuple[str, tuple[str, ...]]] | None:
+    sql = pipeline_sql(pipeline)
+    source = pipeline.source
+    if sql is None or pipeline.table in getattr(source, "table_params", {}) or pipeline.transforms:
+        return None
+    executed_sql = SQLLimit(limit=limit, write=source.dialect).apply(sql)
+    step = next((t for t in pipeline.sql_transforms if isinstance(t, MetricAggregate)), None)
+    temporal = tuple(step.temporal) if step is not None else ()
+    # Key by SQL without trailing SQLLimit so sibling globally-filtered pipelines and previews share one fetch.
+    trailing = True
+    seen_limit = False
+    sql_limits = [limit]
+    for transform in pipeline.sql_transforms:
+        if isinstance(transform, SQLLimit):
+            seen_limit = True
+            if transform.limit is not None:
+                sql_limits.append(transform.limit)
+        elif seen_limit:
+            trailing = False
+            break
+    if trailing:
+        cache_sql = pipeline_sql(pipeline, limits=False) or sql
+        effective_limit = min(sql_limits)
+    else:
+        cache_sql = executed_sql
+        effective_limit = limit
+    return sql, executed_sql, effective_limit, (cache_sql, temporal)
+
+
+def _forget_pipeline_sql(pipeline: Pipeline) -> None:
+    """Drop the shared rows ``pipeline`` stored or read, by the keys ``fetch`` used."""
+    with _SOURCE_CACHE_LOCK:
+        _PUBLISH_TOKENS[pipeline] = _PUBLISH_TOKENS.get(pipeline, 0) + 1
+        for ref, key in _SHARED_KEYS.pop(pipeline, ()):
+            if (cache := ref()) is not None:
+                cache.pop(key, None)
+
+
+def _covers(entry: tuple[int, Any, int], limit: float) -> bool:
+    """Whether shared rows fetched under ``entry``'s limit hold the first ``limit`` rows."""
+    fetched_limit, rows, _ = entry
+    return fetched_limit >= limit or len(rows) < fetched_limit
+
+
+def _share_rows(
+    pipeline: Pipeline, source: Source, state: tuple | None, token: int, key: Any, limit: int, data: Any
+) -> None:
+    """
+    Keep a copy of ``data``, fetched under ``limit`` by a query that began
+    in ``state`` while ``pipeline``'s publication token was ``token``, for
+    the session's other pipelines that run ``key``: one result per key,
+    the one holding the most rows, within the session's count and byte
+    budget for ``source``. Rows whose size cannot be measured are not kept.
+    """
+    if state is None or session_document() is None:
+        return
+    size = _frame_bytes(data)
+    if size is None or size > _FETCHED_SQL_CACHE_BYTES:
+        return
+    with _SOURCE_CACHE_LOCK:
+        if _PUBLISH_TOKENS.get(pipeline, 0) != token:
+            return
+        sql_cache = _source_cache(_FETCHED_SQL, source, state, create=True)
+        if sql_cache is None:
+            return
+        _remember_shared(pipeline, sql_cache, key)
+        entry = sql_cache.get(key)
+        if entry is not None and _covers(entry, math.inf if len(data) < limit else limit):
+            sql_cache.move_to_end(key)
+            return
+        _bounded_set(sql_cache, key, (limit, _isolated(data), size), _FETCHED_SQL_CACHE_SIZE)
+        while len(sql_cache) > 1 and sum(e[2] for e in sql_cache.values()) > _FETCHED_SQL_CACHE_BYTES:
+            sql_cache.popitem(last=False)
+
+
 def fetch(pipeline: Pipeline, limit: int = RESULT_LIMIT, timeout: float = NODE_TIMEOUT) -> Any:
     """
     The rows of ``pipeline``, at most ``limit``, raising what the source
@@ -778,18 +1069,43 @@ def fetch(pipeline: Pipeline, limit: int = RESULT_LIMIT, timeout: float = NODE_T
     for fetched_limit, data in list(fetched.items()):
         if fetched_limit >= limit:
             return data if len(data) <= limit else data.head(limit)
-    sql = pipeline_sql(pipeline)
     source = pipeline.source
-    if sql is not None and pipeline.table not in getattr(source, "table_params", {}) and not pipeline.transforms:
-        data = execute(source, SQLLimit(limit=limit, write=source.dialect).apply(sql), timeout)
+    parts = _pipeline_sql_parts(pipeline, limit)
+    if parts is not None:
+        sql, executed_sql, effective_limit, sql_key = parts
         # A table the source defines by an expression, e.g. a file it reads, is named for itself.
-        record_query(source, tables=sql_tables(sql, source.dialect) or [pipeline.table])
+        tables = sql_tables(sql, source.dialect) or [pipeline.table]
+        primed = (id(source), executed_sql) in _RESULTS
+        with _SOURCE_CACHE_LOCK:
+            # Taken before the query runs, so rows read across a refresh are not shared after it.
+            state = _cache_state(source)
+            token = _PUBLISH_TOKENS.get(pipeline, 0)
+            sql_cache = None if primed else _source_cache(_FETCHED_SQL, source, state)
+            entry = sql_cache.get(sql_key) if sql_cache is not None else None
+            if entry is not None and _covers(entry, effective_limit):
+                sql_cache.move_to_end(sql_key)
+                _remember_shared(pipeline, sql_cache, sql_key)
+                cached = entry[1]
+                result = _isolated(cached if len(cached) <= effective_limit else cached.head(effective_limit))
+            else:
+                result = None
+        if result is not None:
+            # Rows shared with another pipeline are still a read of its tables.
+            record_query(source, tables=tables)
+            fetched[limit] = result
+            return result
+        data = execute(source, executed_sql, timeout)
+        record_query(source, tables=tables)
+        data = _parse_temporal(pipeline, data if len(data) <= limit else data.head(limit))
+        _share_rows(pipeline, source, state, token, sql_key, effective_limit, data)
+        fetched[limit] = data
+        return data
     else:
         data = _compute(pipeline, timeout)
         record_query(source, tables=[pipeline.table])
-    data = _parse_temporal(pipeline, data if len(data) <= limit else data.head(limit))
-    fetched[limit] = data
-    return data
+        data = _parse_temporal(pipeline, data if len(data) <= limit else data.head(limit))
+        fetched[limit] = data
+        return data
 
 
 # FlowDash's global filters (panel-flowdash releases after 0.1.0rc7) hand a view the
@@ -978,9 +1294,20 @@ def _plain(value: Any) -> Any:
     return value
 
 
-def _bound(value: Any) -> Any:
-    value = python_value(value)
-    return value.to_pydatetime() if isinstance(value, pd.Timestamp) else value
+def _bound(value: Any, upper: bool = False) -> Any:
+    """
+    ``value`` as a bound of a span, a time to the microsecond a ``datetime``
+    holds: rounded down for the lower bound and up for the upper one, so the
+    span still holds a column's times with nanoseconds.
+    """
+    if isinstance(value, (pd.Timestamp, np.datetime64)):
+        time = pd.Timestamp(value)
+        # Shift by the nanoseconds rather than flooring: flooring a tz-aware
+        # time goes through its wall clock and fails in a DST fall-back hour.
+        if ns := time.nanosecond:
+            time += pd.Timedelta(1000 - ns if upper else -ns, unit="ns")
+        return time.to_pydatetime()
+    return python_value(value)
 
 
 def column_values(pipeline: Any, column: str, limit: int = FILTER_OPTIONS, span: bool = False,
@@ -993,7 +1320,8 @@ def column_values(pipeline: Any, column: str, limit: int = FILTER_OPTIONS, span:
     so no rows are fetched; otherwise they come from the fetched rows.
     Dates are given in ISO format, as panel-flowdash offers them. A metric
     dimension its result lacks offers the values of its column in the rows
-    the metric aggregates, see ``metric_dimensions``.
+    the metric aggregates, see ``metric_dimensions``, and the span of a time
+    dimension that truncates a column is that column's, see ``_pushed_down``.
     """
     if not isinstance(pipeline, Pipeline):
         return None
@@ -1001,8 +1329,21 @@ def column_values(pipeline: Any, column: str, limit: int = FILTER_OPTIONS, span:
     field = column if dimension is None else SourceColumn(dimension[0])
     if dimension is None and column not in pipeline_columns(pipeline):
         return None
+    if span and dimension is None and (raw := _truncated_columns(pipeline).get(column)):
+        field = SourceColumn(raw)
     source = pipeline.source
     sql = input_rows_sql(pipeline, field)
+    cache_key = (sql, str(field), limit, span) if sql is not None else None
+    state = None
+    if cache_key is not None:
+        with _SOURCE_CACHE_LOCK:
+            # Taken before the query runs, so values read across a refresh are not shared after it.
+            state = _cache_state(source)
+            col_cache = _source_cache(_COLUMN_VALUES, source, state)
+            if col_cache is not None and cache_key in col_cache:
+                col_cache.move_to_end(cache_key)
+                cached = col_cache[cache_key]
+                return list(cached) if isinstance(cached, list) else cached
     if sql is not None:
         dialect = source.dialect
         if span:
@@ -1020,14 +1361,22 @@ def column_values(pipeline: Any, column: str, limit: int = FILTER_OPTIONS, span:
         return None
     series = series.dropna()
     if series.empty:
-        return None
-    if span:
-        return tuple(_bound(v) for v in (series.min(), series.max()))
-    values = list(dict.fromkeys(_plain(v) for v in series))[:limit]
-    try:
-        return sorted(values)
-    except TypeError:
-        return sorted(values, key=str)
+        result: list | tuple | None = None
+    elif span:
+        result = _bound(series.min()), _bound(series.max(), upper=True)
+    else:
+        values = list(dict.fromkeys(_plain(v) for v in series))[:limit]
+        try:
+            result = sorted(values)
+        except TypeError:
+            result = sorted(values, key=str)
+    if cache_key is not None:
+        with _SOURCE_CACHE_LOCK:
+            col_cache = _source_cache(_COLUMN_VALUES, source, state, create=True)
+            if col_cache is not None:
+                stored = list(result) if isinstance(result, list) else result
+                _bounded_set(col_cache, cache_key, stored, _COLUMN_VALUES_CACHE_SIZE)
+    return result
 
 
 def _parse_temporal(pipeline: Pipeline, data: Any) -> Any:
@@ -1108,6 +1457,9 @@ def forget(pipeline: Any) -> None:
         _FETCHED.pop(pipeline, None)
         _PREVIEW_FAILED.pop(pipeline, None)
         forget_distinct(pipeline)
+        _forget_source_caches(pipeline.source)
+        with _SOURCE_CACHE_LOCK:
+            _SHARED_KEYS.pop(pipeline, None)
 
 
 def _compute(pipeline: Pipeline, timeout: float) -> Any:
@@ -1606,6 +1958,7 @@ class LumenNode(Viewer):
         for source in inputs:
             if isinstance(source, Source):
                 source.clear_cache()
+                _forget_source_caches(source)
             if isinstance(source, BaseSQLSource):
                 forget_probes(source)
         self._refresh()
@@ -2093,6 +2446,13 @@ class PipelineNode(GlobalFilterTarget, LumenNode):
 
     _waiting = ""
 
+    def _refresh(self, *events):
+        old = self._object
+        super()._refresh(*events)
+        # Drop the replaced pipeline's SQL entry so toggling a filter value back re-runs fresh SQL.
+        if isinstance(old, Pipeline) and old is not self._object and old is not getattr(self, "pipeline", None):
+            _forget_pipeline_sql(old)
+
     def _body(self):
         pipeline = self._object
         if pipeline is None:
@@ -2212,7 +2572,7 @@ class FilterNode(PipelineNode):
         if self.field:
             pipeline = filtered_pipeline(pipeline, self.field, self.value, limit)
         if self.selection is not None and not self.selection.empty:
-            pipeline = conditioned_pipeline(pipeline, selection_conditions(self.selection), limit)
+            pipeline = conditioned_pipeline(pipeline, selection_conditions(self.selection), limit, buckets=True)
         return pipeline
 
     @param.output(param.Parameter)
@@ -2682,8 +3042,6 @@ def responsive_spec(spec: dict[str, Any]) -> dict[str, Any]:
     ``autosize`` is ``"pad"`` or ``"none"``. A compound chart, which
     Vega-Lite cannot size to a container, is returned as it is.
     """
-    from ..ai.utils import is_compound_vegalite
-
     autosize = spec.get("autosize")
     if isinstance(autosize, dict):
         autosize = autosize.get("type")
@@ -3009,6 +3367,27 @@ class LumenViewNode(GlobalFilterTarget, LumenNode):
         return self._preview(spec, data)
 
 
+def _reads_any_column(spec: Any) -> bool:
+    """
+    Whether a Vega-Lite ``spec`` may read columns it names nowhere under a
+    ``field``: through a ``transform``, a ``repeat``, a tooltip of the whole
+    row or a ``datum`` expression.
+    """
+    if isinstance(spec, dict):
+        if "transform" in spec or "repeat" in spec:
+            return True
+        tooltip = spec.get("tooltip")
+        if isinstance(tooltip, dict) and tooltip.get("content") == "data":
+            return True
+        return any(
+            (key in ("test", "expr") and isinstance(value, str) and "datum" in value) or _reads_any_column(value)
+            for key, value in spec.items()
+        )
+    if isinstance(spec, list):
+        return any(_reads_any_column(item) for item in spec)
+    return False
+
+
 @register_view(
     title="Lumen Vega-Lite view", icon="bar_chart",
     description=(
@@ -3050,6 +3429,17 @@ class ViewNode(LumenViewNode):
     def __init__(self, **params):
         self._link = None
         super().__init__(**params)
+
+    def _view_rows(self, rows: Any, spec: dict[str, Any]) -> Any:
+        if not isinstance(rows, pd.DataFrame) or rows.empty:
+            return rows
+        if _reads_any_column(spec):
+            return rows
+        needed = self.spec_fields(spec)
+        keep = [c for c in rows.columns if c in needed]
+        if not keep or len(keep) == len(rows.columns):
+            return rows
+        return rows[keep]
 
     def _drawn(self, spec: dict[str, Any], rows: Any) -> tuple[dict[str, Any], Any]:
         return drawn_chart(spec, rows)

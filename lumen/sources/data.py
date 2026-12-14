@@ -23,6 +23,7 @@ from ..pipeline import Pipeline
 from ..util import as_pandas, normalize_table_name, try_import_xarray
 from .base import Source
 from .duckdb import DuckDBSource
+from .ingest import read_geo_file
 from .xarray_sql import XARRAY_EXTENSIONS, XArraySQLSource
 
 if TYPE_CHECKING:
@@ -463,9 +464,6 @@ def _resolve_geo_source(src: str, extension: str) -> Source:
     path = Path(src).absolute()
     if not path.exists():
         raise FileNotFoundError(f"Data file not found: {src}")
-
-    # Deferred: the upload helpers live in lumen.ai, which only geo files need
-    from ..ai.controls.ingest.utils import read_geo_file
 
     alias = normalize_table_name(path.stem)
     with open(path, 'rb') as f:

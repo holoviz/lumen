@@ -111,13 +111,18 @@ def shares_values(column: str | None = None, values: Iterable[Any] = ()) -> bool
     return column is None or not (sharing.mask_pii and looks_like_pii(column, values))
 
 
+def pii_columns(df: pd.DataFrame) -> list:
+    """The columns of df whose name or first values look like personal data."""
+    sample = df.head(50)
+    # Every column: personal data also sits in pandas string and category columns
+    return [col for col in df.columns if looks_like_pii(col, sample[col].dropna().tolist())]
+
+
 def mask_frame(df: pd.DataFrame) -> pd.DataFrame:
     """A copy of df with the values of personal-data columns masked, if masking is on."""
     if not sharing.mask_pii:
         return df
-    sample = df.head(50)
-    # Every column: personal data also sits in pandas string and category columns
-    masked = [col for col in df.columns if looks_like_pii(col, sample[col].dropna().tolist())]
+    masked = pii_columns(df)
     if not masked:
         return df
     df = df.copy()

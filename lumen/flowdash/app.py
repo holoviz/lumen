@@ -367,6 +367,13 @@ def lumen_explore_agent(model: Any, choice: Any = None, **kwargs: Any):
     return create_explore_agent(model, **kwargs)
 
 
+def _report_context(*args: Any, **kwargs: Any) -> Any:
+    # Deferred so build_routes does not eagerly import lumen.agent / pydantic_ai / lumen.ai.
+    from ..agent.report import report_context
+
+    return report_context(*args, **kwargs)
+
+
 def build_routes(
     data: Sequence[str | os.PathLike | Source] = (),
     *,
@@ -469,9 +476,7 @@ def build_routes(
     if params.get("explore_agent") in (None, True):
         params.setdefault("explore_agent_factory", partial(lumen_explore_agent, **checks))
     if "agent_report_context" not in params:
-        from ..agent.report import report_context
-
-        params["agent_report_context"] = report_context
+        params["agent_report_context"] = _report_context
     db_path = Path(db_path) if db_path else Path.cwd() / "dashboards.db"
     if isinstance(project, Project):
         project_dir = Path(project.path).resolve().parent if project.path else Path.cwd()
@@ -497,6 +502,7 @@ def build_routes(
         project = _working_project(context)
     elif not isinstance(project, Project):
         project = load_project(project, {**context, "project_dir": Path(project).resolve().parent})
+    _resolve_ollama_models(models, project)
     if analysis_access is None and (rules := project.get(ANALYSES_SECTION)):
         context[ANALYSES_ACCESS_KEY] = rules
     if params.get("decision_provider") is None:
@@ -538,6 +544,31 @@ def build_routes(
     )
     default_title = "Lumen" if title is None else None
     return {path: _lumen_session(factory, uploads, data, default_title) for path, factory in routes.items()}
+
+
+def _resolve_ollama_models(models: list[dict[str, Any]], project: Project) -> None:
+    """
+    Give each ``ollama:`` model of ``models`` the model it runs, on the
+    server ``lumen.agent.local.ollama_endpoint()`` names, unless the project
+    file's ``ai:`` section configures the Ollama provider. pydantic-ai makes
+    such an id into a model only with ``$OLLAMA_BASE_URL`` set, so the model
+    picker would otherwise offer it disabled.
+    """
+    if not any(entry["id"].startswith("ollama:") for entry in models):
+        return
+    try:
+        providers = (project.get("ai") or {}).get("providers") or {}
+    except ProjectError:
+        providers = {}
+    if providers.get("ollama"):
+        return
+    from ..agent.local import resolve_model
+
+    for entry in models:
+        if entry["id"].startswith("ollama:") and "model" not in entry:
+            model = resolve_model(entry["id"])
+            if not isinstance(model, str):
+                entry["model"] = model
 
 
 def project_theme(project: Project | str | os.PathLike | None) -> Mapping[str, Any]:

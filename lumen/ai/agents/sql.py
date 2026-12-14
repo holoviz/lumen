@@ -13,15 +13,16 @@ from pydantic.fields import FieldInfo
 
 from ...data.sql import (  # noqa: F401
     DISTINCT_VALUES_LIMIT, EXPLORATION_MAX_ROWS, EXPLORATION_MAX_TOKENS,
-    EXPLORATION_PREVIEW_COLS, EXPLORATION_PREVIEW_ROWS, _format_value,
-    _known_columns, _source_slugs, build_distinct_values_sql,
-    execute_distinct_values, execute_exploration_sql,
-    format_exploration_result, resolve_exploration_source,
-    resolve_source_table, validate_read_only_sql,
+    EXPLORATION_PREVIEW_COLS, EXPLORATION_PREVIEW_ROWS, PROMPT_OTHER_TABLES,
+    SCHEMA_MAX_TOKENS, _format_value, _known_columns, _source_slugs,
+    build_distinct_values_sql, execute_distinct_values,
+    execute_exploration_sql, format_exploration_result,
+    resolve_exploration_source, resolve_source_table, validate_read_only_sql,
 )
 from ...data.sql_names import (
     check_names, describe as describe_names, source_schema,
 )
+from ...data.sql_review import TableFacts, review_sql, table_facts
 from ...filters import ConstantFilter
 from ...pipeline import Pipeline
 from ...sources.base import BaseSQLSource, QueryTimeoutError, Source
@@ -41,8 +42,6 @@ from ..llm import Message, SubmitTool
 from ..models import RetrySpec
 from ..schemas import Metaset, resolve_table_slug
 from ..sharing import shares_values, sharing
-from ..sql_review import TableFacts, geographic_crs, review_sql
-from ..table_stats import get_stats_store
 from ..tool_trace import ModelCall, ToolCall
 from ..tools import FunctionTool
 from ..tools.gridded import gridded_sql_tools
@@ -54,15 +53,9 @@ from ..utils import (
 from .base_lumen import BaseLumenAgent
 
 VALIDATION_MAX_ROWS = PROFILE_SAMPLE_ROWS
-# Schema YAML is dense (nested keys, enum lists) and tokenizes near 2.5
-# chars/token, so the previous 12k-character cap admitted ~4.5k tokens.
-SCHEMA_MAX_TOKENS = 3000
 # Source tables profiled for one query. Each costs a query, and a join across
 # more inputs than this is not worth the round trips.
 SOURCE_PROFILE_MAX_TABLES = 3
-# Tables the data summary lists by name only, after the described ones. The
-# catalog browsing tool is only worth offering when the catalog exceeds both.
-PROMPT_OTHER_TABLES = 25
 # Accuracy falls as exploration grows (74% with 1-2 tool calls, 37% with 11+
 # on BIRD), so a small budget the model is told about beats a large one.
 MAIN_TOOL_ROUNDS = 6
@@ -1311,29 +1304,7 @@ class SQLAgent(BaseLumenAgent):
     @staticmethod
     def _table_facts(source: BaseSQLSource, tables: list[str]) -> dict[str, TableFacts]:
         """The geometry CRSs and CF units the SQL review checks a query against."""
-        facts = {}
-        for table in tables:
-            stats = get_stats_store().get(source, table)
-            if stats is not None:
-                # Cached, so the review costs no query: GEOMETRY('EPSG:4326') and the like
-                geometry = {
-                    column.name: geographic_crs(column.type) for column in stats.columns
-                    if (column.type or "").upper().startswith("GEOMETRY")
-                }
-            else:
-                try:
-                    # One row is enough for the CRS; the full schema would scan the table
-                    schema = source.get_schema(table, limit=1)
-                except Exception:
-                    # The review is advice; a table it cannot describe is skipped
-                    continue
-                geometry = {
-                    column: bool(props.get("geographic")) for column, props in schema.items()
-                    if isinstance(props, dict) and props.get("format") == "geometry"
-                }
-            units = source.column_units(table) if isinstance(source, XArraySQLSource) else {}
-            facts[table] = TableFacts(geometry=geometry, units=units)
-        return facts
+        return table_facts(source, tables)
 
     def _submit_sql_tool(
         self, sources: dict[tuple[str, str], BaseSQLSource], checked: dict[str, t.Any]

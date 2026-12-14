@@ -370,21 +370,30 @@ SCENARIOS: list[Scenario] = [
 ]
 
 
-# The checks that failed in the recorded baseline (gpt-6-luna on branch_2.0 with panel-flowdash
-# 0.1.0rc10, the turn guard's repeat-error and request budgets, and the turn review off), each with
+# The checks that failed in the recorded baseline (gpt-6-luna on branch_2.0, the turn guard's
+# repeat-error and request budgets, and the turn review off), each with
 # the workstream of the improvement plan expected to fix it. Replaying the cassettes reports them as
 # xfail, and as XPASS once a change makes them pass.
 EXPECTED_FAILURES: dict[str, dict[str, str]] = {
-    # A Lumen table view has no title option, so the model finds no way to rename the table and
-    # places a new table under the asked-for name instead.
+    # A Lumen table view has no title option, so the model finds no way to give the table a title
+    # and renames the dashboard with set_title instead, leaving the table as it was.
     "rename_table": {"1/node_title": "W1", "1/in_place": "W2"},
     # The model answers the why question by placing a corrected query rather than in its reply.
     "why_question": {"1/no_new_nodes": "W6"},
-    # The demo Y lapses the guard does not yet catch: a mean of the airports' means, a top airline
-    # picked from a handful of flights, and a metric whose inner join drops SJU.
-    "mean_across_airports": {"1/kpi_values": "W6"},
+    # The demo Y lapses the guard does not yet catch: a top airline picked from a handful of
+    # flights, and a metric whose inner join drops SJU.
     "top_airline_delay": {"1/kpi_values": "W6"},
     "busiest_from_jfk": {"1/fifth": "W6", "1/answer": "W6"},
+    # Failures of the latest recording that vary from one live run to the next (a second run
+    # passed these and failed other checks of its own): a count of Californian quakes the model
+    # placed as a node holding 20 rather than 242, a top-quakes table filtered to 'Northern
+    # California' that misses the strongest one, a layered chart without a colour legend, and
+    # capacities left in MW when asked for GW.
+    # mean_across_airports (the mean of the airports' means) and email_schedule pass in this
+    # recording but still fail in other live runs, so the pass is not a fix.
+    "california_quakes": {"1/value": "W4", "1/strongest": "W4"},
+    "rolling_average": {"1/legend": "W5"},
+    "units_gw": {"1/numbers": "W2"},
 }
 
 for _scenario in SCENARIOS:

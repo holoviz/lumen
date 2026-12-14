@@ -179,7 +179,8 @@ def test_agent_model_gives_get_report_lumens_context(csv):
 
     app = build_routes([str(csv)], db_path=csv.parent / "dash.db", agent_model="test")["/"]()
 
-    assert app.agent_report_context is report_context
+    ops = DashboardOps(app.editor)
+    assert app.agent_report_context(ops) == report_context(ops)
 
 
 def test_repeated_agent_model_flags_reach_the_app(csv):
@@ -218,6 +219,25 @@ def test_several_agent_models_offer_a_picker(csv):
     assert app.agent_model == "test"
     assert [(m.id, m.label) for m in chat_params["models"]] == [("test", "Test"), ("openai:gpt-6-luna", "Luna")]
     assert chat_params["model_id"] == "test"
+
+
+def test_ollama_models_beside_others_are_offered_without_ollama_base_url(csv, monkeypatch):
+    pytest.importorskip("pydantic_ai.providers.ollama")
+    for name in ("OLLAMA_BASE_URL", "OLLAMA_HOST"):
+        monkeypatch.delenv(name, raising=False)
+    routes = build_routes(
+        [str(csv)], db_path=csv.parent / "dash.db",
+        agent_model=["ollama:gpt-oss:20b=Local", "ollama:qwen3.6:35b-a3b", "test=Test"],
+    )
+    app = routes["/"]()
+    picker = app.agent_session.drawer.chat._model_picker
+
+    assert [m.id for m in app.agent_session.drawer.chat_params["models"]] == [
+        "ollama:gpt-oss:20b", "ollama:qwen3.6:35b-a3b", "test",
+    ]
+    assert not set(picker.unavailable) & {"ollama:gpt-oss:20b", "ollama:qwen3.6:35b-a3b"}
+    model = app.agent_models[0]["model"]
+    assert (model.system, str(model.base_url)) == ("ollama", "http://127.0.0.1:11434/v1/")
 
 
 def test_agent_model_without_an_id_is_refused(csv):
@@ -286,7 +306,8 @@ def test_a_projects_configured_model_gives_get_report_lumens_context(csv, projec
 
     app = build_routes([str(csv)], db_path=csv.parent / "dash.db", project=project_models)["/"]()
 
-    assert app.agent_report_context is report_context
+    ops = DashboardOps(app.editor)
+    assert app.agent_report_context(ops) == report_context(ops)
 
 
 def test_a_model_offered_only_to_explore_is_left_out_of_the_assistant(csv, project_models):
@@ -807,7 +828,7 @@ from pathlib import Path
 
 import param
 
-from lumen.ai.analysis import Analysis
+from lumen.analysis import Analysis
 from lumen.tests.flowdash.util import read_output
 
 sys.path.insert(0, str(Path(__file__).parent))
@@ -834,9 +855,8 @@ NOT_AN_ANALYSIS = param.Parameterized
 
 @pytest.fixture
 def analyses_file(csv):
-    pytest.importorskip("lumen.ai.analysis")
     (csv.parent / "shared_analysis.py").write_text(
-        "from lumen.ai.analysis import Analysis\n\n\nclass Shared(Analysis):\n    pass\n"
+        "from lumen.analysis import Analysis\n\n\nclass Shared(Analysis):\n    pass\n"
     )
     path = csv.parent / "my_analyses.py"
     path.write_text(ANALYSES_PY)
@@ -1065,3 +1085,51 @@ def test_a_logo_given_in_code_wins_over_lumens(csv):
     )["/"]()
 
     assert app._page.logo == "https://example.com/logo.png"
+
+
+def test_build_routes_and_hydration_do_not_import_agent_or_ai(tmp_path):
+    import subprocess
+
+    csv = tmp_path / "sales.csv"
+    csv.write_text("category,amount,extra\nA,10,1\nB,20,2\n")
+    project = tmp_path / "flowdash.yaml"
+    project.write_text("general: {}\n")
+    code = f"""
+import sys
+from bokeh.document import Document
+from panel.io.state import set_curdoc
+from panel_flowdash.agent import DashboardOps
+from lumen.flowdash import SOURCE_ID, TABLE_ID, VIEW_ID
+from lumen.flowdash.app import build_routes
+
+routes = build_routes([{str(csv)!r}], db_path={str(tmp_path / 'dash.db')!r}, project={str(project)!r})
+doc = Document()
+with set_curdoc(doc):
+    app = routes["/"]()
+    ops = DashboardOps(app.editor)
+    ops.add_node(SOURCE_ID, {{"ref": "sales"}}, name="src")
+    ops.add_node(TABLE_ID, {{"table": "sales"}}, name="tbl")
+    ops.connect("src.source", "tbl.source")
+    ops.add_node(
+        VIEW_ID,
+        {{"spec": {{"mark": "bar", "encoding": {{"x": {{"field": "category", "type": "nominal"}}, "y": {{"field": "amount", "type": "quantitative"}}}}}}}},
+        name="chart",
+    )
+    ops.connect("tbl.pipeline", "chart.pipeline")
+    assert len(app.editor.node_component(ops.instance_id("chart"))._object.pipeline.data) == 2
+
+loaded = [m for m in ("lumen.ai", "lumen.agent", "lumen.agent.assistant", "pydantic_ai", "openai") if m in sys.modules]
+assert not loaded, f"Unexpectedly imported: {{loaded}}"
+assert callable(app.agent_report_context)
+app.editor.dispose()
+"""
+    subprocess.run([sys.executable, "-c", code], check=True)
+
+
+def test_lazy_report_context_loads_on_first_call(csv):
+    from lumen.agent.report import report_context
+    from lumen.flowdash.app import _report_context
+
+    app = build_routes([str(csv)], db_path=csv.parent / "dash.db")["/"]()
+    assert app.agent_report_context is _report_context
+    assert _report_context(DashboardOps(app.editor)) == report_context(DashboardOps(app.editor))

@@ -12,7 +12,7 @@ from panel_flowdash import FlowDash
 from panel_flowdash.agent import (
     DashboardOps, OperationError, OutputUnavailable,
 )
-from panel_flowdash.selection import Predicate
+from panel_flowdash.selection import Predicate, Selection
 
 from lumen.flowdash import (
     COMPONENTS, DATA_ID, FILTER_ID, METRIC_ID, METRICS_KEY, SOURCES_KEY,
@@ -24,7 +24,10 @@ from lumen.flowdash.choices import metric_presets
 from lumen.flowdash.metrics import (
     MetricError, Query, aggregate, bind_sql, default_limit, read_metrics,
 )
-from lumen.flowdash.nodes import result_source, result_table, set_row_ceiling
+from lumen.flowdash.nodes import (
+    column_values, globally_filtered, result_source, result_table,
+    set_row_ceiling,
+)
 from lumen.flowdash.project import (
     PROJECT_FILE, ProjectError, load_project, parse_project, project_beside,
 )
@@ -343,6 +346,115 @@ def test_time_grains(request, engine, grain, expected, order_by):
     assert [str(online)[:10] for online, _ in run(descending)] == expected[::-1]
 
 
+@pytest.mark.parametrize("grain", ["year", "quarter", "month", "week", "day"])
+@pytest.mark.parametrize("engine", ["duck", "lite"])
+def test_a_range_over_all_rows_on_a_truncated_time_dimension_keeps_every_bucket(request, engine, grain):
+    if engine == "lite":
+        request.applymarker(pytest.mark.xfail(strict=True, reason=(
+            "SQLite compares TEXT dates with the range's start as text, '2001-05-17' < '2001-05-17 00:00:00' (T528)"
+        )))
+    source = request.getfixturevalue(engine)
+    capacity = metrics_for(source)["capacity"]
+    pipeline = metric_pipeline(capacity, source, Query(["turbines"], ["online"], grain=grain, parameters={"since": 2001}))
+    # The range starts on Roscoe's day, after the start of its year, quarter, month and week.
+    everything = filtered_pipeline(pipeline, "online", (dt.date(2001, 5, 17), dt.date(2015, 8, 9)))
+    assert run(everything) == run(pipeline)
+
+
+@pytest.mark.parametrize("engine", ["duck", "lite"])
+def test_a_range_on_a_truncated_time_dimension_filters_the_rows_before_aggregation(request, engine):
+    source = request.getfixturevalue(engine)
+    capacity = metrics_for(source)["capacity"]
+    by_week = metric_pipeline(capacity, source, Query(["turbines"], ["online"], grain="week", parameters={"since": 1990}))
+    # The week of 2001-05-14 starts before the range but holds Roscoe's row of the 17th; 2010-11-02 is after it.
+    ranged = filtered_pipeline(by_week, "online", (dt.date(2001, 5, 15), dt.date(2010, 11, 1)))
+    sql = " ".join(pipeline_sql(ranged).split())
+    assert sql.index("BETWEEN") < sql.index("GROUP BY")
+    assert [(str(week)[:10], n) for week, n in run(ranged)] == [("2001-05-14", 1), ("2010-03-29", 1)]
+
+
+def test_a_range_on_a_time_dimension_defined_by_an_expr_selects_buckets(duck):
+    text = PROJECT.replace(
+        "      online: {column: online, type: time, grains: [year, quarter, month, week, day]}\n",
+        "      online: {expr: \"CAST(online AS DATE)\", type: time, grains: [week]}\n",
+    )
+    assert text != PROJECT
+    capacity = metrics_for(duck, text)["capacity"]
+    by_week = metric_pipeline(capacity, duck, Query(["turbines"], ["online"], grain="week", parameters={"since": 1990}))
+    ranged = filtered_pipeline(by_week, "online", (dt.date(2001, 5, 15), dt.date(2010, 11, 1)))
+    sql = " ".join(pipeline_sql(ranged).split())
+    # The week of 2001-05-14 starts before the range and is dropped; that of 2010-11-01 starts inside it.
+    assert sql.index("GROUP BY") < sql.index("BETWEEN")
+    assert [(str(week)[:10], n) for week, n in run(ranged)] == [("2010-03-29", 1), ("2010-11-01", 1)]
+
+
+@pytest.mark.parametrize("grain", ["year", "week"])
+@pytest.mark.parametrize("name", ["online", "when"])
+def test_a_global_range_over_the_span_of_a_truncated_time_dimension_keeps_every_bucket(duck, grain, name):
+    text = PROJECT.replace("      online: {column: online,", f"      {name}: {{column: online,")
+    assert ("online:" in text) == (name == "online")
+    capacity = metrics_for(duck, text)["capacity"]
+    pipeline = metric_pipeline(capacity, duck, Query(["turbines"], [name], grain=grain, parameters={"since": 1990}))
+    # The span is the column's, not the bucket starts', so the last bucket's rows after its start stay in.
+    span = column_values(pipeline, name, span=True)
+    assert [str(v)[:10] for v in span] == ["1999-02-01", "2015-08-09"]
+    assert column_values(pipeline, name)[-1].startswith("2015-01-01" if grain == "year" else "2015-08-03")
+    everything = globally_filtered(pipeline, {name: Predicate(name, "range", span)})
+    assert run(everything) == run(pipeline)
+
+
+def test_a_global_range_over_the_span_of_a_truncated_time_dimension_keeps_every_bucket_of_a_parameterized_table():
+    source = DuckDBSource(uri=":memory:", tables={"turbines": values_sql()}, table_params={"turbines": []})
+    capacity = metrics_for(source)["capacity"]
+    pipeline = metric_pipeline(capacity, source, Query(["turbines"], ["online"], grain="week", parameters={"since": 1990}))
+    # Without a statement for the aggregated rows the span is the buckets', and so is the range.
+    span = column_values(pipeline, "online", span=True)
+    assert [str(v)[:10] for v in span] == ["1999-02-01", "2015-08-03"]
+    everything = globally_filtered(pipeline, {"online": Predicate("online", "range", span)})
+    assert run(everything) == run(pipeline)
+
+
+def test_a_global_range_over_the_span_of_a_truncated_nanosecond_time_dimension_keeps_every_bucket():
+    sql = values_sql().replace("DATE '", "TIMESTAMP_NS '").replace("', ", " 10:00:00.123456789', ")
+    assert "TIMESTAMP_NS '2015-08-09 10:00:00.123456789'" in sql
+    source = DuckDBSource(uri=":memory:", tables={"turbines": sql})
+    capacity = metrics_for(source)["capacity"]
+    pipeline = metric_pipeline(capacity, source, Query(["turbines"], ["online"], grain="week", parameters={"since": 1990}))
+    span = column_values(pipeline, "online", span=True)
+    # A datetime holds microseconds: the upper bound is rounded up to still hold the last row.
+    assert span == (dt.datetime(1999, 2, 1, 10, 0, 0, 123456), dt.datetime(2015, 8, 9, 10, 0, 0, 123457))
+    everything = globally_filtered(pipeline, {"online": Predicate("online", "range", span)})
+    assert run(everything) == run(pipeline)
+
+
+def test_a_global_range_filter_on_a_truncated_time_dimension_offers_the_span_of_its_column(dashboard):
+    ops = dashboard
+    ops.add_node(METRIC_ID, {"metric": "capacity", "measures": ["turbines"], "dimensions": ["online"],
+                             "grain": "week"}, name="by_week")
+    spec = {"mark": "bar", "encoding": {"x": {"field": "online", "type": "temporal"},
+                                        "y": {"field": "turbines", "type": "quantitative"}}}
+    ops.add_node(VIEW_ID, {"spec": spec}, name="chart")
+    ops.connect("by_week.pipeline", "chart.pipeline")
+    chart = instance(ops, "chart")
+    everything = chart._object.pipeline.data.values.tolist()
+    editor = ops.editor
+    editor.set_filters([{"column": "online", "widget": "range"}])
+    span = editor._global_filters.span("online")
+    assert [str(v)[:10] for v in span] == ["2001-05-17", "2015-08-09"]
+    editor.set_filter_value("online", [v.isoformat() for v in span])
+    assert chart._object.pipeline.data.values.tolist() == everything
+    assert str(everything[-1][0])[:10] == "2015-08-03"
+
+
+def test_a_value_on_a_truncated_time_dimension_selects_its_bucket(duck):
+    capacity = metrics_for(duck)["capacity"]
+    by_week = metric_pipeline(capacity, duck, Query(["turbines"], ["online"], grain="week", parameters={"since": 1990}))
+    week = filtered_pipeline(by_week, "online", dt.date(2001, 5, 14))
+    sql = " ".join(pipeline_sql(week).split())
+    assert sql.index("GROUP BY") < sql.index("BETWEEN")
+    assert [(str(w)[:10], n) for w, n in run(week)] == [("2001-05-14", 1)]
+
+
 @pytest.mark.parametrize("engine", ["duck", "lite"])
 def test_a_time_dimension_orders_the_rows_unless_order_by_is_set(request, engine):
     source = request.getfixturevalue(engine)
@@ -462,6 +574,21 @@ def test_a_view_of_a_metric_cut_at_its_own_limit_says_so(dashboard):
     assert (provenance.label, provenance.icon) == ("Metric: top_projects", None)
 
 
+def test_a_brush_on_a_truncated_time_dimension_keeps_the_buckets_it_highlights(dashboard):
+    ops = dashboard
+    ops.add_node(METRIC_ID, {"metric": "capacity", "measures": ["turbines"], "dimensions": ["online"],
+                             "grain": "month"}, name="monthly")
+    ops.set_inputs("monthly", {"parameters": {"since": 1990}})
+    ops.add_node(FILTER_ID, {}, name="brushed")
+    ops.connect("monthly.pipeline", "brushed.pipeline")
+    # A chart highlights the bars whose start is inside the brush: November but not March of 2010.
+    instance(ops, "brushed").selection = Selection((
+        Predicate("online", "range", (dt.datetime(2010, 3, 15), dt.datetime(2010, 11, 15))),
+    ))
+    frame = fetch(output(ops, "brushed", "filtered"), 1000)
+    assert [(str(month)[:10], n) for month, n in frame.values.tolist()] == [("2010-11-01", 1)]
+
+
 def test_metric_node_in_a_dashboard(dashboard):
     ops = dashboard
     ops.add_node(METRIC_ID, {"metric": "capacity", "measures": ["capacity_mw"], "dimensions": ["state", "online"],
@@ -563,6 +690,13 @@ def test_a_metric_result_reads_every_row_its_limit_asks_for_over_the_row_ceiling
 
 
 KPI_SPEC = {"mark": "text", "encoding": {"text": {"field": "capacity_mw", "type": "quantitative"}}}
+STATE_SPEC = {
+    "mark": "bar",
+    "encoding": {
+        "x": {"field": "state", "type": "nominal"},
+        "y": {"field": "capacity_mw", "type": "quantitative"},
+    },
+}
 
 
 def test_a_global_filter_on_a_dimension_reaches_a_view_of_an_aggregated_metric(dashboard, executed):
@@ -597,7 +731,7 @@ def test_a_global_filter_on_a_dimension_the_metric_groups_by_filters_before_it_a
     ops = dashboard
     ops.add_node(METRIC_ID, {"metric": "capacity", "measures": ["capacity_mw"], "dimensions": ["state"],
                              "order_by": ["state"]}, name="by_state")
-    ops.add_node(VIEW_ID, {"spec": KPI_SPEC}, name="chart")
+    ops.add_node(VIEW_ID, {"spec": STATE_SPEC}, name="chart")
     ops.connect("by_state.pipeline", "chart.pipeline")
     chart = instance(ops, "chart")
     assert chart.__flowdash_columns__() == ["state", "capacity_mw", "year", "online"]
@@ -628,7 +762,7 @@ def test_a_global_filter_on_a_dimension_filters_its_own_column_though_another_di
     try:
         ops.add_node(METRIC_ID, {"metric": "capacity", "measures": ["capacity_mw"], "dimensions": ["state"],
                                  "order_by": ["state"]}, name="by_state")
-        ops.add_node(VIEW_ID, {"spec": KPI_SPEC}, name="chart")
+        ops.add_node(VIEW_ID, {"spec": STATE_SPEC}, name="chart")
         ops.connect("by_state.pipeline", "chart.pipeline")
         chart = instance(ops, "chart")
         assert chart.__flowdash_column_values__("region") == ["north", "south"]
@@ -657,6 +791,8 @@ async def test_metric_choices_and_presets(dashboard):
     choices = await node_choices(ops.editor, ops.instance_id("m"))
     assert choices["metric"].values() == ["capacity", "top_projects"]
     assert choices["dimensions"].values() == ["state", "year", "online"]
+    assert choices["dimensions"].types == {"state": "categorical", "year": "categorical", "online": "datetime"}
+    assert choices["measures"].types == dict.fromkeys(choices["measures"].values(), "number")
     assert choices["grain"].values() == ["", "year", "quarter", "month", "week", "day"]
     assert choices["order_by"].labelled()["turbines (descending)"] == "-turbines"
     ops.add_node(FILTER_ID, {}, name="f")
@@ -970,3 +1106,47 @@ def test_parameter_tiles_start_hidden_and_duplicates_warn(dashboard):
 
     result = check_node_sync(ops.editor, ops.instance_id("top"))
     assert result.warnings == ["More than one Lumen Parameter node sets 'n'; the one wired last wins."]
+
+
+def test_check_metric_probes_every_grain_of_a_time_dimension_in_one_statement(duck, executed):
+    from lumen.flowdash.metrics import check_metric
+
+    text = PROJECT.replace(
+        "online: {column: online, type: time, grains: [year, quarter, month, week, day]}",
+        "online: {column: online, type: time, grains: [year, month]}\n"
+        "      built: {expr: \"MAKE_DATE(p_year, 1, 1)\", type: time, grains: [quarter, week]}",
+    )
+    capacity = metrics_for(duck, text)["capacity"]
+    times = {d.name: d for d in capacity.dimensions.values() if d.time}
+    assert set(times) == {"online", "built"}
+    executed.clear()
+    check_metric(capacity, duck)
+    probes = [q for q in executed if q.endswith("LIMIT 0")]
+    assert len(probes) == 1 + len(times)
+    marker = {"online": '"online"', "built": "MAKE_DATE"}
+    all_grains = {grain for d in times.values() for grain in d.grains}
+    for name, d in times.items():
+        (probe,) = [q for q in probes if "DATE_TRUNC" in q and marker[name] in q]
+        for grain in all_grains:
+            assert (f"DATE_TRUNC('{grain.upper()}'" in probe) == (grain in d.grains)
+
+    capacity = metrics_for(duck)["capacity"]
+    bad = dataclasses.replace(
+        capacity,
+        dimensions={
+            **capacity.dimensions,
+            "online": dataclasses.replace(capacity.dimensions["online"], expr="CAST(online AS VARCHAR)"),
+        },
+    )
+    with pytest.raises(ValueError, match="refused its query"):
+        check_metric(bad, duck)
+
+
+def test_dimension_types_mark_time_dimensions_and_the_rest_as_categories():
+    from lumen.flowdash.metrics import Dimension, dimension_types
+
+    assert dimension_types({"online": {"column": "online", "type": "time"}, "state": {"column": "state"}}) == {
+        "online": "datetime", "state": "categorical",
+    }
+    assert dimension_types({"d": Dimension("d", "d", time=True)}) == {"d": "datetime"}
+    assert dimension_types({"d": {"column": "d", "time": True}}) == {"d": "categorical"}

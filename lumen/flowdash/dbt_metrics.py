@@ -37,6 +37,7 @@ import asyncio
 import inspect
 import json
 import logging
+import os
 import threading
 import time
 
@@ -171,10 +172,11 @@ def read_dbt_config(reader: _Reader, spec: Any) -> DbtConfig | None:
 
 
 def _make_client(config: DbtConfig) -> Any:
-    """Instantiate a dbt Semantic Layer client via ``DbtslMixin``, resolving any stored secret."""
+    """
+    Instantiate a dbt Semantic Layer client, resolving any stored secret; without
+    an ``auth_token`` the ``DBT_AUTH_TOKEN`` environment variable is used.
+    """
     from panel_flowdash.secret_store import SecretError, resolve_secret
-
-    from ..ai.services import DbtslMixin
 
     token: str | None = None
     if config.auth_token is not None:
@@ -182,8 +184,14 @@ def _make_client(config: DbtConfig) -> Any:
             token = resolve_secret(config.auth_token)
         except SecretError as exc:
             raise ValueError(f"dbt auth_token could not be resolved: {exc}") from None
-    service = DbtslMixin(environment_id=config.environment_id, auth_token=token, host=config.host)
-    return service._instantiate_client()
+
+    from dbtsl.asyncio import AsyncSemanticLayerClient
+
+    return AsyncSemanticLayerClient(
+        environment_id=config.environment_id,
+        auth_token=token or os.getenv("DBT_AUTH_TOKEN"),
+        host=config.host,
+    )
 
 
 def _run_async(coro: Any) -> Any:

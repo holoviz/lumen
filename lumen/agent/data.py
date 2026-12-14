@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import json
 import re
+import weakref
 
 from typing import Any
 
@@ -13,20 +14,21 @@ from panel_flowdash.agent import FlowDashDeps, OperationError
 from pydantic_ai import FunctionToolset, ModelRetry, RunContext
 from pydantic_ai.messages import ModelRequest, ToolReturnPart, UserPromptPart
 
-from ..ai.agents.sql import (
-    PROMPT_OTHER_TABLES, SCHEMA_MAX_TOKENS, execute_distinct_values,
-)
-from ..ai.data_quality import lint_data
-from ..ai.schemas import Metaset, get_metaset
-from ..ai.utils import clean_sql, format_error
 from ..config import SOURCE_TABLE_SEPARATOR
-from ..data.catalog import DEGRADED_NOTE
+from ..data.catalog import DEGRADED_NOTE, Metaset, get_metaset
+from ..data.quality import lint_data
+from ..data.sharing import shares_values, sharing
 from ..data.sql import (
-    ExplorationError, fetch_exploration_result, format_exploration_result,
+    PROMPT_OTHER_TABLES, SCHEMA_MAX_TOKENS, ExplorationError,
+    execute_distinct_values, fetch_exploration_result,
+    format_exploration_result,
 )
 from ..data.sql_names import check_names, describe, source_schema
+from ..data.sql_review import review_source_sql
 from ..data.stats import get_stats_store
-from ..data.utils import log_debug, slug_to_table_name
+from ..data.utils import (
+    clean_sql, format_error, log_debug, slug_to_table_name,
+)
 from ..flowdash import (
     AGGREGATE_ID, ANALYSIS_ID, DATA_ID, FILTER_ID, METRIC_ID, QUERY_TIMEOUT,
     SELECT_ID, SORT_ID, SOURCE_ID, SQL_ID, TABLE_ID, VIEW_ID, assistant_tables,
@@ -329,6 +331,33 @@ async def result_notes(source: BaseSQLSource, sql: str, frame) -> list[str]:
     return notes + await query_notes(root, statement, frame, _stats_of(root))
 
 
+_REVIEWED: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
+
+
+def review_once(ops, source: BaseSQLSource, sql: str) -> str | None:
+    """
+    The SQL review's findings on ``sql`` (distances and areas in degrees,
+    spatial joins without a predicate, Kelvin compared with Celsius) as a
+    request to fix it, or None when there are none or the same query was
+    reviewed before in this session: the model may know better, e.g. a
+    buffer in degrees on purpose, and sends it again unchanged.
+    """
+    findings = review_source_sql(sql, source)
+    if not findings:
+        return None
+    try:
+        seen = _REVIEWED.setdefault(ops, set())
+    except TypeError:
+        # Without a session to remember it in, asking again could never end
+        return None
+    key = (getattr(source, "name", None), sql)
+    if key in seen:
+        return None
+    seen.add(key)
+    return ("Check this query before it runs: " + " ".join(findings)
+            + " If it is right as it is, send it again unchanged.")
+
+
 def _sources(source: BaseSQLSource) -> dict[tuple[str, str], BaseSQLSource]:
     return {(source.name, table): source for table in source.get_tables()}
 
@@ -385,6 +414,23 @@ def earlier_results(ops) -> str | None:
 
 
 def _node_line(ops, name: str, sql_chars: int | None) -> str | None:
+    line = _describe_node(ops, name, sql_chars)
+    if line is None or _graph.component_of(ops, name) == METRIC_ID:
+        return line
+    try:
+        status = _graph.input_status(ops, name)
+    except (AttributeError, KeyError, OperationError) as exc:
+        log_debug(f"Could not tell whether {name!r} has its inputs: {exc!r}")
+        status = None
+    return f"{line} [{status}]" if status else line
+
+
+def _feeder(ops, name: str) -> str:
+    """The node feeding ``name``, or "nothing" when no node is connected to it."""
+    return _graph.upstream(ops, name) or "nothing"
+
+
+def _describe_node(ops, name: str, sql_chars: int | None) -> str | None:
     component = _graph.component_of(ops, name)
     config = _graph.config_of(ops, name)
     if component == SQL_ID:
@@ -409,19 +455,20 @@ def _node_line(ops, name: str, sql_chars: int | None) -> str | None:
             f"{channel}={definition['field']}" for channel, definition in (spec.get("encoding") or {}).items()
             if isinstance(definition, dict) and "field" in definition
         )
-        return f"- {name} (chart of {_graph.upstream(ops, name)}; {mark or 'composite'}; {fields})"
+        return f"- {name} (chart of {_feeder(ops, name)}; {mark or 'composite'}; {fields})"
     if (view := _graph.view_class(component)) is not None:
         spec = json.dumps(config.get("spec") or {}, separators=(",", ":"))
         if sql_chars is not None and len(spec) > sql_chars:
             spec = f"{spec[:sql_chars]} [... {len(spec) - sql_chars} more characters]"
-        return f"- {name} ({view.view_type} view of {_graph.upstream(ops, name)}; spec {spec})"
+        return f"- {name} ({view.view_type} view of {_feeder(ops, name)}; spec {spec})"
     if component == TABLE_ID:
         limit = f", limit {config['limit']}" if config.get("limit") else ""
-        return f"- {name} (table {config.get('table')!r} of {_graph.upstream(ops, name) or config.get('ref')}{limit})"
+        feeder = _graph.upstream(ops, name) or config.get("ref") or "nothing"
+        return f"- {name} (table {config.get('table')!r} of {feeder}{limit})"
     if component == FILTER_ID:
-        return f"- {name} (filter on {config.get('field')!r} of {_graph.upstream(ops, name)})"
+        return f"- {name} (filter on {config.get('field')!r} of {_feeder(ops, name)})"
     if component == DATA_ID:
-        return f"- {name} (rows of {_graph.upstream(ops, name)})"
+        return f"- {name} (rows of {_feeder(ops, name)})"
     if component in _graph.TEXT_FIELDS:
         field = _graph.TEXT_FIELDS[component]
         text = " ".join(str(config.get(field) or "").split())
@@ -442,9 +489,9 @@ def _node_line(ops, name: str, sql_chars: int | None) -> str | None:
             columns = str(exc)
         return f"- {name} (metric {config.get('metric')!r}; {'; '.join([*picked, columns])})"
     if component in TRANSFORM_COMPONENTS:
-        return f"- {name} ({_transform_text(component, config)} of {_graph.upstream(ops, name)})"
+        return f"- {name} ({_transform_text(component, config)} of {_feeder(ops, name)})"
     if component == ANALYSIS_ID:
-        parts = [f"analysis {config.get('analysis')!r} of {_graph.upstream(ops, name)}"]
+        parts = [f"analysis {config.get('analysis')!r} of {_feeder(ops, name)}"]
         if params := config.get("params"):
             parts.append(f"params {params}")
         try:
@@ -747,6 +794,8 @@ async def run_sql(ctx: RunContext[FlowDashDeps], sql: str, source: str | None = 
         root, statement = expand(cleaned, src)
     except (ValueError, sqlglot.errors.SqlglotError) as exc:
         return f"SQL parse/clean error: {format_error(exc)}"
+    if review := review_once(ctx.deps.ops, root, statement):
+        return review
     try:
         frame, capped = await fetch_exploration_result(None, statement, sources=_sources(root), timeout=QUERY_TIMEOUT)
     except ExplorationError as exc:
@@ -758,7 +807,9 @@ async def run_sql(ctx: RunContext[FlowDashDeps], sql: str, source: str | None = 
 
 
 def lint(frame) -> str:
-    findings = lint_data(as_pandas(frame))
+    if sharing.share == "none":
+        return "Withheld: data sharing is set to 'none'."
+    findings = lint_data(as_pandas(frame), values=shares_values())
     return "\n".join(f"- {finding}" for finding in findings) if findings else "No data-quality problems found."
 
 

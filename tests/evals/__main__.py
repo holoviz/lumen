@@ -33,7 +33,9 @@ LOG = logging.getLogger(__name__)
 def main():
     parser = argparse.ArgumentParser(description="Run Lumen's AI evaluations")
     parser.add_argument("--model", default="gpt-4.1-mini")
-    parser.add_argument("--provider", choices=["openai", "openrouter"], default="openai")
+    parser.add_argument("--provider", choices=["openai", "openrouter", "ollama"], default="openai",
+                        help="ollama runs a model on a local Ollama server ($OLLAMA_BASE_URL or http://127.0.0.1:11434), "
+                             "only with --subject flowdash")
     parser.add_argument("--api", choices=["chat_completions", "responses"],
                         help="API primitive (default: responses for openai, chat_completions for openrouter)")
     parser.add_argument("--suite", choices=["local", "bird"], default="local")
@@ -102,8 +104,11 @@ def main():
     else:
         fixtures = {case.inputs.fixture: source(case.inputs).tables for case in dataset.cases}
 
-    key = os.environ.get("OPENROUTER_API_KEY" if args.provider == "openrouter" else "OPENAI_API_KEY")
-    if not key and getattr(subject, "requires_api_key", True):
+    key = None if args.provider == "ollama" else os.environ.get(
+        "OPENROUTER_API_KEY" if args.provider == "openrouter" else "OPENAI_API_KEY")
+    if args.provider == "ollama" and args.subject != "flowdash":
+        parser.error("--provider ollama needs --subject flowdash")
+    if not key and args.provider != "ollama" and getattr(subject, "requires_api_key", True):
         parser.error(f"A {args.provider} API key is required for live evaluations")
 
     llm = subject.build_model(args.model, provider=args.provider, api_key=key, api=args.api, instructions=instructions)

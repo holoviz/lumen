@@ -165,7 +165,8 @@ def _lint_outliers(df: pd.DataFrame) -> list[str]:
 
 
 def lint_data(
-    df: pd.DataFrame, actionable_only: bool = False, capped: bool = False, columns: set[str] | None = None
+    df: pd.DataFrame, actionable_only: bool = False, capped: bool = False, columns: set[str] | None = None,
+    values: bool = True,
 ) -> list[str]:
     """
     Report data-quality problems in a query result, phrased so an LLM can fix them in SQL.
@@ -189,6 +190,10 @@ def lint_data(
         Lowercased names of the only columns to report on. Rows still count
         as duplicates only when every column matches, since rows that agree
         on a few columns are usually distinct records.
+    values : bool
+        Whether findings may quote values from the data. Without, the
+        placeholder number and outlier checks, which name values and
+        bounds, are left out.
 
     Returns
     -------
@@ -205,6 +210,8 @@ def lint_data(
         # so dropping it deletes something the user asked for, and an outlier is
         # data, so filtering it changes the answer rather than cleaning it.
         checks += (_lint_constant, _lint_outliers)
+    if not values:
+        checks = tuple(check for check in checks if check not in (_lint_sentinels, _lint_outliers))
 
     n_rows = len(df)
     sampled = n_rows > PROFILE_SAMPLE_ROWS
