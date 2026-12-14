@@ -527,3 +527,73 @@ def test_editing_a_replacement_projection_updates_the_viewer(source):
     assert list(pipeline.to_frame().columns) == ["id"]
     assert [c.name for c in viewer.summary.columns] == ["id"]
     assert viewer._table._last_frame.columns == ["id"]
+
+
+def test_inline_select_rows_are_hidden_from_the_sql_but_not_from_the_query():
+    inline = "SELECT 1 AS id, FALSE AS flag, 100 AS balance UNION ALL SELECT 2, NULL, -4567"
+    source = DuckDBSource(tables={"t": inline})
+    filtered, _ = Pipeline(source=source, table="t").apply_filters([Predicate("id", "eq", 1)])
+    ran = filtered.compiled_sql()
+    assert "4567" in ran
+    viewer = PipelineViewer(pipeline=filtered)
+    [sql] = _css(viewer, "lumen-pipeline-sql")
+    page = mimebundle(filtered)["text/html"]
+    static_sql = html.unescape(page[page.index("<pre><code>"):page.index("</code></pre>")])
+    for text in (sql.object, static_sql):
+        assert "AS flag" in text and "AS balance" in text
+        assert not any(word in text.upper() for word in ("NULL", "FALSE", "-", "4567", "100"))
+    assert filtered.compiled_sql() == ran
+    assert viewer.summary.rows == 1
+
+
+def test_static_display_of_a_filtered_pipeline_reads_the_current_projection(source):
+    columns = SQLColumns(columns=["id", "region"])
+    pipeline = Pipeline(source=source, table="sales", sql_transforms=[columns])
+    filtered, _ = pipeline.apply_filters([Predicate("id", "ge", 2)])
+    filtered.schema()
+    columns.columns = ["id"]
+    bundle = mimebundle(filtered)
+    assert bundle["text/plain"] == "Pipeline('sales', DuckDBSource, 2 rows · 1 column)"
+    assert "<td>region</td>" not in bundle["text/html"]
+
+
+def test_editing_a_replacement_projection_of_a_filtered_pipeline_updates_the_viewer(source):
+    pipeline = Pipeline(source=source, table="sales", sql_transforms=[SQLColumns(columns=["id", "region"])])
+    filtered, _ = pipeline.apply_filters([Predicate("id", "ge", 2)])
+    viewer = PipelineViewer(pipeline=filtered)
+    replacement = SQLColumns(columns=["id"])
+    filtered.sql_transforms = [replacement]
+    assert [c.name for c in viewer.summary.columns] == ["id"]
+    replacement.columns = ["id", "amount"]
+    assert list(filtered.to_frame().columns) == ["id", "amount"]
+    assert [c.name for c in viewer.summary.columns] == ["id", "amount"]
+    assert viewer._table._last_frame.columns == ["id", "amount"]
+    assert len(viewer._component_watchers) == 1
+
+
+def test_resizing_the_preview_waits_for_apply(source):
+    limit = SQLLimit(limit=3, controls=["limit"])
+    pipeline = Pipeline(source=source, table="sales", sql_transforms=[limit], auto_update=False)
+    filtered, _ = pipeline.apply_filters([Predicate("id", "ge", 2)])
+    viewer = PipelineViewer(pipeline=filtered)
+    limit.limit = 1
+    viewer.preview_rows = 10
+    assert viewer.summary.rows == 2 and filtered._stale
+    assert len(viewer._table._last_frame) == 2
+    filtered.update = True
+    assert viewer.summary.rows == 1 and viewer._table.row_limit == 10
+
+
+def test_notebook_fallback_reuses_the_live_viewers_result():
+    calls = []
+    source = InMemorySource(tables={"t": pd.DataFrame({"a": [1, 2]})})
+    pipeline = Pipeline(source=source, table="t", transforms=[_counting(calls)])
+    calls.clear()
+    with (
+        patch.object(pv, "_in_kernel", return_value=True),
+        patch.object(pv.pn, "extension"),
+        patch.object(pmui.Column, "_repr_mimebundle_", side_effect=ImportError("jupyter_bokeh")),
+    ):
+        bundle = mimebundle(pipeline)
+    assert bundle["text/plain"] == "Pipeline('t', InMemorySource, 2 rows · 1 column)"
+    assert len(calls) == 1

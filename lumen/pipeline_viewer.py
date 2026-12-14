@@ -9,10 +9,10 @@ FlowDash's ``Table`` view, which displays up to ``preview_rows`` rows.
 
 What it shows may end up in a saved notebook, so sources are named by their
 type rather than their connection details, the SQL has its constants and
-every cell of inline ``VALUES`` tables hidden, on top of the policy of
-FlowDash's code panel, and failures are named
-by their exception type rather than their message, which drivers often fill
-with the query or the connection string.
+every cell of inline data (``VALUES`` tables and ``SELECT`` rows without
+``FROM``) hidden, on top of the policy of FlowDash's code panel, and
+failures are named by their exception type rather than their message, which
+drivers often fill with the query or the connection string.
 
 It reads the pipeline only through its public query surface and imports
 nothing from ``lumen.views``, ``lumen.filters`` or ``lumen.state``.
@@ -146,7 +146,8 @@ def _shown_sql(sql: str, dialect: str | None) -> str | None:
     looks like a credential, or None when it cannot be shown safely. Table
     definitions can inline data or locations, so every constant of a query
     is hidden, except the counts of ``LIMIT`` and ``OFFSET``, and so is every
-    cell of an inline ``VALUES`` table, whatever expression it holds.
+    cell of an inline ``VALUES`` table or of a ``SELECT`` without ``FROM``,
+    whatever expression it holds, keeping the names of the columns.
     """
     from .flowdash.redact import REDACTED, _redact_sql, _Redactor
 
@@ -172,6 +173,14 @@ def _shown_sql(sql: str, dialect: str | None) -> str | None:
             values = node.copy()
             values.set("expressions", rows)
             return values
+        if isinstance(node, exp.Select) and not node.args.get("from"):
+            # A row of inline data, e.g. SELECT 2, NULL, -4567 in a UNION.
+            node.set("expressions", [
+                exp.alias_(hidden(), e.alias) if e.alias else hidden() for e in node.expressions
+            ])
+            return node
+        if isinstance(node, exp.Neg) and isinstance(node.this, _CONSTANTS):
+            return hidden()
         if isinstance(node, _CONSTANTS) and not isinstance(node.parent, (exp.Limit, exp.Offset)):
             return hidden()
         return node
@@ -232,6 +241,11 @@ def summarize(pipeline: Pipeline, data: Any = None) -> PipelineSummary:
         upstream.append(f"{parent.table} from {_source_label(parent.source)}")
         parent = parent.pipeline
 
+    if getattr(pipeline, "_lean", False):
+        # A filtered copy's column caches are copies of its parent's taken
+        # when it was made, which the controls it shares may have outdated.
+        pipeline._column_meta_cache = None
+        pipeline._base_column_meta_cache = None
     try:
         catalog = pipeline.schema()
     except Exception as e:
@@ -388,14 +402,23 @@ def mimebundle(pipeline: Pipeline, include: Any = None, exclude: Any = None) -> 
 
         if "tabulator" not in panel_extension._loaded_extensions:
             pn.extension("tabulator")
+        view = pn.panel(pipeline)
         try:
-            bundle = pn.panel(pipeline)._repr_mimebundle_(include, exclude)
+            bundle = view._repr_mimebundle_(include, exclude)
         except ImportError:
             # VS Code renders Panel through jupyter_bokeh, which may be missing
             bundle = None
         if bundle:
             return bundle
-    summary = summarize(pipeline)
+        # The live viewer has computed the summary, which is not run again.
+        viewers = [
+            v for v in (getattr(o, "_lumen_pipeline_viewer", None) for o in view.select(pmui.Column))
+            if v is not None
+        ]
+        summary = viewers[0].summary if viewers else None
+    else:
+        summary = None
+    summary = summary or summarize(pipeline)
     plain = f"Pipeline({summary.table!r}, {summary.source}, {summary.shape})"
     return {"text/plain": plain, "text/html": static_html(pipeline, summary)}
 
@@ -425,6 +448,7 @@ class PipelineViewer(Viewer):
     def __init__(self, **params: Any):
         super().__init__(**params)
         self._watchers: list[weakref.finalize] = []
+        self._component_watchers: list[weakref.finalize] = []
         self._table: Any = None
         self._layout = pmui.Column(sizing_mode="stretch_width", margin=(5, 10), css_classes=["lumen-pipeline-viewer"])
         # Panel keeps the layout, not the viewer, so the layout owns the
@@ -436,9 +460,9 @@ class PipelineViewer(Viewer):
     def _watch_data(self) -> None:
         # The pipeline only holds a weak reference to the viewer, so a viewer
         # nobody displays any more is collected and stops watching.
-        for watcher in self._watchers:
+        for watcher in (*self._watchers, *self._component_watchers):
             watcher()
-        self._watchers = []
+        self._watchers, self._component_watchers = [], []
         pipeline = self.pipeline
         if pipeline is None or "data" not in pipeline.param:
             return
@@ -457,32 +481,45 @@ class PipelineViewer(Viewer):
             return
 
         # A filtered copy has no callbacks of its own, but it shares its
-        # controls with the pipeline it came from, which the viewer follows.
-        # Its column caches are copies, which those controls may have outdated.
-        def invalidate() -> None:
-            pipeline._column_meta_cache = None
-            pipeline._base_column_meta_cache = None
-
+        # controls with the pipeline it came from, which the viewer follows,
+        # rebinding to the new ones when a list of them is replaced.
         def changed(*events: Any) -> None:
-            invalidate()
             if pipeline.auto_update:
                 refresh()
             else:
                 pipeline._stale = True
 
+        def replaced(*events: Any) -> None:
+            if (viewer := ref()) is not None:
+                viewer._watch_components(pipeline, changed)
+            changed()
+
         def apply(*events: Any) -> None:
             pipeline._stale = False
             refresh()
 
-        invalidate()
         self._watch(pipeline, apply, "update")
+        current = pipeline
+        while current is not None:
+            self._watch(current, replaced, ["filters", "transforms", "sql_transforms"])
+            current = current.pipeline
+        self._watch_components(pipeline, changed)
+
+    def _watch_components(self, pipeline: Pipeline, changed: Any) -> None:
+        for watcher in self._component_watchers:
+            watcher()
+        self._component_watchers = []
         filters = pipeline.traverse("filters")
         for component in (*filters, *pipeline.traverse("transforms"), *pipeline.traverse("sql_transforms")):
-            self._watch(component, changed, ["value"] if component in filters else list(component.param))
+            names = ["value"] if component in filters else list(component.param)
+            self._watch(component, changed, names, self._component_watchers)
 
-    def _watch(self, obj: param.Parameterized, callback: Any, names: str | list[str]) -> None:
+    def _watch(
+        self, obj: param.Parameterized, callback: Any, names: str | list[str],
+        watchers: list[weakref.finalize] | None = None,
+    ) -> None:
         watcher = obj.param.watch(callback, names)
-        self._watchers.append(weakref.finalize(self, obj.param.unwatch, watcher))
+        (self._watchers if watchers is None else watchers).append(weakref.finalize(self, obj.param.unwatch, watcher))
 
     @param.depends("pipeline", watch=True)
     def _pipeline_changed(self) -> None:
@@ -491,6 +528,9 @@ class PipelineViewer(Viewer):
 
     @param.depends("preview_rows", watch=True)
     def _preview_rows_changed(self) -> None:
+        if getattr(self.pipeline, "_stale", False):
+            # Edits wait for Apply, which refreshes with the new size.
+            return
         frame = None if self.summary is None else self.summary.frame
         self._refresh(None if frame is None else frame.to_native())
 
