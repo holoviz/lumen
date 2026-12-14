@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import gc
+
 from unittest.mock import patch
 
 import numpy as np
@@ -8,7 +10,9 @@ import panel as pn
 import panel_material_ui as pmui
 import pytest
 
+from markdown_it import MarkdownIt
 from panel_flowdash.queryable import Predicate
+from panel_flowdash.ui.text import escape_markdown
 from panel_flowdash.views import Table
 
 import lumen.pipeline_viewer as pv
@@ -22,9 +26,7 @@ from lumen.tests.flowdash.test_import_boundary import (
 from lumen.transforms.base import Columns
 from lumen.transforms.sql import SQLLimit
 
-pytest.importorskip("duckdb")
-
-from lumen.sources.duckdb import DuckDBSource  # noqa: E402
+DuckDBSource = pytest.importorskip("lumen.sources.duckdb").DuckDBSource
 
 ROWS = "SELECT * FROM (VALUES (1, 'East', 2.5), (2, 'West', 4.0), (3, 'East', 1.5)) v(id, region, amount)"
 
@@ -54,7 +56,11 @@ def _tabs(viewer):
 
 
 def _css(viewer, cls):
-    return [o for o in viewer.__panel__().select() if cls in getattr(o, "css_classes", [])]
+    return _css_in(viewer.__panel__(), cls)
+
+
+def _css_in(layout, cls):
+    return [o for o in layout.select() if cls in getattr(o, "css_classes", [])]
 
 
 def test_summary_of_a_tabular_pipeline(pipeline):
@@ -93,7 +99,8 @@ def test_viewer_shows_the_predicates_of_a_filtered_pipeline(pipeline):
     viewer = PipelineViewer(pipeline=filtered)
     assert viewer.summary.rows == 2
     assert [chip.label for chip in _css(viewer, "lumen-pipeline-predicate")] == ['"region" = \'East\'']
-    assert viewer.summary.sql.endswith("WHERE\n  \"region\" = 'East'")
+    # String literals are hidden in the SQL, the predicate chips show the values.
+    assert viewer.summary.sql.endswith("WHERE\n  \"region\" = '***'")
     table = viewer._table
     assert table._last_frame["region"].to_list() == ["East", "East"]
 
@@ -119,14 +126,20 @@ def test_viewer_without_a_pipeline_then_with_one(pipeline):
 def test_viewer_follows_the_pipeline_data():
     source = InMemorySource(tables={"t": pd.DataFrame({"a": [1, 2, 3], "b": [4, 5, 6]})})
     pipeline = Pipeline(source=source, table="t")
-    viewer = PipelineViewer(pipeline=pipeline)
+    viewer = PipelineViewer(pipeline=pipeline, preview_rows=1)
     assert viewer.summary.rows == 3 and viewer.summary.sql is None
     before = viewer.summary
-    pipeline.transforms = [Columns(columns=["a"])]
+    with patch.object(Columns, "apply", autospec=True, side_effect=lambda self, df: df[self.columns]) as apply:
+        pipeline.transforms = [Columns(columns=["a"])]
+    # One run of the transforms gives the count, the schema and the preview.
+    assert apply.call_count == 1
     assert viewer.summary is not before
     assert viewer.summary.steps == ("Columns (Python)",)
+    assert viewer.summary.shape == "3 rows · 1 column"
+    assert [c.name for c in viewer.summary.columns] == ["a"]
+    assert list(_css(viewer, "lumen-pipeline-schema")[0].value["name"]) == ["a"]
     table = viewer._table
-    assert table._last_frame.columns == ["a"]
+    assert table._last_frame.columns == ["a"] and table._last_frame["a"].to_list() == [1]
 
 
 def test_viewer_unwatches_a_replaced_pipeline(pipeline, source):
@@ -142,8 +155,6 @@ def test_viewer_unwatches_a_replaced_pipeline(pipeline, source):
 
 
 def test_a_dropped_viewer_stops_watching_its_pipeline(pipeline):
-    import gc
-
     # Without rendering, so nothing but the pipeline's watcher could keep the viewer alive.
     watchers = len(pipeline.param.watchers.get("data", {}).get("value", []))
     with patch.object(PipelineViewer, "_refresh"):
@@ -154,20 +165,35 @@ def test_a_dropped_viewer_stops_watching_its_pipeline(pipeline):
     assert len(pipeline.param.watchers["data"]["value"]) == watchers
 
 
+def test_displayed_viewer_follows_its_pipeline_until_released(pipeline):
+    watchers = len(pipeline.param.watchers.get("data", {}).get("value", []))
+    layout = pn.panel(pipeline)
+    gc.collect()
+    shape = _css_in(layout, "lumen-pipeline-shape")
+    assert [o.object for o in shape] == ["3 rows · 3 columns"]
+    pipeline.sql_transforms = [SQLLimit(limit=1)]
+    assert [o.object for o in _css_in(layout, "lumen-pipeline-shape")] == ["1 row · 3 columns"]
+    del layout, shape
+    gc.collect()
+    assert len(pipeline.param.watchers["data"]["value"]) == watchers
+
+
 def test_chained_pipeline_names_its_upstream(pipeline):
-    chained = Pipeline(pipeline=pipeline, source=pipeline.source, table="sales", transforms=[Columns(columns=["id"])])
+    chained = Pipeline(pipeline=pipeline, source=pipeline.source, table="sales", transforms=[Columns(columns=["amount"])])
     summary = summarize(chained)
     assert summary.upstream == ("sales from DuckDBSource",)
     assert summary.sql is None and summary.rows == 3
+    # The output columns, with what the catalog says about them.
+    assert [(c.name, c.description) for c in summary.columns] == [("amount", "Order value in USD")]
 
 
 def test_summary_reports_failures_instead_of_raising(pipeline):
     with patch.object(Pipeline, "row_count", side_effect=RuntimeError("boom")):
         summary = summarize(pipeline)
-    assert summary.rows is None and summary.errors == ("Could not count the rows: boom",)
+    assert summary.rows is None and summary.errors == ("Could not count the rows (RuntimeError).",)
     with patch.object(Pipeline, "row_count", side_effect=RuntimeError("boom")):
         viewer = PipelineViewer(pipeline=pipeline)
-    assert [a.object for a in viewer.__panel__().select(pmui.Alert)] == ["Could not count the rows: boom"]
+    assert [a.object for a in viewer.__panel__().select(pmui.Alert)] == ["Could not count the rows (RuntimeError)."]
 
 
 def test_row_count_applies_predicates_and_limits(pipeline, source):
@@ -190,7 +216,7 @@ def test_gridded_pipeline_shows_its_dimensions():
     summary = viewer.summary
     assert summary.gridded and summary.dims == {"lat": 2, "lon": 3} and summary.variables == ("air",)
     assert summary.rows == 6
-    assert summary.shape == "lat 2 × lon 3 · 6 rows · 3 columns"
+    assert summary.shape == "lat 2 \N{MULTIPLICATION SIGN} lon 3 · 6 rows · 3 columns"
     air = next(c for c in summary.columns if c.name == "air")
     assert (air.label, air.units, air.role) == ("Air temperature", "K", "variable")
     assert list(_tabs(viewer)._names) == ["Preview", "Schema", "SQL", "Dataset"]
@@ -203,6 +229,19 @@ def test_gridded_pipeline_shows_its_dimensions():
 def test_panel_of_a_pipeline_is_its_viewer(pipeline):
     assert isinstance(pipeline.__panel__(), PipelineViewer)
     assert isinstance(pn.panel(pipeline), pmui.Column)
+
+
+def test_panel_of_a_pipeline_with_controls_updates_on_request(source):
+    limit = SQLLimit(limit=3, controls=["limit"])
+    pipeline = Pipeline(source=source, table="sales", sql_transforms=[limit], auto_update=False)
+    layout = pn.panel(pipeline)
+    assert isinstance(layout, pn.Row)
+    assert [list(pane._widgets) for pane in layout.select(pn.Param)] == [["_title", "limit"]]
+    assert "Apply update" in [w.name for w in layout.select(pn.widgets.Widget)]
+    limit.limit = 1
+    assert [o.object for o in _css_in(layout, "lumen-pipeline-shape")] == ["3 rows · 3 columns"]
+    pipeline.param.trigger("update")
+    assert [o.object for o in _css_in(layout, "lumen-pipeline-shape")] == ["1 row · 3 columns"]
 
 
 def test_notebook_bundle_outside_a_kernel(pipeline):
@@ -223,15 +262,25 @@ def test_notebook_bundle_of_an_empty_pipeline(pipeline):
     assert "<p>No rows.</p>" in empty._repr_mimebundle_()["text/html"]
 
 
-def test_notebook_bundle_in_a_kernel_renders_the_viewer(pipeline):
+def test_notebook_bundle_in_a_kernel_renders_the_pipeline_with_its_controls(source):
+    pipeline = Pipeline(source=source, table="sales", sql_transforms=[SQLLimit(limit=2, controls=["limit"])])
+    rendered = []
+
+    def render(self, include=None, exclude=None):
+        rendered.append(self)
+        return {"text/html": "live"}, {}
+
     with (
         patch.object(pv, "_in_kernel", return_value=True),
         patch.object(pv.pn, "extension") as extension,
-        patch.object(pmui.Column, "_repr_mimebundle_", return_value=({"text/html": "live"}, {})) as render,
+        patch.object(pn.layout.base.Panel, "_repr_mimebundle_", render),
     ):
         assert mimebundle(pipeline) == ({"text/html": "live"}, {})
-    render.assert_called_once()
     assert extension.call_args_list in ([], [(("tabulator",),)])
+    [layout] = rendered
+    assert isinstance(layout, pn.Row)
+    assert [pane.parameters for pane in layout.select(pn.Param)] == [["limit"]]
+    assert [o.object for o in _css_in(layout, "lumen-pipeline-shape")] == ["2 rows · 3 columns"]
 
 
 def test_notebook_bundle_falls_back_when_panel_cannot_render(pipeline):
@@ -248,3 +297,57 @@ def test_viewer_imports_nothing_of_the_classic_stack():
     imported = _imported(ROOT / "pipeline_viewer.py")
     assert "lumen.data" in imported
     assert not [name for name in imported if _forbidden(name)]
+
+
+SENTINEL = "s3cr3t-sentinel"
+
+
+def test_nothing_shows_connection_details_hidden_sql_or_error_messages():
+    # A table definition with a literal, connection details on the upstream
+    # source, and failures whose messages quote them.
+    secret = DuckDBSource(tables={"sales": f"SELECT * FROM ({ROWS}) WHERE region <> '{SENTINEL}'"})
+    secret.url = f"postgresql://user:{SENTINEL}@db.example.com/sales"
+    upstream = Pipeline(source=secret, table="sales")
+    chained = Pipeline(pipeline=upstream, source=secret, table="sales", transforms=[Columns(columns=["id"])])
+    sql = Pipeline(source=secret, table="sales")
+    assert SENTINEL in sql.compiled_sql()
+
+    def boom(*args, **kwargs):
+        raise RuntimeError(f"connection to {secret.url} failed")
+
+    for p in (chained, sql):
+        viewer = PipelineViewer(pipeline=p)
+        shown = _texts(viewer) + [c.label for c in _css(viewer, "lumen-pipeline-predicate")]
+        assert shown and not [text for text in shown if SENTINEL in text]
+        bundle = p._repr_mimebundle_()
+        assert SENTINEL not in bundle["text/plain"] and SENTINEL not in bundle["text/html"]
+    assert summarize(chained).upstream == ("sales from DuckDBSource",)
+    assert "region <> '***'" in summarize(sql).sql
+
+    with patch.object(Pipeline, "row_count", boom), patch.object(Pipeline, "to_frame", boom):
+        viewer = PipelineViewer(pipeline=sql)
+        bundle = mimebundle(sql)
+    assert [a.object for a in viewer.__panel__().select(pmui.Alert)] == ["Could not count the rows (RuntimeError)."]
+    assert "Could not load a preview (RuntimeError)." in bundle["text/html"]
+    assert SENTINEL not in bundle["text/html"]
+
+
+def test_sql_that_cannot_be_shown_safely_is_left_out(pipeline):
+    with patch("lumen.flowdash.redact._redact_sql", return_value="***"):
+        viewer = PipelineViewer(pipeline=pipeline)
+    assert viewer.summary.sql is None and list(_tabs(viewer)._names) == ["Preview", "Schema"]
+
+
+def test_catalog_text_and_sql_display_literally():
+    markup = "<b>bold</b> *stars* $$x$$ [link](http://example.com)"
+    source = DuckDBSource(
+        tables={"t": 'SELECT 1 AS "a```\n\nb", 2 AS c'},
+        descriptions={"t": {"description": markup}},
+    )
+    viewer = PipelineViewer(pipeline=Pipeline(source=source, table="t"))
+    [description] = _css(viewer, "lumen-pipeline-description")
+    assert description.object == escape_markdown(markup) and "<b>" not in description.object
+    [sql] = _css(viewer, "lumen-pipeline-sql")
+    tokens = MarkdownIt().parse(sql.object)
+    assert [(t.type, t.info) for t in tokens] == [("fence", "sql")]
+    assert tokens[0].content == viewer.summary.sql + "\n" and "```" in viewer.summary.sql

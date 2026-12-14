@@ -5,8 +5,13 @@ is displayed in a notebook or with ``pn.panel(pipeline)``.
 It shows where the data comes from, the column schema with the catalog's
 labels and descriptions, the SQL the pipeline runs with its predicates, how
 many rows (or which dimensions) the result has, and a preview drawn by
-FlowDash's ``Table`` view, which reads at most ``preview_rows`` rows through
-the pipeline's ``Queryable`` interface.
+FlowDash's ``Table`` view, which displays up to ``preview_rows`` rows.
+
+What it shows may end up in a saved notebook, so sources are named by their
+type rather than their connection details, the SQL has its string literals
+hidden by the same policy as FlowDash's code panel, and failures are named
+by their exception type rather than their message, which drivers often fill
+with the query or the connection string.
 
 It reads the pipeline only through its public query surface and imports
 nothing from ``lumen.views``, ``lumen.filters`` or ``lumen.state``.
@@ -14,11 +19,13 @@ nothing from ``lumen.views``, ``lumen.filters`` or ``lumen.state``.
 from __future__ import annotations
 
 import html
+import os
 import weakref
 
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
+import narwhals as nw
 import panel as pn
 import panel_material_ui as pmui
 import param
@@ -27,6 +34,7 @@ import sqlglot
 from panel.viewable import Viewer
 
 from .data import predicates as P
+from .util import in_kernel as _in_kernel
 
 if TYPE_CHECKING:
     from .pipeline import Pipeline
@@ -65,6 +73,9 @@ class PipelineSummary:
     variables: tuple[str, ...] = ()
     errors: tuple[str, ...] = ()
     dataset: Any = field(default=None, repr=False, compare=False)
+    # The materialized result of a pipeline that does not run as one SQL
+    # statement, so its count, schema and preview come from one run.
+    frame: Any = field(default=None, repr=False, compare=False)
 
     @property
     def gridded(self) -> bool:
@@ -77,7 +88,7 @@ class PipelineSummary:
         cols = f"{ncols} column{'' if ncols == 1 else 's'}"
         parts = []
         if self.dims:
-            parts.append(" × ".join(f"{name} {size:,}" for name, size in self.dims.items()))  # noqa: RUF001
+            parts.append(" \N{MULTIPLICATION SIGN} ".join(f"{name} {size:,}" for name, size in self.dims.items()))
         if self.rows is not None:
             parts.append(f"{self.rows:,} row{'' if self.rows == 1 else 's'}")
         parts.append(cols)
@@ -85,14 +96,12 @@ class PipelineSummary:
 
 
 def _source_label(source: Any) -> str:
-    if source is None:
-        return "no source"
-    label = type(source).__name__
-    for attr in ("uri", "url", "root"):
-        value = getattr(source, attr, None)
-        if isinstance(value, str) and value:
-            return f"{label} ({value})"
-    return label
+    # Never the uri, url or root: they can hold credentials or signed locations.
+    return "no source" if source is None else type(source).__name__
+
+
+def _failure(what: str, error: Exception) -> str:
+    return f"Could not {what} ({type(error).__name__})."
 
 
 def _table_description(source: Any, table: str) -> str | None:
@@ -122,6 +131,19 @@ def _pretty_sql(sql: str, dialect: str | None) -> str:
         return sql
 
 
+def _shown_sql(sql: str, dialect: str | None) -> str | None:
+    """
+    ``sql`` with every string literal and anything that looks like a
+    credential hidden, or None when it cannot be shown safely. Table
+    definitions can inline data or signed locations, so even the literals
+    of a plain query are hidden.
+    """
+    from .flowdash.redact import REDACTED, _redact_sql, _Redactor
+
+    shown = _Redactor(os.environ).shown(_redact_sql(_pretty_sql(sql, dialect), dialect or "duckdb"))
+    return None if shown == REDACTED else shown
+
+
 def _steps(pipeline: Pipeline) -> tuple[str, ...]:
     steps = []
     for filt in pipeline.filters:
@@ -132,12 +154,33 @@ def _steps(pipeline: Pipeline) -> tuple[str, ...]:
     return tuple(steps)
 
 
+def _column_info(meta: Any, known: Any = None) -> ColumnInfo:
+    """A column from its metadata, with the label, description and units the catalog gives ``known``."""
+    described = known or meta
+    return ColumnInfo(
+        name=meta.name, kind=meta.kind or "other", dtype=meta.dtype, label=described.label,
+        description=(described.attrs or {}).get("description"), units=described.units, role=described.role,
+    )
+
+
+def _output_columns(frame: nw.DataFrame[Any], catalog: dict[str, Any]) -> tuple[ColumnInfo, ...]:
+    """The columns of a materialized result, joined with the catalog by name."""
+    from panel_flowdash.queryable import NarwhalsQueryable
+
+    return tuple(
+        _column_info(meta, catalog.get(name)) for name, meta in NarwhalsQueryable(frame).schema().items()
+    )
+
+
 def summarize(pipeline: Pipeline) -> PipelineSummary:
     """
     Describe ``pipeline`` for display: its provenance, schema, SQL,
     predicates and size. Failures to read any one part are reported in
     ``errors`` rather than raised, so a broken source still shows what is
     known about it.
+
+    A pipeline that runs as one SQL statement is counted in SQL. Any other
+    is described from ``pipeline.data``, its one materialized result.
     """
     errors: list[str] = []
     source = pipeline.source
@@ -150,23 +193,20 @@ def summarize(pipeline: Pipeline) -> PipelineSummary:
         parent = parent.pipeline
 
     try:
-        columns = tuple(
-            ColumnInfo(
-                name=meta.name, kind=meta.kind or "other", dtype=meta.dtype, label=meta.label,
-                description=(meta.attrs or {}).get("description"), units=meta.units, role=meta.role,
-            )
-            for meta in pipeline.schema().values()
-        )
+        catalog = pipeline.schema()
     except Exception as e:
-        columns = ()
-        errors.append(f"Could not read the schema: {e}")
+        catalog = {}
+        errors.append(_failure("read the schema", e))
 
     try:
-        sql = pipeline.compiled_sql()
-        sql = None if sql is None else _pretty_sql(sql, dialect)
+        raw_sql = pipeline.compiled_sql()
     except Exception as e:
-        sql = None
-        errors.append(f"Could not compile the SQL: {e}")
+        raw_sql = None
+        errors.append(_failure("compile the SQL", e))
+        compiled = False
+    else:
+        compiled = raw_sql is not None
+    sql = None if raw_sql is None else _shown_sql(raw_sql, dialect)
 
     dims: dict[str, int] = {}
     variables: tuple[str, ...] = ()
@@ -176,16 +216,31 @@ def summarize(pipeline: Pipeline) -> PipelineSummary:
             dataset = pipeline.to_dataset()
         except Exception as e:
             dataset = None
-            errors.append(f"Could not read the dataset: {e}")
+            errors.append(_failure("read the dataset", e))
         if dataset is not None:
             dims = {str(k): int(v) for k, v in dataset.sizes.items()}
             variables = tuple(str(v) for v in dataset.data_vars)
 
-    try:
-        rows = pipeline.row_count()
-    except Exception as e:
-        rows = None
-        errors.append(f"Could not count the rows: {e}")
+    frame = None
+    rows: int | None = None
+    if compiled:
+        columns = tuple(_column_info(meta) for meta in catalog.values())
+        try:
+            rows = pipeline.row_count()
+        except Exception as e:
+            errors.append(_failure("count the rows", e))
+    else:
+        columns = ()
+        try:
+            data = pipeline.data
+            if data is None:
+                errors.append("Could not compute the data.")
+            else:
+                frame = nw.from_native(data, eager_only=True)
+                rows = len(frame)
+                columns = _output_columns(frame, catalog)
+        except Exception as e:
+            errors.append(_failure("compute the data", e))
 
     return PipelineSummary(
         table=pipeline.table,
@@ -201,6 +256,7 @@ def summarize(pipeline: Pipeline) -> PipelineSummary:
         variables=variables,
         errors=tuple(errors),
         dataset=dataset,
+        frame=frame,
     )
 
 
@@ -231,6 +287,12 @@ def _provenance(summary: PipelineSummary) -> str:
     return text
 
 
+def _preview_frame(pipeline: Pipeline, summary: PipelineSummary, rows: int) -> nw.DataFrame[Any]:
+    if summary.frame is not None:
+        return summary.frame.head(rows)
+    return pipeline.to_frame(limit=rows)
+
+
 def static_html(pipeline: Pipeline, summary: PipelineSummary | None = None, rows: int = STATIC_PREVIEW_ROWS) -> str:
     """The inspector as static HTML, for front-ends without a Panel kernel."""
     summary = summary or summarize(pipeline)
@@ -254,10 +316,13 @@ def static_html(pipeline: Pipeline, summary: PipelineSummary | None = None, rows
         parts.append(f"<details open><summary>Schema</summary>{_html_table(fields, records)}</details>")
     if summary.sql:
         parts.append(f"<details><summary>SQL</summary><pre><code>{html.escape(summary.sql)}</code></pre></details>")
+    if summary.rows == 0:
+        parts.append("<p>No rows.</p>")
+        return "\n".join(parts)
     try:
-        frame = pipeline.to_frame(limit=rows)
+        frame = _preview_frame(pipeline, summary, rows)
     except Exception as e:
-        parts.append(f"<p><em>{html.escape(f'Could not load a preview: {e}')}</em></p>")
+        parts.append(f"<p><em>{html.escape(_failure('load a preview', e))}</em></p>")
     else:
         if len(frame):
             columns = [str(c) for c in frame.columns]
@@ -268,22 +333,11 @@ def static_html(pipeline: Pipeline, summary: PipelineSummary | None = None, rows
     return "\n".join(parts)
 
 
-def _in_kernel() -> bool:
-    """Whether code runs in a Jupyter kernel, where Panel output gets comms."""
-    try:
-        from IPython import get_ipython
-    except ImportError:
-        return False
-    try:
-        return get_ipython().kernel is not None
-    except AttributeError:  # no IPython at all, or a terminal IPython
-        return False
-
-
 def mimebundle(pipeline: Pipeline, include: Any = None, exclude: Any = None) -> Any:
     """
-    The notebook display of ``pipeline``: the live inspector in a Jupyter
-    kernel, and its static HTML anywhere else (or when Panel cannot render).
+    The notebook display of ``pipeline``: ``pn.panel(pipeline)``, the live
+    inspector with the pipeline's controls, in a Jupyter kernel, and the
+    inspector's static HTML anywhere else (or when Panel cannot render).
     """
     if _in_kernel():
         from panel.config import panel_extension
@@ -291,7 +345,7 @@ def mimebundle(pipeline: Pipeline, include: Any = None, exclude: Any = None) -> 
         if "tabulator" not in panel_extension._loaded_extensions:
             pn.extension("tabulator")
         try:
-            bundle = PipelineViewer(pipeline=pipeline).__panel__()._repr_mimebundle_(include, exclude)
+            bundle = pn.panel(pipeline)._repr_mimebundle_(include, exclude)
         except ImportError:
             # VS Code renders Panel through jupyter_bokeh, which may be missing
             bundle = None
@@ -300,6 +354,13 @@ def mimebundle(pipeline: Pipeline, include: Any = None, exclude: Any = None) -> 
     summary = summarize(pipeline)
     plain = f"Pipeline({summary.table!r}, {summary.source}, {summary.shape})"
     return {"text/plain": plain, "text/html": static_html(pipeline, summary)}
+
+
+def _sql_block(sql: str) -> str:
+    from panel_flowdash.ui.text import code_block
+
+    fence, body = code_block(sql).split("\n", 1)
+    return f"{fence}sql\n{body}"
 
 
 class PipelineViewer(Viewer):
@@ -312,7 +373,7 @@ class PipelineViewer(Viewer):
         The pipeline to inspect.""")
 
     preview_rows = param.Integer(default=PREVIEW_ROWS, bounds=(1, None), doc="""
-        The most rows the preview reads from the pipeline.""")
+        The most rows the preview displays.""")
 
     summary = param.ClassSelector(class_=PipelineSummary, allow_None=True, constant=True, doc="""
         What is shown about the pipeline, recomputed when it changes.""")
@@ -322,6 +383,9 @@ class PipelineViewer(Viewer):
         self._data_watcher: weakref.finalize | None = None
         self._table: Any = None
         self._layout = pmui.Column(sizing_mode="stretch_width", margin=(5, 10), css_classes=["lumen-pipeline-viewer"])
+        # Panel keeps the layout, not the viewer, so the layout owns the
+        # viewer: the viewer then lives exactly as long as its display.
+        self._layout._lumen_pipeline_viewer = self
         self._watch_data()
         self._refresh()
 
@@ -349,12 +413,14 @@ class PipelineViewer(Viewer):
 
     @param.depends("preview_rows", watch=True)
     def _refresh(self, *_events: Any) -> None:
+        from panel_flowdash.ui.text import text_typography
+
         pipeline = self.pipeline
         self._table = None
         if pipeline is None:
             with param.edit_constant(self):
                 self.summary = None
-            self._layout.objects = [pmui.Typography("No pipeline", variant="body2", css_classes=["lumen-pipeline-empty"])]
+            self._layout.objects = [text_typography("No pipeline", variant="body2", css_classes=["lumen-pipeline-empty"])]
             return
         summary = summarize(pipeline)
         with param.edit_constant(self):
@@ -366,18 +432,21 @@ class PipelineViewer(Viewer):
         ]
 
     def _header(self, summary: PipelineSummary) -> pmui.Column:
+        from panel_flowdash.ui.text import text_typography
+
         items: list[Any] = [
             pmui.Row(
-                pmui.Typography(summary.table, variant="h6", margin=(0, 10, 0, 0)),
-                pmui.Typography(summary.shape, variant="body2", color="text.secondary",
+                text_typography(summary.table, variant="h6", margin=(0, 10, 0, 0), css_classes=["lumen-pipeline-table"]),
+                text_typography(summary.shape, variant="body2", color="text.secondary",
                                 css_classes=["lumen-pipeline-shape"], margin=(4, 0, 0, 0)),
                 margin=0,
             ),
-            pmui.Typography(_provenance(summary), variant="caption", color="text.secondary",
+            text_typography(_provenance(summary), variant="caption", color="text.secondary",
                             css_classes=["lumen-pipeline-provenance"], margin=0),
         ]
         if summary.description:
-            items.append(pmui.Typography(summary.description, variant="body2", margin=(4, 0)))
+            items.append(text_typography(summary.description, variant="body2", margin=(4, 0),
+                                         css_classes=["lumen-pipeline-description"]))
         chips = [
             pmui.Chip(label=p, icon="filter_alt", size="small", variant="outlined", css_classes=["lumen-pipeline-predicate"])
             for p in summary.predicates
@@ -388,15 +457,19 @@ class PipelineViewer(Viewer):
         return pmui.Column(*items, margin=(0, 0, 8, 0), sizing_mode="stretch_width")
 
     def _alerts(self, summary: PipelineSummary) -> list[Any]:
-        return [pmui.Alert(object=error, alert_type="warning", sizing_mode="stretch_width") for error in summary.errors]
+        from panel_flowdash.ui.text import text_alert
+
+        return [text_alert(error, alert_type="warning", sizing_mode="stretch_width") for error in summary.errors]
 
     def _tabs(self, pipeline: Pipeline, summary: PipelineSummary) -> list[tuple[str, Any]]:
+        from panel_flowdash.ui.text import markdown_pane
+
         tabs: list[tuple[str, Any]] = [("Preview", self._preview(pipeline, summary))]
         if summary.columns:
             tabs.append(("Schema", self._schema(summary)))
         if summary.sql:
-            tabs.append(("SQL", pn.pane.Markdown(
-                f"```sql\n{summary.sql}\n```", sizing_mode="stretch_width", max_height=360,
+            tabs.append(("SQL", markdown_pane(
+                _sql_block(summary.sql), sizing_mode="stretch_width", max_height=360,
                 styles={"overflow": "auto"}, css_classes=["lumen-pipeline-sql"],
             )))
         if summary.dataset is not None:
@@ -404,11 +477,16 @@ class PipelineViewer(Viewer):
         return tabs
 
     def _preview(self, pipeline: Pipeline, summary: PipelineSummary) -> Any:
+        from panel_flowdash.ui.text import text_typography
+
         if summary.rows == 0:
-            return pmui.Typography("No rows", variant="body2", css_classes=["lumen-pipeline-empty"], margin=10)
+            return text_typography("No rows", variant="body2", css_classes=["lumen-pipeline-empty"], margin=10)
         from panel_flowdash.views import Table
 
-        self._table = Table(data=pipeline, row_limit=self.preview_rows)
+        # A pipeline that does not run as one SQL statement was already
+        # materialized for the summary, so the preview reads that result.
+        data = pipeline if summary.frame is None else summary.frame
+        self._table = Table(data=data, row_limit=self.preview_rows)
         return pmui.Column(self._table, height=360, sizing_mode="stretch_width", margin=0, css_classes=["lumen-pipeline-preview"])
 
     def _schema(self, summary: PipelineSummary) -> pn.widgets.Tabulator:

@@ -8,6 +8,8 @@ import pytest
 pytest.importorskip("duckdb")
 pytest.importorskip("pytest_playwright")
 
+import panel as pn
+
 from panel.io.state import state
 from panel.tests.util import serve_component
 from panel_flowdash.queryable import Predicate
@@ -16,6 +18,7 @@ from playwright.sync_api import expect
 from lumen.pipeline import Pipeline
 from lumen.pipeline_viewer import PipelineViewer
 from lumen.sources.duckdb import DuckDBSource
+from lumen.transforms.sql import SQLLimit
 
 ROWS = "SELECT * FROM (VALUES (1, 'East', 2.5), (2, 'West', 4.0), (3, 'East', 1.5)) v(id, region, amount)"
 
@@ -26,12 +29,12 @@ def stop_servers():
     state.kill_all_servers()
 
 
-def _pipeline():
+def _pipeline(**params):
     source = DuckDBSource(
         tables={"sales": ROWS},
         descriptions={"sales": {"description": "Orders by region", "columns": {"amount": "Order value in USD"}}},
     )
-    return Pipeline(source=source, table="sales")
+    return Pipeline(source=source, table="sales", **params)
 
 
 def test_inspector_of_a_filtered_pipeline(page):
@@ -51,7 +54,7 @@ def test_inspector_of_a_filtered_pipeline(page):
     expect(schema.filter(has_text="amount")).to_contain_text("Order value in USD")
 
     page.get_by_role("tab", name="SQL").click()
-    expect(page.locator(".lumen-pipeline-sql")).to_contain_text("\"region\" = 'East'")
+    expect(page.locator(".lumen-pipeline-sql")).to_contain_text("\"region\" = '***'")
 
 
 def test_inspector_of_a_pipeline_without_rows(page):
@@ -60,3 +63,16 @@ def test_inspector_of_a_pipeline_without_rows(page):
 
     expect(page.locator(".lumen-pipeline-shape")).to_have_text("0 rows · 3 columns", timeout=20000)
     expect(page.locator(".lumen-pipeline-empty")).to_have_text("No rows")
+
+
+def test_pipeline_panel_follows_its_controls(page):
+    pipeline = _pipeline(sql_transforms=[SQLLimit(limit=3, controls=["limit"])])
+    serve_component(page, pn.panel(pipeline))
+
+    expect(page.locator(".lumen-pipeline-shape")).to_have_text("3 rows · 3 columns", timeout=20000)
+    limit = page.get_by_role("textbox", name="Limit")
+    limit.fill("1")
+    limit.press("Enter")
+    expect(page.locator(".lumen-pipeline-shape")).to_have_text("1 row · 3 columns")
+    cells = page.locator(".lumen-pipeline-preview .tabulator-row .tabulator-cell[tabulator-field='id']")
+    expect(cells).to_have_count(1)
