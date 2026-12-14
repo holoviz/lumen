@@ -301,6 +301,8 @@ class Between:
     end: Any = None
     closed: RangeClosed = "both"
     column_type: ColumnType | None = None
+    bucket: bool = False
+    """Whether the interval selects the buckets of a truncated time dimension whose start is in it, rather than the rows."""
 
     def __post_init__(self) -> None:
         if not self.column:
@@ -423,6 +425,25 @@ class Not:
 
 
 SQLPredicate = Eq | In | Between | Compare | IsNull | Contains | And | Or | Not
+
+
+@dataclass(frozen=True)
+class Range:
+    """
+    A ``(start, end)`` filter condition value whose ``closed`` ends are
+    included, e.g. ``closed="left"`` for a half-open time window. A plain
+    tuple is closed on both ends; either bound may be None.
+    """
+
+    start: Any = None
+    end: Any = None
+    closed: RangeClosed = "both"
+
+    def __post_init__(self) -> None:
+        if self.closed not in _VALID_CLOSED:
+            raise ValueError(
+                f"Range closed must be 'both', 'left', 'right', or 'neither', got {self.closed!r}."
+            )
 
 
 
@@ -621,6 +642,7 @@ def coerce_predicate(
             end,
             closed=predicate.closed,
             column_type=effective_type,
+            bucket=predicate.bucket,
         )
 
     raise PredicateError(f"Unsupported predicate type {type(predicate).__name__}.")
@@ -680,6 +702,8 @@ def from_flowdash_predicate(
 
 
 def _is_range_like(value: Any) -> bool:
+    if isinstance(value, Range):
+        return True
     if isinstance(value, (tuple, slice)):
         return isinstance(value, slice) or len(value) == 2
     return type(value).__name__ == "Range" and hasattr(value, "start") and hasattr(value, "end")

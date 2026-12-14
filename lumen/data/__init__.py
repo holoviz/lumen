@@ -11,7 +11,7 @@ from .contracts import (
 )
 from .predicates import (
     And, Between, ColumnType, Compare, Contains, Eq, In, IsNull, Not, Or,
-    PredicateError, SQLPredicate, compile_predicate, compile_predicates,
+    PredicateError, Range, SQLPredicate, compile_predicate, compile_predicates,
     from_flowdash_predicate, from_lumen_condition,
 )
 from .quality import lint_data
@@ -39,6 +39,7 @@ __all__ = [
     "Or",
     "PredicateError",
     "QueryColumns",
+    "Range",
     "SQLPredicate",
     "TableCatalogEntry",
     "build_distinct_values_sql",

@@ -66,15 +66,16 @@ from panel_flowdash.dataflow_engine import failure_text
 from panel_flowdash.selection import SELECTION_TYPE, Selection
 from panel_flowdash.util import is_failure
 
+from ..data import predicates as P
+from ..data.predicates import Range
 from ..data.sql import _legal_order
 from ..data.utils import ANSI_ESCAPE
 from ..pipeline import Pipeline
 from ..sources.base import BaseSQLSource, QueryTimeoutError, Source
 from ..sources.duckdb import DuckDBSource
-from ..transforms.base import Filter as FilterTransform, Iloc, Range
 from ..transforms.sql import (
-    NO_BOOLEAN_LITERALS, MetricAggregate, SQLDistinct, SQLFilter, SQLLimit,
-    SQLMinMax, SQLSort,
+    NO_BOOLEAN_LITERALS, MetricAggregate, SQLDistinct, SQLLimit, SQLMinMax,
+    SQLSort, SQLTransform,
 )
 from ..util import geometry_columns, get_dataframe_schema
 from .access import (
@@ -625,8 +626,9 @@ def table_pipeline(source: Source, table: str, limit: int = RESULT_LIMIT) -> Pip
     """
     A pipeline over ``table`` of ``source`` that fetches nothing until its
     data is read. On a SQL source the row limit is part of the query the
-    source runs, as are the filters a filter node adds later; on other
-    sources the rows are cut after fetching.
+    source runs, as are the predicates a filter node adds later; on other
+    sources ``fetch`` and the views reading it cut the rows after fetching,
+    and the predicates filter them first.
     """
     if is_failure(source):
         raise ValueError(f"The source failed: {failure_text(source)}")
@@ -640,7 +642,7 @@ def table_pipeline(source: Source, table: str, limit: int = RESULT_LIMIT) -> Pip
         return Pipeline(
             source=source, table=table, sql_transforms=[SQLLimit(limit=limit, write=source.dialect)], name=table,
         )
-    return Pipeline(source=source, table=table, transforms=[Iloc(end=limit)], name=table)
+    return Pipeline(source=source, table=table, name=table)
 
 
 def filter_value(value: Any) -> bool:
@@ -679,8 +681,9 @@ def filter_condition(value: Any) -> Any:
 def selection_conditions(selection: Selection) -> list[tuple[str, Any]]:
     """
     ``selection``'s predicates as filter conditions: a range closed on both
-    ends is a ``(start, end)`` tuple, one closed on the left a ``Range``, and
-    ``in`` a list. Raises ``ValueError`` for a selection of rows by position.
+    ends is a ``(start, end)`` tuple, one closed on the left a
+    ``lumen.data.predicates.Range``, and ``in`` a list. Raises
+    ``ValueError`` for a selection of rows by position.
     """
     selection.check_filterable()
     conditions = []
@@ -699,17 +702,15 @@ def filtered_pipeline(pipeline: Pipeline, field: str, value: Any, limit: int = R
     ``pipeline`` keeping the rows whose ``field`` matches ``value``, see
     ``filter_condition``; an empty value keeps every row.
 
-    On a pipeline read straight from a SQL source the condition is added to
-    the source's query, before the row limit, so the limit caps the filtered
-    rows and every filter added this way narrows the ones before it. The
-    query is capped at ``limit`` rows unless the pipeline already caps it.
-    On other sources, and on a pipeline derived from another one, the rows
-    are filtered after fetching, before any row limit.
-
-    The two paths compare values as their engines do: SQL compares range
-    bounds as text the engine casts to the column's type, so a range on a
-    text column is lexical, while filtering fetched rows compares the
-    Python values.
+    The condition becomes a typed predicate of the pipeline (see
+    ``conditioned_pipeline``). On a pipeline read straight from a SQL source
+    it is compiled into the source's query, before the row limit, so the
+    limit caps the filtered rows and every filter added this way narrows
+    the ones before it. The query is capped at ``limit`` rows unless the
+    pipeline already caps it. On other sources, and on a pipeline derived
+    from another one, Narwhals filters the rows after fetching, before any
+    row limit. Both compare values coerced to the column's type, where
+    the schema knows it.
     """
     _check_pipeline(pipeline)
     columns = filterable_columns(pipeline)
@@ -789,80 +790,112 @@ def _truncated_columns(pipeline: Pipeline, plain: dict[str, str] | None = None) 
     return truncated
 
 
-def _pushed_down(pipeline: Pipeline, condition: list[tuple[str, Any]],
-                 buckets: bool = False) -> tuple[Pipeline, list[tuple[str, Any]]]:
+def _coerce_with(predicate: Any, types: dict[str, Any]) -> Any:
+    """``predicate`` with each leaf's values coerced to the type of its column in ``types``; raises ``ValueError``."""
+    if isinstance(predicate, (P.And, P.Or)):
+        return type(predicate)(tuple(_coerce_with(p, types) for p in predicate.predicates))
+    if isinstance(predicate, P.Not):
+        return P.Not(_coerce_with(predicate.predicate, types))
+    try:
+        return P.coerce_predicate(predicate, types.get(predicate.column))
+    except P.PredicateError as error:
+        raise ValueError(f"Cannot filter on {predicate.column!r}: {error}.") from None
+
+
+def _table_types(source: Source, tables, transform: MetricPreFilter) -> dict[str, dict]:
+    """The column types, from ``source``'s schemas, of ``tables``; a cached schema costs no query."""
+    dialect = P.normalize_dialect(transform.write)
+    types = {}
+    for table in tables:
+        try:
+            schema = source.get_schema(table) or {}
+        except Exception:
+            continue
+        types[table] = {
+            str(column): kind for column, spec in schema.items()
+            if column != "__len__" and (kind := P.normalize_column_type(spec, dialect=dialect)) is not None
+        }
+    return types
+
+
+def _metric_prefiltered(
+    pipeline: Pipeline, condition: list[tuple[str, Any]],
+) -> tuple[Pipeline, list[tuple[str, Any]]]:
     """
-    ``pipeline`` with the conditions that filter a metric's rows before it
-    aggregates them applied there, and the conditions left to filter its
-    result. A condition on a column of the aggregated rows, or on a
-    dimension that is one, filters before the aggregation, and so does a
-    range on a time dimension that truncates a column to a grain, on the
-    column's times: a bucket that starts before the range keeps its rows
-    inside it. With ``buckets``, as for a chart's selection, which
-    highlights the bars whose start is in the brush, such a range selects
-    whole buckets instead. A value or list of values on a truncated time
-    dimension, e.g. a clicked bar, selects buckets, and so does any
-    condition on a time dimension defined by an ``expr``; one on a measure
-    filters the result. On a SQL metric a condition on a column of a table
-    the query reads that the result does not have filters that table
-    inside the query.
+    ``pipeline`` with the conditions on a column of a table a SQL metric's
+    query reads that its result lacks applied to that table inside the
+    query, as typed predicates of its ``MetricPreFilter``, and the
+    conditions left to filter its result. Any other pipeline is returned
+    with every condition.
     """
     step = _metric_step(pipeline)
-    if step is None:
+    if step is None or not isinstance(step[1], MetricPreFilter):
         return pipeline, condition
     at, transform = step
     outputs = pipeline_columns(pipeline)
-    before, after = [], []
-    if isinstance(transform, MetricAggregate):
-        plain = _plain_dimensions(transform)
-        truncated = {} if buckets else _truncated_columns(pipeline, plain)
-        for field, value in condition:
-            column = isinstance(field, SourceColumn)
-            if field in plain and not column:
-                before.append((plain[field], value))
-            elif field in truncated and not column and isinstance(value, (tuple, Range)):
-                before.append((truncated[field], value))
-            elif (column or field not in outputs) and field in transform.columns:
-                before.append((field, value))
-            else:
-                after.append((field, value))
-        if not before:
-            return pipeline, after
-        dialect = pipeline.source.dialect
-        sql_transforms = list(pipeline.sql_transforms)
-        sql_transforms.insert(at, SQLFilter(
-            conditions=before, write=dialect, boolean_literals=dialect not in NO_BOOLEAN_LITERALS,
-        ))
-        return _clone(pipeline, sql_transforms=sql_transforms), after
     tables: dict[str, list] = {}
+    after = []
     for field, value in condition:
         owners = [table for table, columns in transform.tables.items() if field in columns]
-        if field in outputs or not owners:
+        predicate = P.from_lumen_condition(str(field), value)
+        if field in outputs or not owners or predicate is None:
             after.append((field, value))
             continue
         for table in owners:
-            tables.setdefault(table, []).append((field, value))
+            tables.setdefault(table, []).append(predicate)
     if not tables:
         return pipeline, after
-    conditions = {table: list(conds) for table, conds in transform.conditions}
-    for table, conds in tables.items():
-        conditions.setdefault(table, []).extend(conds)
+    # The metric's own query source is new on every resolve, so its schemas are read from the source it reads, whose cache is warm.
+    column_types = _table_types(query_source_of(pipeline.source), tables, transform)
+    predicates = {table: list(preds) for table, preds in transform.predicates.items()}
+    for table, preds in tables.items():
+        predicates.setdefault(table, []).extend(_coerce_with(p, column_types.get(table, {})) for p in preds)
     sql_transforms = list(pipeline.sql_transforms)
     sql_transforms[at] = MetricPreFilter(
-        conditions=list(conditions.items()), tables=transform.tables, write=transform.write,
-        boolean_literals=transform.boolean_literals,
+        predicates=predicates, tables=transform.tables, write=transform.write,
+        boolean_literals=transform.boolean_literals, column_types={**transform.column_types, **column_types},
     )
     return _clone(pipeline, sql_transforms=sql_transforms), after
+
+
+def _is_legacy_range(value: Any) -> bool:
+    return f"{type(value).__module__}.{type(value).__qualname__}" == "lumen.transforms.base.Range"
+
+
+def condition_predicate(field: str, value: Any, buckets: bool = False) -> P.SQLPredicate | None:
+    """
+    The typed predicate (``lumen.data.predicates``) of the condition that
+    ``field`` matches ``value``, as ``filter_condition`` gives it, or None
+    for a range open on both ends. A ``Range`` keeps its closed ends, and a
+    date on its own covers its whole day.
+
+    ``Pipeline`` filters a structured metric's time dimension that
+    truncates a column by a range on that column's times. A date on its own
+    selects the bucket starting that day instead, and with ``buckets`` so
+    does a range, the buckets whose start is in it, as a chart's selection
+    highlights the bars whose start is in the brush: such a ``Between``
+    has ``bucket`` set, which ``Pipeline`` applies to the truncated values.
+    """
+    predicate = P.from_lumen_condition(str(field), value)
+    if isinstance(predicate, P.Between) and (buckets or not (isinstance(value, (tuple, Range)) or _is_legacy_range(value))):
+        predicate = dataclasses.replace(predicate, bucket=True)
+    return predicate
 
 
 def conditioned_pipeline(pipeline: Pipeline, conditions: list[tuple[str, Any]],
                          limit: int = RESULT_LIMIT, buckets: bool = False) -> Pipeline:
     """
     ``pipeline`` keeping the rows that match every ``(field, value)``
-    condition, as one filter step. On a metric pipeline a condition on the
-    rows it aggregates is applied before the aggregation, and ``buckets``
-    keeps a range on a truncated time dimension on whole buckets, see
-    ``_pushed_down``.
+    condition, each as a typed predicate the pipeline applies (see
+    ``Pipeline.apply_filters``), coerced to its column's type. On a
+    structured metric pipeline a predicate on a column of the rows it
+    aggregates, or a dimension that is one, filters them before the
+    aggregation, and a range on a time dimension that truncates a column
+    filters that column's times, unless ``buckets`` keeps it on whole
+    buckets (see ``condition_predicate``); on a SQL metric one on a column
+    of a table its query reads that its result lacks filters that table
+    inside the query. Raises ``ValueError`` for a condition the pipeline
+    cannot apply.
     """
     _check_pipeline(pipeline)
     columns = filterable_columns(pipeline)
@@ -872,26 +905,81 @@ def conditioned_pipeline(pipeline: Pipeline, conditions: list[tuple[str, Any]],
     condition = [(field, filter_condition(value)) for field, value in conditions if filter_value(value)]
     if not condition:
         return pipeline
-    pipeline, condition = _pushed_down(pipeline, condition, buckets)
-    if not condition:
+    pipeline, condition = _metric_prefiltered(pipeline, condition)
+    predicates = [
+        predicate for field, value in condition
+        if (predicate := condition_predicate(field, value, buckets)) is not None
+    ]
+    if not predicates:
         return pipeline
-    if pipeline.pipeline is not None:
-        return pipeline.chain(transforms=[FilterTransform(conditions=condition)])
-    if not pipeline.source._supports_sql:
-        transforms = list(pipeline.transforms)
-        at = next((i for i, t in enumerate(transforms) if isinstance(t, Iloc)), len(transforms))
-        transforms.insert(at, FilterTransform(conditions=condition))
-        return _clone(pipeline, transforms=transforms)
-    sql_transforms = list(pipeline.sql_transforms)
-    at = next((i for i, t in enumerate(sql_transforms) if isinstance(t, SQLLimit)), None)
-    if at is None:
+    params: dict[str, Any] = {}
+    straight = pipeline.pipeline is None and not pipeline.transforms and pipeline.source._supports_sql
+    if pipeline._is_lean_sql():
+        filtered, unapplied = pipeline.apply_filters(predicates)
+        if unapplied:
+            raise ValueError(" ".join(f"Cannot filter on {u.column!r}: {u.reason}." for u in unapplied))
+        params["predicates"] = tuple(filtered.predicates)
+    elif straight:
+        # The source cannot compile the pipeline as a whole, e.g. a table that takes parameters:
+        # a step of its own keeps the filter in SQL, before the row limit.
+        sql_transforms = list(pipeline.sql_transforms)
         at = len(sql_transforms)
-        sql_transforms.append(SQLLimit(limit=limit, write=pipeline.source.dialect))
-    dialect = pipeline.source.dialect
-    sql_transforms.insert(at, SQLFilter(
-        conditions=condition, write=dialect, boolean_literals=dialect not in NO_BOOLEAN_LITERALS,
-    ))
-    return _clone(pipeline, sql_transforms=sql_transforms)
+        while at and isinstance(sql_transforms[at - 1], SQLLimit):
+            at -= 1
+        dialect = pipeline.source.dialect
+        try:
+            types = pipeline._column_types(P.normalize_dialect(dialect))
+        except Exception:
+            types = {}
+        predicates = [_coerce_with(p, types) for p in predicates]
+        sql_transforms.insert(at, PredicateFilter(predicates=predicates, column_types=types, write=dialect))
+        params["sql_transforms"] = sql_transforms
+    else:
+        # Narwhals filters the rows the pipeline computes, whose columns its steps may have changed.
+        params["predicates"] = (*pipeline.predicates, *_coerced(pipeline, predicates))
+        if pipeline.pipeline is None and pipeline.source._supports_sql:
+            # The source would cut its rows at the limit before they are filtered; fetch cuts after the predicates.
+            # The pandas transforms then read the whole table: the price of keeping every match.
+            sql_transforms = list(pipeline.sql_transforms)
+            while sql_transforms and isinstance(sql_transforms[-1], SQLLimit):
+                sql_transforms.pop()
+            params["sql_transforms"] = sql_transforms
+    if straight and not any(isinstance(t, SQLLimit) for t in params.get("sql_transforms", pipeline.sql_transforms)):
+        params["sql_transforms"] = [
+            *params.get("sql_transforms", pipeline.sql_transforms), SQLLimit(limit=limit, write=pipeline.source.dialect),
+        ]
+    return _clone(pipeline, **params)
+
+
+def _coerced(pipeline: Pipeline, predicates: list[Any]) -> list[Any]:
+    """``predicates`` with their values coerced to the types of the columns of ``pipeline``'s schema, as SQL compares them."""
+    try:
+        types = pipeline._column_types(None)
+    except Exception:
+        return predicates
+    return [_coerce_with(predicate, types) for predicate in predicates]
+
+
+class PredicateFilter(SQLTransform):
+    """
+    Keeps the rows matching ``predicates`` (``lumen.data.predicates``), each
+    compared with values coerced to its column's type in ``column_types``. A
+    pipeline whose source cannot compile it whole filters with it in SQL.
+    """
+
+    predicates = param.List(default=[], doc="The typed predicates every row must match.")
+
+    column_types = param.Dict(default={}, doc="The type of each column the predicates name.")
+
+    transform_type: ClassVar[str] = "sql_predicate_filter"
+
+    def apply(self, sql_in: str) -> str:
+        where = P.compile_predicates(
+            self.predicates, dialect=P.normalize_dialect(self.write), column_types=self.column_types,
+        )
+        if where is None:
+            return sql_in
+        return self.to_sql(sqlglot.exp.select("*").from_(self._to_subquery(self.parse_sql(sql_in))).where(where))
 
 
 def _clone(pipeline: Pipeline, **params) -> Pipeline:
@@ -909,20 +997,18 @@ def _clone(pipeline: Pipeline, **params) -> Pipeline:
 
 def pipeline_sql(pipeline: Pipeline, limits: bool = True) -> str | None:
     """
-    The statement a SQL source runs for ``pipeline``, filters and limit
-    included (the limit left out with ``limits=False``), or None when the
-    pipeline is not read straight from a SQL source.
+    The statement a SQL source runs for ``pipeline``, its predicates and
+    trailing row limit included (the limit left out with ``limits=False``),
+    see ``Pipeline.compiled_sql``, or None when the pipeline is not read
+    straight from a SQL source.
     """
     source = pipeline.source
     if pipeline.pipeline is not None or not isinstance(source, BaseSQLSource):
         return None
-    if pipeline.predicates:
-        # A view's pushed-down predicates are compiled into the statement by the pipeline alone.
+    if pipeline.predicates or pipeline._filter_query():
         return pipeline.compiled_sql(include_limit=limits)
+    # Without predicates the statement needs no column types, which may take a query to read.
     sql = source.get_sql_expr(pipeline.table)
-    conditions = list(pipeline._filter_query().items())
-    if conditions and getattr(source, "filter_in_sql", True):
-        sql = SQLFilter(conditions=conditions, write=source.dialect).apply(sql)
     for transform in pipeline.sql_transforms:
         if limits or not isinstance(transform, SQLLimit):
             sql = transform.apply(sql)
@@ -932,7 +1018,7 @@ def pipeline_sql(pipeline: Pipeline, limits: bool = True) -> str | None:
 class SourceColumn(str):
     """
     A column of the table a structured metric aggregates, as a condition's
-    field, which ``_pushed_down`` filters as it is, though a dimension the
+    field, which filters the rows it aggregates, though a dimension the
     metric groups by may have its name.
     """
 
@@ -940,29 +1026,31 @@ class SourceColumn(str):
 def input_rows_sql(pipeline: Pipeline, field: str) -> str | None:
     """
     The statement reading the rows of a pipeline read straight from a SQL
-    source that hold ``field``, with its filters but not its row limit, or
-    None for any other pipeline. A field the pipeline's result lacks is
+    source that hold ``field``, with its predicates but not its row limit,
+    or None for any other pipeline. A field the pipeline's result lacks is
     read from the rows of the first SQL transform whose
     ``input_rows(field, sql_in)`` gives a statement holding it, e.g. the
-    rows a metric aggregates; without one, None.
+    rows a metric aggregates, given the rows it reads with the predicates
+    that filter them before it; without one, None.
     """
     source = pipeline.source
     if pipeline.pipeline is not None or pipeline.transforms or not isinstance(source, BaseSQLSource):
         return None
     if pipeline.table in getattr(source, "table_params", {}):
         return None
+    if not (isinstance(field, SourceColumn) or field not in pipeline_columns(pipeline)):
+        return pipeline_sql(pipeline, limits=False)
+    filtered = bool(pipeline.predicates or pipeline._filter_query())
     sql = source.get_sql_expr(pipeline.table)
-    conditions = list(pipeline._filter_query().items())
-    if conditions and getattr(source, "filter_in_sql", True):
-        sql = SQLFilter(conditions=conditions, write=source.dialect).apply(sql)
-    missing = isinstance(field, SourceColumn) or field not in pipeline_columns(pipeline)
-    for transform in pipeline.sql_transforms:
-        input_rows = getattr(transform, "input_rows", None) if missing else None
-        if input_rows is not None and (rows := input_rows(field, sql)) is not None:
-            return rows
+    for at, transform in enumerate(pipeline.sql_transforms):
+        input_rows = getattr(transform, "input_rows", None)
+        if input_rows is not None:
+            rows_in = pipeline.compiled_input_sql(at) if filtered else sql
+            if rows_in is not None and (rows := input_rows(str(field), rows_in)) is not None:
+                return rows
         if not isinstance(transform, SQLLimit):
             sql = transform.apply(sql)
-    return None if missing else sql
+    return None
 
 
 def _pipeline_sql_parts(
@@ -1314,7 +1402,7 @@ def column_values(pipeline: Any, column: str, limit: int = FILTER_OPTIONS, span:
     Dates are given in ISO format, as panel-flowdash offers them. A metric
     dimension its result lacks offers the values of its column in the rows
     the metric aggregates, see ``metric_dimensions``, and the span of a time
-    dimension that truncates a column is that column's, see ``_pushed_down``.
+    dimension that truncates a column is that column's, see ``conditioned_pipeline``.
     """
     if not isinstance(pipeline, Pipeline):
         return None
@@ -2709,7 +2797,7 @@ def metric_pipeline(metric: Metric, source: Source, query: Query, limit: int = R
         query_source = source.create_sql_expr_source({name: sql}, **kwargs)
         reads_from(query_source, source)
         prefilter = MetricPreFilter(
-            conditions=[], tables=_read_tables(sql, source), write=dialect,
+            tables=_read_tables(sql, source), write=dialect,
             boolean_literals=dialect not in NO_BOOLEAN_LITERALS,
         )
         cap = limit if query.limit is None else min(query.limit, limit)

@@ -24,13 +24,6 @@ FORBIDDEN = (
 # The SQL transforms compile queries and stay.
 ALLOWED = ("lumen.transforms.sql",)
 
-# Imports still to move onto lumen.data.predicates and the Queryable pipeline, with what uses them.
-EXPECTED = {
-    ("lumen.flowdash.nodes", "lumen.transforms.base"): "Filter, Iloc and Range of table and filter nodes",
-    ("lumen.flowdash.transforms", "lumen.transforms.base"): "Iloc and Transform of the visual transform nodes",
-}
-
-
 def _module(path: Path) -> str:
     parts = path.relative_to(ROOT.parent).with_suffix("").parts
     return ".".join(parts[:-1] if parts[-1] == "__init__" else parts)
@@ -73,17 +66,12 @@ def _legacy_imports() -> set[tuple[str, str]]:
 
 
 def test_imports_resolve_relative_to_their_package():
-    assert "lumen.transforms.base" in _imported(ROOT / "flowdash" / "nodes.py")
+    assert "lumen.transforms.sql" in _imported(ROOT / "flowdash" / "nodes.py")
     assert "lumen.flowdash.views" in _imported(ROOT / "flowdash" / "__init__.py")
     assert _forbidden("lumen.views.base") and _forbidden("lumen.transforms")
     assert not _forbidden("lumen.transforms.sql") and not _forbidden("lumen.viewsx")
 
 
 def test_flowdash_and_agent_import_nothing_of_the_classic_stack():
-    unexpected = _legacy_imports() - set(EXPECTED)
-    assert not unexpected, "\n".join(f"{module} imports {name}" for module, name in sorted(unexpected))
-
-
-def test_expected_legacy_imports_are_still_there():
-    # An entry the code no longer needs is dropped here, so the list only shrinks.
-    assert set(EXPECTED) <= _legacy_imports()
+    found = _legacy_imports()
+    assert not found, "\n".join(f"{module} imports {name}" for module, name in sorted(found))

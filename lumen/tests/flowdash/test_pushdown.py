@@ -16,6 +16,7 @@ from panel_flowdash.agent import (
 )
 from panel_flowdash.selection import Predicate
 
+from lumen.data.predicates import Between, In, Range
 from lumen.flowdash import (
     COMPONENTS, DATA_ID, FILTER_ID, PREVIEW_ROWS, RESULT_LIMIT, SOURCE_ID,
     SQL_ID, TABLE_ID, VIEW_ID, bind_source, check_filter_config,
@@ -116,7 +117,7 @@ def test_list_and_range_values_are_pushed_down(source, executed):
     pipeline = output(ops, "sales", "pipeline")
     ranged = filtered_pipeline(pipeline, "amount", (6, 20))
     assert sorted(map(tuple, fetch(ranged).values.tolist())) == [("A", 10), ("B", 20)]
-    assert "\"amount\" BETWEEN '6' AND '20'" in data_queries(executed)[-1]
+    assert "\"amount\" BETWEEN 6 AND 20" in data_queries(executed)[-1]
 
 
 def test_empty_value_keeps_every_row(source, executed):
@@ -136,7 +137,7 @@ def test_table_limit_is_pushed_down_after_the_filter(source, executed):
     instance(ops, "pick")._widget.value = "A"
 
     assert len(output(ops, "rows", "data")) == 1
-    (query,) = data_queries(executed)
+    (query,) = [q for q in executed if "WHERE" in q]
     assert query.endswith("WHERE \"category\" = 'A' LIMIT 1")
 
 
@@ -179,8 +180,19 @@ def test_filter_on_a_sql_node_wraps_its_query_and_keeps_the_ceiling(source, exec
 
     assert rows(ops) == [("A", 15)]
     (query,) = data_queries(executed)
-    assert "GROUP BY category" in query
-    assert query.endswith(f"WHERE \"category\" = 'A' LIMIT {RESULT_LIMIT}")
+    # The filter on a grouping column goes below the GROUP BY.
+    assert query.endswith(f"WHERE category = 'A' GROUP BY category LIMIT {RESULT_LIMIT}")
+
+
+def test_a_filter_is_a_typed_predicate_of_the_pipeline(source):
+    pipeline = table_pipeline(source, "sales")
+    filtered = filtered_pipeline(filtered_pipeline(pipeline, "category", ["A", "B"]), "amount", Range(6, 20, "left"))
+
+    assert filtered.sql_transforms == pipeline.sql_transforms
+    assert [type(p) for p in filtered.predicates] == [In, Between]
+    assert filtered.predicates[1].closed == "left" and filtered.predicates[1].column_type == "integer"
+    assert sorted(map(tuple, fetch(filtered).values.tolist())) == [("A", 10)]
+    assert pipeline.predicates == ()
 
 
 def test_filter_on_a_derived_pipeline_filters_its_rows():
@@ -190,7 +202,8 @@ def test_filter_on_a_derived_pipeline_filters_its_rows():
 
     filtered = filtered_pipeline(child, "category", "B")
 
-    assert filtered.pipeline is child
+    assert filtered.pipeline is parent and filtered.transforms == child.transforms
+    assert [p.column for p in filtered.predicates] == ["category"]
     assert fetch(filtered).values.tolist() == [["B", 20]]
 
 
@@ -425,8 +438,7 @@ def test_filters_parse_and_write_the_source_dialect():
     pipeline = filtered_pipeline(filtered_pipeline(pipeline, "i", (2, None)), "b", True)
 
     assert " ".join(pipeline_sql(pipeline).split()) == (
-        "SELECT TOP 100000 * FROM (SELECT * FROM (SELECT TOP 10 * FROM t ORDER BY i) AS subquery "
-        "WHERE [i] >= '2') AS subquery WHERE [b] = 1"
+        "SELECT TOP 100000 * FROM (SELECT TOP 10 * FROM t ORDER BY i) AS _lumen_filtered WHERE [i] >= 2 AND [b] = 1"
     )
 
 
@@ -506,3 +518,64 @@ def test_refresh_runs_each_data_query_once(executed):
     executed.clear()
     editor.param.trigger("refresh")
     assert executed == []
+
+
+def parameterized():
+    return DuckDBSource(
+        uri=":memory:", tables={"t": "SELECT * FROM range(10) r(i) WHERE i >= ?"}, table_params={"t": [0]},
+    )
+
+
+def test_a_filter_on_a_table_that_takes_parameters_keeps_every_match_beyond_the_ceiling():
+    pipeline = conditioned_pipeline(table_pipeline(parameterized(), "t", limit=5), [("i", (7, 9))], limit=5)
+    assert sorted(fetch(pipeline, 5)["i"].tolist()) == [7, 8, 9]
+
+
+def test_a_filter_on_a_table_that_takes_parameters_coerces_its_value_in_sql():
+    pipeline = conditioned_pipeline(table_pipeline(parameterized(), "t", limit=5), [("i", "8")], limit=5)
+    assert '"i" = 8' in " ".join(pipeline_sql(pipeline).split())
+    assert fetch(pipeline, 5)["i"].tolist() == [8]
+    with pytest.raises(ValueError, match="'i'"):
+        conditioned_pipeline(table_pipeline(parameterized(), "t", limit=5), [("i", "abc")], limit=5)
+
+
+def test_a_date_filter_on_text_dates_in_memory_is_refused():
+    source = InMemorySource(tables={"t": pd.DataFrame({"d": ["2024-01-01", "2024-02-01"]})})
+    with pytest.raises(ValueError, match="holds text"):
+        fetch(conditioned_pipeline(table_pipeline(source, "t"), [("d", (dt.date(2024, 1, 1), dt.date(2024, 1, 15)))]))
+
+
+def test_a_step_after_a_filter_on_a_table_that_takes_parameters_aggregates_the_matches():
+    filtered = conditioned_pipeline(table_pipeline(parameterized(), "t", limit=5), [("i", (7, 9))], limit=5)
+    step = SQLAggregate(columns=["i"], method="sum", write="duckdb")
+    out = transformed_pipeline(filtered, step, {"i": {"type": "integer"}}, limit=5)
+    assert fetch(out, 5).to_dict("records") == [{"i": 24}]
+
+
+def test_a_filter_value_is_coerced_to_the_column_type_on_a_source_without_sql():
+    frame = pd.DataFrame({"v": [1, 6, 10]})
+    source = InMemorySource(tables={"t": frame})
+    pipeline = conditioned_pipeline(table_pipeline(source, "t"), [("v", "6")])
+    assert fetch(pipeline)["v"].tolist() == [6]
+
+
+def test_a_bucket_predicate_keeps_its_flag_through_a_pipeline_round_trip():
+    from lumen.flowdash.nodes import condition_predicate
+
+    predicate = condition_predicate("d", (dt.date(2024, 1, 1), dt.date(2024, 1, 3)), buckets=True)
+    assert isinstance(predicate, Between) and predicate.bucket
+    plain = condition_predicate("d", (dt.date(2024, 1, 1), dt.date(2024, 1, 3)))
+    assert not plain.bucket
+    source = DuckDBSource.from_df({"t": pd.DataFrame({"d": pd.to_datetime(["2024-01-01"]), "v": [1]})})
+    kept = Pipeline(source=source, table="t")._with_predicates((predicate,))
+    assert kept.predicates == (predicate,) and kept.predicates[0].bucket
+
+
+def test_a_filter_on_a_sql_pipeline_with_transforms_runs_before_the_row_limit():
+    from lumen.transforms.base import Columns
+    from lumen.transforms.sql import SQLLimit
+
+    source = DuckDBSource.from_df({"t": pd.DataFrame({"i": range(10), "s": list("abcdefghij")})})
+    pipeline = Pipeline(source=source, table="t", transforms=[Columns(columns=["i", "s"])], sql_transforms=[SQLLimit(limit=5)])
+    filtered = conditioned_pipeline(pipeline, [("i", (7, 9))], limit=5)
+    assert sorted(fetch(filtered, 5)["i"].tolist()) == [7, 8, 9]
