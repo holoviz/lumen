@@ -34,14 +34,17 @@ from sqlglot.optimizer.annotate_types import annotate_types
 from sqlglot.optimizer.qualify import qualify
 
 from ..pipeline import Pipeline
-from ..transforms.base import Iloc, Transform
+from ..sources.duckdb import DuckDBSource
 from ..transforms.sql import SQLLimit, SQLTransform
+from ..util import as_pandas
+from .audit import reads_from
 from .checks import (
     DENIED_FUNCTIONS, _function_name, _read, pipeline_columns,
 )
 from .choices import pipeline_column_types
 from .nodes import (
-    PIPELINE_TYPE, PipelineNode, _clone, reads_as_data, row_ceiling,
+    PIPELINE_TYPE, PipelineNode, _clone, _free_table, fetch, reads_as_data,
+    row_ceiling,
 )
 
 AGGREGATE_ID = "Lumen/aggregate"
@@ -49,7 +52,7 @@ SORT_ID = "Lumen/sort"
 SELECT_ID = "Lumen/select"
 DERIVE_ID = "Lumen/derive"
 
-# The dialect of the steps that run on fetched rows.
+# The dialect of the steps that run on fetched rows, which an in-memory DuckDB source holds.
 FRAME_DIALECT = "duckdb"
 
 # Aggregation methods by the name a node's config uses, as SQL functions.
@@ -164,25 +167,38 @@ class SQLDerive(SQLTransform):
         return self.to_sql(exp.select(*projection).from_(subquery))
 
 
-class FrameSQL(Transform):
+def frame_pipeline(pipeline: Pipeline, limit: int) -> Pipeline:
     """
-    Runs SQL transforms written for DuckDB on fetched rows, for the steps of
-    a pipeline whose source does not run SQL.
+    The first ``limit`` rows of ``pipeline``, whose source does not run
+    SQL or which is derived from another pipeline, fetched with its
+    predicates applied, as the table of an in-memory DuckDB source, so the
+    steps that follow run as SQL there.
     """
+    rows = as_pandas(fetch(pipeline, limit)).copy()
+    table = re.sub(r"\W+", "_", pipeline.table or "").strip("_") or "frame"
+    source = DuckDBSource.from_df({table: rows})
+    return Pipeline(source=source, table=table, name=table)
 
-    steps = param.List(default=[], item_type=SQLTransform)
 
-    transform_type: ClassVar[str] = "frame_sql"
-
-    def apply(self, table: Any) -> Any:
-        import duckdb
-
-        sql = "SELECT * FROM frame"
-        for step in self.steps:
-            sql = step.apply(sql)
-        with duckdb.connect() as connection:
-            connection.register("frame", table)
-            return connection.execute(sql).df()
+def settled_pipeline(pipeline: Pipeline) -> Pipeline:
+    """
+    ``pipeline``, read straight from a SQL source, with its predicates part
+    of its table: its query, without its trailing row limit, as the table
+    of a source of its own, so a step after it reads the filtered rows. A
+    pipeline's predicates filter its output, wherever they are pushed down,
+    so a step added to the pipeline itself would run before them.
+    """
+    if not pipeline.predicates:
+        return pipeline
+    sql = pipeline.compiled_sql(include_limit=False)
+    if sql is None:
+        raise ValueError("The input's filters cannot be compiled into its source's query.")
+    source = pipeline.source
+    table = _free_table(source, f"{pipeline.table}_filtered")
+    kwargs = {"materialize": False} if isinstance(source, DuckDBSource) else {}
+    derived = source.create_sql_expr_source({table: sql}, **kwargs)
+    reads_from(derived, source)
+    return Pipeline(source=derived, table=table, schema=dict(pipeline.schema or {}), name=table)
 
 
 def step_dialect(pipeline: Pipeline) -> str:
@@ -197,27 +213,28 @@ def transformed_pipeline(pipeline: Pipeline, step: SQLTransform, schema: dict[st
                          limit: int) -> Pipeline:
     """
     ``pipeline`` followed by ``step``, written in ``step_dialect(pipeline)``,
-    with ``schema`` as its columns. On a pipeline read straight from a SQL
-    source the step becomes part of the source's query, before the row
-    limit, which the query gets at ``limit`` rows unless it has one;
-    otherwise it runs on the fetched rows, before any row limit.
+    with ``schema`` as its columns. The step becomes part of the query of
+    a pipeline read straight from a SQL source, before the row limit, which
+    the query gets at ``limit`` rows unless it has one, after the
+    pipeline's predicates, see ``settled_pipeline``. The first ``limit``
+    rows of any other pipeline are read into an in-memory DuckDB source
+    first, see ``frame_pipeline``.
     """
     if is_failure(pipeline):
         raise ValueError(f"The input failed: {failure_text(pipeline)}")
     if not isinstance(pipeline, Pipeline):
         raise ValueError(f"Expected a Lumen pipeline, got {type(pipeline).__name__}.")
-    if pipeline.pipeline is None and pipeline.source._supports_sql:
-        sql_transforms = list(pipeline.sql_transforms)
-        at = next((i for i, t in enumerate(sql_transforms) if isinstance(t, SQLLimit)), None)
-        if at is None:
-            at = len(sql_transforms)
-            sql_transforms.append(SQLLimit(limit=limit, write=pipeline.source.dialect))
-        sql_transforms.insert(at, step)
-        return _clone(pipeline, sql_transforms=sql_transforms, schema=schema)
-    transforms = list(pipeline.transforms)
-    at = next((i for i, t in enumerate(transforms) if isinstance(t, Iloc)), len(transforms))
-    transforms.insert(at, FrameSQL(steps=[step]))
-    return _clone(pipeline, transforms=transforms, schema=schema)
+    if pipeline.pipeline is not None or not pipeline.source._supports_sql:
+        pipeline = frame_pipeline(pipeline, limit)
+    else:
+        pipeline = settled_pipeline(pipeline)
+    sql_transforms = list(pipeline.sql_transforms)
+    at = next((i for i, t in enumerate(sql_transforms) if isinstance(t, SQLLimit)), None)
+    if at is None:
+        at = len(sql_transforms)
+        sql_transforms.append(SQLLimit(limit=limit, write=pipeline.source.dialect))
+    sql_transforms.insert(at, step)
+    return _clone(pipeline, sql_transforms=sql_transforms, schema=schema)
 
 
 def _typed(spec: Mapping[str, Any] | None) -> dict[str, Any]:

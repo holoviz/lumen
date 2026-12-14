@@ -454,6 +454,26 @@ class TestAggregationAndMetricPushdown:
         assert unapplied == []
         assert p_empty.column_span("online") is None
 
+    def test_compiled_input_sql_holds_the_predicates_that_filter_before_a_step(self):
+        pytest.importorskip("duckdb")
+        from lumen.sources.duckdb import DuckDBSource
+
+        src = DuckDBSource(uri=":memory:", tables={
+            "t": "SELECT * FROM (VALUES ('TX', 10.0), ('CA', 30.0)) AS v(state, mw)",
+        })
+        metric_agg = MetricAggregate(
+            dimensions=[("state", "state")], measures=[("total_mw", "SUM(mw)")], columns=["state", "mw"],
+            read="duckdb", write="duckdb",
+        )
+        p = Pipeline(source=src, table="t", sql_transforms=[metric_agg, SQLLimit(limit=10, write="duckdb")])
+        filtered, unapplied = p.apply_filters([Eq("mw", 10.0), Compare("total_mw", ">", 5)])
+        assert unapplied == []
+        rows = filtered.compiled_input_sql(0)
+        assert '"mw" = 10' in rows and "total_mw" not in rows and "GROUP BY" not in rows
+        assert src.execute(rows)["state"].tolist() == ["TX"]
+        # A trailing limit is not a step whose input rows can be read.
+        assert filtered.compiled_input_sql(1) is None
+
     def test_metric_aggregate_sqlite_post_agg_span_round_trip(self, tmp_path):
         """SQLite truncated-time column_span stays in raw-column units with measure predicates."""
         pytest.importorskip("sqlalchemy")

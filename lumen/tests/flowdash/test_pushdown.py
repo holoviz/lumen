@@ -16,6 +16,7 @@ from panel_flowdash.agent import (
 )
 from panel_flowdash.selection import Predicate
 
+from lumen.data.predicates import Between, In, Range
 from lumen.flowdash import (
     COMPONENTS, DATA_ID, FILTER_ID, PREVIEW_ROWS, RESULT_LIMIT, SOURCE_ID,
     SQL_ID, TABLE_ID, VIEW_ID, bind_source, check_filter_config,
@@ -116,7 +117,7 @@ def test_list_and_range_values_are_pushed_down(source, executed):
     pipeline = output(ops, "sales", "pipeline")
     ranged = filtered_pipeline(pipeline, "amount", (6, 20))
     assert sorted(map(tuple, fetch(ranged).values.tolist())) == [("A", 10), ("B", 20)]
-    assert "\"amount\" BETWEEN '6' AND '20'" in data_queries(executed)[-1]
+    assert "\"amount\" BETWEEN 6 AND 20" in data_queries(executed)[-1]
 
 
 def test_empty_value_keeps_every_row(source, executed):
@@ -136,7 +137,7 @@ def test_table_limit_is_pushed_down_after_the_filter(source, executed):
     instance(ops, "pick")._widget.value = "A"
 
     assert len(output(ops, "rows", "data")) == 1
-    (query,) = data_queries(executed)
+    (query,) = [q for q in executed if "WHERE" in q]
     assert query.endswith("WHERE \"category\" = 'A' LIMIT 1")
 
 
@@ -179,8 +180,19 @@ def test_filter_on_a_sql_node_wraps_its_query_and_keeps_the_ceiling(source, exec
 
     assert rows(ops) == [("A", 15)]
     (query,) = data_queries(executed)
-    assert "GROUP BY category" in query
-    assert query.endswith(f"WHERE \"category\" = 'A' LIMIT {RESULT_LIMIT}")
+    # The filter on a grouping column goes below the GROUP BY.
+    assert query.endswith(f"WHERE category = 'A' GROUP BY category LIMIT {RESULT_LIMIT}")
+
+
+def test_a_filter_is_a_typed_predicate_of_the_pipeline(source):
+    pipeline = table_pipeline(source, "sales")
+    filtered = filtered_pipeline(filtered_pipeline(pipeline, "category", ["A", "B"]), "amount", Range(6, 20, "left"))
+
+    assert filtered.sql_transforms == pipeline.sql_transforms
+    assert [type(p) for p in filtered.predicates] == [In, Between]
+    assert filtered.predicates[1].closed == "left" and filtered.predicates[1].column_type == "integer"
+    assert sorted(map(tuple, fetch(filtered).values.tolist())) == [("A", 10)]
+    assert pipeline.predicates == ()
 
 
 def test_filter_on_a_derived_pipeline_filters_its_rows():
@@ -190,7 +202,8 @@ def test_filter_on_a_derived_pipeline_filters_its_rows():
 
     filtered = filtered_pipeline(child, "category", "B")
 
-    assert filtered.pipeline is child
+    assert filtered.pipeline is parent and filtered.transforms == child.transforms
+    assert [p.column for p in filtered.predicates] == ["category"]
     assert fetch(filtered).values.tolist() == [["B", 20]]
 
 
@@ -425,8 +438,7 @@ def test_filters_parse_and_write_the_source_dialect():
     pipeline = filtered_pipeline(filtered_pipeline(pipeline, "i", (2, None)), "b", True)
 
     assert " ".join(pipeline_sql(pipeline).split()) == (
-        "SELECT TOP 100000 * FROM (SELECT * FROM (SELECT TOP 10 * FROM t ORDER BY i) AS subquery "
-        "WHERE [i] >= '2') AS subquery WHERE [b] = 1"
+        "SELECT TOP 100000 * FROM (SELECT TOP 10 * FROM t ORDER BY i) AS _lumen_filtered WHERE [i] >= 2 AND [b] = 1"
     )
 
 

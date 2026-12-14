@@ -14,6 +14,7 @@ from panel_flowdash.agent import (
 )
 from panel_flowdash.selection import Predicate, Selection
 
+from lumen.data.predicates import Eq
 from lumen.flowdash import (
     COMPONENTS, DATA_ID, FILTER_ID, METRIC_ID, METRICS_KEY, SOURCES_KEY,
     SQL_ID, VIEW_ID, bind_source, fetch, filtered_pipeline, metric_pipeline,
@@ -297,7 +298,7 @@ def test_filter_on_a_column_of_the_rows_is_applied_before_aggregation(duck):
     via_dimension = " ".join(pipeline_sql(filtered_pipeline(by_state, "state", ["IA"])).split())
     assert via_dimension.index("\"t_state\" IN ('IA')") < via_dimension.index("GROUP BY")
     big = " ".join(pipeline_sql(filtered_pipeline(by_state, "capacity_mw", (5, None))).split())
-    assert big.index("GROUP BY") < big.index("\"capacity_mw\" >= '5'")
+    assert big.index("GROUP BY") < big.index("\"capacity_mw\" >= 5")
     assert run(filtered_pipeline(by_state, "capacity_mw", (5, None))) == [("TX", 6.0)]
     with pytest.raises(ValueError, match="no column 'nope'"):
         filtered_pipeline(by_state, "nope", 1)
@@ -325,6 +326,7 @@ def test_a_metric_reads_the_rows_holding_a_column_its_result_lacks(duck):
 
     top = metric_pipeline(metrics_for(duck)["top_projects"], duck, Query(parameters={"n": 5}))
     prefilter = filtered_pipeline(top, "p_year", 2010).sql_transforms[0]
+    assert {table: list(preds) for table, preds in prefilter.predicates.items()} == {"turbines": [Eq("p_year", 2010)]}
     rows = prefilter.input_rows("p_name", top.source.get_sql_expr(top.table))
     assert sorted(set(top.source.execute(rows)["p_name"])) == ["Horse Hollow", "Roscoe"]
     assert prefilter.input_rows("capacity_kw", "") is None
@@ -356,10 +358,6 @@ def test_time_grains(request, engine, grain, expected, order_by):
 @pytest.mark.parametrize("grain", ["year", "quarter", "month", "week", "day"])
 @pytest.mark.parametrize("engine", ["duck", "lite"])
 def test_a_range_over_all_rows_on_a_truncated_time_dimension_keeps_every_bucket(request, engine, grain):
-    if engine == "lite":
-        request.applymarker(pytest.mark.xfail(strict=True, reason=(
-            "SQLite compares TEXT dates with the range's start as text, '2001-05-17' < '2001-05-17 00:00:00' (T528)"
-        )))
     source = request.getfixturevalue(engine)
     capacity = metrics_for(source)["capacity"]
     pipeline = metric_pipeline(capacity, source, Query(["turbines"], ["online"], grain=grain, parameters={"since": 2001}))
@@ -376,7 +374,7 @@ def test_a_range_on_a_truncated_time_dimension_filters_the_rows_before_aggregati
     # The week of 2001-05-14 starts before the range but holds Roscoe's row of the 17th; 2010-11-02 is after it.
     ranged = filtered_pipeline(by_week, "online", (dt.date(2001, 5, 15), dt.date(2010, 11, 1)))
     sql = " ".join(pipeline_sql(ranged).split())
-    assert sql.index("BETWEEN") < sql.index("GROUP BY")
+    assert sql.index("\"online\" >= ") < sql.index("GROUP BY")
     assert [(str(week)[:10], n) for week, n in run(ranged)] == [("2001-05-14", 1), ("2010-03-29", 1)]
 
 
@@ -391,7 +389,7 @@ def test_a_range_on_a_time_dimension_defined_by_an_expr_selects_buckets(duck):
     ranged = filtered_pipeline(by_week, "online", (dt.date(2001, 5, 15), dt.date(2010, 11, 1)))
     sql = " ".join(pipeline_sql(ranged).split())
     # The week of 2001-05-14 starts before the range and is dropped; that of 2010-11-01 starts inside it.
-    assert sql.index("GROUP BY") < sql.index("BETWEEN")
+    assert sql.index("DATE_TRUNC('WEEK', CAST(online AS DATE)) >= ") < sql.index("GROUP BY")
     assert [(str(week)[:10], n) for week, n in run(ranged)] == [("2010-03-29", 1), ("2010-11-01", 1)]
 
 
@@ -459,7 +457,8 @@ def test_a_value_on_a_truncated_time_dimension_selects_its_bucket(duck):
     by_week = metric_pipeline(capacity, duck, Query(["turbines"], ["online"], grain="week", parameters={"since": 1990}))
     week = filtered_pipeline(by_week, "online", dt.date(2001, 5, 14))
     sql = " ".join(pipeline_sql(week).split())
-    assert sql.index("GROUP BY") < sql.index("BETWEEN")
+    # The bucket's start, not the column's times, is matched below the aggregation.
+    assert sql.index("DATE_TRUNC('WEEK', \"online\") >= ") < sql.index("GROUP BY")
     assert [(str(w)[:10], n) for w, n in run(week)] == [("2001-05-14", 1)]
 
 

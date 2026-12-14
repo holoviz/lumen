@@ -677,9 +677,14 @@ class Pipeline(Viewer, Component):
         return pushable, blocked
 
     def _compile_sql(
-        self, *, limit: int | None = None, include_limit: bool = True,
+        self, *, limit: int | None = None, include_limit: bool = True, until: int | None = None,
     ) -> tuple[str | None, list[tuple[SQLPredicate, str]]]:
-        """Compile the pipeline to SQL, returning it with the predicates it could not apply."""
+        """
+        Compile the pipeline to SQL, returning it with the predicates it could not apply.
+
+        With ``until``, stop at ``sql_transforms[until]``: the SQL is that of the
+        rows the step reads, with the predicates that filter them before it.
+        """
         if not self._is_lean_sql():
             return None, []
 
@@ -702,7 +707,7 @@ class Pipeline(Viewer, Component):
         chain = self.sql_transforms[:len(self.sql_transforms) - n_trailing]
         trailing = self.sql_transforms[len(chain):]
 
-        for transform in chain:
+        for index, transform in enumerate(chain):
             if isinstance(transform, MetricAggregate) and pending:
                 groups, pending = Q.split_metric_predicates(transform, pending, dialect)
                 for before, col_map in groups:
@@ -726,12 +731,16 @@ class Pipeline(Viewer, Component):
                         sql, before, dialect=dialect, column_types=col_types,
                     )
                     unapplied += dropped
+            if index == until:
+                return sql, unapplied
             sql = transform.apply(sql)
             if isinstance(transform, SQLPreFilter) and transform.prefilter_tables and pending:
                 sql, pending, dropped = Q.apply_prefilter_predicates(
                     sql, transform.prefilter_tables, pending, dialect, col_types, output_names
                 )
                 unapplied += dropped
+        if until is not None:
+            return None, unapplied
 
         if pending:
             sql, dropped = P.push_predicates_into_sql(
@@ -756,6 +765,15 @@ class Pipeline(Viewer, Component):
         which ``distinct_values`` and ``column_span`` use to see every row.
         """
         return self._compile_sql(limit=limit, include_limit=include_limit)[0]
+
+    def compiled_input_sql(self, index: int) -> str | None:
+        """
+        Return the SQL of the rows ``sql_transforms[index]`` reads, with the
+        predicates that filter them before that step, e.g. the rows a metric
+        aggregates; None when the pipeline does not compile to SQL or
+        ``index`` is a trailing limit.
+        """
+        return self._compile_sql(until=index)[0]
 
     def _with_predicates(self, predicates: tuple[SQLPredicate, ...]) -> Pipeline:
         """

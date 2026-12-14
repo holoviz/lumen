@@ -8,11 +8,16 @@ editor the analyses a dashboard may run under ``ANALYSES_KEY``
 node only names one of them by ``analysis``; it never imports classes from
 dashboard YAML.
 
-Depending on what ``Analysis.__call__`` returns, the node populates either its
-``result`` output (a pipeline, for a ``Pipeline`` or ``DataFrame``, which
-FlowDash converts for inputs taking a DataFrame or a number) or its ``view``
-output and tile body (for a Lumen ``View``, Panel ``Viewable``,
-or renderable object).
+An analysis receives its input as the type it declares, see ``input_kind``:
+the global filters reach a pipeline first, as predicates its query applies,
+and the rows it then fetches become the frame the analysis asks for, while
+a lazy pipeline or a domain object passes through as it is.
+
+Depending on what ``Analysis.__call__`` returns, the node populates its
+``result`` output (a pipeline, for a ``Pipeline`` or any Narwhals-compatible
+frame, which FlowDash converts for inputs taking a DataFrame or a number,
+or a domain object as it is) and its ``view`` output and tile body (for a
+Panel ``Viewable`` or any other object Panel renders).
 """
 
 from __future__ import annotations
@@ -22,8 +27,11 @@ import importlib
 import importlib.util
 import inspect
 import logging
+import numbers
 import re
 import sys
+import types
+import typing
 import weakref
 
 from collections.abc import Mapping, Sequence
@@ -34,6 +42,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
+import narwhals as nw
 import pandas as pd
 import panel as pn
 import param
@@ -357,6 +366,116 @@ def _slug_table(name: str) -> str:
     return slug or "analysis_result"
 
 
+# The kinds of input an Analysis can declare, see ``input_kind``.
+InputKind = Literal[
+    "pipeline", "narwhals", "narwhals_lazy", "pandas", "polars", "polars_lazy", "arrow", "xarray", "object",
+]
+
+# Kinds by the module and name of the type, so optional libraries are only imported by the analyses using them.
+_FRAME_KINDS: dict[tuple[str, str], InputKind] = {
+    ("narwhals", "DataFrame"): "narwhals",
+    ("narwhals", "LazyFrame"): "narwhals_lazy",
+    ("pandas", "DataFrame"): "pandas",
+    ("polars", "DataFrame"): "polars",
+    ("polars", "LazyFrame"): "polars_lazy",
+    ("pyarrow", "Table"): "arrow",
+    ("xarray", "Dataset"): "xarray",
+}
+
+# Spellings of string annotations that cannot be resolved, e.g. of a type imported under TYPE_CHECKING.
+_ANNOTATION_PREFIXES = {
+    "nw": "narwhals", "narwhals": "narwhals", "pd": "pandas", "pandas": "pandas", "pl": "polars",
+    "polars": "polars", "pa": "pyarrow", "pyarrow": "pyarrow", "xr": "xarray", "xarray": "xarray",
+}
+
+
+def _declared_input(entry: Any) -> Any:
+    """
+    The type ``entry`` declares for its input: the annotation of the first
+    argument of its ``__call__``, else the type of a parameter of that
+    name (``param.DataFrame`` or a ``param.ClassSelector``'s class), else
+    None. An annotation that cannot be resolved stays a string.
+    """
+    cls = entry if isinstance(entry, type) else type(entry)
+    call = cls.__call__
+    try:
+        arguments = [
+            p for p in inspect.signature(call).parameters.values()
+            if p.kind in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD)
+        ]
+    except (TypeError, ValueError):
+        return None
+    if len(arguments) < 2:
+        return None
+    argument = arguments[1]
+    annotation = None if argument.annotation is inspect.Parameter.empty else argument.annotation
+    if isinstance(annotation, str):
+        try:
+            annotation = typing.get_type_hints(call).get(argument.name, annotation)
+        except Exception:
+            pass
+    if annotation is None and argument.name in cls.param:
+        parameter = cls.param[argument.name]
+        if isinstance(parameter, param.DataFrame):
+            annotation = pd.DataFrame
+        elif isinstance(parameter, param.ClassSelector) and isinstance(parameter.class_, type):
+            annotation = parameter.class_
+    return annotation
+
+
+def _kind_of(annotation: Any) -> tuple[InputKind, Any]:
+    if isinstance(annotation, str):
+        head, _, name = annotation.strip().rpartition(".")
+        module = _ANNOTATION_PREFIXES.get(head.split(".")[0]) if head else None
+        return _FRAME_KINDS.get((module, name), "pipeline"), None
+    if typing.get_origin(annotation) in (typing.Union, types.UnionType):
+        args = [a for a in typing.get_args(annotation) if a is not type(None)]
+        return _kind_of(args[0]) if args else ("pipeline", None)
+    if annotation is None or annotation in (typing.Any, object) or not isinstance(annotation, type):
+        return "pipeline", None
+    if issubclass(annotation, Pipeline) or getattr(annotation, "_is_protocol", False):
+        return "pipeline", None
+    for klass in annotation.__mro__:
+        kind = _FRAME_KINDS.get((klass.__module__.split(".")[0], klass.__name__))
+        if kind is not None:
+            return kind, annotation
+    return "object", annotation
+
+
+def input_kind(entry: Any) -> tuple[InputKind, Any]:
+    """
+    What ``entry`` takes as its input, see ``_declared_input``, and the
+    type it declares: ``"pipeline"`` (the default, for ``Pipeline``, a
+    ``Queryable`` or no declaration) gets the pipeline itself; a Narwhals,
+    pandas or Polars ``DataFrame`` or ``LazyFrame``, or a PyArrow
+    ``Table``, gets the pipeline's rows in that type; an xarray
+    ``Dataset`` gets the gridded data of the pipeline's source; and any
+    other type is a domain object, e.g. ``AnnData``, passed as it is.
+    """
+    return _kind_of(_declared_input(entry))
+
+
+def _as_frame(data: Any, kind: InputKind) -> Any:
+    """``data``, any Narwhals-compatible frame, as the frame ``kind`` names."""
+    frame = nw.from_native(data)
+    if kind == "narwhals_lazy":
+        return frame.lazy() if isinstance(frame, nw.DataFrame) else frame
+    if isinstance(frame, nw.LazyFrame):
+        frame = frame.collect()
+    if kind == "narwhals":
+        return frame
+    if kind == "pandas":
+        return frame.to_pandas()
+    if kind == "arrow":
+        return frame.to_arrow()
+    polars = frame.to_polars()
+    return polars.lazy() if kind == "polars_lazy" else polars
+
+
+def _is_frame(value: Any) -> bool:
+    return isinstance(value, pd.DataFrame) or is_narwhals(nw.from_native(value, pass_through=True))
+
+
 def _frame_pipeline(frame: pd.DataFrame, name: str) -> Pipeline:
     """Wrap a DataFrame returned by an ``Analysis`` in an in-memory ``Pipeline``."""
     table = _slug_table(name)
@@ -369,10 +488,12 @@ def _frame_pipeline(frame: pd.DataFrame, name: str) -> Pipeline:
 class AnalysisResult:
     """Classified output of one ``Analysis.__call__`` execution."""
 
-    kind: Literal["pipeline", "data", "view", "empty"]
+    kind: Literal["pipeline", "data", "object", "view", "empty"]
     pipeline: Pipeline | None = None
     data: pd.DataFrame | None = None
     view: Any = None
+    # A domain object the analysis returned, e.g. an AnnData or an xarray Dataset, passed on as it is.
+    value: Any = None
     # The row ceiling when the input reached it, so the analysis saw at most that many rows.
     capped_at: int | None = None
     # Whether the input is known to have more rows than ``capped_at``. An input of exactly that many
@@ -383,17 +504,28 @@ class AnalysisResult:
 
 
 def classify_result(raw: Any, analysis_name: str) -> AnalysisResult:
-    """Classify the return value of ``Analysis.__call__`` into pipeline/data or view outputs."""
+    """
+    Classify the return value of ``Analysis.__call__``: a ``Pipeline`` is
+    passed on, any Narwhals-compatible frame (pandas, Polars, PyArrow,
+    Narwhals) becomes a pipeline over its rows, and anything Panel renders
+    is the view. A domain object, an xarray ``Dataset`` or any other object
+    Panel can only print, e.g. an ``AnnData``, is passed on as it is and
+    shown by Panel.
+    """
     if raw is None:
         return AnalysisResult("empty")
     if isinstance(raw, Pipeline):
         return AnalysisResult("pipeline", pipeline=raw)
-    if isinstance(raw, pd.DataFrame) or is_narwhals(raw):
-        df = as_pandas(raw)
+    if _is_frame(raw):
+        df = as_pandas(nw.from_native(raw, pass_through=True))
         return AnalysisResult("data", pipeline=_frame_pipeline(df, analysis_name), data=df)
     if isinstance(raw, pn.viewable.Viewable):
         return AnalysisResult("view", view=raw)
-    return AnalysisResult("view", view=pn.panel(raw))
+    pane = pn.panel(raw)
+    plain = isinstance(raw, (str, bytes, numbers.Number, Mapping, Sequence)) or hasattr(raw, "__panel__")
+    if type(raw).__module__.split(".")[0] == "xarray" or (isinstance(pane, pn.pane.Str) and not plain):
+        return AnalysisResult("object", view=pane, value=raw)
+    return AnalysisResult("view", view=pane)
 
 
 def _bounded_pipeline(pipeline: Pipeline, limit: int, timeout: float) -> Pipeline:
@@ -412,9 +544,52 @@ def _rows_past(pipeline: Pipeline, limit: int, timeout: float) -> int:
     return len(fetch(pipeline, limit + 1, timeout))
 
 
+def _analysis_input(
+    entry: Any, value: Any, label: str, limit: int, timeout: float,
+) -> tuple[Any, dict[str, Any], list[str] | None]:
+    """
+    The input ``entry`` takes, see ``input_kind``, made from ``value``, the
+    context it is called with, and the columns it has, if it is a table.
+    A pipeline's rows are fetched once, with its predicates, up to the
+    host's row ceiling; a frame or domain object from another node passes
+    through when it is what the analysis takes, a frame converted to it.
+    """
+    kind, declared = input_kind(entry)
+    if isinstance(value, Pipeline):
+        context: dict[str, Any] = {"pipeline": value, "source": value.source, "table": value.table}
+        columns = pipeline_columns(value)
+        if kind == "xarray":
+            dataset = value.to_dataset()
+            if dataset is None:
+                raise ValueError(f"Analysis {label!r} takes an xarray Dataset, which this pipeline does not hold.")
+            return dataset, dict(context, data=dataset), columns
+        if kind == "object":
+            raise ValueError(f"Analysis {label!r} takes a {declared.__name__}, not a Lumen pipeline.")
+        bounded = _bounded_pipeline(value, limit, timeout)
+        context.update(pipeline=bounded, source=bounded.source, table=bounded.table)
+        if kind == "pipeline":
+            return bounded, dict(context, data=bounded.data), columns
+        frame = _as_frame(bounded.data, kind)
+        return frame, dict(context, data=frame), columns
+    if kind == "object" and isinstance(value, declared):
+        return value, {"data": value}, None
+    if _is_frame(value) and kind not in ("object", "xarray"):
+        columns = list(nw.from_native(value).collect_schema().names())
+        if kind == "pipeline":
+            pipeline = _frame_pipeline(as_pandas(nw.from_native(value)), label)
+            return pipeline, {"pipeline": pipeline, "source": pipeline.source, "table": pipeline.table,
+                              "data": pipeline.data}, columns
+        frame = _as_frame(value, kind)
+        return frame, {"data": frame}, columns
+    if kind == "xarray" and type(value).__module__.split(".")[0] == "xarray":
+        return value, {"data": value}, None
+    takes = "a Lumen pipeline" if kind == "pipeline" else getattr(declared, "__name__", kind)
+    raise ValueError(f"Analysis {label!r} takes {takes}, got {type(value).__name__}.")
+
+
 def run_analysis(
     entry: Any,
-    pipeline: Pipeline,
+    pipeline: Any,
     params: Mapping[str, Any] | None = None,
     *,
     name: str | None = None,
@@ -423,33 +598,27 @@ def run_analysis(
 ) -> AnalysisResult:
     """
     Validate and execute ``entry`` on ``pipeline`` with ``params``, returning a
-    classified :class:`AnalysisResult`.
+    classified :class:`AnalysisResult`. ``pipeline`` is a Lumen pipeline, or
+    a frame or domain object the analysis takes, see ``_analysis_input``.
     """
     if is_failure(pipeline):
         raise ValueError(f"The input failed: {failure_text(pipeline)}")
-    if not isinstance(pipeline, Pipeline):
-        raise ValueError(f"Expected a Lumen pipeline, got {type(pipeline).__name__}.")
     label = name or _entry_name(entry)
-    columns = pipeline_columns(pipeline)
-    if missing := missing_columns(entry, columns):
+    data, context, columns = _analysis_input(entry, pipeline, label, limit, timeout)
+    if columns is not None and (missing := missing_columns(entry, columns)):
         raise ValueError(f"Analysis {label!r} requires column(s) {', '.join(missing)}, not in pipeline columns ({', '.join(columns) or 'none'}).")
     instance = build_analysis(entry, params, name=label, columns=columns)
-    bounded = _bounded_pipeline(pipeline, limit, timeout)
-    if not _check_applies_sync(entry, bounded, timeout=max(timeout, ANALYSIS_TIMEOUT)):
-        raise ValueError(f"Analysis {label!r} does not apply to this pipeline.")
-    # Fresh context dict so an analysis mutating context never alters editor state.
-    context: dict[str, Any] = {
-        "pipeline": bounded,
-        "source": bounded.source,
-        "table": bounded.table,
-        "data": bounded.data,
-    }
-    raw = instance(bounded, context)
+    if isinstance(context.get("pipeline"), Pipeline):
+        if not _check_applies_sync(entry, context["pipeline"], timeout=max(timeout, ANALYSIS_TIMEOUT)):
+            raise ValueError(f"Analysis {label!r} does not apply to this pipeline.")
+    raw = instance(data, context)
     if inspect.isawaitable(raw):
         raw = _run_coroutine_sync(raw, timeout=max(timeout, ANALYSIS_TIMEOUT))
     result = classify_result(raw, label)
-    rows = _rows_past(pipeline, limit, timeout)
     cut = result.kind == "pipeline" and _rows_past(result.pipeline, limit, timeout) > limit
+    if not isinstance(pipeline, Pipeline):
+        return replace(result, output_capped_at=limit if cut else None)
+    rows = _rows_past(pipeline, limit, timeout)
     return replace(result, capped_at=limit if rows >= limit else None, input_has_more=rows > limit,
                    output_capped_at=limit if cut else None)
 
@@ -587,7 +756,7 @@ class AnalysisNode(GlobalFilterTarget, LumenNode):
         result = self._value()
         if result is None or is_failure(result):
             return result
-        return result.pipeline
+        return result.value if result.kind == "object" else result.pipeline
 
     @param.output(param.Parameter)
     @param.depends("_object", "_error")
@@ -608,7 +777,7 @@ class AnalysisNode(GlobalFilterTarget, LumenNode):
                 result = self._filtered_result()
             except Exception as exc:
                 return pn.pane.Alert(str(exc), alert_type="danger")
-        if result.kind == "view":
+        if result.kind in ("view", "object"):
             body = result.view
         elif result.kind == "data":
             body = data_table(result.data.head(PREVIEW_ROWS))
@@ -691,7 +860,7 @@ class AnalysisNode(GlobalFilterTarget, LumenNode):
             return None
         result: AnalysisResult = self._object
         if output == "view" or (output is None and result.kind == "view"):
-            if result.kind != "view":
+            if result.kind not in ("view", "object"):
                 return None
             capped = f", ran on the first {result.capped_at} rows" if result.capped_at else ""
             return f"{self.analysis} view ({type(result.view).__name__}{capped})"
@@ -699,8 +868,8 @@ class AnalysisNode(GlobalFilterTarget, LumenNode):
             return _preview_frame(result.data.head(PREVIEW_ROWS), len(result.data))
         if result.pipeline is not None:
             return _pipeline_preview(self, result.pipeline)
-        if result.data is not None:
-            return _preview_frame(result.data.head(PREVIEW_ROWS), len(result.data))
+        if result.kind == "object":
+            return f"{self.analysis} result ({type(result.value).__name__})"
         return f"{self.analysis}: no output"
 
 

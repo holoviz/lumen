@@ -9,12 +9,12 @@ selection_module = pytest.importorskip("panel_flowdash.selection")
 from panel_flowdash import FlowDash, Predicate, Selection
 from panel_flowdash.agent import DashboardOps
 
+from lumen.data.predicates import Range
 from lumen.flowdash import (
     COMPONENTS, DATA_ID, FILTER_ID, SOURCE_ID, TABLE_ID, VIEW_ID, bind_source,
     check_view_config, pipeline_sql, selection_conditions, selection_warnings,
 )
 from lumen.tests.flowdash.util import read_output
-from lumen.transforms.base import Range
 
 BRUSH = {
     "params": [{"name": "brush", "select": {"type": "interval", "encodings": ["x"]}}],
@@ -140,7 +140,7 @@ def test_left_closed_ranges_are_pushed_down_half_open(source, executed):
     ops = brushed_dashboard(source)
     instance(ops, "brushed").selection = Selection((Predicate("amount", "range", (5, 20), closed="left"),))
     statement = pipeline_sql(output(ops, "brushed", "filtered"))
-    assert "\"amount\" >= '5' AND \"amount\" < '20'" in statement
+    assert "\"amount\" >= 5 AND \"amount\" < 20" in statement
     assert rows(ops) == [("A", 5), ("A", 10)]
 
 
