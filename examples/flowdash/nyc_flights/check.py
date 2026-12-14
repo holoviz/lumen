@@ -9,6 +9,7 @@ shows what the viewer persona's access rules leave out. It exits 1 when a
 dashboard has a problem. Under ``--as``, a node the access rules refuse is
 listed but expected, so it does not count as one.
 """
+import argparse
 import json
 import sys
 
@@ -16,7 +17,7 @@ from pathlib import Path
 
 import yaml
 
-from analyses import ANALYSES
+from analyses import ANALYSES, ANALYSIS_ACCESS, DATA
 from panel_flowdash import FlowDash, Identity
 from panel_flowdash.agent import DashboardOps
 
@@ -31,9 +32,8 @@ from lumen.flowdash.metrics import ProjectMetrics
 from lumen.flowdash.project import load_project
 
 HERE = Path(__file__).parent
-DATA = ["data/flights", "data/weather.db"]
-ANALYSIS_ACCESS = {"delay_profile": {"allow_groups": ["analysts"]}}
 ANALYST = "ana"
+# The start of the messages lumen/flowdash/access.py gives a refused node; keep it in step with them.
 REFUSED = "You do not have permission to access"
 
 
@@ -61,7 +61,8 @@ def refused(node: dict) -> bool:
     return all(REFUSED in error for error in errors or [node.get("message", "")])
 
 
-def check(path: Path, ctx: dict, expect_refusals: bool = False) -> bool:
+def run(path: Path, ctx: dict) -> tuple[list, dict]:
+    """The validation issues and the preview report of one dashboard file."""
     editor = FlowDash(components=COMPONENTS, notifications=False, inspect_outputs=True, context=dict(ctx), history=False)
     try:
         editor.import_dashboard(path.read_text(encoding="utf-8"))
@@ -70,6 +71,20 @@ def check(path: Path, ctx: dict, expect_refusals: bool = False) -> bool:
         report = ops.preview(rows=3)
     finally:
         editor.dispose()
+    return issues, report
+
+
+def refused_nodes(path: Path, ctx: dict) -> set[str]:
+    """The nodes of a dashboard that fail, asserting that each was refused by an access rule."""
+    report = run(path, ctx)[1]
+    failed = {name: node for name, node in report["nodes"].items() if node.get("status") != "ok"}
+    unrefused = [name for name, node in failed.items() if not refused(node)]
+    assert not unrefused, f"{path.name}: nodes failed for another reason than access: {unrefused}"
+    return set(failed)
+
+
+def check(path: Path, ctx: dict, expect_refusals: bool = False) -> bool:
+    issues, report = run(path, ctx)
     failed = {name: node for name, node in report["nodes"].items() if node.get("status") != "ok"}
     errors = [str(i) for i in issues if getattr(i, "severity", "error") == "error"]
     if expect_refusals:
@@ -88,12 +103,13 @@ def check(path: Path, ctx: dict, expect_refusals: bool = False) -> bool:
 
 
 def main(argv: list[str] | None = None) -> int:
-    args = sys.argv[1:] if argv is None else list(argv)
-    user = ANALYST
-    if args[:1] == ["--as"]:
-        user, args = args[1], args[2:]
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--as", dest="user", choices=list(personas()), default=ANALYST, help="The person to run as.")
+    parser.add_argument("dashboards", nargs="*", type=Path)
+    args = parser.parse_args(argv)
+    user = args.user
     ctx = context(user)
-    paths = [Path(p) for p in args] or sorted((HERE / "dashboards").glob("*.yaml"))
+    paths = args.dashboards or sorted((HERE / "dashboards").glob("*.yaml"))
     return 0 if all([check(path, ctx, expect_refusals=user != ANALYST) for path in paths]) else 1
 
 

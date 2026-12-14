@@ -108,12 +108,12 @@ nodes:
     position: [900, 900]
 edges:
   - {from: weather_source.source, to: daily_weather.source}
-  - {from: daily_weather.pipeline, to: precip_chart.pipeline}
+  - {from: daily_weather.result, to: precip_chart.pipeline}
   - {from: flights_source.source, to: daily_delays.source}
-  - {from: daily_delays.pipeline, to: delay_chart.pipeline}
-  - {from: fleet.pipeline, to: fleet_chart.pipeline}
+  - {from: daily_delays.result, to: delay_chart.pipeline}
+  - {from: fleet.result, to: fleet_chart.pipeline}
   - {from: flights_source.source, to: delays.source}
-  - {from: delays.pipeline, to: profile.pipeline}
+  - {from: delays.result, to: profile.pipeline}
   - {from: profile.result, to: profile_chart.pipeline}
 filters:
   - {column: origin, label: Airport, widget: select}

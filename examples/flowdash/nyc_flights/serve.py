@@ -8,12 +8,13 @@ then open the URL it prints. ``demo_users.json`` holds throwaway demo passwords.
 """
 import argparse
 import os
+import secrets
 
 from pathlib import Path
 
 import panel as pn
 
-from analyses import ANALYSES
+from analyses import ANALYSES, ANALYSIS_ACCESS, DATA
 # Internal: Bokeh has no public API for its extension static handler, which the pattern below needs.
 from bokeh.embed.bundle import extension_dirs
 from bokeh.server.views.multi_root_static_handler import MultiRootStaticHandler
@@ -33,12 +34,13 @@ def main() -> None:
     os.chdir(HERE)
     os.environ.setdefault("FLOWDASH_MCP_STDIO_COMMANDS", "python mcp_server.py")
     routes = build_routes(
-        ["data/flights", "data/weather.db"], project="flowdash.yaml", agent_model=args.agent_model,
-        analyses=ANALYSES, analysis_access={"delay_profile": {"allow_groups": ["analysts"]}},
+        DATA, project="flowdash.yaml", agent_model=args.agent_model,
+        analyses=ANALYSES, analysis_access=ANALYSIS_ACCESS,
     )
     auth = {}
     if args.basic_auth:
-        auth = {"basic_auth": args.basic_auth, "cookie_secret": os.environ.get("PANEL_COOKIE_SECRET", "nyc-flights-demo")}
+        # Without PANEL_COOKIE_SECRET each run signs cookies with its own secret, which only signs users out on restart.
+        auth = {"basic_auth": args.basic_auth, "cookie_secret": os.environ.get("PANEL_COOKIE_SECRET") or secrets.token_urlsafe(32)}
     # Dashboard pages live below the root, e.g. /dash/<id>, and load extension resources relative to it.
     extensions = (r"/.+/static/extensions/(.*)", MultiRootStaticHandler, {"root": extension_dirs})
     print(f"Serving the NYC flights demo at http://localhost:{args.port}/", flush=True)  # noqa: T201

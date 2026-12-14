@@ -15,16 +15,16 @@ A Lumen FlowDash app for the operations team of New York's three airports (EWR, 
 
 ## The personas
 
-`demo_users.json` holds two demo sign-ins (`ana` / `ana-demo`, `victor` / `victor-demo`). The passwords are throwaway ones for trying the demo on your own machine; never reuse the file for a real deployment. The the `permissions:` section of `flowdash.yaml` puts them in groups:
+`demo_users.json` holds two demo sign-ins (`ana` / `ana-demo`, `victor` / `victor-demo`). The passwords are throwaway ones for trying the demo on your own machine; never reuse the file for a real deployment. The `permissions:` section of `flowdash.yaml` puts them in groups:
 
 - **Ana, analyst** (`analysts`, `ops-admins`): sees everything, edits every dashboard, and is the app's admin (Data section editing, LLM descriptions, uploads, the MCP integration).
 - **Victor, viewer** (`viewers`): sees the flights source without its `planes` registry, no `weather` source, no `fleet_age` metric and no delay-profile analysis. The *Weather and fleet* dashboard is shared with analysts only, and on *Carrier scorecard* the fleet tile is refused for him.
 
-The rules are the `access:` entries under `catalog:` and `metrics:` in `flowdash.yaml`, and the analysis rule in `serve.py`.
+The rules are the `access:` entries under `catalog:` and `metrics:` in `flowdash.yaml`, and the analysis rule, `ANALYSIS_ACCESS` in `analyses.py`, which `serve.py` and `check.py` both use.
 
 ## Run it
 
-From this folder, in an environment with Lumen and panel-flowdash. In a plain environment, install Lumen from the repository root with the extras the demo uses, `pip install -e ".[sql,ai-openrouter,mcp]"` (SQLAlchemy for the weather source, `openai` for the assistant, `fastmcp` for the MCP integration), or install the same packages into a conda environment. Lumen's pixi `test-314` env runs the dashboards, the Data section and the metrics, but it has no `fastmcp`, and until Lumen's pixi env pins `openai` it may need a newer `openai` (`pip install -U openai`) for the assistant to start.
+From this folder, in an environment with Lumen and panel-flowdash. In a plain environment, install Lumen from the repository root with the extras the demo uses, `pip install -e ".[sql,ai-openrouter,mcp]"` (SQLAlchemy for the weather source, `openai` for the assistant, `fastmcp` for the MCP integration), or install the same packages into a conda environment. Lumen's pixi `test-314` env has all of these, so `pixi run -e test-314 python ...` runs the dashboards, the assistant and the MCP integration. The MCP server starts with the first `python` on your `PATH`, so run the app from an environment where that `python` has DuckDB.
 
 The assistant needs a model provider's key in the environment: `OPENROUTER_API_KEY` for the `openrouter:` model below, or another provider's key with its model.
 
@@ -33,7 +33,7 @@ python seed.py                         # imports dashboards/*.yaml into dashboar
 export FLOWDASH_MCP_STDIO_COMMANDS="python mcp_server.py"
 export OPENROUTER_API_KEY=...
 lumen serve data/flights data/weather.db --flowdash --project flowdash.yaml \
-  --basic-auth demo_users.json --cookie-secret change-me \
+  --basic-auth demo_users.json --cookie-secret "$(python -c 'import secrets; print(secrets.token_urlsafe(32))')" \
   --agent-model openrouter:openai/gpt-6-luna
 ```
 
@@ -85,5 +85,9 @@ The assistant lists them with `list_tables` and prefers them to writing SQL.
 | `analyses.py` | The `DelayProfile` Lumen analysis |
 | `mcp_server.py` | A dependency-free stdio MCP server with `airport_info` and `route_distance` |
 | `serve.py` | Serves the app with the analysis registered |
+| `seed.py` | Imports the dashboards into `dashboards.db` |
+| `demo_users.json` | Throwaway sign-ins for the two personas |
 | `check.py` | Validates and runs every dashboard headlessly, as either persona |
 | `prepare_data.py` | Rebuilds `data/` from nycflights13 |
+| `upload_sample/` | A holidays CSV to try the Data section's uploads |
+| `uploads/descriptions.json` | Reviewed table and column descriptions for `flights` |

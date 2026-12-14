@@ -79,31 +79,27 @@ nodes:
     config: {ref: flights}
     position: [0, 700]
   by_origin:
-    component: Lumen/sql
+    component: Lumen/metric
     group: airports
     config:
-      table: by_origin
-      sql: |
-        SELECT origin, COUNT(*) AS flights,
-               AVG(CASE WHEN dep_delay <= 15 THEN 1.0 ELSE 0.0 END) AS on_time_rate
-        FROM flights
-        WHERE NOT cancelled
-        GROUP BY origin
-        ORDER BY origin
+      metric: departures
+      measures: [flights, on_time_rate]
+      dimensions: [origin]
+      order_by: [origin]
     position: [300, 640]
   origin_chart:
     component: Lumen/view
     group: airports
     config:
       spec:
-        title: Departures by airport (click to pick)
+        title: Scheduled departures by airport (click to pick)
         params:
           - name: pick
             select: {type: point, fields: [origin]}
         mark: {type: bar, tooltip: true}
         encoding:
           x: {field: origin, type: nominal, title: Airport}
-          y: {field: flights, type: quantitative, title: Departures}
+          y: {field: flights, type: quantitative, title: Scheduled departures}
           color: {field: on_time_rate, type: quantitative, title: On time, scale: {scheme: blues}}
           opacity:
             condition: {param: pick, value: 1}
@@ -187,29 +183,28 @@ edges:
   - {from: min_distance.selected, to: min_distance_param.value}
   - {from: min_distance_param.parameters, to: totals.parameters}
   - {from: min_distance_param.parameters, to: monthly.parameters}
-  - from: totals.data
+  - from: totals.result
     to: kpi_flights.value
     transform: [{op: column, column: flights}, {op: aggregate, how: last}]
-  - from: totals.data
+  - from: totals.result
     to: kpi_on_time.value
     transform: [{op: column, column: on_time_rate}, {op: aggregate, how: last}]
-  - from: totals.data
+  - from: totals.result
     to: kpi_delay.value
     transform: [{op: column, column: avg_dep_delay}, {op: aggregate, how: last}]
-  - from: totals.data
+  - from: totals.result
     to: kpi_cancelled.value
     transform: [{op: column, column: cancel_rate}, {op: aggregate, how: last}]
-  - {from: monthly.pipeline, to: monthly_chart.pipeline}
-  - {from: source.source, to: by_origin.source}
+  - {from: monthly.result, to: monthly_chart.pipeline}
   - {from: source.source, to: hourly.source}
-  - {from: by_origin.pipeline, to: origin_chart.pipeline}
-  - {from: hourly.pipeline, to: pick_origin.pipeline}
+  - {from: by_origin.result, to: origin_chart.pipeline}
+  - {from: hourly.result, to: pick_origin.pipeline}
   - {from: origin_chart.selection, to: pick_origin.selection}
   - {from: pick_origin.filtered, to: hourly_chart.pipeline}
   - {from: origins.selected, to: origins_param.value}
   - {from: origins_param.parameters, to: routes.parameters}
-  - {from: routes.pipeline, to: route_map.pipeline}
-  - {from: routes.pipeline, to: routes_table.pipeline}
+  - {from: routes.result, to: route_map.pipeline}
+  - {from: routes.result, to: routes_table.pipeline}
 filters:
   - {column: origin, label: Airport, widget: select}
 layout:
@@ -249,7 +244,7 @@ report:
     - heading: The airports
     - text: |
         {{#each by_origin.data}}
-        - **{{ .origin }}**: {{ .flights:,.0f }} departures, {{ .on_time_rate:.1% }} on time
+        - **{{ .origin }}**: {{ .flights:,.0f }} scheduled departures, {{ .on_time_rate:.1% }} on time
         {{/each}}
     - node: hourly_chart
     - heading: The busiest destinations

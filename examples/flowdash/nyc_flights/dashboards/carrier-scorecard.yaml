@@ -100,16 +100,16 @@ nodes:
           y: {field: avg_dep_delay, type: quantitative, title: Mean delay (min)}
     position: [600, 900]
 edges:
-  - {from: fleet.pipeline, to: fleet_chart.pipeline}
+  - {from: fleet.result, to: fleet_chart.pipeline}
   - {from: min_flights.selected, to: min_flights_param.value}
   - {from: min_flights_param.parameters, to: ranking.parameters}
-  - {from: ranking.pipeline, to: ranking_chart.pipeline}
-  - {from: ranking.pipeline, to: ranking_table.pipeline}
-  - from: ranking.data
+  - {from: ranking.result, to: ranking_chart.pipeline}
+  - {from: ranking.result, to: ranking_table.pipeline}
+  - from: ranking.result
     to: best_kpi.value
     transform: [{op: column, column: on_time_rate}, {op: aggregate, how: max}]
   - {from: source.source, to: monthly_by_carrier.source}
-  - {from: monthly_by_carrier.pipeline, to: heatmap.pipeline}
+  - {from: monthly_by_carrier.result, to: heatmap.pipeline}
 filters:
   - {column: airline, label: Airline, widget: select}
 layout:

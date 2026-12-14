@@ -4,7 +4,9 @@ import param
 
 from lumen.ai.analysis import Analysis
 
-BUCKETS = ("On time (15 min or less)", "15 to 45 min late", "45 min to 2 h late", "More than 2 h late")
+# Paths of the example's sources, relative to this directory, and who may run each analysis.
+DATA = ["data/flights", "data/weather.db"]
+ANALYSIS_ACCESS = {"delay_profile": {"allow_groups": ["analysts"]}}
 
 
 class DelayProfile(Analysis):
@@ -18,14 +20,14 @@ class DelayProfile(Analysis):
 
     columns = ["dep_delay"]
 
-    on_time_minutes = param.Integer(default=15, bounds=(0, 60), doc="The delay up to which a departure counts as on time.")
+    on_time_minutes = param.Integer(default=15, bounds=(0, 44), doc="The delay up to which a departure counts as on time, below the 45 minute band edge.")
 
     def __call__(self, pipeline, context):
         data = pipeline.data
         delay = data["dep_delay"]
         weights = data["flights"] if "flights" in data else pd.Series(1, index=data.index)
         late = self.on_time_minutes
-        labels = [f"On time ({late} min or less)", *BUCKETS[1:]]
+        labels = [f"On time ({late} min or less)", f"{late} to 45 min late", "45 min to 2 h late", "More than 2 h late"]
         bands = pd.cut(delay, bins=[-float("inf"), late, 45, 120, float("inf")], labels=labels)
         counts = weights.groupby(bands, observed=False).sum().reindex(labels, fill_value=0)
         counts = counts.rename_axis("band").reset_index(name="flights")

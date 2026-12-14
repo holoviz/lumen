@@ -86,8 +86,8 @@ def handle(message: dict) -> dict | None:
     elif method == "tools/list":
         result = {"tools": TOOLS}
     elif method == "tools/call":
-        text, error = call(params.get("name", ""), params.get("arguments") or {})
-        result = {"content": [{"type": "text", "text": text}], "isError": error}
+        text, is_error = call(params.get("name", ""), params.get("arguments") or {})
+        result = {"content": [{"type": "text", "text": text}], "isError": is_error}
     elif method == "ping":
         result = {}
     else:
