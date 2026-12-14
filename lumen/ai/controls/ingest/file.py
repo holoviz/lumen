@@ -4,10 +4,12 @@ import asyncio
 import io
 import json
 import pathlib
+from typing import cast
 
 import pandas as pd
 import param
 
+from panel.viewable import Viewable
 from panel_material_ui import Button, Column as MuiColumn
 
 from ....sources.duckdb import DuckDBSource
@@ -116,7 +118,7 @@ class FileSourceControls(BaseSourceControls):
         if card in self._file_cards:
             self._file_cards.remove(card)
         if card in self._upload_cards.objects:
-            self._upload_cards.remove(card)
+            self._upload_cards.remove(cast(Viewable, card))
         self._add_button.visible = bool(self._file_cards)
         self._upload_cards.visible = bool(self._file_cards)
 
@@ -279,7 +281,7 @@ class FileSourceControls(BaseSourceControls):
                         object=f"Renamed duplicate: {base_filename} → {filename}",
                         visible=True,
                     )
-                metadata_entry = {
+                metadata_entry: dict[str, str | bytes] = {
                     "filename": filename,
                     "display_name": filename.rsplit(".", 1)[0],
                     "content": content,
@@ -344,7 +346,7 @@ class FileSourceControls(BaseSourceControls):
                     if source is None:
                         source_id = f"{self.source_name_prefix}{self._count:06d}"
                         source = DuckDBSource(uri=":memory:", ephemeral=True, name=source_id, tables={})
-                        self._count += 1
+                        self._count = cast(int, self._count) + 1
                 table_name = card.alias
                 filename = f"{card.filename}.{card.extension}"
                 source.metadata.setdefault(table_name, {})["filename"] = filename

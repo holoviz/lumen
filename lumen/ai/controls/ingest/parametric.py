@@ -62,7 +62,7 @@ class ParametricSourceControls(BaseSourceControls):
         # class __init__ calls _render_layout() → _render_controls()
         # which accesses these attributes.
         self._actions: dict[str, Callable] = {}
-        self._cached_tools: list[tuple[str, Callable]] | None = None
+        self._cached_tools: list[tuple[str, Callable[..., object]]] | None = None
         self._action_models: dict[str, param.Parameterized] = {}
         self._action_selector = Select(
             label="Action", options=[], sizing_mode="stretch_width",
@@ -247,6 +247,8 @@ class ParametricSourceControls(BaseSourceControls):
     async def _load(self) -> SourceResult:
         if self._uses_actions:
             active = self._active_action_name
+            if active is None:
+                return SourceResult.empty("No action selected.")
             model = self._action_models.get(active)
             if model is None:
                 return SourceResult.empty("No action selected.")

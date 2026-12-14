@@ -8,6 +8,7 @@ import re
 import zipfile
 
 from dataclasses import dataclass, field
+from typing import cast
 from urllib.parse import parse_qs, urlparse
 
 import httpx
@@ -32,10 +33,11 @@ def format_bytes(bytes_size: int) -> str:
         return "0 B"
     size_names = ["B", "KB", "MB", "GB", "TB"]
     i = 0
-    while bytes_size >= 1024 and i < len(size_names) - 1:
-        bytes_size /= 1024.0
+    size: float = bytes_size
+    while size >= 1024 and i < len(size_names) - 1:
+        size /= 1024.0
         i += 1
-    return f"{bytes_size:.1f} {size_names[i]}"
+    return f"{size:.1f} {size_names[i]}"
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -108,7 +110,7 @@ def extract_filename_from_headers(
 # Error formatting
 # ─────────────────────────────────────────────────────────────────────────────
 
-def format_download_error(error: Exception) -> str:
+def format_download_error(error: BaseException) -> str:
     """Consistent download error message."""
     if isinstance(error, httpx.HTTPStatusError):
         return f"HTTP {error.response.status_code}: {error!s}"
@@ -462,7 +464,7 @@ async def download_file(
                 size_mismatch_detected = False
 
                 async for chunk in response.aiter_bytes(DownloadConfig.CHUNK_SIZE):
-                    if asyncio.current_task().cancelled():
+                    if cast(asyncio.Task[object], asyncio.current_task()).cancelled():
                         raise asyncio.CancelledError()
 
                     downloaded_data.write(chunk)

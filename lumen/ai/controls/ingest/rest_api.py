@@ -194,8 +194,8 @@ class RESTAPISourceControls(ParametricSourceControls):
         if actions:
             self._register_actions(
                 actions,
-                param_overrides=self.param_overrides if hasattr(self, "param_overrides") else None,
-                skip_params=self.skip_params if hasattr(self, "skip_params") else None,
+                param_overrides=getattr(self, "param_overrides", None),
+                skip_params=getattr(self, "skip_params", None),
             )
         if self.vector_store is not None:
             pn.state.execute(self._embed)
@@ -234,7 +234,7 @@ class RESTAPISourceControls(ParametricSourceControls):
 
     def _build_signature(
         self, parameters: list[dict],
-    ) -> tuple[list[inspect.Parameter], dict[str, type], list[str], dict[str, str]]:
+    ) -> tuple[list[inspect.Parameter], dict[str, object], list[str], dict[str, str]]:
         """
         Convert endpoint parameter dicts into ``inspect.Parameter`` objects.
 
@@ -255,7 +255,7 @@ class RESTAPISourceControls(ParametricSourceControls):
             names.  Empty when no renaming was needed.
         """
         py_params: list[inspect.Parameter] = []
-        annotations: dict[str, type] = {}
+        annotations: dict[str, object] = {}
         param_docs: list[str] = []
         py_to_api: dict[str, str] = {}
         seen_names: set[str] = set()

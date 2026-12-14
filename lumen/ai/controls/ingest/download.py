@@ -5,8 +5,11 @@ import io
 import pathlib
 import re
 
+from collections.abc import Callable
+from typing import cast
 from urllib.parse import urlparse
 
+import duckdb
 import param
 
 from panel_material_ui import (
@@ -226,7 +229,7 @@ class DownloadSourceControls(FileSourceControls):
 
         try:
             for i, url in enumerate(urls, 1):
-                if asyncio.current_task().cancelled():
+                if cast(asyncio.Task[object], asyncio.current_task()).cancelled():
                     break
 
                 self._message_placeholder.object = (
@@ -307,7 +310,7 @@ class DownloadSourceControls(FileSourceControls):
 
     def as_tools(
         self, query: str | None = None, top_k: int = 5,
-    ) -> list[tuple[str, callable]]:
+    ) -> list[tuple[str, Callable[..., object]]]:
         """
         Return a tool that allows the agent to download data from URLs.
 
@@ -338,8 +341,9 @@ class DownloadSourceControls(FileSourceControls):
             """
             return await self._fetch_url(url)
 
-        self._cached_tools = [("Fetch URL", fetch_url)]
-        return self._cached_tools
+        tools: list[tuple[str, Callable[..., object]]] = [("Fetch URL", fetch_url)]
+        self._cached_tools = tools
+        return tools
 
     async def _fetch_url(self, url: str) -> SourceResult:
         """Download and process a single URL, returning a SourceResult."""
@@ -356,6 +360,8 @@ class DownloadSourceControls(FileSourceControls):
         if error:
             return SourceResult.empty(f"Download failed: {error}")
 
+        filename = cast(str, filename)
+        content = cast(bytes, content)
         return await self._content_to_result(url, filename, content)
 
     async def _fetch_kaggle(self, ref: str) -> SourceResult:
@@ -367,7 +373,7 @@ class DownloadSourceControls(FileSourceControls):
         source_id = f"{self.source_name_prefix}{self._count:06d}"
         source = DuckDBSource(uri=":memory:", ephemeral=True, name=source_id, tables={})
         self._count += 1
-        conn = source._connection
+        conn = cast(duckdb.DuckDBPyConnection, source._connection)
 
         total_rows = 0
         tables_loaded = []
@@ -428,6 +434,7 @@ class DownloadSourceControls(FileSourceControls):
         source_id = f"{self.source_name_prefix}{self._count:06d}"
         source = DuckDBSource(uri=":memory:", ephemeral=True, name=source_id, tables={})
         self._count += 1
+        conn = cast(duckdb.DuckDBPyConnection, source._connection)
 
         # Derive alias from URL path for better identification
         parsed = urlparse(url)
@@ -453,7 +460,7 @@ class DownloadSourceControls(FileSourceControls):
         for table_name, df in dfs.items():
             if df.empty:
                 continue
-            source._connection.from_df(df).to_view(table_name)
+            conn.from_df(df).to_view(table_name)
             source.tables[table_name] = f"SELECT * FROM {table_name}"
             source.metadata[table_name] = {"url": url, "filename": filename}
             total_rows += len(df)

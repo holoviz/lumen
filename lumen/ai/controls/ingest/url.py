@@ -3,6 +3,10 @@ from __future__ import annotations
 import io
 import pathlib
 
+from collections.abc import Callable
+from typing import cast
+
+import duckdb
 import pandas as pd
 import param
 
@@ -47,7 +51,7 @@ class URLSourceControls(ParametricSourceControls):
 
     def as_tools(
         self, query: str | None = None, top_k: int = 5,
-    ) -> list[tuple[str, callable]]:
+    ) -> list[tuple[str, Callable[..., object]]]:
         """Build a synthetic callable from class-level params for the agent.
 
         Unlike action-based controls (``CodeSourceControls``,
@@ -90,8 +94,9 @@ class URLSourceControls(ParametricSourceControls):
             doc=doc,
         )
 
-        self._cached_tools = [(action_name, _tool_callable)]
-        return self._cached_tools
+        tools: list[tuple[str, Callable[..., object]]] = [(action_name, _tool_callable)]
+        self._cached_tools = tools
+        return tools
 
     # ──────────────────────────────────────────────────────────────────────────
     # Data fetching
@@ -109,6 +114,8 @@ class URLSourceControls(ParametricSourceControls):
         if error:
             return SourceResult.empty(f"Download failed: {error}")
 
+        filename = cast(str, filename)
+        content = cast(bytes, content)
         return await self._content_to_result(filename, content)
 
     async def _content_to_result(self, filename: str, content: bytes) -> SourceResult:
@@ -132,7 +139,8 @@ class URLSourceControls(ParametricSourceControls):
 
         source_id = f"{self.source_name_prefix}{self._count:06d}"
         source = DuckDBSource(uri=":memory:", ephemeral=True, name=source_id, tables={})
-        self._count += 1
+        self._count = cast(int, self._count) + 1
+        conn = cast(duckdb.DuckDBPyConnection, source._connection)
 
         try:
             file_obj.seek(0)
@@ -149,7 +157,7 @@ class URLSourceControls(ParametricSourceControls):
         for table_name, df in dfs.items():
             if df.empty:
                 continue
-            source._connection.from_df(df).to_view(table_name)
+            conn.from_df(df).to_view(table_name)
             source.tables[table_name] = f"SELECT * FROM {table_name}"
             source.metadata[table_name] = {"filename": filename}
             total_rows += len(df)
