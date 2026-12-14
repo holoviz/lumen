@@ -620,54 +620,54 @@ def describe_data_sync(
     str
         YAML-formatted summary of the DataFrame
     """
-    df, shape, is_sampled = _sample_for_summary(df)
+    summary_df, shape, is_sampled = _sample_for_summary(df)
     if not shares_values():
         # The structure without a single value, as the sharing level asks
-        columns = list(df.columns) if sharing.share == "none" else {col: str(df[col].dtype) for col in df.columns}
+        columns = list(summary_df.columns) if sharing.share == "none" else {col: str(summary_df[col].dtype) for col in summary_df.columns}
         summary = {"data_shape": [int(shape[0]), int(shape[1])], "columns": columns}
         return yaml.dump(summary, default_flow_style=False, allow_unicode=True, sort_keys=False)
-    df = mask_frame(df)
+    summary_df = mask_frame(summary_df)
     size = shape[0] * shape[1]
     shape_header = {"data_shape": [int(shape[0]), int(shape[1])], "is_sampled": False}
     if shape[0] == 1 or size < 10 or (shape[1] > 8 and size < 100):
-        records = df.to_dict(orient='records')
+        records = summary_df.to_dict(orient='records')
         result = {**shape_header, "records": records}
         return yaml.dump(result, default_flow_style=False, allow_unicode=True, sort_keys=False)
     if size < 100:
         header = yaml.dump(shape_header, default_flow_style=False, allow_unicode=True, sort_keys=False)
-        return header + df.to_markdown(index=False)
+        return header + summary_df.to_markdown(index=False)
 
-    df = df.sort_index()
+    summary_df = summary_df.sort_index()
 
     # Select the most informative columns before the (more expensive)
     # per-column stats below, so wide tables don't crowd out or truncate
     # the columns a model actually needs.
     selected_columns, sampled_columns = _select_relevant_columns(
-        df, max_cols=max_cols, priority_columns=priority_columns
+        summary_df, max_cols=max_cols, priority_columns=priority_columns
     )
     if sampled_columns:
-        df = df[selected_columns]
+        summary_df = summary_df[selected_columns]
 
-    for col in df.columns:
-        if isinstance(df[col].iloc[0], pd.Timestamp):
-            df[col] = pd.to_datetime(df[col])
+    for col in summary_df.columns:
+        if isinstance(summary_df[col].iloc[0], pd.Timestamp):
+            summary_df[col] = pd.to_datetime(summary_df[col])
 
-    describe_df = df.describe(percentiles=[])
+    describe_df = summary_df.describe(percentiles=[])
     columns_to_drop = ["min", "max", "count", "top", "freq"] # present if any numeric or object
     columns_to_drop = [col for col in columns_to_drop if col in describe_df.columns]
     df_describe_dict = describe_df.drop(columns=columns_to_drop).to_dict()
 
-    for col in df.select_dtypes(include=["object", "string", "category", "boolean", "bool"]).columns:
+    for col in summary_df.select_dtypes(include=["object", "string", "category", "boolean", "bool"]).columns:
         if col not in df_describe_dict:
             df_describe_dict[col] = {}
         try:
             # Get unique values for enum processing
-            unique_values = df[col].dropna().unique().tolist()
+            unique_values = summary_df[col].dropna().unique().tolist()
             if unique_values:
                 temp_spec = {"enum": unique_values}
                 updated_spec, _ = process_enums(
                     temp_spec,
-                    num_cols=len(df.columns),
+                    num_cols=len(summary_df.columns),
                     limit=enum_limit,
                     include_enum=True,
                     reduce_enums=reduce_enums,
@@ -675,27 +675,27 @@ def describe_data_sync(
                 if "enum" in updated_spec:
                     df_describe_dict[col]["enum"] = updated_spec["enum"]
 
-            df_describe_dict[col]["nunique"] = df[col].nunique()
+            df_describe_dict[col]["nunique"] = summary_df[col].nunique()
         except Exception:
             df_describe_dict[col]["nunique"] = 'unknown'
         try:
-            max_length = df[col].str.len().max()
+            max_length = summary_df[col].str.len().max()
             if pd.notna(max_length):
                 df_describe_dict[col]["max_length"] = int(max_length)
         except AttributeError:
             pass
 
     # Low-cardinality integer columns (e.g. status codes, ratings)
-    for col in df.select_dtypes(include=["int64"]).columns:
-        nunique = df[col].nunique()
+    for col in summary_df.select_dtypes(include=["int64"]).columns:
+        nunique = summary_df[col].nunique()
         if nunique <= 10:
             if col not in df_describe_dict:
                 df_describe_dict[col] = {}
-            unique_values = sorted(df[col].dropna().unique().tolist())
+            unique_values = sorted(summary_df[col].dropna().unique().tolist())
             temp_spec = {"enum": unique_values}
             updated_spec, _ = process_enums(
                 temp_spec,
-                num_cols=len(df.columns),
+                num_cols=len(summary_df.columns),
                 limit=enum_limit,
                 include_enum=True,
                 reduce_enums=reduce_enums,
@@ -704,22 +704,22 @@ def describe_data_sync(
                 df_describe_dict[col]["enum"] = updated_spec["enum"]
             df_describe_dict[col]["nunique"] = int(nunique)
 
-    for col in df.columns:
+    for col in summary_df.columns:
         if col not in df_describe_dict:
             df_describe_dict[col] = {}
-        nulls = int(df[col].isnull().sum())
+        nulls = int(summary_df[col].isnull().sum())
         if nulls > 0:
             df_describe_dict[col]["nulls"] = nulls
 
     # select datetime64 columns (including tz-aware)
-    for col in df.columns:
-        if pd.api.types.is_datetime64_any_dtype(df[col]):
+    for col in summary_df.columns:
+        if pd.api.types.is_datetime64_any_dtype(summary_df[col]):
             for key in df_describe_dict[col]:
                 df_describe_dict[col][key] = str(df_describe_dict[col][key])
-            df[col] = df[col].astype(str)  # shorten output
+            summary_df[col] = summary_df[col].astype(str)  # shorten output
 
     # select all numeric columns and round
-    for col in df.select_dtypes(include=["int64", "float64"]).columns:
+    for col in summary_df.select_dtypes(include=["int64", "float64"]).columns:
         for key in df_describe_dict[col]:
             values = df_describe_dict[col][key]
             if isinstance(values, list):
@@ -728,13 +728,13 @@ def describe_data_sync(
                 values = format_float(values)
             df_describe_dict[col][key] = values
 
-    for col in df.select_dtypes(include=["float64"]).columns:
-        df[col] = df[col].apply(format_float)
+    for col in summary_df.select_dtypes(include=["float64"]).columns:
+        summary_df[col] = summary_df[col].apply(format_float)
 
     # Emit stats in the (relevance-first) column order so that if the
     # rendered summary is later truncated to a character/token budget by
     # a caller, the most informative columns are the ones that survive.
-    ordered_describe = {c: df_describe_dict[c] for c in df.columns if c in df_describe_dict}
+    ordered_describe = {c: df_describe_dict[c] for c in summary_df.columns if c in df_describe_dict}
     for key, value in df_describe_dict.items():
         if key not in ordered_describe:
             ordered_describe[key] = value
@@ -743,8 +743,8 @@ def describe_data_sync(
     n_rows, n_cols = shape
 
     # Add head and tail samples (2 rows each); deduplicate if identical
-    head_sample = df.head(2).to_dict('records')
-    tail_sample = df.tail(2).to_dict('records')
+    head_sample = summary_df.head(2).to_dict('records')
+    tail_sample = summary_df.tail(2).to_dict('records')
 
     summary = {
         "n_cells": size,
