@@ -25,8 +25,8 @@ from lumen.flowdash.metrics import (
     MetricError, Query, aggregate, bind_sql, default_limit, read_metrics,
 )
 from lumen.flowdash.nodes import (
-    column_values, globally_filtered, pipeline_queryable, result_source,
-    result_table, set_row_ceiling,
+    column_values, globally_filtered, metric_dimensions, pipeline_queryable,
+    result_source, result_table, set_row_ceiling,
 )
 from lumen.flowdash.project import (
     PROJECT_FILE, ProjectError, load_project, parse_project, project_beside,
