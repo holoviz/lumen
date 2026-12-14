@@ -13,7 +13,7 @@ from datetime import UTC, datetime
 from importlib import import_module
 from pathlib import Path
 from typing import (
-    Any, ClassVar, Literal, Protocol, runtime_checkable,
+    Any, Literal, Protocol, cast, runtime_checkable,
 )
 
 from openai import RateLimitError
@@ -301,7 +301,9 @@ class Subject(Protocol):
     they run offline, e.g. on a pydantic-ai ``FunctionModel`` or a cassette.
     """
 
-    name: str
+    @property
+    def name(self) -> str: ...
+
     supports_architecture: bool
 
     def build_model(self, model: str, *, provider: str = "openai", api_key: str | None = None,
@@ -380,7 +382,8 @@ def _snapshot(prompt: str, plan: Any, messages: list[Any], previous_tasks: tuple
         frame = as_pandas(data)
         columns = list(frame.columns.map(str))
         row_count = len(frame)
-        rows = json.loads(frame.head(MAX_ROWS).to_json(orient="values", date_format="iso"))
+        rows_json = frame.head(MAX_ROWS).to_json(orient="values", date_format="iso")
+        rows = json.loads(cast(str, rows_json))
     else:
         columns = rows = row_count = None
 
@@ -457,11 +460,12 @@ def _direct_plan(inputs: Inputs, llm: Any, context: dict, interface: ChatInterfa
                 history=[{"role": "user", "content": prompt}], llm=llm, interface=interface)
 
 
-def _error_message(exc: Exception) -> str:
+def _error_message(exc: BaseException) -> str:
     messages = []
-    while exc is not None:
-        messages.append(f"{type(exc).__name__}: {exc}")
-        exc = exc.__cause__
+    cause: BaseException | None = exc
+    while cause is not None:
+        messages.append(f"{type(cause).__name__}: {cause}")
+        cause = cause.__cause__
     return " | caused by ".join(messages)
 
 
@@ -475,7 +479,7 @@ class LumenSubject:
     direct-agent cases.
     """
 
-    name: ClassVar[str]
+    name: str
     supports_architecture = True
 
     def __init__(self, ui_params: dict[str, Any] | None = None, agent_params: dict[str, Any] | None = None,
@@ -601,7 +605,8 @@ class CheckResult(Evaluator[Inputs, Output, Expected]):
         if unclassified := checks.keys() - OUTCOME_CHECKS - ARCHITECTURE_CHECKS:
             raise ValueError(f"Unclassified checks: {', '.join(sorted(unclassified))}")
         if self.scoring == "all" and self.supports_architecture:
-            return checks
+            results: dict[str, bool | str] = {name: value for name, value in checks.items()}
+            return results
         results: dict[str, bool | str] = {
             name: passed for name, passed in checks.items() if name in OUTCOME_CHECKS
         }
@@ -720,7 +725,7 @@ def run_settings(settings: dict[str, Any] | None = None, subject: str | None = N
 
 
 def case_fingerprint(cases: list[Case], fixtures: dict[str, Any] | None = None,
-                     instructions: str = "", instruction_version: str = "",
+                     instructions: str | None = "", instruction_version: str = "",
                      settings: dict[str, Any] | None = None, subject_fingerprint: str | None = None) -> str:
     definitions = [
         {"name": case.name, "inputs": asdict(case.inputs), "expected": {
