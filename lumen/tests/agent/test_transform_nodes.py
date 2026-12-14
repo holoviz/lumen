@@ -51,4 +51,4 @@ async def test_list_tables_shows_each_transform_step(ctx):
 
 def test_add_chart_charts_a_transform_node(ctx, session):
     assert add_chart(ctx, "by_region", "region_chart", BAR) == "Placed chart 'region_chart' (bar) of 'by_region'."
-    assert "from: by_region.result\n    to: region_chart.pipeline" in session.graph()
+    assert "from: by_region.result\n    to: region_chart.data" in session.graph()

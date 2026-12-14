@@ -41,7 +41,6 @@ from ..flowdash import (
 from ..flowdash.access import parse_analysis_access
 from ..pipeline import Pipeline
 from ..sources.base import Source
-from ..views.base import VegaLiteView
 from . import _graph
 from ._graph import node_sql
 from .assistant import create_agent
@@ -278,7 +277,7 @@ def answer_nodes(ops: Any, names: Iterable[str]) -> tuple[str | None, list[str]]
     touched = [(name, _graph.component_of(ops, name)) for name in _graph.nodes(ops) if name in names]
     queries = [name for name, component in touched if component in (SQL_ID, METRIC_ID)]
     charts = [name for name, component in touched if component == VIEW_ID]
-    views = [name for name, component in touched if _graph.view_class(component) is not None]
+    views = [name for name, component in touched if _graph.view_kind(component) is not None]
     if queries:
         return queries[-1], charts
     if views:
@@ -456,8 +455,6 @@ class AnswerParts:
     """
     spec: dict[str, Any] | None
     """The Vega-Lite spec, without data, of the last chart the turn added or changed."""
-    view: VegaLiteView | None
-    """A Vega-Lite view of ``spec`` over ``pipeline``, when the turn has both."""
     usage: UsageCollector
     """The tokens and, where priced, cost of every model request of the turn, failed runs included."""
     steps: list[TurnStep]
@@ -474,9 +471,8 @@ def _copy_step(step: Any) -> Any:
 def answer_parts(session: AgentSession, turn: TurnResult) -> AnswerParts:
     """
     The parts of an ``Answer`` to ``turn``: what ``read_turn`` reads, with the
-    answer node's pipeline copied and its last chart rebuilt over the copy as a
-    new Lumen view, so neither is tied to the session's dashboard; plus the
-    turn's usage and its tool calls as steps. Call it before ``session.close()``.
+    answer node's pipeline copied and its last chart's spec, so neither is tied
+    to the session's dashboard; plus the turn's usage and its tool calls as steps. Call it before ``session.close()``.
     """
     reading = read_turn(session, turn)
     pipeline = _node_pipeline(session.ops, reading.data) if reading.data is not None else None
@@ -486,9 +482,6 @@ def answer_parts(session: AgentSession, turn: TurnResult) -> AnswerParts:
             for steps in ("filters", "transforms", "sql_transforms")
         })
     spec = copy.deepcopy(reading.specs[-1]) if reading.specs and reading.specs[-1] else None
-    view = None
-    if spec is not None and pipeline is not None:
-        view = VegaLiteView(pipeline=pipeline, spec=copy.deepcopy(spec))
     return AnswerParts(
         status="error" if reading.errors else "success",
         value=turn.output or "",
@@ -496,7 +489,6 @@ def answer_parts(session: AgentSession, turn: TurnResult) -> AnswerParts:
         sql=reading.sql,
         pipeline=pipeline,
         spec=spec,
-        view=view,
         usage=_turn_usage(turn.responses),
         steps=_turn_steps(turn),
     )

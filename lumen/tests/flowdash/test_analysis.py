@@ -148,7 +148,7 @@ def test_analysis_node_registered_and_wraps_pipeline_output(duck):
         }
         ops.add_node(VIEW_ID, {"spec": spec}, name="chart")
         ops.connect("scaled.result", "chart.pipeline")
-        assert _component(ops, "chart")._error is None
+        assert not _component(ops, "chart")._error
     finally:
         editor.dispose()
 

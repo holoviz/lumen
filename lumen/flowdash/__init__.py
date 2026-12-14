@@ -40,25 +40,22 @@ from .checks import (
     extract_sql_error_location, forget_probes, pipeline_columns, probe_query,
     selection_warnings,
 )
-from .deckgl import DECKGL_ID, DeckGLNode, check_deckgl
 from .metadata import DESCRIPTIONS_KEY, DescriptionStore
 from .nodes import (
     COMPONENTS, DATA_ID, FILTER_ID, FILTER_OPTIONS, METRIC_ID, METRICS_KEY,
     NODE_TIMEOUT, PARAMETER_ID, PIPELINE_TYPE, PREVIEW_ROWS, QUERY_TIMEOUT,
     RESULT_LIMIT, SOURCE_ALIASES_KEY, SOURCE_ID, SOURCE_TYPE, SOURCES_KEY,
-    SQL_ID, TABLE_ID, VIEW_ID, DataNode, FilterMismatch, FilterNode,
-    GlobalFilterTarget, LumenViewNode, MetricNode, ParameterNode, SourceNode,
-    SQLNode, TableNode, ViewNode, bind_source, bound_sources, column_values,
-    compile_sql, effective_limit, fetch, filter_condition, filterable_columns,
-    filtered_pipeline, forget, global_condition, global_conditions,
-    globally_filtered, host_metrics, host_sources, listed_tables,
-    lookup_source, metric_pipeline, missing_source, pipeline_sql,
-    primed_result, python_value, register_view, result_sql, row_ceiling,
-    selection_conditions, set_row_ceiling, spec_param, table_pipeline,
+    SQL_ID, TABLE_ID, DataNode, FilterMismatch, FilterNode, GlobalFilterTarget,
+    MetricNode, ParameterNode, SourceNode, SQLNode, TableNode, bind_source,
+    bound_sources, column_values, compile_sql, effective_limit, fetch,
+    filter_condition, filterable_columns, filtered_pipeline, forget,
+    global_condition, global_conditions, globally_filtered, host_metrics,
+    host_sources, listed_tables, lookup_source, metric_pipeline,
+    missing_source, pipeline_sql, primed_result, python_value, result_sql,
+    row_ceiling, selection_conditions, set_row_ceiling, table_pipeline,
     unbind_source,
 )
 from .save_metric import register_action
-from .table_view import TABLE_VIEW_ID, TableViewNode
 from .transforms import (
     AGGREGATE_ID, DERIVE_ID, SELECT_ID, SORT_ID, TRANSFORM_COMPONENTS,
     AggregateNode, DeriveNode, SelectNode, SortNode, transformed_pipeline,
@@ -67,11 +64,18 @@ from .uploads import (
     ENTRY_POINT_GROUP, UPLOADS_KEY, UploadFormat, Uploads,
     register_upload_handler, upload_formats,
 )
+from .views import (
+    DECKGL_ID, FORMER_VIEW_IDS, GRID_ID, TABLE_VIEW_ID, VIEW_ID, VIEW_KINDS,
+    ViewKind, alias_former_views, current_view_id, register_chart_hooks,
+    view_kind,
+)
 
 COMPONENTS.update(TRANSFORM_COMPONENTS)
-COMPONENTS[TABLE_VIEW_ID] = TableViewNode
-COMPONENTS[DECKGL_ID] = DeckGLNode
 COMPONENTS[ANALYSIS_ID] = AnalysisNode
+
+# Dashboards saved with Lumen's former view nodes load with FlowDash's built-in views.
+alias_former_views()
+register_chart_hooks()
 
 # "Save as metric…" in FlowDash's node menus, for admins.
 register_action()
@@ -94,6 +98,8 @@ __all__ = [
     "ENTRY_POINT_GROUP",
     "FILTER_ID",
     "FILTER_OPTIONS",
+    "FORMER_VIEW_IDS",
+    "GRID_ID",
     "METRICS_KEY",
     "METRIC_ID",
     "NODE_TIMEOUT",
@@ -114,19 +120,18 @@ __all__ = [
     "TABLE_VIEW_ID",
     "UPLOADS_KEY",
     "VIEW_ID",
+    "VIEW_KINDS",
     "AggregateNode",
     "AnalysisNode",
     "AnalysisResult",
     "Catalog",
     "CheckDiagnostic",
     "DataNode",
-    "DeckGLNode",
     "DeriveNode",
     "DescriptionStore",
     "FilterMismatch",
     "FilterNode",
     "GlobalFilterTarget",
-    "LumenViewNode",
     "MetricNode",
     "ParameterNode",
     "ProjectCatalog",
@@ -135,10 +140,10 @@ __all__ = [
     "SortNode",
     "SourceNode",
     "TableNode",
-    "TableViewNode",
     "UploadFormat",
     "Uploads",
-    "ViewNode",
+    "ViewKind",
+    "alias_former_views",
     "assistant_tables",
     "attach_access",
     "authorized_analyses",
@@ -156,7 +161,6 @@ __all__ = [
     "check_analysis_config",
     "check_chart",
     "check_columns",
-    "check_deckgl",
     "check_filter_config",
     "check_query",
     "check_source_config",
@@ -166,6 +170,7 @@ __all__ = [
     "check_view_spec",
     "column_values",
     "compile_sql",
+    "current_view_id",
     "effective_limit",
     "extract_sql_error_location",
     "fetch",
@@ -192,17 +197,16 @@ __all__ = [
     "probe_query",
     "python_value",
     "register_upload_handler",
-    "register_view",
     "result_sql",
     "row_ceiling",
     "run_analysis",
     "selection_conditions",
     "selection_warnings",
     "set_row_ceiling",
-    "spec_param",
     "table_pipeline",
     "transformed_pipeline",
     "unbind_analysis",
     "unbind_source",
     "upload_formats",
+    "view_kind",
 ]

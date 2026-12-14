@@ -27,7 +27,7 @@ from lumen.ai.evals.harness import (
     CheckResult, Expected, Inputs, Output, artifacts_path, evaluate,
     resolve_subject,
 )
-from lumen.flowdash import DECKGL_ID, SQL_ID
+from lumen.flowdash import DECKGL_ID, SQL_ID, current_view_id
 
 from .cases import DATASET, metrics, source
 
@@ -126,7 +126,7 @@ async def test_subject_scored_end_to_end_on_outcomes(tmp_path):
     assert turn["usage"]["input_tokens"] > 0 and turn["usage"]["cost_usd"] > 0
     sidecar = [json.loads(line) for line in artifacts_path(output).read_text().splitlines()]
     artifacts = next(line for line in sidecar if line["name"] == "sales_chart")["artifacts"][0]
-    assert "amount_chart:\n    component: Lumen/view" in artifacts["graph"]
+    assert "amount_chart:\n    component: Views/VegaLite" in artifacts["graph"]
     assert artifacts["messages"][0]["parts"][0]["content"] == "Plot the total amount by category as a bar chart."
 
 
@@ -197,8 +197,9 @@ def test_session_becomes_case_with_rerun_expectations():
 def test_map_session_places_a_deckgl_map_of_its_query():
     session = load_session(SESSIONS / "turbines_map.yaml")
     dashboard = yaml.safe_load(session.turns[-1].dashboard)
-    (name,) = [name for name, node in dashboard["nodes"].items() if node["component"] == DECKGL_ID]
-    (edge,) = [edge for edge in dashboard["edges"] if edge["to"] == f"{name}.pipeline"]
+    # The session was recorded under the map's former id and input name.
+    (name,) = [name for name, node in dashboard["nodes"].items() if current_view_id(node["component"]) == DECKGL_ID]
+    (edge,) = [edge for edge in dashboard["edges"] if edge["to"] in (f"{name}.pipeline", f"{name}.data")]
     sql = dashboard["nodes"][edge["from"].split(".")[0]]
     assert sql["component"] == SQL_ID and "xlong" in sql["config"]["sql"] and "ylat" in sql["config"]["sql"]
     # The map reads the coordinates the query returns, under their own names or aliases.

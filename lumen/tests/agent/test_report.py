@@ -105,11 +105,11 @@ async def test_list_tables_says_when_a_charts_input_is_not_connected(ctx, sessio
     connected = await list_tables(ctx, node="paid_chart")
     assert connected.startswith("- paid_chart (chart of paid_by_region;") and "[" not in connected
 
-    session.ops.disconnect("paid_by_region.result", "paid_chart.pipeline")
+    session.ops.disconnect("paid_by_region.result", "paid_chart.data")
 
     assert await list_tables(ctx, node="paid_chart") == (
         "- paid_chart (chart of nothing; bar; x=region, y=total) "
-        "[input pipeline is not connected, so it shows nothing]"
+        "[input data is not connected, so it shows nothing]"
     )
 
 
@@ -121,7 +121,7 @@ async def test_list_tables_says_when_an_input_waits_for_a_node_without_a_value(c
 
     listed = await list_tables(ctx)
     assert "- paid_chart (chart of paid_by_region; bar; x=region, y=total) " \
-        "[input pipeline waits for paid_by_region.result, which has no value yet]" in listed
+        "[input data waits for paid_by_region.result, which has no value yet]" in listed
     assert "[input source is not connected, so it shows nothing]" in listed
 
 
@@ -129,10 +129,10 @@ async def test_list_tables_says_a_disconnected_table_view_shows_nothing(ctx, ses
     await add_sql(ctx, "data", "paid_by_region", BY_REGION)
     add_table(ctx, "paid_by_region", "paid_table")
 
-    session.ops.disconnect("paid_by_region.result", "paid_table.pipeline")
+    session.ops.disconnect("paid_by_region.result", "paid_table.data")
 
     assert await list_tables(ctx, node="paid_table") == (
-        "- paid_table (table view of nothing; spec {}) [input pipeline is not connected, so it shows nothing]"
+        "- paid_table (table view of nothing; spec {}) [input data is not connected, so it shows nothing]"
     )
 
 
@@ -174,10 +174,10 @@ async def test_view_hint_points_report_text_at_the_sql_node(ctx, session):
 
     hint = session.ops.node_placeholder_hint("paid_chart")
 
-    assert hint.upstream == "pipeline"
-    assert "SQL or metric node" in hint.note
+    assert hint.upstream == "data"
+    assert "feeding this view" in hint.note
     with pytest.raises(OperationError, match=r"paid_by_region\.result"):
-        session.ops.edit_report([{"op": "insert", "block": {"text": "Top: {{ paid_chart.pipeline }}"}}])
+        session.ops.edit_report([{"op": "insert", "block": {"text": "Top: {{ paid_chart.data }}"}}])
 
 
 @needs_hooks

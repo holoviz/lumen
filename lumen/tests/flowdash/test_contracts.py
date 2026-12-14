@@ -12,11 +12,12 @@ from panel_flowdash.parameters import ContractError
 from lumen.data.contracts import (
     FULL, PARTIAL, family, source_schema,
 )
-from lumen.flowdash import COMPONENTS, VIEW_ID, bind_source
+from lumen.flowdash import (
+    COMPONENTS, TABLE_VIEW_ID, VIEW_ID, bind_source,
+)
 from lumen.flowdash.contracts import (
     check, check_unrecorded, expects, source_contract, usages,
 )
-from lumen.flowdash.table_view import TABLE_VIEW_ID
 from lumen.sources.duckdb import DuckDBSource
 
 SESSIONS = Path(__file__).parents[3] / "tests" / "evals" / "sessions"

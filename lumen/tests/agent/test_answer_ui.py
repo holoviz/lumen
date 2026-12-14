@@ -319,8 +319,9 @@ def test_a_sessions_chats_get_the_labels_and_navigation(session, source):
     went = []
     app = SimpleNamespace(editor=session.editor, navigate=went.append)
     attach_answers(app)
+    labels = session.editor.column_labels
+    assert labels("amount") == "Order value (EUR)"
+    assert labels("status") is None
     feed = session.editor.explore_feed
-    assert feed.column_labels("amount") == "Order value (EUR)"
-    assert feed.column_labels("status") is None
     feed.page_actions["navigate"]("/data")
     assert went == ["/data"]
