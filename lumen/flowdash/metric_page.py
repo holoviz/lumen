@@ -32,7 +32,7 @@ from .access_editor import (
     ACCESS_CSS, build_access_editor, effective_access_html, load_access_editor,
 )
 from .markup import esc
-from .metrics import DBT_ORIGIN, dimension_types
+from .metrics import DBT_ORIGIN, MEASURE_TYPE, dimension_types
 from .metrics_edit import (
     NOT_ADMIN_ACCESS, PREVIEW_ROWS, PREVIEW_TIMEOUT, UNSET, set_metric_access,
 )
@@ -453,7 +453,7 @@ class MetricPage(Viewer):
             section("Query", f"<pre>{esc(metric.sql.strip())}</pre>")
         else:
             section("Measures", _table(["Measure", "Expression", "Format"], [
-                [_column(m.name, "number"), _code(m.expr), _code(m.format)]
+                [_column(m.name, MEASURE_TYPE), _code(m.expr), _code(m.format)]
                 for m in metric.measures.values()
             ]))
             if metric.dimensions:

@@ -170,7 +170,9 @@ def _columns_html(columns: Sequence[ColumnInfo]) -> str:
     rows = []
     for c in columns:
         kind = column_type(c.type)
-        name_html = column_icon_html(column_type(c.sql_type) if kind == "unknown" else kind) + esc(c.name)
+        if kind == "unknown":
+            kind = column_type(c.sql_type)
+        name_html = column_icon_html(kind) + esc(c.name)
         if c.primary_key:
             name_html += '<span class="badge">PK</span>'
         if c.references:

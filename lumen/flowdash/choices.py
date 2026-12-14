@@ -214,7 +214,7 @@ def metric_choices(config: dict[str, Any], inputs: dict[str, Any]) -> dict[str, 
     one picked, its measures, dimensions, grains and the columns to sort by.
     """
     from .access import authorized_metrics
-    from .metrics import dimension_types
+    from .metrics import MEASURE_TYPE, dimension_types
 
     metrics = authorized_metrics()
     if not metrics:
@@ -223,7 +223,7 @@ def metric_choices(config: dict[str, Any], inputs: dict[str, Any]) -> dict[str, 
     metric = metrics.get(config.get("metric"))
     if metric is None or metric.form == "sql":
         return choices
-    choices["measures"] = Choices(list(metric.measures), types=dict.fromkeys(metric.measures, "number"))
+    choices["measures"] = Choices(list(metric.measures), types=dict.fromkeys(metric.measures, MEASURE_TYPE))
     choices["dimensions"] = Choices(list(metric.dimensions), types=dimension_types(metric.dimensions))
     picked = [metric.dimensions[d] for d in config.get("dimensions") or [] if d in metric.dimensions]
     grains = [g for d in picked if d.time for g in d.grains]

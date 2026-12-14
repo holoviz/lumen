@@ -72,7 +72,7 @@ esbuild = "==0.28.1"
 # of the dashboard agent, so the scenario cassettes in tests/evals/scenarios replay against this
 # exact revision. Bump the rev on purpose and re-record the cassettes in the same PR
 # (`python -m lumen.agent.scenarios --live`, see tests/evals/README.md).
-panel-flowdash = { git = "https://github.com/panel-extensions/panel-flowdash", rev = "223555f202227303c5243bae9771ef1b3e728f7f", extras = ["agent", "mcp"] }
+panel-flowdash = { git = "https://github.com/panel-extensions/panel-flowdash", rev = "d6b3457025bfd63a95b88f69be5e3dffa40bf834", extras = ["agent", "mcp"] }
 
 # dbt-sl-sdk requires Python <3.14, so test-314 runs without it.
 [feature.dbt.pypi-dependencies]

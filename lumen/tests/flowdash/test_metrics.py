@@ -1149,3 +1149,4 @@ def test_dimension_types_mark_time_dimensions_and_the_rest_as_categories():
         "online": "datetime", "state": "categorical",
     }
     assert dimension_types({"d": Dimension("d", "d", time=True)}) == {"d": "datetime"}
+    assert dimension_types({"d": {"column": "d", "time": True}}) == {"d": "categorical"}

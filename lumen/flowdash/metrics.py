@@ -308,6 +308,9 @@ class Dimension:
     description: str = ""
 
 
+MEASURE_TYPE = "number"
+
+
 def dimension_types(dimensions: Mapping[str, Any]) -> dict[str, str]:
     """
     The type each of a metric's dimensions is shown with: a date and time
@@ -316,7 +319,7 @@ def dimension_types(dimensions: Mapping[str, Any]) -> dict[str, str]:
     """
     def is_time(dimension: Any) -> bool:
         if isinstance(dimension, Mapping):
-            return dimension.get("type") == "time" or bool(dimension.get("time"))
+            return dimension.get("type") == "time"
         return bool(getattr(dimension, "time", False))
     return {str(name): "datetime" if is_time(d) else "categorical" for name, d in dimensions.items()}
 

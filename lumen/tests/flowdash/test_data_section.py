@@ -13,7 +13,7 @@ from panel.io.state import set_curdoc
 from panel_flowdash import AssetItem, MemoryAssetStore
 from panel_flowdash.admin import admin_sections
 from panel_flowdash.auth import Identity
-from panel_flowdash.ui import page_column
+from panel_flowdash.ui import column_label, page_column
 
 from lumen.flowdash import METRICS_KEY, SOURCES_KEY
 from lumen.flowdash.app import build_routes
@@ -451,7 +451,7 @@ def test_the_metric_page_shows_the_type_of_each_measure_and_dimension(project):
     text = _text(view)
     assert 'title="Number">numbers</span>amount</span>' in text
     assert 'title="Category">category</span>status</span>' in text
-    assert view.metric._group.options == {"Nothing": "", ":material/category@color=fdmuted: status": "status"}
+    assert view.metric._group.options == {"Nothing": "", column_label("status", "categorical"): "status"}
 
 
 def test_the_metric_page_names_the_project_file_under_windows_path_semantics(project):
