@@ -9,6 +9,11 @@ from .catalog import (
 from .contracts import (
     ColumnProblem, QueryColumns, query_columns, schema_problems, source_schema,
 )
+from .predicates import (
+    And, Between, ColumnType, Compare, Contains, Eq, In, IsNull, Not, Or,
+    PredicateError, SQLPredicate, compile_predicate, compile_predicates,
+    from_flowdash_predicate, from_lumen_condition,
+)
 from .quality import lint_data
 from .sql import (
     build_distinct_values_sql, execute_distinct_values,
@@ -19,17 +24,33 @@ from .stats import get_stats_store
 from .utils import clean_sql, format_error
 
 __all__ = [
+    "And",
+    "Between",
     "Column",
     "ColumnProblem",
+    "ColumnType",
+    "Compare",
+    "Contains",
+    "Eq",
+    "In",
+    "IsNull",
     "Metaset",
+    "Not",
+    "Or",
+    "PredicateError",
     "QueryColumns",
+    "SQLPredicate",
     "TableCatalogEntry",
     "build_distinct_values_sql",
     "clean_sql",
+    "compile_predicate",
+    "compile_predicates",
     "execute_distinct_values",
     "execute_exploration_sql",
     "format_error",
     "format_exploration_result",
+    "from_flowdash_predicate",
+    "from_lumen_condition",
     "get_metaset",
     "get_stats_store",
     "inline_tables",
