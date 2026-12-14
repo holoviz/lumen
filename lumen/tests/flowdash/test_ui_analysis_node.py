@@ -165,28 +165,53 @@ class CountCells(Analysis):
         return pn.pane.Markdown(f"Cell count: {cells.n_obs}")
 
 
-def _stable_center(locator, page):
-    """The center of ``locator`` once it stops moving, as nodes grow while their views render."""
-    locator.wait_for(state="visible", timeout=20000)
+def _boxes(page, *locators, samples=5):
+    """A few readings of the boxes of ``locators``, to show whether and how they move."""
+    readings = []
+    for _ in range(samples):
+        readings.append([locator.bounding_box() for locator in locators])
+        page.wait_for_timeout(200)
+    return readings
+
+
+def _settled_center(locator, page, timeout=30000):
+    """The center of ``locator`` once it stops moving, as the canvas fits the nodes while their views render."""
     boxes = []
 
     def settled():
         boxes.append(locator.bounding_box())
         return len(boxes) >= 3 and boxes[-1] is not None and boxes[-1] == boxes[-2] == boxes[-3]
 
-    wait_until(settled, page, timeout=10000, interval=100)
+    wait_until(settled, page, timeout=timeout, interval=200)
     box = boxes[-1]
     return box["x"] + box["width"] / 2, box["y"] + box["height"] / 2
 
 
-def _drag(page, source, target):
-    x, y = _stable_center(source, page)
-    tx, ty = _stable_center(target, page)
+# The id of the handle under the point, looking through the shadow roots the canvas is rendered in.
+_HANDLE_AT = """([x, y]) => {
+  let element = document.elementFromPoint(x, y)
+  while (element?.shadowRoot) {
+    const inner = element.shadowRoot.elementFromPoint(x, y)
+    if (!inner || inner === element) break
+    element = inner
+  }
+  return element?.closest(".react-flow__handle")?.dataset.handleid ?? null
+}"""
+
+
+def _drag(page, source, target, source_port):
+    """
+    Drag an edge from handle ``source`` to ``target``, pressing only once the
+    pointer is over the handle and moving straight to the target, as a
+    pointer near the canvas's edge while connecting pans it.
+    """
+    x, y = _settled_center(source, page)
+    tx, ty = _settled_center(target, page)
     page.mouse.move(x, y)
+    if page.evaluate(_HANDLE_AT, [x, y]) != source_port:
+        return
     page.mouse.down()
-    page.mouse.move(x + 25, y, steps=5)
     page.mouse.move(tx, ty, steps=20)
-    page.mouse.move(tx + 1, ty + 1)
     page.mouse.up()
 
 
@@ -216,14 +241,16 @@ def test_a_domain_object_output_is_dragged_into_an_analysis_that_takes_it(page):
         return [(e.source, e.source_port, e.target_port) for e in editor.to_model().edges
                 if e.target == count] == [(load, "object", "pipeline")]
 
+    expect(output).to_be_visible(timeout=20000)
+    expect(input_handle).to_be_visible()
     for _ in range(3):
-        _drag(page, output, input_handle)
+        _drag(page, output, input_handle, "object")
         try:
             wait_until(wired, page, timeout=5000)
             break
         except TimeoutError:
             continue
-    assert wired()
+    assert wired(), _boxes(page, output, input_handle)
     node = editor.node_component(count)
     wait_until(lambda: node._object is not None and node._error is None, page, timeout=10000)
     assert isinstance(node.pipeline, Cells) and node.pipeline.n_obs == 3
