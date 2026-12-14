@@ -794,9 +794,10 @@ class TotalFrame(Analysis):
         return pd.DataFrame({"total": [data["amount"].sum()]})
 
 
-def test_the_analysis_input_is_untyped_and_a_domain_object_leaves_on_its_own_untyped_output():
+def test_the_analysis_takes_a_pipeline_or_an_untyped_input_and_a_domain_object_leaves_on_its_own_untyped_output():
     spec = FlowDash(components=COMPONENTS, notifications=False).component_specs[ANALYSIS_ID]
-    assert [(p.name, p.type) for p in spec.inputs if p.name == "pipeline"] == [("pipeline", None)]
+    inputs = {p.name: p.type for p in spec.inputs}
+    assert inputs["pipeline"] is not None and inputs["input"] is None
     outputs = {p.name: p.type for p in spec.outputs}
     assert outputs["object"] is None and outputs["result"] is not None
 
@@ -807,7 +808,7 @@ def test_a_domain_object_output_is_wired_into_an_analysis_that_takes_it(duck):
         ops.add_node(ANALYSIS_ID, {"analysis": "LoadCells"}, name="load")
         ops.connect("sales.pipeline", "load.pipeline")
         ops.add_node(ANALYSIS_ID, {"analysis": "CountCells"}, name="count")
-        ops.connect("load.object", "count.pipeline")
+        ops.connect("load.object", "count.input")
 
         cells = _output(ops, "load", "object")
         assert isinstance(cells, Cells) and cells.n_obs == 3
@@ -831,10 +832,26 @@ def test_a_frame_output_is_wired_into_an_analysis_that_takes_a_frame(duck):
         ops.add_node(ANALYSIS_ID, {"analysis": "TopByColumn", "params": {"column": "amount", "top_n": 2}}, name="top")
         ops.connect("sales.pipeline", "top.pipeline")
         ops.add_node(ANALYSIS_ID, {"analysis": "TotalFrame"}, name="total")
-        ops.connect("top.data", "total.pipeline")
+        ops.connect("top.data", "total.input")
 
-        assert _component(ops, "total")._error is None
+        total = _component(ops, "total")
+        assert total._error is None and isinstance(total.input, pd.DataFrame) and total.pipeline is None
         assert _output(ops, "total", "data")["total"].tolist() == [30]
+    finally:
+        editor.dispose()
+
+
+def test_a_data_edge_into_the_pipeline_input_still_delivers_a_pipeline_with_its_filter_columns(duck):
+    editor, ops = _setup(duck, [TopByColumn])
+    try:
+        ops.add_node(ANALYSIS_ID, {"analysis": "TopByColumn", "params": {"column": "amount", "top_n": 2}}, name="top")
+        ops.connect("sales.pipeline", "top.pipeline")
+        ops.add_node(ANALYSIS_ID, {"analysis": "TopByColumn", "params": {"column": "amount", "top_n": 1}}, name="again")
+        ops.connect("top.data", "again.pipeline")
+
+        again = _component(ops, "again")
+        assert isinstance(again.pipeline, Pipeline)
+        assert again.__flowdash_columns__() == ["category", "amount"]
     finally:
         editor.dispose()
 
@@ -847,6 +864,10 @@ def test_the_config_check_refuses_an_input_the_analysis_does_not_take(duck, monk
         diag = check_analysis_config({"analysis": "CountCells"}, {"pipeline": sales})
         assert diag is not None and "takes a Cells, not a Lumen pipeline" in str(diag)
         assert check_analysis_config({"analysis": "CountCells"}, {"pipeline": Cells(2)}) is None
+
+        both = check_analysis_config({"analysis": "TotalFrame"}, {"pipeline": sales, "input": Cells(2)})
+        assert both is not None and "not both" in str(both)
+        assert check_analysis_config({"analysis": "CountCells"}, {"input": Cells(2)}) is None
 
         diag = check_analysis_config({"analysis": "TotalFrame"}, {"pipeline": Cells(2)})
         assert diag is not None and "takes DataFrame, got Cells" in str(diag)

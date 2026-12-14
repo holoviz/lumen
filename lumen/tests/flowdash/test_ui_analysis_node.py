@@ -24,6 +24,7 @@ from lumen.flowdash import (
 from lumen.flowdash.analysis import analysis_presets
 from lumen.flowdash.choices import palette_presets
 from lumen.sources.duckdb import DuckDBSource
+from lumen.tests.flowdash.test_analysis import Cells, LoadCells
 
 pytestmark = pytest.mark.skipif(
     not palette_presets(analysis_presets), reason="panel-flowdash without palette_presets"
@@ -144,20 +145,6 @@ def test_a_capped_analysis_tile_shows_only_its_rows(page):
     expect(page.get_by_text("Ran on the first")).to_have_count(0)
 
 
-class Cells:
-    """Stands in for a domain object such as an AnnData."""
-
-    def __init__(self, n_obs):
-        self.n_obs = n_obs
-
-
-class LoadCells(Analysis):
-    """Load the cells."""
-
-    def __call__(self, pipeline, context):
-        return Cells(len(pipeline.data))
-
-
 class CountCells(Analysis):
     """Count the cells."""
 
@@ -212,6 +199,8 @@ def _drag(page, source, target, source_port):
         return
     page.mouse.down()
     page.mouse.move(tx, ty, steps=20)
+    page.mouse.move(tx, ty)
+    page.wait_for_timeout(200)
     page.mouse.up()
 
 
@@ -234,12 +223,12 @@ def test_a_domain_object_output_is_dragged_into_an_analysis_that_takes_it(page):
     load, count = ops.instance_id("load"), ops.instance_id("count")
     output = page.locator(f".react-flow__node[data-id='{load}'] .react-flow__handle-right[data-handleid='object']")
     input_handle = page.locator(
-        f".react-flow__node[data-id='{count}'] .react-flow__handle-left[data-handleid='pipeline']"
+        f".react-flow__node[data-id='{count}'] .react-flow__handle-left[data-handleid='input']"
     )
 
     def wired():
         return [(e.source, e.source_port, e.target_port) for e in editor.to_model().edges
-                if e.target == count] == [(load, "object", "pipeline")]
+                if e.target == count] == [(load, "object", "input")]
 
     expect(output).to_be_visible(timeout=20000)
     expect(input_handle).to_be_visible()
@@ -253,7 +242,7 @@ def test_a_domain_object_output_is_dragged_into_an_analysis_that_takes_it(page):
     assert wired(), _boxes(page, output, input_handle)
     node = editor.node_component(count)
     wait_until(lambda: node._object is not None and node._error is None, page, timeout=10000)
-    assert isinstance(node.pipeline, Cells) and node.pipeline.n_obs == 3
+    assert isinstance(node.input, Cells) and node.input.n_obs == 3
 
     expect(page.locator(f".react-flow__node[data-id='{load}']")).to_contain_text("Object")
     expect(page.locator(f".react-flow__node[data-id='{count}']")).to_contain_text(
