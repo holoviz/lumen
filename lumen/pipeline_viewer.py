@@ -74,9 +74,10 @@ class PipelineSummary:
     variables: tuple[str, ...] = ()
     errors: tuple[str, ...] = ()
     dataset: Any = field(default=None, repr=False, compare=False)
-    # The materialized result of a pipeline that does not run as one SQL
-    # statement, so its count, schema and preview come from one run.
+    # The rows the preview shows: the whole result when it was materialized
+    # (``partial`` False), else the first rows of one that runs as SQL.
     frame: Any = field(default=None, repr=False, compare=False)
+    partial: bool = False
 
     @property
     def gridded(self) -> bool:
@@ -160,19 +161,21 @@ def _output_columns(frame: nw.DataFrame[Any], catalog: dict[str, Any]) -> tuple[
     )
 
 
-def summarize(pipeline: Pipeline, data: Any = None, error: Exception | None = None) -> PipelineSummary:
+def summarize(
+    pipeline: Pipeline, data: Any = None, error: Exception | None = None, rows: int = PREVIEW_ROWS,
+) -> PipelineSummary:
     """
     Describe ``pipeline`` for display: its provenance, schema, SQL,
-    predicates and size. Failures to read any one part are reported in
-    ``errors`` rather than raised, so a broken source still shows what is
-    known about it.
+    predicates, size and the rows of its preview. Failures to read any one
+    part are reported in ``errors`` rather than raised, so a broken source
+    still shows what is known about it.
 
-    A pipeline that runs as one SQL statement is counted in SQL. Any other
-    is described from one materialized result: ``data`` when given (the
-    pipeline's new data), else the data it holds, else its result computed
-    without notifying failures or updating the pipelines it is chained on.
-    ``error`` is a failure to compute that result, reported without
-    running it again.
+    The size and preview come from ``data`` when given (the pipeline's new
+    data), else the data it holds. Without either, a pipeline that runs as
+    one SQL statement fetches its first ``rows`` rows and is counted in SQL
+    only when there may be more; any other is computed without notifying
+    failures or updating the pipelines it is chained on. ``error`` is a
+    failure to compute the result, reported without running it again.
     """
     errors: list[str] = []
     source = pipeline.source
@@ -218,26 +221,40 @@ def summarize(pipeline: Pipeline, data: Any = None, error: Exception | None = No
             dims = {str(k): int(v) for k, v in dataset.sizes.items()}
             variables = tuple(str(v) for v in dataset.data_vars)
 
+    limit = rows
     frame = None
-    rows: int | None = None
-    if compiled:
-        columns = tuple(_column_info(meta) for meta in catalog.values())
-        try:
-            rows = pipeline.row_count()
-        except Exception as e:
-            errors.append(_failure("count the rows", e))
-    elif error is not None:
-        columns = ()
+    partial = False
+    count: int | None = None
+    columns: tuple[ColumnInfo, ...] = ()
+    if data is None and error is None:
+        data = pipeline._held_data()
+    if error is not None:
         errors.append(_failure("compute the data", error))
+    elif compiled and data is None:
+        try:
+            frame = pipeline.to_frame(limit=limit)
+        except Exception as e:
+            errors.append(_failure("load a preview", e))
+        else:
+            partial = len(frame) >= limit
+            if partial:
+                try:
+                    count = pipeline.row_count()
+                except Exception as e:
+                    errors.append(_failure("count the rows", e))
+            else:
+                count = len(frame)
     else:
-        columns = ()
         try:
             frame = nw.from_native(pipeline._materialize() if data is None else data, eager_only=True)
-            rows = len(frame)
-            columns = _output_columns(frame, catalog)
+            count = len(frame)
+            if not compiled:
+                columns = _output_columns(frame, catalog)
         except Exception as e:
             frame = None
             errors.append(_failure("compute the data", e))
+    if compiled:
+        columns = tuple(_column_info(meta) for meta in catalog.values())
 
     return PipelineSummary(
         table=pipeline.table,
@@ -249,12 +266,13 @@ def summarize(pipeline: Pipeline, data: Any = None, error: Exception | None = No
         sql=sql,
         compiled=compiled,
         columns=columns,
-        rows=rows,
+        rows=count,
         dims=dims,
         variables=variables,
         errors=tuple(errors),
         dataset=dataset,
         frame=frame,
+        partial=partial,
     )
 
 
@@ -285,21 +303,9 @@ def _provenance(summary: PipelineSummary) -> str:
     return text
 
 
-def _preview_frame(pipeline: Pipeline, summary: PipelineSummary, rows: int) -> nw.DataFrame[Any] | None:
-    """
-    The first ``rows`` rows, or None when the pipeline's result could not
-    be computed, which the summary already reports and which is not retried.
-    """
-    if summary.frame is not None:
-        return summary.frame.head(rows)
-    if summary.compiled:
-        return pipeline.to_frame(limit=rows)
-    return None
-
-
 def static_html(pipeline: Pipeline, summary: PipelineSummary | None = None, rows: int = STATIC_PREVIEW_ROWS) -> str:
     """The inspector as static HTML, for front-ends without a Panel kernel."""
-    summary = summary or summarize(pipeline)
+    summary = summary or summarize(pipeline, rows=rows)
     parts = [
         f"<p><strong>{html.escape(summary.table)}</strong> · {html.escape(summary.shape)}</p>",
         f"<p>{html.escape(_provenance(summary))}</p>",
@@ -323,17 +329,13 @@ def static_html(pipeline: Pipeline, summary: PipelineSummary | None = None, rows
     if summary.rows == 0:
         parts.append("<p>No rows.</p>")
         return "\n".join(parts)
-    try:
-        frame = _preview_frame(pipeline, summary, rows)
-    except Exception as e:
-        parts.append(f"<p><em>{html.escape(_failure('load a preview', e))}</em></p>")
-    else:
-        if frame is not None and len(frame):
-            columns = [str(c) for c in frame.columns]
-            records = [{c: v for c, v in zip(columns, row, strict=True)} for row in frame.iter_rows()]
-            parts.append(f"<details open><summary>Preview</summary>{_html_table(columns, records)}</details>")
-        elif frame is not None:
-            parts.append("<p>No rows.</p>")
+    frame = None if summary.frame is None else summary.frame.head(rows)
+    if frame is not None and len(frame):
+        columns = [str(c) for c in frame.columns]
+        records = [{c: v for c, v in zip(columns, row, strict=True)} for row in frame.iter_rows()]
+        parts.append(f"<details open><summary>Preview</summary>{_html_table(columns, records)}</details>")
+    elif frame is not None:
+        parts.append("<p>No rows.</p>")
     return "\n".join(parts)
 
 
@@ -364,52 +366,147 @@ def mimebundle(pipeline: Pipeline, include: Any = None, exclude: Any = None) -> 
         summary = viewers[0].summary if viewers else None
     else:
         summary = None
-    summary = summary or summarize(pipeline)
+    summary = summary or summarize(pipeline, rows=STATIC_PREVIEW_ROWS)
     plain = f"Pipeline({summary.table!r}, {summary.source}, {summary.shape})"
     return {"text/plain": plain, "text/html": static_html(pipeline, summary)}
 
 
-def _discard(viewers: weakref.WeakSet, ref: weakref.ref) -> None:
-    if (viewer := ref()) is not None:
-        viewers.discard(viewer)
-
-
-def _apply_viewers(pipeline: Pipeline) -> weakref.WeakSet:
+class _SharedSummary:
     """
-    The viewers that refresh when Apply is pressed on the filtered copy
-    ``pipeline``, which has no callbacks of its own. One watcher computes
-    the pipeline's result once per Apply and shares it, or its failure,
-    with all of them.
-    """
-    viewers = getattr(pipeline, "_lumen_apply_viewers", None)
-    if viewers is not None:
-        return viewers
-    viewers = pipeline._lumen_apply_viewers = weakref.WeakSet()
+    The summary every viewer of one pipeline shows. It is computed once per
+    update of the pipeline, or the failure to compute it, and given to all
+    of them, so no viewer runs the pipeline itself and all show the same rows.
 
-    def apply(*events: Any) -> None:
-        if not viewers:
+    A pipeline's new data is summarized as it is set. A filtered copy has
+    no callbacks of its own but shares its controls with the pipeline it
+    came from: their edits wait for Apply (or apply at once with
+    ``auto_update``), which computes the copy's result here, replacing the
+    data it holds.
+    """
+
+    def __init__(self, pipeline: Pipeline):
+        self.pipeline = pipeline
+        self.summary: PipelineSummary | None = None
+        self._viewers: weakref.WeakSet = weakref.WeakSet()
+        self._watchers: list[tuple[param.Parameterized, Any]] = []
+        self._component_watchers: list[tuple[param.Parameterized, Any]] = []
+
+    @classmethod
+    def of(cls, pipeline: Pipeline) -> _SharedSummary:
+        shared = getattr(pipeline, "_lumen_shared_summary", None)
+        if shared is None:
+            shared = pipeline._lumen_shared_summary = cls(pipeline)
+        return shared
+
+    @property
+    def viewers(self) -> list[PipelineViewer]:
+        return list(self._viewers)
+
+    @property
+    def rows(self) -> int:
+        return max((v.preview_rows for v in self.viewers), default=PREVIEW_ROWS)
+
+    def add(self, viewer: PipelineViewer) -> weakref.finalize:
+        """Show the summary in ``viewer`` from now on, until the returned finalizer is called or it is collected."""
+        if not self.viewers:
+            self._bind()
+        self._viewers.add(viewer)
+        return weakref.finalize(viewer, self._discard, weakref.ref(viewer))
+
+    def _discard(self, ref: weakref.ref) -> None:
+        if (viewer := ref()) is not None:
+            self._viewers.discard(viewer)
+        if not self.viewers:
+            self._unbind(self._watchers)
+            self._unbind(self._component_watchers)
+            self.summary = None
+
+    def current(self, viewer: PipelineViewer) -> PipelineSummary:
+        """The summary a viewer shows when it is created or needs more rows than the others."""
+        pipeline = self.pipeline
+        summary = self.summary
+        if summary is not None and (not summary.partial or len(summary.frame) >= viewer.preview_rows):
+            return summary
+        summary = summarize(pipeline, rows=self.rows)
+        if pipeline._stale:
+            # Edits not yet applied: the other viewers keep what they show.
+            return summary
+        self.publish(summary, exclude=viewer)
+        return summary
+
+    def publish(self, summary: PipelineSummary, exclude: PipelineViewer | None = None) -> None:
+        self.summary = summary
+        for viewer in self.viewers:
+            if viewer is not exclude:
+                viewer._show(summary)
+
+    def _bind(self) -> None:
+        pipeline = self.pipeline
+        self._watch(pipeline, self._data_changed, "data")
+        self._watch(pipeline, self._stale_changed, "_stale")
+        if not pipeline._lean:
             return
+        self._watch(pipeline, self.apply, "update")
+        current = pipeline
+        while current is not None:
+            self._watch(current, self._replaced, ["filters", "transforms", "sql_transforms"])
+            current = current.pipeline
+        self._watch_components()
+
+    def _watch(self, obj: param.Parameterized, callback: Any, names: Any, watchers: list | None = None) -> None:
+        (self._watchers if watchers is None else watchers).append((obj, obj.param.watch(callback, names)))
+
+    @staticmethod
+    def _unbind(watchers: list[tuple[param.Parameterized, Any]]) -> None:
+        for obj, watcher in watchers:
+            obj.param.unwatch(watcher)
+        watchers.clear()
+
+    def _watch_components(self) -> None:
+        self._unbind(self._component_watchers)
+        pipeline = self.pipeline
+        filters = pipeline.traverse("filters")
+        for component in (*filters, *pipeline.traverse("transforms"), *pipeline.traverse("sql_transforms")):
+            names = ["value"] if component in filters else list(component.param)
+            self._watch(component, self._changed, names, self._component_watchers)
+
+    def _data_changed(self, event: param.parameterized.Event) -> None:
+        if self.viewers:
+            self.publish(summarize(self.pipeline, event.new, rows=self.rows))
+
+    def _stale_changed(self, event: param.parameterized.Event) -> None:
+        if event.new:
+            self.summary = None
+
+    def _changed(self, *events: Any) -> None:
+        if self.pipeline.auto_update:
+            self.apply()
+        else:
+            self.pipeline._stale = True
+
+    def _replaced(self, *events: Any) -> None:
+        self._watch_components()
+        self._changed()
+
+    def apply(self, *events: Any) -> None:
+        """Compute the filtered copy's result once and show it, or its failure, in every viewer."""
+        if not self.viewers:
+            return
+        pipeline = self.pipeline
         pipeline._stale = False
         values = pipeline._param__private.values
         if values.get("data") is None:
-            summary = summarize(pipeline)
+            self.publish(summarize(pipeline, rows=self.rows))
+            return
+        # The data it holds is out of date: it is replaced, which publishes
+        # the summary of the new data, or dropped so it is computed when read.
+        try:
+            data = pipeline._compute_data(quiet=True)
+        except Exception as e:
+            values["data"] = None
+            self.publish(summarize(pipeline, error=e))
         else:
-            # The data it holds is out of date: it is replaced, which
-            # refreshes every viewer with it, or dropped so it is computed
-            # when read.
-            try:
-                data = pipeline._compute_data(quiet=True)
-            except Exception as e:
-                values["data"] = None
-                summary = summarize(pipeline, error=e)
-            else:
-                pipeline.data = data
-                return
-        for viewer in list(viewers):
-            viewer._refresh(summary=summary)
-
-    pipeline.param.watch(apply, "update")
-    return viewers
+            pipeline.data = data
 
 
 def _sql_block(sql: str) -> str:
@@ -445,7 +542,6 @@ class PipelineViewer(Viewer):
     def __init__(self, **params: Any):
         super().__init__(**params)
         self._watchers: list[weakref.finalize] = []
-        self._component_watchers: list[weakref.finalize] = []
         self._table: Any = None
         self._layout = pmui.Column(sizing_mode="stretch_width", margin=(5, 10), css_classes=["lumen-pipeline-viewer"])
         # Panel keeps the layout, not the viewer, so the layout owns the
@@ -456,72 +552,34 @@ class PipelineViewer(Viewer):
         self._watch_data()
         self._refresh()
 
+    @property
+    def _shared(self) -> _SharedSummary | None:
+        pipeline = self.pipeline
+        if pipeline is None or "data" not in pipeline.param:
+            return None
+        return _SharedSummary.of(pipeline)
+
     def _watch_data(self) -> None:
         # The pipeline only holds a weak reference to the viewer, so a viewer
         # nobody displays any more is collected and stops watching.
-        for watcher in (*self._watchers, *self._component_watchers):
+        for watcher in self._watchers:
             watcher()
-        self._watchers, self._component_watchers = [], []
+        self._watchers = []
         self._show_controls()
-        pipeline = self.pipeline
-        if pipeline is None or "data" not in pipeline.param:
+        if (shared := self._shared) is None:
             return
+        self._watchers.append(shared.add(self))
         ref = weakref.ref(self)
-        lean = getattr(pipeline, "_lean", False)
-
-        def refresh(data: Any = None) -> None:
-            if (viewer := ref()) is not None:
-                viewer._refresh(data)
-
-        def updated(event: param.parameterized.Event) -> None:
-            # The new data, so a pipeline that just computed it is not run again.
-            refresh(event.new)
-
-        # A filtered copy has no callbacks of its own, but it shares its
-        # controls with the pipeline it came from, which the viewer follows,
-        # rebinding to the new ones when a list of them is replaced.
-        def changed(*events: Any) -> None:
-            if pipeline.auto_update:
-                refresh()
-            else:
-                pipeline._stale = True
 
         def replaced(*events: Any) -> None:
-            if (viewer := ref()) is None:
-                return
-            viewer._show_controls()
-            if lean:
-                viewer._watch_components(pipeline, changed)
-                changed()
+            if (viewer := ref()) is not None:
+                viewer._show_controls()
 
-        self._watch(pipeline, updated, "data")
-        current = pipeline
+        current = self.pipeline
         while current is not None:
-            self._watch(current, replaced, ["filters", "transforms", "sql_transforms"])
+            watcher = current.param.watch(replaced, ["filters", "transforms", "sql_transforms"])
+            self._watchers.append(weakref.finalize(self, current.param.unwatch, watcher))
             current = current.pipeline
-        if not lean:
-            return
-
-        viewers = _apply_viewers(pipeline)
-        viewers.add(self)
-        self._watchers.append(weakref.finalize(self, _discard, viewers, ref))
-        self._watch_components(pipeline, changed)
-
-    def _watch_components(self, pipeline: Pipeline, changed: Any) -> None:
-        for watcher in self._component_watchers:
-            watcher()
-        self._component_watchers = []
-        filters = pipeline.traverse("filters")
-        for component in (*filters, *pipeline.traverse("transforms"), *pipeline.traverse("sql_transforms")):
-            names = ["value"] if component in filters else list(component.param)
-            self._watch(component, changed, names, self._component_watchers)
-
-    def _watch(
-        self, obj: param.Parameterized, callback: Any, names: str | list[str],
-        watchers: list[weakref.finalize] | None = None,
-    ) -> None:
-        watcher = obj.param.watch(callback, names)
-        (self._watchers if watchers is None else watchers).append(weakref.finalize(self, obj.param.unwatch, watcher))
 
     @param.depends("controls", watch=True)
     def _show_controls(self) -> None:
@@ -539,26 +597,28 @@ class PipelineViewer(Viewer):
         if getattr(self.pipeline, "_stale", False):
             # Edits wait for Apply, which refreshes with the new size.
             return
-        frame = None if self.summary is None else self.summary.frame
-        self._refresh(None if frame is None else frame.to_native())
+        self._refresh()
 
-    def _refresh(self, data: Any = None, summary: PipelineSummary | None = None) -> None:
+    def _refresh(self) -> None:
+        shared = self._shared
+        if shared is None:
+            self._show(None)
+        else:
+            self._show(shared.current(self))
+
+    def _show(self, summary: PipelineSummary | None) -> None:
         from panel_flowdash.ui.text import text_typography
 
-        pipeline = self.pipeline
         self._table = None
-        if pipeline is None:
-            with param.edit_constant(self):
-                self.summary = None
-            self._layout.objects = [text_typography("No pipeline", variant="body2", css_classes=["lumen-pipeline-empty"])]
-            return
-        summary = summary or summarize(pipeline, data)
         with param.edit_constant(self):
             self.summary = summary
+        if summary is None:
+            self._layout.objects = [text_typography("No pipeline", variant="body2", css_classes=["lumen-pipeline-empty"])]
+            return
         self._layout.objects = [
             self._header(summary),
             *self._alerts(summary),
-            pmui.Tabs(*self._tabs(pipeline, summary), sizing_mode="stretch_width", dynamic=True),
+            pmui.Tabs(*self._tabs(summary), sizing_mode="stretch_width", dynamic=True),
         ]
 
     def _header(self, summary: PipelineSummary) -> pmui.Column:
@@ -591,10 +651,10 @@ class PipelineViewer(Viewer):
 
         return [text_alert(error, alert_type="warning", sizing_mode="stretch_width") for error in summary.errors]
 
-    def _tabs(self, pipeline: Pipeline, summary: PipelineSummary) -> list[tuple[str, Any]]:
+    def _tabs(self, summary: PipelineSummary) -> list[tuple[str, Any]]:
         from panel_flowdash.ui.text import markdown_pane
 
-        tabs: list[tuple[str, Any]] = [("Preview", self._preview(pipeline, summary))]
+        tabs: list[tuple[str, Any]] = [("Preview", self._preview(summary))]
         if summary.columns:
             tabs.append(("Schema", self._schema(summary)))
         if summary.sql:
@@ -606,22 +666,15 @@ class PipelineViewer(Viewer):
             tabs.append(("Dataset", pn.pane.HTML(summary.dataset._repr_html_(), sizing_mode="stretch_width")))
         return tabs
 
-    def _preview(self, pipeline: Pipeline, summary: PipelineSummary) -> Any:
-        from panel_flowdash.ui.text import text_alert, text_typography
+    def _preview(self, summary: PipelineSummary) -> Any:
+        from panel_flowdash.ui.text import text_typography
         from panel_flowdash.views import Table
 
         if summary.rows == 0:
             return text_typography("No rows", variant="body2", css_classes=["lumen-pipeline-empty"], margin=10)
-        # Fetched here, inside the error boundary, because the Table view
-        # would show the exception's own message. The summary's frame is
-        # that of a pipeline that does not run as one SQL statement.
-        try:
-            frame = _preview_frame(pipeline, summary, self.preview_rows)
-        except Exception as e:
-            return text_alert(_failure("load a preview", e), alert_type="warning", sizing_mode="stretch_width")
-        if frame is None:
+        if summary.frame is None:
             return text_typography("No preview", variant="body2", css_classes=["lumen-pipeline-empty"], margin=10)
-        self._table = Table(data=frame, row_limit=self.preview_rows)
+        self._table = Table(data=summary.frame.head(self.preview_rows), row_limit=self.preview_rows)
         return pmui.Column(self._table, height=360, sizing_mode="stretch_width", margin=0, css_classes=["lumen-pipeline-preview"])
 
     def _schema(self, summary: PipelineSummary) -> pn.widgets.Tabulator:

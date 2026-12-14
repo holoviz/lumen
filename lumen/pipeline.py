@@ -25,7 +25,6 @@ import tqdm  # type: ignore
 from panel.io.document import unlocked
 from panel.io.state import state as pn_state
 from panel.layout import Column
-from panel.param import Param
 from panel.viewable import Viewer
 from panel.widgets import Widget
 from sqlglot import exp
@@ -305,12 +304,17 @@ class Pipeline(Viewer, Component):
     @property
     def _update_widget(self):
         if self._update_widget_instance is None:
-            self._update_widget_instance = Param(
-                self.param['update'], widgets={'update': {'color': 'success'}}
-            )[0]
-            if self._stale:
-                self._update_widget_instance.color = 'warning'
+            from panel_material_ui import Button
+
+            # Setting the event directly: a Param button triggers it, which
+            # reads every parameter and so computes ``data`` before the watchers run.
+            button = Button(label=self.param['update'].label, color='warning' if self._stale else 'success')
+            button.on_click(self._apply_update)
+            self._update_widget_instance = button
         return self._update_widget_instance
+
+    def _apply_update(self, event=None):
+        self.update = True
 
     def _update_stale(self, event):
         if event.new:

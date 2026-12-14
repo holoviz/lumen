@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import gc
-import html
 import json
 
 from unittest.mock import patch
@@ -148,7 +147,7 @@ def test_viewer_unwatches_a_replaced_pipeline(pipeline, source):
     other = Pipeline(source=source, table="sales", sql_transforms=[SQLLimit(limit=1)])
     viewer.pipeline = other
     assert viewer.summary.rows == 1 and viewer.summary.steps == ("SQLLimit",)
-    with patch.object(PipelineViewer, "_refresh") as refresh:
+    with patch.object(PipelineViewer, "_show") as refresh:
         pipeline.param.trigger("data")
         refresh.assert_not_called()
         other.param.trigger("data")
@@ -158,7 +157,7 @@ def test_viewer_unwatches_a_replaced_pipeline(pipeline, source):
 def test_a_dropped_viewer_stops_watching_its_pipeline(pipeline):
     # Without rendering, so nothing but the pipeline's watcher could keep the viewer alive.
     watchers = len(pipeline.param.watchers.get("data", {}).get("value", []))
-    with patch.object(PipelineViewer, "_refresh"):
+    with patch.object(PipelineViewer, "_show"):
         viewer = PipelineViewer(pipeline=pipeline)
     assert len(pipeline.param.watchers["data"]["value"]) == watchers + 1
     del viewer
@@ -190,10 +189,11 @@ def test_chained_pipeline_names_its_upstream(pipeline):
 
 def test_summary_reports_failures_instead_of_raising(pipeline):
     with patch.object(Pipeline, "row_count", side_effect=RuntimeError("boom")):
-        summary = summarize(pipeline)
+        summary = summarize(pipeline, rows=2)
     assert summary.rows is None and summary.errors == ("Could not count the rows (RuntimeError).",)
+    assert len(summary.frame) == 2 and summary.partial
     with patch.object(Pipeline, "row_count", side_effect=RuntimeError("boom")):
-        viewer = PipelineViewer(pipeline=pipeline)
+        viewer = PipelineViewer(pipeline=pipeline, preview_rows=2)
     assert [a.object for a in viewer.__panel__().select(pmui.Alert)] == ["Could not count the rows (RuntimeError)."]
 
 
@@ -328,10 +328,11 @@ def test_nothing_shows_connection_details_or_error_messages():
         assert SENTINEL not in bundle["text/plain"] and SENTINEL not in bundle["text/html"]
     assert summarize(chained).upstream == ("sales from DuckDBSource",)
 
+    sql = Pipeline(source=secret, table="sales")
     with patch.object(Pipeline, "row_count", boom), patch.object(Pipeline, "to_frame", boom):
         viewer = PipelineViewer(pipeline=sql)
         bundle = mimebundle(sql)
-    assert [a.object for a in viewer.__panel__().select(pmui.Alert)] == ["Could not count the rows (RuntimeError).", "Could not load a preview (RuntimeError)."]
+    assert [a.object for a in viewer.__panel__().select(pmui.Alert)] == ["Could not load a preview (RuntimeError)."]
     assert "Could not load a preview (RuntimeError)." in bundle["text/html"]
     assert SENTINEL not in bundle["text/html"]
 
@@ -512,7 +513,7 @@ def test_editing_a_replacement_projection_of_a_filtered_pipeline_updates_the_vie
     assert list(filtered.to_frame().columns) == ["id", "amount"]
     assert [c.name for c in viewer.summary.columns] == ["id", "amount"]
     assert viewer._table._last_frame.columns == ["id", "amount"]
-    assert len(viewer._component_watchers) == 1
+    assert len(pv._SharedSummary.of(filtered)._component_watchers) == 1
 
 
 def test_resizing_the_preview_waits_for_apply(source):
@@ -653,3 +654,134 @@ def test_apply_runs_a_failing_transform_once(held):
     for viewer in viewers:
         alerts = [a.object for a in viewer.__panel__().select(pmui.Alert)]
         assert alerts == ["Could not compute the data (RuntimeError)."]
+
+
+def _apply_button(layout):
+    return next(b for b in layout.select(pmui.Button) if b.label == "Apply update")
+
+
+def _attached(layout):
+    from bokeh.document import Document
+
+    doc = Document()
+    doc.add_root(layout.get_root(doc))
+    return doc
+
+
+@pytest.mark.parametrize("held", [False, True])
+def test_apply_button_runs_the_transforms_once_for_every_displayed_viewer(held):
+    calls = []
+    source = InMemorySource(tables={"t": pd.DataFrame({"a": [1, 2, 3]})})
+    pipeline = Pipeline(source=source, table="t", transforms=[_counting(calls)], auto_update=False)
+    filtered, _ = pipeline.apply_filters([Predicate("a", "ge", 2)])
+    if held:
+        assert len(filtered.data) == 2
+    layouts = [pn.panel(filtered), pn.panel(filtered)]
+    for layout in layouts:
+        _attached(layout)
+    calls.clear()
+    _apply_button(layouts[0]).clicks += 1
+    assert len(calls) == 1
+    for layout in layouts:
+        assert [o.object for o in _css_in(layout, "lumen-pipeline-shape")] == ["2 rows · 1 column"]
+
+
+@pytest.mark.parametrize("held", [False, True])
+def test_apply_button_shows_a_failing_transform_once_without_notifying(held):
+    fail = [False]
+    calls = []
+
+    class Flaky(Transform):
+        def apply(self, table):
+            calls.append(1)
+            if fail[0]:
+                raise RuntimeError("hidden-sentinel")
+            return table
+
+    source = InMemorySource(tables={"t": pd.DataFrame({"a": [1, 2, 3]})})
+    pipeline = Pipeline(source=source, table="t", transforms=[Flaky()], auto_update=False)
+    filtered, _ = pipeline.apply_filters([Predicate("a", "ge", 2)])
+    if held:
+        assert len(filtered.data) == 2
+    layouts = [pn.panel(filtered), pn.panel(filtered)]
+    docs = [_attached(layout) for layout in layouts]
+    fail[0] = True
+    calls.clear()
+    with pn.config.set(notifications=True):
+        notifications = pn.state.notifications
+        before = len(notifications.notifications)
+        _apply_button(layouts[0]).clicks += 1
+        after = notifications.notifications[before:]
+    assert len(calls) == 1 and not after
+    for layout, doc in zip(layouts, docs, strict=True):
+        alerts = [a.object for a in layout.select(pmui.Alert)]
+        assert alerts == ["Could not compute the data (RuntimeError)."]
+        assert "hidden-sentinel" not in json.dumps(doc.to_json(), default=str)
+
+
+UUIDS = "SELECT i AS id, uuid()::VARCHAR AS sample FROM range(3) t(i)"
+
+
+def _counting_fetches(source, fail_first=False):
+    calls = []
+    fetch, execute = source.fetch, source.execute
+
+    def counted(method):
+        def run(*args, **kwargs):
+            calls.append(method.__name__)
+            if fail_first and len(calls) == 1:
+                raise RuntimeError("connection failed: hidden-sentinel")
+            return method(*args, **kwargs)
+        return run
+
+    source.fetch, source.execute = counted(fetch), counted(execute)
+    return calls
+
+
+def _samples(viewer):
+    return viewer._table._last_frame["sample"].to_list()
+
+
+@pytest.mark.parametrize("held", [False, True])
+def test_sql_viewers_share_one_fetch_without_caching(held):
+    source = DuckDBSource(tables={"t": UUIDS}, cache_data=False)
+    pipeline = Pipeline(source=source, table="t", auto_update=False)
+    filtered, _ = pipeline.apply_filters([Predicate("id", "ge", 1)])
+    if held:
+        assert len(filtered.data) == 2
+    viewers = [PipelineViewer(pipeline=filtered), PipelineViewer(pipeline=filtered)]
+    assert _samples(viewers[0]) == _samples(viewers[1])
+    calls = _counting_fetches(source)
+    filtered.update = True
+    assert len(calls) == 1
+    samples = _samples(viewers[0])
+    assert len(samples) == 2 and _samples(viewers[1]) == samples
+    assert [v.summary.rows for v in viewers] == [2, 2]
+    if held:
+        assert filtered._param__private.values["data"]["sample"].to_list() == samples
+
+
+@pytest.mark.parametrize("held", [False, True])
+def test_sql_viewers_show_a_failed_fetch_without_retrying(held):
+    source = DuckDBSource(tables={"t": UUIDS}, cache_data=False)
+    pipeline = Pipeline(source=source, table="t", auto_update=False)
+    filtered, _ = pipeline.apply_filters([Predicate("id", "ge", 1)])
+    if held:
+        assert len(filtered.data) == 2
+    viewers = [PipelineViewer(pipeline=filtered), PipelineViewer(pipeline=filtered)]
+    calls = _counting_fetches(source, fail_first=True)
+    filtered.update = True
+    assert len(calls) == 1
+    expected = "Could not compute the data (RuntimeError)." if held else "Could not load a preview (RuntimeError)."
+    for viewer in viewers:
+        assert [a.object for a in viewer.__panel__().select(pmui.Alert)] == [expected]
+        assert viewer.summary.frame is None
+
+
+def test_a_larger_preview_is_fetched_once_and_shared(source):
+    pipeline = Pipeline(source=source, table="sales")
+    small = PipelineViewer(pipeline=pipeline, preview_rows=1)
+    assert small.summary.partial and small.summary.rows == 3
+    large = PipelineViewer(pipeline=pipeline, preview_rows=5)
+    assert not large.summary.partial and small.summary is large.summary
+    assert len(small._table._last_frame) == 1 and len(large._table._last_frame) == 3
