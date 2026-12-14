@@ -878,10 +878,15 @@ def conditioned_pipeline(pipeline: Pipeline, conditions: list[tuple[str, Any]],
     ]
     if not predicates:
         return pipeline
-    filtered, unapplied = pipeline.apply_filters(predicates)
-    if unapplied:
-        raise ValueError(" ".join(f"Cannot filter on {u.column!r}: {u.reason}." for u in unapplied))
-    params: dict[str, Any] = {"predicates": filtered.predicates}
+    if pipeline._is_lean_sql():
+        filtered, unapplied = pipeline.apply_filters(predicates)
+        if unapplied:
+            raise ValueError(" ".join(f"Cannot filter on {u.column!r}: {u.reason}." for u in unapplied))
+        predicates = list(filtered.predicates)
+    else:
+        # Narwhals filters the rows the pipeline computes, whose columns its steps may have changed.
+        predicates = [*pipeline.predicates, *predicates]
+    params: dict[str, Any] = {"predicates": tuple(predicates)}
     if (pipeline.pipeline is None and pipeline.source._supports_sql
             and not any(isinstance(t, SQLLimit) for t in pipeline.sql_transforms)):
         params["sql_transforms"] = [*pipeline.sql_transforms, SQLLimit(limit=limit, write=pipeline.source.dialect)]

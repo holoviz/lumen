@@ -180,19 +180,20 @@ def frame_pipeline(pipeline: Pipeline, limit: int) -> Pipeline:
     return Pipeline(source=source, table=table, name=table)
 
 
-def settled_pipeline(pipeline: Pipeline) -> Pipeline:
+def settled_pipeline(pipeline: Pipeline) -> Pipeline | None:
     """
     ``pipeline``, read straight from a SQL source, with its predicates part
     of its table: its query, without its trailing row limit, as the table
     of a source of its own, so a step after it reads the filtered rows. A
     pipeline's predicates filter its output, wherever they are pushed down,
-    so a step added to the pipeline itself would run before them.
+    so a step added to the pipeline itself would run before them. None
+    when its query does not compile, e.g. on a table that takes parameters.
     """
     if not pipeline.predicates:
         return pipeline
     sql = pipeline.compiled_sql(include_limit=False)
     if sql is None:
-        raise ValueError("The input's filters cannot be compiled into its source's query.")
+        return None
     source = pipeline.source
     table = _free_table(source, f"{pipeline.table}_filtered")
     kwargs = {"materialize": False} if isinstance(source, DuckDBSource) else {}
@@ -224,10 +225,9 @@ def transformed_pipeline(pipeline: Pipeline, step: SQLTransform, schema: dict[st
         raise ValueError(f"The input failed: {failure_text(pipeline)}")
     if not isinstance(pipeline, Pipeline):
         raise ValueError(f"Expected a Lumen pipeline, got {type(pipeline).__name__}.")
-    if pipeline.pipeline is not None or not pipeline.source._supports_sql:
-        pipeline = frame_pipeline(pipeline, limit)
-    else:
-        pipeline = settled_pipeline(pipeline)
+    sql_ready = pipeline.pipeline is None and pipeline.source._supports_sql
+    settled = settled_pipeline(pipeline) if sql_ready else None
+    pipeline = settled if settled is not None else frame_pipeline(pipeline, limit)
     sql_transforms = list(pipeline.sql_transforms)
     at = next((i for i, t in enumerate(sql_transforms) if isinstance(t, SQLLimit)), None)
     if at is None:
