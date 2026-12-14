@@ -54,7 +54,7 @@ def test_inspector_of_a_filtered_pipeline(page):
     expect(schema.filter(has_text="amount")).to_contain_text("Order value in USD")
 
     page.get_by_role("tab", name="SQL").click()
-    expect(page.locator(".lumen-pipeline-sql")).to_contain_text("\"region\" = '***'")
+    expect(page.locator(".lumen-pipeline-sql")).to_contain_text("\"region\" = 'East'")
 
 
 def test_inspector_of_a_pipeline_without_rows(page):

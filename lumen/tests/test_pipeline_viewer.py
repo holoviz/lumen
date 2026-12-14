@@ -101,8 +101,7 @@ def test_viewer_shows_the_predicates_of_a_filtered_pipeline(pipeline):
     viewer = PipelineViewer(pipeline=filtered)
     assert viewer.summary.rows == 2
     assert [chip.label for chip in _css(viewer, "lumen-pipeline-predicate")] == ['"region" = \'East\'']
-    # String literals are hidden in the SQL, the predicate chips show the values.
-    assert viewer.summary.sql.endswith("WHERE\n  \"region\" = '***'")
+    assert viewer.summary.sql.endswith("WHERE\n  \"region\" = 'East'")
     table = viewer._table
     assert table._last_frame["region"].to_list() == ["East", "East"]
 
@@ -292,9 +291,11 @@ def test_notebook_bundle_falls_back_when_panel_cannot_render(pipeline):
     with (
         patch.object(pv, "_in_kernel", return_value=True),
         patch.object(pv.pn, "extension"),
-        patch.object(pmui.Column, "_repr_mimebundle_", side_effect=ImportError("jupyter_bokeh")),
+        patch.object(pn.Row, "_repr_mimebundle_", side_effect=ImportError("jupyter_bokeh")) as render,
     ):
         bundle = mimebundle(pipeline)
+    render.assert_called_once()
+    assert "<td>Order value in USD</td>" in bundle["text/html"]
     assert bundle["text/plain"] == "Pipeline('sales', DuckDBSource, 3 rows · 3 columns)"
 
 
@@ -307,15 +308,14 @@ def test_viewer_imports_nothing_of_the_classic_stack():
 SENTINEL = "s3cr3t-sentinel"
 
 
-def test_nothing_shows_connection_details_hidden_sql_or_error_messages():
-    # A table definition with a literal, connection details on the upstream
-    # source, and failures whose messages quote them.
-    secret = DuckDBSource(tables={"sales": f"SELECT * FROM ({ROWS}) WHERE region <> '{SENTINEL}'"})
+def test_nothing_shows_connection_details_or_error_messages():
+    # Connection details on the upstream source, and failures whose
+    # messages quote them.
+    secret = DuckDBSource(tables={"sales": ROWS})
     secret.url = f"postgresql://user:{SENTINEL}@db.example.com/sales"
     upstream = Pipeline(source=secret, table="sales")
     chained = Pipeline(pipeline=upstream, source=secret, table="sales", transforms=[Columns(columns=["id"])])
     sql = Pipeline(source=secret, table="sales")
-    assert SENTINEL in sql.compiled_sql()
 
     def boom(*args, **kwargs):
         raise RuntimeError(f"connection to {secret.url} failed")
@@ -327,7 +327,6 @@ def test_nothing_shows_connection_details_hidden_sql_or_error_messages():
         bundle = p._repr_mimebundle_()
         assert SENTINEL not in bundle["text/plain"] and SENTINEL not in bundle["text/html"]
     assert summarize(chained).upstream == ("sales from DuckDBSource",)
-    assert "region <> '***'" in summarize(sql).sql
 
     with patch.object(Pipeline, "row_count", boom), patch.object(Pipeline, "to_frame", boom):
         viewer = PipelineViewer(pipeline=sql)
@@ -335,12 +334,6 @@ def test_nothing_shows_connection_details_hidden_sql_or_error_messages():
     assert [a.object for a in viewer.__panel__().select(pmui.Alert)] == ["Could not count the rows (RuntimeError).", "Could not load a preview (RuntimeError)."]
     assert "Could not load a preview (RuntimeError)." in bundle["text/html"]
     assert SENTINEL not in bundle["text/html"]
-
-
-def test_sql_that_cannot_be_shown_safely_is_left_out(pipeline):
-    with patch("lumen.flowdash.redact._redact_sql", return_value="***"):
-        viewer = PipelineViewer(pipeline=pipeline)
-    assert viewer.summary.sql is None and list(_tabs(viewer)._names) == ["Preview", "Schema"]
 
 
 def test_catalog_text_and_sql_display_literally():
@@ -356,23 +349,6 @@ def test_catalog_text_and_sql_display_literally():
     tokens = MarkdownIt().parse(sql.object)
     assert [(t.type, t.info) for t in tokens] == [("fence", "sql")]
     assert tokens[0].content == viewer.summary.sql + "\n" and "```" in viewer.summary.sql
-
-
-def test_inline_data_of_every_type_is_hidden_from_the_sql_but_not_from_the_query():
-    inline = (
-        "SELECT * FROM (VALUES (1, 'East', 10), (2, 'West', 987654321), "
-        "(3, '/private/record.csv', 20)) v(id, region, amount)"
-    )
-    source = DuckDBSource(tables={"t": inline})
-    filtered, _ = Pipeline(source=source, table="t").apply_filters([Predicate("region", "eq", "East")])
-    ran = filtered.compiled_sql()
-    assert "987654321" in ran and "/private/record.csv" in ran
-    viewer = PipelineViewer(pipeline=filtered)
-    shown = [viewer.summary.sql, mimebundle(filtered)["text/html"]]
-    assert all("987654321" not in text and "private" not in text for text in shown)
-    assert filtered.compiled_sql() == ran
-    limited = Pipeline(source=source, table="t", sql_transforms=[SQLLimit(limit=2)])
-    assert "LIMIT 2" in summarize(limited).sql
 
 
 def _failing_pipeline(calls):
@@ -395,8 +371,9 @@ def test_failing_transform_runs_once_and_shows_no_driver_message():
     from bokeh.document import Document
 
     doc = Document()
-    viewer.__panel__().get_root(doc)
+    doc.add_root(viewer.__panel__().get_root(doc))
     live = json.dumps(doc.to_json(), default=str)
+    assert "Could not compute the data (RuntimeError)." in live
     assert "sentinel-xyz" not in live and "sentinel-xyz" not in bundle["text/html"]
     assert [a.object for a in viewer.__panel__().select(pmui.Alert)] == ["Could not compute the data (RuntimeError)."]
 
@@ -435,25 +412,6 @@ def test_changing_the_projection_updates_schema_and_shape(source):
     assert viewer.summary.shape.endswith("1 column")
     pipeline.sql_transforms = [SQLColumns(columns=["id", "amount"])]
     assert [c.name for c in viewer.summary.columns] == ["id", "amount"]
-
-
-def test_inline_booleans_and_other_non_literal_cells_are_hidden_from_the_sql():
-    inline = "SELECT * FROM (VALUES (1, FALSE, NULL), (2, TRUE, [7, 8])) v(id, confidential_flag, codes)"
-    source = DuckDBSource(tables={"t": inline})
-    filtered, _ = Pipeline(source=source, table="t").apply_filters([Predicate("id", "eq", 1)])
-    ran = filtered.compiled_sql()
-    assert "TRUE" in ran.upper()
-    viewer = PipelineViewer(pipeline=filtered)
-    [sql] = _css(viewer, "lumen-pipeline-sql")
-    page = mimebundle(filtered)["text/html"]
-    static_sql = html.unescape(page[page.index("<pre><code>"):page.index("</code></pre>")])
-    for text in (sql.object, static_sql):
-        assert "VALUES" in text and not any(word in text.upper() for word in ("TRUE", "FALSE", "NULL", "7"))
-    # The preview shows the row the filter keeps and nothing of the other.
-    assert "True" not in page and "7" not in html.unescape(page)
-    assert filtered.compiled_sql() == ran
-    shown = pv._shown_sql("SELECT TRUE AS f FROM t WHERE g = FALSE LIMIT 5", "duckdb")
-    assert "TRUE" not in shown and "FALSE" not in shown and "LIMIT 5" in shown
 
 
 def test_a_failing_upstream_runs_once_and_notifies_nobody():
@@ -532,23 +490,6 @@ def test_editing_a_replacement_projection_updates_the_viewer(source):
     assert viewer._table._last_frame.columns == ["id"]
 
 
-def test_inline_select_rows_are_hidden_from_the_sql_but_not_from_the_query():
-    inline = "SELECT 1 AS id, FALSE AS flag, 100 AS balance UNION ALL SELECT 2, NULL, -4567"
-    source = DuckDBSource(tables={"t": inline})
-    filtered, _ = Pipeline(source=source, table="t").apply_filters([Predicate("id", "eq", 1)])
-    ran = filtered.compiled_sql()
-    assert "4567" in ran
-    viewer = PipelineViewer(pipeline=filtered)
-    [sql] = _css(viewer, "lumen-pipeline-sql")
-    page = mimebundle(filtered)["text/html"]
-    static_sql = html.unescape(page[page.index("<pre><code>"):page.index("</code></pre>")])
-    for text in (sql.object, static_sql):
-        assert "AS flag" in text and "AS balance" in text
-        assert not any(word in text.upper() for word in ("NULL", "FALSE", "-", "4567", "100"))
-    assert filtered.compiled_sql() == ran
-    assert viewer.summary.rows == 1
-
-
 def test_static_display_of_a_filtered_pipeline_reads_the_current_projection(source):
     columns = SQLColumns(columns=["id", "region"])
     pipeline = Pipeline(source=source, table="sales", sql_transforms=[columns])
@@ -595,9 +536,10 @@ def test_notebook_fallback_reuses_the_live_viewers_result():
     with (
         patch.object(pv, "_in_kernel", return_value=True),
         patch.object(pv.pn, "extension"),
-        patch.object(pmui.Column, "_repr_mimebundle_", side_effect=ImportError("jupyter_bokeh")),
+        patch.object(pn.Row, "_repr_mimebundle_", side_effect=ImportError("jupyter_bokeh")) as render,
     ):
         bundle = mimebundle(pipeline)
+    render.assert_called_once()
     assert bundle["text/plain"] == "Pipeline('t', InMemorySource, 2 rows · 1 column)"
     assert len(calls) == 1
 
@@ -636,38 +578,6 @@ def test_apply_refreshes_the_data_a_filtered_pipeline_holds(source):
     assert viewer.summary.rows == 1 and len(viewer._table._last_frame) == 1
 
 
-def test_columns_named_by_a_filtered_out_row_get_neutral_names():
-    from bokeh.document import Document
-
-    inline = "SELECT 2 AS id, 'excluded-sentinel', 5 AS kept_alias UNION ALL SELECT 1, 'kept', 6"
-    source = DuckDBSource(tables={"t": inline})
-    filtered, _ = Pipeline(source=source, table="t").apply_filters([Predicate("id", "eq", 1)])
-    ran = filtered.compiled_sql()
-    assert "'excluded-sentinel'" in list(filtered.to_frame().columns)
-    viewer = PipelineViewer(pipeline=filtered)
-    assert [c.name for c in viewer.summary.columns] == ["id", "column_2", "kept_alias"]
-    assert viewer._table._last_frame.columns == ["id", "column_2", "kept_alias"]
-    doc = Document()
-    viewer.__panel__().get_root(doc)
-    schema = viewer._schema(viewer.summary).value
-    shown = [
-        json.dumps(doc.to_json(), default=str), schema.to_json(),
-        mimebundle(filtered)["text/html"], pv.static_html(filtered),
-    ]
-    assert not [text for text in shown if "sentinel" in text]
-    assert filtered.compiled_sql() == ran
-
-
-def test_columns_named_by_constants_of_a_python_pipeline_get_neutral_names():
-    source = DuckDBSource(tables={"t": "SELECT 1 AS id, 'secret-value' UNION ALL SELECT 2, 'other'"})
-    pipeline = Pipeline(source=source, table="t", transforms=[Columns(columns=["id", "'secret-value'"])])
-    summary = summarize(pipeline)
-    assert not summary.compiled
-    assert [c.name for c in summary.columns] == ["id", "column_2"]
-    page = pv.static_html(pipeline, summary)
-    assert "<th>Column_2</th>" in page and "Secret-Value" not in page
-
-
 def test_sql_shows_projections_and_aggregates_beside_inline_rows():
     source = DuckDBSource(tables={
         "sales": ROWS,
@@ -676,9 +586,70 @@ def test_sql_shows_projections_and_aggregates_beside_inline_rows():
         "mixed": "SELECT id, region FROM sales UNION ALL SELECT 9, 'North'",
     })
     picked = summarize(Pipeline(source=source, table="picked")).sql
-    assert "id," in picked and "amount" in picked and "***" not in picked
+    assert "id," in picked and "amount" in picked
     totals = summarize(Pipeline(source=source, table="totals"))
     assert "SUM(amount) AS total" in totals.sql and "COUNT(*)" in totals.sql
     assert [c.name for c in totals.columns] == ["region", "total", "count_star()"]
     mixed = summarize(Pipeline(source=source, table="mixed")).sql
-    assert "id," in mixed and "region" in mixed and "North" not in mixed and "9" not in mixed
+    assert "id," in mixed and "SELECT\n  9,\n  'North'" in mixed
+
+
+def test_sql_is_shown_as_written_with_its_inline_literals():
+    from bokeh.document import Document
+
+    inline = "SELECT 2 AS id, 'excluded-literal' AS note UNION ALL SELECT 1, 'kept'"
+    source = DuckDBSource(tables={"t": inline})
+    filtered, _ = Pipeline(source=source, table="t").apply_filters([Predicate("id", "eq", 1)])
+    viewer = PipelineViewer(pipeline=filtered)
+    [sql] = _css(viewer, "lumen-pipeline-sql")
+    page = mimebundle(filtered)["text/html"]
+    assert "'excluded-literal'" in sql.object and "&#x27;excluded-literal&#x27;" in page
+    assert [c.name for c in viewer.summary.columns] == ["id", "note"]
+    assert viewer._table._last_frame["note"].to_list() == ["kept"]
+    doc = Document()
+    doc.add_root(viewer.__panel__().get_root(doc))
+    assert "kept" in json.dumps(doc.to_json(), default=str)
+    assert "<td>kept</td>" in page and "<td>excluded-literal</td>" not in page
+
+
+@pytest.mark.parametrize("held", [False, True])
+def test_apply_runs_the_transforms_once_for_every_viewer(held):
+    calls = []
+    source = InMemorySource(tables={"t": pd.DataFrame({"a": [1, 2, 3]})})
+    pipeline = Pipeline(source=source, table="t", transforms=[_counting(calls)], auto_update=False)
+    filtered, _ = pipeline.apply_filters([Predicate("a", "ge", 2)])
+    if held:
+        assert len(filtered.data) == 2
+    viewers = [PipelineViewer(pipeline=filtered), PipelineViewer(pipeline=filtered)]
+    calls.clear()
+    filtered.update = True
+    assert len(calls) == 1
+    assert [v.summary.rows for v in viewers] == [2, 2]
+    assert all(len(v._table._last_frame) == 2 for v in viewers)
+
+
+@pytest.mark.parametrize("held", [False, True])
+def test_apply_runs_a_failing_transform_once(held):
+    fail = [False]
+    calls = []
+
+    class Flaky(Transform):
+        def apply(self, table):
+            calls.append(1)
+            if fail[0]:
+                raise RuntimeError("connection failed: sentinel-xyz")
+            return table
+
+    source = InMemorySource(tables={"t": pd.DataFrame({"a": [1, 2, 3]})})
+    pipeline = Pipeline(source=source, table="t", transforms=[Flaky()], auto_update=False)
+    filtered, _ = pipeline.apply_filters([Predicate("a", "ge", 2)])
+    if held:
+        assert len(filtered.data) == 2
+    viewers = [PipelineViewer(pipeline=filtered), PipelineViewer(pipeline=filtered)]
+    fail[0] = True
+    calls.clear()
+    filtered.update = True
+    assert len(calls) == 1
+    for viewer in viewers:
+        alerts = [a.object for a in viewer.__panel__().select(pmui.Alert)]
+        assert alerts == ["Could not compute the data (RuntimeError)."]
