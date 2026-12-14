@@ -3,3 +3,9 @@
   --md-primary-fg-color--light: #42A5F5;
   --md-primary-fg-color--dark: #1565C0;
 }
+
+.md-typeset img.lumen-shot {
+  border: 1px solid var(--md-default-fg-color--lightest);
+  border-radius: 8px;
+  box-shadow: 0 2px 12px rgb(0 0 0 / 8%);
+}
