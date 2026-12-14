@@ -12,8 +12,8 @@ An analysis receives its input as the type it declares, see ``input_kind``:
 the global filters reach a pipeline first, as predicates its query applies,
 and the rows it then fetches become the frame the analysis asks for, while
 a lazy pipeline or a domain object passes through as it is. The node's
-input is untyped, so a frame or a domain object another node outputs, e.g.
-an ``AnnData``, can be wired into an analysis that declares it.
+input also takes a frame or a domain object another node outputs, e.g.
+an ``AnnData``, when the analysis declares it.
 
 Depending on what ``Analysis.__call__`` returns, the node populates its
 ``result`` output (a pipeline, for a ``Pipeline`` or any Narwhals-compatible
@@ -667,11 +667,7 @@ def check_analysis_config(config: dict[str, Any], inputs: dict[str, Any]) -> Any
             missing_analysis(name, authorized_analyses(context), restricted=bool(analyses)),
             field="analysis",
         )
-    pipeline, other = inputs.get("pipeline"), inputs.get("input")
-    if pipeline is not None and other is not None:
-        return CheckDiagnostic("Connect either a pipeline or a frame or object input, not both.", field="analysis")
-    if pipeline is None:
-        pipeline = other
+    pipeline = inputs.get("pipeline")
     columns: list[str] | None = None
     if pipeline is not None and not is_failure(pipeline):
         if refusal := _refusal(*input_kind(entry), pipeline, name):
@@ -740,10 +736,7 @@ def _track_analysis(node: LumenNode) -> None:
     config=["analysis", "params"],
     check_config=check_analysis_config,
     config_choices=analysis_choices,
-    requires=[
-        {"key": "pipeline", "type": PIPELINE_TYPE, "required": False},
-        {"key": "input", "label": "Frame or object", "required": False},
-    ],
+    requires=[{"key": "pipeline", "type": PIPELINE_TYPE, "label": "Input", "required": True}],
     provides=[
         {"key": "result", "type": PIPELINE_TYPE, "label": "Result"},
         {"key": "object", "label": "Object"},
@@ -755,32 +748,26 @@ def _track_analysis(node: LumenNode) -> None:
 class AnalysisNode(GlobalFilterTarget, LumenNode):
     pipeline = param.Parameter(doc="The upstream pipeline.")
 
-    input = param.Parameter(doc="The frame or domain object the analysis takes, when it is not fed a pipeline.")
-
     analysis = param.String(default="", doc="Name of an Analysis registered by the host.")
 
     params = param.Dict(default={}, doc="Parameter values passed to the selected Analysis.")
 
-    _filter_inputs = ("pipeline", "input")
+    _filter_inputs = ("pipeline",)
 
     def __init__(self, **params):
         self._filtered: tuple[Any, Any, AnalysisResult] | None = None
         super().__init__(**params)
         _track_analysis(self)
 
-    @property
-    def _input(self) -> Any:
-        return self.pipeline if self.pipeline is not None else self.input
-
     def _filter_pipeline(self) -> Any:
-        return self._input
+        return self.pipeline
 
-    @param.depends("pipeline", "input", "analysis", "params", watch=True, on_init=True)
+    @param.depends("pipeline", "analysis", "params", watch=True, on_init=True)
     def _refresh(self, *events):
         super()._refresh()
 
     def _resolve(self) -> AnalysisResult | None:
-        if self._input is None or not self.analysis:
+        if self.pipeline is None or not self.analysis:
             return None
         analyses = host_analyses(self._context)
         entry = analyses.get(self.analysis)
@@ -792,7 +779,7 @@ class AnalysisNode(GlobalFilterTarget, LumenNode):
             )
         return run_analysis(
             entry,
-            self._input,
+            self.pipeline,
             self.params,
             name=self.analysis,
             limit=row_ceiling(self.editor),
@@ -825,7 +812,7 @@ class AnalysisNode(GlobalFilterTarget, LumenNode):
     def _body(self):
         result = self._object
         if result is None:
-            if self._input is None:
+            if self.pipeline is None:
                 return pn.pane.Markdown("Waiting for an input")
             return pn.pane.Markdown("Pick an analysis")
         if self._global_filters and isinstance(self.pipeline, Pipeline):
@@ -906,7 +893,7 @@ class AnalysisNode(GlobalFilterTarget, LumenNode):
                 missing_analysis(self.analysis, authorized_analyses(self._context), restricted=bool(analyses))
             )
         result = run_analysis(
-            entry, self._shown(self._input), self.params, name=self.analysis, limit=row_ceiling(self.editor),
+            entry, self._shown(self.pipeline), self.params, name=self.analysis, limit=row_ceiling(self.editor),
         )
         self._filtered = (self._object, self._global_filters, result)
         return result

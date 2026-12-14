@@ -223,12 +223,12 @@ def test_a_domain_object_output_is_dragged_into_an_analysis_that_takes_it(page):
     load, count = ops.instance_id("load"), ops.instance_id("count")
     output = page.locator(f".react-flow__node[data-id='{load}'] .react-flow__handle-right[data-handleid='object']")
     input_handle = page.locator(
-        f".react-flow__node[data-id='{count}'] .react-flow__handle-left[data-handleid='input']"
+        f".react-flow__node[data-id='{count}'] .react-flow__handle-left[data-handleid='pipeline']"
     )
 
     def wired():
         return [(e.source, e.source_port, e.target_port) for e in editor.to_model().edges
-                if e.target == count] == [(load, "object", "input")]
+                if e.target == count] == [(load, "object", "pipeline")]
 
     expect(output).to_be_visible(timeout=20000)
     expect(input_handle).to_be_visible()
@@ -242,7 +242,7 @@ def test_a_domain_object_output_is_dragged_into_an_analysis_that_takes_it(page):
     assert wired(), _boxes(page, output, input_handle)
     node = editor.node_component(count)
     wait_until(lambda: node._object is not None and node._error is None, page, timeout=10000)
-    assert isinstance(node.input, Cells) and node.input.n_obs == 3
+    assert isinstance(node.pipeline, Cells) and node.pipeline.n_obs == 3
 
     expect(page.locator(f".react-flow__node[data-id='{load}']")).to_contain_text("Object")
     expect(page.locator(f".react-flow__node[data-id='{count}']")).to_contain_text(
