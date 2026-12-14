@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import logging
+import warnings
 
 from pathlib import Path
 
@@ -29,6 +30,8 @@ class LumenServe(Serve):
     def __init__(self, parser: argparse.ArgumentParser) -> None:
         super().__init__(parser=parser)
         group = parser.add_argument_group("Lumen")
+        # FlowDash is what lumen serve serves; the flag is accepted so existing scripts keep working.
+        group.add_argument("--flowdash", action="store_true", help=argparse.SUPPRESS)
         group.add_argument(
             "--db-path",
             help="The SQLite database dashboards are saved in (default: dashboards.db).",
@@ -77,6 +80,12 @@ class LumenServe(Serve):
 
     def invoke(self, args: argparse.Namespace) -> bool:
         from panel.io.application import build_applications
+
+        if args.flowdash:
+            warnings.warn(
+                "--flowdash is no longer needed: lumen serve serves the FlowDash app.",
+                FutureWarning, stacklevel=2,
+            )
 
         from ..flowdash.analysis import import_analyses
         from ..flowdash.app import build_routes

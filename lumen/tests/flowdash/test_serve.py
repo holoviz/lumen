@@ -79,6 +79,14 @@ def test_serve_gives_flowdash_routes_without_an_llm(csv):
     assert command.customize_applications(args, {}) is command._flowdash_apps
 
 
+def test_the_flowdash_flag_is_still_accepted(csv):
+    args = parse(str(csv), "--flowdash", "--db-path", str(csv.parent / "dash.db"))
+    command = LumenServe(argparse.ArgumentParser())
+    with patch.object(Serve, "invoke", return_value=True), pytest.warns(FutureWarning, match="--flowdash is no longer needed"):
+        assert command.invoke(args) is True
+    assert "/" in command._flowdash_apps
+
+
 def test_a_yaml_path_is_served_as_the_project_file(csv):
     project = csv.parent / "flowdash.yaml"
     project.write_text(METRICS)
