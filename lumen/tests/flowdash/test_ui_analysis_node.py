@@ -106,7 +106,7 @@ def test_a_chart_fed_from_a_capped_analysis_shows_the_cap(page):
     ops.add_node(VIEW_ID, {"spec": {"mark": "bar", "encoding": {
         "x": {"field": "category", "type": "nominal"}, "y": {"field": "amount", "type": "quantitative"}}}},
         name="amounts")
-    ops.connect("doubled.result", "amounts.pipeline")
+    ops.connect("doubled.result", "amounts.data")
     page.set_viewport_size({"width": 1400, "height": 900})
     serve_component(page, editor)
 

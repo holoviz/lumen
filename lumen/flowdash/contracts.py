@@ -29,6 +29,9 @@ from ..data.contracts import (
 from ..data.sql import inline_tables
 from ..sources.base import Source
 from .defaults import field_column
+from .views import (  # noqa: F401, re-exported for packages naming the chart view
+    VIEW_ID, view_fields,
+)
 
 # The ids of Lumen's FlowDash components, which saved dashboards refer to.
 SOURCE_ID = "Lumen/source"
@@ -36,7 +39,6 @@ TABLE_ID = "Lumen/table"
 FILTER_ID = "Lumen/filter"
 SQL_ID = "Lumen/sql"
 DATA_ID = "Lumen/data"
-VIEW_ID = "Lumen/view"
 METRIC_ID = "Lumen/metric"
 PARAMETER_ID = "Lumen/parameter"
 
@@ -136,26 +138,9 @@ def spec_fields(spec: Any) -> set[str]:
     return _spec_fields(spec)
 
 
-def _view_fields(component: Any) -> Callable[[Any], set[str]] | None:
-    """How the view node of ``component`` reads columns from its spec, or None if it is no view node."""
-    from .nodes import COMPONENTS, LumenViewNode
-
-    cls = COMPONENTS.get(component) if isinstance(component, str) else None
-    if isinstance(cls, type) and issubclass(cls, LumenViewNode):
-        return cls.spec_fields
-    return None
-
-
 def _view_reader(component: Any) -> Callable[[Any], set[str]] | None:
-    """
-    How the view node of ``component`` reads columns from its spec, or None
-    if it is no view node: through ``_view_fields`` where the module has it,
-    for every Lumen view node, otherwise for the Vega-Lite view.
-    """
-    view_fields = globals().get("_view_fields")
-    if view_fields is not None:
-        return view_fields(component)
-    return _spec_fields if component == VIEW_ID else None
+    """How the view node of ``component`` reads columns from its spec, or None if it is no view node."""
+    return view_fields(component)
 
 
 def _through(lineage, upstream):

@@ -55,7 +55,6 @@ def _app(store, monkeypatch, explore_agent=None):
         store=store,
         auth_config=AuthConfig(),
         notifications=False,
-        include_builtin_components=False,
         editor_options={"context": {SOURCES_KEY: {"fraud": source}}},
         agent=agent,
         explore_agent=explore_agent or agent,
@@ -112,11 +111,11 @@ def test_a_chat_saved_by_an_earlier_build_opens_with_its_chart_on_its_query(stor
 
     exploration = app._agent_session.explorations.exploration()
     editor = exploration.editor
-    assert ("merchant_rates", "result", "merchant_rates_chart", "pipeline") in {
+    assert ("merchant_rates", "result", "merchant_rates_chart", "data") in {
         (e["source"], e["source_port"], e["target"], e["target_port"]) for e in editor.graph.edges
     }
-    pipeline = editor.graph.get_state("merchant_rates_chart").pipeline
-    assert pipeline is not None and list(pipeline.data["merchant_name"]) == ["Acme", "Globex"]
+    chart = editor.node_component("merchant_rates_chart")
+    assert chart._last_frame is not None and chart._last_frame["merchant_name"].to_list() == ["Acme", "Globex"]
     assert _shows_chart(feed, RUN, "merchant_rates_chart")
 
 

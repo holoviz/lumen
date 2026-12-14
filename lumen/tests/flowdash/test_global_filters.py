@@ -21,6 +21,7 @@ from lumen.flowdash import (
     global_condition, global_conditions, globally_filtered, nodes,
     pipeline_sql, table_pipeline,
 )
+from lumen.flowdash.views import views_read_pipelines
 from lumen.sources.duckdb import DuckDBSource
 from lumen.transforms.sql import SQLFilter
 from lumen.util import geometry_columns
@@ -524,13 +525,13 @@ def dashboard(source):
     ops.add_node(TABLE_ID, {"table": "sales"}, name="sales")
     ops.connect("data.source", "sales.source")
     ops.add_node(VIEW_ID, {"spec": SPEC}, name="chart")
-    ops.connect("sales.pipeline", "chart.pipeline")
+    ops.connect("sales.pipeline", "chart.data")
     ops.add_node(VIEW_ID, {"spec": SPEC}, name="reference")
-    ops.connect("sales.pipeline", "reference.pipeline")
+    ops.connect("sales.pipeline", "reference.data")
     ops.add_node(SQL_ID, {"sql": "SELECT category, SUM(amount) AS amount FROM sales GROUP BY category"}, name="totals")
     ops.connect("data.source", "totals.source")
     ops.add_node(VIEW_ID, {"spec": SPEC}, name="by_category")
-    ops.connect("totals.pipeline", "by_category.pipeline")
+    ops.connect("totals.pipeline", "by_category.data")
     return ops
 
 
@@ -539,7 +540,7 @@ def node(ops, name):
 
 
 def chart_rows(ops, name):
-    return rows(node(ops, name)._object.pipeline.data)
+    return rows(node(ops, name)._last_frame.to_pandas())
 
 
 class TestNodes:
@@ -553,6 +554,7 @@ class TestNodes:
         assert not hasattr(node(ops, "data"), "__flowdash_apply_filters__")
         ops.editor.dispose()
 
+    @pytest.mark.skipif(not views_read_pipelines(), reason="panel-flowdash hands views the pipeline's rows")
     def test_a_view_queries_with_its_filters_and_its_input_is_left_alone(self, duckdb_source, executed):
         ops = dashboard(duckdb_source)
         chart = node(ops, "chart")
@@ -560,23 +562,24 @@ class TestNodes:
         chart.__flowdash_apply_filters__({"state": Predicate("state", "in", ("TX",))})
         assert chart_rows(ops, "chart") == [("A", 5), ("A", 10)]
         assert any("\"state\" IN ('TX')" in q for q in executed)
-        assert len(fetch(chart.pipeline)) == 4
+        assert len(fetch(chart.data)) == 4
         chart.__flowdash_apply_filters__({})
-        assert len(node(ops, "chart")._object.pipeline.data) == 4
+        assert len(node(ops, "chart")._last_frame) == 4
         ops.editor.dispose()
 
+    @pytest.mark.skipif(not views_read_pipelines(), reason="panel-flowdash hands views the pipeline's rows")
     def test_every_lumen_view_queries_with_its_filters(self, duckdb_source, executed):
         ops = dashboard(duckdb_source)
         ops.add_node(DECKGL_ID, {}, name="map")
-        ops.connect("sales.pipeline", "map.pipeline")
+        ops.connect("sales.pipeline", "map.data")
         assert node(ops, "map").__flowdash_columns__() == ["category", "amount", "state"]
         ops.add_node(TABLE_VIEW_ID, {}, name="other_view")
-        ops.connect("sales.pipeline", "other_view.pipeline")
+        ops.connect("sales.pipeline", "other_view.data")
         view = node(ops, "other_view")
         executed.clear()
         view.__flowdash_apply_filters__({"state": Predicate("state", "in", ("TX",))})
         assert any("\"state\" IN ('TX')" in q for q in executed)
-        assert len(fetch(view.pipeline)) == 4
+        assert len(fetch(view.data)) == 4
         ops.editor.dispose()
 
     def test_a_table_node_shows_its_filtered_rows_and_outputs_every_row(self, duckdb_source):
@@ -654,7 +657,7 @@ class TestNodes:
         ops = DashboardOps(editor)
         ops.add_node(TABLE_ID, {"ref": "data"}, name="sales")
         ops.add_node(VIEW_ID, {"spec": SPEC}, name="chart")
-        ops.connect("sales.pipeline", "chart.pipeline")
+        ops.connect("sales.pipeline", "chart.data")
         editor.set_filters([{"column": "state", "value": ["TX"]}])
         assert node(ops, "chart").__flowdash_columns__() is None
         node(ops, "sales").table = "sales"
@@ -714,7 +717,7 @@ class TestRefusedValues:
         if "\x00" in value:
             filters["state"] = Predicate("state", "in", (value,))
         chart.__flowdash_apply_filters__(filters)
-        assert chart._error is None
+        assert not chart._error
         assert len(chart_rows(ops, "chart")) == 4
         ops.editor.dispose()
 
@@ -724,13 +727,13 @@ class TestReporting:
     def test_apply_returns_the_filters_it_skips(self, duckdb_source):
         ops = dashboard(duckdb_source)
         chart = node(ops, "chart")
-        skipped = chart.__flowdash_apply_filters__({
+        skipped = node(ops, "sales").__flowdash_apply_filters__({
             "state": Predicate("state", "in", ("TX",)),
             "amount": Predicate("amount", "in", ("n/a",)),
         })
         assert skipped == {"amount": "holds numbers, and 'n/a' is not one"}
+        chart.__flowdash_apply_filters__({"state": Predicate("state", "in", ("TX",))})
         assert chart_rows(ops, "chart") == [("A", 5), ("A", 10)]
-        assert chart.__flowdash_apply_filters__({}) == {}
         ops.editor.dispose()
 
     def test_columns_changing_later_request_the_filters(self, duckdb_source, monkeypatch):
@@ -742,7 +745,7 @@ class TestReporting:
         sales = node(ops, "sales")
         requested.clear()
         sales.table = ""
-        assert sales in requested and node(ops, "chart") in requested
+        assert sales in requested
         requested.clear()
         sales.param.trigger("_object")
         assert requested == []

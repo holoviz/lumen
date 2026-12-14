@@ -96,9 +96,9 @@ async def test_state_lists_each_node_with_its_contents_and_tile(ctx, session):
     state = dashboard_state(session.ops)
 
     chart = "chart: bar x=month, y=quakes; title 'Quakes per month'; reads monthly_quakes"
-    grid_lines = [f"- monthly_quakes_chart ({chart}); grid row 1, 100%", "- quakes_title (heading: 'Earthquakes'); grid row 2, 100%, 96px"]
+    grid_lines = [f"- monthly_quakes_chart ({chart}); grid row 1, 100%, 380px", "- quakes_title (heading: 'Earthquakes'); grid row 2, 100%, 96px"]
     if TITLE_FIRST:
-        grid_lines = ["- quakes_title (heading: 'Earthquakes'); grid row 1, 100%, 96px", f"- monthly_quakes_chart ({chart}); grid row 2, 100%"]
+        grid_lines = ["- quakes_title (heading: 'Earthquakes'); grid row 1, 100%, 96px", f"- monthly_quakes_chart ({chart}); grid row 2, 100%, 380px"]
     assert state.splitlines() == [
         "Title 'Untitled'; 6 nodes in reading order (top bar, grid rows, sidebar, then nodes without a visible tile):",
         *grid_lines,
@@ -240,7 +240,7 @@ async def test_state_lists_and_lines_are_bounded(ctx, session):
     (sql_line,) = [line for line in state.splitlines() if line.startswith("- monthly_quakes (SQL")]
     assert sql_line.endswith("read by q0_chart, q1_chart, q2_chart, q3_chart, q4_chart and 53 more")
     assert max(map(len, state.splitlines())) <= STATE_LINE_CHARS
-    assert len(state) < 7000
+    assert len(state) < 7500
 
 
 async def test_add_chart_with_a_taken_name_changes_the_chart_in_its_tile(ctx, session):
@@ -272,10 +272,10 @@ async def test_add_chart_with_a_taken_name_can_show_other_data(ctx, session):
     text = add_chart(ctx, "monthly_quakes_rolling", "quakes_chart", layered)
 
     assert text == "Changed chart 'quakes_chart' (bar, line) of 'monthly_quakes_rolling'."
-    assert _graph.feeding_all(session.ops, "quakes_chart.pipeline") == ["monthly_quakes_rolling.result"]
+    assert _graph.feeding_all(session.ops, "quakes_chart.data") == ["monthly_quakes_rolling.result"]
     with pytest.raises(ModelRetry, match="quakes_3_month_avg"):
         add_chart(ctx, "monthly_quakes", "quakes_chart", layered)
-    assert _graph.feeding_all(session.ops, "quakes_chart.pipeline") == ["monthly_quakes_rolling.result"]
+    assert _graph.feeding_all(session.ops, "quakes_chart.data") == ["monthly_quakes_rolling.result"]
 
 
 async def test_add_tools_refuse_a_name_taken_by_another_kind(ctx, session):
@@ -806,7 +806,7 @@ async def test_update_chart_refuses_what_it_cannot_check(ctx, session):
     assert update_chart(ctx, "quakes_chart", {"title": "x" * 60_000}).startswith("Refused: The changes have")
     assert _graph.config_of(session.ops, "quakes_chart")["spec"] == BAR
     # Without data to check its fields against, a chart still takes no data or URLs.
-    session.ops.disconnect("monthly_quakes.pipeline", "quakes_chart.pipeline")
+    session.ops.disconnect("monthly_quakes.pipeline", "quakes_chart.data")
     assert update_chart(ctx, "quakes_chart", {"data": {"url": "https://example.com/x.csv"}}).startswith("Refused:")
     assert _graph.config_of(session.ops, "quakes_chart")["spec"] == BAR
 

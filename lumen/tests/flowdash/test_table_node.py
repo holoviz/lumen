@@ -64,10 +64,10 @@ def test_a_table_node_reads_a_table_of_the_source_its_ref_names(source):
     pipeline = ops.node_output("sales.pipeline")
     assert isinstance(pipeline, Pipeline) and pipeline.source is source and pipeline.table == "sales"
     assert sorted(pipeline.data["amount"]) == [5, 10, 20]
-    assert instance(ops, "chart")._error is None
+    assert not instance(ops, "chart")._error
     saved = yaml.safe_load(dashboard_to_yaml(ops.editor))
     assert saved["nodes"]["sales"]["config"] == {"ref": "shop", "table": "sales"}
-    assert saved["edges"] == [{"from": "sales.pipeline", "to": "chart.pipeline"}]
+    assert saved["edges"] == [{"from": "sales.pipeline", "to": "chart.data"}]
 
 
 def test_a_table_node_without_a_ref_or_table_waits(source):

@@ -10,8 +10,7 @@ from typing import Any
 
 import yaml
 
-from ...flowdash import SQL_ID, VIEW_ID
-from ...flowdash.table_view import TABLE_VIEW_ID
+from ...flowdash import SQL_ID, TABLE_VIEW_ID, VIEW_ID
 from . import Scenario, Turn
 from .checks import (
     KPI_ID, PERCENT_SCALES, adhoc_label, answer_names, axes, before_views,

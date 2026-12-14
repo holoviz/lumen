@@ -778,7 +778,13 @@ def test_most_recorded_replays_run():
 
 
 # Replays that send the model something other than the recording, by scenario, each with why.
-ALLOWED_DIVERGENCES: dict[str, tuple[list[dict], str]] = {}
+_CHART_HEIGHT = "FlowDash's chart view sizes its tile 380px high, where Lumen's former chart view sized it to its content"
+ALLOWED_DIVERGENCES: dict[str, tuple[list[dict], str]] = {
+    "kpis_to_top": ([{"request": 2, "kind": "tool_return", "tool": "arrange_tiles"}], _CHART_HEIGHT),
+    "penguin_batch": ([{"request": 10, "kind": "tool_return", "tool": "arrange_tiles"},
+                       {"request": 12, "kind": "tool_return", "tool": "arrange_tiles"}], _CHART_HEIGHT),
+    "wind_build": ([{"request": 10, "kind": "tool_return", "tool": "arrange_tiles"}], _CHART_HEIGHT),
+}
 
 # Divergences that only some platforms see, by scenario, each with why. An entry leaves out the
 # request number, which moves whenever the scenario is recorded again.

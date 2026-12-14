@@ -47,13 +47,15 @@ async def test_a_chart_without_a_title_gets_one_from_its_fields(ctx, session):
     assert "no title" not in titled
 
 
+# FlowDash's bar folding casts inside its group-by, which narwhals warns about on pandas.
+@pytest.mark.filterwarnings("ignore:Found complex group-by expression")
 async def test_too_many_bars_are_named_in_the_result_and_drawn_with_other(ctx, session):
     await add_sql(ctx, "data", "by_state", "SELECT state, capacity_mw FROM capacity")
     text = add_chart(ctx, "by_state", "capacity_by_state_chart", {**BY_STATE, "title": "Capacity by state"})
     assert f"'state' has 22 values, so the chart draws the 19 largest and one '{OTHER}' bar summing the other 3." in text
     node = session.ops.editor.node_component(session.ops.instance_id("capacity_by_state_chart"))
-    assert node._object.spec["encoding"]["x"]["sort"][-1] == OTHER
-    assert len(node._object.pipeline.data) == 20
+    assert node._export_spec["encoding"]["x"]["sort"][-1] == OTHER
+    assert len(node._export_spec["data"]["values"]) == 20
     assert spec_of(session, "capacity_by_state_chart")["encoding"]["x"]["sort"] == "-y"
 
 
@@ -66,8 +68,9 @@ async def test_too_many_averaged_bars_are_named_and_drawn_without_other(ctx, ses
     assert ("'state' has 22 values, so the chart draws the first 20 in its sort order and says '2 more not shown': "
             f"its values don't add up to one '{OTHER}' bar.") in text
     node = session.ops.editor.node_component(session.ops.instance_id("capacity_by_state_chart"))
-    assert OTHER not in set(node._object.pipeline.data["state"]) and len(node._object.pipeline.data) == 20
-    assert node._object.spec["title"] == {"text": "Average capacity by state", "subtitle": "2 more not shown"}
+    drawn = node._export_spec["data"]["values"]
+    assert OTHER not in {row["state"] for row in drawn} and len(drawn) == 20
+    assert node._export_spec["title"] == {"text": "Average capacity by state", "subtitle": "2 more not shown"}
     assert spec_of(session, "capacity_by_state_chart")["title"] == "Average capacity by state"
 
 

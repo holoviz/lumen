@@ -1,11 +1,11 @@
 """
-The spec a new view node starts from, built from its pipeline's schema, see
-``LumenViewNode.default_spec``. Each returns None when no chart is obvious,
-and the view then shows its empty state.
+The chart a pipeline's schema suggests, which the agent's chart checks and
+``lumen.flowdash.chart_design`` share; FlowDash's ``Views/VegaLite`` starts
+a new chart from its own ``vega_lite_default``. Each returns None when no
+chart is obvious.
 
-A default leaves out sizes and colours, so the view fills its tile and
-follows the dashboard's theme when it is drawn (``responsive_spec`` and
-``themed_spec``).
+A default leaves out sizes and colours, so the chart fills its tile and
+follows the dashboard's theme when it is drawn.
 """
 from __future__ import annotations
 

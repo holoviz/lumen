@@ -7,7 +7,6 @@ import time
 
 from types import SimpleNamespace
 
-import panel as pn
 import pytest
 
 pytest.importorskip("duckdb")

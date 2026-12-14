@@ -1,6 +1,8 @@
 """
 Dashboards saved before the view nodes shared a base load and save unchanged,
-but for the SQL nodes' ``pipeline`` edges, saved under its current name ``result``.
+but for the SQL nodes' ``pipeline`` edges, saved under its current name
+``result``, and the Lumen view nodes, saved as FlowDash's built-in views
+with their ``pipeline`` input under its current name ``data``.
 
 The fixtures were saved by ``lumen.flowdash`` at the Lumen FlowDash stack
 top before ``LumenViewNode`` existed: a YAML export (``flowdash: 1``) and the
@@ -12,6 +14,7 @@ import uuid
 
 from pathlib import Path
 
+import panel as pn
 import pytest
 import yaml
 
@@ -22,9 +25,9 @@ from panel_flowdash.agent import (
     DashboardOps, dashboard_from_yaml, dashboard_to_yaml,
 )
 from panel_flowdash.settings import DashboardSettings
+from panel_flowdash.views import VegaLite
 
-from lumen.flowdash import COMPONENTS, ViewNode, bind_source
-from lumen.views.base import VegaLiteView
+from lumen.flowdash import COMPONENTS, FORMER_VIEW_IDS, bind_source
 
 FIXTURES = Path(__file__).parent / "fixtures"
 
@@ -98,31 +101,44 @@ def _as_saved(saved, exported):
 def _renamed(saved):
     """
     ``saved`` with its SQL nodes' ``pipeline`` edges under the port's
-    current name, ``result``, which is what the dashboard saves as now.
+    current name, ``result``, and its Lumen view nodes under the ids of
+    FlowDash's built-in views, their ``pipeline`` input named ``data``,
+    which is what the dashboard saves as now.
     """
     saved = json.loads(json.dumps(saved))
     if "nodes" in saved:
         sql = {name for name, node in saved["nodes"].items() if node["component"] == "Lumen/sql"}
+        views = {name for name, node in saved["nodes"].items() if node["component"] in FORMER_VIEW_IDS}
+        for node in saved["nodes"].values():
+            node["component"] = FORMER_VIEW_IDS.get(node["component"], node["component"])
         for edge in saved["edges"]:
             node, port = edge["from"].split(".")
             if node in sql and port == "pipeline":
                 edge["from"] = f"{node}.result"
+            node, port = edge["to"].split(".")
+            if node in views and port == "pipeline":
+                edge["to"] = f"{node}.data"
     else:
         sql = {item["instance_id"] for item in saved["items"] if item["component_id"] == "Lumen/sql"}
+        views = {item["instance_id"] for item in saved["items"] if item["component_id"] in FORMER_VIEW_IDS}
+        for item in saved["items"]:
+            item["component_id"] = FORMER_VIEW_IDS.get(item["component_id"], item["component_id"])
         for edge in saved["edges"]:
             if edge["source"] in sql and edge["source_port"] == "pipeline":
                 edge["source_port"] = "result"
+            if edge["target"] in views and edge["target_port"] == "pipeline":
+                edge["target_port"] = "data"
     return saved
 
 
 def _check_views(ops):
     for name in ("chart", "points"):
         node = _view(ops, name)
-        assert isinstance(node, ViewNode)
-        assert node._error is None
-        assert isinstance(node._object, VegaLiteView)
+        assert isinstance(node, VegaLite)
+        assert not node._error
+        assert isinstance(node._rendered, pn.pane.Vega)
     assert _view(ops, "chart").debounce == 250
-    assert _view(ops, "points")._object.spec["width"] == 300
+    assert _view(ops, "points")._export_spec["width"] == 300
     assert not [issue for issue in ops.validate() if issue.severity == "error"]
 
 

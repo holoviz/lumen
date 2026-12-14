@@ -384,8 +384,6 @@ class AnalysisResult:
 
 def classify_result(raw: Any, analysis_name: str) -> AnalysisResult:
     """Classify the return value of ``Analysis.__call__`` into pipeline/data or view outputs."""
-    from ..views.base import View as LumenView
-
     if raw is None:
         return AnalysisResult("empty")
     if isinstance(raw, Pipeline):
@@ -393,10 +391,6 @@ def classify_result(raw: Any, analysis_name: str) -> AnalysisResult:
     if isinstance(raw, pd.DataFrame) or is_narwhals(raw):
         df = as_pandas(raw)
         return AnalysisResult("data", pipeline=_frame_pipeline(df, analysis_name), data=df)
-    if isinstance(raw, LumenView):
-        if getattr(raw, "_panel", None) is None:
-            raw.update()
-        return AnalysisResult("view", view=raw.panel)
     if isinstance(raw, pn.viewable.Viewable):
         return AnalysisResult("view", view=raw)
     return AnalysisResult("view", view=pn.panel(raw))

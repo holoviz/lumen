@@ -65,7 +65,7 @@ def serve_hours(page, formatter):
     ops = DashboardOps(editor)
     ops.add_node(TABLE_ID, {"ref": "shop", "table": "cases"}, name="cases")
     ops.add_node(TABLE_VIEW_ID, {"spec": {"formatters": {"hours": formatter}}}, name="rows")
-    ops.connect("cases.pipeline", "rows.pipeline")
+    ops.connect("cases.pipeline", "rows.data")
     editor.mode = "dashboard"
     page.set_viewport_size({"width": 1400, "height": 900})
     serve_component(page, editor)
@@ -74,11 +74,17 @@ def serve_hours(page, formatter):
     return cells
 
 
+# FlowDash's table hands a missing number to Tabulator's formatters as it is, drawing "NaN".
+NULL_CELLS = pytest.mark.xfail(strict=True, reason="FlowDash's table formatters draw a missing value")
+
+
+@NULL_CELLS
 def test_a_number_formatter_leaves_a_null_cell_empty(page):
     cells = serve_hours(page, {"type": "number", "decimals": 1})
     expect(cells).to_have_text(["", "1,234.6", "0.0"])
 
 
+@NULL_CELLS
 @pytest.mark.parametrize("formatter, drawn", [("progress", "div"), ("star", "svg"), ("traffic", "span")])
 def test_a_drawing_formatter_leaves_a_null_cell_empty(page, formatter, drawn):
     cells = serve_hours(page, formatter)

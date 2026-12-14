@@ -220,8 +220,7 @@ def test_view_node_charts_the_filtered_rows(source, executed):
     ops.connect("by_category.filtered", "chart.pipeline")
     instance(ops, "pick")._widget.value = "B"
 
-    view = instance(ops, "chart")._object
-    assert view.get_data()["category"].tolist() == ["B"]
+    assert instance(ops, "chart")._last_frame["category"].to_list() == ["B"]
     assert all("WHERE" in q for q in data_queries(executed)[-1:])
 
 
@@ -401,7 +400,7 @@ def test_data_node_and_chart_share_one_query(source, executed):
     instance(ops, "pick")._widget.value = "A"
 
     assert rows(ops) == [("A", 5), ("A", 10)]
-    assert instance(ops, "chart")._object.get_data()["category"].tolist() == ["A", "A"]
+    assert instance(ops, "chart")._last_frame.to_pandas()["category"].tolist() == ["A", "A"]
     assert len(data_queries(executed)) == 1
 
 

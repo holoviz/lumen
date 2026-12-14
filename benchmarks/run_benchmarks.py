@@ -574,7 +574,7 @@ def _hydrate_realistic_dashboard(dataset: BenchDataset) -> tuple[Any, Any, Any, 
             },
             name="category_chart",
         )
-        ops.connect("by_category.result", "category_chart.pipeline")
+        ops.connect("by_category.result", "category_chart.data")
         ops.place_tile("category_chart", area="grid", width=50, height=340)
 
         ops.add_node(
@@ -592,11 +592,11 @@ def _hydrate_realistic_dashboard(dataset: BenchDataset) -> tuple[Any, Any, Any, 
             },
             name="trend_chart",
         )
-        ops.connect("monthly_trend.result", "trend_chart.pipeline")
+        ops.connect("monthly_trend.result", "trend_chart.data")
         ops.place_tile("trend_chart", area="grid", width=50, height=340)
 
         ops.add_node(TABLE_VIEW_ID, {"spec": {"page_size": 25}}, name="orders_table")
-        ops.connect("region_filter.filtered", "orders_table.pipeline")
+        ops.connect("region_filter.filtered", "orders_table.data")
         ops.place_tile("orders_table", area="grid", width=100, height=380)
 
         ops.add_node(KPI_ID, {"label": "Total Revenue", "format": ",.0f", "prefix": "$"}, name="kpi_revenue")
@@ -709,8 +709,8 @@ def bench_lumen_filter_and_sql_propagate(
 
         chart_node = editor.node_component(ops.instance_id("category_chart"))
         table_node = editor.node_component(ops.instance_id("orders_table"))
-        chart_df = chart_node._object.pipeline.data
-        table_df = table_node._object.pipeline.data
+        chart_df = chart_node._last_frame.to_pandas()
+        table_df = table_node._last_frame.to_pandas()
         assert set(chart_df["category"].unique()).issubset(set(cats))
         assert len(table_df) > 0
 

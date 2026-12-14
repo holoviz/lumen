@@ -56,7 +56,7 @@ def brushed_dashboard(source, spec=BRUSH):
 
 
 def brush(ops, value):
-    pane = instance(ops, "chart")._object._panel
+    pane = instance(ops, "chart")._pane
     pane.selection.param.update(brush=value)
 
 
@@ -83,7 +83,7 @@ def test_brushing_the_chart_filters_in_the_source_query(source, executed):
 def test_the_brushed_chart_keeps_every_row(source, executed):
     ops = brushed_dashboard(source)
     brush(ops, {"category": ["A"]})
-    assert len(instance(ops, "chart")._object.get_data()) == 3
+    assert len(instance(ops, "chart")._last_frame.to_pandas()) == 3
 
 
 def test_clearing_the_brush_restores_every_row_without_a_query(source, executed):
@@ -117,10 +117,10 @@ def test_chart_with_a_selection_output_is_shown_as_a_tile(source):
 
 def test_view_debounce_reaches_the_chart(source):
     ops = brushed_dashboard(source)
-    pane = instance(ops, "chart")._object._panel
+    pane = instance(ops, "chart")._pane
     assert pane.debounce == selection_module.DEBOUNCE
     ops.set_config("chart", {"spec": BRUSH, "debounce": 300})
-    assert instance(ops, "chart")._object._panel.debounce == 300
+    assert instance(ops, "chart")._pane.debounce == 300
 
 
 def test_selection_conditions():

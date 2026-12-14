@@ -16,8 +16,8 @@ from panel_flowdash.agent import (
 from panel_flowdash.editor import MAX_NAME_LENGTH
 
 from ..flowdash import (
-    ANALYSIS_ID, COMPONENTS, METRIC_ID, LumenViewNode, bound_sources,
-    host_analyses, host_metrics,
+    ANALYSIS_ID, METRIC_ID, ViewKind, bound_sources, host_analyses,
+    host_metrics, view_kind,
 )
 from ..flowdash.access import can_access_analysis, can_access_metric
 from ..flowdash.data import hidden_reads_of, metric_tables
@@ -208,11 +208,13 @@ def input_status(ops: DashboardOps, name: str) -> str | None:
     node = (dashboard.get("nodes") or {}).get(name) or {}
     literals = {spec.resolve_name(key) for key in node.get("inputs") or {}}
     edges = dashboard.get("edges") or []
+    # FlowDash's views take an optional input, drawing an empty state without one.
+    viewed = {"data"} if view_kind(component_of(ops, name)) else set()
     for port in spec.inputs:
         value = getattr(state, port.name, None)
         # A port taking several connections holds an empty list when none has a value.
         empty = value is None or (isinstance(value, list) and not value)
-        if not port.required or port.name in literals or not empty:
+        if not (port.required or port.name in viewed) or port.name in literals or not empty:
             continue
         sources = [edge["from"] for edge in edges if edge["to"] in (f"{name}.{port.name}", name)]
         if not sources:
@@ -300,10 +302,9 @@ HEADING_ID, MARKDOWN_ID, DIVIDER_ID = "Text/Heading", "Text/Markdown", "Text/Div
 TEXT_FIELDS = {HEADING_ID: "text", MARKDOWN_ID: "text", DIVIDER_ID: "label"}
 
 
-def view_class(component: str) -> type | None:
-    """The ``LumenViewNode`` class registered as ``component``, or None for any other component."""
-    cls = COMPONENTS.get(component)
-    return cls if isinstance(cls, type) and issubclass(cls, LumenViewNode) else None
+def view_class(component: str) -> ViewKind | None:
+    """The built-in view ``component`` names, by its current or former id, or None for any other component."""
+    return view_kind(component)
 
 
 # The run of the operations' latest edit and the copies panel-flowdash's ``ExplorationOps``

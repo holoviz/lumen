@@ -16,7 +16,7 @@ from bokeh.document import Document
 from panel.command import Serve
 from panel.io.resources import DEFAULT_TITLE
 from panel_flowdash import FlowDash
-from panel_flowdash.agent import DashboardOps, OperationError
+from panel_flowdash.agent import DashboardOps
 
 from lumen.ai.llm import OpenAI
 from lumen.command.ai import LumenAIServe
@@ -1115,8 +1115,8 @@ with set_curdoc(doc):
         {{"spec": {{"mark": "bar", "encoding": {{"x": {{"field": "category", "type": "nominal"}}, "y": {{"field": "amount", "type": "quantitative"}}}}}}}},
         name="chart",
     )
-    ops.connect("tbl.pipeline", "chart.pipeline")
-    assert len(app.editor.node_component(ops.instance_id("chart"))._object.pipeline.data) == 2
+    ops.connect("tbl.pipeline", "chart.data")
+    assert len(app.editor.node_component(ops.instance_id("chart"))._last_frame) == 2
 
 loaded = [m for m in ("lumen.ai", "lumen.agent", "lumen.agent.assistant", "pydantic_ai", "openai") if m in sys.modules]
 assert not loaded, f"Unexpectedly imported: {{loaded}}"
