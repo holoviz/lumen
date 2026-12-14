@@ -27,7 +27,7 @@ from panel.io.state import state as pn_state
 from panel.layout import Column, Row
 from panel.param import Param
 from panel.viewable import Viewer
-from panel.widgets import Tabulator, Widget
+from panel.widgets import Widget
 from sqlglot import exp
 
 from .base import Component
@@ -396,18 +396,24 @@ class Pipeline(Viewer, Component):
         from .ai.answer import aask_many
         return await aask_many(self, questions, llm=llm, agents=agents, returns=returns, concurrency=concurrency)
 
-    def __panel__(self) -> Row:
+    def __panel__(self) -> Viewer | Row:
+        """
+        The pipeline's inspector (provenance, schema, SQL, predicates, size
+        and a preview), beside the widgets of any filters and transforms
+        with controls.
+        """
+        from .pipeline_viewer import PipelineViewer
+
+        viewer = PipelineViewer(pipeline=self)
         controls = self.control_panel
-        # Tabulator reads .index and .iloc, so it needs real pandas. This is
-        # the notebook and pn.panel(pipeline) path, which does not go through
-        # View.get_data where the other materialization lives.
-        table = Tabulator(
-            param.rx(as_pandas)(self.param.data), pagination='remote',
-            sizing_mode="stretch_both", min_height=200
-        )
         if controls:
-            return Row(self.control_panel, table)
-        return table
+            return Row(controls, viewer)
+        return viewer
+
+    def _repr_mimebundle_(self, include=None, exclude=None):
+        from .pipeline_viewer import mimebundle
+
+        return mimebundle(self, include, exclude)
 
     def to_spec(self, context: dict[str, Any] | None = None) -> dict[str, Any]:
         """
@@ -988,6 +994,23 @@ class Pipeline(Viewer, Component):
                 return tuple(sorted(values, key=str))
 
         return list(self._cached_query("distinct", query, run))
+
+    def row_count(self) -> int:
+        """
+        Return the number of rows the pipeline yields with its predicates and
+        limits applied, counted in SQL when the pipeline runs as one statement.
+        """
+        sql = self.compiled_sql()
+        if sql is None:
+            return len(self.to_frame())
+        dialect = P.normalize_dialect(getattr(self.source, "dialect", None))
+        query = self._wrap_select(sql, "_lumen_count", exp.Count(this=exp.Star())).sql(dialect=dialect)
+
+        def run() -> int:
+            df = self.source.execute(query)
+            return int(P.unwrap_scalar(df.iloc[0, 0])) if len(df) else 0
+
+        return self._cached_query("count", query, run)
 
     def _metric_span_sql(
         self, col: str, dialect: str | None, metric_sql: str,
