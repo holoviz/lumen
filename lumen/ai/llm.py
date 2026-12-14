@@ -615,7 +615,7 @@ class Llm(param.Parameterized):
         response_model: type[BaseModel] | None = None,
         model: str | None = None,
         **kwargs
-    ) -> Callable:
+    ) -> partial:
         """Get cached client callable - base or instructor-wrapped depending on response_model."""
         mode = kwargs.pop("mode", self.mode)
 
@@ -3107,7 +3107,7 @@ class Anthropic(Llm, AnthropicMixin):
         response_model: type[BaseModel] | None = None,
         model: str | None = None,
         **kwargs
-    ) -> Callable:
+    ) -> partial:
         mode = kwargs.pop("mode", self.mode)
 
         if self._base_client is None:

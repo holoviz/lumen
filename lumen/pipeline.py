@@ -141,7 +141,7 @@ class Pipeline(Viewer, Component):
         manually using the update event or the update button in the UI."""
     )
 
-    source = param.ClassSelector(class_=Source, doc="""
+    source: param.ClassSelector[Source] = param.ClassSelector(class_=Source, doc="""
         The Source this pipeline is fed by."""
     )
 
