@@ -131,9 +131,37 @@ def test_a_former_chart_draws_its_query_and_saves_as_a_flowdash_chart(source):
         editor.dispose()
 
 
-def test_a_pipeline_reaches_a_view_whole_or_as_its_rows():
+def test_a_pipeline_reaches_a_view_as_a_queryable():
     chain = conversion(PIPELINE_TYPE, "Queryable")
     assert chain is not None
-    # The rows, fetched up to the row ceiling, on a panel-flowdash that picks a DataFrame converter first.
     assert views_read_pipelines() == (chain[0].target == "queryable")
-    assert [c.target for c in conversion(PIPELINE_TYPE, "DataFrame")] == ["dataframe"]
+
+
+@pytest.mark.xfail(
+    not views_read_pipelines(), strict=True,
+    reason="panel-flowdash hands a view the pipeline's first rows and filters them, rather than the pipeline",
+)
+def test_a_filtered_view_of_a_pipeline_past_the_row_ceiling_shows_the_matching_rows():
+    from panel_flowdash.selection import Predicate
+
+    from lumen.flowdash import TABLE_ID, set_row_ceiling
+    from lumen.sources.duckdb import DuckDBSource
+
+    values = ",".join(f"('{state}', {i})" for i, state in enumerate(["CA"] * 10 + ["TX"] * 3))
+    source = DuckDBSource(uri=":memory:", ephemeral=True, tables={"sales": f"SELECT * FROM (VALUES {values}) t(state, amount)"})
+    editor = FlowDash(components=COMPONENTS, notifications=False)
+    bind_source(editor, source)
+    set_row_ceiling(editor, 5)
+    ops = DashboardOps(editor)
+    try:
+        ops.add_node(SOURCE_ID, {"ref": "data"}, name="data")
+        ops.add_node(TABLE_ID, {"table": "sales"}, name="sales")
+        ops.connect("data.source", "sales.source")
+        ops.add_node(TABLE_VIEW_ID, {}, name="rows")
+        ops.connect("sales.pipeline", "rows.data")
+        rows = editor.node_component(ops.instance_id("rows"))
+        rows.__flowdash_apply_filters__({"state": Predicate("state", "in", ("TX",))})
+        assert not rows._error
+        assert len(rows._last_frame) == 3
+    finally:
+        editor.dispose()

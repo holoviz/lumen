@@ -16,7 +16,7 @@ cannot be resolved.
 """
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -29,9 +29,7 @@ from ..data.contracts import (
 from ..data.sql import inline_tables
 from ..sources.base import Source
 from .defaults import field_column
-from .views import (  # noqa: F401, re-exported for packages naming the chart view
-    VIEW_ID, view_fields,
-)
+from .views import view_fields
 
 # The ids of Lumen's FlowDash components, which saved dashboards refer to.
 SOURCE_ID = "Lumen/source"
@@ -138,11 +136,6 @@ def spec_fields(spec: Any) -> set[str]:
     return _spec_fields(spec)
 
 
-def _view_reader(component: Any) -> Callable[[Any], set[str]] | None:
-    """How the view node of ``component`` reads columns from its spec, or None if it is no view node."""
-    return view_fields(component)
-
-
 def _through(lineage, upstream):
     """The columns of the pipeline ``upstream`` maps back from, for a column of a step after it."""
     def columns(column: str) -> set[str]:
@@ -176,7 +169,7 @@ def _reader_fields(doc: Mapping[str, Any], node: str) -> dict[str, set[str]]:
                 if config.get("field"):
                     fields[target] = upstream(config["field"])
                 queue.append((target, upstream))
-            elif (read := _view_reader(component)) is not None:
+            elif (read := view_fields(component)) is not None:
                 seen.add(target)
                 fields[target] = set().union(*(upstream(f) for f in read(config.get("spec") or {})))
             elif component in COLUMN_USES:

@@ -1,9 +1,10 @@
 """
 ``lumen.flowdash`` and ``lumen.agent`` stand on FlowDash's views and Lumen's
-SQL layer only: neither imports the classic dashboard stack (views, widget
+SQL layer only: neither directly imports the classic dashboard stack (views, widget
 filters, pandas transforms, variables, global state, dashboard and target),
 which Lumen 2.0 removes. The modules are read, not imported, so a lazy
-import inside a function counts too.
+import inside a function counts too. Importing ``lumen`` itself still loads
+those modules, so this checks the two packages' own imports, not what they load.
 """
 from __future__ import annotations
 

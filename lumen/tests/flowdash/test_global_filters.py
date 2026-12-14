@@ -564,7 +564,7 @@ class TestNodes:
         chart.__flowdash_apply_filters__({"state": Predicate("state", "in", ("TX",))})
         assert chart_rows(ops, "chart") == [("A", 5), ("A", 10)]
         assert any("\"state\" IN ('TX')" in q for q in executed)
-        assert len(fetch(chart.data)) == 4
+        assert len(fetch(getattr(chart.data, "_pipeline", chart.data))) == 4
         chart.__flowdash_apply_filters__({})
         assert len(node(ops, "chart")._last_frame) == 4
         ops.editor.dispose()
@@ -581,7 +581,7 @@ class TestNodes:
         executed.clear()
         view.__flowdash_apply_filters__({"state": Predicate("state", "in", ("TX",))})
         assert any("\"state\" IN ('TX')" in q for q in executed)
-        assert len(fetch(view.data)) == 4
+        assert len(fetch(getattr(view.data, "_pipeline", view.data))) == 4
         ops.editor.dispose()
 
     def test_a_table_node_shows_its_filtered_rows_and_outputs_every_row(self, duckdb_source):

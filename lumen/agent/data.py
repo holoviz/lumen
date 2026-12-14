@@ -456,7 +456,7 @@ def _describe_node(ops, name: str, sql_chars: int | None) -> str | None:
             if isinstance(definition, dict) and "field" in definition
         )
         return f"- {name} (chart of {_feeder(ops, name)}; {mark or 'composite'}; {fields})"
-    if (view := _graph.view_class(component)) is not None:
+    if (view := _graph.view_kind(component)) is not None:
         spec = json.dumps(config.get("spec") or {}, separators=(",", ":"))
         if sql_chars is not None and len(spec) > sql_chars:
             spec = f"{spec[:sql_chars]} [... {len(spec) - sql_chars} more characters]"
@@ -607,7 +607,7 @@ def analyses_listing(ops) -> str | None:
 
 def listed(component: str) -> bool:
     """Whether list_tables shows the nodes of ``component``: those in ``LISTED`` and every Lumen view node."""
-    return component in LISTED or _graph.view_class(component) is not None
+    return component in LISTED or _graph.view_kind(component) is not None
 
 
 def placed_nodes(ops) -> str | None:
