@@ -103,9 +103,8 @@ mcp = ['fastmcp', 'panel-flowdash[mcp]']
 evals = ['pydantic-evals >=2.60']
 
 [project.scripts]
-lumen-spec = "lumen.command:main"
+lumen = "lumen.command:main"
 lumen-ai = "lumen.command.ai:main"
-lumen = "lumen.command.ai:main"
 
 [project.entry-points.'panel.io.rest']
 lumen = "lumen.rest:lumen_rest_provider"

@@ -449,7 +449,7 @@ def missing_metric(name: str, metrics: Mapping[str, Metric]) -> str:
         return f"The app defines no metric `{name}`; its metrics are: {', '.join(f'`{m}`' for m in metrics)}."
     return (
         "The app defines no metrics. Define them in the `metrics:` section of the project file "
-        "(`flowdash.yaml`, or `lumen serve --flowdash --project FILE`)."
+        "(`flowdash.yaml`, or `lumen serve --project FILE`)."
     )
 
 
@@ -458,7 +458,7 @@ def missing_source(ref: str, sources: Mapping[str, Source]) -> str:
     if sources:
         return f"The app provides no source `{ref}`; its sources are: {', '.join(f'`{r}`' for r in sorted(sources))}."
     return (
-        "The app provides no Lumen sources. Serve the data with `lumen serve <data> --flowdash`, "
+        "The app provides no Lumen sources. Serve the data with `lumen serve <data>`, "
         "or set `editor_options = {\"context\": {\"lumen.sources\": {\"data\": source}}}` "
         "in the FlowDash project's `__init__.py`."
     )

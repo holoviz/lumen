@@ -1,0 +1,165 @@
+from __future__ import annotations
+
+import argparse
+import logging
+
+from pathlib import Path
+
+import bokeh.command.subcommands.serve
+
+from bokeh.settings import settings
+from panel.command import Serve
+from tornado.process import task_id
+
+YAML_SUFFIXES = ('.yml', '.yaml')
+
+_BUILD_SINGLE_HANDLER_APPLICATIONS = bokeh.command.subcommands.serve.build_single_handler_applications
+
+
+class LumenServe(Serve):
+    """
+    Serves data files, folders, URLs and connection strings in a FlowDash
+    app whose dashboards are built from Lumen's nodes. A YAML file among
+    the paths is the app's project file.
+    """
+
+    _admin_link_prefix: str | None = None
+    _ssl = False
+
+    def __init__(self, parser: argparse.ArgumentParser) -> None:
+        super().__init__(parser=parser)
+        group = parser.add_argument_group("Lumen")
+        group.add_argument(
+            "--db-path",
+            help="The SQLite database dashboards are saved in (default: dashboards.db).",
+        )
+        group.add_argument(
+            "--project",
+            metavar="FILE",
+            help="""
+            The project file (flowdash.yaml) whose sections configure the app: its catalog,
+            metrics, analyses, access rules and models. A YAML file among the served paths
+            is taken as the project file too. Defaults to flowdash.yaml next to the data
+            files, if there is one.
+            """,
+        )
+        group.add_argument(
+            "--upload-dir",
+            metavar="DIR",
+            help="""
+            Where files people upload are kept (default: an uploads folder next to the
+            project file). Uploads are off until an admin turns them on under Admin, Uploads.
+            """,
+        )
+        group.add_argument(
+            "--analysis",
+            action="append",
+            metavar="MODULE[:NAME]",
+            help="""
+            A Lumen Analysis dashboards and the agent may run, as 'module:Name' or
+            'path/to/file.py:Name', or a module or file alone for every Analysis it
+            defines. Repeat it for more. The project file's analyses: section gives
+            them access rules.
+            """,
+        )
+        group.add_argument(
+            "--agent-model",
+            action="append",
+            metavar="MODEL[=LABEL]",
+            help="""
+            A pydantic-ai model for Lumen's agents, e.g. 'openai:gpt-6-luna'. Repeat it,
+            or separate models with commas, to let people pick the model in the chat; the
+            first is the default and 'openai:gpt-6-luna=Luna' names one 'Luna' in the
+            picker. Without it, or models in the project file's ai: section, the app has
+            no agent.
+            """,
+        )
+
+    def invoke(self, args: argparse.Namespace) -> bool:
+        from panel.io.application import build_applications
+
+        from ..flowdash.analysis import import_analyses
+        from ..flowdash.app import build_routes
+        from ..flowdash.project import project_beside
+
+        paths = [str(path) for path in args.files or []]
+        projects = [path for path in paths if Path(path).suffix.lower() in YAML_SUFFIXES]
+        data = [path for path in paths if path not in projects]
+        project = args.project
+        if len(projects) > 1 or (projects and project):
+            raise ValueError("Serve one project file: give it as --project or as the one YAML path.")
+        project = project or (projects[0] if projects else None)
+        if project is not None and not Path(project).is_file():
+            raise ValueError(f"The project file {project} does not exist.")
+        # Configured as the base command configures it later, so the project file is logged now.
+        logging.basicConfig(format=args.log_format, filename=args.log_file)
+        logging.getLogger("lumen").setLevel(settings.py_log_level(args.log_level) or logging.INFO)
+        project = project or project_beside(data)
+        if project is not None:
+            logging.getLogger("lumen.flowdash").info("Reading the project file %s", project)
+        analyses = import_analyses(args.analysis) if args.analysis else None
+        routes = build_routes(
+            data, db_path=args.db_path, agent_model=args.agent_model, project=project,
+            upload_dir=args.upload_dir, analyses=analyses,
+        )
+        self._flowdash_apps = build_applications(routes, location=True)
+        self._admin_link_prefix = None
+        if not _project_admins(project):
+            from panel_flowdash.admin import admin_token
+
+            # Printed from customize_server, once the server is bound to its port; the app
+            # would print only the path on the first visit. The token is made here, before
+            # Bokeh forks --num-procs workers, so that every worker accepts the same link.
+            admin_token()
+            self._admin_link_prefix = "/" + args.prefix.strip("/") if args.prefix else ""
+        # The base command would read the data files as apps; the routes above serve them.
+        bokeh.command.subcommands.serve.build_single_handler_applications = _BUILD_SINGLE_HANDLER_APPLICATIONS
+        args.files = []
+        args.args = None
+        return super().invoke(args)
+
+    def customize_applications(self, args, applications):
+        return self._flowdash_apps
+
+    def customize_kwargs(self, args, server_kwargs):
+        from bokeh.embed.bundle import extension_dirs
+        from bokeh.server.views.multi_root_static_handler import (
+            MultiRootStaticHandler,
+        )
+
+        kwargs = super().customize_kwargs(args, server_kwargs)
+        # Resolved by Bokeh from --ssl-certfile or BOKEH_SSL_CERTFILE.
+        self._ssl = bool(kwargs.get("ssl_certfile"))
+        # Dashboard pages live below the root, e.g. /asset/<id>, and load
+        # extension resources relative to it.
+        kwargs["extra_patterns"].append(
+            (r"/.+/static/extensions/(.*)", MultiRootStaticHandler, dict(root=extension_dirs))
+        )
+        return kwargs
+
+    def customize_server(self, server):
+        server = super().customize_server(server)
+        # With --num-procs every forked worker gets here; the first one prints the link.
+        if self._admin_link_prefix is not None and not task_id():
+            from panel_flowdash.admin import show_admin_link
+            from panel_flowdash.command import server_base_url
+
+            show_admin_link(
+                server_base_url(server.address, server.port, ssl=self._ssl, prefix=self._admin_link_prefix)
+            )
+        return server
+
+
+def _project_admins(project: str | Path | None) -> list[str]:
+    """The admins the FlowDash project file names; the working directory's when none is given."""
+    from panel_flowdash.admin import project_admins
+    from panel_flowdash.project import (
+        PROJECT_FILE, Project, ProjectError, parse_project_data,
+    )
+
+    path = Path(project) if project is not None else Path.cwd() / PROJECT_FILE
+    try:
+        data, positions = parse_project_data(path.read_text(encoding="utf-8"), str(path))
+    except (OSError, UnicodeDecodeError, ProjectError):
+        return []
+    return project_admins(Project(str(path), data, positions, {}))

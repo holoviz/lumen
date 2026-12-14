@@ -1,6 +1,6 @@
 """
 Serve the demo with its delay-profile analysis registered, which ``lumen serve``
-has no option for. Everything else matches ``lumen serve --flowdash``:
+has no option for. Everything else matches ``lumen serve``:
 
     python serve.py --port 5077 [--agent-model openrouter:openai/gpt-6-luna] [--basic-auth demo_users.json]
 

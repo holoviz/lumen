@@ -32,7 +32,7 @@ The assistant needs a model provider's key in the environment: `OPENROUTER_API_K
 python seed.py                         # imports dashboards/*.yaml into dashboards.db (once)
 export FLOWDASH_MCP_STDIO_COMMANDS="python mcp_server.py"
 export OPENROUTER_API_KEY=...
-lumen serve data/flights data/weather.db --flowdash --project flowdash.yaml \
+lumen serve data/flights data/weather.db --project flowdash.yaml \
   --basic-auth demo_users.json --cookie-secret "$(python -c 'import secrets; print(secrets.token_urlsafe(32))')" \
   --agent-model openrouter:openai/gpt-6-luna
 ```

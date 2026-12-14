@@ -1,6 +1,6 @@
 """
 A FlowDash app over data the host provides, built from Lumen's nodes; what
-``lumen serve --flowdash`` serves.
+``lumen serve`` serves.
 """
 from __future__ import annotations
 
@@ -259,7 +259,7 @@ def resolve_sources(data: Sequence[str | os.PathLike | Source]) -> list[Source]:
 def _names(source: Source) -> tuple[str, list[str]]:
     """
     The name ``source`` is named by, and the names earlier releases of
-    ``lumen serve --flowdash`` may have given it.
+    ``lumen serve`` may have given it.
     """
     if source in _NAMES:
         return _NAMES[source]
