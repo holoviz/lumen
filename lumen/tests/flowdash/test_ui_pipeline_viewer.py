@@ -76,3 +76,17 @@ def test_pipeline_panel_follows_its_controls(page):
     expect(page.locator(".lumen-pipeline-shape")).to_have_text("1 row · 3 columns")
     cells = page.locator(".lumen-pipeline-preview .tabulator-row .tabulator-cell[tabulator-field='id']")
     expect(cells).to_have_count(1)
+
+
+def test_controls_of_a_filtered_pipeline_follow_its_inspector(page):
+    pipeline = _pipeline(sql_transforms=[SQLLimit(limit=3, controls=["limit"])])
+    filtered, _ = pipeline.apply_filters([Predicate("id", "ge", 2)])
+    serve_component(page, pn.panel(filtered))
+
+    expect(page.locator(".lumen-pipeline-shape")).to_have_text("2 rows · 3 columns", timeout=20000)
+    limit = page.get_by_role("textbox", name="Limit")
+    limit.fill("1")
+    limit.press("Enter")
+    expect(page.locator(".lumen-pipeline-shape")).to_have_text("1 row · 3 columns")
+    cells = page.locator(".lumen-pipeline-preview .tabulator-row .tabulator-cell[tabulator-field='id']")
+    expect(cells).to_have_count(1)

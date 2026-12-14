@@ -32,6 +32,7 @@ import param
 import sqlglot
 
 from panel.viewable import Viewer
+from sqlglot import exp
 
 from .data import predicates as P
 from .util import in_kernel as _in_kernel
@@ -67,6 +68,7 @@ class PipelineSummary:
     steps: tuple[str, ...] = ()
     predicates: tuple[str, ...] = ()
     sql: str | None = None
+    compiled: bool = False
     columns: tuple[ColumnInfo, ...] = ()
     rows: int | None = None
     dims: dict[str, int] = field(default_factory=dict)
@@ -133,15 +135,32 @@ def _pretty_sql(sql: str, dialect: str | None) -> str:
 
 def _shown_sql(sql: str, dialect: str | None) -> str | None:
     """
-    ``sql`` with every string literal and anything that looks like a
-    credential hidden, or None when it cannot be shown safely. Table
-    definitions can inline data or signed locations, so even the literals
-    of a plain query are hidden.
+    ``sql`` with every literal that could be data hidden, and anything that
+    looks like a credential, or None when it cannot be shown safely. Table
+    definitions can inline data or locations, so the strings and numbers of
+    a query are all hidden, except the counts of ``LIMIT`` and ``OFFSET``.
     """
     from .flowdash.redact import REDACTED, _redact_sql, _Redactor
 
     shown = _Redactor(os.environ).shown(_redact_sql(_pretty_sql(sql, dialect), dialect or "duckdb"))
-    return None if shown == REDACTED else shown
+    if shown == REDACTED:
+        return None
+    try:
+        tree = sqlglot.parse_one(shown, read=dialect)
+    except Exception:
+        return None
+    if tree is None:
+        return None
+
+    def hide(node: exp.Expression) -> exp.Expression:
+        if isinstance(node, exp.Literal) and not isinstance(node.parent, (exp.Limit, exp.Offset)):
+            return exp.Literal.string(REDACTED)
+        return node
+
+    try:
+        return _pretty_sql(tree.transform(hide).sql(dialect=dialect), dialect)
+    except Exception:
+        return None
 
 
 def _steps(pipeline: Pipeline) -> tuple[str, ...]:
@@ -232,14 +251,14 @@ def summarize(pipeline: Pipeline) -> PipelineSummary:
     else:
         columns = ()
         try:
-            data = pipeline.data
-            if data is None:
-                errors.append("Could not compute the data.")
-            else:
-                frame = nw.from_native(data, eager_only=True)
-                rows = len(frame)
-                columns = _output_columns(frame, catalog)
+            # The data a pipeline already holds, else to_frame(): reading
+            # pipeline.data would compute it and publish a failure as a notification.
+            current = pipeline._held_data()
+            frame = pipeline.to_frame() if current is None else nw.from_native(current, eager_only=True)
+            rows = len(frame)
+            columns = _output_columns(frame, catalog)
         except Exception as e:
+            frame = None
             errors.append(_failure("compute the data", e))
 
     return PipelineSummary(
@@ -250,6 +269,7 @@ def summarize(pipeline: Pipeline) -> PipelineSummary:
         steps=_steps(pipeline),
         predicates=tuple(_predicate_sql(p, dialect) for p in pipeline.predicates),
         sql=sql,
+        compiled=compiled,
         columns=columns,
         rows=rows,
         dims=dims,
@@ -287,9 +307,15 @@ def _provenance(summary: PipelineSummary) -> str:
     return text
 
 
-def _preview_frame(pipeline: Pipeline, summary: PipelineSummary, rows: int) -> nw.DataFrame[Any]:
+def _preview_frame(pipeline: Pipeline, summary: PipelineSummary, rows: int) -> nw.DataFrame[Any] | None:
+    """
+    The first ``rows`` rows, or None when the pipeline's result could not be
+    computed, which the summary already reports and which is not retried.
+    """
     if summary.frame is not None:
         return summary.frame.head(rows)
+    if not summary.compiled:
+        return None
     return pipeline.to_frame(limit=rows)
 
 
@@ -324,11 +350,11 @@ def static_html(pipeline: Pipeline, summary: PipelineSummary | None = None, rows
     except Exception as e:
         parts.append(f"<p><em>{html.escape(_failure('load a preview', e))}</em></p>")
     else:
-        if len(frame):
+        if frame is not None and len(frame):
             columns = [str(c) for c in frame.columns]
             records = [{c: v for c, v in zip(columns, row, strict=True)} for row in frame.iter_rows()]
             parts.append(f"<details open><summary>Preview</summary>{_html_table(columns, records)}</details>")
-        else:
+        elif frame is not None:
             parts.append("<p>No rows.</p>")
     return "\n".join(parts)
 
@@ -380,7 +406,7 @@ class PipelineViewer(Viewer):
 
     def __init__(self, **params: Any):
         super().__init__(**params)
-        self._data_watcher: weakref.finalize | None = None
+        self._watchers: list[weakref.finalize] = []
         self._table: Any = None
         self._layout = pmui.Column(sizing_mode="stretch_width", margin=(5, 10), css_classes=["lumen-pipeline-viewer"])
         # Panel keeps the layout, not the viewer, so the layout owns the
@@ -392,10 +418,11 @@ class PipelineViewer(Viewer):
     def _watch_data(self) -> None:
         # The pipeline only holds a weak reference to the viewer, so a viewer
         # nobody displays any more is collected and stops watching.
-        if self._data_watcher is not None:
-            self._data_watcher()
-            self._data_watcher = None
-        if self.pipeline is None or "data" not in self.pipeline.param:
+        for watcher in self._watchers:
+            watcher()
+        self._watchers = []
+        pipeline = self.pipeline
+        if pipeline is None or "data" not in pipeline.param:
             return
         ref = weakref.ref(self)
 
@@ -403,8 +430,22 @@ class PipelineViewer(Viewer):
             if (viewer := ref()) is not None:
                 viewer._refresh()
 
-        watcher = self.pipeline.param.watch(refresh, "data")
-        self._data_watcher = weakref.finalize(self, self.pipeline.param.unwatch, watcher)
+        watcher = pipeline.param.watch(refresh, "data")
+        self._watchers.append(weakref.finalize(self, pipeline.param.unwatch, watcher))
+        if not getattr(pipeline, "_lean", False):
+            return
+
+        # A filtered copy has no callbacks of its own, but it shares its
+        # controls with the pipeline it came from, which the viewer follows.
+        def invalidate(*events: Any) -> None:
+            pipeline._column_meta_cache = None
+            pipeline._base_column_meta_cache = None
+            refresh()
+
+        for component in (*pipeline.traverse("filters"), *pipeline.traverse("transforms"), *pipeline.traverse("sql_transforms")):
+            names = ["value"] if component in pipeline.traverse("filters") else list(component.param)
+            watcher = component.param.watch(invalidate, names)
+            self._watchers.append(weakref.finalize(self, component.param.unwatch, watcher))
 
     @param.depends("pipeline", watch=True)
     def _pipeline_changed(self) -> None:
@@ -477,16 +518,21 @@ class PipelineViewer(Viewer):
         return tabs
 
     def _preview(self, pipeline: Pipeline, summary: PipelineSummary) -> Any:
-        from panel_flowdash.ui.text import text_typography
+        from panel_flowdash.ui.text import text_alert, text_typography
+        from panel_flowdash.views import Table
 
         if summary.rows == 0:
             return text_typography("No rows", variant="body2", css_classes=["lumen-pipeline-empty"], margin=10)
-        from panel_flowdash.views import Table
-
-        # A pipeline that does not run as one SQL statement was already
-        # materialized for the summary, so the preview reads that result.
-        data = pipeline if summary.frame is None else summary.frame
-        self._table = Table(data=data, row_limit=self.preview_rows)
+        # Fetched here, inside the error boundary, because the Table view
+        # would show the exception's own message. The summary's frame is
+        # that of a pipeline that does not run as one SQL statement.
+        try:
+            frame = _preview_frame(pipeline, summary, self.preview_rows)
+        except Exception as e:
+            return text_alert(_failure("load a preview", e), alert_type="warning", sizing_mode="stretch_width")
+        if frame is None:
+            return text_typography("No preview", variant="body2", css_classes=["lumen-pipeline-empty"], margin=10)
+        self._table = Table(data=frame, row_limit=self.preview_rows)
         return pmui.Column(self._table, height=360, sizing_mode="stretch_width", margin=0, css_classes=["lumen-pipeline-preview"])
 
     def _schema(self, summary: PipelineSummary) -> pn.widgets.Tabulator:

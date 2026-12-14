@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import gc
+import json
 
 from unittest.mock import patch
 
@@ -23,8 +24,8 @@ from lumen.sources.base import InMemorySource
 from lumen.tests.flowdash.test_import_boundary import (
     ROOT, _forbidden, _imported,
 )
-from lumen.transforms.base import Columns
-from lumen.transforms.sql import SQLLimit
+from lumen.transforms.base import Columns, Transform
+from lumen.transforms.sql import SQLColumns, SQLLimit
 
 DuckDBSource = pytest.importorskip("lumen.sources.duckdb").DuckDBSource
 
@@ -84,7 +85,7 @@ def test_viewer_shows_provenance_schema_sql_and_preview(pipeline):
     assert list(tabs._names) == ["Preview", "Schema", "SQL"]
 
     table = viewer._table
-    assert isinstance(table, Table) and table.data is pipeline and table.row_limit == 2
+    assert isinstance(table, Table) and len(table.data) == 2 and table.row_limit == 2
     assert table._last_frame["id"].to_list() == [1, 2]
 
     schema = _css(viewer, "lumen-pipeline-schema")[0]
@@ -327,7 +328,7 @@ def test_nothing_shows_connection_details_hidden_sql_or_error_messages():
     with patch.object(Pipeline, "row_count", boom), patch.object(Pipeline, "to_frame", boom):
         viewer = PipelineViewer(pipeline=sql)
         bundle = mimebundle(sql)
-    assert [a.object for a in viewer.__panel__().select(pmui.Alert)] == ["Could not count the rows (RuntimeError)."]
+    assert [a.object for a in viewer.__panel__().select(pmui.Alert)] == ["Could not count the rows (RuntimeError).", "Could not load a preview (RuntimeError)."]
     assert "Could not load a preview (RuntimeError)." in bundle["text/html"]
     assert SENTINEL not in bundle["text/html"]
 
@@ -351,3 +352,82 @@ def test_catalog_text_and_sql_display_literally():
     tokens = MarkdownIt().parse(sql.object)
     assert [(t.type, t.info) for t in tokens] == [("fence", "sql")]
     assert tokens[0].content == viewer.summary.sql + "\n" and "```" in viewer.summary.sql
+
+
+def test_inline_data_of_every_type_is_hidden_from_the_sql_but_not_from_the_query():
+    inline = (
+        "SELECT * FROM (VALUES (1, 'East', 10), (2, 'West', 987654321), "
+        "(3, '/private/record.csv', 20)) v(id, region, amount)"
+    )
+    source = DuckDBSource(tables={"t": inline})
+    filtered, _ = Pipeline(source=source, table="t").apply_filters([Predicate("region", "eq", "East")])
+    ran = filtered.compiled_sql()
+    assert "987654321" in ran and "/private/record.csv" in ran
+    viewer = PipelineViewer(pipeline=filtered)
+    shown = [viewer.summary.sql, mimebundle(filtered)["text/html"]]
+    assert all("987654321" not in text and "private" not in text for text in shown)
+    assert filtered.compiled_sql() == ran
+    limited = Pipeline(source=source, table="t", sql_transforms=[SQLLimit(limit=2)])
+    assert "LIMIT 2" in summarize(limited).sql
+
+
+def _failing_pipeline(calls):
+    class Boom(Transform):
+        def apply(self, table):
+            calls.append(1)
+            raise RuntimeError("connection failed: sentinel-xyz")
+
+    return Pipeline(source=InMemorySource(tables={"t": pd.DataFrame({"a": [1, 2]})}), table="t", transforms=[Boom()])
+
+
+def test_failing_transform_runs_once_and_shows_no_driver_message():
+    calls = []
+    pipeline = _failing_pipeline(calls)
+    calls.clear()
+    with pn.config.set(notifications=True):
+        viewer = PipelineViewer(pipeline=pipeline)
+        bundle = mimebundle(pipeline)
+    assert len(calls) == 2  # once for each of the two displays
+    from bokeh.document import Document
+
+    doc = Document()
+    viewer.__panel__().get_root(doc)
+    live = json.dumps(doc.to_json(), default=str)
+    assert "sentinel-xyz" not in live and "sentinel-xyz" not in bundle["text/html"]
+    assert [a.object for a in viewer.__panel__().select(pmui.Alert)] == ["Could not compute the data (RuntimeError)."]
+
+
+def test_failing_preview_fetch_is_named_by_its_type_in_the_live_view(pipeline):
+    def boom(self, **kwargs):
+        raise RuntimeError("connection failed: sentinel-xyz")
+
+    with patch.object(Pipeline, "to_frame", boom):
+        viewer = PipelineViewer(pipeline=pipeline)
+    alerts = [a.object for a in viewer.__panel__().select(pmui.Alert)]
+    assert alerts == ["Could not load a preview (RuntimeError)."]
+    assert not _css(viewer, "lumen-pipeline-preview")
+
+
+def test_controls_of_a_filtered_pipeline_update_its_viewer(source):
+    limit = SQLLimit(limit=3, controls=["limit"])
+    pipeline = Pipeline(source=source, table="sales", sql_transforms=[limit])
+    filtered, _ = pipeline.apply_filters([Predicate("id", "ge", 2)])
+    viewer = PipelineViewer(pipeline=filtered)
+    assert viewer.summary.rows == 2
+    limit.limit = 1
+    assert viewer.summary.rows == 1 and "1 row" in viewer.summary.shape
+    viewer.pipeline = None
+    limit.limit = 3
+    assert viewer.summary is None
+
+
+def test_changing_the_projection_updates_schema_and_shape(source):
+    columns = SQLColumns(columns=["id", "region"])
+    pipeline = Pipeline(source=source, table="sales", sql_transforms=[columns])
+    viewer = PipelineViewer(pipeline=pipeline)
+    assert [c.name for c in viewer.summary.columns] == ["id", "region"]
+    columns.columns = ["id"]
+    assert [c.name for c in viewer.summary.columns] == ["id"]
+    assert viewer.summary.shape.endswith("1 column")
+    pipeline.sql_transforms = [SQLColumns(columns=["id", "amount"])]
+    assert [c.name for c in viewer.summary.columns] == ["id", "amount"]

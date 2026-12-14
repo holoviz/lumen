@@ -293,6 +293,7 @@ class Pipeline(Viewer, Component):
         self._update_widget_instance = None
         self._loading = False
         self._initialized = False
+        self._lean = _lean
         self._column_meta_cache: dict[str, ColumnMeta] | None = None
         self._base_column_meta_cache: dict[str, ColumnMeta] | None = None
         super().__init__(source=source, table=table, filters=filters, schema=schema, **params)
@@ -409,6 +410,12 @@ class Pipeline(Viewer, Component):
         if controls:
             return Row(controls, viewer)
         return viewer
+
+    def _held_data(self):
+        """The data this pipeline holds, or None, without computing it as reading ``data`` does."""
+        if self._lean or self._stale:
+            return None
+        return self._param__private.values.get('data')
 
     def _repr_mimebundle_(self, include=None, exclude=None):
         from .pipeline_viewer import mimebundle
@@ -1329,6 +1336,10 @@ class Pipeline(Viewer, Component):
     def _update_data(self, *events: param.parameterized.Event, force: bool = False):
         if not self._initialized or self._loading:
             return
+        if any(e.name in ('sql_transforms', 'table') or isinstance(e.obj, SQLTransform) for e in events):
+            # They change the columns the result has, not only its rows.
+            self._column_meta_cache = None
+            self._base_column_meta_cache = None
         if not force and not self.auto_update and not self.update:
             self._stale = True
             return
