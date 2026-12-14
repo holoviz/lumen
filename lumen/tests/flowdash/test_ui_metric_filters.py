@@ -47,7 +47,6 @@ def stop_servers():
     state.kill_all_servers()
 
 
-@pytest.mark.xfail(strict=True, reason="FlowDash's views offer only their input's own columns to global filters")
 def test_the_filter_bar_lists_and_filters_a_metric_dimension(page):
     source = DuckDBSource(uri=":memory:", tables={"flights": FLIGHTS})
     editor = FlowDash(components=COMPONENTS, notifications=False)

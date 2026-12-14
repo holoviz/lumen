@@ -67,7 +67,7 @@ from .uploads import (
 from .views import (
     DECKGL_ID, FORMER_VIEW_IDS, GRID_ID, TABLE_VIEW_ID, VIEW_ID, VIEW_KINDS,
     ViewKind, alias_former_views, current_view_id, register_chart_hooks,
-    view_kind, views_read_pipelines,
+    view_kind,
 )
 
 COMPONENTS.update(TRANSFORM_COMPONENTS)
@@ -209,5 +209,4 @@ __all__ = [
     "unbind_source",
     "upload_formats",
     "view_kind",
-    "views_read_pipelines",
 ]

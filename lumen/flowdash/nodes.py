@@ -1107,6 +1107,7 @@ def fetch(pipeline: Pipeline, limit: int = RESULT_LIMIT, timeout: float = NODE_T
 
 # The most distinct values a select filter offers, as panel-flowdash caps them.
 FILTER_OPTIONS = 1000
+_RANGE_KINDS = ("integer", "number", "date", "datetime")
 
 
 class FilterMismatch(ValueError):
@@ -2166,8 +2167,32 @@ class QueryablePipeline:
         record_query(self._pipeline.source, tables=[self._pipeline.table])
         return values
 
+    def column_span(self, col: str) -> tuple[Any, Any] | None:
+        span = self._pipeline.column_span(col)
+        record_query(self._pipeline.source, tables=[self._pipeline.table])
+        return span
+
+    def filterable_columns(self) -> list[str]:
+        """The columns a filter can use: the result's own and the dimensions of a metric it aggregates."""
+        return filter_columns(self._pipeline) or []
+
+    def filter_values(self, column: str) -> list[Any] | tuple[Any, Any] | None:
+        """The ``(min, max)`` of a number or time column, the distinct values of any other."""
+        dimension = metric_dimensions(self._pipeline).get(column)
+        kind = dimension[1] if dimension else (pipeline_column_types(self._pipeline) or {}).get(column)
+        return column_values(self._pipeline, column, FILTER_OPTIONS, span=kind in _RANGE_KINDS)
+
     def apply_filters(self, predicates: Any) -> tuple[QueryablePipeline, list[Any]]:
-        filtered, unapplied = self._pipeline.apply_filters(predicates)
+        from panel_flowdash.queryable import UnappliedFilter
+
+        dimensions = metric_dimensions(self._pipeline)
+        before = [p for p in predicates if p.field in dimensions]
+        filtered, unapplied = self._pipeline.apply_filters([p for p in predicates if p.field not in dimensions])
+        if before:
+            conditions, mismatched = global_conditions(filtered, {p.field: p for p in before})
+            unapplied = [*unapplied, *(UnappliedFilter(column, reason) for column, reason in mismatched.items())]
+            if conditions:
+                filtered = conditioned_pipeline(filtered, conditions, self._ceiling)
         return QueryablePipeline(filtered, self._ceiling), unapplied
 
     def to_frame(self, *, limit: int | None = None) -> Any:
@@ -2207,7 +2232,7 @@ def _describe_source(source: Any) -> str:
 
 register_converter(PIPELINE_TYPE, "DataFrame", pipeline_frame)
 # FlowDash's views take the pipeline itself, so their filters, columns and row limit are part of
-# its query; see ``lumen.flowdash.views.views_read_pipelines``.
+# its query.
 register_converter(PIPELINE_TYPE, "Queryable", pipeline_queryable)
 register_converter(PIPELINE_TYPE, "Number", pipeline_number)
 register_converter(PIPELINE_TYPE, SOURCE_TYPE, pipeline_source, describe=_describe_source)

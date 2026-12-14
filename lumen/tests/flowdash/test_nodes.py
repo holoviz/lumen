@@ -88,7 +88,7 @@ def test_sql_node_runs_query_once_in_source_engine(source, executed):
     data = output(ops, "by_category", "data")
 
     assert isinstance(pipeline, Pipeline)
-    assert _instance(ops, "chart")._last_frame.rows() == [("A", 15), ("B", 20)]
+    assert sorted(_instance(ops, "chart")._last_frame.rows()) == [("A", 15), ("B", 20)]
     assert sorted(map(tuple, data.values.tolist())) == [("A", 15), ("B", 20)]
     assert [q for q in executed if not q.endswith("LIMIT 0")] == [" ".join(result_sql(source, QUERY).split())]
 

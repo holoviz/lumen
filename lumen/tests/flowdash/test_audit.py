@@ -219,6 +219,15 @@ def test_a_queryable_pipeline_logs_a_filter_s_value_lookup(source, session):
     assert {entry["table"] for entry in _entries(session)} == {"orders"}
 
 
+def test_a_queryable_pipeline_logs_a_range_filter_s_span_lookup(source, session):
+    from lumen.flowdash.nodes import QueryablePipeline
+    from lumen.pipeline import Pipeline
+
+    span = QueryablePipeline(Pipeline(source=source, table="orders"), 1000).column_span("amount")
+    assert span is not None
+    assert {entry["table"] for entry in _entries(session)} == {"orders"}
+
+
 def _agent(source):
     editor = FlowDash(
         components=COMPONENTS, notifications=False, history=False, context={SOURCES_KEY: {"shop": source}}
