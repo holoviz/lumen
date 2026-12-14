@@ -12,20 +12,16 @@ from .state import state
 from .transforms.base import Transform
 
 if TYPE_CHECKING:
-    from .dashboard import Dashboard
-    from .layout import Layout
     from .sources.data import DataT
     from .views.base import View
 
 _LAZY_ATTRS = {
-    "Dashboard": (".dashboard", "Dashboard"),
-    "Layout": (".layout", "Layout"),
     "View": (".views.base", "View"),
 }
 
 # Declared so type checkers treat these as public now that lumen ships py.typed
 __all__ = [
-    "Dashboard", "Filter", "Layout", "Pipeline", "Source", "Transform", "View",
+    "Filter", "Pipeline", "Source", "Transform", "View",
     "__version__", "config", "read", "state",
 ]
 

@@ -75,7 +75,7 @@ pn.serve(build_routes(["penguins.csv"], agent_model="openai:gpt-6-luna"))
 
 ## Learn more
 
-- [Documentation](https://lumen.holoviz.org/en/docs/latest/) and the [examples gallery](https://lumen.holoviz.org/en/docs/latest/examples/gallery/)
+- [Documentation](https://lumen.holoviz.org/en/docs/latest/) and the [tutorials](https://lumen.holoviz.org/en/docs/latest/examples/tutorials/)
 - [The FlowDash app](https://github.com/holoviz/lumen/blob/branch_2.0/docs/configuration/flowdash.md): options, sources, metrics and nodes
 - [Running with local models](https://github.com/holoviz/lumen/blob/branch_2.0/docs/configuration/local_models.md) through Ollama
 - Questions and ideas on [Discourse](https://discourse.holoviz.org/c/lumen/) and [Discord](https://discord.com/invite/rb6gPXbdAr)

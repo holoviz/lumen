@@ -77,13 +77,12 @@ SECTIONS = {
             "Data sources", "what lumen.read and the app take: files, URLs, DataFrames, xarray, databases, remote Parquet and Zarr",
         ),
     },
-    ("Chat app and dashboards", "The browser app built on the same agents, and YAML dashboards."): {
+    ("Chat app and dashboards", "The browser app built on the same agents."): {
         "getting_started/launching_lumen.md": ("Launching Lumen", "lumen-ai serve from the command line or Python"),
         "getting_started/using_lumen_ai.md": ("Using Lumen AI", "asking, refining and exporting in the chat app"),
         "configuration/cli.md": ("Command line", "every lumen-ai serve option"),
         "configuration/ui.md": ("UI", "configuring the chat app"),
         "getting_started/building_lumen_apps.md": ("Building apps", "embedding Lumen in Panel apps"),
-        "configuration/spec/index.md": ("YAML dashboards", "declarative dashboards from a spec"),
     },
     ("Customize and extend", "Add agents, tools, analyses and context for a domain."): {
         "extending.md": ("Extending Lumen", "where custom components plug in"),
@@ -97,7 +96,6 @@ SECTIONS = {
     ("Optional", "Background and contribution docs, safe to skip."): {
         "faq.md": ("FAQ", "common questions"),
         "examples/tutorials/index.md": ("Tutorials", "end-to-end example apps"),
-        "examples/gallery/index.md": ("Gallery", "example dashboards"),
         "contributing.md": ("Contributing", "repository setup and workflow for changing Lumen itself"),
     },
 }

@@ -9,8 +9,7 @@ from panel.chat import ChatInterface
 from panel.viewable import Viewer
 from panel_material_ui.chat import ChatMessage
 
-from ...dashboard import Config
-from ...state import state
+from ...state import Config, state
 from ..actor import ContextProvider
 from ..context import TContext
 from ..llm import Llm, Message

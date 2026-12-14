@@ -9,10 +9,8 @@ from __future__ import annotations
 import json
 import warnings
 
-from functools import partial
 from typing import Any, ClassVar, Literal
 
-import pandas as pd
 import param  # type: ignore
 
 from panel.io.cache import _container_hash, _hash_funcs, is_equal
@@ -24,10 +22,10 @@ from param.parameterized import bothmethod
 
 from .state import state
 from .util import (
-    VARIABLE_RE, check_class_value, check_rx_method, cleanup_expr,
-    is_class_spec, is_ref, parameter_class_bound, refuse_file_path,
-    refuse_file_reading_type, resolve_class_spec, resolve_module_reference,
-    resolve_rx_operation, resolve_spec_class,
+    check_class_value, check_rx_method, is_class_spec, is_ref,
+    parameter_class_bound, refuse_file_path, refuse_file_reading_type,
+    resolve_class_spec, resolve_module_reference, resolve_rx_operation,
+    resolve_spec_class,
 )
 from .validation import (
     ValidationError, match_suggestion_message, reverse_match_suggestion,
@@ -73,67 +71,20 @@ class Component(Parameterized):
         if self._allows_refs:
             params = self._extract_refs(params, self._refs)
         super().__init__(**params)
-        for p, ref in self._refs.items():
-            if isinstance(state.variables, dict):
-                continue
-            elif isinstance(ref, str) and '$variables' in ref:
-                ref_vars = VARIABLE_RE.findall(ref)
-                state.variables.param.watch(partial(self._update_ref, p, ref), ref_vars)
-                if '.' not in p and p not in params:
-                    self._update_ref(p, ref)
 
     def _extract_refs(self, params: dict[str, Any], refs: dict[str, Any]):
-        # Deferred: .variables subclasses MultiTypeComponent from this module.
-        from .variables import Variable
         processed = {}
         for pname, pval in params.items():
             if is_ref(pval):
                 refs[pname] = pval
-            elif isinstance(pval, (WidgetBase, param.Parameter, Variable)):
-                var = state.variables.add_variable(pval)
-                processed[pname] = var.value
-                refs[pname] = f'$variables.{var.name}'
-                continue
             elif isinstance(pval, dict):
                 subrefs = {}
                 processed[pname] = self._extract_refs(pval, subrefs)
                 for subkey, subref in subrefs.items():
                     refs[f'{pname}.{subkey}'] = subref
-                continue
             else:
                 processed[pname] = pval
         return processed
-
-    def _update_ref(self, pname: str, ref: str, *events: param.parameterized.Event):
-        """
-        Component should implement appropriate downstream events
-        following a change in a variable.
-        """
-        expr = cleanup_expr(ref)
-        new_value = pd.eval(expr, local_dict=dict(state.variables), engine='python')
-        if '.' in pname:
-            pname, *keys = pname.split('.')
-            old = getattr(self, pname)
-            current = new = old.copy()
-            for k in keys[:-1]:
-                current = current[k]
-            current[keys[-1]] = new_value
-        else:
-            new = new_value
-        self.param.update({pname: new})
-
-    def _sync_refs(self, trigger: bool = True):
-        updates = []
-        for p, ref in self._refs.items():
-            if isinstance(state.variables, dict):
-                continue
-            elif isinstance(ref, str) and '$variables' in ref:
-                with param.discard_events(self):
-                    self._update_ref(p, ref)
-                    pname, *_ = p.split('.')
-                    updates.append(pname)
-        if trigger:
-            self.param.trigger(*updates)
 
     def _serialize_param_ref(self, obj, objects=None):
         if isinstance(obj, WidgetBase):
@@ -627,10 +578,6 @@ class Component(Parameterized):
     ##################################################################
     # Public API
     ##################################################################
-
-    @property
-    def refs(self) -> list[str]:
-        return [v for k, v in self._refs.items() if v.startswith('$variables.')]
 
     @classmethod
     def from_spec(cls, spec: dict[str, Any] | str) -> Component:

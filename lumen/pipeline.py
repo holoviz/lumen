@@ -4,12 +4,10 @@ import copy
 import datetime as dt
 import math
 import re
-import sys
 import weakref
 
 from collections.abc import Mapping, Sequence
 from functools import partial
-from itertools import product
 from typing import (
     TYPE_CHECKING, Any, ClassVar, Literal,
 )
@@ -20,7 +18,6 @@ import pandas as pd
 import panel as pn
 import param  # type: ignore
 import sqlglot
-import tqdm  # type: ignore
 
 from panel.io.document import unlocked
 from panel.io.state import state as pn_state
@@ -41,8 +38,8 @@ from .transforms.sql import (
     SQLTransform,
 )
 from .util import (
-    DATAFRAME_BACKENDS, VARIABLE_RE, as_narwhals, as_pandas, catch_and_notify,
-    collect_lazy, get_dataframe_schema, is_narwhals, is_ref, to_backend,
+    DATAFRAME_BACKENDS, as_narwhals, as_pandas, catch_and_notify, collect_lazy,
+    get_dataframe_schema, is_narwhals, is_ref, to_backend,
 )
 from .validation import ValidationError, match_suggestion_message
 
@@ -182,18 +179,6 @@ class DataFrame(param.DataFrame):
             if internal_is_None or (obj._stale and obj.auto_update):
                 obj._update_data(force=True)
         return super().__get__(obj, objtype)
-
-
-def expand_queries(values, groups=('filters', 'variables')):
-    spec_groups = []
-    for group in groups:
-        if group in values:
-            var_names, var_values = zip(*values[group].items(), strict=False)
-            variable_space = (dict(zip(var_names, vs, strict=False)) for vs in product(*var_values))
-        else:
-            variable_space = [{}]
-        spec_groups.append(list(variable_space))
-    return [dict(zip(groups, group, strict=False)) for group in product(*spec_groups)]
 
 
 class Pipeline(Viewer, Component):
@@ -444,19 +429,6 @@ class Pipeline(Viewer, Component):
             break
         context['pipelines'][self.name] = spec
         return spec
-
-    @property
-    def refs(self) -> list[str]:
-        refs = self.source.refs.copy()
-        for filt in self.filters:
-            for ref in filt.refs:
-                if ref not in refs:
-                    refs.append(ref)
-        for transform in self.sql_transforms+self.transforms:
-            for ref in transform.refs:
-                if ref not in refs:
-                    refs.append(ref)
-        return refs
 
     def _filter_query(self) -> dict:
         """Build the query dict of active filter conditions for this table."""
@@ -1332,10 +1304,6 @@ class Pipeline(Viewer, Component):
         if self._update_widget_instance is not None:
             self._update_widget_instance.loading = True
         try:
-            # Ensure all refs are up-to-date before we run the pipeline
-            for f in self.filters+self.transforms+self.sql_transforms:
-                f._sync_refs()
-
             new_data = self._compute_data()
             if pn_state._unblocked(pn_state.curdoc):
                 with unlocked():
@@ -1514,12 +1482,7 @@ class Pipeline(Viewer, Component):
         sql_transform_specs = spec.pop('sql_transforms', [])
         params['sql_transforms'] = [Transform.from_spec(tspec) for tspec in sql_transform_specs]
 
-        # Instantiate and populate pre-cache
-        precache = params.pop('precache', None)
-        obj = cls(**params)
-        if precache:
-            obj.precache(precache)
-        return obj
+        return cls(**params)
 
     def add_filter(
         self, filt: Filter | type[Filter] | Widget, field: str | None = None, **kwargs
@@ -1646,78 +1609,6 @@ class Pipeline(Viewer, Component):
         return type(self)(**dict({p: v for p, v in self.param.values().items()
                                   if p != 'name'}, **params))
 
-    def precache(
-        self, queries: dict[str, dict[str, list[Any]]] | list[dict[str, dict[str, Any]]]
-    ) -> None:
-        """
-        Populates the cache of the :class:`lumen.sources.base.Source` with the provided queries.
-
-        Queries can be provided in two formats:
-
-          - A dictionary containing 'filters' and 'variables'
-            dictionaries each containing lists of values to compute
-            a cross-product for, e.g.
-
-              {
-                'filters': {
-                  <filter>': ['a', 'b', 'c', ...],
-                  ...
-                },
-                'variables': {
-                  <variable>: [0, 2, 4, ...],
-                  ...
-                }
-              }
-          - A list containing dictionaries of explicit values
-            for each filter and variables.
-
-              [{
-                 'filters': {<filter>: 'a'},
-                 'variables': {<variable>: 0}
-               },
-               {
-                 'filters': {<filter>: 'a'},
-                 'variables': {<variable>: 1}
-               },
-               ...
-              ]
-        """
-        if not self.source.cache_dir or not self.precache:
-            return
-
-        if not isinstance(queries, list):
-            queries = expand_queries(queries)
-
-        old_auto = self.auto_update
-        self.auto_update = False
-        restore = None
-        for qspec in tqdm.tqdm(queries, leave=True, file=sys.stdout):
-            try:
-                previous = self._set_spec(qspec)
-                if restore is None:
-                    restore = previous
-                self._update_data(force=True)
-            except Exception as e:
-                raise e
-        if restore:
-            self._set_spec(restore)
-            self._update_data(force=True)
-        self.auto_update = old_auto
-
-    def _set_spec(self, spec: dict[str, Any]):
-        previous: dict[str, dict[str, Any]] = {'variables': {}, 'filters': {}}
-        filters = self.traverse('filters')
-        for var_name, var_val in spec.get('variables', {}).items():
-            variable = state.variables._vars[var_name]
-            previous['variables'][var_name] = variable.value
-            variable.value = var_val
-        filt_spec = spec.get('filters', {})
-        for filt in filters:
-            if filt.field in filt_spec:
-                previous['filters'][filt.field] = filt.value
-                filt.value = filt_spec[filt.field]
-        return previous
-
     def traverse(self, type) -> list[Transform] | list[Filter]:
         """
         Returns all Filter or Transform objects in a potentially chained
@@ -1744,20 +1635,6 @@ class Pipeline(Viewer, Component):
         if controls:
             col.append('<div style="font-size: 1.5em; font-weight: bold;">Transforms</div>')
         col.extend(controls)
-        variables, variable_controls = [], []
-        for transform in transforms:
-            for ref in transform.refs:
-                var_refs = VARIABLE_RE.findall(ref)
-                for var_ref in var_refs:
-                    if var_ref not in variables:
-                        variables.append(var_ref)
-        for var_ref in variables:
-            vpanel = state.variables._vars[var_ref].panel
-            if vpanel is not None:
-                variable_controls.append(vpanel)
-        if variable_controls:
-            col.append('<div style="font-size: 1.5em; font-weight: bold;">Variables</div>')
-        col.extend(variable_controls)
         if not self.auto_update:
             col.append(self._update_widget)
         return col

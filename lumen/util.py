@@ -1028,32 +1028,6 @@ def is_ref(value):
         return False
     return bool(VARIABLE_RE.findall(value)) or bool(REF_RE.match(value))
 
-def extract_refs(spec, ref_type=None):
-    refs = []
-    if isinstance(spec, dict):
-        for v in spec.values():
-            for ref in extract_refs(v, ref_type):
-                if ref not in refs:
-                    refs.append(ref)
-    elif isinstance(spec, list):
-        for v in spec:
-            for ref in extract_refs(v, ref_type):
-                if ref not in refs:
-                    refs.append(ref)
-    elif is_ref(spec):
-        refs.append(spec)
-    if ref_type is None:
-        return refs
-    filtered = [ref for ref in refs if f'${ref_type}' in ref[1:]]
-    return filtered
-
-def cleanup_expr(expr):
-    ref_vars = VARIABLE_RE.findall(expr)
-    for var in ref_vars:
-        re_var = r'\$variables\.' + var
-        expr = re.sub(re_var, var, expr)
-    return expr
-
 def catch_and_notify(message=None):
     """Catch exception and notify user
 
@@ -1089,7 +1063,7 @@ def catch_and_notify(message=None):
                 # Deferred: .state imports extract_refs from this module.
                 from .state import state as session_state
                 if session_state.config and session_state.config.on_error:
-                    state.execute(partial(state.config.on_error, e))
+                    state.execute(partial(session_state.config.on_error, e))
                 if pn.config.notifications:
                     log.error(
                         f"{func.__qualname__!r} raised {type(e).__name__}: {e}"

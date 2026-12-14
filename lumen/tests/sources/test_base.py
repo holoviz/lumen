@@ -168,15 +168,6 @@ def test_file_source_get_tables(source):
     assert tables == ['test']
 
 
-def test_file_source_variable(make_variable_filesource, mixed_df):
-    root = os.path.dirname(__file__)
-    source = make_variable_filesource(root)
-    state.variables.tables = {'test': 'test2.csv'}
-    df = source.get('test')
-    expected = mixed_df.iloc[::-1].reset_index(drop=True)
-    assert_df_equal(df, expected)
-
-
 def test_extension_of_comlicated_url(source):
     url = "https://api.tfl.gov.uk/Occupancy/BikePoints/@{stations.stations.id}?app_key=random_numbers"
     source.tables["test"] = url

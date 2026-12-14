@@ -28,18 +28,7 @@ nav = [
       {"Census Data AI Explorer" = "examples/tutorials/census_data_ai_explorer.md"},
       {"Mesonet Weather Explorer" = "examples/tutorials/mesonet_weather_explorer.md"},
       {"Weather API Explorer" = "examples/tutorials/weather_openapi_explorer.md"},
-      {"Massive Stock Explorer" = "examples/tutorials/massive_stock_explorer.md"},
-      {"Build Dashboard with Spec" = "examples/tutorials/penguins_dashboard_spec.md"}
-    ]},
-    {"Gallery" = [
-      {"Overview" = "examples/gallery/index.md"},
-      {"Penguins" = "examples/gallery/penguins.md"},
-      {"London Bike Points" = "examples/gallery/bikes.md"},
-      {"Seattle Weather" = "examples/gallery/seattle.md"},
-      {"NYC Taxi" = "examples/gallery/nyc_taxi.md"},
-      {"Precipitation" = "examples/gallery/precip.md"},
-      {"Earthquakes" = "examples/gallery/earthquakes.md"},
-      {"Wind Turbines" = "examples/gallery/windturbines.md"}
+      {"Massive Stock Explorer" = "examples/tutorials/massive_stock_explorer.md"}
     ]}
   ]},
   {"Configuration" = [
@@ -59,20 +48,7 @@ nav = [
     {"Reports" = "configuration/reports.md"},
     {"Coordinator" = "configuration/coordinators.md"},
     {"Embeddings" = "configuration/embeddings.md"},
-    {"Vector Stores" = "configuration/vector_stores.md"},
-    {"Specs" = [
-      {"Overview" = "configuration/spec/index.md"},
-      {"Core Concepts" = "configuration/spec/concepts.md"},
-      {"Loading Data" = "configuration/spec/sources.md"},
-      {"Transforming Data" = "configuration/spec/pipelines.md"},
-      {"Visualizing Data" = "configuration/spec/views.md"},
-      {"Variables & References" = "configuration/spec/variables.md"},
-      {"Custom Components" = "configuration/spec/customization.md"},
-      {"Python API" = "configuration/spec/python-api.md"},
-      {"Data Downloads" = "configuration/spec/downloads.md"},
-      {"Authentication" = "configuration/spec/authentication.md"},
-      {"Deployment" = "configuration/spec/deployment.md"}
-    ]}
+    {"Vector Stores" = "configuration/vector_stores.md"}
   ]},
   {"Extending Lumen" = "extending.md"},
   {"Reference" = [
@@ -93,7 +69,6 @@ nav = [
       {"Data" = "reference/api/data.md"},
       {"Pipeline" = "reference/api/pipeline.md"},
       {"Filters" = "reference/api/filters.md"},
-      {"Variables" = "reference/api/variables.md"},
       {"Sources" = "reference/api/sources.md"},
       {"Transforms" = "reference/api/transforms.md"},
       {"Views" = "reference/api/views.md"}

@@ -35,7 +35,6 @@ dependencies = [
     "httpx",
     "hvplot",
     "instructor >=1.17.0",
-    "intake <2",
     "jinja2 >3.0",
     "jsonschema",
     "markdown-it-py",
@@ -106,8 +105,6 @@ evals = ['pydantic-evals >=2.60']
 lumen = "lumen.command:main"
 lumen-ai = "lumen.command.ai:main"
 
-[project.entry-points.'panel.io.rest']
-lumen = "lumen.rest:lumen_rest_provider"
 
 [tool.hatch.version]
 source = "vcs"
