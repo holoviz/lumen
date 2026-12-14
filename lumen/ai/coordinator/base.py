@@ -18,14 +18,15 @@ import param
 from panel.chat import ChatFeed
 from panel.io.state import state
 from panel.layout.base import ListLike, NamedListLike
-from panel.pane import HTML, Image
+from panel.pane import HTML
+from panel.pane.image import Image
 from panel.viewable import Viewer
 from panel.widgets import Tabulator
 from panel_material_ui import (
     Card, ChatInterface, ChatStep, Column, Tabs, Typography,
 )
 
-from ..actor import Actor
+from ..actor import Actor, NullStep
 from ..agents import (
     Agent, AnalysisAgent, ChatAgent, SourceAgent, ValidationAgent,
 )
@@ -91,8 +92,9 @@ class Plan(Section):
 
     def merge(self, other):
         super().merge(other)
-        self.follow_up_type = other.follow_up_type
-        self.planner_actors = list(other.planner_actors)
+        other_plan = cast(Plan, other)
+        self.follow_up_type = other_plan.follow_up_type
+        self.planner_actors = list(other_plan.planner_actors)
         return self
 
     def _edges(self) -> list[tuple[int, int, str]]:
@@ -228,7 +230,14 @@ class Plan(Section):
             log_debug(f"\033[96mCompleted: {task.title}\033[0m", show_length=False)
         return outputs, task_context
 
-    async def _handle_task_execution_error(self, e: Exception, task: ActorTask, context: TContext, step: ChatStep, i: int) -> tuple[list[Any], TContext]:
+    async def _handle_task_execution_error(
+        self,
+        e: Exception,
+        task: ActorTask,
+        context: TContext,
+        step: ChatStep | NullStep,
+        i: int,
+    ) -> tuple[list[Any], TContext]:
         """
         Handle exceptions that occur during task execution.
         Returns outputs if the error was handled successfully, None if the error should be re-raised.

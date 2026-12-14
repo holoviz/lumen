@@ -275,23 +275,27 @@ def warn_on_unused_variables(string, kwargs, prompt_label):
         )
 
 
-def get_root_exception(e: Exception, depth: int = 5, exceptions: tuple[Exception] | None = None) -> Exception | None:
+def get_root_exception(
+    e: BaseException,
+    depth: int = 5,
+    exceptions: tuple[type[BaseException], ...] | None = None,
+) -> BaseException:
     """
     Recursively get the root cause of an exception up to a specified depth.
 
     Parameters
     ----------
-    e : Exception
+    e : BaseException
         The exception to analyze
     depth : int
         Maximum recursion depth to avoid infinite loops
-    exceptions : list[Exception]
+    exceptions : tuple[type[BaseException], ...]
         List of exception types to consider as root causes. If None, all exceptions are considered.
 
     Returns
     -------
-    Exception | None
-        The root cause exception if found, otherwise None
+    BaseException
+        The deepest cause reached within the depth limit.
     """
     for _ in range(depth):
         if exceptions and isinstance(e, tuple(exceptions)):
@@ -1199,7 +1203,11 @@ def class_name_to_llm_spec_key(class_name: str) -> str:
     return result
 
 
-def wrap_logfire(span_name: str | None = None, extract_args: bool = True, **instrument_kwargs):
+def wrap_logfire(
+    span_name: str | None = None,
+    extract_args: bool | list[str] = True,
+    **instrument_kwargs,
+):
     """
     Decorator to instrument a function with logfire if llm.logfire_tags is provided.
     Expects the decorated function to have an 'llm' attribute (on self) or be passed via instrument_kwargs.

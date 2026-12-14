@@ -90,7 +90,7 @@ class NullStep:
     def __init__(self, success_title: str | None = None):
         self.status = None
         self.success_title = success_title
-        self.failed_title = None
+        self.failed_title: str | None = None
 
     def stream(self, text, **kwargs):
         log_debug(f"[NullStep] {text}")
