@@ -1,6 +1,5 @@
 """An Analysis gets its input as the type it declares, with the filters applied first."""
 
-from typing import TYPE_CHECKING
 
 import narwhals as nw
 import numpy as np
@@ -17,9 +16,6 @@ from lumen.flowdash.analysis import classify_result, input_kind, run_analysis
 from lumen.flowdash.nodes import globally_filtered, table_pipeline
 from lumen.pipeline import Pipeline
 from lumen.sources.duckdb import DuckDBSource
-
-if TYPE_CHECKING:
-    import polars as pl  # noqa: F401
 
 pl = pytest.importorskip("polars")
 pa = pytest.importorskip("pyarrow")
@@ -185,3 +181,8 @@ def test_any_narwhals_compatible_result_becomes_a_pipeline_and_a_domain_object_p
     result = classify_result(model, "model")
     assert result.kind == "object" and result.value is model and result.view is not None
     assert classify_result("text", "note").kind == "view"
+
+
+def test_a_union_with_a_pipeline_arm_gets_the_pipeline_whatever_the_order():
+    assert input_kind(taking(pd.DataFrame | Pipeline))[0] == "pipeline"
+    assert input_kind(taking(Pipeline | pd.DataFrame))[0] == "pipeline"

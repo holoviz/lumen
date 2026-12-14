@@ -518,3 +518,40 @@ def test_refresh_runs_each_data_query_once(executed):
     executed.clear()
     editor.param.trigger("refresh")
     assert executed == []
+
+
+def parameterized():
+    return DuckDBSource(
+        uri=":memory:", tables={"t": "SELECT * FROM range(10) r(i) WHERE i >= ?"}, table_params={"t": [0]},
+    )
+
+
+def test_a_filter_on_a_table_that_takes_parameters_keeps_every_match_beyond_the_ceiling():
+    pipeline = conditioned_pipeline(table_pipeline(parameterized(), "t", limit=5), [("i", (7, 9))], limit=5)
+    assert sorted(fetch(pipeline, 5)["i"].tolist()) == [7, 8, 9]
+
+
+def test_a_step_after_a_filter_on_a_table_that_takes_parameters_aggregates_the_matches():
+    filtered = conditioned_pipeline(table_pipeline(parameterized(), "t", limit=5), [("i", (7, 9))], limit=5)
+    step = SQLAggregate(columns=["i"], method="sum", write="duckdb")
+    out = transformed_pipeline(filtered, step, {"i": {"type": "integer"}}, limit=5)
+    assert fetch(out, 5).to_dict("records") == [{"i": 24}]
+
+
+def test_a_filter_value_is_coerced_to_the_column_type_on_a_source_without_sql():
+    frame = pd.DataFrame({"v": [1, 6, 10]})
+    source = InMemorySource(tables={"t": frame})
+    pipeline = conditioned_pipeline(table_pipeline(source, "t"), [("v", "6")])
+    assert fetch(pipeline)["v"].tolist() == [6]
+
+
+def test_a_bucket_predicate_keeps_its_flag_through_a_pipeline_round_trip():
+    from lumen.flowdash.nodes import condition_predicate
+
+    predicate = condition_predicate("d", (dt.date(2024, 1, 1), dt.date(2024, 1, 3)), buckets=True)
+    assert isinstance(predicate, Between) and predicate.bucket
+    plain = condition_predicate("d", (dt.date(2024, 1, 1), dt.date(2024, 1, 3)))
+    assert not plain.bucket
+    source = DuckDBSource.from_df({"t": pd.DataFrame({"d": pd.to_datetime(["2024-01-01"]), "v": [1]})})
+    kept = Pipeline(source=source, table="t")._with_predicates((predicate,))
+    assert kept.predicates == (predicate,) and kept.predicates[0].bucket

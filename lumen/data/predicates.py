@@ -301,6 +301,8 @@ class Between:
     end: Any = None
     closed: RangeClosed = "both"
     column_type: ColumnType | None = None
+    bucket: bool = False
+    """Whether the interval selects the buckets of a truncated time dimension whose start is in it, rather than the rows."""
 
     def __post_init__(self) -> None:
         if not self.column:
@@ -640,6 +642,7 @@ def coerce_predicate(
             end,
             closed=predicate.closed,
             column_type=effective_type,
+            bucket=predicate.bucket,
         )
 
     raise PredicateError(f"Unsupported predicate type {type(predicate).__name__}.")

@@ -18,6 +18,7 @@ fetching rows.
 from __future__ import annotations
 
 import re
+import sys
 
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
@@ -37,7 +38,7 @@ from ..pipeline import Pipeline
 from ..sources.duckdb import DuckDBSource
 from ..transforms.sql import SQLLimit, SQLTransform
 from ..util import as_pandas
-from .audit import reads_from
+from .audit import query_source_of, reads_from
 from .checks import (
     DENIED_FUNCTIONS, _function_name, _read, pipeline_columns,
 )
@@ -167,16 +168,20 @@ class SQLDerive(SQLTransform):
         return self.to_sql(exp.select(*projection).from_(subquery))
 
 
-def frame_pipeline(pipeline: Pipeline, limit: int) -> Pipeline:
+def frame_pipeline(pipeline: Pipeline) -> Pipeline:
     """
-    The first ``limit`` rows of ``pipeline``, whose source does not run
-    SQL or which is derived from another pipeline, fetched with its
-    predicates applied, as the table of an in-memory DuckDB source, so the
-    steps that follow run as SQL there.
+    The rows of ``pipeline``, whose source does not run SQL or which is
+    derived from another pipeline, fetched with its predicates applied, as
+    the table of an in-memory DuckDB source, so the steps that follow run as
+    SQL there. All of its rows are read: a step such as an aggregation must
+    see every one, and the row limit that follows the step caps its output.
+    The rows are fetched when the node resolves and held in a connection of
+    their own.
     """
-    rows = as_pandas(fetch(pipeline, limit)).copy()
+    rows = as_pandas(fetch(pipeline, sys.maxsize)).copy()
     table = re.sub(r"\W+", "_", pipeline.table or "").strip("_") or "frame"
     source = DuckDBSource.from_df({table: rows})
+    reads_from(source, query_source_of(pipeline.source))
     return Pipeline(source=source, table=table, name=table)
 
 
@@ -217,9 +222,9 @@ def transformed_pipeline(pipeline: Pipeline, step: SQLTransform, schema: dict[st
     with ``schema`` as its columns. The step becomes part of the query of
     a pipeline read straight from a SQL source, before the row limit, which
     the query gets at ``limit`` rows unless it has one, after the
-    pipeline's predicates, see ``settled_pipeline``. The first ``limit``
-    rows of any other pipeline are read into an in-memory DuckDB source
-    first, see ``frame_pipeline``.
+    pipeline's predicates, see ``settled_pipeline``. Any other
+    pipeline's rows are read into an in-memory DuckDB source first, see
+    ``frame_pipeline``.
     """
     if is_failure(pipeline):
         raise ValueError(f"The input failed: {failure_text(pipeline)}")
@@ -227,7 +232,7 @@ def transformed_pipeline(pipeline: Pipeline, step: SQLTransform, schema: dict[st
         raise ValueError(f"Expected a Lumen pipeline, got {type(pipeline).__name__}.")
     sql_ready = pipeline.pipeline is None and pipeline.source._supports_sql
     settled = settled_pipeline(pipeline) if sql_ready else None
-    pipeline = settled if settled is not None else frame_pipeline(pipeline, limit)
+    pipeline = settled if settled is not None else frame_pipeline(pipeline)
     sql_transforms = list(pipeline.sql_transforms)
     at = next((i for i, t in enumerate(sql_transforms) if isinstance(t, SQLLimit)), None)
     if at is None:

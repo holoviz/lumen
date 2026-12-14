@@ -430,7 +430,9 @@ def _kind_of(annotation: Any) -> tuple[InputKind, Any]:
         return _FRAME_KINDS.get((module, name), "pipeline"), None
     if typing.get_origin(annotation) in (typing.Union, types.UnionType):
         args = [a for a in typing.get_args(annotation) if a is not type(None)]
-        return _kind_of(args[0]) if args else ("pipeline", None)
+        # A Pipeline arm wins, so the analysis gets the lazy pipeline, whatever order the arms are in.
+        kinds = [_kind_of(a) for a in args]
+        return next((k for k in kinds if k[0] == "pipeline"), kinds[0] if kinds else ("pipeline", None))
     if annotation is None or annotation in (typing.Any, object) or not isinstance(annotation, type):
         return "pipeline", None
     if issubclass(annotation, Pipeline) or getattr(annotation, "_is_protocol", False):

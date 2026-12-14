@@ -281,3 +281,15 @@ async def test_distinct_values_logs_only_a_query_that_ran(source, session, monke
         editor.dispose()
     (entry,) = _entries(session)
     assert entry["tool"] == "distinct_values" and entry["table"] == "customers" and entry["source"] == "shop"
+
+
+def test_a_step_on_a_source_without_sql_names_the_source_it_reads(session, monkeypatch):
+    import pandas as pd
+
+    from lumen.flowdash.transforms import SQLAggregate, frame_pipeline
+    from lumen.sources.base import InMemorySource
+
+    memory = InMemorySource(tables={"t": pd.DataFrame({"g": ["a", "b"], "v": [1, 2]})})
+    monkeypatch.setattr(flowdash_nodes, "dashboard_context", lambda: {SOURCES_KEY: {"shop": memory}})
+    framed = frame_pipeline(table_pipeline(memory, "t"))
+    assert source_name(framed.source) == "shop"

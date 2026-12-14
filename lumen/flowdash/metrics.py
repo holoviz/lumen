@@ -948,13 +948,17 @@ class MetricPreFilter(SQLPreFilter):
     have, e.g. a state when the query ranks projects, filters the rows the
     query reads rather than its result. ``predicates`` holds the typed
     predicates of each table, compiled into a subquery of that table where
-    the query's result reads it.
+    the query's result reads it. It does not use the ``conditions`` of
+    ``SQLPreFilter``.
     """
 
     tables = param.Dict(default={}, doc="The columns of each table the query reads.")
 
     predicates = param.Dict(default={}, doc="""
         The typed predicates (``lumen.data.predicates``) filtering each table, by table.""")
+
+    column_types = param.Dict(default={}, doc="""
+        The type of each column of each table the predicates name, which their values are coerced to.""")
 
     transform_type: ClassVar[str] = "sql_metric_prefilter"
 
@@ -974,7 +978,10 @@ class MetricPreFilter(SQLPreFilter):
     def _filtered_table(self, table: str, alias: str | None = None) -> exp.Subquery:
         """``table`` as a subquery keeping the rows its predicates match."""
         query = exp.select("*").from_(exp.Table(this=exp.Identifier(this=table, quoted=True)))
-        where = P.compile_predicates(self.predicates.get(table) or (), dialect=P.normalize_dialect(self.write))
+        where = P.compile_predicates(
+            self.predicates.get(table) or (), dialect=P.normalize_dialect(self.write),
+            column_types=self.column_types.get(table),
+        )
         if where is not None:
             query = query.where(where)
         return query.subquery(alias=alias or table)

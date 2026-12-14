@@ -355,3 +355,24 @@ def test_aggregate_puts_null_groups_last_on_every_engine(make, tmp_path, monkeyp
     ops = chain(make(tmp_path), (AGGREGATE_ID, {"by": ["region"], "columns": ["amount"], "method": "count"}))
     assert [r[0] for r in rows(ops)][:2] == ["north", "south"]
     assert pd.isna(rows(ops)[-1][0])
+
+
+def test_an_aggregate_sums_every_row_of_a_source_without_sql_not_only_the_first_ceiling_rows():
+    from lumen.flowdash import table_pipeline
+    from lumen.flowdash.transforms import SQLAggregate, transformed_pipeline
+
+    source = InMemorySource(tables={"t": pd.DataFrame({"g": ["a"] * 10, "v": [1] * 10})})
+    step = SQLAggregate(by=["g"], columns=["v"], method="sum", write="duckdb")
+    schema = {"g": {"type": "string"}, "v": {"type": "integer"}}
+    out = transformed_pipeline(table_pipeline(source, "t", limit=5), step, schema, limit=5)
+    assert fetch(out, 5).to_dict("records") == [{"g": "a", "v": 10}]
+
+
+def test_an_aggregate_sums_every_row_of_an_analysis_result_beyond_the_ceiling():
+    from lumen.flowdash.analysis import _frame_pipeline
+    from lumen.flowdash.transforms import SQLAggregate, transformed_pipeline
+
+    pipeline = _frame_pipeline(pd.DataFrame({"g": ["a"] * 10, "v": [1] * 10}), "result")
+    step = SQLAggregate(columns=["v"], method="sum", write="duckdb")
+    out = transformed_pipeline(pipeline, step, {"v": {"type": "integer"}}, limit=5)
+    assert fetch(out, 5).to_dict("records") == [{"v": 10}]
