@@ -229,8 +229,11 @@ def test_gridded_pipeline_shows_its_dimensions():
 
 
 def test_panel_of_a_pipeline_is_its_viewer(pipeline):
-    assert isinstance(pipeline.__panel__(), PipelineViewer)
-    assert isinstance(pn.panel(pipeline), pmui.Column)
+    viewer = pipeline.__panel__()
+    assert isinstance(viewer, PipelineViewer) and viewer.controls
+    layout = pn.panel(pipeline)
+    assert isinstance(layout, pn.Row) and not layout[0].visible
+    assert isinstance(layout[1], pmui.Column)
 
 
 def test_panel_of_a_pipeline_with_controls_updates_on_request(source):
@@ -597,3 +600,85 @@ def test_notebook_fallback_reuses_the_live_viewers_result():
         bundle = mimebundle(pipeline)
     assert bundle["text/plain"] == "Pipeline('t', InMemorySource, 2 rows · 1 column)"
     assert len(calls) == 1
+
+
+def _limit_widget(layout):
+    return next(pane._widgets["limit"] for pane in layout.select(pn.Param) if "limit" in pane._widgets)
+
+
+@pytest.mark.parametrize("filtered", [False, True])
+def test_replacing_a_controlled_transform_rebuilds_its_widgets(source, filtered):
+    pipeline = Pipeline(source=source, table="sales", sql_transforms=[SQLLimit(limit=3, controls=["limit"])])
+    if filtered:
+        pipeline, _ = pipeline.apply_filters([Predicate("id", "ge", 1)])
+    layout = pn.panel(pipeline)
+    assert _limit_widget(layout).value == 3
+    pipeline.sql_transforms = [SQLLimit(limit=1, controls=["limit"])]
+    widget = _limit_widget(layout)
+    assert widget.value == 1
+    assert [o.object for o in _css_in(layout, "lumen-pipeline-shape")] == ["1 row · 3 columns"]
+    widget.value = 2
+    assert [o.object for o in _css_in(layout, "lumen-pipeline-shape")] == ["2 rows · 3 columns"]
+    assert len(pipeline.to_frame()) == 2
+
+
+def test_apply_refreshes_the_data_a_filtered_pipeline_holds(source):
+    limit = SQLLimit(limit=3, controls=["limit"])
+    pipeline = Pipeline(source=source, table="sales", sql_transforms=[limit], auto_update=False)
+    filtered, _ = pipeline.apply_filters([Predicate("id", "ge", 2)])
+    assert len(filtered.data) == 2
+    viewer = PipelineViewer(pipeline=filtered)
+    limit.limit = 1
+    assert len(filtered.data) == 2 and filtered._stale
+    filtered.update = True
+    assert not filtered._stale
+    assert len(filtered.data) == 1 and len(filtered.to_frame()) == 1
+    assert viewer.summary.rows == 1 and len(viewer._table._last_frame) == 1
+
+
+def test_columns_named_by_a_filtered_out_row_get_neutral_names():
+    from bokeh.document import Document
+
+    inline = "SELECT 2 AS id, 'excluded-sentinel', 5 AS kept_alias UNION ALL SELECT 1, 'kept', 6"
+    source = DuckDBSource(tables={"t": inline})
+    filtered, _ = Pipeline(source=source, table="t").apply_filters([Predicate("id", "eq", 1)])
+    ran = filtered.compiled_sql()
+    assert "'excluded-sentinel'" in list(filtered.to_frame().columns)
+    viewer = PipelineViewer(pipeline=filtered)
+    assert [c.name for c in viewer.summary.columns] == ["id", "column_2", "kept_alias"]
+    assert viewer._table._last_frame.columns == ["id", "column_2", "kept_alias"]
+    doc = Document()
+    viewer.__panel__().get_root(doc)
+    schema = viewer._schema(viewer.summary).value
+    shown = [
+        json.dumps(doc.to_json(), default=str), schema.to_json(),
+        mimebundle(filtered)["text/html"], pv.static_html(filtered),
+    ]
+    assert not [text for text in shown if "sentinel" in text]
+    assert filtered.compiled_sql() == ran
+
+
+def test_columns_named_by_constants_of_a_python_pipeline_get_neutral_names():
+    source = DuckDBSource(tables={"t": "SELECT 1 AS id, 'secret-value' UNION ALL SELECT 2, 'other'"})
+    pipeline = Pipeline(source=source, table="t", transforms=[Columns(columns=["id", "'secret-value'"])])
+    summary = summarize(pipeline)
+    assert not summary.compiled
+    assert [c.name for c in summary.columns] == ["id", "column_2"]
+    page = pv.static_html(pipeline, summary)
+    assert "<th>Column_2</th>" in page and "Secret-Value" not in page
+
+
+def test_sql_shows_projections_and_aggregates_beside_inline_rows():
+    source = DuckDBSource(tables={
+        "sales": ROWS,
+        "picked": "SELECT id, amount FROM sales",
+        "totals": "SELECT region, SUM(amount) AS total, COUNT(*) FROM sales GROUP BY region",
+        "mixed": "SELECT id, region FROM sales UNION ALL SELECT 9, 'North'",
+    })
+    picked = summarize(Pipeline(source=source, table="picked")).sql
+    assert "id," in picked and "amount" in picked and "***" not in picked
+    totals = summarize(Pipeline(source=source, table="totals"))
+    assert "SUM(amount) AS total" in totals.sql and "COUNT(*)" in totals.sql
+    assert [c.name for c in totals.columns] == ["region", "total", "count_star()"]
+    mixed = summarize(Pipeline(source=source, table="mixed")).sql
+    assert "id," in mixed and "region" in mixed and "North" not in mixed and "9" not in mixed

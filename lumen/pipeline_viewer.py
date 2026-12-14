@@ -10,8 +10,9 @@ FlowDash's ``Table`` view, which displays up to ``preview_rows`` rows.
 What it shows may end up in a saved notebook, so sources are named by their
 type rather than their connection details, the SQL has its constants and
 every cell of inline data (``VALUES`` tables and ``SELECT`` rows without
-``FROM``) hidden, on top of the policy of FlowDash's code panel, and
-failures are named by their exception type rather than their message, which
+``FROM``) hidden, on top of the policy of FlowDash's code panel, columns
+the database named after an expression with a constant in it are shown
+under neutral names, and failures are named by their exception type rather than their message, which
 drivers often fill with the query or the connection string.
 
 It reads the pipeline only through its public query surface and imports
@@ -21,9 +22,10 @@ from __future__ import annotations
 
 import html
 import os
+import re
 import weakref
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any
 
 import narwhals as nw
@@ -75,6 +77,9 @@ class PipelineSummary:
     dims: dict[str, int] = field(default_factory=dict)
     variables: tuple[str, ...] = ()
     errors: tuple[str, ...] = ()
+    # Display names of the result's columns that are named after an
+    # expression with a constant in it, keyed by their real names.
+    renamed: dict[str, str] = field(default_factory=dict)
     dataset: Any = field(default=None, repr=False, compare=False)
     # The materialized result of a pipeline that does not run as one SQL
     # statement, so its count, schema and preview come from one run.
@@ -173,7 +178,8 @@ def _shown_sql(sql: str, dialect: str | None) -> str | None:
             values = node.copy()
             values.set("expressions", rows)
             return values
-        if isinstance(node, exp.Select) and not node.args.get("from"):
+        # sqlglot 26 and later call it from_
+        if isinstance(node, exp.Select) and not (node.args.get("from_") or node.args.get("from")):
             # A row of inline data, e.g. SELECT 2, NULL, -4567 in a UNION.
             node.set("expressions", [
                 exp.alias_(hidden(), e.alias) if e.alias else hidden() for e in node.expressions
@@ -189,6 +195,64 @@ def _shown_sql(sql: str, dialect: str | None) -> str | None:
         return _pretty_sql(tree.transform(hide).sql(dialect=dialect), dialect)
     except Exception:
         return None
+
+
+_IDENTIFIER = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+
+
+def _constant_text(node: exp.Expression) -> str:
+    if isinstance(node, exp.Boolean):
+        return "true" if node.this else "false"
+    return str(node.this).lower()
+
+
+def _neutral_names(names: list[str], sql: str | None, dialect: str | None) -> dict[str, str]:
+    """
+    Neutral display names for the columns in ``names`` that the database
+    named after an unaliased expression with a constant in it, such as
+    ``'excluded-sentinel'`` for ``SELECT 2 AS id, 'excluded-sentinel'``.
+    The SQL shown hides constants, and a row filtered out of the result
+    still names its columns when it comes first, so these columns are shown
+    as ``column_1``, ``column_2``, ... by position. Names the SQL gives as
+    aliases or column references are kept. When ``sql`` cannot be parsed,
+    every name that is not a plain identifier is replaced.
+    """
+    if not sql:
+        return {}
+    try:
+        tree = sqlglot.parse_one(sql, read=dialect)
+    except Exception:
+        tree = None
+    if tree is None:
+        derived = [n for n in names if not _IDENTIFIER.fullmatch(n)]
+    else:
+        identifiers = {i.name for i in tree.find_all(exp.Identifier)}
+        constants = {
+            text
+            for select in tree.find_all(exp.Select)
+            for e in select.expressions if not isinstance(e, exp.Alias)
+            for c in e.find_all(*_CONSTANTS) if (text := _constant_text(c))
+        }
+        derived = [
+            n for n in names
+            if n not in identifiers and any(text in n.lower() for text in constants)
+        ]
+    renamed = {}
+    for name in derived:
+        shown = f"column_{names.index(name) + 1}"
+        while shown in names or shown in renamed.values():
+            shown += "_"
+        renamed[name] = shown
+    return renamed
+
+
+def _definition_sql(pipeline: Pipeline) -> str | None:
+    """The SQL that defines the pipeline's table, if its source has one."""
+    try:
+        sql = pipeline.source.get_sql_expr(pipeline.table)
+    except Exception:
+        return None
+    return sql if isinstance(sql, str) else None
 
 
 def _steps(pipeline: Pipeline) -> tuple[str, ...]:
@@ -277,21 +341,25 @@ def summarize(pipeline: Pipeline, data: Any = None) -> PipelineSummary:
 
     frame = None
     rows: int | None = None
+    names_sql = raw_sql if compiled else _definition_sql(pipeline)
     if compiled:
+        renamed = _neutral_names([str(n) for n in catalog], names_sql, dialect)
         columns = tuple(_column_info(meta) for meta in catalog.values())
         try:
             rows = pipeline.row_count()
         except Exception as e:
             errors.append(_failure("count the rows", e))
     else:
-        columns = ()
+        columns, renamed = (), {}
         try:
             frame = nw.from_native(pipeline._materialize() if data is None else data, eager_only=True)
             rows = len(frame)
             columns = _output_columns(frame, catalog)
+            renamed = _neutral_names([str(c) for c in frame.columns], names_sql, dialect)
         except Exception as e:
             frame = None
             errors.append(_failure("compute the data", e))
+    columns = tuple(replace(c, name=renamed[c.name]) if c.name in renamed else c for c in columns)
 
     return PipelineSummary(
         table=pipeline.table,
@@ -307,6 +375,7 @@ def summarize(pipeline: Pipeline, data: Any = None) -> PipelineSummary:
         dims=dims,
         variables=variables,
         errors=tuple(errors),
+        renamed=renamed,
         dataset=dataset,
         frame=frame,
     )
@@ -341,14 +410,18 @@ def _provenance(summary: PipelineSummary) -> str:
 
 def _preview_frame(pipeline: Pipeline, summary: PipelineSummary, rows: int) -> nw.DataFrame[Any] | None:
     """
-    The first ``rows`` rows, or None when the pipeline's result could not be
-    computed, which the summary already reports and which is not retried.
+    The first ``rows`` rows, with the summary's display names, or None when
+    the pipeline's result could not be computed, which the summary already
+    reports and which is not retried.
     """
     if summary.frame is not None:
-        return summary.frame.head(rows)
-    if not summary.compiled:
+        frame = summary.frame.head(rows)
+    elif summary.compiled:
+        frame = pipeline.to_frame(limit=rows)
+    else:
         return None
-    return pipeline.to_frame(limit=rows)
+    renamed = {k: v for k, v in summary.renamed.items() if k in frame.columns}
+    return frame.rename(renamed) if renamed else frame
 
 
 def static_html(pipeline: Pipeline, summary: PipelineSummary | None = None, rows: int = STATIC_PREVIEW_ROWS) -> str:
@@ -445,6 +518,10 @@ class PipelineViewer(Viewer):
     summary = param.ClassSelector(class_=PipelineSummary, allow_None=True, constant=True, doc="""
         What is shown about the pipeline, recomputed when it changes.""")
 
+    controls = param.Boolean(default=False, doc="""
+        Whether to show the widgets of the pipeline's filters and transforms
+        beside the inspector, rebuilt when a list of them is replaced.""")
+
     def __init__(self, **params: Any):
         super().__init__(**params)
         self._watchers: list[weakref.finalize] = []
@@ -454,6 +531,8 @@ class PipelineViewer(Viewer):
         # Panel keeps the layout, not the viewer, so the layout owns the
         # viewer: the viewer then lives exactly as long as its display.
         self._layout._lumen_pipeline_viewer = self
+        self._controls = pn.Column(visible=False, margin=0)
+        self._root = pn.Row(self._controls, self._layout, sizing_mode="stretch_width")
         self._watch_data()
         self._refresh()
 
@@ -463,10 +542,12 @@ class PipelineViewer(Viewer):
         for watcher in (*self._watchers, *self._component_watchers):
             watcher()
         self._watchers, self._component_watchers = [], []
+        self._show_controls()
         pipeline = self.pipeline
         if pipeline is None or "data" not in pipeline.param:
             return
         ref = weakref.ref(self)
+        lean = getattr(pipeline, "_lean", False)
 
         def refresh(data: Any = None) -> None:
             if (viewer := ref()) is not None:
@@ -475,10 +556,6 @@ class PipelineViewer(Viewer):
         def updated(event: param.parameterized.Event) -> None:
             # The new data, so a pipeline that just computed it is not run again.
             refresh(event.new)
-
-        self._watch(pipeline, updated, "data")
-        if not getattr(pipeline, "_lean", False):
-            return
 
         # A filtered copy has no callbacks of its own, but it shares its
         # controls with the pipeline it came from, which the viewer follows,
@@ -490,19 +567,37 @@ class PipelineViewer(Viewer):
                 pipeline._stale = True
 
         def replaced(*events: Any) -> None:
-            if (viewer := ref()) is not None:
+            if (viewer := ref()) is None:
+                return
+            viewer._show_controls()
+            if lean:
                 viewer._watch_components(pipeline, changed)
-            changed()
+                changed()
 
-        def apply(*events: Any) -> None:
-            pipeline._stale = False
-            refresh()
-
-        self._watch(pipeline, apply, "update")
+        self._watch(pipeline, updated, "data")
         current = pipeline
         while current is not None:
             self._watch(current, replaced, ["filters", "transforms", "sql_transforms"])
             current = current.pipeline
+        if not lean:
+            return
+
+        def apply(*events: Any) -> None:
+            pipeline._stale = False
+            if pipeline._param__private.values.get("data") is None:
+                refresh()
+                return
+            # The data it holds is out of date: it is replaced once, which
+            # refreshes the viewer, or dropped so it is computed when read.
+            try:
+                data = pipeline._compute_data(quiet=True)
+            except Exception:
+                pipeline._param__private.values["data"] = None
+                refresh()
+            else:
+                pipeline.data = data
+
+        self._watch(pipeline, apply, "update")
         self._watch_components(pipeline, changed)
 
     def _watch_components(self, pipeline: Pipeline, changed: Any) -> None:
@@ -520,6 +615,12 @@ class PipelineViewer(Viewer):
     ) -> None:
         watcher = obj.param.watch(callback, names)
         (self._watchers if watchers is None else watchers).append(weakref.finalize(self, obj.param.unwatch, watcher))
+
+    @param.depends("controls", watch=True)
+    def _show_controls(self) -> None:
+        panel = self.pipeline.control_panel if self.controls and self.pipeline is not None else None
+        self._controls.objects = [panel] if panel else []
+        self._controls.visible = bool(panel)
 
     @param.depends("pipeline", watch=True)
     def _pipeline_changed(self) -> None:
@@ -626,8 +727,8 @@ class PipelineViewer(Viewer):
             titles={f: f.title() for f in fields}, max_height=360, css_classes=["lumen-pipeline-schema"],
         )
 
-    def __panel__(self) -> pmui.Column:
-        return self._layout
+    def __panel__(self) -> pmui.Column | pn.Row:
+        return self._root if self.controls else self._layout
 
 
 __all__ = ["ColumnInfo", "PipelineSummary", "PipelineViewer", "mimebundle", "static_html", "summarize"]

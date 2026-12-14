@@ -24,7 +24,7 @@ import tqdm  # type: ignore
 
 from panel.io.document import unlocked
 from panel.io.state import state as pn_state
-from panel.layout import Column, Row
+from panel.layout import Column
 from panel.param import Param
 from panel.viewable import Viewer
 from panel.widgets import Widget
@@ -409,7 +409,7 @@ class Pipeline(Viewer, Component):
         from .ai.answer import aask_many
         return await aask_many(self, questions, llm=llm, agents=agents, returns=returns, concurrency=concurrency)
 
-    def __panel__(self) -> Viewer | Row:
+    def __panel__(self) -> Viewer:
         """
         The pipeline's inspector (provenance, schema, SQL, predicates, size
         and a preview), beside the widgets of any filters and transforms
@@ -417,11 +417,7 @@ class Pipeline(Viewer, Component):
         """
         from .pipeline_viewer import PipelineViewer
 
-        viewer = PipelineViewer(pipeline=self)
-        controls = self.control_panel
-        if controls:
-            return Row(controls, viewer)
-        return viewer
+        return PipelineViewer(pipeline=self, controls=True)
 
     def _held_data(self):
         """The data this pipeline holds, or None, without computing it as reading ``data`` does."""
