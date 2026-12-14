@@ -45,6 +45,7 @@ class AnswerBackend(Protocol):
         planned: the Answer has status "planned", and run takes the state
         returned here.
         """
+        ...
 
     async def run(self, answer: Answer, state: Any) -> tuple[Answer, Any]:
         """
@@ -53,6 +54,7 @@ class AnswerBackend(Protocol):
         Returns a new Answer with the result, which the caller copies into
         the planned one, and the state a follow-up goes on from.
         """
+        ...
 
     async def refine(self, answer: Answer, instruction: str) -> Answer:
         """
@@ -60,6 +62,7 @@ class AnswerBackend(Protocol):
         again. Returns a new Answer and leaves answer as it was. Raises
         ValueError when answer failed or has no chart this backend can change.
         """
+        ...
 
     async def typed(self, answer: Answer, returns: Any) -> None:
         """
@@ -69,6 +72,7 @@ class AnswerBackend(Protocol):
         answer that did not succeed is left as it is, and one that cannot be
         read as the type gets status "error". Returns nothing.
         """
+        ...
 
     def explore(self, answer: Answer, **params) -> Any:
         """
@@ -76,6 +80,7 @@ class AnswerBackend(Protocol):
         starting point, passing params on to the UI. Returns the UI as a
         Panel component.
         """
+        ...
 
     def fingerprint(self) -> str:
         """
@@ -83,9 +88,11 @@ class AnswerBackend(Protocol):
         whenever they do. ask keys its cache of answers with it, so it must be
         the same on every run for the same settings.
         """
+        ...
 
     def usage(self) -> AbstractContextManager[UsageCollector]:
         """
         A context manager yielding a UsageCollector, which holds the usage of
         every model call this backend made inside the block once it exits.
         """
+        ...

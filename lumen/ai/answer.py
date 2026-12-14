@@ -286,7 +286,9 @@ def _without_values(spec: Any) -> Any:
 
 def _row_cap_hit(pipeline: Pipeline | None) -> int | None:
     """The row cap the pipeline's data stopped at, if the cap cut it short."""
-    limits = [] if pipeline is None else [
+    if pipeline is None:
+        return None
+    limits = [
         t.limit for t in pipeline.sql_transforms if isinstance(t, SQLLimit) and t.limit is not None
     ]
     # The run has already loaded the data, so its length costs no query
@@ -1339,18 +1341,19 @@ class Answer(param.Parameterized):
         query. Takes the spec as the card's Spec section shows it, as a
         dict or as JSON or YAML text. Returns a new Answer.
         """
-        if self.view is None:
+        view = self.view
+        if view is None:
             raise ValueError("This answer has no chart to redraw.")
         if isinstance(spec, str):
             # JSON is YAML too, so one parser reads either form
             spec = yaml.safe_load(spec)
         if not isinstance(spec, dict):
             raise ValueError("The spec must be a mapping of the chart's options, as JSON or YAML.")
-        pipeline = self.view.pipeline
+        pipeline = view.pipeline
         if self.spec is not None:
             view = VegaLiteView(pipeline=pipeline, spec=spec)
         else:
-            view = type(self.view)(pipeline=pipeline, **{key: value for key, value in spec.items() if key != "type"})
+            view = type(view)(pipeline=pipeline, **{key: value for key, value in spec.items() if key != "type"})
         # An edit can turn a chart into a scatter of every row, as an answer can
         dense = _density_view(view, pipeline)
         vega = dense is view and self.spec is not None
@@ -1448,7 +1451,8 @@ class Answer(param.Parameterized):
         input and the Dataset of ds for xarray input, pandas otherwise.
         When the query read tables of different types, pandas.
         """
-        if self.pipeline is None:
+        pipeline = self.pipeline
+        if pipeline is None:
             return None
         kinds = self._input_kinds()
         if kinds == {"xarray"} and (ds := self.ds) is not None:
@@ -1456,17 +1460,16 @@ class Answer(param.Parameterized):
         if kinds == {"geopandas"} and (gdf := self.gdf) is not None:
             return gdf
         if kinds in ({"polars"}, {"pyarrow"}):
-            return self._fetch_as(*kinds)
-        return as_pandas(self.pipeline.data)
+            return self._fetch_as(pipeline, *kinds)
+        return as_pandas(pipeline.data)
 
 
-    def _fetch_as(self, backend: str) -> Any:
+    def _fetch_as(self, pipeline: Pipeline, backend: str) -> Any:
         """
         The pipeline's data read in polars or pyarrow by DuckDB itself, with
         no pandas stop on the way. The query runs on its own, so the shared
         source is never changed and nothing watches it afterwards.
         """
-        pipeline = self.pipeline
         source = pipeline.source
         if not isinstance(source, DuckDBSource) or pipeline.filters or pipeline.transforms:
             # Filters and Python transforms only run through the Pipeline, so convert its pandas data
@@ -1981,8 +1984,11 @@ class Answer(param.Parameterized):
             # The card shows this answer, so it takes the redrawn chart
             self.param.update(spec=redrawn.spec, view=redrawn.view)
             self._editor = redrawn._editor
-            self._card[chart_index] = self._chart_part(redrawn.view)
-            code.object = "```{}\n{}\n```".format(*self._chart_spec())
+            redrawn_view = cast(View, redrawn.view)
+            self._card[chart_index] = self._chart_part(redrawn_view)
+            chart_spec = self._chart_spec()
+            assert chart_spec is not None
+            code.object = "```{}\n{}\n```".format(*chart_spec)
             editing(False)
 
         edit.on_click(start)
@@ -1996,18 +2002,21 @@ class Answer(param.Parameterized):
         Vega-Lite, the view's YAML for hvPlot. Data values are left out,
         so a large result does not flood it.
         """
-        if self.view is None:
+        view = self.view
+        if view is None:
             return None
         if self.spec is not None:
             return "json", json.dumps(_without_values(self.spec), indent=2, default=str)
-        spec = {key: value for key, value in self.view.to_spec().items() if key != "pipeline"}
+        spec = {key: value for key, value in view.to_spec().items() if key != "pipeline"}
         return "yaml", yaml.safe_dump(spec, sort_keys=False).strip()
 
     def _vega_lite_spec(self) -> dict | None:
         """The chart as a self-contained Vega-Lite spec, data inlined."""
         if self.spec is None:
             return None
-        spec = dict(self.view.get_panel().object)
+        # An Answer has a Vega-Lite spec only when its view is VegaLiteView.
+        view = cast(VegaLiteView, self.view)
+        spec = dict(view.get_panel().object)
         data = spec.get("data")
         # A spec can bring its own data, e.g. a topojson url for a map
         if isinstance(data, dict) and "values" in data:
@@ -2075,34 +2084,37 @@ class Answer(param.Parameterized):
     def _cap_note(self) -> str:
         """Notes on how much of the data the answer holds and draws."""
         notes = []
+        pipeline, view = self.pipeline, self.view
         if self.truncated_at is not None:
             notes.append(
                 f"The data stops at the first {self.truncated_at:,} rows. "
                 "Use lumen.ai.configure(max_rows=...) for more, or None for every row."
             )
-        rows = 0 if self.pipeline is None or self.view is None else len(self.pipeline.data)
-        dense = isinstance(self.view, hvPlotView) and (self.view.datashade or self.view.kwargs.get("rasterize"))
-        if dense and self.view.kind in ("scatter", "points", "line"):
+        rows = 0 if pipeline is None or view is None else len(pipeline.data)
+        if (
+            isinstance(view, hvPlotView) and (view.datashade or view.kwargs.get("rasterize"))
+            and view.kind in ("scatter", "points", "line")
+        ):
             # A rasterized grid is cells drawn at screen resolution, not points
-            shown = "blending the categories where they overlap" if self.view.by else "so each pixel shows how many fall there"
+            shown = "blending the categories where they overlap" if view.by else "so each pixel shows how many fall there"
             notes.append(f"The chart draws {rows:,} points as a density image, {shown}.")
-        if isinstance(self.view, hvPlotView) and self.view.groupby and self.pipeline is not None:
+        if isinstance(view, hvPlotView) and view.groupby and pipeline is not None:
             # A static output shows no slider, so say there is one
-            steps = ", ".join(f"{self.pipeline.data[col].nunique()} {col} steps" for col in self.view.groupby if col in self.pipeline.data)
+            steps = ", ".join(f"{pipeline.data[col].nunique()} {col} steps" for col in view.groupby if col in pipeline.data)
             if steps:
                 notes.append(f"The chart has a slider over {steps}.")
-        if rows > LARGE_POINTS and _point_chart(self.view) is not None:
+        if rows > LARGE_POINTS and view is not None and _point_chart(view) is not None:
             notes.append(
                 f"The chart draws all {rows:,} points, which can be slow. "
                 "Install datashader to draw them as a density image instead."
             )
         return " ".join(notes)
 
-    def _sql_html(self) -> str:
+    def _sql_html(self, sql: str) -> str:
         # A failed query is what the reader needs to see, so it starts open
         if self._sql_failed:
-            return f"<details open><summary>Failed SQL</summary><pre><code>{html.escape(self.sql)}</code></pre></details>"
-        return f"<details><summary>SQL</summary><pre><code>{html.escape(self.sql)}</code></pre></details>"
+            return f"<details open><summary>Failed SQL</summary><pre><code>{html.escape(sql)}</code></pre></details>"
+        return f"<details><summary>SQL</summary><pre><code>{html.escape(sql)}</code></pre></details>"
 
     def _static_bundle(self, chart: dict | None) -> dict:
         # A viewer shows one mime type per output, so the HTML carries the
@@ -2125,8 +2137,8 @@ class Answer(param.Parameterized):
             card.append(f'<img src="data:image/png;base64,{chart["image/png"]}"{size} style="max-width: 100%">')
         if self._cap_note:
             card.append(f"<p><em>{html.escape(self._cap_note)}</em></p>")
-        if self.sql:
-            card.append(self._sql_html())
+        if (sql := self.sql):
+            card.append(self._sql_html(sql))
         if chart_spec is not None:
             card.append(f"<details><summary>Spec</summary><pre><code>{html.escape(chart_spec[1])}</code></pre></details>")
         if self._steps_text:
@@ -2156,10 +2168,11 @@ class Answer(param.Parameterized):
             display({"text/markdown": self._text, "text/plain": self._text}, raw=True)
         if (chart := self._chart_bundle()) is not None:
             display(chart, raw=True)
-        if not self.sql:
+        sql = self.sql
+        if not sql:
             return {"text/plain": ""}
         return {
-            "text/markdown": f"```sql\n{self.sql}\n```",
-            "text/html": self._sql_html(),
-            "text/plain": self.sql,
+            "text/markdown": f"```sql\n{sql}\n```",
+            "text/html": self._sql_html(sql),
+            "text/plain": sql,
         }
