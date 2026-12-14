@@ -613,23 +613,48 @@ class Planner(Coordinator):
             actors_in_graph.add(key)
 
         last_task = tasks[-1] if tasks else None
-        not_with = getattr(agents["ChatAgent"], "not_with", [])
-        conflicts = [actor for actor in actors_in_graph if actor in not_with]
-        if last_task and isinstance(last_task.actor, (SourceAgent, SQLAgent, Tool)) and not conflicts:
-            summarize_step = type(step)(  # pyright: ignore[reportPossiblyUnboundVariable]
-                actor="ChatAgent",
-                instruction="Summarize the results.",
-                title="Summarizing results",
-            )
-            steps.append(summarize_step)
-            tasks.append(
-                ActorTask(
-                    agents["ChatAgent"],
-                    instruction=summarize_step.instruction,
-                    title=summarize_step.title,
-                )
-            )
-            actors_in_graph.add("ChatAgent")
+        if last_task and isinstance(last_task.actor, (SourceAgent, SQLAgent, Tool)):
+            if "ChatAgent" in agents:
+                not_with = getattr(agents["ChatAgent"], "not_with", [])
+                conflicts = [actor for actor in actors_in_graph if actor in not_with]
+                if not conflicts:
+                    summarize_step = type(step).model_construct(  # pyright: ignore[reportPossiblyUnboundVariable]
+                        actor="ChatAgent",
+                        instruction="Summarize the results.",
+                        title="Summarizing results",
+                    )
+                    steps.append(summarize_step)
+                    tasks.append(
+                        ActorTask(
+                            agents["ChatAgent"],
+                            instruction=summarize_step.instruction,
+                            title=summarize_step.title,
+                        )
+                    )
+                    actors_in_graph.add("ChatAgent")
+            elif isinstance(last_task.actor, Tool):
+                for fallback_name, fallback_agent in agents.items():
+                    if fallback_name == "ValidationAgent" or fallback_name in actors_in_graph:
+                        continue
+                    not_with = getattr(fallback_agent, "not_with", [])
+                    if any(actor in not_with for actor in actors_in_graph):
+                        continue
+                    if not (set(fallback_agent.input_schema.__required_keys__) - provided):
+                        summarize_step = type(step).model_construct(  # pyright: ignore[reportPossiblyUnboundVariable]
+                            actor=fallback_name,
+                            instruction="Summarize the results.",
+                            title="Summarizing results",
+                        )
+                        steps.append(summarize_step)
+                        tasks.append(
+                            ActorTask(
+                                fallback_agent,
+                                instruction=summarize_step.instruction,
+                                title=summarize_step.title,
+                            )
+                        )
+                        actors_in_graph.add(fallback_name)
+                        break
 
         # An empty plan has nothing to validate
         if (

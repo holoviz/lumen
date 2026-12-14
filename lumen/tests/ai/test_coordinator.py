@@ -1252,3 +1252,100 @@ def test_plan_unwraps_wrapped_field_values():
     assert plan.steps[0].actor == "SQLAgent"
     assert plan.steps[0].instruction == "Aggregate daily mean temperature."
     assert plan.steps[0].title == "Query"
+
+
+def test_plan_validate_rejects_plan_ending_with_tool():
+    from lumen.ai.context import ContextError
+    from lumen.ai.tools import FunctionTool
+
+    tool = FunctionTool(_add_one)
+    plan_ending_with_tool = Plan(ActorTask(tool, instruction="Add one", title="Add"))
+    with pytest.raises(ContextError, match="Plan cannot end with tool '_add_one'"):
+        plan_ending_with_tool.validate()
+
+    plan_with_validation_only = Plan(
+        ActorTask(tool, instruction="Add one", title="Add"),
+        ActorTask(ValidationAgent(), instruction="Validate", title="Validate"),
+    )
+    with pytest.raises(ContextError, match="Plan cannot end with tool '_add_one'"):
+        plan_with_validation_only.validate()
+
+    valid_plan = Plan(
+        ActorTask(tool, instruction="Add one", title="Add"),
+        ActorTask(ChatAgent(), instruction="Summarize", title="Summarize"),
+    )
+    issues, _ = valid_plan.validate()
+    assert issues == []
+
+
+async def test_planner_appends_chat_agent_when_plan_ends_with_tool(llm):
+    from lumen.ai.tools import Tool
+
+    PlanModel = make_plan_model(["ChatAgent"], ["_add_one"])
+    (StepModel,) = get_args(PlanModel.__annotations__["steps"])
+
+    llm.set_responses([
+        PlanModel(
+            chain_of_thought="Run _add_one",
+            title="Add One",
+            steps=[StepModel(actor="_add_one", instruction="Add one to 2", title="Add")],
+        ),
+    ])
+    planner = Planner(llm=llm, tools=[_add_one], headless=True)
+    plan = await planner.respond([{"role": "user", "content": "Add 1 to 2"}], {})
+
+    assert len(plan) == 2
+    assert isinstance(plan[0].actor, Tool)
+    assert isinstance(plan[1].actor, ChatAgent)
+
+
+async def test_planner_uses_fallback_agent_when_chat_agent_absent(llm):
+    from lumen.ai.agents import Agent
+    from lumen.ai.tools import Tool
+
+    class SummaryAgent(Agent):
+        async def respond(self, messages, context, **kwargs):
+            return ["Done"], {}
+
+    PlanModel = make_plan_model(["SummaryAgent"], ["_add_one"])
+    (StepModel,) = get_args(PlanModel.__annotations__["steps"])
+
+    llm.set_responses([
+        PlanModel(
+            chain_of_thought="Run _add_one",
+            title="Add One",
+            steps=[StepModel(actor="_add_one", instruction="Add one to 2", title="Add")],
+        ),
+    ])
+    planner = Planner(llm=llm, agents=[SummaryAgent()], tools=[_add_one], headless=True)
+    plan = await planner.respond([{"role": "user", "content": "Add 1 to 2"}], {})
+
+    assert len(plan) == 2
+    assert isinstance(plan[0].actor, Tool)
+    assert isinstance(plan[1].actor, SummaryAgent)
+
+
+async def test_planner_reasks_when_plan_ends_with_tool_without_supporting_agent(llm):
+    PlanModel = make_plan_model(["SQLAgent"], ["_add_one"])
+    (StepModel,) = get_args(PlanModel.__annotations__["steps"])
+
+    bad_plan = PlanModel(
+        chain_of_thought="Only run tool",
+        title="Add One",
+        steps=[StepModel(actor="_add_one", instruction="Add one to 2", title="Add")],
+    )
+    llm.set_responses([bad_plan] * 6)
+    planner = Planner(llm=llm, agents=[SQLAgent()], tools=[_add_one], headless=True)
+    with pytest.raises(RuntimeError, match="Planner failed to come up with viable plan"):
+        await planner.respond([{"role": "user", "content": "Add 1 to 2"}], {})
+
+
+async def test_dependency_resolver_primary_excludes_tools(llm):
+    resolver = DependencyResolver(llm=llm, agents=[ChatAgent(), SQLAgent()], tools=[_add_one], headless=True)
+    with patch.object(resolver, "_get_model", side_effect=RuntimeError("stop")) as get_model:
+        with pytest.raises(RuntimeError, match="stop"):
+            await resolver._choose_agent([{"role": "user", "content": "Hello?"}], {}, primary=True)
+
+    names = get_model.call_args.kwargs["agent_names"]
+    assert set(names) == {"ChatAgent", "SQLAgent"}
+    assert "_add_one" not in names

@@ -30,7 +30,7 @@ from ..agents import (
     Agent, AnalysisAgent, ChatAgent, SourceAgent, ValidationAgent,
 )
 from ..config import PROMPTS_DIR, ROADMAP_TAG, MissingContextError
-from ..context import TContext
+from ..context import ContextError, TContext, ValidationIssue
 from ..llm import LlamaCpp, Llm, Message
 from ..models import ThinkingYesNo
 from ..report import ActorTask, Section, TaskGroup
@@ -94,6 +94,44 @@ class Plan(Section):
         self.follow_up_type = other.follow_up_type
         self.planner_actors = list(other.planner_actors)
         return self
+
+    def validate(
+        self,
+        context: TContext | None = None,
+        available_types: dict[str, Any] | None = None,
+        path: str | None = None,
+        raise_on_error: bool = True,
+    ):
+        issues, types_out = super().validate(
+            context=context,
+            available_types=available_types,
+            path=path,
+            raise_on_error=False,
+        )
+        cur_path = path or self.name
+        executable_tasks = [
+            (idx, task) for idx, task in enumerate(self)
+            if not (isinstance(task, ActorTask) and isinstance(task.actor, ValidationAgent))
+        ]
+        if executable_tasks:
+            last_idx, last_task = executable_tasks[-1]
+            if isinstance(last_task, ActorTask) and isinstance(last_task.actor, Tool):
+                tool_name = normalized_name(last_task.actor)
+                issues.append(
+                    ValidationIssue(
+                        path=f"{cur_path}[{last_idx}] -> {last_task.name}",
+                        key="actor",
+                        expected="Agent",
+                        actual=tool_name,
+                        message=(
+                            f"Plan cannot end with tool '{tool_name}'. "
+                            "Add a supporting agent (such as ChatAgent) after the tool to interpret or present the results."
+                        ),
+                    )
+                )
+        if path is None and issues and raise_on_error:
+            raise ContextError(issues)
+        return issues, types_out
 
     def _edges(self) -> list[tuple[int, int, str]]:
         """graph's edges by step index, which stay apart when titles repeat."""

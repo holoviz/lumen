@@ -71,11 +71,14 @@ class DependencyResolver(Coordinator):
             agents = self.agents
         applies = await asyncio.gather(*[agent.applies(context) for agent in agents])
         agents = [agent for agent, aapply in zip(agents, applies, strict=False) if aapply]
-        tools = self._tools["main"]
-        if unmet_dependencies:
-            tools = [tool for tool in tools if _provided_keys(tool) & set(unmet_dependencies)]
-        applies = await asyncio.gather(*[tool.applies(context) for tool in tools])
-        tools = [tool for tool, tapply in zip(tools, applies, strict=False) if tapply]
+        if primary:
+            tools = []
+        else:
+            tools = self._tools["main"]
+            if unmet_dependencies:
+                tools = [tool for tool in tools if _provided_keys(tool) & set(unmet_dependencies)]
+            applies = await asyncio.gather(*[tool.applies(context) for tool in tools])
+            tools = [tool for tool, tapply in zip(tools, applies, strict=False) if tapply]
 
         agent_names = tuple(normalized_name(actor) for actor in [*agents, *tools])
         if len(agent_names) == 0:
@@ -150,4 +153,6 @@ class DependencyResolver(Coordinator):
                 step.success_title = f"Solved a dependency with {output.agent_or_tool}"
             pending += [actor, subagent]
         tasks = tasks[::-1] + [ActorTask(agent, instruction=cot)]
-        return Plan(*tasks, history=messages, context=context, coordinator=self)
+        plan = Plan(*tasks, history=messages, context=context, coordinator=self)
+        plan.validate()
+        return plan
