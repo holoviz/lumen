@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Awaitable
 from typing import TYPE_CHECKING
 
 import param
@@ -70,11 +71,15 @@ class Analysis(param.ParameterizedFunction):
         config_options = [
             p for p in self.param
             if p not in Analysis.param
-            and (self.param[p].precedence is None or self.param[p].precedence >= 0)
+            and (
+                (precedence := self.param[p].precedence) is None or precedence >= 0
+            )
         ]
         if not config_options:
             return None
         return Param(self.param, parameters=config_options, margin=0, show_name=False)
 
-    def __call__(self, pipeline: Pipeline, context: TContext) -> Component | Viewable:
+    def __call__(
+        self, pipeline: Pipeline, context: TContext
+    ) -> Component | Viewable | Awaitable[Component | Viewable]:
         return pipeline

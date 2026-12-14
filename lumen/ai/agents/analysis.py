@@ -1,8 +1,8 @@
 import asyncio
 import inspect
 
-from collections.abc import Callable
-from typing import Any, Literal, NotRequired
+from collections.abc import Awaitable, Callable
+from typing import Any, Literal, NotRequired, cast
 
 import param
 
@@ -11,6 +11,7 @@ from panel.viewable import Viewable
 from pydantic import create_model
 from pydantic.fields import FieldInfo
 
+from ...base import Component
 from ...pipeline import Pipeline
 from ...views import Panel
 from ..config import PROMPTS_DIR
@@ -82,7 +83,7 @@ class AnalysisAgent(BaseLumenAgent):
         context: TContext,
         step_title: str | None = None
     ) -> tuple[list[Any], TContext]:
-        pipeline = context.get("pipeline")
+        pipeline = cast(Pipeline, context.get("pipeline"))
         analyses = {a.name: a for a in self.analyses if await a.applies(pipeline)}
         if not analyses:
             log_debug("No analyses apply to the current data.")
@@ -127,9 +128,13 @@ class AnalysisAgent(BaseLumenAgent):
             if analysis.autorun:
                 try:
                     if inspect.iscoroutinefunction(analysis_callable.__call__):
-                        view = await analysis_callable(pipeline, context)
+                        result = cast(Awaitable[Component | Viewable], analysis_callable(pipeline, context))
+                        view = await result
                     else:
-                        view = await asyncio.to_thread(analysis_callable, pipeline, context)
+                        sync_analysis = cast(
+                            Callable[[Pipeline, TContext], Component | Viewable], analysis_callable
+                        )
+                        view = await asyncio.to_thread(sync_analysis, pipeline, context)
                     view = as_panel(view)
                 except Exception as e:
                     view = Markdown(f"**❌ Analysis failed with following error:**\n\n{e}")

@@ -8,21 +8,23 @@ import pathlib
 import re
 import traceback
 
+from collections.abc import Awaitable, Callable
 from copy import deepcopy
 from io import BytesIO, StringIO
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Protocol, cast
 
 import param
+import pandas as pd
 import vl_convert as vlc
 
 from panel.config import config
 from panel.layout import Column, Row
-from panel.pane import (
-    PDF, DeckGL, Image as PnImage, Markdown, panel as as_panel,
-)
+from panel.pane import PDF, DeckGL, Markdown, panel as as_panel
+from panel.pane.image import Image as PnImage
 from panel.param import ParamMethod
 from panel.viewable import Viewable, Viewer
 from panel.widgets import CodeEditor
+from panel.widgets.base import WidgetBase
 from panel_gwalker import GraphicWalker
 from panel_material_ui import (
     Alert, Button, Checkbox, CircularProgress, FileDownload, FlexBox,
@@ -34,11 +36,13 @@ from ..base import Component
 from ..config import dump_yaml, load_yaml
 from ..filters import WidgetFilter
 from ..pipeline import Pipeline
+from ..sources.base import BaseSQLSource
 from ..transforms.sql import SQLLimit
 from ..util import as_pandas
 from ..views.base import (
-    Panel, Table, View, _force_light_theme,
+    DeckGLView, Panel, Table, VegaLiteView, View, _force_light_theme,
 )
+from .actor import TContext
 from .analysis import Analysis
 from .config import FORMAT_ICONS, FORMAT_LABELS
 from .controls import (
@@ -47,6 +51,7 @@ from .controls import (
 from .utils import column_tooltips, describe_data, get_frame
 
 if TYPE_CHECKING:
+    from narwhals.stable.v2.typing import Frame, IntoFrame
     from panel.chat.feed import ChatFeed
 
     from .report import Task
@@ -97,6 +102,10 @@ _CODE_EDITOR_STYLES = """
   font-size: 0.875rem !important;
 }
 """
+
+
+class _ExportablePane(Protocol):
+    def export(self, format: str, **kwargs: int) -> bytes | str: ...
 
 
 class LumenEditor(Viewer):
@@ -237,7 +246,8 @@ class LumenEditor(Viewer):
             spec = {"type": "panel", "object": spec}
         if pipeline is not None and 'pipeline' in spec:
             del spec['pipeline']
-        return type(component).from_spec(spec, pipeline=pipeline)
+        view = cast(View, component)
+        return type(view).from_spec(spec, pipeline=pipeline)
 
     @classmethod
     def validate_spec(cls, spec):
@@ -260,7 +270,7 @@ class LumenEditor(Viewer):
             self.component, self.spec, self._spec_dict, pipeline=pipeline
         )
 
-    def _pipeline_table_kwargs(self, pipeline) -> dict[str, Any]:
+    def _pipeline_table_kwargs(self, pipeline: Pipeline) -> dict[str, Any]:
         return {}
 
     async def _render_pipeline(self, pipeline):
@@ -293,7 +303,7 @@ class LumenEditor(Viewer):
         ))
         return layout
 
-    async def render_context(self):
+    async def render_context(self) -> TContext:
         view = self.component
         if isinstance(view, View):
             # If output is a view we provide the full View specification
@@ -311,7 +321,8 @@ class LumenEditor(Viewer):
 
     @param.depends('component')
     async def render(self):
-        if self.component is None:
+        component = self.component
+        if component is None:
             yield Alert(
                 margin=5,
                 severity="warning",
@@ -328,10 +339,10 @@ class LumenEditor(Viewer):
             return
 
         try:
-            if isinstance(self.component, Pipeline):
-                output = await self._render_pipeline(self.component)
+            if isinstance(component, Pipeline):
+                output = await self._render_pipeline(component)
             else:
-                output = self.component.__panel__()
+                output = cast(Viewer, component).__panel__()
             self._last_output.clear()
             self._last_output[self.spec] = output
             yield output
@@ -378,10 +389,12 @@ class VegaLiteEditor(LumenEditor):
         if spec.get("height") == "container" or "height" not in spec:
             spec["height"] = 400
         with self.param.update(spec=dump_yaml(spec)), _force_light_theme():
-            out = self.component.get_panel().export(render_fmt, **kwargs)
+            view = cast(VegaLiteView, self.component)
+            pane = cast(_ExportablePane, view.get_panel())
+            out = pane.export(render_fmt, **kwargs)
 
         if fmt in self._pillow_formats:
-            img = Image.open(BytesIO(out))
+            img = Image.open(BytesIO(cast(bytes, out)))
             if fmt == "eps":
                 img = img.convert("RGB")
             buf = BytesIO()
@@ -406,7 +419,8 @@ class VegaLiteEditor(LumenEditor):
         spec_dict = dict(spec_dict, spec=spec)
         if pipeline is not None:
             spec_dict.pop('pipeline')
-        return type(component).from_spec(spec_dict, pipeline=pipeline)
+        view = cast(VegaLiteView, component)
+        return type(view).from_spec(spec_dict, pipeline=pipeline)
 
     @staticmethod
     def _supplies_geometry(data: dict) -> bool:
@@ -498,7 +512,8 @@ class DeckGLEditor(LumenEditor):
         spec_dict = dict(spec_dict, spec=spec)
         if pipeline is not None:
             spec_dict.pop('pipeline', None)
-        return type(component).from_spec(spec_dict, pipeline=pipeline)
+        view = cast(DeckGLView, component)
+        return type(view).from_spec(spec_dict, pipeline=pipeline)
 
     @classmethod
     def validate_spec(cls, spec: dict[str, Any]) -> dict[str, Any]:
@@ -548,8 +563,13 @@ class DeckGLEditor(LumenEditor):
         spec = deepcopy(load_yaml(self.spec))
 
         # Re-embed data from pipeline into layers
-        if self.component and self.component.pipeline:
-            df = self.component.get_data()
+        component = self.component
+        if component:
+            view = cast(DeckGLView, component)
+        else:
+            view = None
+        if view is not None and view.pipeline:
+            df = view.get_data()
             if df is not None and 'layers' in spec:
                 data_records = df.to_dict(orient='records')
                 for layer in spec['layers']:
@@ -587,21 +607,22 @@ class AnalysisOutput(LumenEditor):
         self.param.trigger('_context_updated')
 
     def _render_editor(self):
-        controls = self.analysis.controls(self.context)
-        if controls is None and self.analysis.autorun:
+        analysis = cast(Analysis, self.analysis)
+        controls = analysis.controls(self.context)
+        if controls is None and analysis.autorun:
             return None
 
-        if self.analysis._run_button:
-            run_button = self.analysis._run_button
+        if analysis._run_button:
+            run_button = analysis._run_button
             run_button.param.watch(self._rerun, 'clicks')
         else:
-            self.analysis._run_button = run_button = Button(
+            analysis._run_button = run_button = Button(
                 icon='play_circle_outline', label='Run', on_click=self._rerun,
                 color='success', margin=(10, 0, 0, 10)
             )
         return FlexBox(*controls, run_button) if controls else run_button
 
-    async def render_context(self):
+    async def render_context(self) -> TContext:
         out_context = await super().render_context()
         out_context["analysis"] = self.analysis
         if self.analysis is not None and self.analysis._dynamic_provides:
@@ -609,16 +630,21 @@ class AnalysisOutput(LumenEditor):
         return out_context
 
     async def _rerun(self, event):
-        if inspect.iscoroutinefunction(self.analysis.__call__):
-            view = await self.analysis(self.pipeline, self.context)
+        analysis = cast(Analysis, self.analysis)
+        pipeline = cast(Pipeline, self.pipeline)
+        if inspect.iscoroutinefunction(analysis.__call__):
+            result = cast(Awaitable[Component | Viewable], analysis(pipeline, self.context))
+            view = await result
         else:
-            view = await asyncio.to_thread(self.analysis, self.pipeline, self.context)
+            sync_analysis = cast(Callable[[Pipeline, TContext], Component | Viewable], analysis)
+            view = await asyncio.to_thread(sync_analysis, pipeline, self.context)
         view = as_panel(view)
         if isinstance(view, Viewable):
             view = Panel(object=view, pipeline=self.pipeline)
-        self.component = view
+        component = cast(Component, view)
+        self.component = component
         try:
-            self.spec, self._spec_dict = self._serialize_component(view)
+            self.spec, self._spec_dict = self._serialize_component(component)
         except Exception:
             # Handle non-serializable components (e.g., Matplotlib figures)
             self.spec = None
@@ -639,11 +665,13 @@ class SQLEditor(LumenEditor):
         "boolean": "toggle_on",
     }
 
-    def _pipeline_table_kwargs(self, pipeline) -> dict[str, Any]:
+    def _pipeline_table_kwargs(self, pipeline: Pipeline) -> dict[str, Any]:
         # Derived from the current spec so tooltips follow SQL edits.
-        columns = tuple(str(col) for col in pipeline.data.columns)
+        data = cast("Frame | IntoFrame", pipeline.data)
+        columns = tuple(str(col) for col in data.columns)
         try:
-            header_tooltips = column_tooltips(self.spec, pipeline.source.dialect, columns)
+            source = cast(BaseSQLSource, pipeline.source)
+            header_tooltips = column_tooltips(self.spec, source.dialect, columns)
         except Exception:
             # Tooltips are a nicety; never let lineage break the table.
             header_tooltips = {}
@@ -686,7 +714,7 @@ class SQLEditor(LumenEditor):
             elif col_schema.get("format") == "datetime":
                 return "calendar_month"
             return "text_fields"
-        return self._filter_icons.get(col_type, "help")
+        return self._filter_icons.get(col_type, "help") if isinstance(col_type, str) else "help"
 
     def _filter_tooltip(self, col_schema: dict[str, Any]) -> str:
         # Hover hint showing the column's filterable range (min .. max) or, for
@@ -706,9 +734,10 @@ class SQLEditor(LumenEditor):
         # tabular columns. Tabular sources carry no "dimension" flag, so their
         # ordering is unchanged. Columns with an active filter show a filled
         # check (review: make the active state visible in the menu).
-        active = {filt.field for filt in self.component.filters}
+        pipeline = cast(Pipeline, self.component)
+        active = {filt.field for filt in pipeline.filters}
         dimensions, variables = [], []
-        for col, col_schema in self.component.schema.items():
+        for col, col_schema in pipeline.schema.items():
             if col == "__len__":
                 continue
             item = {
@@ -725,24 +754,27 @@ class SQLEditor(LumenEditor):
         return dimensions + variables
 
     def _add_filter(self, item):
-        field = item["label"]
+        pipeline = cast(Pipeline, self.component)
+        field = cast(str, item["label"])
         if item["toggled"]:
             filt = self._filters.get(field)
             if filt is None:
-                filter_kwargs: dict[str, Any] = {"field": field, "schema": self.component.schema}
-                enum = self.component.schema[field].get("enum")
+                filter_kwargs: dict[str, Any] = {"field": field, "schema": pipeline.schema}
+                enum = pipeline.schema[field].get("enum")
                 if enum is not None and len(enum) > WidgetFilter.param.max_options.default:
                     filter_kwargs["max_options"] = len(enum)
                 filt = WidgetFilter(**filter_kwargs)
+                widget_filter = cast(WidgetFilter, filt)
                 # Cap each filter's width so two fit per row; the FlexBox's
                 # space-evenly justification gives equal gaps. Use the compact
                 # size, hide the always-on value, and surface the range as a
                 # hover tooltip (description).
                 widget_opts = {
                     "min_width": 180, "max_width": 240, "height": 45, "margin": (8, 5),
-                    "sizing_mode": "stretch_width", "description": self._filter_tooltip(self.component.schema[field]),
+                    "sizing_mode": "stretch_width", "description": self._filter_tooltip(pipeline.schema[field]),
                 }
-                params = filt.widget.param
+                widget = cast(WidgetBase, widget_filter.widget)
+                params = widget.param
                 # `size` is a small/medium/large Selector on sliders but a
                 # visible-rows Integer on MultiChoice/TextInput, so only set it
                 # where "small" is a valid choice. show_value is slider-only.
@@ -753,22 +785,24 @@ class SQLEditor(LumenEditor):
                     widget_opts["dropdown_height"] = 75
                 if "show_value" in params:
                     widget_opts["show_value"] = False
-                filt.widget.param.update(**widget_opts)
-                self._filters[field] = filt
-            self._filter_area.append(filt.widget)
-            self.component.add_filter(filt)
+                widget.param.update(**widget_opts)
+                self._filters[field] = widget_filter
+            widget_filter = cast(WidgetFilter, filt)
+            widget = cast(WidgetBase, widget_filter.widget)
+            self._filter_area.append(widget)
+            pipeline.add_filter(widget_filter)
             self._filter_paper.visible = True
             return
-        removed = [filt for filt in self.component.filters if filt.field == field]
+        removed = [filt for filt in pipeline.filters if filt.field == field]
         removed_widgets = [filt.widget for filt in removed]
         self._filter_area[:] = [w for w in self._filter_area if w not in removed_widgets]
-        self.component.filters = [
-            filt for filt in self.component.filters if filt not in removed
+        pipeline.filters = [
+            filt for filt in pipeline.filters if filt not in removed
         ]
         self._filter_paper.visible = bool(len(self._filter_area))
 
     def render_controls(self, task: Task, interface: ChatFeed):
-        controls = super().render_controls(task, interface)
+        controls = cast(Row, super().render_controls(task, interface))
         filter_controls = MenuToggle(
             items=self._filter_items(),
             label="Add Filter",
@@ -783,7 +817,8 @@ class SQLEditor(LumenEditor):
     def export(self, fmt: str) -> StringIO | BytesIO:
         super().export(fmt)
         # to_csv, to_json and to_markdown are all pandas only.
-        data = as_pandas(self.component.data)
+        pipeline = cast(Pipeline, self.component)
+        data = cast(pd.DataFrame, as_pandas(pipeline.data))
         if fmt == 'sql':
             return StringIO(self.spec)
         sio = StringIO()
@@ -797,31 +832,34 @@ class SQLEditor(LumenEditor):
         return sio
 
     def render_explorer(self):
+        pipeline = cast(Pipeline, self.component)
         return GraphicWalker(
-            self.component.param.data,
+            pipeline.param.data,
             kernel_computation=True,
             tab='data',
             sizing_mode='stretch_both'
         )
 
     async def render_context(self):
+        pipeline = cast(Pipeline, self.component)
         row_limit = next(
-            (t.limit for t in self.component.sql_transforms
+            (t.limit for t in pipeline.sql_transforms
              if isinstance(t, SQLLimit) and t.limit),
             None
         )
         return {
             "sql": self.spec,
-            "pipeline": self.component,
-            "table": self.component.table,
-            "source": self.component.source,
-            "data": await describe_data(self.component.data, row_limit=row_limit)
+            "pipeline": pipeline,
+            "table": pipeline.table,
+            "source": pipeline.source,
+            "data": await describe_data(cast("Frame | IntoFrame", pipeline.data), row_limit=row_limit)
         }
 
     @classmethod
     def _serialize_component(cls, component: Component, spec_dict: dict[str, Any] | None = None) -> tuple[str, dict[str, Any]]:
         component_spec = spec_dict or component.to_spec()
-        sql_spec = component_spec["source"]["tables"][component.table]
+        pipeline = cast(Pipeline, component)
+        sql_spec = component_spec["source"]["tables"][pipeline.table]
         return sql_spec, component_spec
 
     @classmethod
@@ -829,8 +867,9 @@ class SQLEditor(LumenEditor):
         cls, component: Component, sql_spec: str, spec_dict: dict[str, Any], pipeline: Pipeline | None = None
     ) -> Component:
         spec_dict = deepcopy(spec_dict)
-        spec_dict["source"]["tables"][component.table] = sql_spec
-        return type(component).from_spec(spec_dict)
+        pipeline_component = cast(Pipeline, component)
+        spec_dict["source"]["tables"][pipeline_component.table] = sql_spec
+        return type(pipeline_component).from_spec(spec_dict)
 
     def __panel__(self):
         return self.view
@@ -885,14 +924,15 @@ class MultiChartEditor(LumenEditor):
         # failing the export of the ones that did.
         editors = [editor for editor in self.chart_editors if editor.spec]
         if fmt == "yaml":
-            return StringIO("---\n".join(editor.spec for editor in editors))
+            specs = [spec for editor in editors if (spec := editor.spec)]
+            return StringIO("---\n".join(specs))
         if fmt == "html":
             # Rebuilt rather than saved live: the live stack caches panes
             # rendered in the dashboard theme.
             buf = StringIO()
             with _force_light_theme():
                 stacked = Column(
-                    *(editor.component.get_panel() for editor in editors
+                    *(cast(VegaLiteView, editor.component).get_panel() for editor in editors
                       if editor.component is not None),
                     sizing_mode="stretch_width",
                 )
@@ -902,11 +942,12 @@ class MultiChartEditor(LumenEditor):
         if not editors:
             return StringIO("")
         if fmt == "svg":
-            return self._combine_svg([editor.export("svg").getvalue() for editor in editors])
+            svgs = [cast(str, editor.export("svg").getvalue()) for editor in editors]
+            return self._combine_svg(svgs)
         # The remaining formats combine the individual chart renders. Each chart
         # is rendered to PNG first (reusing VegaLiteEditor.export, so scale and
         # the default sizing come for free), then stacked or paginated with Pillow.
-        images = [Image.open(editor.export("png")) for editor in editors]
+        images = [Image.open(cast(BytesIO, editor.export("png"))) for editor in editors]
         if fmt == "pdf":
             pages = [img.convert("RGB") for img in images]
             buf = BytesIO()
