@@ -37,7 +37,7 @@ lumen serve data/flights data/weather.db --flowdash --project flowdash.yaml \
   --agent-model openrouter:openai/gpt-6-luna
 ```
 
-If `PANEL_COOKIE_SECRET` is set in your shell, leave out `--cookie-secret`: Panel refuses to start when it is given both ways.
+If `PANEL_COOKIE_SECRET` is set in your shell, leave out `--cookie-secret`: Panel refuses to start when it is given both ways. On Windows, `lumen serve` names the weather source after its whole path, so the *Weather and fleet* dashboard cannot find it; use `serve.py` there, which names it `weather`.
 
 `lumen serve` cannot register analyses, so the *Weather and fleet* dashboard's delay-profile tile only runs under `serve.py`, which serves the same app with the analysis registered and lets only analysts run it. It prints the URL to open (`http://localhost:5077/` by default; `127.0.0.1` works too):
 
@@ -83,7 +83,7 @@ The assistant lists them with `list_tables` and prefers them to writing SQL.
 | `flowdash.yaml` | The project: theme, permissions, catalog access, metrics and the MCP server |
 | `dashboards/*.yaml` | The dashboards, in FlowDash's YAML format; `seed.py` imports them |
 | `analyses.py` | The `DelayProfile` Lumen analysis |
-| `mcp_server.py` | A dependency-free stdio MCP server with `airport_info` and `route_distance` |
+| `mcp_server.py` | A stdio MCP server with no MCP SDK (it reads `airports.parquet` with DuckDB), offering `airport_info` and `route_distance` |
 | `serve.py` | Serves the app with the analysis registered |
 | `seed.py` | Imports the dashboards into `dashboards.db` |
 | `demo_users.json` | Throwaway sign-ins for the two personas |

@@ -183,6 +183,7 @@ edges:
   - {from: min_distance.selected, to: min_distance_param.value}
   - {from: min_distance_param.parameters, to: totals.parameters}
   - {from: min_distance_param.parameters, to: monthly.parameters}
+  - {from: min_distance_param.parameters, to: by_origin.parameters}
   - from: totals.result
     to: kpi_flights.value
     transform: [{op: column, column: flights}, {op: aggregate, how: last}]

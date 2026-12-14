@@ -92,6 +92,20 @@ def test_nyc_flights_viewer_is_refused_exactly_the_restricted_nodes(nyc_check):
         assert refused == expected.get(path.stem, set()), path.name
 
 
+def test_nyc_flights_sources_are_named_for_their_files_whatever_the_platform(nyc_analyses):
+    from lumen.flowdash.app import source_refs
+
+    assert list(source_refs(nyc_analyses.sources())) == ["flights", "weather"]
+
+
+def test_nyc_flights_distance_slider_feeds_every_departures_node():
+    import yaml
+
+    dashboard = yaml.safe_load((NYC_FLIGHTS / "dashboards" / "airport-operations.yaml").read_text(encoding="utf-8"))
+    fed = {e["to"] for e in dashboard["edges"] if e["from"] == "min_distance_param.parameters"}
+    assert fed == {"totals.parameters", "monthly.parameters", "by_origin.parameters"}
+
+
 @pytest.mark.parametrize("late", [0, 15, 30, 44])
 def test_nyc_flights_delay_profile_accepts_every_allowed_on_time_minutes(nyc_analyses, late):
     import pandas as pd

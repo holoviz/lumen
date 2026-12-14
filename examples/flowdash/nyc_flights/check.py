@@ -15,10 +15,9 @@ import sys
 
 from pathlib import Path
 
-import param
 import yaml
 
-from analyses import ANALYSES, ANALYSIS_ACCESS, DATA
+from analyses import ANALYSES, ANALYSIS_ACCESS, sources
 from panel_flowdash import FlowDash, Identity
 from panel_flowdash.agent import DashboardOps
 
@@ -27,8 +26,8 @@ from lumen.flowdash import (
     SOURCES_KEY, ProjectCatalog,
 )
 from lumen.flowdash.access import IDENTITY_KEY, parse_analysis_access
-# Internal: Lumen has no public way yet to build the sources `lumen serve` puts in an app's context.
-from lumen.flowdash.app import name_sources, resolve_sources, source_refs
+# Internal: Lumen has no public way yet to name the sources `lumen serve` puts in an app's context.
+from lumen.flowdash.app import name_sources, source_refs
 from lumen.flowdash.metrics import ProjectMetrics
 from lumen.flowdash.project import load_project
 
@@ -46,16 +45,10 @@ def personas() -> dict[str, Identity]:
 
 
 def context(user: str = ANALYST) -> dict:
-    built = resolve_sources([str(HERE / path) for path in DATA])
-    for path, source in zip(DATA, built, strict=True):
-        # On Windows a database file's name comes out as its whole backslash path, so give it the name of its file.
-        if path.endswith(".db"):
-            with param.edit_constant(source):
-                source.name = Path(path).stem
-    sources = source_refs(built)
-    name_sources(sources)
+    refs = source_refs(sources())
+    name_sources(refs)
     base = {
-        SOURCES_KEY: sources, ANALYSES_KEY: ANALYSES, IDENTITY_KEY: personas()[user],
+        SOURCES_KEY: refs, ANALYSES_KEY: ANALYSES, IDENTITY_KEY: personas()[user],
         ANALYSES_ACCESS_KEY: parse_analysis_access(ANALYSIS_ACCESS, known=ANALYSES),
     }
     project = load_project(str(HERE / "flowdash.yaml"), {**base, "project_dir": HERE})
@@ -82,11 +75,12 @@ def run(path: Path, ctx: dict) -> tuple[list, dict]:
 
 
 def refused_nodes(path: Path, ctx: dict) -> set[str]:
-    """The nodes of a dashboard that fail, asserting that each was refused by an access rule."""
+    """The nodes of a dashboard that fail, raising when one was not refused by an access rule."""
     report = run(path, ctx)[1]
     failed = {name: node for name, node in report["nodes"].items() if node.get("status") != "ok"}
     unrefused = [name for name, node in failed.items() if not refused(node)]
-    assert not unrefused, f"{path.name}: nodes failed for another reason than access: {unrefused}"
+    if unrefused:
+        raise AssertionError(f"{path.name}: nodes failed for another reason than access: {unrefused}")
     return set(failed)
 
 

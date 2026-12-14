@@ -1,12 +1,28 @@
 """The Lumen analyses the demo registers for ``Lumen/analysis`` nodes."""
+from pathlib import Path
+
 import pandas as pd
 import param
 
 from lumen.ai.analysis import Analysis
+# Internal: Lumen has no public way yet to build the sources `lumen serve` puts in an app's context.
+from lumen.flowdash.app import resolve_sources
 
 # Paths of the example's sources, relative to this directory, and who may run each analysis.
 DATA = ["data/flights", "data/weather.db"]
 ANALYSIS_ACCESS = {"delay_profile": {"allow_groups": ["analysts"]}}
+HERE = Path(__file__).parent
+
+
+def sources() -> list:
+    """The sources of ``DATA`` as ``lumen serve`` builds them, with the weather database named for its file."""
+    built = resolve_sources([str(HERE / path) for path in DATA])
+    for path, source in zip(DATA, built, strict=True):
+        # On Windows a database file's name comes out as its whole backslash path, so give it the name of its file.
+        if path.endswith(".db"):
+            with param.edit_constant(source):
+                source.name = Path(path).stem
+    return built
 
 
 class DelayProfile(Analysis):
