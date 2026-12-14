@@ -790,11 +790,23 @@ def _truncated_columns(pipeline: Pipeline, plain: dict[str, str] | None = None) 
     return truncated
 
 
-def _table_types(source: Source, predicates: dict[str, list], transform: MetricPreFilter) -> dict[str, dict]:
-    """The column types, from ``source``'s schemas, of the tables ``predicates`` filter."""
+def _coerce_with(predicate: Any, types: dict[str, Any]) -> Any:
+    """``predicate`` with each leaf's values coerced to the type of its column in ``types``; raises ``ValueError``."""
+    if isinstance(predicate, (P.And, P.Or)):
+        return type(predicate)(tuple(_coerce_with(p, types) for p in predicate.predicates))
+    if isinstance(predicate, P.Not):
+        return P.Not(_coerce_with(predicate.predicate, types))
+    try:
+        return P.coerce_predicate(predicate, types.get(predicate.column))
+    except P.PredicateError as error:
+        raise ValueError(f"Cannot filter on {predicate.column!r}: {error}.") from None
+
+
+def _table_types(source: Source, tables, transform: MetricPreFilter) -> dict[str, dict]:
+    """The column types, from ``source``'s schemas, of ``tables``; a cached schema costs no query."""
     dialect = P.normalize_dialect(transform.write)
     types = {}
-    for table in predicates:
+    for table in tables:
         try:
             schema = source.get_schema(table) or {}
         except Exception:
@@ -833,13 +845,15 @@ def _metric_prefiltered(
             tables.setdefault(table, []).append(predicate)
     if not tables:
         return pipeline, after
+    # The metric's own query source is new on every resolve, so its schemas are read from the source it reads, whose cache is warm.
+    column_types = _table_types(query_source_of(pipeline.source), tables, transform)
     predicates = {table: list(preds) for table, preds in transform.predicates.items()}
     for table, preds in tables.items():
-        predicates.setdefault(table, []).extend(preds)
+        predicates.setdefault(table, []).extend(_coerce_with(p, column_types.get(table, {})) for p in preds)
     sql_transforms = list(pipeline.sql_transforms)
     sql_transforms[at] = MetricPreFilter(
         predicates=predicates, tables=transform.tables, write=transform.write,
-        boolean_literals=transform.boolean_literals, column_types=_table_types(pipeline.source, predicates, transform),
+        boolean_literals=transform.boolean_literals, column_types={**transform.column_types, **column_types},
     )
     return _clone(pipeline, sql_transforms=sql_transforms), after
 
@@ -917,6 +931,7 @@ def conditioned_pipeline(pipeline: Pipeline, conditions: list[tuple[str, Any]],
             types = pipeline._column_types(P.normalize_dialect(dialect))
         except Exception:
             types = {}
+        predicates = [_coerce_with(p, types) for p in predicates]
         sql_transforms.insert(at, PredicateFilter(predicates=predicates, column_types=types, write=dialect))
         params["sql_transforms"] = sql_transforms
     else:
@@ -924,6 +939,7 @@ def conditioned_pipeline(pipeline: Pipeline, conditions: list[tuple[str, Any]],
         params["predicates"] = (*pipeline.predicates, *_coerced(pipeline, predicates))
         if pipeline.pipeline is None and pipeline.source._supports_sql:
             # The source would cut its rows at the limit before they are filtered; fetch cuts after the predicates.
+            # The pandas transforms then read the whole table: the price of keeping every match.
             sql_transforms = list(pipeline.sql_transforms)
             while sql_transforms and isinstance(sql_transforms[-1], SQLLimit):
                 sql_transforms.pop()
@@ -941,13 +957,7 @@ def _coerced(pipeline: Pipeline, predicates: list[Any]) -> list[Any]:
         types = pipeline._column_types(None)
     except Exception:
         return predicates
-    coerced = []
-    for predicate in predicates:
-        try:
-            coerced.append(pipeline._coerce_compound(predicate, types))
-        except P.PredicateError as error:
-            raise ValueError(f"Cannot filter on {sorted(predicate.columns)[0]!r}: {error}.") from None
-    return coerced
+    return [_coerce_with(predicate, types) for predicate in predicates]
 
 
 class PredicateFilter(SQLTransform):

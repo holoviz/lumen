@@ -315,6 +315,19 @@ def test_filter_on_a_sql_metric_filters_the_tables_it_reads(duck):
     assert run(filtered_pipeline(pipeline, "capacity_kw", (3000, None))) == [("Roscoe", 3500), ("Alta", 3000)]
 
 
+def test_a_sql_metric_filter_coerces_values_to_the_column_type_without_schema_queries(duck, executed):
+    top = metrics_for(duck)["top_projects"]
+    pipeline = metric_pipeline(top, duck, Query(parameters={"n": 5}))
+    sql = " ".join(pipeline_sql(filtered_pipeline(pipeline, "p_year", "2010")).split())
+    assert '"p_year" = 2010' in sql
+    with pytest.raises(ValueError, match="p_year"):
+        filtered_pipeline(pipeline, "p_year", "abc")
+    again = metric_pipeline(top, duck, Query(parameters={"n": 4}))
+    executed.clear()
+    filtered_pipeline(again, "p_year", 2010)
+    assert executed == []
+
+
 def test_a_metric_reads_the_rows_holding_a_column_its_result_lacks(duck):
     capacity = metrics_for(duck)["capacity"]
     by_state = metric_pipeline(capacity, duck, Query(["capacity_mw"], ["state"]))
@@ -326,7 +339,7 @@ def test_a_metric_reads_the_rows_holding_a_column_its_result_lacks(duck):
 
     top = metric_pipeline(metrics_for(duck)["top_projects"], duck, Query(parameters={"n": 5}))
     prefilter = filtered_pipeline(top, "p_year", 2010).sql_transforms[0]
-    assert {table: list(preds) for table, preds in prefilter.predicates.items()} == {"turbines": [Eq("p_year", 2010)]}
+    assert {table: list(preds) for table, preds in prefilter.predicates.items()} == {"turbines": [Eq("p_year", 2010, column_type="integer")]}
     rows = prefilter.input_rows("p_name", top.source.get_sql_expr(top.table))
     assert sorted(set(top.source.execute(rows)["p_name"])) == ["Horse Hollow", "Roscoe"]
     assert prefilter.input_rows("capacity_kw", "") is None

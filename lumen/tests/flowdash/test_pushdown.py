@@ -531,6 +531,20 @@ def test_a_filter_on_a_table_that_takes_parameters_keeps_every_match_beyond_the_
     assert sorted(fetch(pipeline, 5)["i"].tolist()) == [7, 8, 9]
 
 
+def test_a_filter_on_a_table_that_takes_parameters_coerces_its_value_in_sql():
+    pipeline = conditioned_pipeline(table_pipeline(parameterized(), "t", limit=5), [("i", "8")], limit=5)
+    assert '"i" = 8' in " ".join(pipeline_sql(pipeline).split())
+    assert fetch(pipeline, 5)["i"].tolist() == [8]
+    with pytest.raises(ValueError, match="'i'"):
+        conditioned_pipeline(table_pipeline(parameterized(), "t", limit=5), [("i", "abc")], limit=5)
+
+
+def test_a_date_filter_on_text_dates_in_memory_is_refused():
+    source = InMemorySource(tables={"t": pd.DataFrame({"d": ["2024-01-01", "2024-02-01"]})})
+    with pytest.raises(ValueError, match="holds text"):
+        fetch(conditioned_pipeline(table_pipeline(source, "t"), [("d", (dt.date(2024, 1, 1), dt.date(2024, 1, 15)))]))
+
+
 def test_a_step_after_a_filter_on_a_table_that_takes_parameters_aggregates_the_matches():
     filtered = conditioned_pipeline(table_pipeline(parameterized(), "t", limit=5), [("i", (7, 9))], limit=5)
     step = SQLAggregate(columns=["i"], method="sum", write="duckdb")
