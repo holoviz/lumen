@@ -1,0 +1,36 @@
+{
+  "sources": {
+    "flights": {
+      "flights": {
+        "columns": {
+          "air_time": "Time in the air, in minutes; may be null.",
+          "arr_delay": "Arrival delay in minutes; negative values indicate an early arrival.",
+          "arr_time": "Actual arrival time in local HHMM format; null when unavailable.",
+          "cancelled": "Whether the flight was cancelled.",
+          "carrier": "Airline carrier code.",
+          "day": "Day of the month of the flight.",
+          "dep_delay": "Departure delay in minutes; negative values indicate an early departure.",
+          "dep_time": "Actual departure time in local HHMM format; null when unavailable.",
+          "dest": "Destination airport code.",
+          "distance": "Route distance, in miles.",
+          "flight": "Flight number.",
+          "flight_date": "Calendar date of the flight.",
+          "hour": "Hour component of the scheduled departure time.",
+          "minute": "Minute component of the scheduled departure time.",
+          "month": "Calendar month of the flight, 1\u201312.",
+          "origin": "Origin airport code.",
+          "sched_arr_time": "Scheduled arrival time in HHMM format.",
+          "sched_dep_time": "Scheduled departure time in HHMM format.",
+          "scheduled_departure": "Scheduled departure date and time.",
+          "tailnum": "Aircraft tail number; may be null.",
+          "year": "Calendar year of the flight."
+        },
+        "description": "Contains 2013 flight records for flights departing from New York City airports. Each row represents one scheduled flight, with its timing, route, aircraft, delay, distance, and cancellation information.",
+        "origin": "llm",
+        "updated_at": "2026-11-28T20:04:00+00:00",
+        "updated_by": "ana"
+      }
+    }
+  },
+  "version": 1
+}

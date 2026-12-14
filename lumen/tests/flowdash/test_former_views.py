@@ -25,7 +25,7 @@ from panel_flowdash.views import DeckGL, Table, VegaLite
 
 from lumen.flowdash import (
     COMPONENTS, DECKGL_ID, FORMER_VIEW_IDS, PIPELINE_TYPE, SOURCE_ID, SQL_ID,
-    TABLE_VIEW_ID, VIEW_ID, bind_source, views_read_pipelines,
+    TABLE_VIEW_ID, VIEW_ID, bind_source,
 )
 
 FIXTURES = Path(__file__).parent / "fixtures"
@@ -134,13 +134,9 @@ def test_a_former_chart_draws_its_query_and_saves_as_a_flowdash_chart(source):
 def test_a_pipeline_reaches_a_view_as_a_queryable():
     chain = conversion(PIPELINE_TYPE, "Queryable")
     assert chain is not None
-    assert views_read_pipelines() == (chain[0].target == "queryable")
+    assert [step.target for step in chain] == ["queryable"]
 
 
-@pytest.mark.xfail(
-    not views_read_pipelines(), strict=True,
-    reason="panel-flowdash hands a view the pipeline's first rows and filters them, rather than the pipeline",
-)
 def test_a_filtered_view_of_a_pipeline_past_the_row_ceiling_shows_the_matching_rows():
     from panel_flowdash.selection import Predicate
 

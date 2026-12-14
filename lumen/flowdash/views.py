@@ -87,22 +87,6 @@ def view_fields(component: Any) -> Callable[[Any], set[str]] | None:
     return None if kind is None else kind.spec_fields
 
 
-def views_read_pipelines() -> bool:
-    """
-    Whether FlowDash hands a view connected to a Lumen pipeline the pipeline
-    itself, so the view's filters, columns and row limit become part of the
-    query. A panel-flowdash whose converters take the first one that reaches
-    a supertype of an input's type gives it the pipeline's rows instead,
-    fetched up to the row ceiling and filtered after the fetch.
-    """
-    from panel_flowdash.port_types import conversion
-
-    from .nodes import PIPELINE_TYPE
-
-    chain = conversion(PIPELINE_TYPE, "Queryable")
-    return chain == [] or (chain is not None and len(chain) == 1 and chain[0].target == "queryable")
-
-
 def capped_bars(spec: dict[str, Any], frame: Any) -> tuple[dict[str, Any], Any]:
     """
     A chart design hook drawing at most ``TOP_CATEGORIES`` bars of a measure
@@ -155,5 +139,4 @@ __all__ = [
     "register_chart_hooks",
     "view_fields",
     "view_kind",
-    "views_read_pipelines",
 ]

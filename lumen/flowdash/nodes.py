@@ -1195,6 +1195,7 @@ def fetch(pipeline: Pipeline, limit: int = RESULT_LIMIT, timeout: float = NODE_T
 
 # The most distinct values a select filter offers, as panel-flowdash caps them.
 FILTER_OPTIONS = 1000
+_RANGE_KINDS = ("integer", "number", "date", "datetime")
 
 
 class FilterMismatch(ValueError):
@@ -2237,12 +2238,13 @@ class QueryablePipeline:
     filtered pipeline; the rest of the pipeline's interface is read through.
     """
 
-    def __init__(self, pipeline: Pipeline, ceiling: int = RESULT_LIMIT):
+    def __init__(self, pipeline: Pipeline, ceiling: int = RESULT_LIMIT, editor: Any = None):
         self._pipeline = pipeline
         self._ceiling = ceiling
+        self._editor = editor
 
     def __getattr__(self, name: str) -> Any:
-        if name.startswith("__") or name == "_pipeline":
+        if name.startswith("__") or name in ("_pipeline", "_editor"):
             raise AttributeError(name)
         return getattr(self._pipeline, name)
 
@@ -2254,9 +2256,38 @@ class QueryablePipeline:
         record_query(self._pipeline.source, tables=[self._pipeline.table])
         return values
 
+    def column_span(self, col: str) -> tuple[Any, Any] | None:
+        span = self._pipeline.column_span(col)
+        record_query(self._pipeline.source, tables=[self._pipeline.table])
+        return span
+
+    def filterable_columns(self) -> list[str]:
+        """The columns a filter can use: the result's own and the dimensions of a metric it aggregates."""
+        return filter_columns(self._pipeline) or []
+
+    def filter_values(self, column: str) -> list[Any] | tuple[Any, Any] | None:
+        """The ``(min, max)`` of a column its filter shows as a range, the distinct values of any other; unnamed, a number or time column of the result is a range; a metric dimension the result lacks lists its values."""
+        dimension = metric_dimensions(self._pipeline).get(column)
+        kind = dimension[1] if dimension else (pipeline_column_types(self._pipeline) or {}).get(column)
+        widget = _filter_widget(self._editor, column)
+        span = widget == "range" if widget else (dimension is None and kind in _RANGE_KINDS)
+        return column_values(self._pipeline, column, FILTER_OPTIONS, span=span)
+
     def apply_filters(self, predicates: Any) -> tuple[QueryablePipeline, list[Any]]:
-        filtered, unapplied = self._pipeline.apply_filters(predicates)
-        return QueryablePipeline(filtered, self._ceiling), unapplied
+        from panel_flowdash.queryable import UnappliedFilter
+
+        predicates = list(predicates)
+        dimensions = metric_dimensions(self._pipeline)
+        pipeline, unapplied, conditions = self._pipeline, [], []
+        for predicate in predicates:
+            if predicate.field in dimensions:
+                found, mismatched = global_conditions(self._pipeline, {predicate.field: predicate})
+                conditions += found
+                unapplied += [UnappliedFilter(column, reason) for column, reason in mismatched.items()]
+        if conditions:
+            pipeline = conditioned_pipeline(pipeline, conditions, self._ceiling)
+        filtered, rest = pipeline.apply_filters([p for p in predicates if p.field not in dimensions])
+        return QueryablePipeline(filtered, self._ceiling, self._editor), [*unapplied, *rest]
 
     def to_frame(self, *, limit: int | None = None) -> Any:
         import narwhals as nw
@@ -2267,7 +2298,7 @@ class QueryablePipeline:
 
 def pipeline_queryable(pipeline: Pipeline, node: Any = None) -> QueryablePipeline:
     """A pipeline for an input taking a ``Queryable``, e.g. a view, which pushes its filters into the query."""
-    return QueryablePipeline(pipeline, row_ceiling(_editor_of(node)))
+    return QueryablePipeline(pipeline, row_ceiling(_editor_of(node)), _editor_of(node))
 
 
 def pipeline_number(pipeline: Pipeline, node: Any = None) -> float | int | None:
@@ -2295,7 +2326,7 @@ def _describe_source(source: Any) -> str:
 
 register_converter(PIPELINE_TYPE, "DataFrame", pipeline_frame)
 # FlowDash's views take the pipeline itself, so their filters, columns and row limit are part of
-# its query; see ``lumen.flowdash.views.views_read_pipelines``.
+# its query.
 register_converter(PIPELINE_TYPE, "Queryable", pipeline_queryable)
 register_converter(PIPELINE_TYPE, "Number", pipeline_number)
 register_converter(PIPELINE_TYPE, SOURCE_TYPE, pipeline_source, describe=_describe_source)

@@ -23,7 +23,6 @@ from lumen.flowdash import (
     pipeline_sql, table_pipeline,
 )
 from lumen.flowdash.nodes import condition_predicate
-from lumen.flowdash.views import views_read_pipelines
 from lumen.sources.duckdb import DuckDBSource
 from lumen.util import geometry_columns
 
@@ -556,7 +555,6 @@ class TestNodes:
         assert not hasattr(node(ops, "data"), "__flowdash_apply_filters__")
         ops.editor.dispose()
 
-    @pytest.mark.skipif(not views_read_pipelines(), reason="panel-flowdash hands views the pipeline's rows")
     def test_a_view_queries_with_its_filters_and_its_input_is_left_alone(self, duckdb_source, executed):
         ops = dashboard(duckdb_source)
         chart = node(ops, "chart")
@@ -569,7 +567,6 @@ class TestNodes:
         assert len(node(ops, "chart")._last_frame) == 4
         ops.editor.dispose()
 
-    @pytest.mark.skipif(not views_read_pipelines(), reason="panel-flowdash hands views the pipeline's rows")
     def test_every_lumen_view_queries_with_its_filters(self, duckdb_source, executed):
         ops = dashboard(duckdb_source)
         ops.add_node(DECKGL_ID, {}, name="map")

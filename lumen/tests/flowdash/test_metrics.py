@@ -26,22 +26,15 @@ from lumen.flowdash.metrics import (
     MetricError, Query, aggregate, bind_sql, default_limit, read_metrics,
 )
 from lumen.flowdash.nodes import (
-    column_values, globally_filtered, result_source, result_table,
-    set_row_ceiling,
+    column_values, globally_filtered, metric_dimensions, pipeline_queryable,
+    result_source, result_table, set_row_ceiling,
 )
 from lumen.flowdash.project import (
     PROJECT_FILE, ProjectError, load_project, parse_project, project_beside,
 )
-from lumen.flowdash.views import views_read_pipelines
 from lumen.sources.duckdb import DuckDBSource
 from lumen.sources.sqlalchemy import SQLAlchemySource
 from lumen.tests.flowdash.util import read_output
-
-# A view of a metric offered the columns the metric aggregates to the filter bar; FlowDash's views
-# offer the columns of their input's schema, until panel-flowdash's Queryable can name others.
-AGGREGATED_DIMENSIONS = pytest.mark.xfail(
-    reason="FlowDash's views offer only their input's own columns to global filters", strict=True,
-)
 
 ROWS = [
     ("Alta", "CA", 1999, "1999-02-01", 3000),
@@ -304,6 +297,43 @@ def test_filter_on_a_column_of_the_rows_is_applied_before_aggregation(duck):
         filtered_pipeline(by_state, "nope", 1)
 
 
+def test_dimension_filters_survive_an_output_filter_and_a_selection(duck):
+    capacity = metrics_for(duck)["capacity"]
+    by_state = metric_pipeline(capacity, duck, Query(["capacity_mw"], ["state"], order_by=["state"]))
+    queryable = pipeline_queryable(by_state)
+    year = Predicate("year", "range", (2005, 2020))
+    assert run(queryable.apply_filters([year])[0]._pipeline) == [("IA", 1.0), ("TX", 4.5)]
+    for other in (Predicate("capacity_mw", "range", (0, 100)), Predicate("state", "in", ("TX",))):
+        filtered, unapplied = queryable.apply_filters([Predicate("state", "in", ("TX",)), year, other])
+        assert run(filtered._pipeline) == [("TX", 4.5)]
+        assert not unapplied
+    selected = Predicate("capacity_mw", "range", (4, 5))
+    filtered, _ = queryable.apply_filters([year, selected])
+    assert run(filtered._pipeline) == [("TX", 4.5)]
+
+
+def test_select_filter_on_a_metric_dimension_lists_its_values(duck):
+    capacity = metrics_for(duck)["capacity"]
+    by_state = metric_pipeline(capacity, duck, Query(["capacity_mw"], ["state"]))
+    class Editor:
+        filters = [{"column": "year", "widget": "select"}]
+    assert pipeline_queryable(by_state, type("N", (), {"editor": Editor()})()).filter_values("year") == [2001, 2010, 2015]
+    assert pipeline_queryable(by_state).filter_values("year") == [2001, 2010, 2015]
+    class Ranged:
+        filters = [{"column": "year", "widget": "range"}]
+    assert pipeline_queryable(by_state, type("N", (), {"editor": Ranged()})()).filter_values("year") == (2001, 2015)
+
+
+def test_dimension_filters_on_one_dimension_intersect(duck):
+    capacity = metrics_for(duck)["capacity"]
+    total = metric_pipeline(capacity, duck, Query(["capacity_mw"]))
+    assert "state" in metric_dimensions(total)
+    filtered, unapplied = pipeline_queryable(total).apply_filters(
+        [Predicate("state", "in", ("TX",)), Predicate("state", "in", ("IA", "TX"))])
+    assert run(filtered._pipeline) == [(6.0,)]
+    assert not unapplied
+
+
 def test_filter_on_a_sql_metric_filters_the_tables_it_reads(duck):
     top = metrics_for(duck)["top_projects"]
     pipeline = metric_pipeline(top, duck, Query(parameters={"n": 5}))
@@ -445,7 +475,6 @@ def test_a_global_range_over_the_span_of_a_truncated_nanosecond_time_dimension_k
     assert run(everything) == run(pipeline)
 
 
-@pytest.mark.skipif(not views_read_pipelines(), reason="panel-flowdash hands views the pipeline's rows")
 def test_a_global_range_filter_on_a_truncated_time_dimension_offers_the_span_of_its_column(dashboard):
     ops = dashboard
     ops.add_node(METRIC_ID, {"metric": "capacity", "measures": ["turbines"], "dimensions": ["online"],
@@ -719,7 +748,6 @@ STATE_SPEC = {
 }
 
 
-@AGGREGATED_DIMENSIONS
 def test_a_global_filter_on_a_dimension_reaches_a_view_of_an_aggregated_metric(dashboard, executed):
     ops = dashboard
     ops.add_node(METRIC_ID, {"metric": "capacity", "measures": ["capacity_mw"]}, name="total")
@@ -732,23 +760,23 @@ def test_a_global_filter_on_a_dimension_reaches_a_view_of_an_aggregated_metric(d
     assert kpi.__flowdash_column_values__("year") == [2001, 2010, 2015]
 
     executed.clear()
-    assert kpi.__flowdash_apply_filters__({"state": Predicate("state", "in", ("TX",))}) == {}
+    assert not kpi.__flowdash_apply_filters__({"state": Predicate("state", "in", ("TX",))})
     assert kpi._last_frame.to_pandas().values.tolist() == [[6.0]]
     assert any("\"t_state\" IN ('TX')" in q for q in executed)
     assert output(ops, "total", "data").values.tolist() == [[7.0]]
 
     kpi.__flowdash_apply_filters__({"year": Predicate("year", "range", ("2005", "2020"))})
     assert kpi._last_frame.to_pandas().values.tolist() == [[5.5]]
-    assert kpi.__flowdash_apply_filters__({"state": Predicate("state", "range", (1, 2))}) == {
-        "state": "holds text, which have no range",
-    }
+    _, unapplied = pipeline_queryable(output(ops, "total", "pipeline")).apply_filters(
+        [Predicate("state", "range", (1, 2))]
+    )
+    assert [(u.column, u.reason) for u in unapplied] == [("state", "holds text, which have no range")]
 
     metric = instance(ops, "total")
     metric.__flowdash_apply_filters__({"state": Predicate("state", "in", ("IA",))})
     assert fetch(metric._shown(metric._object)).values.tolist() == [[1.0]]
 
 
-@AGGREGATED_DIMENSIONS
 def test_a_global_filter_on_a_dimension_the_metric_groups_by_filters_before_it_aggregates(dashboard):
     ops = dashboard
     ops.add_node(METRIC_ID, {"metric": "capacity", "measures": ["capacity_mw"], "dimensions": ["state"],
@@ -774,7 +802,6 @@ metrics:
 """
 
 
-@AGGREGATED_DIMENSIONS
 def test_a_global_filter_on_a_dimension_filters_its_own_column_though_another_dimension_has_its_name():
     regions = f"SELECT *, CASE WHEN t_state = 'TX' THEN 'south' ELSE 'north' END AS state FROM ({values_sql()})"
     source = DuckDBSource(uri=":memory:", tables={"turbines": regions})
@@ -789,7 +816,7 @@ def test_a_global_filter_on_a_dimension_filters_its_own_column_though_another_di
         ops.connect("by_state.pipeline", "chart.pipeline")
         chart = instance(ops, "chart")
         assert chart.__flowdash_column_values__("region") == ["north", "south"]
-        assert chart.__flowdash_apply_filters__({"region": Predicate("region", "in", ("south",))}) == {}
+        assert not chart.__flowdash_apply_filters__({"region": Predicate("region", "in", ("south",))})
         assert chart._last_frame.to_pandas().values.tolist() == [["TX", 6.0]]
     finally:
         editor.dispose()
