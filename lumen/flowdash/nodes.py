@@ -2161,7 +2161,9 @@ class QueryablePipeline:
         return self._pipeline.schema()
 
     def distinct_values(self, col: str, limit: int = 200) -> list[Any]:
-        return self._pipeline.distinct_values(col, limit)
+        values = self._pipeline.distinct_values(col, limit)
+        record_query(self._pipeline.source, tables=[self._pipeline.table])
+        return values
 
     def apply_filters(self, predicates: Any) -> tuple[QueryablePipeline, list[Any]]:
         filtered, unapplied = self._pipeline.apply_filters(predicates)

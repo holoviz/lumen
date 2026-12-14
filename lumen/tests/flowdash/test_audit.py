@@ -197,6 +197,28 @@ def test_a_view_reads_a_pipeline_through_fetch_and_the_audit_log(source, session
     assert {entry["table"] for entry in _entries(session)} == {"orders"}
 
 
+def test_a_queryable_pipeline_reads_only_the_rows_its_filters_keep(source, session):
+    from panel_flowdash.selection import Predicate
+
+    from lumen.flowdash.nodes import QueryablePipeline
+    from lumen.pipeline import Pipeline
+
+    queryable = QueryablePipeline(Pipeline(source=source, table="orders"), 1000)
+    everything = len(queryable.to_frame())
+    filtered, unapplied = queryable.apply_filters([Predicate("amount", "range", (100, None))])
+    assert not unapplied
+    assert 0 < len(filtered.to_frame()) < everything
+    assert len(filtered.to_frame()) == len(filtered._pipeline.to_frame())
+
+
+def test_a_queryable_pipeline_logs_a_filter_s_value_lookup(source, session):
+    from lumen.flowdash.nodes import QueryablePipeline
+    from lumen.pipeline import Pipeline
+
+    QueryablePipeline(Pipeline(source=source, table="orders"), 1000).distinct_values("amount")
+    assert {entry["table"] for entry in _entries(session)} == {"orders"}
+
+
 def _agent(source):
     editor = FlowDash(
         components=COMPONENTS, notifications=False, history=False, context={SOURCES_KEY: {"shop": source}}
