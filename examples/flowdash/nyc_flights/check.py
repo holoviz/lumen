@@ -15,6 +15,7 @@ import sys
 
 from pathlib import Path
 
+import param
 import yaml
 
 from analyses import ANALYSES, ANALYSIS_ACCESS, DATA
@@ -45,7 +46,13 @@ def personas() -> dict[str, Identity]:
 
 
 def context(user: str = ANALYST) -> dict:
-    sources = source_refs(resolve_sources([(HERE / path).as_posix() for path in DATA]))
+    built = resolve_sources([str(HERE / path) for path in DATA])
+    for path, source in zip(DATA, built, strict=True):
+        # On Windows a database file's name comes out as its whole backslash path, so give it the name of its file.
+        if path.endswith(".db"):
+            with param.edit_constant(source):
+                source.name = Path(path).stem
+    sources = source_refs(built)
     name_sources(sources)
     base = {
         SOURCES_KEY: sources, ANALYSES_KEY: ANALYSES, IDENTITY_KEY: personas()[user],
