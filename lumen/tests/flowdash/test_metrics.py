@@ -705,7 +705,7 @@ def test_a_global_filter_on_a_dimension_reaches_a_view_of_an_aggregated_metric(d
     ops.add_node(VIEW_ID, {"spec": KPI_SPEC}, name="kpi")
     ops.connect("total.pipeline", "kpi.pipeline")
     kpi = instance(ops, "kpi")
-    assert kpi.__flowdash_columns__() == ["capacity_mw", "state", "year", "online"]
+    assert list(kpi.__flowdash_columns__()) == ["capacity_mw", "state", "year", "online"]
     # The values the metric aggregates: Alta came online before the default `since`.
     assert kpi.__flowdash_column_values__("state") == ["IA", "TX"]
     assert kpi.__flowdash_column_values__("year") == [2001, 2010, 2015]
@@ -734,7 +734,7 @@ def test_a_global_filter_on_a_dimension_the_metric_groups_by_filters_before_it_a
     ops.add_node(VIEW_ID, {"spec": STATE_SPEC}, name="chart")
     ops.connect("by_state.pipeline", "chart.pipeline")
     chart = instance(ops, "chart")
-    assert chart.__flowdash_columns__() == ["state", "capacity_mw", "year", "online"]
+    assert list(chart.__flowdash_columns__()) == ["state", "capacity_mw", "year", "online"]
     chart.__flowdash_apply_filters__({"state": Predicate("state", "in", ("IA",)),
                                       "year": Predicate("year", "in", ("2015",))})
     assert chart._object.pipeline.data.values.tolist() == [["IA", 1.0]]
@@ -776,7 +776,7 @@ def test_a_sql_metric_offers_no_dimensions_to_a_global_filter(dashboard):
     ops = dashboard
     ops.add_node(METRIC_ID, {"metric": "top_projects"}, name="top")
     top = instance(ops, "top")
-    assert top.__flowdash_columns__() == ["p_name", "capacity_kw"]
+    assert list(top.__flowdash_columns__()) == ["p_name", "capacity_kw"]
     assert top.__flowdash_column_values__("t_state") is None
 
 

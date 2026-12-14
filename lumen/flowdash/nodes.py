@@ -1239,11 +1239,18 @@ def metric_dimensions(pipeline: Any) -> dict[str, tuple[str, str | None]]:
     return {name: spec for name, spec in dimensions.items() if name not in outputs}
 
 
-def filter_columns(pipeline: Any) -> list[str] | None:
-    """The columns a global filter can filter ``pipeline`` on: its own and ``metric_dimensions``."""
+def filter_columns(pipeline: Any) -> dict[str, str | None] | None:
+    """
+    The columns a global filter can filter ``pipeline`` on, its own and
+    ``metric_dimensions``, with their kinds (see ``pipeline_column_types``),
+    None where it is not known, so FlowDash shows each column's type.
+    """
     if not isinstance(pipeline, Pipeline):
         return None
-    return [*pipeline_columns(pipeline), *metric_dimensions(pipeline)]
+    columns: dict[str, str | None] = dict(pipeline_column_types(pipeline) or {})
+    for name, (_, kind) in metric_dimensions(pipeline).items():
+        columns.setdefault(name, kind)
+    return columns
 
 
 def global_conditions(pipeline: Pipeline, filters: Mapping[str, Any]) -> tuple[list[tuple[str, Any]], dict[str, str]]:
@@ -2028,7 +2035,7 @@ class GlobalFilterTarget:
         """``pipeline`` with the global filters that reach the node."""
         return globally_filtered(pipeline, self._global_filters, row_ceiling(self.editor))
 
-    def __flowdash_columns__(self) -> list[str] | None:
+    def __flowdash_columns__(self) -> dict[str, str | None] | None:
         return filter_columns(self._filter_pipeline())
 
     def __flowdash_apply_filters__(self, filters: Mapping[str, Any]) -> dict[str, str]:
