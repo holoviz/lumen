@@ -12,8 +12,8 @@
 Lumen is the data and AI layer for [FlowDash](https://github.com/panel-extensions/panel-flowdash). It connects to your sources, runs SQL where the data lives and works with the LLM you choose. `lumen serve --flowdash` opens Explore over your data: answers come back as charts and tables, and you can add them to a dashboard or a report.
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/holoviz/lumen/90b39d346d53c711657621b66d1cc0f883f16b26/docs/assets/images/lumen-explore-dark.webp">
-  <img alt="Explore answering 'Which states added the most wind capacity since 2010?' with a bar chart of the top 10 states, with Chart, Data and SQL tabs and an Add to button" src="https://raw.githubusercontent.com/holoviz/lumen/90b39d346d53c711657621b66d1cc0f883f16b26/docs/assets/images/lumen-explore-light.webp">
+  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/holoviz/lumen/f48c57738cac86f3cdde10e0c228b7214b0e29fb/docs/assets/images/lumen-explore-dark.webp">
+  <img alt="Explore answering 'Which states added the most wind capacity since 2010?' with a bar chart of the top 10 states, with Chart, Data and SQL tabs and an Add to button" src="https://raw.githubusercontent.com/holoviz/lumen/f48c57738cac86f3cdde10e0c228b7214b0e29fb/docs/assets/images/lumen-explore-light.webp">
 </picture>
 
 ## Why Lumen
@@ -64,12 +64,12 @@ pn.serve(build_routes(["penguins.csv"], agent_model="openai:gpt-6-luna"))
 
 <table>
   <tr>
-    <td width="50%"><img alt="A dashboard made from four answers: turbine count and capacity KPIs, two bar charts and a table of the largest projects" src="https://raw.githubusercontent.com/holoviz/lumen/90b39d346d53c711657621b66d1cc0f883f16b26/docs/assets/images/lumen-dashboard-light.webp"><br><b>Dashboards</b> made from answers in a chat.</td>
-    <td width="50%"><img alt="The same dashboard in edit mode: a graph of Lumen Source, SQL, Vega-Lite, Aggregate and KPI nodes" src="https://raw.githubusercontent.com/holoviz/lumen/90b39d346d53c711657621b66d1cc0f883f16b26/docs/assets/images/lumen-editor-light.webp"><br><b>Edit</b> the graph of Lumen nodes behind each dashboard.</td>
+    <td width="50%"><img alt="A dashboard made from four answers: turbine count and capacity KPIs, two bar charts and a table of the largest projects" src="https://raw.githubusercontent.com/holoviz/lumen/f48c57738cac86f3cdde10e0c228b7214b0e29fb/docs/assets/images/lumen-dashboard-light.webp"><br><b>Dashboards</b> made from answers in a chat.</td>
+    <td width="50%"><img alt="The same dashboard in edit mode: a graph of Lumen Source, SQL, Vega-Lite, Aggregate and KPI nodes" src="https://raw.githubusercontent.com/holoviz/lumen/f48c57738cac86f3cdde10e0c228b7214b0e29fb/docs/assets/images/lumen-editor-light.webp"><br><b>Edit</b> the graph of Lumen nodes behind each dashboard.</td>
   </tr>
   <tr>
-    <td width="50%"><img alt="The Data section listing two metrics from flowdash.yaml with their measures, dimensions, parameters and a Valid check" src="https://raw.githubusercontent.com/holoviz/lumen/90b39d346d53c711657621b66d1cc0f883f16b26/docs/assets/images/lumen-data-light.webp"><br><b>Data</b>: sources, tables and the metrics everyone shares.</td>
-    <td width="50%"><img alt="The Ask home page with a question box, a wind_turbines data chip, suggested questions and a Your data card" src="https://raw.githubusercontent.com/holoviz/lumen/90b39d346d53c711657621b66d1cc0f883f16b26/docs/assets/images/lumen-home-light.webp"><br><b>Ask</b> from the home page, with questions suggested from your tables.</td>
+    <td width="50%"><img alt="The Data section listing two metrics from flowdash.yaml with their measures, dimensions, parameters and a Valid check" src="https://raw.githubusercontent.com/holoviz/lumen/f48c57738cac86f3cdde10e0c228b7214b0e29fb/docs/assets/images/lumen-data-light.webp"><br><b>Data</b>: sources, tables and the metrics everyone shares.</td>
+    <td width="50%"><img alt="The Ask home page with a question box, a wind_turbines data chip, suggested questions and a Your data card" src="https://raw.githubusercontent.com/holoviz/lumen/f48c57738cac86f3cdde10e0c228b7214b0e29fb/docs/assets/images/lumen-home-light.webp"><br><b>Ask</b> from the home page, with questions suggested from your tables.</td>
   </tr>
 </table>
 

@@ -159,7 +159,7 @@ def build(base: str, state: Path) -> tuple[str, str]:
             raise RuntimeError("The assistant did not add the two KPI tiles") from exc
         for _ in range(30):
             values = page.locator(".fd-kpi-value").all_inner_texts()
-            if "–" not in values:
+            if "\u2013" not in values:
                 break
             page.wait_for_timeout(1000)
         if not re.fullmatch(r"72,357 ?", values[0]) or not re.match(r"138(\.\d+)? ?GW", values[1]):
