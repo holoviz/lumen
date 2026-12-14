@@ -165,9 +165,29 @@ class CountCells(Analysis):
         return pn.pane.Markdown(f"Cell count: {cells.n_obs}")
 
 
-def _center(locator):
-    box = locator.bounding_box()
+def _stable_center(locator, page):
+    """The center of ``locator`` once it stops moving, as nodes grow while their views render."""
+    locator.wait_for(state="visible", timeout=20000)
+    boxes = []
+
+    def settled():
+        boxes.append(locator.bounding_box())
+        return len(boxes) >= 3 and boxes[-1] is not None and boxes[-1] == boxes[-2] == boxes[-3]
+
+    wait_until(settled, page, timeout=10000, interval=100)
+    box = boxes[-1]
     return box["x"] + box["width"] / 2, box["y"] + box["height"] / 2
+
+
+def _drag(page, source, target):
+    x, y = _stable_center(source, page)
+    tx, ty = _stable_center(target, page)
+    page.mouse.move(x, y)
+    page.mouse.down()
+    page.mouse.move(x + 25, y, steps=5)
+    page.mouse.move(tx, ty, steps=20)
+    page.mouse.move(tx + 1, ty + 1)
+    page.mouse.up()
 
 
 def test_a_domain_object_output_is_dragged_into_an_analysis_that_takes_it(page):
@@ -191,17 +211,19 @@ def test_a_domain_object_output_is_dragged_into_an_analysis_that_takes_it(page):
     input_handle = page.locator(
         f".react-flow__node[data-id='{count}'] .react-flow__handle-left[data-handleid='pipeline']"
     )
-    expect(output).to_be_visible(timeout=20000)
-    expect(input_handle).to_be_visible()
-    x, y = _center(output)
-    page.mouse.move(x, y)
-    page.mouse.down()
-    page.mouse.move(x + 25, y)
-    page.mouse.move(*_center(input_handle))
-    page.mouse.up()
 
-    wait_until(lambda: [(e.source, e.source_port, e.target_port) for e in editor.to_model().edges
-                        if e.target == count] == [(load, "object", "pipeline")], page, timeout=10000)
+    def wired():
+        return [(e.source, e.source_port, e.target_port) for e in editor.to_model().edges
+                if e.target == count] == [(load, "object", "pipeline")]
+
+    for _ in range(3):
+        _drag(page, output, input_handle)
+        try:
+            wait_until(wired, page, timeout=5000)
+            break
+        except TimeoutError:
+            continue
+    assert wired()
     node = editor.node_component(count)
     wait_until(lambda: node._object is not None and node._error is None, page, timeout=10000)
     assert isinstance(node.pipeline, Cells) and node.pipeline.n_obs == 3
