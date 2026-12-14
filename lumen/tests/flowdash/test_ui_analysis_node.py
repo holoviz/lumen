@@ -142,3 +142,71 @@ def test_a_capped_analysis_tile_shows_only_its_rows(page):
     assert "index" not in headers.all_inner_texts()
     expect(page.get_by_text("First 2 rows").first).to_be_visible()
     expect(page.get_by_text("Ran on the first")).to_have_count(0)
+
+
+class Cells:
+    """Stands in for a domain object such as an AnnData."""
+
+    def __init__(self, n_obs):
+        self.n_obs = n_obs
+
+
+class LoadCells(Analysis):
+    """Load the cells."""
+
+    def __call__(self, pipeline, context):
+        return Cells(len(pipeline.data))
+
+
+class CountCells(Analysis):
+    """Count the cells."""
+
+    def __call__(self, cells: Cells, context):
+        return pn.pane.Markdown(f"Cell count: {cells.n_obs}")
+
+
+def _center(locator):
+    box = locator.bounding_box()
+    return box["x"] + box["width"] / 2, box["y"] + box["height"] / 2
+
+
+def test_a_domain_object_output_is_dragged_into_an_analysis_that_takes_it(page):
+    source = DuckDBSource(uri=":memory:", tables={
+        "sales": "SELECT * FROM (VALUES ('A', 10), ('B', 20), ('C', 30)) AS t(category, amount)",
+    })
+    editor = FlowDash(
+        components=COMPONENTS, notifications=False,
+        context={SOURCES_KEY: {"shop": source}, ANALYSES_KEY: [LoadCells, CountCells]},
+    )
+    ops = DashboardOps(editor)
+    ops.add_node(TABLE_ID, {"ref": "shop", "table": "sales"}, name="sales")
+    ops.add_node(ANALYSIS_ID, {"analysis": "LoadCells"}, name="load")
+    ops.connect("sales.pipeline", "load.pipeline")
+    ops.add_node(ANALYSIS_ID, {"analysis": "CountCells"}, name="count")
+    page.set_viewport_size({"width": 1400, "height": 900})
+    serve_component(page, editor)
+
+    load, count = ops.instance_id("load"), ops.instance_id("count")
+    output = page.locator(f".react-flow__node[data-id='{load}'] .react-flow__handle-right[data-handleid='object']")
+    input_handle = page.locator(
+        f".react-flow__node[data-id='{count}'] .react-flow__handle-left[data-handleid='pipeline']"
+    )
+    expect(output).to_be_visible(timeout=20000)
+    expect(input_handle).to_be_visible()
+    x, y = _center(output)
+    page.mouse.move(x, y)
+    page.mouse.down()
+    page.mouse.move(x + 25, y)
+    page.mouse.move(*_center(input_handle))
+    page.mouse.up()
+
+    wait_until(lambda: [(e.source, e.source_port, e.target_port) for e in editor.to_model().edges
+                        if e.target == count] == [(load, "object", "pipeline")], page, timeout=10000)
+    node = editor.node_component(count)
+    wait_until(lambda: node._object is not None and node._error is None, page, timeout=10000)
+    assert isinstance(node.pipeline, Cells) and node.pipeline.n_obs == 3
+
+    expect(page.locator(f".react-flow__node[data-id='{load}']")).to_contain_text("Object")
+    expect(page.locator(f".react-flow__node[data-id='{count}']")).to_contain_text(
+        "view: Panel Markdown", timeout=10000
+    )

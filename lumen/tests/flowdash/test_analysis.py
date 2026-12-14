@@ -762,3 +762,96 @@ def test_build_routes_analysis_access_and_unknown_key_warning(tmp_path, caplog):
         assert can_access_analysis("SummaryView", app.editor.context, identity=sales_user)
     finally:
         app.editor.dispose()
+
+
+class Cells:
+    """Stands in for a domain object such as an AnnData."""
+
+    def __init__(self, n_obs):
+        self.n_obs = n_obs
+
+
+class LoadCells(Analysis):
+    """Return a domain object built from the pipeline."""
+
+    def __call__(self, pipeline, context):
+        return Cells(len(pipeline.data))
+
+
+class CountCells(Analysis):
+    """Count the cells of a domain object."""
+
+    def __call__(self, cells: Cells, context):
+        return pd.DataFrame({"cells": [cells.n_obs]})
+
+
+class TotalFrame(Analysis):
+    """Total the amounts of a DataFrame."""
+
+    columns = ["amount"]
+
+    def __call__(self, data: pd.DataFrame, context):
+        return pd.DataFrame({"total": [data["amount"].sum()]})
+
+
+def test_the_analysis_input_is_untyped_and_a_domain_object_leaves_on_its_own_untyped_output():
+    spec = FlowDash(components=COMPONENTS, notifications=False).component_specs[ANALYSIS_ID]
+    assert [(p.name, p.type) for p in spec.inputs if p.name == "pipeline"] == [("pipeline", None)]
+    outputs = {p.name: p.type for p in spec.outputs}
+    assert outputs["object"] is None and outputs["result"] is not None
+
+
+def test_a_domain_object_output_is_wired_into_an_analysis_that_takes_it(duck):
+    editor, ops = _setup(duck, [LoadCells, CountCells])
+    try:
+        ops.add_node(ANALYSIS_ID, {"analysis": "LoadCells"}, name="load")
+        ops.connect("sales.pipeline", "load.pipeline")
+        ops.add_node(ANALYSIS_ID, {"analysis": "CountCells"}, name="count")
+        ops.connect("load.object", "count.pipeline")
+
+        cells = _output(ops, "load", "object")
+        assert isinstance(cells, Cells) and cells.n_obs == 3
+        assert _output(ops, "load", "result") is None
+        load = _component(ops, "load")
+        assert load.__flowdash_preview__(output="object") == "LoadCells result (Cells)"
+        assert load.__flowdash_preview__(output="result") is None
+
+        count = _component(ops, "count")
+        assert count._error is None
+        assert _output(ops, "count", "data")["cells"].tolist() == [3]
+        assert _output(ops, "count", "object") is None
+        assert count.__flowdash_preview__(output="object") is None
+    finally:
+        editor.dispose()
+
+
+def test_a_frame_output_is_wired_into_an_analysis_that_takes_a_frame(duck):
+    editor, ops = _setup(duck, [TopByColumn, TotalFrame])
+    try:
+        ops.add_node(ANALYSIS_ID, {"analysis": "TopByColumn", "params": {"column": "amount", "top_n": 2}}, name="top")
+        ops.connect("sales.pipeline", "top.pipeline")
+        ops.add_node(ANALYSIS_ID, {"analysis": "TotalFrame"}, name="total")
+        ops.connect("top.data", "total.pipeline")
+
+        assert _component(ops, "total")._error is None
+        assert _output(ops, "total", "data")["total"].tolist() == [30]
+    finally:
+        editor.dispose()
+
+
+def test_the_config_check_refuses_an_input_the_analysis_does_not_take(duck, monkeypatch):
+    editor, ops = _setup(duck, [CountCells, TotalFrame])
+    try:
+        monkeypatch.setattr("lumen.flowdash.analysis.dashboard_context", lambda: editor.context)
+        sales = _output(ops, "sales", "pipeline")
+        diag = check_analysis_config({"analysis": "CountCells"}, {"pipeline": sales})
+        assert diag is not None and "takes a Cells, not a Lumen pipeline" in str(diag)
+        assert check_analysis_config({"analysis": "CountCells"}, {"pipeline": Cells(2)}) is None
+
+        diag = check_analysis_config({"analysis": "TotalFrame"}, {"pipeline": Cells(2)})
+        assert diag is not None and "takes DataFrame, got Cells" in str(diag)
+        diag = check_analysis_config({"analysis": "TotalFrame"}, {"pipeline": pd.DataFrame({"x": [1]})})
+        assert diag is not None and "'amount'" in str(diag)
+        assert check_analysis_config({"analysis": "TotalFrame"}, {"pipeline": pd.DataFrame({"amount": [1]})}) is None
+    finally:
+        editor.dispose()
