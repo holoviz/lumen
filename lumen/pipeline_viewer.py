@@ -8,8 +8,9 @@ many rows (or which dimensions) the result has, and a preview drawn by
 FlowDash's ``Table`` view, which displays up to ``preview_rows`` rows.
 
 What it shows may end up in a saved notebook, so sources are named by their
-type rather than their connection details, the SQL has its string literals
-hidden by the same policy as FlowDash's code panel, and failures are named
+type rather than their connection details, the SQL has its constants and
+every cell of inline ``VALUES`` tables hidden, on top of the policy of
+FlowDash's code panel, and failures are named
 by their exception type rather than their message, which drivers often fill
 with the query or the connection string.
 
@@ -133,12 +134,19 @@ def _pretty_sql(sql: str, dialect: str | None) -> str:
         return sql
 
 
+# Literal leaves out booleans and the hex, bit, byte, raw and national strings.
+_CONSTANTS = (
+    exp.Literal, exp.Boolean, exp.HexString, exp.BitString, exp.ByteString, exp.RawString, exp.National,
+)
+
+
 def _shown_sql(sql: str, dialect: str | None) -> str | None:
     """
     ``sql`` with every literal that could be data hidden, and anything that
     looks like a credential, or None when it cannot be shown safely. Table
-    definitions can inline data or locations, so the strings and numbers of
-    a query are all hidden, except the counts of ``LIMIT`` and ``OFFSET``.
+    definitions can inline data or locations, so every constant of a query
+    is hidden, except the counts of ``LIMIT`` and ``OFFSET``, and so is every
+    cell of an inline ``VALUES`` table, whatever expression it holds.
     """
     from .flowdash.redact import REDACTED, _redact_sql, _Redactor
 
@@ -152,9 +160,20 @@ def _shown_sql(sql: str, dialect: str | None) -> str | None:
     if tree is None:
         return None
 
+    def hidden() -> exp.Expression:
+        return exp.Literal.string(REDACTED)
+
     def hide(node: exp.Expression) -> exp.Expression:
-        if isinstance(node, exp.Literal) and not isinstance(node.parent, (exp.Limit, exp.Offset)):
-            return exp.Literal.string(REDACTED)
+        if isinstance(node, exp.Values):
+            rows = [
+                exp.Tuple(expressions=[hidden() for _ in row.expressions]) if isinstance(row, exp.Tuple) else hidden()
+                for row in node.expressions
+            ]
+            values = node.copy()
+            values.set("expressions", rows)
+            return values
+        if isinstance(node, _CONSTANTS) and not isinstance(node.parent, (exp.Limit, exp.Offset)):
+            return hidden()
         return node
 
     try:
@@ -191,7 +210,7 @@ def _output_columns(frame: nw.DataFrame[Any], catalog: dict[str, Any]) -> tuple[
     )
 
 
-def summarize(pipeline: Pipeline) -> PipelineSummary:
+def summarize(pipeline: Pipeline, data: Any = None) -> PipelineSummary:
     """
     Describe ``pipeline`` for display: its provenance, schema, SQL,
     predicates and size. Failures to read any one part are reported in
@@ -199,7 +218,9 @@ def summarize(pipeline: Pipeline) -> PipelineSummary:
     known about it.
 
     A pipeline that runs as one SQL statement is counted in SQL. Any other
-    is described from ``pipeline.data``, its one materialized result.
+    is described from one materialized result: ``data`` when given (the
+    pipeline's new data), else the data it holds, else its result computed
+    without notifying failures or updating the pipelines it is chained on.
     """
     errors: list[str] = []
     source = pipeline.source
@@ -251,10 +272,7 @@ def summarize(pipeline: Pipeline) -> PipelineSummary:
     else:
         columns = ()
         try:
-            # The data a pipeline already holds, else to_frame(): reading
-            # pipeline.data would compute it and publish a failure as a notification.
-            current = pipeline._held_data()
-            frame = pipeline.to_frame() if current is None else nw.from_native(current, eager_only=True)
+            frame = nw.from_native(pipeline._materialize() if data is None else data, eager_only=True)
             rows = len(frame)
             columns = _output_columns(frame, catalog)
         except Exception as e:
@@ -426,26 +444,45 @@ class PipelineViewer(Viewer):
             return
         ref = weakref.ref(self)
 
-        def refresh(*_events: Any) -> None:
+        def refresh(data: Any = None) -> None:
             if (viewer := ref()) is not None:
-                viewer._refresh()
+                viewer._refresh(data)
 
-        watcher = pipeline.param.watch(refresh, "data")
-        self._watchers.append(weakref.finalize(self, pipeline.param.unwatch, watcher))
+        def updated(event: param.parameterized.Event) -> None:
+            # The new data, so a pipeline that just computed it is not run again.
+            refresh(event.new)
+
+        self._watch(pipeline, updated, "data")
         if not getattr(pipeline, "_lean", False):
             return
 
         # A filtered copy has no callbacks of its own, but it shares its
         # controls with the pipeline it came from, which the viewer follows.
-        def invalidate(*events: Any) -> None:
+        # Its column caches are copies, which those controls may have outdated.
+        def invalidate() -> None:
             pipeline._column_meta_cache = None
             pipeline._base_column_meta_cache = None
+
+        def changed(*events: Any) -> None:
+            invalidate()
+            if pipeline.auto_update:
+                refresh()
+            else:
+                pipeline._stale = True
+
+        def apply(*events: Any) -> None:
+            pipeline._stale = False
             refresh()
 
-        for component in (*pipeline.traverse("filters"), *pipeline.traverse("transforms"), *pipeline.traverse("sql_transforms")):
-            names = ["value"] if component in pipeline.traverse("filters") else list(component.param)
-            watcher = component.param.watch(invalidate, names)
-            self._watchers.append(weakref.finalize(self, component.param.unwatch, watcher))
+        invalidate()
+        self._watch(pipeline, apply, "update")
+        filters = pipeline.traverse("filters")
+        for component in (*filters, *pipeline.traverse("transforms"), *pipeline.traverse("sql_transforms")):
+            self._watch(component, changed, ["value"] if component in filters else list(component.param))
+
+    def _watch(self, obj: param.Parameterized, callback: Any, names: str | list[str]) -> None:
+        watcher = obj.param.watch(callback, names)
+        self._watchers.append(weakref.finalize(self, obj.param.unwatch, watcher))
 
     @param.depends("pipeline", watch=True)
     def _pipeline_changed(self) -> None:
@@ -453,7 +490,11 @@ class PipelineViewer(Viewer):
         self._refresh()
 
     @param.depends("preview_rows", watch=True)
-    def _refresh(self, *_events: Any) -> None:
+    def _preview_rows_changed(self) -> None:
+        frame = None if self.summary is None else self.summary.frame
+        self._refresh(None if frame is None else frame.to_native())
+
+    def _refresh(self, data: Any = None) -> None:
         from panel_flowdash.ui.text import text_typography
 
         pipeline = self.pipeline
@@ -463,7 +504,7 @@ class PipelineViewer(Viewer):
                 self.summary = None
             self._layout.objects = [text_typography("No pipeline", variant="body2", css_classes=["lumen-pipeline-empty"])]
             return
-        summary = summarize(pipeline)
+        summary = summarize(pipeline, data)
         with param.edit_constant(self):
             self.summary = summary
         self._layout.objects = [

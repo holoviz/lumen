@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import gc
+import html
 import json
 
 from unittest.mock import patch
@@ -431,3 +432,98 @@ def test_changing_the_projection_updates_schema_and_shape(source):
     assert viewer.summary.shape.endswith("1 column")
     pipeline.sql_transforms = [SQLColumns(columns=["id", "amount"])]
     assert [c.name for c in viewer.summary.columns] == ["id", "amount"]
+
+
+def test_inline_booleans_and_other_non_literal_cells_are_hidden_from_the_sql():
+    inline = "SELECT * FROM (VALUES (1, FALSE, NULL), (2, TRUE, [7, 8])) v(id, confidential_flag, codes)"
+    source = DuckDBSource(tables={"t": inline})
+    filtered, _ = Pipeline(source=source, table="t").apply_filters([Predicate("id", "eq", 1)])
+    ran = filtered.compiled_sql()
+    assert "TRUE" in ran.upper()
+    viewer = PipelineViewer(pipeline=filtered)
+    [sql] = _css(viewer, "lumen-pipeline-sql")
+    page = mimebundle(filtered)["text/html"]
+    static_sql = html.unescape(page[page.index("<pre><code>"):page.index("</code></pre>")])
+    for text in (sql.object, static_sql):
+        assert "VALUES" in text and not any(word in text.upper() for word in ("TRUE", "FALSE", "NULL", "7"))
+    # The preview shows the row the filter keeps and nothing of the other.
+    assert "True" not in page and "7" not in html.unescape(page)
+    assert filtered.compiled_sql() == ran
+    shown = pv._shown_sql("SELECT TRUE AS f FROM t WHERE g = FALSE LIMIT 5", "duckdb")
+    assert "TRUE" not in shown and "FALSE" not in shown and "LIMIT 5" in shown
+
+
+def test_a_failing_upstream_runs_once_and_notifies_nobody():
+    calls = []
+    parent = _failing_pipeline(calls)
+    child = Pipeline(pipeline=parent, source=parent.source, table="t")
+    calls.clear()
+    with pn.config.set(notifications=True):
+        notifications = pn.state.notifications
+        before = len(notifications.notifications)
+        viewer = PipelineViewer(pipeline=child)
+        after = notifications.notifications[before:]
+    assert len(calls) == 1 and not after
+    assert [a.object for a in viewer.__panel__().select(pmui.Alert)] == ["Could not compute the data (RuntimeError)."]
+
+
+def _counting(calls):
+    class Count(Transform):
+        def apply(self, table):
+            calls.append(1)
+            return table
+
+    return Count()
+
+
+def test_a_chained_pipeline_runs_its_transforms_once_per_display():
+    calls = []
+    parent = Pipeline(source=InMemorySource(tables={"t": pd.DataFrame({"a": [1, 2]})}), table="t")
+    child = Pipeline(pipeline=parent, source=parent.source, table="t", transforms=[_counting(calls)])
+    viewer = PipelineViewer(pipeline=child)
+    assert len(calls) == 1 and viewer.summary.rows == 2
+
+
+def test_manual_update_computes_the_data_once():
+    calls = []
+    source = InMemorySource(tables={"t": pd.DataFrame({"a": [1, 2]})})
+    pipeline = Pipeline(source=source, table="t", transforms=[_counting(calls)], auto_update=False)
+    viewer = PipelineViewer(pipeline=pipeline)
+    pipeline.transforms = [*pipeline.transforms, Columns(columns=["a"])]
+    assert pipeline._stale and viewer.summary.steps == ("Count (Python)",)
+    calls.clear()
+    pipeline.update = True  # as the Apply button does
+    assert len(calls) == 1 and viewer.summary.rows == 2 and len(viewer.summary.steps) == 2
+
+
+def test_controls_of_a_filtered_pipeline_wait_for_apply(source):
+    limit = SQLLimit(limit=3, controls=["limit"])
+    pipeline = Pipeline(source=source, table="sales", sql_transforms=[limit], auto_update=False)
+    filtered, _ = pipeline.apply_filters([Predicate("id", "ge", 2)])
+    viewer = PipelineViewer(pipeline=filtered)
+    assert viewer.summary.rows == 2
+    limit.limit = 1
+    assert viewer.summary.rows == 2 and filtered._stale
+    filtered.update = True
+    assert viewer.summary.rows == 1 and not filtered._stale
+
+
+def test_projection_narrowed_before_display_shows_in_a_filtered_pipeline(source):
+    columns = SQLColumns(columns=["id", "region"])
+    pipeline = Pipeline(source=source, table="sales", sql_transforms=[columns])
+    filtered, _ = pipeline.apply_filters([Predicate("id", "ge", 2)])
+    columns.columns = ["id"]
+    viewer = PipelineViewer(pipeline=filtered)
+    assert [c.name for c in viewer.summary.columns] == ["id"]
+    assert viewer._table._last_frame.columns == ["id"]
+
+
+def test_editing_a_replacement_projection_updates_the_viewer(source):
+    pipeline = Pipeline(source=source, table="sales", sql_transforms=[SQLColumns(columns=["id", "region"])])
+    viewer = PipelineViewer(pipeline=pipeline)
+    replacement = SQLColumns(columns=["id", "amount"])
+    pipeline.sql_transforms = [replacement]
+    replacement.columns = ["id"]
+    assert list(pipeline.to_frame().columns) == ["id"]
+    assert [c.name for c in viewer.summary.columns] == ["id"]
+    assert viewer._table._last_frame.columns == ["id"]
