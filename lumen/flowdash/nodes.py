@@ -2182,7 +2182,7 @@ class QueryablePipeline:
         dimension = metric_dimensions(self._pipeline).get(column)
         kind = dimension[1] if dimension else (pipeline_column_types(self._pipeline) or {}).get(column)
         widget = _filter_widget(self._editor, column)
-        span = widget == "range" if widget else kind in _RANGE_KINDS
+        span = widget == "range" if widget else (dimension is None and kind in _RANGE_KINDS)
         return column_values(self._pipeline, column, FILTER_OPTIONS, span=span)
 
     def apply_filters(self, predicates: Any) -> tuple[QueryablePipeline, list[Any]]:
@@ -2190,13 +2190,14 @@ class QueryablePipeline:
 
         predicates = list(predicates)
         dimensions = metric_dimensions(self._pipeline)
-        on_dimensions = {p.field: p for p in predicates if p.field in dimensions}
-        pipeline, unapplied = self._pipeline, []
-        if on_dimensions:
-            conditions, mismatched = global_conditions(self._pipeline, on_dimensions)
-            unapplied = [UnappliedFilter(column, reason) for column, reason in mismatched.items()]
-            if conditions:
-                pipeline = conditioned_pipeline(pipeline, conditions, self._ceiling)
+        pipeline, unapplied, conditions = self._pipeline, [], []
+        for predicate in predicates:
+            if predicate.field in dimensions:
+                found, mismatched = global_conditions(self._pipeline, {predicate.field: predicate})
+                conditions += found
+                unapplied += [UnappliedFilter(column, reason) for column, reason in mismatched.items()]
+        if conditions:
+            pipeline = conditioned_pipeline(pipeline, conditions, self._ceiling)
         filtered, rest = pipeline.apply_filters([p for p in predicates if p.field not in dimensions])
         return QueryablePipeline(filtered, self._ceiling, self._editor), [*unapplied, *rest]
 

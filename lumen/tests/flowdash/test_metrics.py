@@ -317,7 +317,18 @@ def test_select_filter_on_a_metric_dimension_lists_its_values(duck):
     class Editor:
         filters = [{"column": "year", "widget": "select"}]
     assert pipeline_queryable(by_state, type("N", (), {"editor": Editor()})()).filter_values("year") == [2001, 2010, 2015]
-    assert pipeline_queryable(by_state).filter_values("year") == (2001, 2015)
+    assert pipeline_queryable(by_state).filter_values("year") == [2001, 2010, 2015]
+    class Ranged:
+        filters = [{"column": "year", "widget": "range"}]
+    assert pipeline_queryable(by_state, type("N", (), {"editor": Ranged()})()).filter_values("year") == (2001, 2015)
+
+
+def test_dimension_filters_on_one_dimension_intersect(duck):
+    capacity = metrics_for(duck)["capacity"]
+    by_state = metric_pipeline(capacity, duck, Query(["capacity_mw"], ["state"], order_by=["state"]))
+    filtered, _ = pipeline_queryable(by_state).apply_filters(
+        [Predicate("state", "in", ("IA", "TX")), Predicate("state", "in", ("TX",))])
+    assert run(filtered._pipeline) == [("TX", 6.0)]
 
 
 def test_filter_on_a_sql_metric_filters_the_tables_it_reads(duck):
@@ -732,7 +743,7 @@ def test_a_global_filter_on_a_dimension_reaches_a_view_of_an_aggregated_metric(d
     assert kpi.__flowdash_columns__() == ["capacity_mw", "state", "year", "online"]
     # The values the metric aggregates: Alta came online before the default `since`.
     assert kpi.__flowdash_column_values__("state") == ["IA", "TX"]
-    assert kpi.__flowdash_column_values__("year") == (2001, 2015)
+    assert kpi.__flowdash_column_values__("year") == [2001, 2010, 2015]
 
     executed.clear()
     assert not kpi.__flowdash_apply_filters__({"state": Predicate("state", "in", ("TX",))})
