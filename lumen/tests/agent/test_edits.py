@@ -931,7 +931,7 @@ def test_swapping_axes_swaps_the_resolve_entries_too():
 async def test_update_chart_refuses_when_the_chart_changed_while_it_was_checked(ctx, session, monkeypatch):
     await add_sql(ctx, "data", "monthly_quakes", MONTHLY)
     add_chart(ctx, "monthly_quakes", "quakes_chart", BAR)
-    view = _graph.view_class(VIEW_ID)
+    view = _graph.view_kind(VIEW_ID)
     check = view.check_spec
 
     def edited_meanwhile(spec, columns):

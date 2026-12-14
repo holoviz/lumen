@@ -16,8 +16,8 @@ from panel_flowdash.agent import (
 from panel_flowdash.editor import MAX_NAME_LENGTH
 
 from ..flowdash import (
-    ANALYSIS_ID, METRIC_ID, ViewKind, bound_sources, host_analyses,
-    host_metrics, view_kind,
+    ANALYSIS_ID, METRIC_ID, bound_sources, host_analyses, host_metrics,
+    view_kind,
 )
 from ..flowdash.access import can_access_analysis, can_access_metric
 from ..flowdash.data import hidden_reads_of, metric_tables
@@ -300,11 +300,6 @@ def pipeline_port(ops: DashboardOps, name: str) -> str | None:
 # FlowDash's built-in text components and the config field holding each one's text.
 HEADING_ID, MARKDOWN_ID, DIVIDER_ID = "Text/Heading", "Text/Markdown", "Text/Divider"
 TEXT_FIELDS = {HEADING_ID: "text", MARKDOWN_ID: "text", DIVIDER_ID: "label"}
-
-
-def view_class(component: str) -> ViewKind | None:
-    """The built-in view ``component`` names, by its current or former id, or None for any other component."""
-    return view_kind(component)
 
 
 # The run of the operations' latest edit and the copies panel-flowdash's ``ExplorationOps``

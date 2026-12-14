@@ -18,10 +18,10 @@ from dataclasses import dataclass
 from typing import Any
 
 from panel_flowdash.views import (
-    DECKGL_ID, DEFAULT_ROW_LIMIT, GRID_ID, TABLE_ID as TABLE_VIEW_ID,
-    VEGALITE_ID as VIEW_ID, DeckGL, Grid, SpecView, Table, VegaLite,
-    check_deckgl, check_grid, check_table, deckgl_fields, grid_fields,
-    register_chart_design_hook, table_fields,
+    DECKGL_ID, GRID_ID, TABLE_ID as TABLE_VIEW_ID, VEGALITE_ID as VIEW_ID,
+    DeckGL, Grid, SpecView, Table, VegaLite, check_deckgl, check_grid,
+    check_table, deckgl_fields, grid_fields, register_chart_design_hook,
+    table_fields,
 )
 
 # The ids Lumen's own view nodes had, and the built-in views that replaced them.
@@ -33,9 +33,6 @@ FORMER_VIEW_IDS = {
 
 # The former name of the views' data input.
 FORMER_INPUT = "pipeline"
-
-# How many rows a view draws at most, the row ceiling of Lumen's queries.
-VIEW_ROW_LIMIT = DEFAULT_ROW_LIMIT
 
 
 def _check_chart(spec: dict[str, Any], columns: list[str]) -> dict[str, Any]:
@@ -115,8 +112,10 @@ def capped_bars(spec: dict[str, Any], frame: Any) -> tuple[dict[str, Any], Any]:
     """
     import narwhals as nw
 
-    from .chart_design import top_categories
+    from .chart_design import has_bars, top_categories
 
+    if not has_bars(spec):
+        return spec, frame
     rows = frame.to_pandas()
     capped, kept = top_categories(spec, rows)
     if capped is spec:
@@ -144,13 +143,11 @@ def alias_former_views() -> None:
 
 __all__ = [
     "DECKGL_ID",
-    "FORMER_INPUT",
     "FORMER_VIEW_IDS",
     "GRID_ID",
     "TABLE_VIEW_ID",
     "VIEW_ID",
     "VIEW_KINDS",
-    "VIEW_ROW_LIMIT",
     "ViewKind",
     "alias_former_views",
     "capped_bars",

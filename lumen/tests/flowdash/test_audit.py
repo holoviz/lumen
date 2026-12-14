@@ -183,6 +183,20 @@ def test_in_session_carries_the_session_to_a_worker_thread(source, session):
     assert [entry["table"] for entry in _entries(session)] == ["orders"]
 
 
+def test_a_view_reads_a_pipeline_through_fetch_and_the_audit_log(source, session):
+    from panel_flowdash.selection import Predicate
+
+    from lumen.flowdash.nodes import QueryablePipeline
+    from lumen.pipeline import Pipeline
+
+    queryable = QueryablePipeline(Pipeline(source=source, table="orders"), 1)
+    filtered, unapplied = queryable.apply_filters([Predicate("amount", "range", (100, None))])
+    assert isinstance(filtered, QueryablePipeline) and not unapplied
+    assert len(filtered.to_frame()) == 1
+    assert len(queryable.to_frame(limit=10)) == 1
+    assert {entry["table"] for entry in _entries(session)} == {"orders"}
+
+
 def _agent(source):
     editor = FlowDash(
         components=COMPONENTS, notifications=False, history=False, context={SOURCES_KEY: {"shop": source}}

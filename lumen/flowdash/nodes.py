@@ -2137,6 +2137,46 @@ def pipeline_frame(pipeline: Pipeline, node: Any = None) -> Any:
     return fetch(pipeline, row_ceiling(_editor_of(node)))
 
 
+class QueryablePipeline:
+    """
+    A Lumen pipeline as FlowDash's views read it: a ``Queryable`` whose rows
+    come from ``fetch``, so a view's reads keep the row ceiling, the query
+    timeout, the fetch cache and the audit log that ``Pipeline.to_frame``
+    would skip. Filters a view pushes down give a new adapter over the
+    filtered pipeline; the rest of the pipeline's interface is read through.
+    """
+
+    def __init__(self, pipeline: Pipeline, ceiling: int = RESULT_LIMIT):
+        self._pipeline = pipeline
+        self._ceiling = ceiling
+
+    def __getattr__(self, name: str) -> Any:
+        if name.startswith("__") or name == "_pipeline":
+            raise AttributeError(name)
+        return getattr(self._pipeline, name)
+
+    def schema(self) -> dict[str, Any]:
+        return self._pipeline.schema()
+
+    def distinct_values(self, col: str, limit: int = 200) -> list[Any]:
+        return self._pipeline.distinct_values(col, limit)
+
+    def apply_filters(self, predicates: Any) -> tuple[QueryablePipeline, list[Any]]:
+        filtered, unapplied = self._pipeline.apply_filters(predicates)
+        return QueryablePipeline(filtered, self._ceiling), unapplied
+
+    def to_frame(self, *, limit: int | None = None) -> Any:
+        import narwhals as nw
+
+        rows = self._ceiling if limit is None else min(limit, self._ceiling)
+        return nw.from_native(fetch(self._pipeline, rows))
+
+
+def pipeline_queryable(pipeline: Pipeline, node: Any = None) -> QueryablePipeline:
+    """A pipeline for an input taking a ``Queryable``, e.g. a view, which pushes its filters into the query."""
+    return QueryablePipeline(pipeline, row_ceiling(_editor_of(node)))
+
+
 def pipeline_number(pipeline: Pipeline, node: Any = None) -> float | int | None:
     """The number of a pipeline of one row of one number, for an input taking a number, e.g. a KPI."""
     return single_number(pipeline_frame(pipeline, node))
@@ -2163,7 +2203,7 @@ def _describe_source(source: Any) -> str:
 register_converter(PIPELINE_TYPE, "DataFrame", pipeline_frame)
 # FlowDash's views take the pipeline itself, so their filters, columns and row limit are part of
 # its query; see ``lumen.flowdash.views.views_read_pipelines``.
-register_converter(PIPELINE_TYPE, "Queryable", lambda pipeline: pipeline)
+register_converter(PIPELINE_TYPE, "Queryable", pipeline_queryable)
 register_converter(PIPELINE_TYPE, "Number", pipeline_number)
 register_converter(PIPELINE_TYPE, SOURCE_TYPE, pipeline_source, describe=_describe_source)
 
