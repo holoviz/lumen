@@ -824,44 +824,42 @@ class SaveMetricDialog(Viewer):
     definition = param.String(default="", doc="The metric's definition as YAML, without its description.")
 
     def __init__(self, ctx: Any, draft: MetricDraft, **params):
-        import panel_material_ui as pmui
-
         definition = dict(draft.definition)
         super().__init__(metric_name=draft.name, description=definition.pop("description", ""),
                          definition=yaml.safe_dump(definition, sort_keys=False), **params)
         self.ctx, self.draft = ctx, draft
         self.preview: MetricPreview | None = None
         self.saved: str | None = None
-        self._name = pmui.TextInput.from_param(
+        self._name = pn.ui.TextInput.from_param(
             self.param.metric_name, label="Name", sizing_mode="stretch_width", css_classes=["lumen-save-metric-name"])
-        self._description = pmui.TextInput.from_param(
+        self._description = pn.ui.TextInput.from_param(
             self.param.description, label="Description", placeholder="What it measures, e.g. capacity counted once per project",
             sizing_mode="stretch_width")
         self._code = pn.widgets.CodeEditor.from_param(
             self.param.definition, language="yaml", height=170, sizing_mode="stretch_width",
             theme="github_dark" if _dark() else "github_light_default",
         )
-        self._notes = pmui.Alert(
+        self._notes = pn.ui.Alert(
             object=_literal(" ".join(draft.notes)), alert_type="info", visible=bool(draft.notes), sizing_mode="stretch_width",
             css_classes=["lumen-save-metric-notes"],
         )
         self._now = _stat("The node shows now", _shown(draft.current), "lumen-save-metric-now")
         self._metric = _stat("The metric gives", "…", "lumen-save-metric-value")
-        self._verdict = pmui.Typography("", variant="body2", margin=(4, 0), css_classes=["lumen-save-metric-verdict"])
+        self._verdict = pn.ui.Typography("", variant="body2", margin=(4, 0), css_classes=["lumen-save-metric-verdict"])
         self._sql = pn.widgets.CodeEditor(
             value="", language="sql", readonly=True, height=150, sizing_mode="stretch_width",
             theme="github_dark" if _dark() else "github_light_default",
         )
         self._rows = pn.pane.DataFrame(None, max_rows=PREVIEW_ROWS, visible=False, sizing_mode="stretch_width")
-        self._message = pmui.Alert(object="", alert_type="error", visible=False, sizing_mode="stretch_width",
+        self._message = pn.ui.Alert(object="", alert_type="error", visible=False, sizing_mode="stretch_width",
                                    css_classes=["lumen-save-metric-message"])
-        self._preview_button = pmui.Button(label="Preview", icon="play_arrow", variant="outlined",
+        self._preview_button = pn.ui.Button(label="Preview", icon="play_arrow", variant="outlined",
                                            css_classes=["lumen-save-metric-preview"])
-        self._save = pmui.Button(label="Save metric", icon="save", variant="contained", disabled=True,
+        self._save = pn.ui.Button(label="Save metric", icon="save", variant="contained", disabled=True,
                                  css_classes=["lumen-save-metric-save"])
-        self._point = pmui.Button(label="Point the node at it", icon="swap_horiz", variant="contained",
+        self._point = pn.ui.Button(label="Point the node at it", icon="swap_horiz", variant="contained",
                                   visible=False, css_classes=["lumen-save-metric-point"])
-        self._close = pmui.Button(label="Cancel", variant="text", css_classes=["lumen-save-metric-close"])
+        self._close = pn.ui.Button(label="Cancel", variant="text", css_classes=["lumen-save-metric-close"])
         self._preview_button.on_click(lambda _event: self.run_preview())
         self._save.on_click(lambda _event: self.save())
         self._point.on_click(lambda _event: self.point())
@@ -869,9 +867,9 @@ class SaveMetricDialog(Viewer):
         self.param.watch(lambda _event: self._stale(), ["metric_name", "definition"])
         self._layout = pn.Column(
             self._name, self._description, self._notes,
-            pmui.Typography("Definition", variant="subtitle2", margin=(8, 0, 0, 0)), self._code,
+            pn.ui.Typography("Definition", variant="subtitle2", margin=(8, 0, 0, 0)), self._code,
             pn.Row(self._now, self._metric, sizing_mode="stretch_width"), self._verdict, self._rows,
-            pmui.Typography("SQL the metric runs", variant="subtitle2", margin=(8, 0, 0, 0)), self._sql,
+            pn.ui.Typography("SQL the metric runs", variant="subtitle2", margin=(8, 0, 0, 0)), self._sql,
             self._message,
             pn.Row(self._preview_button, pn.HSpacer(), self._close, self._save, self._point, sizing_mode="stretch_width"),
             sizing_mode="stretch_width", css_classes=["lumen-save-metric"], min_width=520,
@@ -975,11 +973,9 @@ class SaveMetricDialog(Viewer):
 
 
 def _stat(label: str, value: str, css: str):
-    import panel_material_ui as pmui
-
     return pn.Column(
-        pmui.Typography(label, variant="caption", margin=0, sx={"color": "text.secondary"}),
-        pmui.Typography(_literal(value), variant="h5", margin=0),
+        pn.ui.Typography(label, variant="caption", margin=0, sx={"color": "text.secondary"}),
+        pn.ui.Typography(_literal(value), variant="h5", margin=0),
         margin=(8, 24, 0, 0), css_classes=[css],
     )
 

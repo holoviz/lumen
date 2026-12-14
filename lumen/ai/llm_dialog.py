@@ -10,10 +10,10 @@ import param
 
 from panel.layout import Column, HSpacer, Row
 from panel.pane import Markdown
-from panel.viewable import Viewer
-from panel_material_ui import (
+from panel.ui import (
     Button, Dialog, Divider, FloatSlider, Select, Typography,
 )
+from panel.viewable import Viewer
 
 from .agents import Agent
 from .llm import SPEC_DESCRIPTIONS, Llm

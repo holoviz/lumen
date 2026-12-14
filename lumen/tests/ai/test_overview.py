@@ -7,7 +7,7 @@ except ModuleNotFoundError:
     pytest.skip("lumen.ai could not be imported, skipping tests.", allow_module_level=True)
 
 from panel.tests.util import async_wait_until
-from panel_material_ui import Button, FlexBox
+from panel.ui import Button, FlexBox
 
 from lumen.ai.answer import Answer, configure
 from lumen.ai.overview import aoverview

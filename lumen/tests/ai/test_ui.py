@@ -35,8 +35,8 @@ except ImportError:
 from panel.command import Serve
 from panel.layout import Column, Row
 from panel.tests.util import async_wait_until
+from panel.ui import Container
 from panel.util import edit_readonly
-from panel_material_ui import Container
 from panel_splitjs import VSplit
 
 from lumen import __version__

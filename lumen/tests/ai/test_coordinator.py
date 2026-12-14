@@ -19,7 +19,7 @@ except ModuleNotFoundError:
 from instructor.dsl.partial import Partial
 from panel.pane import Image
 from panel.tests.util import async_wait_until
-from panel_material_ui import (
+from panel.ui import (
     Card, ChatFeed, ChatMessage, ChatStep, Column, Typography,
 )
 from pydantic import ValidationError

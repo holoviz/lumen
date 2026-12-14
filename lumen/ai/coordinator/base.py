@@ -19,11 +19,11 @@ from panel.chat import ChatFeed
 from panel.io.state import state
 from panel.layout.base import ListLike, NamedListLike
 from panel.pane import HTML, Image
-from panel.viewable import Viewer
-from panel.widgets import Tabulator
-from panel_material_ui import (
+from panel.ui import (
     Card, ChatInterface, ChatStep, Column, Tabs, Typography,
 )
+from panel.viewable import Viewer
+from panel.widgets import Tabulator
 
 from ..actor import Actor
 from ..agents import (

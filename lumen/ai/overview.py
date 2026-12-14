@@ -10,7 +10,7 @@ import pandas as pd
 import param
 
 from panel.pane import DataFrame as DataFramePane, Markdown
-from panel_material_ui import (
+from panel.ui import (
     Alert, Button, Column, FlexBox,
 )
 from pydantic import Field, create_model

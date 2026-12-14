@@ -10,6 +10,7 @@ import io
 import json
 import pickle
 import struct
+import sys
 import zlib
 
 from pathlib import Path
@@ -615,6 +616,13 @@ def test_chat_feed_and_interface_refuse_local_paths_in_avatar_and_message_params
         },
     })
     assert ok_feed.object.callback_avatar == 'Bot'
+
+
+def test_panel_ui_chat_refuses_url_avatar_without_legacy_module(monkeypatch):
+    chat = pn.ui.ChatMessage
+    monkeypatch.delitem(sys.modules, 'panel_material_ui', raising=False)
+    with pytest.raises(ValueError, match="ChatMessage cannot fetch 'avatar' from a URL on the server"):
+        refuse_file_path('ChatMessage', 'avatar', chat.param.avatar, 'https://example.com/avatar.png', owner_type=chat)
 
 
 def test_pmui_chat_feed_and_interface_refuse_url_avatars():

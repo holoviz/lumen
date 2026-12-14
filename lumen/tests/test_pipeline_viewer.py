@@ -8,7 +8,6 @@ from unittest.mock import patch
 import numpy as np
 import pandas as pd
 import panel as pn
-import panel_material_ui as pmui
 import pytest
 
 from markdown_it import MarkdownIt
@@ -53,7 +52,7 @@ def _texts(viewer):
 
 
 def _tabs(viewer):
-    return next(iter(viewer.__panel__().select(pmui.Tabs)))
+    return next(iter(viewer.__panel__().select(pn.ui.Tabs)))
 
 
 def _css(viewer, cls):
@@ -194,7 +193,7 @@ def test_summary_reports_failures_instead_of_raising(pipeline):
     assert len(summary.frame) == 2 and summary.partial
     with patch.object(Pipeline, "row_count", side_effect=RuntimeError("boom")):
         viewer = PipelineViewer(pipeline=pipeline, preview_rows=2)
-    assert [a.object for a in viewer.__panel__().select(pmui.Alert)] == ["Could not count the rows (RuntimeError)."]
+    assert [a.object for a in viewer.__panel__().select(pn.ui.Alert)] == ["Could not count the rows (RuntimeError)."]
 
 
 def test_row_count_applies_predicates_and_limits(pipeline, source):
@@ -232,7 +231,7 @@ def test_panel_of_a_pipeline_is_its_viewer(pipeline):
     assert isinstance(viewer, PipelineViewer) and viewer.controls
     layout = pn.panel(pipeline)
     assert isinstance(layout, pn.Row) and not layout[0].visible
-    assert isinstance(layout[1], pmui.Column)
+    assert isinstance(layout[1], pn.ui.Column)
 
 
 def test_panel_of_a_pipeline_with_controls_updates_on_request(source):
@@ -332,7 +331,7 @@ def test_nothing_shows_connection_details_or_error_messages():
     with patch.object(Pipeline, "row_count", boom), patch.object(Pipeline, "to_frame", boom):
         viewer = PipelineViewer(pipeline=sql)
         bundle = mimebundle(sql)
-    assert [a.object for a in viewer.__panel__().select(pmui.Alert)] == ["Could not load a preview (RuntimeError)."]
+    assert [a.object for a in viewer.__panel__().select(pn.ui.Alert)] == ["Could not load a preview (RuntimeError)."]
     assert "Could not load a preview (RuntimeError)." in bundle["text/html"]
     assert SENTINEL not in bundle["text/html"]
 
@@ -376,7 +375,7 @@ def test_failing_transform_runs_once_and_shows_no_driver_message():
     live = json.dumps(doc.to_json(), default=str)
     assert "Could not compute the data (RuntimeError)." in live
     assert "sentinel-xyz" not in live and "sentinel-xyz" not in bundle["text/html"]
-    assert [a.object for a in viewer.__panel__().select(pmui.Alert)] == ["Could not compute the data (RuntimeError)."]
+    assert [a.object for a in viewer.__panel__().select(pn.ui.Alert)] == ["Could not compute the data (RuntimeError)."]
 
 
 def test_failing_preview_fetch_is_named_by_its_type_in_the_live_view(pipeline):
@@ -385,7 +384,7 @@ def test_failing_preview_fetch_is_named_by_its_type_in_the_live_view(pipeline):
 
     with patch.object(Pipeline, "to_frame", boom):
         viewer = PipelineViewer(pipeline=pipeline)
-    alerts = [a.object for a in viewer.__panel__().select(pmui.Alert)]
+    alerts = [a.object for a in viewer.__panel__().select(pn.ui.Alert)]
     assert alerts == ["Could not load a preview (RuntimeError)."]
     assert not _css(viewer, "lumen-pipeline-preview")
 
@@ -426,7 +425,7 @@ def test_a_failing_upstream_runs_once_and_notifies_nobody():
         viewer = PipelineViewer(pipeline=child)
         after = notifications.notifications[before:]
     assert len(calls) == 1 and not after
-    assert [a.object for a in viewer.__panel__().select(pmui.Alert)] == ["Could not compute the data (RuntimeError)."]
+    assert [a.object for a in viewer.__panel__().select(pn.ui.Alert)] == ["Could not compute the data (RuntimeError)."]
 
 
 def _counting(calls):
@@ -652,12 +651,12 @@ def test_apply_runs_a_failing_transform_once(held):
     filtered.update = True
     assert len(calls) == 1
     for viewer in viewers:
-        alerts = [a.object for a in viewer.__panel__().select(pmui.Alert)]
+        alerts = [a.object for a in viewer.__panel__().select(pn.ui.Alert)]
         assert alerts == ["Could not compute the data (RuntimeError)."]
 
 
 def _apply_button(layout):
-    return next(b for b in layout.select(pmui.Button) if b.label == "Apply update")
+    return next(b for b in layout.select(pn.ui.Button) if b.label == "Apply update")
 
 
 def _attached(layout):
@@ -714,7 +713,7 @@ def test_apply_button_shows_a_failing_transform_once_without_notifying(held):
         after = notifications.notifications[before:]
     assert len(calls) == 1 and not after
     for layout, doc in zip(layouts, docs, strict=True):
-        alerts = [a.object for a in layout.select(pmui.Alert)]
+        alerts = [a.object for a in layout.select(pn.ui.Alert)]
         assert alerts == ["Could not compute the data (RuntimeError)."]
         assert "hidden-sentinel" not in json.dumps(doc.to_json(), default=str)
 
@@ -774,7 +773,7 @@ def test_sql_viewers_show_a_failed_fetch_without_retrying(held):
     assert len(calls) == 1
     expected = "Could not compute the data (RuntimeError)." if held else "Could not load a preview (RuntimeError)."
     for viewer in viewers:
-        assert [a.object for a in viewer.__panel__().select(pmui.Alert)] == [expected]
+        assert [a.object for a in viewer.__panel__().select(pn.ui.Alert)] == [expected]
         assert viewer.summary.frame is None
 
 
