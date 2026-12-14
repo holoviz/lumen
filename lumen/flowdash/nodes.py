@@ -2150,12 +2150,13 @@ class QueryablePipeline:
     filtered pipeline; the rest of the pipeline's interface is read through.
     """
 
-    def __init__(self, pipeline: Pipeline, ceiling: int = RESULT_LIMIT):
+    def __init__(self, pipeline: Pipeline, ceiling: int = RESULT_LIMIT, editor: Any = None):
         self._pipeline = pipeline
         self._ceiling = ceiling
+        self._editor = editor
 
     def __getattr__(self, name: str) -> Any:
-        if name.startswith("__") or name == "_pipeline":
+        if name.startswith("__") or name in ("_pipeline", "_editor"):
             raise AttributeError(name)
         return getattr(self._pipeline, name)
 
@@ -2177,23 +2178,27 @@ class QueryablePipeline:
         return filter_columns(self._pipeline) or []
 
     def filter_values(self, column: str) -> list[Any] | tuple[Any, Any] | None:
-        """The ``(min, max)`` of a number or time column, the distinct values of any other."""
+        """The ``(min, max)`` of a column its filter shows as a range, the distinct values of any other; unnamed, a number or time column is a range."""
         dimension = metric_dimensions(self._pipeline).get(column)
         kind = dimension[1] if dimension else (pipeline_column_types(self._pipeline) or {}).get(column)
-        return column_values(self._pipeline, column, FILTER_OPTIONS, span=kind in _RANGE_KINDS)
+        widget = _filter_widget(self._editor, column)
+        span = widget == "range" if widget else kind in _RANGE_KINDS
+        return column_values(self._pipeline, column, FILTER_OPTIONS, span=span)
 
     def apply_filters(self, predicates: Any) -> tuple[QueryablePipeline, list[Any]]:
         from panel_flowdash.queryable import UnappliedFilter
 
+        predicates = list(predicates)
         dimensions = metric_dimensions(self._pipeline)
-        before = [p for p in predicates if p.field in dimensions]
-        filtered, unapplied = self._pipeline.apply_filters([p for p in predicates if p.field not in dimensions])
-        if before:
-            conditions, mismatched = global_conditions(filtered, {p.field: p for p in before})
-            unapplied = [*unapplied, *(UnappliedFilter(column, reason) for column, reason in mismatched.items())]
+        on_dimensions = {p.field: p for p in predicates if p.field in dimensions}
+        pipeline, unapplied = self._pipeline, []
+        if on_dimensions:
+            conditions, mismatched = global_conditions(self._pipeline, on_dimensions)
+            unapplied = [UnappliedFilter(column, reason) for column, reason in mismatched.items()]
             if conditions:
-                filtered = conditioned_pipeline(filtered, conditions, self._ceiling)
-        return QueryablePipeline(filtered, self._ceiling), unapplied
+                pipeline = conditioned_pipeline(pipeline, conditions, self._ceiling)
+        filtered, rest = pipeline.apply_filters([p for p in predicates if p.field not in dimensions])
+        return QueryablePipeline(filtered, self._ceiling, self._editor), [*unapplied, *rest]
 
     def to_frame(self, *, limit: int | None = None) -> Any:
         import narwhals as nw
@@ -2204,7 +2209,7 @@ class QueryablePipeline:
 
 def pipeline_queryable(pipeline: Pipeline, node: Any = None) -> QueryablePipeline:
     """A pipeline for an input taking a ``Queryable``, e.g. a view, which pushes its filters into the query."""
-    return QueryablePipeline(pipeline, row_ceiling(_editor_of(node)))
+    return QueryablePipeline(pipeline, row_ceiling(_editor_of(node)), _editor_of(node))
 
 
 def pipeline_number(pipeline: Pipeline, node: Any = None) -> float | int | None:

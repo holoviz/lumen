@@ -122,7 +122,7 @@ def attach_answers(app: t.Any) -> None:
     context = getattr(editor, "context", None)
     if not isinstance(context, Mapping):
         return
-    if editor.column_labels is None:
+    if "column_labels" in editor.param and editor.column_labels is None:
         editor.column_labels = _Labeller(context)
     feed = getattr(editor, "explore_feed", None)
     if feed is not None and callable(navigate := getattr(app, "navigate", None)):

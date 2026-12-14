@@ -296,6 +296,30 @@ def test_filter_on_a_column_of_the_rows_is_applied_before_aggregation(duck):
         filtered_pipeline(by_state, "nope", 1)
 
 
+def test_dimension_filters_survive_an_output_filter_and_a_selection(duck):
+    capacity = metrics_for(duck)["capacity"]
+    by_state = metric_pipeline(capacity, duck, Query(["capacity_mw"], ["state"], order_by=["state"]))
+    queryable = pipeline_queryable(by_state)
+    year = Predicate("year", "range", (2005, 2020))
+    assert run(queryable.apply_filters([year])[0]._pipeline) == [("IA", 1.0), ("TX", 4.5)]
+    for other in (Predicate("capacity_mw", "range", (0, 100)), Predicate("state", "in", ("TX",))):
+        filtered, unapplied = queryable.apply_filters([Predicate("state", "in", ("TX",)), year, other])
+        assert run(filtered._pipeline) == [("TX", 4.5)]
+        assert not unapplied
+    selected = Predicate("capacity_mw", "range", (4, 5))
+    filtered, _ = queryable.apply_filters([year, selected])
+    assert run(filtered._pipeline) == [("TX", 4.5)]
+
+
+def test_select_filter_on_a_metric_dimension_lists_its_values(duck):
+    capacity = metrics_for(duck)["capacity"]
+    by_state = metric_pipeline(capacity, duck, Query(["capacity_mw"], ["state"]))
+    class Editor:
+        filters = [{"column": "year", "widget": "select"}]
+    assert pipeline_queryable(by_state, type("N", (), {"editor": Editor()})()).filter_values("year") == [2001, 2010, 2015]
+    assert pipeline_queryable(by_state).filter_values("year") == (2001, 2015)
+
+
 def test_filter_on_a_sql_metric_filters_the_tables_it_reads(duck):
     top = metrics_for(duck)["top_projects"]
     pipeline = metric_pipeline(top, duck, Query(parameters={"n": 5}))
