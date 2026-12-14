@@ -119,6 +119,7 @@ include = ["lumen"]
 
 [tool.hatch.build.targets.sdist]
 include = ["lumen", "scripts", "examples"]
+exclude = ["examples/**/data"]
 
 [tool.hatch.build.hooks.vcs]
 version-file = "lumen/_version.py"
