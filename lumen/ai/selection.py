@@ -6,18 +6,20 @@ share it.
 from __future__ import annotations
 
 from collections.abc import Awaitable, Callable
-from typing import Any
+from typing import Any, cast
 
 import holoviews as hv
 import pandas as pd
 import panel as pn
 import param
 
+from holoviews.streams import Selection1D, Tap
 from panel.pane import Markdown, Vega
 from panel_material_ui import (
     Alert, Button, Column, Row,
 )
 
+from ..pipeline import Pipeline
 from ..util import as_pandas, geometry_columns
 from ..views import View
 from .sharing import shares_values, sharing
@@ -105,7 +107,7 @@ def _matching(df: pd.DataFrame, keys: dict[str, Any]) -> pd.DataFrame | None:
             mask &= column == value
         else:
             mask &= column.astype(str) == str(value)
-    return df[mask]
+    return cast(pd.DataFrame, df[mask])
 
 
 def watch_clicks(view: View, on_rows: Callable[[pd.DataFrame | None], None]) -> list:
@@ -119,25 +121,30 @@ def watch_clicks(view: View, on_rows: Callable[[pd.DataFrame | None], None]) -> 
     view.panel  # noqa: B018  builds the pane the view shows
     pane = view._panel
     if isinstance(pane, Vega):
+        vega_pane = pane
+
         def add_click(*events):
             # Drawn spec only, so the view's spec stays what the user edits;
             # added again whenever the view redraws, e.g. on a filter
-            if (spec := with_click(pane.object)) is not pane.object:
-                pane.object = spec
+            if (spec := with_click(vega_pane.object)) is not vega_pane.object:
+                vega_pane.object = spec
 
         def on_click(event):
             # One click reports each field as its own {field: value}
             keys = {k: v for item in event.new or [] if isinstance(item, dict) for k, v in item.items()}
-            on_rows(_matching(as_pandas(view.pipeline.data), keys) if keys else None)
+            pipeline = cast(Pipeline, view.pipeline)
+            data = cast(pd.DataFrame, as_pandas(pipeline.data))
+            on_rows(_matching(data, keys) if keys else None)
 
         def watch_selection(*events):
-            if CLICK in pane._selections:
-                pane.selection.param.watch(on_click, CLICK)
+            if CLICK in vega_pane._selections:
+                selection = cast(param.Parameterized, vega_pane.selection)
+                selection.param.watch(on_click, CLICK)
 
         add_click()
         watch_selection()
-        pane.param.watch(add_click, "object")
-        pane.param.watch(watch_selection, "selection")
+        vega_pane.param.watch(add_click, "object")
+        vega_pane.param.watch(watch_selection, "selection")
         return []
     if not isinstance(pane, pn.pane.HoloViews):
         return []
@@ -208,8 +215,8 @@ def _grid_element(element: Any) -> Any:
     return None
 
 
-def _tap_stream(element: Any, view: View, on_rows: Callable[[pd.DataFrame | None], None]) -> hv.streams.Tap:
-    stream = hv.streams.Tap(source=element)
+def _tap_stream(element: Any, view: View, on_rows: Callable[[pd.DataFrame | None], None]) -> Tap:
+    stream = Tap(source=element)
     # A DynamicMap's kdims are its slider dimensions, not its axes
     if view.x and view.y:
         xcol, ycol = view.x, view.y
@@ -217,17 +224,18 @@ def _tap_stream(element: Any, view: View, on_rows: Callable[[pd.DataFrame | None
         xcol, ycol = (dim.name for dim in element.kdims[:2])
 
     def on_tap(x=None, y=None):
-        df = as_pandas(view.pipeline.data)
+        pipeline = cast(Pipeline, view.pipeline)
+        df = cast(pd.DataFrame, as_pandas(pipeline.data))
         if x is None or y is None or xcol not in df or ycol not in df:
             return
         # The plot on screen, which the slider steps; the stream's source can be a copy of it
-        shown = view._panel.object
+        shown = cast(pn.pane.HoloViews, view._panel).object
         if isinstance(shown, hv.DynamicMap) and shown.kdims and shown.current_key is not None:
             # Only the step the slider shows, not every step's cells
             key = shown.current_key if isinstance(shown.current_key, tuple) else (shown.current_key,)
             for dim, value in zip(shown.kdims, key, strict=False):
                 if dim.name in df:
-                    df = df[df[dim.name] == value]
+                    df = cast(pd.DataFrame, df[df[dim.name] == value])
         on_rows(df.loc[[_nearest(df, xcol, ycol, x, y)]])
     stream.add_subscriber(on_tap)
     return stream
@@ -252,7 +260,7 @@ def _hv_streams(element: Any, view: View, on_rows: Callable[[pd.DataFrame | None
         streams = []
         for i, (layer, data) in enumerate(layers):
             layer.opts(tools=["tap", "box_select"])
-            stream = hv.streams.Selection1D(source=layer)
+            stream = Selection1D(source=layer)
             stream.add_subscriber(lambda index, i=i, data=data: report(i, data, index))
             streams.append(stream)
         return streams
@@ -273,11 +281,13 @@ def ask_box(owner: param.Parameterized, ask: Callable[[str], Awaitable[Any]]) ->
 
     def on_selection(event):
         rows = event.new
-        box.visible = rows is not None and not rows.empty
-        if box.visible:
-            # Floats to a readable precision; the question gets the full values
-            first = ", ".join(f"{k}: {v:.6g}" if isinstance(v, float) else f"{k}: {v}" for k, v in rows.iloc[0].items())
-            selected.object = f"**Selected:** {first}" if len(rows) == 1 else f"**Selected:** {len(rows)} rows"
+        if rows is None or rows.empty:
+            box.visible = False
+            return
+        box.visible = True
+        # Floats to a readable precision; the question gets the full values
+        first = ", ".join(f"{k}: {v:.6g}" if isinstance(v, float) else f"{k}: {v}" for k, v in rows.iloc[0].items())
+        selected.object = f"**Selected:** {first}" if len(rows) == 1 else f"**Selected:** {len(rows)} rows"
 
     async def on_ask(event):
         if not question.value_input.strip():
