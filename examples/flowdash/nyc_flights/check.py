@@ -45,7 +45,7 @@ def personas() -> dict[str, Identity]:
 
 
 def context(user: str = ANALYST) -> dict:
-    sources = source_refs(resolve_sources([str(HERE / path) for path in DATA]))
+    sources = source_refs(resolve_sources([(HERE / path).as_posix() for path in DATA]))
     name_sources(sources)
     base = {
         SOURCES_KEY: sources, ANALYSES_KEY: ANALYSES, IDENTITY_KEY: personas()[user],
