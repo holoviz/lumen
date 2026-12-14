@@ -1,7 +1,9 @@
 import datetime as dt
+import threading
 
 from importlib.util import find_spec
 
+import pandas as pd
 import pytest
 import sqlglot
 
@@ -16,11 +18,12 @@ from panel_flowdash.selection import Predicate
 from lumen.flowdash import (
     COMPONENTS, DECKGL_ID, FILTER_OPTIONS, SOURCE_ID, SQL_ID, TABLE_ID,
     TABLE_VIEW_ID, VIEW_ID, FilterMismatch, bind_source, column_values, fetch,
-    global_condition, global_conditions, globally_filtered, pipeline_sql,
-    table_pipeline,
+    global_condition, global_conditions, globally_filtered, nodes,
+    pipeline_sql, table_pipeline,
 )
 from lumen.sources.duckdb import DuckDBSource
 from lumen.transforms.sql import SQLFilter
+from lumen.util import geometry_columns
 
 GLOBAL_FILTERS = find_spec("panel_flowdash.global_filters") is not None
 needs_global_filters = pytest.mark.skipif(
@@ -270,8 +273,8 @@ class TestColumnValues:
 
         df1 = fetch(p1)
         df2 = fetch(p2)
-        assert df1 is df2
         assert len([q for q in executed if "FROM" in q and "LIMIT 0" not in q]) == 1
+        pd.testing.assert_frame_equal(df1, df2)
 
         # A smaller preview fetch reuses the larger cached result.
         preview_df = fetch(p2, limit=1)
@@ -304,15 +307,213 @@ class TestColumnValues:
         fetch(table_pipeline(duckdb_source, "sales"))
         assert len([q for q in executed if q.endswith("LIMIT 100000")]) == 2
 
-    def test_every_fetch_is_audited_even_when_rows_are_shared(self, duckdb_source, executed, session, monkeypatch):
-        from lumen.flowdash import nodes
 
-        reads = []
-        monkeypatch.setattr(nodes, "record_query", lambda source, **kwargs: reads.append(kwargs["tables"]))
-        fetch(table_pipeline(duckdb_source, "sales"))
-        fetch(table_pipeline(duckdb_source, "sales"))
+class TestSharedRows:
+    """Rows and filter options the pipelines of one session share."""
+
+    @staticmethod
+    def growing():
+        return DuckDBSource(
+            uri=":memory:", initializers=["CREATE TABLE sales AS SELECT 1 AS id, 'A' AS category, 10 AS amount"],
+            tables=["sales"],
+        )
+
+    @staticmethod
+    def insert(source):
+        source._connection.execute("INSERT INTO sales VALUES (2, 'B', 20)")
+
+    def test_a_source_with_cache_data_off_shares_nothing(self, executed, session):
+        source = self.growing()
+        source.cache_data = False
+        assert len(fetch(table_pipeline(source, "sales"))) == 1
+        assert column_values(table_pipeline(source, "sales"), "category") == ["A"]
+        self.insert(source)
+        assert len(fetch(table_pipeline(source, "sales"))) == 2
+        assert column_values(table_pipeline(source, "sales"), "category") == ["A", "B"]
+        assert not any(nodes._SESSION_CACHES.get(session, {}).get(kind, {}).get(source)
+                       for kind in (nodes._FETCHED_SQL, nodes._COLUMN_VALUES))
+
+    def test_a_result_source_of_a_root_with_cache_data_off_shares_nothing(self, executed, session):
+        from lumen.flowdash.results import derive
+
+        root = self.growing()
+        derived = derive(root, "everything", "SELECT * FROM sales")
+        # Turned off after deriving, so only the root says so.
+        root.cache_data = False
+        assert derived.cache_data
+        assert len(fetch(table_pipeline(derived, "everything"))) == 1
+        assert column_values(table_pipeline(derived, "everything"), "category") == ["A"]
+        self.insert(root)
+        assert len(fetch(table_pipeline(derived, "everything"))) == 2
+        assert column_values(table_pipeline(derived, "everything"), "category") == ["A", "B"]
+
+    @pytest.mark.parametrize("clear_cache", [True, False], ids=["clear_cache", "forget_only"])
+    @pytest.mark.parametrize("read", ["fetch", "column_values"])
+    def test_a_read_that_spans_a_refresh_is_not_shared_after_it(self, executed, session, monkeypatch, read, clear_cache):
+        from lumen.flowdash import forget
+        from lumen.flowdash.audit import in_session
+
+        source = self.growing()
+        executing = nodes.execute
+        returned, resume = threading.Event(), threading.Event()
+
+        def paused(*args, **kwargs):
+            result = executing(*args, **kwargs)
+            if threading.current_thread() is not threading.main_thread():
+                returned.set()
+                assert resume.wait(10)
+            return result
+
+        monkeypatch.setattr(nodes, "execute", paused)
+        stale = table_pipeline(source, "sales")
+        if read == "fetch":
+            worker = threading.Thread(target=in_session(lambda: fetch(stale)))
+        else:
+            worker = threading.Thread(target=in_session(lambda: column_values(stale, "category")))
+        worker.start()
+        assert returned.wait(10)
+        self.insert(source)
+        if clear_cache:
+            source.clear_cache()
+        forget(stale)
+        resume.set()
+        worker.join(10)
+        assert not worker.is_alive()
+
+        if read == "fetch":
+            assert len(fetch(table_pipeline(source, "sales"))) == 2
+        else:
+            assert column_values(table_pipeline(source, "sales"), "category") == ["A", "B"]
+
+    def test_one_result_per_query_the_one_with_the_most_rows(self, duckdb_source, executed, session):
+        pipelines = {limit: table_pipeline(duckdb_source, "sales") for limit in range(1, 40)}
+        executed.clear()
+        for limit, pipeline in pipelines.items():
+            assert len(fetch(pipeline, limit)) == min(limit, 4)
+        entries = nodes._SESSION_CACHES[session][nodes._FETCHED_SQL][duckdb_source][1]
+        assert len(entries) == 1
+        (stored_limit, rows, _), = entries.values()
+        # Five rows asked for and four came back: that is every row, so larger limits reuse it.
+        assert stored_limit == 5 and len(rows) == 4
+        assert len(executed) == 5
+
+    def test_shared_rows_are_bounded_by_count_and_bytes(self, duckdb_source, executed, session, monkeypatch):
+        def read(amount):
+            return fetch(globally_filtered(table_pipeline(duckdb_source, "sales"), {
+                "amount": Predicate("amount", "range", (amount, None)),
+            }))
+
+        for amount in range(nodes._FETCHED_SQL_CACHE_SIZE + 3):
+            read(amount)
+        entries = nodes._SESSION_CACHES[session][nodes._FETCHED_SQL][duckdb_source][1]
+        assert len(entries) == nodes._FETCHED_SQL_CACHE_SIZE
+
+        size = nodes._frame_bytes(read(0))
+        monkeypatch.setattr(nodes, "_FETCHED_SQL_CACHE_BYTES", int(size * 2.5))
+        for amount in range(-104, -100):
+            read(amount)
+        assert sum(entry[2] for entry in entries.values()) <= size * 2.5
+        assert len(entries) <= 3
+
+        # A result over the whole budget is not kept.
+        monkeypatch.setattr(nodes, "_FETCHED_SQL_CACHE_BYTES", 1)
+        executed.clear()
+        read(-200), read(-200)
+        assert len([q for q in executed if "FROM" in q]) == 2
+
+    @pytest.mark.parametrize("column", [
+        "[1, 2] AS nested", "{'amount': 10} AS nested", "{'text': repeat('x', 1000000)} AS nested",
+    ], ids=["list", "struct", "large_struct"])
+    def test_rows_holding_objects_are_not_shared(self, session, monkeypatch, column):
+        # memory_usage counts only the container of a list or dict, and a copy shares it.
+        monkeypatch.setattr(nodes, "_FETCHED_SQL_CACHE_BYTES", 2**20)
+        source = DuckDBSource(uri=":memory:", tables={"nested": f"SELECT 1 AS id, {column}"})
+        first = fetch(table_pipeline(source, "nested"))
+        if first["nested"].dtype != object:
+            pytest.skip("DuckDB returned the nested column as an Arrow-backed column")
+        nested = first.at[0, "nested"]
+        if isinstance(nested, dict):
+            nested[next(iter(nested))] = 999
+        else:
+            nested[0] = 999
+        second = fetch(table_pipeline(source, "nested"))
+        assert second.at[0, "nested"] is not nested
+        assert 999 not in (list(second.at[0, "nested"].values()) if isinstance(nested, dict)
+                           else list(second.at[0, "nested"]))
+        assert not nodes._SESSION_CACHES.get(session, {}).get(nodes._FETCHED_SQL, {}).get(source, (None, {}))[1]
+
+    def test_forgetting_a_pipeline_drops_the_entries_it_recorded(self, duckdb_source, executed, session):
+        from lumen.flowdash import forget
+
+        pipeline = table_pipeline(duckdb_source, "sales")
+        for _ in range(5):
+            fetch(pipeline)
+            forget(pipeline)
+        assert pipeline not in nodes._SHARED_KEYS
+
+    def test_pipelines_sharing_rows_get_frames_of_their_own(self, duckdb_source, executed, session):
+        first = fetch(table_pipeline(duckdb_source, "sales"))
+        second = fetch(table_pipeline(duckdb_source, "sales"))
         assert len([q for q in executed if q.endswith("LIMIT 100000")]) == 1
-        assert reads == [["sales"], ["sales"]]
+        pd.testing.assert_frame_equal(first, second)
+        first.loc[0, "amount"] = 999
+        assert second.loc[0, "amount"] == 10
+        second.loc[1, "amount"] = 999
+        third = fetch(table_pipeline(duckdb_source, "sales"))
+        assert third["amount"].tolist() == [10, 20, 5, 7]
+        preview = fetch(table_pipeline(duckdb_source, "sales"), 2)
+        preview.loc[0, "amount"] = 999
+        assert fetch(table_pipeline(duckdb_source, "sales"))["amount"].tolist() == [10, 20, 5, 7]
+
+    def test_writing_to_the_backing_array_changes_no_other_reader(self, duckdb_source, executed, session):
+        # Series.array hands out the column's storage, which copy-on-write does not guard.
+        first = fetch(table_pipeline(duckdb_source, "sales"))
+        first["amount"].array[0] = 555
+        second = fetch(table_pipeline(duckdb_source, "sales"))
+        assert second["amount"].tolist() == [10, 20, 5, 7]
+        second["amount"].array[1] = 555
+        third = fetch(table_pipeline(duckdb_source, "sales"))
+        assert third["amount"].tolist() == [10, 20, 5, 7]
+        assert first["amount"].tolist() == [555, 20, 5, 7]
+        assert second["amount"].tolist() == [10, 555, 5, 7]
+        assert len([q for q in executed if q.endswith("LIMIT 100000")]) == 1
+
+    def test_rows_holding_geometry_are_not_shared(self, executed, session, monkeypatch):
+        # memory_usage counts a geometry column as one pointer per row, whatever its shapes hold.
+        pytest.importorskip("geopandas")
+        monkeypatch.setattr(nodes, "_FETCHED_SQL_CACHE_BYTES", 2**20)
+        sql = "SELECT ST_MakeLine(list(ST_Point(i, i))) AS geom FROM range(100000) AS t(i)"
+        try:
+            source = DuckDBSource(
+                uri=":memory:", initializers=["INSTALL spatial;", "LOAD spatial;"], tables={"line": sql},
+            )
+        except Exception as e:
+            pytest.skip(f"duckdb spatial extension unavailable: {e}")
+        first = fetch(table_pipeline(source, "line"))
+        assert geometry_columns(first) == ["geom"]
+        assert first.memory_usage(deep=True).sum() < 2**20 < len(first["geom"].iloc[0].wkb)
+        assert nodes._frame_bytes(first) is None
+        executed.clear()
+        fetch(table_pipeline(source, "line"))
+        assert len([q for q in executed if q.endswith("LIMIT 100000")]) == 1
+        assert not nodes._SESSION_CACHES.get(session, {}).get(nodes._FETCHED_SQL, {}).get(source, (None, {}))[1]
+
+    def test_rows_with_repeated_column_names_are_read_with_geopandas_loaded(self, tmp_path, session):
+        # geometry_columns looked each column up by label, which gives a frame for a repeated one.
+        pytest.importorskip("geopandas")
+        pytest.importorskip("sqlalchemy")
+        from lumen.sources.sqlalchemy import SQLAlchemySource
+
+        source = SQLAlchemySource(
+            url=f"sqlite:///{tmp_path / 'dupes.db'}", tables={"t": "SELECT 10 AS amount, 50 AS amount"},
+        )
+        try:
+            first = fetch(table_pipeline(source, "t"))
+            second = fetch(table_pipeline(source, "t"))
+        finally:
+            source.close()
+        assert first.values.tolist() == second.values.tolist() == [[10, 50]]
+        assert list(first.columns) == ["amount", "amount"]
 
 
 def dashboard(source):

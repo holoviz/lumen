@@ -1111,16 +1111,26 @@ def test_parameter_tiles_start_hidden_and_duplicates_warn(dashboard):
 def test_check_metric_probes_every_grain_of_a_time_dimension_in_one_statement(duck, executed):
     from lumen.flowdash.metrics import check_metric
 
-    capacity = metrics_for(duck)["capacity"]
-    times = [d for d in capacity.dimensions.values() if d.time]
+    text = PROJECT.replace(
+        "online: {column: online, type: time, grains: [year, quarter, month, week, day]}",
+        "online: {column: online, type: time, grains: [year, month]}\n"
+        "      built: {expr: \"MAKE_DATE(p_year, 1, 1)\", type: time, grains: [quarter, week]}",
+    )
+    capacity = metrics_for(duck, text)["capacity"]
+    times = {d.name: d for d in capacity.dimensions.values() if d.time}
+    assert set(times) == {"online", "built"}
     executed.clear()
     check_metric(capacity, duck)
     probes = [q for q in executed if q.endswith("LIMIT 0")]
     assert len(probes) == 1 + len(times)
-    for d in times:
-        probe = next(q for q in probes if "DATE_TRUNC" in q)
-        assert all(f"DATE_TRUNC('{grain.upper()}'" in probe for grain in d.grains)
+    marker = {"online": '"online"', "built": "MAKE_DATE"}
+    all_grains = {grain for d in times.values() for grain in d.grains}
+    for name, d in times.items():
+        (probe,) = [q for q in probes if "DATE_TRUNC" in q and marker[name] in q]
+        for grain in all_grains:
+            assert (f"DATE_TRUNC('{grain.upper()}'" in probe) == (grain in d.grains)
 
+    capacity = metrics_for(duck)["capacity"]
     bad = dataclasses.replace(
         capacity,
         dimensions={

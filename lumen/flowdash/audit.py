@@ -37,6 +37,14 @@ def reads_from(query_source: Any, source: Any) -> None:
     _QUERY_SOURCES[query_source] = source
 
 
+def query_source_of(source: Any) -> Any:
+    """The source a query read through ``source`` runs on, see ``reads_from``, or ``source`` itself."""
+    try:
+        return _QUERY_SOURCES.get(source, source)
+    except TypeError:
+        return source
+
+
 def session_document() -> Any:
     """The document of the session the code runs for, on a worker ``in_session`` binds too, else None."""
     return _DOCUMENT.get() or pn.state.curdoc

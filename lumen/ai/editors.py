@@ -28,9 +28,7 @@ from panel_material_ui import (
 )
 from PIL import Image
 
-from .._vegalite import (
-    check_geoshape_data, supplies_geometry, validate_vegalite_spec,
-)
+from .._vegalite import validate_vegalite_spec
 from ..base import Component
 from ..config import dump_yaml, load_yaml
 from ..filters import WidgetFilter
@@ -401,16 +399,6 @@ class VegaLiteEditor(LumenEditor):
         if pipeline is not None:
             spec_dict.pop('pipeline')
         return type(component).from_spec(spec_dict, pipeline=pipeline)
-
-    @staticmethod
-    def _supplies_geometry(data: dict) -> bool:
-        """Whether a data definition yields features a geoshape can draw."""
-        return supplies_geometry(data)
-
-    @classmethod
-    def _check_geoshape_data(cls, node: Any, inherited: dict | None = None) -> None:
-        """Raise if any geoshape mark resolves to data that carries no geometry."""
-        check_geoshape_data(node, inherited)
 
     @classmethod
     def validate_spec(cls, spec):
