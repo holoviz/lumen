@@ -55,15 +55,20 @@ metrics:
 """
 
 HERO = "Which states added the most wind capacity since 2010? Show the top 10."
+# The dashboard's chat starts with another question, so Recent chats on the home
+# page lists two different ones. The projects table leaves out the year, which
+# Tabulator formats as "2,021".
+DASHBOARD_CHAT = "Which manufacturers built the most turbines since 2010? Top 8 as a bar chart."
 FOLLOW_UPS = [
-    "Which manufacturers built the most turbines since 2010? Top 8 as a bar chart.",
-    "How many turbines are there in total, and what is their total capacity in GW?",
-    "List the 10 largest projects by total turbine capacity, with state, year and number of turbines.",
+    "Which states added the most wind capacity since 2010? Top 10 as a bar chart.",
+    "How many turbines are there in total, and what is their total capacity in GW (capacity_kw is in kW, so divide the sum by 1,000,000)?",
+    "List the 10 largest projects by total turbine capacity, with state and number of turbines.",
 ]
 KPIS = (
     "Add two KPI tiles side by side at the top of the dashboard, above the charts: Turbines "
-    "(the turbine count) and Capacity (GW), fed from the totals SQL node. Then hide the tile "
-    "that shows the totals SQL table."
+    "(the turbine count) and Capacity (GW), fed from the totals SQL node. Set the caption of the "
+    "Turbines tile to 'US total' and the caption of the Capacity tile to 'Installed'. Then hide "
+    "the tile that shows the totals SQL table."
 )
 BROWSER_ARGS = ["--use-angle=swiftshader", "--enable-unsafe-swiftshader", "--ignore-gpu-blocklist"]
 
@@ -85,15 +90,18 @@ def serve(workdir: Path, port: int, model: str) -> subprocess.Popen:
     lumen = shutil.which("lumen", path=str(Path(sys.executable).parent)) or "lumen"
     proc = subprocess.Popen(
         [lumen, "serve", "wind_turbines.csv", "--flowdash", "--port", str(port), "--agent-model", model],
-        cwd=workdir, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        cwd=workdir, stdout=subprocess.DEVNULL,
     )
     for _ in range(180):
+        if proc.poll() is not None:
+            raise RuntimeError(f"lumen serve exited with {proc.returncode}")
         try:
             urllib.request.urlopen(f"http://localhost:{port}/", timeout=2)
             return proc
         except OSError:
             time.sleep(1)
     proc.terminate()
+    proc.wait()
     raise RuntimeError("lumen serve did not start")
 
 
@@ -104,8 +112,8 @@ def ask(page: Page, question: str, placeholder: str, answers: int, timeout: int 
     # The chat's header counts its answers, e.g. "2 answers · today 23:56".
     try:
         page.get_by_text(re.compile(rf"^{answers} answers? ·")).first.wait_for(timeout=timeout)
-    except PlaywrightTimeout:
-        sys.stderr.write(f"No answer to {question!r} after {timeout // 1000} s, going on without it\n")
+    except PlaywrightTimeout as exc:
+        raise RuntimeError(f"No answer to {question!r} after {timeout // 1000} s") from exc
     page.wait_for_timeout(3000)
 
 
@@ -120,7 +128,7 @@ def build(base: str, state: Path) -> tuple[str, str]:
         hero = page.url
 
         page.goto(base)
-        ask(page, HERO, "Ask a question about your data", 1)
+        ask(page, DASHBOARD_CHAT, "Ask a question about your data", 1)
         for n, question in enumerate(FOLLOW_UPS, start=2):
             ask(page, question, "Ask a follow-up", n)
         page.get_by_role("button", name="Make a dashboard").click()
@@ -133,18 +141,29 @@ def build(base: str, state: Path) -> tuple[str, str]:
 
         page.get_by_role("button", name="Edit").click()
         page.wait_for_timeout(4000)
-        # The assistant's toggle in the edit toolbar ("Ask about this dashboard").
-        page.mouse.click(990, 27)
-        page.wait_for_timeout(2000)
+        page.get_by_role("button", name="Ask about this dashboard", exact=True).filter(visible=True).click()
         box = page.get_by_placeholder("Ask the agent")
+        box.wait_for()
         box.fill(KPIS)
         box.press("Enter")
-        page.wait_for_timeout(60_000)
+        page.wait_for_timeout(90_000)
         page.get_by_role("button", name="Done").click()
         save = page.get_by_role("button", name="Save and leave")
         save.wait_for(timeout=10_000)
         save.click()
         page.wait_for_timeout(5000)
+        page.goto(dashboard)
+        try:
+            page.locator(".fd-kpi-value").nth(1).wait_for(timeout=60_000)
+        except PlaywrightTimeout as exc:
+            raise RuntimeError("The assistant did not add the two KPI tiles") from exc
+        for _ in range(30):
+            values = page.locator(".fd-kpi-value").all_inner_texts()
+            if "–" not in values:
+                break
+            page.wait_for_timeout(1000)
+        if not re.fullmatch(r"72,357 ?", values[0]) or not re.match(r"138(\.\d+)? ?GW", values[1]):
+            raise RuntimeError(f"The KPI tiles show {values}, not 72,357 and 138 GW")
 
         ctx.storage_state(path=state)
         browser.close()
@@ -169,9 +188,9 @@ def capture(base: str, hero: str, dashboard: str, state: Path, shots: Path) -> N
         page.get_by_role("button", name="Edit").click()
         page.wait_for_timeout(6000)
         # Collapse the inspector and the component list, then fit the graph.
-        page.mouse.click(1263, 87)
+        page.get_by_role("button", name="Hide inspector").first.click()
         page.wait_for_timeout(800)
-        page.mouse.click(310, 87)
+        page.get_by_role("button", name="Hide components").first.click()
         page.wait_for_timeout(1500)
         page.locator(".react-flow__controls-fitview").first.click()
         page.wait_for_timeout(2000)
@@ -206,6 +225,8 @@ def main() -> None:
 
     with tempfile.TemporaryDirectory() as tmp:
         workdir = Path(tmp)
+        if not shutil.which("cwebp"):
+            raise SystemExit("cwebp is needed to write the WebP files")
         prepare(workdir)
         server = serve(workdir, args.port, args.model)
         try:
@@ -217,6 +238,7 @@ def main() -> None:
             capture(base, hero, dashboard, state, shots)
         finally:
             server.terminate()
+            server.wait()
         args.out.mkdir(parents=True, exist_ok=True)
         for png in sorted(shots.glob("*.png")):
             webp = args.out / f"{png.stem}.webp"

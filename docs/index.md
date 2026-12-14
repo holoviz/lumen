@@ -178,10 +178,6 @@ The data arguments take files, folders, URLs and connection strings:
 
     Write [analyses](configuration/analyses.md) in Python and embed the app in your own with [`build_routes`](configuration/flowdash.md#in-your-own-app).
 
--   **Notebook users**
-
-    Ask from a notebook and get code that rebuilds the result without an LLM: [Lumen in notebooks](getting_started/lumen_in_notebooks.md).
-
 </div>
 
 ## More

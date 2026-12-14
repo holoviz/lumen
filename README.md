@@ -1,9 +1,9 @@
 # Lumen <img src="https://raw.githubusercontent.com/holoviz/lumen/main/docs/assets/logo.png" width="40" alt="">
 
-[![CI](https://img.shields.io/github/actions/workflow/status/holoviz/lumen/test.yaml?style=flat-square&branch=main&label=tests)](https://github.com/holoviz/lumen/actions/workflows/test.yaml)
+[![CI](https://img.shields.io/github/actions/workflow/status/holoviz/lumen/test.yaml?style=flat-square&branch=branch_2.0&label=tests)](https://github.com/holoviz/lumen/actions/workflows/test.yaml)
 [![pypi-version](https://img.shields.io/pypi/v/lumen.svg?logo=pypi&logoColor=white&style=flat-square)](https://pypi.org/project/lumen)
 [![conda-forge](https://img.shields.io/conda/vn/conda-forge/lumen?logo=conda-forge&logoColor=white&style=flat-square)](https://anaconda.org/conda-forge/lumen)
-[![docs](https://img.shields.io/badge/docs-lumen.holoviz.org-1976D2?style=flat-square)](https://lumen.holoviz.org)
+[![docs](https://img.shields.io/badge/docs-lumen.holoviz.org-1976D2?style=flat-square)](https://lumen.holoviz.org/en/docs/latest/)
 [![license](https://img.shields.io/badge/license-BSD--3-blue?style=flat-square)](LICENSE)
 [![discourse](https://img.shields.io/badge/discourse-lumen-orange?style=flat-square)](https://discourse.holoviz.org/c/lumen/)
 
@@ -75,7 +75,7 @@ pn.serve(build_routes(["penguins.csv"], agent_model="openai:gpt-6-luna"))
 
 ## Learn more
 
-- [Documentation](https://lumen.holoviz.org) and the [examples gallery](https://lumen.holoviz.org/en/docs/latest/examples/gallery/)
+- [Documentation](https://lumen.holoviz.org/en/docs/latest/) and the [examples gallery](https://lumen.holoviz.org/en/docs/latest/examples/gallery/)
 - [The FlowDash app](https://github.com/holoviz/lumen/blob/branch_2.0/docs/configuration/flowdash.md): options, sources, metrics and nodes
 - [Running with local models](https://github.com/holoviz/lumen/blob/branch_2.0/docs/configuration/local_models.md) through Ollama
 - Questions and ideas on [Discourse](https://discourse.holoviz.org/c/lumen/) and [Discord](https://discord.com/invite/rb6gPXbdAr)
@@ -89,7 +89,7 @@ Contributions are welcome. Clone the repository and run the tests with [pixi](ht
 ```bash
 git clone https://github.com/holoviz/lumen
 cd lumen
-pixi run test-unit
+pixi run -e test-314 test-unit
 ```
 
 The [contributing guide](https://lumen.holoviz.org/en/docs/latest/contributing/) covers the development setup. Lumen is BSD-3 licensed and part of the [HoloViz](https://holoviz.org) ecosystem.
