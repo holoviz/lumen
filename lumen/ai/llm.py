@@ -458,7 +458,7 @@ class Llm(param.Parameterized):
     _supports_vision = True
 
     # Used for `instructor.from_*` wrapping; subclasses may override
-    _instructor_wrapper: str = "openai"
+    _instructor_wrapper: str | None = "openai"
 
     __abstract = True
 
@@ -2137,7 +2137,7 @@ class _AcpProcess:
     def __init__(self, command: list[str]):
         self.command = command
         self.loop = asyncio.get_running_loop()
-        self.process = None
+        self.process: asyncio.subprocess.Process | None = None
         self._lock = asyncio.Lock()
         self._next_id = 0
         self._pending: dict[int, asyncio.Future] = {}
@@ -2165,7 +2165,9 @@ class _AcpProcess:
         await self._request("initialize", {"protocolVersion": 1, "clientCapabilities": {}})
 
     def _send(self, message: dict):
-        self.process.stdin.write((json.dumps({"jsonrpc": "2.0", **message}) + "\n").encode("utf-8"))
+        process = cast(asyncio.subprocess.Process, self.process)
+        stdin = cast(asyncio.StreamWriter, process.stdin)
+        stdin.write((json.dumps({"jsonrpc": "2.0", **message}) + "\n").encode("utf-8"))
 
     async def _request(self, method: str, params: dict) -> dict:
         self._next_id += 1
@@ -2182,7 +2184,9 @@ class _AcpProcess:
         return response["result"]
 
     async def _read(self):
-        async for line in self.process.stdout:
+        process = cast(asyncio.subprocess.Process, self.process)
+        stdout = cast(asyncio.StreamReader, process.stdout)
+        async for line in stdout:
             try:
                 message = json.loads(line)
             except json.JSONDecodeError:
@@ -2200,17 +2204,18 @@ class _AcpProcess:
                 chunks = self._chunks.get(message["params"]["sessionId"])
                 if chunks is not None and update.get("sessionUpdate") == "agent_message_chunk":
                     chunks.append(update["content"].get("text", ""))
-        await self.process.wait()
+        await process.wait()
         for future in self._pending.values():
             if not future.done():
                 future.set_exception(RuntimeError(
-                    f"GitHub Copilot CLI exited with status {self.process.returncode}."
+                    f"GitHub Copilot CLI exited with status {process.returncode}."
                 ))
 
     async def prompt(self, prompt: str, cwd: str) -> str:
         async with self._lock:
             if self.process is None:
                 await self._start()
+        process = cast(asyncio.subprocess.Process, self.process)
         session_id = (await self._request("session/new", {"cwd": cwd, "mcpServers": []}))["sessionId"]
         self._chunks[session_id] = []
         try:
@@ -2220,7 +2225,7 @@ class _AcpProcess:
         except BaseException:
             # A timeout or cancellation would otherwise leave Copilot generating
             # an answer nobody reads, still counting against the user's quota.
-            if self.process.returncode is None:
+            if process.returncode is None:
                 self._send({"method": "session/cancel", "params": {"sessionId": session_id}})
             raise
         finally:
@@ -2329,11 +2334,16 @@ class AntigravityCli(LlmCli):
     async def _start(self, command: list[str]) -> tuple:
         # Each request gets a fresh empty directory unless working_dir is set,
         # so the agent never sees the files of the directory Lumen runs in.
-        tmp = None if self.working_dir else tempfile.TemporaryDirectory(prefix="lumen-cli-", ignore_cleanup_errors=True)
-        process = await self._spawn(command, self.working_dir or tmp.name)
+        if self.working_dir:
+            tmp = None
+            cwd = self.working_dir
+        else:
+            tmp = tempfile.TemporaryDirectory(prefix="lumen-cli-", ignore_cleanup_errors=True)
+            cwd = tmp.name
+        process = await self._spawn(command, cwd)
         return asyncio.get_running_loop(), process, tmp
 
-    async def _run_command(self, command: list[str], prompt: str) -> str:
+    async def _run_command(self, command: list[str], prompt: str, cwd: str | None = None) -> str:
         if self.working_dir and not Path(self.working_dir).is_dir():
             raise ValueError(f"CLI working directory does not exist: {self.working_dir!r}")
         key = tuple(command)
