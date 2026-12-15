@@ -15,10 +15,8 @@ import bokeh.command.subcommands.serve
 
 from bokeh.application.handlers.code import CodeHandler
 from bokeh.command.util import die
-from bokeh.settings import settings
 from panel.command import Serve, transform_cmds
 from panel.io.application import Application
-from tornado.process import task_id
 
 try:
     from ..ai.config import THIS_DIR
@@ -37,26 +35,8 @@ from . import YAML_SUFFIXES
 
 CMD_DIR = THIS_DIR / ".." / "command"
 
-# Captured before any invoke() call can monkeypatch it, so the yaml-routing
-# branch below can restore it even after a prior in-process invoke() call
-# left the AIHandler-backed override installed.
-_ORIGINAL_BUILD_SINGLE_HANDLER_APPLICATIONS = (
-    bokeh.command.subcommands.serve.build_single_handler_applications
-)
-
-
-# Options of the Lumen AI explorer that the FlowDash app does not use.
-_LUMEN_AI_OPTIONS = (
-    "provider", "api_key", "provider_endpoint", "validation_mode", "temperature", "agents",
-    "model", "model_kwargs", "llm_model_url", "logfire_tags",
-)
-
-
 class LumenAIServe(Serve):
     """Extended Serve command that handles both Panel/Bokeh and Lumen AI arguments"""
-
-    _admin_link_prefix: str | None = None
-    _ssl = False
 
     def __init__(self, parser: argparse.ArgumentParser) -> None:
         super().__init__(parser=parser)
@@ -116,78 +96,12 @@ class LumenAIServe(Serve):
             or sensitive data.
             """,
         )
-        flowdash = parser.add_argument_group("FlowDash (experimental)")
-        flowdash.add_argument(
-            "--flowdash",
-            action="store_true",
-            help="""
-            Serve the data in a FlowDash app whose dashboards are built from Lumen's nodes,
-            instead of the Lumen AI explorer. Experimental.
-            """,
-        )
-        flowdash.add_argument(
-            "--db-path",
-            help="With --flowdash, the SQLite database dashboards are saved in (default: dashboards.db).",
-        )
-        flowdash.add_argument(
-            "--project",
-            metavar="FILE",
-            help="""
-            With --flowdash, the project file whose metrics: section defines the metrics
-            dashboards and the agent may use. Defaults to flowdash.yaml next to the data
-            files, if there is one.
-            """,
-        )
-        flowdash.add_argument(
-            "--upload-dir",
-            metavar="DIR",
-            help="""
-            With --flowdash, where files people upload are kept (default: an uploads
-            folder next to the project file). Uploads are off until an admin turns them
-            on under Admin, Uploads.
-            """,
-        )
-        flowdash.add_argument(
-            "--analysis",
-            action="append",
-            metavar="MODULE[:NAME]",
-            help="""
-            With --flowdash, a Lumen Analysis dashboards and the agent may run, as
-            'module:Name' or 'path/to/file.py:Name', or a module or file alone for
-            every Analysis it defines. Repeat it for more. The project file's
-            analyses: section gives them access rules.
-            """,
-        )
-        flowdash.add_argument(
-            "--agent-model",
-            action="append",
-            metavar="MODEL[=LABEL]",
-            help="""
-            With --flowdash, a pydantic-ai model for Lumen's FlowDash agent, e.g.
-            'openai:gpt-6-luna'. Repeat it, or separate models with commas, to let
-            people pick the model in the chat; the first is the default and
-            'openai:gpt-6-luna=Luna' names one 'Luna' in the picker. Without it the
-            app has no agent.
-            """,
-        )
 
     def invoke(self, args: argparse.Namespace) -> bool:
         """Override invoke to handle both sets of arguments"""
         paths = args.files or []
-        self._flowdash_apps = None
-        self._admin_link_prefix = None
-        if getattr(args, "flowdash", False):
-            return self._invoke_flowdash(args, paths)
-        if any(getattr(args, name, None) for name in ("db_path", "agent_model", "analysis", "project", "upload_dir")):
-            raise ValueError("--db-path, --agent-model, --analysis, --upload-dir and --project only apply with --flowdash.")
-        if paths and all(Path(path).suffix.lower() in YAML_SUFFIXES for path in paths):
-            # A YAML dashboard spec needs no LLM provider; let Serve.invoke route it.
-            # Restore the original builder in case a prior invoke() call in this
-            # same process left the AIHandler-backed closure installed below (#1780).
-            bokeh.command.subcommands.serve.build_single_handler_applications = (
-                _ORIGINAL_BUILD_SINGLE_HANDLER_APPLICATIONS
-            )
-            return super().invoke(args)
+        if any(Path(path).suffix.lower() in YAML_SUFFIXES for path in paths):
+            raise ValueError("Serve a FlowDash project file with `lumen serve flowdash.yaml`.")
 
         provider = args.provider
         llm_model_url = args.llm_model_url
@@ -340,103 +254,6 @@ class LumenAIServe(Serve):
         )
 
         return super().invoke(args)
-
-
-    def _invoke_flowdash(self, args: argparse.Namespace, paths: list[str]) -> bool:
-        if any(Path(path).suffix.lower() in YAML_SUFFIXES for path in paths):
-            raise ValueError("--flowdash serves data files; serve a Lumen YAML dashboard without it.")
-        ignored = [
-            f"--{name.replace('_', '-')}" for name in _LUMEN_AI_OPTIONS if getattr(args, name, None) is not None
-        ]
-        if ignored:
-            raise ValueError(
-                f"{', '.join(ignored)} {'configures' if len(ignored) == 1 else 'configure'} the Lumen AI "
-                f"explorer and {'does' if len(ignored) == 1 else 'do'} not apply with --flowdash; "
-                "give the agent's model with --agent-model."
-            )
-        from panel.io.application import build_applications
-
-        from ..flowdash.analysis import import_analyses
-        from ..flowdash.app import build_routes
-        from ..flowdash.project import project_beside
-
-        data = [path for path in paths if path != "no_data"]
-        # Configured as the base command configures it later, so the project file is logged now.
-        logging.basicConfig(format=args.log_format, filename=args.log_file)
-        logging.getLogger("lumen").setLevel(settings.py_log_level(args.log_level) or logging.INFO)
-        project = getattr(args, "project", None) or project_beside(data)
-        if project is not None:
-            logging.getLogger("lumen.flowdash").info("Reading the project file %s", project)
-        analyses = import_analyses(args.analysis) if getattr(args, "analysis", None) else None
-        routes = build_routes(
-            data, db_path=args.db_path, agent_model=args.agent_model, project=project,
-            upload_dir=getattr(args, "upload_dir", None), analyses=analyses,
-        )
-        self._flowdash_apps = build_applications(routes, location=True)
-        if not _flowdash_admins(project):
-            from panel_flowdash.admin import admin_token
-
-            # Printed from customize_server, once the server is bound to its port; the app
-            # would print only the path on the first visit. The token is made here, before
-            # Bokeh forks --num-procs workers, so that every worker accepts the same link.
-            admin_token()
-            self._admin_link_prefix = "/" + args.prefix.strip("/") if getattr(args, "prefix", None) else ""
-        # The base command would read the data files as apps; the routes above serve them.
-        bokeh.command.subcommands.serve.build_single_handler_applications = (
-            _ORIGINAL_BUILD_SINGLE_HANDLER_APPLICATIONS
-        )
-        args.files = []
-        args.args = None
-        return super().invoke(args)
-
-    def customize_applications(self, args, applications):
-        if getattr(self, "_flowdash_apps", None):
-            return self._flowdash_apps
-        return super().customize_applications(args, applications)
-
-    def customize_kwargs(self, args, server_kwargs):
-        kwargs = super().customize_kwargs(args, server_kwargs)
-        # Resolved by Bokeh from --ssl-certfile or BOKEH_SSL_CERTFILE.
-        self._ssl = bool(kwargs.get("ssl_certfile"))
-        if getattr(self, "_flowdash_apps", None):
-            from bokeh.embed.bundle import extension_dirs
-            from bokeh.server.views.multi_root_static_handler import (
-                MultiRootStaticHandler,
-            )
-
-            # Dashboard pages live below the root, e.g. /asset/<id>, and load
-            # extension resources relative to it.
-            kwargs["extra_patterns"].append(
-                (r"/.+/static/extensions/(.*)", MultiRootStaticHandler, dict(root=extension_dirs))
-            )
-        return kwargs
-
-    def customize_server(self, server):
-        server = super().customize_server(server)
-        # With --num-procs every forked worker gets here; the first one prints the link.
-        if self._admin_link_prefix is not None and not task_id():
-            from panel_flowdash.admin import show_admin_link
-            from panel_flowdash.command import server_base_url
-
-            show_admin_link(
-                server_base_url(server.address, server.port, ssl=self._ssl, prefix=self._admin_link_prefix)
-            )
-        return server
-
-
-def _flowdash_admins(project: Path | None) -> list[str]:
-    """The admins the FlowDash project file names; the working directory's when none is given."""
-    from panel_flowdash.admin import project_admins
-    from panel_flowdash.project import (
-        PROJECT_FILE, Project, ProjectError, parse_project_data,
-    )
-
-    path = Path(project) if project is not None else Path.cwd() / PROJECT_FILE
-    try:
-        data, positions = parse_project_data(path.read_text(encoding="utf-8"), str(path))
-    except (OSError, UnicodeDecodeError, ProjectError):
-        return []
-    return project_admins(Project(str(path), data, positions, {}))
 
 
 def _warn_if_ollama_not_ready(endpoint: str | None, model_kwargs: dict | None) -> None:

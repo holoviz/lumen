@@ -71,6 +71,7 @@ import sqlglot
 from panel_flowdash.auth import Permission
 from sqlglot import exp
 
+from ..data import predicates as P
 from ..sources.base import BaseSQLSource, Source
 from ..transforms.sql import NO_BOOLEAN_LITERALS, MetricAggregate, SQLPreFilter
 from .access import parse_access
@@ -945,12 +946,25 @@ class MetricPreFilter(SQLPreFilter):
     The filters on the tables a SQL metric's query reads, applied inside the
     query: a filter on a column of one of them that the result does not
     have, e.g. a state when the query ranks projects, filters the rows the
-    query reads rather than its result.
+    query reads rather than its result. ``predicates`` holds the typed
+    predicates of each table, compiled into a subquery of that table where
+    the query's result reads it. It does not use the ``conditions`` of
+    ``SQLPreFilter``.
     """
 
     tables = param.Dict(default={}, doc="The columns of each table the query reads.")
 
+    predicates = param.Dict(default={}, doc="""
+        The typed predicates (``lumen.data.predicates``) filtering each table, by table.""")
+
+    column_types = param.Dict(default={}, doc="""
+        The type of each column of each table the predicates name, which their values are coerced to.""")
+
     transform_type: ClassVar[str] = "sql_metric_prefilter"
+
+    @property
+    def prefilter_tables(self) -> dict[str, list[str]]:
+        return self.tables
 
     @staticmethod
     def top_level_tables(parsed: exp.Expression) -> list[exp.Table]:
@@ -961,15 +975,26 @@ class MetricPreFilter(SQLPreFilter):
             found += [s.this for s in sources if s is not None and isinstance(s.this, exp.Table)]
         return found
 
+    def _filtered_table(self, table: str, alias: str | None = None) -> exp.Subquery:
+        """``table`` as a subquery keeping the rows its predicates match."""
+        query = exp.select("*").from_(exp.Table(this=exp.Identifier(this=table, quoted=True)))
+        where = P.compile_predicates(
+            self.predicates.get(table) or (), dialect=P.normalize_dialect(self.write),
+            column_types=self.column_types.get(table),
+        )
+        if where is not None:
+            query = query.where(where)
+        return query.subquery(alias=alias or table)
+
     def apply(self, sql_in: str) -> str:
-        conditions = {table: conds for table, conds in self.conditions if conds}
-        if not conditions:
+        if not any(self.predicates.values()):
             return sql_in
         expression = self.parse_sql(sql_in)
         ctes = {cte.alias_or_name.lower() for cte in expression.find_all(exp.CTE)}
         for table in self.top_level_tables(expression):
-            if table.name in conditions and table.name.lower() not in ctes and isinstance(table.this, exp.Identifier):
-                table.replace(self._create_filtered_subquery(table.name, conditions[table.name], table.alias or None))
+            if (self.predicates.get(table.name) and table.name.lower() not in ctes
+                    and isinstance(table.this, exp.Identifier)):
+                table.replace(self._filtered_table(table.name, table.alias or None))
         return self.to_sql(expression)
 
     def input_rows(self, field: str, sql_in: str) -> str | None:
@@ -981,8 +1006,7 @@ class MetricPreFilter(SQLPreFilter):
         table = next((name for name, columns in self.tables.items() if field in columns), None)
         if table is None:
             return None
-        conditions = dict(self.conditions).get(table) or []
-        return self.to_sql(exp.select("*").from_(self._create_filtered_subquery(table, conditions)))
+        return self.to_sql(exp.select("*").from_(self._filtered_table(table)))
 
 
 @dataclass
@@ -1667,6 +1691,13 @@ def serve_data(doc: Any) -> None:
     """Mark ``doc``, a session's document, as one of an app whose sidebar has the Data section."""
     if doc is not None:
         _DATA_DOCS.add(doc)
+
+
+def unserve(doc: Any) -> None:
+    """Drop the marks ``serve_lumen`` and ``serve_data`` gave ``doc``."""
+    if doc is not None:
+        _LUMEN_DOCS.discard(doc)
+        _DATA_DOCS.discard(doc)
 
 
 def shows_data() -> bool:

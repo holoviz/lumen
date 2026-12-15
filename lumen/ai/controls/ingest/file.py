@@ -8,7 +8,7 @@ import pathlib
 import pandas as pd
 import param
 
-from panel_material_ui import Button, Column as MuiColumn
+from panel.ui import Button, Column as MuiColumn
 
 from ....sources.duckdb import DuckDBSource
 from ....util import detect_file_encoding

@@ -374,13 +374,8 @@ class XArraySQLSource(BaseSQLSource):
     def get(self, table, **query):
         return self.fetch(self._build_sql(table, **query))
 
-    def to_dataset(self, table, **query):
-        """Return the query result as a gridded ``xr.Dataset``.
-
-        Uses xarray-sql's ``to_dataset``, which is lazy and keeps the data
-        gridded, so a gridded source is never materialized as long-form.
-        """
-        sql = self._build_sql(table, **query)
+    def to_dataset_sql(self, sql: str):
+        """Execute a pre-compiled SQL statement and return a gridded ``xr.Dataset``."""
         duckdb = self.sql_engine == "duckdb"
         if duckdb:
             from xarray_sql import to_dataset
@@ -399,6 +394,14 @@ class XArraySQLSource(BaseSQLSource):
         # Coordinates come in the order the rows did, which a GROUP BY leaves
         # arbitrary, and a grid with unsorted coordinates plots and slices wrong
         return ds.sortby([d for d in dims if d in ds.coords])
+
+    def to_dataset(self, table, **query):
+        """Return the query result as a gridded ``xr.Dataset``.
+
+        Uses xarray-sql's ``to_dataset``, which is lazy and keeps the data
+        gridded, so a gridded source is never materialized as long-form.
+        """
+        return self.to_dataset_sql(self._build_sql(table, **query))
 
     def create_sql_expr_source(
         self,

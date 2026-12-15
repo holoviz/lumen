@@ -296,7 +296,7 @@ def results(requests):
 
 def exploring(tmp_path, **routes):
     """
-    ``lumen serve --flowdash`` on a CSV of sales with Lumen's Explore agent
+    ``lumen serve`` on a CSV of sales with Lumen's Explore agent
     on a fresh dashboard, ``routes`` passed to ``build_routes``.
     ``script(*steps)`` scripts the agent's next run, which ``ask`` runs, as
     FlowDash's Explore view does.

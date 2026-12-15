@@ -93,6 +93,19 @@ class NumpyDumper(yaml.SafeDumper):
             data = str(data)
         return super().represent_data(data)
 
+
+def in_kernel() -> bool:
+    """Whether code runs in a Jupyter kernel, where Panel output gets comms."""
+    try:
+        from IPython import get_ipython
+    except ImportError:
+        return False
+    try:
+        return get_ipython().kernel is not None
+    except AttributeError:  # no IPython at all, or a terminal IPython
+        return False
+
+
 def is_narwhals(obj):
     """Return True if obj is a narwhals DataFrame or LazyFrame.
 
@@ -870,10 +883,10 @@ def _refuse_avatar_mapping(
 
 
 def _pmui_type(name: str) -> type | None:
-    # Looked up rather than imported so Lumen does not import
-    # panel_material_ui eagerly; a spec naming a pmui component has imported it.
-    pmui = sys.modules.get('panel_material_ui')
-    cls = getattr(pmui, name, None)
+    # Legacy specs may load only panel_material_ui. Importing panel.ui or
+    # accessing its attributes would select a design for the current session.
+    ui = sys.modules.get('panel.ui') or sys.modules.get('panel_material_ui')
+    cls = vars(ui).get(name) if ui is not None else None
     return cls if isinstance(cls, type) else None
 
 

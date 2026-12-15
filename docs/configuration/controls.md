@@ -87,7 +87,7 @@ import pandas as pd
 import lumen.ai as lmai
 from lumen.ai.controls import BaseSourceControls, SourceResult
 
-from panel_material_ui import IntSlider, TextInput
+from panel.ui import IntSlider, TextInput
 
 
 class WeatherControl(BaseSourceControls):

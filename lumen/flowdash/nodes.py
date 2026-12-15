@@ -1,6 +1,6 @@
 """
-Lumen sources, tables, filters, SQL queries and Vega-Lite views as FlowDash
-nodes. View nodes share ``LumenViewNode``, registered with ``register_view``.
+Lumen sources, tables, filters, SQL queries and metrics as FlowDash nodes,
+drawn by FlowDash's built-in views (see ``lumen.flowdash.views``).
 
 Edges between these nodes carry a Lumen ``Source`` or ``Pipeline`` rather
 than a DataFrame, so a query placed on a SQL node runs in the source's
@@ -27,11 +27,9 @@ The host also sets how many rows a query of these nodes may return
 from __future__ import annotations
 
 import asyncio
-import copy
 import dataclasses
 import datetime as dt
 import decimal
-import functools
 import hashlib
 import inspect
 import logging
@@ -54,7 +52,6 @@ from typing import Any, ClassVar
 import numpy as np
 import pandas as pd
 import panel as pn
-import panel_material_ui as pmui
 import param
 import sqlglot
 import yaml
@@ -62,26 +59,23 @@ import yaml
 from panel.viewable import Viewer
 from panel_flowdash import (
     Choices, current_dashboard, current_node_id, dashboard_context,
-    placement_context, preview_off_loop, register, register_converter,
-    register_port_type, request_filters,
+    preview_off_loop, register, register_converter, register_port_type,
+    request_filters,
 )
 from panel_flowdash.dataflow_engine import failure_text
-from panel_flowdash.report import PlaceholderHint
-from panel_flowdash.selection import (
-    DEBOUNCE, EMPTY, SELECTION_TYPE, Selection, link_selection,
-)
+from panel_flowdash.selection import SELECTION_TYPE, Selection
 from panel_flowdash.util import is_failure
 
-from .._vegalite import is_compound_vegalite
+from ..data import predicates as P
+from ..data.predicates import Range
 from ..data.sql import _legal_order
 from ..data.utils import ANSI_ESCAPE
 from ..pipeline import Pipeline
 from ..sources.base import BaseSQLSource, QueryTimeoutError, Source
 from ..sources.duckdb import DuckDBSource
-from ..transforms.base import Filter as FilterTransform, Iloc, Range
 from ..transforms.sql import (
-    NO_BOOLEAN_LITERALS, MetricAggregate, SQLDistinct, SQLFilter, SQLLimit,
-    SQLMinMax, SQLSort,
+    NO_BOOLEAN_LITERALS, MetricAggregate, SQLDistinct, SQLLimit, SQLMinMax,
+    SQLSort, SQLTransform,
 )
 from ..util import geometry_columns, get_dataframe_schema
 from .access import (
@@ -92,12 +86,10 @@ from .access import (
 from .audit import (
     in_session, query_source_of, reads_from, record_query, session_document,
 )
-from .chart_design import drawn as drawn_chart
 from .checks import (
-    CheckDiagnostic, _engine_error, _read, _unverified, check_chart,
-    check_filter_config, check_query, check_source_config, check_sql_config,
-    check_table_config, check_view_spec, forget_probes, pipeline_columns,
-    selection_warnings,
+    CheckDiagnostic, _engine_error, _read, _unverified, check_filter_config,
+    check_query, check_source_config, check_sql_config, check_table_config,
+    forget_probes, pipeline_columns,
 )
 from .choices import (
     filter_choices, forget_distinct, metric_choices, metric_presets,
@@ -106,10 +98,9 @@ from .choices import (
 )
 from .contracts import (
     DATA_ID, FILTER_ID, METRIC_ID, PARAMETER_ID, SOURCE_ID, SQL_ID, TABLE_ID,
-    VIEW_ID, SourceContract, spec_fields as contract_spec_fields,
+    SourceContract,
 )
 from .data import sql_tables
-from .defaults import vega_lite_default
 from .metrics import (
     METRICS_KEY, Metric, MetricError, MetricPreFilter, Query, aggregate,
     bind_sql, coerce_dimension_values, column_kind, default_limit,
@@ -119,7 +110,6 @@ from .redact import redact_spec
 from .results import (
     derive, expand, is_derived, merge, not_a_source, root_of,
 )
-from .view_settings import VEGA_LITE_SETTINGS, themed_spec
 
 SOURCE_COLOR = "#6D4C41"
 PIPELINE_COLOR = "#0072B5"
@@ -459,7 +449,7 @@ def missing_metric(name: str, metrics: Mapping[str, Metric]) -> str:
         return f"The app defines no metric `{name}`; its metrics are: {', '.join(f'`{m}`' for m in metrics)}."
     return (
         "The app defines no metrics. Define them in the `metrics:` section of the project file "
-        "(`flowdash.yaml`, or `lumen serve --flowdash --project FILE`)."
+        "(`flowdash.yaml`, or `lumen serve --project FILE`)."
     )
 
 
@@ -468,7 +458,7 @@ def missing_source(ref: str, sources: Mapping[str, Source]) -> str:
     if sources:
         return f"The app provides no source `{ref}`; its sources are: {', '.join(f'`{r}`' for r in sorted(sources))}."
     return (
-        "The app provides no Lumen sources. Serve the data with `lumen serve <data> --flowdash`, "
+        "The app provides no Lumen sources. Serve the data with `lumen serve <data>`, "
         "or set `editor_options = {\"context\": {\"lumen.sources\": {\"data\": source}}}` "
         "in the FlowDash project's `__init__.py`."
     )
@@ -636,8 +626,9 @@ def table_pipeline(source: Source, table: str, limit: int = RESULT_LIMIT) -> Pip
     """
     A pipeline over ``table`` of ``source`` that fetches nothing until its
     data is read. On a SQL source the row limit is part of the query the
-    source runs, as are the filters a filter node adds later; on other
-    sources the rows are cut after fetching.
+    source runs, as are the predicates a filter node adds later; on other
+    sources ``fetch`` and the views reading it cut the rows after fetching,
+    and the predicates filter them first.
     """
     if is_failure(source):
         raise ValueError(f"The source failed: {failure_text(source)}")
@@ -651,7 +642,7 @@ def table_pipeline(source: Source, table: str, limit: int = RESULT_LIMIT) -> Pip
         return Pipeline(
             source=source, table=table, sql_transforms=[SQLLimit(limit=limit, write=source.dialect)], name=table,
         )
-    return Pipeline(source=source, table=table, transforms=[Iloc(end=limit)], name=table)
+    return Pipeline(source=source, table=table, name=table)
 
 
 def filter_value(value: Any) -> bool:
@@ -690,8 +681,9 @@ def filter_condition(value: Any) -> Any:
 def selection_conditions(selection: Selection) -> list[tuple[str, Any]]:
     """
     ``selection``'s predicates as filter conditions: a range closed on both
-    ends is a ``(start, end)`` tuple, one closed on the left a ``Range``, and
-    ``in`` a list. Raises ``ValueError`` for a selection of rows by position.
+    ends is a ``(start, end)`` tuple, one closed on the left a
+    ``lumen.data.predicates.Range``, and ``in`` a list. Raises
+    ``ValueError`` for a selection of rows by position.
     """
     selection.check_filterable()
     conditions = []
@@ -710,17 +702,15 @@ def filtered_pipeline(pipeline: Pipeline, field: str, value: Any, limit: int = R
     ``pipeline`` keeping the rows whose ``field`` matches ``value``, see
     ``filter_condition``; an empty value keeps every row.
 
-    On a pipeline read straight from a SQL source the condition is added to
-    the source's query, before the row limit, so the limit caps the filtered
-    rows and every filter added this way narrows the ones before it. The
-    query is capped at ``limit`` rows unless the pipeline already caps it.
-    On other sources, and on a pipeline derived from another one, the rows
-    are filtered after fetching, before any row limit.
-
-    The two paths compare values as their engines do: SQL compares range
-    bounds as text the engine casts to the column's type, so a range on a
-    text column is lexical, while filtering fetched rows compares the
-    Python values.
+    The condition becomes a typed predicate of the pipeline (see
+    ``conditioned_pipeline``). On a pipeline read straight from a SQL source
+    it is compiled into the source's query, before the row limit, so the
+    limit caps the filtered rows and every filter added this way narrows
+    the ones before it. The query is capped at ``limit`` rows unless the
+    pipeline already caps it. On other sources, and on a pipeline derived
+    from another one, Narwhals filters the rows after fetching, before any
+    row limit. Both compare values coerced to the column's type, where
+    the schema knows it.
     """
     _check_pipeline(pipeline)
     columns = filterable_columns(pipeline)
@@ -800,80 +790,112 @@ def _truncated_columns(pipeline: Pipeline, plain: dict[str, str] | None = None) 
     return truncated
 
 
-def _pushed_down(pipeline: Pipeline, condition: list[tuple[str, Any]],
-                 buckets: bool = False) -> tuple[Pipeline, list[tuple[str, Any]]]:
+def _coerce_with(predicate: Any, types: dict[str, Any]) -> Any:
+    """``predicate`` with each leaf's values coerced to the type of its column in ``types``; raises ``ValueError``."""
+    if isinstance(predicate, (P.And, P.Or)):
+        return type(predicate)(tuple(_coerce_with(p, types) for p in predicate.predicates))
+    if isinstance(predicate, P.Not):
+        return P.Not(_coerce_with(predicate.predicate, types))
+    try:
+        return P.coerce_predicate(predicate, types.get(predicate.column))
+    except P.PredicateError as error:
+        raise ValueError(f"Cannot filter on {predicate.column!r}: {error}.") from None
+
+
+def _table_types(source: Source, tables, transform: MetricPreFilter) -> dict[str, dict]:
+    """The column types, from ``source``'s schemas, of ``tables``; a cached schema costs no query."""
+    dialect = P.normalize_dialect(transform.write)
+    types = {}
+    for table in tables:
+        try:
+            schema = source.get_schema(table) or {}
+        except Exception:
+            continue
+        types[table] = {
+            str(column): kind for column, spec in schema.items()
+            if column != "__len__" and (kind := P.normalize_column_type(spec, dialect=dialect)) is not None
+        }
+    return types
+
+
+def _metric_prefiltered(
+    pipeline: Pipeline, condition: list[tuple[str, Any]],
+) -> tuple[Pipeline, list[tuple[str, Any]]]:
     """
-    ``pipeline`` with the conditions that filter a metric's rows before it
-    aggregates them applied there, and the conditions left to filter its
-    result. A condition on a column of the aggregated rows, or on a
-    dimension that is one, filters before the aggregation, and so does a
-    range on a time dimension that truncates a column to a grain, on the
-    column's times: a bucket that starts before the range keeps its rows
-    inside it. With ``buckets``, as for a chart's selection, which
-    highlights the bars whose start is in the brush, such a range selects
-    whole buckets instead. A value or list of values on a truncated time
-    dimension, e.g. a clicked bar, selects buckets, and so does any
-    condition on a time dimension defined by an ``expr``; one on a measure
-    filters the result. On a SQL metric a condition on a column of a table
-    the query reads that the result does not have filters that table
-    inside the query.
+    ``pipeline`` with the conditions on a column of a table a SQL metric's
+    query reads that its result lacks applied to that table inside the
+    query, as typed predicates of its ``MetricPreFilter``, and the
+    conditions left to filter its result. Any other pipeline is returned
+    with every condition.
     """
     step = _metric_step(pipeline)
-    if step is None:
+    if step is None or not isinstance(step[1], MetricPreFilter):
         return pipeline, condition
     at, transform = step
     outputs = pipeline_columns(pipeline)
-    before, after = [], []
-    if isinstance(transform, MetricAggregate):
-        plain = _plain_dimensions(transform)
-        truncated = {} if buckets else _truncated_columns(pipeline, plain)
-        for field, value in condition:
-            column = isinstance(field, SourceColumn)
-            if field in plain and not column:
-                before.append((plain[field], value))
-            elif field in truncated and not column and isinstance(value, (tuple, Range)):
-                before.append((truncated[field], value))
-            elif (column or field not in outputs) and field in transform.columns:
-                before.append((field, value))
-            else:
-                after.append((field, value))
-        if not before:
-            return pipeline, after
-        dialect = pipeline.source.dialect
-        sql_transforms = list(pipeline.sql_transforms)
-        sql_transforms.insert(at, SQLFilter(
-            conditions=before, write=dialect, boolean_literals=dialect not in NO_BOOLEAN_LITERALS,
-        ))
-        return _clone(pipeline, sql_transforms=sql_transforms), after
     tables: dict[str, list] = {}
+    after = []
     for field, value in condition:
         owners = [table for table, columns in transform.tables.items() if field in columns]
-        if field in outputs or not owners:
+        predicate = P.from_lumen_condition(str(field), value)
+        if field in outputs or not owners or predicate is None:
             after.append((field, value))
             continue
         for table in owners:
-            tables.setdefault(table, []).append((field, value))
+            tables.setdefault(table, []).append(predicate)
     if not tables:
         return pipeline, after
-    conditions = {table: list(conds) for table, conds in transform.conditions}
-    for table, conds in tables.items():
-        conditions.setdefault(table, []).extend(conds)
+    # The metric's own query source is new on every resolve, so its schemas are read from the source it reads, whose cache is warm.
+    column_types = _table_types(query_source_of(pipeline.source), tables, transform)
+    predicates = {table: list(preds) for table, preds in transform.predicates.items()}
+    for table, preds in tables.items():
+        predicates.setdefault(table, []).extend(_coerce_with(p, column_types.get(table, {})) for p in preds)
     sql_transforms = list(pipeline.sql_transforms)
     sql_transforms[at] = MetricPreFilter(
-        conditions=list(conditions.items()), tables=transform.tables, write=transform.write,
-        boolean_literals=transform.boolean_literals,
+        predicates=predicates, tables=transform.tables, write=transform.write,
+        boolean_literals=transform.boolean_literals, column_types={**transform.column_types, **column_types},
     )
     return _clone(pipeline, sql_transforms=sql_transforms), after
+
+
+def _is_legacy_range(value: Any) -> bool:
+    return f"{type(value).__module__}.{type(value).__qualname__}" == "lumen.transforms.base.Range"
+
+
+def condition_predicate(field: str, value: Any, buckets: bool = False) -> P.SQLPredicate | None:
+    """
+    The typed predicate (``lumen.data.predicates``) of the condition that
+    ``field`` matches ``value``, as ``filter_condition`` gives it, or None
+    for a range open on both ends. A ``Range`` keeps its closed ends, and a
+    date on its own covers its whole day.
+
+    ``Pipeline`` filters a structured metric's time dimension that
+    truncates a column by a range on that column's times. A date on its own
+    selects the bucket starting that day instead, and with ``buckets`` so
+    does a range, the buckets whose start is in it, as a chart's selection
+    highlights the bars whose start is in the brush: such a ``Between``
+    has ``bucket`` set, which ``Pipeline`` applies to the truncated values.
+    """
+    predicate = P.from_lumen_condition(str(field), value)
+    if isinstance(predicate, P.Between) and (buckets or not (isinstance(value, (tuple, Range)) or _is_legacy_range(value))):
+        predicate = dataclasses.replace(predicate, bucket=True)
+    return predicate
 
 
 def conditioned_pipeline(pipeline: Pipeline, conditions: list[tuple[str, Any]],
                          limit: int = RESULT_LIMIT, buckets: bool = False) -> Pipeline:
     """
     ``pipeline`` keeping the rows that match every ``(field, value)``
-    condition, as one filter step. On a metric pipeline a condition on the
-    rows it aggregates is applied before the aggregation, and ``buckets``
-    keeps a range on a truncated time dimension on whole buckets, see
-    ``_pushed_down``.
+    condition, each as a typed predicate the pipeline applies (see
+    ``Pipeline.apply_filters``), coerced to its column's type. On a
+    structured metric pipeline a predicate on a column of the rows it
+    aggregates, or a dimension that is one, filters them before the
+    aggregation, and a range on a time dimension that truncates a column
+    filters that column's times, unless ``buckets`` keeps it on whole
+    buckets (see ``condition_predicate``); on a SQL metric one on a column
+    of a table its query reads that its result lacks filters that table
+    inside the query. Raises ``ValueError`` for a condition the pipeline
+    cannot apply.
     """
     _check_pipeline(pipeline)
     columns = filterable_columns(pipeline)
@@ -883,26 +905,81 @@ def conditioned_pipeline(pipeline: Pipeline, conditions: list[tuple[str, Any]],
     condition = [(field, filter_condition(value)) for field, value in conditions if filter_value(value)]
     if not condition:
         return pipeline
-    pipeline, condition = _pushed_down(pipeline, condition, buckets)
-    if not condition:
+    pipeline, condition = _metric_prefiltered(pipeline, condition)
+    predicates = [
+        predicate for field, value in condition
+        if (predicate := condition_predicate(field, value, buckets)) is not None
+    ]
+    if not predicates:
         return pipeline
-    if pipeline.pipeline is not None:
-        return pipeline.chain(transforms=[FilterTransform(conditions=condition)])
-    if not pipeline.source._supports_sql:
-        transforms = list(pipeline.transforms)
-        at = next((i for i, t in enumerate(transforms) if isinstance(t, Iloc)), len(transforms))
-        transforms.insert(at, FilterTransform(conditions=condition))
-        return _clone(pipeline, transforms=transforms)
-    sql_transforms = list(pipeline.sql_transforms)
-    at = next((i for i, t in enumerate(sql_transforms) if isinstance(t, SQLLimit)), None)
-    if at is None:
+    params: dict[str, Any] = {}
+    straight = pipeline.pipeline is None and not pipeline.transforms and pipeline.source._supports_sql
+    if pipeline._is_lean_sql():
+        filtered, unapplied = pipeline.apply_filters(predicates)
+        if unapplied:
+            raise ValueError(" ".join(f"Cannot filter on {u.column!r}: {u.reason}." for u in unapplied))
+        params["predicates"] = tuple(filtered.predicates)
+    elif straight:
+        # The source cannot compile the pipeline as a whole, e.g. a table that takes parameters:
+        # a step of its own keeps the filter in SQL, before the row limit.
+        sql_transforms = list(pipeline.sql_transforms)
         at = len(sql_transforms)
-        sql_transforms.append(SQLLimit(limit=limit, write=pipeline.source.dialect))
-    dialect = pipeline.source.dialect
-    sql_transforms.insert(at, SQLFilter(
-        conditions=condition, write=dialect, boolean_literals=dialect not in NO_BOOLEAN_LITERALS,
-    ))
-    return _clone(pipeline, sql_transforms=sql_transforms)
+        while at and isinstance(sql_transforms[at - 1], SQLLimit):
+            at -= 1
+        dialect = pipeline.source.dialect
+        try:
+            types = pipeline._column_types(P.normalize_dialect(dialect))
+        except Exception:
+            types = {}
+        predicates = [_coerce_with(p, types) for p in predicates]
+        sql_transforms.insert(at, PredicateFilter(predicates=predicates, column_types=types, write=dialect))
+        params["sql_transforms"] = sql_transforms
+    else:
+        # Narwhals filters the rows the pipeline computes, whose columns its steps may have changed.
+        params["predicates"] = (*pipeline.predicates, *_coerced(pipeline, predicates))
+        if pipeline.pipeline is None and pipeline.source._supports_sql:
+            # The source would cut its rows at the limit before they are filtered; fetch cuts after the predicates.
+            # The pandas transforms then read the whole table: the price of keeping every match.
+            sql_transforms = list(pipeline.sql_transforms)
+            while sql_transforms and isinstance(sql_transforms[-1], SQLLimit):
+                sql_transforms.pop()
+            params["sql_transforms"] = sql_transforms
+    if straight and not any(isinstance(t, SQLLimit) for t in params.get("sql_transforms", pipeline.sql_transforms)):
+        params["sql_transforms"] = [
+            *params.get("sql_transforms", pipeline.sql_transforms), SQLLimit(limit=limit, write=pipeline.source.dialect),
+        ]
+    return _clone(pipeline, **params)
+
+
+def _coerced(pipeline: Pipeline, predicates: list[Any]) -> list[Any]:
+    """``predicates`` with their values coerced to the types of the columns of ``pipeline``'s schema, as SQL compares them."""
+    try:
+        types = pipeline._column_types(None)
+    except Exception:
+        return predicates
+    return [_coerce_with(predicate, types) for predicate in predicates]
+
+
+class PredicateFilter(SQLTransform):
+    """
+    Keeps the rows matching ``predicates`` (``lumen.data.predicates``), each
+    compared with values coerced to its column's type in ``column_types``. A
+    pipeline whose source cannot compile it whole filters with it in SQL.
+    """
+
+    predicates = param.List(default=[], doc="The typed predicates every row must match.")
+
+    column_types = param.Dict(default={}, doc="The type of each column the predicates name.")
+
+    transform_type: ClassVar[str] = "sql_predicate_filter"
+
+    def apply(self, sql_in: str) -> str:
+        where = P.compile_predicates(
+            self.predicates, dialect=P.normalize_dialect(self.write), column_types=self.column_types,
+        )
+        if where is None:
+            return sql_in
+        return self.to_sql(sqlglot.exp.select("*").from_(self._to_subquery(self.parse_sql(sql_in))).where(where))
 
 
 def _clone(pipeline: Pipeline, **params) -> Pipeline:
@@ -920,17 +997,18 @@ def _clone(pipeline: Pipeline, **params) -> Pipeline:
 
 def pipeline_sql(pipeline: Pipeline, limits: bool = True) -> str | None:
     """
-    The statement a SQL source runs for ``pipeline``, filters and limit
-    included (the limit left out with ``limits=False``), or None when the
-    pipeline is not read straight from a SQL source.
+    The statement a SQL source runs for ``pipeline``, its predicates and
+    trailing row limit included (the limit left out with ``limits=False``),
+    see ``Pipeline.compiled_sql``, or None when the pipeline is not read
+    straight from a SQL source.
     """
     source = pipeline.source
     if pipeline.pipeline is not None or not isinstance(source, BaseSQLSource):
         return None
+    if pipeline.predicates or pipeline._filter_query():
+        return pipeline.compiled_sql(include_limit=limits)
+    # Without predicates the statement needs no column types, which may take a query to read.
     sql = source.get_sql_expr(pipeline.table)
-    conditions = list(pipeline._filter_query().items())
-    if conditions and getattr(source, "filter_in_sql", True):
-        sql = SQLFilter(conditions=conditions, write=source.dialect).apply(sql)
     for transform in pipeline.sql_transforms:
         if limits or not isinstance(transform, SQLLimit):
             sql = transform.apply(sql)
@@ -940,7 +1018,7 @@ def pipeline_sql(pipeline: Pipeline, limits: bool = True) -> str | None:
 class SourceColumn(str):
     """
     A column of the table a structured metric aggregates, as a condition's
-    field, which ``_pushed_down`` filters as it is, though a dimension the
+    field, which filters the rows it aggregates, though a dimension the
     metric groups by may have its name.
     """
 
@@ -948,29 +1026,31 @@ class SourceColumn(str):
 def input_rows_sql(pipeline: Pipeline, field: str) -> str | None:
     """
     The statement reading the rows of a pipeline read straight from a SQL
-    source that hold ``field``, with its filters but not its row limit, or
-    None for any other pipeline. A field the pipeline's result lacks is
+    source that hold ``field``, with its predicates but not its row limit,
+    or None for any other pipeline. A field the pipeline's result lacks is
     read from the rows of the first SQL transform whose
     ``input_rows(field, sql_in)`` gives a statement holding it, e.g. the
-    rows a metric aggregates; without one, None.
+    rows a metric aggregates, given the rows it reads with the predicates
+    that filter them before it; without one, None.
     """
     source = pipeline.source
     if pipeline.pipeline is not None or pipeline.transforms or not isinstance(source, BaseSQLSource):
         return None
     if pipeline.table in getattr(source, "table_params", {}):
         return None
+    if not (isinstance(field, SourceColumn) or field not in pipeline_columns(pipeline)):
+        return pipeline_sql(pipeline, limits=False)
+    filtered = bool(pipeline.predicates or pipeline._filter_query())
     sql = source.get_sql_expr(pipeline.table)
-    conditions = list(pipeline._filter_query().items())
-    if conditions and getattr(source, "filter_in_sql", True):
-        sql = SQLFilter(conditions=conditions, write=source.dialect).apply(sql)
-    missing = isinstance(field, SourceColumn) or field not in pipeline_columns(pipeline)
-    for transform in pipeline.sql_transforms:
-        input_rows = getattr(transform, "input_rows", None) if missing else None
-        if input_rows is not None and (rows := input_rows(field, sql)) is not None:
-            return rows
+    for at, transform in enumerate(pipeline.sql_transforms):
+        input_rows = getattr(transform, "input_rows", None)
+        if input_rows is not None:
+            rows_in = pipeline.compiled_input_sql(at) if filtered else sql
+            if rows_in is not None and (rows := input_rows(str(field), rows_in)) is not None:
+                return rows
         if not isinstance(transform, SQLLimit):
             sql = transform.apply(sql)
-    return None if missing else sql
+    return None
 
 
 def _pipeline_sql_parts(
@@ -1115,6 +1195,7 @@ def fetch(pipeline: Pipeline, limit: int = RESULT_LIMIT, timeout: float = NODE_T
 
 # The most distinct values a select filter offers, as panel-flowdash caps them.
 FILTER_OPTIONS = 1000
+_RANGE_KINDS = ("integer", "number", "date", "datetime")
 
 
 class FilterMismatch(ValueError):
@@ -1328,7 +1409,7 @@ def column_values(pipeline: Any, column: str, limit: int = FILTER_OPTIONS, span:
     Dates are given in ISO format, as panel-flowdash offers them. A metric
     dimension its result lacks offers the values of its column in the rows
     the metric aggregates, see ``metric_dimensions``, and the span of a time
-    dimension that truncates a column is that column's, see ``_pushed_down``.
+    dimension that truncates a column is that column's, see ``conditioned_pipeline``.
     """
     if not isinstance(pipeline, Pipeline):
         return None
@@ -1840,39 +1921,6 @@ def _pipeline_preview(node: LumenNode, pipeline: Pipeline) -> Any:
     return "Fetching rows..."
 
 
-def _preview_kinds() -> set[str]:
-    """The preview kinds the installed panel-flowdash draws from a ``__flowdash_preview__`` dict."""
-    from panel_flowdash.ui import preview_kinds
-
-    return set(preview_kinds())
-
-
-def _sample_rows(data: Any, limit: int) -> Any:
-    """At most ``limit`` evenly spaced rows of ``data``, keeping the first and the last."""
-    if data is None or not hasattr(data, "iloc") or len(data) <= limit:
-        return data
-    step = (len(data) - 1) / (limit - 1)
-    return data.iloc[[round(i * step) for i in range(limit)]]
-
-
-def _chart_summary(spec: dict[str, Any], data: Any) -> str:
-    """A line saying what a chart shows, e.g. ``Bar chart of category and total, 4 rows``."""
-    mark = spec.get("mark")
-    mark = mark.get("type") if isinstance(mark, dict) else mark
-    title = f"{str(mark).capitalize()} chart" if isinstance(mark, str) and mark else "Chart"
-    encoding = spec.get("encoding") if isinstance(spec.get("encoding"), dict) else {}
-    fields = []
-    for channel in ("x", "y", "color", "theta"):
-        field = encoding.get(channel)
-        field = field.get("field") if isinstance(field, dict) else None
-        if isinstance(field, str) and field not in fields:
-            fields.append(field)
-    text = f"{title} of {' and '.join(fields)}" if fields else title
-    if data is not None and hasattr(data, "__len__"):
-        text += f", {len(data):,} row{'' if len(data) == 1 else 's'}"
-    return text
-
-
 # The inputs of a Lumen node that carry the data it shows or transforms; its other inputs,
 # e.g. a filter's value or selection, only control which of that data it keeps.
 DATA_INPUTS = ("pipeline", "source")
@@ -2188,6 +2236,78 @@ def pipeline_frame(pipeline: Pipeline, node: Any = None) -> Any:
     return fetch(pipeline, row_ceiling(_editor_of(node)))
 
 
+class QueryablePipeline:
+    """
+    A Lumen pipeline as FlowDash's views read it: a ``Queryable`` whose rows
+    come from ``fetch``, so a view's reads keep the row ceiling, the query
+    timeout, the fetch cache and the audit log that ``Pipeline.to_frame``
+    would skip. Filters a view pushes down give a new adapter over the
+    filtered pipeline; the rest of the pipeline's interface is read through.
+    """
+
+    def __init__(self, pipeline: Pipeline, ceiling: int = RESULT_LIMIT, editor: Any = None):
+        self._pipeline = pipeline
+        self._ceiling = ceiling
+        self._editor = editor
+
+    def __getattr__(self, name: str) -> Any:
+        if name.startswith("__") or name in ("_pipeline", "_editor"):
+            raise AttributeError(name)
+        return getattr(self._pipeline, name)
+
+    def schema(self) -> dict[str, Any]:
+        return self._pipeline.schema()
+
+    def distinct_values(self, col: str, limit: int = 200) -> list[Any]:
+        values = self._pipeline.distinct_values(col, limit)
+        record_query(self._pipeline.source, tables=[self._pipeline.table])
+        return values
+
+    def column_span(self, col: str) -> tuple[Any, Any] | None:
+        span = self._pipeline.column_span(col)
+        record_query(self._pipeline.source, tables=[self._pipeline.table])
+        return span
+
+    def filterable_columns(self) -> list[str]:
+        """The columns a filter can use: the result's own and the dimensions of a metric it aggregates."""
+        return list(filter_columns(self._pipeline) or ())
+
+    def filter_values(self, column: str) -> list[Any] | tuple[Any, Any] | None:
+        """The ``(min, max)`` of a column its filter shows as a range, the distinct values of any other; unnamed, a number or time column of the result is a range; a metric dimension the result lacks lists its values."""
+        dimension = metric_dimensions(self._pipeline).get(column)
+        kind = dimension[1] if dimension else (pipeline_column_types(self._pipeline) or {}).get(column)
+        widget = _filter_widget(self._editor, column)
+        span = widget == "range" if widget else (dimension is None and kind in _RANGE_KINDS)
+        return column_values(self._pipeline, column, FILTER_OPTIONS, span=span)
+
+    def apply_filters(self, predicates: Any) -> tuple[QueryablePipeline, list[Any]]:
+        from panel_flowdash.queryable import UnappliedFilter
+
+        predicates = list(predicates)
+        dimensions = metric_dimensions(self._pipeline)
+        pipeline, unapplied, conditions = self._pipeline, [], []
+        for predicate in predicates:
+            if predicate.field in dimensions:
+                found, mismatched = global_conditions(self._pipeline, {predicate.field: predicate})
+                conditions += found
+                unapplied += [UnappliedFilter(column, reason) for column, reason in mismatched.items()]
+        if conditions:
+            pipeline = conditioned_pipeline(pipeline, conditions, self._ceiling)
+        filtered, rest = pipeline.apply_filters([p for p in predicates if p.field not in dimensions])
+        return QueryablePipeline(filtered, self._ceiling, self._editor), [*unapplied, *rest]
+
+    def to_frame(self, *, limit: int | None = None) -> Any:
+        import narwhals as nw
+
+        rows = self._ceiling if limit is None else min(limit, self._ceiling)
+        return nw.from_native(fetch(self._pipeline, rows))
+
+
+def pipeline_queryable(pipeline: Pipeline, node: Any = None) -> QueryablePipeline:
+    """A pipeline for an input taking a ``Queryable``, e.g. a view, which pushes its filters into the query."""
+    return QueryablePipeline(pipeline, row_ceiling(_editor_of(node)), _editor_of(node))
+
+
 def pipeline_number(pipeline: Pipeline, node: Any = None) -> float | int | None:
     """The number of a pipeline of one row of one number, for an input taking a number, e.g. a KPI."""
     return single_number(pipeline_frame(pipeline, node))
@@ -2212,6 +2332,9 @@ def _describe_source(source: Any) -> str:
 
 
 register_converter(PIPELINE_TYPE, "DataFrame", pipeline_frame)
+# FlowDash's views take the pipeline itself, so their filters, columns and row limit are part of
+# its query.
+register_converter(PIPELINE_TYPE, "Queryable", pipeline_queryable)
 register_converter(PIPELINE_TYPE, "Number", pipeline_number)
 register_converter(PIPELINE_TYPE, SOURCE_TYPE, pipeline_source, describe=_describe_source)
 
@@ -2681,7 +2804,7 @@ def metric_pipeline(metric: Metric, source: Source, query: Query, limit: int = R
         query_source = source.create_sql_expr_source({name: sql}, **kwargs)
         reads_from(query_source, source)
         prefilter = MetricPreFilter(
-            conditions=[], tables=_read_tables(sql, source), write=dialect,
+            tables=_read_tables(sql, source), write=dialect,
             boolean_literals=dialect not in NO_BOOLEAN_LITERALS,
         )
         cap = limit if query.limit is None else min(query.limit, limit)
@@ -3033,461 +3156,8 @@ class DataNode(GlobalFilterTarget, LumenNode):
         return data_table(data)
 
 
-_FIXED_AUTOSIZE = ("pad", "none")
-
-_VIEW_SIZES = {
-    "width": ("width", "continuousWidth", "discreteWidth"),
-    "height": ("height", "continuousHeight", "discreteHeight"),
-}
-
-
-def responsive_spec(spec: dict[str, Any]) -> dict[str, Any]:
-    """
-    ``spec`` with ``"container"`` for the width and height it leaves out, so
-    the chart fills its tile and follows resizes. A size the spec sets, at
-    the top level or in ``config.view``, is kept, as is a spec whose
-    ``autosize`` is ``"pad"`` or ``"none"``. A compound chart, which
-    Vega-Lite cannot size to a container, is returned as it is.
-    """
-    autosize = spec.get("autosize")
-    if isinstance(autosize, dict):
-        autosize = autosize.get("type")
-    if autosize in _FIXED_AUTOSIZE or is_compound_vegalite(spec):
-        return spec
-    config = spec.get("config")
-    view = config.get("view") if isinstance(config, dict) else None
-    view = view if isinstance(view, dict) else {}
-    defaults = {
-        dimension: "container" for dimension, keys in _VIEW_SIZES.items()
-        if not any(key in view for key in keys)
-    }
-    return {**defaults, **spec}
-
-
-def spec_param(doc: str, settings: list | None = None, **params: Any) -> param.Dict:
-    """
-    The ``spec`` param of a view node: a dict FlowDash edits as JSON, with
-    the curated ``settings`` (``panel_flowdash.SpecSetting``) its form shows
-    as another view of the same spec. Without settings the spec is edited as
-    JSON alone. It is synced back from the node, so a default spec the node
-    starts from is saved and undone like any other edit.
-    """
-    metadata = {"flowdash": {"widget": "spec", "settings": list(settings or []), "two_way": True}}
-    return param.Dict(default={}, doc=doc, metadata=metadata, **params)
-
-
-def register_view(
-    *, config: list[str] | None = None, provides: list[dict[str, Any]] | None = None,
-    check_config: Any = None, tags: list[str] | None = None, **options: Any,
-):
-    """
-    Register a ``LumenViewNode`` subclass as a FlowDash component that reads
-    a required ``pipeline`` input and is configured by its ``spec`` and the
-    other ``config`` params. It is tagged a view, so its tile shows even
-    when it has outputs, e.g. a selection. Without ``check_config`` the spec is checked by
-    the class's ``check_spec`` and ``spec_warnings`` and its declared
-    settings, see ``check_view_spec``.
-    """
-    def decorator(cls: type[LumenViewNode]) -> type[LumenViewNode]:
-        check = check_config if check_config is not None else _view_check(cls)
-        return register(
-            component=True, page=False, tags=["view", *(tags or [])], config=["spec", *(config or [])],
-            check_config=check,
-            requires=[{"key": "pipeline", "type": PIPELINE_TYPE, "required": True}],
-            provides=list(provides or []), **options,
-        )(cls)
-    return decorator
-
-
-def _view_check(cls: type[LumenViewNode]) -> Any:
-    settings = (cls.param.spec.metadata or {}).get("flowdash", {}).get("settings") or []
-
-    def check_view(config: dict[str, Any], inputs: dict[str, Any]) -> Any:
-        return check_view_spec(
-            config, inputs, settings=settings, check=cls.check_spec, warnings=cls.spec_warnings,
-            requires_spec=cls.requires_spec,
-        )
-
-    check_view.__doc__ = f"Check a {cls.__name__} config against its input's columns."
-    return check_view
-
-
-@functools.cache
-def _view_class(view_type: str) -> type:
-    """The Lumen View class of ``view_type``, e.g. ``"vegalite"``, imported on first use."""
-    from ..views.base import View
-
-    return View._get_type(view_type)
-
-
-class LumenViewNode(GlobalFilterTarget, LumenNode):
-    """
-    A view of a Lumen pipeline drawn from a spec, e.g. a chart. The spec
-    names the pipeline's columns and brings no data: the view gets the
-    pipeline's rows, at most the host's row ceiling, through ``fetch``, so
-    it shares one query with the pipeline's other readers.
-
-    A subclass names the Lumen ``view_type`` it draws (e.g. ``"vegalite"``),
-    declares its ``spec`` with ``spec_param`` and is registered with
-    ``register_view``. It can override ``check_spec`` (refuse a spec before
-    it is drawn), ``spec_warnings``, ``spec_fields`` (the columns the
-    dashboard's schema contract records), ``default_spec`` (the spec a new
-    view starts from), ``_view_params`` (how the spec becomes the Lumen
-    view's params, filling the tile by default), ``_built``, ``_summary``
-    and ``_preview`` (the card and its pop-out).
-
-    A view the editor creates with an empty spec takes ``default_spec`` of
-    its pipeline's schema the first time it has one, as an edit of its
-    config that is saved and undone like any other. A view loaded with a
-    dashboard keeps the spec it was saved with, empty or not. Without a
-    spec, a view that needs one shows ``_empty`` and offers to edit it.
-    """
-
-    __abstract = True
-
-    pipeline = param.Parameter(doc="The upstream pipeline.")
-
-    spec = spec_param("The view's spec, without data.")
-
-    _filter_inputs = ("pipeline",)
-
-    # What the agent is told when report text should cite what the view shows.
-    _placeholder_note = (
-        "A view's pipeline is not data: cite the `result` of the SQL or metric node it reads, "
-        "and put a total, share or ranking the text needs in a SQL or metric node first.")
-
-    # Whether a pipeline is connected, so the body says what the view waits for when nothing is drawn.
-    _connected = param.Boolean(default=False, precedence=-1)
-
-    # The type of the Lumen View the node draws, e.g. "vegalite".
-    view_type: ClassVar[str] = ""
-
-    # Whether the view needs a spec to draw; a table, say, draws its pipeline with an empty one.
-    requires_spec: ClassVar[bool] = True
-
-    def __flowdash_placeholder_hint__(self) -> Any:
-        """FlowDash's report placeholder hint: the view shows the rows arriving on its pipeline."""
-        return PlaceholderHint(upstream="pipeline", note=self._placeholder_note)
-
-    # Whether the view takes the dashboard's colour scheme, so it is drawn again when that changes.
-    themed: ClassVar[bool] = False
-
-    _waiting: ClassVar[str] = "Waiting for a pipeline"
-
-    _empty: ClassVar[str] = "No chart yet"
-
-    def __init__(self, **params):
-        # A view a dashboard load, an undo or a restored version brings back keeps its spec.
-        self._may_default = placement_context() == "new"
-        super().__init__(**params)
-        settings = getattr(self.editor, "settings", None)
-        if self.themed and settings is not None and "color_scheme" in settings.param:
-            node = weakref.ref(self)
-
-            def follow(*_events):
-                if (view := node()) is not None:
-                    view._refresh()
-
-            settings.param.watch(follow, "color_scheme")
-
-    @staticmethod
-    def check_spec(spec: dict[str, Any], columns: list[str]) -> dict[str, Any]:
-        """The spec to draw for a pipeline with ``columns``, or ``ValueError`` saying what to fix."""
-        return spec
-
-    @staticmethod
-    def spec_warnings(spec: dict[str, Any]) -> list[str]:
-        """Problems of ``spec`` shown with the config without refusing it."""
-        return []
-
-    @staticmethod
-    def spec_fields(spec: Any) -> set[str]:
-        """The columns of its pipeline ``spec`` reads."""
-        return contract_spec_fields(spec)
-
-    @staticmethod
-    def default_spec(schema: dict[str, Any]) -> dict[str, Any] | None:
-        """The spec a new view of a pipeline with ``schema`` starts from, or None to start empty."""
-        return None
-
-    @param.depends("pipeline", "spec", "_global_filters", watch=True, on_init=True)
-    def _refresh(self, *events):
-        if self._may_default and self._apply_default():
-            return
-        with param.parameterized.batch_call_watchers(self):
-            super()._refresh()
-            self._connected = self.pipeline is not None
-
-    @param.depends("_object", "_error", "_connected")
-    def _render(self):
-        return super()._render()
-
-    def _apply_default(self) -> bool:
-        """Start from ``default_spec`` once the pipeline's schema is known; True if the spec changed."""
-        if self.spec:
-            self._may_default = False
-            return False
-        editor = self.editor
-        if editor is not None and (editor.preview or editor.read_only or not editor.editable):
-            return False
-        pipeline = self.pipeline
-        if pipeline is None or is_failure(pipeline):
-            return False
-        try:
-            schema = pipeline.schema
-        except Exception:
-            return False
-        if not schema:
-            return False
-        self._may_default = False
-        try:
-            default = self.default_spec(schema)
-        except Exception:
-            return False
-        if not default:
-            return False
-        return self._store_default(default)
-
-    def _store_default(self, default: dict[str, Any]) -> bool:
-        """
-        Give the node ``default`` as its spec through the editor's
-        ``set_default``, which records it as part of the edit that gave the
-        node its pipeline, e.g. connecting it, so one undo takes back both.
-        True if the spec changed; one set off the event loop changes later.
-        """
-        editor, node_id = self.editor, self.node_id()
-        if editor is None or node_id is None:
-            return False
-        editor.set_default(node_id, {"spec": default})
-        return bool(self.spec)
-
-    def _color_scheme(self) -> str | None:
-        scheme = getattr(getattr(self.editor, "settings", None), "color_scheme", None)
-        return scheme if isinstance(scheme, str) and scheme else None
-
-    def _view_params(self, spec: dict[str, Any]) -> dict[str, Any]:
-        """
-        The params of the Lumen view besides its pipeline, from the checked
-        spec. The view fills its tile, which a view whose spec cannot size it
-        to its container does through its pane's sizing.
-        """
-        return {"spec": spec, "sizing_mode": "stretch_both"}
-
-    def _resolve(self):
-        if self.pipeline is None or (self.requires_spec and not self.spec):
-            return None
-        if is_failure(self.pipeline):
-            raise ValueError(f"The input failed: {failure_text(self.pipeline)}")
-        spec = self.check_spec(self.spec or {}, pipeline_columns(self.pipeline))
-        # The global filters become part of the query, and the rows come through fetch, so
-        # the view shares one query with the pipeline's other readers.
-        pipeline = self._shown(self.pipeline)
-        rows = self._view_rows(fetch(pipeline, row_ceiling(self.editor)), spec)
-        spec, rows = self._drawn(spec, rows)
-        view_type = _view_class(self.view_type)
-        view = view_type(pipeline=_clone(pipeline, data=rows), **self._view_params(spec))
-        view.update()
-        self._built(view)
-        return view
-
-    def _filter_pipeline(self) -> Any:
-        return self.pipeline
-
-    def _view_rows(self, rows: Any, spec: dict[str, Any]) -> Any:
-        """The rows the view is drawn with, e.g. only the columns its spec reads."""
-        return rows
-
-    def _drawn(self, spec: dict[str, Any], rows: Any) -> tuple[dict[str, Any], Any]:
-        """The spec and rows the view is drawn with, e.g. with design defaults; the stored spec is kept."""
-        return spec, rows
-
-    def _built(self, view: Any) -> None:
-        """Called with each view the node draws, before it is shown."""
-
-    def _body(self):
-        view = self._object
-        if view is not None:
-            return view.panel
-        if self.pipeline is None:
-            return pn.pane.Markdown(self._waiting)
-        return self._empty_state()
-
-    def _empty_state(self) -> pn.viewable.Viewable:
-        """What a view without a spec shows: ``_empty``, and a button opening the spec while it can be edited."""
-        message = pn.pane.Markdown(self._empty, margin=(0, 4))
-        editor = self.editor
-        if editor is None or not callable(getattr(editor, "edit_spec", None)):
-            return message
-        node_id = self.node_id()
-        shown = editor.param.code_panel_node
-        # Hidden while the code panel shows this node, which may also be showing the view itself.
-        button = pmui.Button(
-            label="Edit spec", icon="data_object", variant="outlined", size="small",
-            css_classes=["lumen-edit-spec"],
-            visible=pn.bind(
-                lambda editable, read_only, preview, shown: (
-                    editable and not read_only and not preview and (shown is None or shown != node_id)
-                ),
-                editor.param.editable, editor.param.read_only, editor.param.preview,
-                shown,
-            ),
-        )
-        button.on_click(lambda _event: self.edit_spec())
-        return pn.Column(
-            message, button, sizing_mode="stretch_both",
-            styles={"align-items": "center", "justify-content": "center"},
-        )
-
-    def edit_spec(self) -> bool:
-        """Open the view's spec in the editor's code panel; False where it cannot be shown."""
-        editor, node_id = self.editor, self.node_id()
-        if editor is None or node_id is None:
-            return False
-        return bool(editor.edit_spec(node_id, "spec"))
-
-    def _summary(self, spec: dict[str, Any], data: Any) -> str:
-        """A line saying what the view shows, e.g. for hosts that draw no chart previews."""
-        title = getattr(getattr(type(self), "__panel_app_metadata__", None), "title", None) or "View"
-        if data is None or not hasattr(data, "__len__"):
-            return title
-        return f"{title}, {len(data):,} row{'' if len(data) == 1 else 's'}"
-
-    def _preview(self, spec: dict[str, Any], data: Any) -> Any:
-        """
-        What the node's card shows and pops out: by default the first rows
-        of the view's data and how many the pipeline has.
-        """
-        if isinstance(self.pipeline, Pipeline) and (rows := _fetched_preview(self.pipeline)) is not None:
-            return rows
-        if data is None or not hasattr(data, "head"):
-            return self._summary(spec, data)
-        return _preview_frame(data.head(PREVIEW_ROWS), len(data))
-
-    def __flowdash_preview__(self, output: str | None = None) -> Any:
-        if self._error is None and self._object is None and self.pipeline is not None:
-            return self._empty
-        if self._error is not None or self._object is None:
-            return None
-        spec = getattr(self._object, "spec", None)
-        spec = spec if isinstance(spec, dict) else self.spec
-        data = getattr(getattr(self._object, "pipeline", None), "data", None)
-        return self._preview(spec, data)
-
-
-def _reads_any_column(spec: Any) -> bool:
-    """
-    Whether a Vega-Lite ``spec`` may read columns it names nowhere under a
-    ``field``: through a ``transform``, a ``repeat``, a tooltip of the whole
-    row or a ``datum`` expression.
-    """
-    if isinstance(spec, dict):
-        if "transform" in spec or "repeat" in spec:
-            return True
-        tooltip = spec.get("tooltip")
-        if isinstance(tooltip, dict) and tooltip.get("content") == "data":
-            return True
-        return any(
-            (key in ("test", "expr") and isinstance(value, str) and "datum" in value) or _reads_any_column(value)
-            for key, value in spec.items()
-        )
-    if isinstance(spec, list):
-        return any(_reads_any_column(item) for item in spec)
-    return False
-
-
-@register_view(
-    title="Lumen Vega-Lite view", icon="bar_chart",
-    description=(
-        "A Vega-Lite chart of a pipeline, its spec naming columns, no data or URLs. A selection param "
-        "feeds the selection output: wire it to a filter on the same unfiltered pipeline and feed other "
-        "views from that."
-    ),
-    config=["debounce"],
-    provides=[{"key": "selection", "type": SELECTION_TYPE}],
-)
-class ViewNode(LumenViewNode):
-
-    spec = spec_param("""
-        The Vega-Lite spec, without data. A width or height it leaves out
-        follows the tile's, and colours it leaves out the dashboard's
-        ``color_scheme`` setting, if it has one. A new chart starts from
-        one its pipeline's columns suggest: a line of a number over a date
-        or a year, the largest categories' sums as bars, a scatter of two
-        numbers or a histogram of one.""", settings=VEGA_LITE_SETTINGS)
-
-    debounce = param.Integer(default=DEBOUNCE, bounds=(0, None), doc="""
-        Milliseconds the chart waits after the last change of a selection
-        before reporting it, so a drag reports once rather than on every
-        mouse move.""")
-
-    selection = param.ClassSelector(class_=Selection, default=EMPTY, doc="""
-        What is selected on the chart, by the spec's selection params.""")
-
-    view_type = "vegalite"
-
-    themed = True
-
-    check_spec = staticmethod(check_chart)
-
-    spec_warnings = staticmethod(selection_warnings)
-
-    default_spec = staticmethod(vega_lite_default)
-
-    def __init__(self, **params):
-        self._link = None
-        super().__init__(**params)
-
-    def _view_rows(self, rows: Any, spec: dict[str, Any]) -> Any:
-        if not isinstance(rows, pd.DataFrame) or rows.empty:
-            return rows
-        if _reads_any_column(spec):
-            return rows
-        needed = self.spec_fields(spec)
-        keep = [c for c in rows.columns if c in needed]
-        if not keep or len(keep) == len(rows.columns):
-            return rows
-        return rows[keep]
-
-    def _drawn(self, spec: dict[str, Any], rows: Any) -> tuple[dict[str, Any], Any]:
-        return drawn_chart(spec, rows)
-
-    def _view_params(self, spec: dict[str, Any]) -> dict[str, Any]:
-        # The spec fills the tile, so the pane keeps the sizing Vega gives a container size.
-        return {"spec": themed_spec(responsive_spec(spec), self._color_scheme())}
-
-    def _built(self, view: Any) -> None:
-        if isinstance(view._panel, pn.pane.Vega):
-            # A new chart starts with nothing selected; the link reports that.
-            self._link = link_selection(
-                self, view._panel, debounce=self.debounce, link=self._link, source=self.node_id,
-            )
-
-    @param.depends("debounce", watch=True)
-    def _update_debounce(self):
-        if self._link is not None:
-            self._link.debounce = self.debounce
-            pane = getattr(self._object, "_panel", None)
-            if isinstance(pane, pn.pane.Vega):
-                pane.debounce = self.debounce
-
-    def _summary(self, spec: dict[str, Any], data: Any) -> str:
-        return _chart_summary(spec, data)
-
-    def _preview(self, spec: dict[str, Any], data: Any) -> Any:
-        # A host that does not draw charts would list the dict's keys, so it gets a line of text.
-        if "chart" not in _preview_kinds():
-            return self._summary(spec, data)
-        from panel_flowdash.ui import PREVIEW_KIND_KEY
-
-        return {
-            PREVIEW_KIND_KEY: "chart",
-            "format": "vega-lite",
-            "spec": copy.deepcopy(spec),
-            "data": _sample_rows(data, PREVIEW_ROWS),
-        }
-
 
 COMPONENTS = {
     SOURCE_ID: SourceNode, TABLE_ID: TableNode, FILTER_ID: FilterNode, SQL_ID: SQLNode,
-    DATA_ID: DataNode, VIEW_ID: ViewNode, METRIC_ID: MetricNode, PARAMETER_ID: ParameterNode,
+    DATA_ID: DataNode, METRIC_ID: MetricNode, PARAMETER_ID: ParameterNode,
 }

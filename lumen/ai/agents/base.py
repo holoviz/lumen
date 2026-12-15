@@ -6,8 +6,8 @@ import panel as pn
 import param
 
 from panel.chat import ChatInterface
+from panel.ui.chat import ChatMessage
 from panel.viewable import Viewer
-from panel_material_ui.chat import ChatMessage
 
 from ...dashboard import Config
 from ...state import state

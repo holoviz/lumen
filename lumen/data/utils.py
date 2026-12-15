@@ -12,17 +12,19 @@ import math
 import re
 
 from shutil import get_terminal_size
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 import pandas as pd
 import sqlglot
 
 from ..config import SOURCE_TABLE_SEPARATOR
-from ..pipeline import Pipeline
 from ..sources.base import Source
 from ..transforms import SQLRemoveSourceSeparator
 from ..util import log
 from .sharing import shares_values, sharing
+
+if TYPE_CHECKING:
+    from ..pipeline import Pipeline
 
 # Rows beyond which a frame is sampled before being profiled. Shared by
 # describe_data_sync and lint_data so the summary an LLM reads and the findings
@@ -195,6 +197,8 @@ async def get_schema(
     if not shares_values():
         include_min_max = include_enum = False
         include_type = include_type and sharing.share != "none"
+    from ..pipeline import Pipeline
+
     if isinstance(source, Pipeline):
         schema = await asyncio.to_thread(source.get_schema)
     else:

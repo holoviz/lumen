@@ -18,13 +18,13 @@ The assistant's requests take 8,000 to 11,000 tokens, and a model that reasons m
 Name the model with the `ollama:` prefix:
 
 ``` bash
-lumen serve penguins.csv --flowdash --agent-model ollama:gpt-oss:20b
+lumen serve penguins.csv --agent-model ollama:gpt-oss:20b
 ```
 
 The assistant talks to the server at `$OLLAMA_BASE_URL`, else `$OLLAMA_HOST` as Ollama's own client reads it, else `http://127.0.0.1:11434`. A server on another machine is named the same way, e.g. `OLLAMA_BASE_URL=http://gpu-box:11434`. Local and hosted models can be offered side by side in the model picker:
 
 ``` bash
-lumen serve penguins.csv --flowdash \
+lumen serve penguins.csv \
   --agent-model ollama:gpt-oss:20b=Local \
   --agent-model openrouter:openai/gpt-6-luna=Luna
 ```

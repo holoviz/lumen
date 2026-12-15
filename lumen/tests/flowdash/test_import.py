@@ -107,15 +107,11 @@ FLOWDASH_SCRIPT = textwrap.dedent("""
     from lumen.flowdash.analysis import _analysis_base
     from lumen.flowdash.checks import check_chart
     from lumen.flowdash.dbt_metrics import DbtConfig, _make_client
-    from lumen.flowdash.nodes import responsive_spec
-    from lumen.flowdash.view_settings import _compound
 
     assert _analysis_base().__module__ == "lumen.analysis"
     spec = {"mark": "bar", "transform": [{"calculate": "datum.a", "as": "b"}],
             "encoding": {"x": {"field": "a", "type": "nominal"}, "y": {"field": "b", "type": "quantitative"}}}
     check_chart(spec, ["a"])
-    assert responsive_spec({"hconcat": []}) == {"hconcat": []}
-    assert _compound({"hconcat": []})
 
     dbtsl = types.ModuleType("dbtsl.asyncio")
     dbtsl.AsyncSemanticLayerClient = lambda **kwargs: kwargs

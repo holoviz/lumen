@@ -5,6 +5,7 @@ through lumen.agent's AgentSession, one session per conversation.
 from __future__ import annotations
 
 import asyncio
+import copy
 import weakref
 
 from contextlib import contextmanager, suppress
@@ -37,6 +38,18 @@ CONFIRM_UNSUPPORTED = (
     "confirm=True is not supported on the agent backend yet: the agent plans and runs "
     "in one turn. Ask without confirm, or use a Lumen LLM to run on the legacy backend."
 )
+
+
+def _legacy_view(parts: Any) -> Any:
+    """
+    The answer's chart as the Lumen ``VegaLiteView`` that ``lumen.ai``'s
+    ``Answer`` draws and exports, over the pipeline the turn answered with.
+    """
+    if parts.spec is None or parts.pipeline is None:
+        return None
+    from ..views.base import VegaLiteView
+
+    return VegaLiteView(pipeline=parts.pipeline, spec=copy.deepcopy(parts.spec))
 
 
 class Conversation:
@@ -195,7 +208,7 @@ class AgentBackend:
             error=parts.error, pipeline=parts.pipeline, question=question, source=self.source,
             spec=parts.spec, sql=parts.sql, status="error" if failed else "success",
             usage=parts.usage, value=parts.value or (f"Lumen could not answer {question!r}." if failed else ""),
-            view=parts.view, visible_slugs=self.visible_slugs,
+            view=_legacy_view(parts), visible_slugs=self.visible_slugs,
         )
         answer._turn_steps = parts.steps
         return answer

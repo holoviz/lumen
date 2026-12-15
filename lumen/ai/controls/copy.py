@@ -5,8 +5,8 @@ import weakref
 import param
 
 from panel.links import Callback
+from panel.ui import IconButton, Row
 from panel.viewable import Viewer
-from panel_material_ui import IconButton, Row
 
 
 def _drop_callback(callback: Callback):
