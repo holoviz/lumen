@@ -34,6 +34,11 @@ from panel_flowdash.ui import BREAKPOINTS, page_column
 
 from .markup import esc
 
+try:
+    from panel_flowdash.sidebar import SECTION_NAV_CLASS
+except ImportError:  # panel-flowdash before the section navigation stayed in view while a page loads
+    SECTION_NAV_CLASS = "flowdash-section-nav"
+
 logger = logging.getLogger(__name__)
 
 SECTION_ID = "data"
@@ -367,7 +372,7 @@ class DataPage(Viewer):
                 pn.layout.VSpacer(),
                 self._footer_text,
                 # Its width is CSS's alone: a width Panel knows would count towards the page's least width on phones.
-                margin=0, sizing_mode="stretch_height",
+                margin=0, sizing_mode="stretch_height", css_classes=[SECTION_NAV_CLASS],
                 styles={"flex": "0 0 240px", "width": "240px", "border-right": "1px solid var(--mui-palette-divider)",
                         "height": "100%"},
                 stylesheets=[f"@media (max-width: {_WIDE - 0.05}px) {{ :host {{ display: none !important; }} }}"],
