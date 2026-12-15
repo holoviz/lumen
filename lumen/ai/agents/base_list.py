@@ -5,7 +5,7 @@ import pandas as pd
 import panel as pn
 import param
 
-from panel_material_ui import Tabs
+from panel.ui import Tabs
 
 from ..context import TContext
 from ..llm import Message

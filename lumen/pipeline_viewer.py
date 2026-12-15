@@ -27,7 +27,6 @@ from typing import TYPE_CHECKING, Any
 
 import narwhals as nw
 import panel as pn
-import panel_material_ui as pmui
 import param
 import sqlglot
 
@@ -360,7 +359,7 @@ def mimebundle(pipeline: Pipeline, include: Any = None, exclude: Any = None) -> 
             return bundle
         # The live viewer has computed the summary, which is not run again.
         viewers = [
-            v for v in (getattr(o, "_lumen_pipeline_viewer", None) for o in view.select(pmui.Column))
+            v for v in (getattr(o, "_lumen_pipeline_viewer", None) for o in view.select(pn.ui.Column))
             if v is not None
         ]
         summary = viewers[0].summary if viewers else None
@@ -543,7 +542,7 @@ class PipelineViewer(Viewer):
         super().__init__(**params)
         self._watchers: list[weakref.finalize] = []
         self._table: Any = None
-        self._layout = pmui.Column(sizing_mode="stretch_width", margin=(5, 10), css_classes=["lumen-pipeline-viewer"])
+        self._layout = pn.ui.Column(sizing_mode="stretch_width", margin=(5, 10), css_classes=["lumen-pipeline-viewer"])
         # Panel keeps the layout, not the viewer, so the layout owns the
         # viewer: the viewer then lives exactly as long as its display.
         self._layout._lumen_pipeline_viewer = self
@@ -618,14 +617,14 @@ class PipelineViewer(Viewer):
         self._layout.objects = [
             self._header(summary),
             *self._alerts(summary),
-            pmui.Tabs(*self._tabs(summary), sizing_mode="stretch_width", dynamic=True),
+            pn.ui.Tabs(*self._tabs(summary), sizing_mode="stretch_width", dynamic=True),
         ]
 
-    def _header(self, summary: PipelineSummary) -> pmui.Column:
+    def _header(self, summary: PipelineSummary) -> pn.ui.Column:
         from panel_flowdash.ui.text import text_typography
 
         items: list[Any] = [
-            pmui.Row(
+            pn.ui.Row(
                 text_typography(summary.table, variant="h6", margin=(0, 10, 0, 0), css_classes=["lumen-pipeline-table"]),
                 text_typography(summary.shape, variant="body2", color="text.secondary",
                                 css_classes=["lumen-pipeline-shape"], margin=(4, 0, 0, 0)),
@@ -638,13 +637,13 @@ class PipelineViewer(Viewer):
             items.append(text_typography(summary.description, variant="body2", margin=(4, 0),
                                          css_classes=["lumen-pipeline-description"]))
         chips = [
-            pmui.Chip(label=p, icon="filter_alt", size="small", variant="outlined", css_classes=["lumen-pipeline-predicate"])
+            pn.ui.Chip(label=p, icon="filter_alt", size="small", variant="outlined", css_classes=["lumen-pipeline-predicate"])
             for p in summary.predicates
         ]
-        chips += [pmui.Chip(label=s, size="small", css_classes=["lumen-pipeline-step"]) for s in summary.steps]
+        chips += [pn.ui.Chip(label=s, size="small", css_classes=["lumen-pipeline-step"]) for s in summary.steps]
         if chips:
-            items.append(pmui.FlexBox(*chips, gap="6px", margin=(6, 0)))
-        return pmui.Column(*items, margin=(0, 0, 8, 0), sizing_mode="stretch_width")
+            items.append(pn.ui.FlexBox(*chips, gap="6px", margin=(6, 0)))
+        return pn.ui.Column(*items, margin=(0, 0, 8, 0), sizing_mode="stretch_width")
 
     def _alerts(self, summary: PipelineSummary) -> list[Any]:
         from panel_flowdash.ui.text import text_alert
@@ -675,7 +674,7 @@ class PipelineViewer(Viewer):
         if summary.frame is None:
             return text_typography("No preview", variant="body2", css_classes=["lumen-pipeline-empty"], margin=10)
         self._table = Table(data=summary.frame.head(self.preview_rows), row_limit=self.preview_rows)
-        return pmui.Column(self._table, height=360, sizing_mode="stretch_width", margin=0, css_classes=["lumen-pipeline-preview"])
+        return pn.ui.Column(self._table, height=360, sizing_mode="stretch_width", margin=0, css_classes=["lumen-pipeline-preview"])
 
     def _schema(self, summary: PipelineSummary) -> pn.widgets.Tabulator:
         import pandas as pd
@@ -687,7 +686,7 @@ class PipelineViewer(Viewer):
             titles={f: f.title() for f in fields}, max_height=360, css_classes=["lumen-pipeline-schema"],
         )
 
-    def __panel__(self) -> pmui.Column | pn.Row:
+    def __panel__(self) -> pn.ui.Column | pn.Row:
         return self._root if self.controls else self._layout
 
 

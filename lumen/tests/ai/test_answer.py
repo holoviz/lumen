@@ -22,7 +22,7 @@ except ModuleNotFoundError:
 
 from panel.config import panel_extension
 from panel.tests.util import async_wait_until
-from panel_material_ui import Card
+from panel.ui import Card
 
 import lumen.ai.answer as answer_module
 

@@ -20,7 +20,6 @@ from collections.abc import Callable
 from pathlib import Path
 
 import panel as pn
-import panel_material_ui as pmui
 
 from panel.viewable import Viewer
 
@@ -110,26 +109,26 @@ class AddDataDialog(Viewer):
         self._read_inputs: tuple | None = None
         # Bumped per preview, so the result of one superseded while it was read is dropped.
         self._run = 0
-        self._limits = pmui.Typography("", variant="body2", margin=(0, 0, 4, 0), sx={"color": "text.secondary"})
-        self._mode = pmui.RadioButtonGroup(
+        self._limits = pn.ui.Typography("", variant="body2", margin=(0, 0, 4, 0), sx={"color": "text.secondary"})
+        self._mode = pn.ui.RadioButtonGroup(
             options={"Upload a file": "upload", "Connect a source": "connect"}, value="upload",
             sizing_mode="stretch_width", margin=0, css_classes=["flowdash-add-data-mode"],
             sx={"& .MuiButton-root, & .MuiToggleButton-root": {"textTransform": "none"}},
         )
         self._mode.param.watch(lambda _event: self._show_mode(), "value")
         # Upload a file
-        self._file = pmui.FileInput(
+        self._file = pn.ui.FileInput(
             label="Choose a file", icon="upload_file", variant="outlined", margin=0,
             css_classes=["flowdash-upload-file"],
         )
         self._file.param.watch(self._on_file, "value")
-        self._chosen = pmui.Typography("", variant="body2", margin=0, sx={"color": "text.secondary"})
-        self._name = pmui.TextInput(
+        self._chosen = pn.ui.Typography("", variant="body2", margin=0, sx={"color": "text.secondary"})
+        self._name = pn.ui.TextInput(
             label="Table name", placeholder="e.g. sales", sizing_mode="stretch_width", margin=0,
             css_classes=["flowdash-upload-name"],
         )
         self._name.param.watch(lambda _event: self._refresh_preview(), "value")
-        self._sheet = pmui.Select(
+        self._sheet = pn.ui.Select(
             label="Sheet", options={ALL_SHEETS: ""}, value="", visible=False,
             sizing_mode="stretch_width", margin=0, css_classes=["flowdash-upload-sheet"],
         )
@@ -140,20 +139,20 @@ class AddDataDialog(Viewer):
             margin=0, sizing_mode="stretch_width", styles={"gap": "16px"},
         )
         # Connect a source
-        self._connector = pmui.Select(
+        self._connector = pn.ui.Select(
             label="Source type", options={c.label: name for name, c in connectors().items()}, value=LOCATION.name,
             sizing_mode="stretch_width", margin=0, css_classes=["flowdash-connect-type"],
         )
         self._connector.param.watch(lambda _event: self._show_connector(), "value")
-        self._location = pmui.TextInput(
+        self._location = pn.ui.TextInput(
             label=LOCATION.fields[0].label, placeholder=LOCATION.fields[0].placeholder,
             sizing_mode="stretch_width", margin=0, css_classes=["flowdash-connect-location"],
         )
-        self._ref = pmui.TextInput(
+        self._ref = pn.ui.TextInput(
             label="Source name", placeholder="e.g. windfarm", width=220, margin=0,
             css_classes=["flowdash-connect-name"],
         )
-        self._read = pmui.Button(
+        self._read = pn.ui.Button(
             label="Read", icon="sync", variant="outlined", margin=0, css_classes=["flowdash-connect-read"],
         )
         self._read.on_click(lambda _event: self._refresh_preview())
@@ -161,7 +160,7 @@ class AddDataDialog(Viewer):
         self._fields: dict[str, dict[str, t.Any]] = {LOCATION.name: {"location": self._location}}
         self._form = pn.Column(margin=0, sizing_mode="stretch_width", styles={"gap": "12px"},
                                css_classes=["flowdash-connect-form"])
-        self._hint = pmui.Typography(
+        self._hint = pn.ui.Typography(
             LOCATION.hint, variant="caption", margin=0, sx={"color": "text.secondary"}, styles={"flex": "1 1 auto"},
         )
         self._connect_pane = pn.Column(
@@ -173,31 +172,31 @@ class AddDataDialog(Viewer):
             ),
             margin=0, sizing_mode="stretch_width", styles={"gap": "12px"}, visible=False,
         )
-        self._previewing = pmui.LinearProgress(variant="indeterminate", visible=False, margin=0, sizing_mode="stretch_width")
+        self._previewing = pn.ui.LinearProgress(variant="indeterminate", visible=False, margin=0, sizing_mode="stretch_width")
         self._preview_pane = pn.pane.HTML("", margin=0, sizing_mode="stretch_width", stylesheets=[_PREVIEW_CSS],
                                           css_classes=["flowdash-add-data-preview"])
-        self._alert = pmui.Alert(object="", severity="error", visible=False, sizing_mode="stretch_width", margin=0)
-        self._assistant = pmui.Switch(value=True, margin=0, css_classes=["flowdash-add-data-assistant"])
+        self._alert = pn.ui.Alert(object="", severity="error", visible=False, sizing_mode="stretch_width", margin=0)
+        self._assistant = pn.ui.Switch(value=True, margin=0, css_classes=["flowdash-add-data-assistant"])
         assistant = pn.Row(
             pn.Column(
-                pmui.Typography("The assistant can use it", variant="body1", margin=0),
-                pmui.Typography("Off keeps the assistant from listing, describing or querying it.", variant="caption",
+                pn.ui.Typography("The assistant can use it", variant="body1", margin=0),
+                pn.ui.Typography("Off keeps the assistant from listing, describing or querying it.", variant="caption",
                                 margin=0, sx={"color": "text.secondary"}),
                 margin=0, sizing_mode="stretch_width",
             ),
             self._assistant,
             margin=0, sizing_mode="stretch_width", styles={"align-items": "center", "gap": "12px"},
         )
-        self._note = pmui.Typography("", variant="caption", margin=0, sx={"color": "text.secondary"},
+        self._note = pn.ui.Typography("", variant="caption", margin=0, sx={"color": "text.secondary"},
                                      styles={"flex": "1 1 auto", "min-width": "0"})
-        self._cancel = pmui.Button(label="Cancel", variant="outlined", color="primary", margin=0)
+        self._cancel = pn.ui.Button(label="Cancel", variant="outlined", color="primary", margin=0)
         self._cancel.on_click(lambda _event: self.close())
-        self._submit = pmui.Button(
+        self._submit = pn.ui.Button(
             label="Add", icon="add", variant="contained", margin=0, disabled=True,
             css_classes=["flowdash-upload-submit"],
         )
         self._submit.on_click(self._on_submit)
-        self._dialog = pmui.Dialog(
+        self._dialog = pn.ui.Dialog(
             pn.Column(
                 self._limits,
                 self._mode,
@@ -235,14 +234,14 @@ class AddDataDialog(Viewer):
         css = [f"flowdash-connect-{field.name.replace('_', '-')}"]
         label = field.label if field.required or field.options else f"{field.label} (optional)"
         if field.options:
-            widget = pmui.Select(label=label, options=dict(field.options), value=field.default,
+            widget = pn.ui.Select(label=label, options=dict(field.options), value=field.default,
                                  sizing_mode="stretch_width", margin=0, css_classes=css)
             widget.param.watch(lambda _event: self._sync_fields(), "value")
             return widget
         if field.multiline:
-            return pmui.TextAreaInput(label=label, placeholder=field.placeholder, rows=4,
+            return pn.ui.TextAreaInput(label=label, placeholder=field.placeholder, rows=4,
                                       sizing_mode="stretch_width", margin=0, css_classes=css)
-        cls = pmui.PasswordInput if field.secret else pmui.TextInput
+        cls = pn.ui.PasswordInput if field.secret else pn.ui.TextInput
         return cls(label=label, placeholder=field.placeholder, sizing_mode="stretch_width", margin=0, css_classes=css)
 
     def _show_connector(self):
@@ -566,7 +565,7 @@ class UploadButton(Viewer):
         self.uploads = uploads
         self._app = app
         self.dialog = AddDataDialog(uploads, app)
-        self.button = pmui.Button(
+        self.button = pn.ui.Button(
             label="Add data", icon="upload_file", variant="text", size="small", margin=(4, 2),
             description="Add data: upload a file as a table for everyone", css_classes=["flowdash-add-data"],
         )

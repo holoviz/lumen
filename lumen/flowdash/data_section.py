@@ -26,7 +26,6 @@ from functools import partial
 from urllib.parse import parse_qs, quote
 
 import panel as pn
-import panel_material_ui as pmui
 
 from panel.viewable import Viewer
 from panel_flowdash.admin import cell
@@ -144,7 +143,7 @@ def _query(search: str) -> dict[str, str]:
     return {key: values[-1] for key, values in parse_qs(search.lstrip("?")).items() if values}
 
 
-def _update_menu(menu: pmui.MenuList, items: list[dict[str, t.Any]], active: tuple[int, ...] | None) -> None:
+def _update_menu(menu: pn.ui.MenuList, items: list[dict[str, t.Any]], active: tuple[int, ...] | None) -> None:
     """Give ``menu`` these items and this active one, leaving alone what did not change."""
     if menu.items != items:
         menu.items = items
@@ -155,12 +154,12 @@ def _update_menu(menu: pmui.MenuList, items: list[dict[str, t.Any]], active: tup
 def _heading(title: str, description: str, *actions: t.Any) -> pn.Column:
     return pn.Column(
         pn.Row(
-            pmui.Typography(title, variant="h4", margin=0, sx=_TITLE_SX, css_classes=["lumen-data-title"]),
+            pn.ui.Typography(title, variant="h4", margin=0, sx=_TITLE_SX, css_classes=["lumen-data-title"]),
             pn.layout.HSpacer(),
             *actions,
             margin=0, sizing_mode="stretch_width", styles={"align-items": "center", "gap": "8px"},
         ),
-        pmui.Typography(description, variant="body2", margin=(4, 0, 0, 0),
+        pn.ui.Typography(description, variant="body2", margin=(4, 0, 0, 0),
                         sx={"color": "text.secondary", "letterSpacing": "0.25px"}),
         margin=(0, 0, 16, 0), sizing_mode="stretch_width",
     )
@@ -338,30 +337,30 @@ class DataPage(Viewer):
         visit would be mounted anew in the browser, blanking it for a frame.
         """
         if self._nav_column is None:
-            self._pages_menu = pmui.MenuList(
+            self._pages_menu = pn.ui.MenuList(
                 items=[], dense=False, margin=0, sizing_mode="stretch_width", sx=_NAV_SX,
                 css_classes=["lumen-data-nav"],
             )
             self._pages_menu.on_click(partial(self._go, "pages"))
-            self._sources_menu = pmui.MenuList(
+            self._sources_menu = pn.ui.MenuList(
                 items=[], dense=True, margin=0, sizing_mode="stretch_width", sx=_SOURCES_SX,
                 css_classes=["lumen-data-nav-sources"],
             )
             self._sources_menu.on_click(partial(self._go, "sources"))
-            self._no_sources = pmui.Typography("No sources yet", variant="body2", margin=(4, 24))
-            self._summary_text = pmui.Typography(
+            self._no_sources = pn.ui.Typography("No sources yet", variant="body2", margin=(4, 24))
+            self._summary_text = pn.ui.Typography(
                 "", variant="caption", margin=(2, 24, 16, 24), sx=_CAPTION_SX, css_classes=["lumen-data-summary"],
             )
-            self._footer_text = pmui.Typography(
+            self._footer_text = pn.ui.Typography(
                 "", variant="caption", margin=0, sizing_mode="stretch_width",
                 sx={**_CAPTION_SX, "borderTop": 1, "borderColor": "divider", "display": "block", "px": 3, "py": 2},
                 css_classes=["lumen-data-footer"],
             )
             self._nav_column = pn.Column(
-                pmui.Typography("Data", variant="h6", margin=(24, 24, 0, 24), sx={"fontWeight": 400}),
+                pn.ui.Typography("Data", variant="h6", margin=(24, 24, 0, 24), sx={"fontWeight": 400}),
                 self._summary_text,
                 self._pages_menu,
-                pmui.Typography("Sources", variant="body2", margin=(24, 24, 4, 24),
+                pn.ui.Typography("Sources", variant="body2", margin=(24, 24, 4, 24),
                                 sx={"color": "text.secondary", "fontSize": "0.8125rem", "letterSpacing": "0.4px"}),
                 self._no_sources,
                 pn.layout.VSpacer(),
@@ -421,7 +420,7 @@ class DataPage(Viewer):
         ]
         buttons = []
         for label, url, current in entries:
-            button = pmui.Button(label=label, variant="contained" if current else "outlined", size="small", margin=0)
+            button = pn.ui.Button(label=label, variant="contained" if current else "outlined", size="small", margin=0)
             button.on_click(lambda _event, url=url: self.navigate(url))
             buttons.append(button)
         return pn.Row(
@@ -442,7 +441,7 @@ class DataPage(Viewer):
             on_listed=self._listed,
         )
         self._access_dialog = build_access_dialog(app=self.app, project=self.project) if self.admin else None
-        add = pmui.Button(
+        add = pn.ui.Button(
             label="Add data", icon="add", variant="contained", margin=0, visible=self.catalog.may_add(),
             css_classes=["lumen-data-add"],
         )
@@ -477,12 +476,12 @@ class DataPage(Viewer):
             css_classes=["lumen-data-column"],
         )
 
-    def _empty(self) -> pmui.Paper:
+    def _empty(self) -> pn.ui.Paper:
         if self.catalog.may_add():
             text = ("Upload a file or connect a database. Its tables show up here, and dashboards and the "
                     "assistant can read them.") if self.admin else (
                     "Upload a file. Its tables show up here, and dashboards and the assistant can read them.")
-            add = pmui.Button(label="Add data", icon="add", variant="contained", margin=(16, 0, 0, 0), align="center",
+            add = pn.ui.Button(label="Add data", icon="add", variant="contained", margin=(16, 0, 0, 0), align="center",
                               css_classes=["lumen-data-empty-add"])
             add.on_click(lambda _event: self.catalog.add_data())
             actions = [pn.Row(pn.layout.HSpacer(), add, pn.layout.HSpacer(), margin=0, sizing_mode="stretch_width")]
@@ -492,7 +491,7 @@ class DataPage(Viewer):
             '<p style="font-size: 0.8125rem; margin-top: 24px">Files given on the command line, like '
             "<code>lumen serve turbines.csv</code>, show up here too.</p>" if self.admin else ""
         )
-        return pmui.Paper(
+        return pn.ui.Paper(
             cell(f'<div class="empty">{DATABASE_SVG}<h3>No data yet</h3><p>{esc(text)}</p></div>',
                  stylesheets=[_EMPTY_CSS]),
             *actions,
@@ -500,7 +499,7 @@ class DataPage(Viewer):
             variant="outlined", margin=0, sizing_mode="stretch_width", css_classes=["lumen-data-empty"],
         )
 
-    def _card_items(self) -> list[pmui.Paper]:
+    def _card_items(self) -> list[pn.ui.Paper]:
         from panel_flowdash.project import ProjectError
 
         from .access import describe_access, effective_source_access
@@ -534,12 +533,12 @@ class DataPage(Viewer):
                 f'<div class="line" title="{esc(line)}">{esc(line)}</div>{last}{access_line}</div></div>',
                 stylesheets=[_CARD_CSS],
             )
-            open_it = pmui.Clickable(object=body, sizing_mode="stretch_width", margin=0)
+            open_it = pn.ui.Clickable(object=body, sizing_mode="stretch_width", margin=0)
             open_it.on_click(lambda *_args, ref=summary.ref: self.navigate(f"/{ROUTE}?source={quote(ref, safe='')}"))
             parts: list[t.Any] = [open_it]
             if self.admin and getattr(self, "_access_dialog", None) is not None:
                 restricted = effective is not None and not effective.is_empty
-                access_btn = pmui.IconButton(
+                access_btn = pn.ui.IconButton(
                     icon="lock" if restricted else "lock_open", size="small", margin=0,
                     color="warning" if restricted else "default",
                     description=f"Edit access rules for {summary.ref}",
@@ -549,7 +548,7 @@ class DataPage(Viewer):
                 parts.append(access_btn)
             # Refreshing drops caches every session shares, so it is an admin's.
             if self.admin and not summary.problem:
-                refresh = pmui.IconButton(
+                refresh = pn.ui.IconButton(
                     icon="refresh", size="small", margin=0,
                     description=f"Read schema and fetch metadata for {summary.ref}",
                     css_classes=["lumen-data-source-refresh"],
@@ -567,7 +566,7 @@ class DataPage(Viewer):
                           "icon": "delete", "action": "remove"}]
                 if summary.problem:
                     items.insert(0, {"label": "Enter credentials again", "icon": "key", "action": "reconnect"})
-                menu = pmui.MenuButton(
+                menu = pn.ui.MenuButton(
                     items=items, icon="more_vert", label="", variant="text", color="default", size="small", margin=0,
                     description=f"More actions for {summary.ref}", css_classes=["lumen-data-source-menu"],
                     sx={"minWidth": 0, "& .MuiButton-endIcon": {"display": "none"}},
@@ -575,7 +574,7 @@ class DataPage(Viewer):
                 menu.on_click(lambda item, summary=summary: self.reconnect(summary) if item.get("action") == "reconnect"
                               else self.remove_source(summary.ref))
                 parts.append(menu)
-            cards.append(pmui.Paper(
+            cards.append(pn.ui.Paper(
                 pn.Row(*parts, margin=0, sizing_mode="stretch_width", styles={"align-items": "flex-start"}),
                 variant="outlined", margin=0, sizing_mode="stretch_width",
                 styles={"flex": "1 1 280px", "min-width": "0", "max-width": "100%"},
@@ -676,7 +675,7 @@ class DataPage(Viewer):
         )
 
     def _metrics_page(self) -> pn.Column:
-        new = pmui.Button(label="New metric", icon="add", variant="contained", margin=0, visible=self.admin,
+        new = pn.ui.Button(label="New metric", icon="add", variant="contained", margin=0, visible=self.admin,
                           css_classes=["lumen-data-new-metric"])
         self.metrics = self._metrics_controller(
             on_change=lambda _name: self.navigate(f"/{ROUTE}/metrics"), new_button=new,
@@ -694,7 +693,7 @@ class DataPage(Viewer):
 
         status = next((s for s in self.statuses if s.name == name), None)
         if status is None:
-            back = pmui.Button(label="All metrics", variant="outlined", margin=0)
+            back = pn.ui.Button(label="All metrics", variant="outlined", margin=0)
             back.on_click(lambda _event: self.navigate(f"/{ROUTE}/metrics"))
             return self._content(_heading(name, "The project defines no metric of this name, or no longer does.", back))
 
@@ -719,7 +718,7 @@ class DataPage(Viewer):
             editable=self.admin,
             on_change=lambda: self.navigate(f"/{ROUTE}/integrations"),
         )
-        add = pmui.Button(
+        add = pn.ui.Button(
             label="Add server", icon="add", variant="contained", margin=0, visible=self.admin,
             css_classes=["lumen-data-add-mcp"],
         )

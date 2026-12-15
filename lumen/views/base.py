@@ -50,9 +50,9 @@ from panel.pane.perspective import (
 )
 from panel.param import Param
 from panel.theme import DarkTheme
+from panel.ui import FileDownload
 from panel.util import classproperty
 from panel.viewable import Child, Viewable, Viewer
-from panel_material_ui import FileDownload
 from param.parameterized import bothmethod
 
 from ..base import MultiTypeComponent

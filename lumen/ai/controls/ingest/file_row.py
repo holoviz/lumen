@@ -5,10 +5,10 @@ import io
 import param
 
 from panel.layout import HSpacer
-from panel.viewable import Viewer
-from panel_material_ui import (
+from panel.ui import (
     Column, IconButton, Markdown, RadioButtonGroup, Row, Select, TextInput,
 )
+from panel.viewable import Viewer
 
 from ....util import normalize_table_name
 from .constants import METADATA_EXTENSIONS, METADATA_FILENAME_PATTERNS

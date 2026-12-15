@@ -2,8 +2,8 @@ from __future__ import annotations
 
 import param
 
+from panel.ui import Button, Column as MuiColumn, Row
 from panel.widgets import FileDropper
-from panel_material_ui import Button, Column as MuiColumn, Row
 
 from .file import FileSourceControls
 

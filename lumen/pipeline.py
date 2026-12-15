@@ -304,7 +304,7 @@ class Pipeline(Viewer, Component):
     @property
     def _update_widget(self):
         if self._update_widget_instance is None:
-            from panel_material_ui import Button
+            from panel.ui import Button
 
             # Setting the event directly: a Param button triggers it, which
             # reads every parameter and so computes ``data`` before the watchers run.

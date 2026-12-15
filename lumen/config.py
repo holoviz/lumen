@@ -16,8 +16,8 @@ import yaml
 from panel import state
 from panel.template import DarkTheme, DefaultTheme
 from panel.template.base import BasicTemplate
+from panel.ui import Accordion, Tabs
 from panel.widgets.indicators import Indicator
-from panel_material_ui import Accordion, Tabs
 
 from .util import NumpyDumper, expand_spec
 from .validation import ValidationError, match_suggestion_message

@@ -19,13 +19,13 @@ from panel.pane import (
     PDF, DeckGL, Image as PnImage, Markdown, panel as as_panel,
 )
 from panel.param import ParamMethod
-from panel.viewable import Viewable, Viewer
-from panel.widgets import CodeEditor
-from panel_gwalker import GraphicWalker
-from panel_material_ui import (
+from panel.ui import (
     Alert, Button, Checkbox, CircularProgress, FileDownload, FlexBox,
     FloatInput, MenuButton, MenuToggle, Paper, Tabs,
 )
+from panel.viewable import Viewable, Viewer
+from panel.widgets import CodeEditor
+from panel_gwalker import GraphicWalker
 from PIL import Image
 
 from .._vegalite import validate_vegalite_spec
