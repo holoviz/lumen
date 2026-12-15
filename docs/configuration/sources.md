@@ -213,6 +213,78 @@ source = DuckDBSource(
 
 1. Required for HTTP/S3 access
 
+### Configure DuckDB and query a join
+
+Pass SQL statements in `initializers` to configure DuckDB before
+`DuckDBSource` opens its tables. The source uses separate DuckDB cursors to
+initialize the connection and run queries. Use `SET GLOBAL` for supported
+settings that must also apply to the query cursors, such as `TimeZone` and
+`home_directory`.
+
+Give each input file a name in `tables`, then add a SQL query that uses those
+names. Lumen registers the file views before creating the query view.
+This example creates two small CSVs and exposes their joined totals as
+`sales_by_region`.
+
+``` py title="Configure a local DuckDB source"
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+from lumen.sources.duckdb import DuckDBSource
+
+with TemporaryDirectory() as directory:
+    root = Path(directory)
+    (root / "orders.csv").write_text(
+        "region_id,amount\n1,40\n2,25\n1,60\n", encoding="utf-8"
+    )
+    (root / "regions.csv").write_text(
+        "region_id,region\n1,North\n2,South\n", encoding="utf-8"
+    )
+    home = root.as_posix().replace("'", "''")
+    source = DuckDBSource(
+        initializers=[
+            "SET GLOBAL TimeZone = 'Europe/Copenhagen'",
+            f"SET GLOBAL home_directory = '{home}'",
+        ],
+        tables={
+            "orders": str(root / "orders.csv"),
+            "regions": str(root / "regions.csv"),
+            "sales_by_region": """
+                SELECT regions.region, SUM(orders.amount)::BIGINT AS total
+                FROM orders JOIN regions USING (region_id)
+                GROUP BY regions.region
+            """,
+        },
+    )
+    try:
+        print(source.get("sales_by_region").sort_values("region").to_string(index=False))
+        settings = source.execute(
+            "SELECT current_setting('TimeZone') AS timezone, "
+            "current_setting('home_directory') AS home_directory"
+        )
+        timezone, home_directory = settings.iloc[0]
+        print(f"Time zone: {timezone}")
+        print(f"Home directory: {home_directory}")
+    finally:
+        source.close()
+```
+
+The totals are `100` for North and `25` for South. The settings query shows
+`Europe/Copenhagen` and the temporary directory used as DuckDB's home.
+The full example uses DuckDB 1.5.6. DuckDB 1.2.2 accepts the time zone
+initializer but rejects `SET GLOBAL home_directory`. Omit that initializer
+on older versions if you only need to set the time zone.
+
+For Azure Blob Storage, add `INSTALL azure` and `LOAD azure` to
+`initializers`, followed by the `CREATE SECRET` statement for your account.
+Then use the Azure file URI in `tables`. See the
+[DuckDB Azure guide](https://duckdb.org/docs/stable/extensions/azure) for
+authentication through the credential chain. If the default extension
+directory is not writable, set a writable
+[extension directory](https://duckdb.org/docs/stable/extensions/installing_extensions)
+before installing extensions. The `home_directory` setting does not move
+the extension files.
+
 ### xarray for scientific data
 
 Query N-dimensional scientific datasets (NetCDF, Zarr, HDF5, GRIB) with SQL via Apache DataFusion:
