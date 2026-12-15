@@ -460,7 +460,7 @@ def test_the_data_nav_stays_mounted_while_moving_between_its_pages(page, tmp_pat
     page.set_viewport_size({"width": 1440, "height": 900})
     serve_component(page, routes, suffix="/data")
 
-    nav = page.locator(".lumen-data-nav")
+    nav = page.locator(".flowdash-section-nav .lumen-data-nav")
     expect(nav.locator(".Mui-selected")).to_contain_text("Tables", timeout=20000)
     # Watch every frame: a remount takes the nav out of the document for a frame or more.
     nav.evaluate(
