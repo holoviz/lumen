@@ -860,7 +860,7 @@ def test_a_data_edge_into_the_pipeline_input_still_delivers_a_pipeline_with_its_
 
         again = _component(ops, "again")
         assert isinstance(again.pipeline, Pipeline)
-        assert again.__flowdash_columns__() == ["category", "amount"]
+        assert list(again.__flowdash_columns__()) == ["category", "amount"]
     finally:
         editor.dispose()
 

@@ -36,6 +36,12 @@ REPORTS_SKIPPED = GLOBAL_FILTERS and hasattr(
 needs_reported_filters = pytest.mark.skipif(
     not REPORTS_SKIPPED, reason="panel-flowdash without request_filters"
 )
+TYPED_COLUMNS = GLOBAL_FILTERS and hasattr(
+    __import__("panel_flowdash.ui.global_filters").ui.global_filters.GlobalFilters, "column_types"
+)
+needs_typed_columns = pytest.mark.skipif(
+    not TYPED_COLUMNS, reason="panel-flowdash without typed filter columns"
+)
 
 SALES = (
     "SELECT * FROM (VALUES ('A', 10, 'TX'), ('B', 20, 'OK'), ('A', 5, 'TX'), ('C', 7, 'NM')) "
@@ -550,10 +556,42 @@ class TestNodes:
         ops = dashboard(duckdb_source)
         assert node(ops, "chart").__flowdash_columns__() == ["category", "amount", "state"]
         assert node(ops, "by_category").__flowdash_columns__() == ["category", "amount"]
-        assert node(ops, "sales").__flowdash_columns__() == ["category", "amount", "state"]
-        assert node(ops, "totals").__flowdash_columns__() == ["category", "amount"]
+        assert list(node(ops, "sales").__flowdash_columns__()) == ["category", "amount", "state"]
+        assert list(node(ops, "totals").__flowdash_columns__()) == ["category", "amount"]
         assert not hasattr(node(ops, "data"), "__flowdash_apply_filters__")
         ops.editor.dispose()
+
+    def test_nodes_declare_the_types_of_their_columns(self, duckdb_source):
+        ops = dashboard(duckdb_source)
+        assert node(ops, "sales").__flowdash_columns__() == {"category": "string", "amount": "integer", "state": "string"}
+        assert node(ops, "totals").__flowdash_columns__() == {"category": "string", "amount": "number"}
+        ops.editor.dispose()
+
+    @needs_typed_columns
+    @pytest.mark.parametrize("downstream", [False, True], ids=["sql-tile", "with-view"])
+    def test_the_add_filter_menu_shows_the_types_of_a_sql_result(self, duckdb_source, downstream):
+        from panel_flowdash.ui.global_filters import FilterBar
+
+        editor = FlowDash(components=COMPONENTS, notifications=False)
+        bind_source(editor, duckdb_source)
+        ops = DashboardOps(editor)
+        ops.add_node(SOURCE_ID, {"ref": "data"}, name="data")
+        ops.add_node(
+            SQL_ID, {"sql": "SELECT state, SUM(amount) AS total FROM sales GROUP BY state"}, name="totals"
+        )
+        ops.connect("data.source", "totals.source")
+        ops.place_tile("totals", visible=True)
+        if downstream:
+            ops.add_node(VIEW_ID, {"spec": SPEC}, name="chart")
+            ops.connect("totals.pipeline", "chart.data")
+        bar = FilterBar(filters=editor._global_filters, editable=True)
+        bar.sync()
+        labels = {item["column"]: item["label"] for item in bar._add.items}
+        assert labels == {
+            "state": ":material/text_fields@color=fdmuted: state",
+            "total": ":material/numbers@color=fdmuted: total",
+        }
+        editor.dispose()
 
     def test_a_view_queries_with_its_filters_and_its_input_is_left_alone(self, duckdb_source, executed):
         ops = dashboard(duckdb_source)
