@@ -23,7 +23,7 @@ from ..flowdash.access import can_access_analysis, can_access_metric
 from ..flowdash.data import hidden_reads_of, metric_tables
 from ..flowdash.home import scope_of
 from ..flowdash.metrics import table_sql
-from ..flowdash.nodes import lookup_source
+from ..flowdash.nodes import lookup_source, result_table
 from ..pipeline import Pipeline
 from ..transforms.sql import MetricAggregate
 
@@ -270,13 +270,25 @@ def source_of(ops: DashboardOps, ref: str) -> Any:
 def input_port(ops: DashboardOps, name: str) -> str | None:
     """
     The output a new SQL node reading node ``name`` connects to when that is
-    an earlier SQL or metric node: its ``result``. None for a source node, a
-    name that is no node or a name the app provides a source under, which
-    names that source; ``OperationError`` for any other node.
+    an earlier SQL or metric node: its ``result``. None for a source node or a
+    name that is no node, or a name the app provides a source under unless a copied SQL
+    or metric node, whose result table is named otherwise, has it, which names that source; ``OperationError``
+    for any other node and for an ambiguous name.
     """
-    if name not in nodes(ops) or name in bound_sources(ops.editor):
+    if name not in nodes(ops):
         return None
     component = component_of(ops, name)
+    if name in bound_sources(ops.editor):
+        try:
+            table = result_table(output(ops, name, "pipeline")) if component in ("Lumen/sql", METRIC_ID) else None
+        except OperationError:
+            table = None
+        if table and table != name:
+            raise OperationError(
+                f"{name!r} names both a source the app provides and a {component} node's result, so it is "
+                "ambiguous as a source; read the source node or another node's result instead."
+            )
+        return None
     if component in ("Lumen/sql", METRIC_ID):
         return f"{name}.result"
     if component == "Lumen/source":

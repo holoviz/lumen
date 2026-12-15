@@ -57,7 +57,7 @@ def _scripted(*turns):
     return lumen.agent.create_explore_agent(streamable(FunctionModel(respond))), pending
 
 
-def _app(store, monkeypatch, explore):
+def _app(store, monkeypatch, explore, **extra):
     identity = Identity(user="alice", oauth_user="alice")
     monkeypatch.setattr("panel_flowdash.app.resolve_identity", lambda _config: identity)
     source = DuckDBSource(uri=":memory:", tables=TABLES)
@@ -69,7 +69,7 @@ def _app(store, monkeypatch, explore):
         auth_config=AuthConfig(),
         notifications=False,
         include_builtin_components=False,
-        editor_options={"context": {SOURCES_KEY: {"turbines": source}}},
+        editor_options={"context": {SOURCES_KEY: {"turbines": source, **extra}}},
         agent=agent,
         explore_agent=explore,
         chats=True,
@@ -120,6 +120,7 @@ async def test_a_follow_up_reads_its_copy_of_an_earlier_query_by_its_table(store
         "'p_cap_distribution_2' is a copy of 'p_cap_distribution' and keeps its result table: a query passing "
         "'p_cap_distribution_2' as source reads it as table 'p_cap_distribution', not 'p_cap_distribution_2'."
     ) in changed, changed
+    assert changed.count("is a copy of") == 1, changed
     described = _result(runner, 4)
     assert "No source" not in described and "p_cap" in described, described
     total = _result(runner, 5)
@@ -132,3 +133,33 @@ async def test_a_follow_up_reads_its_copy_of_an_earlier_query_by_its_table(store
     assert rows("p_cap_distribution") == {"p_cap": [1.51, 1.52, 1.53, 2.0], "n": [1, 1, 1, 2]}
     assert rows("p_cap_distribution_2") == {"p_cap": [1.5, 2.0], "n": [3, 2]}
     assert rows("p_cap_peak") == {"p_cap": [1.5]}
+
+
+async def test_a_copy_named_like_a_host_source_is_refused_as_a_source(store, monkeypatch):
+    other = DuckDBSource(uri=":memory:", tables={"p_cap_distribution": "SELECT 88 AS p_cap, 123 AS n"})
+    explore, pending = _scripted(
+        [
+            ("describe_table", {"table": "turbines"}),
+            ("add_sql", {"source": "turbines", "name": "p_cap_distribution", "sql": DISTRIBUTION}),
+        ],
+        [
+            ("add_sql", {"source": "turbines", "name": "p_cap_distribution", "sql": FINER}),
+            ("run_sql", {"source": "p_cap_distribution_2", "sql": "SELECT SUM(n) AS total FROM p_cap_distribution"}),
+            ("add_sql", {"source": "p_cap_distribution_2", "name": "p_cap_peak", "sql": PEAK}),
+        ],
+    )
+    chat = store.create_asset("alice", "How is p_cap distributed?", kind=CHAT_KIND)
+    app = _app(store, monkeypatch, explore, p_cap_distribution_2=other)
+    app._load_dashboard_sync(chat.asset_id)
+    runner = app._agent_session.explore_runner
+    await runner.run("How is p_cap distributed?")
+    await runner.run("Where does it peak, rounded to one decimal?")
+    assert not pending
+
+    changed = _result(runner, 3)
+    assert "cannot be passed as a source" in changed and "is a copy of" in changed, changed
+    for n in (4, 5):
+        result = _result(runner, n)
+        assert "ambiguous" in result and "123" not in result, result
+    editor = app._agent_session.explorations.exploration().editor
+    assert "p_cap_peak" not in {item["instance_id"] for item in editor._tile_items}

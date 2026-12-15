@@ -24,9 +24,9 @@ from ..data.sql import format_exploration_result
 from ..data.utils import clean_sql, format_error
 from ..flowdash import (
     ANALYSIS_ID, DECKGL_ID, METRIC_ID, QUERY_TIMEOUT, SQL_ID, TABLE_VIEW_ID,
-    VIEW_ID, CheckDiagnostic, check_query, check_sql_config, effective_limit,
-    fetch, hidden_tables, pipeline_columns, primed_result, result_sql,
-    row_ceiling, selection_warnings,
+    VIEW_ID, CheckDiagnostic, bound_sources, check_query, check_sql_config,
+    effective_limit, fetch, hidden_tables, pipeline_columns, primed_result,
+    result_sql, row_ceiling, selection_warnings,
 )
 from ..flowdash.access import (
     access_denied_source, can_access_source, sql_access_denial,
@@ -347,6 +347,11 @@ def _copy_note(ops, name: str, target: str) -> str:
         return ""
     if not table or table == target:
         return ""
+    if target in bound_sources(ops.editor):
+        return (
+            f"\n\n{target!r} is a copy of {name!r} and keeps its result table {table!r}, but its name is also "
+            "a source the app provides, so it cannot be passed as a source; query a node reading it instead."
+        )
     return (
         f"\n\n{target!r} is a copy of {name!r} and keeps its result table: a query passing "
         f"{target!r} as source reads it as table {table!r}, not {target!r}."
@@ -395,7 +400,7 @@ async def _change_sql(ctx: RunContext[FlowDashDeps], source: str | list[str], na
         raise ModelRetry(str(exc)) from exc
     capped = f" (capped at {limit} rows)" if len(frame) >= limit else ""
     problems = "".join(f"\n\n{problem}" for problem in await _follower_problems(ops, target))
-    return (f"Changed SQL node {target!r}{capped}{_copy_note(ops, name, target)}:{format_exploration_result(frame)}\n\nData checks:\n{lint(frame)}"
+    return (f"Changed SQL node {target!r}{capped}: {format_exploration_result(frame)}\n\nData checks:\n{lint(frame)}"
             f"{problems}{_copy_note(ops, name, target)}" + _notes(await result_notes(src, sql, frame))
             + _sql_notes(ops, target))
 
