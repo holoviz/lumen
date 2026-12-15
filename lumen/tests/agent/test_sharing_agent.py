@@ -778,6 +778,28 @@ async def test_none_leaves_out_the_advice_of_a_metric_cut_at_its_own_limit(ctx, 
         f"Placed metric node 'top': at least 1 rows\n\n{withheld('none', labels=False)}")
 
 
+@pytest.mark.parametrize("setting", [("share", "schema"), ("mask_pii", True)])
+async def test_listing_a_join_of_earlier_results_reads_its_registered_query(ctx, monkeypatch, setting):
+    import lumen.agent.data as agent_data
+
+    from lumen.sources.base import BaseSQLSource
+
+    monkeypatch.setattr(sharing, *setting)
+    await list_tables(ctx)
+    await add_sql(ctx, "data", "pay", "SELECT employer, salary FROM people")
+    await add_sql(ctx, "data", "firms", "SELECT employer, zipcode FROM contacts")
+    await add_sql(ctx, ["pay", "firms"], "joined", "SELECT pay.salary, firms.zipcode FROM pay JOIN firms USING (employer)")
+    calls = []
+    for method in ("_get_schema_cache", "create_sql_expr_source", "get_tables"):
+        original = getattr(BaseSQLSource, method)
+        monkeypatch.setattr(BaseSQLSource, method, lambda self, *a, _m=method, _o=original, **k: (calls.append(_m), _o(self, *a, **k))[1])
+    text = earlier_results(ctx.deps.ops)
+    assert calls == [] and "joined" in text and "salary" in text, (calls, text)
+    monkeypatch.setattr(agent_data, "result_query", lambda pipeline: None)
+    line = next(line for line in earlier_results(ctx.deps.ops).splitlines() if "joined" in line)
+    assert "salary" not in line and "withh" in line, line
+
+
 async def test_a_follower_step_reports_its_rows_when_its_columns_are_withheld(ctx, monkeypatch):
     from lumen.agent.step_text import add_sql as add_sql_step
 

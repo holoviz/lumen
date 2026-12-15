@@ -45,7 +45,7 @@ from ..flowdash.catalog import hidden_reads, turned_off
 from ..flowdash.home import scope_of
 from ..flowdash.metrics import Metric
 from ..flowdash.nodes import effective_limit, result_query, result_table
-from ..flowdash.results import expand, merge, results_of
+from ..flowdash.results import expand, results_of
 from ..flowdash.transforms import (
     COLUMN_USES, COUNT_COLUMN, TRANSFORM_COMPONENTS,
 )
@@ -403,14 +403,9 @@ async def prepare_shown(ops, source: BaseSQLSource, sql: str) -> None:
     await prepare_sample(ops, root, statement)
 
 
-def _result_query(pipeline) -> tuple[BaseSQLSource, str] | None:
-    """The source a metric's ``pipeline`` runs on and the query its result is registered with; reads nothing."""
-    return None if pipeline is None else result_query(pipeline)
-
-
 async def prepare_metric(ops, pipeline) -> None:
     """:func:`prepare_shown` of the compiled query of a metric's ``pipeline``."""
-    if (query := _result_query(pipeline)) is not None:
+    if (query := result_query(pipeline)) is not None:
         await prepare_shown(ops, *query)
 
 
@@ -425,7 +420,7 @@ def metric_shown(metric: Metric, frame, pipeline=None) -> Disclosure:
     shown = disclosure(frame)
     if not shown.labels:
         return shown
-    if (query := _result_query(pipeline)) is not None:
+    if (query := result_query(pipeline)) is not None:
         return shown_of(*query, frame)
     if metric.sql:
         return disclosure(frame, metric.sql)
@@ -445,11 +440,9 @@ async def prepare_node(ops, name: str, depth: int = 0) -> None:
     """:func:`prepare_shown` of the queries behind node ``name``, which :func:`node_shown` reads the result of."""
     try:
         component = _graph.component_of(ops, name)
-        if component == SQL_ID:
-            source = merge([_graph.source_of(ops, port) for port in _graph.feeding_all(ops, f"{name}.source")])
-            await prepare_shown(ops, source, _graph.config_of(ops, name).get("sql") or "")
-        elif component == METRIC_ID:
-            await prepare_metric(ops, _graph.output(ops, name, "pipeline"))
+        if component in (SQL_ID, METRIC_ID):
+            if (query := result_query(_graph.output(ops, name, "pipeline"))) is not None:
+                await prepare_shown(ops, *query)
         elif component == ANALYSIS_ID and depth <= 8 and (feeding := _graph.feeding_all(ops, f"{name}.pipeline")):
             await prepare_node(ops, feeding[0].split(".", 1)[0], depth + 1)
     except (OperationError, ValueError, KeyError, AttributeError, StopIteration):
@@ -475,27 +468,22 @@ def node_shown(ops, name: str, frame, depth: int = 0) -> Disclosure:
         if depth > 8:
             raise ValueError("too deep to trace")
         component = _graph.component_of(ops, name)
-        if component == SQL_ID:
-            source = merge([_graph.source_of(ops, port) for port in _graph.feeding_all(ops, f"{name}.source")])
-            return shown_of(source, _graph.config_of(ops, name).get("sql") or "", frame)
-        if component == METRIC_ID:
-            pipeline = _graph.output(ops, name, "pipeline")
-            if (query := _result_query(pipeline)) is not None:
+        if component in (SQL_ID, METRIC_ID):
+            # The query the node registered its result with; deriving its source again would read on the loop
+            if (query := result_query(_graph.output(ops, name, "pipeline"))) is not None:
                 return shown_of(*query, frame)
             metric = _graph.metrics(ops).get(_graph.config_of(ops, name).get("metric"))
-            if metric is None:
-                # Without its definition nothing tells where the columns and values come from
+            if component == SQL_ID or metric is None:
+                # Without its query or definition nothing tells where the columns and values come from
                 return Disclosure(labels=False, values=False)
-            return metric_shown(metric, frame, pipeline)
+            return metric_shown(metric, frame)
         if component != ANALYSIS_ID or not (feeding := _graph.feeding_all(ops, f"{name}.pipeline")):
             return shown
         node = feeding[0].split(".", 1)[0]
         upstream = _graph.output(ops, node, "data")
         inherited = node_shown(ops, node, upstream, depth + 1)
     except (OperationError, ValueError, KeyError, AttributeError, StopIteration):
-        if component in (None, ANALYSIS_ID):
-            return Disclosure(labels=False, values=False)
-        return shown
+        return Disclosure(labels=False, values=False)
     if not inherited.labels:
         return Disclosure(labels=False, values=False)
     try:
