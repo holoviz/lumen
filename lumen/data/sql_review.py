@@ -117,6 +117,10 @@ async def _probed_geometry(source: Any, sql: str, timeout: float) -> dict[str, b
     return _schema_geometry(get_dataframe_schema(frame)["items"]["properties"])
 
 
+#: Seconds a probe the review's deadline cut off gets to stop its read
+CANCEL_GRACE = 1
+
+
 def _known_facts(
     source: Any, tables: list[str],
 ) -> tuple[dict[str, dict | None], dict[str, str], dict[str, dict[str, str]]]:
@@ -157,14 +161,18 @@ async def source_table_facts(
     except Exception:
         geometry, probes, units = dict.fromkeys(tables), {}, {}
     if probes and (left := deadline - loop.time()) > 0:
-        gathered = asyncio.gather(*(_probed_geometry(source, sql, left) for sql in probes.values()),
-                                  return_exceptions=True)
+        tasks = {table: asyncio.ensure_future(_probed_geometry(source, sql, left)) for table, sql in probes.items()}
         try:
-            probed = await asyncio.wait_for(gathered, left)
-        except TimeoutError:
-            probed = [None] * len(probes)
-        for table, found in zip(probes, probed, strict=True):
-            geometry[table] = found if isinstance(found, dict) else None
+            await asyncio.wait(tasks.values(), timeout=left)
+        finally:
+            # Also when the caller is cancelled: a probe still running is cancelled and what it returns late is dropped
+            if pending := [task for task in tasks.values() if not task.done()]:
+                for task in pending:
+                    task.cancel()
+                await asyncio.shield(asyncio.wait(pending, timeout=CANCEL_GRACE))
+        for table, task in tasks.items():
+            done = task.done() and not task.cancelled() and task.exception() is None
+            geometry[table] = task.result() if done and isinstance(task.result(), dict) else None
     return {
         table: TableFacts(geometry=found or {}, units=units.get(table, {}))
         for table, found in geometry.items()

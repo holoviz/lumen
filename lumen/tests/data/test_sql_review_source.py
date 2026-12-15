@@ -115,6 +115,42 @@ async def test_a_cold_review_gives_up_in_time_without_blocking_the_event_loop():
     assert ticks >= 10
 
 
+class MixedPlaces(ColdPlaces):
+    """A cold source with a third, nonspatial table whose probe outlasts the review."""
+
+    def get_tables(self):
+        return ["places", "parks", "others"]
+
+
+@pytest.mark.parametrize("cancel", [False, True])
+async def test_a_slow_probe_keeps_the_facts_of_the_probes_that_finished(monkeypatch, cancel):
+    import lumen.data.sql_review as sql_review
+
+    stopped = []
+
+    async def probed(source, sql, timeout):
+        if "others" not in sql:
+            return {"geometry": True}
+        try:
+            await asyncio.sleep(10)
+        except asyncio.CancelledError:
+            stopped.append(sql)
+            raise
+
+    monkeypatch.setattr(sql_review, "_probed_geometry", probed)
+    review = areview_source_sql("SELECT a.n FROM places a, places b, others c", MixedPlaces(), timeout=0.3)
+    if cancel:
+        task = asyncio.ensure_future(review)
+        await asyncio.sleep(0.1)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    else:
+        findings = await review
+        assert any("without a spatial predicate" in finding for finding in findings), findings
+    assert len(stopped) == 1
+
+
 class SlowListing(ColdPlaces):
     """A source that inspects its database to list its tables, synchronously."""
 
