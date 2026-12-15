@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import gc
 import json
 
 from unittest.mock import patch
@@ -167,7 +166,7 @@ def test_a_dropped_viewer_stops_watching_its_pipeline(pipeline):
 def test_displayed_viewer_follows_its_pipeline_until_released(pipeline):
     watchers = len(pipeline.param.watchers.get("data", {}).get("value", []))
     layout = pn.panel(pipeline)
-    gc.collect()
+    assert collect()
     shape = _css_in(layout, "lumen-pipeline-shape")
     assert [o.object for o in shape] == ["3 rows · 3 columns"]
     pipeline.sql_transforms = [SQLLimit(limit=1)]

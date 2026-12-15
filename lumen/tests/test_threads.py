@@ -3,7 +3,7 @@ import threading
 import time
 import weakref
 
-from lumen.tests.threads import _collect_here, collect
+from lumen.tests.threads import _collect_here, _full_collections, collect
 
 
 class Cycle:
@@ -49,21 +49,41 @@ def test_collect_runs_a_full_collection_when_no_other_thread_is_collecting():
     assert collect()
 
 
-def test_collect_does_not_count_its_own_collections_against_the_timeout():
-    class Slow(Cycle):
+def test_collect_runs_another_collection_after_a_slow_one_frees_a_retainer():
+    # The retainer's slow finalizer drops the last reference to the cycle
+    # during the first collection, so only a second one can free it, and
+    # the first already took longer than the timeout.
+    retained = [Cycle()]
+    ref = weakref.ref(retained[0])
+
+    class Retainer(Cycle):
         def __del__(self):
             time.sleep(0.3)
+            retained.clear()
 
-    checks = []
+    enabled = gc.isenabled()
     gc.disable()
     try:
-        Slow()
-        assert collect(until=lambda: checks.append(None) or len(checks) > 1, timeout=0.1)
+        Retainer()
+        log = []
+        assert collect(until=lambda: ref() is None, timeout=0.1, log=log)
+        assert [full for full, _ in log] == [True, True]
+        assert log[0][1] >= 0.3
     finally:
-        gc.enable()
+        if enabled:
+            gc.enable()
 
 
-def test_collect_gives_up_on_objects_that_stay_alive():
-    start = time.monotonic()
-    assert not collect(until=lambda: False, timeout=60, collections=3)
-    assert time.monotonic() - start < 30
+def test_collect_gives_up_after_the_given_number_of_collections():
+    obj = Cycle()
+    ref = weakref.ref(obj)
+    me = threading.get_ident()
+    enabled = gc.isenabled()
+    gc.disable()
+    try:
+        before = _full_collections.get(me, 0)
+        assert not collect(until=lambda: ref() is None, timeout=600, collections=3)
+        assert _full_collections.get(me, 0) - before == 3
+    finally:
+        if enabled:
+            gc.enable()
