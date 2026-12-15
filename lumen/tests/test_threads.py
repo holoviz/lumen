@@ -3,7 +3,15 @@ import threading
 import time
 import weakref
 
-from lumen.tests.threads import _collect_here, _full_collections, collect
+from lumen.tests import threads
+from lumen.tests.threads import (
+    DEFAULT_COLLECTIONS, _collect_here, _full_collections, collect,
+    referrer_chains,
+)
+
+
+class Plain:
+    pass
 
 
 class Cycle:
@@ -35,7 +43,7 @@ def test_collect_waits_out_a_collection_on_another_thread():
         assert not collect(timeout=0.2, report=report)
         assert report["full"] == 0
         assert report["collecting"] == 0
-        assert report["waited"] >= 0.2
+        assert report["outside_gc"] >= 0.2
         assert ref() is not None
         threading.Timer(0.05, release.set).start()
         assert collect(until=lambda: ref() is None)
@@ -91,3 +99,30 @@ def test_collect_gives_up_after_the_given_number_of_collections():
     finally:
         if enabled:
             gc.enable()
+
+
+def test_collect_keeps_waiting_for_a_release_after_the_default_collections(monkeypatch):
+    # Fast collections used up the default cap in a fraction of a second,
+    # before a release by another thread that the timeout still allows for.
+    monkeypatch.setattr(threads, "_collect_here", lambda: True)
+    retained = [Plain()]
+    ref = weakref.ref(retained[0])
+    report = {}
+    timer = threading.Timer(0.6, retained.clear)
+    timer.start()
+    try:
+        assert collect(until=lambda: ref() is None, timeout=2, report=report)
+        assert report["full"] > DEFAULT_COLLECTIONS
+    finally:
+        timer.cancel()
+
+
+def test_referrer_chains_names_the_types_holding_an_object():
+    class Holder:
+        pass
+
+    holder = Holder()
+    holder.items = [Cycle()]
+    chains = referrer_chains(holder.items[0])
+    assert "Cycle <- list <- Holder" in chains
+    assert "referrer_chains" not in chains

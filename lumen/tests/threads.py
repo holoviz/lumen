@@ -10,6 +10,7 @@ runs. Between full collections one process running ``tests/evals`` reached
 reaches the limit fails with ``RuntimeError: can't start new thread``.
 """
 import gc
+import inspect
 import threading
 import time
 
@@ -24,6 +25,9 @@ except ImportError:
 
 # Collect once the process holds this many more threads than after the last collection
 THREAD_GROWTH = 500
+
+# Full collections after which collect() gives up, once its timeout has also passed
+DEFAULT_COLLECTIONS = 20
 
 _process = psutil.Process() if psutil else None
 _baseline = [0]
@@ -52,10 +56,54 @@ def _collect_here() -> bool:
     return _full_collections.get(me, 0) > before
 
 
+def referrer_chains(*objs, depth: int = 6, width: int = 3) -> str:
+    """
+    Describe what keeps each of ``objs`` alive as chains of type names, from
+    the object towards its referrers, following up to ``width`` referrers per
+    step to ``depth`` steps. Only types are reported, so the result is safe
+    to put in a failure message. This function's own frames are not followed.
+    """
+    lines = []
+    own_code = {referrer_chains.__code__}
+    own_ids = set()
+
+    def step(obj, seen, level):
+        label = type(obj).__name__
+        if inspect.isframe(obj):
+            label = f"frame:{obj.f_code.co_name}"
+        if level >= depth:
+            return [label + " <- ..."]
+        seen = seen | {id(obj)}
+        found = gc.get_referrers(obj)
+        own_ids.add(id(found))
+        referrers = [
+            r for r in found
+            if id(r) not in seen and id(r) not in own_ids
+            and not (inspect.isframe(r) and r.f_code in own_code)
+        ]
+        own_ids.add(id(referrers))
+        del found
+        if not referrers:
+            return [label]
+        chains = []
+        followed = referrers[:width]
+        own_ids.add(id(followed))
+        for r in followed:
+            chains.extend(f"{label} <- {c}" for c in step(r, seen, level + 1))
+        return chains
+
+    own_code.add(step.__code__)
+    for obj in objs:
+        if obj is None:
+            continue
+        lines.extend(step(obj, set(), 0))
+    return "; ".join(lines) or "nothing"
+
+
 def collect(
     until: Callable[[], bool] | None = None,
     timeout: float = 5,
-    collections: int = 20,
+    collections: int | None = None,
     report: dict[str, float] | None = None,
 ) -> bool:
     """
@@ -70,16 +118,20 @@ def collect(
     test waiting on a finalizer passes ``until`` rather than asserting right
     after one collection.
 
-    ``timeout`` bounds the time spent waiting on other threads and
-    finalizers, not the collections this thread runs. Late in a test run one
-    full collection of the worker's heap can take a second or more, and an
-    object that only becomes garbage during one collection (a finalizer
-    drops the last reference to it) needs another, which a wall clock budget
-    could cut off. Giving up after ``collections`` full collections here
-    still fails a real leak. ``report`` is updated after every attempt with
+    ``timeout`` bounds the time spent outside this thread's full collections,
+    waiting for other threads and finalizers. Late in a test run one full
+    collection of the worker's heap can take a second or more, and an object
+    that only becomes garbage during one collection (a finalizer drops the
+    last reference to it) needs another, which a wall clock budget could cut
+    off. So the retries are also capped: by default at 20 full collections,
+    but not before ``timeout`` seconds have passed, so that a release by
+    another thread shortly after a run of fast collections is still seen. An
+    explicit ``collections`` is a hard cap. Giving up after the cap still
+    fails a real leak. ``report`` is updated after every attempt with
     ``attempts``, ``full`` (full collections run here), ``collecting``
-    (seconds in them) and ``waited`` (seconds spent waiting on other
-    threads, the quantity ``timeout`` bounds), for failure messages.
+    (seconds in them) and ``outside_gc`` (all other elapsed seconds,
+    including retry sleeps; the quantity ``timeout`` bounds), for failure
+    messages.
     """
     start = time.monotonic()
     own = 0.0
@@ -93,13 +145,19 @@ def collect(
         if collected:
             own += took
             runs += 1
-        waited = time.monotonic() - start - own
+        elapsed = time.monotonic() - start
+        outside_gc = elapsed - own
         if report is not None:
-            report.update(attempts=attempts, full=runs, collecting=own, waited=waited)
+            report.update(attempts=attempts, full=runs, collecting=own, outside_gc=outside_gc)
         done = until() if until is not None else collected
         if done:
             return True
-        if runs >= collections or waited > timeout:
+        if outside_gc > timeout:
+            return False
+        if collections is not None:
+            if runs >= collections:
+                return False
+        elif runs >= DEFAULT_COLLECTIONS and elapsed > timeout:
             return False
         time.sleep(0.01)
 
