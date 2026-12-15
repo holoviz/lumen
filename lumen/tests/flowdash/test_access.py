@@ -35,7 +35,7 @@ from lumen.flowdash.choices import (
     source_presets, table_choices, table_presets,
 )
 from lumen.flowdash.data_section import DataPage
-from lumen.flowdash.metrics import ProjectMetrics
+from lumen.flowdash.metrics import ProjectMetrics, serves_lumen, shows_data
 from lumen.flowdash.metrics_admin import MetricsSettings
 from lumen.flowdash.nodes import add_legacy_tables
 from lumen.flowdash.project import (
@@ -455,9 +455,36 @@ def test_build_routes_attaches_session_access(tmp_path):
 def test_a_route_serving_no_app_is_served_as_it_is():
     import panel as pn
 
+    from bokeh.document import Document
+    from panel.io.document import set_curdoc
+
     page = pn.pane.Markdown("Not invited")
     uploads = SimpleNamespace(attach=lambda app: pytest.fail("a page that isn't an app got uploads"))
-    assert _lumen_session(lambda: page, uploads, data=True, default_title="Lumen")() is page
+    marks = []
+
+    def factory():
+        marks.append((serves_lumen(), shows_data()))
+        return page
+
+    with set_curdoc(Document()):
+        assert _lumen_session(factory, uploads, data=True, default_title="Lumen")() is page
+        assert marks == [(True, True)]
+        assert (serves_lumen(), shows_data()) == (False, False)
+
+
+def test_a_route_serving_an_app_marks_its_document(tmp_path):
+    from bokeh.document import Document
+    from panel.io.document import set_curdoc
+
+    csv = tmp_path / "orders.csv"
+    csv.write_text("order_id,amount\n1,50\n", encoding="utf-8")
+    routes = build_routes([str(csv)], db_path=tmp_path / "dash.db")
+    with set_curdoc(Document()):
+        app = routes["/"]()
+        try:
+            assert (serves_lumen(), shows_data()) == (True, True)
+        finally:
+            app.editor.dispose()
 
 
 def test_build_routes_serves_flowdash_sign_in_pages(tmp_path, monkeypatch):
@@ -468,6 +495,8 @@ def test_build_routes_serves_flowdash_sign_in_pages(tmp_path, monkeypatch):
         pytest.skip("panel-flowdash has no sign-in pages")
     from panel_flowdash.app import FlowDashApp
 
+    for name in ("FLOWDASH_USERS_DATABASE_URL", "FLOWDASH_DATABASE_URL", "FLOWDASH_ADMINS"):
+        monkeypatch.delenv(name, raising=False)
     monkeypatch.setattr(pn.config, "authorize_callback", None)
     monkeypatch.chdir(tmp_path)
     csv = tmp_path / "orders.csv"

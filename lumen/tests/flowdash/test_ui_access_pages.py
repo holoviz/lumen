@@ -27,6 +27,7 @@ pytestmark = pytest.mark.filterwarnings("ignore:reference already known")
 SECRET = "lumen-served-access-test"
 MEMBER = "ada@example.com"
 STRANGER = "mallory@example.com"
+FLOWDASH_ENV = ("FLOWDASH_USERS_DATABASE_URL", "FLOWDASH_DATABASE_URL", "FLOWDASH_ADMINS")
 
 
 @pytest.fixture(autouse=True)
@@ -70,6 +71,8 @@ def served(page, tmp_path, monkeypatch):
 
             return get_user
 
+    for name in FLOWDASH_ENV:
+        monkeypatch.delenv(name, raising=False)
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(pn.config, "oauth_provider", "github")
     monkeypatch.setattr(pn.config, "authorize_callback", None)

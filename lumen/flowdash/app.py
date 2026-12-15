@@ -41,7 +41,7 @@ from .decisions import decision_provider
 from .home import attach_home
 from .metadata import DESCRIPTIONS_KEY
 from .metrics import (
-    METRICS_KEY, ProjectMetrics, serve_data, serve_lumen,
+    METRICS_KEY, ProjectMetrics, serve_data, serve_lumen, unserve,
 )
 from .nodes import SOURCE_ALIASES_KEY, SOURCES_KEY
 from .project import (
@@ -648,11 +648,13 @@ def _lumen_session(
     def lumen_factory(*args: Any, **kwargs: Any) -> Any:
         import panel as pn
 
-        serve_lumen(pn.state.curdoc)
+        doc = pn.state.curdoc
+        serve_lumen(doc)
         if data:
-            serve_data(pn.state.curdoc)
+            serve_data(doc)
         app = factory(*args, **kwargs)
         if not isinstance(app, FlowDashApp):
+            unserve(doc)
             return app
         if default_title:
             _serve_titled(app, default_title)
