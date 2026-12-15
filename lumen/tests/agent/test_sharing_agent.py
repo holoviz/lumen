@@ -519,6 +519,27 @@ async def test_a_metric_node_withholds_its_headings_once_its_definition_is_gone(
         assert leaked(text, PERSONAL) == [] and "columns withheld" in text, text
 
 
+async def test_a_sql_metric_without_its_registered_query_withholds_its_values_under_masking(monkeypatch):
+    monkeypatch.setattr(sharing, "mask_pii", True)
+    sql = "SELECT contact || ' work' AS info FROM mails"
+    project = PROJECT + f'  mailing:\n    source: data\n    sql: "{sql}"\n'
+    session = AgentSession(
+        GridSource(uri=":memory:", tables=TABLES), FunctionModel(lambda m, i: ModelResponse([TextPart("")])),
+        metrics=read_metrics(parse_project(project, "flowdash.yaml")),
+    )
+    try:
+        mctx = SimpleNamespace(deps=session.deps)
+        await list_tables(mctx)
+        monkeypatch.setattr(data_module, "result_query", lambda pipeline: None)
+        texts = [await add_metric(mctx, "mailing", "mailing_node")]
+        texts += [await list_tables(mctx, node="mailing_node"), earlier_results(mctx.deps.ops)]
+        for text in texts:
+            assert leaked(text, PERSONAL) == [], text
+        assert "withheld" in texts[0] and "info" in texts[0], texts[0]
+    finally:
+        session.close()
+
+
 async def test_classifying_a_metric_result_derives_no_source(ctx, monkeypatch):
     monkeypatch.setattr(sharing, "share", "schema")
     await list_tables(ctx)
@@ -838,6 +859,28 @@ async def test_masking_samples_the_tables_as_they_are_after_a_refresh(monkeypatc
             for text in (await run_sql(sctx, sql), await add_sql(sctx, "data", "refreshed", sql)):
                 assert leaked(text, values) == [] and "masked columns" in text, text
         assert "-999" not in check_data(sctx, "refreshed")
+    finally:
+        session.close()
+
+
+async def test_a_source_that_caches_no_data_samples_each_read_again(monkeypatch):
+    from lumen.data.sql import _SAMPLES
+
+    monkeypatch.setattr(sharing, "mask_pii", True)
+    source = GridSource(uri=":memory:", tables={**TABLES, **BENIGN}, cache_data=False, cache_schema=False)
+    session = AgentSession(source, FunctionModel(lambda m, i: ModelResponse([TextPart("")])))
+    try:
+        sctx = SimpleNamespace(deps=session.deps)
+        await list_tables(sctx)
+        sql, values = PROJECTIONS[1]
+        text = await run_sql(sctx, sql)
+        assert "office work" in text and "masked" not in text, text
+        source._connection.execute(f"CREATE OR REPLACE VIEW mails AS {TABLES['mails']}")
+        for text in (await run_sql(sctx, sql), await add_sql(sctx, "data", "changed", sql)):
+            assert leaked(text, values) == [] and "masked columns" in text, text
+        # Without a sample of this read the listing withholds
+        assert leaked(await list_tables(sctx, node="changed"), values) == []
+        assert source not in _SAMPLES
     finally:
         session.close()
 
@@ -1354,6 +1397,40 @@ async def test_preparing_to_share_lists_the_tables_only_when_it_samples_and_off_
     assert (ticks >= 10) if listed else (elapsed < 0.1)
 
 
+async def test_a_sample_classified_past_its_deadline_leaves_the_loop_free_and_is_not_kept(monkeypatch):
+    from lumen.data import sql as sql_module
+
+    monkeypatch.setattr(sharing, "mask_pii", True)
+    classify = sql_module._classify
+
+    def slow(frame):
+        time.sleep(0.4)
+        return classify(frame)
+
+    monkeypatch.setattr(sql_module, "_classify", slow)
+    source = GridSource(uri=":memory:", tables=TABLES)
+    ticks, gaps = 0, []
+
+    async def tick():
+        nonlocal ticks
+        last = time.perf_counter()
+        while True:
+            await asyncio.sleep(0.005)
+            now = time.perf_counter()
+            gaps.append(now - last)
+            last, ticks = now, ticks + 1
+
+    ticker = asyncio.ensure_future(tick())
+    try:
+        found = await sql_module.prepare_disclosure("SELECT contact FROM mails", source, timeout=0.1)
+        await asyncio.sleep(0.5)
+    finally:
+        ticker.cancel()
+    assert found == {}
+    assert sql_module._samples_of(source) == {}
+    assert max(gaps) < 0.15, max(gaps)
+
+
 async def test_a_sample_that_completes_after_its_deadline_is_not_kept(monkeypatch):
     from lumen.data.sql import _samples_of, prepare_disclosure
 
@@ -1371,7 +1448,7 @@ async def test_a_sample_keeps_no_row_values_and_a_refresh_forgets_it(monkeypatch
     from lumen.data.sql import _SAMPLES, _samples_of, prepare_disclosure
 
     monkeypatch.setattr(sharing, "mask_pii", True)
-    source = GridSource(uri=":memory:", tables=TABLES, cache_data=False)
+    source = GridSource(uri=":memory:", tables=TABLES)
     await prepare_disclosure("SELECT employer FROM people", source)
     assert _samples_of(source)["people"] == {
         "full_name": True, "email": True, "employer": False, "salary": False, "score": False,

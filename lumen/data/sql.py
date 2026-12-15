@@ -36,7 +36,7 @@ from .sharing import (
 from .sql_review import in_memory_schemas
 from .utils import (
     clean_sql, format_error, format_unknown_name, model_error,
-    normalize_object_dtypes, truncate_to_tokens,
+    normalize_object_dtypes, results_by, truncate_to_tokens,
 )
 
 if t.TYPE_CHECKING:
@@ -362,17 +362,25 @@ _SAMPLES: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
 #: Seconds a query's tables are sampled for before the result is formatted
 SAMPLE_TIMEOUT = 5
 
-#: Seconds a sample the deadline cut off gets to stop its read
-CANCEL_GRACE = 1
+#: What samples found of a source's tables: by :func:`relation_key`, each
+#: table's columns in order, each with whether it looks like personal data
+Samples = dict[str, dict[str, bool]]
 
 
-def _samples_of(source: t.Any) -> dict[str, dict[str, bool]]:
+def _keeps_samples(source: t.Any) -> bool:
+    """Whether what samples of ``source`` find is kept until it drops its cached data: not when it caches no data."""
+    return bool(getattr(source, "cache_data", True))
+
+
+def _samples_of(source: t.Any) -> Samples:
     """
     What the samples read of ``source``'s tables since it last dropped its
-    cached data found: each table's columns in order, each with whether it
-    looks like personal data, never the values read. A refresh, which
-    starts a new cache generation, forgets them.
+    cached data found, never the values read. A refresh, which starts a new
+    cache generation, forgets them, and nothing is kept of a source that
+    caches no data, whose tables may change between two reads.
     """
+    if not _keeps_samples(source):
+        return {}
     revision = getattr(source, "_cache_generation", 0)
     try:
         held = _SAMPLES.get(source)
@@ -407,14 +415,20 @@ def _sample_query(table: exp.Table, dialect: str | None) -> str:
     return exp.select("*").from_(relation).limit(50).sql(dialect=dialect)
 
 
+def _classify(frame: t.Any) -> dict[str, bool]:
+    """The columns of ``frame`` in order, each with whether its name or values look like personal data."""
+    frame = as_pandas(frame)
+    return {str(col): looks_like_pii(str(col), frame[col].dropna().tolist()) for col in frame.columns}
+
+
 async def _read_sample(source: t.Any, query: str, timeout: float) -> dict[str, bool] | None:
     """
     The columns ``query`` returns on ``source`` in order, each with whether
-    its name or values look like personal data; None when it fails or times out.
+    its name or values look like personal data, classified off the event
+    loop; None when it fails.
     """
     try:
-        frame = as_pandas(await source.execute_with_timeout(query, timeout))
-        return {str(col): looks_like_pii(str(col), frame[col].dropna().tolist()) for col in frame.columns}
+        return await asyncio.to_thread(_classify, await source.execute_with_timeout(query, timeout))
     except Exception:
         return None
 
@@ -425,7 +439,7 @@ def _read(dialect: str | None) -> str | None:
 
 async def prepare_disclosure(
     sql: str | None, source: t.Any, timeout: float = SAMPLE_TIMEOUT, allowed: t.Collection[str] | None = None,
-) -> None:
+) -> Samples | None:
     """
     Sample the tables ``sql`` reads on ``source``, off the event loop and
     for at most ``timeout`` seconds in all, so that :func:`disclosure` can
@@ -433,14 +447,20 @@ async def prepare_disclosure(
     Only when masking is on, and only the tables in ``allowed``, by
     :func:`relation_key`, when given: the caller's session may read them.
     A source bound to one thread cannot be queried off the loop and is not
-    sampled, nor is a table that cannot be read in time, and a sample is
-    kept only when it completed in time and the source was not refreshed
-    meanwhile; what :func:`disclosure` cannot resolve it masks.
+    sampled, nor is a table that cannot be read and classified in time.
+
+    Returns what is known of the tables ``sql`` reads, to pass to
+    :func:`disclosure` as ``samples``; None when nothing was sampled. A
+    source that caches data keeps it until it is refreshed, provided it was
+    not refreshed while sampling; of one that caches none, only this call's
+    samples are known, so a later classification without them withholds.
     """
     if sharing.share != "sample" or not sharing.mask_pii or not sql or source is None or timeout <= 0:
-        return
+        return None
     if getattr(source, "_thread_bound", False):
-        return
+        return None
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout
     dialect = getattr(source, "dialect", None)
     cache = _samples_of(source)
     try:
@@ -451,24 +471,15 @@ async def prepare_disclosure(
             if key not in cache and (allowed is None or key in allowed)
         }
     except Exception:
-        return
-    if not queries:
-        return
-    tasks = {key: asyncio.ensure_future(_read_sample(source, query, timeout)) for key, query in queries.items()}
-    try:
-        done, _ = await asyncio.wait(tasks.values(), timeout=timeout)
-    finally:
-        # Also when the caller is cancelled: pending reads are cancelled and what they return late is dropped
-        if pending := [task for task in tasks.values() if not task.done()]:
-            for task in pending:
-                task.cancel()
-            # A source that can, e.g. DuckDB, interrupts the statement; another may leave its worker running
-            await asyncio.shield(asyncio.wait(pending, timeout=CANCEL_GRACE))
-    if _samples_of(source) is not cache:
-        return
-    for key, task in tasks.items():
-        if task in done and (sample := task.result()) is not None:
-            cache[key] = sample
+        return None
+    found = await results_by({key: _read_sample(source, query, timeout) for key, query in queries.items()}, deadline)
+    samples = {key: cache[key] for key in relations if key in cache}
+    samples.update({key: sample for key, sample in found.items() if sample is not None})
+    if _keeps_samples(source) and _samples_of(source) is cache:
+        cache.update(samples)
+    elif _keeps_samples(source):
+        return None
+    return samples
 
 
 def _column_of(node: Node, dialect: str | None) -> str | None:
@@ -527,17 +538,24 @@ def _held_columns(source: t.Any, table: str) -> dict[str, str] | None:
     return {col: "TEXT" for col in cached if col != "__len__"} if isinstance(cached, dict) else None
 
 
-def _personal_outputs(tree: exp.Expression, columns: list, source: t.Any, dialect: str | None) -> set | None:
+def _personal_outputs(
+    tree: exp.Expression, columns: list, source: t.Any, dialect: str | None, known: Samples | None = None,
+) -> set | None:
     """
     The ``columns`` of ``tree``'s result that carry the values of a column
     that looks like personal data, by its name or its own sampled values,
     under another name, e.g. ``full_name AS person`` or ``email || ''``;
     None when a pivot turns them into column names. Columns whose origin
     cannot be traced while the query reads personal data count as personal,
-    and with a source, so does every column of a table it was not sampled.
+    and with a source, so does every column of a table it was not sampled,
+    as ``known`` or else what the source keeps of its samples says.
     """
     relations = read_relations(tree)
-    samples = {key: sample for key in relations if (sample := _samples_of(source).get(key)) is not None} if source is not None else {}
+    if source is not None:
+        known = _samples_of(source) if known is None else known
+        samples = {key: sample for key in relations if (sample := known.get(key)) is not None}
+    else:
+        samples = {}
     strict = source is not None
     unread = strict and any(key not in samples for key in relations)
     refs = unread or any(looks_like_pii(col.name) for col in tree.find_all(exp.Column)) or any(
@@ -642,7 +660,9 @@ def _value_headings(tree: exp.Expression) -> bool:
 _PIVOT = re.compile(r"\bpivot\b", re.IGNORECASE)
 
 
-def disclosure(frame: t.Any = None, sql: str | None = None, source: t.Any = None) -> Disclosure:
+def disclosure(
+    frame: t.Any = None, sql: str | None = None, source: t.Any = None, samples: Samples | None = None,
+) -> Disclosure:
     """
     What of the result ``frame`` of the query ``sql`` on ``source`` the
     model may read. At "none" nothing but its row count; at "schema" its
@@ -681,7 +701,7 @@ def disclosure(frame: t.Any = None, sql: str | None = None, source: t.Any = None
     if unparsed:
         labels |= set(columns)
     elif tree is not None:
-        if (personal := _personal_outputs(tree, columns, source, dialect)) is None:
+        if (personal := _personal_outputs(tree, columns, source, dialect, samples)) is None:
             return Disclosure(labels=False, values=False)
         labels |= personal
     return Disclosure(masked=frozenset(labels))

@@ -27,6 +27,7 @@ from sqlglot import exp
 from sqlglot.optimizer.qualify import qualify
 from sqlglot.optimizer.scope import Scope, traverse_scope
 
+from ..data.relations import physical_tables
 from ..data.sharing import shares_values, sharing
 from ..data.sql import Disclosure
 from ..data.stats import (
@@ -448,16 +449,20 @@ def answer_notes(frame: Any, shown: Disclosure | None = None) -> list[str]:
             "meant: check them before presenting this as the answer."]
 
 
-def _read_tables(tree: exp.Expression, source: Source) -> dict[str, str]:
-    """The source tables ``tree`` reads, by their lowercased names."""
+def _listed(source: Source) -> list[str]:
+    """The tables ``source`` lists, none when it cannot list them."""
     try:
-        names = {table.lower(): table for table in source.get_tables()}
+        return list(source.get_tables())
     except Exception:
-        return {}
-    ctes = {cte.alias_or_name.lower() for cte in tree.find_all(exp.CTE)}
+        return []
+
+
+def _read_tables(tree: exp.Expression, listed: list[str]) -> dict[str, str]:
+    """The tables of ``listed`` that ``tree`` reads, by their lowercased names; not a name a CTE binds."""
+    names = {table.lower(): table for table in listed}
     return {
-        table.name.lower(): name for table in tree.find_all(exp.Table)
-        if table.name.lower() not in ctes and (name := names.get(table.name.lower())) is not None
+        table.name.lower(): name for table in physical_tables(tree)
+        if (name := names.get(table.name.lower())) is not None
     }
 
 
@@ -485,8 +490,11 @@ class Lineage:
     A query sqlglot cannot qualify has no scopes, so nothing in it resolves.
     """
 
-    def __init__(self, tree: exp.Expression, source: Source, stats: dict[str, TableStats], dialect: str | None):
-        self.tables = _read_tables(tree, source)
+    def __init__(
+        self, tree: exp.Expression, source: Source, stats: dict[str, TableStats], dialect: str | None,
+        tables: dict[str, str] | None = None,
+    ):
+        self.tables = _read_tables(tree, _listed(source)) if tables is None else tables
         self.stats = stats
         schema = {table: {col.name: "TEXT" for col in found.columns} for table, found in stats.items()}
         try:
@@ -809,8 +817,13 @@ async def query_notes(source: Source, sql: str, frame: Any,
     where the dates it reads end, when it reads today's date, and which of
     its text filters miss stored values. Text filters are checked on tables
     small enough to have exact statistics, on at most ``FILTERED_COLUMNS``
-    columns, with at most one cached query each.
+    columns, with at most one cached query each. Every note quotes values,
+    so while ``shown`` or data sharing withholds them the query is neither
+    parsed nor its source asked for its tables, which it lists off the
+    event loop.
     """
+    if not shares_values() or (shown is not None and not (shown.labels and shown.values)):
+        return []
     dialect = getattr(source, "dialect", None)
     try:
         tree = sqlglot.parse_one(sql, read=dialect)
@@ -818,16 +831,13 @@ async def query_notes(source: Source, sql: str, frame: Any,
         return []
     if tree is None:
         return []
-    tables = _read_tables(tree, source)
+    tables = _read_tables(tree, await asyncio.to_thread(_listed, source))
     stats = {table: found for table in set(tables.values()) if (found := stats_of(table)) is not None}
-    lineage = Lineage(tree, source, stats, dialect)
-    if sharing.share == "none" or (shown is not None and not shown.labels):
-        return []
+    lineage = Lineage(tree, source, stats, dialect, tables=tables)
     notes = []
-    if shares_values():
-        notes += relative_date_notes(tree, lineage)
-        if not notes and answer_notes(frame, shown):
-            notes += span_notes(lineage)
+    notes += relative_date_notes(tree, lineage)
+    if not notes and answer_notes(frame, shown):
+        notes += span_notes(lineage)
     by_column: dict[tuple[str, str], list[TextFilter]] = {}
     for found in text_filters(tree, lineage, dialect):
         if stats[found.table].method == EXACT and shares_values(found.column.name):

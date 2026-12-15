@@ -19,6 +19,7 @@ from ..transforms.sql import SQLLimit
 from ..util import get_dataframe_schema
 from .relations import cte_binding, physical_tables
 from .stats import get_stats_store
+from .utils import results_by
 
 #: Functions whose result is in the units of the geometry's CRS
 _MEASURES = {"ST_AREA", "ST_LENGTH", "ST_PERIMETER", "ST_DISTANCE"}
@@ -117,10 +118,6 @@ async def _probed_geometry(source: Any, sql: str, timeout: float) -> dict[str, b
     return _schema_geometry(get_dataframe_schema(frame)["items"]["properties"])
 
 
-#: Seconds a probe the review's deadline cut off gets to stop its read
-CANCEL_GRACE = 1
-
-
 def _known_facts(
     source: Any, tables: list[str],
 ) -> tuple[dict[str, dict | None], dict[str, str], dict[str, dict[str, str]]]:
@@ -160,19 +157,12 @@ async def source_table_facts(
         geometry, probes, units = await asyncio.wait_for(asyncio.to_thread(_known_facts, source, tables), timeout)
     except Exception:
         geometry, probes, units = dict.fromkeys(tables), {}, {}
-    if probes and (left := deadline - loop.time()) > 0:
-        tasks = {table: asyncio.ensure_future(_probed_geometry(source, sql, left)) for table, sql in probes.items()}
-        try:
-            await asyncio.wait(tasks.values(), timeout=left)
-        finally:
-            # Also when the caller is cancelled: a probe still running is cancelled and what it returns late is dropped
-            if pending := [task for task in tasks.values() if not task.done()]:
-                for task in pending:
-                    task.cancel()
-                await asyncio.shield(asyncio.wait(pending, timeout=CANCEL_GRACE))
-        for table, task in tasks.items():
-            done = task.done() and not task.cancelled() and task.exception() is None
-            geometry[table] = task.result() if done and isinstance(task.result(), dict) else None
+    if probes and deadline > loop.time():
+        found = await results_by(
+            {table: _probed_geometry(source, sql, deadline - loop.time()) for table, sql in probes.items()}, deadline,
+        )
+        for table in probes:
+            geometry[table] = found[table] if isinstance(found.get(table), dict) else None
     return {
         table: TableFacts(geometry=found or {}, units=units.get(table, {}))
         for table, found in geometry.items()

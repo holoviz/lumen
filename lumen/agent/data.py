@@ -21,7 +21,7 @@ from ..data.quality import lint_data
 from ..data.sharing import looks_like_pii, sharing
 from ..data.sql import (
     PROMPT_OTHER_TABLES, SAMPLE_TIMEOUT, SCHEMA_MAX_TOKENS, Disclosure,
-    ExplorationError, disclosure, execute_distinct_values,
+    ExplorationError, Samples, disclosure, execute_distinct_values,
     fetch_exploration_result, format_exploration_result, prepare_disclosure,
 )
 from ..data.sql_names import check_names, describe, source_schema
@@ -343,14 +343,16 @@ def _expanded(source: BaseSQLSource, sql: str) -> tuple[BaseSQLSource, str]:
         return source, sql
 
 
-def shown_of(source: BaseSQLSource, sql: str, frame) -> Disclosure:
+def shown_of(source: BaseSQLSource, sql: str, frame, samples: Samples | None = None) -> Disclosure:
     """
     What the model may read of ``frame``, the result of ``sql`` on
     ``source``, the source or earlier result it runs on: the query is
     expanded onto the root source, so a column renamed in an earlier
-    result is traced to the column it reads.
+    result is traced to the column it reads. ``samples`` are what
+    :func:`prepare_shown` found of the tables it reads.
     """
-    return disclosure(frame, *reversed(_expanded(source, sql)))
+    root, statement = _expanded(source, sql)
+    return disclosure(frame, statement, root, samples)
 
 
 def _sampling(root: Source) -> bool:
@@ -375,55 +377,63 @@ def readable_tables(ops, source: Source, listed: list[str] | None = None) -> fro
     return frozenset(table.lower() for table in tables)
 
 
-async def prepare_sample(ops, root: Source, statement: str) -> None:
+async def prepare_sample(ops, root: Source, statement: str) -> Samples | None:
     """
     Sample the tables ``statement`` reads on ``root`` that the session
-    ``ops`` may read, within one deadline in all. Nothing is listed, and
-    nothing read, unless the result is going to be classified by sampling;
-    the source lists its tables off the event loop.
+    ``ops`` may read, within one deadline in all, and return what is known
+    of them, to classify the result with. Nothing is listed, and nothing
+    read, unless the result is going to be classified by sampling; the
+    source lists its tables off the event loop.
     """
     if not statement or not _sampling(root):
-        return
+        return None
     deadline = asyncio.get_running_loop().time() + SAMPLE_TIMEOUT
     try:
         listed = await asyncio.wait_for(asyncio.to_thread(listed_tables, root), SAMPLE_TIMEOUT)
     except Exception as exc:
         log_debug(f"Could not list the tables of the source, sampling none: {type(exc).__name__}")
-        return
+        return None
     allowed = readable_tables(ops, root, listed)
-    await prepare_disclosure(statement, root, timeout=max(deadline - asyncio.get_running_loop().time(), 0), allowed=allowed)
+    return await prepare_disclosure(statement, root, timeout=max(deadline - asyncio.get_running_loop().time(), 0), allowed=allowed)
 
 
-async def prepare_shown(ops, source: BaseSQLSource, sql: str) -> None:
+async def prepare_shown(ops, source: BaseSQLSource, sql: str) -> Samples | None:
     """
     Sample the tables ``sql`` reads that the session ``ops`` may read, off
-    the event loop, so :func:`shown_of` can classify their columns.
+    the event loop, and return what is known of them, so :func:`shown_of`
+    can classify their columns.
     """
     root, statement = _expanded(source, sql)
-    await prepare_sample(ops, root, statement)
+    return await prepare_sample(ops, root, statement)
 
 
-async def prepare_metric(ops, pipeline) -> None:
+async def prepare_metric(ops, pipeline) -> Samples | None:
     """:func:`prepare_shown` of the compiled query of a metric's ``pipeline``."""
     if (query := result_query(pipeline)) is not None:
-        await prepare_shown(ops, *query)
+        return await prepare_shown(ops, *query)
+    return None
 
 
-def metric_shown(metric: Metric, frame, pipeline=None) -> Disclosure:
+def metric_shown(metric: Metric, frame, pipeline=None, samples: Samples | None = None) -> Disclosure:
     """
     What the model may read of ``frame``, a result of ``metric``, as the
     compiled query of its ``pipeline`` on the source it reads decides, for
     a structured metric as for a SQL one. Without the compiled query a SQL
-    metric's own query decides, and with masking on a structured metric
+    metric's own query decides its column names, but with masking on none
+    of its values are shared: without the source nothing tells which
+    values look like personal data. With masking on a structured metric
     shares only the values of its counts.
     """
     shown = disclosure(frame)
     if not shown.labels:
         return shown
     if (query := result_query(pipeline)) is not None:
-        return shown_of(*query, frame)
+        return shown_of(*query, frame, samples)
     if metric.sql:
-        return disclosure(frame, metric.sql)
+        shown = disclosure(frame, metric.sql)
+        if shown.labels and shown.values and sharing.mask_pii:
+            return Disclosure(values=False)
+        return shown
     if not (shown.values and sharing.mask_pii):
         return shown
     counts = set()
@@ -436,20 +446,24 @@ def metric_shown(metric: Metric, frame, pipeline=None) -> Disclosure:
     return Disclosure(masked=frozenset(shown.masked | {c for c in getattr(frame, "columns", []) if c not in counts}))
 
 
-async def prepare_node(ops, name: str, depth: int = 0) -> None:
-    """:func:`prepare_shown` of the queries behind node ``name``, which :func:`node_shown` reads the result of."""
+async def prepare_node(ops, name: str, depth: int = 0) -> Samples | None:
+    """
+    :func:`prepare_shown` of the queries behind node ``name``, which
+    :func:`node_shown` reads the result of, with what is known of them.
+    """
     try:
         component = _graph.component_of(ops, name)
         if component in (SQL_ID, METRIC_ID):
             if (query := result_query(_graph.output(ops, name, "pipeline"))) is not None:
-                await prepare_shown(ops, *query)
+                return await prepare_shown(ops, *query)
         elif component == ANALYSIS_ID and depth <= 8 and (feeding := _graph.feeding_all(ops, f"{name}.pipeline")):
-            await prepare_node(ops, feeding[0].split(".", 1)[0], depth + 1)
+            return await prepare_node(ops, feeding[0].split(".", 1)[0], depth + 1)
     except (OperationError, ValueError, KeyError, AttributeError, StopIteration):
         pass
+    return None
 
 
-def node_shown(ops, name: str, frame, depth: int = 0) -> Disclosure:
+def node_shown(ops, name: str, frame, depth: int = 0, samples: Samples | None = None) -> Disclosure:
     """
     What the model may read of ``frame``, node ``name``'s result: a SQL
     node's as its query decides, a metric node's as its metric's
@@ -458,7 +472,8 @@ def node_shown(ops, name: str, frame, depth: int = 0) -> Disclosure:
     masking on, the values of every column it does not pass through
     unchanged from an unmasked column of its input, e.g. a renamed one.
     An analysis whose input cannot be traced shares nothing while sharing
-    is restricted.
+    is restricted. ``samples`` are what :func:`prepare_node` found of the
+    tables behind it.
     """
     shown = disclosure(frame)
     if not shown.labels or (sharing.share == "sample" and not sharing.mask_pii):
@@ -471,7 +486,7 @@ def node_shown(ops, name: str, frame, depth: int = 0) -> Disclosure:
         if component in (SQL_ID, METRIC_ID):
             # The query the node registered its result with; deriving its source again would read on the loop
             if (query := result_query(_graph.output(ops, name, "pipeline"))) is not None:
-                return shown_of(*query, frame)
+                return shown_of(*query, frame, samples)
             metric = _graph.metrics(ops).get(_graph.config_of(ops, name).get("metric"))
             if component == SQL_ID or metric is None:
                 # Without its query or definition nothing tells where the columns and values come from
@@ -481,7 +496,7 @@ def node_shown(ops, name: str, frame, depth: int = 0) -> Disclosure:
             return shown
         node = feeding[0].split(".", 1)[0]
         upstream = _graph.output(ops, node, "data")
-        inherited = node_shown(ops, node, upstream, depth + 1)
+        inherited = node_shown(ops, node, upstream, depth + 1, samples)
     except (OperationError, ValueError, KeyError, AttributeError, StopIteration):
         return Disclosure(labels=False, values=False)
     if not inherited.labels:
@@ -1109,8 +1124,8 @@ async def run_sql(ctx: RunContext[FlowDashDeps], sql: str, source: str | None = 
     except ExplorationError as exc:
         return str(exc)
     record_query(root, statement, context=context, tool="run_sql")
-    await prepare_sample(ctx.deps.ops, root, statement)
-    shown = disclosure(frame, statement, root)
+    samples = await prepare_sample(ctx.deps.ops, root, statement)
+    shown = disclosure(frame, statement, root, samples)
     text = preview(frame, shown, capped=capped, checks=False)
     if not shown.labels:
         return text

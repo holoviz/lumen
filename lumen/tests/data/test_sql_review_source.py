@@ -124,7 +124,7 @@ class MixedPlaces(ColdPlaces):
 
 @pytest.mark.parametrize("cancel", [False, True])
 async def test_a_slow_probe_keeps_the_facts_of_the_probes_that_finished(monkeypatch, cancel):
-    import lumen.data.sql_review as sql_review
+    from lumen.data import sql_review
 
     stopped = []
 
@@ -149,6 +149,54 @@ async def test_a_slow_probe_keeps_the_facts_of_the_probes_that_finished(monkeypa
         findings = await review
         assert any("without a spatial predicate" in finding for finding in findings), findings
     assert len(stopped) == 1
+
+
+async def test_a_probe_that_returns_after_the_deadline_is_dropped(monkeypatch):
+    from lumen.data import sql_review
+
+    async def probed(source, sql, timeout):
+        if "others" not in sql:
+            return {"geometry": True}
+        try:
+            await asyncio.sleep(10)
+        except asyncio.CancelledError:
+            # Returns geometry late instead of stopping
+            return {"geometry": True}
+
+    monkeypatch.setattr(sql_review, "_probed_geometry", probed)
+    facts = await sql_review.source_table_facts(MixedPlaces(), ["places", "others"], timeout=0.3)
+    assert facts["places"].geometry == {"geometry": True}
+    assert facts["others"].geometry == {}
+
+
+async def test_bounded_work_retrieves_every_error_also_when_its_caller_is_cancelled(caplog):
+    import gc
+
+    from lumen.data.utils import results_by
+
+    loop = asyncio.get_running_loop()
+
+    async def fails():
+        await asyncio.sleep(0.01)
+        raise RuntimeError("probe failed")
+
+    async def late():
+        try:
+            await asyncio.sleep(10)
+        except asyncio.CancelledError:
+            await asyncio.sleep(0.05)
+            return "late"
+
+    assert await results_by({"ok": asyncio.sleep(0, "ok"), "fails": fails(), "late": late()}, loop.time() + 0.1) == {
+        "ok": "ok"}
+    task = asyncio.ensure_future(results_by({"fails": fails(), "late": late()}, loop.time() + 5))
+    await asyncio.sleep(0.05)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    await asyncio.sleep(0.1)
+    gc.collect()
+    assert "exception was never retrieved" not in caplog.text
 
 
 class SlowListing(ColdPlaces):

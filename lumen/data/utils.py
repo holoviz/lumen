@@ -139,6 +139,48 @@ def model_error(error: BaseException | str, max_length: int = 1000) -> str:
             "from you.")
 
 
+#: Seconds work a deadline cut off gets to stop before it is left running
+CANCEL_GRACE = 1
+
+
+async def results_by(
+    work: dict[Any, Any], deadline: float, grace: float = CANCEL_GRACE,
+) -> dict[Any, Any]:
+    """
+    The results of the awaitables in ``work``, by key, that completed
+    without an error by ``deadline``, a time on the running loop's clock.
+    Work still running then is cancelled and gets ``grace`` seconds to
+    stop, also when the caller is cancelled; what it returns after the
+    deadline is dropped, and every error is retrieved, also of work that
+    outlives the grace period.
+    """
+    loop = asyncio.get_running_loop()
+    finished: dict[asyncio.Future, float] = {}
+
+    def settle(task: asyncio.Future) -> None:
+        finished[task] = loop.time()
+        if not task.cancelled():
+            task.exception()
+
+    tasks = {key: asyncio.ensure_future(item) for key, item in work.items()}
+    for task in tasks.values():
+        task.add_done_callback(settle)
+    if not tasks:
+        return {}
+    try:
+        await asyncio.wait(tasks.values(), timeout=max(deadline - loop.time(), 0))
+    finally:
+        if pending := [task for task in tasks.values() if not task.done()]:
+            for task in pending:
+                task.cancel()
+            # A source that can, e.g. DuckDB, interrupts the statement; another may leave its worker running
+            await asyncio.shield(asyncio.wait(pending, timeout=grace))
+    return {
+        key: task.result() for key, task in tasks.items()
+        if finished.get(task, math.inf) <= deadline and not task.cancelled() and task.exception() is None
+    }
+
+
 def process_enums(spec, num_cols, limit=None, include_enum=True, reduce_enums=True, include_empty_fields=False):
     """
     Process enum values in a schema field specification.
