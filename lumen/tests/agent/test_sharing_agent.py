@@ -17,7 +17,7 @@ from pydantic_ai import ModelRetry
 from pydantic_ai.messages import ModelResponse, TextPart
 from pydantic_ai.models.function import FunctionModel
 
-from lumen.agent import AgentSession, _graph
+from lumen.agent import AgentSession, _graph, data as data_module
 from lumen.agent.authoring import (
     CheckedConfig, add_chart, add_metric, add_sql,
 )
@@ -25,6 +25,7 @@ from lumen.agent.data import (
     check_data, distinct_values, earlier_results, list_tables, run_sql,
 )
 from lumen.data.sharing import MASK, sharing
+from lumen.flowdash import nodes
 from lumen.flowdash.metrics import read_metrics
 from lumen.flowdash.project import parse_project
 from lumen.sources.duckdb import DuckDBSource
@@ -495,6 +496,35 @@ async def test_withheld_pivot_headings_stay_withheld_in_every_later_call(ctx, mo
     assert "columns withheld" in texts[0] and "columns withheld" in texts[1]
 
 
+@pytest.mark.parametrize("setting", [("share", "schema"), ("mask_pii", True)])
+@pytest.mark.parametrize("lost", ["metric", "query"])
+async def test_a_metric_node_withholds_its_headings_once_its_definition_is_gone(ctx, monkeypatch, setting, lost):
+    monkeypatch.setattr(sharing, *setting)
+    await list_tables(ctx)
+    await add_metric(ctx, "pivot_pay", "pivot_metric")
+    monkeypatch.setattr(_graph, "metrics", lambda ops: {})
+    if lost == "query":
+        monkeypatch.setattr(data_module, "result_query", lambda pipeline: None)
+    texts = [await list_tables(ctx, node="pivot_metric"), earlier_results(ctx.deps.ops)]
+    for text in texts:
+        assert leaked(text, PERSONAL) == [] and "columns withheld" in text, text
+
+
+async def test_classifying_a_metric_result_derives_no_source(ctx, monkeypatch):
+    monkeypatch.setattr(sharing, "share", "schema")
+    await list_tables(ctx)
+    await add_metric(ctx, "pivot_pay", "pivot_metric")
+    pipeline = _graph.output(ctx.deps.ops, "pivot_metric", "pipeline")
+    nodes._RESULT_SOURCES[pipeline][1] = None
+
+    def derive(*args, **kwargs):
+        raise AssertionError("derived a source to classify a result")
+
+    monkeypatch.setattr(nodes, "derive", derive)
+    for text in (await list_tables(ctx, node="pivot_metric"), earlier_results(ctx.deps.ops)):
+        assert leaked(text, PERSONAL) == [] and "columns withheld" in text, text
+
+
 async def test_a_follower_of_a_pivot_inherits_its_columns_when_sharing_is_open(ctx):
     await list_tables(ctx)
     await add_sql(ctx, "data", "pivoted", "PIVOT people ON full_name USING count(*)")
@@ -801,6 +831,28 @@ async def test_a_failed_sample_masks_the_projection_and_is_retried(ctx, source, 
     assert leaked(await run_sql(ctx, sql), PERSONAL) == []
     assert samples == [True, False]
     assert "masked columns: info" in await run_sql(ctx, sql)
+
+
+async def test_a_failed_sample_on_one_side_of_a_join_masks_what_it_cannot_resolve(ctx, source, monkeypatch):
+    monkeypatch.setattr(sharing, "mask_pii", True)
+    await list_tables(ctx)
+    execute, failing = source.execute_with_timeout, [True]
+
+    async def flaky(sql, *args, **kwargs):
+        if "mails" in sql and "LIMIT 50" in sql.upper() and failing[0]:
+            raise TimeoutError("sample timed out")
+        return await execute(sql, *args, **kwargs)
+
+    monkeypatch.setattr(source, "execute_with_timeout", flaky)
+    sql = "SELECT contact || ' work' AS info, id FROM mails CROSS JOIN air"
+    texts = [await run_sql(ctx, sql), await add_sql(ctx, "data", "joined", sql)]
+    for text in texts:
+        assert leaked(text, PERSONAL) == [] and "masked columns: info" in text, text
+        assert "masked columns: info, id" not in text, text
+    failing[0] = False
+    text = await run_sql(ctx, sql)
+    assert leaked(text, PERSONAL) == [] and "masked columns: info" in text, text
+    assert "masked columns: info, id" not in text, text
 
 
 @pytest.mark.parametrize("sql", [
@@ -1267,6 +1319,87 @@ async def test_a_kpi_reply_withholds_a_computed_count_but_not_the_row_count(ctx,
     assert "= 3" not in text and "withholds" in text and card("filled") == 3, text
     text = add_kpi(ctx, "pay", "rows", aggregate="count")
     assert "= 3" in text and card("rows") == 3, text
+
+
+@pytest.mark.parametrize("setting", [("share", "schema"), ("share", "none"), ("mask_pii", True)])
+async def test_a_kpi_of_a_column_named_count_is_not_a_row_count(ctx, monkeypatch, setting):
+    from lumen.agent.controls import add_kpi
+
+    monkeypatch.setattr(sharing, *setting)
+    await list_tables(ctx)
+    ops = ctx.deps.ops
+    await add_sql(ctx, "data", "top", "SELECT ssn AS count FROM contacts ORDER BY ssn DESC LIMIT 1")
+    text = add_kpi(ctx, "top", "top_kpi")
+    assert "523" not in text and "withholds" in text, text
+    assert ops.editor.node_component(ops.instance_id("top_kpi")).value == 523456789
+    await add_sql(ctx, "data", "rows", "SELECT ssn FROM contacts")
+    text = add_kpi(ctx, "rows", "rows_kpi", aggregate="count")
+    assert "= 2" in text, text
+
+
+async def test_a_kpi_of_a_derived_column_follows_the_mask_of_what_it_reads(ctx, monkeypatch):
+    from lumen.agent.controls import add_kpi
+    from lumen.flowdash.transforms import DERIVE_ID
+
+    monkeypatch.setattr(sharing, "mask_pii", True)
+    await list_tables(ctx)
+    ops = ctx.deps.ops
+    await add_sql(ctx, "data", "ids", "SELECT ssn, LENGTH(employer) AS size FROM contacts")
+    ops.add_node(DERIVE_ID, {"column": "copy", "expression": "ssn"}, name="copied")
+    ops.connect("ids.result", "copied.pipeline")
+    ops.add_node(DERIVE_ID, {"column": "size_copy", "expression": "size"}, name="sizes")
+    ops.connect("ids.result", "sizes.pipeline")
+    text = add_kpi(ctx, "copied", "copy_kpi", column="copy", aggregate="max")
+    assert "523" not in text and "withholds" in text, text
+    text = add_kpi(ctx, "sizes", "size_kpi", column="size_copy", aggregate="max")
+    assert "= 13" in text, text
+
+
+@pytest.mark.parametrize("setting", [("share", "schema"), ("share", "none"), ("mask_pii", True)])
+async def test_a_failing_kpi_input_withholds_the_engine_message(ctx, monkeypatch, setting):
+    from lumen.agent.controls import add_kpi
+    from lumen.flowdash.transforms import DERIVE_ID
+
+    monkeypatch.setattr(sharing, *setting)
+    await list_tables(ctx)
+    ops = ctx.deps.ops
+    await add_sql(ctx, "data", "names", "SELECT full_name, salary FROM people")
+    ops.add_node(DERIVE_ID, {"column": "n", "expression": "CAST(full_name AS INTEGER)"}, name="cast")
+    ops.connect("names.result", "cast.pipeline")
+    with pytest.raises(ModelRetry) as retry:
+        add_kpi(ctx, "cast", "cast_kpi", column="n", aggregate="max")
+    assert leaked(str(retry.value), PERSONAL) == [] and "withheld" in str(retry.value), str(retry.value)
+
+
+@pytest.mark.parametrize("setting", [("share", "schema"), ("share", "none"), ("mask_pii", True)])
+async def test_a_filter_control_reply_withholds_options_and_bounds(ctx, monkeypatch, setting):
+    from lumen.agent.authoring import add_table
+    from lumen.agent.controls import add_filter_control
+
+    monkeypatch.setattr(sharing, *setting)
+    await list_tables(ctx)
+    ops = ctx.deps.ops
+    await add_sql(ctx, "data", "rows", "SELECT full_name, ssn FROM people CROSS JOIN contacts")
+    add_table(ctx, "rows", "rows_table")
+    with pytest.raises(ModelRetry) as retry:
+        add_filter_control(ctx, "rows", "full_name", "pick", control="select", value="Nobody")
+    assert leaked(str(retry.value), PERSONAL) == [] and "withholds" in str(retry.value), str(retry.value)
+    text = add_filter_control(ctx, "rows", "ssn", "span", control="range")
+    assert "523456789" not in text and "-999" not in text and "withholds" in text, text
+    widget = ops.editor.node_component(ops.instance_id("span"))._widget
+    assert (widget.start, widget.end) == (-999, 523456789)
+
+
+async def test_a_filter_control_reply_names_shared_values(ctx):
+    from lumen.agent.authoring import add_table
+    from lumen.agent.controls import add_filter_control
+
+    await list_tables(ctx)
+    await add_sql(ctx, "data", "rows", "SELECT full_name, ssn FROM people CROSS JOIN contacts")
+    add_table(ctx, "rows", "rows_table")
+    with pytest.raises(ModelRetry, match="Zebulon Quarry"):
+        add_filter_control(ctx, "rows", "full_name", "pick", control="select", value="Nobody")
+    assert "-999 to 523456789" in add_filter_control(ctx, "rows", "ssn", "span", control="range")
 
 
 @pytest.mark.parametrize("setting", [("share", "schema"), ("mask_pii", True)])

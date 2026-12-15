@@ -44,9 +44,11 @@ from ..flowdash.audit import record_query
 from ..flowdash.catalog import hidden_reads, turned_off
 from ..flowdash.home import scope_of
 from ..flowdash.metrics import Metric
-from ..flowdash.nodes import effective_limit, result_source, result_table
+from ..flowdash.nodes import effective_limit, result_query, result_table
 from ..flowdash.results import expand, merge, results_of
-from ..flowdash.transforms import TRANSFORM_COMPONENTS
+from ..flowdash.transforms import (
+    COLUMN_USES, COUNT_COLUMN, TRANSFORM_COMPONENTS,
+)
 from ..sources.base import BaseSQLSource, Source
 from ..util import as_pandas
 from . import _graph
@@ -368,7 +370,7 @@ def readable_tables(ops, source: Source, listed: list[str] | None = None) -> fro
         if (scope := scope_of(ops)) is not None:
             tables = scope.filter(source, tables)
     except Exception as exc:
-        log_debug(f"Could not list the tables the session may read, sampling none: {exc!r}")
+        log_debug(f"Could not list the tables the session may read, sampling none: {type(exc).__name__}")
         return frozenset()
     return frozenset(table.lower() for table in tables)
 
@@ -386,7 +388,7 @@ async def prepare_sample(ops, root: Source, statement: str) -> None:
     try:
         listed = await asyncio.wait_for(asyncio.to_thread(listed_tables, root), SAMPLE_TIMEOUT)
     except Exception as exc:
-        log_debug(f"Could not list the tables of the source, sampling none: {exc!r}")
+        log_debug(f"Could not list the tables of the source, sampling none: {type(exc).__name__}")
         return
     allowed = readable_tables(ops, root, listed)
     await prepare_disclosure(statement, root, timeout=max(deadline - asyncio.get_running_loop().time(), 0), allowed=allowed)
@@ -402,10 +404,8 @@ async def prepare_shown(ops, source: BaseSQLSource, sql: str) -> None:
 
 
 def _result_query(pipeline) -> tuple[BaseSQLSource, str] | None:
-    """The source holding a metric's ``pipeline`` result as a table and the query that reads it."""
-    if pipeline is None or (source := result_source(pipeline)) is None:
-        return None
-    return source, sqlglot.exp.select("*").from_(sqlglot.exp.to_table(result_table(pipeline))).sql()
+    """The source a metric's ``pipeline`` runs on and the query its result is registered with; reads nothing."""
+    return None if pipeline is None else result_query(pipeline)
 
 
 async def prepare_metric(ops, pipeline) -> None:
@@ -479,10 +479,14 @@ def node_shown(ops, name: str, frame, depth: int = 0) -> Disclosure:
             source = merge([_graph.source_of(ops, port) for port in _graph.feeding_all(ops, f"{name}.source")])
             return shown_of(source, _graph.config_of(ops, name).get("sql") or "", frame)
         if component == METRIC_ID:
+            pipeline = _graph.output(ops, name, "pipeline")
+            if (query := _result_query(pipeline)) is not None:
+                return shown_of(*query, frame)
             metric = _graph.metrics(ops).get(_graph.config_of(ops, name).get("metric"))
             if metric is None:
-                return shown
-            return metric_shown(metric, frame, _graph.output(ops, name, "pipeline"))
+                # Without its definition nothing tells where the columns and values come from
+                return Disclosure(labels=False, values=False)
+            return metric_shown(metric, frame, pipeline)
         if component != ANALYSIS_ID or not (feeding := _graph.feeding_all(ops, f"{name}.pipeline")):
             return shown
         node = feeding[0].split(".", 1)[0]
@@ -644,8 +648,35 @@ def node_disclosure(ops, name: str, depth: int = 0) -> Disclosure:
             feeder = None
         if feeder is None or feeder == name:
             return Disclosure(labels=False, values=False)
-        return node_disclosure(ops, feeder, depth + 1)
+        return _through(ops, name, node_disclosure(ops, feeder, depth + 1))
     return node_shown(ops, name, frame)
+
+
+def _through(ops, name: str, inherited: Disclosure) -> Disclosure:
+    """
+    What node ``name``, a node without rows of its own, shares of what the
+    node feeding it shares, ``inherited``: a transform masks every output
+    column that reads a masked input column, e.g. one derived from it under
+    another name, and shares nothing when what it reads cannot be told.
+    """
+    if not inherited.labels or not inherited.values or not inherited.masked:
+        return inherited
+    try:
+        component = _graph.component_of(ops, name)
+        if component not in COLUMN_USES:
+            return inherited
+        config = _graph.config_of(ops, name)
+        use = COLUMN_USES[component](config)
+        derived = config.get("column") or ""
+        if derived and config.get("expression"):
+            # An expression that does not parse reads columns nothing can name
+            sqlglot.parse_one(config["expression"], read="duckdb")
+        hidden = {str(column).lower() for column in inherited.masked}
+        outputs = {*use.reads, *inherited.masked, COUNT_COLUMN, derived} - {""}
+        masked = {column for column in outputs if {str(c).lower() for c in use.lineage(column)} & hidden}
+    except Exception:
+        return Disclosure(labels=False, values=False)
+    return Disclosure(masked=frozenset(inherited.masked | masked))
 
 
 def columns_clause(ops, name: str, columns: Any) -> str:

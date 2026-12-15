@@ -601,6 +601,22 @@ def result_source(pipeline: Pipeline) -> BaseSQLSource | None:
     return entry[1]
 
 
+def result_query(pipeline: Any) -> tuple[BaseSQLSource, str] | None:
+    """
+    The source the SQL or metric node that compiled ``pipeline`` runs on
+    and the full query that defines its result, as registered: no source
+    is derived and nothing is read, so it is safe on the event loop.
+    """
+    try:
+        entry = _RESULT_SOURCES.get(pipeline)
+    except TypeError:
+        return None
+    if entry is None:
+        return None
+    source, _table, sql, _schema = entry[0]
+    return source, sql
+
+
 def result_table(pipeline: Any) -> str | None:
     """The name a query on ``result_source(pipeline)`` reads the result by, None for no such result."""
     try:

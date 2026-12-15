@@ -18,6 +18,7 @@ from panel_flowdash.agent import FlowDashDeps, OperationError
 from pydantic import Field
 from pydantic_ai import FunctionToolset, ModelRetry, RunContext
 
+from ..data.utils import model_error
 from ..flowdash import (
     FILTER_ID, METRIC_ID, SQL_ID, fetch, filterable_columns, pipeline_columns,
 )
@@ -204,7 +205,7 @@ def add_kpi(
     try:
         rows = fetch(pipeline, 2)
     except Exception as exc:
-        raise ModelRetry(f"{data!r} failed: {exc}") from exc
+        raise ModelRetry(f"{data!r} failed: {model_error(exc)}") from exc
     types = _column_types(pipeline, rows)
     columns = pipeline_columns(pipeline)
     if column is not None and column not in columns:
@@ -249,6 +250,8 @@ def add_kpi(
     if label and len(picked) > 1:
         raise ModelRetry("label names one KPI; leave it out for one KPI per column, or pass column.")
     inputs = node_disclosure(ops, data)
+    # Only a count of rows is shown whatever sharing withholds, never a column that happens to be named "count"
+    row_count = aggregate == "count" and column is None and not keys
     # Names built from column names data sharing withholds would quote them back to the model
     suffixes = picked if inputs.labels else [str(i) for i in range(1, len(picked) + 1)]
     names = [name] if len(picked) == 1 else [f"{name}_{suffix}" for suffix in suffixes]
@@ -316,7 +319,7 @@ def add_kpi(
             shown = _shown(value, spec, prefix, suffix)
             empty = (" Its value is empty: the node has no number there (NULL or no rows), so the card shows a dash;"
                      " check the node's query.") if shown == "empty" else ""
-            if col != COUNT_COLUMN and (not inputs.values or col in inputs.masked):
+            if not row_count and (not inputs.values or col in inputs.masked):
                 shown, empty = "a value data sharing withholds from you; the card shows it to the user", ""
             told = text if inputs.labels or label else "its number"
             lines.append(f"- {kpi!r}: {told} = {shown}.{empty}")
@@ -557,6 +560,9 @@ def add_filter_control(
     _free(ops, name, *filters.values())
     types = _column_types(pipeline, None)
     kind = types.get(column)
+    inputs = node_disclosure(ops, data)
+    # The control holds the column's values; the reply names them only when data sharing lets the model read them
+    readable = inputs.values and column not in inputs.masked
     text = label or column.replace("_", " ").strip().capitalize()
     config: dict[str, Any] = {"label": text}
     component = CONTROLS[control]
@@ -573,6 +579,9 @@ def add_filter_control(
             raise ModelRetry("value sets where a select starts; a multiselect starts with nothing picked.")
         if value is not None:
             if value not in options:
+                if not readable:
+                    raise ModelRetry(f"{value!r} is not a value of {column!r}; data sharing withholds its values, "
+                                     "so leave value out and let the user pick one.")
                 shown = ", ".join(map(repr, options[:20]))
                 raise ModelRetry(f"{value!r} is not a value of {column!r}; its values include {shown}.")
             # A select always holds an option and starts on its first, so the default goes first.
@@ -600,7 +609,7 @@ def add_filter_control(
         whole = kind == "integer" or all(float(v).is_integer() for v in span)
         step = 1 if whole else float(f"{(high - low) / 100:.1g}") or 0.01
         config.update(default_start=low, default_end=high, step=step, number_type="integer" if whole else "float")
-        summary = f"{low} to {high} from {column!r}, starting on the full span, which leaves out only rows without a value"
+        summary = _span_summary(low, high, column, readable)
     else:
         if kind not in TEMPORAL:
             raise ModelRetry(f"{column!r} holds {kind or 'non-date'} values; a date_range control takes a date column.")
@@ -609,7 +618,7 @@ def add_filter_control(
             raise ModelRetry(f"{column!r} of {data!r} has no dates to span.")
         low, high = (str(v)[:10] for v in span)
         config.update(default_start=low, default_end=high, default_period="all")
-        summary = f"{low} to {high} from {column!r}, starting on the full span, which leaves out only rows without a value"
+        summary = _span_summary(low, high, column, readable)
 
     placed = _Placed(ops)
     try:
@@ -643,6 +652,11 @@ def add_filter_control(
         f"Placed {kind_text} {name!r} ({summary}) and {nodes} on {data!r}.{column}, "
         f"fed by {name!r}. Reading {reading} now: {wired}.{rest}"
     )
+
+
+def _span_summary(low: Any, high: Any, column: str, readable: bool) -> str:
+    span = f"{low} to {high}" if readable else "the span data sharing withholds"
+    return f"{span} from {column!r}, starting on the full span, which leaves out only rows without a value"
 
 
 def _selection_spec(spec: dict[str, Any], chart: str, column: str, name: str, brush: bool) -> dict[str, Any]:

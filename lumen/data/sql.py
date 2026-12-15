@@ -499,11 +499,18 @@ def _source_leaf(samples: dict[str, dict[str, list]], strict: bool, dialect: str
     personal data by its name or its sampled values. A table alias that
     renames its columns, e.g. ``contacts AS c(area, ident)``, is resolved
     by position to the table's own columns. When ``strict``, a leaf counts
-    as personal unless its table was sampled and has the column.
+    as personal unless its table was sampled and has the column, or it is
+    a constant.
     """
     def leaf(node: Node) -> bool:
         table = node.source if isinstance(node.source, exp.Table) else None
         if table is None:
+            if strict and (
+                isinstance(node.source, exp.Placeholder)
+                or (isinstance(node.expression, exp.Expression) and node.expression.find(exp.Column, exp.Placeholder))
+            ):
+                # A column lineage could not resolve to a table, e.g. of a join side that was not sampled
+                return True
             # Reads no table, e.g. a literal
             return looks_like_pii(node.name)
         if (column := _column_of(node, dialect)) is None:
