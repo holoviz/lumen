@@ -1,15 +1,15 @@
 """
 A follow-up in a chat that changes an earlier answer's query changes a copy
-of it, and the assistant reads the copy by its name: it reads the source
-the earlier answer read, not a second one, and its result table is named
-after the copy.
+of it, which keeps the earlier answer's result table name: the assistant is
+told that name and reads the copy's rows by it. A table read without a
+source still finds the source when the copy added a second node showing it.
 """
+import re
+
 import pytest
 
 pytest.importorskip("duckdb")
 pytest.importorskip("pydantic_ai")
-
-import panel_flowdash.graph_ops
 
 from panel_flowdash import AssetStore
 from panel_flowdash.agent import FlowDashDeps
@@ -24,17 +24,11 @@ from lumen.flowdash import SOURCES_KEY
 from lumen.sources.duckdb import DuckDBSource
 
 TABLES = {
-    "turbines": "SELECT * FROM (VALUES (1, 1.5), (2, 2.0), (3, 2.0), (4, 3.0)) AS t(case_id, p_cap)",
+    "turbines": "SELECT * FROM (VALUES (1, 1.51), (2, 1.52), (3, 1.53), (4, 2.0), (5, 2.0)) AS t(case_id, p_cap)",
 }
 DISTRIBUTION = "SELECT p_cap, COUNT(*) AS n FROM turbines GROUP BY p_cap ORDER BY p_cap"
 FINER = "SELECT ROUND(p_cap, 1) AS p_cap, COUNT(*) AS n FROM turbines GROUP BY 1 ORDER BY 1"
-PEAK = "SELECT p_cap FROM p_cap_distribution_2 ORDER BY n DESC LIMIT 1"
-
-
-pytestmark = pytest.mark.skipif(
-    not hasattr(panel_flowdash.graph_ops, "RenamedNode"),
-    reason="needs panel-flowdash's renamed copy hook (panel-extensions/panel-flowdash#538)",
-)
+PEAK = "SELECT p_cap FROM p_cap_distribution ORDER BY n DESC LIMIT 1"
 
 
 @pytest.fixture
@@ -87,7 +81,7 @@ def _result(runner, n):
     return str(runner.state.tool_calls[f"call-{n}"].result)
 
 
-async def test_a_follow_up_reads_its_copy_of_an_earlier_query_by_name(store, monkeypatch):
+async def test_a_follow_up_reads_its_copy_of_an_earlier_query_by_its_table(store, monkeypatch):
     explore, pending = _scripted(
         [
             ("describe_table", {"table": "turbines"}),
@@ -96,7 +90,7 @@ async def test_a_follow_up_reads_its_copy_of_an_earlier_query_by_name(store, mon
         [
             ("add_sql", {"source": "turbines", "name": "p_cap_distribution", "sql": FINER}),
             ("describe_table", {"table": "turbines"}),
-            ("run_sql", {"source": "p_cap_distribution_2", "sql": "SELECT SUM(n) AS total FROM p_cap_distribution_2"}),
+            ("run_sql", {"source": "p_cap_distribution_2", "sql": "SELECT SUM(n) AS total FROM p_cap_distribution"}),
             ("add_sql", {"source": "p_cap_distribution_2", "name": "p_cap_peak", "sql": PEAK}),
         ],
     )
@@ -111,15 +105,30 @@ async def test_a_follow_up_reads_its_copy_of_an_earlier_query_by_name(store, mon
     exploration = app._agent_session.explorations.exploration()
     editor = exploration.editor
     nodes = {item["instance_id"]: item for item in editor._tile_items}
-    assert sorted(nodes) == ["p_cap_distribution", "p_cap_distribution_2", "p_cap_peak", "turbines"]
+    # FlowDash before panel-extensions/panel-flowdash#538 copies the source node too, as turbines_2.
+    assert {"p_cap_distribution", "p_cap_distribution_2", "p_cap_peak", "turbines"} <= set(nodes)
+    assert set(nodes) - {"turbines_2"} == {"p_cap_distribution", "p_cap_distribution_2", "p_cap_peak", "turbines"}
     assert nodes["p_cap_distribution"]["config"]["table"] == "p_cap_distribution"
-    assert nodes["p_cap_distribution_2"]["config"]["table"] == "p_cap_distribution_2"
+    assert nodes["p_cap_distribution_2"]["config"]["table"] == "p_cap_distribution"
     edges = {(e["source"], e["target"]) for e in editor.graph.edges}
-    assert {("turbines", "p_cap_distribution_2"), ("p_cap_distribution_2", "p_cap_peak")} <= edges
+    copy_source = "turbines_2" if "turbines_2" in nodes else "turbines"
+    assert {(copy_source, "p_cap_distribution_2"), ("p_cap_distribution_2", "p_cap_peak")} <= edges
 
-    assert _result(runner, 3).startswith("Changed SQL node 'p_cap_distribution_2'"), _result(runner, 3)
+    changed = _result(runner, 3)
+    assert changed.startswith("Changed SQL node 'p_cap_distribution_2'"), changed
+    assert (
+        "'p_cap_distribution_2' is a copy of 'p_cap_distribution' and keeps its result table: a query passing "
+        "'p_cap_distribution_2' as source reads it as table 'p_cap_distribution', not 'p_cap_distribution_2'."
+    ) in changed, changed
     described = _result(runner, 4)
     assert "No source" not in described and "p_cap" in described, described
-    assert "4" in _result(runner, 5), _result(runner, 5)
+    total = _result(runner, 5)
+    assert re.search(r"^\|\s*total\s*\|$", total, re.M) and re.search(r"^\|\s*5\s*\|$", total, re.M), total
     assert _result(runner, 6).startswith("Placed SQL node 'p_cap_peak'"), _result(runner, 6)
-    assert list(editor.graph.get_state("p_cap_peak").result.data["p_cap"]) == [2.0]
+
+    def rows(name):
+        return editor.graph.get_state(name).result.data.to_dict("list")
+
+    assert rows("p_cap_distribution") == {"p_cap": [1.51, 1.52, 1.53, 2.0], "n": [1, 1, 1, 2]}
+    assert rows("p_cap_distribution_2") == {"p_cap": [1.5, 2.0], "n": [3, 2]}
+    assert rows("p_cap_peak") == {"p_cap": [1.5]}

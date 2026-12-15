@@ -131,7 +131,7 @@ async def test_a_table_of_several_sources_asks_for_the_source(ctx, monkeypatch):
     assert str(info.value) == (
         "'orders' is a table of several sources: turbines, turbines_2. Pass the one to read as source."
     )
-    with pytest.raises(ModelRetry, match="^There are several sources, so pass one as source: turbines, turbines_2"):
+    with pytest.raises(ModelRetry, match=r"^There are several sources, so pass one as source: turbines, turbines_2"):
         await run_sql(ctx, "SELECT 1")
 
 

@@ -5,7 +5,6 @@ import time
 import uuid
 
 from pathlib import Path
-from types import SimpleNamespace
 
 import pandas as pd
 import pytest
@@ -17,6 +16,7 @@ from panel_flowdash import FlowDash
 from panel_flowdash.agent import (
     DashboardOps, OperationError, dashboard_from_yaml, dashboard_to_yaml,
 )
+from panel_flowdash.graph_ops import copy_nodes
 from panel_flowdash.ui.node_preview import hook_preview, summarize_value
 
 from lumen.flowdash import (
@@ -25,7 +25,7 @@ from lumen.flowdash import (
     check_query, compile_sql, nodes as flowdash_nodes, primed_result,
     result_sql, set_row_ceiling, unbind_source,
 )
-from lumen.flowdash.nodes import rename_tables
+from lumen.flowdash.nodes import default_table
 from lumen.pipeline import Pipeline
 from lumen.sources.base import InMemorySource
 from lumen.sources.duckdb import DuckDBSource
@@ -845,44 +845,28 @@ def test_a_replaced_pipeline_s_late_preview_is_not_shared(monkeypatch):
         ops.editor.dispose()
 
 
-@pytest.mark.parametrize("sql, expected", [
-    ("SELECT * FROM dist", "SELECT * FROM dist_2"),
-    ('SELECT dist.p_cap FROM "dist" WHERE dist.p_cap > 1', 'SELECT dist_2.p_cap FROM "dist_2" WHERE dist_2.p_cap > 1'),
-    ("select *\nfrom DIST d join turbines t on d.k = t.k", "select *\nfrom dist_2 d join turbines t on d.k = t.k"),
-    ("WITH dist AS (SELECT 1 AS x) SELECT * FROM dist", "WITH dist AS (SELECT 1 AS x) SELECT * FROM dist"),
-    ("SELECT * FROM other.dist", "SELECT * FROM other.dist"),
-    ("SELECT dist FROM turbines", "SELECT dist FROM turbines"),
-    ("not sql at all (", "not sql at all ("),
-])
-def test_rename_tables_renames_table_references_only(sql, expected):
-    assert rename_tables(sql, {"dist": "dist_2"}) == expected
 
-
-def _renamed(name, component, config, target_config=None):
-    """A node of a copy that FlowDash's ``copy_nodes`` renamed, as it tells the hook."""
-    return SimpleNamespace(name=name, component=component, config=config, target_config=target_config)
-
-
-def test_a_renamed_sql_copy_follows_its_name_and_the_tables_it_reads():
-    renamed = {
-        "turbines": _renamed("turbines_2", "Lumen/source", {"ref": "turbines"}),
-        "dist": _renamed("dist_2", "Lumen/sql", {"sql": "SELECT * FROM turbines", "table": "dist"}),
-        "peak": _renamed("peak_2", "Lumen/sql", {"sql": "SELECT * FROM dist", "table": "peak"}),
-        "hashed": _renamed("hashed_2", "Lumen/sql", {"sql": "SELECT 1", "table": ""}),
-        "reused": _renamed("kept", "Lumen/sql", {"sql": "SELECT 2", "table": "reused"}, {"sql": "SELECT 2", "table": "reused"}),
-        "earlier": _renamed("earlier_2", "Lumen/sql", {"sql": "SELECT 3", "table": "earlier"}, {"sql": "SELECT 3", "table": "earlier_2"}),
+def test_a_copied_chain_reads_the_rows_its_original_reads():
+    source = DuckDBSource(uri=":memory:", tables={
+        "t": "SELECT * FROM (VALUES (1)) AS v(x)",
+        "dist_2": "SELECT * FROM (VALUES (12)) AS v(x)",
+    })
+    ops = editor_with(source)
+    mid_sql = "SELECT x FROM dist"
+    ops.add_node(SQL_ID, {"sql": "SELECT x FROM t", "table": "dist"}, name="dist")
+    ops.connect("data.source", "dist.source")
+    ops.add_node(SQL_ID, {"sql": mid_sql, "table": ""}, name="mid")
+    ops.connect("dist.result", "mid.source")
+    ops.add_node(SQL_ID, {"sql": f"SELECT x + 1 AS x FROM {default_table(mid_sql)}", "table": "endq"}, name="endq")
+    ops.connect("mid.result", "endq.source")
+    model = ops.editor.to_model()
+    copied = copy_nodes(model, ["endq"], model, reuse={"data": "data"})
+    assert copied.id_map == {"data": "data", "dist": "dist_2", "mid": "mid_2", "endq": "endq_2"}
+    ops.editor.load_model(model)
+    ops = DashboardOps(ops.editor)
+    rows = {
+        name: list(ops.node_output(f"{name}.data")["x"])
+        for name in ("dist", "mid", "endq", "dist_2", "mid_2", "endq_2")
     }
-    rename = SQLNode.__flowdash_renamed__
-    # A source's table keeps its name; a node named after its result takes the copy's name.
-    assert rename({"sql": "SELECT * FROM turbines", "table": "dist"}, "dist", renamed) == {
-        "sql": "SELECT * FROM turbines", "table": "dist_2",
-    }
-    assert rename({"sql": "SELECT * FROM dist JOIN reused USING (k)", "table": "peak"}, "peak", renamed) == {
-        "sql": "SELECT * FROM dist_2 JOIN reused USING (k)", "table": "peak_2",
-    }
-    # A node it reads that is an earlier copy reads by that copy's table.
-    assert rename({"sql": "SELECT * FROM earlier", "table": "q"}, "q", renamed) == {
-        "sql": "SELECT * FROM earlier_2", "table": "q",
-    }
-    assert rename({"sql": "SELECT 1", "table": ""}, "hashed", renamed) is None
-    assert rename({"sql": "SELECT * FROM turbines", "table": "custom"}, "dist", renamed) is None
+    assert rows == {"dist": [1], "mid": [1], "endq": [2], "dist_2": [1], "mid_2": [1], "endq_2": [2]}
+    ops.editor.dispose()
