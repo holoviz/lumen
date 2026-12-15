@@ -65,7 +65,7 @@ def serve_hours(page, formatter):
     ops = DashboardOps(editor)
     ops.add_node(TABLE_ID, {"ref": "shop", "table": "cases"}, name="cases")
     ops.add_node(TABLE_VIEW_ID, {"spec": {"formatters": {"hours": formatter}}}, name="rows")
-    ops.connect("cases.pipeline", "rows.pipeline")
+    ops.connect("cases.pipeline", "rows.data")
     editor.mode = "dashboard"
     page.set_viewport_size({"width": 1400, "height": 900})
     serve_component(page, editor)

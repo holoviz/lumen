@@ -117,13 +117,13 @@ class _Labeller:
 
 
 def attach_answers(app: t.Any) -> None:
-    """Give ``app``'s chats Lumen's column labels, and its notices a way to open a table in Data."""
+    """Give ``app``'s views and chats Lumen's column labels, and its notices a way to open a table in Data."""
     editor = getattr(app, "editor", None)
     context = getattr(editor, "context", None)
-    feed = getattr(editor, "explore_feed", None) if isinstance(context, Mapping) else None
-    if feed is None or not hasattr(feed.param, "column_labels"):
+    if not isinstance(context, Mapping):
         return
-    if feed.column_labels is None:
-        feed.column_labels = _Labeller(context)
-    if callable(navigate := getattr(app, "navigate", None)):
+    if "column_labels" in editor.param and editor.column_labels is None:
+        editor.column_labels = _Labeller(context)
+    feed = getattr(editor, "explore_feed", None)
+    if feed is not None and callable(navigate := getattr(app, "navigate", None)):
         feed.page_actions.setdefault("navigate", navigate)

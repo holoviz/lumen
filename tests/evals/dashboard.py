@@ -14,7 +14,7 @@ import panel as pn
 from bokeh.models import ColumnDataSource, HoverTool, NumeralTickFormatter
 from bokeh.palettes import Category10
 from bokeh.plotting import figure
-from panel_material_ui import (
+from panel.ui import (
     MenuList, Page, Select, Typography,
 )
 

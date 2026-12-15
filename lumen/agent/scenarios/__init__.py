@@ -118,7 +118,7 @@ class ScenarioResult:
 
 
 def scenario_agent(model: Any) -> Any:
-    """The agent of the app's dashboard drawer, as ``lumen serve --flowdash`` builds it."""
+    """The agent of the app's dashboard drawer, as ``lumen serve`` builds it."""
     from ..assistant import create_agent
 
     return create_agent(model, dashboard_tools="layout")

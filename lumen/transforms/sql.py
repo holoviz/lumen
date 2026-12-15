@@ -969,6 +969,15 @@ class SQLPreFilter(SQLFilterBase):
 
     transform_type: ClassVar[str] = 'sql_prefilter'
 
+    @property
+    def prefilter_tables(self) -> dict[str, list[str]]:
+        """
+        The columns of each table the query reads, which filters on columns
+        its result does not have can be pushed into. Empty unless a subclass
+        knows them.
+        """
+        return {}
+
     @staticmethod
     def _parse_conditions(conditions: list) -> list:
         return [

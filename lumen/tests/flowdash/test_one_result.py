@@ -60,8 +60,7 @@ def _check_values(ops):
     assert _input(ops, "kpi", "value") == 35
     assert _input(ops, "note", "value") == 35
     table = _input(ops, "note", "table")
-    assert isinstance(table, pd.DataFrame)
-    assert sorted(table["category"]) == ["A", "B"]
+    assert sorted(table.to_frame().to_native()["category"]) == ["A", "B"]
     assert list(ops.node_output("top.result").data["category"]) == ["B"]
 
 

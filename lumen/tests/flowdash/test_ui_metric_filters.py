@@ -56,7 +56,7 @@ def test_the_filter_bar_lists_and_filters_a_metric_dimension(page):
     ops = DashboardOps(editor)
     ops.add_node(METRIC_ID, {"metric": "delays", "measures": ["total_delay"]}, name="total")
     ops.add_node(VIEW_ID, {"spec": KPI}, name="kpi")
-    ops.connect("total.pipeline", "kpi.pipeline")
+    ops.connect("total.pipeline", "kpi.data")
     kpi = editor.node_component(ops.instance_id("kpi"))
     editor.set_filters([{"column": "carrier"}])
     editor.mode = "dashboard"
@@ -72,5 +72,5 @@ def test_the_filter_bar_lists_and_filters_a_metric_dimension(page):
     expect(page.get_by_text("No choices")).to_have_count(0)
 
     options.filter(has_text="AA").click()
-    wait_until(lambda: kpi._object.pipeline.data.values.tolist() == [[30]], page, timeout=10000)
+    wait_until(lambda: kpi._last_frame is not None and kpi._last_frame.to_pandas().values.tolist() == [[30]], page, timeout=10000)
     assert ops.node_output("total.data").values.tolist() == [[42]]

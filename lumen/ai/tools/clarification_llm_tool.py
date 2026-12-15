@@ -3,7 +3,7 @@ import asyncio
 import panel as pn
 
 from panel.chat import ChatFeed
-from panel_material_ui import (
+from panel.ui import (
     Button, ChatAreaInput, Column, RadioBoxGroup, TextInput, Typography,
 )
 

@@ -2,7 +2,7 @@ import pandas as pd
 import panel as pn
 import param  # type: ignore
 
-from panel_material_ui import (
+from panel.ui import (
     Checkbox, DatePicker, DateRangeSlider, DatetimePicker, DatetimeRangeSlider,
     FloatInput, FloatSlider, IntInput, IntRangeSlider, IntSlider, LiteralInput,
     MultiChoice, RangeSlider, Select, TextInput,

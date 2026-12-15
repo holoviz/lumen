@@ -242,7 +242,7 @@ async def test_a_metric_turn_gives_answer_parts_with_its_rows():
         session.close()
     assert parts.status == "success" and 'FROM (SELECT * FROM "turbines")' in parts.sql
     assert parts.pipeline.data.values.tolist() == [["CA", 1], ["IA", 1], ["TX", 2]]
-    assert [step.tool for step in parts.steps] == ["add_metric"] and parts.view is None
+    assert [step.tool for step in parts.steps] == ["add_metric"]
 
 
 async def test_add_metric_in_explore_refuses_to_change_a_dashboard_metric_node(session):

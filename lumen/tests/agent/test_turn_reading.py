@@ -14,7 +14,6 @@ from lumen.agent import (
 from lumen.agent.evals import snapshot
 from lumen.agent.headless import _node_pipeline, _turn_steps, _turn_usage
 from lumen.sources.duckdb import DuckDBSource
-from lumen.views.base import VegaLiteView
 
 TABLES = {"orders": "SELECT * FROM (VALUES ('north', 10), ('south', 20), ('north', 5)) AS t(region, amount)"}
 
@@ -76,9 +75,6 @@ async def test_answer_parts_survive_closing_the_session():
     assert not set(map(id, parts.pipeline.sql_transforms)) & set(map(id, live.sql_transforms))
     assert parts.pipeline.data.to_dict("records") == [{"region": "north", "total": 15}, {"region": "south", "total": 20}]
     assert parts.spec["mark"] == "bar" and parts.spec["encoding"] == SPEC["encoding"]
-    assert isinstance(parts.view, VegaLiteView) and parts.view.pipeline is parts.pipeline
-    assert parts.view.spec == parts.spec and parts.view.spec is not parts.spec
-    assert parts.view.get_data().to_dict("records") == parts.pipeline.data.to_dict("records")
 
 
 async def test_answer_parts_give_the_turns_usage_and_tool_calls_as_steps():
@@ -155,14 +151,14 @@ async def test_an_answer_whose_rows_fail_to_read_is_an_error():
     assert "no_such_column" in parts.sql
 
 
-async def test_a_turn_that_only_answers_in_text_has_no_pipeline_or_view():
+async def test_a_turn_that_only_answers_in_text_has_no_pipeline_or_chart():
     session = session_of([TextPart("There are two regions.")])
     try:
         parts = answer_parts(session, await session.ask("How many regions?"))
     finally:
         session.close()
     assert (parts.status, parts.value) == ("success", "There are two regions.")
-    assert (parts.sql, parts.pipeline, parts.spec, parts.view, parts.steps) == (None, None, None, None, [])
+    assert (parts.sql, parts.pipeline, parts.spec, parts.steps) == (None, None, None, [])
     assert len(parts.usage.records) == 1
 
 

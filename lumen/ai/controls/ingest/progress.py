@@ -2,8 +2,8 @@ from __future__ import annotations
 
 import param
 
+from panel.ui import Column, LinearProgress, Typography
 from panel.viewable import Viewer
-from panel_material_ui import Column, LinearProgress, Typography
 
 
 class Progress(Viewer):

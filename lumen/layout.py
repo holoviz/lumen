@@ -11,11 +11,11 @@ from typing import Any, ClassVar, Literal
 import panel as pn
 import param  # type: ignore
 
-from panel.util import PARAM_NAME_PATTERN
-from panel.viewable import Layoutable, Viewable, Viewer
-from panel_material_ui import (
+from panel.ui import (
     Button, Checkbox, FileDownload, MultiSelect, Select,
 )
+from panel.util import PARAM_NAME_PATTERN
+from panel.viewable import Layoutable, Viewable, Viewer
 from param import edit_constant
 
 from .base import Component

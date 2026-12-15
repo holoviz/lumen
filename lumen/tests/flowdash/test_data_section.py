@@ -13,7 +13,7 @@ from panel.io.state import set_curdoc
 from panel_flowdash import AssetItem, MemoryAssetStore
 from panel_flowdash.admin import admin_sections
 from panel_flowdash.auth import Identity
-from panel_flowdash.ui import page_column
+from panel_flowdash.ui import column_label, page_column
 
 from lumen.flowdash import METRICS_KEY, SOURCES_KEY
 from lumen.flowdash.app import build_routes
@@ -204,6 +204,11 @@ def test_a_visit_within_the_section_updates_the_sessions_page_in_place(project):
     assert data_view(Context(context.app), "") is first
     context.app.is_admin = False
     assert data_view(Context(context.app), "").admin is False
+
+
+def test_the_nav_column_carries_the_section_nav_class(project):
+    nav = page(project, admin=True).__panel__()[0]
+    assert "flowdash-section-nav" in nav.css_classes
 
 
 def test_picking_a_source_unmarks_the_pages_at_once(project):
@@ -444,6 +449,14 @@ def test_the_metric_page_shows_the_definition_and_runs_try_it(project):
     result = metric.run()
     assert result.error is None and result.rows == [["paid", 5]]
     assert "LIMIT" in result.sql and metric._sql_card.visible
+
+
+def test_the_metric_page_shows_the_type_of_each_measure_and_dimension(project):
+    view = page(project, "metrics/paid")
+    text = _text(view)
+    assert 'title="Number">numbers</span>amount</span>' in text
+    assert 'title="Category">category</span>status</span>' in text
+    assert view.metric._group.options == {"Nothing": "", column_label("status", "categorical"): "status"}
 
 
 def test_the_metric_page_names_the_project_file_under_windows_path_semantics(project):

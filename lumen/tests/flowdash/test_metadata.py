@@ -338,6 +338,17 @@ def test_columns_html_renders_pk_and_fk_and_escapes_values():
     assert "users.&lt;script&gt;" in html and "<script>" not in html
 
 
+def test_columns_html_puts_each_columns_type_icon_before_its_name():
+    html = _columns_html([
+        ColumnInfo(name="id", type="integer"),
+        ColumnInfo(name="geom", type="", sql_type="GEOMETRY"),
+        ColumnInfo(name="when", type="datetime"),
+    ])
+    assert 'aria-label="Number" title="Number">numbers</span>id' in html
+    assert 'aria-label="Geometry" title="Geometry">public</span>geom' in html
+    assert 'aria-label="Date and time" title="Date and time">event</span>when' in html
+
+
 def _real_app(tmp_path, monkeypatch, ai: str = "", **kwargs):
     from panel_flowdash.ai import ledger_for
 

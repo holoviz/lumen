@@ -9,7 +9,6 @@ pytest.importorskip("duckdb")
 config_choices = pytest.importorskip("panel_flowdash.config_choices")
 
 import panel as pn
-import panel_material_ui as pmui
 
 from panel_flowdash import FlowDash, columns_of
 from panel_flowdash.agent import DashboardOps
@@ -110,9 +109,10 @@ async def test_filter_node_offers_the_columns_of_its_pipeline(source):
     ops.add_node(FILTER_ID, {}, name="filter")
     ops.connect("table.pipeline", "filter.pipeline")
     choices = await config_choices.node_choices(ops.editor, ops.instance_id("filter"))
-    assert choices["field"].labelled() == {
-        "category (string)": "category", "amount (integer)": "amount", "price (number)": "price",
-        "paid (boolean)": "paid", "sold_at (datetime)": "sold_at", "sold_on (datetime)": "sold_on",
+    assert choices["field"].values() == ["category", "amount", "price", "paid", "sold_at", "sold_on"]
+    assert choices["field"].types == {
+        "category": "string", "amount": "integer", "price": "number",
+        "paid": "boolean", "sold_at": "datetime", "sold_on": "datetime",
     }
 
 
@@ -124,7 +124,7 @@ async def test_inspector_shows_the_tables_as_a_dropdown(source):
     await settle()
     form = next(iter(pn.Column(*editor._inspector._body).select(pn.Param)))
     table = form._widgets["table"]
-    assert isinstance(table, pmui.Select)
+    assert isinstance(table, pn.ui.Select)
     assert list(table.options.values()) == ["", "regions", "sales"]
     table.value = "sales"
     await settle()
@@ -389,7 +389,7 @@ async def test_inspector_offers_the_filter_values_as_a_dropdown(orders):
     select_on_canvas(editor._flow, node_id=node)
     await settle()
     selects = [
-        w for w in pn.Column(*editor._inspector._body).select(pmui.Select)
+        w for w in pn.Column(*editor._inspector._body).select(pn.ui.Select)
         if list(w.options.values())[-2:] == ["A", "B"]
     ]
     assert selects

@@ -71,7 +71,7 @@ def _serve_chart(page, rows, spec):
     ops.add_node(TABLE_ID, {"table": "capacity"}, name="capacity")
     ops.connect("data.source", "capacity.source")
     ops.add_node(VIEW_ID, {"spec": spec}, name="chart")
-    ops.connect("capacity.pipeline", "chart.pipeline")
+    ops.connect("capacity.pipeline", "chart.data")
     page.set_viewport_size({"width": 1400, "height": 1000})
     serve_component(page, editor)
     canvas = page.locator(".vega-embed canvas, .vega-embed svg").first
@@ -100,6 +100,8 @@ def _hovered(page, canvas, key, value=None, count=20, downwards=False):
     return shown
 
 
+# FlowDash's bar folding casts inside its group-by, which narwhals warns about on pandas.
+@pytest.mark.filterwarnings("ignore:Found complex group-by expression")
 def test_too_many_bars_draw_the_largest_and_other_with_tooltips(page):
     _, canvas = _serve_chart(page, ROWS, BAR)
     shown = _hovered(page, canvas, "state", "capacity_mw")
@@ -115,4 +117,4 @@ def test_too_many_averages_draw_the_first_bars_and_say_how_many_are_left_out(pag
     assert set(shown) == {f"G{i:02d}" for i in range(5, 25)}
     assert OTHER not in shown and shown["G24"] == "\u221224.25"
     node = editor.node_component(DashboardOps(editor).instance_id("chart"))
-    assert node._object.spec["title"] == {"text": "Gene effect", "subtitle": "5 more not shown"}
+    assert node._export_spec["title"] == {"text": "Gene effect", "subtitle": "5 more not shown"}
