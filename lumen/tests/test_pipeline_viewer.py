@@ -23,6 +23,7 @@ from lumen.sources.base import InMemorySource
 from lumen.tests.flowdash.test_import_boundary import (
     ROOT, _forbidden, _imported,
 )
+from lumen.tests.threads import collect
 from lumen.transforms.base import Columns, Transform
 from lumen.transforms.sql import SQLColumns, SQLLimit
 
@@ -160,8 +161,7 @@ def test_a_dropped_viewer_stops_watching_its_pipeline(pipeline):
         viewer = PipelineViewer(pipeline=pipeline)
     assert len(pipeline.param.watchers["data"]["value"]) == watchers + 1
     del viewer
-    gc.collect()
-    assert len(pipeline.param.watchers["data"]["value"]) == watchers
+    assert collect(until=lambda: len(pipeline.param.watchers["data"]["value"]) == watchers)
 
 
 def test_displayed_viewer_follows_its_pipeline_until_released(pipeline):
@@ -173,8 +173,7 @@ def test_displayed_viewer_follows_its_pipeline_until_released(pipeline):
     pipeline.sql_transforms = [SQLLimit(limit=1)]
     assert [o.object for o in _css_in(layout, "lumen-pipeline-shape")] == ["1 row · 3 columns"]
     del layout, shape
-    gc.collect()
-    assert len(pipeline.param.watchers["data"]["value"]) == watchers
+    assert collect(until=lambda: len(pipeline.param.watchers["data"]["value"]) == watchers)
 
 
 def test_chained_pipeline_names_its_upstream(pipeline):

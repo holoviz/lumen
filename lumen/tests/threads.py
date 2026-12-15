@@ -52,7 +52,7 @@ def _collect_here() -> bool:
     return _full_collections.get(me, 0) > before
 
 
-def collect(until: Callable[[], bool] | None = None, timeout: float = 5) -> bool:
+def collect(until: Callable[[], bool] | None = None, timeout: float = 5, collections: int = 20) -> bool:
     """
     Collect garbage until ``until()`` holds or, without it, until this thread
     has really run a full collection. Returns whether that happened in time.
@@ -64,14 +64,26 @@ def collect(until: Callable[[], bool] | None = None, timeout: float = 5) -> bool
     another thread's collection run their finalizers on that thread, so a
     test waiting on a finalizer passes ``until`` rather than asserting right
     after one collection.
+
+    ``timeout`` bounds the time spent waiting on other threads and
+    finalizers, not the collections this thread runs: late in a test run one
+    full collection of the worker's heap takes a second or more, so a wall
+    clock budget fails a test whose objects were never kept alive. Giving up
+    after ``collections`` full collections here still fails a real leak.
     """
-    deadline = time.monotonic() + timeout
+    start = time.monotonic()
+    own = 0.0
+    runs = 0
     while True:
+        before = time.monotonic()
         collected = _collect_here()
+        if collected:
+            own += time.monotonic() - before
+            runs += 1
         done = until() if until is not None else collected
         if done:
             return True
-        if time.monotonic() > deadline:
+        if runs >= collections or time.monotonic() - start - own > timeout:
             return False
         time.sleep(0.01)
 
