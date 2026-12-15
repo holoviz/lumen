@@ -260,7 +260,8 @@ class DuckDBSource(BaseSQLSource):
         work.add_done_callback(lambda done: done.cancelled() or done.exception())
         try:
             return await asyncio.wait_for(asyncio.shield(work), timeout)
-        except TimeoutError as e:
+        except (TimeoutError, asyncio.CancelledError) as e:
+            # A caller that gives up on the query by cancelling it stops the statement just as a timeout does.
             # Stops the statement, which the default would leave running. A
             # worker that has not started skips it; DuckDB drops an interrupt
             # sent just before the statement starts, so it is sent again
@@ -274,6 +275,8 @@ class DuckDBSource(BaseSQLSource):
                 finished, _ = await asyncio.wait([work], timeout=0.05)
                 if finished:
                     break
+            if isinstance(e, asyncio.CancelledError):
+                raise
             raise QueryTimeoutError(f"The query did not finish within {timeout} seconds.") from e
 
     def _ingest_table(self, name: str, df: pd.DataFrame):

@@ -548,7 +548,7 @@ async def add_metric(
     await prepare_metric(ops, pipeline)
     shown = metric_shown(metrics[metric], frame, pipeline)
     if not shown.labels:
-        # Only the row count, a lower bound when the rows were cut, and why the rest is withheld; no advice, not even the new name
+        # Only the row count, a lower bound when the rows were cut, and why the rest is withheld; the node is named, but without the rename advice
         return f"{verb} metric node {target!r}: {preview(frame, shown, capped=cut or len(frame) >= ceiling)}"
     if cut:
         more = ("; pass limit for more" if metrics[metric].form == "structured"

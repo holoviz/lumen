@@ -36,7 +36,9 @@ import threading
 import time
 import weakref
 
-from collections.abc import Callable, Collection, Mapping
+from collections.abc import (
+    Callable, Collection, Mapping, Sequence,
+)
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
 from typing import Any
@@ -291,10 +293,16 @@ def hidden_tables(source: Source, context: Mapping[str, Any] | None = None) -> f
     return _with_legacy_names(root, hidden) if hidden else frozenset()
 
 
-def assistant_tables(source: Source, context: Mapping[str, Any] | None = None) -> list[str]:
-    """The tables of ``source`` the assistant may use: authorized tables without those turned off."""
+def assistant_tables(
+    source: Source, context: Mapping[str, Any] | None = None, listed: Sequence[str] | None = None,
+) -> list[str]:
+    """
+    The tables of ``source`` the assistant may use: authorized tables
+    without those turned off, of ``listed`` when given instead of listing
+    them again.
+    """
     hidden = hidden_tables(source, context)
-    return [table for table in authorized_tables(source, context) if table not in hidden]
+    return [table for table in authorized_tables(source, context, listed=listed) if table not in hidden]
 
 
 def hidden_reads(sql: str, source: Source, hidden: frozenset[str]) -> list[str]:

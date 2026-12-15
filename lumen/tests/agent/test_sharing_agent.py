@@ -627,8 +627,8 @@ async def test_an_analysis_that_renames_a_masked_column_keeps_it_masked(analysis
     analysis_session.add_sql("everyone", "SELECT full_name, salary FROM people")
     actx = SimpleNamespace(deps=analysis_session.deps)
     text = await add_analysis(actx, "everyone", "Renamed", "renamed")
-    assert text.startswith("Placed analysis node 'renamed'") and "8642" in text
-    assert leaked(text, PERSONAL) == [] and "masked columns: person" in text
+    assert text.startswith("Placed analysis node 'renamed'")
+    assert leaked(text, PERSONAL) == [] and "8642" not in text and "masked columns" not in text
     text = await add_analysis(actx, "everyone", "Passthrough", "copied")
     assert "8642" in text and leaked(text, PERSONAL) == []
 
@@ -966,7 +966,7 @@ async def test_a_sample_reads_only_the_tables_the_session_may_read(ctx, source, 
 
     monkeypatch.setattr(sharing, "mask_pii", True)
     allowed = agent_data.assistant_tables
-    monkeypatch.setattr(agent_data, "assistant_tables", lambda *a: [t for t in allowed(*a) if t != "contacts"])
+    monkeypatch.setattr(agent_data, "assistant_tables", lambda *a, **kw: [t for t in allowed(*a, **kw) if t != "contacts"])
     execute, read = source.execute_with_timeout, []
 
     async def spy(sql, *args, **kwargs):
@@ -1072,6 +1072,32 @@ async def test_pivot_headings_stay_withheld_after_the_samples_are_dropped(ctx, s
         assert "quarry.example" not in text and leaked(text, PERSONAL[1:]) == [], text
 
 
+@pytest.mark.parametrize("sql", [
+    "WITH mails AS (SELECT contact || ' work' AS info FROM mails) SELECT info, id FROM mails JOIN air ON true",
+    "WITH mails AS (SELECT contact, n FROM mails) SELECT * FROM (PIVOT mails ON (contact || ' work') USING sum(n)) "
+    "CROSS JOIN air",
+])
+async def test_a_cte_named_like_the_table_it_reads_does_not_hide_it(ctx, source, monkeypatch, sql):
+    monkeypatch.setattr(sharing, "mask_pii", True)
+    await list_tables(ctx)
+    texts = [await run_sql(ctx, sql), await add_sql(ctx, "data", "shadow", sql)]
+    source.clear_cache()
+    texts += [await run_sql(ctx, sql), await list_tables(ctx, node="shadow")]
+    for text in texts:
+        assert leaked(text, PERSONAL) == [], text
+
+
+async def test_a_table_read_in_its_own_cte_is_sampled(source, monkeypatch):
+    from lumen.data.sql import _samples_of, prepare_disclosure
+
+    monkeypatch.setattr(sharing, "mask_pii", True)
+    sql = "WITH mails AS (SELECT contact FROM mails) SELECT * FROM mails"
+    await prepare_disclosure(sql, source, allowed={"air"})
+    assert "mails" not in _samples_of(source)
+    await prepare_disclosure(sql, source, allowed={"mails"})
+    assert "mails" in _samples_of(source)
+
+
 async def test_a_pivot_whose_sample_fails_withholds_its_headings(ctx, source, monkeypatch):
     monkeypatch.setattr(sharing, "mask_pii", True)
     await list_tables(ctx)
@@ -1086,6 +1112,105 @@ async def test_a_pivot_whose_sample_fails_withholds_its_headings(ctx, source, mo
     monkeypatch.setattr(source, "execute_with_timeout", failing)
     text = await add_sql(ctx, "data", "pivoted", "PIVOT mails ON contact USING sum(n)")
     assert samples and leaked(text, PERSONAL) == [], text
+
+
+class Cursor:
+    """A cursor that records an interrupt."""
+
+    def __init__(self, cursor, interrupts):
+        self.cursor, self.interrupts = cursor, interrupts
+
+    def __getattr__(self, name):
+        return getattr(self.cursor, name)
+
+    def __enter__(self):
+        self.cursor.__enter__()
+        return self
+
+    def __exit__(self, *args):
+        return self.cursor.__exit__(*args)
+
+    def interrupt(self):
+        self.interrupts.append(time.perf_counter())
+        self.cursor.interrupt()
+
+
+class Interruptible(GridSource):
+    """A source whose samples run until interrupted, up to a second; it records when they stop."""
+
+    interrupts = property(lambda self: self.__dict__.setdefault("_interrupts", []))
+    stopped = property(lambda self: self.__dict__.setdefault("_stopped", []))
+    running = property(lambda self: self.__dict__.setdefault("_running", []))
+
+    def _fetch_df(self, cursor, sql, *args, **kwargs):
+        if "LIMIT 50" not in sql.upper():
+            return super()._fetch_df(cursor, sql, *args, **kwargs)
+        self.running.append(sql)
+        end = time.perf_counter() + 1
+        while time.perf_counter() < end and not self.interrupts:
+            time.sleep(0.005)
+        self.stopped.append(time.perf_counter())
+        return None
+
+    @property
+    def _connection(self):
+        return type("Connection", (), {"cursor": lambda _: Cursor(self._duck.cursor(), self.interrupts)})()
+
+    @_connection.setter
+    def _connection(self, value):
+        self._duck = value
+
+
+async def test_a_sample_the_deadline_cuts_off_is_interrupted_in_the_source(monkeypatch):
+    from lumen.data.sql import _samples_of, prepare_disclosure
+
+    monkeypatch.setattr(sharing, "mask_pii", True)
+    source = Interruptible(uri=":memory:", tables=TABLES)
+    await prepare_disclosure("SELECT contact FROM mails", source, timeout=0.05)
+    assert source.running and source.interrupts and source.stopped
+    assert "mails" not in _samples_of(source)
+    await asyncio.sleep(0.1)
+    assert len(source.stopped) == len(source.running)
+
+
+class SlowListing(GridSource):
+    """A source whose table listing blocks for a while."""
+
+    def get_tables(self):
+        time.sleep(0.25)
+        return super().get_tables()
+
+
+@pytest.mark.parametrize("setting, listed", [
+    (("share", "schema"), False), (("share", "none"), False), (("mask_pii", True), True),
+])
+async def test_preparing_to_share_lists_the_tables_only_when_it_samples_and_off_the_loop(monkeypatch, setting, listed):
+    from lumen.agent.data import prepare_shown
+
+    monkeypatch.setattr(sharing, *setting)
+    source = SlowListing(uri=":memory:", tables=TABLES)
+    session = AgentSession(source, FunctionModel(lambda m, i: ModelResponse([TextPart("")])))
+    listings = []
+    get_tables = source.get_tables
+    monkeypatch.setattr(source, "get_tables", lambda: listings.append(1) or get_tables())
+    ticks = 0
+
+    async def tick():
+        nonlocal ticks
+        while True:
+            await asyncio.sleep(0.01)
+            ticks += 1
+
+    ticker = asyncio.ensure_future(tick())
+    try:
+        start = time.perf_counter()
+        await prepare_shown(session.deps.ops, source, "SELECT contact FROM mails")
+        elapsed = time.perf_counter() - start
+    finally:
+        ticker.cancel()
+        session.close()
+    assert bool(listings) == listed
+    assert (ticks >= 10) if listed else (elapsed < 0.1)
 
 
 async def test_a_sample_that_completes_after_its_deadline_is_not_kept(monkeypatch):
@@ -1124,8 +1249,29 @@ async def test_a_kpi_reply_withholds_what_sharing_withholds_and_the_card_keeps_i
     assert sorted(card(f"newperson_{i}") for i in (1, 2, 3)) == [7331, 8642, 9753]
 
 
+@pytest.mark.parametrize("setting", [("share", "schema"), ("share", "none")])
+async def test_a_kpi_reply_withholds_a_computed_count_but_not_the_row_count(ctx, monkeypatch, setting):
+    from lumen.agent.controls import add_kpi
+
+    monkeypatch.setattr(sharing, *setting)
+    await list_tables(ctx)
+    ops = ctx.deps.ops
+
+    def card(name):
+        return ops.editor.node_component(ops.instance_id(name)).value
+
+    await add_sql(ctx, "data", "pay", "SELECT salary AS amount, employer FROM people")
+    text = add_kpi(ctx, "pay", "groups", column="amount", aggregate="count", distinct_by="employer")
+    assert "= 2" not in text and "withholds" in text and card("groups") == 2, text
+    text = add_kpi(ctx, "pay", "filled", column="amount", aggregate="count")
+    assert "= 3" not in text and "withholds" in text and card("filled") == 3, text
+    text = add_kpi(ctx, "pay", "rows", aggregate="count")
+    assert "= 3" in text and card("rows") == 3, text
+
+
 @pytest.mark.parametrize("setting", [("share", "schema"), ("mask_pii", True)])
-async def test_an_analysis_pivoting_one_row_withholds_its_headings(monkeypatch, setting):
+@pytest.mark.parametrize("normalize", [False, True])
+async def test_an_analysis_pivoting_one_row_withholds_its_headings(monkeypatch, setting, normalize):
     pytest.importorskip("instructor")
     from lumen.agent.authoring import add_analysis
     from lumen.ai.analysis import Analysis
@@ -1135,6 +1281,8 @@ async def test_an_analysis_pivoting_one_row_withholds_its_headings(monkeypatch, 
 
         def __call__(self, pipeline, context):
             wide = pipeline.data.pivot_table(index="employer", columns="full_name", values="salary", aggfunc="first")
+            if normalize:
+                wide = wide.rename(columns=lambda c: c.replace(" ", "_"))
             return wide.reset_index()
 
     monkeypatch.setattr(sharing, *setting)

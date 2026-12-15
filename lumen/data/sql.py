@@ -380,6 +380,9 @@ _SAMPLES: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
 #: Seconds a query's tables are sampled for before the result is formatted
 SAMPLE_TIMEOUT = 5
 
+#: Seconds a sample the deadline cut off gets to stop its read
+CANCEL_GRACE = 1
+
 
 def _samples_of(source: t.Any) -> dict[str, dict[str, list]]:
     """
@@ -405,14 +408,13 @@ def relation_key(table: exp.Table) -> str:
 def read_relations(tree: exp.Expression) -> dict[str, exp.Table]:
     """
     The tables ``tree`` reads by name, by :func:`relation_key`; not a
-    table function, nor a CTE, whose name is compared without case as
-    the access checks compare it. A table a CTE shadows is not listed, so
-    it is neither sampled nor known to be safe.
+    table function, nor a reference a CTE binds in its own scope (names
+    compared without case, as the access checks compare them). A physical
+    table read inside the definition of a CTE of the same name is listed.
     """
-    ctes = {cte.alias_or_name.lower() for cte in tree.find_all(exp.CTE)}
     found: dict[str, exp.Table] = {}
     for table in tree.find_all(exp.Table):
-        if not isinstance(table.this, exp.Identifier) or (not table.db and table.name.lower() in ctes):
+        if not isinstance(table.this, exp.Identifier) or (not table.db and _binding(table) is not None):
             continue
         found.setdefault(relation_key(table), table)
     return found
@@ -472,6 +474,9 @@ async def prepare_disclosure(
     done, pending = await asyncio.wait(tasks.values(), timeout=timeout)
     for task in pending:
         task.cancel()
+    if pending:
+        # The source stops a cancelled read, e.g. interrupts its statement, before it ends
+        await asyncio.wait(pending, timeout=CANCEL_GRACE)
     if _samples_of(source) is not cache:
         return
     for key, task in tasks.items():
@@ -596,14 +601,13 @@ def _personal_headings(tree: exp.Expression, samples: dict[str, dict[str, list]]
     (``refs``), and when ``strict`` so does a pivot of a table that was not
     sampled or lacks the columns it pivots on.
     """
-    ctes = {cte.alias_or_name.lower() for cte in tree.find_all(exp.CTE)}
     for pivot in tree.find_all(exp.Pivot):
         if pivot.args.get("unpivot"):
             continue
         simplified = "using" in pivot.args
         table = pivot.this if simplified else pivot.parent
         alias = table.args.get("alias") if isinstance(table, exp.Table) else None
-        if not isinstance(table, exp.Table) or table.name.lower() in ctes or (alias is not None and alias.columns):
+        if not isinstance(table, exp.Table) or _binding(table) is not None or (alias is not None and alias.columns):
             if refs:
                 return True
             continue

@@ -20,9 +20,9 @@ from ..data.catalog import DEGRADED_NOTE, Metaset, get_metaset
 from ..data.quality import lint_data
 from ..data.sharing import looks_like_pii, sharing
 from ..data.sql import (
-    PROMPT_OTHER_TABLES, SCHEMA_MAX_TOKENS, Disclosure, ExplorationError,
-    disclosure, execute_distinct_values, fetch_exploration_result,
-    format_exploration_result, prepare_disclosure,
+    PROMPT_OTHER_TABLES, SAMPLE_TIMEOUT, SCHEMA_MAX_TOKENS, Disclosure,
+    ExplorationError, disclosure, execute_distinct_values,
+    fetch_exploration_result, format_exploration_result, prepare_disclosure,
 )
 from ..data.sql_names import check_names, describe, source_schema
 from ..data.sql_review import areview_source_sql
@@ -351,21 +351,45 @@ def shown_of(source: BaseSQLSource, sql: str, frame) -> Disclosure:
     return disclosure(frame, *reversed(_expanded(source, sql)))
 
 
-def readable_tables(ops, source: Source) -> frozenset[str]:
+def _sampling(root: Source) -> bool:
+    """Whether a query on ``root`` is sampled at all, which takes masking, and a source that can be read off the loop."""
+    return sharing.share == "sample" and sharing.mask_pii and not getattr(root, "_thread_bound", False)
+
+
+def readable_tables(ops, source: Source, listed: list[str] | None = None) -> frozenset[str]:
     """
     The tables of ``source`` the session ``ops`` may read, lowercased, which
     alone are sampled for masking: authorized, not turned off and within
-    the chat's data; none when they cannot be told.
+    the chat's data, of ``listed`` when given instead of listing them
+    again; none when they cannot be told.
     """
     try:
-        tables = assistant_tables(source, ops.editor.context)
+        tables = assistant_tables(source, ops.editor.context, listed=listed)
         if (scope := scope_of(ops)) is not None:
-            outside = scope.outside(source)
-            tables = [table for table in tables if table not in outside]
+            tables = scope.filter(source, tables)
     except Exception as exc:
         log_debug(f"Could not list the tables the session may read, sampling none: {exc!r}")
         return frozenset()
     return frozenset(table.lower() for table in tables)
+
+
+async def prepare_sample(ops, root: Source, statement: str) -> None:
+    """
+    Sample the tables ``statement`` reads on ``root`` that the session
+    ``ops`` may read, within one deadline in all. Nothing is listed, and
+    nothing read, unless the result is going to be classified by sampling;
+    the source lists its tables off the event loop.
+    """
+    if not statement or not _sampling(root):
+        return
+    deadline = asyncio.get_running_loop().time() + SAMPLE_TIMEOUT
+    try:
+        listed = await asyncio.wait_for(asyncio.to_thread(listed_tables, root), SAMPLE_TIMEOUT)
+    except Exception as exc:
+        log_debug(f"Could not list the tables of the source, sampling none: {exc!r}")
+        return
+    allowed = readable_tables(ops, root, listed)
+    await prepare_disclosure(statement, root, timeout=max(deadline - asyncio.get_running_loop().time(), 0), allowed=allowed)
 
 
 async def prepare_shown(ops, source: BaseSQLSource, sql: str) -> None:
@@ -374,7 +398,7 @@ async def prepare_shown(ops, source: BaseSQLSource, sql: str) -> None:
     the event loop, so :func:`shown_of` can classify their columns.
     """
     root, statement = _expanded(source, sql)
-    await prepare_disclosure(statement, root, allowed=readable_tables(ops, root))
+    await prepare_sample(ops, root, statement)
 
 
 def _result_query(pipeline) -> tuple[BaseSQLSource, str] | None:
@@ -495,48 +519,22 @@ def _headings_from(after, before, hidden: list) -> bool:
     Whether a column of ``after``, an analysis result, that its input
     ``before`` lacks may be named after a value of a ``hidden`` column of
     the input, e.g. a pivot's or a dummy encoding's headings, or looks like
-    personal data. A new column counts only when it is a column of the input
-    under another name; the analysis declares nothing else about its output.
+    personal data. While input values are hidden, every new column counts:
+    the analysis declares nothing about its output names, and equal values
+    under a heading prove where the values come from, not where the name does.
     """
     new = [column for column in after.columns if column not in before.columns]
     if not new:
         return False
     if sharing.mask_pii and looks_like_pii("heading", [str(column) for column in new]):
         return True
-    return bool(hidden) and any(
-        _named_after(column, before, hidden) or not _renamed(after, before, column) for column in new
-    )
-
-
-def _named_after(column, before, hidden: list) -> bool:
-    """
-    Whether the heading ``column`` holds a value of a ``hidden`` column of
-    ``before``, as a pivot's or a dummy encoding's headings do: equal values
-    under it prove where its values come from, not where its name does.
-    """
-    heading = str(column).lower()
-    for name in hidden:
-        try:
-            values = before[name].dropna().unique()
-        except Exception:
-            return True
-        if any((text := str(value).lower()) and text in heading for value in values):
-            return True
-    return False
+    return bool(hidden)
 
 
 def _unchanged(after, before) -> bool:
     """Whether the column ``after`` holds the values of the column ``before``, row for row."""
     try:
         return len(after) == len(before) and bool(after.reset_index(drop=True).equals(before.reset_index(drop=True)))
-    except Exception:
-        return False
-
-
-def _renamed(after, before, column) -> bool:
-    """Whether ``column`` of ``after`` is a column of ``before`` that ``after`` lacks under another name."""
-    try:
-        return any(_unchanged(after[column], before[name]) for name in before.columns if name not in after.columns)
     except Exception:
         return False
 
@@ -1091,7 +1089,7 @@ async def run_sql(ctx: RunContext[FlowDashDeps], sql: str, source: str | None = 
     except ExplorationError as exc:
         return str(exc)
     record_query(root, statement, context=context, tool="run_sql")
-    await prepare_disclosure(statement, root, allowed=readable_tables(ctx.deps.ops, root))
+    await prepare_sample(ctx.deps.ops, root, statement)
     shown = disclosure(frame, statement, root)
     text = preview(frame, shown, capped=capped, checks=False)
     if not shown.labels:

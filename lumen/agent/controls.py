@@ -316,7 +316,7 @@ def add_kpi(
             shown = _shown(value, spec, prefix, suffix)
             empty = (" Its value is empty: the node has no number there (NULL or no rows), so the card shows a dash;"
                      " check the node's query.") if shown == "empty" else ""
-            if aggregate != "count" and (not inputs.values or col in inputs.masked):
+            if col != COUNT_COLUMN and (not inputs.values or col in inputs.masked):
                 shown, empty = "a value data sharing withholds from you; the card shows it to the user", ""
             told = text if inputs.labels or label else "its number"
             lines.append(f"- {kpi!r}: {told} = {shown}.{empty}")

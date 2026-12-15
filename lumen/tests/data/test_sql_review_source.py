@@ -13,9 +13,12 @@ GEOMETRY = {"geometry": {"format": "geometry", "geographic": True}, "n": {"type"
 
 
 class Places:
-    """A source whose schema is cached, so describing its tables costs no query."""
+    """A source whose schema is cached, so describing its tables costs no query; it records any it is asked."""
 
     dialect = "duckdb"
+
+    def __init__(self):
+        self.calls = []
 
     def get_tables(self):
         return ["places", "parks"]
@@ -24,17 +27,14 @@ class Places:
         return {"places": GEOMETRY, "parks": GEOMETRY}
 
     def get_schema(self, table, limit=None):
-        raise AssertionError("The cached schema is enough")
+        self.calls.append("get_schema")
 
     async def execute_with_timeout(self, sql, timeout, fetch=False):
-        raise AssertionError("The cached schema is enough")
+        self.calls.append("execute")
 
 
 class ColdPlaces(Places):
-    """A source with nothing cached whose queries take far longer than a review waits; it records what it is asked."""
-
-    def __init__(self):
-        self.calls = []
+    """A source with nothing cached whose queries take far longer than a review waits."""
 
     def _get_schema_cache(self):
         return {}
@@ -75,8 +75,10 @@ async def ticks_during(review):
     "SELECT * FROM places, parks",
 ])
 async def test_a_join_without_a_spatial_predicate_is_found_even_on_one_table(sql):
-    assert "without a spatial predicate" in review_source_sql(sql, Places())[0]
-    assert "without a spatial predicate" in (await areview_source_sql(sql, Places()))[0]
+    source = Places()
+    assert "without a spatial predicate" in review_source_sql(sql, source)[0]
+    assert "without a spatial predicate" in (await areview_source_sql(sql, source))[0]
+    assert source.calls == []
 
 
 async def test_a_query_without_joins_or_spatial_functions_describes_no_table():
@@ -142,6 +144,7 @@ class SlowExpression(ColdPlaces):
     """A source that builds its tables' SQL synchronously and slowly, e.g. by inspecting a database."""
 
     def get_sql_expr(self, table):
+        self.calls.append("get_sql_expr")
         time.sleep(0.25)
         return f"SELECT * FROM {table}"
 
@@ -150,10 +153,12 @@ class SlowThreadBound(ThreadBound):
     """A source bound to one thread whose table listing and table SQL block."""
 
     def get_tables(self):
+        self.calls.append("get_tables")
         time.sleep(0.25)
         return ["places", "parks"]
 
     def get_sql_expr(self, table):
+        self.calls.append("get_sql_expr")
         time.sleep(0.25)
         return f"SELECT * FROM {table}"
 
@@ -176,7 +181,7 @@ async def test_a_thread_bound_source_is_reviewed_from_its_cached_schema_alone():
 
     source = CachedThreadBound()
     findings = await areview_source_sql("SELECT a.n FROM places a, places b", source, timeout=0.05)
-    assert "without a spatial predicate" in findings[0] and not source.probed
+    assert "without a spatial predicate" in findings[0] and not source.probed and source.calls == []
 
 
 class SlowUnits(ColdPlaces):
@@ -211,7 +216,24 @@ async def test_a_thread_bound_source_never_reads_its_schema_cache_from_disk():
 
 
 @pytest.mark.parametrize("cls", [SlowExpression, SlowThreadBound])
+def test_a_result_is_disclosed_without_reading_the_source(cls, monkeypatch):
+    import pandas as pd
+
+    from lumen.data.sharing import sharing
+    from lumen.data.sql import disclosure
+
+    monkeypatch.setattr(sharing, "mask_pii", True)
+    source, frame = cls(), pd.DataFrame({"n": ["a"]})
+    start = time.perf_counter()
+    shown = disclosure(frame, "SELECT n FROM places", source)
+    # Nothing was sampled, so the column is not known to be safe
+    assert time.perf_counter() - start < 0.1 and shown.masked == {"n"}
+    assert source.calls == []
+
+
+@pytest.mark.parametrize("cls", [SlowExpression, SlowThreadBound])
 def test_formatting_a_result_reads_nothing_from_the_source(cls, monkeypatch):
+    pytest.importorskip("tabulate")
     import pandas as pd
 
     from lumen.data.sharing import sharing
@@ -219,9 +241,6 @@ def test_formatting_a_result_reads_nothing_from_the_source(cls, monkeypatch):
 
     monkeypatch.setattr(sharing, "mask_pii", True)
     source, frame = cls(), pd.DataFrame({"n": ["a"]})
-    start = time.perf_counter()
     shown = disclosure(frame, "SELECT n FROM places", source)
     format_exploration_result(frame, shown=shown)
-    # Nothing was sampled, so the column is not known to be safe
-    assert time.perf_counter() - start < 0.1 and shown.masked == {"n"}
     assert source.calls == []
