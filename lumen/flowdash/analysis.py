@@ -11,13 +11,16 @@ dashboard YAML.
 An analysis receives its input as the type it declares, see ``input_kind``:
 the global filters reach a pipeline first, as predicates its query applies,
 and the rows it then fetches become the frame the analysis asks for, while
-a lazy pipeline or a domain object passes through as it is.
+a lazy pipeline or a domain object passes through as it is. The node's
+input also takes a frame or a domain object another node outputs, e.g.
+an ``AnnData``, when the analysis declares it.
 
 Depending on what ``Analysis.__call__`` returns, the node populates its
 ``result`` output (a pipeline, for a ``Pipeline`` or any Narwhals-compatible
-frame, which FlowDash converts for inputs taking a DataFrame or a number,
-or a domain object as it is) and its ``view`` output and tile body (for a
-Panel ``Viewable`` or any other object Panel renders).
+frame, which FlowDash converts for inputs taking a DataFrame or a number),
+its untyped ``object`` output (for a domain object, e.g. an ``AnnData`` or an
+xarray ``Dataset``, passed on as it is) and its ``view`` output and tile body
+(for a Panel ``Viewable`` or any other object Panel renders).
 """
 
 from __future__ import annotations
@@ -525,7 +528,7 @@ def classify_result(raw: Any, analysis_name: str) -> AnalysisResult:
         return AnalysisResult("view", view=raw)
     pane = pn.panel(raw)
     plain = isinstance(raw, (str, bytes, numbers.Number, Mapping, Sequence)) or hasattr(raw, "__panel__")
-    if type(raw).__module__.split(".")[0] == "xarray" or (isinstance(pane, pn.pane.Str) and not plain):
+    if _is_xarray(raw) or (isinstance(pane, pn.pane.Str) and not plain):
         return AnalysisResult("object", view=pane, value=raw)
     return AnalysisResult("view", view=pane)
 
@@ -546,6 +549,30 @@ def _rows_past(pipeline: Pipeline, limit: int, timeout: float) -> int:
     return len(fetch(pipeline, limit + 1, timeout))
 
 
+def _is_xarray(value: Any) -> bool:
+    return type(value).__module__.split(".")[0] == "xarray"
+
+
+def _refusal(kind: InputKind, declared: Any, value: Any, label: str) -> str | None:
+    """Why an analysis taking ``kind`` cannot run on ``value``, or None if it can."""
+    if isinstance(value, Pipeline):
+        if kind == "object":
+            return f"Analysis {label!r} takes a {declared.__name__}, not a Lumen pipeline."
+        return None
+    if kind == "object" and isinstance(value, declared):
+        return None
+    if _is_frame(value) and kind not in ("object", "xarray"):
+        return None
+    if kind == "xarray" and _is_xarray(value):
+        return None
+    takes = "a Lumen pipeline" if kind == "pipeline" else getattr(declared, "__name__", kind)
+    return f"Analysis {label!r} takes {takes}, got {type(value).__name__}."
+
+
+def _frame_columns(value: Any) -> list[str]:
+    return list(nw.from_native(value).collect_schema().names())
+
+
 def _analysis_input(
     entry: Any, value: Any, label: str, limit: int, timeout: float,
 ) -> tuple[Any, dict[str, Any], list[str] | None]:
@@ -557,6 +584,8 @@ def _analysis_input(
     through when it is what the analysis takes, a frame converted to it.
     """
     kind, declared = input_kind(entry)
+    if refusal := _refusal(kind, declared, value, label):
+        raise ValueError(refusal)
     if isinstance(value, Pipeline):
         context: dict[str, Any] = {"pipeline": value, "source": value.source, "table": value.table}
         columns = pipeline_columns(value)
@@ -565,28 +594,21 @@ def _analysis_input(
             if dataset is None:
                 raise ValueError(f"Analysis {label!r} takes an xarray Dataset, which this pipeline does not hold.")
             return dataset, dict(context, data=dataset), columns
-        if kind == "object":
-            raise ValueError(f"Analysis {label!r} takes a {declared.__name__}, not a Lumen pipeline.")
         bounded = _bounded_pipeline(value, limit, timeout)
         context.update(pipeline=bounded, source=bounded.source, table=bounded.table)
         if kind == "pipeline":
             return bounded, dict(context, data=bounded.data), columns
         frame = _as_frame(bounded.data, kind)
         return frame, dict(context, data=frame), columns
-    if kind == "object" and isinstance(value, declared):
-        return value, {"data": value}, None
     if _is_frame(value) and kind not in ("object", "xarray"):
-        columns = list(nw.from_native(value).collect_schema().names())
+        columns = _frame_columns(value)
         if kind == "pipeline":
             pipeline = _frame_pipeline(as_pandas(nw.from_native(value)), label)
             return pipeline, {"pipeline": pipeline, "source": pipeline.source, "table": pipeline.table,
                               "data": pipeline.data}, columns
         frame = _as_frame(value, kind)
         return frame, {"data": frame}, columns
-    if kind == "xarray" and type(value).__module__.split(".")[0] == "xarray":
-        return value, {"data": value}, None
-    takes = "a Lumen pipeline" if kind == "pipeline" else getattr(declared, "__name__", kind)
-    raise ValueError(f"Analysis {label!r} takes {takes}, got {type(value).__name__}.")
+    return value, {"data": value}, None
 
 
 def run_analysis(
@@ -608,7 +630,7 @@ def run_analysis(
     label = name or _entry_name(entry)
     data, context, columns = _analysis_input(entry, pipeline, label, limit, timeout)
     if columns is not None and (missing := missing_columns(entry, columns)):
-        raise ValueError(f"Analysis {label!r} requires column(s) {', '.join(missing)}, not in pipeline columns ({', '.join(columns) or 'none'}).")
+        raise ValueError(f"Analysis {label!r} requires column(s) {', '.join(missing)}, not in the input columns ({', '.join(columns) or 'none'}).")
     instance = build_analysis(entry, params, name=label, columns=columns)
     if isinstance(context.get("pipeline"), Pipeline):
         if not _check_applies_sync(entry, context["pipeline"], timeout=max(timeout, ANALYSIS_TIMEOUT)):
@@ -630,7 +652,7 @@ def check_analysis_config(config: dict[str, Any], inputs: dict[str, Any]) -> Any
     Check a ``Lumen/analysis`` config without running the analysis: the named
     analysis must be registered by the host and permitted for the session, its
     parameters must be valid, and any required ``columns`` must exist on the
-    connected pipeline.
+    connected input, which must be what the analysis takes, see ``input_kind``.
     """
     name = config.get("analysis")
     if not name:
@@ -647,11 +669,16 @@ def check_analysis_config(config: dict[str, Any], inputs: dict[str, Any]) -> Any
         )
     pipeline = inputs.get("pipeline")
     columns: list[str] | None = None
-    if isinstance(pipeline, Pipeline) and not is_failure(pipeline):
-        columns = pipeline_columns(pipeline)
-        if missing := missing_columns(entry, columns):
+    if pipeline is not None and not is_failure(pipeline):
+        if refusal := _refusal(*input_kind(entry), pipeline, name):
+            return CheckDiagnostic(refusal, field="analysis")
+        if isinstance(pipeline, Pipeline):
+            columns = pipeline_columns(pipeline)
+        elif _is_frame(pipeline):
+            columns = _frame_columns(pipeline)
+        if columns is not None and (missing := missing_columns(entry, columns)):
             return CheckDiagnostic(
-                f"Analysis {name!r} requires column(s) {', '.join(missing)}, not in pipeline columns ({', '.join(columns) or 'none'}).",
+                f"Analysis {name!r} requires column(s) {', '.join(missing)}, not in the input columns ({', '.join(columns) or 'none'}).",
                 field="analysis",
             )
     params = config.get("params")
@@ -701,14 +728,20 @@ def _track_analysis(node: LumenNode) -> None:
     title="Lumen Analysis",
     icon="insights",
     description=(
-        "Runs a host Analysis on a pipeline. Its `result` feeds a view, a table or a KPI as they take "
-        "it; `view` is the view the analysis draws, if it draws one."
+        "Runs a host Analysis on a pipeline, or on the frame or domain object (e.g. an AnnData) the "
+        "analysis declares it takes. Its `result` feeds a view, a table or a KPI as they take it; "
+        "`object` is a domain object the analysis returns, e.g. an AnnData or an xarray Dataset, "
+        "for another analysis; `view` is the view the analysis draws, if it draws one."
     ),
     config=["analysis", "params"],
     check_config=check_analysis_config,
     config_choices=analysis_choices,
-    requires=[{"key": "pipeline", "type": PIPELINE_TYPE, "required": True}],
-    provides=[{"key": "result", "type": PIPELINE_TYPE, "label": "Result"}, {"key": "view"}],
+    requires=[{"key": "pipeline", "type": PIPELINE_TYPE, "label": "Input", "required": True}],
+    provides=[
+        {"key": "result", "type": PIPELINE_TYPE, "label": "Result"},
+        {"key": "object", "label": "Object"},
+        {"key": "view"},
+    ],
     port_aliases={"data": ("result", "DataFrame")},
     **palette_presets(analysis_presets),
 )
@@ -758,7 +791,15 @@ class AnalysisNode(GlobalFilterTarget, LumenNode):
         result = self._value()
         if result is None or is_failure(result):
             return result
-        return result.value if result.kind == "object" else result.pipeline
+        return result.pipeline
+
+    @param.output(param.Parameter)
+    @param.depends("_object", "_error")
+    def object(self):
+        result = self._value()
+        if result is None or is_failure(result):
+            return result
+        return result.value
 
     @param.output(param.Parameter)
     @param.depends("_object", "_error")
@@ -772,7 +813,7 @@ class AnalysisNode(GlobalFilterTarget, LumenNode):
         result = self._object
         if result is None:
             if self.pipeline is None:
-                return pn.pane.Markdown("Waiting for a pipeline")
+                return pn.pane.Markdown("Waiting for an input")
             return pn.pane.Markdown("Pick an analysis")
         if self._global_filters and isinstance(self.pipeline, Pipeline):
             try:
@@ -861,6 +902,10 @@ class AnalysisNode(GlobalFilterTarget, LumenNode):
         if self._error is not None or self._object is None:
             return None
         result: AnalysisResult = self._object
+        if result.kind == "object" and output in (None, "object"):
+            return f"{self.analysis} result ({type(result.value).__name__})"
+        if output == "object" or (output == "result" and result.kind == "object"):
+            return None
         if output == "view" or (output is None and result.kind == "view"):
             if result.kind not in ("view", "object"):
                 return None
@@ -870,8 +915,6 @@ class AnalysisNode(GlobalFilterTarget, LumenNode):
             return _preview_frame(result.data.head(PREVIEW_ROWS), len(result.data))
         if result.pipeline is not None:
             return _pipeline_preview(self, result.pipeline)
-        if result.kind == "object":
-            return f"{self.analysis} result ({type(result.value).__name__})"
         return f"{self.analysis}: no output"
 
 
