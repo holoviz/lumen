@@ -31,7 +31,11 @@ def test_collect_waits_out_a_collection_on_another_thread():
         ref = weakref.ref(obj)
         del obj
         assert not _collect_here()
-        assert not collect(timeout=0.2)
+        report = {}
+        assert not collect(timeout=0.2, report=report)
+        assert report["full"] == 0
+        assert report["collecting"] == 0
+        assert report["waited"] >= 0.2
         assert ref() is not None
         threading.Timer(0.05, release.set).start()
         assert collect(until=lambda: ref() is None)
@@ -65,10 +69,10 @@ def test_collect_runs_another_collection_after_a_slow_one_frees_a_retainer():
     gc.disable()
     try:
         Retainer()
-        log = []
-        assert collect(until=lambda: ref() is None, timeout=0.1, log=log)
-        assert [full for full, _ in log] == [True, True]
-        assert log[0][1] >= 0.3
+        report = {}
+        assert collect(until=lambda: ref() is None, timeout=0.1, report=report)
+        assert report["full"] == 2
+        assert report["collecting"] >= 0.3
     finally:
         if enabled:
             gc.enable()

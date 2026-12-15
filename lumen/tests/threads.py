@@ -56,7 +56,7 @@ def collect(
     until: Callable[[], bool] | None = None,
     timeout: float = 5,
     collections: int = 20,
-    log: list[tuple[bool, float]] | None = None,
+    report: dict[str, float] | None = None,
 ) -> bool:
     """
     Collect garbage until ``until()`` holds or, without it, until this thread
@@ -76,25 +76,30 @@ def collect(
     object that only becomes garbage during one collection (a finalizer
     drops the last reference to it) needs another, which a wall clock budget
     could cut off. Giving up after ``collections`` full collections here
-    still fails a real leak. ``log`` receives one ``(full collection ran,
-    seconds)`` entry per attempt, for failure messages.
+    still fails a real leak. ``report`` is updated after every attempt with
+    ``attempts``, ``full`` (full collections run here), ``collecting``
+    (seconds in them) and ``waited`` (seconds spent waiting on other
+    threads, the quantity ``timeout`` bounds), for failure messages.
     """
     start = time.monotonic()
     own = 0.0
     runs = 0
+    attempts = 0
     while True:
         before = time.monotonic()
         collected = _collect_here()
         took = time.monotonic() - before
-        if log is not None:
-            log.append((collected, took))
+        attempts += 1
         if collected:
             own += took
             runs += 1
+        waited = time.monotonic() - start - own
+        if report is not None:
+            report.update(attempts=attempts, full=runs, collecting=own, waited=waited)
         done = until() if until is not None else collected
         if done:
             return True
-        if runs >= collections or time.monotonic() - start - own > timeout:
+        if runs >= collections or waited > timeout:
             return False
         time.sleep(0.01)
 

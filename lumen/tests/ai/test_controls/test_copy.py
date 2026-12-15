@@ -381,10 +381,10 @@ def test_copy_controls_do_not_keep_the_editor_alive():
     assert button in Callback.registry
     editor_ref, button_ref = weakref.ref(view._editor), weakref.ref(button)
     del view, button
-    attempts = []
-    assert collect(until=lambda: editor_ref() is None and button_ref() is None, log=attempts), (
+    report = {}
+    assert collect(until=lambda: editor_ref() is None and button_ref() is None, report=report), (
         f"editor alive: {editor_ref() is not None}, button alive: {button_ref() is not None}, "
-        f"attempts (full collection ran, seconds): {attempts}"
+        f"collect() report: {report}"
     )
 
 
