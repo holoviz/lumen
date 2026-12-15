@@ -638,6 +638,9 @@ def _lumen_session(
     section, which leaves the catalog and the metrics out of the admin
     view; giving it the app's uploads; and serving it titled
     ``default_title`` where the server gives no title.
+
+    A route that serves something other than an app, such as FlowDash's
+    sign-in pages (``/no-access``, ``/invite/<id>``), is served as it is.
     """
     if not callable(factory):
         return factory
@@ -649,6 +652,8 @@ def _lumen_session(
         if data:
             serve_data(pn.state.curdoc)
         app = factory(*args, **kwargs)
+        if not isinstance(app, FlowDashApp):
+            return app
         if default_title:
             _serve_titled(app, default_title)
         from .access import attach_access

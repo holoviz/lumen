@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import weakref
 
+from types import SimpleNamespace
+
 import pytest
 
 pytest.importorskip("duckdb")
@@ -25,7 +27,7 @@ from lumen.flowdash.access import (
     ADMIN_KEY, IDENTITY_KEY, bind_identity, can_access, file_reads,
     has_access_rules, is_admin, sql_access_denied,
 )
-from lumen.flowdash.app import build_routes
+from lumen.flowdash.app import _lumen_session, build_routes
 from lumen.flowdash.catalog import set_assistant
 from lumen.flowdash.catalog_admin import CatalogSettings
 from lumen.flowdash.choices import (
@@ -448,6 +450,35 @@ def test_build_routes_attaches_session_access(tmp_path):
         assert callable(app.editor.context[ADMIN_KEY])
     finally:
         app.editor.dispose()
+
+
+def test_a_route_serving_no_app_is_served_as_it_is():
+    import panel as pn
+
+    page = pn.pane.Markdown("Not invited")
+    uploads = SimpleNamespace(attach=lambda app: pytest.fail("a page that isn't an app got uploads"))
+    assert _lumen_session(lambda: page, uploads, data=True, default_title="Lumen")() is page
+
+
+def test_build_routes_serves_flowdash_sign_in_pages(tmp_path, monkeypatch):
+    import panel as pn
+
+    users = pytest.importorskip("panel_flowdash.users")
+    if not hasattr(users, "NO_ACCESS_ROUTE"):
+        pytest.skip("panel-flowdash has no sign-in pages")
+    from panel_flowdash.app import FlowDashApp
+
+    monkeypatch.setattr(pn.config, "authorize_callback", None)
+    monkeypatch.chdir(tmp_path)
+    csv = tmp_path / "orders.csv"
+    csv.write_text("order_id,amount\n1,50\n", encoding="utf-8")
+    project = tmp_path / "flowdash.yaml"
+    project.write_text("users:\n  access: invited\n", encoding="utf-8")
+    routes = build_routes([str(csv)], db_path=tmp_path / "dash.db", project=project)
+    for route in (users.NO_ACCESS_ROUTE, users.INVITE_ROUTE, f"{users.INVITE_ROUTE}/[^/]+"):
+        page = routes[route]()
+        assert isinstance(page, pn.viewable.Viewable)
+        assert not isinstance(page, FlowDashApp)
 
 
 def _instance(ops, name):
