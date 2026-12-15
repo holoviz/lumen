@@ -18,6 +18,9 @@ import sqlglot
 from sqlglot import exp
 from sqlglot.dialects.tsql import TSQL
 from sqlglot.lineage import Node, lineage
+from sqlglot.optimizer import qualify
+from sqlglot.optimizer.scope import build_scope
+from sqlglot.schema import ensure_schema
 
 from ..config import SOURCE_TABLE_SEPARATOR
 from ..sources.base import BaseSQLSource
@@ -560,6 +563,16 @@ def _personal_outputs(tree: exp.Expression, columns: list, source: t.Any, dialec
         elif (found := _held_columns(source, table.name)) is not None:
             schema[table.name] = found
     leaf = _source_leaf(samples, strict, dialect)
+    read = _read(dialect)
+    try:
+        # Qualified once for all columns, as lineage would qualify a copy for each
+        tree = qualify.qualify(
+            tree.copy(), dialect=read, schema=ensure_schema(schema or None, dialect=read),
+            validate_qualify_columns=False, identify=False,
+        )
+        scope = build_scope(tree)
+    except Exception:
+        scope = None
     branches = _branches(tree)
     positional = bool(branches) and all(
         len(selects) == len(columns) and not any(isinstance(sel, exp.Star) or sel.is_star for sel in selects)
@@ -575,7 +588,10 @@ def _personal_outputs(tree: exp.Expression, columns: list, source: t.Any, dialec
             continue
         try:
             # One column at a time: older SQLGlot traces only a named column
-            node = lineage(exp.column(exp.to_identifier(str(column))), tree, schema=schema or None, dialect=_read(dialect))
+            node = lineage(
+                exp.column(exp.to_identifier(str(column))), tree, schema=schema or None, dialect=read, scope=scope,
+                copy=False,
+            )
         except Exception:
             node = None
         if node is None or _personal(node, leaf):

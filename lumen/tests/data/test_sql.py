@@ -106,6 +106,21 @@ def test_a_count_of_personal_data_is_not_masked(masking):
     assert shown.masked == set()
 
 
+def test_a_wide_result_is_qualified_once_for_all_its_columns(masking, monkeypatch):
+    from sqlglot.optimizer import qualify
+
+    from lumen.data.sql import disclosure
+
+    calls = []
+    original = qualify.qualify
+    monkeypatch.setattr(qualify, "qualify", lambda *args, **kwargs: (calls.append(1), original(*args, **kwargs))[1])
+    aliases = [f"pay AS pay_{i}" for i in range(60)]
+    frame = pd.DataFrame({"person": ["Zebulon Quarry"], **{f"pay_{i}": [7331] for i in range(60)}, "ghost": [1]})
+    shown = disclosure(frame, f"SELECT full_name AS person, {', '.join(aliases)} FROM people")
+    assert len(calls) == 1
+    assert shown.masked == {"person", "ghost"}
+
+
 @pytest.mark.parametrize("sql", [
     "PIVOT people ON full_name USING count(*)",
     "SELECT * FROM people PIVOT (count(*) FOR full_name IN ('Zebulon Quarry'))",
