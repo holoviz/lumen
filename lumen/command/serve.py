@@ -129,7 +129,7 @@ class LumenServe(Serve):
         analyses = import_analyses(args.analysis) if args.analysis else None
         routes, loaded = build_project_routes(
             data, db_path=args.db_path, agent_model=args.agent_model, project=project,
-            upload_dir=args.upload_dir, analyses=analyses,
+            upload_dir=args.upload_dir, analyses=analyses, strict_project=True,
         )
         self._flowdash_apps = build_applications(routes, location=True)
         self._admin_link_prefix = None

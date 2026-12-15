@@ -217,6 +217,49 @@ def test_a_project_file_that_is_not_a_regular_file_stops_the_server(csv, admin_l
     _no_token_or_server(csv, admin_link_shown, str(csv))
 
 
+def _late_project_stops_the_server(*argv):
+    from panel_flowdash.admin import access
+
+    with patch.object(Serve, "invoke", return_value=True) as base_invoke, \
+         patch("panel_flowdash.admin.admin_token") as token, pytest.raises(ValueError):
+        LumenServe(argparse.ArgumentParser()).invoke(parse(*argv))
+    assert not base_invoke.called
+    assert not token.called
+    assert access._TOKEN is None
+
+
+def test_a_project_file_written_by_an_analysis_import_stops_the_server(csv, admin_link_shown):
+    module = csv.parent / "writes_project.py"
+    module.write_text(
+        "from pathlib import Path\n\n"
+        "from lumen.analysis import Analysis\n\n"
+        "Path('flowdash.yaml').write_text('general:\\n  admins: [alice\\n')\n\n\n"
+        "class Late(Analysis):\n    pass\n"
+    )
+    try:
+        _late_project_stops_the_server(str(csv), "--analysis", str(module))
+    finally:
+        sys.modules.pop("writes_project", None)
+
+
+def test_a_project_file_written_while_sources_resolve_stops_the_server(csv, admin_link_shown):
+    from lumen.flowdash import app
+
+    def resolve(data):
+        (csv.parent / "flowdash.yaml").write_text("general:\n  admins: [alice\n")
+        return resolve_sources(data)
+
+    with patch.object(app, "resolve_sources", side_effect=resolve):
+        _late_project_stops_the_server(str(csv))
+
+
+def test_a_broken_working_project_file_is_served_empty_for_python_callers(csv, caplog):
+    (csv.parent / "flowdash.yaml").write_text("general:\n  admins: [alice\n")
+    _, project = build_project_routes([str(csv)])
+    assert project.get("general") is None
+    assert "Not reading the project file" in caplog.text
+
+
 def test_the_admin_decision_reads_the_project_the_routes_were_built_from(csv, capsys, admin_link_shown):
     project = csv.parent / "flowdash.yaml"
     project.write_text("general:\n  admins: [alice]\n")

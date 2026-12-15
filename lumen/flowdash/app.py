@@ -396,6 +396,7 @@ def build_project_routes(
     upload_handlers: Mapping[str, Any] | None = None,
     upload_dir: str | os.PathLike | None = None,
     decision_model: Any = None,
+    strict_project: bool = False,
     **params: Any,
 ) -> tuple[dict[str, Any], Project]:
     """
@@ -463,6 +464,12 @@ def build_project_routes(
         ``"openrouter:~typesafe/jev-latest"``. By default the model of the
         project file's ``decisions:`` section; without either the node's
         chat model answers, uncalibrated.
+    strict_project
+        Without ``project``, whether a project file in the working
+        directory is loaded in full here, so that one that can't be read
+        raises rather than the app serving without the access rules it
+        sets. By default its sections are loaded when first asked for and
+        a file that can't be read is logged and served as empty.
     **params
         Further ``FlowDashApp`` parameters. A Lumen component matching
         ``agent_sensitive_components`` also needs approval for the agent
@@ -510,7 +517,7 @@ def build_project_routes(
             analysis_access, known=host_analyses(context),
         )
     if project is None:
-        project = _working_project(context)
+        project = _working_project(context, strict=strict_project)
     elif not isinstance(project, Project):
         reject_classic_spec(project)
         project = load_project(project, {**context, "project_dir": Path(project).resolve().parent})
@@ -756,15 +763,21 @@ def require_tool_approval(app: Any) -> None:
         runner.approval_policy = session.approval_policy()
 
 
-def _working_project(context: Mapping[str, Any]) -> Project:
+def _working_project(context: Mapping[str, Any], strict: bool = False) -> Project:
     """
     The project file in the working directory, where panel-flowdash's admin
     view writes one when none is given, with its sections loaded when first
-    asked for, so one it gets wrong is reported where it is used.
+    asked for, so one it gets wrong is reported where it is used. With
+    ``strict`` an existing file is loaded in full and one that can't be
+    read raises; only a missing file gives an empty project.
     """
     path = Path.cwd() / PROJECT_FILE
     context = {**context, "project_dir": Path.cwd()}
-    if existing_project_file(path) is not None:
+    if strict:
+        if existing_project_file(path) is not None:
+            reject_classic_spec(path)
+            return load_project(path, context)
+    elif existing_project_file(path) is not None:
         try:
             return load_project(path, context, lazy=True)
         except ProjectError as exc:
