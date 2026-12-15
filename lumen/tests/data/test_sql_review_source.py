@@ -31,7 +31,10 @@ class Places:
 
 
 class ColdPlaces(Places):
-    """A source with nothing cached whose queries take far longer than a review waits."""
+    """A source with nothing cached whose queries take far longer than a review waits; it records what it is asked."""
+
+    def __init__(self):
+        self.calls = []
 
     def _get_schema_cache(self):
         return {}
@@ -40,11 +43,30 @@ class ColdPlaces(Places):
         return f"SELECT * FROM {table}"
 
     def get_schema(self, table, limit=None):
+        self.calls.append("get_schema")
         time.sleep(5)
-        raise AssertionError("get_schema blocks the event loop and also counts the rows")
 
     async def execute_with_timeout(self, sql, timeout, fetch=False):
+        self.calls.append("execute")
         await asyncio.sleep(10)
+
+
+async def ticks_during(review):
+    ticks = 0
+
+    async def tick():
+        nonlocal ticks
+        while True:
+            await asyncio.sleep(0.01)
+            ticks += 1
+
+    ticker = asyncio.ensure_future(tick())
+    start = time.perf_counter()
+    try:
+        findings = await review
+    finally:
+        ticker.cancel()
+    return findings, time.perf_counter() - start, ticks
 
 
 @pytest.mark.parametrize("sql", [
@@ -58,26 +80,16 @@ async def test_a_join_without_a_spatial_predicate_is_found_even_on_one_table(sql
 
 
 async def test_a_query_without_joins_or_spatial_functions_describes_no_table():
-    assert await areview_source_sql("SELECT n FROM places", ColdPlaces()) == []
+    source = ColdPlaces()
+    assert await areview_source_sql("SELECT n FROM places", source) == []
+    assert source.calls == []
 
 
 async def test_a_cold_review_gives_up_in_time_without_blocking_the_event_loop():
-    ticks = 0
-
-    async def tick():
-        nonlocal ticks
-        while True:
-            await asyncio.sleep(0.01)
-            ticks += 1
-
-    ticker = asyncio.ensure_future(tick())
-    start = time.perf_counter()
-    try:
-        findings = await areview_source_sql("SELECT a.n FROM places a, places b", ColdPlaces(), timeout=0.3)
-    finally:
-        ticker.cancel()
+    findings, elapsed, ticks = await ticks_during(
+        areview_source_sql("SELECT a.n FROM places a, places b", ColdPlaces(), timeout=0.3))
     assert findings == []
-    assert time.perf_counter() - start < 2
+    assert elapsed < 2
     assert ticks >= 10
 
 
@@ -101,32 +113,23 @@ class ThreadBound(ColdPlaces):
 
 
 async def test_slow_table_listing_shares_the_review_deadline_off_the_event_loop():
-    ticks = 0
-
-    async def tick():
-        nonlocal ticks
-        while True:
-            await asyncio.sleep(0.01)
-            ticks += 1
-
-    ticker = asyncio.ensure_future(tick())
-    start = time.perf_counter()
-    try:
-        findings = await areview_source_sql("SELECT a.n FROM places a, places b", SlowListing(), timeout=0.1)
-    finally:
-        ticker.cancel()
+    findings, elapsed, ticks = await ticks_during(
+        areview_source_sql("SELECT a.n FROM places a, places b", SlowListing(), timeout=0.1))
     # Listing inline would hold the loop for the whole 0.5 s, before the ticker ever ran
     assert findings == []
-    assert time.perf_counter() - start < 0.4
+    assert elapsed < 0.4
     assert ticks >= 1
 
 
 async def test_a_query_shape_the_review_ignores_lists_no_tables():
     class Unlisted(SlowListing):
         def get_tables(self):
-            raise AssertionError("Nothing to review, so no tables to list")
+            self.calls.append("get_tables")
+            return super().get_tables()
 
-    assert await areview_source_sql("SELECT n FROM places", Unlisted()) == []
+    source = Unlisted()
+    assert await areview_source_sql("SELECT n FROM places", source) == []
+    assert source.calls == []
 
 
 async def test_a_thread_bound_source_is_not_probed():
@@ -153,24 +156,6 @@ class SlowThreadBound(ThreadBound):
     def get_sql_expr(self, table):
         time.sleep(0.25)
         return f"SELECT * FROM {table}"
-
-
-async def ticks_during(review):
-    ticks = 0
-
-    async def tick():
-        nonlocal ticks
-        while True:
-            await asyncio.sleep(0.01)
-            ticks += 1
-
-    ticker = asyncio.ensure_future(tick())
-    start = time.perf_counter()
-    try:
-        findings = await review
-    finally:
-        ticker.cancel()
-    return findings, time.perf_counter() - start, ticks
 
 
 async def test_slow_table_sql_shares_the_review_deadline_off_the_event_loop():
@@ -223,3 +208,20 @@ async def test_a_thread_bound_source_never_reads_its_schema_cache_from_disk():
     findings, elapsed, _ = await ticks_during(
         areview_source_sql("SELECT a.n FROM places a, places b", SlowSchemaCache(), timeout=0.05))
     assert findings == [] and elapsed < 0.1
+
+
+@pytest.mark.parametrize("cls", [SlowExpression, SlowThreadBound])
+def test_formatting_a_result_reads_nothing_from_the_source(cls, monkeypatch):
+    import pandas as pd
+
+    from lumen.data.sharing import sharing
+    from lumen.data.sql import disclosure, format_exploration_result
+
+    monkeypatch.setattr(sharing, "mask_pii", True)
+    source, frame = cls(), pd.DataFrame({"n": ["a"]})
+    start = time.perf_counter()
+    shown = disclosure(frame, "SELECT n FROM places", source)
+    format_exploration_result(frame, shown=shown)
+    # Nothing was sampled, so the column is not known to be safe
+    assert time.perf_counter() - start < 0.1 and shown.masked == {"n"}
+    assert source.calls == []

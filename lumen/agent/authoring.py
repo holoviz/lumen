@@ -47,7 +47,7 @@ from ._graph import (
     DIVIDER_ID, HEADING_ID, MARKDOWN_ID, TEXT_FIELDS,
 )
 from .data import (
-    _labels_shown, _sources_by_name, looked_at, metric_shown, name_problems,
+    _sources_by_name, looked_at, metric_shown, name_problems, node_disclosure,
     node_shown, prepare_metric, prepare_node, prepare_shown, preview,
     refuse_reads, resolve_source, result_notes, review_once, shown_of,
     source_output,
@@ -238,7 +238,7 @@ async def _add_follower(ops, upstreams: list[str], src: Any, name: str, sql: str
         raise ModelRetry(str(exc)) from exc
     capped = f" (capped at {limit} rows)" if len(frame) >= limit else ""
     read = " and ".join(repr(upstream) for upstream in upstreams)
-    await prepare_shown(src, sql)
+    await prepare_shown(ops, src, sql)
     shown = shown_of(src, sql, frame)
     return (
         f"Placed SQL node {name!r} on the result{'s' * (len(upstreams) > 1)} of {read}{capped}.{notes} "
@@ -255,7 +255,7 @@ def _checked_spec(ops, data: str | None, view, spec: dict[str, Any], columns: li
     try:
         return view.check_spec(spec, columns)
     except ValueError:
-        if data is None or _labels_shown(ops, data):
+        if data is None or node_disclosure(ops, data).labels:
             raise
         unknown = sorted(field for field in view.spec_fields(spec) if field not in columns)
         lacks = f" It has no field {', '.join(map(repr, unknown))}." if unknown else ""
@@ -345,7 +345,7 @@ async def add_sql(ctx: RunContext[FlowDashDeps], source: str | list[str], name: 
             ops.remove_node(placed)
         raise
     capped = f" (capped at {limit} rows)" if len(frame) >= limit else ""
-    await prepare_shown(src, sql)
+    await prepare_shown(ops, src, sql)
     shown = shown_of(src, sql, frame)
     return (f"Placed SQL node {name!r}{capped}: {preview(frame, shown)}"
             + _notes(await result_notes(src, sql, frame, shown)) + _sql_notes(ops, name, shown))
@@ -405,7 +405,7 @@ async def _change_sql(ctx: RunContext[FlowDashDeps], source: str | list[str], na
             ops.remove_node(placed_source)
         raise ModelRetry(str(exc)) from exc
     capped = f" (capped at {limit} rows)" if len(frame) >= limit else ""
-    await prepare_shown(src, sql)
+    await prepare_shown(ops, src, sql)
     shown = shown_of(src, sql, frame)
     problems = "".join(f"\n\n{problem}" for problem in await _follower_problems(ops, target, shown))
     return (f"Changed SQL node {target!r}{capped}: {preview(frame, shown)}"
@@ -545,7 +545,7 @@ async def add_metric(
     cut = own is not None and own[0] < ceiling and len(frame) >= own[0]
     verb = "Changed" if existing else "Placed"
     pipeline = _graph.output(ops, target, "pipeline")
-    await prepare_metric(pipeline, metrics[metric])
+    await prepare_metric(ops, pipeline)
     shown = metric_shown(metrics[metric], frame, pipeline)
     if not shown.labels:
         # Only the row count, a lower bound when the rows were cut, and why the rest is withheld; no advice, not even the new name
@@ -598,7 +598,7 @@ async def add_analysis(
             "filter or analysis node that outputs a pipeline."
         )
     columns = pipeline_columns(pipeline)
-    listed = _labels_shown(ops, data)
+    listed = node_disclosure(ops, data).labels
     if missing := missing_columns(entry, columns):
         have = f"'s columns ({', '.join(columns) or 'none'})" if listed else ", whose columns data sharing withholds"
         raise ModelRetry(f"Analysis {analysis!r} requires column(s) {', '.join(missing)}, not in {data!r}{have}.")
@@ -1157,7 +1157,7 @@ class CheckedConfig(AbstractCapability[FlowDashDeps]):
             copied = f" The change went to {target!r}, a copy of {name!r}, which is back as it was." if target != name else ""
             raise ModelRetry(f"{exc}{copied}") from exc
         capped = f" (capped at {limit} rows)" if len(frame) >= limit else ""
-        await prepare_shown(src, sql)
+        await prepare_shown(ops, src, sql)
         shown = shown_of(src, sql, frame)
         text = f"\n\nResult{capped}: {preview(frame, shown)}"
         text += _notes(await result_notes(src, sql, frame, shown))

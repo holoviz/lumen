@@ -333,6 +333,14 @@ def _stats_of(source: Source):
     return lambda table: store.get(source, table)
 
 
+def _expanded(source: BaseSQLSource, sql: str) -> tuple[BaseSQLSource, str]:
+    """``sql`` on ``source`` expanded onto the root source, or as it is when it cannot be."""
+    try:
+        return expand(sql, source)
+    except (ValueError, sqlglot.errors.SqlglotError):
+        return source, sql
+
+
 def shown_of(source: BaseSQLSource, sql: str, frame) -> Disclosure:
     """
     What the model may read of ``frame``, the result of ``sql`` on
@@ -340,20 +348,33 @@ def shown_of(source: BaseSQLSource, sql: str, frame) -> Disclosure:
     expanded onto the root source, so a column renamed in an earlier
     result is traced to the column it reads.
     """
-    try:
-        root, statement = expand(sql, source)
-    except (ValueError, sqlglot.errors.SqlglotError):
-        root, statement = source, sql
-    return disclosure(frame, statement, root)
+    return disclosure(frame, *reversed(_expanded(source, sql)))
 
 
-async def prepare_shown(source: BaseSQLSource, sql: str) -> None:
-    """Sample the tables ``sql`` reads, off the event loop, so :func:`shown_of` can classify their columns."""
+def readable_tables(ops, source: Source) -> frozenset[str]:
+    """
+    The tables of ``source`` the session ``ops`` may read, lowercased, which
+    alone are sampled for masking: authorized, not turned off and within
+    the chat's data; none when they cannot be told.
+    """
     try:
-        root, statement = expand(sql, source)
-    except (ValueError, sqlglot.errors.SqlglotError):
-        root, statement = source, sql
-    await prepare_disclosure(statement, root)
+        tables = assistant_tables(source, ops.editor.context)
+        if (scope := scope_of(ops)) is not None:
+            outside = scope.outside(source)
+            tables = [table for table in tables if table not in outside]
+    except Exception as exc:
+        log_debug(f"Could not list the tables the session may read, sampling none: {exc!r}")
+        return frozenset()
+    return frozenset(table.lower() for table in tables)
+
+
+async def prepare_shown(ops, source: BaseSQLSource, sql: str) -> None:
+    """
+    Sample the tables ``sql`` reads that the session ``ops`` may read, off
+    the event loop, so :func:`shown_of` can classify their columns.
+    """
+    root, statement = _expanded(source, sql)
+    await prepare_disclosure(statement, root, allowed=readable_tables(ops, root))
 
 
 def _result_query(pipeline) -> tuple[BaseSQLSource, str] | None:
@@ -363,45 +384,37 @@ def _result_query(pipeline) -> tuple[BaseSQLSource, str] | None:
     return source, sqlglot.exp.select("*").from_(sqlglot.exp.to_table(result_table(pipeline))).sql()
 
 
-async def prepare_metric(pipeline, metric: Metric) -> None:
-    """:func:`prepare_shown` of the compiled query of SQL ``metric``'s ``pipeline``."""
-    if metric.sql and (query := _result_query(pipeline)) is not None:
-        await prepare_shown(*query)
+async def prepare_metric(ops, pipeline) -> None:
+    """:func:`prepare_shown` of the compiled query of a metric's ``pipeline``."""
+    if (query := _result_query(pipeline)) is not None:
+        await prepare_shown(ops, *query)
 
 
 def metric_shown(metric: Metric, frame, pipeline=None) -> Disclosure:
     """
-    What the model may read of ``frame``, a result of ``metric``, whose
-    columns are its measures and dimensions, or those of its query when it
-    is a SQL metric, as its ``pipeline``'s compiled query on the source it
-    reads decides.
+    What the model may read of ``frame``, a result of ``metric``, as the
+    compiled query of its ``pipeline`` on the source it reads decides, for
+    a structured metric as for a SQL one. Without the compiled query a SQL
+    metric's own query decides, and with masking on a structured metric
+    shares only the values of its counts.
     """
     shown = disclosure(frame)
     if not shown.labels:
         return shown
-    if not metric.sql:
-        from_sql = shown
-    elif (query := _result_query(pipeline)) is not None:
-        from_sql = shown_of(*query, frame)
-    else:
-        from_sql = disclosure(frame, metric.sql)
-    if not from_sql.labels or not (shown.values and sharing.mask_pii):
-        return from_sql
-    exprs = {**{name: m.expr for name, m in metric.measures.items()},
-             **{name: d.expr for name, d in metric.dimensions.items()}}
-    personal = set(shown.masked)
-    for column in getattr(frame, "columns", []):
-        if (expr := exprs.get(column)) is None:
-            continue
+    if (query := _result_query(pipeline)) is not None:
+        return shown_of(*query, frame)
+    if metric.sql:
+        return disclosure(frame, metric.sql)
+    if not (shown.values and sharing.mask_pii):
+        return shown
+    counts = set()
+    for name, measure in metric.measures.items():
         try:
-            tree = sqlglot.parse_one(expr)
+            if isinstance(sqlglot.parse_one(measure.expr).unalias(), (sqlglot.exp.Count, sqlglot.exp.ApproxDistinct)):
+                counts.add(name)
         except Exception:
-            personal.add(column)
             continue
-        counted = isinstance(tree.unalias(), (sqlglot.exp.Count, sqlglot.exp.ApproxDistinct))
-        if not counted and any(looks_like_pii(col.name) for col in tree.find_all(sqlglot.exp.Column)):
-            personal.add(column)
-    return Disclosure(masked=frozenset(personal | from_sql.masked))
+    return Disclosure(masked=frozenset(shown.masked | {c for c in getattr(frame, "columns", []) if c not in counts}))
 
 
 async def prepare_node(ops, name: str, depth: int = 0) -> None:
@@ -410,11 +423,9 @@ async def prepare_node(ops, name: str, depth: int = 0) -> None:
         component = _graph.component_of(ops, name)
         if component == SQL_ID:
             source = merge([_graph.source_of(ops, port) for port in _graph.feeding_all(ops, f"{name}.source")])
-            await prepare_shown(source, _graph.config_of(ops, name).get("sql") or "")
+            await prepare_shown(ops, source, _graph.config_of(ops, name).get("sql") or "")
         elif component == METRIC_ID:
-            metric = _graph.metrics(ops).get(_graph.config_of(ops, name).get("metric"))
-            if metric is not None:
-                await prepare_metric(_graph.output(ops, name, "pipeline"), metric)
+            await prepare_metric(ops, _graph.output(ops, name, "pipeline"))
         elif component == ANALYSIS_ID and depth <= 8 and (feeding := _graph.feeding_all(ops, f"{name}.pipeline")):
             await prepare_node(ops, feeding[0].split(".", 1)[0], depth + 1)
     except (OperationError, ValueError, KeyError, AttributeError, StopIteration):
@@ -492,7 +503,26 @@ def _headings_from(after, before, hidden: list) -> bool:
         return False
     if sharing.mask_pii and looks_like_pii("heading", [str(column) for column in new]):
         return True
-    return bool(hidden) and any(not _renamed(after, before, column) for column in new)
+    return bool(hidden) and any(
+        _named_after(column, before, hidden) or not _renamed(after, before, column) for column in new
+    )
+
+
+def _named_after(column, before, hidden: list) -> bool:
+    """
+    Whether the heading ``column`` holds a value of a ``hidden`` column of
+    ``before``, as a pivot's or a dummy encoding's headings do: equal values
+    under it prove where its values come from, not where its name does.
+    """
+    heading = str(column).lower()
+    for name in hidden:
+        try:
+            values = before[name].dropna().unique()
+        except Exception:
+            return True
+        if any((text := str(value).lower()) and text in heading for value in values):
+            return True
+    return False
 
 
 def _unchanged(after, before) -> bool:
@@ -596,31 +626,33 @@ def resolve_input(deps: FlowDashDeps, name: str | None) -> tuple[str, BaseSQLSou
 WITHHELD_COLUMNS = "columns withheld by data sharing"
 
 
-def _labels_shown(ops, name: str, depth: int = 0) -> bool:
+def node_disclosure(ops, name: str, depth: int = 0) -> Disclosure:
     """
-    Whether node ``name``'s column names may be listed: not when data
-    sharing withholds them. A node with no rows of its own, e.g. a filter
-    or a view, lists those of the node feeding it; one whose feeding
-    cannot be traced lists none.
+    What the model may read of node ``name``'s rows, as :func:`node_shown`
+    decides. A node with no rows of its own, e.g. a filter or a view,
+    shares what the node feeding it does; one whose feeding cannot be
+    traced shares nothing while sharing is restricted.
     """
+    if sharing.share == "sample" and not sharing.mask_pii:
+        return Disclosure()
     if depth > 8:
-        return False
+        return Disclosure(labels=False, values=False)
     try:
         frame = _graph.output(ops, name, "data")
     except OperationError:
-        frame = None
         try:
             feeder = _graph.upstream(ops, name)
         except (AttributeError, KeyError):
-            return False
-        if feeder is not None and feeder != name:
-            return _labels_shown(ops, feeder, depth + 1)
-    return frame is None or node_shown(ops, name, frame).labels
+            feeder = None
+        if feeder is None or feeder == name:
+            return Disclosure(labels=False, values=False)
+        return node_disclosure(ops, feeder, depth + 1)
+    return node_shown(ops, name, frame)
 
 
 def columns_clause(ops, name: str, columns: Any) -> str:
     """A refusal's list of node ``name``'s ``columns``, or that data sharing withholds them."""
-    if _labels_shown(ops, name):
+    if node_disclosure(ops, name).labels:
         return f"its columns are {', '.join(map(str, columns))}."
     return "data sharing withholds its columns, so they cannot be listed."
 
@@ -739,7 +771,7 @@ def _describe_node(ops, name: str, sql_chars: int | None) -> str | None:
         try:
             pipeline = _graph.output(ops, name, "pipeline")
             columns = f"columns: {', '.join(c for c in pipeline.schema if c != '__len__')}"
-            if not _labels_shown(ops, name):
+            if not node_disclosure(ops, name).labels:
                 columns = WITHHELD_COLUMNS
         except OperationError as exc:
             columns = str(exc)
@@ -755,7 +787,7 @@ def _describe_node(ops, name: str, sql_chars: int | None) -> str | None:
             pipeline = _graph.output(ops, name, "result")
             if view is not None:
                 parts.append(f"view ({type(view).__name__})")
-            elif pipeline is not None and not _labels_shown(ops, name):
+            elif pipeline is not None and not node_disclosure(ops, name).labels:
                 parts.append(WITHHELD_COLUMNS)
             elif pipeline is not None:
                 parts.append(f"columns: {', '.join(c for c in pipeline.schema if c != '__len__')}")
@@ -1059,7 +1091,7 @@ async def run_sql(ctx: RunContext[FlowDashDeps], sql: str, source: str | None = 
     except ExplorationError as exc:
         return str(exc)
     record_query(root, statement, context=context, tool="run_sql")
-    await prepare_disclosure(statement, root)
+    await prepare_disclosure(statement, root, allowed=readable_tables(ctx.deps.ops, root))
     shown = disclosure(frame, statement, root)
     text = preview(frame, shown, capped=capped, checks=False)
     if not shown.labels:

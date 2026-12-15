@@ -28,7 +28,7 @@ from ..flowdash.transforms import AGGREGATE_ID, COUNT_COLUMN
 from ..pipeline import Pipeline
 from . import _graph
 from .authoring import _upstream_port
-from .data import columns_clause
+from .data import columns_clause, node_disclosure
 
 KPI_ID = "Widgets/KPI"
 DATA_ID = "Lumen/data"
@@ -248,10 +248,13 @@ def add_kpi(
                              f"{columns_clause(ops, data, columns)}")
     if label and len(picked) > 1:
         raise ModelRetry("label names one KPI; leave it out for one KPI per column, or pass column.")
-    names = [name] if len(picked) == 1 else [f"{name}_{col}" for col in picked]
+    inputs = node_disclosure(ops, data)
+    # Names built from column names data sharing withholds would quote them back to the model
+    suffixes = picked if inputs.labels else [str(i) for i in range(1, len(picked) + 1)]
+    names = [name] if len(picked) == 1 else [f"{name}_{suffix}" for suffix in suffixes]
     if names == [data]:
         # The KPI was given the name of the node it reads, e.g. both named after the dashboard's KPIs.
-        names = [f"{name}_{'count' if picked == [COUNT_COLUMN] else picked[0]}"]
+        names = [f"{name}_{'count' if picked == [COUNT_COLUMN] else suffixes[0] if inputs.labels else 'kpi'}"]
     component = _graph.component_of(ops, data)
     reused = None
     if aggregate and aggregate != "count" and column is not None and not keys:
@@ -313,7 +316,10 @@ def add_kpi(
             shown = _shown(value, spec, prefix, suffix)
             empty = (" Its value is empty: the node has no number there (NULL or no rows), so the card shows a dash;"
                      " check the node's query.") if shown == "empty" else ""
-            lines.append(f"- {kpi!r}: {text} = {shown}.{empty}")
+            if aggregate != "count" and (not inputs.values or col in inputs.masked):
+                shown, empty = "a value data sharing withholds from you; the card shows it to the user", ""
+            told = text if inputs.labels or label else "its number"
+            lines.append(f"- {kpi!r}: {told} = {shown}.{empty}")
     except (OperationError, ValueError) as exc:
         placed.rollback()
         raise ModelRetry(str(exc)) from exc

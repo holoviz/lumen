@@ -759,38 +759,47 @@ PROJECTIONS = [
 ]
 
 
-async def test_masking_survives_a_refresh_of_the_tables(session, ctx, source, monkeypatch):
+async def test_masking_samples_the_tables_as_they_are_after_a_refresh(monkeypatch):
     monkeypatch.setattr(sharing, "mask_pii", True)
-    for table, sql in BENIGN.items():
-        source._connection.execute(f"CREATE OR REPLACE VIEW {table} AS {sql}")
-    source.clear_cache()
-    await list_tables(ctx)
-    for sql, _ in PROJECTIONS:
-        await run_sql(ctx, sql)
-    for table in BENIGN:
-        source._connection.execute(f"CREATE OR REPLACE VIEW {table} AS {TABLES[table]}")
-    source.clear_cache()
-    await list_tables(ctx)
-    for sql, values in PROJECTIONS:
-        for text in (await run_sql(ctx, sql), await add_sql(ctx, "data", "refreshed", sql)):
-            assert leaked(text, values) == [], text
+    source = GridSource(uri=":memory:", tables={**TABLES, **BENIGN})
+    session = AgentSession(source, FunctionModel(lambda m, i: ModelResponse([TextPart("")])))
+    try:
+        sctx = SimpleNamespace(deps=session.deps)
+        await list_tables(sctx)
+        text = await run_sql(sctx, PROJECTIONS[0][0])
+        assert "Ltd" in text and "masked" not in text, text
+        # The views change under the source; its stored definitions do not
+        for table in BENIGN:
+            source._connection.execute(f"CREATE OR REPLACE VIEW {table} AS {TABLES[table]}")
+        source.clear_cache()
+        await list_tables(sctx)
+        for sql, values in PROJECTIONS:
+            for text in (await run_sql(sctx, sql), await add_sql(sctx, "data", "refreshed", sql)):
+                assert leaked(text, values) == [] and "masked columns" in text, text
+        assert "-999" not in check_data(sctx, "refreshed")
+    finally:
+        session.close()
 
 
 async def test_a_failed_sample_masks_the_projection_and_is_retried(ctx, source, monkeypatch):
     monkeypatch.setattr(sharing, "mask_pii", True)
     await list_tables(ctx)
-    execute, failing = source.execute, [True]
+    execute, failing, samples = source.execute_with_timeout, [True], []
 
-    def flaky(sql, *args, **kwargs):
-        if failing[0] and "mails" in sql and "LIMIT 50" in sql.upper():
-            raise TimeoutError("sample timed out")
-        return execute(sql, *args, **kwargs)
+    async def flaky(sql, *args, **kwargs):
+        if "mails" in sql and "LIMIT 50" in sql.upper():
+            samples.append(failing[0])
+            if failing[0]:
+                raise TimeoutError("sample timed out")
+        return await execute(sql, *args, **kwargs)
 
-    monkeypatch.setattr(source, "execute", flaky)
+    monkeypatch.setattr(source, "execute_with_timeout", flaky)
     sql = "SELECT contact || ' work' AS info FROM mails"
     assert leaked(await run_sql(ctx, sql), PERSONAL) == []
+    assert samples == [True]
     failing[0] = False
     assert leaked(await run_sql(ctx, sql), PERSONAL) == []
+    assert samples == [True, False]
     assert "masked columns: info" in await run_sql(ctx, sql)
 
 
@@ -826,7 +835,7 @@ async def test_a_sql_metric_masks_what_the_same_query_masks(monkeypatch):
         session.close()
 
 
-async def test_none_leaves_out_the_new_name_of_a_metric_that_took_a_node_name(ctx, monkeypatch):
+async def test_none_leaves_out_the_rename_advice_of_a_metric_that_took_a_node_name(ctx, monkeypatch):
     monkeypatch.setattr(sharing, "share", "none")
     await list_tables(ctx)
     await add_sql(ctx, "data", "everyone", "SELECT * FROM people")
@@ -902,10 +911,10 @@ async def test_an_analysis_that_builds_headings_from_withheld_values_withholds_t
 class SlowSample(GridSource):
     """A source whose first look at a table, 50 rows of it, takes a while."""
 
-    def execute(self, sql, *args, **kwargs):
+    def _fetch_df(self, cursor, sql, *args, **kwargs):
         if "LIMIT 50" in sql.upper():
             time.sleep(0.25)
-        return super().execute(sql, *args, **kwargs)
+        return super()._fetch_df(cursor, sql, *args, **kwargs)
 
 
 async def test_sampling_a_table_for_masking_leaves_the_event_loop_free(monkeypatch):
@@ -948,3 +957,196 @@ def test_a_listing_runs_no_query_and_masks_what_was_not_sampled():
         assert time.perf_counter() - start < 0.2 and "info" in shown.masked
     finally:
         sharing.mask_pii = sharing_before
+
+
+async def test_a_sample_reads_only_the_tables_the_session_may_read(ctx, source, monkeypatch):
+    import lumen.agent.data as agent_data
+
+    from lumen.data.sql import _samples_of
+
+    monkeypatch.setattr(sharing, "mask_pii", True)
+    allowed = agent_data.assistant_tables
+    monkeypatch.setattr(agent_data, "assistant_tables", lambda *a: [t for t in allowed(*a) if t != "contacts"])
+    execute, read = source.execute_with_timeout, []
+
+    async def spy(sql, *args, **kwargs):
+        read.append(sql)
+        return await execute(sql, *args, **kwargs)
+
+    monkeypatch.setattr(source, "execute_with_timeout", spy)
+    await list_tables(ctx)
+    for sql in ("SELECT employer FROM people WHERE employer IN (SELECT employer FROM contacts)",
+                "WITH Contacts AS (SELECT 'x' AS employer) SELECT employer FROM contacts"):
+        await run_sql(ctx, sql)
+    samples = [sql for sql in read if "LIMIT 50" in sql.upper()]
+    assert samples and not [sql for sql in samples if "contacts" in sql.lower()], samples
+    assert "contacts" not in _samples_of(source) and "people" in _samples_of(source)
+
+
+BY_NAME = [
+    ("SELECT employer AS info, employer AS other FROM people UNION ALL BY NAME "
+     "SELECT 'kept' AS other, contact AS info FROM mails", "info"),
+    ("SELECT COUNT(*) AS v, 'kept' AS w FROM people UNION ALL BY NAME "
+     "SELECT 'kept' AS w, LENGTH(contact) AS v FROM mails", "v"),
+]
+
+
+@pytest.mark.parametrize("sql,masked", BY_NAME)
+async def test_masking_follows_a_union_by_name(ctx, monkeypatch, sql, masked):
+    monkeypatch.setattr(sharing, "mask_pii", True)
+    await list_tables(ctx)
+    texts = [await run_sql(ctx, sql), await add_sql(ctx, "data", "unioned", sql),
+             await add_sql(ctx, "unioned", "follower", "SELECT * FROM unioned")]
+    for text in texts:
+        assert leaked(text, PERSONAL) == [] and f"masked columns: {masked};" in text.replace(
+            f"masked columns: {masked},", f"masked columns: {masked};"), text
+        # The other column stays visible
+        assert "kept" in text, text
+
+
+QUOTED = {
+    **TABLES,
+    "work": (
+        "SELECT * FROM (VALUES ('zebulon@quarry.example', 'zebulon@quarry.example', 1), "
+        "('ottilie@vane.example', 'ottilie@vane.example', 2)) AS t(\"details.contact\", \"details\"\"contact\", n)"
+    ),
+}
+
+
+@pytest.mark.parametrize("sql", [
+    "SELECT \"details.contact\" || ' work' AS info FROM work",
+    "SELECT \"details\"\"contact\" || ' work' AS info FROM work",
+    "SELECT work.\"details.contact\" AS info, n FROM work",
+])
+async def test_masking_reads_quoted_names_with_dots_and_quotes(monkeypatch, sql):
+    monkeypatch.setattr(sharing, "mask_pii", True)
+    session = AgentSession(
+        GridSource(uri=":memory:", tables=QUOTED), FunctionModel(lambda m, i: ModelResponse([TextPart("")])),
+    )
+    try:
+        qctx = SimpleNamespace(deps=session.deps)
+        await list_tables(qctx)
+        texts = [await run_sql(qctx, sql), await add_sql(qctx, "data", "quoted", sql),
+                 await add_sql(qctx, "quoted", "derived", "SELECT info || '!' AS again FROM quoted")]
+        for text in texts:
+            assert leaked(text, PERSONAL) == [] and "masked columns" in text, text
+    finally:
+        session.close()
+
+
+@pytest.mark.parametrize("form", ["structured", "sql"])
+async def test_a_metric_masks_an_aggregate_of_personal_values(monkeypatch, form):
+    monkeypatch.setattr(sharing, "mask_pii", True)
+    if form == "structured":
+        metric = "    table: mails\n    measures:\n      info: \"STRING_AGG(contact, ', ')\"\n      rows: \"COUNT(*)\"\n"
+    else:
+        metric = "    sql: \"SELECT STRING_AGG(contact, ', ') AS info, COUNT(*) AS rows FROM mails\"\n"
+    project = PROJECT + f"  mailing:\n    source: data\n{metric}"
+    session = AgentSession(
+        GridSource(uri=":memory:", tables=TABLES), FunctionModel(lambda m, i: ModelResponse([TextPart("")])),
+        metrics=read_metrics(parse_project(project, "flowdash.yaml")),
+    )
+    try:
+        mctx = SimpleNamespace(deps=session.deps)
+        await list_tables(mctx)
+        measures = ["info", "rows"] if form == "structured" else None
+        text = await add_metric(mctx, "mailing", "mailing_node", measures)
+        assert leaked(text, PERSONAL) == [] and "masked columns: info" in text, text
+        assert "rows" not in text.split("masked columns:", 1)[1].split(",")[0], text
+    finally:
+        session.close()
+
+
+@pytest.mark.parametrize("on", ["contact", "(contact || ' work')"])
+async def test_pivot_headings_stay_withheld_after_the_samples_are_dropped(ctx, source, monkeypatch, on):
+    monkeypatch.setattr(sharing, "mask_pii", True)
+    await list_tables(ctx)
+    texts = [await add_sql(ctx, "data", "pivoted", f"PIVOT mails ON {on} USING sum(n)")]
+    source.clear_cache()
+    texts += [await run_sql(ctx, 'SELECT "zebulon@quarry" FROM pivoted', source="pivoted"),
+              await list_tables(ctx, node="pivoted")]
+    with pytest.raises(ModelRetry) as retry:
+        add_chart(ctx, "pivoted", "chart", {"mark": "bar", "encoding": {"x": {"field": "nobody", "type": "nominal"}}})
+    texts.append(str(retry.value))
+    for text in texts:
+        assert "quarry.example" not in text and leaked(text, PERSONAL[1:]) == [], text
+
+
+async def test_a_pivot_whose_sample_fails_withholds_its_headings(ctx, source, monkeypatch):
+    monkeypatch.setattr(sharing, "mask_pii", True)
+    await list_tables(ctx)
+    execute, samples = source.execute_with_timeout, []
+
+    async def failing(sql, *args, **kwargs):
+        if "LIMIT 50" in sql.upper():
+            samples.append(sql)
+            raise TimeoutError("sample timed out")
+        return await execute(sql, *args, **kwargs)
+
+    monkeypatch.setattr(source, "execute_with_timeout", failing)
+    text = await add_sql(ctx, "data", "pivoted", "PIVOT mails ON contact USING sum(n)")
+    assert samples and leaked(text, PERSONAL) == [], text
+
+
+async def test_a_sample_that_completes_after_its_deadline_is_not_kept(monkeypatch):
+    from lumen.data.sql import _samples_of, prepare_disclosure
+
+    monkeypatch.setattr(sharing, "mask_pii", True)
+    source = SlowSample(uri=":memory:", tables=TABLES)
+    await prepare_disclosure("SELECT contact FROM mails", source, timeout=0.05)
+    assert "mails" not in _samples_of(source)
+    await asyncio.sleep(0.4)
+    assert "mails" not in _samples_of(source)
+    await prepare_disclosure("SELECT contact FROM mails", source, timeout=2)
+    assert "mails" in _samples_of(source)
+
+
+@pytest.mark.parametrize("setting", [("share", "schema"), ("share", "none"), ("mask_pii", True)])
+async def test_a_kpi_reply_withholds_what_sharing_withholds_and_the_card_keeps_it(ctx, monkeypatch, setting):
+    from lumen.agent.controls import add_kpi
+
+    monkeypatch.setattr(sharing, *setting)
+    await list_tables(ctx)
+    ops = ctx.deps.ops
+
+    def card(name):
+        return ops.editor.node_component(ops.instance_id(name)).value
+
+    await add_sql(ctx, "data", "top", "SELECT ssn AS n FROM contacts ORDER BY ssn DESC LIMIT 1")
+    text = add_kpi(ctx, "top", "top_kpi")
+    assert "523" not in text and card("top_kpi") == 523456789, text
+    await add_sql(ctx, "data", "pay", "SELECT salary FROM people ORDER BY salary DESC LIMIT 1")
+    text = add_kpi(ctx, "pay", "pay_kpi")
+    assert ("9,753" in text) == (setting == ("mask_pii", True)) and card("pay_kpi") == 9753, text
+    await add_sql(ctx, "data", "spread", "PIVOT (SELECT full_name, salary FROM people) ON full_name USING sum(salary)")
+    text = add_kpi(ctx, "spread", "newperson")
+    assert leaked(text, PERSONAL) == [] and "newperson_1" in text, text
+    assert sorted(card(f"newperson_{i}") for i in (1, 2, 3)) == [7331, 8642, 9753]
+
+
+@pytest.mark.parametrize("setting", [("share", "schema"), ("mask_pii", True)])
+async def test_an_analysis_pivoting_one_row_withholds_its_headings(monkeypatch, setting):
+    pytest.importorskip("instructor")
+    from lumen.agent.authoring import add_analysis
+    from lumen.ai.analysis import Analysis
+
+    class OneRow(Analysis):
+        """Pivot the salaries by person."""
+
+        def __call__(self, pipeline, context):
+            wide = pipeline.data.pivot_table(index="employer", columns="full_name", values="salary", aggfunc="first")
+            return wide.reset_index()
+
+    monkeypatch.setattr(sharing, *setting)
+    session = AgentSession(
+        DuckDBSource(uri=":memory:", tables=TABLES), FunctionModel(lambda m, i: ModelResponse([TextPart("")])),
+        analyses=[OneRow],
+    )
+    try:
+        session.add_sql("lowest", "SELECT full_name, employer, salary FROM people ORDER BY salary LIMIT 1")
+        actx = SimpleNamespace(deps=session.deps)
+        texts = [await add_analysis(actx, "lowest", "OneRow", "spread"), await list_tables(actx, node="spread")]
+        for text in texts:
+            assert leaked(text, PERSONAL) == [], text
+    finally:
+        session.close()
