@@ -17,12 +17,12 @@ import panel as pn
 import param  # type: ignore
 
 from packaging.version import Version
-from panel.util import classproperty
-from panel.widgets.base import WidgetBase
-from panel_material_ui import (
+from panel.ui import (
     DatePicker, DateRangeSlider, DateSlider, DatetimePicker,
     DatetimeRangeSlider, MultiSelect, Select,
 )
+from panel.util import classproperty
+from panel.widgets.base import WidgetBase
 
 from ..base import MultiTypeComponent
 from ..schema import JSONSchema

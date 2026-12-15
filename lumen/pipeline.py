@@ -1,33 +1,44 @@
 from __future__ import annotations
 
+import copy
+import datetime as dt
+import math
 import re
 import sys
+import weakref
 
+from collections.abc import Mapping, Sequence
 from functools import partial
 from itertools import product
 from typing import (
     TYPE_CHECKING, Any, ClassVar, Literal,
 )
 
+import narwhals as nw
 import numpy as np
 import pandas as pd
 import panel as pn
 import param  # type: ignore
+import sqlglot
 import tqdm  # type: ignore
 
 from panel.io.document import unlocked
 from panel.io.state import state as pn_state
-from panel.layout import Column, Row
-from panel.param import Param
+from panel.layout import Column
 from panel.viewable import Viewer
-from panel.widgets import Tabulator, Widget
+from panel.widgets import Widget
+from sqlglot import exp
 
 from .base import Component
+from .data import predicates as P, queryable as Q
 from .filters.base import Filter, ParamFilter, WidgetFilter
-from .sources.base import Source
+from .sources.base import BaseSQLSource, Source
 from .state import state
 from .transforms.base import Columns, Filter as FilterTransform, Transform
-from .transforms.sql import SQLColumns, SQLTransform
+from .transforms.sql import (
+    MetricAggregate, SQLColumns, SQLGroupBy, SQLLimit, SQLPreFilter,
+    SQLTransform,
+)
 from .util import (
     DATAFRAME_BACKENDS, VARIABLE_RE, as_narwhals, as_pandas, catch_and_notify,
     collect_lazy, get_dataframe_schema, is_narwhals, is_ref, to_backend,
@@ -35,8 +46,82 @@ from .util import (
 from .validation import ValidationError, match_suggestion_message
 
 if TYPE_CHECKING:
+    from panel_flowdash.queryable import ColumnMeta, Predicate, UnappliedFilter
+
     from .ai.answer import Answer, Answers
     from .ai.llm import Llm
+    from .data.predicates import ColumnType, SQLPredicate
+
+
+
+
+class _PipelineSchema(dict):
+    """Dict subclass storing the Lumen JSON schema while also implementing
+    ``pipeline.schema() -> dict[str, ColumnMeta]`` for FlowDash's ``Queryable``.
+    """
+
+    def __init__(self, data: Mapping[str, Any] = (), owner: Pipeline | None = None) -> None:
+        super().__init__(data)
+        self._owner: weakref.ref[Pipeline] | None = weakref.ref(owner) if owner is not None else None
+
+    def _invalidate(self) -> None:
+        owner = self._owner() if self._owner is not None else None
+        if owner is not None:
+            owner._column_meta_cache = None
+            owner._base_column_meta_cache = None
+
+    def __call__(self) -> dict[str, ColumnMeta]:
+        owner = self._owner() if self._owner is not None else None
+        if owner is None:
+            return Q.json_schema_to_column_meta(self, source=None, table=None)
+        return owner._queryable_schema()
+
+    def __setitem__(self, key: Any, value: Any) -> None:
+        super().__setitem__(key, value)
+        self._invalidate()
+
+    def __delitem__(self, key: Any) -> None:
+        super().__delitem__(key)
+        self._invalidate()
+
+    def update(self, *args: Any, **kwargs: Any) -> None:
+        super().update(*args, **kwargs)
+        self._invalidate()
+
+    def pop(self, *args: Any) -> Any:
+        result = super().pop(*args)
+        self._invalidate()
+        return result
+
+    def clear(self) -> None:
+        super().clear()
+        self._invalidate()
+
+    def setdefault(self, key: Any, default: Any = None) -> Any:
+        existed = key in self
+        result = super().setdefault(key, default)
+        if not existed:
+            self._invalidate()
+        return result
+
+    def __deepcopy__(self, memo: dict[int, Any]) -> dict[str, Any]:
+        return copy.deepcopy(dict(self), memo)
+
+    def __reduce__(self) -> tuple[type[dict], tuple[dict[str, Any]]]:
+        return (dict, (dict(self),))
+
+
+class _SchemaParam(param.Dict):
+    """``param.Dict`` descriptor wrapping assigned dicts in :class:`_PipelineSchema`."""
+
+    def __set__(self, obj: Any, val: Any) -> None:
+        if obj is not None and isinstance(val, dict):
+            val = _PipelineSchema(val, owner=obj)
+        super().__set__(obj, val)
+        if obj is not None:
+            obj._column_meta_cache = None
+            obj._base_column_meta_cache = None
+
 
 
 def auto_filters(schema: dict[str, dict[str, Any]]) -> list[dict[str, str]]:
@@ -127,7 +212,14 @@ class Pipeline(Viewer, Component):
 
     data = DataFrame(doc="The current data on this source.")
 
-    schema = param.Dict(doc="The schema of the input data.")
+    schema = _SchemaParam(doc="The schema of the input data (dict; also callable for Queryable.schema()).")
+
+    predicates = param.ClassSelector(class_=tuple, default=(), doc="""
+        Immutable tuple of typed :data:`lumen.data.predicates.SQLPredicate`
+        filters attached to this pipeline via :meth:`apply_filters`. They are
+        not part of ``to_spec()``, so a filtered pipeline does not round-trip
+        through a spec."""
+    )
 
     dataframe_backend = param.Selector(default=None, objects=[None, *DATAFRAME_BACKENDS], doc="""
         The dataframe library `Pipeline.data` is returned as. Leave unset to
@@ -179,11 +271,11 @@ class Pipeline(Viewer, Component):
         Whether the pipeline is stale."""
     )
 
-    _internal_params: ClassVar[list[str]] = ['data', 'name', 'schema', '_stale']
+    _internal_params: ClassVar[list[str]] = ['data', 'name', 'schema', '_stale', 'predicates']
     _required_fields: ClassVar[list[str | tuple[str, str]]] = [('source', 'pipeline')]
     _valid_keys: ClassVar[list[str] | Literal['params'] | None] = 'params'
 
-    def __init__(self, *, source, table, schema=None, filters=None, **params):
+    def __init__(self, *, source, table, schema=None, filters=None, _lean: bool = False, **params):
         if schema is None:
             schema = source.get_schema(table)
         if filters == 'auto':
@@ -195,10 +287,34 @@ class Pipeline(Viewer, Component):
             filters = []
         if any(isinstance(t, SQLTransform) for t in params.get('transforms') or []):
             raise TypeError('Pipeline.transforms must be regular Transform components, not SQLTransform.')
-        self._update_widget = None
+        if 'predicates' in params and params['predicates'] is not None:
+            params['predicates'] = tuple(params['predicates'])
+        self._update_widget_instance = None
+        self._loading = False
+        self._initialized = False
+        self._lean = _lean
+        self._component_watchers: list[tuple[param.Parameterized, param.parameterized.Watcher]] = []
+        self._column_meta_cache: dict[str, ColumnMeta] | None = None
+        self._base_column_meta_cache: dict[str, ColumnMeta] | None = None
         super().__init__(source=source, table=table, filters=filters, schema=schema, **params)
-        self._update_widget = Param(self.param['update'], widgets={'update': {'color': 'success'}})[0]
-        self._init_callbacks()
+        self._initialized = True
+        if not _lean:
+            self._init_callbacks()
+
+    @property
+    def _update_widget(self):
+        if self._update_widget_instance is None:
+            from panel.ui import Button
+
+            # Setting the event directly: a Param button triggers it, which
+            # reads every parameter and so computes ``data`` before the watchers run.
+            button = Button(label=self.param['update'].label, color='warning' if self._stale else 'success')
+            button.on_click(self._apply_update)
+            self._update_widget_instance = button
+        return self._update_widget_instance
+
+    def _apply_update(self, event=None):
+        self.update = True
 
     def _update_stale(self, event):
         if event.new:
@@ -206,24 +322,38 @@ class Pipeline(Viewer, Component):
 
     @param.depends('_stale', watch=True)
     def _handle_stale(self):
-        self._update_widget.color = 'warning' if self._stale else 'success'
+        if self._update_widget_instance is not None:
+            self._update_widget_instance.color = 'warning' if self._stale else 'success'
 
     def _init_callbacks(self):
+        self.param.watch(self._watch_components, ['filters', 'sql_transforms', 'transforms'])
         self.param.watch(self._update_data, ['filters', 'sql_transforms', 'transforms', 'table', 'update'])
         self.param.watch(self._sync_source, 'source')
         self._source_watcher = self.source.param.watch(self._update_data, self.source._reload_params)
-        for filt in self.filters:
-            filt.param.watch(self._update_data, ['value'])
-        for transform in self.transforms+self.sql_transforms:
-            transform.param.watch(self._update_data, list(transform.param))
-            for fp in transform._field_params:
-                if isinstance(transform.param[fp], param.Selector):
-                    transform.param[fp].objects = list(self.schema)
+        self._watch_components()
         if self.pipeline is not None:
             self.pipeline.param.watch(self._update_stale, '_stale')
             self.pipeline.param.watch(self._update_data, 'data')
 
+    def _watch_components(self, *events: param.parameterized.Event):
+        # Rebound whenever a list is replaced, so edits to the new filters
+        # and transforms update the data too.
+        for obj, watcher in self._component_watchers:
+            obj.param.unwatch(watcher)
+        self._component_watchers = []
+        for filt in self.filters:
+            self._component_watchers.append((filt, filt.param.watch(self._update_data, ['value'])))
+        for transform in self.transforms+self.sql_transforms:
+            self._component_watchers.append(
+                (transform, transform.param.watch(self._update_data, list(transform.param)))
+            )
+            for fp in transform._field_params:
+                if isinstance(transform.param[fp], param.Selector):
+                    transform.param[fp].objects = list(self.schema)
+
     def _sync_source(self, event):
+        self._column_meta_cache = None
+        self._base_column_meta_cache = None
         event.old.param.unwatch(self._source_watcher)
         self._source_watcher = self.source.param.watch(self._update_data, self.source._reload_params)
         self._update_data()
@@ -283,18 +413,35 @@ class Pipeline(Viewer, Component):
         from .ai.answer import aask_many
         return await aask_many(self, questions, llm=llm, agents=agents, returns=returns, concurrency=concurrency)
 
-    def __panel__(self) -> Row:
-        controls = self.control_panel
-        # Tabulator reads .index and .iloc, so it needs real pandas. This is
-        # the notebook and pn.panel(pipeline) path, which does not go through
-        # View.get_data where the other materialization lives.
-        table = Tabulator(
-            param.rx(as_pandas)(self.param.data), pagination='remote',
-            sizing_mode="stretch_both", min_height=200
-        )
-        if controls:
-            return Row(self.control_panel, table)
-        return table
+    def __panel__(self) -> Viewer:
+        """
+        The pipeline's inspector (provenance, schema, SQL, predicates, size
+        and a preview), beside the widgets of any filters and transforms
+        with controls.
+        """
+        from .pipeline_viewer import PipelineViewer
+
+        return PipelineViewer(pipeline=self, controls=True)
+
+    def _held_data(self):
+        """The data this pipeline holds, or None, without computing it as reading ``data`` does."""
+        if self._lean or self._stale:
+            return None
+        return self._param__private.values.get('data')
+
+    def _materialize(self):
+        """
+        The data this pipeline holds, else its result computed with those of
+        the pipelines it is chained on. Unlike reading ``data`` it raises a
+        failure instead of notifying it, and stores and publishes nothing.
+        """
+        held = self._held_data()
+        return self._compute_data(quiet=True) if held is None else held
+
+    def _repr_mimebundle_(self, include=None, exclude=None):
+        from .pipeline_viewer import mimebundle
+
+        return mimebundle(self, include, exclude)
 
     def to_spec(self, context: dict[str, Any] | None = None) -> dict[str, Any]:
         """
@@ -355,24 +502,752 @@ class Pipeline(Viewer, Component):
                 query[filt.field] = filt_query
         return query
 
-    def get_dataset(self):
-        """Return the pipeline data as a gridded ``xarray.Dataset`` when the
-        source can produce one (xarray-backed, via ``to_dataset``) and this is a
-        plain source query -- no chained pipeline, ParamFilter, or Python
-        transforms. Returns None otherwise so callers fall back to the
-        long-form frame.
+    def _truncated_temporal_columns(self) -> set[str]:
+        """Output names produced by a ``MetricAggregate`` temporal expression (e.g. ``DATE_TRUNC``)."""
+        names: set[str] = set()
+        for transform in self.sql_transforms:
+            if isinstance(transform, MetricAggregate):
+                temporal_set = set(transform.temporal)
+                for name, expr_text in transform.dimensions:
+                    if name in temporal_set and expr_text.strip().strip('"') != name:
+                        names.add(name)
+        return names
 
-        Lets gridded views render from a compact xarray grid instead of
-        pivoting the long-form data back to xarray.
+    def _queryable_schema(self) -> dict[str, ColumnMeta]:
+        if self._column_meta_cache is None:
+            raw = dict(self.schema or {})
+            if not raw and self.source is not None and self.table and not self.sql_transforms:
+                try:
+                    raw = self.source.get_schema(self.table) or {}
+                except Exception:
+                    raw = {}
+            raw = self._narrow_schema_for_sql_transforms(raw)
+            self._column_meta_cache = Q.json_schema_to_column_meta(
+                raw,
+                source=self.source,
+                table=self.table,
+                skip_sql_types=self._truncated_temporal_columns(),
+            )
+        return dict(self._column_meta_cache)
+
+    def _narrow_schema_for_sql_transforms(self, raw: dict[str, Any]) -> dict[str, Any]:
+        """Align *raw* schema with column-shaping SQL transforms when ``self.schema`` was left at the base table."""
+        if not self.sql_transforms:
+            return raw
+        current = dict(raw)
+        for transform in self.sql_transforms:
+            if isinstance(transform, SQLGroupBy) and transform.by:
+                agg_cols: list[str] = []
+                for cols in transform.aggregates.values():
+                    if isinstance(cols, str):
+                        agg_cols.append(cols)
+                    else:
+                        agg_cols.extend(cols)
+                out_cols = list(dict.fromkeys([*transform.by, *agg_cols]))
+                current = {
+                    c: current.get(c, {"type": "number" if c in agg_cols else "string"})
+                    for c in out_cols
+                }
+            elif isinstance(transform, MetricAggregate):
+                narrowed: dict[str, Any] = {}
+                temporal_set = set(transform.temporal)
+                for name, expr_text in transform.dimensions:
+                    if name in current:
+                        narrowed[name] = current[name]
+                    elif name in temporal_set:
+                        narrowed[name] = {"type": "string", "format": "datetime"}
+                    elif expr_text in current:
+                        narrowed[name] = current[expr_text]
+                    else:
+                        narrowed[name] = {"type": "string"}
+                for name, _ in transform.measures:
+                    narrowed[name] = current.get(name, {"type": "number"})
+                current = narrowed
+            elif isinstance(transform, SQLColumns) and transform.columns:
+                if all(c in current for c in transform.columns):
+                    current = {c: current[c] for c in transform.columns}
+        return current
+
+    def _is_lean_sql(self) -> bool:
+        """Whether the whole pipeline compiles to one SQL statement on its source."""
+        return (
+            self.pipeline is None
+            and not self.transforms
+            and isinstance(self.source, BaseSQLSource)
+            and type(self.source).execute is not BaseSQLSource.execute
+            and self.table not in getattr(self.source, "table_params", {})
+            and not any(isinstance(f, ParamFilter) for f in self.filters)
+            # A source with filter_in_sql off filters in pandas after the query.
+            and (getattr(self.source, "filter_in_sql", True) or not self._filter_query())
+        )
+
+    def _source_base_schema(self) -> dict[str, Any]:
+        if self.source is None or not self.table:
+            return {}
+        try:
+            return dict(self.source.get_schema(self.table) or {})
+        except Exception:
+            return {}
+
+    def _base_column_meta(self) -> dict[str, ColumnMeta]:
+        if self._base_column_meta_cache is None:
+            output_names = set(self._queryable_schema())
+            base_raw = self._source_base_schema()
+            missing = {
+                k: v for k, v in base_raw.items()
+                if k != "__len__" and str(k) not in output_names
+            }
+            self._base_column_meta_cache = (
+                Q.json_schema_to_column_meta(missing, source=self.source, table=self.table)
+                if missing
+                else {}
+            )
+        return self._base_column_meta_cache
+
+    def _column_types(self, dialect: str | None) -> dict[str, ColumnType]:
+        """Column types of the pipeline's output, then of the base table's other columns."""
+        col_types: dict[str, ColumnType] = {}
+        for col, spec in self._queryable_schema().items():
+            if (ctype := P.normalize_column_type(spec, dialect=dialect)) is not None:
+                col_types[str(col)] = ctype
+        for col, spec in self._base_column_meta().items():
+            if str(col) not in col_types and (ctype := P.normalize_column_type(spec, dialect=dialect)) is not None:
+                col_types[str(col)] = ctype
+        return col_types
+
+    def _base_sql(
+        self,
+        dialect: str | None,
+        col_types: Mapping[str, ColumnType] | None = None,
+    ) -> str | None:
+        """The table's SQL with the pipeline's own filters compiled as typed predicates.
+
+        Returns ``None`` when any filter condition cannot be converted to a
+        typed predicate, so callers fall back to ``Pipeline.data``.
         """
-        if (self.pipeline is not None or self.transforms or
-                not hasattr(self.source, 'to_dataset') or
-                any(isinstance(f, ParamFilter) for f in self.filters)):
+        sql = self.source.get_sql_expr(self.table)
+        conditions = list(self._filter_query().items())
+        if not conditions:
+            return sql
+        if col_types is None:
+            col_types = self._column_types(dialect)
+        preds: list[SQLPredicate] = []
+        for col, val in conditions:
+            col_type = col_types.get(col)
+            try:
+                pred = P.from_lumen_condition(col, val, column_type=col_type)
+                if pred is not None:
+                    pred = P.coerce_predicate(pred, col_type)
+            except P.PredicateError:
+                return None
+            if pred is not None:
+                preds.append(pred)
+        if not preds:
+            return sql
+        try:
+            where_expr = P.compile_predicates(preds, dialect=dialect, column_types=col_types)
+        except P.PredicateError:
             return None
+        if where_expr is None:
+            return sql
+        ast = sqlglot.parse_one(sql, read=dialect)
+        subquery, with_clause = P.wrap_query_as_subquery(ast, "_lumen_filter")
+        outer = exp.select("*").from_(subquery).where(where_expr)
+        if with_clause is not None:
+            outer.set(P.WITH_KEY, with_clause)
+        return outer.sql(dialect=dialect)
+
+    def _base_pushable_columns(
+        self,
+        output_names: set[str],
+        dialect: str | None,
+    ) -> tuple[dict[str, ColumnType | None], set[str]]:
+        """Return ``(pushable_col_types, blocked_cols)`` for columns absent from output."""
+        pushable: dict[str, ColumnType | None] = {}
+        blocked: set[str] = set()
+        if not self._is_lean_sql() or self._base_sql(dialect) is None:
+            return pushable, blocked
+
+        base_meta = self._base_column_meta()
+        for transform in self.sql_transforms:
+            if isinstance(transform, MetricAggregate):
+                for col in transform.columns:
+                    if col not in output_names:
+                        pushable[col] = P.normalize_column_type(base_meta.get(col), dialect=dialect)
+                return pushable, blocked
+            if isinstance(transform, SQLGroupBy):
+                for col, spec in base_meta.items():
+                    pushable[col] = P.normalize_column_type(spec, dialect=dialect)
+                return pushable, blocked
+            if isinstance(transform, SQLPreFilter) and transform.prefilter_tables:
+                for cols in transform.prefilter_tables.values():
+                    for col in cols:
+                        if col not in output_names:
+                            pushable[col] = None
+                return pushable, blocked
+
+        # A table defined by a query (e.g. a GROUP BY) hides the columns of the tables it reads.
+        try:
+            raw_sql = self.source.get_sql_expr(self.table)
+            ast = sqlglot.parse_one(raw_sql, read=dialect)
+            can_push, has_agg, has_star, _plain, _trunc, sql_outputs = P.analyze_select_pushdown(ast)
+        except Exception:
+            return pushable, blocked
+
+        if (has_agg or not can_push) and sql_outputs and not has_star:
+            # Tell "exists on a base table but blocked by the aggregation" from "no such column".
+            for tbl in ast.find_all(exp.Table):
+                tname = tbl.name
+                if not tname or tname == self.table:
+                    continue
+                if tname in self.source.get_tables():
+                    try:
+                        tschema = self.source.get_schema(tname) or {}
+                    except Exception:
+                        continue
+                    for col in tschema:
+                        if col != "__len__" and col not in output_names:
+                            blocked.add(str(col))
+        return pushable, blocked
+
+    def _compile_sql(
+        self, *, limit: int | None = None, include_limit: bool = True, until: int | None = None,
+    ) -> tuple[str | None, list[tuple[SQLPredicate, str]]]:
+        """
+        Compile the pipeline to SQL, returning it with the predicates it could not apply.
+
+        With ``until``, stop at ``sql_transforms[until]``: the SQL is that of the
+        rows the step reads, with the predicates that filter them before it.
+        """
+        if not self._is_lean_sql():
+            return None, []
+
+        dialect = P.normalize_dialect(getattr(self.source, "dialect", None))
+        output_names = set(self._queryable_schema())
+        col_types = self._column_types(dialect)
+        sql = self._base_sql(dialect, col_types)
+        if sql is None:
+            return None, []
+        pending: list[SQLPredicate] = list(self.predicates)
+        unapplied: list[tuple[SQLPredicate, str]] = []
+
+        # Only a trailing limit is a preview limit that predicates filter
+        # before; a limit earlier in the chain changes what later steps see.
+        n_trailing = 0
+        for transform in reversed(self.sql_transforms):
+            if not isinstance(transform, SQLLimit):
+                break
+            n_trailing += 1
+        chain = self.sql_transforms[:len(self.sql_transforms) - n_trailing]
+        trailing = self.sql_transforms[len(chain):]
+
+        for index, transform in enumerate(chain):
+            if isinstance(transform, MetricAggregate) and pending:
+                groups, pending = Q.split_metric_predicates(transform, pending, dialect)
+                for before, col_map in groups:
+                    push_types = {
+                        **col_types,
+                        **{
+                            k: col_types[v.name]
+                            for k, v in col_map.items()
+                            if isinstance(v, exp.Column) and v.name in col_types
+                        },
+                    }
+                    sql, dropped = P.push_predicates_into_sql(
+                        sql, before, dialect=dialect, column_types=push_types,
+                        pre_aggregation_columns=col_map or None,
+                    )
+                    unapplied += dropped
+            elif isinstance(transform, SQLGroupBy) and pending:
+                before, pending = Q.split_groupby_predicates(transform, pending)
+                if before:
+                    sql, dropped = P.push_predicates_into_sql(
+                        sql, before, dialect=dialect, column_types=col_types,
+                    )
+                    unapplied += dropped
+            if index == until:
+                return sql, unapplied
+            sql = transform.apply(sql)
+            if isinstance(transform, SQLPreFilter) and transform.prefilter_tables and pending:
+                sql, pending, dropped = Q.apply_prefilter_predicates(
+                    sql, transform.prefilter_tables, pending, dialect, col_types, output_names
+                )
+                unapplied += dropped
+        if until is not None:
+            return None, unapplied
+
+        if pending:
+            sql, dropped = P.push_predicates_into_sql(
+                sql, pending, dialect=dialect, column_types=col_types,
+            )
+            unapplied += dropped
+
+        if include_limit:
+            for transform in trailing:
+                sql = transform.apply(sql)
+            if limit is not None:
+                sql = SQLLimit(limit=limit, read=dialect, write=dialect).apply(sql)
+        return sql, unapplied
+
+    def compiled_sql(self, *, limit: int | None = None, include_limit: bool = True) -> str | None:
+        """
+        Return the SQL statement this pipeline runs, or None when it cannot
+        run as one statement on its source (non-SQL source, chained pipeline,
+        Python transforms).
+
+        ``include_limit=False`` leaves out trailing ``SQLLimit`` transforms,
+        which ``distinct_values`` and ``column_span`` use to see every row.
+        """
+        return self._compile_sql(limit=limit, include_limit=include_limit)[0]
+
+    def compiled_input_sql(self, index: int) -> str | None:
+        """
+        Return the SQL of the rows ``sql_transforms[index]`` reads, with the
+        predicates that filter them before that step, e.g. the rows a metric
+        aggregates; None when the pipeline does not compile to SQL or
+        ``index`` is a trailing limit.
+        """
+        return self._compile_sql(until=index)[0]
+
+    def _with_predicates(self, predicates: tuple[SQLPredicate, ...]) -> Pipeline:
+        """
+        Return a copy of this pipeline with *predicates* and no watchers. Its
+        ``data`` is computed on first access and it does not update when the
+        filters or transforms it shares with this pipeline change.
+        """
+        child = type(self)(
+            source=self.source,
+            table=self.table,
+            schema=dict(self.schema or {}),
+            filters=list(self.filters),
+            transforms=list(self.transforms),
+            sql_transforms=list(self.sql_transforms),
+            pipeline=self.pipeline,
+            dataframe_backend=self.dataframe_backend,
+            auto_update=self.auto_update,
+            sql_pushdown=self.sql_pushdown,
+            predicates=predicates,
+            _lean=True,
+        )
+        if self._column_meta_cache is not None:
+            child._column_meta_cache = dict(self._column_meta_cache)
+        if self._base_column_meta_cache is not None:
+            child._base_column_meta_cache = dict(self._base_column_meta_cache)
+        return child
+
+    def _coerce_compound(
+        self, pred: SQLPredicate, col_types: Mapping[str, ColumnType | None],
+    ) -> SQLPredicate:
+        """Coerce each leaf of an And/Or/Not against its own column's type."""
+        if isinstance(pred, (P.And, P.Or)):
+            return type(pred)(tuple(self._coerce_compound(p, col_types) for p in pred.predicates))
+        if isinstance(pred, P.Not):
+            return P.Not(self._coerce_compound(pred.predicate, col_types))
+        return P.coerce_predicate(pred, col_types.get(pred.column))
+
+    def apply_filters(
+        self,
+        predicates: Sequence[Predicate | SQLPredicate],
+    ) -> tuple[Pipeline, list[UnappliedFilter]]:
+        """Return ``(filtered_pipeline, unapplied)`` without mutating ``self``.
+
+        Accepts FlowDash :class:`~panel_flowdash.queryable.Predicate` objects or
+        Lumen :data:`~lumen.data.predicates.SQLPredicate` instances. Predicates
+        that cannot be applied (missing column, type mismatch, unsupported
+        ``nearest``, or blocked by an aggregation/query boundary) are returned
+        in ``unapplied`` with an explanatory reason.
+        """
+        from panel_flowdash.queryable import UnappliedFilter
+
+        if not predicates:
+            return self, []
+
+        sql_pred_types = (P.Eq, P.In, P.Between, P.Compare, P.IsNull, P.Contains, P.And, P.Or, P.Not)
+        meta_map = self._queryable_schema()
+        output_names = set(meta_map)
+        dialect = P.normalize_dialect(getattr(self.source, "dialect", None))
+        ds = getattr(self.source, "dataset", None) if hasattr(self.source, "to_dataset") else None
+        pushable_base, blocked_base = self._base_pushable_columns(output_names, dialect)
+
+        def col_type(col: str) -> ColumnType | None:
+            if col in meta_map:
+                return P.normalize_column_type(meta_map[col], dialect=dialect)
+            return pushable_base.get(col)
+
+        def missing_reason(col: str) -> str:
+            if col in blocked_base:
+                return f"cannot push filter on {col!r} past aggregation"
+            return f"no column {col!r}"
+
+        applied: list[SQLPredicate] = []
+        unapplied: list[UnappliedFilter] = []
+
+        for raw_pred in predicates:
+            is_sql_pred = isinstance(raw_pred, sql_pred_types)
+            if isinstance(raw_pred, (P.And, P.Or, P.Not)):
+                missing = [
+                    c for c in sorted(raw_pred.columns)
+                    if c not in output_names and c not in pushable_base
+                ]
+                if missing:
+                    unapplied.append(UnappliedFilter(missing[0], missing_reason(missing[0])))
+                    continue
+                try:
+                    applied.append(self._coerce_compound(raw_pred, {c: col_type(c) for c in raw_pred.columns}))
+                except P.PredicateError as exc:
+                    unapplied.append(UnappliedFilter(sorted(raw_pred.columns)[0], str(exc)))
+                continue
+
+            col = raw_pred.column if is_sql_pred else raw_pred.field
+            nearest = bool(getattr(raw_pred, "nearest", False))
+
+            is_gridded_coord = (
+                ds is not None
+                and col in getattr(ds, "coords", ())
+                and getattr(ds.coords[col], "ndim", 0) == 1
+            )
+            if nearest and not is_gridded_coord:
+                unapplied.append(
+                    UnappliedFilter(col, "nearest matching is only supported on gridded coordinates")
+                )
+                continue
+
+            if col not in meta_map and col not in pushable_base:
+                unapplied.append(UnappliedFilter(col, missing_reason(col)))
+                continue
+            ctype = col_type(col)
+            if is_sql_pred and ctype == "string" and getattr(raw_pred, "column_type", None) == "text_date":
+                ctype = "text_date"
+
+            try:
+                converted = P.from_flowdash_predicate(raw_pred, column_type=ctype, allow_nearest=is_gridded_coord)
+            except P.PredicateError as exc:
+                unapplied.append(UnappliedFilter(col, str(exc)))
+                continue
+
+            if nearest and is_gridded_coord:
+                try:
+                    if isinstance(converted, P.Eq):
+                        snapped = Q.snap_nearest_coord(ds, col, (converted.value,))
+                        if not snapped:
+                            unapplied.append(UnappliedFilter(col, f"no coordinate value near {converted.value!r}"))
+                            continue
+                        converted = P.Eq(col, snapped[0], column_type=ctype, nearest=False)
+                    elif isinstance(converted, P.In):
+                        snapped = Q.snap_nearest_coord(ds, col, converted.values)
+                        converted = P.In(col, snapped, negated=converted.negated, column_type=ctype, nearest=False)
+                except (TypeError, ValueError):
+                    unapplied.append(
+                        UnappliedFilter(col, "holds values the filter's cannot be compared with")
+                    )
+                    continue
+
+            applied.append(converted)
+
+        if not applied:
+            return self, unapplied
+
+        filtered = self._with_predicates((*self.predicates, *applied))
+        _, dropped = filtered._compile_sql()
+        if dropped:
+            dropped_ids = {id(pred) for pred, _ in dropped}
+            for pred, reason in dropped:
+                unapplied.append(UnappliedFilter(sorted(pred.columns)[0], reason))
+            applied = [p for p in applied if id(p) not in dropped_ids]
+            if not applied:
+                return self, unapplied
+            filtered = self._with_predicates((*self.predicates, *applied))
+        return filtered, unapplied
+
+    def _cached_query(self, kind: str, sql: str, run: Any) -> Any:
+        """Run ``run()`` once per source, query kind and SQL until the source's cache is cleared."""
+        if not getattr(self.source, "cache_data", True):
+            return run()
+        cache = Q.source_query_cache(self.source)
+        generation = getattr(self.source, "_cache_generation", 0)
+        key = (kind, Q.sql_digest(sql))
+        hit, value = cache.get(key, generation)
+        if hit:
+            return value
+        value = run()
+        cache.set(key, value, generation)
+        return value
+
+    def _wrap_select(self, sql: str, alias: str, *columns: exp.Expression) -> exp.Select:
+        dialect = P.normalize_dialect(getattr(self.source, "dialect", None))
+        sub, with_clause = P.wrap_query_as_subquery(sqlglot.parse_one(sql, read=dialect), alias)
+        select = exp.select(*columns).from_(sub)
+        if with_clause is not None:
+            select.set(P.WITH_KEY, with_clause)
+        return select
+
+    def _parse_temporal(self, col: str, values: list[Any]) -> list[Any]:
+        """Parse SQLite TEXT dates into the ``date``/``datetime`` the column's kind promises."""
+        meta = self._queryable_schema().get(col)
+        if meta is None or meta.kind not in ("date", "datetime"):
+            return values
+        parsed = []
+        for value in values:
+            if isinstance(value, str):
+                try:
+                    value = (
+                        dt.date.fromisoformat(value[:10]) if meta.kind == "date"
+                        else dt.datetime.fromisoformat(value)
+                    )
+                except ValueError:
+                    pass
+            elif meta.kind == "date" and isinstance(value, dt.datetime):
+                value = value.date()
+            parsed.append(value)
+        return parsed
+
+    def distinct_values(self, col: str, limit: int = 200) -> list[Any]:
+        """Return up to *limit* sorted distinct non-null values of *col*."""
+        if col not in self._queryable_schema():
+            raise KeyError(f"Unknown column {col!r}.")
+        if limit <= 0:
+            return []
+
+        sql = self.compiled_sql(include_limit=False)
+        if sql is None:
+            from panel_flowdash.queryable import NarwhalsQueryable
+            vals = NarwhalsQueryable(self.to_frame()).distinct_values(col, limit=limit)
+            return self._parse_temporal(col, vals)
+
+        dialect = P.normalize_dialect(getattr(self.source, "dialect", None))
+        col_expr = exp.Column(this=exp.Identifier(this=col, quoted=True))
+        query = (
+            self._wrap_select(sql, "_lumen_distinct", col_expr)
+            .distinct()
+            .where(col_expr.is_(exp.Null()).not_())
+            .order_by(col_expr)
+            .limit(limit)
+            .sql(dialect=dialect)
+        )
+
+        def run() -> tuple[Any, ...]:
+            df = self.source.execute(query)
+            values = []
+            for raw in (df.iloc[:, 0].tolist() if len(df.columns) else []):
+                val = P.unwrap_scalar(raw)
+                if val is None or (isinstance(val, float) and math.isnan(val)) or val in values:
+                    continue
+                values.append(val)
+            values = self._parse_temporal(col, values[:limit])
+            try:
+                return tuple(sorted(values))
+            except TypeError:
+                return tuple(sorted(values, key=str))
+
+        return list(self._cached_query("distinct", query, run))
+
+    def row_count(self) -> int:
+        """
+        Return the number of rows the pipeline yields with its predicates and
+        limits applied, counted in SQL when the pipeline runs as one statement.
+        """
+        sql = self.compiled_sql()
+        if sql is None:
+            return len(self.to_frame())
+        dialect = P.normalize_dialect(getattr(self.source, "dialect", None))
+        query = self._wrap_select(sql, "_lumen_count", exp.Count(this=exp.Star())).sql(dialect=dialect)
+
+        def run() -> int:
+            df = self.source.execute(query)
+            return int(P.unwrap_scalar(df.iloc[0, 0])) if len(df) else 0
+
+        return self._cached_query("count", query, run)
+
+    def _metric_span_sql(
+        self, col: str, dialect: str | None, metric_sql: str,
+    ) -> tuple[str, str, exp.Expression | None] | None:
+        """Return ``(input_rows_sql, raw_col, where_expr)`` when *col* is a
+        grain-truncated column time dimension of a trailing ``MetricAggregate``.
+
+        When post-aggregation predicates are present, *where_expr* restricts
+        the input rows to buckets that survive the aggregated query so
+        ``column_span`` stays in raw-column units and matches range predicates.
+        """
+        n_trailing = 0
+        for transform in reversed(self.sql_transforms):
+            if not isinstance(transform, SQLLimit):
+                break
+            n_trailing += 1
+        chain = self.sql_transforms[:len(self.sql_transforms) - n_trailing]
+        if not chain or not isinstance(chain[-1], MetricAggregate):
+            return None
+        metric_agg = chain[-1]
+        truncated = Q.truncated_metric_column(metric_agg, col, dialect)
+        if truncated is None:
+            return None
+        raw_col, trunc_expr = truncated
+
+        col_types = self._column_types(dialect)
+        sql = self._base_sql(dialect, col_types)
+        if sql is None:
+            return None
+        pending: list[SQLPredicate] = list(self.predicates)
+        output_names = set(self._queryable_schema())
+        for transform in chain[:-1]:
+            if isinstance(transform, SQLGroupBy) and pending:
+                before, pending = Q.split_groupby_predicates(transform, pending)
+                if before:
+                    sql, _ = P.push_predicates_into_sql(
+                        sql, before, dialect=dialect, column_types=col_types,
+                    )
+            sql = transform.apply(sql)
+            if isinstance(transform, SQLPreFilter) and transform.prefilter_tables and pending:
+                sql, pending, _ = Q.apply_prefilter_predicates(
+                    sql, transform.prefilter_tables, pending, dialect, col_types, output_names
+                )
+        remaining: list[SQLPredicate] = []
+        if pending:
+            groups, remaining = Q.split_metric_predicates(metric_agg, pending, dialect)
+            for before, col_map in groups:
+                push_types = {
+                    **col_types,
+                    **{
+                        k: col_types[v.name]
+                        for k, v in col_map.items()
+                        if isinstance(v, exp.Column) and v.name in col_types
+                    },
+                }
+                sql, _ = P.push_predicates_into_sql(
+                    sql, before, dialect=dialect, column_types=push_types,
+                    pre_aggregation_columns=col_map or None,
+                )
+        rows_sql = metric_agg.input_rows(raw_col, sql)
+        if rows_sql is None:
+            return None
+        where_expr: exp.Expression | None = None
+        if remaining:
+            bucket_col = exp.Column(this=exp.Identifier(this=col, quoted=True))
+            buckets = self._wrap_select(metric_sql, "_lumen_buckets", bucket_col)
+            where_expr = trunc_expr.copy().isin(query=buckets)
+        return rows_sql, raw_col, where_expr
+
+    def column_span(self, col: str) -> tuple[Any, Any] | None:
+        """Return ``(min, max)`` for a numeric or temporal column, or ``None``."""
+        meta = self._queryable_schema().get(col)
+        if meta is None or meta.kind not in ("integer", "number", "datetime", "date"):
+            return None
+
+        sql = self.compiled_sql(include_limit=False)
+        if sql is None:
+            from panel_flowdash.queryable import NarwhalsQueryable
+            frame = self.to_frame()
+            span = NarwhalsQueryable(frame).column_span(col)
+            if span is not None:
+                lo, hi = self._parse_temporal(col, [span[0], span[1]])
+                return lo, hi
+            if meta.kind in ("date", "datetime") and col in frame.columns:
+                raw_vals = [
+                    P.unwrap_scalar(v) for v in frame[col].drop_nulls().to_list()
+                ]
+                parsed = [v for v in self._parse_temporal(col, raw_vals) if v is not None]
+                if parsed:
+                    try:
+                        return min(parsed), max(parsed)
+                    except TypeError:
+                        return None
+            return None
+
+        dialect = P.normalize_dialect(getattr(self.source, "dialect", None))
+        where_expr: exp.Expression | None = None
+        if (metric_span := self._metric_span_sql(col, dialect, sql)) is not None:
+            span_sql, span_col, where_expr = metric_span
+        else:
+            span_sql, span_col = sql, col
+        col_expr = exp.Column(this=exp.Identifier(this=span_col, quoted=True))
+        select = self._wrap_select(
+            span_sql, "_lumen_span",
+            exp.Min(this=col_expr.copy()).as_(exp.Identifier(this="__lo", quoted=True)),
+            exp.Max(this=col_expr.copy()).as_(exp.Identifier(this="__hi", quoted=True)),
+        )
+        if where_expr is not None:
+            select = select.where(where_expr)
+        query = select.sql(dialect=dialect)
+
+        def run() -> tuple[Any, Any] | None:
+            df = self.source.execute(query)
+            if len(df) == 0:
+                return None
+            row = {str(c).lower(): df[c].iloc[0] for c in df.columns}
+            lo, hi = (P.unwrap_scalar(row.get(k)) for k in ("__lo", "__hi"))
+            if lo is None or hi is None:
+                return None
+            lo, hi = self._parse_temporal(col, [lo, hi])
+            return lo, hi
+
+        return self._cached_query("span", query, run)
+
+    def _fetch_frame(self, sql: str) -> nw.DataFrame[Any]:
+        def run() -> nw.DataFrame[Any]:
+            raw = Q.parse_temporal_frame(self.sql_transforms, self.source.fetch(sql))
+            frame = nw.from_native(raw)
+            return frame.collect() if isinstance(frame, nw.LazyFrame) else frame
+
+        return self._cached_query("frame", sql, run)
+
+    def to_frame(self, *, limit: int | None = None) -> nw.DataFrame[Any]:
+        """Materialize rows as an eager Narwhals :class:`~narwhals.DataFrame`.
+
+        SQL runs once per source and compiled statement, so views sharing an
+        upstream pipeline and the same filters share one query. Each call
+        returns its own copy of the cached frame.
+        """
+        if limit is not None and limit < 0:
+            raise ValueError(f"limit must be non-negative, got {limit!r}.")
+
+        unbounded = self.compiled_sql()
+        if unbounded is None:
+            frame = nw.from_native(self._compute_data(include_predicates=False))
+            frame = Q.filter_frame(frame, self.predicates)
+            if limit is not None:
+                frame = frame.head(limit)
+            return frame.collect() if isinstance(frame, nw.LazyFrame) else frame
+
+        if limit is not None:
+            if getattr(self.source, "cache_data", True):
+                hit, full = Q.source_query_cache(self.source).get(
+                    ("frame", Q.sql_digest(unbounded)), getattr(self.source, "_cache_generation", 0)
+                )
+                if hit:
+                    return full.head(limit)
+            dialect = P.normalize_dialect(getattr(self.source, "dialect", None))
+            sql = SQLLimit(limit=limit, read=dialect, write=dialect).apply(unbounded)
+        else:
+            sql = unbounded
+
+        return self._fetch_frame(sql)
+
+    def to_dataset(self):
+        """Return the pipeline data as a gridded ``xarray.Dataset`` when backed by
+        a gridded source (e.g. :class:`~lumen.sources.xarray_sql.XArraySQLSource`)
+        with no chained pipeline, ``ParamFilter``, or Python transforms; else ``None``.
+        """
+        if (
+            self.pipeline is not None
+            or self.transforms
+            or not hasattr(self.source, "to_dataset")
+            or any(isinstance(f, ParamFilter) for f in self.filters)
+        ):
+            return None
+        if self.predicates:
+            if not hasattr(self.source, "to_dataset_sql"):
+                return None
+            sql = self.compiled_sql(include_limit=False)
+            if sql is None:
+                return None
+            return self.source.to_dataset_sql(sql)
         query = self._filter_query()
         if self.sql_transforms:
-            query['sql_transforms'] = self.sql_transforms
+            query["sql_transforms"] = self.sql_transforms
         return self.source.to_dataset(self.table, **query)
+
+    def get_dataset(self):
+        """Alias for :meth:`to_dataset` kept for backwards compatibility."""
+        return self.to_dataset()
 
     def _pushdown_transform(self) -> SQLColumns | None:
         """
@@ -424,7 +1299,11 @@ class Pipeline(Viewer, Component):
             return None
         return SQLColumns(columns=columns)
 
-    def _compute_data(self):
+    def _compute_data(self, *, include_predicates: bool = True, quiet: bool = False):
+        if include_predicates and (self.predicates or self._filter_query()) and self._is_lean_sql():
+            if (sql := self.compiled_sql()) is not None:
+                return to_backend(self._fetch_frame(sql).to_native(), self.dataframe_backend)
+
         query = self._filter_query()
 
         if self.pipeline is None:
@@ -441,6 +1320,8 @@ class Pipeline(Viewer, Component):
                 # see every column.
                 query['sql_transforms'] = [*query.get('sql_transforms', []), pushdown]
             data = self.source.get(self.table, **query)
+        elif quiet:
+            data = FilterTransform.apply_to(self.pipeline._materialize(), conditions=list(query.items()))
         else:
             pipelines = []
             current = self
@@ -469,6 +1350,11 @@ class Pipeline(Viewer, Component):
         for transform in self.transforms:
             data = transform._coerce(data)
             data = transform.apply(data)
+        if include_predicates and self.predicates:
+            nw_frame = Q.filter_frame(nw.from_native(data), self.predicates)
+            if isinstance(nw_frame, nw.LazyFrame):
+                nw_frame = nw_frame.collect()
+            data = nw_frame.to_native()
         # A lazy Source stays lazy through the transforms above and is
         # collected exactly once here, because everything downstream of
         # Pipeline.data calls len(), .iloc or .index on it.
@@ -489,13 +1375,19 @@ class Pipeline(Viewer, Component):
 
     @catch_and_notify
     def _update_data(self, *events: param.parameterized.Event, force: bool = False):
-        if self._update_widget is None or self._update_widget.loading:
+        if not self._initialized or self._loading:
             return
+        if any(e.name in ('sql_transforms', 'table') or isinstance(e.obj, SQLTransform) for e in events):
+            # They change the columns the result has, not only its rows.
+            self._column_meta_cache = None
+            self._base_column_meta_cache = None
         if not force and not self.auto_update and not self.update:
             self._stale = True
             return
 
-        self._update_widget.loading = True
+        self._loading = True
+        if self._update_widget_instance is not None:
+            self._update_widget_instance.loading = True
         try:
             # Ensure all refs are up-to-date before we run the pipeline
             for f in self.filters+self.transforms+self.sql_transforms:
@@ -511,7 +1403,9 @@ class Pipeline(Viewer, Component):
                 pn.state.execute(partial(state.config.on_update, self))
             self._stale = False
         finally:
-            self._update_widget.loading = False
+            self._loading = False
+            if self._update_widget_instance is not None:
+                self._update_widget_instance.loading = False
 
     @classmethod
     def _validate_source(
@@ -711,7 +1605,7 @@ class Pipeline(Viewer, Component):
                 {self.table: self.schema}
             )
         self.filters.append(filt)
-        filt.param.watch(self._update_data, ['value'])
+        self._component_watchers.append((filt, filt.param.watch(self._update_data, ['value'])))
         self._stale = True
 
     def add_transform(self, transform: Transform, **kwargs):
@@ -734,9 +1628,13 @@ class Pipeline(Viewer, Component):
                 transform.param[fparam].objects = fields
         if isinstance(transform, SQLTransform):
             self.sql_transforms.append(transform)
+            self._column_meta_cache = None
+            self._base_column_meta_cache = None
         else:
             self.transforms.append(transform)
-        transform.param.watch(self._update_data, list(transform.param))
+        self._component_watchers.append(
+            (transform, transform.param.watch(self._update_data, list(transform.param)))
+        )
         self._stale = True
 
     def chain(

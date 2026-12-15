@@ -8,8 +8,8 @@ import panel as pn
 import param
 
 from panel.pane import Markdown
+from panel.ui import Column as MuiColumn
 from panel.widgets import Tabulator
-from panel_material_ui import Column as MuiColumn
 
 from .base import BaseSourceControls, SourceResult
 

@@ -1,6 +1,6 @@
 """
 A FlowDash app over data the host provides, built from Lumen's nodes; what
-``lumen serve --flowdash`` serves.
+``lumen serve`` serves.
 """
 from __future__ import annotations
 
@@ -41,11 +41,12 @@ from .decisions import decision_provider
 from .home import attach_home
 from .metadata import DESCRIPTIONS_KEY
 from .metrics import (
-    METRICS_KEY, ProjectMetrics, serve_data, serve_lumen,
+    METRICS_KEY, ProjectMetrics, serve_data, serve_lumen, unserve,
 )
 from .nodes import SOURCE_ALIASES_KEY, SOURCES_KEY
 from .project import (
-    PROJECT_FILE, Project, ProjectError, load_project,
+    PROJECT_FILE, Project, ProjectError, existing_project_file, load_project,
+    reject_classic_data, reject_classic_spec,
 )
 from .uploads import (
     UPLOAD_DIR, UPLOADS_KEY, Uploads, upload_formats,
@@ -259,7 +260,7 @@ def resolve_sources(data: Sequence[str | os.PathLike | Source]) -> list[Source]:
 def _names(source: Source) -> tuple[str, list[str]]:
     """
     The name ``source`` is named by, and the names earlier releases of
-    ``lumen serve --flowdash`` may have given it.
+    ``lumen serve`` may have given it.
     """
     if source in _NAMES:
         return _NAMES[source]
@@ -374,7 +375,16 @@ def _report_context(*args: Any, **kwargs: Any) -> Any:
     return report_context(*args, **kwargs)
 
 
-def build_routes(
+def build_routes(*args: Any, **kwargs: Any) -> dict[str, Any]:
+    """
+    The routes of a FlowDash app whose dashboards are built from Lumen's
+    nodes over ``data``, for ``panel.serve`` or ``build_applications``.
+    See ``build_project_routes`` for the parameters.
+    """
+    return build_project_routes(*args, **kwargs)[0]
+
+
+def build_project_routes(
     data: Sequence[str | os.PathLike | Source] = (),
     *,
     db_path: str | os.PathLike | None = None,
@@ -386,11 +396,13 @@ def build_routes(
     upload_handlers: Mapping[str, Any] | None = None,
     upload_dir: str | os.PathLike | None = None,
     decision_model: Any = None,
+    strict_project: bool = False,
     **params: Any,
-) -> dict[str, Any]:
+) -> tuple[dict[str, Any], Project]:
     """
     The routes of a FlowDash app whose dashboards are built from Lumen's
-    nodes over ``data``, for ``panel.serve`` or ``build_applications``.
+    nodes over ``data``, for ``panel.serve`` or ``build_applications``,
+    with the project they were built from.
 
     Parameters
     ----------
@@ -452,6 +464,12 @@ def build_routes(
         ``"openrouter:~typesafe/jev-latest"``. By default the model of the
         project file's ``decisions:`` section; without either the node's
         chat model answers, uncalibrated.
+    strict_project
+        Without ``project``, whether a project file in the working
+        directory is loaded in full here, so that one that can't be read
+        raises rather than the app serving without the access rules it
+        sets. By default its sections are loaded when first asked for and
+        a file that can't be read is logged and served as empty.
     **params
         Further ``FlowDashApp`` parameters. A Lumen component matching
         ``agent_sensitive_components`` also needs approval for the agent
@@ -499,9 +517,11 @@ def build_routes(
             analysis_access, known=host_analyses(context),
         )
     if project is None:
-        project = _working_project(context)
+        project = _working_project(context, strict=strict_project)
     elif not isinstance(project, Project):
+        reject_classic_spec(project)
         project = load_project(project, {**context, "project_dir": Path(project).resolve().parent})
+    reject_classic_data(project.data, project.path)
     _resolve_ollama_models(models, project)
     if analysis_access is None and (rules := project.get(ANALYSES_SECTION)):
         context[ANALYSES_ACCESS_KEY] = rules
@@ -543,7 +563,7 @@ def build_routes(
         **params,
     )
     default_title = "Lumen" if title is None else None
-    return {path: _lumen_session(factory, uploads, data, default_title) for path, factory in routes.items()}
+    return {path: _lumen_session(factory, uploads, data, default_title) for path, factory in routes.items()}, project
 
 
 def _resolve_ollama_models(models: list[dict[str, Any]], project: Project) -> None:
@@ -638,6 +658,9 @@ def _lumen_session(
     section, which leaves the catalog and the metrics out of the admin
     view; giving it the app's uploads; and serving it titled
     ``default_title`` where the server gives no title.
+
+    A route that serves something other than an app, such as FlowDash's
+    sign-in pages (``/no-access``, ``/invite/<id>``), is served as it is.
     """
     if not callable(factory):
         return factory
@@ -645,10 +668,14 @@ def _lumen_session(
     def lumen_factory(*args: Any, **kwargs: Any) -> Any:
         import panel as pn
 
-        serve_lumen(pn.state.curdoc)
+        doc = pn.state.curdoc
+        serve_lumen(doc)
         if data:
-            serve_data(pn.state.curdoc)
+            serve_data(doc)
         app = factory(*args, **kwargs)
+        if not isinstance(app, FlowDashApp):
+            unserve(doc)
+            return app
         if default_title:
             _serve_titled(app, default_title)
         from .access import attach_access
@@ -743,15 +770,21 @@ def require_tool_approval(app: Any) -> None:
         runner.approval_policy = session.approval_policy()
 
 
-def _working_project(context: Mapping[str, Any]) -> Project:
+def _working_project(context: Mapping[str, Any], strict: bool = False) -> Project:
     """
     The project file in the working directory, where panel-flowdash's admin
     view writes one when none is given, with its sections loaded when first
-    asked for, so one it gets wrong is reported where it is used.
+    asked for, so one it gets wrong is reported where it is used. With
+    ``strict`` an existing file is loaded in full and one that can't be
+    read raises; only a missing file gives an empty project.
     """
     path = Path.cwd() / PROJECT_FILE
     context = {**context, "project_dir": Path.cwd()}
-    if path.is_file():
+    if strict:
+        if existing_project_file(path) is not None:
+            reject_classic_spec(path)
+            return load_project(path, context)
+    elif existing_project_file(path) is not None:
         try:
             return load_project(path, context, lazy=True)
         except ProjectError as exc:

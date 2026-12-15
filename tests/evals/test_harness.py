@@ -12,7 +12,7 @@ import httpx
 import pytest
 
 from openai import RateLimitError
-from panel_material_ui import ChatMessage
+from panel.ui import ChatMessage
 from pydantic_evals import Case, Dataset
 
 from lumen.ai.agents.sql import SQLAgent, SQLCleanup, make_sql_model

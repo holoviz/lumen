@@ -5,7 +5,7 @@ from collections.abc import Callable
 import panel as pn
 import param
 
-from panel_material_ui import Column as MuiColumn, Select
+from panel.ui import Column as MuiColumn, Select
 
 from ...translate import doc_descriptions, signature_to_params
 from .base import BaseSourceControls

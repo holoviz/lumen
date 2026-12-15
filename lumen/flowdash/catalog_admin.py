@@ -23,7 +23,6 @@ from collections.abc import Sequence
 from functools import partial
 
 import panel as pn
-import panel_material_ui as pmui
 import param
 
 from panel.viewable import Viewer
@@ -32,7 +31,8 @@ from panel_flowdash.admin import (
 )
 from panel_flowdash.project import Problem, Project, ProjectError
 from panel_flowdash.ui import (
-    BREAKPOINTS, DataTable, chip as ui_chip, style_chip,
+    BREAKPOINTS, COLUMN_ICON_CSS, DataTable, chip as ui_chip, column_icon_html,
+    column_type, style_chip,
 )
 from panel_flowdash.value_text import error_text
 
@@ -168,7 +168,10 @@ def _columns_html(columns: Sequence[ColumnInfo]) -> str:
     none = '<span class="muted">-</span>'
     rows = []
     for c in columns:
-        name_html = esc(c.name)
+        kind = column_type(c.type)
+        if kind == "unknown":
+            kind = column_type(c.sql_type)
+        name_html = column_icon_html(kind) + esc(c.name)
         if c.primary_key:
             name_html += '<span class="badge">PK</span>'
         if c.references:
@@ -267,16 +270,16 @@ class CatalogSettings(Viewer):
         self._deleting: str | None = None
         # Counts the drawer's opens, so only the latest one's read shows its table and runs its follow-up action.
         self._opened = 0
-        self._alert = pmui.Alert(
+        self._alert = pn.ui.Alert(
             object="", severity="error", visible=False, sizing_mode="stretch_width", margin=0
         )
-        self._chips: dict[str, pmui.Chip] = {}
+        self._chips: dict[str, pn.ui.Chip] = {}
         self._chip_row = pn.Row(margin=0, styles={"gap": "8px", "flex-wrap": "wrap", "align-items": "center"})
         self.uploads = (project.context or {}).get(UPLOADS_KEY)
         self._upload_dialog = (
             AddDataDialog(self.uploads, self._app, on_added=self._on_uploaded) if self.uploads is not None else None
         )
-        self._upload = pmui.Button(
+        self._upload = pn.ui.Button(
             label="Add data", icon="add", variant="contained", margin=0,
             visible=show_add and self.may_add(), css_classes=["flowdash-catalog-upload"],
         )
@@ -596,7 +599,7 @@ class CatalogSettings(Viewer):
     def _set_filter(self, key: str, *_args):
         self.filter = key
 
-    def _chip(self, key: str) -> pmui.Chip:
+    def _chip(self, key: str) -> pn.ui.Chip:
         if key not in self._chips:
             css = "".join(c if c.isalnum() else "-" for c in key).lower()
             widget = ui_chip(key, "filter", css_classes=[f"filter-{css}"])
@@ -823,38 +826,38 @@ class CatalogSettings(Viewer):
     # The drawer
 
     def _build_drawer(self):
-        self._drawer_title = pmui.Typography("", variant="h6", margin=0, sx={"fontWeight": 400})
+        self._drawer_title = pn.ui.Typography("", variant="h6", margin=0, sx={"fontWeight": 400})
         self._drawer_subtitle = caption("")
-        close = pmui.IconButton(icon="close", description="Close", size="small", margin=0)
+        close = pn.ui.IconButton(icon="close", description="Close", size="small", margin=0)
         close.on_click(lambda _event: self.close_table())
         self._details = cell("", stylesheets=[_DETAILS_CSS], styles=_GROW)
-        self._columns = cell("", stylesheets=[_DETAILS_CSS], styles=_GROW)
+        self._columns = cell("", stylesheets=[_DETAILS_CSS, COLUMN_ICON_CSS], styles=_GROW)
         self._sample = cell("", stylesheets=[_DETAILS_CSS], styles=_GROW)
-        self._drawer_switch = pmui.Switch(value=True, margin=0, css_classes=["flowdash-catalog-drawer-assistant"])
+        self._drawer_switch = pn.ui.Switch(value=True, margin=0, css_classes=["flowdash-catalog-drawer-assistant"])
         self._drawer_switch.param.watch(self._on_drawer_switch, "value")
-        self._switch_text = pmui.Typography("", variant="body2", margin=0)
+        self._switch_text = pn.ui.Typography("", variant="body2", margin=0)
         self._switch_row = pn.Row(
-            pmui.Typography("Assistant", variant="body2", margin=0, sx={"color": "text.secondary"}, width=120),
+            pn.ui.Typography("Assistant", variant="body2", margin=0, sx={"color": "text.secondary"}, width=120),
             self._drawer_switch, self._switch_text,
             margin=0, sizing_mode="stretch_width", visible=self.editable,
             styles={"align-items": "center", "gap": "16px"},
         )
         self._used_links = pn.Row(margin=0, sizing_mode="stretch_width", styles={"flex-wrap": "wrap", "gap": "0 4px"})
         self._used_row = pn.Row(
-            pmui.Typography("Used by", variant="body2", margin=(4, 0, 0, 0), sx={"color": "text.secondary"},
+            pn.ui.Typography("Used by", variant="body2", margin=(4, 0, 0, 0), sx={"color": "text.secondary"},
                             width=120, styles={"flex": "0 0 120px"}),
             self._used_links,
             margin=0, sizing_mode="stretch_width", styles={"gap": "16px", "align-items": "flex-start"},
             css_classes=["flowdash-catalog-used-by"],
         )
-        self._drawer_menu = pmui.MenuButton(
+        self._drawer_menu = pn.ui.MenuButton(
             items=[], visible=False, description="More actions for this table",
             css_classes=["flowdash-catalog-drawer-menu"], **_MENU,
         )
         self._drawer_menu.on_click(
             lambda item: self.run(item.get("action"), *self.selected) if self.selected is not None else None
         )
-        self._edit_desc_btn = pmui.Button(
+        self._edit_desc_btn = pn.ui.Button(
             label="Edit descriptions", icon="edit", variant="text", size="small", margin=0,
             visible=self.editable, css_classes=["flowdash-catalog-edit-descriptions"],
         )
@@ -867,7 +870,7 @@ class CatalogSettings(Viewer):
             if self.editable
             else None
         )
-        self._access_btn = pmui.Button(
+        self._access_btn = pn.ui.Button(
             label="Access", icon="lock_open", variant="outlined", size="small", margin=0,
             visible=self.editable and self._access_editor is not None, css_classes=["flowdash-catalog-access"],
         )
@@ -882,7 +885,7 @@ class CatalogSettings(Viewer):
         self._build_enrich_panel()
         self._access_summary = cell("", stylesheets=[ACCESS_CSS], css_classes=["flowdash-catalog-access-text"])
         self._access_row = pn.Row(
-            pmui.Typography("Access", variant="body2", margin=(2, 0, 0, 0), sx={"color": "text.secondary"},
+            pn.ui.Typography("Access", variant="body2", margin=(2, 0, 0, 0), sx={"color": "text.secondary"},
                             width=120, styles={"flex": "0 0 120px"}),
             self._access_summary,
             margin=0, sizing_mode="stretch_width", visible=self.editable,
@@ -894,12 +897,12 @@ class CatalogSettings(Viewer):
             margin=0, sizing_mode="stretch_width", visible=False, styles=_GROW,
             css_classes=["flowdash-catalog-access-editor"],
         )
-        self._first_rows = pmui.Card(
+        self._first_rows = pn.ui.Card(
             self._sample, title="First rows", collapsible=True, collapsed=False, margin=0, title_variant="body1",
             sizing_mode="stretch_width", styles=_GROW, css_classes=["flowdash-catalog-first-rows"],
         )
         self._detail_body = pn.Column(
-            pmui.Typography("Columns", variant="overline", sx=_OVERLINE_SX, margin=(12, 0, 0, 0)),
+            pn.ui.Typography("Columns", variant="overline", sx=_OVERLINE_SX, margin=(12, 0, 0, 0)),
             self._columns,
             self._first_rows,
             margin=0,
@@ -907,8 +910,8 @@ class CatalogSettings(Viewer):
             styles={"gap": "8px", **_GROW},
             css_classes=["flowdash-catalog-detail"],
         )
-        self._loading = pmui.LoadingSpinner(value=True, size=28, margin=(24, 0), visible=False)
-        done = pmui.Button(label="Done", variant="contained", margin=0)
+        self._loading = pn.ui.LoadingSpinner(value=True, size=28, margin=(24, 0), visible=False)
+        done = pn.ui.Button(label="Done", variant="contained", margin=0)
         done.on_click(lambda _event: self.close_table())
         self._build_confirm()
         head = pn.Row(
@@ -956,7 +959,7 @@ class CatalogSettings(Viewer):
             styles={"height": "100vh", "display": "flex", "flex-direction": "column", "box-sizing": "border-box"},
             css_classes=["flowdash-admin-catalog-drawer"],
         )
-        self._drawer = pmui.Drawer(
+        self._drawer = pn.ui.Drawer(
             body, anchor="right", variant="temporary", size=680, open=False, sx={"maxWidth": "100vw"},
         )
         self._drawer.param.watch(self._on_drawer_open, "open")
@@ -965,21 +968,21 @@ class CatalogSettings(Viewer):
     def _build_enrich_panel(self):
         self._enrich_origin = "manual"
         self._enrich_running = False
-        self._enrich_col_inputs: dict[str, pmui.TextInput] = {}
-        self._enrich_title = pmui.Typography("Review descriptions", variant="subtitle2", margin=0)
+        self._enrich_col_inputs: dict[str, pn.ui.TextInput] = {}
+        self._enrich_title = pn.ui.Typography("Review descriptions", variant="subtitle2", margin=0)
         self._enrich_caption = caption(
             "Review and edit before saving. Saved descriptions are shared with dashboards and the assistant.",
             margin=(2, 0, 8, 0),
         )
-        self._enrich_alert = pmui.Alert(
+        self._enrich_alert = pn.ui.Alert(
             object="", severity="error", visible=False, sizing_mode="stretch_width", margin=(0, 0, 8, 0),
         )
         self._enrich_spinner = pn.Row(
-            pmui.LoadingSpinner(value=True, size=20, margin=0),
-            pmui.Typography("Generating descriptions with the app's model…", variant="body2", margin=0),
+            pn.ui.LoadingSpinner(value=True, size=20, margin=0),
+            pn.ui.Typography("Generating descriptions with the app's model…", variant="body2", margin=0),
             visible=False, margin=(4, 0), styles={"align-items": "center", "gap": "8px"},
         )
-        self._enrich_table_input = pmui.TextAreaInput(
+        self._enrich_table_input = pn.ui.TextAreaInput(
             label="Table description", value="", rows=2, sizing_mode="stretch_width", margin=0,
             css_classes=["flowdash-enrich-table-desc"],
         )
@@ -987,24 +990,24 @@ class CatalogSettings(Viewer):
             margin=0, sizing_mode="stretch_width",
             styles={"gap": "8px", "max-height": "280px", "overflow-y": "auto", "padding-top": "4px"},
         )
-        self._enrich_cancel = pmui.Button(
+        self._enrich_cancel = pn.ui.Button(
             label="Cancel", variant="outlined", color="default", size="small", margin=0,
             css_classes=["flowdash-enrich-cancel"],
         )
         self._enrich_cancel.on_click(lambda _event: self.cancel_enrich())
-        self._enrich_regenerate = pmui.Button(
+        self._enrich_regenerate = pn.ui.Button(
             label="Regenerate", icon="auto_awesome", variant="outlined", size="small", margin=0,
             css_classes=["flowdash-enrich-regenerate"],
         )
         self._enrich_regenerate.on_click(lambda _event: self.start_enrich())
-        self._enrich_save = pmui.Button(
+        self._enrich_save = pn.ui.Button(
             label="Save descriptions", icon="save", variant="contained", color="primary", size="small", margin=0,
             css_classes=["flowdash-enrich-save"],
         )
         self._enrich_save.on_click(lambda _event: self.save_descriptions())
         self._enrich_form = pn.Column(
             self._enrich_table_input,
-            pmui.Typography("Column descriptions", variant="overline", sx=_OVERLINE_SX, margin=(8, 0, 0, 0)),
+            pn.ui.Typography("Column descriptions", variant="overline", sx=_OVERLINE_SX, margin=(8, 0, 0, 0)),
             self._enrich_cols_box,
             pn.Row(
                 pn.layout.HSpacer(), self._enrich_cancel, self._enrich_regenerate, self._enrich_save,
@@ -1012,7 +1015,7 @@ class CatalogSettings(Viewer):
             ),
             margin=0, sizing_mode="stretch_width", styles={"gap": "4px"},
         )
-        self._enrich_panel = pmui.Paper(
+        self._enrich_panel = pn.ui.Paper(
             pn.Column(
                 self._enrich_title,
                 self._enrich_caption,
@@ -1057,11 +1060,11 @@ class CatalogSettings(Viewer):
         self._enrich_origin = origin
         self._enrich_running = False
         self._enrich_table_input.value = table_desc
-        inputs: dict[str, pmui.TextInput] = {}
+        inputs: dict[str, pn.ui.TextInput] = {}
         widgets = []
         for name in col_names:
             css = "".join(c if c.isalnum() else "-" for c in name).lower()
-            field_input = pmui.TextInput(
+            field_input = pn.ui.TextInput(
                 label=name, value=col_values.get(name, ""), placeholder=f"Description for {name}",
                 size="small", sizing_mode="stretch_width", margin=0,
                 css_classes=["flowdash-enrich-col-desc", f"flowdash-enrich-col-{css}"],
@@ -1225,14 +1228,14 @@ class CatalogSettings(Viewer):
 
     def _build_confirm(self):
         self._confirm_text = cell("")
-        cancel = pmui.Button(label="Cancel", variant="outlined", color="default", margin=0)
+        cancel = pn.ui.Button(label="Cancel", variant="outlined", color="default", margin=0)
         cancel.on_click(lambda _event: setattr(self._confirm_dialog, "open", False))
-        confirm = pmui.Button(
+        confirm = pn.ui.Button(
             label="Delete upload", variant="contained", color="error", margin=0,
             css_classes=["flowdash-catalog-confirm-delete"],
         )
         confirm.on_click(lambda _event: self.delete_upload())
-        self._confirm_dialog = pmui.Dialog(
+        self._confirm_dialog = pn.ui.Dialog(
             pn.Column(
                 self._confirm_text,
                 pn.Row(pn.layout.HSpacer(), cancel, confirm, margin=0, sizing_mode="stretch_width",
@@ -1452,7 +1455,7 @@ class CatalogSettings(Viewer):
         ]
         buttons = []
         for url, label, icon in links[:USED_SHOWN]:
-            button = pmui.Button(
+            button = pn.ui.Button(
                 label=label, icon=icon, variant="text", size="small", margin=0,
                 disabled=self._on_open is None, sx={"textTransform": "none", "minWidth": 0},
             )

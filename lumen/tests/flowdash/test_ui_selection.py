@@ -72,7 +72,7 @@ def open_dashboard(page, spec):
     ops.add_node(TABLE_ID, {"table": "sales"}, name="sales")
     ops.connect("data.source", "sales.source")
     ops.add_node(VIEW_ID, {"spec": spec}, name="chart")
-    ops.connect("sales.pipeline", "chart.pipeline")
+    ops.connect("sales.pipeline", "chart.data")
     ops.add_node(FILTER_ID, {}, name="brushed")
     ops.connect("sales.pipeline", "brushed.pipeline")
     ops.connect("chart.selection", "brushed.selection")
@@ -135,7 +135,7 @@ def test_brushing_a_chart_filters_the_dashboard_in_the_source_query(page, execut
     queries = data_queries(executed)
     assert len(queries) == 1, queries
     assert 'WHERE "category" IN (' in queries[0]
-    assert len(chart._object.get_data()) == N
+    assert len(chart._last_frame) == N
 
     executed.clear()
     page.mouse.click(left + 300 * 0.95, top + 100)

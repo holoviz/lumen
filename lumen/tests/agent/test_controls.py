@@ -24,7 +24,7 @@ from lumen.agent.controls import (
     KPI_ID, add_filter_control, add_kpi, controls_toolset,
 )
 from lumen.agent.data import data_toolset
-from lumen.flowdash import FILTER_ID, TABLE_ID
+from lumen.flowdash import FILTER_ID, TABLE_ID, VIEW_ID
 from lumen.flowdash.metrics import read_metrics
 from lumen.flowdash.project import parse_project
 from lumen.sources.duckdb import DuckDBSource
@@ -556,8 +556,8 @@ def test_add_filter_control_filters_only_the_listed_views(ctx, session):
     )
     wired = edges(session)
     assert {("rows.result", "state_filter.pipeline"), ("state.selected", "state_filter.value"),
-            ("state_filter.filtered", "by_state.pipeline"), ("state_filter.filtered", "capacity_agg.pipeline"),
-            ("rows.result", "all_rows.pipeline")} <= wired
+            ("state_filter.filtered", "by_state.data"), ("state_filter.filtered", "capacity_agg.pipeline"),
+            ("rows.result", "all_rows.data")} <= wired
     assert _graph.component_of(session.ops, "state_filter") == FILTER_ID
     assert _graph.config_of(session.ops, "state")["default_options"] == ["CA", "IA", "TX"]
     tiles = [t["node"] for t in graph(session)["layout"]["tiles"] if t.get("visible", True) and "area" not in t]
@@ -582,7 +582,7 @@ def test_a_click_on_a_chart_of_other_rows_filters_the_listed_table(ctx, session)
     assert result.startswith("Gave 'by_state' the selection 'state_click' on 't_state', picked by clicking its marks")
     assert "Reading 'state_click_filter' now: 'all_rows'." in result
     assert {("by_state.selection", "state_click_filter.selection"), ("rows.result", "state_click_filter.pipeline"),
-            ("state_click_filter.filtered", "all_rows.pipeline"), ("totals.result", "by_state.pipeline")} <= edges(session)
+            ("state_click_filter.filtered", "all_rows.data"), ("totals.result", "by_state.data")} <= edges(session)
     assert "state_click" not in _graph.nodes(session.ops)
     spec = _graph.config_of(session.ops, "by_state")["spec"]
     assert spec["params"] == [{"name": "state_click", "select": {"type": "point", "fields": ["t_state"]}}]
@@ -619,7 +619,7 @@ def test_a_chart_link_refuses_a_chart_without_the_column_or_fed_by_its_own_filte
     with pytest.raises(ModelRetry, match="is a layered chart"):
         add_filter_control(ctx, "rows", "t_state", "pick", chart="layered", views=["all_rows"])
     assert "params" not in _graph.config_of(session.ops, "by_state")["spec"]
-    assert ("rows.result", "all_rows.pipeline") in edges(session)
+    assert ("rows.result", "all_rows.data") in edges(session)
     assert not [n for n in _graph.nodes(session.ops) if n.startswith("pick") or n.startswith("state-click")]
 
 
@@ -645,7 +645,7 @@ def test_a_brush_on_a_chart_filters_the_listed_table_by_a_range(ctx, session):
     assert result.startswith("Gave 'by_year' the selection 'years' on 'p_year', picked by brushing along its axis")
     spec = _graph.config_of(session.ops, "by_year")["spec"]
     assert spec["params"] == [{"name": "years", "select": {"type": "interval", "encodings": ["x"]}}]
-    assert {("by_year.selection", "years_filter.selection"), ("years_filter.filtered", "all_rows.pipeline")} <= edges(session)
+    assert {("by_year.selection", "years_filter.selection"), ("years_filter.filtered", "all_rows.data")} <= edges(session)
 
     assert len(_graph.output(session.ops, "years_filter", "filtered").data) == 5
     instance(session.ops, "years_filter").selection = Selection([Predicate("p_year", "range", (2000, 2010))])
@@ -747,7 +747,7 @@ def test_add_filter_control_rolls_back_when_rewiring_fails(ctx, session, monkeyp
     connect = session.ops.connect
 
     def failing(source, target, transform=None):
-        if target == "all_rows.pipeline" and source.startswith("pick_filter"):
+        if target == "all_rows.data" and source.startswith("pick_filter"):
             raise OperationError("The input is taken.")
         return connect(source, target, transform)
 
@@ -767,8 +767,8 @@ def test_a_second_local_filter_filters_only_its_own_views(ctx, session):
     assert "Reading 'state_filter' now: 'table_b'." in result
     wired = edges(session)
     assert ("rows.result", "years_filter.pipeline") in wired
-    assert {("years_filter.filtered", "state_filter.pipeline"), ("state_filter.filtered", "table_b.pipeline"),
-            ("years_filter.filtered", "table_a.pipeline")} <= wired
+    assert {("years_filter.filtered", "state_filter.pipeline"), ("state_filter.filtered", "table_b.data"),
+            ("years_filter.filtered", "table_a.data")} <= wired
     instance(session.ops, "state")._widget.value = ["TX"]
     assert len(_graph.output(session.ops, "years_filter", "filtered").data) == 5
     assert len(_graph.output(session.ops, "state_filter", "filtered").data) == 2
@@ -785,8 +785,8 @@ def test_a_local_filter_on_views_that_read_different_inputs_gets_a_filter_node_f
     assert "filter nodes 'state_filter', 'state_filter_2' (one per input the views read)" in result
     wired = edges(session)
     assert {("years_filter.filtered", "state_filter.pipeline"), ("rows.result", "state_filter_2.pipeline"),
-            ("state_filter.filtered", "table_b.pipeline"), ("state_filter_2.filtered", "table_c.pipeline"),
-            ("years_filter.filtered", "table_a.pipeline"), ("state.selected", "state_filter_2.value")} <= wired
+            ("state_filter.filtered", "table_b.data"), ("state_filter_2.filtered", "table_c.data"),
+            ("years_filter.filtered", "table_a.data"), ("state.selected", "state_filter_2.value")} <= wired
 
 
 def test_add_filter_control_refuses_a_second_filter_on_the_same_column(ctx, session):
@@ -1009,7 +1009,7 @@ async def test_playtest_kpis_requested_by_name_show_in_the_top_bar():
     top = [t["node"] for t in shown["layout"]["tiles"] if t.get("area") == "top"]
     assert top == ["kpi_total_turbines", "kpi_capacity_mw", "kpi_avg_hub_height"]
     assert all(shown["nodes"][name]["component"] == KPI_ID for name in top)
-    assert not any(node["component"] == "Lumen/view" for node in shown["nodes"].values())
+    assert not any(node["component"] == VIEW_ID for node in shown["nodes"].values())
 
 
 async def test_playtest_project_capacity_once_per_project():

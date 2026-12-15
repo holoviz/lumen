@@ -675,6 +675,7 @@ class Source(MultiTypeComponent):
         self._cache = {}
         self._schema_cache = {}
         self._metadata_cache = {}
+        self._cache_generation = getattr(self, "_cache_generation", 0) + 1
         if self.cache_dir:
             path = self.root / self.cache_dir
             if path.is_dir():

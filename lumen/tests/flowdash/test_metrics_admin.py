@@ -591,3 +591,20 @@ def test_the_table_ignores_rows_and_actions_it_does_not_show(project, monkeypatc
     monkeypatch.setattr(view, "open_metric", lambda name, *args, **kwargs: opened.append(name))
     view._table._handle_msg({"type": "action", "row": "fleet", "action": "edit"})
     assert opened == []
+
+
+def test_the_previews_by_select_labels_each_dimension_with_its_type(project):
+    from panel_flowdash.ui import column_label
+
+    from lumen.flowdash.metrics_admin import MetricEditor
+
+    with using_app(Admin()):
+        editor = MetricEditor(project)
+    editor.load("fleet", {
+        **FLEET, "dimensions": {"year": {"column": "p_year", "type": "time"}, "state": "t_state"},
+    })
+    editor.preview()
+    assert editor._dimension.options == {
+        column_label("year", "datetime"): "year", column_label("state", "categorical"): "state",
+    }
+    assert editor._dimension.value in ("year", "state")

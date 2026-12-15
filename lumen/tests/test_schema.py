@@ -5,7 +5,7 @@ import sys
 import pandas as pd
 import panel as pn
 
-from panel_material_ui import Checkbox, FloatSlider, Select
+from panel.ui import Checkbox, FloatSlider, Select
 
 from lumen.schema import JSONSchema
 from lumen.tests.utils import Polygon, gpd, requires_geopandas

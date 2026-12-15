@@ -12,6 +12,10 @@ from typing import Any, Literal
 import sqlglot
 
 from panel_flowdash.agent import DashboardOps, FlowDashDeps, OperationError
+from panel_flowdash.views.chart_design import derived_title, has_title
+from panel_flowdash.views.deckgl import (
+    fit_view_state, layer_type, map_summary, position_columns,
+)
 from pydantic_ai import FunctionToolset, ModelRetry, RunContext
 from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.messages import ToolReturn
@@ -31,10 +35,7 @@ from ..flowdash.analysis import (
     _bounded_pipeline, build_analysis, missing_columns,
 )
 from ..flowdash.catalog import hidden_reads, turned_off
-from ..flowdash.chart_design import chart_notes, derived_title, has_title
-from ..flowdash.deckgl import (
-    fit_view_state, layer_type, map_summary, position_columns,
-)
+from ..flowdash.chart_design import chart_notes
 from ..flowdash.home import Scope, scope_of
 from ..flowdash.metrics import MetricError, default_limit, prepare
 from ..flowdash.nodes import default_table, metric_query
@@ -278,7 +279,7 @@ def _view_problems(ops, name: str, shown: Disclosure | None = None) -> list[str]
     ))
     problems = []
     for reader in readers:
-        if (view := _graph.view_class(_graph.component_of(ops, reader))) is None:
+        if (view := _graph.view_kind(_graph.component_of(ops, reader))) is None:
             continue
         try:
             view.check_spec(_graph.config_of(ops, reader).get("spec") or {}, columns)
@@ -414,7 +415,7 @@ async def _change_sql(ctx: RunContext[FlowDashDeps], source: str | list[str], na
 def place_view(ctx: RunContext[FlowDashDeps], component: str, data: str, name: str,
                config: dict[str, Any], change: bool = False) -> tuple[str, dict[str, Any]]:
     """
-    Place the Lumen view node ``component`` on the pipeline of node ``data``
+    Place the view ``component`` on the pipeline of node ``data``
     with ``config``, its spec checked by the view's ``check_spec`` against
     the pipeline's columns first, and return its name and the config placed.
     With ``change``, the view node ``name`` gets ``config`` and shows
@@ -430,25 +431,25 @@ def place_view(ctx: RunContext[FlowDashDeps], component: str, data: str, name: s
         raise ModelRetry(str(exc)) from exc
     if not isinstance(pipeline, Pipeline):
         raise ModelRetry(f"{data!r} has no Lumen pipeline output to show; pass the name of a SQL, metric, table or filter node.")
-    view = _graph.view_class(component)
+    view = _graph.view_kind(component)
     try:
         config = {**config, "spec": _checked_spec(ops, data, view, config.get("spec") or {}, pipeline_columns(pipeline))}
     except ValueError as exc:
         raise ModelRetry(str(exc)) from exc
     if not change:
-        _place(ops, component, name, config, f"{data}.{port}", f"{name}.pipeline")
+        _place(ops, component, name, config, f"{data}.{port}", f"{name}.data")
         return name, config
-    before, wired, existing = _graph.config_of(ops, name), _graph.feeding_all(ops, f"{name}.pipeline"), set(_graph.nodes(ops))
+    before, wired, existing = _graph.config_of(ops, name), _graph.feeding_all(ops, f"{name}.data"), set(_graph.nodes(ops))
     target = name
     try:
         # Rewired first, since the new spec is checked against the data the view shows.
-        _rewire(ops, [f"{data}.{port}"], f"{name}.pipeline")
+        _rewire(ops, [f"{data}.{port}"], f"{name}.data")
         ops.set_config(name, config)
         target = _graph.edited(ops, name, existing)
     except OperationError as exc:
         if target in _graph.nodes(ops):
             ops.set_config(target, {key: before.get(key) for key in config})
-            _rewire(ops, wired, f"{target}.pipeline")
+            _rewire(ops, wired, f"{target}.data")
         raise ModelRetry(str(exc)) from exc
     return target, config
 
@@ -978,10 +979,10 @@ def update_chart(ctx: RunContext[FlowDashDeps], name: str, changes: dict[str, An
     """
     ops = ctx.deps.ops
     if name not in _graph.nodes(ops):
-        views = [n for n in _graph.nodes(ops) if _graph.view_class(_graph.component_of(ops, n)) is not None]
+        views = [n for n in _graph.nodes(ops) if _graph.view_kind(_graph.component_of(ops, n)) is not None]
         raise ModelRetry(f"No node {name!r}." + (f" The charts, tables and maps are: {', '.join(views)}." if views else ""))
     component = _graph.component_of(ops, name)
-    if (view := _graph.view_class(component)) is None:
+    if (view := _graph.view_kind(component)) is None:
         raise ModelRetry(f"{name!r} is a {kind(component)} node; update_chart changes charts, tables and maps.")
     if (add_layers or layer is not None) and component != VIEW_ID:
         raise ModelRetry("Only a chart takes add_layers or layer.")
@@ -1094,7 +1095,7 @@ class CheckedConfig(AbstractCapability[FlowDashDeps]):
         if component in TEXT_FIELDS:
             check_text(ops, component, config, name)
             return await handler(args)
-        if (view := _graph.view_class(component)) is not None and "spec" in config:
+        if (view := _graph.view_kind(component)) is not None and "spec" in config:
             data = _graph.upstream(ops, name)
             port = _graph.pipeline_port(ops, data) if data else None
             try:

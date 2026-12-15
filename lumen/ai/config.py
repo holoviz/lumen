@@ -12,7 +12,7 @@ import yaml
 
 from instructor.utils import disable_pydantic_error_url
 from panel.pane import SVG
-from panel_material_ui import ChatMessage
+from panel.ui import ChatMessage
 
 from ..config import SOURCE_TABLE_SEPARATOR  # NOQA: F401
 from ..sources.data import PROVIDED_SOURCE_NAME  # NOQA: F401

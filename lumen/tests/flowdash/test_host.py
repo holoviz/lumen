@@ -7,7 +7,6 @@ import time
 
 from types import SimpleNamespace
 
-import panel as pn
 import pytest
 
 pytest.importorskip("duckdb")
@@ -151,7 +150,7 @@ def test_flowdash_app_without_sources_says_how_to_provide_them(tmp_path, source)
     ops = DashboardOps(plain.editor)
     place_unchecked(ops, SOURCE_ID, {"ref": "data"}, "data")
     message = failure(ops, "data", "source")
-    assert "`lumen serve <data> --flowdash`" in message
+    assert "`lumen serve <data>`" in message
     assert '`editor_options = {"context": {"lumen.sources": {"data": source}}}`' in message
     assert "`__init__.py`" in message
 
