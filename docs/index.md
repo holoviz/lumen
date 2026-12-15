@@ -14,7 +14,7 @@ hide:
 ![Explore answering 'Which states added the most wind capacity since 2010?' with a bar chart of the top 10 states, with Chart, Data and SQL tabs and an Add to button](assets/images/lumen-explore-dark.webp#only-dark){ .lumen-shot }
 
 !!! note "Lumen 2.0"
-    This page describes Lumen 2.0, which is not released yet. Until it is, run it from the `branch_2.0` branch as the [Quickstart](#quickstart) shows. The [Lumen AI explorer](getting_started/using_lumen_ai.md) of Lumen 1.x is still served by `lumen serve` without `--flowdash`.
+    This page describes Lumen 2.0, which is not released yet. Until it is, run it from the `branch_2.0` branch as the [Quickstart](#quickstart) shows. The [Lumen AI explorer](getting_started/using_lumen_ai.md) of Lumen 1.x is still served by `lumen-ai serve`.
 
 ## What you can do
 
@@ -83,7 +83,7 @@ Then serve your data with `pixi run -e test-314 lumen serve ...`. Once Lumen 2.0
     ```bash
     export OPENAI_API_KEY=sk-...
     lumen serve https://datasets.holoviz.org/penguins/v1/penguins.csv \
-      --flowdash --agent-model openai:gpt-6-luna --show
+      --agent-model openai:gpt-6-luna --show
     ```
 
 === "Anthropic"
@@ -91,21 +91,21 @@ Then serve your data with `pixi run -e test-314 lumen serve ...`. Once Lumen 2.0
     ```bash
     pip install anthropic
     export ANTHROPIC_API_KEY=sk-ant-...
-    lumen serve penguins.csv --flowdash --agent-model anthropic:claude-sonnet-5-5
+    lumen serve penguins.csv --agent-model anthropic:claude-sonnet-5-5
     ```
 
 === "OpenRouter"
 
     ```bash
     export OPENROUTER_API_KEY=sk-or-...
-    lumen serve penguins.csv --flowdash --agent-model openrouter:openai/gpt-6-luna
+    lumen serve penguins.csv --agent-model openrouter:openai/gpt-6-luna
     ```
 
 === "Local (Ollama)"
 
     ```bash
     ollama pull gpt-oss:20b
-    lumen serve penguins.csv --flowdash --agent-model ollama:gpt-oss:20b
+    lumen serve penguins.csv --agent-model ollama:gpt-oss:20b
     ```
 
     No data leaves your machine. See [Running with local models](configuration/local_models.md) for the context size the assistant needs and how well each model does.
@@ -113,7 +113,7 @@ Then serve your data with `pixi run -e test-314 lumen serve ...`. Once Lumen 2.0
 === "Several"
 
     ```bash
-    lumen serve penguins.csv --flowdash \
+    lumen serve penguins.csv \
       --agent-model openai:gpt-6-luna=Luna \
       --agent-model ollama:gpt-oss:20b=Local
     ```
@@ -125,8 +125,8 @@ The data arguments take files, folders, URLs and connection strings:
 === "Files"
 
     ```bash
-    lumen serve sales.csv orders.parquet --flowdash
-    lumen serve data/ --flowdash  # every CSV, Parquet and JSON file in a folder
+    lumen serve sales.csv orders.parquet
+    lumen serve data/  # every CSV, Parquet and JSON file in a folder
     ```
 
     The files go into one DuckDB source, and each file is a table named after it.
@@ -134,15 +134,15 @@ The data arguments take files, folders, URLs and connection strings:
 === "DuckDB or SQLite"
 
     ```bash
-    lumen serve warehouse.db --flowdash          # detects DuckDB or SQLite
-    lumen serve duckdb:///warehouse.db --flowdash
+    lumen serve warehouse.db          # detects DuckDB or SQLite
+    lumen serve duckdb:///warehouse.db
     ```
 
 === "PostgreSQL and SQLAlchemy"
 
     ```bash
     pip install sqlalchemy psycopg2-binary
-    lumen serve postgresql://user:pass@localhost:5432/shop --flowdash
+    lumen serve postgresql://user:pass@localhost:5432/shop
     ```
 
     Any database SQLAlchemy supports, such as MySQL, Oracle or SQL Server.

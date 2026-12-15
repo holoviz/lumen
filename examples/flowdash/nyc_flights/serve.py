@@ -1,6 +1,6 @@
 """
-Serve the demo with its delay-profile analysis registered, which ``lumen serve``
-has no option for. Everything else matches ``lumen serve --flowdash``:
+Serve the demo with its delay-profile analysis registered under the access rule
+``analyses.py`` sets, which only analysts pass. Everything else matches ``lumen serve``:
 
     python serve.py --port 5077 [--agent-model openrouter:openai/gpt-6-luna] [--basic-auth demo_users.json]
 
@@ -19,7 +19,7 @@ from analyses import ANALYSES, ANALYSIS_ACCESS, sources
 from bokeh.embed.bundle import extension_dirs
 from bokeh.server.views.multi_root_static_handler import MultiRootStaticHandler
 
-# Internal: Lumen has no public way yet to serve its FlowDash app with analyses registered.
+# Internal: Lumen has no public way yet to serve its FlowDash app with analysis access rules set in code.
 from lumen.flowdash.app import build_routes
 
 HERE = Path(__file__).parent

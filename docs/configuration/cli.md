@@ -264,4 +264,4 @@ Shows all available flags including Panel server options.
 
 ## FlowDash app
 
-`lumen serve data.csv --flowdash` serves the data in an experimental FlowDash app built from Lumen's nodes instead of the Lumen AI explorer. See [FlowDash app](flowdash.md).
+`lumen serve data.csv` (or `lumen serve flowdash.yaml data.csv` with a project file) serves the data in a FlowDash app built from Lumen's nodes. See [FlowDash app](flowdash.md).

@@ -32,14 +32,14 @@ The assistant needs a model provider's key in the environment: `OPENROUTER_API_K
 python seed.py                         # imports dashboards/*.yaml into dashboards.db (once)
 export FLOWDASH_MCP_STDIO_COMMANDS="python mcp_server.py"
 export OPENROUTER_API_KEY=...
-lumen serve data/flights data/weather.db --flowdash --project flowdash.yaml \
+lumen serve data/flights data/weather.db --project flowdash.yaml \
   --basic-auth demo_users.json --cookie-secret "$(python -c 'import secrets; print(secrets.token_urlsafe(32))')" \
   --agent-model openrouter:openai/gpt-6-luna
 ```
 
 If `PANEL_COOKIE_SECRET` is set in your shell, leave out `--cookie-secret`: Panel refuses to start when it is given both ways. On Windows, `lumen serve` names the weather source after its whole path, so the *Weather and fleet* dashboard cannot find it; use `serve.py` there, which names it `weather`.
 
-`lumen serve` cannot register analyses, so the *Weather and fleet* dashboard's delay-profile tile only runs under `serve.py`, which serves the same app with the analysis registered and lets only analysts run it. It prints the URL to open (`http://localhost:5077/` by default; `127.0.0.1` works too):
+`lumen serve --analysis` can register the *Weather and fleet* dashboard's delay-profile analysis, but the demo's rule that only analysts may run it is set in `analyses.py`, so serve that tile with `serve.py`, which registers the analysis with that rule. It prints the URL to open (`http://localhost:5077/` by default; `127.0.0.1` works too):
 
 ```bash
 python serve.py --port 5077 --basic-auth demo_users.json --agent-model openrouter:openai/gpt-6-luna

@@ -1,39 +1,39 @@
-# :material-graph: FlowDash app (experimental)
+# :material-graph: FlowDash app
 
-`lumen serve --flowdash` serves your data in a [FlowDash](https://github.com/panel-extensions/panel-flowdash) app instead of the Lumen AI explorer. Dashboards in it are graphs of Lumen nodes: a source, tables, filters, SQL queries, data tables and Vega-Lite charts, wired to each other and to FlowDash's widgets. This mode is experimental, and node names and configs may still change.
+`lumen serve` serves your data in a [FlowDash](https://github.com/panel-extensions/panel-flowdash) app. Dashboards in it are graphs of Lumen nodes: a source, tables, filters, SQL queries, data tables and Vega-Lite charts, wired to each other and to FlowDash's widgets.
 
 ## Launch
 
 ``` bash
-lumen serve penguins.csv --flowdash
+lumen serve penguins.csv
+lumen serve flowdash.yaml penguins.csv  # with a project file
 ```
 
-The data arguments are read as for Lumen AI (files, URLs, `duckdb://` and SQLAlchemy connection strings, see [CLI](cli.md)). The usual Panel serve options such as `--port` and `--show` apply.
+The data arguments are files, folders, URLs, `duckdb://` and SQLAlchemy connection strings. A YAML path is the app's project file. The usual Panel serve options such as `--port` and `--show` apply.
 
 | Option | Meaning |
 | --- | --- |
-| `--flowdash` | Serve the FlowDash app. Without it `lumen serve` is unchanged. |
 | `--db-path PATH` | The SQLite database dashboards are saved in; `dashboards.db` in the working directory by default. |
-| `--project FILE` | The project file whose `metrics:` section defines the app's [metrics](#metrics). Without it, `flowdash.yaml` next to the data files is read, if there is one. |
-| `--agent-model MODEL[=LABEL]` | A pydantic-ai model, e.g. `openai:gpt-6-luna`, for Lumen's FlowDash agent. Repeat it to let people pick the model below the chat's input; the first is the default and `=LABEL` names it in the picker. Without it the app has no agent. |
+| `--project FILE` | The project file whose sections configure the app, e.g. its [metrics](#metrics); the same as giving it as a YAML path. Without either, `flowdash.yaml` next to the data files, or else in the working directory, is read if there is one. |
+| `--agent-model MODEL[=LABEL]` | A pydantic-ai model, e.g. `openai:gpt-6-luna`, for Lumen's FlowDash agent. Repeat it to let people pick the model below the chat's input; the first is the default and `=LABEL` names it in the picker. Without it, or models in the project file's `ai:` section, the app has no agent. |
 
 With two models the assistant's chat shows a model picker, and the browser remembers the pick:
 
 ``` bash
-lumen serve penguins.csv --flowdash \
+lumen serve penguins.csv \
   --agent-model openrouter:openai/gpt-6-luna=Luna \
   --agent-model anthropic:claude-haiku-4-5=Haiku
 ```
 
 A model whose provider package or API key is missing is listed disabled. With one model there is no picker. To run the assistant on a model on your own machine, see [Running with local models](local_models.md).
 
-Lumen YAML dashboards are served without `--flowdash`, as before. The Lumen AI options (`--provider`, `--api-key`, `--model`, `--temperature` and the like) configure the explorer and are refused with `--flowdash`.
+The Lumen AI explorer of Lumen 1.x is served by `lumen-ai serve` until it is retired; its options (`--provider`, `--api-key`, `--model`, `--temperature` and the like) apply only there. Lumen 1.x YAML dashboards are no longer served.
 
 ## Sources
 
-A dashboard cannot open connections of its own. The app hands the editor the data you served, and a node names a source by `ref`, the source's name. A **Lumen Table** node picks a source by `ref` and one of its tables, so reading a table takes one node; the component list offers each table of each source as an entry such as "turbines (local)" with both filled in. A **Lumen Source** node is for SQL nodes, which query a source, and for several table nodes that share one source node through its output; a table node with a source connected reads that source instead of its `ref`. All CSV, Parquet and JSON files, and those in a folder you serve, go into one DuckDB source named after the data: the file's stem for one file (`lumen serve turbines.csv --flowdash` gives `turbines`), the folder's name for a folder (`lumen serve data/ --flowdash` gives `data`), and `local` for several files (`data` when some are URLs). Each file's table is its stem without the extension: `turbines.csv` gives `turbines`, in any directory. A database file or connection is named by its file or database name (`shop.db` gives `shop`).
+A dashboard cannot open connections of its own. The app hands the editor the data you served, and a node names a source by `ref`, the source's name. A **Lumen Table** node picks a source by `ref` and one of its tables, so reading a table takes one node; the component list offers each table of each source as an entry such as "turbines (local)" with both filled in. A **Lumen Source** node is for SQL nodes, which query a source, and for several table nodes that share one source node through its output; a table node with a source connected reads that source instead of its `ref`. All CSV, Parquet and JSON files, and those in a folder you serve, go into one DuckDB source named after the data: the file's stem for one file (`lumen serve turbines.csv` gives `turbines`), the folder's name for a folder (`lumen serve data/` gives `data`), and `local` for several files (`data` when some are URLs). Each file's table is its stem without the extension: `turbines.csv` gives `turbines`, in any directory. A database file or connection is named by its file or database name (`shop.db` gives `shop`).
 
-Names that clash get `_2`, `_3` and so on in the order you list the data, for tables and sources alike: `lumen serve 2025/sales.csv 2026/sales.csv --flowdash` gives the tables `sales` and `sales_2`, and `shop.db shop.csv` the sources `shop` and `shop_2`. The first one listed keeps the name, so add new data at the end: a file added later never takes over a name a saved dashboard reads. Listing a file of the same name before one a dashboard already reads does renumber them, and that dashboard then reads the new file; `lumen serve` logs which file each numbered table reads (`sales: y/sales.csv, sales_2: x/sales.csv`) whenever file names clash. Each source `lumen serve` reads is named by its ref, so a source node shows the name a dashboard uses; a source passed to `build_routes` from Python keeps its own name, and its node shows the ref.
+Names that clash get `_2`, `_3` and so on in the order you list the data, for tables and sources alike: `lumen serve 2025/sales.csv 2026/sales.csv` gives the tables `sales` and `sales_2`, and `shop.db shop.csv` the sources `shop` and `shop_2`. The first one listed keeps the name, so add new data at the end: a file added later never takes over a name a saved dashboard reads. Listing a file of the same name before one a dashboard already reads does renumber them, and that dashboard then reads the new file; `lumen serve` logs which file each numbered table reads (`sales: y/sales.csv, sales_2: x/sales.csv`) whenever file names clash. Each source `lumen serve` reads is named by its ref, so a source node shows the name a dashboard uses; a source passed to `build_routes` from Python keeps its own name, and its node shows the ref.
 
 Dashboards saved with earlier names keep working where the name is unambiguous. Refs: `data` names the first source and `data_2`, `data_3` and so on the next ones, in the order earlier releases read them (database files and connections first, then the data files), and `files`, `local`, the name of a served folder, each file's stem and the tagged names `shop_db` and `turbines_files` also resolve, so a dashboard saved on a folder keeps its source when files are served beside it. Tables: the earlier `turbines_csv` and the path as given (`x_sales_csv` for `x/sales.csv`) still work in queries, though only the new names are listed. A name two files or two sources had resolves to neither, so the query or source node reports it rather than reading the wrong data, and a source's own ref always wins over an earlier name.
 

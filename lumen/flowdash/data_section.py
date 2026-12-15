@@ -3,7 +3,7 @@ The Data section of a Lumen FlowDash app's sidebar: the tables of the
 sources the app serves, the sources people uploaded or an admin connected,
 and the app's metrics, for everyone who can open the app.
 
-``lumen serve --flowdash`` registers it on a panel-flowdash with sidebar
+``lumen serve`` registers it on a panel-flowdash with sidebar
 sections (``panel_flowdash.sidebar``), served at ``/data`` (the tables,
 ``?table=<ref>.<table>`` opening one's drawer and ``?source=<ref>``
 filtering by source), ``/data/metrics`` and ``/data/metrics/<name>``. It
