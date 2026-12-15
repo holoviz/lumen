@@ -1693,6 +1693,13 @@ def serve_data(doc: Any) -> None:
         _DATA_DOCS.add(doc)
 
 
+def unserve(doc: Any) -> None:
+    """Drop the marks ``serve_lumen`` and ``serve_data`` gave ``doc``."""
+    if doc is not None:
+        _LUMEN_DOCS.discard(doc)
+        _DATA_DOCS.discard(doc)
+
+
 def shows_data() -> bool:
     """Whether the current session's app has the Data section, which shows the catalog and the metrics."""
     import panel as pn
