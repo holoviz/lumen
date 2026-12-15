@@ -206,6 +206,11 @@ def test_a_visit_within_the_section_updates_the_sessions_page_in_place(project):
     assert data_view(Context(context.app), "").admin is False
 
 
+def test_the_nav_column_carries_the_section_nav_class(project):
+    nav = page(project, admin=True).__panel__()[0]
+    assert "flowdash-section-nav" in nav.css_classes
+
+
 def test_picking_a_source_unmarks_the_pages_at_once(project):
     view = page(project, admin=True)
     pages, sources = view._pages_menu, view._sources_menu
