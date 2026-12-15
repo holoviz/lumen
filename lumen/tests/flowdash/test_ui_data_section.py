@@ -3,8 +3,10 @@ The Data section driven through the browser: the tables, a table's
 drawer, the metrics and a metric's page. Runs where pytest-playwright is
 installed and panel-flowdash has sidebar sections.
 """
+import asyncio
 import getpass
 import re
+import threading
 
 from urllib.parse import urlsplit
 
@@ -510,3 +512,36 @@ def test_the_data_nav_keeps_its_height_and_place_while_the_tables_scroll(page, t
     expect(last).to_be_in_viewport()
     after = footer.bounding_box()
     assert after["y"] == pytest.approx(before["y"], abs=1)
+
+
+def test_the_data_nav_stays_in_view_while_another_data_page_loads(page, tmp_path, monkeypatch):
+    sidebar = pytest.importorskip("panel_flowdash.sidebar")
+    if not hasattr(sidebar, "SECTION_NAV_CLASS"):
+        pytest.skip("panel-flowdash keeps no section navigation in view while a page loads")
+    from panel_flowdash.app import FlowDashApp
+
+    routes = _wide(tmp_path, monkeypatch, getpass.getuser())
+    page.set_viewport_size({"width": 1440, "height": 900})
+    serve_component(page, routes, suffix="/data")
+    expect(page.locator(".lumen-data-title")).to_have_text("Tables", timeout=20000)
+
+    load_page_layout = FlowDashApp._load_page_layout
+    released = threading.Event()
+
+    async def held_load_page_layout(self):
+        await asyncio.get_running_loop().run_in_executor(None, released.wait, 20)
+        return await load_page_layout(self)
+
+    monkeypatch.setattr(FlowDashApp, "_load_page_layout", held_load_page_layout)
+    nav = page.locator(f".{sidebar.SECTION_NAV_CLASS}")
+    try:
+        nav.get_by_role("button", name="Metrics").click()
+        expect(page.locator(".fd-nav-bar")).to_be_visible()
+        expect(page.locator(".lumen-data-title")).to_be_hidden()
+        expect(nav.get_by_role("button", name="Tables")).to_be_visible()
+        expect(nav.get_by_role("button", name="Integrations")).to_be_visible()
+    finally:
+        released.set()
+    expect(page.locator(".lumen-data-title")).to_have_text("Metrics", timeout=20000)
+    expect(page.locator(".fd-nav-progress")).to_be_hidden(timeout=10000)
+    expect(nav).to_be_visible()
