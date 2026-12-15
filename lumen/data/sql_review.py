@@ -17,6 +17,7 @@ from sqlglot import exp
 
 from ..transforms.sql import SQLLimit
 from ..util import get_dataframe_schema
+from .relations import cte_binding, physical_tables
 from .stats import get_stats_store
 
 #: Functions whose result is in the units of the geometry's CRS
@@ -210,13 +211,9 @@ def _review_shape(sql: str, source: Any) -> tuple[exp.Expression, str | None] | 
 
 
 def _read_tables(tree: exp.Expression, tables: list[str]) -> list[str]:
-    """Which of a source's ``tables`` the query ``tree`` reads, other than through its CTEs."""
+    """Which of a source's ``tables`` the query ``tree`` reads, other than through a CTE that binds the name."""
     listed = {table.lower(): table for table in tables}
-    ctes = {cte.alias_or_name.lower() for cte in tree.find_all(exp.CTE)}
-    return sorted({
-        listed[table.name.lower()] for table in tree.find_all(exp.Table)
-        if table.name.lower() in listed and table.name.lower() not in ctes
-    })
+    return sorted({listed[table.name.lower()] for table in physical_tables(tree) if table.name.lower() in listed})
 
 
 def _review_plan(sql: str, source: Any) -> tuple[list[str], str | None] | None:
@@ -380,7 +377,13 @@ def _spatial(condition: exp.Expression | None) -> bool:
 
 def _unpredicated_joins(tree: exp.Expression, tables: dict[str, TableFacts]) -> list[str]:
     """Joins of two tables that both have geometry, with neither a key nor a spatial predicate."""
-    with_geometry = {name for name, facts in tables.items() if facts.geometry}
+    with_geometry = {name.lower() for name, facts in tables.items() if facts.geometry}
+
+    def stored(table: exp.Expression) -> bool:
+        return isinstance(table, exp.Table) and table.name.lower() in with_geometry and (
+            bool(table.db) or cte_binding(table) is None
+        )
+
     findings = []
     for select in tree.find_all(exp.Select):
         joins = select.args.get("joins") or []
@@ -389,13 +392,13 @@ def _unpredicated_joins(tree: exp.Expression, tables: dict[str, TableFacts]) -> 
         if not joins or from_ is None:
             continue
         first = from_.this
-        if not isinstance(first, exp.Table) or first.name not in with_geometry:
+        if not stored(first):
             continue
         where = select.args.get("where")
         spatial_where = _spatial(where)
         for join in joins:
             other = join.this
-            if not isinstance(other, exp.Table) or other.name not in with_geometry:
+            if not stored(other):
                 continue
             on, using = join.args.get("on"), join.args.get("using")
             spatial_on = _spatial(on)

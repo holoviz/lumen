@@ -24,8 +24,11 @@ from ..sources.base import BaseSQLSource
 from ..transforms.sql import SQLLimit
 from ..util import as_narwhals, as_pandas, is_lazyframe
 from .catalog import Metaset, resolve_table_slug
+from .relations import (
+    cte_binding as _binding, physical_tables, with_of as _with_of,
+)
 from .sharing import (
-    MASK, looks_like_pii, masked, shares_values, sharing,
+    MASK, looks_like_pii, masked, pii_columns, shares_values, sharing,
 )
 from .sql_review import in_memory_schemas
 from .utils import (
@@ -66,30 +69,6 @@ def validate_read_only_sql(sql_query: str, dialect: str) -> None:
         )
     ):
         raise ValueError("Only one read-only SELECT query is allowed.")
-
-
-def _with_of(query: sqlglot.exp.Expression) -> sqlglot.exp.With | None:
-    return next((arg for arg in query.iter_expressions() if isinstance(arg, sqlglot.exp.With)), None)
-
-
-def _binding(table: sqlglot.exp.Table) -> sqlglot.exp.CTE | None:
-    """The CTE that ``table`` reads, following SQL's scoping: a CTE sees the ones before it, a recursive one itself too."""
-    name = table.name.lower()
-    child, node = table, table.parent
-    while node is not None:
-        if isinstance(node, sqlglot.exp.With):
-            index = node.expressions.index(child)
-            visible = node.expressions[:index + 1] if node.args.get("recursive") else node.expressions[:index]
-            if cte := next((c for c in visible if c.alias_or_name.lower() == name), None):
-                return cte
-            # The query owning the WITH clause is skipped: its body's scope does not reach into the clause.
-            child, node = node.parent, node.parent.parent if node.parent is not None else None
-            continue
-        if (with_ := _with_of(node)) is not None and child is not with_:
-            if cte := next((c for c in with_.expressions if c.alias_or_name.lower() == name), None):
-                return cte
-        child, node = node, node.parent
-    return None
 
 
 def _table_refs(tree: sqlglot.exp.Expression) -> list[tuple[sqlglot.exp.Table, sqlglot.exp.CTE | None]]:
@@ -413,9 +392,7 @@ def read_relations(tree: exp.Expression) -> dict[str, exp.Table]:
     table read inside the definition of a CTE of the same name is listed.
     """
     found: dict[str, exp.Table] = {}
-    for table in tree.find_all(exp.Table):
-        if not isinstance(table.this, exp.Identifier) or (not table.db and _binding(table) is not None):
-            continue
+    for table in physical_tables(tree):
         found.setdefault(relation_key(table), table)
     return found
 
@@ -471,12 +448,15 @@ async def prepare_disclosure(
     if not queries:
         return
     tasks = {key: asyncio.ensure_future(_read_sample(source, query, timeout)) for key, query in queries.items()}
-    done, pending = await asyncio.wait(tasks.values(), timeout=timeout)
-    for task in pending:
-        task.cancel()
-    if pending:
-        # The source stops a cancelled read, e.g. interrupts its statement, before it ends
-        await asyncio.wait(pending, timeout=CANCEL_GRACE)
+    try:
+        done, _ = await asyncio.wait(tasks.values(), timeout=timeout)
+    finally:
+        # Also when the caller is cancelled: no read outlives the call
+        if pending := [task for task in tasks.values() if not task.done()]:
+            for task in pending:
+                task.cancel()
+            # The source stops a cancelled read, e.g. interrupts its statement, before it ends
+            await asyncio.shield(asyncio.wait(pending, timeout=CANCEL_GRACE))
     if _samples_of(source) is not cache:
         return
     for key, task in tasks.items():
@@ -677,7 +657,7 @@ def disclosure(frame: t.Any = None, sql: str | None = None, source: t.Any = None
             frame = frame.head(50).collect()
         columns = list(frame.columns)
         sample = as_pandas(frame.head(50))
-        labels = set(masked(sample)[1])
+        labels = set(pii_columns(sample))
     if unparsed:
         labels |= set(columns)
     elif tree is not None:

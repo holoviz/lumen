@@ -5,6 +5,7 @@ review flags back once.
 """
 import asyncio
 import inspect
+import logging
 import time
 
 from types import SimpleNamespace
@@ -13,6 +14,7 @@ import pytest
 
 pytest.importorskip("duckdb")
 
+from panel_flowdash.auth import Identity
 from pydantic_ai import ModelRetry
 from pydantic_ai.messages import ModelResponse, TextPart
 from pydantic_ai.models.function import FunctionModel
@@ -25,7 +27,7 @@ from lumen.agent.data import (
     check_data, distinct_values, earlier_results, list_tables, run_sql,
 )
 from lumen.data.sharing import MASK, sharing
-from lumen.flowdash import nodes
+from lumen.flowdash import SOURCES_KEY, nodes
 from lumen.flowdash.metrics import read_metrics
 from lumen.flowdash.project import parse_project
 from lumen.sources.duckdb import DuckDBSource
@@ -1011,28 +1013,71 @@ def test_a_listing_runs_no_query_and_masks_what_was_not_sampled():
         sharing.mask_pii = sharing_before
 
 
-async def test_a_sample_reads_only_the_tables_the_session_may_read(ctx, source, monkeypatch):
-    import lumen.agent.data as agent_data
-
-    from lumen.data.sql import _samples_of
-
-    monkeypatch.setattr(sharing, "mask_pii", True)
-    allowed = agent_data.assistant_tables
-    monkeypatch.setattr(agent_data, "assistant_tables", lambda *a, **kw: [t for t in allowed(*a, **kw) if t != "contacts"])
+def _spy_samples(monkeypatch, source):
     execute, read = source.execute_with_timeout, []
 
     async def spy(sql, *args, **kwargs):
-        read.append(sql)
+        if "LIMIT 50" in sql.upper():
+            read.append(sql.lower())
         return await execute(sql, *args, **kwargs)
 
     monkeypatch.setattr(source, "execute_with_timeout", spy)
-    await list_tables(ctx)
-    for sql in ("SELECT employer FROM people WHERE employer IN (SELECT employer FROM contacts)",
-                "WITH Contacts AS (SELECT 'x' AS employer) SELECT employer FROM contacts"):
-        await run_sql(ctx, sql)
-    samples = [sql for sql in read if "LIMIT 50" in sql.upper()]
-    assert samples and not [sql for sql in samples if "contacts" in sql.lower()], samples
-    assert "contacts" not in _samples_of(source) and "people" in _samples_of(source)
+    return read
+
+
+async def test_a_sample_reads_only_the_tables_the_identity_may_read(monkeypatch):
+    from lumen.agent.data import prepare_shown
+    from lumen.data.sql import _samples_of
+    from lumen.tests.agent.test_access_agent import _session as access_session
+
+    monkeypatch.setattr(sharing, "mask_pii", True)
+    session, _ = access_session(Identity("bob", groups=frozenset({"finance"})))
+    try:
+        hr = session.editor.context[SOURCES_KEY]["hr"]
+        read = _spy_samples(monkeypatch, hr)
+        await prepare_shown(session.ops, hr, "SELECT * FROM employees, salaries, notes")
+        assert read and all("employees" in sql for sql in read), read
+        assert set(_samples_of(hr)) == {"employees"}
+    finally:
+        session.close()
+
+
+async def test_a_sample_reads_only_the_tables_in_the_chats_scope(source, monkeypatch):
+    from panel_flowdash import AssetModel
+    from panel_flowdash.home import DataChip, set_chat_scope
+
+    from lumen.agent.data import prepare_shown
+    from lumen.data.sql import _samples_of
+    from lumen.flowdash.home import chip_id
+
+    monkeypatch.setattr(sharing, "mask_pii", True)
+    session = AgentSession(source, FunctionModel(lambda m, i: ModelResponse([TextPart("")])))
+    try:
+        session.editor.dashboard = AssetModel(asset_id="chat", user_id="me", title="People", kind="chat")
+        set_chat_scope(session.editor.dashboard, [DataChip(id=chip_id("data", "people"), label="people")])
+        read = _spy_samples(monkeypatch, source)
+        await prepare_shown(session.ops, source, "SELECT employer FROM people WHERE employer IN (SELECT employer FROM contacts)")
+        assert read and all("people" in sql for sql in read), read
+        assert set(_samples_of(source)) == {"people"}
+    finally:
+        session.close()
+
+
+async def test_a_failure_to_list_tables_is_logged_without_its_message(ctx, source, monkeypatch, caplog):
+    import lumen.agent.data as agent_data
+
+    monkeypatch.setattr(sharing, "mask_pii", True)
+    secret = "postgresql://admin:hunter2@db.internal/payroll"
+
+    def broken(*args, **kwargs):
+        raise RuntimeError(f"cannot connect to {secret}")
+
+    caplog.set_level(logging.DEBUG)
+    monkeypatch.setattr(agent_data, "listed_tables", broken)
+    await agent_data.prepare_shown(ctx.deps.ops, source, "SELECT contact FROM mails")
+    monkeypatch.setattr(agent_data, "assistant_tables", broken)
+    assert agent_data.readable_tables(ctx.deps.ops, source, ["mails"]) == frozenset()
+    assert "RuntimeError" in caplog.text and "hunter2" not in caplog.text and "db.internal" not in caplog.text
 
 
 BY_NAME = [
@@ -1223,6 +1268,21 @@ async def test_a_sample_the_deadline_cuts_off_is_interrupted_in_the_source(monke
     assert "mails" not in _samples_of(source)
     await asyncio.sleep(0.1)
     assert len(source.stopped) == len(source.running)
+
+
+async def test_cancelling_the_caller_interrupts_its_sample_reads(monkeypatch):
+    from lumen.data.sql import _samples_of, prepare_disclosure
+
+    monkeypatch.setattr(sharing, "mask_pii", True)
+    source = Interruptible(uri=":memory:", tables=TABLES)
+    task = asyncio.ensure_future(prepare_disclosure("SELECT contact FROM mails", source, timeout=5))
+    while not source.running:
+        await asyncio.sleep(0.01)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert source.interrupts and source.stopped
+    assert "mails" not in _samples_of(source)
 
 
 class SlowListing(GridSource):

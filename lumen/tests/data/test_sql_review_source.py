@@ -7,7 +7,10 @@ import time
 
 import pytest
 
-from lumen.data.sql_review import areview_source_sql, review_source_sql
+from lumen.data.sql_review import (
+    TableFacts, _read_tables, _unpredicated_joins, areview_source_sql,
+    review_source_sql,
+)
 
 GEOMETRY = {"geometry": {"format": "geometry", "geographic": True}, "n": {"type": "string"}}
 
@@ -73,12 +76,29 @@ async def ticks_during(review):
     "SELECT a.n FROM places a, places b",
     "SELECT a.n FROM places a JOIN places b ON TRUE",
     "SELECT * FROM places, parks",
+    "SELECT a.n FROM PLACES a, PLACES b",
+    "SELECT a.n FROM Places a JOIN places b ON TRUE",
+    "WITH places AS (SELECT a.n, a.geometry FROM places a, places b) SELECT n FROM places",
 ])
 async def test_a_join_without_a_spatial_predicate_is_found_even_on_one_table(sql):
     source = Places()
     assert "without a spatial predicate" in review_source_sql(sql, source)[0]
     assert "without a spatial predicate" in (await areview_source_sql(sql, source))[0]
     assert source.calls == []
+
+
+@pytest.mark.parametrize(("sql", "read", "found"), [
+    ("SELECT a.n FROM PLACES a, PLACES b", ["places"], True),
+    ("WITH places AS (SELECT a.n FROM places a, places b) SELECT n FROM places", ["places"], True),
+    ("WITH places AS (SELECT n FROM parks) SELECT a.n FROM places a, places b", ["parks"], False),
+])
+def test_the_review_helpers_resolve_names_as_sql_scopes_them(sql, read, found):
+    import sqlglot
+
+    tree = sqlglot.parse_one(sql, read="duckdb")
+    assert _read_tables(tree, ["places", "parks"]) == read
+    facts = {name: TableFacts(geometry={"geometry": True}) for name in ("places", "parks")}
+    assert bool(_unpredicated_joins(tree, facts)) == found
 
 
 async def test_a_query_without_joins_or_spatial_functions_describes_no_table():
