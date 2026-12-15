@@ -17,10 +17,10 @@ import param  # type: ignore
 
 from panel.io.resources import CSS_URLS
 from panel.template.base import BasicTemplate
-from panel.viewable import Viewable, Viewer
-from panel_material_ui import (
+from panel.ui import (
     Accordion, Button, MenuButton, Tabs,
 )
+from panel.viewable import Viewable, Viewer
 
 from .auth import Auth
 from .base import Component, MultiTypeComponent

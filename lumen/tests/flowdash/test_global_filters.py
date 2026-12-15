@@ -15,14 +15,15 @@ from panel_flowdash import FlowDash
 from panel_flowdash.agent import DashboardOps
 from panel_flowdash.selection import Predicate
 
+from lumen.data.predicates import compile_predicates
 from lumen.flowdash import (
     COMPONENTS, DECKGL_ID, FILTER_OPTIONS, SOURCE_ID, SQL_ID, TABLE_ID,
     TABLE_VIEW_ID, VIEW_ID, FilterMismatch, bind_source, column_values, fetch,
     global_condition, global_conditions, globally_filtered, nodes,
     pipeline_sql, table_pipeline,
 )
+from lumen.flowdash.nodes import condition_predicate
 from lumen.sources.duckdb import DuckDBSource
-from lumen.transforms.sql import SQLFilter
 from lumen.util import geometry_columns
 
 GLOBAL_FILTERS = find_spec("panel_flowdash.global_filters") is not None
@@ -100,7 +101,7 @@ class TestPushdown:
         })
         sql = " ".join(pipeline_sql(pipeline).split())
         assert "\"category\" IN ('A', 'C')" in sql
-        assert "\"amount\" >= '6'" in sql
+        assert '"amount" >= 6' in sql
         assert sql.index("WHERE") < sql.index("LIMIT")
         assert rows(fetch(pipeline)) == [("A", 10), ("C", 7)]
 
@@ -110,7 +111,7 @@ class TestPushdown:
         pipeline = globally_filtered(table_pipeline(source, "sales"), {
             "amount": Predicate("amount", "range", ("5", "10")),
         })
-        assert "BETWEEN '5' AND '10'" in pipeline_sql(pipeline)
+        assert "BETWEEN 5 AND 10" in pipeline_sql(pipeline)
         assert rows(fetch(pipeline)) == [("A", 5), ("A", 10), ("C", 7)]
 
     @pytest.mark.parametrize("fixture", ["duckdb_source", "sqlite_source"])
@@ -132,7 +133,8 @@ class TestPushdown:
             ("state", global_condition(Predicate("state", "in", ("TX", INJECTION)), "string")),
             ("amount", global_condition(Predicate("amount", "range", (1, 10), closed="left"), "integer")),
         ]
-        sql = SQLFilter(conditions=conditions, write=dialect).apply("SELECT * FROM sales")
+        where = compile_predicates([condition_predicate(field, value) for field, value in conditions], dialect=dialect)
+        sql = sqlglot.select("*").from_("sales").where(where).sql(dialect=dialect)
         assert f"WHERE {state} IN ('TX', {literal}) AND" in sql
         statements = sqlglot.parse(sql, read=dialect)
         assert len(statements) == 1
@@ -524,13 +526,13 @@ def dashboard(source):
     ops.add_node(TABLE_ID, {"table": "sales"}, name="sales")
     ops.connect("data.source", "sales.source")
     ops.add_node(VIEW_ID, {"spec": SPEC}, name="chart")
-    ops.connect("sales.pipeline", "chart.pipeline")
+    ops.connect("sales.pipeline", "chart.data")
     ops.add_node(VIEW_ID, {"spec": SPEC}, name="reference")
-    ops.connect("sales.pipeline", "reference.pipeline")
+    ops.connect("sales.pipeline", "reference.data")
     ops.add_node(SQL_ID, {"sql": "SELECT category, SUM(amount) AS amount FROM sales GROUP BY category"}, name="totals")
     ops.connect("data.source", "totals.source")
     ops.add_node(VIEW_ID, {"spec": SPEC}, name="by_category")
-    ops.connect("totals.pipeline", "by_category.pipeline")
+    ops.connect("totals.pipeline", "by_category.data")
     return ops
 
 
@@ -539,7 +541,7 @@ def node(ops, name):
 
 
 def chart_rows(ops, name):
-    return rows(node(ops, name)._object.pipeline.data)
+    return rows(node(ops, name)._last_frame.to_pandas())
 
 
 class TestNodes:
@@ -560,23 +562,23 @@ class TestNodes:
         chart.__flowdash_apply_filters__({"state": Predicate("state", "in", ("TX",))})
         assert chart_rows(ops, "chart") == [("A", 5), ("A", 10)]
         assert any("\"state\" IN ('TX')" in q for q in executed)
-        assert len(fetch(chart.pipeline)) == 4
+        assert len(fetch(getattr(chart.data, "_pipeline", chart.data))) == 4
         chart.__flowdash_apply_filters__({})
-        assert len(node(ops, "chart")._object.pipeline.data) == 4
+        assert len(node(ops, "chart")._last_frame) == 4
         ops.editor.dispose()
 
     def test_every_lumen_view_queries_with_its_filters(self, duckdb_source, executed):
         ops = dashboard(duckdb_source)
         ops.add_node(DECKGL_ID, {}, name="map")
-        ops.connect("sales.pipeline", "map.pipeline")
+        ops.connect("sales.pipeline", "map.data")
         assert node(ops, "map").__flowdash_columns__() == ["category", "amount", "state"]
         ops.add_node(TABLE_VIEW_ID, {}, name="other_view")
-        ops.connect("sales.pipeline", "other_view.pipeline")
+        ops.connect("sales.pipeline", "other_view.data")
         view = node(ops, "other_view")
         executed.clear()
         view.__flowdash_apply_filters__({"state": Predicate("state", "in", ("TX",))})
         assert any("\"state\" IN ('TX')" in q for q in executed)
-        assert len(fetch(view.pipeline)) == 4
+        assert len(fetch(getattr(view.data, "_pipeline", view.data))) == 4
         ops.editor.dispose()
 
     def test_a_table_node_shows_its_filtered_rows_and_outputs_every_row(self, duckdb_source):
@@ -593,7 +595,7 @@ class TestNodes:
         executed.clear()
         totals.__flowdash_apply_filters__({"amount": Predicate("amount", "range", (10, None))})
         assert sorted(totals._body().value["category"]) == ["A", "B"]
-        assert any("\"amount\" >= '10'" in q for q in executed)
+        assert any('"amount" >= 10' in q for q in executed)
         ops.editor.dispose()
 
     def test_column_values_of_a_node(self, duckdb_source):
@@ -654,7 +656,7 @@ class TestNodes:
         ops = DashboardOps(editor)
         ops.add_node(TABLE_ID, {"ref": "data"}, name="sales")
         ops.add_node(VIEW_ID, {"spec": SPEC}, name="chart")
-        ops.connect("sales.pipeline", "chart.pipeline")
+        ops.connect("sales.pipeline", "chart.data")
         editor.set_filters([{"column": "state", "value": ["TX"]}])
         assert node(ops, "chart").__flowdash_columns__() is None
         node(ops, "sales").table = "sales"
@@ -687,7 +689,7 @@ class TestRefusedValues:
         pipeline = globally_filtered(table_pipeline(big, "ids"), {
             "id": Predicate("id", "in", ("9007199254740993",)),
         })
-        assert "'9007199254740993'" in pipeline_sql(pipeline)
+        assert "IN (9007199254740993)" in pipeline_sql(pipeline)
         assert fetch(pipeline)["id"].tolist() == [9007199254740993]
 
     def test_a_fraction_on_a_column_of_integers_is_refused(self):
@@ -714,7 +716,7 @@ class TestRefusedValues:
         if "\x00" in value:
             filters["state"] = Predicate("state", "in", (value,))
         chart.__flowdash_apply_filters__(filters)
-        assert chart._error is None
+        assert not chart._error
         assert len(chart_rows(ops, "chart")) == 4
         ops.editor.dispose()
 
@@ -724,13 +726,13 @@ class TestReporting:
     def test_apply_returns_the_filters_it_skips(self, duckdb_source):
         ops = dashboard(duckdb_source)
         chart = node(ops, "chart")
-        skipped = chart.__flowdash_apply_filters__({
+        skipped = node(ops, "sales").__flowdash_apply_filters__({
             "state": Predicate("state", "in", ("TX",)),
             "amount": Predicate("amount", "in", ("n/a",)),
         })
         assert skipped == {"amount": "holds numbers, and 'n/a' is not one"}
+        chart.__flowdash_apply_filters__({"state": Predicate("state", "in", ("TX",))})
         assert chart_rows(ops, "chart") == [("A", 5), ("A", 10)]
-        assert chart.__flowdash_apply_filters__({}) == {}
         ops.editor.dispose()
 
     def test_columns_changing_later_request_the_filters(self, duckdb_source, monkeypatch):
@@ -742,7 +744,7 @@ class TestReporting:
         sales = node(ops, "sales")
         requested.clear()
         sales.table = ""
-        assert sales in requested and node(ops, "chart") in requested
+        assert sales in requested
         requested.clear()
         sales.param.trigger("_object")
         assert requested == []

@@ -35,7 +35,7 @@ from jinja2 import (
 )
 from jinja2.visitor import NodeVisitor
 from jsonschema import ValidationError
-from panel_material_ui import Details
+from panel.ui import Details
 from sqlglot import exp
 from sqlglot.lineage import lineage
 

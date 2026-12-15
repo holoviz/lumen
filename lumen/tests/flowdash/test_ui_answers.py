@@ -151,10 +151,8 @@ def test_an_answer_says_what_it_did_and_notices_data_outside_the_chat(
 
     card = page.locator(".pa-answer-card").first
     expect(card.locator(".pa-answer-card-tabs").get_by_role("button", name="SQL")).to_be_visible()
-    # A card shows a Lumen SQL node's data, and so its labels, in a Data tab from panel-flowdash
-    # 0.1.0rc21 (panel-flowdash#384); until then the labels are checked on the session's feed.
     (app,) = apps
-    labels = app.editor.explore_feed.column_labels
+    labels = app.editor.column_labels
     assert (labels("p_cap"), labels("t_state"), labels("p_year")) == ("Capacity (MW)", "State", None)
 
     follow_up = page.locator(".flowdash-explore textarea").first

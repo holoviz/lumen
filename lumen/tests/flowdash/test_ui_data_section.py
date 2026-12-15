@@ -5,6 +5,7 @@ installed and panel-flowdash has sidebar sections.
 """
 import getpass
 import re
+import threading
 
 from urllib.parse import urlsplit
 
@@ -23,6 +24,7 @@ from playwright.sync_api import expect
 
 from lumen.flowdash.app import build_routes
 from lumen.flowdash.contracts import TABLE_ID
+from lumen.flowdash.data_section import DataPage
 from lumen.flowdash.project import PROJECT_FILE
 
 ROWS = [
@@ -103,6 +105,11 @@ def test_the_data_section_shows_the_tables_and_the_metrics(page, tmp_path, monke
     page.locator(".flowdash-admin-row-fleet .fd-cell-check").click()
     expect(page.locator(".lumen-metric-head")).to_contain_text("fleet", timeout=20000)
     assert _path(page) == "/data/metrics/fleet"
+    page.get_by_role("combobox", name="Group by").click()
+    option = page.get_by_role("option", name="state")
+    expect(option.locator(".MuiIcon-colorFdmuted")).to_be_visible()
+    expect(option).not_to_contain_text(":material/")
+    page.keyboard.press("Escape")
     page.locator(".lumen-try-run button").click()
     result = page.locator(".lumen-try-result")
     expect(result).to_contain_text("CA", timeout=15000)
@@ -453,7 +460,7 @@ def test_the_data_nav_stays_mounted_while_moving_between_its_pages(page, tmp_pat
     page.set_viewport_size({"width": 1440, "height": 900})
     serve_component(page, routes, suffix="/data")
 
-    nav = page.locator(".lumen-data-nav")
+    nav = page.locator(".flowdash-section-nav .lumen-data-nav")
     expect(nav.locator(".Mui-selected")).to_contain_text("Tables", timeout=20000)
     # Watch every frame: a remount takes the nav out of the document for a frame or more.
     nav.evaluate(
@@ -480,6 +487,38 @@ def test_the_data_nav_stays_mounted_while_moving_between_its_pages(page, tmp_pat
     page.wait_for_timeout(1200)
     assert page.evaluate("window.navLostFrames") == 0
     assert nav.evaluate("el => el === window.dataNav")
+
+
+@pytest.mark.skipif(
+    not hasattr(panel_flowdash.sidebar, "SECTION_NAV_CLASS"),
+    reason="panel-flowdash keeps a section's navigation in view while a page loads from #558 on",
+)
+def test_the_data_nav_stays_in_view_while_the_next_page_loads(page, tmp_path, monkeypatch):
+    routes = _wide(tmp_path, monkeypatch, getpass.getuser())
+    release = threading.Event()
+    show = DataPage.show
+
+    def held(self, path, search=""):
+        if path == "metrics":
+            release.wait(30)
+        return show(self, path, search)
+
+    monkeypatch.setattr(DataPage, "show", held)
+    page.set_viewport_size({"width": 1440, "height": 900})
+    serve_component(page, routes, suffix="/data")
+
+    nav = page.locator(".flowdash-section-nav .lumen-data-nav")
+    title = page.locator(".lumen-data-title")
+    expect(title).to_have_text("Tables", timeout=20000)
+    nav.locator(".MuiListItemButton-root").filter(has_text="Metrics").click()
+    try:
+        expect(title).to_be_hidden(timeout=5000)
+        expect(nav).to_be_visible()
+        expect(nav.locator(".MuiListItemButton-root").filter(has_text="Tables")).to_be_visible()
+    finally:
+        release.set()
+    expect(title).to_have_text("Metrics", timeout=20000)
+    expect(nav).to_be_visible()
 
 
 def test_the_data_nav_keeps_its_height_and_place_while_the_tables_scroll(page, tmp_path, monkeypatch):

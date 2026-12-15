@@ -13,7 +13,7 @@ from contextlib import (
 from typing import TYPE_CHECKING, Any
 
 from panel.io.state import state as pn_state
-from panel_material_ui.chat import ChatMessage
+from panel.ui.chat import ChatMessage
 from pydantic import TypeAdapter, ValidationError, create_model
 
 from ..config import SOURCE_TABLE_SEPARATOR

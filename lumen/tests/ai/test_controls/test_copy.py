@@ -8,8 +8,8 @@ import pytest
 from bokeh.document import Document
 from bokeh.models import CustomJS
 from panel.links import Callback
+from panel.ui import Column
 from panel.widgets import CodeEditor
-from panel_material_ui import Column
 
 try:
     import lumen.ai  # noqa
@@ -137,7 +137,7 @@ class TestCopyControls:
         captured_code = []
         captured_args = []
 
-        with patch('panel_material_ui.IconButton.js_on_click') as mock_js_on_click:
+        with patch('panel.ui.IconButton.js_on_click') as mock_js_on_click:
             def capture_js_call(args, code):
                 captured_args.append(args)
                 captured_code.append(code)
@@ -188,7 +188,7 @@ class TestCopyControls:
         # Mock js_on_click to capture args
         captured_args = []
 
-        with patch('panel_material_ui.IconButton.js_on_click') as mock_js_on_click:
+        with patch('panel.ui.IconButton.js_on_click') as mock_js_on_click:
             def capture_args(args, code):
                 captured_args.append(args)
 

@@ -3,10 +3,10 @@ from __future__ import annotations
 import param
 
 from panel.io import state
-from panel.viewable import Viewer
-from panel_material_ui import (
+from panel.ui import (
     Card, Markdown, Popup, Row, TextInput, ToggleIcon,
 )
+from panel.viewable import Viewer
 
 from ...config import load_yaml
 from ..utils import generate_diff

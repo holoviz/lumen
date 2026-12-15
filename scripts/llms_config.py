@@ -47,7 +47,7 @@ Things to remember when writing code with Lumen:
 - An answer holds at most 1,000,000 rows; `answer.truncated_at` says when it was cut, and `lumen.ai.configure(max_rows=...)` changes the cap.
 - In code that already runs an event loop, use `await source.aask(...)`. Follow-ups that build on earlier answers use `chat = source.chat()` and `chat.ask(...)`.
 - `answer.code` is Lumen code that rebuilds the answer with no LLM.
-- `lumen-ai serve data.csv` (also `lumen serve`) opens the same agents as a chat app. YAML dashboards served with `lumen serve app.yaml` are a separate, older API.
+- `lumen serve data.csv` (or `lumen serve flowdash.yaml data.csv`) opens the data in a FlowDash app; `lumen-ai serve data.csv` opens the Lumen 1.x AI explorer.
 
 ## Agent quick start
 

@@ -555,7 +555,7 @@ def check_chart(spec: dict[str, Any], columns: list[str]) -> dict[str, Any]:
     """
     The spec to render for a chart of a table with ``columns``, or
     ``ValueError`` saying what to fix. The data comes from the node's input,
-    which Lumen's ``VegaLiteView`` injects as the top-level ``data`` when it
+    which the chart view injects as the top-level ``data`` when it
     renders, so a top-level ``data`` that only names a dataset is dropped and
     any other ``data`` or ``datasets``, at any depth, is refused, as is any
     ``url``, ``href`` or ``baseURL``; ``usermeta`` (embed options) is dropped.
@@ -1025,10 +1025,14 @@ def check_view_spec(
 
 def check_view_config(config: dict[str, Any], inputs: dict[str, Any]) -> Any:
     """
-    Check a ``Lumen/view`` config with ``check_chart`` against the input's
-    columns, warning about selections a filter cannot apply exactly: the
-    check ``register_view`` derives from ``ViewNode``'s hooks.
+    Check a chart's config with ``check_chart`` against the columns of its
+    input pipeline, ``data`` (``pipeline`` in dashboards saved before the
+    built-in views), warning about selections a filter cannot apply exactly.
     """
-    from .nodes import ViewNode
+    from panel_flowdash.views import VEGA_LITE_SETTINGS
 
-    return ViewNode.__panel_app_metadata__.check_config(config, inputs)
+    pipeline = inputs.get("data", inputs.get("pipeline"))
+    return check_view_spec(
+        config, {} if pipeline is None else {"pipeline": pipeline}, settings=VEGA_LITE_SETTINGS,
+        check=check_chart, warnings=selection_warnings,
+    )

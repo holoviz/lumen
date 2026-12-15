@@ -1,6 +1,6 @@
 # Lumen FlowDash Performance and Memory Benchmarks
 
-Reproducible latency, CPU profile, and peak memory benchmark suite for Lumen (`--flowdash`) on deterministic synthetic Parquet/DuckDB datasets.
+Reproducible latency, CPU profile, and peak memory benchmark suite for Lumen's FlowDash app on deterministic synthetic Parquet/DuckDB datasets.
 
 ## Scenarios
 

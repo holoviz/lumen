@@ -18,19 +18,20 @@ from pathlib import PureWindowsPath
 from urllib.parse import quote
 
 import panel as pn
-import panel_material_ui as pmui
 
 from panel.viewable import Viewer
 from panel_flowdash.admin import caption, cell, chip
 from panel_flowdash.project import Problem, ProjectError
-from panel_flowdash.ui import BREAKPOINTS
+from panel_flowdash.ui import (
+    BREAKPOINTS, COLUMN_ICON_CSS, column_icon_html, column_label,
+)
 
 from .access import effective_metric_access
 from .access_editor import (
     ACCESS_CSS, build_access_editor, effective_access_html, load_access_editor,
 )
 from .markup import esc
-from .metrics import DBT_ORIGIN
+from .metrics import DBT_ORIGIN, MEASURE_TYPE, dimension_types
 from .metrics_edit import (
     NOT_ADMIN_ACCESS, PREVIEW_ROWS, PREVIEW_TIMEOUT, UNSET, set_metric_access,
 )
@@ -126,6 +127,11 @@ def _code(text: t.Any) -> str:
     return f'<span class="mono">{esc(text)}</span>' if text not in (None, "") else '<span class="muted">-</span>'
 
 
+def _column(name: str, kind: str) -> str:
+    """A measure or dimension in code type, after the icon of its type."""
+    return f'<span class="mono">{column_icon_html(kind)}{esc(name)}</span>'
+
+
 def what_it_does(parameter: t.Any) -> str:
     """What a metric's parameter does, e.g. "Keeps rows with p_year >= since. Optional."."""
     from .metrics import json_value
@@ -196,7 +202,7 @@ class MetricPage(Viewer):
                 on_save=self._save_access, on_cancel=self.close_access_editor,
             )
             if self._access_editor is not None:
-                self._access_btn: t.Any = pmui.Button(
+                self._access_btn: t.Any = pn.ui.Button(
                     label="Edit access", icon="lock_open", variant="text", size="small", margin=0,
                     sx={"textTransform": "none", "minWidth": 0}, css_classes=["lumen-metric-access-edit"],
                 )
@@ -265,10 +271,10 @@ class MetricPage(Viewer):
         )
         actions = []
         if self.admin and self.controller is not None and not status.read_only:
-            edit = pmui.Button(label="Edit", icon="edit", variant="outlined", margin=0,
+            edit = pn.ui.Button(label="Edit", icon="edit", variant="outlined", margin=0,
                                css_classes=["lumen-metric-edit"])
             edit.on_click(lambda _event: self.controller.open_metric(status.name))
-            menu = pmui.MenuButton(
+            menu = pn.ui.MenuButton(
                 items=[{"label": "Duplicate", "icon": "content_copy", "action": "duplicate"},
                        {"label": "Delete", "icon": "delete", "action": "delete"}],
                 icon="more_vert", label="", variant="text", color="default", size="small", margin=0,
@@ -292,21 +298,21 @@ class MetricPage(Viewer):
             return []
         buttons = []
         if self.admin and self.controller is not None and not status.read_only:
-            edit = pmui.Button(label="Edit definition", variant="text", size="small", margin=0,
+            edit = pn.ui.Button(label="Edit definition", variant="text", size="small", margin=0,
                                sx={"textTransform": "none"})
             edit.on_click(lambda _event: self.controller.open_metric(status.name))
             buttons.append(edit)
         ref = status.spec.get("source")
         if status.check in ("table", "column") and isinstance(ref, str):
-            show = pmui.Button(label=f"Show {ref}'s tables", variant="text", size="small", margin=0,
+            show = pn.ui.Button(label=f"Show {ref}'s tables", variant="text", size="small", margin=0,
                                sx={"textTransform": "none"})
             show.on_click(lambda _event: self._navigate(f"/data?source={quote(ref, safe='')}"))
             buttons.append(show)
         text = f"{status.message} {self._where_it_shows()} The assistant leaves the metric out until it is fixed."
         return [problem_banner("This metric can't run", text, buttons, css_classes=["lumen-metric-problem"])]
 
-    def _link(self, label: str, url: str, icon: str | None = None, mono: bool = False) -> pmui.Button:
-        button = pmui.Button(
+    def _link(self, label: str, url: str, icon: str | None = None, mono: bool = False) -> pn.ui.Button:
+        button = pn.ui.Button(
             label=label, icon=icon, variant="text", size="small", margin=0,
             sx={"textTransform": "none", "minWidth": 0,
                 **({"fontFamily": '"Roboto Mono", ui-monospace, monospace'} if mono else {})},
@@ -316,7 +322,7 @@ class MetricPage(Viewer):
 
     def _fact(self, label: str, *value: t.Any) -> pn.Row:
         return pn.Row(
-            pmui.Typography(label, variant="body2", margin=0,
+            pn.ui.Typography(label, variant="body2", margin=0,
                             sx={"color": "text.secondary"}, styles={"flex": "0 0 120px", "width": "120px"}),
             pn.Row(*value, margin=0, sizing_mode="stretch_width",
                    styles={"flex-wrap": "wrap", "align-items": "center", "gap": "0 8px", "min-height": "30px"}),
@@ -329,9 +335,9 @@ class MetricPage(Viewer):
         status, spec = self.status, self.status.spec
         ref = str(spec.get("source") or "")
         rows = []
-        reads: list[t.Any] = [pmui.Typography(f"{ref} ·", variant="body2", margin=0, sx=_MONO_SX)]
+        reads: list[t.Any] = [pn.ui.Typography(f"{ref} ·", variant="body2", margin=0, sx=_MONO_SX)]
         if status.check == "table" and spec.get("table"):
-            reads.append(pmui.Typography(str(spec["table"]), variant="body2", margin=0,
+            reads.append(pn.ui.Typography(str(spec["table"]), variant="body2", margin=0,
                                          sx={**_MONO_SX, "color": "error.main"}))
             reads.append(caption("not found"))
         else:
@@ -434,8 +440,8 @@ class MetricPage(Viewer):
         parts: list[t.Any] = []
 
         def section(title: str, html: str):
-            parts.append(pmui.Typography(title, variant="overline", sx=_OVERLINE_SX, margin=(8, 0, 0, 0)))
-            parts.append(cell(f'<div class="k">{html}</div>', stylesheets=[_PAGE_CSS]))
+            parts.append(pn.ui.Typography(title, variant="overline", sx=_OVERLINE_SX, margin=(8, 0, 0, 0)))
+            parts.append(cell(f'<div class="k">{html}</div>', stylesheets=[_PAGE_CSS, COLUMN_ICON_CSS]))
 
         if metric is None:
             import yaml
@@ -446,13 +452,15 @@ class MetricPage(Viewer):
             section("Query", f"<pre>{esc(metric.sql.strip())}</pre>")
         else:
             section("Measures", _table(["Measure", "Expression", "Format"], [
-                [_code(m.name), _code(m.expr), _code(m.format)] for m in metric.measures.values()
+                [_column(m.name, MEASURE_TYPE), _code(m.expr), _code(m.format)]
+                for m in metric.measures.values()
             ]))
             if metric.dimensions:
+                types = dimension_types(metric.dimensions)
                 section("Dimensions", _table(["Dimension", "Column", "Kind"], [
-                    [_code(d.name), _code(d.column or d.expr),
+                    [_column(d.name, types[key]), _code(d.column or d.expr),
                      esc(f"time, by {' or '.join(d.grains)}" if d.time and d.grains else "time" if d.time else "value")]
-                    for d in metric.dimensions.values()
+                    for key, d in metric.dimensions.items()
                 ]))
         # A metric's limit and order_by are listed with the parameters it declares, as a metric node offers them.
         parameters = {**metric.parameters, **metric.knobs()} if metric.parameters else {}
@@ -475,19 +483,21 @@ class MetricPage(Viewer):
 
     def _try_it(self) -> list[t.Any]:
         status, metric = self.status, self.metric
-        parts: list[t.Any] = [pmui.Typography("Try it", variant="overline", sx=_OVERLINE_SX, margin=0)]
+        parts: list[t.Any] = [pn.ui.Typography("Try it", variant="overline", sx=_OVERLINE_SX, margin=0)]
         if status.check != "valid" or metric is None:
             parts.append(cell(f'<div class="blocked">{esc(_BLOCKED.get(status.check, _BLOCKED["query"]))}</div>',
                               stylesheets=[_PAGE_CSS], css_classes=["lumen-metric-blocked"]))
-            parts.append(pmui.Typography("Where it shows", variant="overline", sx=_OVERLINE_SX, margin=(12, 0, 0, 0)))
+            parts.append(pn.ui.Typography("Where it shows", variant="overline", sx=_OVERLINE_SX, margin=(12, 0, 0, 0)))
             parts.append(caption(self._where_it_shows()))
             return parts
         self._inputs: dict[str, t.Any] = {}
         dimensions = list(metric.dimensions)
         if metric.form == "structured" and dimensions:
-            self._group = pmui.Select(label="Group by", options={"Nothing": "", **{d: d for d in dimensions}},
+            types = dimension_types(metric.dimensions)
+            options = {"Nothing": "", **{column_label(d, types[d]): d for d in dimensions}}
+            self._group = pn.ui.Select(label="Group by", options=options,
                                       value=dimensions[0], sizing_mode="stretch_width", margin=0,
-                                      css_classes=["lumen-try-group"])
+                                      css_classes=["lumen-try-group"], stylesheets=[COLUMN_ICON_CSS])
             self._group.param.watch(lambda _event: self._sync_filter(), "value")
             parts.append(self._group)
         else:
@@ -498,38 +508,38 @@ class MetricPage(Viewer):
             default = parameter.default
             placeholder = "Required" if parameter.required else (
                 f"Default {default}" if default is not None else "Any")
-            widget = pmui.TextInput(label=parameter.name, placeholder=placeholder, sizing_mode="stretch_width",
+            widget = pn.ui.TextInput(label=parameter.name, placeholder=placeholder, sizing_mode="stretch_width",
                                     margin=0, css_classes=[f"lumen-try-{parameter.name}"])
             self._inputs[parameter.name] = (widget, parameter.kind)
             parts.append(widget)
-        self._filter = pmui.TextInput(label="", placeholder="Any", sizing_mode="stretch_width", margin=0,
+        self._filter = pn.ui.TextInput(label="", placeholder="Any", sizing_mode="stretch_width", margin=0,
                                       visible=False, css_classes=["lumen-try-filter"])
         parts.append(self._filter)
         knobs = metric.knobs()
         if knobs:
             first = next(iter(metric.measures), "")
-            self._order = pmui.TextInput(label="order_by", value=f"-{first}" if first else "", margin=0,
+            self._order = pn.ui.TextInput(label="order_by", value=f"-{first}" if first else "", margin=0,
                                          sizing_mode="stretch_width", css_classes=["lumen-try-order"])
-            self._limit = pmui.IntInput(label="limit", value=5, start=1, end=PREVIEW_ROWS, margin=0, width=110,
+            self._limit = pn.ui.IntInput(label="limit", value=5, start=1, end=PREVIEW_ROWS, margin=0, width=110,
                                         css_classes=["lumen-try-limit"])
             parts.append(pn.Row(self._order, self._limit, margin=0, sizing_mode="stretch_width",
                                 styles={"gap": "12px"}))
         else:
             self._order = self._limit = None
-        self._run_button = pmui.Button(label="Run", icon="play_arrow", variant="outlined", margin=0,
+        self._run_button = pn.ui.Button(label="Run", icon="play_arrow", variant="outlined", margin=0,
                                        css_classes=["lumen-try-run"])
         self._run_button.on_click(lambda _event: self.run())
         self._result = cell("", stylesheets=[_PAGE_CSS], css_classes=["lumen-try-result"])
         self._took = caption("", visible=False)
         self._sql = cell("", stylesheets=[_PAGE_CSS])
-        self._sql_card = pmui.Card(self._sql, title="The SQL it ran", collapsible=True, collapsed=True, margin=0,
+        self._sql_card = pn.ui.Card(self._sql, title="The SQL it ran", collapsible=True, collapsed=True, margin=0,
                                    title_variant="body1",
                                    sizing_mode="stretch_width", visible=False, css_classes=["lumen-try-sql"])
         parts += [self._run_button, self._result, self._took, self._sql_card]
         self._sync_filter()
         assistant = self._assistant_reads()
         if assistant:
-            parts.append(pmui.Typography("The assistant reads", variant="overline", sx=_OVERLINE_SX,
+            parts.append(pn.ui.Typography("The assistant reads", variant="overline", sx=_OVERLINE_SX,
                                          margin=(12, 0, 0, 0)))
             parts.append(cell(f'<div class="k"><pre>{esc(assistant)}</pre></div>', stylesheets=[_PAGE_CSS],
                               css_classes=["lumen-try-assistant"]))

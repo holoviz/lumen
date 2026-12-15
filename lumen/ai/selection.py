@@ -14,7 +14,7 @@ import panel as pn
 import param
 
 from panel.pane import Markdown, Vega
-from panel_material_ui import (
+from panel.ui import (
     Alert, Button, Column, Row,
 )
 

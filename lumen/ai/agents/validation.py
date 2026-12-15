@@ -2,7 +2,7 @@ from typing import Any, NotRequired
 
 import param
 
-from panel_material_ui import Button
+from panel.ui import Button
 from pydantic import Field, PrivateAttr, computed_field
 
 from ..config import PROMPTS_DIR, ROADMAP_TAG

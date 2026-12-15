@@ -1,0 +1,106 @@
+general:
+  admins: [auth:ana]
+  tile_cards: true
+  controls_position: top
+
+theme:
+  title: NYC Flight Operations
+  primary_color: "#1d5b8f"
+
+permissions:
+  default_allow: true
+  admin_groups: [ops-admins]
+  people:
+    ana: {groups: [analysts, ops-admins]}
+    victor: {groups: [viewers]}
+  assistant_groups: [analysts, viewers]
+
+catalog:
+  flights:
+    tables:
+      planes:
+        access: {allow_groups: [analysts]}
+  weather:
+    access: {allow_groups: [analysts]}
+
+metrics:
+  departures:
+    description: Departures from New York's three airports (EWR, JFK, LGA) in 2013, and how late they left.
+    source: flights
+    table: flights
+    measures:
+      flights: {expr: "COUNT(*)", format: ",d", description: "Scheduled departures, cancelled ones included"}
+      cancelled: {expr: "SUM(CASE WHEN cancelled THEN 1 ELSE 0 END)", format: ",d", description: Departures that never left}
+      cancel_rate: {expr: "AVG(CASE WHEN cancelled THEN 1.0 ELSE 0.0 END)", format: ".1%", description: Share of scheduled departures that were cancelled}
+      avg_dep_delay: {expr: "AVG(dep_delay)", format: ".1f", description: "Mean departure delay in minutes, over flights that left"}
+      on_time_rate:
+        expr: "AVG(CASE WHEN dep_delay IS NULL THEN NULL WHEN dep_delay <= 15 THEN 1.0 ELSE 0.0 END)"
+        format: ".1%"
+        description: Share of flights that left within 15 minutes of schedule (the US DOT definition)
+    dimensions:
+      origin: {column: origin, description: The New York airport the flight left from}
+      carrier: {column: carrier, description: "Two-letter airline code; the airlines table has the names"}
+      dest: {column: dest, description: FAA code of the destination airport}
+      month: {column: month, description: "Month of the year, 1 to 12; filter it with a list, e.g. [6, 7, 8] for summer"}
+      hour: {column: hour, description: "Scheduled departure hour, local time"}
+      date: {column: flight_date, type: time, grains: [month, week, day], description: Scheduled departure date}
+    parameters:
+      min_distance: {type: integer, default: 0, bounds: [0, 5000], column: distance, op: ">=", description: Only flights at least this many miles long}
+      limit: {type: integer, default: 500, bounds: [1, 5000], description: "Rows the metric returns at most; raise it for fine groupings"}
+
+  carrier_ranking:
+    description: Airlines ranked by on-time departure rate, with their full names, for carriers with at least min_flights departures.
+    source: flights
+    sql: |
+      SELECT a.name AS airline, f.carrier,
+             COUNT(*) AS flights,
+             AVG(f.dep_delay) AS avg_dep_delay,
+             AVG(CASE WHEN f.dep_delay <= 15 THEN 1.0 ELSE 0.0 END) AS on_time_rate
+      FROM flights AS f
+      JOIN airlines AS a ON f.carrier = a.carrier
+      WHERE NOT f.cancelled
+      GROUP BY a.name, f.carrier
+      HAVING COUNT(*) >= :min_flights
+      ORDER BY on_time_rate DESC
+    parameters:
+      min_flights: {type: integer, default: 1000, bounds: [0, 100000], description: Leave out carriers with fewer departures}
+
+  busiest_routes:
+    description: Destinations ranked by departures from New York, with the airport's name and location for maps. Four island airports (SJU, BQN, STT, PSE) are not in the airports table, so they have no name or location.
+    source: flights
+    sql: |
+      SELECT f.dest, COALESCE(ap.name, f.dest) AS airport, ap.lat, ap.lon,
+             COUNT(*) AS flights,
+             AVG(f.arr_delay) AS avg_arr_delay
+      FROM flights AS f
+      LEFT JOIN airports AS ap ON f.dest = ap.faa
+      WHERE f.origin IN (:origins)
+      GROUP BY f.dest, ap.name, ap.lat, ap.lon
+      ORDER BY flights DESC
+      LIMIT :n
+    parameters:
+      origins: {type: "list[string]", default: [EWR, JFK, LGA], options: [EWR, JFK, LGA], description: The New York airports to count}
+      n: {type: integer, default: 25, bounds: [1, 105]}
+
+  fleet_age:
+    description: Departures and delays by the decade the aircraft was built. Uses the restricted planes registry.
+    source: flights
+    sql: |
+      SELECT CAST(FLOOR(p.year / 10) * 10 AS INTEGER) AS decade_built,
+             COUNT(*) AS flights,
+             AVG(f.dep_delay) AS avg_dep_delay
+      FROM flights AS f
+      JOIN planes AS p ON f.tailnum = p.tailnum
+      WHERE p.year IS NOT NULL
+      GROUP BY decade_built
+      ORDER BY decade_built
+    access: {allow_groups: [analysts]}
+
+mcp:
+  servers:
+    airports:
+      transport: stdio
+      command: python
+      args: [mcp_server.py]
+      description: Airport facts and great-circle distances by FAA code
+      auto_approve: [airport_info, route_distance]

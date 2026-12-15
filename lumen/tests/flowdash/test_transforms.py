@@ -148,8 +148,9 @@ def test_a_chain_of_steps_runs_as_one_query(executed, tmp_path):
 def test_steps_on_a_source_without_sql_run_on_the_fetched_rows(tmp_path):
     ops = chain(memory_source(tmp_path), (AGGREGATE_ID, {"by": ["region"], "columns": ["amount"], "method": "sum"}))
     pipeline = result(ops)
-    assert pipeline_sql(pipeline) is None
-    assert [type(t).__name__ for t in pipeline.transforms] == ["FrameSQL", "Iloc"]
+    # The rows are read into an in-memory DuckDB source, whose query then runs the step.
+    assert isinstance(pipeline.source, DuckDBSource) and pipeline.transforms == []
+    assert 'GROUP BY "region"' in pipeline_sql(pipeline)
 
 
 def test_a_filter_after_a_top_n_filters_the_rows_kept(tmp_path):
@@ -162,6 +163,23 @@ def test_a_filter_after_a_top_n_filters_the_rows_kept(tmp_path):
     ops.connect("by_category.filtered", "rows.pipeline")
     ops.editor.node_component(ops.instance_id("pick"))._widget.value = "A"
     assert rows(ops) == [("A", "north", 10)]
+
+
+@pytest.mark.parametrize("make_source", [duckdb_source, memory_source])
+def test_a_step_after_a_filter_node_reads_the_filtered_rows(make_source, tmp_path):
+    editor = FlowDash(components=COMPONENTS)
+    bind_source(editor, make_source(tmp_path))
+    ops = DashboardOps(editor)
+    ops.add_node(SOURCE_ID, {"ref": "data"}, name="data")
+    ops.add_node(TABLE_ID, {"table": "sales"}, name="sales")
+    ops.connect("data.source", "sales.source")
+    ops.add_node(FILTER_ID, {"field": "category"}, name="by_category")
+    ops.set_inputs("by_category", {"value": "A"})
+    ops.connect("sales.pipeline", "by_category.pipeline")
+    ops.add_node(AGGREGATE_ID, {"columns": ["amount"], "method": "sum"}, name="total")
+    ops.connect("by_category.filtered", "total.pipeline")
+
+    assert fetch(ops.node_output("total.result"))["amount"].tolist() == [15]
 
 
 def test_a_step_on_a_sql_node_result_is_pushed_into_its_query(executed, tmp_path):
@@ -337,3 +355,24 @@ def test_aggregate_puts_null_groups_last_on_every_engine(make, tmp_path, monkeyp
     ops = chain(make(tmp_path), (AGGREGATE_ID, {"by": ["region"], "columns": ["amount"], "method": "count"}))
     assert [r[0] for r in rows(ops)][:2] == ["north", "south"]
     assert pd.isna(rows(ops)[-1][0])
+
+
+def test_an_aggregate_sums_every_row_of_a_source_without_sql_not_only_the_first_ceiling_rows():
+    from lumen.flowdash import table_pipeline
+    from lumen.flowdash.transforms import SQLAggregate, transformed_pipeline
+
+    source = InMemorySource(tables={"t": pd.DataFrame({"g": ["a"] * 10, "v": [1] * 10})})
+    step = SQLAggregate(by=["g"], columns=["v"], method="sum", write="duckdb")
+    schema = {"g": {"type": "string"}, "v": {"type": "integer"}}
+    out = transformed_pipeline(table_pipeline(source, "t", limit=5), step, schema, limit=5)
+    assert fetch(out, 5).to_dict("records") == [{"g": "a", "v": 10}]
+
+
+def test_an_aggregate_sums_every_row_of_an_analysis_result_beyond_the_ceiling():
+    from lumen.flowdash.analysis import _frame_pipeline
+    from lumen.flowdash.transforms import SQLAggregate, transformed_pipeline
+
+    pipeline = _frame_pipeline(pd.DataFrame({"g": ["a"] * 10, "v": [1] * 10}), "result")
+    step = SQLAggregate(columns=["v"], method="sum", write="duckdb")
+    out = transformed_pipeline(pipeline, step, {"v": {"type": "integer"}}, limit=5)
+    assert fetch(out, 5).to_dict("records") == [{"v": 10}]
