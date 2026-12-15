@@ -1367,6 +1367,43 @@ async def test_a_sample_that_completes_after_its_deadline_is_not_kept(monkeypatc
     assert "mails" in _samples_of(source)
 
 
+async def test_a_sample_keeps_no_row_values_and_a_refresh_forgets_it(monkeypatch):
+    from lumen.data.sql import _SAMPLES, _samples_of, prepare_disclosure
+
+    monkeypatch.setattr(sharing, "mask_pii", True)
+    source = GridSource(uri=":memory:", tables=TABLES, cache_data=False)
+    await prepare_disclosure("SELECT employer FROM people", source)
+    assert _samples_of(source)["people"] == {
+        "full_name": True, "email": True, "employer": False, "salary": False, "score": False,
+    }
+    held = repr(_SAMPLES[source])
+    assert leaked(held, PERSONAL) == [] and "Xylograph" not in held, held
+    source.clear_cache()
+    assert "people" not in _samples_of(source)
+
+
+async def test_a_refresh_during_a_sample_drops_it(monkeypatch):
+    from lumen.data.sql import _samples_of, prepare_disclosure
+
+    monkeypatch.setattr(sharing, "mask_pii", True)
+    source = SlowSample(uri=":memory:", tables=TABLES)
+    read = asyncio.ensure_future(prepare_disclosure("SELECT contact FROM mails", source, timeout=2))
+    await asyncio.sleep(0.05)
+    source.clear_cache()
+    await read
+    assert "mails" not in _samples_of(source)
+
+
+async def test_a_sample_without_a_budget_reads_nothing(source, monkeypatch):
+    from lumen.data.sql import prepare_disclosure
+
+    monkeypatch.setattr(sharing, "mask_pii", True)
+    calls = []
+    monkeypatch.setattr(source, "execute_with_timeout", lambda *args: calls.append(args))
+    await prepare_disclosure("SELECT contact FROM mails", source, timeout=0)
+    assert calls == []
+
+
 @pytest.mark.parametrize("setting", [("share", "schema"), ("share", "none"), ("mask_pii", True)])
 async def test_a_kpi_reply_withholds_what_sharing_withholds_and_the_card_keeps_it(ctx, monkeypatch, setting):
     from lumen.agent.controls import add_kpi

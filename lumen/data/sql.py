@@ -363,16 +363,17 @@ SAMPLE_TIMEOUT = 5
 CANCEL_GRACE = 1
 
 
-def _samples_of(source: t.Any) -> dict[str, dict[str, list]]:
+def _samples_of(source: t.Any) -> dict[str, dict[str, bool]]:
     """
-    The samples read of ``source``'s tables since it last dropped its
-    cached data: a refresh, which replaces the dict its cache lives in,
-    forgets them.
+    What the samples read of ``source``'s tables since it last dropped its
+    cached data found: each table's columns in order, each with whether it
+    looks like personal data, never the values read. A refresh, which
+    starts a new cache generation, forgets them.
     """
-    revision = getattr(source, "_cache", None)
+    revision = getattr(source, "_cache_generation", 0)
     try:
         held = _SAMPLES.get(source)
-        if held is None or held[0] is not revision:
+        if held is None or held[0] != revision:
             held = _SAMPLES[source] = (revision, {})
     except TypeError:
         return {}
@@ -403,11 +404,14 @@ def _sample_query(table: exp.Table, dialect: str | None) -> str:
     return exp.select("*").from_(relation).limit(50).sql(dialect=dialect)
 
 
-async def _read_sample(source: t.Any, query: str, timeout: float) -> dict[str, list] | None:
-    """The columns ``query`` returns on ``source`` in order, each with its values; None when it fails or times out."""
+async def _read_sample(source: t.Any, query: str, timeout: float) -> dict[str, bool] | None:
+    """
+    The columns ``query`` returns on ``source`` in order, each with whether
+    its name or values look like personal data; None when it fails or times out.
+    """
     try:
         frame = as_pandas(await source.execute_with_timeout(query, timeout))
-        return {str(col): frame[col].dropna().tolist() for col in frame.columns}
+        return {str(col): looks_like_pii(str(col), frame[col].dropna().tolist()) for col in frame.columns}
     except Exception:
         return None
 
@@ -430,7 +434,7 @@ async def prepare_disclosure(
     kept only when it completed in time and the source was not refreshed
     meanwhile; what :func:`disclosure` cannot resolve it masks.
     """
-    if sharing.share != "sample" or not sharing.mask_pii or not sql or source is None:
+    if sharing.share != "sample" or not sharing.mask_pii or not sql or source is None or timeout <= 0:
         return
     if getattr(source, "_thread_bound", False):
         return
@@ -451,11 +455,11 @@ async def prepare_disclosure(
     try:
         done, _ = await asyncio.wait(tasks.values(), timeout=timeout)
     finally:
-        # Also when the caller is cancelled: no read outlives the call
+        # Also when the caller is cancelled: pending reads are cancelled and what they return late is dropped
         if pending := [task for task in tasks.values() if not task.done()]:
             for task in pending:
                 task.cancel()
-            # The source stops a cancelled read, e.g. interrupts its statement, before it ends
+            # A source that can, e.g. DuckDB, interrupts the statement; another may leave its worker running
             await asyncio.shield(asyncio.wait(pending, timeout=CANCEL_GRACE))
     if _samples_of(source) is not cache:
         return
@@ -473,7 +477,7 @@ def _column_of(node: Node, dialect: str | None) -> str | None:
     return parsed.name if isinstance(parsed, exp.Column) and parsed.name else None
 
 
-def _source_leaf(samples: dict[str, dict[str, list]], strict: bool, dialect: str | None) -> t.Callable[[Node], bool]:
+def _source_leaf(samples: dict[str, dict[str, bool]], strict: bool, dialect: str | None) -> t.Callable[[Node], bool]:
     """
     Whether a lineage leaf, a column of a table the query reads, holds
     personal data by its name or its sampled values. A table alias that
@@ -509,7 +513,7 @@ def _source_leaf(samples: dict[str, dict[str, list]], strict: bool, dialect: str
             column = order[renamed.index(column)]
         if column not in names:
             return True
-        return looks_like_pii(column) or looks_like_pii(names[column], sample[names[column]])
+        return looks_like_pii(column) or sample[names[column]]
 
     return leaf
 
@@ -534,7 +538,7 @@ def _personal_outputs(tree: exp.Expression, columns: list, source: t.Any, dialec
     strict = source is not None
     unread = strict and any(key not in samples for key in relations)
     refs = unread or any(looks_like_pii(col.name) for col in tree.find_all(exp.Column)) or any(
-        looks_like_pii(col, values) for sample in samples.values() for col, values in sample.items()
+        personal for sample in samples.values() for personal in sample.values()
     )
     renamed = any(alias.columns for alias in tree.find_all(exp.TableAlias))
     selects = _selects(tree)
@@ -579,7 +583,7 @@ def _personal_outputs(tree: exp.Expression, columns: list, source: t.Any, dialec
     return personal
 
 
-def _personal_headings(tree: exp.Expression, samples: dict[str, dict[str, list]], refs: bool, strict: bool) -> bool:
+def _personal_headings(tree: exp.Expression, samples: dict[str, dict[str, bool]], refs: bool, strict: bool) -> bool:
     """
     Whether a pivot of ``tree`` makes column names of the values of a
     column that looks like personal data, by its name or its sampled
@@ -609,7 +613,7 @@ def _personal_headings(tree: exp.Expression, samples: dict[str, dict[str, list]]
         for name in found:
             if sample is None:
                 continue
-            if (own := names.get(name.lower())) is None or looks_like_pii(own, sample[own]):
+            if (own := names.get(name.lower())) is None or sample[own]:
                 return True
     return False
 
