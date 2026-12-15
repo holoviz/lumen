@@ -461,13 +461,13 @@ def test_a_capped_analysis_keeps_the_label_of_its_input(duck):
         ops.add_node(VIEW_ID, {"spec": spec}, name="chart")
         ops.connect("scaled.result", "chart.pipeline")
         upstream, _ = editor.node_provenance(ops.instance_id("totals"))
-        assert upstream.label == "Ad hoc"
+        assert upstream.label == "Custom query"
 
         set_row_ceiling(editor, 1)
         ops.set_config("scaled", {"params": {"factor": 3.0}})
         provenance, by = editor.node_provenance(ops.instance_id("chart"))
         assert by == ops.instance_id("scaled")
-        assert (provenance.label, provenance.kind, provenance.icon) == ("Ad hoc, first 1 rows", "capped", "warning")
+        assert (provenance.label, provenance.kind, provenance.icon) == ("Custom query, first 1 rows", "capped", "warning")
         assert _warns(provenance)
         assert provenance.detail.startswith(upstream.detail.rstrip())
         assert provenance.detail.endswith("The ScaleAmount analysis ran on only the first 1 rows of its input, "

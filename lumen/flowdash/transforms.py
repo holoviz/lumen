@@ -563,7 +563,7 @@ class AggregateNode(TransformNode):
 
     def __flowdash_provenance__(self, via: Sequence[Mapping[str, Any]] = ()) -> dict[str, str] | None:
         """
-        The "Ad hoc" label of the numbers the node aggregates, saying how
+        The "Custom query" label of the numbers the node aggregates, saying how
         they are computed from its input, or "Derived" with the aggregation
         over a metric's rows; nothing for data it only controls, e.g.
         through a filter's ``value``.
@@ -572,7 +572,7 @@ class AggregateNode(TransformNode):
             return None
         if not reads_as_data(self.editor, via):
             return None
-        from .save_metric import derived_label, describe_aggregate
+        from .save_metric import ADHOC_LABEL, derived_label, describe_aggregate
 
         columns, by = list(self.columns), list(self.by)
         found = self._input_provenance()
@@ -580,7 +580,7 @@ class AggregateNode(TransformNode):
         if metric is not None:
             return {"label": derived_label(self.method, metric), "kind": "derived",
                     "detail": describe_aggregate(self.method, columns, by, metric)}
-        return {"label": "Ad hoc", "detail": describe_aggregate(self.method, columns, by, source=self._source_text(found)),
+        return {"label": ADHOC_LABEL, "detail": describe_aggregate(self.method, columns, by, source=self._source_text(found)),
                 "kind": "ad hoc"}
 
     def _input(self) -> str | None:

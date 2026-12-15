@@ -2527,7 +2527,7 @@ class SQLNode(GlobalFilterTarget, LumenNode):
 
     def __flowdash_provenance__(self, via: Sequence[Mapping[str, Any]] = ()) -> dict[str, str] | None:
         """
-        The "Ad hoc" label of the views reading the node's data, saying how
+        The "Custom query" label of the views reading the node's data, saying how
         its query computes their numbers and that no metric was used, and
         through an edge that aggregates its rows how it does so too. Rows a
         query only picks are not labelled unless they are one row or an edge
@@ -2539,8 +2539,8 @@ class SQLNode(GlobalFilterTarget, LumenNode):
         if not reads_as_data(self.editor, via):
             return None
         from .save_metric import (
-            aggregating_step, describe_adhoc_reading, describe_query,
-            picks_rows,
+            ADHOC_LABEL, aggregating_step, describe_adhoc_reading,
+            describe_query, picks_rows,
         )
 
         dialect = _read(getattr(self._input, "dialect", None))
@@ -2555,7 +2555,7 @@ class SQLNode(GlobalFilterTarget, LumenNode):
         detail = describe_query(self.sql, dialect)
         if step is not None:
             detail = describe_adhoc_reading(*step, detail)
-        return {"label": "Ad hoc", "detail": detail, "kind": "ad hoc"}
+        return {"label": ADHOC_LABEL, "detail": detail, "kind": "ad hoc"}
 
     @param.depends("_object", "_error", watch=True)
     def _provenance_changed(self):
