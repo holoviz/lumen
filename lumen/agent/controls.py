@@ -18,6 +18,7 @@ from panel_flowdash.agent import FlowDashDeps, OperationError
 from pydantic import Field
 from pydantic_ai import FunctionToolset, ModelRetry, RunContext
 
+from ..data.sharing import sharing
 from ..data.utils import model_error
 from ..flowdash import (
     FILTER_ID, METRIC_ID, SQL_ID, fetch, filterable_columns, pipeline_columns,
@@ -561,14 +562,16 @@ def add_filter_control(
     types = _column_types(pipeline, None)
     kind = types.get(column)
     inputs = node_disclosure(ops, data)
-    # The control holds the column's values; the reply names them only when data sharing lets the model read them
-    readable = inputs.values and column not in inputs.masked
+    # The control holds the column's values; the reply names them only when data sharing lets the model read them.
+    # A metric dimension its result lacks reads a source column nothing has classified, so masking withholds it.
+    readable = inputs.values and column not in inputs.masked and (
+        not sharing.mask_pii or column in pipeline_columns(pipeline))
     text = label or column.replace("_", " ").strip().capitalize()
     config: dict[str, Any] = {"label": text}
     component = CONTROLS[control]
     kind_text = {"select": "select", "multiselect": "multi-select", "range": "range", "date_range": "date range"}[control]
     if control in ("select", "multiselect"):
-        options = column_values(pipeline, column, limit=MAX_OPTIONS + 1)
+        options = _filter_values(data, pipeline, column, limit=MAX_OPTIONS + 1)
         if not options:
             raise ModelRetry(f"{column!r} of {data!r} has no values to choose from.")
         if len(options) > MAX_OPTIONS:
@@ -602,7 +605,7 @@ def add_filter_control(
     elif control == "range":
         if kind not in NUMERIC:
             raise ModelRetry(f"{column!r} holds {kind or 'non-numeric'} values; a range control takes a numeric column.")
-        span = column_values(pipeline, column, span=True)
+        span = _filter_values(data, pipeline, column, span=True)
         if not span:
             raise ModelRetry(f"{column!r} of {data!r} has no values to span.")
         low, high = span
@@ -613,7 +616,7 @@ def add_filter_control(
     else:
         if kind not in TEMPORAL:
             raise ModelRetry(f"{column!r} holds {kind or 'non-date'} values; a date_range control takes a date column.")
-        span = column_values(pipeline, column, span=True)
+        span = _filter_values(data, pipeline, column, span=True)
         if not span:
             raise ModelRetry(f"{column!r} of {data!r} has no dates to span.")
         low, high = (str(v)[:10] for v in span)
@@ -652,6 +655,14 @@ def add_filter_control(
         f"Placed {kind_text} {name!r} ({summary}) and {nodes} on {data!r}.{column}, "
         f"fed by {name!r}. Reading {reading} now: {wired}.{rest}"
     )
+
+
+def _filter_values(data: str, pipeline: Pipeline, column: str, **kwargs) -> list | tuple | None:
+    """The values or span of ``column`` that a filter control on node ``data`` offers, a failed lookup as a retry."""
+    try:
+        return column_values(pipeline, column, **kwargs)
+    except Exception as exc:
+        raise ModelRetry(f"Reading the values of {column!r} of {data!r} failed: {model_error(exc)}") from exc
 
 
 def _span_summary(low: Any, high: Any, column: str, readable: bool) -> str:

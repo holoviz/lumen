@@ -667,10 +667,11 @@ def _through(ops, name: str, inherited: Disclosure) -> Disclosure:
             return inherited
         config = _graph.config_of(ops, name)
         use = COLUMN_USES[component](config)
-        derived = config.get("column") or ""
-        if derived and config.get("expression"):
+        derived = (config.get("column") or "").strip()
+        expression = (config.get("expression") or "").strip()
+        if derived and expression:
             # An expression that does not parse reads columns nothing can name
-            sqlglot.parse_one(config["expression"], read="duckdb")
+            sqlglot.parse_one(expression, read="duckdb")
         hidden = {str(column).lower() for column in inherited.masked}
         outputs = {*use.reads, *inherited.masked, COUNT_COLUMN, derived} - {""}
         masked = {column for column in outputs if {str(c).lower() for c in use.lineage(column)} & hidden}

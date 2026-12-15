@@ -65,6 +65,13 @@ metrics:
       headcount: "COUNT(*)"
     dimensions:
       person: full_name
+  roster:
+    source: data
+    table: people
+    measures:
+      headcount: "COUNT(*)"
+    dimensions:
+      full_name: full_name
   pivot_pay:
     source: data
     sql: "SELECT * FROM (PIVOT people ON full_name USING sum(salary))"
@@ -1397,7 +1404,8 @@ async def test_a_kpi_of_a_column_named_count_is_not_a_row_count(ctx, monkeypatch
     assert "= 2" in text, text
 
 
-async def test_a_kpi_of_a_derived_column_follows_the_mask_of_what_it_reads(ctx, monkeypatch):
+@pytest.mark.parametrize("spelling", ["copy", " copy "])
+async def test_a_kpi_of_a_derived_column_follows_the_mask_of_what_it_reads(ctx, monkeypatch, spelling):
     from lumen.agent.controls import add_kpi
     from lumen.flowdash.transforms import DERIVE_ID
 
@@ -1405,12 +1413,13 @@ async def test_a_kpi_of_a_derived_column_follows_the_mask_of_what_it_reads(ctx, 
     await list_tables(ctx)
     ops = ctx.deps.ops
     await add_sql(ctx, "data", "ids", "SELECT ssn, LENGTH(employer) AS size FROM contacts")
-    ops.add_node(DERIVE_ID, {"column": "copy", "expression": "ssn"}, name="copied")
+    ops.add_node(DERIVE_ID, {"column": spelling, "expression": " ssn "}, name="copied")
     ops.connect("ids.result", "copied.pipeline")
     ops.add_node(DERIVE_ID, {"column": "size_copy", "expression": "size"}, name="sizes")
     ops.connect("ids.result", "sizes.pipeline")
     text = add_kpi(ctx, "copied", "copy_kpi", column="copy", aggregate="max")
     assert "523" not in text and "withholds" in text, text
+    assert ops.editor.node_component(ops.instance_id("copy_kpi")).value == 523456789
     text = add_kpi(ctx, "sizes", "size_kpi", column="size_copy", aggregate="max")
     assert "= 13" in text, text
 
@@ -1448,6 +1457,46 @@ async def test_a_filter_control_reply_withholds_options_and_bounds(ctx, monkeypa
     assert "523456789" not in text and "-999" not in text and "withholds" in text, text
     widget = ops.editor.node_component(ops.instance_id("span"))._widget
     assert (widget.start, widget.end) == (-999, 523456789)
+
+
+@pytest.mark.parametrize("mask", [False, True])
+async def test_a_filter_control_on_a_metric_field_outside_its_result_follows_masking(ctx, monkeypatch, mask):
+    from lumen.agent.authoring import add_table
+    from lumen.agent.controls import add_filter_control
+
+    monkeypatch.setattr(sharing, "mask_pii", mask)
+    await list_tables(ctx)
+    ops = ctx.deps.ops
+    column = "full_name"
+    await add_metric(ctx, "roster", "heads", ["headcount"], [])
+    add_table(ctx, "heads", "heads_table")
+    with pytest.raises(ModelRetry) as retry:
+        add_filter_control(ctx, "heads", column, "pick", control="select", value="Nobody")
+    if mask:
+        assert leaked(str(retry.value), PERSONAL) == [] and "withholds" in str(retry.value), str(retry.value)
+    else:
+        assert "Zebulon Quarry" in str(retry.value), str(retry.value)
+    add_filter_control(ctx, "heads", column, "pick", control="select")
+    widget = ops.editor.node_component(ops.instance_id("pick"))._widget
+    assert any("Zebulon" in str(option) for option in widget.options)
+
+
+@pytest.mark.parametrize("setting", [("share", "schema"), ("share", "none"), ("mask_pii", True)])
+async def test_a_failing_filter_input_withholds_the_engine_message(ctx, monkeypatch, setting):
+    from lumen.agent.authoring import add_table
+    from lumen.agent.controls import add_filter_control
+    from lumen.flowdash.transforms import DERIVE_ID
+
+    monkeypatch.setattr(sharing, *setting)
+    await list_tables(ctx)
+    ops = ctx.deps.ops
+    await add_sql(ctx, "data", "names", "SELECT full_name, salary FROM people")
+    ops.add_node(DERIVE_ID, {"column": "n", "expression": "CAST(full_name AS INTEGER)"}, name="cast")
+    ops.connect("names.result", "cast.pipeline")
+    add_table(ctx, "cast", "cast_table")
+    with pytest.raises(ModelRetry) as retry:
+        add_filter_control(ctx, "cast", "n", "span", control="range")
+    assert leaked(str(retry.value), PERSONAL) == [] and "withheld" in str(retry.value), str(retry.value)
 
 
 async def test_a_filter_control_reply_names_shared_values(ctx):
