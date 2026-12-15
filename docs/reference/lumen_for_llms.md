@@ -55,8 +55,8 @@ answer.chart    # an Altair or HoloViews object to keep working with
 
 **Apps**
 
-- `lumen-ai serve data.csv` (also `lumen serve`) opens the chat app on the same agents.
-- A YAML spec served with `lumen serve app.yaml` builds a dashboard, a separate and older API.
+- `lumen-ai serve data.csv` opens the chat app on the same agents.
+- `lumen serve flowdash.yaml data.csv` serves the data in a FlowDash app configured by the project file.
 
 ## Errors and fixes
 

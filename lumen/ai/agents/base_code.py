@@ -17,7 +17,7 @@ from typing import TYPE_CHECKING, Any
 import param
 
 from panel.layout import Row
-from panel_material_ui import Button, Details, Markdown
+from panel.ui import Button, Details, Markdown
 
 from ..code_executor import CodeExecutor
 from .base_view import BaseViewAgent

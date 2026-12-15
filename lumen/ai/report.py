@@ -18,12 +18,12 @@ from panel.layout.base import (
     Column, ListLike, NamedListLike, Row,
 )
 from panel.pane import Markdown
-from panel.viewable import Viewable, Viewer
-from panel_material_ui import (
+from panel.ui import (
     Accordion, BreakpointSwitcher, Button, Card, ChatFeed, ChatMessage,
     Checkbox, Container, Dialog, Divider, FileDownload, IconButton, MenuButton,
     Progress, Select, SpeedDial, TextAreaInput, TextInput, Typography,
 )
+from panel.viewable import Viewable, Viewer
 
 from ..util import try_import
 from ..views.base import Panel, View

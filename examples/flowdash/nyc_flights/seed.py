@@ -1,6 +1,6 @@
 """
 Import the demo's dashboards (dashboards/*.yaml) into dashboards.db, the store
-``lumen serve --flowdash`` and ``serve.py`` read in this folder. A dashboard
+``lumen serve`` and ``serve.py`` read in this folder. A dashboard
 already there, and maybe edited since, is left alone; ``--reset`` replaces it.
 
     python seed.py [--owner ana] [--reset]

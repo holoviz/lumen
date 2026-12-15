@@ -20,7 +20,7 @@ from lumen.ai.report import (
 )
 
 try:
-    from panel_material_ui import ChatMessage, Checkbox
+    from panel.ui import ChatMessage, Checkbox
 except ImportError:
     ChatMessage = None
     Checkbox = None
@@ -774,7 +774,7 @@ async def test_to_notebook_string_output():
     assert any("Plain text summary" in s for s in md_sources)
 
 
-@pytest.mark.skipif(ChatMessage is None, reason="panel_material_ui.ChatMessage not available")
+@pytest.mark.skipif(ChatMessage is None, reason="panel.ui.ChatMessage not available")
 async def test_to_notebook_chatmessage_string():
     """ChatMessage with string content is exported as markdown."""
     report = Report(
@@ -789,7 +789,7 @@ async def test_to_notebook_chatmessage_string():
     assert any("Chat response text" in s for s in md_sources)
 
 
-@pytest.mark.skipif(ChatMessage is None, reason="panel_material_ui.ChatMessage not available")
+@pytest.mark.skipif(ChatMessage is None, reason="panel.ui.ChatMessage not available")
 async def test_to_notebook_chatmessage_markdown():
     """ChatMessage wrapping a Markdown pane is exported as markdown."""
     report = Report(

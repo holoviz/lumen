@@ -1,7 +1,7 @@
 """
 Take the README and docs landing screenshots in docs/assets/images/.
 
-Serves the US Wind Turbine Database with `lumen serve --flowdash` and a live
+Serves the US Wind Turbine Database with `lumen serve` and a live
 model, asks the questions the screenshots show, makes a dashboard from the
 answers and captures five surfaces in light and dark at 2x, as WebP. Each
 run makes about 20 model requests.
@@ -89,7 +89,7 @@ def prepare(workdir: Path) -> None:
 def serve(workdir: Path, port: int, model: str) -> subprocess.Popen:
     lumen = shutil.which("lumen", path=str(Path(sys.executable).parent)) or "lumen"
     proc = subprocess.Popen(
-        [lumen, "serve", "wind_turbines.csv", "--flowdash", "--port", str(port), "--agent-model", model],
+        [lumen, "serve", "wind_turbines.csv", "--port", str(port), "--agent-model", model],
         cwd=workdir, stdout=subprocess.DEVNULL,
     )
     for _ in range(180):

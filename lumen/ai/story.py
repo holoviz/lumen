@@ -12,11 +12,11 @@ import param
 from markdown_it import MarkdownIt
 from panel.layout.base import Column, Row
 from panel.pane import Markdown
-from panel.widgets import TextEditor
-from panel_material_ui import (
+from panel.ui import (
     Accordion, Button, Card, Dialog, IconButton, Select, Tabs, TextAreaInput,
     Typography,
 )
+from panel.widgets import TextEditor
 
 from ..config import config
 from ..pipeline import Pipeline

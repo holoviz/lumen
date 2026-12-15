@@ -40,10 +40,8 @@ narwhals = ">=2"
 numpy = "*"
 packaging = "*"
 pandas = "*"
-# both are only on the pyviz dev label so far, as in panel-flowdash's pixi.toml.
-# TODO: Move them to conda-forge once Panel 1.11.3 and panel-material-ui 0.18.0 are out.
+# TODO: Move Panel to conda-forge once 1.11.3 is out.
 panel = { version = ">=1.11.3a0", channel = "pyviz/label/dev" }
-panel-material-ui = { version = ">=0.18.0rc3", channel = "pyviz/label/dev" }
 param = { version = ">=2.5.0", channel = "conda-forge" }
 pillow = ">=13.0.0"
 pip = "*"

@@ -89,7 +89,7 @@ that attempted it.
 ## Dashboard assistant scenarios
 
 `lumen.agent.scenarios` measures the FlowDash dashboard assistant (the drawer agent of
-`lumen serve --flowdash`) on multi-turn scenarios drawn from its playtests: KPIs, filters, titles,
+`lumen serve`) on multi-turn scenarios drawn from its playtests: KPIs, filters, titles,
 layout edits, edits in place, wrong-number traps, chart design, claims against the dashboard and
 runaway turns. Each scenario runs on a small synthetic fixture generated in code, optionally from a
 seeded dashboard, and checks the dashboard every turn leaves (its YAML and the live node outputs,

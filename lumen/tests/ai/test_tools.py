@@ -8,10 +8,10 @@ try:
 except ModuleNotFoundError:
     pytest.skip("lumen.ai could not be imported, skipping tests.", allow_module_level=True)
 
-from panel.viewable import Viewable
-from panel_material_ui import (
+from panel.ui import (
     Button, ChatAreaInput, Column, RadioBoxGroup,
 )
+from panel.viewable import Viewable
 
 from lumen.ai.coordinator import Coordinator
 from lumen.ai.schemas import DocumentChunk, Metaset, TableCatalogEntry

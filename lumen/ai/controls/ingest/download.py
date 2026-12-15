@@ -9,7 +9,7 @@ from urllib.parse import urlparse
 
 import param
 
-from panel_material_ui import (
+from panel.ui import (
     Button, Column as MuiColumn, Row, TextAreaInput,
 )
 

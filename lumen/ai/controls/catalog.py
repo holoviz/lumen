@@ -4,8 +4,8 @@ import asyncio
 
 import param
 
+from panel.ui import Column, Markdown, Tree
 from panel.viewable import Viewer
-from panel_material_ui import Column, Markdown, Tree
 
 from ..config import SOURCE_TABLE_SEPARATOR
 

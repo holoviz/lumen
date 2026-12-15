@@ -4,7 +4,7 @@ from typing import TYPE_CHECKING, Any, TypedDict
 
 import param
 
-from panel_material_ui import TextAreaInput, TextInput, Typography
+from panel.ui import TextAreaInput, TextInput, Typography
 
 from lumen.ai.agents.chat import ChatAgent
 
