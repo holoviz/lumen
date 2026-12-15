@@ -99,9 +99,13 @@ class LumenServe(Serve):
                 FutureWarning, stacklevel=2,
             )
 
+        from panel_flowdash.admin import project_admins
+
         from ..flowdash.analysis import import_analyses
-        from ..flowdash.app import build_routes
-        from ..flowdash.project import PROJECT_FILE, project_beside
+        from ..flowdash.app import build_project_routes
+        from ..flowdash.project import (
+            PROJECT_FILE, existing_project_file, project_beside,
+        )
 
         paths = [str(path) for path in args.files or []]
         yaml_paths = [path for path in paths if Path(path).suffix.lower() in YAML_SUFFIXES]
@@ -110,7 +114,7 @@ class LumenServe(Serve):
         if len(projects) > 1:
             raise ValueError("Serve one project file: give it as --project or as the one YAML path.")
         project = projects[0] if projects else None
-        if project is not None and not Path(project).is_file():
+        if project is not None and existing_project_file(Path(project)) is None:
             raise ValueError(f"The project file {project} does not exist.")
         # Configured as the base command configures it later, so the project file is logged now.
         logging.basicConfig(format=args.log_format, filename=args.log_file)
@@ -119,17 +123,17 @@ class LumenServe(Serve):
             working = Path.cwd() / PROJECT_FILE
             # Read like a given project file, so that one it can't read stops the server
             # rather than serving the app without the access rules it sets.
-            project = project_beside(data) or (working if working.is_file() else None)
+            project = project_beside(data) or existing_project_file(working)
         if project is not None:
             logging.getLogger("lumen.flowdash").info("Reading the project file %s", project)
         analyses = import_analyses(args.analysis) if args.analysis else None
-        routes = build_routes(
+        routes, loaded = build_project_routes(
             data, db_path=args.db_path, agent_model=args.agent_model, project=project,
             upload_dir=args.upload_dir, analyses=analyses,
         )
         self._flowdash_apps = build_applications(routes, location=True)
         self._admin_link_prefix = None
-        if not _project_admins(project):
+        if not project_admins(loaded):
             from panel_flowdash.admin import admin_token
 
             # Printed from customize_server, once the server is bound to its port; the app
@@ -173,16 +177,3 @@ class LumenServe(Serve):
                 server_base_url(server.address, server.port, ssl=self._ssl, prefix=self._admin_link_prefix)
             )
         return server
-
-
-def _project_admins(project: str | Path | None) -> list[str]:
-    """The admins the FlowDash project file names, none without one."""
-    from panel_flowdash.admin import project_admins
-    from panel_flowdash.project import Project, parse_project_data
-
-    if project is None:
-        return []
-    path = Path(project)
-    # build_routes has loaded the file already; one that fails to parse now raises.
-    data, positions = parse_project_data(path.read_text(encoding="utf-8"), str(path))
-    return project_admins(Project(str(path), data, positions, {}))

@@ -45,7 +45,8 @@ from .metrics import (
 )
 from .nodes import SOURCE_ALIASES_KEY, SOURCES_KEY
 from .project import (
-    PROJECT_FILE, Project, ProjectError, load_project, reject_classic_spec,
+    PROJECT_FILE, Project, ProjectError, existing_project_file, load_project,
+    reject_classic_data, reject_classic_spec,
 )
 from .uploads import (
     UPLOAD_DIR, UPLOADS_KEY, Uploads, upload_formats,
@@ -374,7 +375,16 @@ def _report_context(*args: Any, **kwargs: Any) -> Any:
     return report_context(*args, **kwargs)
 
 
-def build_routes(
+def build_routes(*args: Any, **kwargs: Any) -> dict[str, Any]:
+    """
+    The routes of a FlowDash app whose dashboards are built from Lumen's
+    nodes over ``data``, for ``panel.serve`` or ``build_applications``.
+    See ``build_project_routes`` for the parameters.
+    """
+    return build_project_routes(*args, **kwargs)[0]
+
+
+def build_project_routes(
     data: Sequence[str | os.PathLike | Source] = (),
     *,
     db_path: str | os.PathLike | None = None,
@@ -387,10 +397,11 @@ def build_routes(
     upload_dir: str | os.PathLike | None = None,
     decision_model: Any = None,
     **params: Any,
-) -> dict[str, Any]:
+) -> tuple[dict[str, Any], Project]:
     """
     The routes of a FlowDash app whose dashboards are built from Lumen's
-    nodes over ``data``, for ``panel.serve`` or ``build_applications``.
+    nodes over ``data``, for ``panel.serve`` or ``build_applications``,
+    with the project they were built from.
 
     Parameters
     ----------
@@ -503,6 +514,7 @@ def build_routes(
     elif not isinstance(project, Project):
         reject_classic_spec(project)
         project = load_project(project, {**context, "project_dir": Path(project).resolve().parent})
+    reject_classic_data(project.data, project.path)
     _resolve_ollama_models(models, project)
     if analysis_access is None and (rules := project.get(ANALYSES_SECTION)):
         context[ANALYSES_ACCESS_KEY] = rules
@@ -544,7 +556,7 @@ def build_routes(
         **params,
     )
     default_title = "Lumen" if title is None else None
-    return {path: _lumen_session(factory, uploads, data, default_title) for path, factory in routes.items()}
+    return {path: _lumen_session(factory, uploads, data, default_title) for path, factory in routes.items()}, project
 
 
 def _resolve_ollama_models(models: list[dict[str, Any]], project: Project) -> None:
@@ -752,7 +764,7 @@ def _working_project(context: Mapping[str, Any]) -> Project:
     """
     path = Path.cwd() / PROJECT_FILE
     context = {**context, "project_dir": Path.cwd()}
-    if path.is_file():
+    if existing_project_file(path) is not None:
         try:
             return load_project(path, context, lazy=True)
         except ProjectError as exc:
