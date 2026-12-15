@@ -440,7 +440,16 @@ def test_data_section_and_admin_views_filter_by_access(tmp_path):
     assert [m.name for m in admin_page.statuses] == ["headcount", "payroll", "orders_total", "public_orders"]
 
 
-def test_build_routes_attaches_session_access(tmp_path):
+@pytest.fixture
+def isolated_flowdash(monkeypatch):
+    import panel as pn
+
+    for name in ("FLOWDASH_USERS_DATABASE_URL", "FLOWDASH_DATABASE_URL", "FLOWDASH_ADMINS"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(pn.config, "authorize_callback", None)
+
+
+def test_build_routes_attaches_session_access(tmp_path, isolated_flowdash):
     csv = tmp_path / "orders.csv"
     csv.write_text("order_id,amount\n1,50\n2,75\n", encoding="utf-8")
     routes = build_routes([str(csv)], db_path=tmp_path / "dash.db")
@@ -472,7 +481,7 @@ def test_a_route_serving_no_app_is_served_as_it_is():
         assert (serves_lumen(), shows_data()) == (False, False)
 
 
-def test_a_route_serving_an_app_marks_its_document(tmp_path):
+def test_a_route_serving_an_app_marks_its_document(tmp_path, isolated_flowdash):
     from bokeh.document import Document
     from panel.io.document import set_curdoc
 
@@ -487,7 +496,7 @@ def test_a_route_serving_an_app_marks_its_document(tmp_path):
             app.editor.dispose()
 
 
-def test_build_routes_serves_flowdash_sign_in_pages(tmp_path, monkeypatch):
+def test_build_routes_serves_flowdash_sign_in_pages(tmp_path, monkeypatch, isolated_flowdash):
     import panel as pn
 
     users = pytest.importorskip("panel_flowdash.users")
@@ -495,9 +504,6 @@ def test_build_routes_serves_flowdash_sign_in_pages(tmp_path, monkeypatch):
         pytest.skip("panel-flowdash has no sign-in pages")
     from panel_flowdash.app import FlowDashApp
 
-    for name in ("FLOWDASH_USERS_DATABASE_URL", "FLOWDASH_DATABASE_URL", "FLOWDASH_ADMINS"):
-        monkeypatch.delenv(name, raising=False)
-    monkeypatch.setattr(pn.config, "authorize_callback", None)
     monkeypatch.chdir(tmp_path)
     csv = tmp_path / "orders.csv"
     csv.write_text("order_id,amount\n1,50\n", encoding="utf-8")
