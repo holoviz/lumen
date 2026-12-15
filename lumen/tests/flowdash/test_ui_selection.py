@@ -116,6 +116,43 @@ def drag(page, box, x0, x1, y0=0.5, y1=0.5, steps=30, pause=0):
     return left, top
 
 
+FAST_DRAG = """
+([points]) => {
+    const fire = (type, [x, y]) => {
+        let target = document.elementFromPoint(x, y);
+        while (target?.shadowRoot) {
+            const inner = target.shadowRoot.elementFromPoint(x, y);
+            if (!inner || inner === target) break;
+            target = inner;
+        }
+        (target ?? document.body).dispatchEvent(new PointerEvent(type, {
+            bubbles: true, cancelable: true, composed: true, clientX: x, clientY: y,
+            pointerId: 1, pointerType: "mouse", isPrimary: true, button: 0, buttons: type === "pointerup" ? 0 : 1,
+        }));
+    };
+    fire("pointerdown", points[0]);
+    points.slice(1).forEach(point => fire("pointermove", point));
+    fire("pointerup", points[points.length - 1]);
+}
+"""
+
+
+def fast_drag(page, box, x0, x1, y0, y1, steps=30):
+    """Drag across the plot within one browser task.
+
+    Each ``page.mouse.move`` waits for the page to handle the move, which on a
+    slow runner can outlast the selection debounce and split one drag into
+    several selections. Dispatching the whole gesture at once makes it as fast
+    as a real one on any runner.
+    """
+    left, top = box["x"] + box["width"] - 300 - 5, box["y"] + 5
+    points = [
+        [left + 300 * (x0 + (x1 - x0) * i / steps), top + 200 * (y0 + (y1 - y0) * i / steps)]
+        for i in range(steps + 1)
+    ]
+    page.evaluate(FAST_DRAG, [points])
+
+
 def test_brushing_a_chart_filters_the_dashboard_in_the_source_query(page, executed):
     ops, box = open_dashboard(page, BAR)
     kpi, chart, rows = node(ops, "orders"), node(ops, "chart"), node(ops, "rows")
@@ -149,7 +186,7 @@ def test_a_fast_drag_runs_one_query(page, executed):
     kpi = node(ops, "orders")
     executed.clear()
 
-    drag(page, box, 0.05, 0.5, y0=0.05, y1=0.9, steps=30)
+    fast_drag(page, box, 0.05, 0.5, y0=0.05, y1=0.9)
     wait_until(lambda: kpi.value is not None and kpi.value < N, page, timeout=10000)
     page.wait_for_timeout(800)
 
