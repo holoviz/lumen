@@ -126,3 +126,27 @@ def test_referrer_chains_names_the_types_holding_an_object():
     chains = referrer_chains(holder.items[0])
     assert "Cycle <- list <- Holder" in chains
     assert "referrer_chains" not in chains
+
+
+def test_referrer_chains_shows_the_owner_of_a_cycle_not_its_own_containers():
+    class Victim:
+        pass
+
+    class Holder:
+        pass
+
+    class Link:
+        pass
+
+    holder = Holder()
+    victim, other = Victim(), Victim()
+    holder.item = victim
+    link = Link()
+    link.item = other
+    other.link = link
+    # Same call shape as the copy test's failure message.
+    chains = referrer_chains(victim, other)
+    assert "Victim <- Holder" in chains
+    assert "Victim <- Link" in chains
+    assert "tuple_iterator" not in chains
+    assert "tuple" not in chains

@@ -65,7 +65,7 @@ def referrer_chains(*objs, depth: int = 6, width: int = 3) -> str:
     """
     lines = []
     own_code = {referrer_chains.__code__}
-    own_ids = set()
+    own_ids = {id(objs)}
 
     def step(obj, seen, level):
         label = type(obj).__name__

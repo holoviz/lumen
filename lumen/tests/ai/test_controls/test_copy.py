@@ -384,10 +384,10 @@ def test_copy_controls_do_not_keep_the_editor_alive():
     report = {}
     freed = collect(until=lambda: editor_ref() is None and button_ref() is None, report=report)
     if not freed:
-        survivors = [ref() for ref in (editor_ref, button_ref)]
+        editor, button = editor_ref(), button_ref()
         pytest.fail(
-            f"editor alive: {survivors[0] is not None}, button alive: {survivors[1] is not None}, "
-            f"collect() report: {report}, referrers: {referrer_chains(*survivors)}"
+            f"editor alive: {editor is not None}, button alive: {button is not None}, "
+            f"collect() report: {report}, referrers: {referrer_chains(editor, button)}"
         )
 
 
