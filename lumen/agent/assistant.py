@@ -13,7 +13,9 @@ from panel_flowdash.agent import (
     create_agent as create_flowdash_agent,
 )
 from pydantic_ai import Agent, ModelRetry, RunContext
-from pydantic_ai.capabilities import AbstractCapability, ProcessHistory
+from pydantic_ai.capabilities import (
+    AbstractCapability, Capability, ProcessHistory,
+)
 from pydantic_ai.exceptions import (
     ModelAPIError, ModelRequestRejectedError, RetryModelRequest,
 )
@@ -24,7 +26,7 @@ from pydantic_ai.messages import (
 
 from . import _graph
 from .authoring import CheckedConfig, authoring_toolset
-from .controls import controls_toolset
+from .controls import controls_toolset, kpi_toolset
 from .data import data_toolset
 from .edits import KeepTileSlots, add_dashboard_state
 from .explore import OwnNodesOnly
@@ -316,8 +318,7 @@ Place a Lumen/source node only when several tables or SQL nodes need the same so
 and then connect it to their source inputs instead of setting ref.
 """
 
-# Added for an agent that places tiles, i.e. with the place_tile tool, which also gets add_kpi
-# and add_filter_control.
+# Dashboard layout guidance for agents with place_tile.
 LAYOUT_INSTRUCTIONS = """
 ## Laying out the dashboard
 Show each headline number with add_kpi, which puts it in the top bar; a SQL node is not a view.
@@ -369,7 +370,7 @@ CUT_OFF = "Your answer was cut off at the output limit; answer again, more brief
 UNPLACED = ("The user only sees nodes on the dashboard, not run_sql results. Place the query your answer "
             "is based on with add_sql, or change a node with set_config, then answer again.")
 # The tools that place or change a node: the authoring and control tools, and FlowDash's add_node and set_config.
-PLACING_TOOLS = frozenset({*authoring_toolset().tools, *controls_toolset().tools, "add_node", "set_config"})
+PLACING_TOOLS = frozenset({*authoring_toolset().tools, *kpi_toolset().tools, *controls_toolset().tools, "add_node", "set_config"})
 
 
 def _feedback(part: UserPromptPart) -> bool:
@@ -451,12 +452,13 @@ BUILD_ON = """\
 
 # How the Explore view's agent does instead: the dashboard and earlier answers stay as they are.
 EXPLORE_BUILD_ON = """\
-- Your nodes answer in the user's Explore feed, not on the dashboard. Build on the
-  dashboard's nodes and on earlier answers when the question is about them, but never
-  change them. Place each new result with add_sql and each chart with add_chart on a SQL
-  node, or a table with add_table when the user asks to see rows, and use set_config only
+- Show a headline number with add_kpi on a SQL or metric node.
+- Your nodes answer in the feed, not on the open asset. Build on its nodes and on earlier
+  answers when the question is about them, but never change them. Place each new result
+  with add_sql and each chart with add_chart on a SQL node, or a table with add_table
+  when the user asks to see rows, and use set_config only
   to fix a node you placed for the current question. The user can add an answer to the
-  dashboard from its card.
+  dashboard or report from its card.
 - When the question is about what the user will select on a view, e.g. "for the cells I
   lasso", place that view and build the rest on its selection in the same answer. The feed
   shows the view with what follows its selection, and adds them to a dashboard together.
@@ -557,7 +559,12 @@ def create_agent(model: Any = None, *, instructions: str | None = None, model_se
         dashboard_tools = DASHBOARD_TOOLS[dashboard_tools]
     lays_out = dashboard_tools is None or "place_tile" in dashboard_tools
     data, authoring = data_toolset(), authoring_toolset()
-    own = [data, authoring, *([controls_toolset()] if lays_out else [])]
+    own = [data, authoring]
+    # Keep the headless data-only agent and its recorded requests unchanged.
+    if dashboard_tools is None or tuple(dashboard_tools) != DATA_DASHBOARD_TOOLS:
+        own.append(kpi_toolset())
+    if lays_out:
+        own.append(controls_toolset())
     toolsets = [*own, *kwargs.pop("toolsets", [])]
     text = base_instructions + (f"\n{instructions}" if instructions else "")
     editing = [name for toolset in own[1:] for name in toolset.tools]
@@ -587,7 +594,14 @@ def create_agent(model: Any = None, *, instructions: str | None = None, model_se
     if dashboard_tools is not None and "place_tile" in dashboard_tools:
         arrange = " arrange_tiles does that, keeping place_tile sizes." if "arrange_tiles" in dashboard_tools else ""
         filters = GLOBAL_FILTER if "add_filter" in dashboard_tools else LOCAL_FILTER
-        text += LAYOUT_INSTRUCTIONS.format(arrange=arrange, filters=filters)
+        layout = LAYOUT_INSTRUCTIONS.format(arrange=arrange, filters=filters)
+
+        def placement(ctx: RunContext[FlowDashDeps]) -> Capability[FlowDashDeps]:
+            if ctx.deps.profile == "dashboard_edit":
+                return Capability(instructions=layout)
+            return Capability(instructions="Show a headline number with add_kpi, like any other view.")
+
+        capabilities.append(placement)
     if lays_out and ROUTES_LOCAL_FILTER:
         kwargs.setdefault("local_filter", "add_filter_control")
     agent = create_flowdash_agent(

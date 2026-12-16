@@ -1,6 +1,6 @@
 """
 Tools that place a KPI card or a local filter control and wire them to a
-node's rows, for an agent that lays out the dashboard.
+node's rows.
 """
 from __future__ import annotations
 
@@ -8,13 +8,14 @@ import math
 import re
 
 from builtins import format as builtins_format
+from dataclasses import replace
 from typing import Annotated, Any, Literal
 
 import pandas as pd
 import sqlglot
 import yaml
 
-from panel_flowdash.agent import FlowDashDeps, OperationError
+from panel_flowdash.agent import FlowDashDeps, OperationError, offered_in
 from pydantic import Field
 from pydantic_ai import FunctionToolset, ModelRetry, RunContext
 
@@ -253,7 +254,8 @@ def add_kpi(
         names = [f"{name}_{'count' if picked == [COUNT_COLUMN] else picked[0]}"]
     component = _graph.component_of(ops, data)
     reused = None
-    if aggregate and aggregate != "count" and column is not None and not keys:
+    dashboard = ctx.deps.profile == "dashboard_edit"
+    if dashboard and aggregate and aggregate != "count" and column is not None and not keys:
         reused = _shared_aggregate(ops, f"{data}.{port}", aggregate)
     if reused:
         helpers = []
@@ -308,7 +310,8 @@ def add_kpi(
                 placed.connect(value_port, f"{kpi}.value")
             else:
                 placed.connect(frame_port, f"{kpi}.value", [{"op": "column", "column": col}, {"op": "aggregate", "how": "last"}])
-            ops.place_tile(kpi, area="top")
+            if dashboard:
+                ops.place_tile(kpi, area="top")
             shown = _shown(value, spec, prefix, suffix)
             empty = (" Its value is empty: the node has no number there (NULL or no rows), so the card shows a dash;"
                      " check the node's query.") if shown == "empty" else ""
@@ -339,9 +342,10 @@ def add_kpi(
             more = f" and {len(metrics) - MAX_METRICS_LISTED} more" if len(metrics) > MAX_METRICS_LISTED else ""
             adhoc += (f" This app defines metrics: {', '.join(metrics[:MAX_METRICS_LISTED])}{more}. None was used for "
                       "this number; use add_metric if one fits, or ask an admin to define one.")
-    return (f"Placed {len(names)} KPI card(s) in the top bar, showing {how} of {data!r}{per_key}{through}:\n"
+    placement = " in the top bar" if dashboard else ""
+    return (f"Placed {len(names)} KPI card(s){placement}, showing {how} of {data!r}{per_key}{through}:\n"
             + "\n".join([*lines, *([adhoc.strip()] if adhoc else []), *([shared.strip()] if shared else []),
-                         KPI_FILTERS]))
+                         *([KPI_FILTERS] if dashboard else [])]))
 
 
 def _shared_aggregate(ops, upstream: str, method: str) -> tuple[str, str] | None:
@@ -714,9 +718,19 @@ def _link_chart(ops, chart: str, data: str, column: str, name: str, control: str
             "selection highlighted; nothing is filtered until the user selects.")
 
 
+def kpi_toolset() -> FunctionToolset[FlowDashDeps]:
+    async def describe(ctx, tool):
+        if ctx.deps.profile == "dashboard_edit":
+            return tool
+        where = "the report" if ctx.deps.profile.startswith("report_") else "the answer"
+        return replace(tool, description=tool.description.replace("the dashboard's top bar", where))
+
+    kpis = FunctionToolset[FlowDashDeps](max_retries=3, sequential=True)
+    kpis.add_function(add_kpi, prepare=describe)
+    return kpis
+
+
 def controls_toolset() -> FunctionToolset[FlowDashDeps]:
-    """
-    The tools of an agent that lays out the dashboard: add_kpi and
-    add_filter_control, each run alone, as they change the graph.
-    """
-    return FunctionToolset[FlowDashDeps]([add_kpi, add_filter_control], max_retries=3, sequential=True)
+    controls = FunctionToolset[FlowDashDeps](max_retries=3, sequential=True)
+    controls.add_function(add_filter_control, prepare=offered_in("dashboard_edit"))
+    return controls

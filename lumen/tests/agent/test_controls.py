@@ -21,7 +21,7 @@ from lumen.agent.authoring import (
     add_chart, add_metric, add_table, authoring_toolset,
 )
 from lumen.agent.controls import (
-    KPI_ID, add_filter_control, add_kpi, controls_toolset,
+    KPI_ID, add_filter_control, add_kpi, controls_toolset, kpi_toolset,
 )
 from lumen.agent.data import data_toolset
 from lumen.flowdash import FILTER_ID, TABLE_ID, VIEW_ID
@@ -816,7 +816,7 @@ def test_add_kpi_says_it_does_not_follow_the_global_filters(ctx, session):
     session.add_sql("capacity", "SELECT SUM(t_cap) AS capacity FROM turbines")
     assert add_kpi(ctx, "capacity", "capacity_kpi").endswith("KPI cards do not follow the global filter bar's filters; "
                                                              "tell the user if the dashboard has one.")
-    doc = controls_toolset().tools["add_kpi"].tool_def
+    doc = kpi_toolset().tools["add_kpi"].tool_def
     assert "does not follow the global filter bar" in doc.description
     decimals = doc.parameters_json_schema["properties"]["decimals"]["anyOf"][0]
     assert (decimals["minimum"], decimals["maximum"]) == (0, 10)
@@ -906,7 +906,7 @@ def _surface(monkeypatch, **kwargs):
 
 
 TOOL_NAMES = {tool.__name__ for tool in FLOWDASH_TOOLS} | {
-    name for toolset in (data_toolset(), authoring_toolset(), controls_toolset()) for name in toolset.tools
+    name for toolset in (data_toolset(), authoring_toolset(), kpi_toolset(), controls_toolset()) for name in toolset.tools
 } | {"add_filter", "set_title", "arrange_tiles", "add_node"}
 
 
@@ -950,11 +950,21 @@ def test_instructions_name_only_tools_the_agent_has(monkeypatch, kwargs):
     assert not problems, f"The instructions name tools the agent cannot call: {', '.join(problems)}"
 
 
-def test_layout_agent_gets_kpi_and_filter_tools_and_a_shorter_prompt(monkeypatch):
-    layout, offered = _surface(monkeypatch, dashboard_tools="layout")
+async def test_layout_agent_gets_kpi_and_filter_tools_and_a_shorter_prompt(monkeypatch, session):
+    seen = []
+
+    def capture(messages, info):
+        seen.append(info.instructions)
+        return ModelResponse(parts=[TextPart("ok")])
+
+    await create_agent(FunctionModel(capture), dashboard_tools="layout").run("Hi", deps=session.deps)
+    layout = seen[0]
+    _, offered = _surface(monkeypatch, dashboard_tools="layout")
     _, data_tools = _surface(monkeypatch, dashboard_tools="data")
     assert {"add_kpi", "add_filter_control"} <= offered
     assert not {"add_kpi", "add_filter_control"} & data_tools
+    _, explore = _surface(monkeypatch, explore=True)
+    assert "add_kpi" in explore and "add_filter_control" not in explore
     assert "add_kpi" in layout and "add_filter_control" in layout
     assert ("add_filter" in offered) == assistant.HAS_ADD_FILTER
     assert (assistant.GLOBAL_FILTER in layout) == assistant.HAS_ADD_FILTER
@@ -1129,8 +1139,24 @@ async def test_playtest_local_add_filter_in_a_run_points_to_add_filter_control()
     assert "Build a local filter with add_filter_control instead." in str(turn.tool_results["call-1"])
 
 
+@pytest.mark.parametrize("profile", ["dashboard_edit", "report_edit", "report_insert", "chat", "explore"])
+async def test_only_dashboard_edits_offer_a_filter_control(session, profile):
+    seen = {}
+
+    def capture(messages, info):
+        seen.update({tool.name: tool.description for tool in info.function_tools})
+        assert ("add_filter_control" in info.instructions) == (profile == "dashboard_edit")
+        return ModelResponse(parts=[TextPart("ok")])
+
+    session.deps.surface = profile
+    agent = create_agent(FunctionModel(capture), dashboard_tools="layout")
+    await agent.run("What can I do?", deps=session.deps)
+    assert ("add_filter_control" in seen) == (profile == "dashboard_edit")
+    assert ("top bar" in seen["add_kpi"]) == (profile == "dashboard_edit")
+
+
 def test_kpi_and_filter_tools_run_alone():
-    assert all(tool.sequential for tool in controls_toolset().tools.values())
+    assert all(tool.sequential for ts in (kpi_toolset(), controls_toolset()) for tool in ts.tools.values())
 
 
 def test_only_an_agent_offered_templates_is_told_when_to_use_one(monkeypatch):

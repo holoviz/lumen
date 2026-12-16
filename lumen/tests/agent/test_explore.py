@@ -44,7 +44,7 @@ def test_the_explore_agent_has_lumens_tools_but_cannot_remove_nodes():
 def test_explore_builds_follow_ups_on_earlier_answers_and_the_drawer_edits_them():
     assert FOLLOW_UPS in INSTRUCTIONS and EXPLORE_FOLLOW_UPS not in INSTRUCTIONS
     assert EXPLORE_FOLLOW_UPS in EXPLORE_INSTRUCTIONS and FOLLOW_UPS not in EXPLORE_INSTRUCTIONS
-    assert "but never\n  change them" in EXPLORE_INSTRUCTIONS and "remove_node" not in EXPLORE_INSTRUCTIONS
+    assert "but never change them" in EXPLORE_INSTRUCTIONS and "remove_node" not in EXPLORE_INSTRUCTIONS
     assert "use set_config only to fix a node you placed for the current question" in EXPLORE_INSTRUCTIONS.replace("\n  ", " ")
     assert "edit that\n  answer's nodes in place" in INSTRUCTIONS
     assert "remove_node" in tools(create_agent("test"))
@@ -433,6 +433,18 @@ async def test_explore_stops_lumens_tools_once_the_user_opens_another_dashboard(
 
 
 BAR = {"mark": "bar", "encoding": {"x": {"field": "category", "type": "nominal"}, "y": {"field": "total", "type": "quantitative"}}}
+
+
+async def test_explore_can_show_a_kpi_without_editing_the_dashboard(explore_app):
+    explore_app.script(
+        ("add_sql", {"source": _source(explore_app), "name": "totals", "sql": explore_app.totals}),
+        ("add_kpi", {"data": "totals", "name": "categories", "aggregate": "count"}),
+        "Done.",
+    )
+    run = await explore_app.ask("Show the number of categories as a KPI")
+    assert "= 2." in results(explore_app.requests)["call-2"]
+    assert explore_app.explorations.exploration().leaves(run) == ["categories"]
+    assert explore_app.ops.nodes() == []
 
 
 async def test_explore_answers_on_a_fresh_dashboard_from_the_apps_sources(explore_app):

@@ -245,10 +245,10 @@ def test_the_instructions_ask_for_scopes_and_limitations_in_the_answer():
 
 def test_lumen_tools_have_step_labels():
     from lumen.agent.authoring import authoring_toolset
-    from lumen.agent.controls import controls_toolset
+    from lumen.agent.controls import controls_toolset, kpi_toolset
     from lumen.agent.data import data_toolset
 
-    names = {*data_toolset().tools, *authoring_toolset().tools, *controls_toolset().tools}
+    names = {*data_toolset().tools, *authoring_toolset().tools, *kpi_toolset().tools, *controls_toolset().tools}
     assert names == set(TOOL_LABELS)
     for name, label in TOOL_LABELS.items():
         for args in ({}, {"name": "sales", "table": "orders", "column": "region", "metric": "revenue",

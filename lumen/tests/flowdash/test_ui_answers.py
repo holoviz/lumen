@@ -30,9 +30,14 @@ pytestmark = pytest.mark.filterwarnings("ignore:reference already known")
 
 SQL = "SELECT t_state, SUM(p_cap) AS p_cap FROM turbines GROUP BY t_state ORDER BY t_state"
 
-QUESTIONS = {"capacity": "What is the capacity by state?", "readings": "Plot the readings by plant."}
+QUESTIONS = {"count": "How many turbines? Show a KPI.", "capacity": "What is the capacity by state?", "readings": "Plot the readings by plant."}
 
 SCRIPTS = {
+    "count": [
+        ToolCallPart("add_sql", {"source": "local", "name": "total", "sql": "SELECT COUNT(*) AS n FROM turbines"}),
+        ToolCallPart("add_kpi", {"data": "total", "name": "kpi", "label": "Turbine count"}),
+        TextPart("There are three turbines."),
+    ],
     "capacity": [
         ToolCallPart("list_tables", {}),
         ToolCallPart("describe_table", {"table": "turbines", "columns": ["t_state", "p_cap"]}),
@@ -120,6 +125,17 @@ def _serve(page, tmp_path):
     )
     page.set_viewport_size({"width": 1400, "height": 900})
     serve_component(page, routes)
+
+
+def test_a_project_chat_shows_a_kpi(page, tmp_path, monkeypatch, scripted):
+    monkeypatch.chdir(tmp_path)
+    _serve(page, tmp_path)
+    composer = page.locator(".flowdash-home-ask textarea").first
+    composer.fill(QUESTIONS["count"])
+    composer.press("Enter")
+    card = page.locator(".pa-answer-card").first
+    expect(card.get_by_text("Turbine count", exact=True).first).to_be_visible(timeout=30000)
+    expect(card.get_by_text("3", exact=True).first).to_be_visible()
 
 
 def test_an_answer_says_what_it_did_and_notices_data_outside_the_chat(
