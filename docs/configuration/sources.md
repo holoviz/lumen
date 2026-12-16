@@ -271,9 +271,10 @@ with TemporaryDirectory() as directory:
 
 The totals are `100` for North and `25` for South. The settings query shows
 `Europe/Copenhagen` and the temporary directory used as DuckDB's home.
-The full example uses DuckDB 1.5.6. DuckDB 1.2.2 accepts the time zone
-initializer but rejects `SET GLOBAL home_directory`. Omit that initializer
-on older versions if you only need to set the time zone.
+The full example was verified with DuckDB 1.5.0 and 1.5.6. DuckDB 1.2.2 and
+1.4.5 accept the time zone initializer but reject `SET GLOBAL home_directory`.
+On those versions, omit the home directory initializer to run the join with
+the configured time zone.
 
 For Azure Blob Storage, add `INSTALL azure` and `LOAD azure` to
 `initializers`, followed by the `CREATE SECRET` statement for your account.
