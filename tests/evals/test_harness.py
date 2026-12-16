@@ -17,6 +17,7 @@ from pydantic_evals import Case, Dataset
 
 from lumen.ai.agents.sql import SQLAgent, SQLCleanup, make_sql_model
 from lumen.ai.coordinator import Plan
+from lumen.ai.decisions import OpenRouterDecisionModel
 from lumen.ai.editors import VegaLiteEditor
 from lumen.ai.evals.bird import (
     SCORER_STARTUP_GRACE, bird_source, database_path, execute_read_only,
@@ -25,18 +26,18 @@ from lumen.ai.evals.harness import (
     APPLICABILITY, ARCHITECTURE_CHECKS, NOT_APPLICABLE, OUTCOME_CHECKS,
     SUBJECTS, CheckResult, EvalOpenAI, Expected, Inputs, LumenSubject, Output,
     Subject, Turn, TurnArtifacts, _snapshot, artifacts_path, case_fingerprint,
-    evaluate, register_subject, resolve_subject, run_case, run_settings,
-    subject_spec,
+    decision_params, evaluate, register_subject, resolve_subject, run_case,
+    run_settings, subject_spec,
 )
 from lumen.ai.report import ActorTask
-from lumen.ai.tool_trace import ToolCall
+from lumen.ai.tool_trace import DecisionCall, ToolCall, record_trace
 from lumen.ai.usage import Usage as LlmUsage, record_usage
 from lumen.pipeline import Pipeline
 from lumen.sources.duckdb import DuckDBSource
 from lumen.tests.ai.conftest import MockLLM
 from lumen.views import VegaLiteView
 
-from .bird_runner import simulated_bird_case_process
+from .bird_runner import simulated_bird_case_process, subject_options
 from .cases import (
     BIRD_STRATIFIED_IDS, DATASET, SUITE_INSTRUCTIONS, bird_dataset, source,
 )
@@ -542,6 +543,34 @@ async def test_run_case_passes_constructor_params(monkeypatch):
 
     assert created[0][0] == "ExplorerUI" and created[0][1]["log_level"] == "INFO"
     assert created[1][0] == "TableListAgent" and created[1][1]["debug"] is True
+
+
+def test_decision_params_build_the_named_model():
+    assert decision_params({}) == {}
+    params = decision_params({"decision_model": "openrouter", "decision_thresholds": {"planner.clarification": 0.6}})
+    assert isinstance(params["decision_model"], OpenRouterDecisionModel)
+    assert params["decision_thresholds"] == {"planner.clarification": 0.6}
+
+
+def test_subject_options_give_the_lumen_subject_the_decision_model():
+    assert subject_options(False) == {}
+    settings = {"decision_model": "openrouter", "decision_thresholds": {"sql.projection": 0.6}}
+    subject = resolve_subject(None, **subject_options(True, settings))
+    assert isinstance(subject.ui_params["decision_model"], OpenRouterDecisionModel)
+    assert subject.agent_params is subject.ui_params
+    assert subject.sql_cleanup is False
+
+
+@pytest.mark.asyncio
+async def test_run_case_records_decisions(monkeypatch):
+    llm = MockLLM()
+
+    async def respond(self, messages, context):
+        record_trace(llm, DecisionCall("planner.clarification", "accepted", False, 0.98))
+
+    monkeypatch.setattr("lumen.ai.coordinator.planner.Planner.respond", respond)
+    result = await run_case(Inputs(["What data is available?"]), llm, source(Inputs([])))
+    assert [(call.site, call.route) for call in result.turns[0].decisions] == [("planner.clarification", "accepted")]
 
 
 @pytest.mark.asyncio

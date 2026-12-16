@@ -15,12 +15,14 @@ from pathlib import Path
 
 from lumen.ai.evals.bird import bird_source, database_path, download_questions
 from lumen.ai.evals.harness import (
-    APPLICABILITY, DEFAULT_SCORING, DEFAULT_SUBJECT, SUBJECTS, artifacts_path,
-    case_fingerprint, effective_scoring, evaluate, resolve_subject,
-    run_settings, subject_spec,
+    APPLICABILITY, DECISION_MODELS, DEFAULT_SCORING, DEFAULT_SUBJECT, SUBJECTS,
+    artifacts_path, case_fingerprint, effective_scoring, evaluate,
+    resolve_subject, run_settings, subject_spec,
 )
 
-from .bird_runner import default_api, failed_bird_case, run_bird_case_process
+from .bird_runner import (
+    default_api, failed_bird_case, run_bird_case_process, subject_options,
+)
 from .cases import (
     BIRD_STRATIFIED_IDS, DATASET, QUESTION_IDS, QUESTION_URL,
     SUITE_INSTRUCTIONS, bird_dataset, documents, source,
@@ -47,6 +49,9 @@ def main():
     parser.add_argument("--no-sql-cleanup", action="store_true", help="Disable automatic SQL cleanup in evaluation cases")
     parser.add_argument("--output", type=Path, help="Result file (defaults to a timestamped file in tests/evals/results)")
     parser.add_argument("--resume", action="store_true", help="Resume an interrupted parallel BIRD run using --output")
+    parser.add_argument("--decision-model", choices=sorted(DECISION_MODELS), help="Route closed-choice decisions through a decision model")
+    parser.add_argument("--decision-threshold", action="append", default=[], metavar="SITE=VALUE",
+                        help="Override a decision site's minimum certainty, e.g. planner.clarification=0.6")
     parser.add_argument("--workers", type=int, default=18, help="Concurrent isolated BIRD workers (default: 18)")
     parser.add_argument("--subject", default=DEFAULT_SUBJECT,
                         help=f"Subject under evaluation: a registered name ({', '.join(sorted(SUBJECTS))}) "
@@ -65,12 +70,24 @@ def main():
         parser.error("--resume requires parallel BIRD case selection and --output")
     if not 1 <= args.workers <= 64:
         parser.error("--workers must be between 1 and 64")
+    if args.decision_threshold and not args.decision_model:
+        parser.error("--decision-threshold requires --decision-model")
+    settings = {}
+    if args.decision_model:
+        thresholds = {}
+        for item in args.decision_threshold:
+            site, _, value = item.partition("=")
+            try:
+                thresholds[site] = float(value)
+            except ValueError:
+                parser.error(f"--decision-threshold expects SITE=VALUE, got {item!r}")
+        settings = {"decision_model": args.decision_model, "decision_thresholds": thresholds}
     try:
-        subject = resolve_subject(args.subject, **subject_options(args.no_sql_cleanup))
+        subject = resolve_subject(args.subject, **subject_options(args.no_sql_cleanup, settings))
     except (ImportError, AttributeError, ValueError, TypeError) as exc:
         parser.error(f"Invalid --subject: {exc}")
     scoring = effective_scoring(subject, args.scoring)
-    settings = run_settings(subject=subject.name, scoring=scoring)
+    settings = run_settings(settings, subject=subject.name, scoring=scoring)
 
     instructions, instruction_version = SUITE_INSTRUCTIONS[args.suite]
     if args.no_sql_cleanup:
@@ -240,10 +257,6 @@ def run_all_bird(dataset, output, questions, databases, model, provider, key, re
             "correct": sum(case["assertions"].get("execution_accuracy", False) for case in cases),
             "unscorable": sum("execution_accuracy" not in case["assertions"] for case in cases),
              "failed": len(previous["failures"]) if previous else 0}
-
-
-def subject_options(disable_sql_cleanup):
-    return {"sql_cleanup": False} if disable_sql_cleanup else {}
 
 
 if __name__ == "__main__":

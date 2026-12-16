@@ -9,11 +9,19 @@ from pydantic_evals import Dataset
 
 from lumen.ai.evals.bird import BirdExecution, bird_source, database_path
 from lumen.ai.evals.harness import (
-    DEFAULT_SCORING, CheckResult, artifacts_path, evaluate, git_state,
-    model_metadata, resolve_subject,
+    DEFAULT_SCORING, CheckResult, artifacts_path, decision_params, evaluate,
+    git_state, model_metadata, resolve_subject,
 )
 
 CASE_TIMEOUT = 240
+
+
+def subject_options(disable_sql_cleanup, settings=None):
+    """Subject parameters for the CLI options, including the decision model named in ``settings``."""
+    options = {"sql_cleanup": False} if disable_sql_cleanup else {}
+    if params := decision_params(settings):
+        options.update(ui_params=params, agent_params=params)
+    return options
 
 
 def default_api(provider):
@@ -23,7 +31,7 @@ def default_api(provider):
 def run_bird_case(args):
     (index, case, databases, model, provider, key, output, instructions, instruction_version,
      disable_sql_cleanup, settings, api, spec) = args
-    subject = resolve_subject(spec, **({"sql_cleanup": False} if disable_sql_cleanup else {}))
+    subject = resolve_subject(spec, **subject_options(disable_sql_cleanup, settings))
     llm = subject.build_model(model, provider=provider, api_key=key, api=api, instructions=instructions)
     source_factory = lambda inputs: bird_source(database_path(databases, inputs.fixture.removeprefix("bird:")))
     one = Dataset(name="bird_case", cases=[case], evaluators=[CheckResult(), BirdExecution(databases)])
