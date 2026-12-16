@@ -343,6 +343,7 @@ def spec_model():
     (["polygons"], ["v"]),
     ({"type": "text", "text": "polygons"}, {"type": "enum", "value": "v"}),
     ({"polygons": "polygons"}, {"v": "v"}),
+    ([{"type": "text", "text": "polygons"}], [{"type": "enum", "value": "v"}]),
 ])
 def test_a_wrapped_field_value_is_unwrapped(spec_model, kind, z):
     spec = spec_model.model_validate({"chain_of_thought": "", "by": [], "groupby": [], "kind": kind, "z": z})
