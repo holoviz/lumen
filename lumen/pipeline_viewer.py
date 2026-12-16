@@ -163,6 +163,7 @@ def _output_columns(frame: nw.DataFrame[Any], catalog: dict[str, Any]) -> tuple[
 
 def summarize(
     pipeline: Pipeline, data: Any = None, error: Exception | None = None, rows: int = PREVIEW_ROWS,
+    *, error_what: str = "compute the data", compiled_sql: tuple[bool, str | None] | None = None,
 ) -> PipelineSummary:
     """
     Describe ``pipeline`` for display: its provenance, schema, SQL,
@@ -198,14 +199,24 @@ def summarize(
         catalog = {}
         errors.append(_failure("read the schema", e))
 
-    try:
-        raw_sql = pipeline.compiled_sql()
-    except Exception as e:
-        raw_sql = None
-        errors.append(_failure("compile the SQL", e))
-        compiled = False
+    if data is None and error is None:
+        data = pipeline._held_data()
+        if compiled_sql is None and data is not None:
+            compiled_sql = pipeline._held_sql()
+
+    compile_failed = False
+    if compiled_sql is not None:
+        compiled, raw_sql = compiled_sql
     else:
-        compiled = raw_sql is not None
+        try:
+            raw_sql = pipeline.compiled_sql()
+        except Exception as e:
+            raw_sql = None
+            errors.append(_failure("compile the SQL", e))
+            compiled = False
+            compile_failed = True
+        else:
+            compiled = raw_sql is not None
     sql = None if raw_sql is None else _pretty_sql(raw_sql, dialect)
 
     dims: dict[str, int] = {}
@@ -226,20 +237,20 @@ def summarize(
     partial = False
     count: int | None = None
     columns: tuple[ColumnInfo, ...] = ()
-    if data is None and error is None:
-        data = pipeline._held_data()
     if error is not None:
-        errors.append(_failure("compute the data", error))
+        errors.append(_failure(error_what, error))
+    elif compile_failed:
+        pass
     elif compiled and data is None:
         try:
-            frame = pipeline.to_frame(limit=limit)
+            frame = pipeline.to_frame(limit=limit, _sql=raw_sql)
         except Exception as e:
             errors.append(_failure("load a preview", e))
         else:
             partial = len(frame) >= limit
             if partial:
                 try:
-                    count = pipeline.row_count()
+                    count = pipeline.row_count(_sql=raw_sql)
                 except Exception as e:
                     errors.append(_failure("count the rows", e))
             else:
@@ -419,13 +430,17 @@ class _SharedSummary:
         if not self.viewers:
             self._unbind(self._watchers)
             self._unbind(self._component_watchers)
+            if self._on_error in self.pipeline._error_watchers:
+                self.pipeline._error_watchers.remove(self._on_error)
             self.summary = None
 
     def current(self, viewer: PipelineViewer) -> PipelineSummary:
         """The summary a viewer shows when it is created or needs more rows than the others."""
         pipeline = self.pipeline
         summary = self.summary
-        if summary is not None and (not summary.partial or len(summary.frame) >= viewer.preview_rows):
+        if summary is not None and (
+            pipeline._stale or not summary.partial or len(summary.frame) >= viewer.preview_rows
+        ):
             return summary
         summary = summarize(pipeline, rows=self.rows)
         if pipeline._stale:
@@ -443,7 +458,8 @@ class _SharedSummary:
     def _bind(self) -> None:
         pipeline = self.pipeline
         self._watch(pipeline, self._data_changed, "data")
-        self._watch(pipeline, self._stale_changed, "_stale")
+        if self._on_error not in pipeline._error_watchers:
+            pipeline._error_watchers.append(self._on_error)
         if not pipeline._lean:
             return
         self._watch(pipeline, self.apply, "update")
@@ -472,11 +488,17 @@ class _SharedSummary:
 
     def _data_changed(self, event: param.parameterized.Event) -> None:
         if self.viewers:
-            self.publish(summarize(self.pipeline, event.new, rows=self.rows))
+            self.publish(summarize(
+                self.pipeline, event.new, rows=self.rows, compiled_sql=self.pipeline._last_sql,
+            ))
 
-    def _stale_changed(self, event: param.parameterized.Event) -> None:
-        if event.new:
-            self.summary = None
+    def _on_error(
+        self, stage: str, error: Exception, compiled_sql: tuple[bool, str | None] | None,
+    ) -> None:
+        if self.viewers:
+            self.publish(summarize(
+                self.pipeline, error=error, error_what=stage, compiled_sql=compiled_sql,
+            ))
 
     def _changed(self, *events: Any) -> None:
         if self.pipeline.auto_update:
@@ -496,15 +518,23 @@ class _SharedSummary:
         pipeline._stale = False
         values = pipeline._param__private.values
         if values.get("data") is None:
+            pipeline._last_sql = None
             self.publish(summarize(pipeline, rows=self.rows))
             return
         # The data it holds is out of date: it is replaced, which publishes
         # the summary of the new data, or dropped so it is computed when read.
+        pipeline._last_sql = None
+        pipeline._last_error_stage = "compute the data"
         try:
             data = pipeline._compute_data(quiet=True)
         except Exception as e:
             values["data"] = None
-            self.publish(summarize(pipeline, error=e))
+            pipeline._data_valid = False
+            compiled_sql = pipeline._last_sql if pipeline._last_sql is not None else (False, None)
+            self.publish(summarize(
+                pipeline, error=e, error_what=pipeline._last_error_stage or "compute the data",
+                compiled_sql=compiled_sql,
+            ))
         else:
             pipeline.data = data
 
