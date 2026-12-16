@@ -12,6 +12,7 @@ PROJECTED = {"places": TableFacts(geometry={"geometry": False})}
 GRID = {"air": TableFacts(units={"air": "degK", "lat": "degrees_north"})}
 # Plain data; the TableFacts are built inside the tests
 SHOP = {"orders": {"unique": {"id"}}, "items": {"repeated": {"order_id"}}}
+LINE_ITEMS = {**SHOP, "items": {**SHOP["items"], "unique": {("order_id", "line_no")}}}
 
 
 def _facts(spec):
@@ -93,6 +94,8 @@ def test_a_celsius_column_compared_with_kelvin():
      "SUM(o.total) may repeat orders rows: orders.id is unique, but each row is joined to every matching row of items"),
     ("SELECT AVG(orders.total) FROM orders JOIN items ON items.order_id = orders.id", "AVG(orders.total) may repeat orders rows"),
     ("SELECT SUM(o.total) FROM orders o JOIN items i ON o.id = i.order_id AND i.item <> 'Mouse'", "SUM(o.total) may repeat orders rows"),
+    ("SELECT SUM(o.total) FROM orders o JOIN items i ON o.id = i.order_id AND i.status = 'shipped'", "SUM(o.total) may repeat orders rows"),
+    ("SELECT SUM(o.total) FROM orders o JOIN items i ON o.id = i.order_id AND i.line_no = 1", "SUM(o.total) may repeat orders rows"),
     # An AND in parentheses is still a top-level AND
     ("SELECT SUM(o.total) FROM orders o JOIN items i ON (o.id = i.order_id AND i.item <> 'Mouse')", "SUM(o.total) may repeat orders rows"),
     # HAVING is scanned too
@@ -102,6 +105,18 @@ def test_a_celsius_column_compared_with_kelvin():
 def test_review_finds_an_aggregate_repeated_by_a_join_fanout(sql, expected):
     (finding,) = review_sql(sql, _facts(SHOP))
     assert expected in finding
+
+
+@pytest.mark.parametrize("condition", [
+    "i.status = 'shipped'",
+    "j.line_no = 1",
+    "i.line_no = j.line_no",
+    "i.line_no = RANDOM()",
+])
+def test_review_requires_the_full_key_for_the_same_join_pair(condition):
+    sql = f"SELECT SUM(o.total) FROM orders o CROSS JOIN items j JOIN items i ON o.id = i.order_id AND {condition}"
+    (finding,) = review_sql(sql, _facts(LINE_ITEMS))
+    assert "SUM(o.total) may repeat orders rows" in finding
 
 
 @pytest.mark.parametrize("sql, facts", [
@@ -125,9 +140,10 @@ def test_review_finds_an_aggregate_repeated_by_a_join_fanout(sql, expected):
      "SELECT SUM(o.total) FROM orders o JOIN item_counts c ON o.id = c.order_id", SHOP),
     # Not known to repeat, e.g. sampled statistics: a plain 1:1 join is not warned about
     ("SELECT SUM(o.total) FROM orders o JOIN shipments s ON o.id = s.order_id", {"orders": {"unique": {"id"}}, "shipments": {}}),
-    # A column pinned to a constant may make the join one to one
-    ("SELECT SUM(o.total) FROM orders o JOIN items i ON o.id = i.order_id AND i.line_no = 1", SHOP),
-    ("SELECT SUM(o.total) FROM orders o JOIN items i ON o.id = i.order_id AND 1 = i.line_no", SHOP),
+    # Together the equalities fix a known key of items
+    ("SELECT SUM(o.total) FROM orders o JOIN items i ON o.id = i.order_id AND i.line_no = 1", LINE_ITEMS),
+    ("SELECT SUM(o.total) FROM orders o JOIN items i ON o.id = i.order_id AND 1 = i.line_no", LINE_ITEMS),
+    ("SELECT SUM(o.total) FROM orders o JOIN items i ON i.Order_ID = o.id AND i.LINE_NO = o.first_line", LINE_ITEMS),
     # Not a top-level AND: an OR says nothing about which equality holds
     ("SELECT SUM(o.total) FROM orders o JOIN items i ON o.id = i.order_id OR o.code = i.code", SHOP),
     ("SELECT SUM(o.total) FROM orders o JOIN items i ON NOT (o.id = i.order_id)", SHOP),
@@ -160,8 +176,8 @@ def test_fanout_table_facts_take_unique_columns_from_the_statistics():
     from lumen.sources.duckdb import DuckDBSource
 
     source = DuckDBSource(tables={
-        "orders": "SELECT * FROM (VALUES (1, 1000), (2, 500)) t(id, total)",
-        "items": "SELECT * FROM (VALUES (1, 'Laptop'), (1, 'Mouse'), (2, 'Keyboard')) t(order_id, item)",
+        "orders": "SELECT * FROM (VALUES (1, 100), (2, 200)) t(id, total)",
+        "items": "SELECT * FROM (VALUES (1, 'Laptop', 'shipped'), (1, 'Mouse', 'shipped'), (2, 'Keyboard', 'shipped')) t(order_id, item, status)",
     })
     for table in ("orders", "items"):
         get_stats_store().compute(source, table)
@@ -170,6 +186,8 @@ def test_fanout_table_facts_take_unique_columns_from_the_statistics():
     assert "order_id" in facts["items"].repeated and not facts["orders"].repeated
     sql = "SELECT SUM(o.total) FROM orders o JOIN items i ON o.id = i.order_id"
     assert "may repeat orders rows" in review_sql(sql, facts)[0]
+    assert "may repeat orders rows" in review_sql(sql + " AND i.status = 'shipped'", facts)[0]
+    assert review_sql(sql + " AND i.item = 'Mouse'", facts) == []
 
 
 def test_a_having_aggregate_found_in_the_select_list_is_reported_once():

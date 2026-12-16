@@ -48,8 +48,8 @@ class TableFacts:
     geometry: dict[str, bool] = field(default_factory=dict)
     #: CF units of the columns that declare them
     units: dict[str, str] = field(default_factory=dict)
-    #: Columns known to hold each value once: a primary key, or one with as many distinct values as rows
-    unique: set[str] = field(default_factory=set)
+    #: Known unique keys, each a single column name or a tuple of columns unique together
+    unique: set[str | tuple[str, ...]] = field(default_factory=set)
     #: Columns known to hold some value more than once; a column in neither set is not known either way
     repeated: set[str] = field(default_factory=set)
 
@@ -303,12 +303,16 @@ def _fanouts(tree: exp.Expression, tables: dict[str, TableFacts]) -> list[str]:
     """
     known = {name.lower(): facts for name, facts in tables.items()}
 
-    def unique(table: str, column: str) -> bool:
-        return column.lower() in {c.lower() for c in known.get(table.lower(), TableFacts()).unique}
+    def unique(table: str, columns: set[str]) -> bool:
+        for key in known.get(table.lower(), TableFacts()).unique:
+            names = (key,) if isinstance(key, str) else key
+            if names and all(name.lower() in columns for name in names):
+                return True
+        return False
 
     def repeated(table: str, column: str) -> bool:
         facts = known.get(table.lower(), TableFacts())
-        return column.lower() in {c.lower() for c in facts.repeated} and not unique(table, column)
+        return column.lower() in {c.lower() for c in facts.repeated}
 
     findings: list[str] = []
     seen: set[str] = set()
@@ -325,28 +329,34 @@ def _fanouts(tree: exp.Expression, tables: dict[str, TableFacts]) -> list[str]:
         for position, join in enumerate(joins):
             if (join.kind or "").upper() in ("SEMI", "ANTI") or not isinstance(join.this, exp.Table):
                 continue
-            # (alias, column, alias, column) pairs that the join equates
-            pairs: list[tuple[str, str, str, str]] = []
+            # Equal columns in both directions, grouped by the two aliases they connect
+            pairs: dict[tuple[str, str], list[tuple[str, str]]] = {}
+            pinned: dict[str, set[str]] = {}
             terms = _conjuncts(join.args["on"]) if join.args.get("on") is not None else []
             for eq in terms:
                 if not isinstance(eq, exp.EQ):
                     continue
-                sides = [side for side in (eq.this, eq.expression) if isinstance(side, exp.Column) and side.table.lower() in scope]
-                if len(sides) == 2 and sides[0].table.lower() != sides[1].table.lower():
-                    pairs.append((sides[0].table.lower(), sides[0].name, sides[1].table.lower(), sides[1].name))
+                for side, other in ((eq.this, eq.expression), (eq.expression, eq.this)):
+                    if not isinstance(side, exp.Column) or side.table.lower() not in scope:
+                        continue
+                    alias = side.table.lower()
+                    if isinstance(other, exp.Column) and other.table.lower() in scope and other.table.lower() != alias:
+                        pairs.setdefault((alias, other.table.lower()), []).append((side.name, other.name))
+                    elif isinstance(other, (exp.Literal, exp.Boolean)) or _number(other) is not None:
+                        pinned.setdefault(alias, set()).add(side.name.lower())
             if position == 0 and isinstance(from_.this, exp.Table):
                 # JOIN ... USING (col) equates the column of the two tables
-                pairs += [(from_.this.alias_or_name.lower(), c.name, join.this.alias_or_name.lower(), c.name) for c in join.args.get("using") or []]
-            # A column pinned to a constant, e.g. AND i.line_no = 1, may be what makes the join one to one
-            pinned = {
-                side.table.lower()
-                for eq in terms if isinstance(eq, exp.EQ)
-                for side, other in ((eq.this, eq.expression), (eq.expression, eq.this))
-                if isinstance(side, exp.Column) and not other.find(exp.Column)
-            }
-            for left, left_column, right, right_column in pairs:
-                for one, one_column, many, many_column in ((left, left_column, right, right_column), (right, right_column, left, left_column)):
-                    if many not in pinned and unique(scope[one], one_column) and repeated(scope[many], many_column):
+                left, right = from_.this.alias_or_name.lower(), join.this.alias_or_name.lower()
+                for column in join.args.get("using") or []:
+                    for pair in ((left, right), (right, left)):
+                        pairs.setdefault(pair, []).append((column.name, column.name))
+            for (one, many), columns in pairs.items():
+                # For each row of one, the join must fix a whole key of many to rule out repeats.
+                fixed = pinned.get(many, set()) | {name.lower() for _, name in columns}
+                if unique(scope[many], fixed):
+                    continue
+                for one_column, many_column in columns:
+                    if unique(scope[one], {one_column.lower()}) and repeated(scope[many], many_column):
                         repeated_by.setdefault(one, []).append((one_column, scope[many]))
         if not repeated_by:
             continue
