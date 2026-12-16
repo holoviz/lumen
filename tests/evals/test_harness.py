@@ -599,6 +599,7 @@ async def test_numeric_answer_contains_in_sales_cases(name, answer, matches):
     (True, "1", False),
     (False, "0", False),
     (35, "30-35", True),
+    (35, "30\u221235", True),
     (-35, "30-35", False),
     (35, "35USD", True),
     (35, "35k", False),
