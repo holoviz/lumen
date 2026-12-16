@@ -272,13 +272,14 @@ def _answer_contains(answer: str, expected: str | int | float) -> bool:
         return False
 
     # A hyphen between digits separates range endpoints, unlike a leading minus.
+    answer = answer.replace("\N{MINUS SIGN}", "-")
     answer = re.sub(r"(?<=\d)-(?=\d)", " ", answer)
     # Keep signs, grouping and fractional digits together. Allow a currency code
     # after the amount, but reject suffixes that scale it (35k, 35%).
     numbers = re.finditer(
         r"(?<![\w.+-])([+-]?)[$£€₹]?(\d+(?:,\d{3})*(?:\.\d+)?|\.\d+)"
         r"(?:USD)?(?!\w|[.,]\d|%)",
-        answer.replace("\N{MINUS SIGN}", "-"),
+        answer,
     )
     target = Decimal(str(expected))
     return any(Decimal(m[1] + m[2].replace(",", "")) == target for m in numbers)
