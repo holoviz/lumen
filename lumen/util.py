@@ -1102,7 +1102,7 @@ def catch_and_notify(message=None):
                 # Deferred: .state imports extract_refs from this module.
                 from .state import state as session_state
                 if session_state.config and session_state.config.on_error:
-                    state.execute(partial(state.config.on_error, e))
+                    state.execute(partial(session_state.config.on_error, e))
                 if pn.config.notifications:
                     log.error(
                         f"{func.__qualname__!r} raised {type(e).__name__}: {e}"

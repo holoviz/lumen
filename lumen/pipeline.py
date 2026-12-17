@@ -7,7 +7,7 @@ import re
 import sys
 import weakref
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from functools import partial
 from itertools import product
 from typing import (
@@ -22,6 +22,7 @@ import param  # type: ignore
 import sqlglot
 import tqdm  # type: ignore
 
+from panel.io.cache import _generate_hash
 from panel.io.document import unlocked
 from panel.io.state import state as pn_state
 from panel.layout import Column
@@ -182,14 +183,12 @@ class DataFrame(param.DataFrame):
                 obj._update_data(force=True)
         return super().__get__(obj, objtype)
 
-    def __set__(self, obj, val):
-        if obj is not None and getattr(obj, '_initialized', False):
-            if val is None:
-                obj._data_valid = False
-                obj._last_sql = None
-            elif not obj._loading:
-                obj._mark_data_valid()
-        super().__set__(obj, val)
+    def _post_setter(self, obj, val):
+        if isinstance(obj, Pipeline) and obj._initialized:
+            # Param calls this after validation and before notifying data watchers.
+            obj._last_sql, obj._pending_sql = obj._pending_sql, None
+            if obj._lean:
+                obj._data_lean_state = obj._lean_state() if val is not None else None
 
 
 def expand_queries(values, groups=('filters', 'variables')):
@@ -302,21 +301,18 @@ class Pipeline(Viewer, Component):
         self._loading = False
         self._initialized = False
         self._lean = _lean
-        self._data_valid = False
-        self._last_sql: tuple[bool, str | None] | None = None
-        self._last_error_stage: str | None = None
-        self._revision = 0
-        self._origin: weakref.ref[Pipeline] | None = None
-        self._origin_revision: int | None = None
+        self._applying = False
+        self._last_sql: str | None = None
+        self._pending_sql: str | None = None
         self._data_lean_state: tuple[Any, ...] | None = None
-        self._error_watchers: list[Any] = []
+        self._error_watchers: list[Callable[[str, Exception, str | None], None]] = []
         self._component_watchers: list[tuple[param.Parameterized, param.parameterized.Watcher]] = []
         self._column_meta_cache: dict[str, ColumnMeta] | None = None
         self._base_column_meta_cache: dict[str, ColumnMeta] | None = None
         super().__init__(source=source, table=table, filters=filters, schema=schema, **params)
         self._initialized = True
-        if self._param__private.values.get('data') is not None:
-            self._mark_data_valid()
+        if _lean and self._param__private.values.get('data') is not None:
+            self._data_lean_state = self._lean_state()
         if not _lean:
             self._init_callbacks()
 
@@ -333,7 +329,11 @@ class Pipeline(Viewer, Component):
         return self._update_widget_instance
 
     def _apply_update(self, event=None):
-        self.update = True
+        self._applying = True
+        try:
+            self.update = True
+        finally:
+            self._applying = False
 
     def _update_stale(self, event):
         if event.new:
@@ -443,44 +443,25 @@ class Pipeline(Viewer, Component):
         return PipelineViewer(pipeline=self, controls=True)
 
     def _lean_state(self) -> tuple[Any, ...]:
+        # A filtered copy has no watchers and can outlive the pipeline that
+        # shared these components with it. Keep their identity and values.
         return (
-            self.table,
-            id(self.source),
-            getattr(self.source, '_cache_generation', 0),
-            tuple(id(f) for f in self.filters),
-            tuple(id(t) for t in self.transforms),
-            tuple(id(t) for t in self.sql_transforms),
-            self.predicates,
-            self.dataframe_backend,
-            self.sql_pushdown,
+            self.table, self.source, getattr(self.source, '_cache_generation', 0),
+            tuple((f, _generate_hash(f.value)) for f in self.filters),
+            tuple((t, hash(t)) for t in self.transforms),
+            tuple((t, hash(t)) for t in self.sql_transforms),
+            self.predicates, self.dataframe_backend, self.sql_pushdown,
+            self.pipeline._lean_state() if self.pipeline is not None else None,
         )
 
     def _held_is_valid(self) -> bool:
         if self._param__private.values.get('data') is None:
             return False
+        if not self.auto_update:
+            return True
         if self._lean:
-            if not self._data_valid:
-                return False
-            origin = self._origin() if self._origin is not None else None
-            origin_changed = origin is not None and origin._revision != self._origin_revision
-            state_changed = self._lean_state() != self._data_lean_state
-            if (origin_changed or state_changed) and self.auto_update:
-                return False
-        elif self._stale and self.auto_update:
-            return False
-        return True
-
-    def _mark_data_valid(self) -> None:
-        self._data_valid = True
-        if self._lean:
-            origin = self._origin() if self._origin is not None else None
-            self._origin_revision = origin._revision if origin is not None else None
-            self._data_lean_state = self._lean_state()
-
-    def _held_sql(self) -> tuple[bool, str | None] | None:
-        if not self._held_is_valid():
-            return None
-        return self._last_sql
+            return self._lean_state() == self._data_lean_state
+        return not self._stale
 
     def _held_data(self):
         """The data this pipeline holds, or None, without computing it as reading ``data`` does."""
@@ -495,7 +476,7 @@ class Pipeline(Viewer, Component):
         failure instead of notifying it, and stores and publishes nothing.
         """
         held = self._held_data()
-        return self._compute_data(quiet=True) if held is None else held
+        return self._compute_data(sql=self._data_sql(), quiet=True) if held is None else held
 
     def _repr_mimebundle_(self, include=None, exclude=None):
         from .pipeline_viewer import mimebundle
@@ -871,8 +852,8 @@ class Pipeline(Viewer, Component):
     def _with_predicates(self, predicates: tuple[SQLPredicate, ...]) -> Pipeline:
         """
         Return a copy of this pipeline with *predicates* and no watchers. Its
-        ``data`` is computed on first access and it does not update when the
-        filters or transforms it shares with this pipeline change.
+        ``data`` is computed on first access. With auto-update enabled the
+        next read also checks for edits to shared filters and transforms.
         """
         child = type(self)(
             source=self.source,
@@ -892,7 +873,6 @@ class Pipeline(Viewer, Component):
             child._column_meta_cache = dict(self._column_meta_cache)
         if self._base_column_meta_cache is not None:
             child._base_column_meta_cache = dict(self._base_column_meta_cache)
-        child._origin = self._origin if self._lean else weakref.ref(self)
         return child
 
     def _coerce_compound(
@@ -1101,14 +1081,15 @@ class Pipeline(Viewer, Component):
 
         return list(self._cached_query("distinct", query, run))
 
-    def row_count(self, *, _sql: str | None = None) -> int:
+    def row_count(self) -> int:
         """
         Return the number of rows the pipeline yields with its predicates and
         limits applied, counted in SQL when the pipeline runs as one statement.
         """
-        sql = self.compiled_sql() if _sql is None else _sql
-        if sql is None:
-            return len(self.to_frame())
+        sql = self.compiled_sql()
+        return len(self.to_frame()) if sql is None else self._row_count(sql)
+
+    def _row_count(self, sql: str) -> int:
         dialect = P.normalize_dialect(getattr(self.source, "dialect", None))
         query = self._wrap_select(sql, "_lumen_count", exp.Count(this=exp.Star())).sql(dialect=dialect)
 
@@ -1249,7 +1230,7 @@ class Pipeline(Viewer, Component):
 
         return self._cached_query("frame", sql, run)
 
-    def to_frame(self, *, limit: int | None = None, _sql: str | None = None) -> nw.DataFrame[Any]:
+    def to_frame(self, *, limit: int | None = None) -> nw.DataFrame[Any]:
         """Materialize rows as an eager Narwhals :class:`~narwhals.DataFrame`.
 
         SQL runs once per source and compiled statement, so views sharing an
@@ -1259,14 +1240,17 @@ class Pipeline(Viewer, Component):
         if limit is not None and limit < 0:
             raise ValueError(f"limit must be non-negative, got {limit!r}.")
 
-        unbounded = self.compiled_sql() if _sql is None else _sql
+        unbounded = self.compiled_sql()
         if unbounded is None:
-            frame = nw.from_native(self._compute_data(include_predicates=False))
+            frame = nw.from_native(self._compute_data(sql=None, include_predicates=False))
             frame = Q.filter_frame(frame, self.predicates)
             if limit is not None:
                 frame = frame.head(limit)
             return frame.collect() if isinstance(frame, nw.LazyFrame) else frame
 
+        return self._to_frame(unbounded, limit)
+
+    def _to_frame(self, unbounded: str, limit: int | None) -> nw.DataFrame[Any]:
         if limit is not None:
             if getattr(self.source, "cache_data", True):
                 hit, full = Q.source_query_cache(self.source).get(
@@ -1359,19 +1343,14 @@ class Pipeline(Viewer, Component):
             return None
         return SQLColumns(columns=columns)
 
-    def _compute_data(self, *, include_predicates: bool = True, quiet: bool = False):
-        self._last_sql = None
-        self._last_error_stage = 'compute the data'
-        if include_predicates and (self.predicates or self._filter_query()) and self._is_lean_sql():
-            try:
-                sql = self.compiled_sql()
-            except Exception:
-                self._last_sql = (False, None)
-                self._last_error_stage = 'compile the SQL'
-                raise
-            if sql is not None:
-                self._last_sql = (True, sql)
-                return to_backend(self._fetch_frame(sql).to_native(), self.dataframe_backend)
+    def _data_sql(self) -> str | None:
+        if (self.predicates or self._filter_query()) and self._is_lean_sql():
+            return self.compiled_sql()
+        return None
+
+    def _compute_data(self, *, sql: str | None, include_predicates: bool = True, quiet: bool = False):
+        if sql is not None:
+            return to_backend(self._fetch_frame(sql).to_native(), self.dataframe_backend)
 
         query = self._filter_query()
 
@@ -1442,6 +1421,42 @@ class Pipeline(Viewer, Component):
             self._update_data(force=True)
         return get_dataframe_schema(self.data)['items']['properties']
 
+    def _refresh_data(self, *, quiet: bool = False, force: bool = False) -> bool:
+        """Publish a new frame and its SQL together, keeping the previous frame on failure."""
+        sql = None
+        stage = 'compute the data'
+        try:
+            if not quiet:
+                for component in self.filters+self.transforms+self.sql_transforms:
+                    component._sync_refs()
+            stage = 'compile the SQL'
+            sql = self._data_sql()
+            stage = 'compute the data'
+            data = self._compute_data(sql=sql, quiet=quiet)
+        except Exception as e:
+            if force or not self._error_watchers:
+                raise
+            for callback in list(self._error_watchers):
+                callback(stage, e, sql)
+            if not (quiet or self._applying):
+                raise
+            # A viewer's Apply button and quiet filtered previews show an
+            # inline warning instead of the raw exception or notification.
+            if state.config and state.config.on_error:
+                pn.state.execute(partial(state.config.on_error, e))
+            return False
+
+        self._pending_sql = sql
+        try:
+            if pn_state._unblocked(pn_state.curdoc):
+                with unlocked():
+                    self.data = data
+            else:
+                self.data = data
+        finally:
+            self._pending_sql = None
+        return True
+
     @catch_and_notify
     def _update_data(self, *events: param.parameterized.Event, force: bool = False):
         if not self._initialized or self._loading:
@@ -1450,8 +1465,6 @@ class Pipeline(Viewer, Component):
             # They change the columns the result has, not only its rows.
             self._column_meta_cache = None
             self._base_column_meta_cache = None
-        if events and not any(e.name == 'update' for e in events):
-            self._revision += 1
         if not force and not self.auto_update and not self.update:
             self._stale = True
             return
@@ -1459,34 +1472,12 @@ class Pipeline(Viewer, Component):
         self._loading = True
         if self._update_widget_instance is not None:
             self._update_widget_instance.loading = True
-        self._last_sql = None
-        self._last_error_stage = 'compute the data'
         try:
-            # Ensure all refs are up-to-date before we run the pipeline
-            for f in self.filters+self.transforms+self.sql_transforms:
-                f._sync_refs()
-
-            new_data = self._compute_data()
-            self._stale = False
-            self._mark_data_valid()
-            if pn_state._unblocked(pn_state.curdoc):
-                with unlocked():
-                    self.data = new_data
-            else:
-                self.data = new_data
+            if not self._refresh_data(force=force):
+                return
             if state.config and state.config.on_update:
                 pn.state.execute(partial(state.config.on_update, self))
-        except Exception as e:
-            self._param__private.values['data'] = None
-            self._data_valid = False
             self._stale = False
-            if self._error_watchers and not force:
-                stage = self._last_error_stage or 'compute the data'
-                compiled_sql = self._last_sql if self._last_sql is not None else (False, None)
-                for cb in list(self._error_watchers):
-                    cb(stage, e, compiled_sql)
-                return
-            raise
         finally:
             self._loading = False
             if self._update_widget_instance is not None:

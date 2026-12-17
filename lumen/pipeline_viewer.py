@@ -14,8 +14,7 @@ query or the connection string. The SQL is shown as the pipeline runs it,
 so literals written into it, such as the rows of an inline ``VALUES`` table
 or ``UNION``, are visible even when a filter excludes those rows.
 
-It reads the pipeline only through its public query surface and imports
-nothing from ``lumen.views``, ``lumen.filters`` or ``lumen.state``.
+It imports nothing from ``lumen.views``, ``lumen.filters`` or ``lumen.state``.
 """
 from __future__ import annotations
 
@@ -162,7 +161,7 @@ def _output_columns(frame: nw.DataFrame[Any], catalog: dict[str, Any]) -> tuple[
 
 def summarize(
     pipeline: Pipeline, data: Any = None, error: Exception | None = None, rows: int = PREVIEW_ROWS,
-    *, error_what: str = "compute the data", compiled_sql: tuple[bool, str | None] | None = None,
+    *, error_what: str = "compute the data", compiled_sql: str | None = None,
 ) -> PipelineSummary:
     """
     Describe ``pipeline`` for display: its provenance, schema, SQL,
@@ -201,21 +200,18 @@ def summarize(
     if data is None and error is None:
         data = pipeline._held_data()
         if compiled_sql is None and data is not None:
-            compiled_sql = pipeline._held_sql()
+            compiled_sql = pipeline._last_sql
 
-    compile_failed = False
-    if compiled_sql is not None:
-        compiled, raw_sql = compiled_sql
-    else:
+    raw_sql = compiled_sql
+    if raw_sql is None and error_what != "compile the SQL":
         try:
             raw_sql = pipeline.compiled_sql()
         except Exception as e:
-            raw_sql = None
-            errors.append(_failure("compile the SQL", e))
-            compiled = False
-            compile_failed = True
-        else:
-            compiled = raw_sql is not None
+            if error is None:
+                error, error_what = e, "compile the SQL"
+            else:
+                errors.append(_failure("compile the SQL", e))
+    compiled = raw_sql is not None
     sql = None if raw_sql is None else _pretty_sql(raw_sql, dialect)
 
     dims: dict[str, int] = {}
@@ -238,18 +234,16 @@ def summarize(
     columns: tuple[ColumnInfo, ...] = ()
     if error is not None:
         errors.append(_failure(error_what, error))
-    elif compile_failed:
-        pass
-    elif compiled and data is None:
+    elif raw_sql is not None and data is None:
         try:
-            frame = pipeline.to_frame(limit=limit, _sql=raw_sql)
+            frame = pipeline._to_frame(raw_sql, limit)
         except Exception as e:
             errors.append(_failure("load a preview", e))
         else:
             partial = len(frame) >= limit
             if partial:
                 try:
-                    count = pipeline.row_count(_sql=raw_sql)
+                    count = pipeline._row_count(raw_sql)
                 except Exception as e:
                     errors.append(_failure("count the rows", e))
             else:
@@ -437,6 +431,8 @@ class _SharedSummary:
         """The summary a viewer shows when it is created or needs more rows than the others."""
         pipeline = self.pipeline
         summary = self.summary
+        # A longer preview could change even the first rows (e.g. uuid()).
+        # Keep the partial snapshot until Apply, even for a larger new viewer.
         if summary is not None and (
             pipeline._stale or not summary.partial or len(summary.frame) >= viewer.preview_rows
         ):
@@ -492,7 +488,7 @@ class _SharedSummary:
             ))
 
     def _on_error(
-        self, stage: str, error: Exception, compiled_sql: tuple[bool, str | None] | None,
+        self, stage: str, error: Exception, compiled_sql: str | None,
     ) -> None:
         if self.viewers:
             self.publish(summarize(
@@ -514,28 +510,11 @@ class _SharedSummary:
         if not self.viewers:
             return
         pipeline = self.pipeline
-        pipeline._stale = False
-        values = pipeline._param__private.values
-        if values.get("data") is None:
-            pipeline._last_sql = None
+        if pipeline._param__private.values.get("data") is None:
             self.publish(summarize(pipeline, rows=self.rows))
+        elif not pipeline._refresh_data(quiet=True):
             return
-        # The data it holds is out of date: it is replaced, which publishes
-        # the summary of the new data, or dropped so it is computed when read.
-        pipeline._last_sql = None
-        pipeline._last_error_stage = "compute the data"
-        try:
-            data = pipeline._compute_data(quiet=True)
-        except Exception as e:
-            values["data"] = None
-            pipeline._data_valid = False
-            compiled_sql = pipeline._last_sql if pipeline._last_sql is not None else (False, None)
-            self.publish(summarize(
-                pipeline, error=e, error_what=pipeline._last_error_stage or "compute the data",
-                compiled_sql=compiled_sql,
-            ))
-        else:
-            pipeline.data = data
+        pipeline._stale = False
 
 
 def _sql_block(sql: str) -> str:
@@ -559,7 +538,8 @@ class PipelineViewer(Viewer):
         The pipeline to inspect.""")
 
     preview_rows = param.Integer(default=PREVIEW_ROWS, bounds=(1, None), doc="""
-        The most rows the preview displays.""")
+        The most rows the preview displays. While manual edits are pending,
+        viewers share the last preview, even if it has fewer rows, until Apply.""")
 
     summary = param.ClassSelector(class_=PipelineSummary, allow_None=True, constant=True, doc="""
         What is shown about the pipeline, recomputed when it changes.""")

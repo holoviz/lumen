@@ -3,6 +3,7 @@ from __future__ import annotations
 import gc
 import json
 
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import numpy as np
@@ -20,6 +21,7 @@ import lumen.pipeline_viewer as pv
 from lumen.pipeline import Pipeline
 from lumen.pipeline_viewer import PipelineViewer, mimebundle, summarize
 from lumen.sources.base import InMemorySource
+from lumen.state import state
 from lumen.tests.flowdash.test_import_boundary import (
     ROOT, _forbidden, _imported,
 )
@@ -159,9 +161,11 @@ def test_a_dropped_viewer_stops_watching_its_pipeline(pipeline):
     with patch.object(PipelineViewer, "_show"):
         viewer = PipelineViewer(pipeline=pipeline)
     assert len(pipeline.param.watchers["data"]["value"]) == watchers + 1
+    assert len(pipeline._error_watchers) == 1
     del viewer
     gc.collect()
     assert len(pipeline.param.watchers["data"]["value"]) == watchers
+    assert not pipeline._error_watchers
 
 
 def test_displayed_viewer_follows_its_pipeline_until_released(pipeline):
@@ -187,11 +191,11 @@ def test_chained_pipeline_names_its_upstream(pipeline):
 
 
 def test_summary_reports_failures_instead_of_raising(pipeline):
-    with patch.object(Pipeline, "row_count", side_effect=RuntimeError("boom")):
+    with patch.object(Pipeline, "_row_count", side_effect=RuntimeError("boom")):
         summary = summarize(pipeline, rows=2)
     assert summary.rows is None and summary.errors == ("Could not count the rows (RuntimeError).",)
     assert len(summary.frame) == 2 and summary.partial
-    with patch.object(Pipeline, "row_count", side_effect=RuntimeError("boom")):
+    with patch.object(Pipeline, "_row_count", side_effect=RuntimeError("boom")):
         viewer = PipelineViewer(pipeline=pipeline, preview_rows=2)
     assert [a.object for a in viewer.__panel__().select(pn.ui.Alert)] == ["Could not count the rows (RuntimeError)."]
 
@@ -328,7 +332,7 @@ def test_nothing_shows_connection_details_or_error_messages():
     assert summarize(chained).upstream == ("sales from DuckDBSource",)
 
     sql = Pipeline(source=secret, table="sales")
-    with patch.object(Pipeline, "row_count", boom), patch.object(Pipeline, "to_frame", boom):
+    with patch.object(Pipeline, "_row_count", boom), patch.object(Pipeline, "_to_frame", boom):
         viewer = PipelineViewer(pipeline=sql)
         bundle = mimebundle(sql)
     assert [a.object for a in viewer.__panel__().select(pn.ui.Alert)] == ["Could not load a preview (RuntimeError)."]
@@ -379,10 +383,10 @@ def test_failing_transform_runs_once_and_shows_no_driver_message():
 
 
 def test_failing_preview_fetch_is_named_by_its_type_in_the_live_view(pipeline):
-    def boom(self, **kwargs):
+    def boom(self, sql, limit):
         raise RuntimeError("connection failed: sentinel-xyz")
 
-    with patch.object(Pipeline, "to_frame", boom):
+    with patch.object(Pipeline, "_to_frame", boom):
         viewer = PipelineViewer(pipeline=pipeline)
     alerts = [a.object for a in viewer.__panel__().select(pn.ui.Alert)]
     assert alerts == ["Could not load a preview (RuntimeError)."]
@@ -786,8 +790,72 @@ def test_a_larger_preview_is_fetched_once_and_shared(source):
     assert len(small._table._last_frame) == 1 and len(large._table._last_frame) == 3
 
 
+def test_larger_preview_keeps_partial_snapshot_until_apply():
+    """Fetching a longer preview before Apply would change even the first UUID."""
+    source = DuckDBSource(tables={"t": UUIDS}, cache_data=False)
+    limit = SQLLimit(limit=3)
+    pipeline = Pipeline(source=source, table="t", sql_transforms=[limit], auto_update=False)
+    small = PipelineViewer(pipeline=pipeline, preview_rows=1)
+    sample = _samples(small)
+    limit.limit = 2
+    large = PipelineViewer(pipeline=pipeline, preview_rows=5)
+    assert large.summary is small.summary and large.summary.partial
+    assert _samples(large) == sample
+    pipeline.update = True
+    assert len(_samples(large)) == 2 and _samples(small) == _samples(large)[:1]
+
+
+def test_auto_update_failure_reports_to_viewer_and_dashboard(source, monkeypatch):
+    """A viewer doesn't replace normal exceptions, notifications or the dashboard hook."""
+    limit = SQLLimit(limit=3)
+    pipeline = Pipeline(source=source, table="sales", sql_transforms=[limit])
+    previous = pipeline.data
+    viewer = PipelineViewer(pipeline=pipeline)
+    errors = []
+    monkeypatch.setattr(state, "config", SimpleNamespace(on_error=errors.append, raise_with_notifications=False))
+    failure = RuntimeError("fetch failed")
+    with patch.object(source, "get", side_effect=failure) as fetch:
+        with pn.config.set(notifications=False), pytest.raises(RuntimeError, match="fetch failed"):
+            limit.limit = 2
+        assert errors == [failure]
+        assert viewer.summary.frame is None and viewer.summary.errors
+        assert viewer.summary.compiled and "LIMIT 2" in viewer.summary.sql
+        with pn.config.set(notifications=True):
+            before = len(pn.state.notifications.notifications)
+            limit.limit = 1
+            assert len(pn.state.notifications.notifications) == before + 1
+        assert errors == [failure, failure]
+        assert pipeline.data is previous
+        assert fetch.call_count == 2
+
+
+def test_held_sql_belongs_to_the_frame(source):
+    limit = SQLLimit(limit=3)
+    pipeline = Pipeline(source=source, table="sales", sql_transforms=[limit], auto_update=False)
+    filtered, _ = pipeline.apply_filters([Predicate("id", "ge", 1)])
+    assert len(filtered.data) == 3
+    limit.limit = 1
+    # A separate, non-SQL materialization must not replace the held statement.
+    with filtered.param.update(transforms=[Columns(columns=["id"])]):
+        assert len(filtered.to_frame()) == 1
+    assert "LIMIT 3" in summarize(filtered).sql
+    filtered.data = pd.DataFrame({"id": [1]})
+    assert "LIMIT 1" in summarize(filtered).sql
+
+
+def test_filtered_frame_tracks_edits_after_origin_replaces_transform(source):
+    """The copy still uses the original transform after the parent stops watching it."""
+    limit = SQLLimit(limit=3)
+    pipeline = Pipeline(source=source, table="sales", sql_transforms=[limit])
+    filtered, _ = pipeline.apply_filters([Predicate("id", "ge", 1)])
+    pipeline.sql_transforms = []
+    assert len(filtered.data) == 3
+    limit.limit = 1
+    assert summarize(filtered).rows == 1
+
+
 @pytest.mark.parametrize("notifications", [False, True])
-def test_unfiltered_apply_failure_warns_all_viewers_and_clears_previews(notifications):
+def test_unfiltered_apply_failure_warns_all_viewers_and_clears_previews(notifications, monkeypatch):
     fail = [False]
     calls = []
 
@@ -807,13 +875,17 @@ def test_unfiltered_apply_failure_warns_all_viewers_and_clears_previews(notifica
 
     fail[0] = True
     calls.clear()
+    errors = []
+    monkeypatch.setattr(state, "config", SimpleNamespace(on_error=errors.append, on_update=None))
     with pn.config.set(notifications=notifications):
-        notif = pn.state.notifications
-        before = len(notif.notifications) if notif is not None else 0
+        if notifications:
+            before = len(pn.state.notifications.notifications)
         _apply_button(layouts[0]).clicks += 1
-        after = notif.notifications[before:] if notif is not None else []
+        if notifications:
+            assert len(pn.state.notifications.notifications) == before
 
-    assert len(calls) == 1 and not after
+    assert len(calls) == 1
+    assert len(errors) == 1 and isinstance(errors[0], RuntimeError)
     for layout, doc in zip(layouts, docs, strict=True):
         alerts = [a.object for a in layout.select(pn.ui.Alert)]
         assert alerts == ["Could not compute the data (RuntimeError)."]
