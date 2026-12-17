@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import asyncio
 
-from collections.abc import Collection
+from collections.abc import Callable, Collection
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -18,7 +18,9 @@ from sqlglot import exp
 
 from ..transforms.sql import SQLLimit
 from ..util import get_dataframe_schema
-from .relations import cte_binding, listed_reads
+from .relations import (
+    cte_binding, listed_reads, may_name, written_parts,
+)
 from .stats import get_stats_store
 from .utils import results_by
 
@@ -116,7 +118,9 @@ def table_facts(source: Any, tables: list[str]) -> dict[str, TableFacts]:
 async def _probed_geometry(source: Any, sql: str, timeout: float) -> dict[str, bool]:
     """The geometry columns read from the first row that ``sql``, a one-row query of a table, returns."""
     frame = await source.execute_with_timeout(sql, timeout)
-    return _schema_geometry(get_dataframe_schema(frame)["items"]["properties"])
+    # Describing the frame's columns reads its geometries, which may take a while
+    schema = await asyncio.to_thread(get_dataframe_schema, frame)
+    return _schema_geometry(schema["items"]["properties"])
 
 
 def _known_facts(
@@ -247,16 +251,20 @@ def review_source_sql(sql: str, source: Any) -> list[str]:
 
 
 async def areview_source_sql(
-    sql: str, source: Any, timeout: float = REVIEW_TIMEOUT, allowed: Collection[str] | None = None,
+    sql: str, source: Any, timeout: float = REVIEW_TIMEOUT,
+    allowed: Collection[str] | Callable[[list[str]], Collection[str]] | None = None,
+    list_tables: Callable[[Any], list[str]] | None = None,
 ) -> list[str]:
     """
     :func:`review_source_sql` without blocking the event loop: the source's
-    tables are listed off the loop, e.g. by inspecting a database, and
-    their columns read as :func:`source_table_facts` does, within one
-    ``timeout`` for both. A source bound to one thread can only query
-    inline, so it is reviewed against the tables its cached schema holds.
-    Only the tables in ``allowed``, lowercased, are described when given:
-    those the caller's session may read.
+    tables are listed once off the loop, e.g. by inspecting a database,
+    with ``list_tables`` when given, and their columns read as
+    :func:`source_table_facts` does, within one ``timeout`` for both. A
+    query the review could find nothing in lists nothing. A source bound
+    to one thread can only query inline, so it is reviewed against the
+    tables its cached schema holds. Only the tables in ``allowed``,
+    lowercased, are described when given: those the caller's session may
+    read, or a function giving them of the listed tables.
     """
     if (shape := _review_shape(sql, source)) is None:
         return []
@@ -267,7 +275,10 @@ async def areview_source_sql(
         if getattr(source, "_thread_bound", False):
             listed = list(in_memory_schemas(source))
         else:
-            listed = await asyncio.wait_for(asyncio.to_thread(source.get_tables), timeout)
+            listing = asyncio.to_thread(list_tables, source) if list_tables else asyncio.to_thread(source.get_tables)
+            listed = await asyncio.wait_for(listing, timeout)
+        if callable(allowed):
+            allowed = allowed(listed)
     except Exception:
         return []
     if not (tables := _read_tables(tree, listed, allowed)):
@@ -386,12 +397,15 @@ def _spatial(condition: exp.Expression | None) -> bool:
 
 def _unpredicated_joins(tree: exp.Expression, tables: dict[str, TableFacts]) -> list[str]:
     """Joins of two tables that both have geometry, with neither a key nor a spatial predicate."""
-    with_geometry = {name.lower() for name, facts in tables.items() if facts.geometry}
+    with_geometry = [name.lower() for name, facts in tables.items() if facts.geometry]
 
     def stored(table: exp.Expression) -> bool:
-        return isinstance(table, exp.Table) and table.name.lower() in with_geometry and (
-            bool(table.db) or cte_binding(table) is None
-        )
+        if not isinstance(table, exp.Table) or (not table.db and cte_binding(table) is not None):
+            return False
+        # A table listed qualified, e.g. geo.places, as listed_reads matches it
+        parts = written_parts(table)
+        qualified = ".".join(part for part in parts if part)
+        return any(key == qualified or may_name(parts, key.split(".")) for key in with_geometry)
 
     findings = []
     for select in tree.find_all(exp.Select):

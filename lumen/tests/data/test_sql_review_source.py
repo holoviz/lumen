@@ -381,3 +381,28 @@ def test_formatting_a_result_reads_nothing_from_the_source(cls, monkeypatch):
     shown = disclosure(frame, "SELECT n FROM places", source)
     format_exploration_result(frame, shown=shown)
     assert source.calls == []
+
+
+@pytest.mark.parametrize("written, warned", [
+    ("geo.places", True), ("places", True), ("other.places", False),
+])
+def test_a_self_join_of_a_table_listed_with_its_schema_is_matched_by_schema(written, warned):
+    import sqlglot
+
+    tree = sqlglot.parse_one(f"SELECT a.n FROM {written} a CROSS JOIN {written} b", read="duckdb")
+    findings = _unpredicated_joins(tree, {"geo.places": TableFacts(geometry={"geometry": True})})
+    assert bool(findings) == warned, findings
+
+
+async def test_a_review_lists_the_tables_once_and_authorizes_that_listing():
+    class Counted(Places):
+        def get_tables(self):
+            self.calls.append("get_tables")
+            return super().get_tables()
+
+    source, seen = Counted(), []
+    findings = await areview_source_sql(
+        "SELECT a.n FROM places a, places b", source, allowed=lambda listed: seen.append(listed) or listed,
+    )
+    assert "without a spatial predicate" in findings[0]
+    assert source.calls == ["get_tables"] and seen == [["places", "parks"]]

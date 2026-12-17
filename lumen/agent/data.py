@@ -29,9 +29,7 @@ from ..data.sql import (
     fetch_exploration_result, format_exploration_result, prepare_disclosure,
 )
 from ..data.sql_names import check_names, describe, source_schema
-from ..data.sql_review import (
-    REVIEW_TIMEOUT, areview_source_sql, in_memory_schemas,
-)
+from ..data.sql_review import areview_source_sql
 from ..data.stats import get_stats_store
 from ..data.utils import (
     clean_sql, format_error, log_debug, slug_to_table_name,
@@ -628,15 +626,11 @@ async def review_once(ops, source: BaseSQLSource, sql: str) -> str | None:
     without cached metadata are read off the event loop, briefly, and
     only those the session ``ops`` may read.
     """
-    try:
-        if getattr(source, "_thread_bound", False):
-            listed = list(in_memory_schemas(source))
-        else:
-            listed = await asyncio.wait_for(asyncio.to_thread(listed_tables, source), REVIEW_TIMEOUT)
-    except Exception:
-        return None
-    # Only tables the session may read are described, so a denied table is never probed
-    findings = await areview_source_sql(sql, source, allowed=readable_tables(ops, source, listed))
+    # One listing, off the loop and within the review's one deadline, both authorizes and finds the tables;
+    # only tables the session may read are described, so a denied table is never probed
+    findings = await areview_source_sql(
+        sql, source, allowed=lambda listed: readable_tables(ops, source, listed), list_tables=listed_tables,
+    )
     if not findings:
         return None
     try:
@@ -746,22 +740,48 @@ def _restricted() -> bool:
     return sharing.share != "sample" or sharing.mask_pii
 
 
-def withhold_dashboard(ops, doc: Any) -> Any:
+def config_shown(ops, name: str) -> bool:
+    """
+    Whether the model may read the config of node ``name`` on the open
+    dashboard: always for a node whose config the model or the user wrote,
+    e.g. SQL or a heading's text, and otherwise only when data sharing
+    shares the labels of what the node reads, since e.g. a filter's field
+    or a chart's encoding may name a pivot's headings.
+    """
+    if not _restricted():
+        return True
+    try:
+        component = _graph.component_of(ops, name)
+        if component in _AUTHORED or (component in _graph.TEXT_FIELDS and _graph.upstream(ops, name) is None):
+            return True
+        return node_disclosure(ops, name).labels
+    except Exception:
+        return False
+
+
+def withhold_dashboard(ops, doc: Any, verified: bool = True) -> Any:
     """
     The dashboard ``doc``, as parsed from its YAML, with what data sharing
     withholds replaced by :data:`WITHHELD`: the config of a node and the
     transform of an edge reading from one whose columns it withholds, e.g.
     a KPI bound to a pivot's headings, and the values a control offers or
-    starts on from a column whose values it withholds. The widgets keep
-    their values; only what the model reads changes.
+    starts on from a column whose values it withholds. The config of a
+    node the model or the user wrote stays, e.g. SQL, a metric or the text
+    of a heading no node feeds. Unless ``verified``, i.e. ``doc`` is the
+    open dashboard, nothing tells what its nodes read, so every other
+    config is withheld. The widgets keep their values; only what the
+    model reads changes.
     """
     if not _restricted() or not isinstance(doc, dict) or not isinstance(doc.get("nodes"), dict):
         return doc
     doc = copy.deepcopy(doc)
     nodes, edges = doc["nodes"], [edge for edge in doc.get("edges") or [] if isinstance(edge, dict)]
+    fed = {str(edge.get("to", "")).split(".", 1)[0] for edge in edges}
     shown: dict[str, Disclosure] = {}
 
     def of(name: str) -> Disclosure:
+        if not verified:
+            return Disclosure(labels=False, values=False)
         if name not in shown:
             try:
                 shown[name] = node_disclosure(ops, name)
@@ -769,8 +789,11 @@ def withhold_dashboard(ops, doc: Any) -> Any:
                 shown[name] = Disclosure(labels=False, values=False)
         return shown[name]
 
+    def authored(name: str, component: Any) -> bool:
+        return component in _AUTHORED or (component in _graph.TEXT_FIELDS and name not in fed)
+
     for name, node in nodes.items():
-        if isinstance(node, dict) and node.get("component") not in _AUTHORED and node.get("config") and not of(name).labels:
+        if isinstance(node, dict) and not authored(name, node.get("component")) and node.get("config") and not of(name).labels:
             node["config"] = dict.fromkeys(node["config"], WITHHELD) if isinstance(node["config"], dict) else WITHHELD
     for edge in edges:
         source, target = str(edge.get("from", "")), str(edge.get("to", ""))
@@ -781,17 +804,40 @@ def withhold_dashboard(ops, doc: Any) -> Any:
         control, filtered = source.split(".", 1)[0], target.split(".", 1)[0]
         config = (nodes.get(control) or {}).get("config")
         field = ((nodes.get(filtered) or {}).get("config") or {}).get("field")
-        feeders = _graph.feeding_all(ops, f"{filtered}.pipeline")
+        feeders = _graph.feeding_all(ops, f"{filtered}.pipeline") if verified else []
         inputs = of(feeders[0].split(".", 1)[0]) if feeders else Disclosure(labels=False, values=False)
         if isinstance(config, dict) and not (inputs.values and field not in inputs.masked):
             config.update({key: WITHHELD for key in _CONTROL_VALUES if key in config})
     return doc
 
 
+#: What a dashboard tool returns instead of a dashboard, which carries no data
+_DASHBOARD_STATUS = re.compile(
+    r"No dashboard is open\. [^\n]*|Opened '[^\n]*' read-only; its definition is hidden from viewers\."
+)
+
+UNREADABLE_DASHBOARD = ("Data sharing withholds this dashboard: its YAML could not be read, "
+                        "so what it shows of the data cannot be told.")
+
+#: The first line of the open dashboard's YAML, which a stored one lacks
+_REVISION = "# revision:"
+
+
 def withhold_dashboard_text(ops, text: Any) -> Any:
-    """:func:`withhold_dashboard` of a dashboard's YAML, keeping its comment lines but those listing withheld columns."""
+    """
+    :func:`withhold_dashboard` of a dashboard's YAML, keeping its comment
+    lines but those listing withheld columns. Only YAML starting with the
+    open dashboard's revision line is checked against the open dashboard;
+    the YAML of a stored one, whose nodes may share the open one's names
+    but not what they read, keeps no config data sharing could withhold
+    and no column listing. A status message passes unchanged; anything
+    else that is not a dashboard is withheld whole.
+    """
     if not _restricted() or not isinstance(text, str):
         return text
+    if _DASHBOARD_STATUS.fullmatch(text.strip()):
+        return text
+    verified = text.startswith(_REVISION)
     lines = text.splitlines(keepends=True)
     head = list(takewhile(lambda line: line.startswith("#"), lines))
     tail_start = len(lines)
@@ -800,13 +846,15 @@ def withhold_dashboard_text(ops, text: Any) -> Any:
     try:
         doc = yaml.safe_load("".join(lines[len(head):tail_start]))
     except yaml.YAMLError:
-        return text
-    if not isinstance(doc, dict):
-        return text
-    body = yaml.safe_dump(withhold_dashboard(ops, doc), sort_keys=False, allow_unicode=True)
+        return UNREADABLE_DASHBOARD
+    if doc is None:
+        doc = {}
+    if not isinstance(doc, dict) or not isinstance(doc.get("nodes") or {}, dict):
+        return UNREADABLE_DASHBOARD
+    body = yaml.safe_dump(withhold_dashboard(ops, doc, verified), sort_keys=False, allow_unicode=True) if doc else ""
     tail = [
         line for line in lines[tail_start:]
-        if not (match := _SCHEMA_LINE.match(line)) or node_disclosure(ops, match.group(1)).labels
+        if not (match := _SCHEMA_LINE.match(line)) or (verified and node_disclosure(ops, match.group(1)).labels)
     ]
     return "".join([*head, body, *tail])
 
@@ -814,14 +862,25 @@ def withhold_dashboard_text(ops, text: Any) -> Any:
 class WithheldDashboard(AbstractCapability[FlowDashDeps]):
     """
     Applies :func:`withhold_dashboard` to the dashboard YAML FlowDash's
-    tools return, and refuses a call that would write a withheld value
-    back, e.g. a ``replace_dashboard`` of YAML read while sharing withheld
-    a control's options.
+    tools return, refuses a call that would write a withheld value back,
+    e.g. a ``replace_dashboard`` of YAML read while sharing withheld a
+    control's options, and while sharing is restricted leaves out the
+    tools that show the model the dashboard's data, its output samples
+    and pictures, which data sharing cannot filter.
     """
 
     reads = frozenset({"get_dashboard", "open_dashboard"})
+    shows_data = frozenset({"preview_dashboard", "view_dashboard"})
+
+    async def prepare_tools(self, ctx, tool_defs):
+        if not _restricted():
+            return tool_defs
+        return [tool_def for tool_def in tool_defs if tool_def.name not in self.shows_data]
 
     async def wrap_tool_execute(self, ctx, *, call, tool_def, args, handler):
+        if _restricted() and tool_def.name in self.shows_data:
+            return (f"Refused: data sharing keeps the dashboard's data from you, which {tool_def.name} shows; "
+                    "read the dashboard with get_dashboard and the results with list_tables.")
         if _restricted() and WITHHELD in json.dumps(args, default=str):
             return (f"Refused: the call passes {WITHHELD!r}, which stands for a value data sharing keeps from you; "
                     "leave that setting out so the node keeps it.")
@@ -913,6 +972,9 @@ def _describe_node(ops, name: str, sql_chars: int | None) -> str | None:
         if sql_chars is not None and len(sql) > sql_chars:
             sql = f"{sql[:sql_chars]} [... {len(sql) - sql_chars} more characters]"
         return f"- {name} (SQL; {columns}): {sql}"
+    configured = (VIEW_ID, FILTER_ID, ANALYSIS_ID, *TRANSFORM_COMPONENTS, *_graph.TEXT_FIELDS)
+    if (component in configured or _graph.view_kind(component) is not None) and not config_shown(ops, name):
+        return _withheld_line(ops, name, component)
     if component == VIEW_ID:
         spec = config.get("spec")
         spec = spec if isinstance(spec, dict) else {}
@@ -976,6 +1038,21 @@ def _describe_node(ops, name: str, sql_chars: int | None) -> str | None:
             parts.append(str(exc))
         return f"- {name} ({'; '.join(parts)})"
     return None
+
+
+def _withheld_line(ops, name: str, component: str) -> str:
+    """The line of node ``name`` whose config data sharing withholds: its kind and the node it reads."""
+    if component == VIEW_ID:
+        kind = "chart"
+    elif (view := _graph.view_kind(component)) is not None:
+        kind = f"{view.view_type} view"
+    elif component == ANALYSIS_ID:
+        kind = "analysis"
+    elif component in TRANSFORM_COMPONENTS:
+        kind = "transform"
+    else:
+        kind = component.rsplit("/", maxsplit=1)[-1].lower()
+    return f"- {name} ({kind} of {_feeder(ops, name)}; config {WITHHELD})"
 
 
 def _transform_text(component: str, config: dict) -> str:

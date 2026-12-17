@@ -468,8 +468,7 @@ def places():
 
     from lumen.sources.data import read
 
-    source = read({"places": gpd.GeoDataFrame({"n": ["a", "b"]}, geometry=[Point(13.4, 52.5), Point(2.35, 48.86)],
-                                              crs="EPSG:4326")})
+    source = read({"places": gpd.GeoDataFrame({"n": ["a", "b"]}, geometry=[Point(13.4, 52.5), Point(2.35, 48.86)])})
     session = AgentSession(source, FunctionModel(lambda m, i: ModelResponse([TextPart("")])))
     yield SimpleNamespace(deps=session.deps)
     session.close()
@@ -485,6 +484,44 @@ async def test_a_spatial_self_join_without_a_predicate_is_reviewed_once(places):
         await add_sql(places, "data", "pairs", "SELECT a.n, b.n AS m FROM places a JOIN places b ON TRUE")
     assert (await add_sql(places, "data", "pairs", "SELECT a.n, b.n AS m FROM places a JOIN places b ON TRUE")
             ).startswith("Placed SQL node 'pairs'")
+
+
+async def test_the_agent_review_lists_tables_once_off_the_event_loop(places, monkeypatch):
+    from lumen.agent.data import review_once
+
+    source = _graph.output(places.deps.ops, "data", "source")
+    listings = []
+    get_tables = source.get_tables
+
+    def slow_tables():
+        listings.append(1)
+        time.sleep(0.2)
+        return get_tables()
+
+    def slow_sql_expr(table):
+        # DuckDB's own lookup of the table lists the tables again; the review's listing is counted
+        time.sleep(0.2)
+        return f"SELECT * FROM {table}"
+
+    monkeypatch.setattr(source, "get_tables", slow_tables)
+    monkeypatch.setattr(source, "get_sql_expr", slow_sql_expr)
+    ticks = 0
+
+    async def tick():
+        nonlocal ticks
+        while True:
+            await asyncio.sleep(0.02)
+            ticks += 1
+
+    ticker = asyncio.create_task(tick())
+    try:
+        assert await review_once(places.deps.ops, source, "SELECT n FROM places") is None
+        assert listings == []
+        review = await review_once(places.deps.ops, source, "SELECT a.n FROM places a, places b")
+    finally:
+        ticker.cancel()
+    assert "without a spatial predicate" in review
+    assert listings == [1] and ticks >= 10
 
 
 @pytest.mark.parametrize("setting", [("share", "schema"), ("share", "none"), ("mask_pii", True)])
@@ -1053,6 +1090,10 @@ async def test_refusals_beyond_a_pivot_list_no_headings(ctx, monkeypatch, settin
     with pytest.raises(ModelRetry) as retry:
         add_chart(ctx, "narrowed", "chart", {"mark": "bar", "encoding": {"x": {"field": "nobody", "type": "nominal"}}})
     assert "nobody" in str(retry.value) and leaked(str(retry.value), PERSONAL) == [], str(retry.value)
+    # Nor does a listing of it, whose filter field names a heading, while the filter keeps filtering on it
+    for text in (await list_tables(ctx, node="narrowed"), await list_tables(ctx)):
+        assert "narrowed" in text and leaked(text, PERSONAL) == [], text
+    assert _graph.config_of(ctx.deps.ops, "narrowed")["field"] == "Zebulon Quarry"
 
 
 @pytest.mark.parametrize("setting", [("share", "schema"), ("mask_pii", True)])
@@ -1737,6 +1778,127 @@ async def test_the_dashboard_yaml_withholds_control_values_and_pivot_bindings(ct
     refused = await _dashboard_read(ctx, "replace_dashboard", {"dashboard_yaml": texts[0]})
     assert str(refused).startswith("Refused"), refused
     assert ops.editor.node_component(ops.instance_id("span"))._widget.end == 523456789
+
+
+async def test_a_stored_dashboard_with_the_open_ones_node_names_keeps_its_bindings_withheld(ctx, monkeypatch):
+    from panel_flowdash.agent import tools
+
+    from lumen.agent.data import WithheldDashboard
+
+    monkeypatch.setattr(sharing, "share", "schema")
+    await list_tables(ctx)
+    ops = ctx.deps.ops
+    await add_sql(ctx, "data", "pivoted", "SELECT * FROM (PIVOT people ON full_name USING sum(salary))")
+    ops.add_node("Lumen/filter", {"field": "Zebulon Quarry"}, name="narrowed")
+    ops.connect("pivoted.result", "narrowed.pipeline")
+    # A stored dashboard reads as the open one does, but without its revision line
+    revision, stored = tools.get_dashboard(ctx).split("\n", 1)
+    assert revision.startswith("# revision:") and "Zebulon" in stored
+    ops.remove_node("narrowed")
+    ops.remove_node("pivoted")
+    # The same names on the open dashboard, reading columns data sharing shares
+    await add_sql(ctx, "data", "pivoted", "SELECT full_name FROM people")
+    ops.add_node("Lumen/filter", {"field": "full_name"}, name="narrowed")
+    ops.connect("pivoted.result", "narrowed.pipeline")
+
+    async def handler(args):
+        return stored
+
+    text = await WithheldDashboard().wrap_tool_execute(
+        ctx, call=None, tool_def=SimpleNamespace(name="get_dashboard"), args={"dashboard_id": "pay"}, handler=handler,
+    )
+    assert "narrowed" in text and "<withheld by data sharing>" in text and leaked(text, PERSONAL) == [], text
+    # The open dashboard is still read against its own nodes
+    assert "field: full_name" in await _dashboard_read(ctx)
+
+
+@pytest.mark.parametrize("returned", [
+    "nodes: [unclosed\n  - Zebulon Quarry\n", "- Zebulon Quarry\n", "nodes:\n  - Zebulon Quarry\n",
+])
+async def test_a_dashboard_read_that_is_no_dashboard_is_withheld_whole(ctx, monkeypatch, returned):
+    from lumen.agent.data import UNREADABLE_DASHBOARD, WithheldDashboard
+
+    monkeypatch.setattr(sharing, "share", "schema")
+
+    async def handler(args):
+        return returned
+
+    text = await WithheldDashboard().wrap_tool_execute(
+        ctx, call=None, tool_def=SimpleNamespace(name="get_dashboard"), args={}, handler=handler,
+    )
+    assert text == UNREADABLE_DASHBOARD
+
+
+@pytest.mark.parametrize("returned", [
+    "No dashboard is open. Call new_dashboard to start a blank dashboard.",
+    "Opened 'Pay' read-only; its definition is hidden from viewers.",
+])
+async def test_a_dashboard_tool_status_passes_unchanged(ctx, monkeypatch, returned):
+    from lumen.agent.data import WithheldDashboard
+
+    monkeypatch.setattr(sharing, "share", "schema")
+
+    async def handler(args):
+        return returned
+
+    text = await WithheldDashboard().wrap_tool_execute(
+        ctx, call=None, tool_def=SimpleNamespace(name="open_dashboard"), args={}, handler=handler,
+    )
+    assert text == returned
+
+
+@pytest.mark.parametrize("setting", [("share", "schema"), ("mask_pii", True)])
+async def test_authored_text_stays_in_the_dashboard_beside_a_withheld_control(ctx, monkeypatch, setting):
+    from lumen.agent.authoring import add_table
+    from lumen.agent.controls import add_filter_control
+    from lumen.agent.edits import dashboard_state
+
+    monkeypatch.setattr(sharing, *setting)
+    await list_tables(ctx)
+    ops = ctx.deps.ops
+    ops.add_node(_graph.HEADING_ID, {"text": "Regional totals"}, name="title")
+    await add_sql(ctx, "data", "rows", "SELECT full_name, ssn FROM people CROSS JOIN contacts")
+    add_table(ctx, "rows", "rows_table")
+    add_filter_control(ctx, "rows", "ssn", "span", control="range")
+    texts = [await _dashboard_read(ctx), dashboard_state(ops), await list_tables(ctx)]
+    for text in texts:
+        assert "Regional totals" in text and "523456789" not in text, text
+    assert "<withheld by data sharing>" in texts[0]
+
+
+@pytest.mark.parametrize("share", ["sample", "schema", "none"])
+async def test_the_full_assistant_offers_no_dashboard_samples_or_pictures_while_sharing_is_restricted(
+    monkeypatch, share,
+):
+    from pydantic_ai.messages import ToolCallPart
+
+    from lumen.agent.assistant import create_agent
+
+    monkeypatch.setattr(sharing, "share", share)
+    offered = []
+
+    def respond(messages, info):
+        if not offered:
+            offered.extend(tool.name for tool in info.function_tools)
+            return ModelResponse([ToolCallPart("get_dashboard", {}), ToolCallPart("preview_dashboard", {})])
+        return ModelResponse([TextPart("Done.")])
+
+    model = FunctionModel(respond)
+    session = AgentSession(DuckDBSource(uri=":memory:", tables=TABLES), model,
+                           agent=create_agent(model, dashboard_tools=None))
+    try:
+        session.add_sql("pivoted", "SELECT * FROM (PIVOT people ON full_name USING sum(salary))")
+        session.ops.add_node("Lumen/filter", {"field": "Zebulon Quarry"}, name="narrowed")
+        session.ops.connect("pivoted.result", "narrowed.pipeline")
+        turn = await session.ask("What does the dashboard show?")
+    finally:
+        session.close()
+    assert "get_dashboard" in offered
+    returns = " ".join(map(str, turn.tool_results.values()))
+    if share == "sample":
+        assert "preview_dashboard" in offered and "Zebulon" in returns
+    else:
+        assert "preview_dashboard" not in offered and leaked(returns, PERSONAL) == [], returns
 
 
 async def test_the_dashboard_yaml_is_unchanged_while_sharing_rows(ctx):
