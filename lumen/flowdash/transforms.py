@@ -476,8 +476,8 @@ def _select_use(config: Mapping[str, Any]) -> ColumnUse:
 
 
 def _derive_use(config: Mapping[str, Any]) -> ColumnUse:
-    derived = config.get("column") or ""
-    read = expression_columns(config.get("expression") or "")
+    derived = (config.get("column") or "").strip()
+    read = expression_columns((config.get("expression") or "").strip())
     return ColumnUse(read, lambda column: read if column == derived else {column})
 
 

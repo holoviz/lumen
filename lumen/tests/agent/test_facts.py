@@ -192,7 +192,8 @@ async def test_filter_notes_are_withheld_when_the_sharing_level_hides_values(con
     await list_tables(ctx)
     monkeypatch.setattr(sharing, "share", share)
     text = await run_sql(ctx, TEXAS_SHARE.format("Texas"))
-    assert "zero or NULL" in text and "No row" not in text and "'TX'" not in text
+    # Nor does it say the share is zero, which is a value
+    assert "zero or NULL" not in text and "No row" not in text and "'TX'" not in text
 
 
 async def test_filter_notes_are_withheld_for_personal_data(context, monkeypatch):
@@ -362,3 +363,24 @@ async def test_facts_on_a_sqlite_source(tmp_path, today):
     notes = await query_notes(source, sql, source.execute(sql), lambda table: store.get(source, table))
     assert "No row of turbines has t_state = 'Texas'. The closest stored values: 'TX' (103 rows)." in notes
     assert not any("vestas" in note for note in notes)
+
+
+@pytest.mark.parametrize("share", ["sample", "schema", "none"])
+async def test_query_notes_list_the_tables_once_off_the_loop_and_only_when_they_can_note(monkeypatch, share):
+    import threading
+
+    source = fixture_source("turbines")
+    store = get_stats_store()
+    await stats_of(source, "turbines")
+    sql = "SELECT COUNT(*) AS n FROM turbines WHERE t_state = 'Texas'"
+    frame = source.execute(sql)
+    listings = []
+    get_tables = source.get_tables
+    monkeypatch.setattr(source, "get_tables", lambda: listings.append(threading.current_thread()) or get_tables())
+    monkeypatch.setattr(sharing, "share", share)
+    notes = await query_notes(source, sql, frame, lambda table: store.get(source, table))
+    if share == "sample":
+        assert any("t_state = 'Texas'" in note for note in notes), notes
+        assert len(listings) == 1 and listings[0] is not threading.main_thread()
+    else:
+        assert notes == [] and listings == []

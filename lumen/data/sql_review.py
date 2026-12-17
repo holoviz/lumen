@@ -6,6 +6,9 @@ compared in the wrong unit.
 """
 from __future__ import annotations
 
+import asyncio
+
+from collections.abc import Callable, Collection
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -13,7 +16,13 @@ import sqlglot
 
 from sqlglot import exp
 
+from ..transforms.sql import SQLLimit
+from ..util import get_dataframe_schema
+from .relations import (
+    cte_binding, listed_reads, may_name, written_parts,
+)
 from .stats import get_stats_store
+from .utils import results_by
 
 #: Functions whose result is in the units of the geometry's CRS
 _MEASURES = {"ST_AREA", "ST_LENGTH", "ST_PERIMETER", "ST_DISTANCE"}
@@ -53,33 +62,179 @@ class TableFacts:
     units: dict[str, str] = field(default_factory=dict)
 
 
+#: Seconds a review waits for the columns of the tables it has no cached facts on
+REVIEW_TIMEOUT = 5
+
+
+def _schema_geometry(schema: dict[str, Any]) -> dict[str, bool]:
+    return {
+        column: bool(props.get("geographic")) for column, props in schema.items()
+        if isinstance(props, dict) and props.get("format") == "geometry"
+    }
+
+
+def _cached_geometry(source: Any, table: str) -> dict[str, bool] | None:
+    """
+    The geometry columns of ``source``'s ``table`` and whether their CRS is
+    geographic, from its cached stats or schema, so it costs no query; None
+    when neither is cached.
+    """
+    stats = get_stats_store().get(source, table)
+    if stats is not None:
+        # GEOMETRY('EPSG:4326') and the like
+        return {
+            column.name: geographic_crs(column.type) for column in stats.columns
+            if (column.type or "").upper().startswith("GEOMETRY")
+        }
+    try:
+        schema = (source._get_schema_cache() or {}).get(table)
+    except Exception:
+        schema = None
+    return _schema_geometry(schema) if isinstance(schema, dict) else None
+
+
+def _units(source: Any, table: str) -> dict[str, str]:
+    # Only gridded sources (XArraySQLSource) know their columns' CF units
+    column_units = getattr(source, "column_units", None)
+    return column_units(table) if callable(column_units) else {}
+
+
 def table_facts(source: Any, tables: list[str]) -> dict[str, TableFacts]:
     """The geometry CRSs and CF units of ``source``'s ``tables`` that :func:`review_sql` checks a query against."""
     facts = {}
     for table in tables:
-        stats = get_stats_store().get(source, table)
-        if stats is not None:
-            # Cached, so the review costs no query: GEOMETRY('EPSG:4326') and the like
-            geometry = {
-                column.name: geographic_crs(column.type) for column in stats.columns
-                if (column.type or "").upper().startswith("GEOMETRY")
-            }
-        else:
+        geometry = _cached_geometry(source, table)
+        if geometry is None:
             try:
                 # One row is enough for the CRS; the full schema would scan the table
-                schema = source.get_schema(table, limit=1)
+                geometry = _schema_geometry(source.get_schema(table, limit=1))
             except Exception:
                 # The review is advice; a table it cannot describe is skipped
                 continue
-            geometry = {
-                column: bool(props.get("geographic")) for column, props in schema.items()
-                if isinstance(props, dict) and props.get("format") == "geometry"
-            }
-        # Only gridded sources (XArraySQLSource) know their columns' CF units
-        column_units = getattr(source, "column_units", None)
-        units = column_units(table) if callable(column_units) else {}
-        facts[table] = TableFacts(geometry=geometry, units=units)
+        facts[table] = TableFacts(geometry=geometry, units=_units(source, table))
     return facts
+
+
+async def _probed_geometry(source: Any, sql: str, timeout: float) -> dict[str, bool]:
+    """The geometry columns read from the first row that ``sql``, a one-row query of a table, returns."""
+    frame = await source.execute_with_timeout(sql, timeout)
+    # Describing the frame's columns reads its geometries, which may take a while
+    schema = await asyncio.to_thread(get_dataframe_schema, frame)
+    return _schema_geometry(schema["items"]["properties"])
+
+
+def _known_facts(
+    source: Any, tables: list[str],
+) -> tuple[dict[str, dict | None], dict[str, str], dict[str, dict[str, str]]]:
+    """
+    The cached geometry of ``tables``, None for a table with none cached,
+    the one-row query that reads the geometry of each of those, and the
+    units of every table's columns. All may ask the source for its tables'
+    SQL or read its cache from disk, so this runs off the event loop.
+    """
+    geometry, probes = {}, {}
+    units = {table: _units(source, table) for table in tables}
+    for table in tables:
+        geometry[table] = _cached_geometry(source, table)
+        if geometry[table] is None:
+            try:
+                probes[table] = SQLLimit(limit=1, read=source.dialect).apply(source.get_sql_expr(table))
+            except Exception:
+                continue
+    return geometry, probes, units
+
+
+async def source_table_facts(
+    source: Any, tables: list[str], timeout: float = REVIEW_TIMEOUT,
+) -> dict[str, TableFacts]:
+    """
+    :func:`table_facts` without blocking the event loop, for at most
+    ``timeout`` seconds in all: cached stats and schemas are read and the
+    tables without them probed, one row each, off the loop. A table not
+    described in time is reviewed by its units alone. A source bound to one
+    thread can only query inline, so only its cached schema is read.
+    """
+    if getattr(source, "_thread_bound", False):
+        return _materialized_facts(source, tables)
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout
+    try:
+        geometry, probes, units = await asyncio.wait_for(asyncio.to_thread(_known_facts, source, tables), timeout)
+    except Exception:
+        geometry, probes, units = dict.fromkeys(tables), {}, {}
+    if probes and deadline > loop.time():
+        found = await results_by(
+            {table: _probed_geometry(source, sql, deadline - loop.time()) for table, sql in probes.items()}, deadline,
+        )
+        for table in probes:
+            geometry[table] = found[table] if isinstance(found.get(table), dict) else None
+    return {
+        table: TableFacts(geometry=found or {}, units=units.get(table, {}))
+        for table, found in geometry.items()
+    }
+
+
+def in_memory_schemas(source: Any) -> dict[str, Any]:
+    """The schemas ``source`` holds in memory, which costs no query and reads no file."""
+    cached = getattr(source, "_schema_cache", None)
+    return cached if isinstance(cached, dict) else {}
+
+
+def _materialized_facts(source: Any, tables: list[str]) -> dict[str, TableFacts]:
+    """The geometry ``source``'s in-memory schemas hold on ``tables``, without asking the source anything else."""
+    cached = in_memory_schemas(source)
+    return {
+        table: TableFacts(geometry=_schema_geometry(cached[table]), units={})
+        for table in tables if isinstance(cached.get(table), dict)
+    }
+
+
+def _review_shape(sql: str, source: Any) -> tuple[exp.Expression, str | None] | None:
+    """
+    ``sql`` parsed in the dialect to review it in, or None when the review
+    could find nothing: the query does not parse, or calls no spatial
+    function, joins nothing and ``source`` knows no column units. It lists
+    no tables, so it costs no query.
+    """
+    dialect = getattr(source, "dialect", None)
+    read = None if dialect in (None, "any") else dialect
+    try:
+        tree = sqlglot.parse_one(sql, read=read)
+    except Exception:
+        return None
+    spatial = any(
+        (node.name if isinstance(node, exp.Anonymous) else node.sql_name()).upper().startswith("ST_")
+        for node in tree.find_all(exp.Func)
+    )
+    # A join, not the number of tables: a self-join reads one table twice
+    joins = tree.find(exp.Join) is not None
+    if not (spatial or joins or callable(getattr(source, "column_units", None))):
+        return None
+    return tree, read
+
+
+def _read_tables(tree: exp.Expression, tables: list[str], allowed: Collection[str] | None = None) -> list[str]:
+    """
+    Which of a source's ``tables`` the query ``tree`` reads, other than
+    through a CTE that binds the name, of those in ``allowed``, lowercased,
+    when given.
+    """
+    if allowed is not None:
+        allowed = {name.lower() for name in allowed}
+        tables = [table for table in tables if table.lower() in allowed]
+    return sorted(listed_reads(tree, tables))
+
+
+def _review_plan(sql: str, source: Any) -> tuple[list[str], str | None] | None:
+    """The tables of ``source`` that ``sql`` reads and the dialect to review it in, or None when the review could find nothing."""
+    if (shape := _review_shape(sql, source)) is None:
+        return None
+    tree, read = shape
+    try:
+        read_tables = _read_tables(tree, source.get_tables())
+    except Exception:
+        return None
+    return (read_tables, read) if read_tables else None
 
 
 def review_source_sql(sql: str, source: Any) -> list[str]:
@@ -89,25 +244,46 @@ def review_source_sql(sql: str, source: Any) -> list[str]:
     when the review could find something: the query calls a spatial
     function or joins tables, or the source knows its columns' units.
     """
-    dialect = getattr(source, "dialect", None)
-    read = None if dialect in (None, "any") else dialect
+    if (plan := _review_plan(sql, source)) is None:
+        return []
+    tables, read = plan
+    return review_sql(sql, table_facts(source, tables), read)
+
+
+async def areview_source_sql(
+    sql: str, source: Any, timeout: float = REVIEW_TIMEOUT,
+    allowed: Collection[str] | Callable[[list[str]], Collection[str]] | None = None,
+    list_tables: Callable[[Any], list[str]] | None = None,
+) -> list[str]:
+    """
+    :func:`review_source_sql` without blocking the event loop: the source's
+    tables are listed once off the loop, e.g. by inspecting a database,
+    with ``list_tables`` when given, and their columns read as
+    :func:`source_table_facts` does, within one ``timeout`` for both. A
+    query the review could find nothing in lists nothing. A source bound
+    to one thread can only query inline, so it is reviewed against the
+    tables its cached schema holds. Only the tables in ``allowed``,
+    lowercased, are described when given: those the caller's session may
+    read, or a function giving them of the listed tables.
+    """
+    if (shape := _review_shape(sql, source)) is None:
+        return []
+    tree, read = shape
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout
     try:
-        tree = sqlglot.parse_one(sql, read=read)
-        listed = {table.lower(): table for table in source.get_tables()}
+        if getattr(source, "_thread_bound", False):
+            listed = list(in_memory_schemas(source))
+        else:
+            listing = asyncio.to_thread(list_tables, source) if list_tables else asyncio.to_thread(source.get_tables)
+            listed = await asyncio.wait_for(listing, timeout)
+        if callable(allowed):
+            allowed = allowed(listed)
     except Exception:
         return []
-    ctes = {cte.alias_or_name.lower() for cte in tree.find_all(exp.CTE)}
-    read_tables = sorted({
-        listed[table.name.lower()] for table in tree.find_all(exp.Table)
-        if table.name.lower() in listed and table.name.lower() not in ctes
-    })
-    spatial = any(
-        (node.name if isinstance(node, exp.Anonymous) else node.sql_name()).upper().startswith("ST_")
-        for node in tree.find_all(exp.Func)
-    )
-    if not read_tables or not (spatial or len(read_tables) > 1 or callable(getattr(source, "column_units", None))):
+    if not (tables := _read_tables(tree, listed, allowed)):
         return []
-    return review_sql(sql, table_facts(source, read_tables), read)
+    return review_sql(sql, await source_table_facts(source, tables, max(deadline - loop.time(), 0)), read)
 
 
 def geographic_crs(column_type: str) -> bool:
@@ -221,7 +397,19 @@ def _spatial(condition: exp.Expression | None) -> bool:
 
 def _unpredicated_joins(tree: exp.Expression, tables: dict[str, TableFacts]) -> list[str]:
     """Joins of two tables that both have geometry, with neither a key nor a spatial predicate."""
-    with_geometry = {name for name, facts in tables.items() if facts.geometry}
+    with_geometry = [name.lower() for name, facts in tables.items() if facts.geometry]
+
+    def stored(table: exp.Expression) -> bool:
+        # A table function, e.g. range(4), has no name to match a table by
+        if not isinstance(table, exp.Table) or not isinstance(table.this, exp.Identifier):
+            return False
+        if not table.db and cte_binding(table) is not None:
+            return False
+        # A table listed qualified, e.g. geo.places, as listed_reads matches it
+        parts = written_parts(table)
+        qualified = ".".join(part for part in parts if part)
+        return any(key == qualified or may_name(parts, key.split(".")) for key in with_geometry)
+
     findings = []
     for select in tree.find_all(exp.Select):
         joins = select.args.get("joins") or []
@@ -230,13 +418,13 @@ def _unpredicated_joins(tree: exp.Expression, tables: dict[str, TableFacts]) -> 
         if not joins or from_ is None:
             continue
         first = from_.this
-        if not isinstance(first, exp.Table) or first.name not in with_geometry:
+        if not stored(first):
             continue
         where = select.args.get("where")
         spatial_where = _spatial(where)
         for join in joins:
             other = join.this
-            if not isinstance(other, exp.Table) or other.name not in with_geometry:
+            if not stored(other):
                 continue
             on, using = join.args.get("on"), join.args.get("using")
             spatial_on = _spatial(on)

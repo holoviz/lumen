@@ -104,6 +104,86 @@ def format_tool_error(error: BaseException | str, max_length: int = 1000) -> str
     return truncate_string(text, max_length)
 
 
+# What kind of failure an engine's message describes, matched on the
+# exception's type name and message, with a hint the model can act on.
+_ERROR_KINDS = (
+    (re.compile(r"conver|cast", re.IGNORECASE),
+     "a value could not be converted to the type the query asks for; check the casts and comparisons "
+     "against the column types from describe_table"),
+    (re.compile(r"divi(de|sion) by zero", re.IGNORECASE), "the query divides by zero; guard the divisor"),
+    (re.compile(r"out of range|overflow", re.IGNORECASE),
+     "a value is out of range for its type; widen the type or cast first"),
+    (re.compile(r"binder|catalog|not found|does not exist|no such", re.IGNORECASE),
+     "a table, column or function in the query does not resolve; check the names with describe_table"),
+    (re.compile(r"pars|syntax", re.IGNORECASE), "the query does not parse; check its syntax"),
+    (re.compile(r"timeout|did not finish", re.IGNORECASE),
+     "the query took too long; filter or aggregate it to read less"),
+)
+
+
+def model_error(error: BaseException | str, max_length: int = 1000) -> str:
+    """
+    Render a query's failure for the model.
+
+    Engine messages can quote the row values they failed on, e.g. DuckDB's
+    "Could not convert string 'Jane Doe' to INT32". While row values are
+    shared in full, the message goes as :func:`format_tool_error` renders it;
+    once :data:`sharing` withholds values or masks personal data, only the
+    kind of failure and a hint go, never the engine's text.
+    """
+    if sharing.share == "sample" and not sharing.mask_pii:
+        return format_tool_error(error, max_length)
+    text = error if isinstance(error, str) else f"{type(error).__name__}: {error}"
+    kind = next((hint for pattern, hint in _ERROR_KINDS if pattern.search(text)), "the query failed when it ran")
+    return (f"The query failed: {kind}. The engine's message is withheld because data sharing keeps row values "
+            "from you.")
+
+
+#: Seconds work a deadline cut off gets to stop before it is left running
+CANCEL_GRACE = 1
+
+
+async def results_by(
+    work: dict[Any, Any], deadline: float, grace: float = CANCEL_GRACE,
+) -> dict[Any, Any]:
+    """
+    The results of the awaitables in ``work``, by key, that completed
+    without an error by ``deadline``, a time on the running loop's clock.
+    Work still running then is cancelled and gets ``grace`` seconds to
+    stop, also when the caller is cancelled; what it returns after the
+    deadline is dropped, and every error is retrieved, also of work that
+    outlives the grace period.
+    """
+    loop = asyncio.get_running_loop()
+    finished: dict[asyncio.Future, float] = {}
+
+    def settle(task: asyncio.Future) -> None:
+        finished[task] = loop.time()
+        if not task.cancelled():
+            task.exception()
+
+    tasks = {key: asyncio.ensure_future(item) for key, item in work.items()}
+    for task in tasks.values():
+        task.add_done_callback(settle)
+    if not tasks:
+        return {}
+    done: set[asyncio.Future] = set()
+    try:
+        done, _ = await asyncio.wait(tasks.values(), timeout=max(deadline - loop.time(), 0))
+        done = set(done)
+    finally:
+        if pending := [task for task in tasks.values() if not task.done()]:
+            for task in pending:
+                task.cancel()
+            # A source that can, e.g. DuckDB, interrupts the statement; another may leave its worker running
+            await asyncio.shield(asyncio.wait(pending, timeout=grace))
+    return {
+        key: task.result() for key, task in tasks.items()
+        if task in done and finished.get(task, math.inf) <= deadline
+        and not task.cancelled() and task.exception() is None
+    }
+
+
 def process_enums(spec, num_cols, limit=None, include_enum=True, reduce_enums=True, include_empty_fields=False):
     """
     Process enum values in a schema field specification.
