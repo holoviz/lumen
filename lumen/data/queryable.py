@@ -718,6 +718,10 @@ def split_metric_predicates(
     after: list[SQLPredicate] = []
     for pred in predicates:
         cols = pred.columns
+        if isinstance(pred, P.Within) and cols <= (base_cols - outputs) | dims.keys():
+            before_dim.append(pred)
+            dim_map.update({name: dims[name] for name in cols if name in dims})
+            continue
         if len(cols) == 1:
             col = next(iter(cols))
             if col in trunc_raw and _is_range_predicate(pred) and not getattr(pred, "bucket", False):
@@ -759,7 +763,7 @@ def split_groupby_predicates(
     for pred in predicates:
         cols = pred.columns
         if (len(cols) == 1 and (next(iter(cols)) in by_set or next(iter(cols)) not in outputs)) or (
-            len(cols) > 1 and cols <= by_set
+            len(cols) > 1 and (cols <= by_set or (isinstance(pred, P.Within) and cols.isdisjoint(agg_cols)))
         ):
             before.append(pred)
         else:

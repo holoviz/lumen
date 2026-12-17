@@ -71,7 +71,8 @@ esbuild = "==0.28.1"
 # FlowDash's tools are part of the dashboard agent, so the scenario cassettes in
 # tests/evals/scenarios replay against this exact revision. Bump the rev on purpose and re-record
 # the cassettes in the same PR (`python -m lumen.agent.scenarios --live`, see tests/evals/README.md).
-panel-flowdash = { git = "https://github.com/panel-extensions/panel-flowdash", rev = "5431af7e6b52ec6a895c66c97839a2200ee565b5", extras = ["agent", "mcp"] }
+# Temporary until panel-extensions/panel-flowdash#579 merges. Restore the main revision before merge.
+panel-flowdash = { git = "https://github.com/panel-extensions/panel-flowdash", branch = "linked-selection-groups", extras = ["agent", "mcp"] }
 
 # dbt-sl-sdk requires Python <3.14, so test-314 runs without it.
 [feature.dbt.pypi-dependencies]

@@ -1,7 +1,7 @@
 """Typed ``sqlglot`` AST predicates for dialect-aware SQL filtering.
 
 Predicates (:class:`Eq`, :class:`In`, :class:`Between`, :class:`Compare`,
-:class:`IsNull`, :class:`Contains`, :class:`And`, :class:`Or`, :class:`Not`)
+:class:`IsNull`, :class:`Contains`, :class:`Within`, :class:`And`, :class:`Or`, :class:`Not`)
 are coerced against the column's catalog type and compiled to ``sqlglot``
 expressions for the source's dialect. On SQLite TEXT date columns a bare date
 bound covers the whole day as a half-open interval, and a naive midnight
@@ -17,6 +17,7 @@ import re
 
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
+from functools import cached_property
 from typing import TYPE_CHECKING, Any, Literal
 
 import sqlglot
@@ -424,7 +425,28 @@ class Not:
         return self.predicate.columns
 
 
-SQLPredicate = Eq | In | Between | Compare | IsNull | Contains | And | Or | Not
+@dataclass(frozen=True)
+class Within:
+    """Test a pair of numeric columns against a FlowDash selection shape."""
+
+    column: str
+    y: str
+    shape: Any
+    spatial: bool = False
+
+    @property
+    def columns(self) -> frozenset[str]:
+        return frozenset((self.column, self.y))
+
+    @cached_property
+    def expression(self) -> exp.Expression:
+        from panel_flowdash.geometry import within_sql
+
+        # Validation, fetch and the query cache compile the same lasso. Parse its edges once.
+        return sqlglot.parse_one(within_sql(self.shape, "x", "y", spatial=self.spatial))
+
+
+SQLPredicate = Eq | In | Between | Compare | IsNull | Contains | Within | And | Or | Not
 
 
 @dataclass(frozen=True)
@@ -591,7 +613,7 @@ def coerce_predicate(
         return Or(tuple(coerce_predicate(p, column_type, allow_nearest=allow_nearest) for p in predicate.predicates))
     if isinstance(predicate, Not):
         return Not(coerce_predicate(predicate.predicate, column_type, allow_nearest=allow_nearest))
-    if isinstance(predicate, IsNull):
+    if isinstance(predicate, (IsNull, Within)):
         return predicate
 
     effective_type = column_type if column_type is not None else getattr(predicate, "column_type", None)
@@ -657,7 +679,7 @@ def from_flowdash_predicate(
     allow_nearest: bool = False,
 ) -> SQLPredicate:
     """Convert a FlowDash ``Predicate`` (or existing ``SQLPredicate``) into a typed ``SQLPredicate``."""
-    if isinstance(pred, (Eq, In, Between, Compare, IsNull, Contains, And, Or, Not)):
+    if isinstance(pred, (Eq, In, Between, Compare, IsNull, Contains, Within, And, Or, Not)):
         if column_type is not None:
             return coerce_predicate(pred, column_type, allow_nearest=allow_nearest)
         return pred
@@ -690,6 +712,8 @@ def from_flowdash_predicate(
             closed=getattr(pred, "closed", "both"),
             column_type=column_type,
         )
+    elif op == "within":
+        converted = Within(col, pred.y, vals[0])
     elif op == "contains":
         raw = unwrap_scalar(vals[0])
         if not isinstance(raw, str):
@@ -1048,6 +1072,16 @@ def compile_predicate(
         return exp.Not(this=exp.Paren(this=inner))
 
     col = _col_expr(predicate.column, table=table, column_map=column_map)
+    if isinstance(predicate, Within):
+        y = _col_expr(predicate.y, table=table, column_map=column_map)
+
+        def coordinate(node: exp.Expression) -> exp.Expression:
+            if isinstance(node, exp.Column):
+                return (col if node.name == "x" else y).copy()
+            return node
+
+        return predicate.expression.transform(coordinate)
+
     col_type = (
         (column_types or {}).get(predicate.column)
         or getattr(predicate, "column_type", None)
@@ -1449,11 +1483,12 @@ def push_predicates_into_sql(
                 unapplied.append((pred, reason))
                 continue
 
-        # Default: apply post-aggregation on the query result.
+        # A two-coordinate predicate can reference two differently aliased dimensions.
         expr = compile_predicate(
             pred,
             dialect=norm_dialect,
             column_types=column_types,
+            column_map=pre_col_map if isinstance(pred, Within) else None,
         )
         if expr is not None:
             post_exprs.append(expr)
@@ -1490,6 +1525,7 @@ __all__ = [
     "PredicateError",
     "RangeClosed",
     "SQLPredicate",
+    "Within",
     "analyze_select_pushdown",
     "coerce_predicate",
     "compile_predicate",
