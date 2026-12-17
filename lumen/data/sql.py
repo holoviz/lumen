@@ -7,7 +7,6 @@ import asyncio
 import math
 import re
 import typing as t
-import weakref
 
 from dataclasses import dataclass
 
@@ -357,38 +356,12 @@ def _by_position(tree: exp.Expression) -> exp.Expression | None:
     return tree
 
 
-_SAMPLES: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
-
 #: Seconds a query's tables are sampled for before the result is formatted
 SAMPLE_TIMEOUT = 5
 
 #: What samples found of a source's tables: by :func:`relation_key`, each
 #: table's columns in order, each with whether it looks like personal data
 Samples = dict[str, dict[str, bool]]
-
-
-def _keeps_samples(source: t.Any) -> bool:
-    """Whether what samples of ``source`` find is kept until it drops its cached data: not when it caches no data."""
-    return bool(getattr(source, "cache_data", True))
-
-
-def _samples_of(source: t.Any) -> Samples:
-    """
-    What the samples read of ``source``'s tables since it last dropped its
-    cached data found, never the values read. A refresh, which starts a new
-    cache generation, forgets them, and nothing is kept of a source that
-    caches no data, whose tables may change between two reads.
-    """
-    if not _keeps_samples(source):
-        return {}
-    revision = getattr(source, "_cache_generation", 0)
-    try:
-        held = _SAMPLES.get(source)
-        if held is None or held[0] != revision:
-            held = _SAMPLES[source] = (revision, {})
-    except TypeError:
-        return {}
-    return held[1]
 
 
 def relation_key(table: exp.Table) -> str:
@@ -449,11 +422,11 @@ async def prepare_disclosure(
     A source bound to one thread cannot be queried off the loop and is not
     sampled, nor is a table that cannot be read and classified in time.
 
-    Returns what is known of the tables ``sql`` reads, to pass to
-    :func:`disclosure` as ``samples``; None when nothing was sampled. A
-    source that caches data keeps it until it is refreshed, provided it was
-    not refreshed while sampling; of one that caches none, only this call's
-    samples are known, so a later classification without them withholds.
+    Returns what the samples found of the tables ``sql`` reads, to pass to
+    :func:`disclosure` as ``samples``; None when nothing was sampled. No
+    sample is kept for a later call: a query reads the live tables, which
+    may change without the source dropping its cached data, so a result
+    classified without this call's samples withholds.
     """
     if sharing.share != "sample" or not sharing.mask_pii or not sql or source is None or timeout <= 0:
         return None
@@ -462,24 +435,17 @@ async def prepare_disclosure(
     loop = asyncio.get_running_loop()
     deadline = loop.time() + timeout
     dialect = getattr(source, "dialect", None)
-    cache = _samples_of(source)
     try:
         relations = read_relations(sqlglot.parse_one(sql, read=_read(dialect)))
         allowed = None if allowed is None else {name.lower() for name in allowed}
         queries = {
             key: _sample_query(table, _read(dialect)) for key, table in relations.items()
-            if key not in cache and (allowed is None or key in allowed)
+            if allowed is None or key in allowed
         }
     except Exception:
         return None
     found = await results_by({key: _read_sample(source, query, timeout) for key, query in queries.items()}, deadline)
-    samples = {key: cache[key] for key in relations if key in cache}
-    samples.update({key: sample for key, sample in found.items() if sample is not None})
-    if _keeps_samples(source) and _samples_of(source) is cache:
-        cache.update(samples)
-    elif _keeps_samples(source):
-        return None
-    return samples
+    return {key: sample for key, sample in found.items() if sample is not None} or None
 
 
 def _column_of(node: Node, dialect: str | None) -> str | None:
@@ -548,11 +514,11 @@ def _personal_outputs(
     None when a pivot turns them into column names. Columns whose origin
     cannot be traced while the query reads personal data count as personal,
     and with a source, so does every column of a table it was not sampled,
-    as ``known`` or else what the source keeps of its samples says.
+    by the samples ``known`` of this result.
     """
     relations = read_relations(tree)
     if source is not None:
-        known = _samples_of(source) if known is None else known
+        known = known or {}
         samples = {key: sample for key in relations if (sample := known.get(key)) is not None}
     else:
         samples = {}

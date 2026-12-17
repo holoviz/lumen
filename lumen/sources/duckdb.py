@@ -261,10 +261,7 @@ class DuckDBSource(BaseSQLSource):
         try:
             return await asyncio.wait_for(asyncio.shield(work), timeout)
         except (TimeoutError, asyncio.CancelledError) as e:
-            # A caller that gives up on the query by cancelling it stops the statement just as a timeout does.
-            # Stops the statement, which the default would leave running. A
-            # worker that has not started skips it; DuckDB drops an interrupt
-            # sent just before the statement starts, so it is sent again
+            # DuckDB drops an interrupt sent just before the statement starts, so it is sent again
             # until the worker closes the cursor, for up to a second.
             timed_out.set()
             for _ in range(20):

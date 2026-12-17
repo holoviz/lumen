@@ -122,6 +122,20 @@ class MixedPlaces(ColdPlaces):
         return ["places", "parks", "others"]
 
 
+async def test_a_review_probes_only_the_tables_it_is_allowed(monkeypatch):
+    from lumen.data import sql_review
+
+    probed = []
+
+    async def probe(source, sql, timeout):
+        probed.append(sql)
+        return {"geometry": True}
+
+    monkeypatch.setattr(sql_review, "_probed_geometry", probe)
+    await areview_source_sql("SELECT a.n FROM places a, others c", MixedPlaces(), allowed={"places"})
+    assert probed and not any("others" in sql for sql in probed), probed
+
+
 @pytest.mark.parametrize("cancel", [False, True])
 async def test_a_slow_probe_keeps_the_facts_of_the_probes_that_finished(monkeypatch, cancel):
     from lumen.data import sql_review
@@ -197,6 +211,25 @@ async def test_bounded_work_retrieves_every_error_also_when_its_caller_is_cancel
     await asyncio.sleep(0.1)
     gc.collect()
     assert "exception was never retrieved" not in caplog.text
+
+
+async def test_bounded_work_drops_work_cancelled_at_the_deadline_that_returns_on_the_same_tick(monkeypatch):
+    from lumen.data.utils import results_by
+
+    loop = asyncio.get_running_loop()
+    # A coarse clock: everything happens on the same tick as the deadline
+    monkeypatch.setattr(loop, "time", lambda: 100.0)
+
+    async def ready():
+        return "ready"
+
+    async def late():
+        try:
+            await asyncio.sleep(10)
+        except asyncio.CancelledError:
+            return "late"
+
+    assert await results_by({"ready": ready(), "late": late()}, 100.0) == {"ready": "ready"}
 
 
 class SlowListing(ColdPlaces):

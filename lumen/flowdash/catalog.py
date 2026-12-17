@@ -46,8 +46,8 @@ from typing import Any
 import sqlglot
 
 from panel_flowdash.auth import Permission
-from sqlglot import exp
 
+from ..data.relations import listed_reads
 from ..sources.base import BaseSQLSource, Source
 from ..transforms.sql import SQLLimit
 from .access import (
@@ -306,44 +306,18 @@ def assistant_tables(
 
 
 def hidden_reads(sql: str, source: Source, hidden: frozenset[str]) -> list[str]:
-    """The tables of ``hidden`` that ``sql``, a query on ``source``, reads by name."""
+    """
+    The tables of ``hidden`` that ``sql``, a query on ``source``, reads by
+    name: not through a CTE that binds the name where it is read, nor an
+    earlier result read by its bare name.
+    """
     from .results import results_of
 
     if not hidden:
         return []
     parsed = sqlglot.parse_one(sql, read=getattr(source, "dialect", None))
-    ctes = {cte.alias_or_name.lower() for cte in parsed.find_all(exp.CTE)}
     results = {name.lower() for name in results_of(source)}
-    by_name = {table.lower(): table for table in hidden}
-    found: dict[str, None] = {}
-    for table in parsed.find_all(exp.Table):
-        if not isinstance(table.this, exp.Identifier):
-            continue
-        name = table.name.lower()
-        if not table.db and (name in ctes or name in results):
-            continue
-        # The catalog and schema as written, empty where left out, as in Snowflake's ANALYTICS..ORDERS.
-        written = [part.name for part in table.parts] if len(table.parts) > 3 else [table.catalog, table.db, table.name]
-        parts = [part.lower() for part in written]
-        qualified = ".".join(part for part in parts if part)
-        for key, listed in by_name.items():
-            if key == qualified or _may_name(parts, key.split(".")):
-                found[listed] = None
-    return list(found)
-
-
-def _may_name(parts: list[str], listed: list[str]) -> bool:
-    """
-    Whether a table written with ``parts`` may be the table listed with the
-    parts ``listed``, both lower case: their names match and so does every
-    qualifier both give, compared from the name back, an empty one matching
-    any. A name qualified less than the listing reads it through the
-    connection's defaults (``ORDERS`` or ``PUBLIC.ORDERS`` for
-    ``ANALYTICS.PUBLIC.ORDERS``) and one qualified more reads a table listed
-    by its bare name (``ANALYTICS.PUBLIC.ORDERS`` for ``ORDERS``). The query
-    is refused for a table it may not read, so a doubt counts as a match.
-    """
-    return all(not written or written == name for written, name in zip(reversed(parts), reversed(listed), strict=False))
+    return list(listed_reads(parsed, hidden, skip=results))
 
 
 def turned_off(tables: list[str] | frozenset[str], ref: str | None = None) -> str:

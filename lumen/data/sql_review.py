@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 
+from collections.abc import Collection
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -17,7 +18,7 @@ from sqlglot import exp
 
 from ..transforms.sql import SQLLimit
 from ..util import get_dataframe_schema
-from .relations import cte_binding, physical_tables
+from .relations import cte_binding, listed_reads
 from .stats import get_stats_store
 from .utils import results_by
 
@@ -208,10 +209,16 @@ def _review_shape(sql: str, source: Any) -> tuple[exp.Expression, str | None] | 
     return tree, read
 
 
-def _read_tables(tree: exp.Expression, tables: list[str]) -> list[str]:
-    """Which of a source's ``tables`` the query ``tree`` reads, other than through a CTE that binds the name."""
-    listed = {table.lower(): table for table in tables}
-    return sorted({listed[table.name.lower()] for table in physical_tables(tree) if table.name.lower() in listed})
+def _read_tables(tree: exp.Expression, tables: list[str], allowed: Collection[str] | None = None) -> list[str]:
+    """
+    Which of a source's ``tables`` the query ``tree`` reads, other than
+    through a CTE that binds the name, of those in ``allowed``, lowercased,
+    when given.
+    """
+    if allowed is not None:
+        allowed = {name.lower() for name in allowed}
+        tables = [table for table in tables if table.lower() in allowed]
+    return sorted(listed_reads(tree, tables))
 
 
 def _review_plan(sql: str, source: Any) -> tuple[list[str], str | None] | None:
@@ -239,13 +246,17 @@ def review_source_sql(sql: str, source: Any) -> list[str]:
     return review_sql(sql, table_facts(source, tables), read)
 
 
-async def areview_source_sql(sql: str, source: Any, timeout: float = REVIEW_TIMEOUT) -> list[str]:
+async def areview_source_sql(
+    sql: str, source: Any, timeout: float = REVIEW_TIMEOUT, allowed: Collection[str] | None = None,
+) -> list[str]:
     """
     :func:`review_source_sql` without blocking the event loop: the source's
     tables are listed off the loop, e.g. by inspecting a database, and
     their columns read as :func:`source_table_facts` does, within one
     ``timeout`` for both. A source bound to one thread can only query
     inline, so it is reviewed against the tables its cached schema holds.
+    Only the tables in ``allowed``, lowercased, are described when given:
+    those the caller's session may read.
     """
     if (shape := _review_shape(sql, source)) is None:
         return []
@@ -259,7 +270,7 @@ async def areview_source_sql(sql: str, source: Any, timeout: float = REVIEW_TIME
             listed = await asyncio.wait_for(asyncio.to_thread(source.get_tables), timeout)
     except Exception:
         return []
-    if not (tables := _read_tables(tree, listed)):
+    if not (tables := _read_tables(tree, listed, allowed)):
         return []
     return review_sql(sql, await source_table_facts(source, tables, max(deadline - loop.time(), 0)), read)
 

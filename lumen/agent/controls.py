@@ -581,10 +581,11 @@ def add_filter_control(
         if value is not None and control != "select":
             raise ModelRetry("value sets where a select starts; a multiselect starts with nothing picked.")
         if value is not None:
+            if not readable:
+                # Refused whether or not it is a value, which would confirm what sharing withholds
+                raise ModelRetry(f"data sharing withholds the values of {column!r}, so a starting value cannot be "
+                                 "checked; leave value out and let the user pick one.")
             if value not in options:
-                if not readable:
-                    raise ModelRetry(f"{value!r} is not a value of {column!r}; data sharing withholds its values, "
-                                     "so leave value out and let the user pick one.")
                 shown = ", ".join(map(repr, options[:20]))
                 raise ModelRetry(f"{value!r} is not a value of {column!r}; its values include {shown}.")
             # A select always holds an option and starts on its first, so the default goes first.
@@ -599,7 +600,8 @@ def add_filter_control(
                 config.update(max_items=1, placeholder="All")
                 kind_text = "multi-select of one pick"
             start = "starting with nothing picked, so every row shows"
-        summary = f"{len(options)} options from {column!r}, {start}"
+        counted = "options" if sharing.share == "none" else f"{len(options)} options"
+        summary = f"{counted} from {column!r}, {start}"
     elif value is not None:
         raise ModelRetry("value sets where a select starts; a range starts on the full span.")
     elif control == "range":

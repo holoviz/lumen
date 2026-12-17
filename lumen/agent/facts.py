@@ -27,7 +27,7 @@ from sqlglot import exp
 from sqlglot.optimizer.qualify import qualify
 from sqlglot.optimizer.scope import Scope, traverse_scope
 
-from ..data.relations import physical_tables
+from ..data.relations import listed_reads
 from ..data.sharing import shares_values, sharing
 from ..data.sql import Disclosure
 from ..data.stats import (
@@ -458,12 +458,8 @@ def _listed(source: Source) -> list[str]:
 
 
 def _read_tables(tree: exp.Expression, listed: list[str]) -> dict[str, str]:
-    """The tables of ``listed`` that ``tree`` reads, by their lowercased names; not a name a CTE binds."""
-    names = {table.lower(): table for table in listed}
-    return {
-        table.name.lower(): name for table in physical_tables(tree)
-        if (name := names.get(table.name.lower())) is not None
-    }
+    """The tables of ``listed`` that ``tree`` reads, as listed, by the lowercased names that read them; not a name a CTE binds."""
+    return {name: table for table, names in listed_reads(tree, listed).items() for name in names}
 
 
 def _traced(scope: Scope, column: exp.Column) -> tuple[str, str] | None:

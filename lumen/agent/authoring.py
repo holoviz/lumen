@@ -560,6 +560,26 @@ async def add_metric(
             + _notes(answer_notes(frame, shown)) + ungrained + renamed)
 
 
+def _check_analysis(ops, analysis: str, entry, params, data: str | None, columns: list | None) -> None:
+    """
+    Check that ``analysis`` with ``params`` fits the columns of node
+    ``data``, refusing without naming a column or value when data sharing
+    withholds the node's columns, e.g. the headings of a pivot.
+    """
+    listed = data is not None and node_disclosure(ops, data).labels
+    if columns is not None and (missing := missing_columns(entry, columns)):
+        have = f"'s columns ({', '.join(columns) or 'none'})" if listed else ", whose columns data sharing withholds"
+        raise ModelRetry(f"Analysis {analysis!r} requires column(s) {', '.join(missing)}, not in {data!r}{have}.")
+    try:
+        build_analysis(entry, params, name=analysis, columns=columns)
+    except ValueError as exc:
+        if not listed:
+            raise ModelRetry(
+                f"Analysis {analysis!r} does not fit {data!r} with these params, whose columns data sharing withholds."
+            ) from None
+        raise ModelRetry(str(exc)) from exc
+
+
 async def add_analysis(
     ctx: RunContext[FlowDashDeps],
     data: str,
@@ -597,19 +617,7 @@ async def add_analysis(
             f"{data!r} has no Lumen pipeline output to analyze; pass the name of a SQL, metric, table, "
             "filter or analysis node that outputs a pipeline."
         )
-    columns = pipeline_columns(pipeline)
-    listed = node_disclosure(ops, data).labels
-    if missing := missing_columns(entry, columns):
-        have = f"'s columns ({', '.join(columns) or 'none'})" if listed else ", whose columns data sharing withholds"
-        raise ModelRetry(f"Analysis {analysis!r} requires column(s) {', '.join(missing)}, not in {data!r}{have}.")
-    try:
-        build_analysis(entry, params, name=analysis, columns=columns)
-    except ValueError as exc:
-        if not listed:
-            raise ModelRetry(
-                f"Analysis {analysis!r} does not fit {data!r} with these params, whose columns data sharing withholds."
-            ) from None
-        raise ModelRetry(str(exc)) from exc
+    _check_analysis(ops, analysis, entry, params, data, pipeline_columns(pipeline))
     # The node checks that the analysis applies when it runs, so only the input's size is read here.
     limit = row_ceiling(ops.editor)
     try:
@@ -781,6 +789,12 @@ def add_map(ctx: RunContext[FlowDashDeps], data: str, name: str, spec: dict[str,
     placed = f"{'Changed' if change else 'Placed'} map {target!r} of {data!r}: {map_summary(spec, rows)}."
     view = spec.get("initialViewState")
     notes = []
+    if view is None:
+        # Where the map fits its rows reads their positions, e.g. a single row's own coordinates
+        shown = node_disclosure(ops, data)
+        lon_lat = position_columns(spec)
+        if not shown.values or (shown.masked and (lon_lat is None or set(lon_lat) & set(map(str, shown.masked)))):
+            return placed
     if view is None and (view := fit_view_state(spec, rows)) is not None:
         placed += f" Fitted to the rows at longitude {view['longitude']}, latitude {view['latitude']}, zoom {view['zoom']}."
     elif view is None and len(rows) and (lon_lat := position_columns(spec)) is not None:
@@ -1124,10 +1138,7 @@ class CheckedConfig(AbstractCapability[FlowDashDeps]):
                 except OperationError:
                     pipeline = None
                 columns = pipeline_columns(pipeline) if isinstance(pipeline, Pipeline) else None
-                try:
-                    build_analysis(available[analysis_name], merged.get("params"), name=analysis_name, columns=columns)
-                except ValueError as exc:
-                    raise ModelRetry(str(exc)) from exc
+                _check_analysis(ops, analysis_name, available[analysis_name], merged.get("params"), upstream, columns)
             return await handler(args)
         if component != SQL_ID:
             return await handler(args)

@@ -167,8 +167,10 @@ async def results_by(
         task.add_done_callback(settle)
     if not tasks:
         return {}
+    done: set[asyncio.Future] = set()
     try:
-        await asyncio.wait(tasks.values(), timeout=max(deadline - loop.time(), 0))
+        done, _ = await asyncio.wait(tasks.values(), timeout=max(deadline - loop.time(), 0))
+        done = set(done)
     finally:
         if pending := [task for task in tasks.values() if not task.done()]:
             for task in pending:
@@ -177,7 +179,8 @@ async def results_by(
             await asyncio.shield(asyncio.wait(pending, timeout=grace))
     return {
         key: task.result() for key, task in tasks.items()
-        if finished.get(task, math.inf) <= deadline and not task.cancelled() and task.exception() is None
+        if task in done and finished.get(task, math.inf) <= deadline
+        and not task.cancelled() and task.exception() is None
     }
 
 

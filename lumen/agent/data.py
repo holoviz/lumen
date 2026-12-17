@@ -2,17 +2,21 @@
 from __future__ import annotations
 
 import asyncio
+import copy
 import json
 import re
 import weakref
 
 from dataclasses import replace
+from itertools import takewhile
 from typing import Any
 
 import sqlglot
+import yaml
 
 from panel_flowdash.agent import FlowDashDeps, OperationError
 from pydantic_ai import FunctionToolset, ModelRetry, RunContext
+from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.messages import ModelRequest, ToolReturnPart, UserPromptPart
 
 from ..config import SOURCE_TABLE_SEPARATOR
@@ -25,7 +29,9 @@ from ..data.sql import (
     fetch_exploration_result, format_exploration_result, prepare_disclosure,
 )
 from ..data.sql_names import check_names, describe, source_schema
-from ..data.sql_review import areview_source_sql
+from ..data.sql_review import (
+    REVIEW_TIMEOUT, areview_source_sql, in_memory_schemas,
+)
 from ..data.stats import get_stats_store
 from ..data.utils import (
     clean_sql, format_error, log_debug, slug_to_table_name,
@@ -343,15 +349,42 @@ def _expanded(source: BaseSQLSource, sql: str) -> tuple[BaseSQLSource, str]:
         return source, sql
 
 
+_RESULT_SAMPLES: dict[int, tuple[weakref.ref, Samples]] = {}
+
+
+def _remember_samples(frame, samples: Samples | None) -> None:
+    """Keep ``samples`` with ``frame``, the result they classified, while it lives; a new result is classified anew."""
+    if frame is None or not samples:
+        return
+    key = id(frame)
+    try:
+        ref = weakref.ref(frame, lambda _, key=key: _RESULT_SAMPLES.pop(key, None))
+    except TypeError:
+        return
+    _RESULT_SAMPLES[key] = (ref, samples)
+
+
+def _samples_for(frame) -> Samples | None:
+    """The samples :func:`shown_of` classified ``frame`` with, None when it was not classified by sampling."""
+    held = _RESULT_SAMPLES.get(id(frame))
+    return held[1] if held is not None and held[0]() is frame else None
+
+
 def shown_of(source: BaseSQLSource, sql: str, frame, samples: Samples | None = None) -> Disclosure:
     """
     What the model may read of ``frame``, the result of ``sql`` on
     ``source``, the source or earlier result it runs on: the query is
     expanded onto the root source, so a column renamed in an earlier
     result is traced to the column it reads. ``samples`` are what
-    :func:`prepare_shown` found of the tables it reads.
+    :func:`prepare_shown` found of the tables it reads; they are kept with
+    ``frame`` for later reads of the same result, and without them a
+    result is classified by what was kept with it.
     """
     root, statement = _expanded(source, sql)
+    if samples is None:
+        samples = _samples_for(frame)
+    else:
+        _remember_samples(frame, samples)
     return disclosure(frame, statement, root, samples)
 
 
@@ -492,7 +525,13 @@ def node_shown(ops, name: str, frame, depth: int = 0, samples: Samples | None = 
                 # Without its query or definition nothing tells where the columns and values come from
                 return Disclosure(labels=False, values=False)
             return metric_shown(metric, frame)
-        if component != ANALYSIS_ID or not (feeding := _graph.feeding_all(ops, f"{name}.pipeline")):
+        if component != ANALYSIS_ID:
+            # A node that materializes what feeds it, e.g. a KPI's helper, withholds what its feeder does
+            feeder = _graph.upstream(ops, name)
+            if feeder is None or feeder == name:
+                return Disclosure(labels=False, values=False)
+            return _through(ops, name, node_disclosure(ops, feeder, depth + 1))
+        if not (feeding := _graph.feeding_all(ops, f"{name}.pipeline")):
             return shown
         node = feeding[0].split(".", 1)[0]
         upstream = _graph.output(ops, node, "data")
@@ -586,9 +625,18 @@ async def review_once(ops, source: BaseSQLSource, sql: str) -> str | None:
     request to fix it, or None when there are none or the same query was
     reviewed before in this session: the model may know better, e.g. a
     buffer in degrees on purpose, and sends it again unchanged. Tables
-    without cached metadata are read off the event loop, briefly.
+    without cached metadata are read off the event loop, briefly, and
+    only those the session ``ops`` may read.
     """
-    findings = await areview_source_sql(sql, source)
+    try:
+        if getattr(source, "_thread_bound", False):
+            listed = list(in_memory_schemas(source))
+        else:
+            listed = await asyncio.wait_for(asyncio.to_thread(listed_tables, source), REVIEW_TIMEOUT)
+    except Exception:
+        return None
+    # Only tables the session may read are described, so a denied table is never probed
+    findings = await areview_source_sql(sql, source, allowed=readable_tables(ops, source, listed))
     if not findings:
         return None
     try:
@@ -652,7 +700,7 @@ def node_disclosure(ops, name: str, depth: int = 0) -> Disclosure:
         if feeder is None or feeder == name:
             return Disclosure(labels=False, values=False)
         return _through(ops, name, node_disclosure(ops, feeder, depth + 1))
-    return node_shown(ops, name, frame)
+    return node_shown(ops, name, frame, depth)
 
 
 def _through(ops, name: str, inherited: Disclosure) -> Disclosure:
@@ -681,6 +729,106 @@ def _through(ops, name: str, inherited: Disclosure) -> Disclosure:
     except Exception:
         return Disclosure(labels=False, values=False)
     return Disclosure(masked=frozenset(inherited.masked | masked))
+
+
+WITHHELD = "<withheld by data sharing>"
+
+#: Config a control holds the values of the column it filters in
+_CONTROL_VALUES = ("default_options", "options", "default_start", "default_end", "start", "end", "value", "step")
+
+#: Components whose config the model or the user wrote, not taken from data
+_AUTHORED = (SOURCE_ID, SQL_ID, METRIC_ID, TABLE_ID)
+
+_SCHEMA_LINE = re.compile(r"^#\s+([^.\s]+)\.")
+
+
+def _restricted() -> bool:
+    return sharing.share != "sample" or sharing.mask_pii
+
+
+def withhold_dashboard(ops, doc: Any) -> Any:
+    """
+    The dashboard ``doc``, as parsed from its YAML, with what data sharing
+    withholds replaced by :data:`WITHHELD`: the config of a node and the
+    transform of an edge reading from one whose columns it withholds, e.g.
+    a KPI bound to a pivot's headings, and the values a control offers or
+    starts on from a column whose values it withholds. The widgets keep
+    their values; only what the model reads changes.
+    """
+    if not _restricted() or not isinstance(doc, dict) or not isinstance(doc.get("nodes"), dict):
+        return doc
+    doc = copy.deepcopy(doc)
+    nodes, edges = doc["nodes"], [edge for edge in doc.get("edges") or [] if isinstance(edge, dict)]
+    shown: dict[str, Disclosure] = {}
+
+    def of(name: str) -> Disclosure:
+        if name not in shown:
+            try:
+                shown[name] = node_disclosure(ops, name)
+            except Exception:
+                shown[name] = Disclosure(labels=False, values=False)
+        return shown[name]
+
+    for name, node in nodes.items():
+        if isinstance(node, dict) and node.get("component") not in _AUTHORED and node.get("config") and not of(name).labels:
+            node["config"] = dict.fromkeys(node["config"], WITHHELD) if isinstance(node["config"], dict) else WITHHELD
+    for edge in edges:
+        source, target = str(edge.get("from", "")), str(edge.get("to", ""))
+        if edge.get("transform") and not of(source.split(".", 1)[0]).labels:
+            edge["transform"] = WITHHELD
+        if not (source.endswith(".selected") and target.endswith(".value")):
+            continue
+        control, filtered = source.split(".", 1)[0], target.split(".", 1)[0]
+        config = (nodes.get(control) or {}).get("config")
+        field = ((nodes.get(filtered) or {}).get("config") or {}).get("field")
+        feeders = _graph.feeding_all(ops, f"{filtered}.pipeline")
+        inputs = of(feeders[0].split(".", 1)[0]) if feeders else Disclosure(labels=False, values=False)
+        if isinstance(config, dict) and not (inputs.values and field not in inputs.masked):
+            config.update({key: WITHHELD for key in _CONTROL_VALUES if key in config})
+    return doc
+
+
+def withhold_dashboard_text(ops, text: Any) -> Any:
+    """:func:`withhold_dashboard` of a dashboard's YAML, keeping its comment lines but those listing withheld columns."""
+    if not _restricted() or not isinstance(text, str):
+        return text
+    lines = text.splitlines(keepends=True)
+    head = list(takewhile(lambda line: line.startswith("#"), lines))
+    tail_start = len(lines)
+    while tail_start > len(head) and lines[tail_start - 1].startswith("#"):
+        tail_start -= 1
+    try:
+        doc = yaml.safe_load("".join(lines[len(head):tail_start]))
+    except yaml.YAMLError:
+        return text
+    if not isinstance(doc, dict):
+        return text
+    body = yaml.safe_dump(withhold_dashboard(ops, doc), sort_keys=False, allow_unicode=True)
+    tail = [
+        line for line in lines[tail_start:]
+        if not (match := _SCHEMA_LINE.match(line)) or node_disclosure(ops, match.group(1)).labels
+    ]
+    return "".join([*head, body, *tail])
+
+
+class WithheldDashboard(AbstractCapability[FlowDashDeps]):
+    """
+    Applies :func:`withhold_dashboard` to the dashboard YAML FlowDash's
+    tools return, and refuses a call that would write a withheld value
+    back, e.g. a ``replace_dashboard`` of YAML read while sharing withheld
+    a control's options.
+    """
+
+    reads = frozenset({"get_dashboard", "open_dashboard"})
+
+    async def wrap_tool_execute(self, ctx, *, call, tool_def, args, handler):
+        if _restricted() and WITHHELD in json.dumps(args, default=str):
+            return (f"Refused: the call passes {WITHHELD!r}, which stands for a value data sharing keeps from you; "
+                    "leave that setting out so the node keeps it.")
+        result = await handler(args)
+        if tool_def.name in self.reads:
+            return withhold_dashboard_text(ctx.deps.ops, result)
+        return result
 
 
 def columns_clause(ops, name: str, columns: Any) -> str:

@@ -10,6 +10,7 @@ import time
 
 from types import SimpleNamespace
 
+import param
 import pytest
 
 pytest.importorskip("duckdb")
@@ -26,6 +27,7 @@ from lumen.agent.authoring import (
 from lumen.agent.data import (
     check_data, distinct_values, earlier_results, list_tables, run_sql,
 )
+from lumen.analysis import Analysis
 from lumen.data.sharing import MASK, sharing
 from lumen.flowdash import SOURCES_KEY, nodes
 from lumen.flowdash.metrics import read_metrics
@@ -505,6 +507,64 @@ async def test_withheld_pivot_headings_stay_withheld_in_every_later_call(ctx, mo
     assert "columns withheld" in texts[0] and "columns withheld" in texts[1]
 
 
+@pytest.mark.parametrize("setting, sql", [
+    (("share", "schema"), "SELECT score AS lon, salary / 1000 AS lat FROM people WHERE salary = 8642"),
+    (("share", "none"), "SELECT score AS lon, salary / 1000 AS lat FROM people WHERE salary = 8642"),
+    (("mask_pii", True), "SELECT 12 AS lon, ssn / 10000000 AS lat FROM contacts WHERE ssn > 0"),
+])
+async def test_a_map_of_one_row_keeps_its_position_from_the_reply(ctx, monkeypatch, setting, sql):
+    from panel_flowdash.views.deckgl import fit_view_state
+
+    from lumen.agent.authoring import add_map
+
+    monkeypatch.setattr(sharing, *setting)
+    await list_tables(ctx)
+    await add_sql(ctx, "data", "spot", sql)
+    spec = {"layers": [{"@@type": "ScatterplotLayer", "getPosition": "@@=[lon, lat]"}]}
+    text = add_map(ctx, "spot", "where", spec)
+    assert "8.642" not in text and "52.3" not in text and "Fitted" not in text and "zoom" not in text, text
+    placed = _graph.config_of(ctx.deps.ops, "where")["spec"]
+    assert "initialViewState" not in placed
+    rows = _graph.output(ctx.deps.ops, "spot", "data")
+    assert fit_view_state(placed, rows)["zoom"] == 15
+
+
+class PickColumn(Analysis):
+    """Sort rows by a column picked from the input's columns."""
+
+    column = param.Selector(default="employer", objects=["employer"])
+
+    _field_params = ["column"]
+
+    def __call__(self, pipeline, context):
+        return pipeline.data
+
+
+@pytest.mark.parametrize("setting", [("share", "schema"), ("share", "none")])
+async def test_editing_an_analysis_on_a_pivot_withholds_its_headings(ctx, monkeypatch, setting):
+    from lumen.agent.authoring import add_analysis
+    from lumen.tests.agent.test_analysis_agent import RankByName
+
+    monkeypatch.setattr(sharing, *setting)
+    ctx.deps.ops.editor.context["lumen.analyses"] = [RankByName, PickColumn]
+    await list_tables(ctx)
+    await add_sql(ctx, "data", "pivoted", "PIVOT people ON full_name USING sum(salary)")
+    await add_analysis(ctx, "pivoted", "RankByName", "ranked", {"column": "employer"})
+    await add_analysis(ctx, "pivoted", "PickColumn", "picked", {"column": "employer"})
+
+    async def handler(args):
+        ctx.deps.ops.set_config(args["name"], args["config"])
+        return "ok"
+
+    for name, analysis in (("ranked", "RankByName"), ("picked", "PickColumn")):
+        with pytest.raises(ModelRetry) as retry:
+            await CheckedConfig().wrap_tool_execute(
+                ctx, call=None, tool_def=SimpleNamespace(name="set_config"), handler=handler,
+                args={"name": name, "config": {"analysis": analysis, "params": {"column": "missing"}}},
+            )
+        assert leaked(str(retry.value), PERSONAL) == [] and "withholds" in str(retry.value), retry.value
+
+
 @pytest.mark.parametrize("setting", [("share", "schema"), ("mask_pii", True)])
 @pytest.mark.parametrize("lost", ["metric", "query"])
 async def test_a_metric_node_withholds_its_headings_once_its_definition_is_gone(ctx, monkeypatch, setting, lost):
@@ -863,11 +923,13 @@ async def test_masking_samples_the_tables_as_they_are_after_a_refresh(monkeypatc
         session.close()
 
 
-async def test_a_source_that_caches_no_data_samples_each_read_again(monkeypatch):
-    from lumen.data.sql import _SAMPLES
-
+@pytest.mark.parametrize("cached", [False, True], ids=["no-cache", "cache"])
+async def test_a_changed_table_is_sampled_again_on_each_read(monkeypatch, cached):
     monkeypatch.setattr(sharing, "mask_pii", True)
-    source = GridSource(uri=":memory:", tables={**TABLES, **BENIGN}, cache_data=False, cache_schema=False)
+    if cached:
+        source = GridSource(uri=":memory:", tables={**TABLES, **BENIGN})
+    else:
+        source = GridSource(uri=":memory:", tables={**TABLES, **BENIGN}, cache_data=False, cache_schema=False)
     session = AgentSession(source, FunctionModel(lambda m, i: ModelResponse([TextPart("")])))
     try:
         sctx = SimpleNamespace(deps=session.deps)
@@ -880,7 +942,6 @@ async def test_a_source_that_caches_no_data_samples_each_read_again(monkeypatch)
             assert leaked(text, values) == [] and "masked columns" in text, text
         # Without a sample of this read the listing withholds
         assert leaked(await list_tables(sctx, node="changed"), values) == []
-        assert source not in _SAMPLES
     finally:
         session.close()
 
@@ -1097,9 +1158,42 @@ def _spy_samples(monkeypatch, source):
     return read
 
 
+@pytest.mark.parametrize("sql", [
+    "SELECT e.name, s.salary FROM employees e JOIN salaries s ON e.id = s.id",
+    # A CTE named salaries binds the name only in its own query, not in the outer FROM
+    "SELECT * FROM (WITH salaries AS (SELECT 1 AS id) SELECT id FROM salaries) t "
+    "JOIN salaries s ON t.id = s.id JOIN employees e ON e.id = s.id",
+])
+async def test_a_restricted_identity_never_reads_a_denied_table_through_the_query_tools(monkeypatch, sql):
+    from lumen.agent.data import run_sql
+    from lumen.flowdash.access import unauthorized_reads
+    from lumen.tests.agent.test_access_agent import _session as access_session
+
+    monkeypatch.setattr(sharing, "mask_pii", True)
+    session, ctx = access_session(Identity("bob", groups=frozenset({"finance"})))
+    try:
+        hr = session.editor.context[SOURCES_KEY]["hr"]
+        assert unauthorized_reads(sql, hr, session.editor.context) == ["salaries"]
+        execute, read = hr.execute_with_timeout, []
+
+        async def spy(query, *args, **kwargs):
+            read.append(query.lower())
+            return await execute(query, *args, **kwargs)
+
+        monkeypatch.setattr(hr, "execute_with_timeout", spy)
+        for call in (lambda: run_sql(ctx, sql, source="hr"), lambda: add_sql(ctx, "hr", "joined", sql)):
+            try:
+                text = await call()
+            except ModelRetry as exc:
+                text = str(exc)
+            assert "salaries" in text and "120000" not in text, text
+        assert not any("salaries" in query for query in read), read
+    finally:
+        session.close()
+
+
 async def test_a_sample_reads_only_the_tables_the_identity_may_read(monkeypatch):
     from lumen.agent.data import prepare_shown
-    from lumen.data.sql import _samples_of
     from lumen.tests.agent.test_access_agent import _session as access_session
 
     monkeypatch.setattr(sharing, "mask_pii", True)
@@ -1107,9 +1201,9 @@ async def test_a_sample_reads_only_the_tables_the_identity_may_read(monkeypatch)
     try:
         hr = session.editor.context[SOURCES_KEY]["hr"]
         read = _spy_samples(monkeypatch, hr)
-        await prepare_shown(session.ops, hr, "SELECT * FROM employees, salaries, notes")
+        samples = await prepare_shown(session.ops, hr, "SELECT * FROM employees, salaries, notes")
         assert read and all("employees" in sql for sql in read), read
-        assert set(_samples_of(hr)) == {"employees"}
+        assert set(samples) == {"employees"}
     finally:
         session.close()
 
@@ -1119,7 +1213,6 @@ async def test_a_sample_reads_only_the_tables_in_the_chats_scope(source, monkeyp
     from panel_flowdash.home import DataChip, set_chat_scope
 
     from lumen.agent.data import prepare_shown
-    from lumen.data.sql import _samples_of
     from lumen.flowdash.home import chip_id
 
     monkeypatch.setattr(sharing, "mask_pii", True)
@@ -1128,9 +1221,10 @@ async def test_a_sample_reads_only_the_tables_in_the_chats_scope(source, monkeyp
         session.editor.dashboard = AssetModel(asset_id="chat", user_id="me", title="People", kind="chat")
         set_chat_scope(session.editor.dashboard, [DataChip(id=chip_id("data", "people"), label="people")])
         read = _spy_samples(monkeypatch, source)
-        await prepare_shown(session.ops, source, "SELECT employer FROM people WHERE employer IN (SELECT employer FROM contacts)")
+        samples = await prepare_shown(
+            session.ops, source, "SELECT employer FROM people WHERE employer IN (SELECT employer FROM contacts)")
         assert read and all("people" in sql for sql in read), read
-        assert set(_samples_of(source)) == {"people"}
+        assert set(samples) == {"people"}
     finally:
         session.close()
 
@@ -1257,14 +1351,12 @@ async def test_a_cte_named_like_the_table_it_reads_does_not_hide_it(ctx, source,
 
 
 async def test_a_table_read_in_its_own_cte_is_sampled(source, monkeypatch):
-    from lumen.data.sql import _samples_of, prepare_disclosure
+    from lumen.data.sql import prepare_disclosure
 
     monkeypatch.setattr(sharing, "mask_pii", True)
     sql = "WITH mails AS (SELECT contact FROM mails) SELECT * FROM mails"
-    await prepare_disclosure(sql, source, allowed={"air"})
-    assert "mails" not in _samples_of(source)
-    await prepare_disclosure(sql, source, allowed={"mails"})
-    assert "mails" in _samples_of(source)
+    assert await prepare_disclosure(sql, source, allowed={"air"}) is None
+    assert "mails" in await prepare_disclosure(sql, source, allowed={"mails"})
 
 
 async def test_a_pivot_whose_sample_fails_withholds_its_headings(ctx, source, monkeypatch):
@@ -1331,19 +1423,18 @@ class Interruptible(GridSource):
 
 
 async def test_a_sample_the_deadline_cuts_off_is_interrupted_in_the_source(monkeypatch):
-    from lumen.data.sql import _samples_of, prepare_disclosure
+    from lumen.data.sql import prepare_disclosure
 
     monkeypatch.setattr(sharing, "mask_pii", True)
     source = Interruptible(uri=":memory:", tables=TABLES)
-    await prepare_disclosure("SELECT contact FROM mails", source, timeout=0.05)
+    assert await prepare_disclosure("SELECT contact FROM mails", source, timeout=0.05) is None
     assert source.running and source.interrupts and source.stopped
-    assert "mails" not in _samples_of(source)
     await asyncio.sleep(0.1)
     assert len(source.stopped) == len(source.running)
 
 
 async def test_cancelling_the_caller_interrupts_its_sample_reads(monkeypatch):
-    from lumen.data.sql import _samples_of, prepare_disclosure
+    from lumen.data.sql import prepare_disclosure
 
     monkeypatch.setattr(sharing, "mask_pii", True)
     source = Interruptible(uri=":memory:", tables=TABLES)
@@ -1354,7 +1445,6 @@ async def test_cancelling_the_caller_interrupts_its_sample_reads(monkeypatch):
     with pytest.raises(asyncio.CancelledError):
         await task
     assert source.interrupts and source.stopped
-    assert "mails" not in _samples_of(source)
 
 
 class SlowListing(GridSource):
@@ -1426,49 +1516,30 @@ async def test_a_sample_classified_past_its_deadline_leaves_the_loop_free_and_is
         await asyncio.sleep(0.5)
     finally:
         ticker.cancel()
-    assert found == {}
-    assert sql_module._samples_of(source) == {}
+    assert found is None
     assert max(gaps) < 0.15, max(gaps)
 
 
 async def test_a_sample_that_completes_after_its_deadline_is_not_kept(monkeypatch):
-    from lumen.data.sql import _samples_of, prepare_disclosure
+    from lumen.data.sql import prepare_disclosure
 
     monkeypatch.setattr(sharing, "mask_pii", True)
     source = SlowSample(uri=":memory:", tables=TABLES)
-    await prepare_disclosure("SELECT contact FROM mails", source, timeout=0.05)
-    assert "mails" not in _samples_of(source)
-    await asyncio.sleep(0.4)
-    assert "mails" not in _samples_of(source)
-    await prepare_disclosure("SELECT contact FROM mails", source, timeout=2)
-    assert "mails" in _samples_of(source)
+    assert await prepare_disclosure("SELECT contact FROM mails", source, timeout=0.05) is None
+    assert "mails" in await prepare_disclosure("SELECT contact FROM mails", source, timeout=2)
 
 
-async def test_a_sample_keeps_no_row_values_and_a_refresh_forgets_it(monkeypatch):
-    from lumen.data.sql import _SAMPLES, _samples_of, prepare_disclosure
+async def test_a_sample_keeps_no_row_values(monkeypatch):
+    from lumen.data.sql import prepare_disclosure
 
     monkeypatch.setattr(sharing, "mask_pii", True)
     source = GridSource(uri=":memory:", tables=TABLES)
-    await prepare_disclosure("SELECT employer FROM people", source)
-    assert _samples_of(source)["people"] == {
+    samples = await prepare_disclosure("SELECT employer FROM people", source)
+    assert samples["people"] == {
         "full_name": True, "email": True, "employer": False, "salary": False, "score": False,
     }
-    held = repr(_SAMPLES[source])
+    held = repr(samples)
     assert leaked(held, PERSONAL) == [] and "Xylograph" not in held, held
-    source.clear_cache()
-    assert "people" not in _samples_of(source)
-
-
-async def test_a_refresh_during_a_sample_drops_it(monkeypatch):
-    from lumen.data.sql import _samples_of, prepare_disclosure
-
-    monkeypatch.setattr(sharing, "mask_pii", True)
-    source = SlowSample(uri=":memory:", tables=TABLES)
-    read = asyncio.ensure_future(prepare_disclosure("SELECT contact FROM mails", source, timeout=2))
-    await asyncio.sleep(0.05)
-    source.clear_cache()
-    await read
-    assert "mails" not in _samples_of(source)
 
 
 async def test_a_sample_without_a_budget_reads_nothing(source, monkeypatch):
@@ -1560,6 +1631,19 @@ async def test_a_kpi_of_a_derived_column_follows_the_mask_of_what_it_reads(ctx, 
     assert "= 13" in text, text
 
 
+async def test_a_kpi_helper_keeps_the_mask_of_what_it_reads(ctx, monkeypatch):
+    from lumen.agent.controls import add_kpi
+
+    monkeypatch.setattr(sharing, "mask_pii", True)
+    await list_tables(ctx)
+    await add_sql(ctx, "data", "ids", "SELECT ssn AS n FROM contacts")
+    text = add_kpi(ctx, "ids", "lowest", column="n", aggregate="min")
+    assert "withholds" in text, text
+    helper = next(name for name in _graph.nodes(ctx.deps.ops) if name.startswith("lowest_") and name.endswith("_value"))
+    text = check_data(ctx, helper)
+    assert "-999" not in text and "523" not in text, text
+
+
 @pytest.mark.parametrize("setting", [("share", "schema"), ("share", "none"), ("mask_pii", True)])
 async def test_a_failing_kpi_input_withholds_the_engine_message(ctx, monkeypatch, setting):
     from lumen.agent.controls import add_kpi
@@ -1593,6 +1677,74 @@ async def test_a_filter_control_reply_withholds_options_and_bounds(ctx, monkeypa
     assert "523456789" not in text and "-999" not in text and "withholds" in text, text
     widget = ops.editor.node_component(ops.instance_id("span"))._widget
     assert (widget.start, widget.end) == (-999, 523456789)
+
+
+async def test_a_select_refuses_any_starting_value_while_its_values_are_withheld(ctx, monkeypatch):
+    from lumen.agent.authoring import add_table
+    from lumen.agent.controls import add_filter_control
+
+    monkeypatch.setattr(sharing, "share", "none")
+    await list_tables(ctx)
+    await add_sql(ctx, "data", "rows", "SELECT full_name, salary FROM people")
+    add_table(ctx, "rows", "rows_table")
+    refusals = []
+    for value in ("Zebulon Quarry", "Nobody"):
+        with pytest.raises(ModelRetry) as retry:
+            add_filter_control(ctx, "rows", "full_name", "pick", control="select", value=value)
+        refusals.append(str(retry.value))
+    assert refusals[0] == refusals[1] and "withholds" in refusals[0], refusals
+    text = add_filter_control(ctx, "rows", "full_name", "pick", control="select")
+    assert "3 options" not in text and leaked(text, PERSONAL) == [], text
+
+
+async def _dashboard_read(ctx, tool="get_dashboard", args=None):
+    from panel_flowdash.agent import tools
+
+    from lumen.agent.data import WithheldDashboard
+
+    async def handler(args):
+        return getattr(tools, tool)(ctx, **args)
+
+    return await WithheldDashboard().wrap_tool_execute(
+        ctx, call=None, tool_def=SimpleNamespace(name=tool), args=args or {}, handler=handler,
+    )
+
+
+@pytest.mark.parametrize("setting", [("share", "schema"), ("share", "none"), ("mask_pii", True)])
+async def test_the_dashboard_yaml_withholds_control_values_and_pivot_bindings(ctx, monkeypatch, setting):
+    from lumen.agent.authoring import add_table
+    from lumen.agent.controls import add_filter_control, add_kpi
+    from lumen.agent.edits import dashboard_state
+
+    monkeypatch.setattr(sharing, *setting)
+    await list_tables(ctx)
+    ops = ctx.deps.ops
+    await add_sql(ctx, "data", "rows", "SELECT full_name, ssn FROM people CROSS JOIN contacts")
+    add_table(ctx, "rows", "rows_table")
+    add_filter_control(ctx, "rows", "full_name", "pick", control="select")
+    await add_sql(ctx, "data", "pays", "SELECT ssn FROM contacts")
+    add_table(ctx, "pays", "pays_table")
+    add_filter_control(ctx, "pays", "ssn", "span", control="range")
+    await add_sql(ctx, "data", "pivoted", "SELECT * FROM (PIVOT people ON full_name USING sum(salary))")
+    if setting[0] == "share":
+        add_kpi(ctx, "pivoted", "piv", column="Zebulon Quarry", aggregate="sum")
+    texts = [await _dashboard_read(ctx), dashboard_state(ops)]
+    for text in texts:
+        assert leaked(text, PERSONAL) == [] and "523456789" not in text, text
+    assert "<withheld by data sharing>" in texts[0]
+    widget = ops.editor.node_component(ops.instance_id("span"))._widget
+    assert (widget.start, widget.end) == (-999, 523456789)
+    refused = await _dashboard_read(ctx, "replace_dashboard", {"dashboard_yaml": texts[0]})
+    assert str(refused).startswith("Refused"), refused
+    assert ops.editor.node_component(ops.instance_id("span"))._widget.end == 523456789
+
+
+async def test_the_dashboard_yaml_is_unchanged_while_sharing_rows(ctx):
+    from panel_flowdash.agent.tools import get_dashboard
+
+    await list_tables(ctx)
+    await add_sql(ctx, "data", "rows", "SELECT full_name FROM people")
+    assert await _dashboard_read(ctx) == get_dashboard(ctx)
 
 
 @pytest.mark.parametrize("mask", [False, True])
