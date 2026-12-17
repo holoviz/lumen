@@ -1797,14 +1797,25 @@ async def test_every_dashboard_read_withholds_global_filters_on_headings_and_ste
     ops.add_filter("score", value=[-1000, 13])
     ops.editor.store = MemoryAssetStore()
     dashboard_id = ops.save()
+    opened = await _dashboard_read(ctx)
+    # Read by id while another dashboard is open, the open one's id reads the live graph
+    ops.new_dashboard("other")
     stored = ops.get_dashboard(dashboard_id)
+    assert not stored.startswith("# revision:"), stored
     assert "Zebulon Quarry" in stored and "Xylograph Ltd" in stored and "-1000" in stored
-    texts = [await _dashboard_read(ctx), await _dashboard_read(ctx, args={"dashboard_id": dashboard_id}),
-             await _dashboard_read(ctx, "open_dashboard", args={"dashboard_id": dashboard_id})]
+    by_id = await _dashboard_read(ctx, args={"dashboard_id": dashboard_id})
+    assert ops.get_dashboard(dashboard_id) == stored
+    texts = [opened, by_id, await _dashboard_read(ctx, "open_dashboard", args={"dashboard_id": dashboard_id})]
     for text in texts:
         assert leaked(text, PERSONAL) == [], text
         turns = yaml.safe_load(text.split("\n", 1)[1] if text.startswith("#") else text)["turns"]
         assert turns and all(turn["summary"] == "<withheld by data sharing>" for turn in turns), text
+    # Nothing tells what a stored dashboard's nodes read, so even a readable column and its values are withheld
+    unverified = yaml.safe_load(by_id)
+    assert "-1000" not in by_id, by_id
+    assert all(entry["column"] == "<withheld by data sharing>" for entry in unverified["filters"]), by_id
+    assert all(entry.get("value", "<withheld by data sharing>") == "<withheld by data sharing>"
+               for entry in unverified["filters"]), by_id
     filters = yaml.safe_load(texts[0].split("\n", 1)[1])["filters"]
     assert filters[0] == {"column": "<withheld by data sharing>", "widget": "range"}
     # A filter on a column a node lists keeps it, and its values where every node with the column shares them
@@ -1813,7 +1824,74 @@ async def test_every_dashboard_read_withholds_global_filters_on_headings_and_ste
     value = [-1000, 13] if setting == ("mask_pii", True) else "<withheld by data sharing>"
     column = "<withheld by data sharing>" if setting == ("share", "none") else "score"
     assert filters[2] == {"column": column, "widget": "range", "value": value}
-    assert ops.get_dashboard(dashboard_id) == stored
+
+
+def _summaries(text):
+    doc = yaml.safe_load(text.split("\n", 1)[1] if text.startswith("# revision:") else text)
+    return doc, [turn.get("summary") for turn in doc.get("turns") or []]
+
+
+async def test_a_dashboard_without_nodes_withholds_its_step_summaries_and_filters(ctx, monkeypatch):
+    from panel_flowdash.asset_store import MemoryAssetStore
+
+    from lumen.agent.authoring import add_table
+
+    monkeypatch.setattr(sharing, "share", "schema")
+    await list_tables(ctx)
+    ops = ctx.deps.ops
+    await add_sql(ctx, "data", "pivoted", "SELECT * FROM (PIVOT people ON full_name USING sum(salary))")
+    add_table(ctx, "pivoted", "grid")
+    ops.add_filter("Zebulon Quarry")
+    ops.remove_filter("Zebulon Quarry")
+    for name in ("grid", "pivoted", *(n for n in _graph.nodes(ops) if n not in ("grid", "pivoted"))):
+        if name in _graph.nodes(ops):
+            ops.remove_node(name)
+    ops.editor.store = MemoryAssetStore()
+    dashboard_id = ops.save()
+    opened = await _dashboard_read(ctx)
+    ops.new_dashboard("other")
+    stored = ops.get_dashboard(dashboard_id)
+    assert "Zebulon Quarry" in stored and "nodes" not in yaml.safe_load(stored), stored
+    texts = [opened, await _dashboard_read(ctx, args={"dashboard_id": dashboard_id}),
+             await _dashboard_read(ctx, "open_dashboard", args={"dashboard_id": dashboard_id})]
+    for text in texts:
+        assert "Zebulon" not in text, text
+        doc, summaries = _summaries(text)
+        assert "nodes" not in doc and summaries, text
+        assert set(summaries) == {"<withheld by data sharing>"}, text
+
+
+async def test_a_global_filter_default_is_withheld_where_any_view_it_reaches_masks_or_lacks_its_column(
+    ctx, monkeypatch,
+):
+    from lumen.agent.authoring import add_table
+
+    monkeypatch.setattr(sharing, "mask_pii", True)
+    await list_tables(ctx)
+    ops = ctx.deps.ops
+    # A column derived from a masked one, under a name an unrelated result shares readably
+    await add_sql(ctx, "data", "ssns", "SELECT ssn FROM contacts")
+    ops.add_node("Lumen/derive", {"column": "copy", "expression": "ssn"}, name="copied")
+    ops.connect("ssns.result", "copied.pipeline")
+    await _graph.settled(ops, "copied")
+    add_table(ctx, "copied", "copied_table")
+    await add_sql(ctx, "data", "unrelated", "SELECT score AS copy FROM people")
+    # A metric dimension outside the metric's result, under a name another result lists
+    await add_metric(ctx, "staff", "heads", ["headcount"], [])
+    add_table(ctx, "heads", "heads_table")
+    await add_sql(ctx, "data", "employers", "SELECT employer AS person FROM people")
+    # A column every view it reaches shares
+    await add_sql(ctx, "data", "scores", "SELECT score FROM people")
+    add_table(ctx, "scores", "scores_table")
+    ops.add_filter("copy", value=[-999, 523456789])
+    ops.add_filter("person", value=["Zebulon Quarry"])
+    ops.add_filter("score", value=[-1000, 13])
+    text = await _dashboard_read(ctx)
+    assert "523456789" not in text and "Zebulon" not in text, text
+    filters = {entry["column"]: entry for entry in yaml.safe_load(text.split("\n", 1)[1])["filters"]}
+    assert filters["copy"]["value"] == "<withheld by data sharing>", text
+    assert filters["person"]["value"] == "<withheld by data sharing>", text
+    assert filters["score"]["value"] == [-1000, 13], text
 
 
 @pytest.mark.parametrize("setting", [("share", "schema"), ("share", "none"), ("mask_pii", True)])

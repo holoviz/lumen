@@ -39,6 +39,7 @@ from ..flowdash import (
     AGGREGATE_ID, ANALYSIS_ID, DATA_ID, FILTER_ID, METRIC_ID, QUERY_TIMEOUT,
     SELECT_ID, SORT_ID, SOURCE_ID, SQL_ID, TABLE_ID, VIEW_ID, assistant_tables,
     bound_sources, check_query, hidden_tables, listed_tables, lookup_source,
+    pipeline_columns,
 )
 from ..flowdash.access import (
     access_denied_source, access_denied_tables, authorized_sources,
@@ -772,14 +773,19 @@ def withhold_dashboard(ops, doc: Any, verified: bool = True) -> Any:
     open dashboard, nothing tells what its nodes read, so every other
     config is withheld. A global filter keeps its column where a node on the
     open dashboard lists it and its values where every node with that
-    column shares them, and each step's generated summary, which may name a filter on a
-    withheld column, is withheld. The widgets keep their values; only
+    column and every view the filter reaches shares them, and each step's
+    generated summary, which may name a filter on a withheld column, is
+    withheld, also on a dashboard without nodes. The widgets keep their values; only
     what the model reads changes.
     """
-    if not _restricted() or not isinstance(doc, dict) or not isinstance(doc.get("nodes"), dict):
+    if not _restricted() or not isinstance(doc, dict):
         return doc
     doc = copy.deepcopy(doc)
-    nodes, edges = doc["nodes"], [edge for edge in doc.get("edges") or [] if isinstance(edge, dict)]
+    # FlowDash leaves out an empty mapping of nodes, but the filters and summaries stay
+    nodes = doc.get("nodes") if doc.get("nodes") is not None else {}
+    if not isinstance(nodes, dict):
+        doc["nodes"], nodes = WITHHELD, {}
+    edges = [edge for edge in doc.get("edges") or [] if isinstance(edge, dict)]
     fed = {str(edge.get("to", "")).split(".", 1)[0] for edge in edges}
     shown: dict[str, Disclosure] = {}
 
@@ -813,7 +819,7 @@ def withhold_dashboard(ops, doc: Any, verified: bool = True) -> Any:
         if isinstance(config, dict) and not (inputs.values and field not in inputs.masked):
             config.update({key: WITHHELD for key in _CONTROL_VALUES if key in config})
     if isinstance(doc.get("filters"), list):
-        doc["filters"] = [_withhold_filter(ops, nodes, entry, of) for entry in doc["filters"]]
+        doc["filters"] = [_withhold_filter(ops, nodes, entry, of, verified) for entry in doc["filters"]]
     for turn in doc.get("turns") or []:
         if isinstance(turn, dict) and turn.get("summary"):
             # A generated summary repeats what each step did, e.g. the column of a filter since removed
@@ -825,12 +831,13 @@ def withhold_dashboard(ops, doc: Any, verified: bool = True) -> Any:
 _FILTER_VALUES = ("value", "exclude")
 
 
-def _withhold_filter(ops, nodes: dict, entry: Any, of) -> Any:
+def _withhold_filter(ops, nodes: dict, entry: Any, of, verified: bool) -> Any:
     """
     The global filter ``entry`` with what data sharing withholds replaced
     by :data:`WITHHELD`: its column and label unless a node on the open
     dashboard lists that column, and its values, e.g. a default
-    selection, unless every node with that column shares its values.
+    selection, unless every node with that column and every view the
+    filter reaches shares its values (see :func:`_filter_shared`).
     """
     if not isinstance(entry, dict):
         return WITHHELD
@@ -846,9 +853,49 @@ def _withhold_filter(ops, nodes: dict, entry: Any, of) -> Any:
             shown.append(of(name))
     if not any(d.labels for d in shown):
         return {key: (value if key == "widget" else WITHHELD) for key, value in entry.items()}
-    if not all(d.values and column not in d.masked for d in shown):
+    if not (verified and all(d.values and column not in d.masked for d in shown)
+            and _filter_shared(ops, nodes, entry, of)):
         return {key: (WITHHELD if key in _FILTER_VALUES else value) for key, value in entry.items()}
     return entry
+
+
+def _row_columns(ops, name: str) -> set[str]:
+    """The columns of the rows node ``name`` outputs, from its pipeline's schema or its data."""
+    if port := _graph.pipeline_port(ops, name):
+        return {str(c) for c in pipeline_columns(_graph.output(ops, name, port))}
+    return {str(c) for c in _graph.output(ops, name, "data").columns}
+
+
+def _filter_shared(ops, nodes: dict, entry: dict, of) -> bool:
+    """
+    Whether data sharing shares the values of the column global filter
+    ``entry`` filters in every view on the open dashboard it reaches, as
+    FlowDash decides: one listing the column among those it can be
+    filtered on, e.g. a metric's dimension its result lacks, and not
+    excluded. A view shares them when what feeds it shares them and,
+    while masking, has the column among its rows, since a column only
+    a filter reads was never classified. False when that cannot be told.
+    """
+    column = str(entry.get("column"))
+    excluded = set(entry.get("exclude") or ())
+    try:
+        filters = ops.editor._global_filters
+        names = {ops.instance_id(name): name for name in nodes}
+        for instance_id in filters.targets():
+            name = names.get(instance_id)
+            if name in excluded or column not in (filters.columns(instance_id) or ()):
+                continue
+            if name is None:
+                return False
+            shown = of(name)
+            if not shown.values or column in shown.masked:
+                return False
+            feeder = _graph.upstream(ops, name)
+            if sharing.mask_pii and (feeder is None or column not in _row_columns(ops, feeder)):
+                return False
+    except Exception:
+        return False
+    return True
 
 
 #: What a dashboard tool returns instead of a dashboard, which carries no data
