@@ -16,7 +16,6 @@ from holoviews import Dataset
 from lumen.panel import DownloadButton
 from lumen.pipeline import Pipeline
 from lumen.sources.base import FileSource, InMemorySource
-from lumen.state import state
 from lumen.tests.utils import Polygon, gpd, requires_geopandas
 from lumen.views.base import (
     DeckGLView, Table, VegaLiteView, View, _force_light_theme, hvOverlayView,

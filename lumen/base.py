@@ -24,8 +24,8 @@ from .state import state
 from .util import (
     check_class_value, check_rx_method, is_class_spec, is_ref,
     parameter_class_bound, refuse_file_path, refuse_file_reading_type,
-    resolve_class_spec, resolve_module_reference, resolve_rx_operation,
-    resolve_spec_class,
+    reject_variable_ref, resolve_class_spec, resolve_module_reference,
+    resolve_rx_operation, resolve_spec_class,
 )
 from .validation import (
     ValidationError, match_suggestion_message, reverse_match_suggestion,
@@ -76,6 +76,7 @@ class Component(Parameterized):
         processed = {}
         for pname, pval in params.items():
             if is_ref(pval):
+                reject_variable_ref(pval)
                 refs[pname] = pval
             elif isinstance(pval, dict):
                 subrefs = {}

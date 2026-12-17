@@ -6,7 +6,7 @@ from weakref import WeakKeyDictionary
 import panel as pn
 import param
 
-from .util import is_ref
+from .util import is_ref, reject_variable_ref
 
 if TYPE_CHECKING:
     from bokeh.document import Document  # type: ignore
@@ -134,12 +134,8 @@ class _session_state:
     def resolve_reference(self, reference: str):
         if not is_ref(reference):
             raise ValueError('References should be prefixed by $ symbol.')
+        reject_variable_ref(reference)
         refs = tuple(reference[1:].split('.'))
-        if refs[0] == 'variables':
-            raise ValueError(
-                f'Cannot resolve reference {reference!r}: Lumen 2.0 has no '
-                'dashboard variables.'
-            )
         if len(refs) > 3:
             raise ValueError(
                 f'Cannot resolve reference {reference!r}. Only source '

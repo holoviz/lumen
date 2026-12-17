@@ -10,7 +10,6 @@ import pandas as pd
 import pytest
 
 from lumen.sources.base import Source, cached
-from lumen.state import state
 from lumen.tests.utils import makeMixedDataFrame
 from lumen.transforms.sql import SQLLimit
 

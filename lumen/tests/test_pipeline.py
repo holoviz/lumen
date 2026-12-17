@@ -16,7 +16,6 @@ except Exception:
 from lumen.filters.base import ConstantFilter, ParamFilter
 from lumen.pipeline import Pipeline
 from lumen.sources.base import InMemorySource
-from lumen.state import state
 from lumen.tests.utils import Polygon, gpd, requires_geopandas
 from lumen.transforms.base import Columns, Iloc, Transform
 from lumen.transforms.sql import SQLSort
@@ -43,6 +42,16 @@ def test_compute_data_without_sql():
     pipeline = Pipeline(source=source, table='t', transforms=[Columns(columns=['a'])])
 
     pd.testing.assert_frame_equal(pipeline._compute_data(), frame[['a']])
+
+@pytest.mark.parametrize('value', ['$variables.region', "$variables.region + 'x'"])
+def test_pipeline_from_spec_rejects_variable_filter_value(value):
+    source = InMemorySource(tables={'t': pd.DataFrame({'region': ['west', 'east']})})
+    with pytest.raises(ValueError, match='no dashboard variables'):
+        Pipeline.from_spec({
+            'source': source,
+            'table': 't',
+            'filters': [{'type': 'constant', 'field': 'region', 'value': value}],
+        })
 
 def test_pipeline_change_table(make_filesource, mixed_df):
     root = pathlib.Path(__file__).parent / 'sources'

@@ -1041,6 +1041,16 @@ def is_ref(value):
         return False
     return bool(VARIABLE_RE.findall(value)) or bool(REF_RE.match(value))
 
+def reject_variable_ref(reference: str):
+    """
+    Raise for a reference to a dashboard variable, which Lumen 2.0 removed.
+    """
+    if VARIABLE_RE.search(reference) or reference.split('.', maxsplit=1)[0] == '$variables':
+        raise ValueError(
+            f'Cannot resolve reference {reference!r}: Lumen 2.0 has no '
+            'dashboard variables.'
+        )
+
 def catch_and_notify(message=None):
     """Catch exception and notify user
 
