@@ -20,6 +20,7 @@ from panel.widgets import Select
 
 from lumen.filters.base import ConstantFilter, ParamFilter
 from lumen.pipeline import Pipeline
+from lumen.sources.base import InMemorySource
 from lumen.sources.intake_sql import IntakeSQLSource
 from lumen.state import state
 from lumen.tests.utils import Polygon, gpd, requires_geopandas
@@ -43,6 +44,14 @@ def test_pipeline_source_only(make_filesource, mixed_df):
 
     source.tables = {'test': 'test2.csv'}
     assert_df_equal(pipeline.data, mixed_df[::-1].reset_index(drop=True))
+
+def test_compute_data_without_sql():
+    """FlowDash calls _compute_data without arguments for non-SQL sources."""
+    frame = pd.DataFrame({'a': [1, 2], 'b': [3, 4]})
+    source = InMemorySource(tables={'t': frame})
+    pipeline = Pipeline(source=source, table='t', transforms=[Columns(columns=['a'])])
+
+    pd.testing.assert_frame_equal(pipeline._compute_data(), frame[['a']])
 
 def test_pipeline_change_table(make_filesource, mixed_df):
     root = pathlib.Path(__file__).parent / 'sources'

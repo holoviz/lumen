@@ -1348,7 +1348,7 @@ class Pipeline(Viewer, Component):
             return self.compiled_sql()
         return None
 
-    def _compute_data(self, *, sql: str | None, include_predicates: bool = True, quiet: bool = False):
+    def _compute_data(self, *, sql: str | None = None, include_predicates: bool = True, quiet: bool = False):
         if sql is not None:
             return to_backend(self._fetch_frame(sql).to_native(), self.dataframe_backend)
 
@@ -1440,8 +1440,8 @@ class Pipeline(Viewer, Component):
                 callback(stage, e, sql)
             if not (quiet or self._applying):
                 raise
-            # A viewer's Apply button and quiet filtered previews show an
-            # inline warning instead of the raw exception or notification.
+            # Viewers show an inline warning for quiet previews and any click
+            # on the shared Apply button, including clicks in a dashboard.
             if state.config and state.config.on_error:
                 pn.state.execute(partial(state.config.on_error, e))
             return False
