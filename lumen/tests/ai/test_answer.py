@@ -36,6 +36,7 @@ from lumen.ai.answer import (
     configure,
 )
 from lumen.ai.sharing import sharing
+from lumen.ai.testing import MissingRecording, ReplayModel, record
 from lumen.config import SOURCE_TABLE_SEPARATOR
 from lumen.filters.base import ConstantFilter
 from lumen.pipeline import Pipeline
@@ -119,6 +120,11 @@ async def _ask_every_row(source):
 @pytest.fixture
 def ten_rows():
     return read({"rows": pd.DataFrame({"a": range(10)})})
+
+
+def test_max_rows_does_not_treat_true_as_a_one_row_limit():
+    with pytest.raises(ValueError, match="positive integer"):
+        configure(max_rows=True)
 
 
 async def test_max_rows_caps_the_answer_data_and_says_so(ten_rows):
@@ -1897,6 +1903,25 @@ async def test_ask_many_answers_in_order(frame_source):
     answers = await answer_module.aask_many(frame_source, QUESTIONS, llm=llm)
     assert [a.value for a in answers] == [f"Answer to {q}" for q in QUESTIONS]
     assert all(a.status == "success" for a in answers)
+
+
+def test_ask_many_keeps_going_when_the_model_fails_on_one_question(frame_source):
+    model = KeyedModel(QUESTIONS, fail=[QUESTIONS[1]])
+    answers = frame_source.ask_many(QUESTIONS, llm=model)
+
+    assert [answer.status for answer in answers] == ["success", "error", "success"]
+    assert f"cannot answer {QUESTIONS[1]}" in answers[1].error
+    assert [answers[0].value, answers[2].value] == [f"Answer to {QUESTIONS[0]}", f"Answer to {QUESTIONS[2]}"]
+
+
+def test_ask_many_raises_when_a_question_is_missing_from_the_recording(frame_source, tmp_path):
+    path = tmp_path / "questions.json"
+    with record(KeyedModel(QUESTIONS), path) as model:
+        frame_source.ask(QUESTIONS[0], llm=model)
+
+    with pytest.raises(MissingRecording) as exc:
+        frame_source.ask_many(QUESTIONS[:2], llm=ReplayModel(path), concurrency=1)
+    assert QUESTIONS[1] in str(exc.value)
 
 
 async def test_ask_many_runs_questions_at_the_same_time(frame_source):

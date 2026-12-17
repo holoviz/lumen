@@ -7,7 +7,7 @@ Ask a question from a notebook cell. Lumen uses the same FlowDash agent as the a
 ## Load data and ask
 
 ``` bash
-pip install "lumen[ai-openai] @ git+https://github.com/holoviz/lumen.git@branch_2.0" "panel-flowdash[agent] @ git+https://github.com/panel-extensions/panel-flowdash.git" "hvsampledata>=0.1.5"
+pip install "lumen[ai-openai] @ git+https://github.com/holoviz/lumen.git@branch_2.0" "hvsampledata>=0.1.5"
 ```
 
 ``` py title="Ask a question"
@@ -214,7 +214,8 @@ grid = lumen.read(xr.open_dataset("era5_t2m.nc"))
 grid.ask("Which month had the highest area-weighted global mean temperature?")
 ```
 
-For spatial queries, check units and coordinate systems in the SQL. For example, a distance between two longitude and latitude pairs is not a distance in metres.
+- **SQL review before execution.** Lumen asks the agent to check distances or areas measured in degrees, spatial joins without a spatial predicate and comparisons between Kelvin and Celsius. It flags each query once. If the agent submits the same SQL again, Lumen runs it.
+- **Units in the schema.** For xarray data, Lumen includes each variable's CF `units` and `standard_name` in the column description when available, along with any nonstandard calendar. For example, the agent can see that `air` is in Kelvin before it writes a query for degrees Celsius.
 
 Public remote data reads in one line, without credentials. A box keeps (Geo)Parquet to the area you ask about, read once into memory; `variables` and `sel` cut a Zarr store before any SQL runs:
 
@@ -274,7 +275,7 @@ Which species was heaviest in {year}?
 [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/holoviz/lumen/blob/branch_2.0/examples/notebooks/maps_and_grids.ipynb)
 
 ``` bash
-pip install "lumen[ai-openai,xarray,geo] @ git+https://github.com/holoviz/lumen.git@branch_2.0" "panel-flowdash[agent] @ git+https://github.com/panel-extensions/panel-flowdash.git" "hvsampledata>=0.1.5" lonboard
+pip install "lumen[ai-openai,xarray,geo] @ git+https://github.com/holoviz/lumen.git@branch_2.0" "hvsampledata>=0.1.5" lonboard
 ```
 
 ``` py title="Shapes, points and a grid"

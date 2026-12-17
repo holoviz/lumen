@@ -84,7 +84,7 @@ async def test_an_agent_answer_has_the_data_chart_usage_and_steps(source):
     assert answer.pipeline.data.to_dict("records") == [{"region": "north", "total": 15}, {"region": "south", "total": 20}]
     assert answer.spec["mark"] == "bar" and isinstance(answer.view, VegaLiteView)
     assert isinstance(answer._backend, AgentBackend)
-    assert answer.plan.graph() == [("describe_table", "add_sql", "orders"), ("add_sql", "add_chart", "by_region")]
+    assert answer.plan.graph() == [("add_sql", "add_chart", "by_region")]
     assert 's1 -->|"by_region"| s2' in answer.plan.to_mermaid()
     assert list(answer.plan) == answer.trace
     assert all(step.seconds >= 0 and step.result for step in answer.trace)
@@ -98,6 +98,16 @@ async def test_an_agent_answer_has_the_data_chart_usage_and_steps(source):
     assert answer.trace[1].sql == BY_REGION
     assert "add_sql" in answer._steps_text and "not run" not in answer._steps_text
     assert model.prompts == ["Totals by region?"]
+
+
+async def test_describing_the_same_table_twice_does_not_create_a_dependency(source):
+    model = Scripted(DESCRIBE, [ToolCallPart("describe_table", {"table": "orders"})], [TextPart("Three orders.")])
+    answer = await aask(source, "How many orders?", llm=model.model)
+
+    assert [step.requires for step in answer.trace] == [("orders",), ("orders",)]
+    assert all(step.status == "success" and not step.provides for step in answer.trace)
+    assert answer.plan.graph() == []
+    assert "→ orders" not in answer.why
 
 
 async def test_the_answer_keeps_its_pipeline_and_chart_once_the_session_closes(source):

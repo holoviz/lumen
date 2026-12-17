@@ -143,7 +143,7 @@ def configure(
     """
     _check_options(options)
     if max_rows is not _UNSET:
-        if max_rows is not None and (not isinstance(max_rows, int) or max_rows < 1):
+        if max_rows is not None and (not isinstance(max_rows, int) or isinstance(max_rows, bool) or max_rows < 1):
             raise ValueError("max_rows must be a positive integer or None.")
         _settings["max_rows"] = max_rows
     if llm is not _UNSET:
@@ -711,8 +711,7 @@ async def _gather(data: Source | Pipeline, questions: list[str], llm: Model, ret
             except MissingRecording:
                 raise
             except Exception as e:
-                # ask raises when the LLM itself fails, e.g. the provider is down;
-                # in a batch that question fails alone and the others go on
+                # A failure outside the agent turn must not cancel the other questions.
                 answer = Answer(
                     data=data, error=format_error(e), llm=llm, question=question,
                     source=_resolve(data)[0], status="error", value=f"Lumen could not answer {question!r}.",
@@ -826,8 +825,8 @@ class Plan:
                 with suppress(sqlglot.errors.SqlglotError):
                     query = sqlglot.parse_one(sql, read="duckdb")
                     inputs.extend(table.name for table in query.find_all(exp.Table))
-            output = args.get("name") or args.get("table") or args.get("node")
-            provides = (str(output or call.tool),) if call.status == "success" else ()
+            name = args.get("name")
+            provides = (name,) if call.status == "success" and isinstance(name, str) and name else ()
             steps.append(Step(
                 call.tool, args, call.result, call.status, call.seconds, tuple(dict.fromkeys(inputs)), provides, sql,
             ))
@@ -1121,7 +1120,8 @@ class Answer(param.Parameterized):
         The SQL query that produced the data, if one was run.""")
 
     status = param.String(doc="""
-        "success" or "error". On failure, error says why.""")
+        "success" or "error". On failure, error says why. Only LegacyAnswer
+        can also be "planned" or "unanswerable".""")
 
     truncated_at = param.Integer(default=None, allow_None=True, doc="""
         The row cap the data stopped at, when the result had more rows.
@@ -1730,7 +1730,7 @@ class Answer(param.Parameterized):
         lines = []
         for i, step in enumerate(self.trace, 1):
             timing = f" · {step.seconds:.2f} s" if step.seconds is not None else ""
-            provided = f" → {', '.join(step.provides)}" if step.provides and step.provides != (step.tool,) else ""
+            provided = f" → {', '.join(step.provides)}" if step.provides else ""
             lines.append(f"{i}. **{step.tool}**{provided} · {step.status}{timing}")
         return "\n".join(lines)
 

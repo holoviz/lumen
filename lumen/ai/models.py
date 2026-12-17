@@ -252,6 +252,8 @@ def model_label(model: "Llm | Model") -> str:
         provider = providers.get(type(model).__name__, type(model).__name__.lower())
         name = _llm_model_name(model)
         return f"{provider}:{name}" if name else provider
+    if model.system == "openai" and (model.base_url or "").startswith("https://api.kilo.ai/"):
+        return f"kilo:{model.model_name}"
     return f"{model.system}:{model.model_name}"
 
 
@@ -299,11 +301,13 @@ def _llm_from_string(provider: str, name: str | None) -> "Llm":
 
 def _check_options(options: dict) -> None:
     """Reject removed options before any data access or model call."""
-    if "LUMEN_AI_BACKEND" in os.environ and "backend" not in options:
-        warnings.warn("Remove LUMEN_AI_BACKEND: the agent backend is the only notebook backend.", FutureWarning, stacklevel=3)
-    if "backend" in options:
-        warnings.warn("Remove backend=: the agent backend is the only notebook backend.", FutureWarning, stacklevel=3)
-        options.pop("backend")
+    if "backend" in options or "LUMEN_AI_BACKEND" in os.environ:
+        setting = "backend=" if "backend" in options else "LUMEN_AI_BACKEND"
+        warnings.warn(
+            f"Remove {setting}: the agent backend is the only notebook backend.", FutureWarning,
+            skip_file_prefixes=(os.path.dirname(os.path.dirname(__file__)) + os.sep,),
+        )
+        options.pop("backend", None)
     if options.pop("confirm", False):
         raise ValueError(
             "confirm=True is no longer supported: the agent chooses and runs tools in one turn. "
@@ -319,7 +323,8 @@ def resolve_model(model: "Llm | Model | str", **options) -> ResolvedModel:
     """Resolve a pydantic-ai model, provider:model name or convertible Lumen Llm."""
     from pydantic_ai.models import Model, infer_model
 
-    _check_options(options)
+    if options:
+        _check_options(options)
     if isinstance(model, str):
         provider, _, name = model.partition(":")
         if provider not in PYDANTIC_AI_PROVIDERS:

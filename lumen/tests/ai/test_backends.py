@@ -51,6 +51,7 @@ async def test_respond_returns_the_state_a_follow_up_goes_on_from(llm, backend):
     _chat_only(llm)
     first, state = await backend.respond("How many rows?", _messages("How many rows?"))
     assert first.status == "success" and first._backend is backend
+    assert first._steps_text == "" and first.trace == []
     assert first._context is state and state["source"] is backend.source
     keys = set(state)
     _chat_only(llm)

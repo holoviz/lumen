@@ -59,6 +59,11 @@ class LegacyAnswer(Answer):
         self._visible_slugs = visible_slugs
         self._views = None
 
+    @property
+    def trace(self):
+        """Planner tasks are not agent tool calls."""
+        return []
+
 
 class LegacyBackend:
     """

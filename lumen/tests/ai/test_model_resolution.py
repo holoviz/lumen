@@ -124,7 +124,9 @@ def test_a_provider_string_uses_the_native_model(monkeypatch):
 def test_kilo_uses_its_openai_compatible_endpoint_without_a_key(spec, monkeypatch):
     _require("openai")
     monkeypatch.delenv("KILO_API_KEY", raising=False)
-    model = resolve_model(spec).model
+    resolved = resolve_model(spec)
+    model = resolved.model
+    assert resolved.label == model_label(model) == f"kilo:{model.model_name}"
     assert model.model_name == ("anthropic/claude-x" if spec == "kilo:anthropic/claude-x" else L.Kilo().model_kwargs["default"]["model"])
     assert model.base_url == "https://api.kilo.ai/api/gateway/"
 
@@ -213,5 +215,6 @@ async def test_backend_settings_warn_and_do_not_route_to_legacy(monkeypatch):
     with pytest.warns(FutureWarning, match="agent backend is the only"):
         assert source.ask("Q?", backend="auto").value == "OK"
     monkeypatch.setenv("LUMEN_AI_BACKEND", "legacy")
-    with pytest.warns(FutureWarning, match="LUMEN_AI_BACKEND"):
+    with pytest.warns(FutureWarning, match="LUMEN_AI_BACKEND") as caught:
         assert (await aask(source, "Q?")).value == "OK"
+    assert len(caught) == 1

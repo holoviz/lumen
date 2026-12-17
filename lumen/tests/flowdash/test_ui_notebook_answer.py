@@ -28,6 +28,7 @@ def test_open_steps_shows_the_tools_that_ran(page):
     expect(page.get_by_text("describe_table")).not_to_be_visible()
     expect(page.get_by_role("heading", name="Steps")).to_be_visible()
     page.get_by_role("button", name="show more").click()
-    expect(page.get_by_text("describe_table")).to_be_visible()
-    expect(page.get_by_text(re.compile(r"→ orders · success · \d+\.\d{2} s"))).to_be_visible()
+    step = page.get_by_role("listitem").filter(has_text="describe_table")
+    expect(step).to_be_visible()
+    expect(step).to_have_text(re.compile(r"describe_table · success · \d+\.\d{2} s"))
     assert not [m.text for m in messages if m.type == "error" and "favicon" not in m.text]
