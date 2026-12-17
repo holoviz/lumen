@@ -56,6 +56,7 @@ class DocumentListAgent(BaseListAgent):
                         return PDF(meta["raw_bytes"], height=500, max_width=1200, sizing_mode="stretch_width")
 
             # Fall back to markdown preview from extracted content
+            full_content = ""
             for meta in source_catalog._available_metadata:
                 if meta["filename"] == filename:
                     full_content = meta.get("content")

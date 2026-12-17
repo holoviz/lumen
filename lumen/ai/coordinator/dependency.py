@@ -83,6 +83,7 @@ class DependencyResolver(Coordinator):
     ) -> Plan | None:
         if len(agents) == 1:
             agent = next(iter(agents.values()))
+            cot = ""
         else:
             agent = None
             with self._add_step(title="Selecting primary agent...", user="Lumen") as step:
@@ -92,6 +93,7 @@ class DependencyResolver(Coordinator):
                     if self.interface is not None and self.interface.callback_exception not in ("raise", "verbose"):
                         step.failed_title = "Failed to select main agent..."
                         step.stream(str(e), replace=True)
+                        return None
                     else:
                         raise e
                 step.stream(output.chain_of_thought, replace=True)
@@ -100,11 +102,11 @@ class DependencyResolver(Coordinator):
                     agent = tools[output.agent_or_tool]
                 else:
                     agent = agents[output.agent_or_tool]
+                cot = output.chain_of_thought
 
         if agent is None:
             return None
 
-        cot = output.chain_of_thought
         subagent = agent
         tasks = []
         while unmet_dependencies := tuple(r for r in await subagent.requirements(messages) if r not in context):
@@ -112,7 +114,7 @@ class DependencyResolver(Coordinator):
                 step.stream(f"Found {len(unmet_dependencies)} unmet dependencies: {', '.join(unmet_dependencies)}")
                 log_debug(f"\033[91m### Unmet dependencies: {unmet_dependencies}\033[0m")
                 subagents = [agent for agent in self.agents if any(ur in agent.provides for ur in unmet_dependencies)]
-                output = await self._choose_agent(messages, subagents, unmet_dependencies)
+                output = await self._choose_agent(messages, context, subagents, unmet_dependencies=unmet_dependencies)
                 if output.agent_or_tool is None:
                     continue
                 if output.agent_or_tool in tools:

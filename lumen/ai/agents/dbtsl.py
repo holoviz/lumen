@@ -122,7 +122,7 @@ class DbtslAgent(BaseLumenAgent, DbtslMixin):
 
     @retry_llm_output()
     async def _create_valid_query(
-        self, messages: list[Message], title: str | None = None, errors: list | None = None
+        self, messages: list[Message], context: TContext, title: str | None = None, errors: list | None = None
     ) -> tuple[Pipeline, str]:
         """
         Create a valid dbt Semantic Layer query based on user messages.
@@ -131,14 +131,18 @@ class DbtslAgent(BaseLumenAgent, DbtslMixin):
             response = self._stream_prompt(
                 "main",
                 messages,
+                context,
                 errors=errors,
             )
 
             query_params = None
+            output = None
             try:
                 async for output in response:
                     step_message = output.chain_of_thought or ""
                     step.stream(step_message, replace=True)
+                if output is None:
+                    raise ValueError("The model returned no dbt Semantic Layer query.")
 
                 query_params = {
                     "metrics": output.metrics,
@@ -209,7 +213,7 @@ class DbtslAgent(BaseLumenAgent, DbtslMixin):
         """
         Responds to user messages by generating and executing a dbt Semantic Layer query.
         """
-        pipeline, sql_query = await self._create_valid_query(messages, step_title)
+        pipeline, sql_query = await self._create_valid_query(messages, context, step_title)
         out = self._editor_type(
             component=pipeline, title=step_title, spec=sql_query
         )

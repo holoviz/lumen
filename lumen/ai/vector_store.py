@@ -11,7 +11,7 @@ from abc import abstractmethod
 from collections.abc import Callable
 from fnmatch import fnmatch
 from pathlib import Path
-from typing import IO, Any
+from typing import IO, Any, cast
 
 import duckdb
 import numpy as np
@@ -208,7 +208,7 @@ class VectorStore(LLMUser):
 
         messages = [{"role": "user", "content": chunk}]
         response = await self._invoke_prompt(
-            "main", messages, document=document, previous_context=previous_context, metadata=metadata, response_model=str
+            "main", messages, {}, document=document, previous_context=previous_context, metadata=metadata, response_model=str
         )
 
         # Handle both response formats - string or response object
@@ -238,7 +238,7 @@ class VectorStore(LLMUser):
         if chunk_size is None:
             chunk_size = self.chunk_size
         if chunk_func is None:
-            chunk_func = self.chunk_func
+            chunk_func = cast(Callable, self.chunk_func)
 
         # Simple case: no chunking needed
         if chunk_size is None or len(text) <= chunk_size:
@@ -272,7 +272,7 @@ class VectorStore(LLMUser):
         try:
             # Use a user message to avoid conflicts with system instructions
             messages = [{"role": "user", "content": chunk}]
-            result = await self._invoke_prompt("should_situate",  messages)
+            result = await self._invoke_prompt("should_situate", messages, {})
             return result.yes
         except Exception as e:
             log_debug(f"Error determining if chunk should be situated: {e}")

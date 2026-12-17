@@ -65,8 +65,8 @@ async def read_trace(trace_id: str | None = None, read_token: str | None = None,
         parent_id = row["parent_span_id"]
         model = row.get("_lf_attributes/gen_ai.request.model") or row.get("_lf_attributes/gen_ai.response.model")
 
-        input_tokens = row["_lf_attributes/gen_ai.usage.input_tokens"] if pd.notna(row["_lf_attributes/gen_ai.usage.input_tokens"]) else 0
-        output_tokens = row["_lf_attributes/gen_ai.usage.output_tokens"] if pd.notna(row["_lf_attributes/gen_ai.usage.output_tokens"]) else 0
+        input_tokens = row["_lf_attributes/gen_ai.usage.input_tokens"] if pd.notna(row["_lf_attributes/gen_ai.usage.input_tokens"]) else 0  # pyright: ignore[reportGeneralTypeIssues]
+        output_tokens = row["_lf_attributes/gen_ai.usage.output_tokens"] if pd.notna(row["_lf_attributes/gen_ai.usage.output_tokens"]) else 0  # pyright: ignore[reportGeneralTypeIssues]
 
         if model is not None and model in PRICING:
             input_cost = PRICING[model]["input"] * input_tokens / 1e6
@@ -98,7 +98,7 @@ async def read_trace(trace_id: str | None = None, read_token: str | None = None,
             "response_data": response_data,
         }
 
-        if pd.notna(parent_id):
+        if pd.notna(parent_id):  # pyright: ignore[reportGeneralTypeIssues]
             parent_to_children[parent_id].append(span_id)
 
     # Calculate hierarchy depth

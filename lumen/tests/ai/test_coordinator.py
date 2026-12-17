@@ -184,6 +184,14 @@ async def test_dependency_resolver_headless_raises_agent_errors(llm):
         await resolver.respond([{'role': 'user', 'content': 'Hello?'}], {})
 
 
+async def test_dependency_resolver_plans_single_agent_without_choosing(llm):
+    agent = ChatAgent()
+    resolver = DependencyResolver(llm=llm, agents=[agent], headless=True)
+    resolver._choose_agent = AsyncMock(side_effect=AssertionError("no choice needed"))
+    plan = await resolver._compute_plan([{'role': 'user', 'content': 'Hello?'}], {}, {"ChatAgent": agent}, {}, {})
+    assert [task.actor for task in plan] == [agent]
+
+
 async def test_dependency_resolver_offers_actors_by_the_names_it_keys_them_by(llm, monkeypatch):
     monkeypatch.setattr(param.parameterized, "object_count", 100_000)
     resolver = DependencyResolver(llm=llm, agents=[ChatAgent()], tools=[_add_one], headless=True)

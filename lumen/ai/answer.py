@@ -24,7 +24,9 @@ from contextlib import suppress
 from dataclasses import dataclass
 from functools import cache
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal
+from typing import (
+    TYPE_CHECKING, Any, Literal, cast,
+)
 
 import hvplot.pandas  # noqa: F401  registers .hvplot, used by answer.map
 import nbformat
@@ -838,7 +840,8 @@ async def _gather(data: Source | Pipeline, jobs: list[tuple[str, Llm, list | Non
         nonlocal answered
         async with limit:
             if outer is not None:
-                step_title_callback.set(lambda title: outer(f"{answered} of {len(jobs)} answered · {title}"))
+                report = outer
+                step_title_callback.set(lambda title: report(f"{answered} of {len(jobs)} answered · {title}"))
             start = time.monotonic()
             messages = [{"role": "user", "content": question}]
             try:
@@ -1592,7 +1595,7 @@ class Answer(param.Parameterized):
                 node for node in tree.find_all(exp.EQ, exp.NEQ, exp.GT, exp.GTE, exp.LT, exp.LTE, exp.In, exp.Between)
                 if isinstance(node.this, exp.Column) and node.this.name == name
             ]
-            values = {_literals(node) for node in nodes} - {None}
+            values = {literals for node in nodes if (literals := _literals(node)) is not None}
             if not values:
                 compared = sorted({
                     node.this.name for node in tree.find_all(exp.EQ, exp.NEQ, exp.GT, exp.GTE, exp.LT, exp.LTE, exp.In, exp.Between)
@@ -1629,7 +1632,7 @@ class Answer(param.Parameterized):
                 inspect.Parameter(name, inspect.Parameter.KEYWORD_ONLY, default=value) for name, value in defaults.items()
             ])
         run.__doc__ = f"{self.question}\n\n{sql}"
-        run.sql = sql
+        run.sql = sql  # pyright: ignore[reportFunctionMemberAccess]
         return run
 
     def _input_kinds(self) -> set[str]:
@@ -1981,7 +1984,7 @@ class Answer(param.Parameterized):
             self.param.update(spec=redrawn.spec, view=redrawn.view)
             self._editor = redrawn._editor
             self._card[chart_index] = self._chart_part(redrawn.view)
-            code.object = "```{}\n{}\n```".format(*self._chart_spec())
+            code.object = "```{}\n{}\n```".format(*cast(tuple[str, str], self._chart_spec()))
             editing(False)
 
         edit.on_click(start)

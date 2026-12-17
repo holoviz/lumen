@@ -956,3 +956,12 @@ class TestDocumentUploadFlow:
             f"First: {count_after_first}, Second: {count_after_second}"
         )
         assert set(ids1) == set(ids2), "Should return same IDs on duplicate upsert"
+
+
+async def test_situate_prompts_reach_the_llm(llm):
+    from lumen.ai.models import YesNo
+
+    store = NumpyVectorStore(embeddings=NumpyEmbeddings(), llm=llm)
+    llm.set_responses([YesNo(yes=True), "The chunk's context."])
+    assert await store.should_situate_chunk("A chunk") is True
+    assert await store._generate_context("A document", "A chunk", metadata={}) == "The chunk's context."

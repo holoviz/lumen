@@ -240,7 +240,7 @@ def _tap_stream(element: Any, view: View, on_rows: Callable[[pd.DataFrame | None
             # Read on each tap, since a DynamicMap has no step drawn until it is shown
             axes = _axes(shown if isinstance(shown, hv.DynamicMap) else element)
         df = as_pandas(view.pipeline.data)
-        if axes is None or not all(col in df and _measurable(df[col]) for col in axes):
+        if df is None or axes is None or not all(col in df and _measurable(df[col]) for col in axes):
             return
         xcol, ycol = axes
         if isinstance(shown, hv.DynamicMap) and shown.kdims and shown.current_key is not None:
@@ -249,7 +249,7 @@ def _tap_stream(element: Any, view: View, on_rows: Callable[[pd.DataFrame | None
             for dim, value in zip(shown.kdims, key, strict=False):
                 if dim.name in df:
                     df = df[df[dim.name] == value]
-        df = df.dropna(subset=[xcol, ycol])
+        df = df.dropna(subset=[xcol, ycol])  # pyright: ignore[reportCallIssue]
         if not df.empty:
             on_rows(df.loc[[_nearest(df, xcol, ycol, x, y)]])
     stream.add_subscriber(on_tap)

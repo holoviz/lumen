@@ -107,11 +107,14 @@ class BaseViewAgent(BaseLumenAgent):
         with self._add_step(
             title=step_title or "Generating view...", steps_layout=self._steps_layout
         ) as step:
+            output = None
             async for output in response:
                 chain_of_thought = output.chain_of_thought or ""
                 step.stream(chain_of_thought, replace=True)
+            if output is None:
+                raise ValueError("The model returned no view specification.")
 
-            self._last_output = spec = dict(output)
+            self._last_output = spec = dict(output)  # pyright: ignore[reportCallIssue]
 
             for i in range(3):
                 try:

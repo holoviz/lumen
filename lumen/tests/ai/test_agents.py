@@ -1630,3 +1630,20 @@ async def test_sql_revise_without_op_replaces_a_line_with_a_cast(llm):
         SQLAgent(llm=llm), "Use b", [], {}, spec="SELECT a::INT AS a\nFROM t", language="sql"
     )
     assert revised == "SELECT b::INT AS a\nFROM t"
+
+
+async def test_dbtsl_agent_streams_its_prompt_with_the_context(llm):
+    from lumen.ai.agents import DbtslAgent
+
+    agent = DbtslAgent(llm=llm, source=DuckDBSource(tables={"t": "SELECT 1"}), environment_id=1)
+    context = {"dbtsl_metaset": None}
+    calls = []
+
+    async def stream(prompt_name, messages, context, **kwargs):
+        calls.append(context)
+        raise DeterministicError("stop")
+        yield
+
+    with patch.object(agent, "_stream_prompt", side_effect=stream), pytest.raises(DeterministicError):
+        await agent._create_valid_query([{"role": "user", "content": "Revenue?"}], context)
+    assert calls == [context]
