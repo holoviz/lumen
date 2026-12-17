@@ -790,6 +790,25 @@ def test_different_file_extensions():
         assert source._is_file_path(file_path) == True, f"{file_path} should be detected as file path"
 
 
+@pytest.mark.parametrize('storage', ['python', 'pyarrow'])
+@pytest.mark.parametrize('values', [['North', None, 'South'], [None, None], []])
+def test_from_df_preserves_input_string_dtype(storage, values):
+    df = pd.DataFrame({
+        'branch': pd.Series(values, dtype=pd.StringDtype(storage=storage)),
+        'principal': range(len(values)),
+    })
+    original = df.copy(deep=True)
+    source = DuckDBSource.from_df({'loans': df})
+    try:
+        result = source.get('loans')
+        pd.testing.assert_frame_equal(df, original)
+        assert result['principal'].tolist() == original['principal'].tolist()
+        assert result['branch'].isna().tolist() == original['branch'].isna().tolist()
+        assert result['branch'].dropna().tolist() == original['branch'].dropna().tolist()
+    finally:
+        source.close()
+
+
 def test_table_key_naming():
     """Test that dict keys become table names correctly."""
     # Test with sample data since we can't rely on external files
