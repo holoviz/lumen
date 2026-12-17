@@ -78,6 +78,23 @@ def test_pipeline_panel_follows_its_controls(page):
     expect(cells).to_have_count(1)
 
 
+def test_failed_apply_keeps_sql_and_clears_preview(page, monkeypatch):
+    pipeline = _pipeline(sql_transforms=[SQLLimit(limit=3)], auto_update=False)
+    serve_component(page, pn.panel(pipeline))
+    preview = page.locator(".lumen-pipeline-preview")
+    expect(preview).to_be_visible(timeout=20000)
+
+    def fail(*args, **kwargs):
+        raise RuntimeError("fetch failed")
+
+    monkeypatch.setattr(pipeline.source, "get", fail)
+    page.get_by_role("button", name="Apply update").click()
+    expect(page.get_by_text("Could not compute the data (RuntimeError).")).to_be_visible()
+    expect(preview).to_have_count(0)
+    page.get_by_role("tab", name="SQL").click()
+    expect(page.locator(".lumen-pipeline-sql")).to_contain_text("LIMIT 3")
+
+
 def test_controls_of_a_filtered_pipeline_follow_its_inspector(page):
     pipeline = _pipeline(sql_transforms=[SQLLimit(limit=3, controls=["limit"])])
     filtered, _ = pipeline.apply_filters([Predicate("id", "ge", 2)])
