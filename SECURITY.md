@@ -4,18 +4,13 @@
 
 Security fixes are made in the latest minor release of Lumen.
 
-| Version | Supported          |
-| ------- | ------------------ |
-| 1.4.x   | :white_check_mark: |
-| < 1.4   | :x:                |
-
 ## Reporting a Vulnerability
 
 Please report suspected vulnerabilities privately using [GitHub's private vulnerability reporting](https://github.com/holoviz/lumen/security/advisories/new) ("Report a vulnerability" on the repository's Security tab). Do not open a public issue or pull request for a suspected vulnerability.
 
 A useful report includes:
 
-- The affected Lumen version and how Lumen is run (`lumen serve`, `lumen-ai serve`, `lumen-spec serve`, `panel serve` with a Lumen app, or embedded in another application), including whether authentication is configured.
+- The affected Lumen version and how Lumen is run (`lumen serve` / `lumen-ai serve`, `lumen-spec serve`, `panel serve` with a Lumen app, or embedded in another application), including whether authentication is configured.
 - A minimal, runnable reproduction. If it needs a specification, data source or application code, show the smallest one that triggers the behavior.
 - Which code path is reachable by an untrusted client without the application author writing code that passes untrusted input into a sensitive API.
 - The realistic impact.
