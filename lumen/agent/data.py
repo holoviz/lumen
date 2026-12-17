@@ -15,6 +15,7 @@ import sqlglot
 import yaml
 
 from panel_flowdash.agent import FlowDashDeps, OperationError
+from panel_flowdash.agent.yaml_format import dashboard_from_dict
 from pydantic_ai import FunctionToolset, ModelRetry, RunContext
 from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.messages import ModelRequest, ToolReturnPart, UserPromptPart
@@ -831,7 +832,8 @@ def withhold_dashboard_text(ops, text: Any) -> Any:
     the YAML of a stored one, whose nodes may share the open one's names
     but not what they read, keeps no config data sharing could withhold
     and no column listing. A status message passes unchanged; anything
-    else that is not a dashboard is withheld whole.
+    else FlowDash would not read as a dashboard, e.g. one whose nodes or
+    edges are not mappings, is withheld whole.
     """
     if not _restricted() or not isinstance(text, str):
         return text
@@ -845,13 +847,10 @@ def withhold_dashboard_text(ops, text: Any) -> Any:
         tail_start -= 1
     try:
         doc = yaml.safe_load("".join(lines[len(head):tail_start]))
-    except yaml.YAMLError:
+        dashboard_from_dict(doc)
+    except Exception:
         return UNREADABLE_DASHBOARD
-    if doc is None:
-        doc = {}
-    if not isinstance(doc, dict) or not isinstance(doc.get("nodes") or {}, dict):
-        return UNREADABLE_DASHBOARD
-    body = yaml.safe_dump(withhold_dashboard(ops, doc, verified), sort_keys=False, allow_unicode=True) if doc else ""
+    body = yaml.safe_dump(withhold_dashboard(ops, doc, verified), sort_keys=False, allow_unicode=True)
     tail = [
         line for line in lines[tail_start:]
         if not (match := _SCHEMA_LINE.match(line)) or (verified and node_disclosure(ops, match.group(1)).labels)

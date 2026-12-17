@@ -796,8 +796,8 @@ class DuckDBSource(BaseSQLSource):
             ]
 
     def normalize_table(self, table: str):
-        tables = self.get_tables()
-        if table not in tables and 'read_' in table:
+        # Listing the tables may scan the database, so only a read_* expression asks for them
+        if 'read_' in table and table not in self.get_tables():
             # Extract table name from read_* function
             table = re.search(r"read_(\w+)\('(.+?)'", table).group(2)
         table = normalize_table_name(table)

@@ -12,6 +12,7 @@ from types import SimpleNamespace
 
 import param
 import pytest
+import yaml
 
 pytest.importorskip("duckdb")
 
@@ -491,7 +492,7 @@ async def test_the_agent_review_lists_tables_once_off_the_event_loop(places, mon
 
     source = _graph.output(places.deps.ops, "data", "source")
     listings = []
-    get_tables = source.get_tables
+    get_tables, get_sql_expr = source.get_tables, source.get_sql_expr
 
     def slow_tables():
         listings.append(1)
@@ -499,9 +500,8 @@ async def test_the_agent_review_lists_tables_once_off_the_event_loop(places, mon
         return get_tables()
 
     def slow_sql_expr(table):
-        # DuckDB's own lookup of the table lists the tables again; the review's listing is counted
         time.sleep(0.2)
-        return f"SELECT * FROM {table}"
+        return get_sql_expr(table)
 
     monkeypatch.setattr(source, "get_tables", slow_tables)
     monkeypatch.setattr(source, "get_sql_expr", slow_sql_expr)
@@ -1814,6 +1814,11 @@ async def test_a_stored_dashboard_with_the_open_ones_node_names_keeps_its_bindin
 
 @pytest.mark.parametrize("returned", [
     "nodes: [unclosed\n  - Zebulon Quarry\n", "- Zebulon Quarry\n", "nodes:\n  - Zebulon Quarry\n",
+    "error: Zebulon Quarry\n",
+    "nodes:\n  chart:\n    component: Views/kpi\n    config: {label: Zebulon Quarry}\n",
+    "flowdash: 1\nnodes:\n  chart: Zebulon Quarry\n",
+    "flowdash: 1\nnodes: {}\nedges:\n  - Zebulon Quarry\n",
+    "flowdash: 1\nnodes:\n  chart:\n    component: Views/kpi\nedges:\n  - {from: chart.value, to: Zebulon Quarry}\n",
 ])
 async def test_a_dashboard_read_that_is_no_dashboard_is_withheld_whole(ctx, monkeypatch, returned):
     from lumen.agent.data import UNREADABLE_DASHBOARD, WithheldDashboard
@@ -1827,6 +1832,21 @@ async def test_a_dashboard_read_that_is_no_dashboard_is_withheld_whole(ctx, monk
         ctx, call=None, tool_def=SimpleNamespace(name="get_dashboard"), args={}, handler=handler,
     )
     assert text == UNREADABLE_DASHBOARD
+
+
+@pytest.mark.parametrize("returned", ["flowdash: 1\n", "# revision: 3\nflowdash: 1\nnodes: {}\nedges: []\n"])
+async def test_an_empty_dashboard_read_passes_while_sharing_is_restricted(ctx, monkeypatch, returned):
+    from lumen.agent.data import WithheldDashboard
+
+    monkeypatch.setattr(sharing, "share", "schema")
+
+    async def handler(args):
+        return returned
+
+    text = await WithheldDashboard().wrap_tool_execute(
+        ctx, call=None, tool_def=SimpleNamespace(name="get_dashboard"), args={}, handler=handler,
+    )
+    assert yaml.safe_load(text) == yaml.safe_load(returned), text
 
 
 @pytest.mark.parametrize("returned", [
