@@ -536,8 +536,11 @@ class VegaLiteAgent(BaseCodeAgent):
                 gridded=gridded,
                 **errors_context,
             )
+            output = None
             async for output in response:
                 step.stream(output.chain_of_thought, replace=True)
+            if output is None:
+                raise ValueError("The model returned no chart specifications.")
 
             # Extract each chart independently so one malformed spec does not
             # discard the charts that did parse.
@@ -592,8 +595,11 @@ class VegaLiteAgent(BaseCodeAgent):
                 gridded=gridded,
                 **errors_context,
             )
+            output = None
             async for output in response:
                 step.stream(output.chain_of_thought, replace=True)
+            if output is None:
+                raise ValueError("The model returned no chart code.")
 
             # Execute each generated code block into its own chart object
             df = await get_data(pipeline)
@@ -633,6 +639,8 @@ class VegaLiteAgent(BaseCodeAgent):
             vega_spec = load_yaml(yaml_spec)
         elif json_spec := spec.get("json_spec"):
             vega_spec = load_json(json_spec)
+        else:
+            raise ValueError("The specification has neither a 'yaml_spec' nor a 'json_spec'.")
         # Supply the palette as a default the model can override, so charts in a
         # single report share colors unless a chart asked for something else.
         # Only on the way in: re-applying it on a later edit would undo a
@@ -945,7 +953,7 @@ class VegaLiteAgent(BaseCodeAgent):
                     log_debug(f"Skipping invalid {step_name} update due to error: {e}")
                     continue
                 out.spec = dump_yaml(normalized["spec"])
-            log_debug(f"📊 Applied {step_name} updates and refreshed visualization")
+                log_debug(f"📊 Applied {step_name} updates and refreshed visualization")
 
     @staticmethod
     def _overview_item(editor: VegaLiteEditor) -> ParamFunction:

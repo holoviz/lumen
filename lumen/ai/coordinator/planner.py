@@ -436,35 +436,35 @@ class Planner(Coordinator):
         step: ChatStep,
         follow_up_type: str = "new",
     ) -> BaseModel:
-        agents = list(agents.values())
-        tools = list(tools.values())
+        agent_list = list(agents.values())
+        tool_list = list(tools.values())
         all_provides = set()
-        for provider in agents + tools:
+        for provider in agent_list + tool_list:
             all_provides |= set(provider.output_schema.__annotations__)
         all_provides |= set(context)
 
         # filter agents using applies
-        agents = [agent for agent in agents if await agent.applies(context)]
+        agent_list = [agent for agent in agent_list if await agent.applies(context)]
 
         # ensure these candidates are satisfiable
         # e.g. DbtslAgent is unsatisfiable if DbtslLookup was used in planning
         # but did not provide dbtsl_metaset
         # also filter out agents where excluded keys exist in context
         excluded = self._excluded_actors(messages, context)
-        agents = [
-            agent for agent in agents
+        agent_list = [
+            agent for agent in agent_list
             if len(set(agent.input_schema.__required_keys__) - all_provides) == 0
             and type(agent).__name__ not in excluded
         ]
-        tools = [tool for tool in tools if len(set(tool.input_schema.__required_keys__) - all_provides) == 0]
+        tool_list = [tool for tool in tool_list if len(set(tool.input_schema.__required_keys__) - all_provides) == 0]
         llm_tools = list(_merge_prompt_tools(self.llm_tools, None, context) or [])
         if self._clarification_enabled:
             llm_tools.append(make_clarification_llm_tool(self.interface, context))
 
         # candidates = agents and tools that can provide
         # the unmet dependencies
-        agent_candidates = [agent for agent in agents if not unmet_dependencies or set(agent.output_schema.__annotations__) & unmet_dependencies]
-        tool_candidates = [tool for tool in tools if not unmet_dependencies or set(tool.output_schema.__annotations__) & unmet_dependencies]
+        agent_candidates = [agent for agent in agent_list if not unmet_dependencies or set(agent.output_schema.__annotations__) & unmet_dependencies]
+        tool_candidates = [tool for tool in tool_list if not unmet_dependencies or set(tool.output_schema.__annotations__) & unmet_dependencies]
         model_spec = self.prompts["main"].get("llm_spec", self.llm_spec_key)
         system = await self._render_prompt(
             "main",
@@ -472,8 +472,8 @@ class Planner(Coordinator):
             context,
             model_spec=model_spec,
             response_model=plan_model,
-            agents=agents,
-            tools=tools,
+            agents=agent_list,
+            tools=tool_list,
             llm_tools=llm_tools,
             unmet_dependencies=unmet_dependencies,
             candidates=agent_candidates + tool_candidates,
@@ -616,7 +616,7 @@ class Planner(Coordinator):
         not_with = getattr(agents["ChatAgent"], "not_with", [])
         conflicts = [actor for actor in actors_in_graph if actor in not_with]
         if last_task and isinstance(last_task.actor, (SourceAgent, SQLAgent, Tool)) and not conflicts:
-            summarize_step = type(step)(
+            summarize_step = type(step)(  # pyright: ignore[reportPossiblyUnboundVariable]
                 actor="ChatAgent",
                 instruction="Summarize the results.",
                 title="Summarizing results",
@@ -640,7 +640,7 @@ class Planner(Coordinator):
         ):
             # Not validated: ValidationAgent is kept out of the actor enum so
             # the model cannot plan it, but the planner still appends it.
-            validation_step = type(step).model_construct(
+            validation_step = type(step).model_construct(  # pyright: ignore[reportPossiblyUnboundVariable]
                 actor="ValidationAgent",
                 instruction="Validate whether the executed plan fully answered the user's original query.",
                 title="Validating results",
@@ -750,9 +750,9 @@ class Planner(Coordinator):
             if plan.unanswerable:
                 istep.success_title = "The data cannot answer this question"
             elif attempts > 0:
-                istep.success_title = f"Plan with {len(raw_plan.steps)} steps created after {attempts + 1} attempts"
+                istep.success_title = f"Plan with {len(raw_plan.steps)} steps created after {attempts + 1} attempts"  # pyright: ignore[reportPossiblyUnboundVariable]
             else:
-                istep.success_title = f"Plan with {len(raw_plan.steps)} steps created"
+                istep.success_title = f"Plan with {len(raw_plan.steps)} steps created"  # pyright: ignore[reportPossiblyUnboundVariable]
         if plan is not None:
-            plan.reasoning = raw_plan.chain_of_thought
+            plan.reasoning = raw_plan.chain_of_thought  # pyright: ignore[reportPossiblyUnboundVariable]
         return plan

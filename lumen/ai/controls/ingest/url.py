@@ -3,6 +3,8 @@ from __future__ import annotations
 import io
 import pathlib
 
+from collections.abc import Callable
+
 import pandas as pd
 import param
 
@@ -47,7 +49,7 @@ class URLSourceControls(ParametricSourceControls):
 
     def as_tools(
         self, query: str | None = None, top_k: int = 5,
-    ) -> list[tuple[str, callable]]:
+    ) -> list[tuple[str, Callable]]:
         """Build a synthetic callable from class-level params for the agent.
 
         Unlike action-based controls (``CodeSourceControls``,
@@ -132,7 +134,7 @@ class URLSourceControls(ParametricSourceControls):
 
         source_id = f"{self.source_name_prefix}{self._count:06d}"
         source = DuckDBSource(uri=":memory:", ephemeral=True, name=source_id, tables={})
-        self._count += 1
+        self._count += 1  # pyright: ignore[reportOperatorIssue]
 
         try:
             file_obj.seek(0)

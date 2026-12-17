@@ -5,6 +5,7 @@ import io
 import pathlib
 import re
 
+from collections.abc import Callable
 from urllib.parse import urlparse
 
 import param
@@ -307,7 +308,7 @@ class DownloadSourceControls(FileSourceControls):
 
     def as_tools(
         self, query: str | None = None, top_k: int = 5,
-    ) -> list[tuple[str, callable]]:
+    ) -> list[tuple[str, Callable]]:
         """
         Return a tool that allows the agent to download data from URLs.
 
