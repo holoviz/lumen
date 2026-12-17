@@ -163,23 +163,6 @@ def test_columns_matches_across_backends(constructor):
     assert as_narwhals(selected).collect_schema().names() == ["s"]
 
 
-# HistoryTransform is the one transform that keeps state, so it cannot go in
-# the parity matrix: apply_to builds a fresh instance per call and would only
-# ever exercise the first entry, which is the one path with no concat in it.
-
-
-def accumulate(transform, frame):
-    """Run one step the way a Pipeline runs it, coercing before applying."""
-    return transform.apply(transform._coerce(frame))
-
-
-# Constructing one is deprecated. That warning has its own test; the rest of
-# these are about what the transform does while it is still here.
-deprecated_history = pytest.mark.filterwarnings(
-    "ignore:HistoryTransform is deprecated"
-)
-
-
 def test_iloc_matches_across_backends(constructor):
     frame = constructor({"i": [0, 1, 2, 3]})
     assert as_pandas(Iloc.apply_to(frame, start=1, end=3))["i"].tolist() == [1, 2]
