@@ -300,6 +300,31 @@ def shadowed(ops: DashboardOps, name: str) -> bool:
     return name in bound_sources(ops.editor) and name in nodes(ops) and copied(ops, name)
 
 
+def host_aliases(ops: DashboardOps) -> dict[str, str]:
+    """
+    The name the agent reads each source the app provides under when a node
+    has its ref, by ref: ``app:<ref>``, or ``app2:<ref>`` and so on when the
+    app provides a source under that name too. It depends only on the refs,
+    so an alias keeps naming one source wherever source nodes are placed.
+    """
+    refs = authorized_sources(ops.editor.context)
+    taken = set(refs)
+    aliases = {}
+    for ref in sorted(refs):
+        alias, n = f"app:{ref}", 1
+        while alias in taken:
+            n += 1
+            alias = f"app{n}:{ref}"
+        aliases[ref] = alias
+        taken.add(alias)
+    return aliases
+
+
+def host_ref(ops: DashboardOps, name: str) -> str:
+    """The ref of the app's source ``name`` is the alias of, or ``name`` itself."""
+    return next((ref for ref, alias in host_aliases(ops).items() if alias == name), name)
+
+
 def host_shown(ops: DashboardOps, ref: str) -> bool:
     """Whether the app's source ``ref`` is one the agent may read in this chat or dashboard, as ``app:<ref>``."""
     value = authorized_sources(ops.editor.context).get(ref)
@@ -317,7 +342,7 @@ def shadow_refusal(ops: DashboardOps, name: str) -> str:
     if host_shown(ops, name):
         return (
             f"{name!r} names both a source the app provides and a copied {label} node, so it is "
-            f"ambiguous as a source; pass 'app:{name}' to read that source, or query a node reading the copy."
+            f"ambiguous as a source; pass {host_aliases(ops)[name]!r} to read that source, or query a node reading the copy."
         )
     return f"{name!r} is a copied {label} node that cannot be passed as a source; query a node reading it instead."
 

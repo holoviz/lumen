@@ -92,9 +92,9 @@ def _sources_by_name(deps: FlowDashDeps) -> dict[str, tuple[str | None, Source |
     """
     The sources the agent can read, by name: each source node by its node
     name, then each source the app provides that no source node shows by its
-    ref, or by ``app:<ref>`` when a source node or a copied SQL or metric
-    node has that name, as ``(node or None, source)``. A node that has not
-    resolved has no source.
+    ref, or by its alias from ``_graph.host_aliases`` when a source node or a
+    copied SQL or metric node has that name, as ``(node or None, source)``.
+    A node that has not resolved has no source.
     """
     ops = deps.ops
     context = ops.editor.context
@@ -111,11 +111,12 @@ def _sources_by_name(deps: FlowDashDeps) -> dict[str, tuple[str | None, Source |
             continue
         found[name] = (name, value if isinstance(value, Source) else None)
     shown = {id(value) for _, value in found.values() if value is not None}
+    aliases = _graph.host_aliases(ops)
     for ref, value in authorized_sources(context).items():
         if scope is not None and not scope.allows_source(value):
             continue
         if id(value) not in shown:
-            found[f"app:{ref}" if ref in found or _graph.shadowed(ops, ref) else ref] = (None, value)
+            found[aliases[ref] if ref in found or _graph.shadowed(ops, ref) else ref] = (None, value)
             shown.add(id(value))
     return found
 
@@ -125,7 +126,7 @@ def _find(deps: FlowDashDeps, source: str | None, table: str | None = None) -> t
     context = deps.ops.editor.context
     if source in found:
         name = source
-    elif source is not None and (value := lookup_source(source.removeprefix("app:"), context)) is not None:
+    elif source is not None and (value := lookup_source(_graph.host_ref(deps.ops, source), context)) is not None:
         if not can_access_source(value, context):
             raise ModelRetry(refused(access_denied_source(source), "access", source))
         name = next((n for n, (_, v) in found.items() if v is value), source)
@@ -416,7 +417,7 @@ def _result_line(ops, name: str) -> str | None:
     line = f"- {name}: table {result_table(pipeline) or pipeline.table!r} ({rows}); columns: {columns}"
     if _graph.shadowed(ops, name):
         line += (
-            f"; its name is also the app's source 'app:{name}', so query a node reading it instead"
+            f"; its name is also the app's source {_graph.host_aliases(ops)[name]!r}, so query a node reading it instead"
             if _graph.host_shown(ops, name) else "; it cannot be passed as a source, so query a node reading it instead"
         )
     return line

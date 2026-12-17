@@ -158,6 +158,33 @@ async def test_a_copy_named_like_an_app_source_is_refused_and_the_source_is_read
     assert "123" in await run_sql(ctx, "SELECT n FROM paid", "app:paid_2")
 
 
+@pytest.mark.parametrize("literal_first", [False, True])
+async def test_an_app_source_named_like_another_ones_alias_keeps_its_name(ctx, session, literal_first):
+    host = DuckDBSource(uri=":memory:", tables={"paid": "SELECT 123 AS n"})
+    literal = DuckDBSource(uri=":memory:", tables={"paid": "SELECT 456 AS n"})
+    for value, ref in ([(literal, "app:paid_2"), (host, "paid_2")] if literal_first else [(host, "paid_2"), (literal, "app:paid_2")]):
+        bind_source(session.editor, value, ref)
+    session.add_sql("paid", PAID)
+
+    assert "456" in await run_sql(ctx, "SELECT n FROM paid", "app:paid_2")
+    _copy(session, "paid", "paid_2")
+    await _graph.settled(session.ops, "paid_2")
+
+    listed = await list_tables(ctx)
+    assert "- app2:paid_2 (duckdb SQL): paid" in listed and "the app's source 'app2:paid_2'" in listed, listed
+    with pytest.raises(ModelRetry, match="pass 'app2:paid_2'"):
+        await run_sql(ctx, "SELECT n FROM paid", "paid_2")
+    assert "456" in await run_sql(ctx, "SELECT n FROM paid", "app:paid_2")
+    assert "123" in await run_sql(ctx, "SELECT n FROM paid", "app2:paid_2")
+
+    await add_sql(ctx, "app2:paid_2", "placed", "SELECT n FROM paid")
+    await _graph.settled(session.ops, "placed")
+    assert "123" in await run_sql(ctx, "SELECT n FROM placed", "placed")
+    assert "the app's source 'app2:paid_2'" in await list_tables(ctx)
+    assert "123" in await run_sql(ctx, "SELECT n FROM paid", "app2:paid_2")
+    assert "456" in await run_sql(ctx, "SELECT n FROM paid", "app:paid_2")
+
+
 def test_resolve_input_falls_back_to_the_only_source_only_for_unknown_names(ctx, session):
     session.add_sql("paid", PAID)
 
