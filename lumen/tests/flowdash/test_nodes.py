@@ -16,6 +16,7 @@ from panel_flowdash import FlowDash
 from panel_flowdash.agent import (
     DashboardOps, OperationError, dashboard_from_yaml, dashboard_to_yaml,
 )
+from panel_flowdash.graph_ops import copy_nodes
 from panel_flowdash.ui.node_preview import hook_preview, summarize_value
 
 from lumen.flowdash import (
@@ -24,6 +25,7 @@ from lumen.flowdash import (
     check_query, compile_sql, nodes as flowdash_nodes, primed_result,
     result_sql, set_row_ceiling, unbind_source,
 )
+from lumen.flowdash.nodes import default_table
 from lumen.pipeline import Pipeline
 from lumen.sources.base import InMemorySource
 from lumen.sources.duckdb import DuckDBSource
@@ -841,3 +843,30 @@ def test_a_replaced_pipeline_s_late_preview_is_not_shared(monkeypatch):
         node.table = "t"
         assert flowdash_nodes.fetch(node._object)["id"].tolist() == [1, 2]
         ops.editor.dispose()
+
+
+
+def test_a_copied_chain_reads_the_rows_its_original_reads():
+    source = DuckDBSource(uri=":memory:", tables={
+        "t": "SELECT * FROM (VALUES (1)) AS v(x)",
+        "dist_2": "SELECT * FROM (VALUES (12)) AS v(x)",
+    })
+    ops = editor_with(source)
+    mid_sql = "SELECT x FROM dist"
+    ops.add_node(SQL_ID, {"sql": "SELECT x FROM t", "table": "dist"}, name="dist")
+    ops.connect("data.source", "dist.source")
+    ops.add_node(SQL_ID, {"sql": mid_sql, "table": ""}, name="mid")
+    ops.connect("dist.result", "mid.source")
+    ops.add_node(SQL_ID, {"sql": f"SELECT x + 1 AS x FROM {default_table(mid_sql)}", "table": "endq"}, name="endq")
+    ops.connect("mid.result", "endq.source")
+    model = ops.editor.to_model()
+    copied = copy_nodes(model, ["endq"], model, reuse={"data": "data"})
+    assert copied.id_map == {"data": "data", "dist": "dist_2", "mid": "mid_2", "endq": "endq_2"}
+    ops.editor.load_model(model)
+    ops = DashboardOps(ops.editor)
+    rows = {
+        name: list(ops.node_output(f"{name}.data")["x"])
+        for name in ("dist", "mid", "endq", "dist_2", "mid_2", "endq_2")
+    }
+    assert rows == {"dist": [1], "mid": [1], "endq": [2], "dist_2": [1], "mid_2": [1], "endq_2": [2]}
+    ops.editor.dispose()

@@ -2,29 +2,35 @@
 from __future__ import annotations
 
 import asyncio
+import copy
 import json
 import re
 import weakref
 
+from dataclasses import replace
+from itertools import takewhile
 from typing import Any
 
 import sqlglot
+import yaml
 
 from panel_flowdash.agent import FlowDashDeps, OperationError
+from panel_flowdash.agent.yaml_format import dashboard_from_dict
 from pydantic_ai import FunctionToolset, ModelRetry, RunContext
+from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.messages import ModelRequest, ToolReturnPart, UserPromptPart
 
 from ..config import SOURCE_TABLE_SEPARATOR
 from ..data.catalog import DEGRADED_NOTE, Metaset, get_metaset
 from ..data.quality import lint_data
-from ..data.sharing import shares_values, sharing
+from ..data.sharing import looks_like_pii, sharing
 from ..data.sql import (
-    PROMPT_OTHER_TABLES, SCHEMA_MAX_TOKENS, ExplorationError,
-    execute_distinct_values, fetch_exploration_result,
-    format_exploration_result,
+    PROMPT_OTHER_TABLES, SAMPLE_TIMEOUT, SCHEMA_MAX_TOKENS, Disclosure,
+    ExplorationError, Samples, disclosure, execute_distinct_values,
+    fetch_exploration_result, format_exploration_result, prepare_disclosure,
 )
 from ..data.sql_names import check_names, describe, source_schema
-from ..data.sql_review import review_source_sql
+from ..data.sql_review import areview_source_sql
 from ..data.stats import get_stats_store
 from ..data.utils import (
     clean_sql, format_error, log_debug, slug_to_table_name,
@@ -33,6 +39,7 @@ from ..flowdash import (
     AGGREGATE_ID, ANALYSIS_ID, DATA_ID, FILTER_ID, METRIC_ID, QUERY_TIMEOUT,
     SELECT_ID, SORT_ID, SOURCE_ID, SQL_ID, TABLE_ID, VIEW_ID, assistant_tables,
     bound_sources, check_query, hidden_tables, listed_tables, lookup_source,
+    pipeline_columns,
 )
 from ..flowdash.access import (
     access_denied_source, access_denied_tables, authorized_sources,
@@ -43,9 +50,13 @@ from ..flowdash.audit import record_query
 from ..flowdash.catalog import hidden_reads, turned_off
 from ..flowdash.home import scope_of
 from ..flowdash.metrics import Metric
-from ..flowdash.nodes import effective_limit, result_table
+from ..flowdash.nodes import (
+    effective_limit, filter_columns, result_query, result_table,
+)
 from ..flowdash.results import expand, results_of
-from ..flowdash.transforms import TRANSFORM_COMPONENTS
+from ..flowdash.transforms import (
+    COLUMN_USES, COUNT_COLUMN, TRANSFORM_COMPONENTS,
+)
 from ..sources.base import BaseSQLSource, Source
 from ..util import as_pandas
 from . import _graph
@@ -88,12 +99,18 @@ def invalidate_metaset(source: Source) -> None:
     vars(source).pop(_METASET, None)
 
 
+# The form of ``_graph.host_aliases``: a name of it that no source has is refused rather than
+# read as the only source, as a model passing a table name is.
+_HOST_ALIAS = re.compile(r"app\d*:.+")
+
+
 def _sources_by_name(deps: FlowDashDeps) -> dict[str, tuple[str | None, Source | None]]:
     """
     The sources the agent can read, by name: each source node by its node
     name, then each source the app provides that no source node shows by its
-    ref, or by ``app:<ref>`` when a node has that name, as
-    ``(node or None, source)``. A node that has not resolved has no source.
+    ref, or by its alias from ``_graph.host_aliases`` when a source node or a
+    copied SQL or metric node has that name, as ``(node or None, source)``.
+    A node that has not resolved has no source.
     """
     ops = deps.ops
     context = ops.editor.context
@@ -110,11 +127,12 @@ def _sources_by_name(deps: FlowDashDeps) -> dict[str, tuple[str | None, Source |
             continue
         found[name] = (name, value if isinstance(value, Source) else None)
     shown = {id(value) for _, value in found.values() if value is not None}
+    aliases = _graph.host_aliases(ops)
     for ref, value in authorized_sources(context).items():
         if scope is not None and not scope.allows_source(value):
             continue
         if id(value) not in shown:
-            found[ref if ref not in found else f"app:{ref}"] = (None, value)
+            found[aliases[ref] if ref in found or _graph.shadowed(ops, ref) else ref] = (None, value)
             shown.add(id(value))
     return found
 
@@ -124,21 +142,39 @@ def _find(deps: FlowDashDeps, source: str | None, table: str | None = None) -> t
     context = deps.ops.editor.context
     if source in found:
         name = source
-    elif source is not None and (value := lookup_source(source, context)) is not None:
+    elif source is not None and (value := lookup_source(_graph.host_ref(deps.ops, source), context)) is not None:
         if not can_access_source(value, context):
             raise ModelRetry(refused(access_denied_source(source), "access", source))
         name = next((n for n, (_, v) in found.items() if v is value), source)
         found.setdefault(name, (None, value))
+    elif source is not None and _HOST_ALIAS.fullmatch(source):
+        raise ModelRetry(f"No source {source!r}. The sources are: {', '.join(found) or 'none'}.")
     else:
         named = list(found)
+        having = []
         if table is not None and len(found) > 1:
-            named = [
+            scope = scope_of(deps.ops)
+            having = [
                 n for n, (_, v) in found.items()
-                if v is not None and table.strip() in authorized_tables(v, context)
-            ] or named
+                if v is not None and table.strip() in _scoped_tables(deps.ops, v, scope)
+            ]
+            named = having or named
+        # Without a name, source nodes that all show one source are that source.
+        values = [found[n][1] for n in named]
+        if source is None and named and None not in values and len({id(v) for v in values}) == 1:
+            named = named[:1]
         if len(named) != 1:
             listed = ", ".join(found) or "none"
-            raise ModelRetry(f"No source {source!r}. The sources are: {listed}.")
+            if source is not None:
+                raise ModelRetry(f"No source {source!r}. The sources are: {listed}.")
+            if not found:
+                raise ModelRetry("There is no source to read. The sources are: none.")
+            if len(having) > 1:
+                raise ModelRetry(
+                    f"{table.strip()!r} is a table of several sources: {', '.join(having)}. "
+                    "Pass the one to read as source."
+                )
+            raise ModelRetry(f"There are several sources, so pass one as source: {listed}.")
         name = named[0]
     node, value = found[name]
     if not isinstance(value, BaseSQLSource):
@@ -305,10 +341,26 @@ def name_problems(sql: str, source: BaseSQLSource, seen: set[str] | None = None)
         return None
     if not problems:
         return None
+    if _reads_withheld(sql, source):
+        # A suggestion would name a column whose name data sharing withholds
+        problems = [replace(p, suggestion=None, hint=None) if p.kind == "column" else p for p in problems]
     text = describe(problems)
     if unseen := [p.name for p in problems if p.kind == "unseen"]:
         text += f"\nCall describe_table for {', '.join(map(repr, unseen))} first and write the query from its columns."
     return text
+
+
+def _reads_withheld(sql: str, source: BaseSQLSource) -> bool:
+    """Whether ``sql`` reads an earlier result of ``source`` whose column names data sharing withholds."""
+    if not (results := results_of(source)):
+        return False
+    try:
+        read = {table.name.lower() for table in sqlglot.parse_one(sql, read=source.dialect).find_all(sqlglot.exp.Table)}
+        # Each result as its whole statement on the root: it may read another result whose headings are values
+        expanded = {table: expand(statement, source) for table, statement in results.items() if table.lower() in read}
+    except Exception:
+        return True
+    return any(not disclosure(None, statement, root).labels for root, statement in expanded.values())
 
 
 def _stats_of(source: Source):
@@ -316,33 +368,298 @@ def _stats_of(source: Source):
     return lambda table: store.get(source, table)
 
 
-async def result_notes(source: BaseSQLSource, sql: str, frame) -> list[str]:
+def _expanded(source: BaseSQLSource, sql: str) -> tuple[BaseSQLSource, str]:
+    """``sql`` on ``source`` expanded onto the root source, or as it is when it cannot be."""
+    try:
+        return expand(sql, source)
+    except (ValueError, sqlglot.errors.SqlglotError):
+        return source, sql
+
+
+_RESULT_SAMPLES: dict[int, tuple[weakref.ref, Samples]] = {}
+
+
+def _remember_samples(frame, samples: Samples | None) -> None:
+    """Keep ``samples`` with ``frame``, the result they classified, while it lives; a new result is classified anew."""
+    if frame is None or not samples:
+        return
+    key = id(frame)
+    try:
+        ref = weakref.ref(frame, lambda _, key=key: _RESULT_SAMPLES.pop(key, None))
+    except TypeError:
+        return
+    _RESULT_SAMPLES[key] = (ref, samples)
+
+
+def _samples_for(frame) -> Samples | None:
+    """The samples :func:`shown_of` classified ``frame`` with, None when it was not classified by sampling."""
+    held = _RESULT_SAMPLES.get(id(frame))
+    return held[1] if held is not None and held[0]() is frame else None
+
+
+def shown_of(source: BaseSQLSource, sql: str, frame, samples: Samples | None = None) -> Disclosure:
+    """
+    What the model may read of ``frame``, the result of ``sql`` on
+    ``source``, the source or earlier result it runs on: the query is
+    expanded onto the root source, so a column renamed in an earlier
+    result is traced to the column it reads. ``samples`` are what
+    :func:`prepare_shown` found of the tables it reads; they are kept with
+    ``frame`` for later reads of the same result, and without them a
+    result is classified by what was kept with it.
+    """
+    root, statement = _expanded(source, sql)
+    if samples is None:
+        samples = _samples_for(frame)
+    else:
+        _remember_samples(frame, samples)
+    return disclosure(frame, statement, root, samples)
+
+
+def _sampling(root: Source) -> bool:
+    """Whether a query on ``root`` is sampled at all, which takes masking, and a source that can be read off the loop."""
+    return sharing.share == "sample" and sharing.mask_pii and not getattr(root, "_thread_bound", False)
+
+
+def readable_tables(ops, source: Source, listed: list[str] | None = None) -> frozenset[str]:
+    """
+    The tables of ``source`` the session ``ops`` may read, lowercased, which
+    alone are sampled for masking: authorized, not turned off and within
+    the chat's data, of ``listed`` when given instead of listing them
+    again; none when they cannot be told.
+    """
+    try:
+        tables = assistant_tables(source, ops.editor.context, listed=listed)
+        if (scope := scope_of(ops)) is not None:
+            tables = scope.filter(source, tables)
+    except Exception as exc:
+        log_debug(f"Could not list the tables the session may read, sampling none: {type(exc).__name__}")
+        return frozenset()
+    return frozenset(table.lower() for table in tables)
+
+
+async def prepare_sample(ops, root: Source, statement: str) -> Samples | None:
+    """
+    Sample the tables ``statement`` reads on ``root`` that the session
+    ``ops`` may read, within one deadline in all, and return what is known
+    of them, to classify the result with. Nothing is listed, and nothing
+    read, unless the result is going to be classified by sampling; the
+    source lists its tables off the event loop.
+    """
+    if not statement or not _sampling(root):
+        return None
+    deadline = asyncio.get_running_loop().time() + SAMPLE_TIMEOUT
+    try:
+        listed = await asyncio.wait_for(asyncio.to_thread(listed_tables, root), SAMPLE_TIMEOUT)
+    except Exception as exc:
+        log_debug(f"Could not list the tables of the source, sampling none: {type(exc).__name__}")
+        return None
+    allowed = readable_tables(ops, root, listed)
+    return await prepare_disclosure(statement, root, timeout=max(deadline - asyncio.get_running_loop().time(), 0), allowed=allowed)
+
+
+async def prepare_shown(ops, source: BaseSQLSource, sql: str) -> Samples | None:
+    """
+    Sample the tables ``sql`` reads that the session ``ops`` may read, off
+    the event loop, and return what is known of them, so :func:`shown_of`
+    can classify their columns.
+    """
+    root, statement = _expanded(source, sql)
+    return await prepare_sample(ops, root, statement)
+
+
+async def prepare_metric(ops, pipeline) -> Samples | None:
+    """:func:`prepare_shown` of the compiled query of a metric's ``pipeline``."""
+    if (query := result_query(pipeline)) is not None:
+        return await prepare_shown(ops, *query)
+    return None
+
+
+def metric_shown(metric: Metric, frame, pipeline=None, samples: Samples | None = None) -> Disclosure:
+    """
+    What the model may read of ``frame``, a result of ``metric``, as the
+    compiled query of its ``pipeline`` on the source it reads decides, for
+    a structured metric as for a SQL one. Without the compiled query a SQL
+    metric's own query decides its column names, but with masking on none
+    of its values are shared: without the source nothing tells which
+    values look like personal data. With masking on a structured metric
+    shares only the values of its counts.
+    """
+    shown = disclosure(frame)
+    if not shown.labels:
+        return shown
+    if (query := result_query(pipeline)) is not None:
+        return shown_of(*query, frame, samples)
+    if metric.sql:
+        shown = disclosure(frame, metric.sql)
+        if shown.labels and shown.values and sharing.mask_pii:
+            return Disclosure(values=False)
+        return shown
+    if not (shown.values and sharing.mask_pii):
+        return shown
+    counts = set()
+    for name, measure in metric.measures.items():
+        try:
+            if isinstance(sqlglot.parse_one(measure.expr).unalias(), (sqlglot.exp.Count, sqlglot.exp.ApproxDistinct)):
+                counts.add(name)
+        except Exception:
+            continue
+    return Disclosure(masked=frozenset(shown.masked | {c for c in getattr(frame, "columns", []) if c not in counts}))
+
+
+async def prepare_node(ops, name: str, depth: int = 0) -> Samples | None:
+    """
+    :func:`prepare_shown` of the queries behind node ``name``, which
+    :func:`node_shown` reads the result of, with what is known of them.
+    """
+    try:
+        component = _graph.component_of(ops, name)
+        if component in (SQL_ID, METRIC_ID):
+            if (query := result_query(_graph.output(ops, name, "pipeline"))) is not None:
+                return await prepare_shown(ops, *query)
+        elif component == ANALYSIS_ID and depth <= 8 and (feeding := _graph.feeding_all(ops, f"{name}.pipeline")):
+            return await prepare_node(ops, feeding[0].split(".", 1)[0], depth + 1)
+    except (OperationError, ValueError, KeyError, AttributeError, StopIteration):
+        pass
+    return None
+
+
+def node_shown(ops, name: str, frame, depth: int = 0, samples: Samples | None = None) -> Disclosure:
+    """
+    What the model may read of ``frame``, node ``name``'s result: a SQL
+    node's as its query decides, a metric node's as its metric's
+    definitions do, and an analysis node's withholds what its input
+    withholds: its columns when the input's come from values, and with
+    masking on, the values of every column it does not pass through
+    unchanged from an unmasked column of its input, e.g. a renamed one.
+    An analysis whose input cannot be traced shares nothing while sharing
+    is restricted. ``samples`` are what :func:`prepare_node` found of the
+    tables behind it.
+    """
+    shown = disclosure(frame)
+    if not shown.labels or (sharing.share == "sample" and not sharing.mask_pii):
+        return shown
+    component = None
+    try:
+        if depth > 8:
+            raise ValueError("too deep to trace")
+        component = _graph.component_of(ops, name)
+        if component in (SQL_ID, METRIC_ID):
+            # The query the node registered its result with; deriving its source again would read on the loop
+            if (query := result_query(_graph.output(ops, name, "pipeline"))) is not None:
+                return shown_of(*query, frame, samples)
+            metric = _graph.metrics(ops).get(_graph.config_of(ops, name).get("metric"))
+            if component == SQL_ID or metric is None:
+                # Without its query or definition nothing tells where the columns and values come from
+                return Disclosure(labels=False, values=False)
+            return metric_shown(metric, frame)
+        if component != ANALYSIS_ID:
+            # A node that materializes what feeds it, e.g. a KPI's helper, withholds what its feeder does
+            feeder = _graph.upstream(ops, name)
+            if feeder is None or feeder == name:
+                return Disclosure(labels=False, values=False)
+            return _through(ops, name, node_disclosure(ops, feeder, depth + 1))
+        if not (feeding := _graph.feeding_all(ops, f"{name}.pipeline")):
+            return shown
+        node = feeding[0].split(".", 1)[0]
+        upstream = _graph.output(ops, node, "data")
+        inherited = node_shown(ops, node, upstream, depth + 1, samples)
+    except (OperationError, ValueError, KeyError, AttributeError, StopIteration):
+        return Disclosure(labels=False, values=False)
+    if not inherited.labels:
+        return Disclosure(labels=False, values=False)
+    try:
+        before, after = as_pandas(upstream), as_pandas(frame)
+    except Exception:
+        return Disclosure(labels=False, values=False)
+    # Values the analysis may have turned into column names: every value the model may not read
+    hidden = list(before.columns) if not inherited.values else [c for c in before.columns if c in inherited.masked]
+    if _headings_from(after, before, hidden):
+        return Disclosure(labels=False, values=False)
+    if not inherited.values:
+        return Disclosure(values=False)
+    if not inherited.masked:
+        return shown
+    # Values are shared only of a column passed through from an unmasked column of the same name
+    proven = {
+        column for column in after.columns
+        if column in before.columns and column not in inherited.masked and _unchanged(after[column], before[column])
+    }
+    return Disclosure(masked=shown.masked | {column for column in after.columns if column not in proven})
+
+
+def _headings_from(after, before, hidden: list) -> bool:
+    """
+    Whether a column of ``after``, an analysis result, that its input
+    ``before`` lacks may be named after a value of a ``hidden`` column of
+    the input, e.g. a pivot's or a dummy encoding's headings, or looks like
+    personal data. While input values are hidden, every new column counts:
+    the analysis declares nothing about its output names, and equal values
+    under a heading prove where the values come from, not where the name does.
+    """
+    new = [column for column in after.columns if column not in before.columns]
+    if not new:
+        return False
+    if sharing.mask_pii and looks_like_pii("heading", [str(column) for column in new]):
+        return True
+    return bool(hidden)
+
+
+def _unchanged(after, before) -> bool:
+    """Whether the column ``after`` holds the values of the column ``before``, row for row."""
+    try:
+        return len(after) == len(before) and bool(after.reset_index(drop=True).equals(before.reset_index(drop=True)))
+    except Exception:
+        return False
+
+
+def preview(frame, shown: Disclosure, capped: bool = False, checks: bool = True) -> str:
+    """
+    The preview of ``frame`` the model reads, with its data checks when
+    ``checks``; only its row count and why the rest is withheld when
+    ``shown`` withholds its columns.
+    """
+    text = format_exploration_result(frame, capped=capped, shown=shown)
+    if checks and shown.labels:
+        text += f"\n\nData checks:\n{lint(frame, shown)}"
+    return text
+
+
+async def result_notes(source: BaseSQLSource, sql: str, frame, shown: Disclosure | None = None) -> list[str]:
     """
     The facts a query's result is reported with: whether it answers
     anything, where the dates it reads end when it reads today's date, and
     which of its text filters miss stored values. ``source`` is the source
-    or earlier result the query ``sql`` runs on.
+    or earlier result the query ``sql`` runs on. Empty when ``shown``
+    withholds the result's columns.
     """
-    notes = answer_notes(frame)
+    if shown is not None and not shown.labels:
+        return []
+    notes = answer_notes(frame, shown)
     try:
         root, statement = expand(sql, source)
     except (ValueError, sqlglot.errors.SqlglotError):
         return notes
-    return notes + await query_notes(root, statement, frame, _stats_of(root))
+    return notes + await query_notes(root, statement, frame, _stats_of(root), shown)
 
 
 _REVIEWED: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
 
 
-def review_once(ops, source: BaseSQLSource, sql: str) -> str | None:
+async def review_once(ops, source: BaseSQLSource, sql: str) -> str | None:
     """
     The SQL review's findings on ``sql`` (distances and areas in degrees,
     spatial joins without a predicate, Kelvin compared with Celsius) as a
     request to fix it, or None when there are none or the same query was
     reviewed before in this session: the model may know better, e.g. a
-    buffer in degrees on purpose, and sends it again unchanged.
+    buffer in degrees on purpose, and sends it again unchanged. Tables
+    without cached metadata are read off the event loop, briefly, and
+    only those the session ``ops`` may read.
     """
-    findings = review_source_sql(sql, source)
+    # One listing, off the loop and within the review's one deadline, both authorizes and finds the tables;
+    # only tables the session may read are described, so a denied table is never probed
+    findings = await areview_source_sql(
+        sql, source, allowed=lambda listed: readable_tables(ops, source, listed), list_tables=listed_tables,
+    )
     if not findings:
         return None
     try:
@@ -382,6 +699,305 @@ def resolve_input(deps: FlowDashDeps, name: str | None) -> tuple[str, BaseSQLSou
     return name, value
 
 
+WITHHELD_COLUMNS = "columns withheld by data sharing"
+
+
+def node_disclosure(ops, name: str, depth: int = 0) -> Disclosure:
+    """
+    What the model may read of node ``name``'s rows, as :func:`node_shown`
+    decides. A node with no rows of its own, e.g. a filter or a view,
+    shares what the node feeding it does; one whose feeding cannot be
+    traced shares nothing while sharing is restricted.
+    """
+    if sharing.share == "sample" and not sharing.mask_pii:
+        return Disclosure()
+    if depth > 8:
+        return Disclosure(labels=False, values=False)
+    try:
+        frame = _graph.output(ops, name, "data")
+    except OperationError:
+        try:
+            feeder = _graph.upstream(ops, name)
+        except (AttributeError, KeyError):
+            feeder = None
+        if feeder is None or feeder == name:
+            return Disclosure(labels=False, values=False)
+        return _through(ops, name, node_disclosure(ops, feeder, depth + 1))
+    return node_shown(ops, name, frame, depth)
+
+
+def _through(ops, name: str, inherited: Disclosure) -> Disclosure:
+    """
+    What node ``name``, a node without rows of its own, shares of what the
+    node feeding it shares, ``inherited``: a transform masks every output
+    column that reads a masked input column, e.g. one derived from it under
+    another name, and shares nothing when what it reads cannot be told.
+    """
+    if not inherited.labels or not inherited.values or not inherited.masked:
+        return inherited
+    try:
+        component = _graph.component_of(ops, name)
+        if component not in COLUMN_USES:
+            return inherited
+        config = _graph.config_of(ops, name)
+        use = COLUMN_USES[component](config)
+        derived = (config.get("column") or "").strip()
+        expression = (config.get("expression") or "").strip()
+        if derived and expression:
+            # An expression that does not parse reads columns nothing can name
+            sqlglot.parse_one(expression, read="duckdb")
+        hidden = {str(column).lower() for column in inherited.masked}
+        outputs = {*use.reads, *inherited.masked, COUNT_COLUMN, derived} - {""}
+        masked = {column for column in outputs if {str(c).lower() for c in use.lineage(column)} & hidden}
+    except Exception:
+        return Disclosure(labels=False, values=False)
+    return Disclosure(masked=frozenset(inherited.masked | masked))
+
+
+WITHHELD = "<withheld by data sharing>"
+
+#: Config a control holds the values of the column it filters in
+_CONTROL_VALUES = ("default_options", "options", "default_start", "default_end", "start", "end", "value", "step")
+
+#: Components whose config the model or the user wrote, not taken from data
+_AUTHORED = (SOURCE_ID, SQL_ID, METRIC_ID, TABLE_ID)
+
+_SCHEMA_LINE = re.compile(r"^#\s+([^.\s]+)\.")
+
+
+def _restricted() -> bool:
+    return sharing.share != "sample" or sharing.mask_pii
+
+
+def config_shown(ops, name: str) -> bool:
+    """
+    Whether the model may read the config of node ``name`` on the open
+    dashboard: always for a node whose config the model or the user wrote,
+    e.g. SQL or a heading's text, and otherwise only when data sharing
+    shares the labels of what the node reads, since e.g. a filter's field
+    or a chart's encoding may name a pivot's headings.
+    """
+    if not _restricted():
+        return True
+    try:
+        component = _graph.component_of(ops, name)
+        if component in _AUTHORED or (component in _graph.TEXT_FIELDS and _graph.upstream(ops, name) is None):
+            return True
+        return node_disclosure(ops, name).labels
+    except Exception:
+        return False
+
+
+def withhold_dashboard(ops, doc: Any, verified: bool = True) -> Any:
+    """
+    The dashboard ``doc``, as parsed from its YAML, with what data sharing
+    withholds replaced by :data:`WITHHELD`: the config of a node and the
+    transform of an edge reading from one whose columns it withholds, e.g.
+    a KPI bound to a pivot's headings, and the values a control offers or
+    starts on from a column whose values it withholds. The config of a
+    node the model or the user wrote stays, e.g. SQL, a metric or the text
+    of a heading no node feeds. Unless ``verified``, i.e. ``doc`` is the
+    open dashboard, nothing tells what its nodes read, so every other
+    config is withheld. A global filter keeps its column where a node on
+    the open dashboard lists it and its values where every node that could
+    carry that column shares them, and each step's generated summary,
+    which may name a filter on a withheld column, is withheld, also on a
+    dashboard without nodes. The widgets keep their values; only what the
+    model reads changes.
+    """
+    if not _restricted() or not isinstance(doc, dict):
+        return doc
+    doc = copy.deepcopy(doc)
+    # FlowDash leaves out an empty mapping of nodes, but the filters and summaries stay
+    nodes = doc.get("nodes") if doc.get("nodes") is not None else {}
+    if not isinstance(nodes, dict):
+        doc["nodes"], nodes = WITHHELD, {}
+    edges = [edge for edge in doc.get("edges") or [] if isinstance(edge, dict)]
+    fed = {str(edge.get("to", "")).split(".", 1)[0] for edge in edges}
+    shown: dict[str, Disclosure] = {}
+
+    def of(name: str) -> Disclosure:
+        if not verified:
+            return Disclosure(labels=False, values=False)
+        if name not in shown:
+            try:
+                shown[name] = node_disclosure(ops, name)
+            except Exception:
+                shown[name] = Disclosure(labels=False, values=False)
+        return shown[name]
+
+    def authored(name: str, component: Any) -> bool:
+        return component in _AUTHORED or (component in _graph.TEXT_FIELDS and name not in fed)
+
+    for name, node in nodes.items():
+        if isinstance(node, dict) and not authored(name, node.get("component")) and node.get("config") and not of(name).labels:
+            node["config"] = dict.fromkeys(node["config"], WITHHELD) if isinstance(node["config"], dict) else WITHHELD
+    for edge in edges:
+        source, target = str(edge.get("from", "")), str(edge.get("to", ""))
+        if edge.get("transform") and not of(source.split(".", 1)[0]).labels:
+            edge["transform"] = WITHHELD
+        if not (source.endswith(".selected") and target.endswith(".value")):
+            continue
+        control, filtered = source.split(".", 1)[0], target.split(".", 1)[0]
+        config = (nodes.get(control) or {}).get("config")
+        field = ((nodes.get(filtered) or {}).get("config") or {}).get("field")
+        feeders = _graph.feeding_all(ops, f"{filtered}.pipeline") if verified else []
+        inputs = of(feeders[0].split(".", 1)[0]) if feeders else Disclosure(labels=False, values=False)
+        if isinstance(config, dict) and not (inputs.values and field not in inputs.masked):
+            config.update({key: WITHHELD for key in _CONTROL_VALUES if key in config})
+    if isinstance(doc.get("filters"), list):
+        doc["filters"] = [_withhold_filter(ops, nodes, entry, of, verified) for entry in doc["filters"]]
+    for turn in doc.get("turns") or []:
+        if isinstance(turn, dict) and turn.get("summary"):
+            # A generated summary repeats what each step did, e.g. the column of a filter since removed
+            turn["summary"] = WITHHELD
+    return doc
+
+
+#: Config a global filter holds the values of its column in
+_FILTER_VALUES = ("value", "exclude")
+
+
+def _withhold_filter(ops, nodes: dict, entry: Any, of, verified: bool) -> Any:
+    """
+    The global filter ``entry`` with what data sharing withholds replaced
+    by :data:`WITHHELD`. Only its widget stays unless it is ``verified``,
+    a filter of the open dashboard, and sharing shares labels. Its column
+    stays where a node on the open dashboard lists it among its rows and
+    shares their labels, and its values, e.g. a default selection, where
+    every node that could carry the column shares them (see
+    :func:`_carriers`), whether or not a view shows it, since a view
+    removed later leaves the default behind.
+    """
+    if not isinstance(entry, dict):
+        return WITHHELD
+    redacted = {key: (value if key == "widget" else WITHHELD) for key, value in entry.items()}
+    if not verified or sharing.share == "none":
+        # Nothing to check against, and nothing read: a node's rows may run a cold query
+        return redacted
+    column = str(entry.get("column"))
+    carriers, complete = _carriers(ops, nodes, column)
+    if not any(own and of(name).labels for name, own in carriers):
+        return redacted
+    if sharing.share != "sample" or not (carriers and complete) or not all(
+        own and of(name).values and column not in of(name).masked for name, own in carriers
+    ):
+        return {key: (WITHHELD if key in _FILTER_VALUES else value) for key, value in entry.items()}
+    return entry
+
+
+def _carriers(ops, nodes: dict, column: str) -> tuple[list[tuple[str, bool]], bool]:
+    """
+    The nodes on the open dashboard whose pipeline a global filter on
+    ``column`` could filter, as FlowDash decides from their schema
+    without fetching rows, each with whether the column is among its rows
+    rather than e.g. a metric dimension its result lacks, which was never
+    classified. And whether every node's pipeline could be read: one still
+    computing or failed may carry the column too.
+    """
+    found, complete = [], True
+    for name in nodes:
+        try:
+            if (port := _graph.pipeline_port(ops, name)) is None:
+                continue
+            own = pipeline_columns(pipeline := _graph.output(ops, name, port))
+            filterable = filter_columns(pipeline) or own
+        except Exception:
+            complete = False
+            continue
+        if column in filterable:
+            found.append((name, column in own))
+    return found, complete
+
+
+#: What a dashboard tool returns instead of a dashboard, which carries no data
+_DASHBOARD_STATUS = re.compile(
+    r"No dashboard is open\. [^\n]*|Opened '[^\n]*' read-only; its definition is hidden from viewers\."
+)
+
+UNREADABLE_DASHBOARD = ("Data sharing withholds this dashboard: its YAML could not be read, "
+                        "so what it shows of the data cannot be told.")
+
+#: The first line of the open dashboard's YAML, which a stored one lacks
+_REVISION = "# revision:"
+
+
+def withhold_dashboard_text(ops, text: Any) -> Any:
+    """
+    :func:`withhold_dashboard` of a dashboard's YAML, keeping its comment
+    lines but those listing withheld columns. Only YAML starting with the
+    open dashboard's revision line is checked against the open dashboard;
+    the YAML of a stored one, whose nodes may share the open one's names
+    but not what they read, keeps no config data sharing could withhold
+    and no column listing. A status message passes unchanged; anything
+    else FlowDash would not read as a dashboard, e.g. one whose nodes or
+    edges are not mappings, is withheld whole.
+    """
+    if not _restricted() or not isinstance(text, str):
+        return text
+    if _DASHBOARD_STATUS.fullmatch(text.strip()):
+        return text
+    verified = text.startswith(_REVISION)
+    lines = text.splitlines(keepends=True)
+    head = list(takewhile(lambda line: line.startswith("#"), lines))
+    tail_start = len(lines)
+    while tail_start > len(head) and lines[tail_start - 1].startswith("#"):
+        tail_start -= 1
+    try:
+        doc = yaml.safe_load("".join(lines[len(head):tail_start]))
+        dashboard_from_dict(doc)
+    except Exception:
+        return UNREADABLE_DASHBOARD
+    body = yaml.safe_dump(withhold_dashboard(ops, doc, verified), sort_keys=False, allow_unicode=True)
+    tail = [
+        line for line in lines[tail_start:]
+        if not (match := _SCHEMA_LINE.match(line)) or (verified and node_disclosure(ops, match.group(1)).labels)
+    ]
+    return "".join([*head, body, *tail])
+
+
+class WithheldDashboard(AbstractCapability[FlowDashDeps]):
+    """
+    Applies :func:`withhold_dashboard` to the dashboard YAML FlowDash's
+    tools return, refuses a call that would write a withheld value back,
+    e.g. a ``replace_dashboard`` of YAML read while sharing withheld a
+    control's options, and while sharing is restricted leaves out the
+    tools that show the model the dashboard's data, its output samples
+    and pictures, which data sharing cannot filter.
+    """
+
+    reads = frozenset({"get_dashboard", "open_dashboard"})
+    shows_data = frozenset({"preview_dashboard", "view_dashboard"})
+
+    async def prepare_tools(self, ctx, tool_defs):
+        if not _restricted():
+            return tool_defs
+        return [tool_def for tool_def in tool_defs if tool_def.name not in self.shows_data]
+
+    async def wrap_tool_execute(self, ctx, *, call, tool_def, args, handler):
+        if _restricted() and tool_def.name in self.shows_data:
+            return (f"Refused: data sharing keeps the dashboard's data from you, which {tool_def.name} shows; "
+                    "read the dashboard with get_dashboard and the results with list_tables.")
+        if _restricted() and WITHHELD in json.dumps(args, default=str):
+            return (f"Refused: the call passes {WITHHELD!r}, which stands for a value data sharing keeps from you; "
+                    "leave that setting out so the node keeps it.")
+        result = await handler(args)
+        if tool_def.name in self.reads:
+            return withhold_dashboard_text(ctx.deps.ops, result)
+        return result
+
+
+def columns_clause(ops, name: str, columns: Any) -> str:
+    """A refusal's list of node ``name``'s ``columns``, or that data sharing withholds them."""
+    if node_disclosure(ops, name).labels:
+        return f"its columns are {', '.join(map(str, columns))}."
+    return "data sharing withholds its columns, so they cannot be listed."
+
+
+def _rows(n: int) -> str:
+    return f"{n} row{'s' * (n != 1)}"
+
+
 def _result_line(ops, name: str) -> str | None:
     """A SQL or metric node's result as a table a later query can read: its name, rows and typed columns."""
     try:
@@ -391,12 +1007,20 @@ def _result_line(ops, name: str) -> str | None:
         return None
     if pipeline is None or frame is None:
         return None
+    if not node_shown(ops, name, frame).labels:
+        return f"- {name}: table {result_table(pipeline) or pipeline.table!r} ({_rows(len(frame))}); {WITHHELD_COLUMNS}"
     limit = _graph.config_of(ops, name).get("limit")
     ceiling = effective_limit(ops.editor, limit if isinstance(limit, int) else None)
     rows = f"{len(frame)} rows shown, the tile's limit; a query reads every row" if len(frame) >= ceiling else f"{len(frame)} row{'s' * (len(frame) != 1)}"
     types = {column: spec.get("type", "") for column, spec in (pipeline.schema or {}).items() if isinstance(spec, dict)}
     columns = ", ".join(f"{column} {types.get(str(column), '')}".strip() for column in frame.columns)
-    return f"- {name}: table {result_table(pipeline) or pipeline.table!r} ({rows}); columns: {columns}"
+    line = f"- {name}: table {result_table(pipeline) or pipeline.table!r} ({rows}); columns: {columns}"
+    if _graph.shadowed(ops, name):
+        line += (
+            f"; its name is also the app's source {_graph.host_aliases(ops)[name]!r}, so query a node reading it instead"
+            if _graph.host_shown(ops, name) else "; it cannot be passed as a source, so query a node reading it instead"
+        )
+    return line
 
 
 def earlier_results(ops) -> str | None:
@@ -439,13 +1063,21 @@ def _describe_node(ops, name: str, sql_chars: int | None) -> str | None:
             names = [str(c) for c in frame.columns] if frame is not None else []
             if sql_chars is not None and len(names) > NODE_COLUMNS:
                 names = [*names[:NODE_COLUMNS], f"and {len(names) - NODE_COLUMNS} more"]
-            columns = f"columns: {', '.join(names)}" if frame is not None else "no result"
+            if frame is None:
+                columns = "no result"
+            elif not node_shown(ops, name, frame).labels:
+                columns = WITHHELD_COLUMNS
+            else:
+                columns = f"columns: {', '.join(names)}"
         except OperationError as exc:
             columns = str(exc)
         sql = " ".join(str(config.get("sql", "")).split())
         if sql_chars is not None and len(sql) > sql_chars:
             sql = f"{sql[:sql_chars]} [... {len(sql) - sql_chars} more characters]"
         return f"- {name} (SQL; {columns}): {sql}"
+    configured = (VIEW_ID, FILTER_ID, ANALYSIS_ID, *TRANSFORM_COMPONENTS, *_graph.TEXT_FIELDS)
+    if (component in configured or _graph.view_kind(component) is not None) and not config_shown(ops, name):
+        return _withheld_line(ops, name, component)
     if component == VIEW_ID:
         spec = config.get("spec")
         spec = spec if isinstance(spec, dict) else {}
@@ -485,6 +1117,8 @@ def _describe_node(ops, name: str, sql_chars: int | None) -> str | None:
         try:
             pipeline = _graph.output(ops, name, "pipeline")
             columns = f"columns: {', '.join(c for c in pipeline.schema if c != '__len__')}"
+            if not node_disclosure(ops, name).labels:
+                columns = WITHHELD_COLUMNS
         except OperationError as exc:
             columns = str(exc)
         return f"- {name} (metric {config.get('metric')!r}; {'; '.join([*picked, columns])})"
@@ -499,12 +1133,29 @@ def _describe_node(ops, name: str, sql_chars: int | None) -> str | None:
             pipeline = _graph.output(ops, name, "result")
             if view is not None:
                 parts.append(f"view ({type(view).__name__})")
+            elif pipeline is not None and not node_disclosure(ops, name).labels:
+                parts.append(WITHHELD_COLUMNS)
             elif pipeline is not None:
                 parts.append(f"columns: {', '.join(c for c in pipeline.schema if c != '__len__')}")
         except OperationError as exc:
             parts.append(str(exc))
         return f"- {name} ({'; '.join(parts)})"
     return None
+
+
+def _withheld_line(ops, name: str, component: str) -> str:
+    """The line of node ``name`` whose config data sharing withholds: its kind and the node it reads."""
+    if component == VIEW_ID:
+        kind = "chart"
+    elif (view := _graph.view_kind(component)) is not None:
+        kind = f"{view.view_type} view"
+    elif component == ANALYSIS_ID:
+        kind = "analysis"
+    elif component in TRANSFORM_COMPONENTS:
+        kind = "transform"
+    else:
+        kind = component.rsplit("/", maxsplit=1)[-1].lower()
+    return f"- {name} ({kind} of {_feeder(ops, name)}; config {WITHHELD})"
 
 
 def _transform_text(component: str, config: dict) -> str:
@@ -794,22 +1445,37 @@ async def run_sql(ctx: RunContext[FlowDashDeps], sql: str, source: str | None = 
         root, statement = expand(cleaned, src)
     except (ValueError, sqlglot.errors.SqlglotError) as exc:
         return f"SQL parse/clean error: {format_error(exc)}"
-    if review := review_once(ctx.deps.ops, root, statement):
+    if review := await review_once(ctx.deps.ops, root, statement):
         return review
     try:
         frame, capped = await fetch_exploration_result(None, statement, sources=_sources(root), timeout=QUERY_TIMEOUT)
     except ExplorationError as exc:
         return str(exc)
     record_query(root, statement, context=context, tool="run_sql")
-    notes = [] if capped else answer_notes(frame)
-    notes += await query_notes(root, statement, frame, _stats_of(root))
-    return format_exploration_result(frame, capped=capped) + "".join(f"\nNote: {note}" for note in notes)
+    samples = await prepare_sample(ctx.deps.ops, root, statement)
+    shown = disclosure(frame, statement, root, samples)
+    text = preview(frame, shown, capped=capped, checks=False)
+    if not shown.labels:
+        return text
+    notes = [] if capped else answer_notes(frame, shown)
+    notes += await query_notes(root, statement, frame, _stats_of(root), shown)
+    return text + "".join(f"\nNote: {note}" for note in notes)
 
 
-def lint(frame) -> str:
+def lint(frame, shown: Disclosure | None = None) -> str:
+    """
+    The data checks of ``frame`` as the model reads them: none of the
+    columns ``shown`` masks, and none that quote values unless it shares
+    them.
+    """
+    shown = shown or disclosure(frame)
     if sharing.share == "none":
         return "Withheld: data sharing is set to 'none'."
-    findings = lint_data(as_pandas(frame), values=shares_values())
+    if not shown.labels:
+        return "Withheld: this result's column names come from values that data sharing keeps from you."
+    df = as_pandas(frame)
+    columns = {str(col).lower() for col in df.columns if col not in shown.masked} if shown.masked else None
+    findings = lint_data(df, values=shown.values, columns=columns)
     return "\n".join(f"- {finding}" for finding in findings) if findings else "No data-quality problems found."
 
 
@@ -825,7 +1491,7 @@ def check_data(ctx: RunContext[FlowDashDeps], node: str) -> str:
         raise ModelRetry(str(exc)) from exc
     if frame is None:
         return f"{node!r} has no result yet."
-    return lint(frame)
+    return lint(frame, node_shown(ctx.deps.ops, node, frame))
 
 
 def data_toolset(check: bool = False) -> FunctionToolset[FlowDashDeps]:

@@ -20,8 +20,8 @@ from pydantic_ai import FunctionToolset, ModelRetry, RunContext
 from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.messages import ToolReturn
 
-from ..data.sql import format_exploration_result
-from ..data.utils import clean_sql, format_error
+from ..data.sql import Disclosure
+from ..data.utils import clean_sql, format_error, model_error
 from ..flowdash import (
     ANALYSIS_ID, DECKGL_ID, METRIC_ID, QUERY_TIMEOUT, SQL_ID, TABLE_VIEW_ID,
     VIEW_ID, CheckDiagnostic, check_query, check_sql_config, effective_limit,
@@ -38,7 +38,7 @@ from ..flowdash.catalog import hidden_reads, turned_off
 from ..flowdash.chart_design import chart_notes
 from ..flowdash.home import Scope, scope_of
 from ..flowdash.metrics import MetricError, default_limit, prepare
-from ..flowdash.nodes import default_table, metric_query
+from ..flowdash.nodes import default_table, metric_query, result_table
 from ..flowdash.results import expand, merge
 from ..pipeline import Pipeline
 from ..util import as_pandas
@@ -47,8 +47,10 @@ from ._graph import (
     DIVIDER_ID, HEADING_ID, MARKDOWN_ID, TEXT_FIELDS,
 )
 from .data import (
-    _sources_by_name, lint, looked_at, name_problems, refuse_reads,
-    resolve_source, result_notes, review_once, source_output,
+    _sources_by_name, looked_at, metric_shown, name_problems, node_disclosure,
+    node_shown, prepare_metric, prepare_node, prepare_shown, preview,
+    refuse_reads, resolve_source, result_notes, review_once, shown_of,
+    source_output,
 )
 from .edits import (
     PATCH_DEPTH, changed_layers, depth, kind, merge_chart_layers, merge_patch,
@@ -123,11 +125,11 @@ async def _test_run(
     Clean, check and run ``sql`` as a SQL node with ``limit`` rows would,
     returning the cleaned query, the statement run (on a result source, the
     expanded statement, run on the root) and its result; any problem is
-    raised as ``ModelRetry`` with the engine's error. Every caller is an
-    agent tool, so names the assistant can't read stay out of the check's
-    hints. With ``context``, the editor's, a query reading a table the user
-    can't access or the catalog turns off is refused;
-    with ``seen``, one reading a table outside it, see ``looked_at``; with
+    raised as ``ModelRetry`` with the engine's error as ``model_error``
+    renders it. Every caller is an agent tool, so names the assistant can't
+    read stay out of the check's hints. With ``context``, the editor's, a
+    query reading a table the user can't access or the catalog turns off is
+    refused; with ``seen``, one reading a table outside it, see ``looked_at``; with
     ``scope``, the chat's, one reading a table outside the chat's data;
     with ``ops``, the SQL review's findings are raised once per query, see
     ``review_once``.
@@ -149,7 +151,7 @@ async def _test_run(
         root, statement = expand(sql, src)
     except (ValueError, sqlglot.errors.SqlglotError) as exc:
         raise ModelRetry(format_error(exc)) from exc
-    if ops is not None and (review := review_once(ops, root, statement)):
+    if ops is not None and (review := await review_once(ops, root, statement)):
         raise ModelRetry(review)
     try:
         statement = result_sql(root, statement, limit)
@@ -158,7 +160,7 @@ async def _test_run(
     try:
         frame = await root.execute_with_timeout(statement, QUERY_TIMEOUT)
     except Exception as exc:
-        raise ModelRetry(format_error(exc)) from exc
+        raise ModelRetry(model_error(exc)) from exc
     return sql, statement, frame
 
 
@@ -236,14 +238,38 @@ async def _add_follower(ops, upstreams: list[str], src: Any, name: str, sql: str
         raise ModelRetry(str(exc)) from exc
     capped = f" (capped at {limit} rows)" if len(frame) >= limit else ""
     read = " and ".join(repr(upstream) for upstream in upstreams)
+    samples = await prepare_shown(ops, src, sql)
+    shown = shown_of(src, sql, frame, samples)
     return (
         f"Placed SQL node {name!r} on the result{'s' * (len(upstreams) > 1)} of {read}{capped}.{notes} "
-        f"{format_exploration_result(frame)}\n\nData checks:\n{lint(frame)}"
-    ) + _notes(await result_notes(src, sql, frame))
+        f"{preview(frame, shown)}"
+    ) + _notes(await result_notes(src, sql, frame, shown)) + _sql_notes(ops, name, shown)
 
 
-def _view_problems(ops, name: str) -> list[str]:
-    """What the charts, tables and maps reading node ``name``'s rows now refuse, checked against its new columns."""
+def _checked_spec(ops, data: str | None, view, spec: dict[str, Any], columns: list[str]) -> dict[str, Any]:
+    """
+    ``view.check_spec`` of ``spec`` against node ``data``'s ``columns``.
+    When data sharing withholds those columns, a refusal names only the
+    fields of the spec that ``data`` lacks, never the columns it has.
+    """
+    try:
+        return view.check_spec(spec, columns)
+    except ValueError:
+        if data is None or node_disclosure(ops, data).labels:
+            raise
+        unknown = sorted(field for field in view.spec_fields(spec) if field not in columns)
+        lacks = f" It has no field {', '.join(map(repr, unknown))}." if unknown else ""
+        raise ValueError(
+            f"The spec does not fit {data!r}, whose columns data sharing withholds, so they cannot be listed.{lacks}"
+        ) from None
+
+
+def _view_problems(ops, name: str, shown: Disclosure | None = None) -> list[str]:
+    """
+    What the charts, tables and maps reading node ``name``'s rows now
+    refuse, checked against its new columns; only which ones when
+    ``shown`` withholds the columns.
+    """
     try:
         columns = pipeline_columns(_graph.output(ops, name, "pipeline"))
     except (OperationError, AttributeError):
@@ -258,19 +284,21 @@ def _view_problems(ops, name: str) -> list[str]:
         try:
             view.check_spec(_graph.config_of(ops, reader).get("spec") or {}, columns)
         except ValueError as exc:
-            problems.append(f"View {reader!r} now fails: {exc} Change it with update_chart, or the query back.")
+            why = f" {exc}" if shown is None or shown.labels else ""
+            problems.append(f"View {reader!r} now fails:{why} Change it with update_chart, or the query back.")
     return problems
 
 
-async def _follower_problems(ops, name: str) -> list[str]:
+async def _follower_problems(ops, name: str, shown: Disclosure | None = None) -> list[str]:
     """
     What the SQL nodes reading ``name``'s result directly and the views
     showing its rows now refuse, checked against its new result. A node
     reading one of those in turn is not checked: it fails, and reports it,
-    once that one does.
+    once that one does. A follower's error goes as ``model_error`` renders
+    it, and only which views fail when ``shown`` withholds the columns.
     """
     followers = [f for f in _graph.reading(ops, f"{name}.result") if _graph.component_of(ops, f) == SQL_ID]
-    problems = _view_problems(ops, name)
+    problems = _view_problems(ops, name, shown)
     for follower in followers:
         try:
             result = _merged_input(ops, follower)
@@ -278,7 +306,7 @@ async def _follower_problems(ops, name: str) -> list[str]:
             continue
         problem = await check_sql_config({"sql": _graph.config_of(ops, follower).get("sql") or ""}, {"source": result})
         if isinstance(problem, CheckDiagnostic):
-            problems.append(f"Follower {follower!r} now fails: {problem}")
+            problems.append(f"Follower {follower!r} now fails: {model_error(str(problem))}")
     return problems
 
 
@@ -298,8 +326,7 @@ async def add_sql(ctx: RunContext[FlowDashDeps], source: str | list[str], name: 
     if _taken(ops, name, SQL_ID):
         return await _change_sql(ctx, source, name, sql)
     if (upstream := _result_input(ctx.deps.ops, source)) is not None:
-        text = await _add_follower(ctx.deps.ops, *upstream, name, sql)
-        return text + _sql_notes(ops, name)
+        return await _add_follower(ctx.deps.ops, *upstream, name, sql)
     _, src = resolve_source(ctx.deps, source)
     limit = effective_limit(ops.editor, None)
     sql, statement, frame = await _test_run(src, sql, limit, ops.editor.context, looked_at(ctx, src), scope_of(ops), ops)
@@ -318,12 +345,16 @@ async def add_sql(ctx: RunContext[FlowDashDeps], source: str | list[str], name: 
             ops.remove_node(placed)
         raise
     capped = f" (capped at {limit} rows)" if len(frame) >= limit else ""
-    return (f"Placed SQL node {name!r}{capped}: {format_exploration_result(frame)}\n\nData checks:\n{lint(frame)}"
-            + _notes(await result_notes(src, sql, frame)) + _sql_notes(ops, name))
+    samples = await prepare_shown(ops, src, sql)
+    shown = shown_of(src, sql, frame, samples)
+    return (f"Placed SQL node {name!r}{capped}: {preview(frame, shown)}"
+            + _notes(await result_notes(src, sql, frame, shown)) + _sql_notes(ops, name, shown))
 
 
-def _sql_notes(ops, name: str) -> str:
-    """Notes on the names of SQL node ``name`` and of the columns its query computes."""
+def _sql_notes(ops, name: str, shown: Disclosure) -> str:
+    """Notes on the names of SQL node ``name`` and of the columns its query computes, unless ``shown`` withholds them."""
+    if not shown.labels:
+        return ""
     try:
         frame = _graph.output(ops, name, "data")
         dialect = getattr(_graph.output(ops, name, "pipeline").source, "dialect", None)
@@ -331,6 +362,28 @@ def _sql_notes(ops, name: str) -> str:
         return ""
     columns = [str(column) for column in getattr(frame, "columns", [])]
     return _notes(name_notes(name, columns, _graph.config_of(ops, name).get("sql") or "", dialect))
+
+
+def _copy_note(ops, name: str, target: str) -> str:
+    """
+    Where a change of ``name`` that went to its copy ``target`` leaves the
+    copy's result: a copy keeps the table name of its original, so the
+    queries it and its followers run read the same tables as before.
+    """
+    if target == name:
+        return ""
+    if _graph.shadowed(ops, target):
+        return f"\n\n{target!r} is a copy of {name!r}. {_graph.shadow_refusal(ops, target)}"
+    try:
+        table = result_table(_graph.output(ops, target, "pipeline"))
+    except OperationError:
+        return ""
+    if not table or table == target:
+        return ""
+    return (
+        f"\n\n{target!r} is a copy of {name!r} and keeps its result table: a query passing "
+        f"{target!r} as source reads it as table {table!r}, not {target!r}."
+    )
 
 
 async def _change_sql(ctx: RunContext[FlowDashDeps], source: str | list[str], name: str, sql: str) -> str:
@@ -374,9 +427,12 @@ async def _change_sql(ctx: RunContext[FlowDashDeps], source: str | list[str], na
             ops.remove_node(placed_source)
         raise ModelRetry(str(exc)) from exc
     capped = f" (capped at {limit} rows)" if len(frame) >= limit else ""
-    problems = "".join(f"\n\n{problem}" for problem in await _follower_problems(ops, target))
-    return (f"Changed SQL node {target!r}{capped}: {format_exploration_result(frame)}\n\nData checks:\n{lint(frame)}"
-            f"{problems}" + _notes(await result_notes(src, sql, frame)) + _sql_notes(ops, target))
+    samples = await prepare_shown(ops, src, sql)
+    shown = shown_of(src, sql, frame, samples)
+    problems = "".join(f"\n\n{problem}" for problem in await _follower_problems(ops, target, shown))
+    return (f"Changed SQL node {target!r}{capped}: {preview(frame, shown)}"
+            f"{problems}{_copy_note(ops, name, target)}" + _notes(await result_notes(src, sql, frame, shown))
+            + _sql_notes(ops, target, shown))
 
 
 def place_view(ctx: RunContext[FlowDashDeps], component: str, data: str, name: str,
@@ -400,7 +456,7 @@ def place_view(ctx: RunContext[FlowDashDeps], component: str, data: str, name: s
         raise ModelRetry(f"{data!r} has no Lumen pipeline output to show; pass the name of a SQL, metric, table or filter node.")
     view = _graph.view_kind(component)
     try:
-        config = {**config, "spec": view.check_spec(config.get("spec") or {}, pipeline_columns(pipeline))}
+        config = {**config, "spec": _checked_spec(ops, data, view, config.get("spec") or {}, pipeline_columns(pipeline))}
     except ValueError as exc:
         raise ModelRetry(str(exc)) from exc
     if not change:
@@ -509,15 +565,42 @@ async def add_metric(
         raise ModelRetry(str(exc)) from exc
     ceiling = effective_limit(ops.editor, None)
     own = default_limit(metrics[metric], query)
-    if own is not None and own[0] < ceiling and len(frame) >= own[0]:
+    cut = own is not None and own[0] < ceiling and len(frame) >= own[0]
+    verb = "Changed" if existing else "Placed"
+    pipeline = _graph.output(ops, target, "pipeline")
+    samples = await prepare_metric(ops, pipeline)
+    shown = metric_shown(metrics[metric], frame, pipeline, samples)
+    if not shown.labels:
+        # Only the row count, a lower bound when the rows were cut, and why the rest is withheld; the node is named, but without the rename advice
+        return f"{verb} metric node {target!r}: {preview(frame, shown, capped=cut or len(frame) >= ceiling)}"
+    if cut:
         more = ("; pass limit for more" if metrics[metric].form == "structured"
                 else f"; set its parameter {own[1]} for more" if own[1] else "")
         capped = f" (cut at the metric's own limit of {own[0]} rows, there may be more{more})"
     else:
         capped = f" (capped at {ceiling} rows)" if len(frame) >= ceiling else ""
-    verb = "Changed" if existing else "Placed"
-    return (f"{verb} metric node {target!r}{capped}: {format_exploration_result(frame)}\n\nData checks:\n{lint(frame)}"
-            + _notes(answer_notes(frame)) + ungrained + renamed)
+    return (f"{verb} metric node {target!r}{capped}: {preview(frame, shown)}"
+            + _notes(answer_notes(frame, shown)) + ungrained + renamed)
+
+
+def _check_analysis(ops, analysis: str, entry, params, data: str | None, columns: list | None) -> None:
+    """
+    Check that ``analysis`` with ``params`` fits the columns of node
+    ``data``, refusing without naming a column or value when data sharing
+    withholds the node's columns, e.g. the headings of a pivot.
+    """
+    listed = data is not None and node_disclosure(ops, data).labels
+    if columns is not None and (missing := missing_columns(entry, columns)):
+        have = f"'s columns ({', '.join(columns) or 'none'})" if listed else ", whose columns data sharing withholds"
+        raise ModelRetry(f"Analysis {analysis!r} requires column(s) {', '.join(missing)}, not in {data!r}{have}.")
+    try:
+        build_analysis(entry, params, name=analysis, columns=columns)
+    except ValueError as exc:
+        if not listed:
+            raise ModelRetry(
+                f"Analysis {analysis!r} does not fit {data!r} with these params, whose columns data sharing withholds."
+            ) from None
+        raise ModelRetry(str(exc)) from exc
 
 
 async def add_analysis(
@@ -557,22 +640,13 @@ async def add_analysis(
             f"{data!r} has no Lumen pipeline output to analyze; pass the name of a SQL, metric, table, "
             "filter or analysis node that outputs a pipeline."
         )
-    columns = pipeline_columns(pipeline)
-    if missing := missing_columns(entry, columns):
-        raise ModelRetry(
-            f"Analysis {analysis!r} requires column(s) {', '.join(missing)}, "
-            f"not in {data!r}'s columns ({', '.join(columns) or 'none'})."
-        )
-    try:
-        build_analysis(entry, params, name=analysis, columns=columns)
-    except ValueError as exc:
-        raise ModelRetry(str(exc)) from exc
+    _check_analysis(ops, analysis, entry, params, data, pipeline_columns(pipeline))
     # The node checks that the analysis applies when it runs, so only the input's size is read here.
     limit = row_ceiling(ops.editor)
     try:
         bounded = _bounded_pipeline(pipeline, limit, QUERY_TIMEOUT)
     except Exception as exc:
-        raise ModelRetry(format_error(exc)) from exc
+        raise ModelRetry(model_error(exc)) from exc
     on = f"the first {limit} rows of {data!r}" if len(bounded.data) >= limit else repr(data)
 
     change = _taken(ops, name, ANALYSIS_ID)
@@ -614,9 +688,10 @@ async def add_analysis(
     if frame is not None:
         ceiling = effective_limit(ops.editor, None)
         capped = f" (capped at {ceiling} rows)" if len(frame) >= ceiling else ""
+        samples = await prepare_node(ops, target)
         return (
             f"{verb} analysis node {target!r} ({analysis}) on {on}{capped}: "
-            f"{format_exploration_result(frame)}\n\nData checks:\n{lint(frame)}"
+            f"{preview(frame, node_shown(ops, target, frame, samples=samples))}"
         )
     return f"{verb} analysis node {target!r} ({analysis}) on {on}."
 
@@ -733,10 +808,16 @@ def add_map(ctx: RunContext[FlowDashDeps], data: str, name: str, spec: dict[str,
             ops.remove_node(name)
         else:
             ops.set_config(target, {"spec": before.get("spec")})
-        raise ModelRetry(format_error(exc)) from exc
+        raise ModelRetry(model_error(exc)) from exc
     placed = f"{'Changed' if change else 'Placed'} map {target!r} of {data!r}: {map_summary(spec, rows)}."
     view = spec.get("initialViewState")
     notes = []
+    if view is None:
+        # Where the map fits its rows reads their positions, e.g. a single row's own coordinates
+        shown = node_disclosure(ops, data)
+        lon_lat = position_columns(spec)
+        if not shown.values or (shown.masked and (lon_lat is None or set(lon_lat) & set(map(str, shown.masked)))):
+            return placed
     if view is None and (view := fit_view_state(spec, rows)) is not None:
         placed += f" Fitted to the rows at longitude {view['longitude']}, latitude {view['latitude']}, zoom {view['zoom']}."
     elif view is None and len(rows) and (lon_lat := position_columns(spec)) is not None:
@@ -965,7 +1046,7 @@ def update_chart(ctx: RunContext[FlowDashDeps], name: str, changes: dict[str, An
     # Without data to read, the spec's fields cannot be checked, but what it may hold still is.
     columns = pipeline_columns(pipeline) if isinstance(pipeline, Pipeline) else sorted(view.spec_fields(spec))
     try:
-        spec = view.check_spec(spec, columns)
+        spec = _checked_spec(ops, data, view, spec, columns)
     except ValueError as exc:
         hint = " To show another node's columns, call add_chart with this name and that node as data." if component == VIEW_ID else ""
         raise ModelRetry(f"{exc}{hint} The spec after your changes: {json.dumps(spec)}") from exc
@@ -1060,7 +1141,7 @@ class CheckedConfig(AbstractCapability[FlowDashDeps]):
                 pipeline = None
             if isinstance(pipeline, Pipeline):
                 try:
-                    config = {**config, "spec": view.check_spec(config["spec"], pipeline_columns(pipeline))}
+                    config = {**config, "spec": _checked_spec(ops, data, view, config["spec"], pipeline_columns(pipeline))}
                 except ValueError as exc:
                     raise ModelRetry(str(exc)) from exc
             return await handler({**args, "config": config})
@@ -1080,10 +1161,7 @@ class CheckedConfig(AbstractCapability[FlowDashDeps]):
                 except OperationError:
                     pipeline = None
                 columns = pipeline_columns(pipeline) if isinstance(pipeline, Pipeline) else None
-                try:
-                    build_analysis(available[analysis_name], merged.get("params"), name=analysis_name, columns=columns)
-                except ValueError as exc:
-                    raise ModelRetry(str(exc)) from exc
+                _check_analysis(ops, analysis_name, available[analysis_name], merged.get("params"), upstream, columns)
             return await handler(args)
         if component != SQL_ID:
             return await handler(args)
@@ -1113,11 +1191,13 @@ class CheckedConfig(AbstractCapability[FlowDashDeps]):
             copied = f" The change went to {target!r}, a copy of {name!r}, which is back as it was." if target != name else ""
             raise ModelRetry(f"{exc}{copied}") from exc
         capped = f" (capped at {limit} rows)" if len(frame) >= limit else ""
-        preview = f"\n\nResult{capped}: {format_exploration_result(frame)}\n\nData checks:\n{lint(frame)}"
-        preview += _notes(await result_notes(src, sql, frame))
-        preview += "".join(f"\n\n{problem}" for problem in await _follower_problems(ops, target))
+        samples = await prepare_shown(ops, src, sql)
+        shown = shown_of(src, sql, frame, samples)
+        text = f"\n\nResult{capped}: {preview(frame, shown)}"
+        text += _notes(await result_notes(src, sql, frame, shown))
+        text += "".join(f"\n\n{problem}" for problem in await _follower_problems(ops, target, shown))
         if isinstance(result, str):
-            return result + preview
+            return result + text
         if isinstance(result, ToolReturn) and isinstance(result.return_value, str):
-            return dataclasses.replace(result, return_value=result.return_value + preview)
+            return dataclasses.replace(result, return_value=result.return_value + text)
         return result

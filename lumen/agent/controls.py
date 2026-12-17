@@ -19,6 +19,8 @@ from panel_flowdash.agent import FlowDashDeps, OperationError, offered_in
 from pydantic import Field
 from pydantic_ai import FunctionToolset, ModelRetry, RunContext
 
+from ..data.sharing import sharing
+from ..data.utils import model_error
 from ..flowdash import (
     FILTER_ID, METRIC_ID, SQL_ID, fetch, filterable_columns, pipeline_columns,
 )
@@ -29,6 +31,7 @@ from ..flowdash.transforms import AGGREGATE_ID, COUNT_COLUMN
 from ..pipeline import Pipeline
 from . import _graph
 from .authoring import _upstream_port
+from .data import columns_clause, node_disclosure
 
 KPI_ID = "Widgets/KPI"
 DATA_ID = "Lumen/data"
@@ -204,11 +207,11 @@ def add_kpi(
     try:
         rows = fetch(pipeline, 2)
     except Exception as exc:
-        raise ModelRetry(f"{data!r} failed: {exc}") from exc
+        raise ModelRetry(f"{data!r} failed: {model_error(exc)}") from exc
     types = _column_types(pipeline, rows)
     columns = pipeline_columns(pipeline)
     if column is not None and column not in columns:
-        raise ModelRetry(f"{data!r} has no column {column!r}; its columns are {', '.join(columns)}.")
+        raise ModelRetry(f"{data!r} has no column {column!r}; {columns_clause(ops, data, columns)}")
     if aggregate is None:
         if len(rows) != 1:
             raise ModelRetry(
@@ -245,13 +248,18 @@ def add_kpi(
             raise ModelRetry("distinct_by goes with an aggregate of a column; pass both.")
         if missing := [k for k in keys if k not in columns or k == column]:
             raise ModelRetry(f"distinct_by names other columns of {data!r}, not {', '.join(map(repr, missing))}; "
-                             f"its columns are {', '.join(columns)}.")
+                             f"{columns_clause(ops, data, columns)}")
     if label and len(picked) > 1:
         raise ModelRetry("label names one KPI; leave it out for one KPI per column, or pass column.")
-    names = [name] if len(picked) == 1 else [f"{name}_{col}" for col in picked]
+    inputs = node_disclosure(ops, data)
+    # Only a count of rows is shown whatever sharing withholds, never a column that happens to be named "count"
+    row_count = aggregate == "count" and column is None and not keys
+    # Names built from column names data sharing withholds would quote them back to the model
+    suffixes = picked if inputs.labels else [str(i) for i in range(1, len(picked) + 1)]
+    names = [name] if len(picked) == 1 else [f"{name}_{suffix}" for suffix in suffixes]
     if names == [data]:
         # The KPI was given the name of the node it reads, e.g. both named after the dashboard's KPIs.
-        names = [f"{name}_{'count' if picked == [COUNT_COLUMN] else picked[0]}"]
+        names = [f"{name}_{'count' if picked == [COUNT_COLUMN] else suffixes[0] if inputs.labels else 'kpi'}"]
     component = _graph.component_of(ops, data)
     reused = None
     dashboard = ctx.deps.profile == "dashboard_edit"
@@ -315,7 +323,10 @@ def add_kpi(
             shown = _shown(value, spec, prefix, suffix)
             empty = (" Its value is empty: the node has no number there (NULL or no rows), so the card shows a dash;"
                      " check the node's query.") if shown == "empty" else ""
-            lines.append(f"- {kpi!r}: {text} = {shown}.{empty}")
+            if not row_count and (not inputs.values or col in inputs.masked):
+                shown, empty = "a value data sharing withholds from you; the card shows it to the user", ""
+            told = text if inputs.labels or label else "its number"
+            lines.append(f"- {kpi!r}: {told} = {shown}.{empty}")
     except (OperationError, ValueError) as exc:
         placed.rollback()
         raise ModelRetry(str(exc)) from exc
@@ -508,7 +519,7 @@ def add_filter_control(
     port = _upstream_port(ctx.deps, data)
     pipeline = _pipeline(ops, data, port)
     if column not in filterable_columns(pipeline):
-        raise ModelRetry(f"{data!r} has no column {column!r}; its columns are {', '.join(filterable_columns(pipeline))}.")
+        raise ModelRetry(f"{data!r} has no column {column!r}; {columns_clause(ops, data, filterable_columns(pipeline))}")
     source = f"{data}.{port}"
     if chart is not None and value is not None:
         raise ModelRetry("value sets where a control starts; a chart's selection starts with nothing selected.")
@@ -554,12 +565,17 @@ def add_filter_control(
     _free(ops, name, *filters.values())
     types = _column_types(pipeline, None)
     kind = types.get(column)
+    inputs = node_disclosure(ops, data)
+    # The control holds the column's values; the reply names them only when data sharing lets the model read them.
+    # A metric dimension its result lacks reads a source column nothing has classified, so masking withholds it.
+    readable = inputs.values and column not in inputs.masked and (
+        not sharing.mask_pii or column in pipeline_columns(pipeline))
     text = label or column.replace("_", " ").strip().capitalize()
     config: dict[str, Any] = {"label": text}
     component = CONTROLS[control]
     kind_text = {"select": "select", "multiselect": "multi-select", "range": "range", "date_range": "date range"}[control]
     if control in ("select", "multiselect"):
-        options = column_values(pipeline, column, limit=MAX_OPTIONS + 1)
+        options = _filter_values(data, pipeline, column, limit=MAX_OPTIONS + 1)
         if not options:
             raise ModelRetry(f"{column!r} of {data!r} has no values to choose from.")
         if len(options) > MAX_OPTIONS:
@@ -569,6 +585,10 @@ def add_filter_control(
         if value is not None and control != "select":
             raise ModelRetry("value sets where a select starts; a multiselect starts with nothing picked.")
         if value is not None:
+            if not readable:
+                # Refused whether or not it is a value, which would confirm what sharing withholds
+                raise ModelRetry(f"data sharing withholds the values of {column!r}, so a starting value cannot be "
+                                 "checked; leave value out and let the user pick one.")
             if value not in options:
                 shown = ", ".join(map(repr, options[:20]))
                 raise ModelRetry(f"{value!r} is not a value of {column!r}; its values include {shown}.")
@@ -584,29 +604,30 @@ def add_filter_control(
                 config.update(max_items=1, placeholder="All")
                 kind_text = "multi-select of one pick"
             start = "starting with nothing picked, so every row shows"
-        summary = f"{len(options)} options from {column!r}, {start}"
+        counted = "options" if sharing.share == "none" else f"{len(options)} options"
+        summary = f"{counted} from {column!r}, {start}"
     elif value is not None:
         raise ModelRetry("value sets where a select starts; a range starts on the full span.")
     elif control == "range":
         if kind not in NUMERIC:
             raise ModelRetry(f"{column!r} holds {kind or 'non-numeric'} values; a range control takes a numeric column.")
-        span = column_values(pipeline, column, span=True)
+        span = _filter_values(data, pipeline, column, span=True)
         if not span:
             raise ModelRetry(f"{column!r} of {data!r} has no values to span.")
         low, high = span
         whole = kind == "integer" or all(float(v).is_integer() for v in span)
         step = 1 if whole else float(f"{(high - low) / 100:.1g}") or 0.01
         config.update(default_start=low, default_end=high, step=step, number_type="integer" if whole else "float")
-        summary = f"{low} to {high} from {column!r}, starting on the full span, which leaves out only rows without a value"
+        summary = _span_summary(low, high, column, readable)
     else:
         if kind not in TEMPORAL:
             raise ModelRetry(f"{column!r} holds {kind or 'non-date'} values; a date_range control takes a date column.")
-        span = column_values(pipeline, column, span=True)
+        span = _filter_values(data, pipeline, column, span=True)
         if not span:
             raise ModelRetry(f"{column!r} of {data!r} has no dates to span.")
         low, high = (str(v)[:10] for v in span)
         config.update(default_start=low, default_end=high, default_period="all")
-        summary = f"{low} to {high} from {column!r}, starting on the full span, which leaves out only rows without a value"
+        summary = _span_summary(low, high, column, readable)
 
     placed = _Placed(ops)
     try:
@@ -640,6 +661,19 @@ def add_filter_control(
         f"Placed {kind_text} {name!r} ({summary}) and {nodes} on {data!r}.{column}, "
         f"fed by {name!r}. Reading {reading} now: {wired}.{rest}"
     )
+
+
+def _filter_values(data: str, pipeline: Pipeline, column: str, **kwargs) -> list | tuple | None:
+    """The values or span of ``column`` that a filter control on node ``data`` offers, a failed lookup as a retry."""
+    try:
+        return column_values(pipeline, column, **kwargs)
+    except Exception as exc:
+        raise ModelRetry(f"Reading the values of {column!r} of {data!r} failed: {model_error(exc)}") from exc
+
+
+def _span_summary(low: Any, high: Any, column: str, readable: bool) -> str:
+    span = f"{low} to {high}" if readable else "the span data sharing withholds"
+    return f"{span} from {column!r}, starting on the full span, which leaves out only rows without a value"
 
 
 def _selection_spec(spec: dict[str, Any], chart: str, column: str, name: str, brush: bool) -> dict[str, Any]:

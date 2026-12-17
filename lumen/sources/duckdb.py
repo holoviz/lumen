@@ -38,6 +38,9 @@ if TYPE_CHECKING:
 # DuckDB reports a geometry column carrying a CRS as GEOMETRY('EPSG:4326')
 GEOMETRY_CRS = re.compile(r"GEOMETRY\('(.+)'\)")
 
+# A call of one of DuckDB's read_* table functions, e.g. read_parquet('x.parquet'), but not thread_stats
+_READ_CALL = re.compile(r"\bread_\w+\s*\(")
+
 # A table expression that is a single table function call, e.g. read_csv('x.csv')
 TABLE_FUNCTION = re.compile(r"^[A-Za-z_]\w*\s*\(.*\)$", re.DOTALL)
 
@@ -72,7 +75,9 @@ class DuckDBSource(BaseSQLSource):
         Whether to apply filters in SQL or in-memory.""")
 
     initializers = param.List(default=[], doc="""
-        SQL statements to run to initialize the connection.""")
+        SQL to run when opening the connection. Each list entry runs on
+        its own cursor. Use `SET GLOBAL` for settings that later entries
+        or queries need to see.""")
 
     mirrors = param.Dict(default={}, doc="""
         Mirrors the tables into the DuckDB database. The mirrors
@@ -260,10 +265,8 @@ class DuckDBSource(BaseSQLSource):
         work.add_done_callback(lambda done: done.cancelled() or done.exception())
         try:
             return await asyncio.wait_for(asyncio.shield(work), timeout)
-        except TimeoutError as e:
-            # Stops the statement, which the default would leave running. A
-            # worker that has not started skips it; DuckDB drops an interrupt
-            # sent just before the statement starts, so it is sent again
+        except (TimeoutError, asyncio.CancelledError) as e:
+            # DuckDB drops an interrupt sent just before the statement starts, so it is sent again
             # until the worker closes the cursor, for up to a second.
             timed_out.set()
             for _ in range(20):
@@ -274,6 +277,8 @@ class DuckDBSource(BaseSQLSource):
                 finished, _ = await asyncio.wait([work], timeout=0.05)
                 if finished:
                     break
+            if isinstance(e, asyncio.CancelledError):
+                raise
             raise QueryTimeoutError(f"The query did not finish within {timeout} seconds.") from e
 
     def _ingest_table(self, name: str, df: pd.DataFrame):
@@ -796,8 +801,8 @@ class DuckDBSource(BaseSQLSource):
             ]
 
     def normalize_table(self, table: str):
-        tables = self.get_tables()
-        if table not in tables and 'read_' in table:
+        # Listing the tables may scan the database, so only a read_*(...) call asks for them
+        if _READ_CALL.search(table) and table not in self.get_tables():
             # Extract table name from read_* function
             table = re.search(r"read_(\w+)\('(.+?)'", table).group(2)
         table = normalize_table_name(table)

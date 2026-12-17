@@ -1,8 +1,8 @@
 from __future__ import annotations
 
-import gc
 import json
 
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import numpy as np
@@ -20,9 +20,11 @@ import lumen.pipeline_viewer as pv
 from lumen.pipeline import Pipeline
 from lumen.pipeline_viewer import PipelineViewer, mimebundle, summarize
 from lumen.sources.base import InMemorySource
+from lumen.state import state
 from lumen.tests.flowdash.test_import_boundary import (
     ROOT, _forbidden, _imported,
 )
+from lumen.tests.threads import collect
 from lumen.transforms.base import Columns, Transform
 from lumen.transforms.sql import SQLColumns, SQLLimit
 
@@ -159,22 +161,22 @@ def test_a_dropped_viewer_stops_watching_its_pipeline(pipeline):
     with patch.object(PipelineViewer, "_show"):
         viewer = PipelineViewer(pipeline=pipeline)
     assert len(pipeline.param.watchers["data"]["value"]) == watchers + 1
+    assert len(pipeline._error_watchers) == 1
     del viewer
-    gc.collect()
-    assert len(pipeline.param.watchers["data"]["value"]) == watchers
+    assert collect(until=lambda: len(pipeline.param.watchers["data"]["value"]) == watchers)
+    assert not pipeline._error_watchers
 
 
 def test_displayed_viewer_follows_its_pipeline_until_released(pipeline):
     watchers = len(pipeline.param.watchers.get("data", {}).get("value", []))
     layout = pn.panel(pipeline)
-    gc.collect()
+    assert collect()
     shape = _css_in(layout, "lumen-pipeline-shape")
     assert [o.object for o in shape] == ["3 rows · 3 columns"]
     pipeline.sql_transforms = [SQLLimit(limit=1)]
     assert [o.object for o in _css_in(layout, "lumen-pipeline-shape")] == ["1 row · 3 columns"]
     del layout, shape
-    gc.collect()
-    assert len(pipeline.param.watchers["data"]["value"]) == watchers
+    assert collect(until=lambda: len(pipeline.param.watchers["data"]["value"]) == watchers)
 
 
 def test_chained_pipeline_names_its_upstream(pipeline):
@@ -187,11 +189,11 @@ def test_chained_pipeline_names_its_upstream(pipeline):
 
 
 def test_summary_reports_failures_instead_of_raising(pipeline):
-    with patch.object(Pipeline, "row_count", side_effect=RuntimeError("boom")):
+    with patch.object(Pipeline, "_row_count", side_effect=RuntimeError("boom")):
         summary = summarize(pipeline, rows=2)
     assert summary.rows is None and summary.errors == ("Could not count the rows (RuntimeError).",)
     assert len(summary.frame) == 2 and summary.partial
-    with patch.object(Pipeline, "row_count", side_effect=RuntimeError("boom")):
+    with patch.object(Pipeline, "_row_count", side_effect=RuntimeError("boom")):
         viewer = PipelineViewer(pipeline=pipeline, preview_rows=2)
     assert [a.object for a in viewer.__panel__().select(pn.ui.Alert)] == ["Could not count the rows (RuntimeError)."]
 
@@ -328,7 +330,7 @@ def test_nothing_shows_connection_details_or_error_messages():
     assert summarize(chained).upstream == ("sales from DuckDBSource",)
 
     sql = Pipeline(source=secret, table="sales")
-    with patch.object(Pipeline, "row_count", boom), patch.object(Pipeline, "to_frame", boom):
+    with patch.object(Pipeline, "_row_count", boom), patch.object(Pipeline, "_to_frame", boom):
         viewer = PipelineViewer(pipeline=sql)
         bundle = mimebundle(sql)
     assert [a.object for a in viewer.__panel__().select(pn.ui.Alert)] == ["Could not load a preview (RuntimeError)."]
@@ -379,10 +381,10 @@ def test_failing_transform_runs_once_and_shows_no_driver_message():
 
 
 def test_failing_preview_fetch_is_named_by_its_type_in_the_live_view(pipeline):
-    def boom(self, **kwargs):
+    def boom(self, sql, limit):
         raise RuntimeError("connection failed: sentinel-xyz")
 
-    with patch.object(Pipeline, "to_frame", boom):
+    with patch.object(Pipeline, "_to_frame", boom):
         viewer = PipelineViewer(pipeline=pipeline)
     alerts = [a.object for a in viewer.__panel__().select(pn.ui.Alert)]
     assert alerts == ["Could not load a preview (RuntimeError)."]
@@ -784,3 +786,189 @@ def test_a_larger_preview_is_fetched_once_and_shared(source):
     large = PipelineViewer(pipeline=pipeline, preview_rows=5)
     assert not large.summary.partial and small.summary is large.summary
     assert len(small._table._last_frame) == 1 and len(large._table._last_frame) == 3
+
+
+def test_larger_preview_keeps_partial_snapshot_until_apply():
+    """Fetching a longer preview before Apply would change even the first UUID."""
+    source = DuckDBSource(tables={"t": UUIDS}, cache_data=False)
+    limit = SQLLimit(limit=3)
+    pipeline = Pipeline(source=source, table="t", sql_transforms=[limit], auto_update=False)
+    small = PipelineViewer(pipeline=pipeline, preview_rows=1)
+    sample = _samples(small)
+    limit.limit = 2
+    large = PipelineViewer(pipeline=pipeline, preview_rows=5)
+    assert large.summary is small.summary and large.summary.partial
+    assert _samples(large) == sample
+    pipeline.update = True
+    assert len(_samples(large)) == 2 and _samples(small) == _samples(large)[:1]
+
+
+def test_auto_update_failure_reports_to_viewer_and_dashboard(source, monkeypatch):
+    """A viewer doesn't replace normal exceptions, notifications or the dashboard hook."""
+    limit = SQLLimit(limit=3)
+    pipeline = Pipeline(source=source, table="sales", sql_transforms=[limit])
+    previous = pipeline.data
+    viewer = PipelineViewer(pipeline=pipeline)
+    errors = []
+    monkeypatch.setattr(state, "config", SimpleNamespace(on_error=errors.append, raise_with_notifications=False))
+    failure = RuntimeError("fetch failed")
+    with patch.object(source, "get", side_effect=failure) as fetch:
+        with pn.config.set(notifications=False), pytest.raises(RuntimeError, match="fetch failed"):
+            limit.limit = 2
+        assert errors == [failure]
+        assert viewer.summary.frame is None and viewer.summary.errors
+        assert viewer.summary.compiled and "LIMIT 2" in viewer.summary.sql
+        with pn.config.set(notifications=True):
+            before = len(pn.state.notifications.notifications)
+            limit.limit = 1
+            assert len(pn.state.notifications.notifications) == before + 1
+        assert errors == [failure, failure]
+        assert pipeline.data is previous
+        assert fetch.call_count == 2
+
+
+def test_held_sql_belongs_to_the_frame(source):
+    limit = SQLLimit(limit=3)
+    pipeline = Pipeline(source=source, table="sales", sql_transforms=[limit], auto_update=False)
+    filtered, _ = pipeline.apply_filters([Predicate("id", "ge", 1)])
+    assert len(filtered.data) == 3
+    limit.limit = 1
+    # A separate, non-SQL materialization must not replace the held statement.
+    with filtered.param.update(transforms=[Columns(columns=["id"])]):
+        assert len(filtered.to_frame()) == 1
+    assert "LIMIT 3" in summarize(filtered).sql
+    filtered.data = pd.DataFrame({"id": [1]})
+    assert "LIMIT 1" in summarize(filtered).sql
+
+
+def test_filtered_frame_tracks_edits_after_origin_replaces_transform(source):
+    """The copy still uses the original transform after the parent stops watching it."""
+    limit = SQLLimit(limit=3)
+    pipeline = Pipeline(source=source, table="sales", sql_transforms=[limit])
+    filtered, _ = pipeline.apply_filters([Predicate("id", "ge", 1)])
+    pipeline.sql_transforms = []
+    assert len(filtered.data) == 3
+    limit.limit = 1
+    assert summarize(filtered).rows == 1
+
+
+@pytest.mark.parametrize("notifications", [False, True])
+def test_unfiltered_apply_failure_warns_all_viewers_and_clears_previews(notifications, monkeypatch):
+    fail = [False]
+    calls = []
+
+    class Flaky(Transform):
+        def apply(self, table):
+            calls.append(1)
+            if fail[0]:
+                raise RuntimeError("connection failed: hidden-sentinel")
+            return table
+
+    source = InMemorySource(tables={"t": pd.DataFrame({"a": [1, 2, 3]})})
+    pipeline = Pipeline(source=source, table="t", transforms=[Flaky()], auto_update=False)
+    layouts = [pn.panel(pipeline), pn.panel(pipeline)]
+    docs = [_attached(layout) for layout in layouts]
+    for layout in layouts:
+        assert _css_in(layout, "lumen-pipeline-preview")
+
+    fail[0] = True
+    calls.clear()
+    errors = []
+    monkeypatch.setattr(state, "config", SimpleNamespace(on_error=errors.append, on_update=None))
+    with pn.config.set(notifications=notifications):
+        if notifications:
+            before = len(pn.state.notifications.notifications)
+        _apply_button(layouts[0]).clicks += 1
+        if notifications:
+            assert len(pn.state.notifications.notifications) == before
+
+    assert len(calls) == 1
+    assert len(errors) == 1 and isinstance(errors[0], RuntimeError)
+    for layout, doc in zip(layouts, docs, strict=True):
+        alerts = [a.object for a in layout.select(pn.ui.Alert)]
+        assert alerts == ["Could not compute the data (RuntimeError)."]
+        assert not _css_in(layout, "lumen-pipeline-preview")
+        assert "hidden-sentinel" not in json.dumps(doc.to_json(), default=str)
+
+    # Recover cleanly on the next Apply.
+    fail[0] = False
+    calls.clear()
+    _apply_button(layouts[0]).clicks += 1
+    assert len(calls) == 1
+    for layout in layouts:
+        assert not layout.select(pn.ui.Alert)
+        assert _css_in(layout, "lumen-pipeline-preview")
+
+
+@pytest.mark.parametrize("held", [False, True])
+def test_filtered_apply_compiles_sql_limit_once_and_skips_fetch_on_failure(held):
+    compile_calls = []
+    fail_first = [False]
+
+    class CountingSQLLimit(SQLLimit):
+        def apply(self, sql_expr):
+            compile_calls.append(1)
+            if fail_first[0] and len(compile_calls) == 1:
+                raise RuntimeError("bad limit: hidden-sentinel")
+            return super().apply(sql_expr)
+
+    source = DuckDBSource(tables={"sales": ROWS}, cache_data=False)
+    limit = CountingSQLLimit(limit=3)
+    pipeline = Pipeline(source=source, table="sales", sql_transforms=[limit], auto_update=False)
+    filtered, _ = pipeline.apply_filters([Predicate("id", "ge", 1)])
+    if held:
+        assert len(filtered.data) == 3
+
+    # preview_rows=2 ensures preview, row_count and SQL display all share one compiled statement.
+    viewers = [PipelineViewer(pipeline=filtered, preview_rows=2), PipelineViewer(pipeline=filtered, preview_rows=2)]
+    compile_calls.clear()
+    fetches = _counting_fetches(source)
+    filtered.update = True
+    assert len(compile_calls) == 1
+    assert [v.summary.rows for v in viewers] == [3, 3]
+    assert all(v.summary.sql is not None for v in viewers)
+    assert len(fetches) == (1 if held else 2)  # 1 preview + 1 count when partial, else 1 full fetch
+
+    # A failure on the first SQLLimit.apply must not retry via _materialize or fetch any rows.
+    fail_first[0] = True
+    compile_calls.clear()
+    fetches.clear()
+    filtered.update = True
+    assert len(compile_calls) == 1
+    assert fetches == []
+    for viewer in viewers:
+        alerts = [a.object for a in viewer.__panel__().select(pn.ui.Alert)]
+        assert alerts == ["Could not compile the SQL (RuntimeError)."]
+        assert viewer.summary.frame is None
+        assert not _css(viewer, "lumen-pipeline-preview")
+
+
+@pytest.mark.parametrize("filtered", [False, True])
+def test_viewers_reuse_held_data_and_last_applied_rows_until_apply(filtered):
+    source = DuckDBSource(tables={"t": UUIDS}, cache_data=False)
+    limit = SQLLimit(limit=3, controls=["limit"])
+    pipeline = Pipeline(source=source, table="t", sql_transforms=[limit], auto_update=False)
+    target = pipeline.apply_filters([Predicate("id", "ge", 1)])[0] if filtered else pipeline
+    expected_len = 2 if filtered else 3
+    initial = target.data["sample"].to_list()
+    assert len(initial) == expected_len
+
+    fetches = _counting_fetches(source)
+    first = PipelineViewer(pipeline=target)
+    assert fetches == []
+    assert _samples(first) == initial
+
+    # Editing a manual limit before Apply must not trigger a separate fetch for new viewers.
+    limit.limit = 1
+    assert target._stale
+    second = PipelineViewer(pipeline=target)
+    assert fetches == []
+    assert _samples(first) == initial
+    assert _samples(second) == initial
+
+    # Apply fetches once and updates every viewer and the held frame together.
+    target.update = True
+    assert len(fetches) == 1
+    updated = _samples(first)
+    assert len(updated) == 1 and _samples(second) == updated
+    assert target._param__private.values["data"]["sample"].to_list() == updated

@@ -27,7 +27,9 @@ from sqlglot import exp
 from sqlglot.optimizer.qualify import qualify
 from sqlglot.optimizer.scope import Scope, traverse_scope
 
+from ..data.relations import listed_reads
 from ..data.sharing import shares_values, sharing
+from ..data.sql import Disclosure
 from ..data.stats import (
     EXACT, ColumnStats, TableStats, format_name, format_value, get_adapter,
     get_stats_store, quote_identifier,
@@ -403,31 +405,43 @@ def _number(value: Any) -> str:
     return "NULL" if pd.isna(value) else format_value(value, "numeric")
 
 
-def answer_notes(frame: Any) -> list[str]:
+def answer_notes(frame: Any, shown: Disclosure | None = None) -> list[str]:
     """
     A plain statement when a result answers nothing as it stands: it has no
     rows, its one row holds only zeros or NULLs, or a number column of
     several rows is all zero or NULL, or every number column holds one value.
+    Only the columns whose values ``shown`` shares are checked; when it
+    withholds values, a column counts as empty when it is all NULL, which
+    reveals no value, and no number is named.
     """
     df = as_pandas(frame)
+    shown = shown or Disclosure(values=shares_values())
+    if not shown.labels:
+        return []
     if df.empty:
         return ["The query returned no rows, so this is not an answer yet: check its filters, dates and joins "
                 "against the data before presenting it."]
     numbers = df.select_dtypes(include="number")
+    numbers = numbers[[c for c in numbers.columns if c not in shown.masked]]
     if numbers.empty:
         return []
-    empty = [str(c) for c in numbers.columns if (numbers[c].fillna(0) == 0).all()]
+    if shown.values:
+        empty = [str(c) for c in numbers.columns if (numbers[c].fillna(0) == 0).all()]
+        nothing = "zero or NULL"
+    else:
+        empty = [str(c) for c in numbers.columns if numbers[c].isna().all()]
+        nothing = "NULL"
     if len(df) == 1:
         if len(empty) < len(numbers.columns):
             return []
-        values = f" ({', '.join(f'{c} = {_number(numbers[c].iloc[0])}' for c in empty)})" if shares_values() else ""
-        return [f"The result's only numbers are zero or NULL{values}, which usually means its filters or dates "
+        values = f" ({', '.join(f'{c} = {_number(numbers[c].iloc[0])}' for c in empty)})" if shown.values else ""
+        return [f"The result's only numbers are {nothing}{values}, which usually means its filters or dates "
                 "matched no rows: check them before presenting this as the answer."]
     if empty:
-        facts = f"{_join(empty)} {'is' if len(empty) == 1 else 'are'} zero or NULL in all {len(df)} rows"
+        facts = f"{_join(empty)} {'is' if len(empty) == 1 else 'are'} {nothing} in all {len(df)} rows"
     elif all(numbers[c].nunique(dropna=False) == 1 for c in numbers.columns):
         values = (f" ({', '.join(f'{c} = {_number(numbers[c].iloc[0])}' for c in numbers.columns)})"
-                  if shares_values() else "")
+                  if shown.values else "")
         facts = f"all {len(df)} rows hold the same numbers{values}"
     else:
         return []
@@ -435,17 +449,17 @@ def answer_notes(frame: Any) -> list[str]:
             "meant: check them before presenting this as the answer."]
 
 
-def _read_tables(tree: exp.Expression, source: Source) -> dict[str, str]:
-    """The source tables ``tree`` reads, by their lowercased names."""
+def _listed(source: Source) -> list[str]:
+    """The tables ``source`` lists, none when it cannot list them."""
     try:
-        names = {table.lower(): table for table in source.get_tables()}
+        return list(source.get_tables())
     except Exception:
-        return {}
-    ctes = {cte.alias_or_name.lower() for cte in tree.find_all(exp.CTE)}
-    return {
-        table.name.lower(): name for table in tree.find_all(exp.Table)
-        if table.name.lower() not in ctes and (name := names.get(table.name.lower())) is not None
-    }
+        return []
+
+
+def _read_tables(tree: exp.Expression, listed: list[str]) -> dict[str, str]:
+    """The tables of ``listed`` that ``tree`` reads, as listed, by the lowercased names that read them; not a name a CTE binds."""
+    return {name: table for table, names in listed_reads(tree, listed).items() for name in names}
 
 
 def _traced(scope: Scope, column: exp.Column) -> tuple[str, str] | None:
@@ -472,8 +486,11 @@ class Lineage:
     A query sqlglot cannot qualify has no scopes, so nothing in it resolves.
     """
 
-    def __init__(self, tree: exp.Expression, source: Source, stats: dict[str, TableStats], dialect: str | None):
-        self.tables = _read_tables(tree, source)
+    def __init__(
+        self, tree: exp.Expression, source: Source, stats: dict[str, TableStats], dialect: str | None,
+        tables: dict[str, str] | None = None,
+    ):
+        self.tables = _read_tables(tree, _listed(source)) if tables is None else tables
         self.stats = stats
         schema = {table: {col.name: "TEXT" for col in found.columns} for table, found in stats.items()}
         try:
@@ -790,14 +807,19 @@ async def stored_values(source: Source, table: str, column: ColumnStats,
 
 
 async def query_notes(source: Source, sql: str, frame: Any,
-                      stats_of: Callable[[str], TableStats | None]) -> list[str]:
+                      stats_of: Callable[[str], TableStats | None], shown: Disclosure | None = None) -> list[str]:
     """
     The facts a query's result is reported with, beyond ``answer_notes``:
     where the dates it reads end, when it reads today's date, and which of
     its text filters miss stored values. Text filters are checked on tables
     small enough to have exact statistics, on at most ``FILTERED_COLUMNS``
-    columns, with at most one cached query each.
+    columns, with at most one cached query each. Every note quotes values,
+    so while ``shown`` or data sharing withholds them the query is neither
+    parsed nor its source asked for its tables, which it lists off the
+    event loop.
     """
+    if not shares_values() or (shown is not None and not (shown.labels and shown.values)):
+        return []
     dialect = getattr(source, "dialect", None)
     try:
         tree = sqlglot.parse_one(sql, read=dialect)
@@ -805,15 +827,13 @@ async def query_notes(source: Source, sql: str, frame: Any,
         return []
     if tree is None:
         return []
-    tables = _read_tables(tree, source)
+    tables = _read_tables(tree, await asyncio.to_thread(_listed, source))
     stats = {table: found for table in set(tables.values()) if (found := stats_of(table)) is not None}
-    lineage = Lineage(tree, source, stats, dialect)
+    lineage = Lineage(tree, source, stats, dialect, tables=tables)
     notes = []
-    if sharing.share != "none":
-        # Date spans are shown from "schema" on, as under list_tables' headers
-        notes += relative_date_notes(tree, lineage)
-        if not notes and answer_notes(frame):
-            notes += span_notes(lineage)
+    notes += relative_date_notes(tree, lineage)
+    if not notes and answer_notes(frame, shown):
+        notes += span_notes(lineage)
     by_column: dict[tuple[str, str], list[TextFilter]] = {}
     for found in text_filters(tree, lineage, dialect):
         if stats[found.table].method == EXACT and shares_values(found.column.name):

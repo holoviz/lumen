@@ -15,11 +15,14 @@ from panel_flowdash.agent import (
 )
 from panel_flowdash.editor import MAX_NAME_LENGTH
 
+from ..data.utils import model_error
 from ..flowdash import (
-    ANALYSIS_ID, METRIC_ID, bound_sources, host_analyses, host_metrics,
-    view_kind,
+    ANALYSIS_ID, METRIC_ID, SOURCE_ALIASES_KEY, bound_sources, host_analyses,
+    host_metrics, view_kind,
 )
-from ..flowdash.access import can_access_analysis, can_access_metric
+from ..flowdash.access import (
+    authorized_sources, can_access_analysis, can_access_metric,
+)
 from ..flowdash.data import hidden_reads_of, metric_tables
 from ..flowdash.home import scope_of
 from ..flowdash.metrics import table_sql
@@ -149,12 +152,22 @@ def output(ops: DashboardOps, name: str, port: str) -> Any:
     """
     The current value of a node's output port. A node that is waiting or
     failed raises ``OperationError`` with the reason, which the authoring
-    tools pass to the model to fix.
+    tools pass to the model to fix; a failure's message, or the error of
+    a converter that runs the node's query on read, as ``model_error``
+    renders it.
     """
     try:
         return ops.node_output(f"{name}.{port}")
     except OutputUnavailable as exc:
+        if getattr(exc, "status", None) == "failed":
+            # The node's error can be an engine message quoting row values
+            raise OperationError(f"{exc.name!r} has failed: {model_error(exc.message)}") from exc
         raise OperationError(str(exc)) from exc
+    except (OperationError, PermissionError):
+        raise
+    except Exception as exc:
+        # A converter running the node's query on read, e.g. a SQL metric's failing cast
+        raise OperationError(f"{name!r} has failed: {model_error(exc)}") from exc
 
 
 async def settled(ops: DashboardOps, name: str) -> None:
@@ -188,9 +201,31 @@ def _edges(ops: DashboardOps) -> list[dict[str, str]]:
     return yaml.safe_load(ops.get_dashboard()).get("edges") or []
 
 
+#: The inputs a node reads its rows from, as opposed to e.g. a filter's value or a SQL node's parameters
+ROW_PORTS = ("pipeline", "data", "source")
+
+
 def upstream(ops: DashboardOps, name: str) -> str | None:
-    """The node feeding ``name``'s first connected input."""
-    return next((edge["from"].split(".")[0] for edge in _edges(ops) if edge["to"].split(".")[0] == name), None)
+    """
+    The node feeding ``name``'s rows: the one connected to its pipeline,
+    data or source input whatever order the edges were connected in, e.g.
+    a filter's pipeline rather than the control setting its value. A node
+    with such an input that nothing feeds has none; one without such an
+    input has the node feeding its first connected input.
+    """
+    edges = [edge for edge in _edges(ops) if edge["to"].split(".")[0] == name]
+    try:
+        spec = ops.editor.component_specs.get(component_of(ops, name))
+    except Exception:
+        spec = None
+    resolve = spec.resolve_name if spec is not None else str
+    for edge in edges:
+        port = edge["to"].partition(".")[2]
+        if not port or resolve(port) in ROW_PORTS:
+            return edge["from"].split(".")[0]
+    if spec is not None and {port.name for port in spec.inputs} & set(ROW_PORTS):
+        return None
+    return edges[0]["from"].split(".")[0] if edges else None
 
 
 def input_status(ops: DashboardOps, name: str) -> str | None:
@@ -267,14 +302,100 @@ def source_of(ops: DashboardOps, ref: str) -> Any:
         raise OperationError(str(exc)) from exc
 
 
+def copied(ops: DashboardOps, name: str) -> bool:
+    """
+    Whether SQL or metric node ``name`` is a copy an edit made of an earlier
+    node of the same chat or dashboard, which keeps its original's result
+    table: the node's ``copied_from`` provenance points at the open asset,
+    or an edit copied it in this run. It holds while the copy is pending,
+    failed or unwired.
+    """
+    if component_of(ops, name) not in ("Lumen/sql", METRIC_ID):
+        return False
+    from panel_agents import current_run_id
+    from panel_flowdash.agent.tools import open_model
+
+    asset = getattr(open_model(ops), "asset_id", None)
+    if asset:
+        instance = next((iid for iid, n in ops.editor.node_names().items() if n == name), None)
+        item = ops.editor.to_model().node(instance) if instance is not None else None
+        if item is not None and (item.copied_from or {}).get("asset") == asset:
+            return True
+    entry = _COPIES.get(ops)
+    return entry is not None and entry[0] == current_run_id() and name in entry[1].values()
+
+
+def shadowed(ops: DashboardOps, name: str) -> bool:
+    """
+    Whether ``name`` is both a source the app provides and a copied SQL or
+    metric node, so the bare name could mean either and reads neither.
+    """
+    return name in bound_sources(ops.editor) and name in nodes(ops) and copied(ops, name)
+
+
+def host_aliases(ops: DashboardOps) -> dict[str, str]:
+    """
+    The name the agent reads each source the app provides under when a node
+    has its ref, by ref: ``app:<ref>``, or ``app2:<ref>`` and so on when the
+    app provides a source, or configures a source alias, under that name too.
+    It depends only on the refs and configured aliases, including those of
+    sources the session may not read, so an alias keeps naming one source
+    wherever source nodes are placed and whoever reads it; ``host_shown``
+    says which the agent may mention.
+    """
+    refs = bound_sources(ops.editor)
+    taken = set(refs) | set(ops.editor.context.get(SOURCE_ALIASES_KEY) or {})
+    aliases = {}
+    for ref in sorted(refs):
+        alias, n = f"app:{ref}", 1
+        while alias in taken:
+            n += 1
+            alias = f"app{n}:{ref}"
+        aliases[ref] = alias
+        taken.add(alias)
+    return aliases
+
+
+def host_ref(ops: DashboardOps, name: str) -> str:
+    """The ref of the app's source ``name`` is the alias of, or ``name`` itself."""
+    return next((ref for ref, alias in host_aliases(ops).items() if alias == name), name)
+
+
+def host_shown(ops: DashboardOps, ref: str) -> bool:
+    """Whether the app's source ``ref`` is one the agent may read in this chat or dashboard, as ``app:<ref>``."""
+    value = authorized_sources(ops.editor.context).get(ref)
+    scope = scope_of(ops)
+    return value is not None and (scope is None or scope.allows_source(value))
+
+
+def shadow_refusal(ops: DashboardOps, name: str) -> str:
+    """
+    Why the copied node ``name`` that ``shadowed`` holds for cannot be
+    passed as a source. The app's source of that name is mentioned only
+    when the agent may read it.
+    """
+    label = component_of(ops, name)
+    if host_shown(ops, name):
+        return (
+            f"{name!r} names both a source the app provides and a copied {label} node, so it is "
+            f"ambiguous as a source; pass {host_aliases(ops)[name]!r} to read that source, or query a node reading the copy."
+        )
+    return f"{name!r} is a copied {label} node that cannot be passed as a source; query a node reading it instead."
+
+
 def input_port(ops: DashboardOps, name: str) -> str | None:
     """
-    The output a new SQL node reading node ``name`` connects to when that is
-    an earlier SQL or metric node: its ``result``. None for a source node, a
-    name that is no node or a name the app provides a source under, which
-    names that source; ``OperationError`` for any other node.
+    The output a new SQL node reading node ``name`` connects to: an earlier
+    SQL or metric node's ``result``. A name the app provides a source under
+    names that source, unless a copied SQL or metric node has it, which is
+    refused with ``OperationError``. None for a source node or a name that
+    is no node; ``OperationError`` for any other node.
     """
-    if name not in nodes(ops) or name in bound_sources(ops.editor):
+    if name not in nodes(ops):
+        return None
+    if shadowed(ops, name):
+        raise OperationError(shadow_refusal(ops, name))
+    if name in bound_sources(ops.editor):
         return None
     component = component_of(ops, name)
     if component in ("Lumen/sql", METRIC_ID):

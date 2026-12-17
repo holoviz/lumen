@@ -186,8 +186,10 @@ def dashboard_state(ops) -> str | None:
     metrics are listed. None when the dashboard's definition is hidden
     from the user.
     """
+    from .data import withhold_dashboard
+
     try:
-        doc = yaml.safe_load(ops.get_dashboard()) or {}
+        doc = withhold_dashboard(ops, yaml.safe_load(ops.get_dashboard()) or {})
     except (PermissionError, OperationError):
         return None
     nodes = doc.get("nodes") or {}

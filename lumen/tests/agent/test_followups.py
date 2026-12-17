@@ -4,6 +4,7 @@ import pytest
 
 pytest.importorskip("duckdb")
 
+from panel_flowdash import AssetModel
 from pydantic_ai import ModelRetry
 from pydantic_ai.messages import (
     ModelResponse, TextPart, ToolCallPart, ToolReturnPart,
@@ -14,7 +15,10 @@ from lumen.agent import AgentSession, _graph
 from lumen.agent.assistant import INSTRUCTIONS
 from lumen.agent.authoring import add_sql
 from lumen.agent.data import list_tables, resolve_input, run_sql
-from lumen.flowdash import bind_source, set_row_ceiling
+from lumen.flowdash import (
+    SOURCE_ALIASES_KEY, SQL_ID, bind_source, set_row_ceiling,
+)
+from lumen.flowdash.nodes import result_table
 from lumen.sources.duckdb import DuckDBSource
 
 TABLES = {
@@ -102,6 +106,113 @@ async def test_a_name_the_app_provides_a_source_under_names_the_source(ctx, sess
 
     with pytest.raises(ModelRetry, match="not a table of this source"):
         await add_sql(ctx, "energy", "n", "SELECT COUNT(*) AS n FROM energy")
+
+
+async def test_a_node_whose_result_table_is_renamed_leaves_its_name_to_the_app_source(ctx, session):
+    host = DuckDBSource(uri=":memory:", tables={"orders": "SELECT 123 AS n"})
+    bind_source(session.editor, host, "orders")
+    session.add_sql("orders", "SELECT COUNT(*) AS n FROM orders")
+    await _graph.settled(session.ops, "orders")
+    assert result_table(_graph.output(session.ops, "orders", "pipeline")) == "orders_result"
+
+    assert "123" in await run_sql(ctx, "SELECT n FROM orders", "orders")
+
+
+def _copy(session, original, name):
+    """Copy SQL node ``original`` as ``name`` as an edit does: its config and inputs, and ``copied_from`` provenance."""
+    editor, ops = session.editor, session.ops
+    if editor.dashboard is None:
+        editor.dashboard = AssetModel(asset_id="dash", user_id="me", title="Copies")
+    original_id = ops.instance_id(original)
+    uid = editor.to_model().node(original_id).uid
+    editor.add_component(
+        SQL_ID, _graph.config_of(ops, original), instance_id=name, copied_from={"asset": editor.dashboard.asset_id, "uid": uid},
+    )
+    for edge in list(editor.graph.edges):
+        if edge["target"] == original_id:
+            editor.connect(edge["source"], edge["source_port"], name, edge["target_port"])
+
+
+async def test_a_node_with_a_table_of_its_own_leaves_its_name_to_the_app_source(ctx, session):
+    host = DuckDBSource(uri=":memory:", tables={"totals": "SELECT 123 AS n"})
+    bind_source(session.editor, host, "energy")
+    session.ops.add_node(SQL_ID, {"sql": "SELECT COUNT(*) AS n FROM orders", "table": "summary"}, name="energy")
+    session.ops.connect("data.source", "energy.source")
+
+    assert "123" in await run_sql(ctx, "SELECT n FROM totals", "energy")
+
+
+async def test_a_copy_named_like_an_app_source_is_refused_and_the_source_is_read_as_app_ref(ctx, session):
+    host = DuckDBSource(uri=":memory:", tables={"paid": "SELECT 123 AS n"})
+    bind_source(session.editor, host, "paid_2")
+    session.add_sql("paid", PAID)
+    _copy(session, "paid", "paid_2")
+    await _graph.settled(session.ops, "paid_2")
+
+    with pytest.raises(ModelRetry, match="'paid_2' names both a source the app provides and a copied"):
+        await run_sql(ctx, "SELECT COUNT(*) AS n FROM paid", "paid_2")
+    with pytest.raises(ModelRetry, match="ambiguous as a source; pass 'app:paid_2'"):
+        await add_sql(ctx, "paid_2", "n", "SELECT COUNT(*) AS n FROM paid")
+    assert "n" not in _graph.nodes(session.ops)
+    listed = await list_tables(ctx)
+    assert "- app:paid_2 (duckdb SQL): paid" in listed and "- paid_2 (duckdb" not in listed, listed
+    assert "- paid_2: table 'paid'" in listed and "the app's source 'app:paid_2'" in listed, listed
+    assert "123" in await run_sql(ctx, "SELECT n FROM paid", "app:paid_2")
+
+
+@pytest.mark.parametrize("literal_first", [False, True])
+async def test_an_app_source_named_like_another_ones_alias_keeps_its_name(ctx, session, literal_first):
+    host = DuckDBSource(uri=":memory:", tables={"paid": "SELECT 123 AS n"})
+    literal = DuckDBSource(uri=":memory:", tables={"paid": "SELECT 456 AS n"})
+    for value, ref in ([(literal, "app:paid_2"), (host, "paid_2")] if literal_first else [(host, "paid_2"), (literal, "app:paid_2")]):
+        bind_source(session.editor, value, ref)
+    session.add_sql("paid", PAID)
+
+    assert "456" in await run_sql(ctx, "SELECT n FROM paid", "app:paid_2")
+    _copy(session, "paid", "paid_2")
+    await _graph.settled(session.ops, "paid_2")
+
+    listed = await list_tables(ctx)
+    assert "- app2:paid_2 (duckdb SQL): paid" in listed and "the app's source 'app2:paid_2'" in listed, listed
+    with pytest.raises(ModelRetry, match="pass 'app2:paid_2'"):
+        await run_sql(ctx, "SELECT n FROM paid", "paid_2")
+    assert "456" in await run_sql(ctx, "SELECT n FROM paid", "app:paid_2")
+    assert "123" in await run_sql(ctx, "SELECT n FROM paid", "app2:paid_2")
+
+    await add_sql(ctx, "app2:paid_2", "placed", "SELECT n FROM paid")
+    await _graph.settled(session.ops, "placed")
+    assert "123" in await run_sql(ctx, "SELECT n FROM placed", "placed")
+    assert "the app's source 'app2:paid_2'" in await list_tables(ctx)
+    assert "123" in await run_sql(ctx, "SELECT n FROM paid", "app2:paid_2")
+    assert "456" in await run_sql(ctx, "SELECT n FROM paid", "app:paid_2")
+
+
+async def test_an_app_source_alias_skips_a_configured_source_alias(ctx, session):
+    host = DuckDBSource(uri=":memory:", tables={"paid": "SELECT 123 AS n"})
+    literal = DuckDBSource(uri=":memory:", tables={"paid": "SELECT 456 AS n"})
+    third = DuckDBSource(uri=":memory:", tables={"paid": "SELECT 789 AS n"})
+    for value, ref in [(host, "paid_2"), (literal, "app:paid_2"), (third, "third")]:
+        bind_source(session.editor, value, ref)
+    session.editor.context[SOURCE_ALIASES_KEY] = {"app2:paid_2": "third"}
+    session.add_sql("paid", PAID)
+
+    assert "789" in await run_sql(ctx, "SELECT n FROM paid", "app2:paid_2")
+    _copy(session, "paid", "paid_2")
+    await _graph.settled(session.ops, "paid_2")
+
+    listed = await list_tables(ctx)
+    assert "- app3:paid_2 (duckdb SQL): paid" in listed and "the app's source 'app3:paid_2'" in listed, listed
+    assert "789" in await run_sql(ctx, "SELECT n FROM paid", "app2:paid_2")
+    assert "123" in await run_sql(ctx, "SELECT n FROM paid", "app3:paid_2")
+
+    await add_sql(ctx, "app3:paid_2", "placed", "SELECT n FROM paid")
+    await add_sql(ctx, "app2:paid_2", "configured", "SELECT n FROM paid")
+    await _graph.settled(session.ops, "placed")
+    await _graph.settled(session.ops, "configured")
+    assert "123" in await run_sql(ctx, "SELECT n FROM placed", "placed")
+    assert "789" in await run_sql(ctx, "SELECT n FROM configured", "configured")
+    assert "789" in await run_sql(ctx, "SELECT n FROM paid", "app2:paid_2")
+    assert "123" in await run_sql(ctx, "SELECT n FROM paid", "app3:paid_2")
 
 
 def test_resolve_input_falls_back_to_the_only_source_only_for_unknown_names(ctx, session):
