@@ -3,6 +3,8 @@ import threading
 import time
 import weakref
 
+import pytest
+
 from lumen.tests import threads
 from lumen.tests.threads import (
     DEFAULT_COLLECTIONS, _collect_here, _full_collections, collect,
@@ -101,20 +103,70 @@ def test_collect_gives_up_after_the_given_number_of_collections():
             gc.enable()
 
 
+class FakeClock:
+    """Stands in for collect()'s clock and sleep, so its retry policy runs without real time passing."""
+
+    def __init__(self, monkeypatch, sleep=0.01):
+        self.now = 0.0
+        self.sleep = sleep
+        monkeypatch.setattr(threads, "_clock", lambda: self.now)
+        monkeypatch.setattr(threads, "_sleep", self.advance_by_sleep)
+
+    def advance_by_sleep(self, seconds):
+        self.now += self.sleep
+
+
+def stub_collections(monkeypatch, clock, duration, on_run=None, limit=None):
+    """Make every _collect_here() call a full collection taking ``duration`` on ``clock``."""
+    calls = [0]
+
+    def collect_here():
+        calls[0] += 1
+        if limit is not None and calls[0] > limit:
+            raise AssertionError(f"collect() ran more than {limit} collections")
+        clock.now += duration
+        if on_run is not None:
+            on_run(calls[0])
+        return True
+
+    monkeypatch.setattr(threads, "_collect_here", collect_here)
+    return calls
+
+
 def test_collect_keeps_waiting_for_a_release_after_the_default_collections(monkeypatch):
-    # Fast collections used up the default cap in a fraction of a second,
-    # before a release by another thread that the timeout still allows for.
-    monkeypatch.setattr(threads, "_collect_here", lambda: True)
+    # Fast collections use up the default cap before the timeout has passed,
+    # and another thread releases the object on the next attempt.
+    clock = FakeClock(monkeypatch)
     retained = [Plain()]
     ref = weakref.ref(retained[0])
+
+    def release(call):
+        if call == DEFAULT_COLLECTIONS + 1:
+            retained.clear()
+
+    calls = stub_collections(monkeypatch, clock, 0.001, on_run=release, limit=DEFAULT_COLLECTIONS + 1)
     report = {}
-    timer = threading.Timer(0.6, retained.clear)
-    timer.start()
-    try:
-        assert collect(until=lambda: ref() is None, timeout=2, report=report)
-        assert report["full"] > DEFAULT_COLLECTIONS
-    finally:
-        timer.cancel()
+    assert collect(until=lambda: ref() is None, timeout=5, report=report)
+    assert calls[0] == report["full"] == DEFAULT_COLLECTIONS + 1
+    assert report["outside_gc"] < 5
+
+
+def test_collect_stops_after_the_default_collections_once_the_timeout_has_passed(monkeypatch):
+    # Slow full collections pass the timeout long before the time outside
+    # them does, so only the default cap ends a real leak's retries.
+    clock = FakeClock(monkeypatch)
+    calls = stub_collections(monkeypatch, clock, 1, limit=DEFAULT_COLLECTIONS)
+    report = {}
+    assert not collect(until=lambda: False, timeout=5, report=report)
+    assert calls[0] == report["full"] == DEFAULT_COLLECTIONS
+    assert report["outside_gc"] < 5
+
+
+@pytest.mark.parametrize("collections", [0, -1])
+def test_collect_rejects_a_nonpositive_number_of_collections(monkeypatch, collections):
+    stub_collections(monkeypatch, FakeClock(monkeypatch), 0, limit=0)
+    with pytest.raises(ValueError, match="collections must be at least 1"):
+        collect(collections=collections)
 
 
 def test_referrer_chains_names_the_types_holding_an_object():

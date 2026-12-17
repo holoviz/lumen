@@ -32,6 +32,10 @@ DEFAULT_COLLECTIONS = 20
 _process = psutil.Process() if psutil else None
 _baseline = [0]
 
+# Module-local so that tests can drive collect()'s retry policy deterministically
+_clock = time.monotonic
+_sleep = time.sleep
+
 
 # Full collections started per thread, counted by one callback registered at
 # import so that no thread adds to or removes from gc.callbacks while another
@@ -126,26 +130,28 @@ def collect(
     off. So the retries are also capped: by default at 20 full collections,
     but not before ``timeout`` seconds have passed, so that a release by
     another thread shortly after a run of fast collections is still seen. An
-    explicit ``collections`` is a hard cap. Giving up after the cap still
-    fails a real leak. ``report`` is updated after every attempt with
-    ``attempts``, ``full`` (full collections run here), ``collecting``
-    (seconds in them) and ``outside_gc`` (all other elapsed seconds,
-    including retry sleeps; the quantity ``timeout`` bounds), for failure
-    messages.
+    explicit ``collections`` is a hard cap and must be at least 1. Giving up
+    after the cap still fails a real leak. ``report`` is updated after every
+    attempt with ``attempts``, ``full`` (full collections run here),
+    ``collecting`` (seconds in them) and ``outside_gc`` (all other elapsed
+    seconds, including retry sleeps; the quantity ``timeout`` bounds), for
+    failure messages.
     """
-    start = time.monotonic()
+    if collections is not None and collections < 1:
+        raise ValueError(f"collections must be at least 1, got {collections}")
+    start = _clock()
     own = 0.0
     runs = 0
     attempts = 0
     while True:
-        before = time.monotonic()
+        before = _clock()
         collected = _collect_here()
-        took = time.monotonic() - before
+        took = _clock() - before
         attempts += 1
         if collected:
             own += took
             runs += 1
-        elapsed = time.monotonic() - start
+        elapsed = _clock() - start
         outside_gc = elapsed - own
         if report is not None:
             report.update(attempts=attempts, full=runs, collecting=own, outside_gc=outside_gc)
@@ -159,7 +165,7 @@ def collect(
                 return False
         elif runs >= DEFAULT_COLLECTIONS and elapsed > timeout:
             return False
-        time.sleep(0.01)
+        _sleep(0.01)
 
 
 @pytest.fixture(autouse=True)
