@@ -7,7 +7,7 @@ the ids in ``COMPONENTS``. A metric node can only use the metrics the host gives
 (``"lumen.metrics"``), read from the project file's ``metrics:`` section, see
 ``lumen.flowdash.metrics``. A source node can only use the sources the host
 gives the editor in its context under ``SOURCES_KEY`` (``"lumen.sources"``),
-by ref: ``lumen serve --flowdash`` passes the served data, and a ``flowdash
+by ref: ``lumen serve`` passes the served data, and a ``flowdash
 serve`` project sets ``editor_options = {"context": {"lumen.sources": {...}}}``
 in its ``__init__.py``. Without sources, source nodes say how to provide them.
 The tables of those sources an admin turned off for the assistant, in the

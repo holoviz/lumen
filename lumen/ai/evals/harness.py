@@ -17,7 +17,7 @@ from typing import (
 )
 
 from openai import RateLimitError
-from panel_material_ui import ChatInterface
+from panel.ui import ChatInterface
 from pydantic_evals import Case, Dataset
 from pydantic_evals.evaluators import Evaluator, EvaluatorContext
 

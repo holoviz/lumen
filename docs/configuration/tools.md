@@ -105,7 +105,7 @@ If your tool returns a value you want to render directly, set `render_output=Tru
 
 ``` py title="Render tool output"
 import lumen.ai as lmai
-from panel_material_ui import Card
+from panel.ui import Card
 from lumen.ai.tools import define_tool
 
 @define_tool(render_output=True, purpose="Show a greeting card")

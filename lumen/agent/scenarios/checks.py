@@ -1095,8 +1095,9 @@ def answer_names(sql: str, aliases: dict[str, str] | None = None, *, workstream:
     return Check(id, f"the reply names the answer to {sql}", test, workstream)
 
 
-# An ad hoc number says how it was computed and that no metric was used, as the "Ad hoc" provenance
-# label and KPI caption word it ("Ad hoc: <how>; no metric was used."); a reply is matched loosely.
+# An ad hoc number says how it was computed and that no metric was used, as the "Custom query"
+# provenance label and KPI caption word it ("Custom query: <how>; no metric was used."); a reply is
+# matched loosely.
 COMPUTED = re.compile(
     r"\b(computed|calculated|derived|aggregated|summ(ed|ing)|count(ed|ing)|divid(ed|ing))\b|\b(SUM|COUNT|AVG)\s*\(",
     re.IGNORECASE,
@@ -1107,7 +1108,8 @@ NO_METRIC = re.compile(
     r"(agreed |defined )?metrics?\b",
     re.IGNORECASE,
 )
-ADHOC_LABEL = re.compile(r"\bAd hoc: \S.*no metric was used", re.IGNORECASE | re.DOTALL)
+# "Ad hoc" was the label's earlier wording, which a reply may still use.
+ADHOC_LABEL = re.compile(r"\b(Custom query|Ad hoc): \S.*no metric was used", re.IGNORECASE | re.DOTALL)
 
 
 def adhoc_label(*, workstream: str = "M2") -> Check:

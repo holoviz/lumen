@@ -38,10 +38,10 @@ from markdown_it import MarkdownIt
 from panel.config import panel_extension
 from panel.pane import Markdown, Vega
 from panel.pane.vega import ds_to_records
-from panel.widgets import CodeEditor
-from panel_material_ui import (
+from panel.ui import (
     Alert, Button, Card, ChatInterface, Column, Row,
 )
+from panel.widgets import CodeEditor
 from pydantic import TypeAdapter
 from sqlglot import exp
 

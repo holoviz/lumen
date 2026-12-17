@@ -49,7 +49,6 @@ dependencies = [
     "panel >=1.11.3a0",
     "panel-flowdash[agent] >=0.1.0rc36",
     "panel-graphic-walker[kernel] >=0.6.4",
-    "panel-material-ui >=0.18.0rc3",
     "panel-splitjs >=0.4.0",
     "param >=2.5.0",
     "pillow >=13.0.0",
@@ -103,9 +102,8 @@ mcp = ['fastmcp', 'panel-flowdash[mcp]']
 evals = ['pydantic-evals >=2.60']
 
 [project.scripts]
-lumen-spec = "lumen.command:main"
+lumen = "lumen.command:main"
 lumen-ai = "lumen.command.ai:main"
-lumen = "lumen.command.ai:main"
 
 [project.entry-points.'panel.io.rest']
 lumen = "lumen.rest:lumen_rest_provider"
@@ -176,6 +174,7 @@ select = [
     "PLW",
     "RUF",
     "T20", # flake8-print (detects print statements)
+    "TID251", # banned imports
     "UP",
     "W",
 ]
@@ -202,6 +201,9 @@ extend-unsafe-fixes = [
     "F401", # Unused imports
     "F841", # Unused variables
 ]
+
+[tool.ruff.lint.flake8-tidy-imports.banned-api]
+"panel_material_ui".msg = "Use panel.ui instead."
 
 [tool.ruff.lint.per-file-ignores]
 "__init__.py" = ["F403"]

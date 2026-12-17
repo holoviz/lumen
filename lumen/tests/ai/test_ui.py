@@ -35,8 +35,8 @@ except ImportError:
 from panel.command import Serve
 from panel.layout import Column, Row
 from panel.tests.util import async_wait_until
+from panel.ui import Container
 from panel.util import edit_readonly
-from panel_material_ui import Container
 from panel_splitjs import VSplit
 
 from lumen import __version__
@@ -1733,10 +1733,9 @@ class TestCLIPathValidation:
             assert not str(dir_path).endswith('.zarr')
 
 
-class TestLumenAIServeYamlRouting:
-    """A YAML dashboard spec (`lumen serve app.yaml`) needs no LLM provider
-    and must be handled by the base Serve command, not routed into the
-    AIHandler machinery that only understands data files (#1780)."""
+class TestLumenAIServeRouting:
+    """`lumen-ai serve` serves data files in the Lumen AI explorer; a FlowDash
+    project file is served by `lumen serve`."""
 
     def _build_args(self, *files):
         parser = argparse.ArgumentParser()
@@ -1744,20 +1743,10 @@ class TestLumenAIServeYamlRouting:
         LumenAIServe(sub.add_parser("serve"))
         return parser.parse_args(["serve", *files])
 
-    def test_yaml_files_skip_aihandler_routing(self):
-        args = self._build_args("app.yaml")
-        original = bokeh_serve.build_single_handler_applications
-        try:
-            with patch.object(Serve, "invoke", return_value=True) as base_invoke:
-                result = LumenAIServe(argparse.ArgumentParser()).invoke(args)
-            assert result is True
-            assert base_invoke.called
-            # The AIHandler route must never have been installed for a pure
-            # yaml spec, since it is what feeds the path into
-            # resolve_data() and raises "Could not determine how to load".
-            assert bokeh_serve.build_single_handler_applications is original
-        finally:
-            bokeh_serve.build_single_handler_applications = original
+    @pytest.mark.parametrize("path", ["flowdash.yaml", "app.YML"])
+    def test_yaml_files_point_to_lumen_serve(self, path):
+        with pytest.raises(ValueError, match=r"lumen serve flowdash\.yaml"):
+            LumenAIServe(argparse.ArgumentParser()).invoke(self._build_args(path))
 
     def test_data_files_still_use_aihandler_routing(self):
         args = self._build_args("data.csv")
@@ -1769,21 +1758,6 @@ class TestLumenAIServeYamlRouting:
             # A real data file must still go through the AIHandler-backed
             # build_single_handler_applications override.
             assert bokeh_serve.build_single_handler_applications is not original
-        finally:
-            bokeh_serve.build_single_handler_applications = original
-
-    def test_uppercase_yaml_suffix_skips_aihandler_routing(self):
-        """A case-differing suffix (Windows/macOS default filesystems are
-        case-insensitive) must route the same as a lowercase one, not fall
-        through to the AIHandler branch (#1780)."""
-        args = self._build_args("app.YAML")
-        original = bokeh_serve.build_single_handler_applications
-        try:
-            with patch.object(Serve, "invoke", return_value=True) as base_invoke:
-                result = LumenAIServe(argparse.ArgumentParser()).invoke(args)
-            assert result is True
-            assert base_invoke.called
-            assert bokeh_serve.build_single_handler_applications is original
         finally:
             bokeh_serve.build_single_handler_applications = original
 
@@ -1801,26 +1775,6 @@ class TestLumenAIServeYamlRouting:
             warmup.assert_called_once_with({
                 "default": {"repo_id": "org/repo-GGUF", "filename": "model.gguf", "chat_format": "chatml"}
             })
-        finally:
-            bokeh_serve.build_single_handler_applications = original
-
-    def test_yaml_route_resets_stale_aihandler_override(self):
-        """A prior in-process invoke() call for a data file leaves the
-        AIHandler-backed closure installed; a later yaml-only invoke() call
-        must restore the original before delegating, not reuse it (#1780)."""
-        original = bokeh_serve.build_single_handler_applications
-        try:
-            data_args = self._build_args("data.csv")
-            with patch.object(Serve, "invoke", return_value=True):
-                with patch("lumen.command.ai.get_available_llm", return_value=OpenAI):
-                    LumenAIServe(argparse.ArgumentParser()).invoke(data_args)
-            stale_closure = bokeh_serve.build_single_handler_applications
-            assert stale_closure is not original
-
-            yaml_args = self._build_args("app.yaml")
-            with patch.object(Serve, "invoke", return_value=True):
-                LumenAIServe(argparse.ArgumentParser()).invoke(yaml_args)
-            assert bokeh_serve.build_single_handler_applications is original
         finally:
             bokeh_serve.build_single_handler_applications = original
 

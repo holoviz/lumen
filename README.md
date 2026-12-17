@@ -9,7 +9,7 @@
 
 **Ask questions about your data in plain words, check the SQL behind each answer, and turn the answers into dashboards and reports.**
 
-Lumen is the data and AI layer for [FlowDash](https://github.com/panel-extensions/panel-flowdash). It connects to your sources, runs SQL where the data lives and works with the LLM you choose. `lumen serve --flowdash` opens Explore over your data: answers come back as charts and tables, and you can add them to a dashboard or a report.
+Lumen is the data and AI layer for [FlowDash](https://github.com/panel-extensions/panel-flowdash). It connects to your sources, runs SQL where the data lives and works with the LLM you choose. `lumen serve` opens Explore over your data: answers come back as charts and tables, and you can add them to a dashboard or a report.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/holoviz/lumen/f48c57738cac86f3cdde10e0c228b7214b0e29fb/docs/assets/images/lumen-explore-dark.webp">
@@ -46,7 +46,7 @@ Serve a CSV file with an OpenAI model and open the browser:
 ```bash
 export OPENAI_API_KEY=sk-...
 lumen serve https://datasets.holoviz.org/penguins/v1/penguins.csv \
-  --flowdash --agent-model openai:gpt-6-luna --show
+  --agent-model openai:gpt-6-luna --show
 ```
 
 Pass files, folders, URLs or connection strings such as `postgresql://user:pass@host/db`. Repeat `--agent-model` to offer several models, e.g. `anthropic:claude-sonnet-5-5` (with the `anthropic` package installed) or `ollama:gpt-oss:20b` for a model on your own machine.

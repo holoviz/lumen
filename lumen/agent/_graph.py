@@ -171,7 +171,7 @@ async def settled(ops: DashboardOps, name: str) -> None:
 def provenance(ops: DashboardOps, name: str) -> Any:
     """
     The provenance a node's numbers have, its own or the nearest upstream
-    node's, e.g. the "Ad hoc" label of a chart of a SQL node's rows, or None
+    node's, e.g. the "Custom query" label of a chart of a SQL node's rows, or None
     when no node reports one.
     """
     found = ops.editor.node_provenance(ops.instance_id(name))
