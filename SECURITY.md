@@ -25,7 +25,7 @@ Lumen builds data applications from specifications and, in Lumen AI, from the ou
 
 The following are generally not considered vulnerabilities in Lumen:
 
-- Code or queries executed because the application author enabled it, for example Lumen AI's `code_execution` modes `prompt`, `llm` and `allow`, which are documented to run LLM-generated code, or sources and transforms that are documented to run arbitrary SQL or Python.
+- Code or queries executed because the application author made it available, for example Lumen AI's `code_execution` modes `disabled`, `prompt`, `llm` and `allow`, which let users turn on or run LLM-generated code, or sources and transforms that are documented to run arbitrary SQL or Python.
 - Prompt injection whose only effect is to change what the language model writes, without crossing a boundary Lumen claims to enforce.
 - Specifications, data sources and plugins written by application authors, which Lumen treats as trusted.
 - Findings from automated scanners without a demonstrated path from an untrusted client to the affected code.
@@ -35,4 +35,4 @@ Lumen's authentication and authorization features are in scope, as is access by 
 
 ## Deploying Lumen Securely
 
-A Lumen server runs queries and, depending on its configuration, code on behalf of whoever can reach it, using the server's data credentials and LLM API keys. For deployments exposed to untrusted users, we recommend enabling [Panel's authentication](https://panel.holoviz.org/how_to/authentication/index.html), restricting `--allow-websocket-origin`, running behind a reverse proxy with TLS, keeping code execution disabled, and keeping Lumen and its dependencies up to date.
+A Lumen server runs queries and, depending on its configuration, code on behalf of whoever can reach it, using the server's data credentials and LLM API keys. For deployments exposed to untrusted users, we recommend enabling [Panel's authentication](https://panel.holoviz.org/how_to/authentication/index.html), restricting `--allow-websocket-origin`, running behind a reverse proxy with TLS, leaving `code_execution` (`--code-execution`) at its default `hidden` (the `disabled` mode still shows users a switch that turns code execution on), and keeping Lumen and its dependencies up to date.
