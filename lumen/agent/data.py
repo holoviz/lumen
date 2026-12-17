@@ -92,8 +92,9 @@ def _sources_by_name(deps: FlowDashDeps) -> dict[str, tuple[str | None, Source |
     """
     The sources the agent can read, by name: each source node by its node
     name, then each source the app provides that no source node shows by its
-    ref, or by ``app:<ref>`` when a node has that name, as
-    ``(node or None, source)``. A node that has not resolved has no source.
+    ref, or by ``app:<ref>`` when a source node or a copied SQL or metric
+    node has that name, as ``(node or None, source)``. A node that has not
+    resolved has no source.
     """
     ops = deps.ops
     context = ops.editor.context
@@ -114,7 +115,7 @@ def _sources_by_name(deps: FlowDashDeps) -> dict[str, tuple[str | None, Source |
         if scope is not None and not scope.allows_source(value):
             continue
         if id(value) not in shown:
-            found[ref if ref not in found else f"app:{ref}"] = (None, value)
+            found[f"app:{ref}" if ref in found or _graph.shadowed(ops, ref) else ref] = (None, value)
             shown.add(id(value))
     return found
 
@@ -124,7 +125,7 @@ def _find(deps: FlowDashDeps, source: str | None, table: str | None = None) -> t
     context = deps.ops.editor.context
     if source in found:
         name = source
-    elif source is not None and (value := lookup_source(source, context)) is not None:
+    elif source is not None and (value := lookup_source(source.removeprefix("app:"), context)) is not None:
         if not can_access_source(value, context):
             raise ModelRetry(refused(access_denied_source(source), "access", source))
         name = next((n for n, (_, v) in found.items() if v is value), source)
@@ -133,9 +134,10 @@ def _find(deps: FlowDashDeps, source: str | None, table: str | None = None) -> t
         named = list(found)
         having = []
         if table is not None and len(found) > 1:
+            scope = scope_of(deps.ops)
             having = [
                 n for n, (_, v) in found.items()
-                if v is not None and table.strip() in authorized_tables(v, context)
+                if v is not None and table.strip() in _scoped_tables(deps.ops, v, scope)
             ]
             named = having or named
         # Without a name, source nodes that all show one source are that source.
@@ -411,7 +413,10 @@ def _result_line(ops, name: str) -> str | None:
     rows = f"{len(frame)} rows shown, the tile's limit; a query reads every row" if len(frame) >= ceiling else f"{len(frame)} row{'s' * (len(frame) != 1)}"
     types = {column: spec.get("type", "") for column, spec in (pipeline.schema or {}).items() if isinstance(spec, dict)}
     columns = ", ".join(f"{column} {types.get(str(column), '')}".strip() for column in frame.columns)
-    return f"- {name}: table {result_table(pipeline) or pipeline.table!r} ({rows}); columns: {columns}"
+    line = f"- {name}: table {result_table(pipeline) or pipeline.table!r} ({rows}); columns: {columns}"
+    if _graph.shadowed(ops, name):
+        line += f"; its name is also the app's source 'app:{name}', so query a node reading it instead"
+    return line
 
 
 def earlier_results(ops) -> str | None:

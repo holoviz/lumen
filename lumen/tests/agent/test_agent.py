@@ -6,6 +6,8 @@ import pytest
 
 pytest.importorskip("duckdb")
 
+from panel_flowdash import AssetModel
+from panel_flowdash.home import DataChip, set_chat_scope
 from pydantic_ai import ModelRetry
 from pydantic_ai.messages import (
     ModelRequest, ModelResponse, RetryPromptPart, TextPart, ToolCallPart,
@@ -32,6 +34,8 @@ from lumen.flowdash import (
     DECKGL_ID, FILTER_ID, SOURCE_ALIASES_KEY, SOURCE_ID, SQL_ID, TABLE_ID,
     TABLE_VIEW_ID, bind_source, check_chart,
 )
+from lumen.flowdash.catalog import CATALOG_KEY, Catalog
+from lumen.flowdash.home import chip_id
 from lumen.sources.duckdb import DuckDBSource
 
 try:
@@ -121,18 +125,41 @@ async def test_a_table_read_without_a_source_is_found_on_source_nodes_of_one_sou
     assert "order_id" in await describe_table(ctx, "orders")
 
 
-async def test_a_table_of_several_sources_asks_for_the_source(ctx, monkeypatch):
-    sources = {
-        name: (name, DuckDBSource(uri=":memory:", tables=TABLES)) for name in ("turbines", "turbines_2")
-    }
-    monkeypatch.setattr("lumen.agent.data._sources_by_name", lambda deps: sources)
+def _energy_sources(session):
+    """Two sources the app provides that both have the tables ``plants`` and ``sites``."""
+    tables = {"plants": "SELECT 1 AS mw", "sites": "SELECT 'a' AS site"}
+    for ref in ("energy", "energy_2"):
+        bind_source(session.editor, DuckDBSource(uri=":memory:", tables=tables), ref)
+
+
+async def test_a_table_of_several_sources_asks_for_the_source(ctx, session):
+    _energy_sources(session)
     with pytest.raises(ModelRetry) as info:
-        await describe_table(ctx, "orders")
+        await describe_table(ctx, "plants")
     assert str(info.value) == (
-        "'orders' is a table of several sources: turbines, turbines_2. Pass the one to read as source."
+        "'plants' is a table of several sources: energy, energy_2. Pass the one to read as source."
     )
-    with pytest.raises(ModelRetry, match=r"^There are several sources, so pass one as source: turbines, turbines_2"):
+    with pytest.raises(ModelRetry, match=r"^There are several sources, so pass one as source: data, energy, energy_2"):
         await run_sql(ctx, "SELECT 1")
+
+
+async def test_a_table_turned_off_on_one_source_is_found_on_the_other(ctx, session):
+    _energy_sources(session)
+    session.editor.context[CATALOG_KEY] = Catalog({"energy": frozenset({"plants"})})
+    assert "mw" in await describe_table(ctx, "plants")
+    session.editor.context[CATALOG_KEY] = Catalog({"energy": frozenset({"plants"}), "energy_2": frozenset({"plants"})})
+    with pytest.raises(ModelRetry) as info:
+        await describe_table(ctx, "plants")
+    assert str(info.value).startswith("There are several sources, so pass one as source"), info.value
+    assert "table of several sources" not in str(info.value)
+
+
+async def test_a_table_outside_the_chat_s_data_on_one_source_is_found_on_the_other(ctx, session):
+    _energy_sources(session)
+    session.editor.dashboard = AssetModel(asset_id="chat", user_id="me", title="Plants", kind="chat")
+    chips = [chip_id("energy", "sites"), chip_id("energy_2", "plants")]
+    set_chat_scope(session.editor.dashboard, [DataChip(id=chip, label=chip) for chip in chips])
+    assert "mw" in await describe_table(ctx, "plants")
 
 
 async def test_add_sql_waits_for_the_edited_node_to_settle_before_reading_it(ctx, session, monkeypatch):

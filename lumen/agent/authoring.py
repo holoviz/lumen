@@ -24,9 +24,9 @@ from ..data.sql import format_exploration_result
 from ..data.utils import clean_sql, format_error
 from ..flowdash import (
     ANALYSIS_ID, DECKGL_ID, METRIC_ID, QUERY_TIMEOUT, SQL_ID, TABLE_VIEW_ID,
-    VIEW_ID, CheckDiagnostic, bound_sources, check_query, check_sql_config,
-    effective_limit, fetch, hidden_tables, pipeline_columns, primed_result,
-    result_sql, row_ceiling, selection_warnings,
+    VIEW_ID, CheckDiagnostic, check_query, check_sql_config, effective_limit,
+    fetch, hidden_tables, pipeline_columns, primed_result, result_sql,
+    row_ceiling, selection_warnings,
 )
 from ..flowdash.access import (
     access_denied_source, can_access_source, sql_access_denial,
@@ -341,17 +341,17 @@ def _copy_note(ops, name: str, target: str) -> str:
     """
     if target == name:
         return ""
+    if _graph.shadowed(ops, target):
+        return (
+            f"\n\n{target!r} is a copy of {name!r}, but its name is also a source the app provides, so it "
+            f"cannot be passed as a source; pass 'app:{target}' to read that source, or query a node reading the copy."
+        )
     try:
         table = result_table(_graph.output(ops, target, "pipeline"))
     except OperationError:
         return ""
     if not table or table == target:
         return ""
-    if target in bound_sources(ops.editor):
-        return (
-            f"\n\n{target!r} is a copy of {name!r} and keeps its result table {table!r}, but its name is also "
-            "a source the app provides, so it cannot be passed as a source; query a node reading it instead."
-        )
     return (
         f"\n\n{target!r} is a copy of {name!r} and keeps its result table: a query passing "
         f"{target!r} as source reads it as table {table!r}, not {target!r}."

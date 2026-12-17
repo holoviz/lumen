@@ -14,7 +14,8 @@ from lumen.agent import AgentSession, _graph
 from lumen.agent.assistant import INSTRUCTIONS
 from lumen.agent.authoring import add_sql
 from lumen.agent.data import list_tables, resolve_input, run_sql
-from lumen.flowdash import bind_source, set_row_ceiling
+from lumen.flowdash import SQL_ID, bind_source, set_row_ceiling
+from lumen.flowdash.nodes import result_table
 from lumen.sources.duckdb import DuckDBSource
 
 TABLES = {
@@ -102,6 +103,31 @@ async def test_a_name_the_app_provides_a_source_under_names_the_source(ctx, sess
 
     with pytest.raises(ModelRetry, match="not a table of this source"):
         await add_sql(ctx, "energy", "n", "SELECT COUNT(*) AS n FROM energy")
+
+
+async def test_a_node_whose_result_table_is_renamed_leaves_its_name_to_the_app_source(ctx, session):
+    host = DuckDBSource(uri=":memory:", tables={"orders": "SELECT 123 AS n"})
+    bind_source(session.editor, host, "orders")
+    session.add_sql("orders", "SELECT COUNT(*) AS n FROM orders")
+    await _graph.settled(session.ops, "orders")
+    assert result_table(_graph.output(session.ops, "orders", "pipeline")) == "orders_result"
+
+    assert "123" in await run_sql(ctx, "SELECT n FROM orders", "orders")
+
+
+async def test_a_copy_named_like_an_app_source_is_refused_and_the_source_is_read_as_app_ref(ctx, session):
+    host = DuckDBSource(uri=":memory:", tables={"paid": "SELECT 123 AS n"})
+    bind_source(session.editor, host, "paid_2")
+    session.ops.add_node(SQL_ID, {"sql": PAID, "table": "paid"}, name="paid_2")
+
+    with pytest.raises(ModelRetry, match="'paid_2' names both a source the app provides and a copied"):
+        await run_sql(ctx, "SELECT COUNT(*) AS n FROM paid", "paid_2")
+    with pytest.raises(ModelRetry, match="ambiguous as a source; pass 'app:paid_2'"):
+        await add_sql(ctx, "paid_2", "n", "SELECT COUNT(*) AS n FROM paid")
+    assert "n" not in _graph.nodes(session.ops)
+    listed = await list_tables(ctx)
+    assert "- app:paid_2 (duckdb SQL): paid" in listed and "- paid_2 (duckdb" not in listed, listed
+    assert "123" in await run_sql(ctx, "SELECT n FROM paid", "app:paid_2")
 
 
 def test_resolve_input_falls_back_to_the_only_source_only_for_unknown_names(ctx, session):

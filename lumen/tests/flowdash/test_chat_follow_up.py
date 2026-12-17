@@ -12,7 +12,7 @@ pytest.importorskip("duckdb")
 pytest.importorskip("pydantic_ai")
 
 from panel_flowdash import AssetStore
-from panel_flowdash.agent import FlowDashDeps
+from panel_flowdash.agent import DashboardOps, FlowDashDeps
 from panel_flowdash.app import FlowDashApp
 from panel_flowdash.asset_store import CHAT_KIND
 from panel_flowdash.auth import AuthConfig, Identity
@@ -20,6 +20,7 @@ from pydantic_ai import Agent
 from pydantic_ai.messages import ModelResponse, TextPart, ToolCallPart
 from pydantic_ai.models.function import FunctionModel
 
+from lumen.agent import _graph
 from lumen.flowdash import SOURCES_KEY
 from lumen.sources.duckdb import DuckDBSource
 
@@ -90,7 +91,7 @@ async def test_a_follow_up_reads_its_copy_of_an_earlier_query_by_its_table(store
         [
             ("add_sql", {"source": "turbines", "name": "p_cap_distribution", "sql": FINER}),
             ("describe_table", {"table": "turbines"}),
-            ("run_sql", {"source": "p_cap_distribution_2", "sql": "SELECT SUM(n) AS total FROM p_cap_distribution"}),
+            ("run_sql", {"source": "p_cap_distribution_2", "sql": "SELECT MAX(n) AS top FROM p_cap_distribution"}),
             ("add_sql", {"source": "p_cap_distribution_2", "name": "p_cap_peak", "sql": PEAK}),
         ],
     )
@@ -123,8 +124,9 @@ async def test_a_follow_up_reads_its_copy_of_an_earlier_query_by_its_table(store
     assert changed.count("is a copy of") == 1, changed
     described = _result(runner, 4)
     assert "No source" not in described and "p_cap" in described, described
-    total = _result(runner, 5)
-    assert re.search(r"^\|\s*total\s*\|$", total, re.M) and re.search(r"^\|\s*5\s*\|$", total, re.M), total
+    # The original's largest count is 2, the copy's 3.
+    top = _result(runner, 5)
+    assert re.search(r"^\|\s*top\s*\|$", top, re.M) and re.search(r"^\|\s*3\s*\|$", top, re.M), top
     assert _result(runner, 6).startswith("Placed SQL node 'p_cap_peak'"), _result(runner, 6)
 
     def rows(name):
@@ -144,8 +146,14 @@ async def test_a_copy_named_like_a_host_source_is_refused_as_a_source(store, mon
         ],
         [
             ("add_sql", {"source": "turbines", "name": "p_cap_distribution", "sql": FINER}),
-            ("run_sql", {"source": "p_cap_distribution_2", "sql": "SELECT SUM(n) AS total FROM p_cap_distribution"}),
+            ("run_sql", {"source": "p_cap_distribution_2", "sql": "SELECT MAX(n) AS top FROM p_cap_distribution"}),
             ("add_sql", {"source": "p_cap_distribution_2", "name": "p_cap_peak", "sql": PEAK}),
+        ],
+        [
+            ("run_sql", {"source": "p_cap_distribution_2", "sql": "SELECT MAX(n) AS top FROM p_cap_distribution"}),
+            ("add_sql", {"source": "p_cap_distribution_2", "name": "p_cap_peak", "sql": PEAK}),
+            ("list_tables", {}),
+            ("run_sql", {"source": "app:p_cap_distribution_2", "sql": "SELECT n FROM p_cap_distribution"}),
         ],
     )
     chat = store.create_asset("alice", "How is p_cap distributed?", kind=CHAT_KIND)
@@ -154,12 +162,23 @@ async def test_a_copy_named_like_a_host_source_is_refused_as_a_source(store, mon
     runner = app._agent_session.explore_runner
     await runner.run("How is p_cap distributed?")
     await runner.run("Where does it peak, rounded to one decimal?")
-    assert not pending
-
     changed = _result(runner, 3)
     assert "cannot be passed as a source" in changed and "is a copy of" in changed, changed
     for n in (4, 5):
         result = _result(runner, n)
         assert "ambiguous" in result and "123" not in result, result
+
+    # Without its input the copy has no result, and its name is still refused rather than read from the app's source.
     editor = app._agent_session.explorations.exploration().editor
+    ops = DashboardOps(editor)
+    feeding = next(e["source"] for e in editor.graph.edges if e["target"] == "p_cap_distribution_2")
+    ops.disconnect(f"{feeding}.source", "p_cap_distribution_2.source")
+    await _graph.settled(ops, "p_cap_distribution_2")
+    await runner.run("And the peak now?")
+    assert not pending
+    for n in (6, 7):
+        result = _result(runner, n)
+        assert "ambiguous" in result and "app:p_cap_distribution_2" in result and "123" not in result, result
     assert "p_cap_peak" not in {item["instance_id"] for item in editor._tile_items}
+    assert "- app:p_cap_distribution_2 (duckdb SQL): p_cap_distribution" in _result(runner, 8), _result(runner, 8)
+    assert "123" in _result(runner, 9), _result(runner, 9)
