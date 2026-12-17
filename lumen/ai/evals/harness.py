@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import re
 import subprocess
 import warnings
 
@@ -10,6 +11,7 @@ from dataclasses import (
     asdict, dataclass, field, fields, replace,
 )
 from datetime import UTC, datetime
+from decimal import Decimal
 from importlib import import_module
 from pathlib import Path
 from typing import (
@@ -279,7 +281,8 @@ class Expected:
     rows: list[list[Any]] | None = field(default=None, metadata=_outcome("rows"))
     view_type: str | None = field(default=None, metadata=_architecture("view_type"))
     columns: list[str] | None = field(default=None, metadata=_outcome("columns"))
-    answer_contains: str | None = field(default=None, metadata=_outcome("answer"))
+    # Strings match literal substrings. Numbers match complete values in the answer.
+    answer_contains: str | int | float | None = field(default=None, metadata=_outcome("answer"))
     listing_contains: str | None = field(default=None, metadata=_outcome("listing"))
     chart_mark: str | None = field(default=None, metadata=_outcome("chart_mark"))
     chart_fields: dict[str, str] | None = field(default=None, metadata=_outcome("chart_fields"))
@@ -316,6 +319,27 @@ class Expected:
 # Expectations added after evaluator version 2, left out of a case's fingerprint while unset so
 # the fingerprints of cases that do not use them stay as they were.
 _UNSET_UNFINGERPRINTED = {"turn_reads": None, "stable_turns": False}
+
+
+def _answer_contains(answer: str, expected: str | int | float) -> bool:
+    """Match literal text or a complete signed decimal value in the answer."""
+    if isinstance(expected, str):
+        return expected in answer
+    if isinstance(expected, bool):
+        return False
+
+    # A hyphen between digits separates range endpoints, unlike a leading minus.
+    answer = answer.replace("\N{MINUS SIGN}", "-")
+    answer = re.sub(r"(?<=\d)-(?=\d)", " ", answer)
+    # Keep signs, grouping and fractional digits together. Allow a currency code
+    # after the amount, but reject suffixes that scale it (35k, 35%).
+    numbers = re.finditer(
+        r"(?<![\w.+-])([+-]?)[$£€₹]?(\d+(?:,\d{3})*(?:\.\d+)?|\.\d+)"
+        r"(?:USD)?(?!\w|[.,]\d|%)",
+        answer,
+    )
+    target = Decimal(str(expected))
+    return any(Decimal(m[1] + m[2].replace(",", "")) == target for m in numbers)
 
 
 def _rows_match(rows: list[list[Any]] | None, expected: list[list[Any]]) -> bool:
@@ -719,7 +743,7 @@ class CheckResult(Evaluator[Inputs, Output, Expected]):
         if expected.view_type is not None:
             checks["view_type"] = expected.view_type in last.view_types
         if expected.answer_contains is not None:
-            checks["answer"] = expected.answer_contains in (last.answer or "")
+            checks["answer"] = _answer_contains(last.answer or "", expected.answer_contains)
         if expected.listing_contains is not None:
             checks["listing"] = expected.listing_contains in (last.listing or "")
         if expected.chart_mark is not None:
