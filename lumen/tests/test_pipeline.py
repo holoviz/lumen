@@ -2,6 +2,7 @@ import pathlib
 
 import pandas as pd
 import panel as pn
+import param
 import pytest
 
 try:
@@ -233,18 +234,30 @@ def test_pipeline_from_spec_unresolved_pipeline_error():
         Pipeline.from_spec(spec)
 
 
+class _Toggle(Transform):
+
+    fail = param.Boolean(default=False)
+
+    transform_type = 'test_toggle'
+
+    def apply(self, table):
+        if self.fail:
+            raise KeyError('missing_column')
+        return table
+
+
 def test_failed_auto_update_keeps_last_frame(make_filesource):
     """Reading data after a notified failure must not rerun the failing transform."""
     source = make_filesource(str(pathlib.Path(__file__).parent / 'sources'))
-    query = Query(query='index >= 0')
-    pipeline = Pipeline(source=source, table='test', transforms=[query])
+    toggle = _Toggle()
+    pipeline = Pipeline(source=source, table='test', transforms=[toggle])
     previous = pipeline.data
     changes = []
     pipeline.param.watch(changes.append, 'data')
     with pn.config.set(notifications=True):
         notifications = pn.state.notifications.notifications
         before = len(notifications)
-        query.query = 'missing_column > 0'
+        toggle.fail = True
         assert pipeline.data is previous
         assert len(pn.state.notifications.notifications) == before + 1
     assert not changes
@@ -253,7 +266,7 @@ def test_failed_auto_update_keeps_last_frame(make_filesource):
 def test_manual_update_publishes_data_before_clearing_stale(make_filesource):
     source = make_filesource(str(pathlib.Path(__file__).parent / 'sources'))
     pipeline = Pipeline(source=source, table='test', auto_update=False)
-    pipeline.transforms = [Query(query='index >= 0')]
+    pipeline.transforms = [_Toggle()]
     events = []
     pipeline.param.watch(lambda e: events.append(e.name), ['data', '_stale'])
     pipeline.update = True
