@@ -25,9 +25,7 @@ from panel.widgets import Widget
 
 from lumen.pipeline import Pipeline
 from lumen.sources.base import Source
-from lumen.state import state
 from lumen.util import refuse_file_path
-from lumen.variables.base import Variable, Variables
 from lumen.views.base import View
 
 
@@ -61,26 +59,6 @@ def payloads(tmp_path, monkeypatch):
     yield {'value': str(pkl), 'array': str(npy)}
     assert not loads, f'a spec value was loaded from a file: {loads}'
     assert not marker.exists()
-
-
-@pytest.mark.parametrize('pname', ['value', 'array'])
-def test_widget_variable_refuses_a_file_path(payloads, pname):
-    spec = {'type': 'widget', 'name': 'data', 'kind': f'{__name__}.DataWidget', pname: payloads[pname]}
-    with pytest.raises(ValueError, match=f"Widget variable 'data' cannot read '{pname}' from a file path"):
-        Variable.from_spec(spec)
-
-
-def test_widget_variable_refuses_a_file_path_as_default(payloads):
-    spec = {'type': 'widget', 'name': 'data', 'kind': f'{__name__}.DataWidget', 'default': payloads['value']}
-    with pytest.raises(ValueError, match="cannot read 'value' from a file path"):
-        Variable.from_spec(spec)
-
-
-def test_widget_variable_deserializes_inline_records():
-    records = [{'A': 1, 'B': 'x'}, {'A': 2, 'B': 'y'}]
-    var = Variable.from_spec({'type': 'widget', 'kind': f'{__name__}.DataWidget', 'value': records})
-    assert isinstance(var.value, pd.DataFrame)
-    assert var.value.to_dict('records') == records
 
 
 @pytest.mark.parametrize('pname', ['value', 'array'])
@@ -210,14 +188,9 @@ def test_file_download_allows_inline_bytesio_and_none():
     assert empty.object.file is None
 
 
-def test_widget_variable_and_download_view_refuse_file_download_path(tmp_path):
+def test_download_view_refuses_file_download_path(tmp_path):
     secret = tmp_path / 'secret.txt'
     secret.write_text('TOP_SECRET')
-    with pytest.raises(ValueError, match="Widget variable 'dl' cannot read 'file' from a file path"):
-        Variable.from_spec({
-            'type': 'widget', 'name': 'dl', 'kind': 'FileDownload', 'file': str(secret), 'embed': True,
-        })
-
     pipeline = Pipeline(source=_InlineSource(), table='t')
     view = View.from_spec(
         {'type': 'download', 'format': 'csv', 'kwargs': {'file': str(secret), 'embed': True}},
@@ -332,24 +305,12 @@ def test_layout_children_refuse_auto_dispatched_local_paths(tmp_path):
     assert len(ok.object) == 3
 
 
-def test_variable_reference_cannot_bypass_file_path_check(tmp_path):
-    secret = tmp_path / 'secret.txt'
-    secret.write_text('TOP_SECRET')
-    old_var = state._variable
-    try:
-        state._variable = Variables.from_spec({'secret_path': {'type': 'constant', 'default': str(secret)}})
-        with pytest.raises(ValueError, match="FileDownload cannot read 'file' from a file path"):
-            View.from_spec({
-                'type': 'panel',
-                'spec': {'type': 'panel.widgets.FileDownload', 'file': '$variables.secret_path', 'embed': True},
-            })
-        with pytest.raises(ValueError, match="SVG cannot read 'object' from a file path"):
-            View.from_spec({
-                'type': 'panel',
-                'spec': {'type': 'panel.pane.SVG', 'object': '$variables.secret_path'},
-            })
-    finally:
-        state._variable = old_var
+def test_variable_references_are_refused():
+    with pytest.raises(ValueError, match="no dashboard variables"):
+        View.from_spec({
+            'type': 'panel',
+            'spec': {'type': 'panel.pane.SVG', 'object': '$variables.secret_path'},
+        })
 
 
 def _column(*objects):
@@ -711,9 +672,3 @@ def test_file_selector_is_refused_in_panel_spec(tmp_path, widget_type):
         View.from_spec({'type': 'panel', 'spec': {'type': widget_type}})
     with pytest.raises(ValueError, match='spec components may not browse files on the server'):
         View.from_spec({'type': 'panel', 'spec': _column({'type': widget_type, 'directory': str(tmp_path)})})
-
-
-@pytest.mark.parametrize('kind', ['FileSelector', 'panel_material_ui.FileSelector'])
-def test_file_selector_is_refused_as_widget_variable(tmp_path, kind):
-    with pytest.raises(ValueError, match="Widget variable 'files' cannot use FileSelector"):
-        Variable.from_spec({'type': 'widget', 'name': 'files', 'kind': kind, 'directory': str(tmp_path)})

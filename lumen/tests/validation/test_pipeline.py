@@ -10,19 +10,19 @@ from lumen.validation import ValidationError
         (
             {"type": "file", "tables": {"penguins": "url.csv"}},
             [{"type": "widget", "field": "species"}],
-            [{"type": "aggregate", "method": "mean", "by": ["species", "sex", "year"]}],
+            [{"type": "columns", "columns": ["species", "sex", "year"]}],
             None,
         ),
         (
             {"type": "files", "tables": {"penguins": "url.csv"}},
             [{"type": "widget", "field": "species"}],
-            [{"type": "aggregate", "method": "mean", "by": ["species", "sex", "year"]}],
+            [{"type": "columns", "columns": ["species", "sex", "year"]}],
             "Source component specification declared unknown type 'files'",
         ),
         (
             {"type": "file", "tables": {"penguins": "url.csv"}},
             [{"type": "widgets", "field": "species"}],
-            [{"type": "aggregate", "method": "mean", "by": ["species", "sex", "year"]}],
+            [{"type": "columns", "columns": ["species", "sex", "year"]}],
             "Filter component specification declared unknown type 'widgets'",
         ),
         (
@@ -34,13 +34,13 @@ from lumen.validation import ValidationError
         (
             {"tables": {"penguins": "url.csv"}},
             [{"type": "widget", "field": "species"}],
-            [{"type": "aggregate", "method": "mean", "by": ["species", "sex", "year"]}],
+            [{"type": "columns", "columns": ["species", "sex", "year"]}],
             "Source component specification did not declare a type",
         ),
         (
             {"type": "file", "tables": {"penguins": "url.csv"}},
             [{"field": "species"}],
-            [{"type": "aggregate", "method": "mean", "by": ["species", "sex", "year"]}],
+            [{"type": "columns", "columns": ["species", "sex", "year"]}],
             "Filter component specification did not declare a type",
         ),
         (
@@ -52,7 +52,7 @@ from lumen.validation import ValidationError
         (
             {"type": "file", "tables": {"penguins": "url.csv"}},
             [{"type": "widget"}],
-            [{"type": "aggregate", "method": "mean", "by": ["species", "sex", "year"]}],
+            [{"type": "columns", "columns": ["species", "sex", "year"]}],
             "The WidgetFilter component requires 'field' parameter to be defined",
         ),
         (
@@ -64,7 +64,7 @@ from lumen.validation import ValidationError
         (
             {"type": "file", "tables": {"penguins": "url.csv"}},
             [],
-            [{"type": "aggregate", "method": "mean", "by": ["species", "sex", "year"]}],
+            [{"type": "columns", "columns": ["species", "sex", "year"]}],
             None,
         ),
         (

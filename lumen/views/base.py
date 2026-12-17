@@ -65,10 +65,10 @@ from ..state import state
 from ..transforms.base import Transform
 from ..transforms.sql import SQLLimit, SQLTransform
 from ..util import (
-    VARIABLE_RE, as_pandas, catch_and_notify, geometry_to_geojson,
-    geometry_to_wkt, is_class_spec, is_geodataframe, is_ref, log,
-    refuse_file_path, resolve_class_spec, resolve_module_reference,
-    resolve_spec_class, try_import_xarray, widen_nullable,
+    as_pandas, catch_and_notify, geometry_to_geojson, geometry_to_wkt,
+    is_class_spec, is_geodataframe, is_ref, log, refuse_file_path,
+    resolve_class_spec, resolve_module_reference, resolve_spec_class,
+    try_import_xarray, widen_nullable,
 )
 from ..validation import ValidationError
 
@@ -305,24 +305,6 @@ class View(MultiTypeComponent, Viewer):
             normalized[p] = pobj.deserialize(v) if isinstance(v, _JSON_TYPES) else v
         return normalized
 
-    def _update_ref(self, pname: str, ref: str, *events: param.parameterized.Event) -> None:
-        # Note: Do not trigger update in View if Pipeline references
-        # the same variable and is not set up to auto-update
-        for event in events:
-            if self.pipeline.auto_update:
-                continue
-            refs = []
-            current = self.pipeline
-            while current is not None:
-                for cref in current.refs:
-                    for subref in VARIABLE_RE.findall(cref):
-                        if subref not in refs:
-                            refs.append(subref)
-                current = current.pipeline
-            if any(ref == event.name for event in events for ref in refs):
-                return
-        super()._update_ref(pname, ref, *events)
-
     def _init_link_selections(self):
         doc = pn.state.curdoc or self.pipeline
         if self._ls is not None:
@@ -349,7 +331,6 @@ class View(MultiTypeComponent, Viewer):
         Updates the cached Panel object and returns a boolean value
         indicating whether a rerender is required.
         """
-        self._sync_refs(trigger=False)
         if self._panel is not None:
             self._cleanup()
             try:

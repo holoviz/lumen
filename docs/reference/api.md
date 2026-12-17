@@ -8,7 +8,6 @@ Welcome to the Lumen API documentation. Browse the modules below:
 - [Data](api/data.md) - Model-free tools for describing data to a language model and running its SQL safely
 - [Pipeline](api/pipeline.md) - Data pipeline components
 - [Filters](api/filters.md) - Interactive data filters
-- [Variables](api/variables.md) - Shared variables for specifications
 - [Sources](api/sources.md) - Data source connectors
 - [Transforms](api/transforms.md) - Data transformation utilities
 - [Views](api/views.md) - Visualization components

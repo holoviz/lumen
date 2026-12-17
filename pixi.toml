@@ -31,7 +31,6 @@ bokeh = { version = ">=3.9.0", channel = "conda-forge" }
 holoviews = ">=1.17.0"
 httpx = "*"
 hvplot = "*"
-intake = "<2"
 jinja2 = ">3.0"
 jsonschema = "*"
 lxml = "*"
@@ -46,6 +45,7 @@ param = { version = ">=2.5.0", channel = "conda-forge" }
 pillow = ">=13.0.0"
 pip = "*"
 platformdirs = "*"
+pyarrow = ">=14"
 pyyaml = "*"
 requests = "*"
 sqlglot = ">=26.26.0"
@@ -104,7 +104,6 @@ jiter = "<0.19"
 markitdown = "!=0.1.1"
 nbformat = "*"
 openai = ">=3.50.0"
-pyarrow = "*"
 pydantic = ">=2.8.0"
 pydantic-extra-types = "*"
 semchunk = "*"
@@ -120,7 +119,6 @@ instructor = ">=1.17.0"
 
 [feature.sql.dependencies]
 duckdb = "*"
-intake-sql = "*"
 sqlalchemy = "*"
 
 [feature.evals.dependencies]
@@ -147,6 +145,7 @@ shapely = "*"
 # =================== TESTS ===================
 # =============================================
 [feature.test-core.dependencies]
+dask-core = "*"
 psutil = "*"
 pytest = "*"
 pytest-cov = "*"
@@ -159,12 +158,10 @@ pytest-asyncio = "*"
 test-unit = 'pytest lumen/tests tests/evals -n logical --dist loadgroup'
 
 [feature.test.dependencies]
-dask-core = "*"
 datashader = "*"
 fastparquet = "*"
 ipython = "*"  # the notebook status line and answer.to_cell
 polars = "*"
-pyarrow = "*"
 matplotlib-base = ">=3.4" # Ubuntu + Python 3.9 installs old version matplotlib (3.3.2)
 msgpack-python = "*"
 toolz = "*"

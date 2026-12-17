@@ -70,7 +70,6 @@ A dict passed to `lumen.read` can mix DataFrames, files, Pipelines, xarray data 
 | SQLite | SQLite via SQLAlchemy |
 | Oracle | Oracle via SQLAlchemy |
 | MSSQL | Microsoft SQL Server via SQLAlchemy |
-| Intake | Data catalogs |
 
 ## Connecting from the admin view
 

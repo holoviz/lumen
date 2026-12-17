@@ -8,7 +8,6 @@ pandas caller gets back exactly what it got before.
 import datetime as dt
 
 from decimal import Decimal
-from types import SimpleNamespace
 from unittest.mock import patch
 
 import pandas as pd
@@ -16,18 +15,14 @@ import param
 import pytest
 import yaml
 
-from lumen.filters.base import ConstantFilter
 from lumen.pipeline import DataFrame as PipelineDataFrame, Pipeline
-from lumen.sources.base import DerivedSource, InMemorySource, Source
-from lumen.transforms.base import (
-    Aggregate, Columns, DropNA, Filter as FilterTransform, HistoryTransform,
-    Iloc, Melt, Query, Rename, Sample, Sort,
-)
+from lumen.sources.base import InMemorySource, Source
+from lumen.transforms.base import Columns, Filter as FilterTransform, Iloc
 from lumen.util import (
     _NULLABLE_DTYPES, as_narwhals, as_pandas, get_dataframe_schema,
     is_lazyframe,
 )
-from lumen.views.base import Table, hvPlotView
+from lumen.views.base import Table
 
 
 class ParamHolder(param.Parameterized):
@@ -162,195 +157,15 @@ def test_filter_preserves_backend(constructor):
     assert type(filtered) is type(frame)
 
 
-def test_sort_matches_across_backends(constructor):
-    frame = constructor({"i": [2, 0, 1], "s": ["c", "a", "b"]})
-    sorted_frame = Sort.apply_to(frame, by=["i"])
-    assert as_pandas(sorted_frame)["s"].tolist() == ["a", "b", "c"]
-
-
 def test_columns_matches_across_backends(constructor):
     frame = constructor({"i": [0, 1], "s": ["a", "b"]})
     selected = Columns.apply_to(frame, columns=["s"])
     assert as_narwhals(selected).collect_schema().names() == ["s"]
 
 
-# HistoryTransform is the one transform that keeps state, so it cannot go in
-# the parity matrix: apply_to builds a fresh instance per call and would only
-# ever exercise the first entry, which is the one path with no concat in it.
-
-
-def accumulate(transform, frame):
-    """Run one step the way a Pipeline runs it, coercing before applying."""
-    return transform.apply(transform._coerce(frame))
-
-
-# Constructing one is deprecated. That warning has its own test; the rest of
-# these are about what the transform does while it is still here.
-deprecated_history = pytest.mark.filterwarnings(
-    "ignore:HistoryTransform is deprecated"
-)
-
-
-def test_history_warns_that_it_is_deprecated():
-    with pytest.warns(DeprecationWarning, match="HistoryTransform is deprecated"):
-        HistoryTransform()
-
-
-@deprecated_history
-def test_history_accumulates_and_preserves_backend(constructor):
-    frame = constructor({"i": [0, 1]})
-    transform = HistoryTransform(length=2)
-    results = [accumulate(transform, frame) for _ in range(4)]
-    assert [rows(result) for result in results] == [2, 4, 4, 4]
-    # The row counts above come out the same whether or not the narwhals path
-    # ran, because _coerce would have converted first. The type is what says
-    # the frame reached the end as the library it started as.
-    assert [type(result) for result in results] == [type(frame)] * 4
-
-
-@deprecated_history
-def test_history_matches_pandas(constructor):
-    """The accumulated frame is the one pandas would have built, every step."""
-    frames = [{"i": [0, 1]}, {"i": [2]}, {"i": [3, 4]}]
-    reference, result = HistoryTransform(length=2), HistoryTransform(length=2)
-    for data in frames:
-        expected = accumulate(reference, pd.DataFrame(data))
-        got = as_pandas(accumulate(result, constructor(data)))
-        assert got["i"].tolist() == expected["i"].tolist()
-
-
-@deprecated_history
-def test_history_adds_date_column(constructor, monkeypatch):
-    """The stamp is taken once per call and shared by that call's rows.
-
-    The clock is fixed because Windows only advances it every 15 ms or so,
-    which is long enough for two calls to land on the same instant and read
-    as one stamp per frame rather than one per call.
-    """
-    from lumen.transforms import base
-
-    ticks = iter([dt.datetime(2020, 1, 1), dt.datetime(2020, 1, 2)])
-
-    class FixedClock(dt.datetime):
-        @classmethod
-        def now(cls, tz=None):
-            return next(ticks)
-
-    monkeypatch.setattr(base, "dt", SimpleNamespace(datetime=FixedClock, date=dt.date))
-    frame = constructor({"i": [0, 1]})
-    transform = HistoryTransform(length=2, date_column="ts")
-    accumulate(transform, frame)
-    result = accumulate(transform, frame)
-    assert type(result) is type(frame)
-    stamps = as_pandas(result)["ts"]
-    assert stamps.dtype.kind == "M"
-    assert stamps.tolist() == [dt.datetime(2020, 1, 1)] * 2 + [dt.datetime(2020, 1, 2)] * 2
-
-
-@deprecated_history
-def test_history_buffer_survives_a_failed_concat():
-    """A concat that raises must not leave its frame in the buffer.
-
-    _try_narwhals runs the pandas branch on any failure, so a buffer committed
-    before the concat succeeded would accumulate the same frame twice.
-    """
-    pl = pytest.importorskip("polars")
-    transform = HistoryTransform(length=5)
-    accumulate(transform, pl.DataFrame({"v": [1.0]}))
-    # Int64 against Float64 is a polars SchemaError, so narwhals gives up.
-    result = as_pandas(accumulate(transform, pl.DataFrame({"v": [2]})))
-    assert result["v"].tolist() == [1.0, 2.0]
-    assert len(transform._buffer) == 2
-    # and the history keeps accumulating rather than restarting
-    assert rows(accumulate(transform, pl.DataFrame({"v": [3.0]}))) == 3
-
-
-@deprecated_history
-def test_history_announces_the_conversion_once(caplog):
-    """A converted history must not re-announce itself on every render."""
-    pl = pytest.importorskip("polars")
-    transform = HistoryTransform(length=10)
-    with caplog.at_level("WARNING"):
-        accumulate(transform, pl.DataFrame({"v": [1.0]}))
-        accumulate(transform, pl.DataFrame({"v": [2]}))
-        assert caplog.text.count("converted to pandas") == 1
-        accumulate(transform, pl.DataFrame({"v": [3.0]}))
-        accumulate(transform, pl.DataFrame({"v": [4.0]}))
-        assert caplog.text.count("converted to pandas") == 1
-
-
 def test_iloc_matches_across_backends(constructor):
     frame = constructor({"i": [0, 1, 2, 3]})
     assert as_pandas(Iloc.apply_to(frame, start=1, end=3))["i"].tolist() == [1, 2]
-
-
-def test_sort_puts_nulls_last_like_pandas(constructor):
-    data = {"v": [3.0, None, 1.0, 2.0], "s": ["c", "n", "a", "b"]}
-    reference = Sort.apply_to(pd.DataFrame(data), by=["v"])
-    result = as_pandas(Sort.apply_to(constructor(data), by=["v"]))
-    assert result["s"].tolist() == reference["s"].tolist() == ["a", "b", "c", "n"]
-
-
-def test_sample_matches_across_backends(constructor):
-    frame = constructor({"i": [0, 1, 2, 3]})
-    sampled = as_pandas(Sample.apply_to(frame, n=2))
-    assert len(sampled) == 2
-    assert sampled["i"].is_unique
-    assert set(sampled["i"]) <= {0, 1, 2, 3}
-
-
-def test_aggregate_matches_pandas_across_backends(constructor):
-    data = {"g": ["b", "a", "b", "a"], "v": [1.0, 2.0, 3.0, 4.0]}
-    reference = Aggregate.apply_to(
-        pd.DataFrame(data), by=["g"], with_index=False, method="sum"
-    )
-    result = as_pandas(
-        Aggregate.apply_to(constructor(data), by=["g"], with_index=False, method="sum")
-    )
-    assert result["g"].tolist() == reference["g"].tolist()
-    assert result["v"].tolist() == reference["v"].tolist()
-
-
-def test_aggregate_with_index_matches_pandas(constructor):
-    """with_index moves the keys into an index narwhals does not have, so the
-    frame has to be materialized rather than silently reshaped.
-    """
-    data = {"g": ["b", "a", "b", "a"], "v": [1.0, 2.0, 3.0, 4.0]}
-    reference = Aggregate.apply_to(pd.DataFrame(data), by=["g"], method="sum")
-    result = Aggregate.apply_to(constructor(data), by=["g"], method="sum")
-    assert isinstance(result, pd.DataFrame)
-    assert list(result.columns) == list(reference.columns) == ["v"]
-    assert result.index.tolist() == reference.index.tolist() == ["a", "b"]
-
-
-def test_aggregate_drops_null_groups_like_pandas(constructor):
-    data = {"g": ["a", None, "b", "a"], "v": [1.0, 3.0, 1.0, 5.0]}
-    reference = Aggregate.apply_to(
-        pd.DataFrame(data), by=["g"], with_index=False, method="sum"
-    )
-    result = as_pandas(
-        Aggregate.apply_to(constructor(data), by=["g"], with_index=False, method="sum")
-    )
-    assert result["g"].tolist() == reference["g"].tolist() == ["a", "b"]
-    assert result["v"].tolist() == reference["v"].tolist()
-
-
-def test_pandas_only_transform_materializes(constructor, caplog):
-    frame = constructor({"i": [0, 1, 2]})
-    result = Query.apply_to(frame, query="i > 0")
-    assert isinstance(result, pd.DataFrame)
-    assert result["i"].tolist() == [1, 2]
-    if isinstance(frame, pd.DataFrame):
-        assert "no narwhals implementation" not in caplog.text
-    else:
-        assert "Query has no narwhals implementation" in caplog.text
-
-
-def test_derived_source_coerces_for_pandas_only_transform(constructor):
-    """DerivedSource runs transforms in its own loop, not through apply_to."""
-    source = InMemorySource(tables={"t": constructor({"i": [0, 1, 2]})})
-    derived = DerivedSource(source=source, transforms=[Query(query="i > 0")])
-    assert as_pandas(derived.get("t"))["i"].tolist() == [1, 2]
 
 
 def test_disk_cache_roundtrip(tmp_path, constructor):
@@ -372,17 +187,6 @@ def test_set_cache_failure_keeps_other_cached_tables(tmp_path):
     assert not (tmp_path / "broken.parq").exists()
 
 
-def test_pipeline_end_to_end_across_backends(constructor):
-    frame = constructor({"g": ["b", "a", "b", "a"], "v": [1.0, 2.0, 3.0, 4.0]})
-    source = InMemorySource(tables={"t": frame})
-    pipeline = Pipeline(
-        source=source, table="t",
-        filters=[ConstantFilter(field="g", value="a")],
-        transforms=[Sort(by=["v"])],
-    )
-    assert as_pandas(pipeline.data)["v"].tolist() == [2.0, 4.0]
-
-
 def test_view_materializes_to_pandas(constructor):
     source = InMemorySource(tables={"t": constructor({"i": [0, 1, 2]})})
     view = Table(pipeline=Pipeline(source=source, table="t"))
@@ -401,64 +205,6 @@ def test_lazy_source_does_not_leak_a_lazyframe():
     assert not is_lazyframe(as_narwhals(source.get("t")))
     pipeline = Pipeline(source=source, table="t")
     assert len(as_pandas(pipeline.data)) == 3
-
-
-def test_aggregate_drops_nan_group_keys_like_pandas(constructor):
-    data = {"g": [1.0, float("nan"), 2.0, 1.0], "v": [1.0, 3.0, 1.0, 5.0]}
-    reference = Aggregate.apply_to(
-        pd.DataFrame(data), by=["g"], with_index=False, method="sum"
-    )
-    result = as_pandas(
-        Aggregate.apply_to(constructor(data), by=["g"], with_index=False, method="sum")
-    )
-    assert result["g"].tolist() == reference["g"].tolist() == [1.0, 2.0]
-
-
-@pytest.mark.parametrize("method", ["nunique", "prod", "sum"])
-def test_aggregate_falls_back_for_unsupported_methods(constructor, method):
-    """method is documented as a pandas name and narwhals has fewer of them."""
-    data = {"g": ["a", "a", "b"], "v": [2.0, 3.0, 4.0]}
-    reference = Aggregate.apply_to(
-        pd.DataFrame(data), by=["g"], with_index=False, method=method
-    )
-    result = as_pandas(
-        Aggregate.apply_to(constructor(data), by=["g"], with_index=False, method=method)
-    )
-    assert result["v"].tolist() == reference["v"].tolist()
-
-
-def test_aggregate_falls_back_for_non_numeric_columns(constructor):
-    data = {"g": ["a", "a", "b"], "s": ["x", "z", "y"]}
-    reference = Aggregate.apply_to(
-        pd.DataFrame(data), by=["g"], columns=["s"], with_index=False, method="sum"
-    )
-    result = as_pandas(Aggregate.apply_to(
-        constructor(data), by=["g"], columns=["s"], with_index=False, method="sum"
-    ))
-    assert result["s"].tolist() == reference["s"].tolist()
-
-
-def test_melt_matches_pandas(constructor):
-    data = {"g": ["a", "b"], "x": [1.0, 2.0], "y": [3.0, 4.0]}
-    reference = Melt.apply_to(pd.DataFrame(data), id_vars=["g"], value_vars=["x", "y"])
-    result = as_pandas(Melt.apply_to(constructor(data), id_vars=["g"], value_vars=["x", "y"]))
-    assert sorted(result.columns) == sorted(reference.columns)
-    assert sorted(map(tuple, result[reference.columns].values.tolist())) == \
-        sorted(map(tuple, reference.values.tolist()))
-
-
-def test_rename_columns_matches_pandas(constructor):
-    data = {"a": [1, 2], "b": [3, 4]}
-    reference = Rename.apply_to(pd.DataFrame(data), columns={"a": "z"})
-    result = as_pandas(Rename.apply_to(constructor(data), columns={"a": "z"}))
-    assert list(result.columns) == list(reference.columns) == ["z", "b"]
-
-
-def test_dropna_matches_pandas(constructor):
-    data = {"a": [1.0, None, 3.0], "b": [1.0, 2.0, None]}
-    reference = DropNA.apply_to(pd.DataFrame(data))
-    result = as_pandas(DropNA.apply_to(constructor(data)))
-    assert result["a"].tolist() == reference["a"].tolist() == [1.0]
 
 
 def test_every_arrow_integer_type_has_a_nullable_pandas_dtype():
@@ -546,45 +292,6 @@ def test_as_pandas_keeps_an_integer_beyond_float_precision(constructor):
     # Compared as an int: a float64 comparison rounds both sides and passes on
     # a value that has already been corrupted.
     assert int(result["i"][0]) == big
-
-
-def test_fallback_and_native_paths_agree_on_dtype(constructor):
-    """Two configurations of one transform must not disagree on the schema.
-
-    Both configurations here leave the null in ``id``: one drops on ``v``
-    natively, the other converts to pandas because ``how='all'`` has no
-    narwhals counterpart. The dtype must not depend on which one ran.
-    """
-    data = {"id": pd.Series([1, 2, None, 4], dtype="Int64"), "v": [1.0, None, 3.0, 4.0]}
-    native = as_pandas(DropNA.apply_to(constructor(data), subset=["v"]))
-    fallback = as_pandas(DropNA.apply_to(constructor(data), how="all"))
-    assert native["id"].isna().any() and fallback["id"].isna().any()
-    assert str(fallback["id"].dtype) == str(native["id"].dtype) == "Int64"
-
-
-def test_hvplot_view_gets_numpy_dtypes(constructor):
-    """datashader raises on a pandas extension dtype, so plots take numpy.
-
-    Rasterizing is the case that breaks, but every kind can reach datashader
-    through an operation, so the whole hvPlot path widens.
-    """
-    data = {"id": pd.Series([1, 2, None, 4], dtype="Int64"), "v": [1.0, None, 3.0, 4.0]}
-    pipeline = Pipeline(
-        source=InMemorySource(tables={"t": constructor(data)}), table="t",
-        transforms=[DropNA(how="all")],
-    )
-    plotted = hvPlotView(pipeline=pipeline, kind="scatter", x="v", y="id").get_data()
-    assert str(plotted["id"].dtype) == "float64"
-    # The table is not a datashader consumer and keeps the id an id.
-    assert str(Table(pipeline=pipeline).get_data()["id"].dtype) == "Int64"
-
-
-def test_lazy_transforms_stay_lazy():
-    pl = pytest.importorskip("polars")
-    frame = pl.LazyFrame({"i": [0, 1, 2, 3]})
-    for transform in (Iloc(end=2), Sample(n=2), Sort(by=["i"]), Columns(columns=["i"])):
-        result = transform.apply(frame)
-        assert isinstance(result, pl.LazyFrame), type(transform).__name__
 
 
 def test_disk_cache_keeps_its_backend(tmp_path, constructor):

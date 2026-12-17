@@ -4,23 +4,14 @@ tables returned by a Source.
 """
 from __future__ import annotations
 
-import types
-
-from collections.abc import Callable
 from typing import (
     TYPE_CHECKING, Any, ClassVar, Literal,
 )
 
-import bokeh  # type: ignore
-import pandas as pd
 import panel as pn
 import param  # type: ignore
 
-from packaging.version import Version
-from panel.ui import (
-    DatePicker, DateRangeSlider, DateSlider, DatetimePicker,
-    DatetimeRangeSlider, MultiSelect, Select,
-)
+from panel.ui import Select
 from panel.util import classproperty
 from panel.widgets.base import WidgetBase
 
@@ -206,33 +197,6 @@ class ConstantFilter(Filter):
         return None
 
 
-class FacetFilter(Filter):
-    """
-    The FacetFilter allows faceting the data along some dimension to
-    allow a single View to be exploded into multiple by grouping over
-    one of the indexes.
-    """
-
-    filter_type = 'facet'
-
-    @property
-    def filters(self) -> list[ConstantFilter]:
-        field_schema = self.schema[self.field]
-        if 'enum' in field_schema:
-            values = field_schema['enum']
-        elif field_schema['type'] == 'integer':
-            values = list(range(field_schema['inclusiveMinimum'],
-                                field_schema['inclusiveMaximum']+1))
-        else:
-            raise ValueError(f'Could not facet on field {field_schema!r}, '
-                             'currently only enum and integer fields are '
-                             'supported.')
-        return [
-            ConstantFilter(field=self.field, value=value, label=self.label)
-            for value in values
-        ]
-
-
 class BaseWidgetFilter(Filter):
 
     default = param.Parameter(doc="""
@@ -388,223 +352,6 @@ class WidgetFilter(BaseWidgetFilter):
             if isinstance(value, list) and isinstance(self.widget.value, tuple):
                 return self.widget.value
             return value
-
-
-class BinFilter(BaseWidgetFilter):
-    """
-    `BinFilter` is a special `WidgetFilter` that allows selecting from a set of bins.
-
-    The `bins` must be declared from a list of tuples declaring the
-    lower- and upper-bound of each bin and an optional set of `labels`
-    of the same length.
-    """
-
-    bins = param.List(default=[], constant=True, doc="""
-        A list of bins expressed as length two tuples.""")
-
-    empty_select = param.Boolean(default=True, doc="""
-        Add an option to Select widgets to indicate no filtering.""")
-
-    labels = param.List(default=None, constant=True, doc="""
-        A list of labels for each bin (optional).""")
-
-    multi = param.Boolean(default=True, doc="""
-        Whether to use a single-value or multi-value selection widget.""")
-
-    filter_type: ClassVar[str] = 'bins'
-
-    def __init__(self, **params):
-        super().__init__(**params)
-        if self.multi:
-            widget = MultiSelect
-        else:
-            widget = Select
-        if self.labels:
-            options = dict(zip(self.labels, [tuple(b) for b in self.bins], strict=False))
-        else:
-            options = {f'{l} - {u}': (l, u) for l, u in self.bins}
-        options[' '] = None
-        if self.default is None:
-            value = [] if self.multi else None
-        else:
-            value = tuple(self.default)
-        self.widget = widget(label=self.label, options=options, value=value)
-        self.widget.link(self, value='value', visible='visible', disabled='disabled', bidirectional=True)
-        self._setup_sync()
-
-    @property
-    def query(self) -> Any:
-        return self.widget.value
-
-
-class BaseDateFilter(BaseWidgetFilter):
-
-    mode = param.Selector(default='slider', objects=['slider', 'picker'], doc="""
-        Whether to use a slider or a picker.""")
-
-    multi = param.Boolean(default=True, doc="""
-        Whether to use a single-value or multi-value/range selection widget.""")
-
-    throttled = param.Boolean(default=True, doc="""
-        Whether to throttle slider value changes.""")
-
-    _as_date: ClassVar[bool] = False
-
-    # Mapping from mode to a Panel widget, or to a function
-    # that must return a tuple of a Panel widget and a dictionary
-    # of parameter values that will override the current ones.
-    _widget_mode_mapping: dict[str, type[Widget] | Callable[[BaseWidgetFilter], tuple[type[Widget], dict]]]  = {}
-
-    __abstract = True
-
-    def __init__(self, **params):
-        super().__init__(**params)
-        widget_type = self._widget_mode_mapping[self.mode]
-        param_overrides = {}
-        if isinstance(widget_type, types.FunctionType):
-            widget_type, param_overrides = widget_type(self)
-        if param_overrides:
-            self.param.set_param(**param_overrides)
-        self.widget = widget_type(**self._widget_kwargs(as_date=self._as_date))
-        self.widget.link(self, value='value', visible='visible', disabled='disabled', bidirectional=True)
-        self._setup_sync()
-
-    def _widget_kwargs(self, as_date: bool) -> dict[str, Any]:
-        field_schema = self.schema.get(self.field, {})
-        kwargs = {
-            'label': self.label,
-            'start': pd.to_datetime(field_schema.get('inclusiveMinimum', None)),
-            'end': pd.to_datetime(field_schema.get('inclusiveMaximum', None)),
-        }
-        if self.default is not None:
-            kwargs['value'] = pd.to_datetime(self.default)
-        if as_date:
-            for key in ['value', 'start', 'end']:
-                if key in kwargs and kwargs[key] is not None:
-                    kwargs[key] = kwargs[key].date()
-        return kwargs
-
-    @property
-    def panel(self) -> Widget:
-        widget = self.widget.clone()
-        if self.throttled and self.mode == 'slider':
-            self.widget.link(widget, value='value')
-            widget.link(self.widget, value_throttled='value')
-        else:
-            self.widget.link(widget, value='value', visible='visible', disabled='disabled', bidirectional=True)
-        return widget
-
-    @property
-    def query(self) -> Any:
-        return self.widget.value
-
-
-# DateFilter and DatetimeFilter both implement __new__ to return
-# a Parameterized class that has the correct `value` Parameter type,
-# which depends on the filter type (calendar date vs. datetime) and mode
-# (slider vs picker).
-
-class DateFilter(BaseDateFilter):
-    """
-    `DateFilter` is a `WidgetFilter` specialized to select calendar dates.
-
-    Depending on whether `multi` selection is enabled a single date or
-    range of dates can be selected with a `DatePicker` or
-    `DateRangeSlider` respectively.
-    """
-
-    filter_type: ClassVar[str] = 'date'
-
-    def __new__(cls, **params):
-        if params.get('multi', cls.param.multi.default):
-            return _MultiCalendarDateFilter(**params)
-        else:
-            return _SingleCalendarDateFilter(**params)
-
-
-class _SingleCalendarDateFilter(BaseDateFilter):
-
-    _as_date: ClassVar[bool] = True
-
-    _widget_mode_mapping = {
-        'slider': DateSlider,
-        'picker': DatePicker,
-    }
-
-    value = param.CalendarDate()
-
-
-class _MultiCalendarDateFilter(BaseDateFilter):
-
-    _as_date: ClassVar[bool] = True
-
-    _widget_mode_mapping = {
-        'slider': DateRangeSlider,
-        #'picker': pn.widgets.DateRangePicker,
-    }
-
-    value = param.CalendarDateRange()
-
-
-class DatetimeFilter(BaseDateFilter):
-    """
-    `DatetimeFilter` is a `WidgetFilter` specialized to filter by datetimes.
-
-    Depending on whether `multi` selection is enabled a single date or
-    range of dates can be selected with a `DatetimePicker` or
-    `DatetimeRangeSlider` respectively.
-    """
-
-    filter_type: ClassVar[str] = 'datetime'
-
-    def __new__(cls, **params):
-        if params.get('multi', cls.param.multi.default):
-            return _MultiDatetimeFilter(**params)
-        else:
-            return _SingleDatetimeFilter(**params)
-
-
-def _fallback_to_datetimepicker(inst):
-    inst.param.warning(
-        'Datetime multi/range slider filter not yet available, '
-        'fallback to using a picker filter.'
-    )
-    return pn.widgets.DatetimePicker, {'mode': 'picker'}
-
-
-class _SingleDatetimeFilter(BaseDateFilter):
-
-    _as_date: ClassVar[bool] = False
-
-    _widget_mode_mapping = {
-        'slider': _fallback_to_datetimepicker,
-        'picker': DatetimePicker,
-    }
-
-    value = param.Date()
-
-
-def _handle_datetimerangeslider(inst):
-    if Version(bokeh.__version__) <= Version('2.4.3'):
-        inst.param.warning(
-            'Datetime multi/range slider filter requires Bokeh >= 2.4.3, '
-            'fallback to using a picker filter.'
-        )
-        return pn.widgets.DatetimeRangePicker, {'mode': 'picker'}
-    else:
-        return DatetimeRangeSlider, {}
-
-
-class _MultiDatetimeFilter(BaseDateFilter):
-
-    _as_date: ClassVar[bool] = False
-
-    _widget_mode_mapping = {
-        'slider': _handle_datetimerangeslider,
-        'picker': pn.widgets.DatetimeRangePicker,
-    }
-
-    value = param.DateRange()
 
 
 class ParamFilter(Filter):

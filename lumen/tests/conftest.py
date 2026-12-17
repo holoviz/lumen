@@ -11,7 +11,7 @@ import pytest
 from bokeh.document import Document  # type: ignore
 
 from lumen.config import config
-from lumen.sources.base import FileSource, Source
+from lumen.sources.base import FileSource
 from lumen.state import state
 from lumen.tests.project_dir import (  # noqa: F401
     cwd_outside_the_checkout, pytest_sessionfinish,
@@ -19,7 +19,6 @@ from lumen.tests.project_dir import (  # noqa: F401
 from lumen.tests.threads import collect_unreachable_threads  # noqa: F401
 from lumen.tests.utils import makeMixedDataFrame
 from lumen.util import try_import
-from lumen.variables.base import Variables
 
 
 def pytest_configure():
@@ -50,29 +49,6 @@ def make_filesource():
         return source
     yield create
     config._root = root
-    for source in state.global_sources.values():
-        source.clear_cache()
-    state.global_sources.clear()
-
-@pytest.fixture
-def make_variable_filesource():
-    root = config._root
-    def create(root, **kwargs):
-        config._root = root
-        state._variable = Variables.from_spec({'tables': {'type': 'constant', 'default': {'test': 'test.csv'}}})
-        source = Source.from_spec({
-            'type': 'file',
-            'tables': '$variables.tables',
-            'kwargs': {'parse_dates': ['D']}
-        })
-        state.sources['original'] = source
-        return source
-    yield create
-    config._root = root
-    for source in state.global_sources.values():
-        source.clear_cache()
-    state.global_sources.clear()
-    state._variable = None
 
 @pytest.fixture
 def mixed_df():
@@ -129,22 +105,14 @@ def state_userinfo():
 def clear_state():
     "Clear the state after the execution of each test"
     yield
-    state.global_sources.clear()
-    state.global_filters.clear()
     state._configs.clear()
     state._config = None
     state._specs.clear()
     state._spec.clear()
-    state._loadings.clear()
-    state._loading = None
     state._sources.clear()
     state._source.clear()
-    state._filters.clear()
-    state._filter.clear()
     state._pipelines.clear()
     state._pipeline.clear()
-    state._variables.clear()
-    state._variable = None
 
 @pytest.fixture
 def document():

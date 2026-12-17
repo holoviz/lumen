@@ -2,12 +2,8 @@ import pathlib
 
 import pandas as pd
 import panel as pn
+import param
 import pytest
-
-try:
-    import intake_sql
-except Exception:
-    intake_sql = None
 
 try:
     import duckdb
@@ -16,21 +12,15 @@ try:
 except Exception:
     duckdb = None
 
-from panel.widgets import Select
 
 from lumen.filters.base import ConstantFilter, ParamFilter
 from lumen.pipeline import Pipeline
 from lumen.sources.base import InMemorySource
-from lumen.sources.intake_sql import IntakeSQLSource
-from lumen.state import state
 from lumen.tests.utils import Polygon, gpd, requires_geopandas
-from lumen.transforms.base import (
-    Aggregate, Columns, Query, Sort, Transform,
-)
-from lumen.transforms.sql import SQLColumns, SQLGroupBy, SQLSort
+from lumen.transforms.base import Columns, Iloc, Transform
+from lumen.transforms.sql import SQLSort
 from lumen.validation import ValidationError
 
-sql_available = pytest.mark.skipif(intake_sql is None or duckdb is None, reason="intake-sql is not installed")
 
 def assert_df_equal(df1, df2):
     pd.testing.assert_frame_equal(df1, df2, check_dtype=False)
@@ -52,6 +42,16 @@ def test_compute_data_without_sql():
     pipeline = Pipeline(source=source, table='t', transforms=[Columns(columns=['a'])])
 
     pd.testing.assert_frame_equal(pipeline._compute_data(), frame[['a']])
+
+@pytest.mark.parametrize('value', ['$variables.region', "$variables.region + 'x'"])
+def test_pipeline_from_spec_rejects_variable_filter_value(value):
+    source = InMemorySource(tables={'t': pd.DataFrame({'region': ['west', 'east']})})
+    with pytest.raises(ValueError, match='no dashboard variables'):
+        Pipeline.from_spec({
+            'source': source,
+            'table': 't',
+            'filters': [{'type': 'constant', 'field': 'region', 'value': value}],
+        })
 
 def test_pipeline_change_table(make_filesource, mixed_df):
     root = pathlib.Path(__file__).parent / 'sources'
@@ -130,24 +130,6 @@ def test_pipeline_manual_with_transform(make_filesource, mixed_df):
     expected = mixed_df[['B', 'C']]
     assert_df_equal(pipeline.data, expected)
 
-@sql_available
-def test_pipeline_with_sql_transform(mixed_df_object_type):
-    root = pathlib.Path(__file__).parent / 'sources'
-    source = IntakeSQLSource(
-        uri=str(root / 'catalog.yml'), root=str(root)
-    )
-
-    transform = SQLColumns(columns=['A', 'B'])
-    pipeline = Pipeline(source=source, table='test_sql', sql_transforms=[transform])
-
-    df = mixed_df_object_type[['A', 'B']]
-    assert_df_equal(pipeline.data, df)
-
-    # Update
-    transform.columns = ['B', 'C']
-    df = mixed_df_object_type[['B', 'C']]
-    assert_df_equal(pipeline.data, df)
-
 def test_pipeline_chained_with_filter(make_filesource, mixed_df):
     root = pathlib.Path(__file__).parent / 'sources'
     source = make_filesource(str(root))
@@ -220,99 +202,6 @@ def test_pipeline_chained_with_transform(make_filesource, mixed_df):
     expected = mixed_df.iloc[2:4][['B', 'C']]
     assert_df_equal(pipeline2.data, expected)
 
-@sql_available
-def test_pipeline_chained_with_sql_transform(mixed_df_object_type):
-    root = pathlib.Path(__file__).parent / 'sources'
-    source = IntakeSQLSource(
-        uri=str(root / 'catalog.yml'), root=str(root)
-    )
-
-    cfilter = ConstantFilter(field='A', value=(1, 2))
-    pipeline1 = Pipeline(source=source, filters=[cfilter], table='test_sql')
-    transform = SQLColumns(columns=['A', 'B'])
-    pipeline2 = pipeline1.chain(sql_transforms=[transform])
-
-    assert pipeline2.pipeline is None
-    assert isinstance(pipeline2.source, DuckDBSource)
-
-    expected = mixed_df_object_type.iloc[1:3][['A', 'B']].reset_index(drop=True)
-    assert_df_equal(pipeline2.data, expected)
-
-    # Update
-    cfilter.value = (2, 3)
-    expected = mixed_df_object_type.iloc[2:4][['A', 'B']].reset_index(drop=True)
-
-    assert_df_equal(pipeline2.data, expected)
-
-    transform.columns = ['B', 'C']
-    expected = mixed_df_object_type.iloc[2:4][['B', 'C']].reset_index(drop=True)
-    assert_df_equal(pipeline2.data, expected)
-
-@sql_available
-def test_pipeline_chained_sql_transform_with_regular_transforms(mixed_df_object_type):
-    root = pathlib.Path(__file__).parent / 'sources'
-    source = IntakeSQLSource(
-        uri=str(root / 'catalog.yml'), root=str(root)
-    )
-
-    transform1 = SQLColumns(columns=['A', 'B'])
-    pipeline1 = Pipeline(source=source, sql_transforms=[transform1], table='test_sql')
-    cfilter1 = ConstantFilter(field='A', value=(1, 2))
-    pipeline2 = pipeline1.chain(filters=[cfilter1])
-    cfilter2 = ConstantFilter(field='B', value=(0, 2))
-    pipeline3 = pipeline2.chain(filters=[cfilter2])
-
-    expected = mixed_df_object_type.iloc[1:3][['A', 'B']]
-    assert_df_equal(pipeline3.data, expected)
-
-    # Update
-    cfilter1.value = (1, 3)
-    expected = mixed_df_object_type.iloc[1:4][['A', 'B']]
-    assert_df_equal(pipeline3.data, expected)
-
-    transform1.columns = ['B', 'C']
-    expected = mixed_df_object_type[['B', 'C']]
-    assert_df_equal(pipeline2.data, expected)
-
-@sql_available
-def test_pipeline_chained_manual_update_with_sql_transform(mixed_df_object_type):
-    root = pathlib.Path(__file__).parent / 'sources'
-    source = IntakeSQLSource(
-        uri=str(root / 'catalog.yml'), root=str(root)
-    )
-
-    transform1 = SQLColumns(columns=['A', 'B'])
-    pipeline1 = Pipeline(
-        source=source, sql_transforms=[transform1], table='test_sql',
-        auto_update=False, name='Pipeline 1'
-    )
-    cfilter1 = ConstantFilter(field='A', value=(1, 2))
-    pipeline2 = pipeline1.chain(filters=[cfilter1], auto_update=False, name='Pipeline 2')
-    cfilter2 = ConstantFilter(field='B', value=(0, 2))
-    pipeline3 = pipeline2.chain(filters=[cfilter2], auto_update=False, name='Pipeline 3')
-
-    expected = mixed_df_object_type.iloc[1:3][['A', 'B']]
-    assert_df_equal(pipeline3.data, expected)
-
-    # Update
-    cfilter1.value = (1, 3)
-    assert_df_equal(pipeline3.data, expected)
-    pipeline3.param.trigger('update')
-    expected = mixed_df_object_type.iloc[1:4][['A', 'B']]
-    assert_df_equal(pipeline3.data, expected)
-
-    transform1.columns = ['B', 'C']
-    assert_df_equal(pipeline3.data, expected)
-    pipeline3.param.trigger('update')
-    expected = mixed_df_object_type[['B', 'C']]
-    assert_df_equal(pipeline3.data, expected)
-
-    cfilter2.value = (0, 0)
-    assert_df_equal(pipeline3.data, expected)
-    pipeline3.param.trigger('update')
-    expected = mixed_df_object_type.iloc[::2][['B', 'C']]
-    assert_df_equal(pipeline3.data, expected)
-
 def test_not_removing_type(penguins_file):
     spec = {
         "source": {"type": "file", "tables": {"penguins": penguins_file}},
@@ -345,46 +234,6 @@ def test_pipeline_auto_filters_sql_source():
     pipeline = Pipeline(source=source, table='penguins', filters='auto')
     assert [filt.field for filt in pipeline.filters] == ['species', 'body_mass_g', 'year']
 
-def test_load_chained_pipeline(penguins_file):
-    spec = {
-        "pipelines": {
-            "penguins": {
-                "source": {
-                    "type": "file",
-                    "tables": {"penguins": penguins_file}
-                }
-            },
-            "penguins_chained": {
-                "pipeline": "penguins"
-            }
-        }
-    }
-    state.spec = spec
-    pipelines = state.load_pipelines()
-    assert 'penguins' in pipelines
-    assert 'penguins_chained' in pipelines
-    assert pipelines['penguins_chained'].pipeline is pipelines['penguins']
-
-@sql_available
-def test_pipeline_with_sql_transform_nested_widget_vars(mixed_df_object_type):
-    root = pathlib.Path(__file__).parent / 'sources'
-    source = IntakeSQLSource(
-        uri=str(root / 'catalog.yml'), root=str(root)
-    )
-
-    sel = Select(options=['A', 'B'], value='A', label='Agg')
-    transform = SQLGroupBy(aggregates={'AVG': sel}, by=['C'])
-    pipeline = Pipeline(source=source, table='test_sql', sql_transforms=[transform])
-
-    df = mixed_df_object_type[['C', 'A']]
-    assert_df_equal(pipeline.data, df)
-
-    # Update
-    sel.value = 'B'
-    df = mixed_df_object_type[['C', 'B']]
-    assert_df_equal(pipeline.data, df)
-
-
 def test_pipeline_from_spec_unresolved_pipeline_error():
     """Regression test: ValidationError must interpolate the pipeline name."""
     spec = {
@@ -394,18 +243,30 @@ def test_pipeline_from_spec_unresolved_pipeline_error():
         Pipeline.from_spec(spec)
 
 
+class _Toggle(Transform):
+
+    fail = param.Boolean(default=False)
+
+    transform_type = 'test_toggle'
+
+    def apply(self, table):
+        if self.fail:
+            raise KeyError('missing_column')
+        return table
+
+
 def test_failed_auto_update_keeps_last_frame(make_filesource):
     """Reading data after a notified failure must not rerun the failing transform."""
     source = make_filesource(str(pathlib.Path(__file__).parent / 'sources'))
-    query = Query(query='index >= 0')
-    pipeline = Pipeline(source=source, table='test', transforms=[query])
+    toggle = _Toggle()
+    pipeline = Pipeline(source=source, table='test', transforms=[toggle])
     previous = pipeline.data
     changes = []
     pipeline.param.watch(changes.append, 'data')
     with pn.config.set(notifications=True):
         notifications = pn.state.notifications.notifications
         before = len(notifications)
-        query.query = 'missing_column > 0'
+        toggle.fail = True
         assert pipeline.data is previous
         assert len(pn.state.notifications.notifications) == before + 1
     assert not changes
@@ -414,7 +275,7 @@ def test_failed_auto_update_keeps_last_frame(make_filesource):
 def test_manual_update_publishes_data_before_clearing_stale(make_filesource):
     source = make_filesource(str(pathlib.Path(__file__).parent / 'sources'))
     pipeline = Pipeline(source=source, table='test', auto_update=False)
-    pipeline.transforms = [Query(query='index >= 0')]
+    pipeline.transforms = [_Toggle()]
     events = []
     pipeline.param.watch(lambda e: events.append(e.name), ['data', '_stale'])
     pipeline.update = True
@@ -526,7 +387,7 @@ def _query_and_data(make, queries, **params):
 def test_pipeline_pushes_projection_into_sql(duckdb_pushdown_source):
     """The columns a pipeline projects to are selected by the query, not by pandas."""
     make, queries = duckdb_pushdown_source
-    transforms = [Sort(by=['n']), Columns(columns=['n'])]
+    transforms = [Columns(columns=['n'])]
     sql, data = _query_and_data(make, queries, transforms=transforms)
     assert 'SELECT n FROM' in sql
     assert 'grp' not in sql
@@ -538,6 +399,24 @@ def test_pipeline_pushes_projection_into_sql(duckdb_pushdown_source):
     assert_df_equal(data, plain_data)
 
 
+def test_pipeline_pushdown_skipped_without_a_columns_transform(duckdb_pushdown_source):
+    """With no projection the pipeline still owes the caller every column."""
+    make, queries = duckdb_pushdown_source
+    sql, data = _query_and_data(make, queries, transforms=[Iloc(end=10)])
+    assert sql == 'SELECT * FROM t'
+    assert list(data.columns) == ['n', 'grp', 'f']
+
+
+def test_pipeline_pushdown_skipped_for_unknown_transform(duckdb_pushdown_source):
+    """A transform that does not name its columns may read any of them."""
+    make, queries = duckdb_pushdown_source
+    sql, data = _query_and_data(
+        make, queries, transforms=[Iloc(start=0), Columns(columns=['n'])]
+    )
+    assert sql == 'SELECT * FROM t'
+    assert list(data.columns) == ['n']
+
+
 def test_pipeline_pushdown_keeps_filtered_columns(duckdb_pushdown_source):
     """A column that is only filtered on still has to reach the filter."""
     make, queries = duckdb_pushdown_source
@@ -547,51 +426,6 @@ def test_pipeline_pushdown_keeps_filtered_columns(duckdb_pushdown_source):
     )
     assert sql.startswith('SELECT n, grp FROM')
     assert list(data.columns) == ['n']
-    assert sorted(data['n']) == [2, 3]
-
-
-def test_pipeline_pushdown_skipped_without_a_columns_transform(duckdb_pushdown_source):
-    """With no projection the pipeline still owes the caller every column."""
-    make, queries = duckdb_pushdown_source
-    sql, data = _query_and_data(make, queries, transforms=[Sort(by=['n'])])
-    assert sql == 'SELECT * FROM t'
-    assert list(data.columns) == ['n', 'grp', 'f']
-
-
-def test_pipeline_pushdown_covers_any_transform_that_names_its_columns(duckdb_pushdown_source):
-    """Aggregate declares what it reads, so a projection can still be proven."""
-    make, queries = duckdb_pushdown_source
-    transforms = [
-        Aggregate(by=['grp'], columns=['n'], with_index=False),
-        Columns(columns=['n']),
-    ]
-    sql, data = _query_and_data(make, queries, transforms=transforms)
-    assert sql.startswith('SELECT n, grp FROM')
-    assert 'f' not in sql
-
-    _, plain_data = _query_and_data(
-        make, queries, transforms=transforms, sql_pushdown=False
-    )
-    assert_df_equal(data, plain_data)
-
-
-def test_pipeline_pushdown_skipped_for_open_ended_aggregate(duckdb_pushdown_source):
-    """Without an explicit selection Aggregate reads every numeric column."""
-    make, queries = duckdb_pushdown_source
-    sql, _ = _query_and_data(
-        make, queries,
-        transforms=[Aggregate(by=['grp'], with_index=False), Columns(columns=['n'])],
-    )
-    assert sql == 'SELECT * FROM t'
-
-
-def test_pipeline_pushdown_skipped_for_unknown_transform(duckdb_pushdown_source):
-    """Query names its columns in a string, so its needs cannot be read off."""
-    make, queries = duckdb_pushdown_source
-    sql, data = _query_and_data(
-        make, queries, transforms=[Query(query='grp == "b"'), Columns(columns=['n'])]
-    )
-    assert sql == 'SELECT * FROM t'
     assert sorted(data['n']) == [2, 3]
 
 

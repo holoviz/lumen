@@ -16,9 +16,7 @@ from holoviews import Dataset
 from lumen.panel import DownloadButton
 from lumen.pipeline import Pipeline
 from lumen.sources.base import FileSource, InMemorySource
-from lumen.state import state
 from lumen.tests.utils import Polygon, gpd, requires_geopandas
-from lumen.variables.base import Variables
 from lumen.views.base import (
     DeckGLView, Table, VegaLiteView, View, _force_light_theme, hvOverlayView,
     hvPlotView,
@@ -90,34 +88,6 @@ def test_view_hvplot_basis(set_root):
 
     assert plot.kdims == ['A']
     assert plot.vdims == ['B']
-
-
-def test_view_hvplot_variable(set_root):
-    set_root(str(Path(__file__).parent.parent))
-    source = FileSource(tables={'test': 'sources/test.csv'})
-    state._variable = vars = Variables.from_spec({'y': 'B'})
-    view = {
-        'type': 'hvplot',
-        'table': 'test',
-        'x': 'A',
-        'y': '$variables.y',
-        'kind': 'scatter',
-    }
-
-    view = View.from_spec(view, source, [])
-
-    assert view.y == 'B'
-
-    df = view.get_data()
-    plot = view.get_plot(df)
-
-    assert plot.vdims == ['B']
-
-    vars._vars['y'].value = 'C'
-
-    plot = view.get_plot(df)
-
-    assert plot.vdims == ['C']
 
 
 def test_view_hvplot_download(set_root):

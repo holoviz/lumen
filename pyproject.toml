@@ -35,7 +35,6 @@ dependencies = [
     "httpx",
     "hvplot",
     "instructor >=1.17.0",
-    "intake <2",
     "jinja2 >3.0",
     "jsonschema",
     "markdown-it-py",
@@ -53,7 +52,7 @@ dependencies = [
     "param >=2.5.0",
     "pillow >=13.0.0",
     "platformdirs",
-    "pyarrow",
+    "pyarrow >=14",
     "pydantic >=2.8.0",
     "pydantic-extra-types",
     "pyyaml",
@@ -73,7 +72,7 @@ Source = "https://github.com/holoviz/lumen"
 HoloViz = "https://holoviz.org/"
 
 [project.optional-dependencies]
-tests = ['pytest', 'pytest-rerunfailures', 'pytest-asyncio', 'pytest-xdist', 'lxml', 'polars', 'pyarrow']
+tests = ['pytest', 'pytest-rerunfailures', 'pytest-asyncio', 'pytest-xdist', 'lxml', 'polars']
 dev = [
     'lumen[tests,sql,ai-openai,xarray,geo,evals]',
 ]
@@ -104,9 +103,6 @@ evals = ['pydantic-evals >=2.60']
 [project.scripts]
 lumen = "lumen.command:main"
 lumen-ai = "lumen.command.ai:main"
-
-[project.entry-points.'panel.io.rest']
-lumen = "lumen.rest:lumen_rest_provider"
 
 [tool.hatch.version]
 source = "vcs"

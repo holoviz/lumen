@@ -1041,31 +1041,15 @@ def is_ref(value):
         return False
     return bool(VARIABLE_RE.findall(value)) or bool(REF_RE.match(value))
 
-def extract_refs(spec, ref_type=None):
-    refs = []
-    if isinstance(spec, dict):
-        for v in spec.values():
-            for ref in extract_refs(v, ref_type):
-                if ref not in refs:
-                    refs.append(ref)
-    elif isinstance(spec, list):
-        for v in spec:
-            for ref in extract_refs(v, ref_type):
-                if ref not in refs:
-                    refs.append(ref)
-    elif is_ref(spec):
-        refs.append(spec)
-    if ref_type is None:
-        return refs
-    filtered = [ref for ref in refs if f'${ref_type}' in ref[1:]]
-    return filtered
-
-def cleanup_expr(expr):
-    ref_vars = VARIABLE_RE.findall(expr)
-    for var in ref_vars:
-        re_var = r'\$variables\.' + var
-        expr = re.sub(re_var, var, expr)
-    return expr
+def reject_variable_ref(reference: str):
+    """
+    Raise for a reference to a dashboard variable, which Lumen 2.0 removed.
+    """
+    if VARIABLE_RE.search(reference) or reference.split('.', maxsplit=1)[0] == '$variables':
+        raise ValueError(
+            f'Cannot resolve reference {reference!r}: Lumen 2.0 has no '
+            'dashboard variables.'
+        )
 
 def catch_and_notify(message=None):
     """Catch exception and notify user
@@ -1099,7 +1083,7 @@ def catch_and_notify(message=None):
             try:
                 return func(*args, **kwargs)
             except Exception as e:
-                # Deferred: .state imports extract_refs from this module.
+                # Deferred: .state imports is_ref from this module.
                 from .state import state as session_state
                 if session_state.config and session_state.config.on_error:
                     state.execute(partial(session_state.config.on_error, e))

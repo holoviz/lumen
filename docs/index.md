@@ -8,7 +8,7 @@ hide:
 **Lumen is the data and AI layer for [FlowDash](https://panel-extensions.github.io/panel-flowdash/).** It connects to your sources, runs SQL where the data lives and works with the LLM you choose. Ask a question in plain words, look at the chart, the rows and the SQL behind the answer, and add it to a dashboard or a report.
 
 [Get started](#quickstart){ .md-button .md-button--primary }
-[Examples](examples/gallery/index.md){ .md-button }
+[Examples](examples/tutorials/index.md){ .md-button }
 
 ![Explore answering 'Which states added the most wind capacity since 2010?' with a bar chart of the top 10 states, with Chart, Data and SQL tabs and an Add to button](assets/images/lumen-explore-light.webp#only-light){ .lumen-shot }
 ![Explore answering 'Which states added the most wind capacity since 2010?' with a bar chart of the top 10 states, with Chart, Data and SQL tabs and an Add to button](assets/images/lumen-explore-dark.webp#only-dark){ .lumen-shot }
