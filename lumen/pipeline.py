@@ -315,6 +315,8 @@ class Pipeline(Viewer, Component):
         self._base_column_meta_cache: dict[str, ColumnMeta] | None = None
         super().__init__(source=source, table=table, filters=filters, schema=schema, **params)
         self._initialized = True
+        if self._param__private.values.get('data') is not None:
+            self._mark_data_valid()
         if not _lean:
             self._init_callbacks()
 
@@ -454,9 +456,11 @@ class Pipeline(Viewer, Component):
         )
 
     def _held_is_valid(self) -> bool:
-        if not self._data_valid:
+        if self._param__private.values.get('data') is None:
             return False
         if self._lean:
+            if not self._data_valid:
+                return False
             origin = self._origin() if self._origin is not None else None
             origin_changed = origin is not None and origin._revision != self._origin_revision
             state_changed = self._lean_state() != self._data_lean_state
@@ -1358,7 +1362,7 @@ class Pipeline(Viewer, Component):
     def _compute_data(self, *, include_predicates: bool = True, quiet: bool = False):
         self._last_sql = None
         self._last_error_stage = 'compute the data'
-        if include_predicates and (self.predicates or self._filter_query() or self.sql_transforms) and self._is_lean_sql():
+        if include_predicates and (self.predicates or self._filter_query()) and self._is_lean_sql():
             try:
                 sql = self.compiled_sql()
             except Exception:

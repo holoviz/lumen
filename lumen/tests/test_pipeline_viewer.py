@@ -815,7 +815,7 @@ def test_unfiltered_apply_failure_warns_all_viewers_and_clears_previews(notifica
 
     assert len(calls) == 1 and not after
     for layout, doc in zip(layouts, docs, strict=True):
-        alerts = [a.object for a in layout.select(pmui.Alert)]
+        alerts = [a.object for a in layout.select(pn.ui.Alert)]
         assert alerts == ["Could not compute the data (RuntimeError)."]
         assert not _css_in(layout, "lumen-pipeline-preview")
         assert "hidden-sentinel" not in json.dumps(doc.to_json(), default=str)
@@ -826,7 +826,7 @@ def test_unfiltered_apply_failure_warns_all_viewers_and_clears_previews(notifica
     _apply_button(layouts[0]).clicks += 1
     assert len(calls) == 1
     for layout in layouts:
-        assert not layout.select(pmui.Alert)
+        assert not layout.select(pn.ui.Alert)
         assert _css_in(layout, "lumen-pipeline-preview")
 
 
@@ -867,7 +867,7 @@ def test_filtered_apply_compiles_sql_limit_once_and_skips_fetch_on_failure(held)
     assert len(compile_calls) == 1
     assert fetches == []
     for viewer in viewers:
-        alerts = [a.object for a in viewer.__panel__().select(pmui.Alert)]
+        alerts = [a.object for a in viewer.__panel__().select(pn.ui.Alert)]
         assert alerts == ["Could not compile the SQL (RuntimeError)."]
         assert viewer.summary.frame is None
         assert not _css(viewer, "lumen-pipeline-preview")
