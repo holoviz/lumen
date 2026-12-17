@@ -17,7 +17,9 @@ The data arguments are files, folders, URLs, `duckdb://` and SQLAlchemy connecti
 | `--project FILE` | The project file whose sections configure the app, e.g. its [metrics](#metrics); the same as giving it as a YAML path. Without either, `flowdash.yaml` next to the data files, or else in the working directory, is read if there is one. |
 | `--agent-model MODEL[=LABEL]` | A pydantic-ai model, e.g. `openai:gpt-6-luna`, for Lumen's FlowDash agent. Repeat it to let people pick the model below the chat's input; the first is the default and `=LABEL` names it in the picker. Without it, or models in the project file's `ai:` section, the app has no agent. |
 
-With two models the assistant's chat shows a model picker, and the browser remembers the pick:
+Ask can show a headline number as a KPI in a chat or in Explore. The card stays in the answer until you add it to a dashboard or report. In Edit, Ask puts KPIs in the dashboard's top bar or in the report as blocks. Filter controls are available only when editing a dashboard.
+
+With two models Ask shows a model picker, and the browser remembers the pick:
 
 ``` bash
 lumen serve penguins.csv \
@@ -25,7 +27,7 @@ lumen serve penguins.csv \
   --agent-model anthropic:claude-haiku-4-5=Haiku
 ```
 
-A model whose provider package or API key is missing is listed disabled. With one model there is no picker. To run the assistant on a model on your own machine, see [Running with local models](local_models.md).
+A model whose provider package or API key is missing is listed disabled. With one model there is no picker. To run Ask on a model on your own machine, see [Running with local models](local_models.md).
 
 The Lumen AI explorer of Lumen 1.x is served by `lumen-ai serve` until it is retired; its options (`--provider`, `--api-key`, `--model`, `--temperature` and the like) apply only there. Lumen 1.x YAML dashboards are no longer served.
 
