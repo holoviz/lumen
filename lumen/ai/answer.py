@@ -370,8 +370,9 @@ def _loop() -> asyncio.AbstractEventLoop:
 
 
 # One Planner per Source, freed with it. Building a Planner and syncing its
-# metadata costs about half a second, and a reused one sends the LLM exactly
-# the prompts a fresh one would.
+# metadata costs about half a second. A reused Planner keeps its vector
+# stores, and each question gets its own context, which the stores' sync
+# fills with the source's table metadata.
 _planners: weakref.WeakKeyDictionary[Source, Planner] = weakref.WeakKeyDictionary()
 
 

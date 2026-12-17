@@ -126,11 +126,9 @@ if TYPE_CHECKING:
 
 
 def _fresh_context(planner: Planner, source: Source, visible_slugs: set[str] | None) -> dict[str, Any]:
-    # Starts from the Planner's own context, which holds only its shared
-    # vector stores, so nothing one question adds is seen by an unrelated one
+    # Starts from the Planner's own context, so the question reuses its vector
+    # stores, but gets its own tables_metadata for MetadataLookup.sync to fill
     context: dict[str, Any] = {**planner.context, "source": source, "sources": [source]}
-    # A shallow copy would share the Planner's tables_metadata dict, which
-    # MetadataLookup.prepare adds, so each question fills its own
     context["tables_metadata"] = dict(planner.context.get("tables_metadata", {}))
     if visible_slugs is not None:
         context["visible_slugs"] = visible_slugs

@@ -52,6 +52,7 @@ from lumen.config import SOURCE_TABLE_SEPARATOR
 from lumen.filters.base import ConstantFilter
 from lumen.pipeline import Pipeline
 from lumen.sources.data import read
+from lumen.sources.duckdb import DuckDBSource
 from lumen.tests.ai.conftest import MockLLM
 from lumen.tests.utils import Polygon, gpd
 from lumen.transforms.sql import SQLLimit
@@ -484,24 +485,40 @@ async def test_aask_reuses_one_planner_per_source(llm, frame_source):
     assert "metaset" not in planner.context
 
 
-async def test_reused_planner_gives_every_question_the_table_metadata(llm, frame_source):
-    """The cached Planner syncs each question's fresh context. The second
-    question must get the same tables_metadata as the first, or the planner
-    sees no tables and calls an answerable question unanswerable (#2492)."""
-    from lumen.ai._legacy_backend import _fresh_context
+async def _planner_prompt(llm, source, question):
+    """The system prompt of the question's first LLM call, the plan."""
+    _chat_only(llm)
+    llm.systems = []
+    await aask(source, question, llm=llm)
+    return llm.systems[0]
 
-    planner = await _planner(frame_source, llm, None)
-    first = _fresh_context(planner, frame_source, None)
-    await planner.sync(first)
-    assert await _planner(frame_source, llm, None) is planner
-    second = _fresh_context(planner, frame_source, None)
-    await planner.sync(second)
 
-    slug = f"{frame_source.name}{SOURCE_TABLE_SEPARATOR}tiny"
-    assert slug in first["tables_metadata"]
-    assert second["tables_metadata"] == first["tables_metadata"]
-    # nothing one question synced leaks into the Planner's own context
-    assert not planner.context.get("tables_metadata")
+async def test_reused_planner_gives_every_question_the_table_metadata(frame_source):
+    frame_source.describe("tiny", "Distinctive sales marker")
+    llm = _RecordingLLM()
+    first = await _planner_prompt(llm, frame_source, "How many rows?")
+    planner = _planners[frame_source]
+    second = await _planner_prompt(llm, frame_source, "How many categories?")
+    assert _planners[frame_source] is planner
+    for prompt in (first, second):
+        assert "Distinctive sales marker" in prompt
+        assert "category" in prompt and "value" in prompt
+
+
+async def test_a_reused_planner_leaves_out_an_excluded_table():
+    source = DuckDBSource(
+        uri=":memory:", tables={"a": "SELECT 1 AS hidden_col", "b": "SELECT 2 AS open_col"}
+    )
+    source.describe("a", "hidden_description_marker")
+    llm = _RecordingLLM()
+    assert "hidden_description_marker" in await _planner_prompt(llm, source, "How many rows?")
+    planner = _planners[source]
+    source.excluded_tables = ["a"]
+    second = await _planner_prompt(llm, source, "How many rows?")
+    assert _planners[source] is planner
+    assert "hidden_description_marker" not in second
+    assert "hidden_col" not in second
+    assert "open_col" in second
 
 
 async def test_planner_is_rebuilt_for_another_llm_or_explicit_agents(llm, frame_source):
@@ -589,14 +606,14 @@ async def test_a_question_after_a_filter_change_syncs_the_new_planners_metadata(
     await aask(pipeline, "How many rows?", llm=llm)
     source, _ = _resolve(pipeline)
     store = _planners[source].context["vector_store"]
-    assert list(MetadataLookup._sources_processed[store].values()) == [1]
+    assert list(MetadataLookup._snapshots[store]) == [source.name]
     pipeline.filters[0].value = "B"
     # Forgotten with its Planner, so no later store can be taken for it and skip its sync
-    assert store not in MetadataLookup._sources_processed
+    assert store not in MetadataLookup._snapshots
     _chat_only(llm)
     await aask(pipeline, "How many rows?", llm=llm)
     new_store = _planners[source].context["vector_store"]
-    assert new_store is not store and list(MetadataLookup._sources_processed[new_store].values()) == [1]
+    assert new_store is not store and list(MetadataLookup._snapshots[new_store]) == [source.name]
 
 
 def test_table_change_rebuilds_the_filtered_source():

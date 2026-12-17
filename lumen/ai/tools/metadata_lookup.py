@@ -1,7 +1,9 @@
 import asyncio
+import copy
 import traceback
 import weakref
 
+from dataclasses import dataclass, field
 from typing import Annotated, Any
 
 import param
@@ -25,6 +27,22 @@ class MetadataLookupInputs(ContextModel):
 
 class MetadataLookupOutputs(ContextModel):
     metaset: Metaset
+
+
+@dataclass
+class _SourceSnapshot:
+    source: weakref.ref
+    signature: tuple
+    provenance: tuple
+    entries: dict[str, dict] = field(default_factory=dict)
+
+    def matches(self, source: Source, signature: tuple) -> bool:
+        return self.source() is source and self.signature == signature
+
+
+def _signature(source: Source, tables: list[str]) -> tuple:
+    """What a source's synced metadata depends on: its tables, their definitions and descriptions."""
+    return (tuple(tables), repr(getattr(source, "tables", None)), source._metadata_revision)
 
 
 class MetadataLookup(VectorLookupTool):
@@ -122,13 +140,10 @@ class MetadataLookup(VectorLookupTool):
     # Keyed weakly on the store: an id() can be reused once a store is freed,
     # and a new store would then skip its sync and stay without metadata.
     _sources_in_progress = weakref.WeakKeyDictionary()
-    _sources_processed = weakref.WeakKeyDictionary()
-    _source_provenance = weakref.WeakKeyDictionary()
-    # The tables_metadata each store's syncs produced, by table slug. A
-    # reused Planner syncs every question's own fresh context, and a source
-    # the store already holds is skipped, so its entries are copied from here
-    # into that context; otherwise the question has no table metadata (#2492).
-    _tables_metadata = weakref.WeakKeyDictionary()
+    # By store, then source name: the source synced into it and the
+    # tables_metadata that sync produced. A later sync of the same source
+    # with the same tables skips the store and copies these entries.
+    _snapshots: weakref.WeakKeyDictionary[Any, dict[str, "_SourceSnapshot"]] = weakref.WeakKeyDictionary()
     _progress_lock = asyncio.Lock()  # Lock for thread-safe access
 
     input_schema = MetadataLookupInputs
@@ -157,6 +172,20 @@ class MetadataLookup(VectorLookupTool):
         self._track_update_task(update_task)
         await update_task
 
+    @staticmethod
+    def _in_scope(results: list[dict[str, Any]], context: TContext) -> list[dict[str, Any]]:
+        """Drop hits on tables a source in context no longer lists, e.g. excluded or removed ones."""
+        # Lowercased, since a table's metadata key can differ from its listed name in case
+        tables = {
+            source.name: {table.lower() for table in source.get_tables()}
+            for source in context.get("sources", [])
+        }
+        return [
+            result for result in results
+            if result["metadata"].get("source") not in tables
+            or str(result["metadata"].get("table_name", "")).lower() in tables[result["metadata"]["source"]]
+        ]
+
     def _format_results_for_refinement(self, results: list[dict[str, Any]], context: TContext) -> str:
         """
         Format table search results for inclusion in the refinement prompt.
@@ -173,7 +202,7 @@ class MetadataLookup(VectorLookupTool):
         """
         visible_slugs = context.get("visible_slugs")
         formatted_results = []
-        for result in results:
+        for result in self._in_scope(results, context):
             source_name = result["metadata"].get("source", "unknown")
             table_name = result["metadata"].get("table_name", "unknown")
             table_slug = f"{source_name}{SOURCE_TABLE_SEPARATOR}{table_name}"
@@ -194,6 +223,7 @@ class MetadataLookup(VectorLookupTool):
         table_name: str,
         context: TContext,
         provenance_chain: list[str] | None = None,
+        snapshot: _SourceSnapshot | None = None,
     ):
         """Fetch metadata for a table and return enriched entry for batch processing."""
         async with self._semaphore:
@@ -214,7 +244,9 @@ class MetadataLookup(VectorLookupTool):
         table_slug = f"{source.name}{SOURCE_TABLE_SEPARATOR}{table_name}"
         context["tables_metadata"][table_slug] = vector_info.copy()
         context["tables_metadata"][table_slug]["source_name"] = source.name  # need this to rebuild the slug
-        self._tables_metadata.setdefault(self.vector_store, {})[table_slug] = context["tables_metadata"][table_slug]
+        if snapshot is not None:
+            # A copy, so a question that edits its entry changes no other question's
+            snapshot.entries[table_slug] = copy.deepcopy(context["tables_metadata"][table_slug])
 
         # Create column schema objects
         columns = []
@@ -272,45 +304,36 @@ class MetadataLookup(VectorLookupTool):
         store = self.vector_store
 
         async with self._progress_lock:
-            if store not in self._sources_in_progress:
-                self._sources_in_progress[store] = set()
-            if store not in self._sources_processed:
-                self._sources_processed[store] = {}
-            if store not in self._source_provenance:
-                self._source_provenance[store] = {}
+            self._sources_in_progress.setdefault(store, set())
+            self._snapshots.setdefault(store, {})
 
         log_debug(f"[MetadataLookup] Starting _update_vector_store for {len(sources)} sources")
 
         for source in sources:
+            tables = source.get_tables()
+            signature = _signature(source, tables)
             async with self._progress_lock:
-                source_provenance = self._source_provenance[store].setdefault(
-                    source.name, provenance_chain
-                )
-                # Skip this source if already processed with the same (or more) tables
-                current_table_count = len(source.get_tables())
-                # describe() bumps the revision, so described tables are read again
-                source_key = (source.name, source._metadata_revision)
-                known_count = self._sources_processed[store].get(source_key, 0)
-                if source_key in self._sources_in_progress[store]:
+                if source.name in self._sources_in_progress[store]:
                     log_debug(f"[MetadataLookup] Skipping source {source.name} - already in progress")
                     continue
-                if known_count >= current_table_count:
-                    log_debug(
-                        f"[MetadataLookup] Skipping source {source.name} at provenance {source_provenance} - already processed {known_count} tables"
-                    )
-                    self._restore_tables_metadata(store, source, context)
+                snapshot = self._snapshots[store].get(source.name)
+                if snapshot is not None and snapshot.matches(source, signature):
+                    log_debug(f"[MetadataLookup] Skipping source {source.name} - already synced")
+                    self._restore_tables_metadata(snapshot, context)
                     continue
-
-                # Mark this source as in progress with current table count
-                self._sources_in_progress[store].add(source_key)
-                self._sources_processed[store][source_key] = current_table_count
-                processed_sources.append(source_key)
+                if snapshot is not None:
+                    # The source changed, or another source has its name:
+                    # what the store and context hold for it is out of date
+                    self._drop_source(store, source.name, context)
+                same_source = snapshot is not None and snapshot.source() is source
+                source_provenance = snapshot.provenance if same_source else provenance_chain
+                snapshot = _SourceSnapshot(weakref.ref(source), signature, source_provenance)
+                self._snapshots[store][source.name] = snapshot
+                self._sources_in_progress[store].add(source.name)
+                processed_sources.append(source.name)
                 log_debug(f"[MetadataLookup] Processing source {source.name}")
 
-            if self.include_metadata and (
-                self._raw_metadata.get(source.name) is None
-                or known_count < current_table_count
-            ):
+            if self.include_metadata:
                 if isinstance(source, DuckDBSource):
                     self._raw_metadata[source.name] = source.get_metadata()
                 else:
@@ -318,7 +341,6 @@ class MetadataLookup(VectorLookupTool):
                     self._raw_metadata[source.name] = metadata_task
                     tasks.append(metadata_task)
 
-            tables = source.get_tables()
             # Profiled off the critical path so statistics are usually ready
             # before the first question reaches SQLAgent.
             get_stats_store().schedule(source, tables)
@@ -327,7 +349,8 @@ class MetadataLookup(VectorLookupTool):
                 for table in tables:
                     task = asyncio.create_task(
                         self._enrich_metadata(
-                            source, table, context, provenance_chain=list(source_provenance)
+                            source, table, context, provenance_chain=list(source_provenance),
+                            snapshot=snapshot,
                         )
                     )
                     tasks.append(task)
@@ -381,15 +404,29 @@ class MetadataLookup(VectorLookupTool):
     @classmethod
     def forget(cls, store) -> None:
         """Forget what was synced into a store, so the next sync into it runs in full."""
-        for cache in (cls._sources_in_progress, cls._sources_processed, cls._source_provenance, cls._tables_metadata):
+        for cache in (cls._sources_in_progress, cls._snapshots):
             cache.pop(store, None)
 
-    def _restore_tables_metadata(self, store, source, context: TContext) -> None:
-        """Give context the tables_metadata an earlier sync of source into store produced."""
+    @staticmethod
+    def _restore_tables_metadata(snapshot: _SourceSnapshot, context: TContext) -> None:
+        """Give context copies of the tables_metadata an earlier sync of the source produced."""
         tables_metadata = context.setdefault("tables_metadata", {})
-        for table_slug, entry in self._tables_metadata.get(store, {}).items():
-            if entry.get("source_name") == source.name:
-                tables_metadata.setdefault(table_slug, entry)
+        for table_slug, entry in snapshot.entries.items():
+            if table_slug not in tables_metadata:
+                tables_metadata[table_slug] = copy.deepcopy(entry)
+
+    @staticmethod
+    def _drop_source(store, source_name: str, context: TContext) -> None:
+        """Remove a source's table entries from store and its metadata from context."""
+        ids = [
+            item["id"] for item_type in ("tables", "table")
+            for item in store.filter_by({"source": source_name, "type": item_type})
+        ]
+        if ids:
+            store.delete(ids)
+        tables_metadata = context.get("tables_metadata", {})
+        for table_slug in [slug for slug, entry in tables_metadata.items() if entry.get("source_name") == source_name]:
+            del tables_metadata[table_slug]
 
     def _cleanup_sources_in_progress(self, store, processed_sources):
         """Clean up the sources_in_progress tracking after tasks are completed."""
@@ -576,6 +613,7 @@ class MetadataLookup(VectorLookupTool):
             else:
                 results = await self._perform_search_with_refinement(query, context, filters=fallback_filters)
 
+        results = self._in_scope(results, context)
         any_matches = any(result["similarity"] >= self.min_similarity for result in results)
         same_table = len([result["metadata"]["table_name"] for result in results])
 
