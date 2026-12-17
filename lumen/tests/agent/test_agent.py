@@ -782,21 +782,27 @@ async def test_dashboard_tool_presets():
     assert ("arrange_tiles" in seen[0]) == assistant.HAS_ARRANGE_TILES
 
 
-def test_layout_agent_is_told_how_to_lay_out_tiles(monkeypatch):
-    given = []
-    monkeypatch.setattr(
-        assistant, "create_flowdash_agent",
-        lambda *args, **kwargs: given.append((kwargs["instructions"], kwargs["tools"])) or assistant.Agent("test"),
-    )
-    assistant.create_agent("test")
-    assistant.create_agent("test", dashboard_tools="layout")
-    assistant.create_agent("test", dashboard_tools=["set_config", "place_tile"])
-    (data, _), (layout, tools), (placing, _) = given
-    assert "## Laying out the dashboard" not in data
-    assert "## Laying out the dashboard" in layout and "## Laying out the dashboard" in placing
-    assert ("arrange_tiles does that" in layout) == ("arrange_tiles" in tools) == assistant.HAS_ARRANGE_TILES
-    assert "arrange_tiles" not in placing
+@pytest.mark.parametrize("tools", ["data", "layout", ["set_config", "place_tile"]], ids=["data", "layout", "placing"])
+async def test_layout_agent_is_told_how_to_lay_out_tiles(session, tools):
+    seen = []
 
+    def capture(messages, info):
+        seen.append(info)
+        return ModelResponse(parts=[TextPart("ok")])
+
+    agent = create_agent(FunctionModel(capture), dashboard_tools=tools)
+    for profile in ("report_edit", "dashboard_edit"):
+        session.deps.surface = profile
+        await agent.run("Hi", deps=session.deps)
+
+    report, dashboard = seen
+    assert "## Laying out the dashboard" not in report.instructions
+    assert "arrange_tiles" not in report.instructions
+    if tools != "data":
+        assert "Show a headline number with add_kpi" in report.instructions
+    offered = {tool.name for tool in dashboard.function_tools}
+    assert ("## Laying out the dashboard" in dashboard.instructions) == ("place_tile" in offered) == (tools != "data")
+    assert ("arrange_tiles" in dashboard.instructions) == ("arrange_tiles" in offered) == (tools == "layout" and assistant.HAS_ARRANGE_TILES)
 
 
 async def test_list_tables_summarizes_placed_charts(ctx, session):

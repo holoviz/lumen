@@ -950,16 +950,8 @@ def test_instructions_name_only_tools_the_agent_has(monkeypatch, kwargs):
     assert not problems, f"The instructions name tools the agent cannot call: {', '.join(problems)}"
 
 
-async def test_layout_agent_gets_kpi_and_filter_tools_and_a_shorter_prompt(monkeypatch, session):
-    seen = []
-
-    def capture(messages, info):
-        seen.append(info.instructions)
-        return ModelResponse(parts=[TextPart("ok")])
-
-    await create_agent(FunctionModel(capture), dashboard_tools="layout").run("Hi", deps=session.deps)
-    layout = seen[0]
-    _, offered = _surface(monkeypatch, dashboard_tools="layout")
+def test_layout_agent_gets_kpi_and_filter_tools_and_a_shorter_prompt(monkeypatch):
+    layout, offered = _surface(monkeypatch, dashboard_tools="layout")
     _, data_tools = _surface(monkeypatch, dashboard_tools="data")
     assert {"add_kpi", "add_filter_control"} <= offered
     assert not {"add_kpi", "add_filter_control"} & data_tools

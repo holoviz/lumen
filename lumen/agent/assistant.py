@@ -13,9 +13,7 @@ from panel_flowdash.agent import (
     create_agent as create_flowdash_agent,
 )
 from pydantic_ai import Agent, ModelRetry, RunContext
-from pydantic_ai.capabilities import (
-    AbstractCapability, Capability, ProcessHistory,
-)
+from pydantic_ai.capabilities import AbstractCapability, ProcessHistory
 from pydantic_ai.exceptions import (
     ModelAPIError, ModelRequestRejectedError, RetryModelRequest,
 )
@@ -493,6 +491,24 @@ DASHBOARD_TOOLS = {
 DATA_DASHBOARD_TOOLS = DASHBOARD_TOOLS["data"]
 
 
+@dataclasses.dataclass
+class _LayoutInstructions(AbstractCapability[FlowDashDeps]):
+    """Keep the dashboard prompt intact, including its position before FlowDash's safety rules."""
+
+    layout: str
+
+    async def before_model_request(self, ctx, request_context):
+        if ctx.deps.profile == "dashboard_edit":
+            return request_context
+        params = request_context.model_request_parameters
+        guidance = "Show a headline number with add_kpi, like any other view."
+        parts = [
+            dataclasses.replace(part, content=part.content.replace(self.layout, guidance))
+            for part in params.instruction_parts
+        ]
+        return dataclasses.replace(request_context, model_request_parameters=dataclasses.replace(params, instruction_parts=parts))
+
+
 def create_agent(model: Any = None, *, instructions: str | None = None, model_settings: dict[str, Any] | None = None,
                  dashboard_tools: str | Collection[str] | None = "data",
                  dashboard_instructions: bool | None = None, base_instructions: str = INSTRUCTIONS,
@@ -595,13 +611,8 @@ def create_agent(model: Any = None, *, instructions: str | None = None, model_se
         arrange = " arrange_tiles does that, keeping place_tile sizes." if "arrange_tiles" in dashboard_tools else ""
         filters = GLOBAL_FILTER if "add_filter" in dashboard_tools else LOCAL_FILTER
         layout = LAYOUT_INSTRUCTIONS.format(arrange=arrange, filters=filters)
-
-        def placement(ctx: RunContext[FlowDashDeps]) -> Capability[FlowDashDeps]:
-            if ctx.deps.profile == "dashboard_edit":
-                return Capability(instructions=layout)
-            return Capability(instructions="Show a headline number with add_kpi, like any other view.")
-
-        capabilities.append(placement)
+        text += layout
+        capabilities.append(_LayoutInstructions(layout.strip()))
     if lays_out and ROUTES_LOCAL_FILTER:
         kwargs.setdefault("local_filter", "add_filter_control")
     agent = create_flowdash_agent(
