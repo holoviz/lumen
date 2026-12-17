@@ -27,6 +27,7 @@ from sqlglot import exp
 from ..transforms.sql import NO_BOOLEAN_LITERALS
 
 if TYPE_CHECKING:
+    from panel_flowdash.geometry import Shape
     from panel_flowdash.queryable import Predicate as FlowDashPredicate
 
 ColumnType = Literal[
@@ -431,8 +432,14 @@ class Within:
 
     column: str
     y: str
-    shape: Any
+    shape: Shape
     spatial: bool = False
+
+    def __post_init__(self):
+        from panel_flowdash.geometry import Shape
+
+        if not isinstance(self.shape, Shape):
+            raise PredicateError("Expected a Box, Circle or Polygon selection shape.")
 
     @property
     def columns(self) -> frozenset[str]:
@@ -1073,12 +1080,14 @@ def compile_predicate(
 
     col = _col_expr(predicate.column, table=table, column_map=column_map)
     if isinstance(predicate, Within):
-        y = _col_expr(predicate.y, table=table, column_map=column_map)
+        coordinates = {"x": col, "y": _col_expr(predicate.y, table=table, column_map=column_map)}
 
         def coordinate(node: exp.Expression) -> exp.Expression:
-            if isinstance(node, exp.Column):
-                return (col if node.name == "x" else y).copy()
-            return node
+            if not isinstance(node, exp.Column):
+                return node
+            if node.name not in coordinates:
+                raise PredicateError(f"Unexpected shape coordinate {node.name!r}.")
+            return coordinates[node.name].copy()
 
         return predicate.expression.transform(coordinate)
 
@@ -1483,6 +1492,7 @@ def push_predicates_into_sql(
                 unapplied.append((pred, reason))
                 continue
 
+        # Default: apply post-aggregation on the query result.
         # A two-coordinate predicate can reference two differently aliased dimensions.
         expr = compile_predicate(
             pred,

@@ -40,7 +40,7 @@ import weakref
 
 from collections import OrderedDict
 from collections.abc import (
-    Callable, Iterable, Iterator, Mapping, Sequence,
+    Callable, Iterator, Mapping, Sequence,
 )
 from concurrent.futures import (
     Future, ThreadPoolExecutor, TimeoutError as FutureTimeout,
@@ -2131,44 +2131,6 @@ class GlobalFilterTarget:
         request_filters(self)
 
 
-class _LinkedTable(GlobalFilterTarget):
-    """Filter a node's table in place without changing the pipeline on its output port."""
-
-    _selections: tuple[Selection, ...] = ()
-    _table_widget: pn.widgets.Tabulator | None = None
-    _table_limit: int | None = None
-
-    def _selected(self, pipeline: Pipeline) -> tuple[Pipeline, dict[str, str]]:
-        from panel_flowdash.global_filters import (
-            selection_predicates, skipped_selections,
-        )
-
-        query = pipeline_queryable(super()._shown(pipeline), self)
-        selected, missed = query.apply_filters(selection_predicates(self._selections))
-        reasons = {e.column: e.reason for e in missed}
-        return selected._pipeline, skipped_selections(self._selections, reasons)
-
-    def _shown(self, pipeline: Pipeline) -> Pipeline:
-        return self._selected(pipeline)[0] if self._selections else super()._shown(pipeline)
-
-    def _table(self, pipeline: Pipeline) -> pn.widgets.Tabulator:
-        data = fetch(self._shown(pipeline), self._table_limit or row_ceiling(self.editor))
-        self._table_widget = data_table(data)
-        return self._table_widget
-
-    def __flowdash_apply_selections__(self, selections: Iterable[Selection]) -> dict[str, str]:
-        incoming = tuple(selections)
-        changed = incoming != self._selections
-        self._selections = incoming
-        pipeline = self._filter_pipeline()
-        if not isinstance(pipeline, Pipeline) or not (incoming or changed):
-            return {}
-        selected, skipped = self._selected(pipeline)
-        if changed and self._table_widget is not None:
-            self._table_widget.value = fetch(selected, self._table_limit or row_ceiling(self.editor))
-        return skipped
-
-
 def _filter_widget(editor: Any, column: str) -> str | None:
     """The widget the editor's global filter on ``column`` names, if it names one."""
     try:
@@ -2341,14 +2303,17 @@ class QueryablePipeline:
 
         dimensions = metric_dimensions(self._pipeline)
         pipeline, unapplied, conditions, remaining = self._pipeline, [], [], []
-        aliases = {}
+        shapes = []
         for predicate in predicates:
-            if predicate.op == "within" and dimensions:
+            if predicate.op == "within" and any(field in dimensions for field in predicate.fields):
+                # Only dimensions absent from the result need resolving here. The SQL
+                # compiler maps grouped dimensions, which the metric projects itself.
                 x, y = predicate.fields
-                lon = dimensions[x][0] if x in dimensions else x
-                lat = dimensions[y][0] if y in dimensions else y
-                aliases.update({lon: x, lat: y})
-                remaining.append(dataclasses.replace(predicate, field=lon, y=lat))
+                shape = dataclasses.replace(
+                    predicate, field=dimensions[x][0] if x in dimensions else x,
+                    y=dimensions[y][0] if y in dimensions else y,
+                )
+                shapes.append((x, shape))
             elif predicate.field in dimensions:
                 found, mismatched = global_conditions(self._pipeline, {predicate.field: predicate})
                 conditions += found
@@ -2357,10 +2322,11 @@ class QueryablePipeline:
                 remaining.append(predicate)
         if conditions:
             pipeline = conditioned_pipeline(pipeline, conditions, self._ceiling)
+        for field, shape in shapes:
+            pipeline, missed = pipeline.apply_filters([shape])
+            unapplied.extend(UnappliedFilter(field, error.reason) for error in missed)
         filtered, rest = pipeline.apply_filters(remaining)
-        for error in rest:
-            unapplied.append(UnappliedFilter(aliases.get(error.column, error.column), error.reason))
-        return QueryablePipeline(filtered, self._ceiling, self._editor), unapplied
+        return QueryablePipeline(filtered, self._ceiling, self._editor), [*unapplied, *rest]
 
     def to_frame(self, *, limit: int | None = None) -> Any:
         import narwhals as nw
@@ -2452,7 +2418,7 @@ def sql_completions(config: dict[str, Any], inputs: dict[str, Any]) -> dict[str,
     port_aliases=RESULT_FORMS,
     config_completions=sql_completions,
 )
-class SQLNode(_LinkedTable, LumenNode):
+class SQLNode(GlobalFilterTarget, LumenNode):
 
     _reads_source = True
 
@@ -2589,7 +2555,8 @@ class SQLNode(_LinkedTable, LumenNode):
         pipeline = self._object
         if pipeline is None:
             return pn.pane.Markdown("Waiting for a source and a query")
-        return self._table(pipeline)
+        data = fetch(self._shown(pipeline), row_ceiling(self.editor)) if self._global_filters else pipeline.data
+        return data_table(data)
 
     def __flowdash_preview__(self, output: str | None = None) -> Any:
         if self._error is not None or self._object is None:
@@ -2634,13 +2601,12 @@ class SQLNode(_LinkedTable, LumenNode):
         # The label reads the result, which changes when the query runs rather than on an edit.
         refresh_provenance(self)
 
-class PipelineNode(_LinkedTable, LumenNode):
+class PipelineNode(GlobalFilterTarget, LumenNode):
     """A node whose output is a lazy pipeline, previewed only when its view is shown."""
 
     __abstract = True
 
     _waiting = ""
-    _table_limit = PREVIEW_ROWS
 
     def _refresh(self, *events):
         old = self._object
@@ -2653,7 +2619,8 @@ class PipelineNode(_LinkedTable, LumenNode):
         pipeline = self._object
         if pipeline is None:
             return pn.pane.Markdown(self._waiting)
-        return self._table(pipeline)
+        preview = fetch(self._shown(pipeline), PREVIEW_ROWS)
+        return data_table(preview)
 
     def __panel__(self):
         return pn.param.ParamMethod(self._render, lazy=True, sizing_mode="stretch_both")
@@ -2767,13 +2734,17 @@ class FilterNode(PipelineNode):
         if self.field:
             pipeline = filtered_pipeline(pipeline, self.field, self.value, limit)
         if self.selection is not None and not self.selection.empty:
-            if any(p.op == "within" for p in self.selection.predicates):
-                self.selection.check_filterable()
-                selected, missed = pipeline_queryable(pipeline, self).apply_filters(self.selection.predicates)
+            selection = self.selection
+            shapes = [p for p in selection.predicates if p.op == "within"]
+            if shapes:
+                single = tuple(p for p in selection.predicates if p.op != "within")
+                selection = dataclasses.replace(selection, predicates=single)
+            pipeline = conditioned_pipeline(pipeline, selection_conditions(selection), limit, buckets=True)
+            if shapes:
+                selected, missed = pipeline_queryable(pipeline, self).apply_filters(shapes)
                 if missed:
-                    raise ValueError(missed[0].reason)
-                return selected._pipeline
-            pipeline = conditioned_pipeline(pipeline, selection_conditions(self.selection), limit, buckets=True)
+                    raise ValueError(" ".join(f"Cannot filter on {u.column!r}: {u.reason}." for u in missed))
+                pipeline = selected._pipeline
         return pipeline
 
     @param.output(param.Parameter)
@@ -3195,7 +3166,7 @@ class ParameterNode(LumenNode):
     requires=[{"key": "pipeline", "type": PIPELINE_TYPE, "required": True}],
     provides=[{"key": "data", "type": "DataFrame"}],
 )
-class DataNode(_LinkedTable, LumenNode):
+class DataNode(GlobalFilterTarget, LumenNode):
 
     pipeline = param.Parameter(doc="The upstream pipeline.")
 
@@ -3223,7 +3194,8 @@ class DataNode(_LinkedTable, LumenNode):
     def _body(self):
         if self._object is None:
             return pn.pane.Markdown("Waiting for a pipeline")
-        return self._table(self.pipeline)
+        data = fetch(self._shown(self.pipeline), row_ceiling(self.editor)) if self._global_filters else self._object
+        return data_table(data)
 
 
 

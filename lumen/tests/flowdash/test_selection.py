@@ -1,5 +1,7 @@
 import datetime as dt
 
+from types import SimpleNamespace
+
 import pandas as pd
 import pytest
 
@@ -7,7 +9,7 @@ pytest.importorskip("duckdb")
 selection_module = pytest.importorskip("panel_flowdash.selection")
 
 from panel_flowdash import FlowDash, Predicate, Selection
-from panel_flowdash.agent import DashboardOps
+from panel_flowdash.agent import DashboardOps, FlowDashDeps
 
 from lumen.data.predicates import Range
 from lumen.flowdash import (
@@ -15,6 +17,7 @@ from lumen.flowdash import (
     VIEW_ID, bind_source, check_view_config, pipeline_sql,
     selection_conditions, selection_warnings,
 )
+from lumen.flowdash.nodes import set_row_ceiling
 from lumen.tests.flowdash.util import read_output
 
 BRUSH = {
@@ -65,31 +68,35 @@ def rows(ops):
     return sorted(map(tuple, output(ops, "rows", "data").values.tolist()))
 
 
-@pytest.mark.parametrize("name", ["sales", "sql", "rows"])
-def test_linked_selections_filter_only_the_displayed_table(source, executed, name):
-    ops = brushed_dashboard(source)
-    ops.add_node(SQL_ID, {"sql": "SELECT * FROM sales"}, name="sql")
-    ops.connect("data.source", "sql.source")
-    node = instance(ops, name)
-    node.__flowdash_apply_filters__({"category": Predicate("category", "in", ["A"])})
-    table = node._body()
+def test_selected_kpi_counts_more_than_the_row_ceiling(source, executed):
+    """The assistant's filter and aggregate count every match before the preview limit."""
+    pytest.importorskip("pydantic_ai")
+    from lumen.agent.controls import add_kpi
+
+    editor = FlowDash(components=COMPONENTS)
+    bind_source(editor, source)
+    set_row_ceiling(editor, 1)
+    ops = DashboardOps(editor)
+    ops.add_node(TABLE_ID, {"ref": "data", "table": "sales"}, name="sales")
+    ops.add_node(VIEW_ID, {"spec": BRUSH}, name="chart")
+    ops.connect("sales.pipeline", "chart.data")
+    ops.add_node(FILTER_ID, {}, name="matches")
+    ops.connect("sales.pipeline", "matches.pipeline")
+    ops.connect("chart.selection", "matches.selection")
+    add_kpi(SimpleNamespace(deps=FlowDashDeps(ops)), "matches", "orders", aggregate="count")
+    orders = instance(ops, "orders")
+    assert orders.value == 3
     executed.clear()
-    left = Selection((Predicate("amount", "range", (5, 20), closed="left"),), source="left")
-    right = Selection((Predicate("amount", "range", (10, 25)),), source="right")
-    missing = Selection((Predicate("region", "in", ["east"]),), source="map")
-    assert node.__flowdash_apply_selections__([left, right, missing]) == {"map": "no column 'region'"}
-    assert table.value.amount.tolist() == [10]
-    assert any('"amount" < 20' in q and '"amount" BETWEEN 10 AND 25' in q for q in executed)
-    assert len(rows(ops)) == 3
-    assert not node.__flowdash_apply_selections__([left])
-    assert sorted(table.value.amount) == [5, 10]
-    assert not node.__flowdash_apply_selections__([])
-    assert sorted(table.value.amount) == [5, 10]
-    assert len(output(ops, "sql", "result").data) == 3
-    ops.editor.dispose()
+    brush(ops, {"category": ["A"]})
+    assert orders.value == 2
+    assert any("COUNT(" in q and '"category" IN' in q for q in executed)
+    brush(ops, {})
+    assert orders.value == 3
+    editor.dispose()
 
 
 def test_linked_views_need_no_filter_node(source, executed):
+    pytest.importorskip("panel_flowdash.selection_queries")
     editor = FlowDash(components=COMPONENTS)
     bind_source(editor, source)
     ops = DashboardOps(editor)
@@ -189,24 +196,68 @@ def test_selection_conditions():
     ]
 
 
-def test_a_lasso_on_a_sql_result_filters_the_tile_and_explicit_transforms(source, executed):
+def test_chart_lasso_filters_linked_sql_table(source, executed):
+    """A chart's lasso reaches a table through the editor, without a filter node."""
     geometry = pytest.importorskip("panel_flowdash.geometry")
-    ops = brushed_dashboard(source)
+    editor = FlowDash(components=COMPONENTS)
+    bind_source(editor, source)
+    ops = DashboardOps(editor)
+    ops.add_node(SOURCE_ID, {"ref": "data"}, name="data")
     ops.add_node(SQL_ID, {"sql": 'SELECT amount AS "a b", amount * 2 AS "select" FROM sales'}, name="points")
     ops.connect("data.source", "points.source")
-    ops.add_node(FILTER_ID, {}, name="inside")
-    ops.connect("points.result", "inside.pipeline")
-    points = instance(ops, "points")
-    tile = points._body()
+    ops.add_node(VIEW_ID, {"spec": {"mark": "point", "encoding": {
+        "x": {"field": "a b", "type": "quantitative"}, "y": {"field": "select", "type": "quantitative"},
+    }}}, name="chart")
+    ops.add_node(TABLE_VIEW_ID, {}, name="table")
+    ops.connect("points.result", "chart.data")
+    ops.connect("points.result", "table.data")
+    chart, table = instance(ops, "chart"), instance(ops, "table")
+    assert len(table._last_frame) == 3
     executed.clear()
-    shape = geometry.Circle(10, 20, 1)
-    selection = Selection((Predicate("a b", "within", (shape,), y="select"),), source="map")
-    assert not points.__flowdash_apply_selections__([selection])
-    assert tile.value.values.tolist() == [[10, 20]]
-    assert any('"a b" BETWEEN' in q and '"select" BETWEEN' in q for q in executed)
-    instance(ops, "inside").selection = selection
-    assert output(ops, "inside", "filtered").to_frame().rows() == [(10, 20)]
+    shape = geometry.Polygon([(6, 12), (16, 12), (16, 28), (6, 28)])
+    chart.selection = Selection((Predicate("a b", "within", (shape,), y="select"),), source=ops.instance_id("chart"))
+    assert table._last_frame.rows() == [(10, 20)]
+    assert any('"a b" BETWEEN' in q and '"select" BETWEEN' in q and ("CASE" in q or "ST_CONTAINS" in q.upper()) for q in executed)
+    assert len(chart._last_frame) == 3
+    editor.dispose()
+
+
+def test_filter_combines_shapes_and_ranges_and_reports_all_missing_coordinates(source):
+    geometry = pytest.importorskip("panel_flowdash.geometry")
+    ops = brushed_dashboard(source)
+    shape = geometry.Circle(10, 10, 8)
+    node = instance(ops, "brushed")
+    node.selection = Selection((
+        Predicate("amount", "within", (shape,), y="amount"),
+        Predicate("amount", "range", (5, 10), closed="left"),
+    ))
+    assert rows(ops) == [("A", 5)]
+    node.selection = Selection(tuple(Predicate("amount", "within", (shape,), y=y) for y in ("lat", "lon")))
+    failure = output(ops, "brushed", "filtered")
+    message = str(getattr(failure, "exception", failure))
+    assert "no column 'lat'" in message and "no column 'lon'" in message
     ops.editor.dispose()
+
+
+def test_unselected_metric_dimension_does_not_rename_other_filter_errors(source):
+    geometry = pytest.importorskip("panel_flowdash.geometry")
+    from lumen.flowdash.metrics import (
+        Dimension, Measure, Metric, Query,
+    )
+    from lumen.flowdash.nodes import metric_pipeline, pipeline_queryable
+
+    metric = Metric(
+        "orders", "data", table="sales", measures={"orders": Measure("orders", "COUNT(*)")},
+        dimensions={"price": Dimension("price", "amount", column="amount")},
+    )
+    query = pipeline_queryable(metric_pipeline(metric, source, Query(["orders"])))
+    box = geometry.Box(4, 4, 11, 11)
+    selected, missed = query.apply_filters([
+        Predicate("amount", "within", (box,), y="absent"),
+        Predicate("price", "within", (box,), y="price"),
+    ])
+    assert [error.column for error in missed] == ["amount"]
+    assert selected.to_frame().rows() == [(2,)]
 
 
 def test_left_closed_ranges_are_pushed_down_half_open(source, executed):
@@ -285,6 +336,8 @@ def test_agent_that_can_place_filter_nodes_is_told_how_to_link_selections(monkey
     assistant.create_agent("test", dashboard_tools=None)
     assert "including their own" in assistant.SELECTION_INSTRUCTIONS
     assert "Do not add filter nodes" in assistant.SELECTION_INSTRUCTIONS
+    for instructions in (assistant.SELECTION_INSTRUCTIONS, assistant.EXPLORE_BUILD_ON):
+        assert "row ceiling" in instructions and "add_kpi" in instructions
     assert [assistant.SELECTION_INSTRUCTIONS in text for text in given] == [False, False, True]
 
 

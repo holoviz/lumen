@@ -295,15 +295,18 @@ class ReasoningBudget(AbstractCapability[Any]):
 # Added for an agent that can place filter nodes and wire them, i.e. with the add_node tool.
 SELECTION_INSTRUCTIONS = """
 ## Linking a chart's selection to other views
-Connect each view directly to its data. FlowDash links views by default. Charts keep
-all their rows and highlight those matching every selection, including their own.
-Tables, KPIs and text show only the matches.
+Connect charts, tables and text directly to their data. FlowDash links views by default.
+Charts keep all their rows and highlight those matching every selection, including their own.
+Tables and text show only the matches.
 - To brush or click a chart, give it a selection param on the fields to select, e.g.
   "params": [{"name": "brush", "select": {"type": "interval", "encodings": ["x"]}}].
   Select the grouping field of an aggregate bar chart. Bin with a fixed step and use
   time units starting with the year, e.g. yearmonth.
-- Omit selection opacity conditions. Do not add filter nodes or filtered copies for views.
-  Connect a selection to a filter node only for a transform that needs the selected rows.
+- Omit selection opacity conditions. Do not add filter nodes for charts, tables or text.
+- For a KPI over selected rows, connect the chart's selection and the original pipeline to
+  a Lumen filter node. Call add_kpi on the filter with aggregate, e.g. aggregate="count",
+  so SQL computes the number before the row ceiling. A KPI wired directly to the pipeline
+  aggregates only the capped rows.
 """
 
 # Added for an agent that can place any component, i.e. with the add_node tool.
@@ -458,7 +461,9 @@ EXPLORE_BUILD_ON = """\
   dashboard or report from its card.
 - Put charts and views that should respond to a selection in the same answer. Give each
   brushable chart a selection param. FlowDash highlights the intersection on all charts
-  and filters tables, KPIs and text. Do not add opacity conditions or filter nodes for views.
+  and filters tables and text. Do not add opacity conditions. A KPI wired directly to a
+  pipeline sees at most the row ceiling. Use add_kpi on a SQL aggregate and do not claim
+  it follows a brush unless the selection filters the input to that aggregate.
 """
 
 EXPLORE_FOLLOW_UPS = """\

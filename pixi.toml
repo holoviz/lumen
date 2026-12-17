@@ -17,6 +17,7 @@ test-312 = ["py312", "flowdash", "dbt", "test-core", "test", "ai", "sql", "xarra
 test-313 = ["py313", "flowdash", "dbt", "test-core", "test", "ai", "sql", "xarray", "geo", "docx", "evals"]
 test-314 = ["py314", "flowdash", "test-core", "test", "ai", "sql", "xarray", "geo", "docx", "evals"]
 test-ui = ["py314", "flowdash", "test-core", "test", "ai", "sql", "test-ui"]
+test-selections = ["py314", "selections", "test-core", "test", "ai", "sql", "test-ui"]
 evals = ["py314", "flowdash", "test-core", "ai", "sql", "evals"]
 test-core = ["py313", "flowdash", "test-core"]
 docs = ["py312", "flowdash", "doc", "ai", "sql"]
@@ -71,8 +72,20 @@ esbuild = "==0.28.1"
 # FlowDash's tools are part of the dashboard agent, so the scenario cassettes in
 # tests/evals/scenarios replay against this exact revision. Bump the rev on purpose and re-record
 # the cassettes in the same PR (`python -m lumen.agent.scenarios --live`, see tests/evals/README.md).
-# Temporary until panel-extensions/panel-flowdash#579 merges. Restore the main revision before merge.
-panel-flowdash = { git = "https://github.com/panel-extensions/panel-flowdash", branch = "linked-selection-groups", extras = ["agent", "mcp"] }
+panel-flowdash = { git = "https://github.com/panel-extensions/panel-flowdash", rev = "5431af7e6b52ec6a895c66c97839a2200ee565b5", extras = ["agent", "mcp"] }
+
+# Keep the new routing and agent tools out of the replay and app suites. Switch back to
+# the main pin before merge, after panel-extensions/panel-flowdash#579 and #582 land.
+[feature.selections.dependencies]
+fastmcp = ">=3.3.0,<4.2.6"
+esbuild = "==0.28.1"
+pytest-timeout = "*"
+
+[feature.selections.pypi-dependencies]
+panel-flowdash = { git = "https://github.com/panel-extensions/panel-flowdash", branch = "selection-within", extras = ["agent", "mcp"] }
+
+[feature.selections.tasks]
+test-selections = 'python -m pytest --timeout=90 --browser chromium lumen/tests/test_pipeline_queryable.py lumen/tests/flowdash/test_selection.py lumen/tests/flowdash/test_ui_selection.py'
 
 # dbt-sl-sdk requires Python <3.14, so test-314 runs without it.
 [feature.dbt.pypi-dependencies]

@@ -23,7 +23,8 @@ from panel_flowdash.queryable import (
 )
 
 from lumen.data.predicates import (
-    And, Compare, Contains, Eq, In, Not, Or,
+    And, Compare, Contains, Eq, In, Not, Or, PredicateError, Within,
+    compile_predicate,
 )
 from lumen.pipeline import Pipeline
 from lumen.sources.base import InMemorySource
@@ -171,6 +172,17 @@ class TestPipelineQueryableConformance:
         selected, missed = pipeline.apply_filters([brush])
         assert not missed
         assert selected.to_frame()["capacity"].sum() == 6.5
+
+    def test_within_rejects_an_invalid_shape(self):
+        pytest.importorskip("panel_flowdash.geometry")
+        with pytest.raises(PredicateError, match="shape"):
+            Within("year", "mw", object())
+
+    def test_within_rejects_unknown_sql_placeholders(self, monkeypatch):
+        geometry = pytest.importorskip("panel_flowdash.geometry")
+        monkeypatch.setattr(geometry, "within_sql", lambda *args, **kwargs: "x > 0 AND other < 1")
+        with pytest.raises(PredicateError, match="other"):
+            compile_predicate(Within("year", "mw", geometry.Box(0, 0, 1, 1)))
 
     def test_within_needs_two_numeric_columns_and_a_sql_source(self):
         geometry = pytest.importorskip("panel_flowdash.geometry")
