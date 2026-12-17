@@ -399,7 +399,7 @@ def test_agent_toolsets_reach_lumens_assistant_and_explore_agent(csv):
     )
     session = routes["/"]().agent_session
     for runner in session.runners:
-        (toolset,) = session.extensions.for_run(runner._surface, runner.agent)
+        (toolset,) = session.extensions.for_run(runner.deps.profile, runner.agent)
         assert _tool_names(toolset) == {"count_cells"}
 
 
