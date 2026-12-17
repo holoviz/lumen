@@ -88,6 +88,11 @@ def invalidate_metaset(source: Source) -> None:
     vars(source).pop(_METASET, None)
 
 
+# The form of ``_graph.host_aliases``: a name of it that no source has is refused rather than
+# read as the only source, as a model passing a table name is.
+_HOST_ALIAS = re.compile(r"app\d*:.+")
+
+
 def _sources_by_name(deps: FlowDashDeps) -> dict[str, tuple[str | None, Source | None]]:
     """
     The sources the agent can read, by name: each source node by its node
@@ -131,6 +136,8 @@ def _find(deps: FlowDashDeps, source: str | None, table: str | None = None) -> t
             raise ModelRetry(refused(access_denied_source(source), "access", source))
         name = next((n for n, (_, v) in found.items() if v is value), source)
         found.setdefault(name, (None, value))
+    elif source is not None and _HOST_ALIAS.fullmatch(source):
+        raise ModelRetry(f"No source {source!r}. The sources are: {', '.join(found) or 'none'}.")
     else:
         named = list(found)
         having = []

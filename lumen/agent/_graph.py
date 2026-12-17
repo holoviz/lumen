@@ -16,8 +16,8 @@ from panel_flowdash.agent import (
 from panel_flowdash.editor import MAX_NAME_LENGTH
 
 from ..flowdash import (
-    ANALYSIS_ID, METRIC_ID, bound_sources, host_analyses, host_metrics,
-    view_kind,
+    ANALYSIS_ID, METRIC_ID, SOURCE_ALIASES_KEY, bound_sources, host_analyses,
+    host_metrics, view_kind,
 )
 from ..flowdash.access import (
     authorized_sources, can_access_analysis, can_access_metric,
@@ -304,11 +304,14 @@ def host_aliases(ops: DashboardOps) -> dict[str, str]:
     """
     The name the agent reads each source the app provides under when a node
     has its ref, by ref: ``app:<ref>``, or ``app2:<ref>`` and so on when the
-    app provides a source under that name too. It depends only on the refs,
-    so an alias keeps naming one source wherever source nodes are placed.
+    app provides a source, or configures a source alias, under that name too.
+    It depends only on the refs and configured aliases, including those of
+    sources the session may not read, so an alias keeps naming one source
+    wherever source nodes are placed and whoever reads it; ``host_shown``
+    says which the agent may mention.
     """
-    refs = authorized_sources(ops.editor.context)
-    taken = set(refs)
+    refs = bound_sources(ops.editor)
+    taken = set(refs) | set(ops.editor.context.get(SOURCE_ALIASES_KEY) or {})
     aliases = {}
     for ref in sorted(refs):
         alias, n = f"app:{ref}", 1

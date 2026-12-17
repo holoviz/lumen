@@ -159,6 +159,38 @@ async def test_a_copy_named_like_a_source_the_user_may_not_read_does_not_mention
         session.close()
 
 
+async def test_an_alias_of_a_source_the_user_may_not_read_is_refused_not_read_as_the_only_source():
+    session, ctx = _session(
+        Identity("sam", groups=frozenset({"sales"})),
+        hr_tables={**HR_TABLES, "orders": "SELECT 800 AS amount"},
+    )
+    try:
+        await add_sql(ctx, "sales", "orders_q", "SELECT COUNT(*) AS n FROM orders")
+        editor = session.editor
+        editor.dashboard = AssetModel(asset_id="dash", user_id="sam", title="Orders")
+        uid = editor.to_model().node(session.ops.instance_id("orders_q")).uid
+        editor.add_component(
+            "Lumen/sql", _graph.config_of(session.ops, "orders_q"), instance_id="hr",
+            copied_from={"asset": "dash", "uid": uid},
+        )
+        session.ops.connect(_graph.feeding_all(session.ops, "orders_q.source")[0], "hr.source")
+        await _graph.settled(session.ops, "hr")
+        placed = set(_graph.nodes(session.ops))
+
+        for read in (
+            lambda: run_sql(ctx, "SELECT SUM(amount) AS total FROM orders", source="app:hr"),
+            lambda: add_sql(ctx, "app:hr", "total_q", "SELECT SUM(amount) AS total FROM orders"),
+        ):
+            with pytest.raises(ModelRetry, match="permission") as info:
+                await read()
+            assert "125" not in str(info.value) and "800" not in str(info.value), info.value
+        with pytest.raises(ModelRetry, match="No source 'app:payroll'"):
+            await run_sql(ctx, "SELECT SUM(amount) AS total FROM orders", source="app:payroll")
+        assert set(_graph.nodes(session.ops)) == placed
+    finally:
+        session.close()
+
+
 async def test_agent_refuses_unauthorized_table_queries_and_metrics():
     finance = Identity("bob", groups=frozenset({"finance"}))
     session, ctx = _session(finance)

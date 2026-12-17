@@ -15,7 +15,9 @@ from lumen.agent import AgentSession, _graph
 from lumen.agent.assistant import INSTRUCTIONS
 from lumen.agent.authoring import add_sql
 from lumen.agent.data import list_tables, resolve_input, run_sql
-from lumen.flowdash import SQL_ID, bind_source, set_row_ceiling
+from lumen.flowdash import (
+    SOURCE_ALIASES_KEY, SQL_ID, bind_source, set_row_ceiling,
+)
 from lumen.flowdash.nodes import result_table
 from lumen.sources.duckdb import DuckDBSource
 
@@ -183,6 +185,34 @@ async def test_an_app_source_named_like_another_ones_alias_keeps_its_name(ctx, s
     assert "the app's source 'app2:paid_2'" in await list_tables(ctx)
     assert "123" in await run_sql(ctx, "SELECT n FROM paid", "app2:paid_2")
     assert "456" in await run_sql(ctx, "SELECT n FROM paid", "app:paid_2")
+
+
+async def test_an_app_source_alias_skips_a_configured_source_alias(ctx, session):
+    host = DuckDBSource(uri=":memory:", tables={"paid": "SELECT 123 AS n"})
+    literal = DuckDBSource(uri=":memory:", tables={"paid": "SELECT 456 AS n"})
+    third = DuckDBSource(uri=":memory:", tables={"paid": "SELECT 789 AS n"})
+    for value, ref in [(host, "paid_2"), (literal, "app:paid_2"), (third, "third")]:
+        bind_source(session.editor, value, ref)
+    session.editor.context[SOURCE_ALIASES_KEY] = {"app2:paid_2": "third"}
+    session.add_sql("paid", PAID)
+
+    assert "789" in await run_sql(ctx, "SELECT n FROM paid", "app2:paid_2")
+    _copy(session, "paid", "paid_2")
+    await _graph.settled(session.ops, "paid_2")
+
+    listed = await list_tables(ctx)
+    assert "- app3:paid_2 (duckdb SQL): paid" in listed and "the app's source 'app3:paid_2'" in listed, listed
+    assert "789" in await run_sql(ctx, "SELECT n FROM paid", "app2:paid_2")
+    assert "123" in await run_sql(ctx, "SELECT n FROM paid", "app3:paid_2")
+
+    await add_sql(ctx, "app3:paid_2", "placed", "SELECT n FROM paid")
+    await add_sql(ctx, "app2:paid_2", "configured", "SELECT n FROM paid")
+    await _graph.settled(session.ops, "placed")
+    await _graph.settled(session.ops, "configured")
+    assert "123" in await run_sql(ctx, "SELECT n FROM placed", "placed")
+    assert "789" in await run_sql(ctx, "SELECT n FROM configured", "configured")
+    assert "789" in await run_sql(ctx, "SELECT n FROM paid", "app2:paid_2")
+    assert "123" in await run_sql(ctx, "SELECT n FROM paid", "app3:paid_2")
 
 
 def test_resolve_input_falls_back_to_the_only_source_only_for_unknown_names(ctx, session):
