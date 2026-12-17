@@ -25,7 +25,7 @@ from panel import cache as pn_cache, state as pn_state
 from .actor import PROMPTS_DIR, LLMUser
 from .config import get_markitdown
 from .embeddings import Embeddings, NumpyEmbeddings
-from .models import YesNo
+from .models import ChunkContext, YesNo
 from .utils import log_debug
 
 # tqdm.auto draws notebook widgets, which need ipywidgets; without it tqdm
@@ -73,7 +73,7 @@ class VectorStore(LLMUser):
 
     prompts = param.Dict(
         default={
-            "main": {"template": PROMPTS_DIR / "VectorStore" / "main.jinja2"},
+            "main": {"template": PROMPTS_DIR / "VectorStore" / "main.jinja2", "response_model": ChunkContext},
             "should_situate": {
                 "template": PROMPTS_DIR / "VectorStore" / "should_situate.jinja2",
                 "response_model": YesNo,
@@ -208,14 +208,9 @@ class VectorStore(LLMUser):
 
         messages = [{"role": "user", "content": chunk}]
         response = await self._invoke_prompt(
-            "main", messages, {}, document=document, previous_context=previous_context, metadata=metadata, response_model=str
+            "main", messages, {}, document=document, previous_context=previous_context, metadata=metadata or {}
         )
-
-        # Handle both response formats - string or response object
-        if isinstance(response, str):
-            return response
-        else:
-            return response.choices[0].message.content
+        return response.context
 
     @pn_cache
     def _chunk_text(self, text: str, chunk_size: int | None = None, chunk_func: Callable | None = None, **chunk_func_kwargs) -> list[str]:

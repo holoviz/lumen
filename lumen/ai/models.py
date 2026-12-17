@@ -69,6 +69,11 @@ class YesNo(BaseModel):
     yes: bool = Field(description="True if yes, otherwise False.")
 
 
+class ChunkContext(BaseModel):
+
+    context: str = Field(description="A short description that situates the chunk within the document.")
+
+
 class ThinkingYesNo(BaseModel):
 
     chain_of_thought: str = Field(

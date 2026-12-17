@@ -57,11 +57,7 @@ class BaseViewAgent(BaseLumenAgent):
             except Exception:
                 last_output = ""
 
-            catalog = None
-            if "metaset" in context:
-                catalog = context["metaset"].catalog
-            elif "dbtsl_metaset" in context:
-                catalog = context["dbtsl_metaset"].catalog
+            catalog = context["metaset"].catalog if "metaset" in context else None
 
             columns_context = ""
             if catalog is not None:

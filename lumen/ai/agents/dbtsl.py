@@ -1,11 +1,13 @@
 import asyncio
 import json
+import re
 import typing as t
 
 import param
 
 from pydantic import BaseModel, Field
 
+from ...data.sql import validate_read_only_sql
 from ...pipeline import Pipeline
 from ...sources.base import BaseSQLSource, Source
 from ...transforms.sql import SQLLimit
@@ -14,13 +16,13 @@ from ..context import TContext
 from ..editors import SQLEditor
 from ..llm import Message
 from ..models import RetrySpec
-from ..schemas import DbtslMetaset, get_metaset
+from ..schemas import DbtslMetaset, Metaset, get_metaset
 from ..services import DbtslMixin
 from ..utils import (
     get_pipeline, report_error, retry_llm_output, stream_details,
 )
 from .base_lumen import BaseLumenAgent
-from .sql import SQLOutputs
+from .sql import SQLAgent, SQLOutputs
 
 
 class DbtslQueryParams(BaseModel):
@@ -70,6 +72,8 @@ class DbtslQueryParams(BaseModel):
 class DbtslOutputs(SQLOutputs):
 
     dbtsl_metaset: DbtslMetaset
+
+    metaset: Metaset
 
 
 class DbtslAgent(BaseLumenAgent, DbtslMixin):
@@ -151,7 +155,7 @@ class DbtslAgent(BaseLumenAgent, DbtslMixin):
                     "order_by": output.order_by,
                     "where": output.where,
                 }
-                expr_slug = output.expr_slug
+                expr_slug = self._safe_expr_slug(output.expr_slug)
 
                 # Ensure required fields are present
                 if "metrics" not in query_params or not query_params["metrics"]:
@@ -187,6 +191,7 @@ class DbtslAgent(BaseLumenAgent, DbtslMixin):
                 # Log the compiled SQL for debugging
                 step.stream(f"\nCompiled SQL:\n```sql\n{sql_query}\n```", replace=False)
 
+            validate_read_only_sql(sql_query, self.source.dialect)
             sql_expr_source = self.source.create_sql_expr_source({expr_slug: sql_query})
 
             # Apply transforms
@@ -204,6 +209,20 @@ class DbtslAgent(BaseLumenAgent, DbtslMixin):
             raise e
         return pipeline, sql_query
 
+    def _safe_expr_slug(self, expr_slug: str) -> str:
+        """
+        Reduce the model's slug to a plain identifier that does not collide with
+        an existing table, since it names the table the compiled query is
+        materialized as.
+        """
+        slug = re.sub(r"[^0-9a-z_]+", "_", expr_slug.lower()).strip("_")
+        if not slug or slug[0].isdigit():
+            slug = f"dbtsl_{slug}".rstrip("_")
+        source_tables = self.source.tables if self.source.tables is not None else {}
+        if isinstance(source_tables, list):
+            source_tables = dict.fromkeys(source_tables, "")
+        return SQLAgent._unique_expr_slug(slug, source_tables)
+
     async def respond(
         self,
         messages: list[Message],
@@ -217,6 +236,9 @@ class DbtslAgent(BaseLumenAgent, DbtslMixin):
         out = self._editor_type(
             component=pipeline, title=step_title, spec=sql_query
         )
-        context = await out.render_context()
-        context["dbtsl_metaset"] = await get_metaset([pipeline.source], [pipeline.table])
-        return [out], t.cast(DbtslOutputs, context)
+        outputs = await out.render_context()
+        outputs["sql"] = sql_query
+        outputs["metaset"] = await get_metaset([pipeline.source], [pipeline.table])
+        if "dbtsl_metaset" in context:
+            outputs["dbtsl_metaset"] = context["dbtsl_metaset"]
+        return [out], t.cast(DbtslOutputs, outputs)
