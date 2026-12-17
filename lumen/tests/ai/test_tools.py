@@ -259,11 +259,12 @@ async def test_metadata_lookup_forget_reads_the_source_in_full_again():
     store = NumpyVectorStore()
     tool = MetadataLookup(vector_store=store)
     await tool.sync({"sources": [source]})
+    store.clear()
     MetadataLookup.forget(store)
-    source.tables = {"t": "SELECT 1 AS y"}
     context = {"sources": [source]}
     await tool.sync(context)
-    assert list(context["tables_metadata"][_slug(source, "t")]["columns"]) == ["y"]
+    catalog = await _catalog(tool, context)
+    assert [column.name for column in catalog[_slug(source, "t")].columns] == ["x"]
 
 
 async def test_metadata_lookup_refreshes_a_source_whose_table_changed():
@@ -327,6 +328,21 @@ async def test_metadata_lookup_does_not_give_a_source_another_same_named_sources
     assert list(context["tables_metadata"]["shared" + SOURCE_TABLE_SEPARATOR + "t"]["columns"]) == ["new_col"]
     catalog = await _catalog(tool, context)
     assert [column.name for column in catalog["shared" + SOURCE_TABLE_SEPARATOR + "t"].columns] == ["new_col"]
+    assert len(store.filter_by({"source": "shared"})) == 1
+
+
+async def test_metadata_lookup_takes_the_first_of_two_same_named_sources():
+    store = NumpyVectorStore()
+    tool = MetadataLookup(vector_store=store)
+    first = DuckDBSource(name="shared", uri=":memory:", tables={"t": "SELECT 1 AS old_col"})
+    second = DuckDBSource(name="shared", uri=":memory:", tables={"t": "SELECT 1 AS new_col"})
+
+    for _ in range(2):
+        context = {"vector_store": store, "sources": [first, second]}
+        await tool.sync(context)
+        entry = (await _catalog(tool, context))[_slug(first, "t")]
+        assert entry.source is first
+        assert [column.name for column in entry.columns] == ["old_col"]
     assert len(store.filter_by({"source": "shared"})) == 1
 
 

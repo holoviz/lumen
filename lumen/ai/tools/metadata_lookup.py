@@ -173,12 +173,20 @@ class MetadataLookup(VectorLookupTool):
         await update_task
 
     @staticmethod
-    def _in_scope(results: list[dict[str, Any]], context: TContext) -> list[dict[str, Any]]:
+    def _sources_by_name(sources: list[Source]) -> dict[str, Source]:
+        """Map each name to the first source with it, since slugs and SQL resolve sources by name."""
+        by_name = {}
+        for source in sources:
+            by_name.setdefault(source.name, source)
+        return by_name
+
+    @classmethod
+    def _in_scope(cls, results: list[dict[str, Any]], context: TContext) -> list[dict[str, Any]]:
         """Drop hits on tables a source in context no longer lists, e.g. excluded or removed ones."""
         # Lowercased, since a table's metadata key can differ from its listed name in case
         tables = {
-            source.name: {table.lower() for table in source.get_tables()}
-            for source in context.get("sources", [])
+            name: {table.lower() for table in source.get_tables()}
+            for name, source in cls._sources_by_name(context.get("sources", [])).items()
         }
         return [
             result for result in results
@@ -309,7 +317,14 @@ class MetadataLookup(VectorLookupTool):
 
         log_debug(f"[MetadataLookup] Starting _update_vector_store for {len(sources)} sources")
 
-        for source in sources:
+        by_name = self._sources_by_name(sources)
+        if ignored := sorted({s.name for s in sources if by_name[s.name] is not s}):
+            self.param.warning(
+                f"Multiple sources are named {', '.join(map(repr, ignored))}; only the first "
+                "of each name is looked up. Give every source a unique name."
+            )
+
+        for source in by_name.values():
             tables = source.get_tables()
             signature = _signature(source, tables)
             async with self._progress_lock:
