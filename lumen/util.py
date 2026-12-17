@@ -557,10 +557,134 @@ def resolve_module_reference(reference, component_type=None):
             f"Module {module!r} has no member {ctype}."
         )
     component = getattr(module, ctype)
-    if component_type and not (isinstance(component, component_type) or issubclass(component, component_type)):
+    if component_type and not (
+        isinstance(component, component_type) or
+        (isinstance(component, type) and issubclass(component, component_type))
+    ):
         raise ValueError(f"{cls_name} reference {reference!r} did not resolve "
                          f"to a {cls_name!r} subclass.")
     return component
+
+# Functions a serialized rx expression may apply: the operators and builtins
+# param.reactive applies and pure math functions, so a spec cannot name e.g.
+# os.system, operator.methodcaller or operator.setitem.
+_RX_OPERATORS = frozenset({
+    'abs', 'add', 'and_', 'contains', 'eq', 'floordiv', 'ge', 'getitem', 'gt',
+    'inv', 'invert', 'is_', 'is_not', 'le', 'lshift', 'lt', 'matmul', 'mod',
+    'mul', 'ne', 'neg', 'not_', 'or_', 'pos', 'pow', 'rshift', 'sub',
+    'truediv', 'truth', 'xor',
+})
+_RX_BUILTINS = frozenset({
+    'abs', 'bool', 'dict', 'divmod', 'float', 'int', 'len', 'list', 'max',
+    'min', 'next', 'pow', 'round', 'set', 'sorted', 'str', 'sum', 'tuple',
+})
+
+# Methods a serialized rx expression may call by name, per type of the value
+# it is called on: those of the builtin value types that leave the value alone.
+_RX_MUTATING_METHODS = frozenset({
+    'append', 'clear', 'extend', 'insert', 'pop', 'popitem', 'remove',
+    'reverse', 'setdefault', 'sort', 'update',
+})
+_RX_METHODS = {
+    vtype: frozenset(
+        name for name in dir(vtype) if not name.startswith('_')
+    ) - _RX_MUTATING_METHODS
+    for vtype in (bool, dict, float, int, list, str, tuple)
+}
+
+
+def resolve_rx_operation(reference: str):
+    """Resolve the function of a serialized rx operation, if it is allowed."""
+    module, _, name = reference.rpartition('.')
+    allowed = (
+        (module in ('operator', '_operator') and name in _RX_OPERATORS) or
+        (module == 'builtins' and name in _RX_BUILTINS) or
+        (module == 'math' and not name.startswith('_'))
+    )
+    if not allowed:
+        raise ValueError(
+            f"rx operation {reference!r} is not allowed in a specification; "
+            "only operators, math and basic builtin functions are."
+        )
+    return resolve_module_reference(reference)
+
+
+def check_rx_method(name: str, value) -> None:
+    """
+    Raise unless a serialized rx expression may call method ``name`` on ``value``.
+
+    The method is looked up on whatever object the expression holds, so only
+    non-mutating methods of builtin value types are allowed.
+    """
+    if name not in _RX_METHODS.get(type(value), ()):
+        raise ValueError(
+            f"rx method {name!r} on a {type(value).__name__} is not allowed in "
+            "a specification; only non-mutating methods of str, int, float, "
+            "bool, list, tuple and dict values are."
+        )
+
+
+# Functions Lumen itself serializes as references
+_SPEC_FUNCTION_REFERENCES = frozenset({'lumen.util._set_backend_opts'})
+
+
+def resolve_class_reference(reference: str, component_type=None) -> type:
+    """
+    Resolve a class a specification refers to, optionally requiring it to be
+    a subclass of ``component_type``, without instantiating it.
+    """
+    cls = resolve_module_reference(reference, component_type)
+    if not isinstance(cls, type) and reference not in _SPEC_FUNCTION_REFERENCES:
+        raise ValueError(f"Reference {reference!r} did not resolve to a class.")
+    return cls
+
+
+# Packages whose classes a specification may pass as a parameter value
+_SPEC_CLASS_PACKAGES = {'bokeh', 'builtins', 'geoviews', 'holoviews', 'lumen', 'panel', 'param'}
+
+
+def check_class_value(owner: str, pname: str, parameter: param.Parameter | None, cls: type) -> None:
+    """
+    Raise unless a specification may pass ``cls`` to ``parameter``.
+
+    The receiving parameter may call the class, so only Parameterized classes,
+    builtin types and classes from the HoloViz packages are allowed, unless the
+    parameter is a ClassSelector for classes, which validates the class itself.
+    """
+    if not isinstance(cls, type):
+        return
+    if issubclass(cls, param.Parameterized) or cls.__module__.split('.')[0] in _SPEC_CLASS_PACKAGES:
+        return
+    if isinstance(parameter, param.ClassSelector) and not parameter.is_instance:
+        return
+    raise ValueError(
+        f"{owner}.{pname} cannot be given the class "
+        f"{cls.__module__}.{cls.__name__} by a specification; only Parameterized "
+        "classes, builtin types and classes from HoloViz packages are allowed."
+    )
+
+
+# Parameters whose deserializers treat a string as a file path and read it,
+# with pandas.read_pickle or numpy.load among the readers.
+_PATH_DESERIALIZERS = tuple({
+    param.Array, param.DataFrame, getattr(param, 'DataFrameLike', param.DataFrame)
+})
+
+
+def refuse_file_path(owner: str, pname: str, parameter: param.Parameter, value) -> None:
+    """
+    Raise if deserializing ``value`` would make ``parameter`` read a file.
+
+    Spec values come from YAML files, URLs, saved dashboards and LLMs, so a
+    string must never reach a deserializer that loads it from the server's
+    disk, which for a pickle means running code.
+    """
+    if isinstance(value, str) and isinstance(parameter, _PATH_DESERIALIZERS):
+        raise ValueError(
+            f"{owner} cannot read {pname!r} from a file path; spec values "
+            "are never loaded from files on the server."
+        )
+
 
 def is_ref(value):
     """

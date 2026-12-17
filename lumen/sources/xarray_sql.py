@@ -206,11 +206,9 @@ class XArraySQLSource(BaseSQLSource):
         else:
             from xarray_sql import XarrayContext
             self._ctx = XarrayContext()
-        chunk_spec = self._resolve_chunks(self._dataset, self.chunks)
-
-        for var_name in self._dataset.data_vars:
+        for var_name, variable in self._dataset.data_vars.items():
             var_ds = self._dataset[[var_name]]
-            var_chunks = {k: v for k, v in chunk_spec.items() if k in var_ds.dims}
+            var_chunks = self._resolve_chunks(variable, self.chunks)
             if duckdb:
                 # A view, not xarray_sql.register: register binds the table to
                 # this connection only, and DuckDBSource queries through cursors
@@ -223,13 +221,13 @@ class XArraySQLSource(BaseSQLSource):
             self.tables = list(self._registered_tables)
 
     @staticmethod
-    def _resolve_chunks(dataset, chunks):
-        """Resolve chunk specification for registration with the SQL engine."""
+    def _resolve_chunks(variable, chunks):
+        """Resolve chunk sizes for a variable registered with the SQL engine."""
         if isinstance(chunks, dict):
-            return chunks
-        if dataset.chunks:
-            return {dim: sizes[0] for dim, sizes in dataset.chunks.items()}
-        return dict(dataset.sizes)
+            return {dim: size for dim, size in chunks.items() if dim in variable.dims}
+        if variable.chunksizes:
+            return {dim: sizes[0] for dim, sizes in variable.chunksizes.items()}
+        return dict(variable.sizes)
 
     @classmethod
     def _load_dataset(cls, dataset, uri, engine, chunks, open_kwargs, variables):

@@ -111,7 +111,11 @@ class DuckDBSource(BaseSQLSource):
 
     dialect = 'duckdb'
 
-    _install_extension_pattern = re.compile(r"^\s*INSTALL\s+([A-Za-z_][\w]*)\s*;?\s*$", re.IGNORECASE)
+    _install_extension_pattern = re.compile(
+        r"^\s*INSTALL\s+([A-Za-z_][\w]*)(?:\s+FROM\s+community)?\s*;?\s*$", re.IGNORECASE
+    )
+
+    _extension_name_pattern = re.compile(r"^[A-Za-z_]\w*$")
 
     def __init__(self, **params):
         connection = params.pop('_connection', None)
@@ -363,6 +367,41 @@ class DuckDBSource(BaseSQLSource):
                     self._set_axis_order()
                 return
             raise
+
+    def load_extension(self, name: str) -> None:
+        """
+        Install and load a DuckDB extension.
+
+        A core extension is installed from DuckDB's default repository, and
+        any other from its community repository, e.g. ``h3``. The statements
+        are added to ``initializers``, so a source rebuilt from its spec
+        loads the extension again. Loading one the source has is a no-op.
+
+        Parameters
+        ----------
+        name: str
+            The extension's name, e.g. ``"spatial"`` or ``"h3"``.
+        """
+        if not self._extension_name_pattern.match(name):
+            raise ValueError(f"{name!r} is not a DuckDB extension name.")
+        repository = "" if self._is_core_extension(name) else " FROM community"
+        for statement in (f"INSTALL {name}{repository};", f"LOAD {name};"):
+            if statement not in self.initializers:
+                self._run_initializer(statement)
+                self.initializers = [*self.initializers, statement]
+
+    def _is_core_extension(self, name: str) -> bool:
+        """Whether DuckDB ships the extension, under its name or an alias, rather than its community repository."""
+        with self._connection.cursor() as cursor:
+            extensions = cursor.execute(
+                "SELECT extension_name, aliases, installed_from FROM duckdb_extensions()"
+            ).fetchall()
+        name = name.lower()
+        # A community extension is listed only once installed, and then from 'community'
+        return any(
+            installed_from in ("", "core") and name in (extension.lower(), *(alias.lower() for alias in aliases))
+            for extension, aliases, installed_from in extensions
+        )
 
     def _is_file_path(self, table_expr: str) -> bool:
         """

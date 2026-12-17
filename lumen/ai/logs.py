@@ -77,7 +77,7 @@ class ChatLogs(param.Parameterized):
             except Exception:
                 log_debug("Failed to insert message")
                 return
-            self.conn.commit()
+        self.conn.commit()
 
     def update_status(self, message_id, liked=None, disliked=None, removed=None):
         self.cursor.execute(

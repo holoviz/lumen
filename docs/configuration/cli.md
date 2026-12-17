@@ -117,6 +117,7 @@ If not specified, Lumen auto-detects from environment variables. When no key is 
 | `bedrock` | AWS credentials |
 | `anthropic-bedrock` | AWS credentials |
 | `openrouter` | `OPENROUTER_API_KEY` |
+| `orcarouter` | `ORCAROUTER_API_KEY` |
 | `kilo` | `KILO_API_KEY` |
 | `litellm` | Keys for the providers it routes to |
 | `ai-catalyst` | `AI_CATALYST_API_KEY` |
@@ -257,7 +258,6 @@ lumen-ai serve data/*.csv \
 ## View all options
 
 ``` bash
-lumen-ai serve --help
+lumen-ai --version     # Print Lumen version (-v)
+lumen-ai serve --help  # Show all serve flags including Panel server options
 ```
-
-Shows all available flags including Panel server options.

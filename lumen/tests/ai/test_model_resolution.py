@@ -43,8 +43,10 @@ OPENAI_FAMILY = [
 
 
 @pytest.mark.parametrize("make, cls, system, model_name, url", OPENAI_FAMILY)
-def test_to_pydantic_ai_converts_the_openai_family(make, cls, system, model_name, url):
+def test_to_pydantic_ai_converts_the_openai_family(make, cls, system, model_name, url, monkeypatch):
     _require("openai")
+    # A local server like AI Navigator takes no key, so the OpenAI client falls back to the environment.
+    monkeypatch.setenv("OPENAI_API_KEY", "dummy")
     model = to_pydantic_ai(make())
     assert type(model).__name__ == cls
     assert model.system == system

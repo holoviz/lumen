@@ -208,27 +208,50 @@ def _grid_element(element: Any) -> Any:
     return None
 
 
+def _axes(element: Any) -> tuple[str, str] | None:
+    """The columns on a plot's x and y axes, or None when it does not have two."""
+    if isinstance(element, hv.DynamicMap):
+        # Its kdims are its slider dimensions, so the axes are the shown step's
+        element = element.last
+    # A by= chart's kdims are its categories, so the axes are a layer's, the basemap tiles left out
+    while isinstance(element, (hv.Overlay, hv.NdOverlay)):
+        element = next((item for item in reversed(element.values()) if not isinstance(item, hv.Tiles)), None)
+    if element is None or len(element.kdims) < 2:
+        return None
+    return element.kdims[0].name, element.kdims[1].name
+
+
+def _measurable(column: pd.Series) -> bool:
+    """Whether a click's distance to a column's values can be taken."""
+    return pd.api.types.is_numeric_dtype(column) or pd.api.types.is_datetime64_any_dtype(column)
+
+
 def _tap_stream(element: Any, view: View, on_rows: Callable[[pd.DataFrame | None], None]) -> hv.streams.Tap:
     stream = hv.streams.Tap(source=element)
-    # A DynamicMap's kdims are its slider dimensions, not its axes
-    if view.x and view.y:
-        xcol, ycol = view.x, view.y
-    else:
-        xcol, ycol = (dim.name for dim in element.kdims[:2])
 
     def on_tap(x=None, y=None):
-        df = as_pandas(view.pipeline.data)
-        if x is None or y is None or xcol not in df or ycol not in df:
+        if x is None or y is None:
             return
         # The plot on screen, which the slider steps; the stream's source can be a copy of it
         shown = view._panel.object
+        if view.x and view.y:
+            axes = (view.x, view.y)
+        else:
+            # Read on each tap, since a DynamicMap has no step drawn until it is shown
+            axes = _axes(shown if isinstance(shown, hv.DynamicMap) else element)
+        df = as_pandas(view.pipeline.data)
+        if axes is None or not all(col in df and _measurable(df[col]) for col in axes):
+            return
+        xcol, ycol = axes
         if isinstance(shown, hv.DynamicMap) and shown.kdims and shown.current_key is not None:
             # Only the step the slider shows, not every step's cells
             key = shown.current_key if isinstance(shown.current_key, tuple) else (shown.current_key,)
             for dim, value in zip(shown.kdims, key, strict=False):
                 if dim.name in df:
                     df = df[df[dim.name] == value]
-        on_rows(df.loc[[_nearest(df, xcol, ycol, x, y)]])
+        df = df.dropna(subset=[xcol, ycol])
+        if not df.empty:
+            on_rows(df.loc[[_nearest(df, xcol, ycol, x, y)]])
     stream.add_subscriber(on_tap)
     return stream
 

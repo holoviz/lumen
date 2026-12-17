@@ -1,4 +1,5 @@
 from typing import get_args
+from unittest.mock import patch
 
 import pandas as pd
 import pytest
@@ -91,7 +92,9 @@ async def test_respond_returns_the_state_a_follow_up_goes_on_from(llm, backend):
 
 async def test_respond_with_confirm_returns_a_planned_answer_on_the_backend(llm, backend):
     _chat_only(llm)
-    planned, _ = await backend.respond("How many rows?", _messages("How many rows?"), confirm=True)
+    planned, _ = await answer_module._respond(
+        backend, "How many rows?", _messages("How many rows?"), None, None, None, confirm=True,
+    )
     assert planned.status == "planned" and planned._backend is backend
     assert (await planned.arun()).status == "success" and planned._backend is backend
 
@@ -139,11 +142,76 @@ async def test_refine_on_the_backend_changes_the_chart(llm, backend, frame_sourc
     assert refined.spec["mark"] == "line" and refined._backend is backend
 
 
+async def test_refining_an_answer_goes_through_its_backend(llm, backend, frame_source):
+    view = VegaLiteView(
+        pipeline=Pipeline(source=frame_source, table="tiny"),
+        spec={"mark": "bar", "encoding": {
+            "x": {"field": "category", "type": "nominal"},
+            "y": {"field": "value", "type": "quantitative"},
+        }},
+    )
+    answer = Answer(
+        backend=backend, editor=VegaLiteEditor(component=view), llm=llm,
+        plan=Plan(ActorTask(VegaLiteAgent(n_doc_pages=0), title="Chart", instruction="Chart"), title="Chart"),
+        question="Value by category?", source=frame_source, spec=view.spec, sql="SELECT * FROM tiny",
+        status="success", value="B is largest.", view=view,
+    )
+    llm.set_responses([RetrySpec(chain_of_thought="Change the mark", edits=[ReplaceLine(line_no=8, line="mark: line")])])
+    with patch.object(backend, "refine", wraps=backend.refine) as refine:
+        refined = await answer.arefine("Use a line")
+    refine.assert_awaited_once_with(answer, "Use a line")
+    assert refined.spec["mark"] == "line"
+
+
+async def test_typed_on_the_backend_reads_a_one_cell_result_without_a_call(llm, backend):
+    source = read({"n": pd.DataFrame({"n": [3]})})
+    answer = Answer(
+        backend=backend, llm=llm, pipeline=Pipeline(source=source, table="n"),
+        question="How many rows?", source=source, status="success", value="Three.",
+    )
+    with patch.object(llm, "invoke", side_effect=AssertionError("a one-cell result needs no call")):
+        await backend.typed(answer, int)
+    assert answer.result == 3 and answer._returns is int
+
+
 async def test_explore_on_the_backend_opens_the_ui(llm, backend):
     _chat_only(llm)
     answer, _ = await backend.respond("How many rows?", _messages("How many rows?"))
     ui = backend.explore(answer)
     assert ui.llm is llm
+
+
+async def test_exploring_an_answer_goes_through_its_backend(llm, backend):
+    _chat_only(llm)
+    answer, _ = await backend.respond("How many rows?", _messages("How many rows?"))
+    with patch.object(backend, "explore", wraps=backend.explore) as explore:
+        ui = answer.explore()
+    explore.assert_called_once_with(answer)
+    assert ui.llm is llm
+
+
+async def test_running_a_planned_answer_goes_through_its_backend(llm, backend):
+    _chat_only(llm)
+    planned, state = await answer_module._respond(
+        backend, "How many rows?", _messages("How many rows?"), None, None, None, confirm=True,
+    )
+    assert planned._pending is state
+    with patch.object(backend, "run", wraps=backend.run) as run:
+        await planned.arun()
+    run.assert_awaited_once_with(planned, state)
+    assert planned.status == "success" and planned._pending is None
+
+
+async def test_a_run_that_raises_keeps_the_planned_answer_runnable(llm, backend):
+    _chat_only(llm)
+    planned, state = await answer_module._respond(
+        backend, "How many rows?", _messages("How many rows?"), None, None, None, confirm=True,
+    )
+    with patch.object(backend, "run", side_effect=RuntimeError("cancelled")):
+        with pytest.raises(RuntimeError, match="cancelled"):
+            await planned.arun()
+    assert planned._pending is state and planned.status == "planned"
+    assert (await planned.arun()).status == "success" and planned._pending is None
 
 
 def test_usage_on_the_backend_collects_calls_inside_the_block(llm, backend):
