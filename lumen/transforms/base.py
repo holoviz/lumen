@@ -354,6 +354,26 @@ def _is_day(value: Any) -> bool:
     return isinstance(value, dt.date) and not isinstance(value, dt.datetime)
 
 
+def _day_bounds(start: Any, start_in: bool, end: Any, end_in: bool) -> tuple[Any, bool, Any, bool]:
+    """
+    Make date bounds stand for their whole day: an excluded start moves to
+    the next day and an included end to an excluded next day. An included
+    ``date.max`` end leaves the range open above.
+    """
+    if _is_day(start) and not start_in and start < dt.date.max:
+        start, start_in = start + dt.timedelta(days=1), True
+    if _is_day(end) and end_in:
+        if end == dt.date.max:
+            end = None
+        else:
+            end, end_in = end + dt.timedelta(days=1), False
+    return start, start_in, end, end_in
+
+
+def _midnight(value: Any) -> Any:
+    return dt.datetime(value.year, value.month, value.day) if _is_day(value) else value
+
+
 @dataclass(frozen=True)
 class Range:
     """
@@ -388,8 +408,14 @@ class Range:
 
     @property
     def matches_nothing(self) -> bool:
-        """Whether a bound is NaT, which no value compares with."""
-        return _is_nat(self.start) or _is_nat(self.end)
+        """
+        Whether a bound is NaT, which no value compares with, or the start
+        excludes the last day there is.
+        """
+        return (
+            _is_nat(self.start) or _is_nat(self.end)
+            or (_is_day(self.start) and self.start == dt.date.max and self.closed in ("right", "neither"))
+        )
 
     def bounds(self, temporal: bool = False) -> tuple[Any, bool, Any, bool]:
         """
@@ -400,13 +426,10 @@ class Range:
         start, end = _as_bound(self.start), _as_bound(self.end)
         start_in = self.closed in ("both", "left")
         end_in = self.closed in ("both", "right")
-        if temporal and _is_day(start):
-            day = start if start_in else start + dt.timedelta(days=1)
-            start, start_in = dt.datetime(day.year, day.month, day.day), True
-        if temporal and _is_day(end):
-            day = end + dt.timedelta(days=1) if end_in else end
-            end, end_in = dt.datetime(day.year, day.month, day.day), False
-        return start, start_in, end, end_in
+        if not temporal:
+            return start, start_in, end, end_in
+        start, start_in, end, end_in = _day_bounds(start, start_in, end, end_in)
+        return _midnight(start), start_in, _midnight(end), end_in
 
     def to_spec(self) -> dict[str, Any]:
         """

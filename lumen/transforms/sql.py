@@ -25,7 +25,8 @@ from sqlglot.optimizer import optimize
 from ..config import SOURCE_TABLE_SEPARATOR
 from ..util import detect_file_encoding
 from .base import (
-    Range, Transform, _is_range, parse_conditions, spec_conditions,
+    Range, Transform, _day_bounds, _is_range, parse_conditions,
+    spec_conditions,
 )
 
 Dialect.classes['postgresql'] = Dialect.get('postgres')
@@ -711,11 +712,19 @@ class SQLFilterBase(SQLTransform):
         return spec
 
     @staticmethod
-    def _range_value_condition(column_expr: Column, value: Range) -> Expression | None:
-        """Build the condition of a ``Range``; a date bound stands for its whole day."""
-        if value.matches_nothing:
-            return column_expr.eq(Null())
-        start, start_in, end, end_in = value.bounds(temporal=True)
+    def _bounds_condition(
+        column_expr: Column, start, start_in: bool, end, end_in: bool
+    ) -> Expression | None:
+        """
+        Build the condition of a range whose None bounds leave that side open.
+
+        A date bound stands for its whole day and is written as the date
+        alone, the end as an excluded next day, rather than as midnight and
+        23:59:59: a date stored as TEXT (as SQLite does) compares as a string,
+        so '2001-05-17' sorts before '2001-05-17 00:00:00', while typed DATE
+        and TIMESTAMP columns read the date as its midnight either way.
+        """
+        start, start_in, end, end_in = _day_bounds(start, start_in, end, end_in)
         lower = upper = None
         if start is not None:
             literal = SQLLiteral.string(str(start))
@@ -729,23 +738,20 @@ class SQLFilterBase(SQLTransform):
             return and_(lower, upper)
         return lower if lower is not None else upper
 
+    @classmethod
+    def _range_value_condition(cls, column_expr: Column, value: Range) -> Expression | None:
+        """Build the condition of a ``Range``; a date bound stands for its whole day."""
+        if value.matches_nothing:
+            return column_expr.eq(Null())
+        return cls._bounds_condition(column_expr, *value.bounds())
+
     def _boolean(self, value: bool) -> Expression:
         return Boolean(this=value) if self.boolean_literals else SQLLiteral.number(int(value))
 
-    @staticmethod
-    def _range_condition(column_expr: Column, start, end) -> Expression | None:
-        """Build a range condition where a None bound leaves that side open."""
-        if start is None and end is None:
-            return None
-        if isinstance(start, dt.date) and not isinstance(start, dt.datetime):
-            start = f"{start} 00:00:00"
-        if isinstance(end, dt.date) and not isinstance(end, dt.datetime):
-            end = f"{end} 23:59:59"
-        if start is None:
-            return column_expr <= SQLLiteral.string(str(end))
-        if end is None:
-            return column_expr >= SQLLiteral.string(str(start))
-        return column_expr.between(SQLLiteral.string(str(start)), SQLLiteral.string(str(end)))
+    @classmethod
+    def _range_condition(cls, column_expr: Column, start, end) -> Expression | None:
+        """Build an inclusive range condition where a None bound leaves that side open."""
+        return cls._bounds_condition(column_expr, start, True, end, True)
 
     def _build_filter_conditions(self, conditions: list) -> list:
         """
@@ -787,9 +793,7 @@ class SQLFilterBase(SQLTransform):
             elif isinstance(val, dt.datetime):
                 filters.append(column_expr.eq(SQLLiteral.string(str(val))))
             elif isinstance(val, dt.date):
-                start = SQLLiteral.string(f"{val} 00:00:00")
-                end = SQLLiteral.string(f"{val} 23:59:59")
-                filters.append(column_expr.between(start, end))
+                filters.append(self._range_condition(column_expr, val, val))
             elif isinstance(val, tuple) and len(val) == 2:
                 range_filter = self._range_condition(column_expr, *val)
                 if range_filter is not None:
