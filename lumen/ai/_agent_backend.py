@@ -17,12 +17,13 @@ from pydantic import TypeAdapter, ValidationError, create_model
 from sqlglot import exp
 
 from ..config import SOURCE_TABLE_SEPARATOR
+from ..data.utils import format_error
+from ..sources.data import joins_grids
+from ..sources.xarray_sql import XArraySQLSource
 from ..util import as_pandas, log
-from ._legacy_backend import _shapes
-from .models import model_fingerprint
+from .models import _shapes, model_fingerprint
 from .sharing import mask_frame, sharing
 from .usage import UsageCollector
-from .utils import format_error
 
 if TYPE_CHECKING:
     from pydantic_ai.models import Model
@@ -32,15 +33,9 @@ if TYPE_CHECKING:
     from ..sources import Source
     from ..sources.data import DataT
     from .answer import Answer
-    from .backends import AnswerBackend
-
-CONFIRM_UNSUPPORTED = (
-    "confirm=True is not supported on the agent backend yet: the agent plans and runs "
-    "in one turn. Ask without confirm, or use a Lumen LLM to run on the legacy backend."
-)
 
 
-def _legacy_view(parts: Any) -> Any:
+def _chart_view(parts: Any) -> Any:
     """
     The answer's chart as the Lumen ``VegaLiteView`` that ``lumen.ai``'s
     ``Answer`` draws and exports, over the pipeline the turn answered with.
@@ -142,7 +137,10 @@ class AgentBackend:
     holds copies of its pipeline and chart, so they outlive the session.
     """
 
-    def __init__(self, model: Model, source: Source, visible_slugs: set[str] | None = None):
+    def __init__(
+        self, model: Model, source: Source, visible_slugs: set[str] | None = None, *, max_rows: int | None = 1_000_000,
+    ):
+        self.max_rows = max_rows
         self.model = model
         self.source = source
         self.visible_slugs = visible_slugs
@@ -156,8 +154,11 @@ class AgentBackend:
 
     def _session(self) -> Conversation:
         from ..agent import AgentSession
+        from ..flowdash.nodes import set_row_ceiling
 
-        return Conversation(AgentSession(self.source, self.model, instructions=self._instructions()))
+        session = AgentSession(self.source, self.model, instructions=self._instructions())
+        set_row_ceiling(session.editor, self.max_rows if self.max_rows is not None else 2**63 - 1)
+        return Conversation(session)
 
     def _count(self, usage: UsageCollector) -> None:
         for scope in self._scopes:
@@ -179,7 +180,7 @@ class AgentBackend:
 
     async def _turn(
         self, state: AgentState | None, question: str, messages: list[dict[str, str]],
-        data: DataT | Pipeline | None, agents: list | None,
+        data: DataT | Pipeline | None,
     ) -> Answer:
         """
         One turn on the session of state if it is at its tip, sending only
@@ -187,13 +188,31 @@ class AgentBackend:
         as a transcript.
         """
         from ..agent import answer_parts
-        from .answer import Answer
+        from .answer import (
+            Answer, Plan, _density_view, _row_cap_hit, step_title_callback,
+        )
+        from .testing import MissingRecording
 
         conversation = None if state is None else state.live()
         if conversation is None:
             conversation = self._session()
         session = conversation.session
-        turn = await session.ask(_render(_unseen(conversation.seen, messages)))
+        progress = step_title_callback.get()
+        if progress is not None:
+            from panel_agents.events import ToolCallStart
+
+            def on_event(event):
+                if isinstance(event, ToolCallStart):
+                    progress(event.tool_name)
+
+            unsubscribe = session.runner.state.subscribe(on_event)
+        try:
+            turn = await session.ask(_render(_unseen(conversation.seen, messages)))
+        finally:
+            if progress is not None:
+                unsubscribe()
+        if isinstance(session.runner.error, MissingRecording):
+            raise session.runner.error
         parts = answer_parts(session, turn)
         self._count(parts.usage)
         conversation.seen = [*messages, {"role": "assistant", "content": parts.value}]
@@ -203,37 +222,37 @@ class AgentBackend:
         if not failed and (outside := self._outside(parts)):
             # The agent's source holds every table; it is only told which to use
             failed, parts.error = True, f"The agent read {', '.join(outside)}, which this question is not about."
+        if isinstance(self.source, XArraySQLSource) or joins_grids(self.source):
+            note = "Grid charts are not available yet. Ask for a table or plot the data with xarray."
+            if failed:
+                parts.error = f"{parts.error} {note}"
+            elif parts.spec is None:
+                parts.value = f"{parts.value}\n\n{note}".strip()
+        view = _chart_view(parts)
+        if view is not None and (dense := _density_view(view, parts.pipeline)) is not view:
+            view, parts.spec = dense, None
         answer = Answer(
-            agents=agents, backend=self, context=AgentState(conversation, conversation.seen), data=data, llm=self.model,
+            plan=Plan.from_calls(question, parts.steps),
+            _backend=self, context=AgentState(conversation, conversation.seen), data=data, llm=self.model,
             error=parts.error, pipeline=parts.pipeline, question=question, source=self.source,
             spec=parts.spec, sql=parts.sql, status="error" if failed else "success",
-            usage=parts.usage, value=parts.value or (f"Lumen could not answer {question!r}." if failed else ""),
-            view=_legacy_view(parts), visible_slugs=self.visible_slugs,
+            truncated_at=_row_cap_hit(parts.pipeline), usage=parts.usage, view=view,
+            value=parts.value or (f"Lumen could not answer {question!r}." if failed else ""),
         )
-        answer._turn_steps = parts.steps
         return answer
 
     async def respond(
         self, question: str, messages: list[dict[str, str]], state: AgentState | None = None, *,
-        data: DataT | Pipeline | None = None, agents: list | None = None, confirm: bool = False,
+        data: DataT | Pipeline | None = None,
     ) -> tuple[Answer, AgentState]:
-        """
-        One agent turn, going on from state's session while nothing has
-        moved it on, else in a new one. Raises NotImplementedError with confirm.
-        """
-        if confirm:
-            raise NotImplementedError(CONFIRM_UNSUPPORTED)
-        answer = await self._turn(state, question, messages, data, agents)
+        """Continue the session at its tip or start a new one from the messages."""
+        answer = await self._turn(state, question, messages, data)
         return answer, answer._context
-
-    async def run(self, answer: Answer, state: Any) -> tuple[Answer, Any]:
-        raise NotImplementedError(CONFIRM_UNSUPPORTED)
 
     async def refine(self, answer: Answer, instruction: str) -> Answer:
         """
         A follow-up turn asking for the change, after the conversation as it
-        stood when answer was made. Unlike the legacy backend's refine, the
-        agent may query the data again.
+        stood when answer was made. The agent may query the data again.
         """
         if answer.status == "error":
             raise ValueError("This answer failed, so it has no chart to refine. Use answer.retry() to ask again.")
@@ -241,7 +260,7 @@ class AgentBackend:
         if not isinstance(state, AgentState):
             raise ValueError("refine needs the conversation this answer was made in.")
         messages = [*state.seen, {"role": "user", "content": instruction}]
-        refined = await self._turn(state, answer.question, messages, answer._data, answer._agents)
+        refined = await self._turn(state, answer.question, messages, answer._data)
         refined._conversation, refined._history = answer._conversation, answer._history
         return refined
 
@@ -253,6 +272,7 @@ class AgentBackend:
         from pydantic_ai import Agent
 
         from ..agent.headless import _turn_usage
+        from .testing import MissingRecording
 
         answer._returns = returns
         if answer.status != "success":
@@ -274,6 +294,8 @@ class AgentBackend:
         )
         try:
             result = await agent.run(content)
+        except MissingRecording:
+            raise
         except Exception as e:
             answer.param.update(status="error", error=f"The answer could not be read as {name}: {format_error(e)}")
             return
@@ -316,7 +338,7 @@ class AgentBackend:
         answer from. lumen.agent's prompts and tools are not in it, so a cached
         answer outlives a change to them within one process.
         """
-        return "\0".join(("agent", model_fingerprint(self.model), self._instructions()))
+        return "\0".join(("agent", model_fingerprint(self.model), self._instructions(), str(self.max_rows)))
 
     @contextmanager
     def usage(self):
@@ -326,7 +348,3 @@ class AgentBackend:
             yield collector
         finally:
             self._scopes.remove(collector)
-
-
-if TYPE_CHECKING:
-    _satisfies: type[AnswerBackend] = AgentBackend

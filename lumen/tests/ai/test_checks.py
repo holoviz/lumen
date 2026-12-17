@@ -6,9 +6,11 @@ try:
 except ModuleNotFoundError:
     pytest.skip("lumen.ai could not be imported, skipping tests.", allow_module_level=True)
 
+from pydantic_ai.messages import ModelResponse, ToolCallPart
+from pydantic_ai.models.function import FunctionModel
+
 from lumen.ai.checks import acheck
 from lumen.sources.data import read
-from lumen.tests.ai.conftest import MockLLM
 
 
 @pytest.fixture
@@ -18,16 +20,17 @@ def penguins():
     })})
 
 
-class RuleLLM(MockLLM):
-    """Writes the query for a plain-language rule, and keeps the prompt."""
-
+class RuleLLM(FunctionModel):
     query = "SELECT * FROM penguins WHERE body_mass_g < 2000"
-    prompt = None
 
-    async def invoke(self, messages, system="", response_model=None, **kwargs):
-        self.prompt = messages[-1]["content"]
-        self.asked_for = response_model.model_fields["query"].description
-        return response_model(query=self.query)
+    def __init__(self):
+        super().__init__(self.respond)
+
+    def respond(self, messages, info):
+        self.prompt = messages[-1].parts[0].content
+        tool, = info.output_tools
+        self.asked_for = tool.parameters_json_schema["properties"]["query"]["description"]
+        return ModelResponse(parts=[ToolCallPart(tool.name, {"query": self.query})])
 
 
 async def test_a_sql_rule_that_holds_passes(penguins):

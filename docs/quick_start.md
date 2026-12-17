@@ -14,6 +14,18 @@ Using Anthropic, Gemini, Mistral, OpenRouter, a local model or a coding CLI you 
 !!! tip "No API key?"
     Skip the `export` and add `--provider kilo` to the command below. Kilo's free tier works without an account.
 
+## Ask in a notebook
+
+```python
+import lumen
+
+source = lumen.read("https://datasets.holoviz.org/penguins/v1/penguins.csv")
+answer = source.ask("Which species is heaviest on average?", llm="openai:gpt-6-luna")
+answer
+```
+
+Open Steps to see which tools the FlowDash agent used. You can also pass a pydantic-ai model or use `llm=Kilo()` from `lumen.ai.llm` without an account. See [Lumen in notebooks](getting_started/lumen_in_notebooks.md) for installation and examples.
+
 ## Start Chatting with Data
 
 === "Command Line"

@@ -6,22 +6,27 @@ run in pytest.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import sqlglot
 
 from pydantic import Field, create_model
 
+from ..data.sql import validate_read_only_sql
+from ..data.utils import format_error
 from ..sources import Source
 from ..sources.base import BaseSQLSource
 from ..transforms.sql import SQLLimit
-from .agents.sql import validate_read_only_sql
 from .answer import (
-    _as_input_type, _default_llm, _read_kinds, _run,
+    _answer_model, _as_input_type, _read_kinds, _run,
 )
-from .llm import Llm
+from .models import _check_options
 from .sharing import sharing
-from .utils import format_error
+
+if TYPE_CHECKING:
+    from pydantic_ai.models import Model
+
+    from .llm import Llm
 
 #: Offending rows kept on a result; count has them all
 MAX_ROWS = 1_000
@@ -73,7 +78,7 @@ def _is_sql(rule: str, dialect: str) -> bool:
     )) for statement in statements)
 
 
-async def _rule_sql(source: Source, rule: str, table: str | None, llm: Llm) -> str:
+async def _rule_sql(source: Source, rule: str, table: str | None, llm: Model) -> str:
     """One LLM call writing the query that returns the rows breaking a rule."""
     tables = [table] if table else source.get_tables()
     # share="none" allows names only
@@ -88,14 +93,14 @@ async def _rule_sql(source: Source, rule: str, table: str | None, llm: Llm) -> s
     model = create_model("Check", query=(str, Field(description=(
         f"One {source.dialect} SELECT returning every row that breaks the rule, and no rows when the rule holds."
     ))))
-    out = await llm.invoke(
-        [{"role": "user", "content": f"Rule: {rule}\n\nTables and columns:\n{schemas}"}],
-        system="Write the SQL query that finds the rows breaking the rule.", response_model=model,
-    )
-    return out.query
+    from pydantic_ai import Agent
+
+    agent = Agent(llm, output_type=model, instructions="Write the SQL query that finds the rows breaking the rule.")
+    result = await agent.run(f"Rule: {rule}\n\nTables and columns:\n{schemas}")
+    return result.output.query
 
 
-async def acheck(source: Source, rule: str, table: str | None = None, *, llm: Llm | None = None) -> CheckResult:
+async def acheck(source: Source, rule: str, table: str | None = None, *, llm: Llm | Model | str | None = None, **options) -> CheckResult:
     """
     Check a rule against the data and return the rows that break it.
 
@@ -104,10 +109,11 @@ async def acheck(source: Source, rule: str, table: str | None = None, *, llm: Ll
     call turns into that SELECT; result.sql holds it, so a test can pin it.
     table limits a plain-language rule to one table.
     """
+    _check_options(options)
     if not isinstance(source, BaseSQLSource):
         raise ValueError("check runs SQL, so it needs a SQL source, such as one from lumen.read.")
     dialect = source.dialect
-    sql = rule if _is_sql(rule, dialect) else await _rule_sql(source, rule, table, llm or _default_llm())
+    sql = rule if _is_sql(rule, dialect) else await _rule_sql(source, rule, table, _answer_model(llm))
     # A trailing semicolon would end the query inside the wrappers below
     sql = sql.strip().rstrip(";").strip()
     validate_read_only_sql(sql, dialect)
@@ -123,6 +129,6 @@ async def acheck(source: Source, rule: str, table: str | None = None, *, llm: Ll
     )
 
 
-def check(source: Source, rule: str, table: str | None = None, *, llm: Llm | None = None) -> CheckResult:
+def check(source: Source, rule: str, table: str | None = None, *, llm: Llm | Model | str | None = None, **options) -> CheckResult:
     """Check a rule against the data. See acheck."""
-    return _run(acheck(source, rule, table, llm=llm), "Checking the data")
+    return _run(acheck(source, rule, table, llm=llm, **options), "Checking the data")
