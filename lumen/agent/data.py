@@ -50,7 +50,9 @@ from ..flowdash.audit import record_query
 from ..flowdash.catalog import hidden_reads, turned_off
 from ..flowdash.home import scope_of
 from ..flowdash.metrics import Metric
-from ..flowdash.nodes import effective_limit, result_query, result_table
+from ..flowdash.nodes import (
+    effective_limit, filter_columns, result_query, result_table,
+)
 from ..flowdash.results import expand, results_of
 from ..flowdash.transforms import (
     COLUMN_USES, COUNT_COLUMN, TRANSFORM_COMPONENTS,
@@ -771,12 +773,12 @@ def withhold_dashboard(ops, doc: Any, verified: bool = True) -> Any:
     node the model or the user wrote stays, e.g. SQL, a metric or the text
     of a heading no node feeds. Unless ``verified``, i.e. ``doc`` is the
     open dashboard, nothing tells what its nodes read, so every other
-    config is withheld. A global filter keeps its column where a node on the
-    open dashboard lists it and its values where every node with that
-    column and every view the filter reaches shares them, and each step's
-    generated summary, which may name a filter on a withheld column, is
-    withheld, also on a dashboard without nodes. The widgets keep their values; only
-    what the model reads changes.
+    config is withheld. A global filter keeps its column where a node on
+    the open dashboard lists it and its values where every node that could
+    carry that column shares them, and each step's generated summary,
+    which may name a filter on a withheld column, is withheld, also on a
+    dashboard without nodes. The widgets keep their values; only what the
+    model reads changes.
     """
     if not _restricted() or not isinstance(doc, dict):
         return doc
@@ -834,68 +836,53 @@ _FILTER_VALUES = ("value", "exclude")
 def _withhold_filter(ops, nodes: dict, entry: Any, of, verified: bool) -> Any:
     """
     The global filter ``entry`` with what data sharing withholds replaced
-    by :data:`WITHHELD`: its column and label unless a node on the open
-    dashboard lists that column, and its values, e.g. a default
-    selection, unless every node with that column and every view the
-    filter reaches shares its values (see :func:`_filter_shared`).
+    by :data:`WITHHELD`. Only its widget stays unless it is ``verified``,
+    a filter of the open dashboard, and sharing shares labels. Its column
+    stays where a node on the open dashboard lists it among its rows and
+    shares their labels, and its values, e.g. a default selection, where
+    every node that could carry the column shares them (see
+    :func:`_carriers`), whether or not a view shows it, since a view
+    removed later leaves the default behind.
     """
     if not isinstance(entry, dict):
         return WITHHELD
-    column = entry.get("column")
-    shown: list[Disclosure] = []
-    for name in nodes:
-        try:
-            frame = _graph.output(ops, name, "data")
-            columns = {str(c) for c in frame.columns}
-        except Exception:
-            continue
-        if str(column) in columns:
-            shown.append(of(name))
-    if not any(d.labels for d in shown):
-        return {key: (value if key == "widget" else WITHHELD) for key, value in entry.items()}
-    if not (verified and all(d.values and column not in d.masked for d in shown)
-            and _filter_shared(ops, nodes, entry, of)):
+    redacted = {key: (value if key == "widget" else WITHHELD) for key, value in entry.items()}
+    if not verified or sharing.share == "none":
+        # Nothing to check against, and nothing read: a node's rows may run a cold query
+        return redacted
+    column = str(entry.get("column"))
+    carriers, complete = _carriers(ops, nodes, column)
+    if not any(own and of(name).labels for name, own in carriers):
+        return redacted
+    if sharing.share != "sample" or not (carriers and complete) or not all(
+        own and of(name).values and column not in of(name).masked for name, own in carriers
+    ):
         return {key: (WITHHELD if key in _FILTER_VALUES else value) for key, value in entry.items()}
     return entry
 
 
-def _row_columns(ops, name: str) -> set[str]:
-    """The columns of the rows node ``name`` outputs, from its pipeline's schema or its data."""
-    if port := _graph.pipeline_port(ops, name):
-        return {str(c) for c in pipeline_columns(_graph.output(ops, name, port))}
-    return {str(c) for c in _graph.output(ops, name, "data").columns}
-
-
-def _filter_shared(ops, nodes: dict, entry: dict, of) -> bool:
+def _carriers(ops, nodes: dict, column: str) -> tuple[list[tuple[str, bool]], bool]:
     """
-    Whether data sharing shares the values of the column global filter
-    ``entry`` filters in every view on the open dashboard it reaches, as
-    FlowDash decides: one listing the column among those it can be
-    filtered on, e.g. a metric's dimension its result lacks, and not
-    excluded. A view shares them when what feeds it shares them and,
-    while masking, has the column among its rows, since a column only
-    a filter reads was never classified. False when that cannot be told.
+    The nodes on the open dashboard whose pipeline a global filter on
+    ``column`` could filter, as FlowDash decides from their schema
+    without fetching rows, each with whether the column is among its rows
+    rather than e.g. a metric dimension its result lacks, which was never
+    classified. And whether every node's pipeline could be read: one still
+    computing or failed may carry the column too.
     """
-    column = str(entry.get("column"))
-    excluded = set(entry.get("exclude") or ())
-    try:
-        filters = ops.editor._global_filters
-        names = {ops.instance_id(name): name for name in nodes}
-        for instance_id in filters.targets():
-            name = names.get(instance_id)
-            if name in excluded or column not in (filters.columns(instance_id) or ()):
+    found, complete = [], True
+    for name in nodes:
+        try:
+            if (port := _graph.pipeline_port(ops, name)) is None:
                 continue
-            if name is None:
-                return False
-            shown = of(name)
-            if not shown.values or column in shown.masked:
-                return False
-            feeder = _graph.upstream(ops, name)
-            if sharing.mask_pii and (feeder is None or column not in _row_columns(ops, feeder)):
-                return False
-    except Exception:
-        return False
-    return True
+            own = pipeline_columns(pipeline := _graph.output(ops, name, port))
+            filterable = filter_columns(pipeline) or own
+        except Exception:
+            complete = False
+            continue
+        if column in filterable:
+            found.append((name, column in own))
+    return found, complete
 
 
 #: What a dashboard tool returns instead of a dashboard, which carries no data

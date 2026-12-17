@@ -1861,8 +1861,9 @@ async def test_a_dashboard_without_nodes_withholds_its_step_summaries_and_filter
         assert set(summaries) == {"<withheld by data sharing>"}, text
 
 
-async def test_a_global_filter_default_is_withheld_where_any_view_it_reaches_masks_or_lacks_its_column(
-    ctx, monkeypatch,
+@pytest.mark.parametrize("visible", [False, True])
+async def test_a_global_filter_default_is_withheld_where_any_node_masks_or_lacks_its_column(
+    ctx, monkeypatch, visible,
 ):
     from lumen.agent.authoring import add_table
 
@@ -1892,6 +1893,55 @@ async def test_a_global_filter_default_is_withheld_where_any_view_it_reaches_mas
     assert filters["copy"]["value"] == "<withheld by data sharing>", text
     assert filters["person"]["value"] == "<withheld by data sharing>", text
     assert filters["score"]["value"] == [-1000, 13], text
+    # The nodes that carry the masked origin still hold it once no view shows them
+    ops.remove_node("copied_table")
+    ops.remove_node("heads_table")
+    if visible:
+        add_table(ctx, "unrelated", "unrelated_table")
+    text = await _dashboard_read(ctx)
+    assert "523456789" not in text and "Zebulon" not in text, text
+    filters = {entry["column"]: entry for entry in yaml.safe_load(text.split("\n", 1)[1])["filters"]}
+    assert filters["copy"]["value"] == "<withheld by data sharing>", text
+    assert filters["person"]["value"] == "<withheld by data sharing>", text
+    assert filters["score"]["value"] == [-1000, 13], text
+
+
+async def test_redacting_global_filters_runs_no_unrelated_query(ctx, monkeypatch):
+    from panel_flowdash.asset_store import MemoryAssetStore
+
+    from lumen.agent.authoring import add_table
+    from lumen.sources.duckdb import DuckDBSource
+
+    monkeypatch.setattr(sharing, "share", "schema")
+    await list_tables(ctx)
+    ops = ctx.deps.ops
+    await add_sql(ctx, "data", "rows", "SELECT employer, score FROM people")
+    add_table(ctx, "rows", "rows_table")
+    ops.add_filter("employer", value=["Xylograph Ltd"])
+    ops.editor.store = MemoryAssetStore()
+    dashboard_id = ops.save()
+    ops.new_dashboard("other")
+    await add_sql(ctx, "data", "firms", "SELECT employer FROM contacts")
+    add_table(ctx, "firms", "firms_table")
+    calls = []
+    for method in ("_fetch_df", "_execute_resolving_tables"):
+        original = getattr(DuckDBSource, method)
+        monkeypatch.setattr(DuckDBSource, method, lambda self, cursor, sql, *a, _o=original, **k: (
+            calls.append(sql) if "sum(salary)" in sql.lower() else None, _o(self, cursor, sql, *a, **k))[1])
+    # A cold metric under the stored dashboard's node name, which nothing has computed
+    ops.add_node("Lumen/metric", {"metric": "pay", "measures": ["total_salary"], "dimensions": ["employer"]},
+                 name="rows")
+    ops.add_filter("employer", value=["Quokka Works"])
+    calls.clear()
+    stored = await _dashboard_read(ctx, args={"dashboard_id": dashboard_id})
+    assert "Xylograph" not in stored and calls == [], (calls, stored)
+    monkeypatch.setattr(sharing, "share", "none")
+    live = await _dashboard_read(ctx)
+    assert "Quokka" not in live and calls == [], (calls, live)
+    # A live read that checks the filter reads the cold metric's schema, not its rows
+    monkeypatch.setattr(sharing, "share", "schema")
+    live = await _dashboard_read(ctx)
+    assert "Quokka" not in live and calls == [], (calls, live)
 
 
 @pytest.mark.parametrize("setting", [("share", "schema"), ("share", "none"), ("mask_pii", True)])
