@@ -212,6 +212,69 @@ source = DuckDBSource(
 
 1. Required for HTTP/S3 access
 
+### Configure DuckDB and query a join
+
+Each entry in `initializers` runs on its own DuckDB cursor before `DuckDBSource`
+opens the tables. Queries use separate cursors, so use `SET GLOBAL` for settings
+that later initializers or queries need to see.
+
+SQL tables can reference file tables by name. Here, `orders.csv` contains
+`region_id` and `amount`, and `regions.csv` maps each `region_id` to a `region`.
+
+``` py title="Join two CSV files"
+from lumen.sources.duckdb import DuckDBSource
+
+source = DuckDBSource(
+    initializers=["SET GLOBAL TimeZone = 'Europe/Copenhagen'"],
+    tables={
+        "orders": "orders.csv",
+        "regions": "regions.csv",
+        "sales_by_region": """
+            SELECT region, SUM(amount) AS total
+            FROM orders JOIN regions USING (region_id)
+            GROUP BY region
+        """,
+    },
+)
+source.get("sales_by_region")
+source.execute("SELECT current_setting('TimeZone')")
+```
+
+### Configure DuckDB for Azure Blob Storage
+
+If only `/tmp` is writable, run `SET GLOBAL home_directory = '/tmp'` before
+`INSTALL` so DuckDB installs extensions under `/tmp/.duckdb/extensions`.
+To change only the
+[extension directory](https://duckdb.org/docs/stable/extensions/installing_extensions),
+use `SET GLOBAL extension_directory = '/tmp/extensions'` instead.
+
+`LOAD` and `CREATE SECRET` apply to the whole DuckDB instance. For extension
+settings such as `azure_transport_option_type`, use `SET GLOBAL` so queries
+see them too. This YAML source uses the [Azure credential chain](https://duckdb.org/docs/stable/extensions/azure).
+Replace `myaccount` and the blob URI with your account and file.
+
+``` yaml title="Azure Blob Storage with DuckDB 1.5 or later"
+sources:
+  sales:
+    type: duckdb
+    initializers:
+      - SET GLOBAL home_directory = '/tmp'
+      - INSTALL azure
+      - LOAD azure
+      - SET GLOBAL azure_transport_option_type = 'curl'
+      - >
+        CREATE SECRET (TYPE azure, PROVIDER credential_chain,
+                       ACCOUNT_NAME 'myaccount')
+    tables:
+      orders: az://mycontainer/orders.parquet
+```
+
+`SET GLOBAL home_directory` requires DuckDB 1.5 or later. On earlier versions,
+a separate `INSTALL` initializer won't see a plain `SET home_directory`.
+Replace the first three entries in `initializers` with a single string so
+all three statements run on the same cursor:
+`"SET home_directory = '/tmp'; INSTALL azure; LOAD azure"`.
+
 ### xarray for scientific data
 
 Query N-dimensional scientific datasets (NetCDF, Zarr, HDF5, GRIB) with SQL via Apache DataFusion:

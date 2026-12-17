@@ -38,10 +38,10 @@ from markdown_it import MarkdownIt
 from panel.config import panel_extension
 from panel.pane import Markdown, Vega
 from panel.pane.vega import ds_to_records
-from panel.widgets import CodeEditor
-from panel_material_ui import (
+from panel.ui import (
     Alert, Button, Card, ChatInterface, Column, Row,
 )
+from panel.widgets import CodeEditor
 from pydantic import TypeAdapter
 from sqlglot import exp
 
@@ -56,7 +56,8 @@ from ..sources.duckdb import DuckDBSource
 from ..sources.xarray_sql import XArraySQLSource
 from ..transforms.sql import SQLLimit
 from ..util import (
-    as_pandas, geometry_columns, geometry_to_geojson, is_geodataframe, log,
+    as_pandas, geometry_columns, geometry_to_geojson, in_kernel as _in_kernel,
+    is_geodataframe, log,
 )
 from ..views import VegaLiteView, View, hvPlotView
 from ..views.base import GRIDDED_KINDS, hvPlotBaseView, hvPlotUIView
@@ -92,18 +93,6 @@ if TYPE_CHECKING:
 
 # HTML off: the answer is LLM output and goes into the notebook's text/html
 _MARKDOWN = MarkdownIt("gfm-like", {"html": False})
-
-
-def _in_kernel() -> bool:
-    """Whether code runs in a Jupyter kernel, where Panel output gets comms."""
-    try:
-        from IPython import get_ipython
-    except ImportError:
-        return False
-    try:
-        return get_ipython().kernel is not None
-    except AttributeError:  # no IPython at all, or a terminal IPython
-        return False
 
 
 def _load_extensions() -> None:

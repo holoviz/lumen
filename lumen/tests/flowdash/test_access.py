@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import weakref
 
+from types import SimpleNamespace
+
 import pytest
 
 pytest.importorskip("duckdb")
@@ -25,7 +27,7 @@ from lumen.flowdash.access import (
     ADMIN_KEY, IDENTITY_KEY, bind_identity, can_access, file_reads,
     has_access_rules, is_admin, sql_access_denied,
 )
-from lumen.flowdash.app import build_routes
+from lumen.flowdash.app import _lumen_session, build_routes
 from lumen.flowdash.catalog import set_assistant
 from lumen.flowdash.catalog_admin import CatalogSettings
 from lumen.flowdash.choices import (
@@ -33,7 +35,7 @@ from lumen.flowdash.choices import (
     source_presets, table_choices, table_presets,
 )
 from lumen.flowdash.data_section import DataPage
-from lumen.flowdash.metrics import ProjectMetrics
+from lumen.flowdash.metrics import ProjectMetrics, serves_lumen, shows_data
 from lumen.flowdash.metrics_admin import MetricsSettings
 from lumen.flowdash.nodes import add_legacy_tables
 from lumen.flowdash.project import (
@@ -438,7 +440,16 @@ def test_data_section_and_admin_views_filter_by_access(tmp_path):
     assert [m.name for m in admin_page.statuses] == ["headcount", "payroll", "orders_total", "public_orders"]
 
 
-def test_build_routes_attaches_session_access(tmp_path):
+@pytest.fixture
+def isolated_flowdash(monkeypatch):
+    import panel as pn
+
+    for name in ("FLOWDASH_USERS_DATABASE_URL", "FLOWDASH_DATABASE_URL", "FLOWDASH_ADMINS"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(pn.config, "authorize_callback", None)
+
+
+def test_build_routes_attaches_session_access(tmp_path, isolated_flowdash):
     csv = tmp_path / "orders.csv"
     csv.write_text("order_id,amount\n1,50\n2,75\n", encoding="utf-8")
     routes = build_routes([str(csv)], db_path=tmp_path / "dash.db")
@@ -448,6 +459,61 @@ def test_build_routes_attaches_session_access(tmp_path):
         assert callable(app.editor.context[ADMIN_KEY])
     finally:
         app.editor.dispose()
+
+
+def test_a_route_serving_no_app_is_served_as_it_is():
+    import panel as pn
+
+    from bokeh.document import Document
+    from panel.io.document import set_curdoc
+
+    page = pn.pane.Markdown("Not invited")
+    uploads = SimpleNamespace(attach=lambda app: pytest.fail("a page that isn't an app got uploads"))
+    marks = []
+
+    def factory():
+        marks.append((serves_lumen(), shows_data()))
+        return page
+
+    with set_curdoc(Document()):
+        assert _lumen_session(factory, uploads, data=True, default_title="Lumen")() is page
+        assert marks == [(True, True)]
+        assert (serves_lumen(), shows_data()) == (False, False)
+
+
+def test_a_route_serving_an_app_marks_its_document(tmp_path, isolated_flowdash):
+    from bokeh.document import Document
+    from panel.io.document import set_curdoc
+
+    csv = tmp_path / "orders.csv"
+    csv.write_text("order_id,amount\n1,50\n", encoding="utf-8")
+    routes = build_routes([str(csv)], db_path=tmp_path / "dash.db")
+    with set_curdoc(Document()):
+        app = routes["/"]()
+        try:
+            assert (serves_lumen(), shows_data()) == (True, True)
+        finally:
+            app.editor.dispose()
+
+
+def test_build_routes_serves_flowdash_sign_in_pages(tmp_path, monkeypatch, isolated_flowdash):
+    import panel as pn
+
+    users = pytest.importorskip("panel_flowdash.users")
+    if not hasattr(users, "NO_ACCESS_ROUTE"):
+        pytest.skip("panel-flowdash has no sign-in pages")
+    from panel_flowdash.app import FlowDashApp
+
+    monkeypatch.chdir(tmp_path)
+    csv = tmp_path / "orders.csv"
+    csv.write_text("order_id,amount\n1,50\n", encoding="utf-8")
+    project = tmp_path / "flowdash.yaml"
+    project.write_text("users:\n  access: invited\n", encoding="utf-8")
+    routes = build_routes([str(csv)], db_path=tmp_path / "dash.db", project=project)
+    for route in (users.NO_ACCESS_ROUTE, users.INVITE_ROUTE, f"{users.INVITE_ROUTE}/[^/]+"):
+        page = routes[route]()
+        assert isinstance(page, pn.viewable.Viewable)
+        assert not isinstance(page, FlowDashApp)
 
 
 def _instance(ops, name):

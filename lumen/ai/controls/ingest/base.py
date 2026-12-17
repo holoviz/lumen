@@ -5,8 +5,8 @@ import asyncio
 import param
 
 from panel.pane.markup import HTML
+from panel.ui import Button, Column as MuiColumn, Tabs
 from panel.viewable import Viewer
-from panel_material_ui import Button, Column as MuiColumn, Tabs
 
 from ....sources.duckdb import DuckDBSource
 from .progress import Progress

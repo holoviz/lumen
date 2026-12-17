@@ -9,7 +9,7 @@ import argparse
 
 from pathlib import Path
 
-from panel_flowdash import DashboardModel, DashboardStore, Permission
+from panel_flowdash import AssetModel, AssetStore, Permission
 from panel_flowdash.agent import dashboard_from_yaml
 
 HERE = Path(__file__).parent
@@ -22,21 +22,21 @@ SHARING = {
 DEFAULT_SHARING = Permission.from_spec(allow_edit_groups=["analysts"])
 
 
-def seed(store: DashboardStore, owner: str, reset: bool = False) -> list[str]:
+def seed(store: AssetStore, owner: str, reset: bool = False) -> list[str]:
     imported = []
     for path in sorted((HERE / "dashboards").glob("*.yaml")):
-        dashboard_id = path.stem
-        existing = store.find_by_id_or_title(dashboard_id)
+        asset_id = path.stem
+        existing = store.find_by_id_or_title(asset_id)
         # The lookup falls back to titles; only a dashboard with this id is the demo's.
-        if existing is not None and existing.dashboard_id == dashboard_id:
+        if existing is not None and existing.asset_id == asset_id:
             if not reset:
                 continue
-            store.delete_dashboard(existing.user_id, existing.dashboard_id)
+            store.delete_asset(existing.user_id, existing.asset_id)
         data = dashboard_from_yaml(path.read_text(encoding="utf-8"))
-        model = DashboardModel.from_dict({**data, "dashboard_id": dashboard_id, "user_id": owner})
-        model.permission = SHARING.get(dashboard_id, DEFAULT_SHARING)
-        store.save_dashboard(model)
-        imported.append(dashboard_id)
+        model = AssetModel.from_dict({**data, "asset_id": asset_id, "user_id": owner})
+        model.permission = SHARING.get(asset_id, DEFAULT_SHARING)
+        store.save_asset(model)
+        imported.append(asset_id)
     return imported
 
 
@@ -46,8 +46,8 @@ def main() -> None:
     parser.add_argument("--db", default=str(HERE / "dashboards.db"))
     parser.add_argument("--reset", action="store_true", help="Replace dashboards already in the store.")
     args = parser.parse_args()
-    for dashboard_id in seed(DashboardStore(args.db), args.owner, args.reset):
-        print(f"Imported {dashboard_id}")  # noqa: T201
+    for asset_id in seed(AssetStore(args.db), args.owner, args.reset):
+        print(f"Imported {asset_id}")  # noqa: T201
 
 
 if __name__ == "__main__":

@@ -118,7 +118,7 @@ def test_an_ad_hoc_query_says_how_it_computes_its_number():
 def test_views_read_ad_hoc_or_metric_labels_from_the_nodes_they_read(ops):
     kpi = ad_hoc_kpi(ops)
     provenance, by = ops.editor.node_provenance(kpi)
-    assert provenance.label == "Ad hoc" and provenance.kind == "ad hoc"
+    assert provenance.label == "Custom query" and provenance.kind == "ad hoc"
     assert provenance.detail.startswith("Sum of p_cap over all rows")
     assert by == ops.instance_id("total_capacity_agg")
     ops.add_node(SQL_ID, {"sql": "SELECT SUM(t_cap) AS turbines_mw FROM turbines"}, name="sql_total")
@@ -292,7 +292,7 @@ def test_pointing_a_kpi_at_the_metric_keeps_its_slot_and_undo_restores_it(ops):
     names = {n["name"] for n in ops.nodes()}
     assert {"total_capacity_agg", "total_capacity_value"} <= names and "capacity_metric" not in names
     assert output(ops, "total_capacity", "value") == INFLATED
-    assert editor.node_provenance(kpi)[0].label == "Ad hoc"
+    assert editor.node_provenance(kpi)[0].label == "Custom query"
     after = yaml.safe_load(dashboard_to_yaml(editor))
     assert after["nodes"] == before["nodes"] and after.get("edges") == before.get("edges")
 
@@ -426,7 +426,7 @@ def test_rows_from_ad_hoc_queries_are_labelled_ad_hoc(ops):
     provenance, by = ops.editor.node_provenance(ops.instance_id("chart"))
     assert by == ops.instance_id("by_state") and provenance.kind == "ad hoc"
     assert f"{provenance.label}: {provenance.detail}" == (
-        "Ad hoc: Sum of t_cap by t_state of turbines, computed by its own SQL query; no metric was used.")
+        "Custom query: Sum of t_cap by t_state of turbines, computed by its own SQL query; no metric was used.")
     ops.add_node(AGGREGATE_ID, {"columns": ["mw"], "method": "sum", "by": ["t_state"]}, name="regrouped")
     ops.connect("by_state.pipeline", "regrouped.pipeline")
     assert ops.editor.node_provenance(ops.instance_id("regrouped"))[0].detail == (
@@ -436,7 +436,7 @@ def test_rows_from_ad_hoc_queries_are_labelled_ad_hoc(ops):
     ops.add_node(AGGREGATE_ID, {"columns": ["p_cap"], "method": "sum", "by": ["t_state"]}, name="per_state")
     ops.connect("rows.pipeline", "per_state.pipeline")
     provenance, _ = ops.editor.node_provenance(ops.instance_id("per_state"))
-    assert (provenance.label, provenance.detail) == ("Ad hoc", "Sum of p_cap by t_state of rows; no metric was used.")
+    assert (provenance.label, provenance.detail) == ("Custom query", "Sum of p_cap by t_state of rows; no metric was used.")
     assert ops.editor.node_provenance(ops.instance_id("rows")) is None
 
 
@@ -455,7 +455,7 @@ def test_rows_a_query_only_picks_are_not_labelled(ops):
     ops.connect("src.source", "one.source")
     ops.add_node("Widgets/KPI", {"label": "Story"}, name="story")
     ops.connect("one.value", "story.value")
-    assert ops.editor.node_provenance(ops.instance_id("story"))[0].label == "Ad hoc"
+    assert ops.editor.node_provenance(ops.instance_id("story"))[0].label == "Custom query"
 
 
 # A query of strings has no number to give, so its former `value` is not wired here.
@@ -498,7 +498,7 @@ def test_an_edge_aggregating_ad_hoc_rows_says_so(ops):
     ops.add_node("Widgets/KPI", {"label": "Mean MW"}, name="mean_mw")
     ops.connect("by_state.data", "mean_mw.value", [{"op": "column", "column": "mw"}, {"op": "aggregate", "how": "mean"}])
     provenance, _ = ops.editor.node_provenance(ops.instance_id("mean_mw"))
-    assert provenance.label == "Ad hoc"
+    assert provenance.label == "Custom query"
     assert provenance.detail == ("Average of mw, taken on the dashboard over the rows of: Sum of t_cap by t_state of "
                                  "turbines, computed by its own SQL query; no metric was used.")
 

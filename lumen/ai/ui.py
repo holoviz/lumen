@@ -21,14 +21,14 @@ from panel.io.document import hold
 from panel.io.state import state
 from panel.layout import Column, FlexBox
 from panel.pane import SVG, Image, Markdown
-from panel.util import edit_readonly
-from panel.viewable import (
-    Child, Children, Viewable, Viewer,
-)
-from panel_material_ui import (
+from panel.ui import (
     Alert, Breadcrumbs, Button, ChatFeed, ChatInterface, ChatMessage,
     Column as MuiColumn, Dialog, Divider, Drawer, FileDownload, IconButton,
     MenuList, Page, Paper, Popup, Row, Select, Switch, Tabs, Typography,
+)
+from panel.util import edit_readonly
+from panel.viewable import (
+    Child, Children, Viewable, Viewer,
 )
 from panel_splitjs import HSplit, MultiSplit, VSplit
 

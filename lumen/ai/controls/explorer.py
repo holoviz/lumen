@@ -5,8 +5,8 @@ from typing import TYPE_CHECKING
 import param
 
 from panel.io import state
+from panel.ui import AutocompleteInput, Row
 from panel.viewable import Viewer
-from panel_material_ui import AutocompleteInput, Row
 
 from ...pipeline import Pipeline
 from ..config import SOURCE_TABLE_SEPARATOR

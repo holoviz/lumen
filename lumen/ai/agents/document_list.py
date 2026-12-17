@@ -2,7 +2,7 @@ import param
 
 from panel.layout import Column
 from panel.pane import PDF
-from panel_material_ui import Markdown
+from panel.ui import Markdown
 
 from ..context import ContextModel, TContext
 from ..schemas import Metaset

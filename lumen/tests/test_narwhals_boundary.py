@@ -211,7 +211,7 @@ def test_view_materializes_to_pandas(constructor):
 
 
 def test_pipeline_renders_itself(constructor):
-    """pn.panel(pipeline) drives Tabulator directly, not through View."""
+    """pn.panel(pipeline) previews through the inspector, not through View."""
     source = InMemorySource(tables={"t": constructor({"i": [0, 1, 2]})})
     Pipeline(source=source, table="t").__panel__()
 

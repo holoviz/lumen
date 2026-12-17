@@ -39,7 +39,7 @@ lumen serve data/flights data/weather.db --project flowdash.yaml \
 
 If `PANEL_COOKIE_SECRET` is set in your shell, leave out `--cookie-secret`: Panel refuses to start when it is given both ways. On Windows, `lumen serve` names the weather source after its whole path, so the *Weather and fleet* dashboard cannot find it; use `serve.py` there, which names it `weather`.
 
-`lumen serve` cannot register analyses, so the *Weather and fleet* dashboard's delay-profile tile only runs under `serve.py`, which serves the same app with the analysis registered and lets only analysts run it. It prints the URL to open (`http://localhost:5077/` by default; `127.0.0.1` works too):
+`lumen serve --analysis` can register the *Weather and fleet* dashboard's delay-profile analysis, but the demo's rule that only analysts may run it is set in `analyses.py`, so serve that tile with `serve.py`, which registers the analysis with that rule. It prints the URL to open (`http://localhost:5077/` by default; `127.0.0.1` works too):
 
 ```bash
 python serve.py --port 5077 --basic-auth demo_users.json --agent-model openrouter:openai/gpt-6-luna

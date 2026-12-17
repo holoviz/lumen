@@ -61,7 +61,7 @@ def _shape(result: Any) -> tuple[str, str]:
         return "", ""
     n_rows, n_cols, capped = shape
     rows = f"{'at least ' if capped else ''}{_count(n_rows, 'row')}"
-    return rows, f"{rows} {TIMES} {_count(n_cols, 'column')}"
+    return rows, rows if n_cols is None else f"{rows} {TIMES} {_count(n_cols, 'column')}"
 
 
 def _joined(names: Sequence[Any]) -> str:

@@ -14,6 +14,20 @@ from .serve import YAML_SUFFIXES, LumenServe
 
 __all__ = ["YAML_SUFFIXES", "LumenServe", "Run", "main"]
 
+# Options of the Lumen AI explorer, which lumen serve no longer serves. Launch
+# scripts may still pass them with API keys or endpoints, so only their names
+# are ever reported.
+RETIRED_OPTIONS = (
+    "--provider", "--api-key", "--provider-endpoint", "--validation-mode", "--temperature",
+    "--agents", "--model", "--model-kwargs", "--llm-model-url", "--logfire-tags",
+    "--code-execution",
+)
+
+
+def _option_names(argv: list[str]) -> list[str]:
+    """The option names among ``argv``, without the values given with ``=``."""
+    return [arg.split("=", 1)[0] for arg in argv if arg.startswith("-")]
+
 
 def main(args=None):
     parser = argparse.ArgumentParser(
@@ -39,7 +53,22 @@ def main(args=None):
     if len(argv) == 1:
         argv.append(LumenServe.name)
     argv = transform_cmds(argv)
-    args = parser.parse_args(argv[1:])
+    if retired := [name for name in _option_names(argv[1:]) if name in RETIRED_OPTIONS]:
+        parser.error(
+            f"{', '.join(dict.fromkeys(retired))} configured the Lumen AI explorer, which lumen serve "
+            "no longer serves. Run the explorer with 'lumen-ai serve', or give the FlowDash app's "
+            "agent its models with --agent-model or the project file's ai: section."
+        )
+    # Argparse would print unrecognized arguments with their values, which may be secrets.
+    args, unknown = parser.parse_known_args(argv[1:])
+    if unknown:
+        names = _option_names(unknown)
+        values = len(unknown) - len(names)
+        parser.error(
+            "unrecognized arguments"
+            + (f": {' '.join(names)}" if names else "")
+            + (f" ({values} value{'s' if values > 1 else ''} not shown)" if values else "")
+        )
 
     if not hasattr(args, "invoke"):
         parser.print_help()

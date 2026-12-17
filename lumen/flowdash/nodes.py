@@ -601,6 +601,22 @@ def result_source(pipeline: Pipeline) -> BaseSQLSource | None:
     return entry[1]
 
 
+def result_query(pipeline: Any) -> tuple[BaseSQLSource, str] | None:
+    """
+    The source the SQL or metric node that compiled ``pipeline`` runs on
+    and the full query that defines its result, as registered: no source
+    is derived and nothing is read, so it is safe on the event loop.
+    """
+    try:
+        entry = _RESULT_SOURCES.get(pipeline)
+    except TypeError:
+        return None
+    if entry is None:
+        return None
+    source, _table, sql, _schema = entry[0]
+    return source, sql
+
+
 def result_table(pipeline: Any) -> str | None:
     """The name a query on ``result_source(pipeline)`` reads the result by, None for no such result."""
     try:
@@ -1320,11 +1336,18 @@ def metric_dimensions(pipeline: Any) -> dict[str, tuple[str, str | None]]:
     return {name: spec for name, spec in dimensions.items() if name not in outputs}
 
 
-def filter_columns(pipeline: Any) -> list[str] | None:
-    """The columns a global filter can filter ``pipeline`` on: its own and ``metric_dimensions``."""
+def filter_columns(pipeline: Any) -> dict[str, str | None] | None:
+    """
+    The columns a global filter can filter ``pipeline`` on, its own and
+    ``metric_dimensions``, with their kinds (see ``pipeline_column_types``),
+    None where it is not known, so FlowDash shows each column's type.
+    """
     if not isinstance(pipeline, Pipeline):
         return None
-    return [*pipeline_columns(pipeline), *metric_dimensions(pipeline)]
+    columns: dict[str, str | None] = dict(pipeline_column_types(pipeline) or {})
+    for name, (_, kind) in metric_dimensions(pipeline).items():
+        columns.setdefault(name, kind)
+    return columns
 
 
 def global_conditions(pipeline: Pipeline, filters: Mapping[str, Any]) -> tuple[list[tuple[str, Any]], dict[str, str]]:
@@ -2076,7 +2099,7 @@ class GlobalFilterTarget:
         """``pipeline`` with the global filters that reach the node."""
         return globally_filtered(pipeline, self._global_filters, row_ceiling(self.editor))
 
-    def __flowdash_columns__(self) -> list[str] | None:
+    def __flowdash_columns__(self) -> dict[str, str | None] | None:
         return filter_columns(self._filter_pipeline())
 
     def __flowdash_apply_filters__(self, filters: Mapping[str, Any]) -> dict[str, str]:
@@ -2263,7 +2286,7 @@ class QueryablePipeline:
 
     def filterable_columns(self) -> list[str]:
         """The columns a filter can use: the result's own and the dimensions of a metric it aggregates."""
-        return filter_columns(self._pipeline) or []
+        return list(filter_columns(self._pipeline) or ())
 
     def filter_values(self, column: str) -> list[Any] | tuple[Any, Any] | None:
         """The ``(min, max)`` of a column its filter shows as a range, the distinct values of any other; unnamed, a number or time column of the result is a range; a metric dimension the result lacks lists its values."""
@@ -2527,7 +2550,7 @@ class SQLNode(GlobalFilterTarget, LumenNode):
 
     def __flowdash_provenance__(self, via: Sequence[Mapping[str, Any]] = ()) -> dict[str, str] | None:
         """
-        The "Ad hoc" label of the views reading the node's data, saying how
+        The "Custom query" label of the views reading the node's data, saying how
         its query computes their numbers and that no metric was used, and
         through an edge that aggregates its rows how it does so too. Rows a
         query only picks are not labelled unless they are one row or an edge
@@ -2539,8 +2562,8 @@ class SQLNode(GlobalFilterTarget, LumenNode):
         if not reads_as_data(self.editor, via):
             return None
         from .save_metric import (
-            aggregating_step, describe_adhoc_reading, describe_query,
-            picks_rows,
+            ADHOC_LABEL, aggregating_step, describe_adhoc_reading,
+            describe_query, picks_rows,
         )
 
         dialect = _read(getattr(self._input, "dialect", None))
@@ -2555,7 +2578,7 @@ class SQLNode(GlobalFilterTarget, LumenNode):
         detail = describe_query(self.sql, dialect)
         if step is not None:
             detail = describe_adhoc_reading(*step, detail)
-        return {"label": "Ad hoc", "detail": detail, "kind": "ad hoc"}
+        return {"label": ADHOC_LABEL, "detail": detail, "kind": "ad hoc"}
 
     @param.depends("_object", "_error", watch=True)
     def _provenance_changed(self):

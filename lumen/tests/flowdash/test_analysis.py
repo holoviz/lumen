@@ -461,13 +461,13 @@ def test_a_capped_analysis_keeps_the_label_of_its_input(duck):
         ops.add_node(VIEW_ID, {"spec": spec}, name="chart")
         ops.connect("scaled.result", "chart.pipeline")
         upstream, _ = editor.node_provenance(ops.instance_id("totals"))
-        assert upstream.label == "Ad hoc"
+        assert upstream.label == "Custom query"
 
         set_row_ceiling(editor, 1)
         ops.set_config("scaled", {"params": {"factor": 3.0}})
         provenance, by = editor.node_provenance(ops.instance_id("chart"))
         assert by == ops.instance_id("scaled")
-        assert (provenance.label, provenance.kind, provenance.icon) == ("Ad hoc, first 1 rows", "capped", "warning")
+        assert (provenance.label, provenance.kind, provenance.icon) == ("Custom query, first 1 rows", "capped", "warning")
         assert _warns(provenance)
         assert provenance.detail.startswith(upstream.detail.rstrip())
         assert provenance.detail.endswith("The ScaleAmount analysis ran on only the first 1 rows of its input, "
@@ -762,3 +762,122 @@ def test_build_routes_analysis_access_and_unknown_key_warning(tmp_path, caplog):
         assert can_access_analysis("SummaryView", app.editor.context, identity=sales_user)
     finally:
         app.editor.dispose()
+
+
+class Cells:
+    """Stands in for a domain object such as an AnnData."""
+
+    def __init__(self, n_obs):
+        self.n_obs = n_obs
+
+
+class LoadCells(Analysis):
+    """Return a domain object built from the pipeline."""
+
+    def __call__(self, pipeline, context):
+        return Cells(len(pipeline.data))
+
+
+class CountCells(Analysis):
+    """Count the cells of a domain object."""
+
+    def __call__(self, cells: Cells, context):
+        return pd.DataFrame({"cells": [cells.n_obs]})
+
+
+class TotalFrame(Analysis):
+    """Total the amounts of a DataFrame."""
+
+    columns = ["amount"]
+
+    def __call__(self, data: pd.DataFrame, context):
+        return pd.DataFrame({"total": [data["amount"].sum()]})
+
+
+def test_a_domain_object_leaves_the_analysis_on_its_own_untyped_output():
+    spec = FlowDash(components=COMPONENTS, notifications=False).component_specs[ANALYSIS_ID]
+    outputs = {p.name: p.type for p in spec.outputs}
+    assert outputs["object"] is None and outputs["result"] is not None
+
+
+def test_a_domain_object_output_is_wired_into_an_analysis_that_takes_it(duck):
+    editor, ops = _setup(duck, [LoadCells, CountCells])
+    try:
+        ops.add_node(ANALYSIS_ID, {"analysis": "LoadCells"}, name="load")
+        ops.connect("sales.pipeline", "load.pipeline")
+        ops.add_node(ANALYSIS_ID, {"analysis": "CountCells"}, name="count")
+        ops.connect("load.object", "count.pipeline")
+
+        cells = _output(ops, "load", "object")
+        assert isinstance(cells, Cells) and cells.n_obs == 3
+        assert _output(ops, "load", "result") is None
+        load = _component(ops, "load")
+        assert load.__flowdash_preview__(output="object") == "LoadCells result (Cells)"
+        assert load.__flowdash_preview__(output="result") is None
+
+        count = _component(ops, "count")
+        assert count._error is None
+        assert _output(ops, "count", "data")["cells"].tolist() == [3]
+        assert _output(ops, "count", "object") is None
+        assert count.__flowdash_preview__(output="object") is None
+    finally:
+        editor.dispose()
+
+
+def test_a_frame_output_is_wired_into_an_analysis_that_takes_a_frame(duck):
+    editor, ops = _setup(duck, [TopByColumn, TotalFrame])
+    try:
+        ops.add_node(ANALYSIS_ID, {"analysis": "TopByColumn", "params": {"column": "amount", "top_n": 2}}, name="top")
+        ops.connect("sales.pipeline", "top.pipeline")
+        ops.add_node(ANALYSIS_ID, {"analysis": "TotalFrame"}, name="total")
+        ops.connect("top.data", "total.pipeline")
+
+        total = _component(ops, "total")
+        assert total._error is None and isinstance(total.pipeline, Pipeline)
+        assert _output(ops, "total", "data")["total"].tolist() == [30]
+    finally:
+        editor.dispose()
+
+
+def test_an_unconnected_analysis_is_waiting_for_its_pipeline(duck):
+    from lumen.agent._graph import input_status
+
+    editor, ops = _setup(duck, [CountCells])
+    try:
+        ops.add_node(ANALYSIS_ID, {"analysis": "CountCells"}, name="count")
+        assert input_status(ops, "count") == "input pipeline is not connected, so it shows nothing"
+    finally:
+        editor.dispose()
+
+
+def test_a_data_edge_into_the_pipeline_input_still_delivers_a_pipeline_with_its_filter_columns(duck):
+    editor, ops = _setup(duck, [TopByColumn])
+    try:
+        ops.add_node(ANALYSIS_ID, {"analysis": "TopByColumn", "params": {"column": "amount", "top_n": 2}}, name="top")
+        ops.connect("sales.pipeline", "top.pipeline")
+        ops.add_node(ANALYSIS_ID, {"analysis": "TopByColumn", "params": {"column": "amount", "top_n": 1}}, name="again")
+        ops.connect("top.data", "again.pipeline")
+
+        again = _component(ops, "again")
+        assert isinstance(again.pipeline, Pipeline)
+        assert list(again.__flowdash_columns__()) == ["category", "amount"]
+    finally:
+        editor.dispose()
+
+
+def test_the_config_check_refuses_an_input_the_analysis_does_not_take(duck, monkeypatch):
+    editor, ops = _setup(duck, [CountCells, TotalFrame])
+    try:
+        monkeypatch.setattr("lumen.flowdash.analysis.dashboard_context", lambda: editor.context)
+        sales = _output(ops, "sales", "pipeline")
+        diag = check_analysis_config({"analysis": "CountCells"}, {"pipeline": sales})
+        assert diag is not None and "takes a Cells, not a Lumen pipeline" in str(diag)
+        assert check_analysis_config({"analysis": "CountCells"}, {"pipeline": Cells(2)}) is None
+
+        diag = check_analysis_config({"analysis": "TotalFrame"}, {"pipeline": Cells(2)})
+        assert diag is not None and "takes DataFrame, got Cells" in str(diag)
+        diag = check_analysis_config({"analysis": "TotalFrame"}, {"pipeline": pd.DataFrame({"x": [1]})})
+        assert diag is not None and "'amount'" in str(diag)
+        assert check_analysis_config({"analysis": "TotalFrame"}, {"pipeline": pd.DataFrame({"amount": [1]})}) is None
+    finally:
+        editor.dispose()

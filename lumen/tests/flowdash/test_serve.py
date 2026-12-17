@@ -1,5 +1,6 @@
 import argparse
 import json
+import os
 import re
 import sys
 
@@ -24,7 +25,8 @@ from lumen.flowdash import (
     listed_tables,
 )
 from lumen.flowdash.app import (
-    build_routes, resolve_sources, source_aliases, source_refs,
+    Project, build_project_routes, build_routes, resolve_sources,
+    source_aliases, source_refs,
 )
 from lumen.sources.duckdb import DuckDBSource
 from lumen.tests.flowdash.util import read_output
@@ -87,34 +89,254 @@ def test_the_flowdash_flag_is_still_accepted(csv):
     assert "/" in command._flowdash_apps
 
 
-def test_a_yaml_path_is_served_as_the_project_file(csv):
-    project = csv.parent / "flowdash.yaml"
-    project.write_text(METRICS)
-    with patch.object(Serve, "invoke", return_value=True), \
-         patch("lumen.flowdash.app.build_routes", return_value={}) as routes:
-        LumenServe(argparse.ArgumentParser()).invoke(parse(str(project), str(csv)))
-    assert routes.call_args.args[0] == [str(csv)]
-    assert Path(routes.call_args.kwargs["project"]) == project
+def recording_routes():
+    """A ``build_routes`` that keeps the calls and routes it built, to patch into the command."""
+    calls = []
+
+    def routes(*args, **kwargs):
+        result = build_project_routes(*args, **kwargs)
+        calls.append((args, kwargs, result[0]))
+        return result
+
+    return routes, calls
 
 
-def test_a_yaml_path_alone_serves_the_project_without_data(csv):
+@pytest.mark.parametrize("with_data", [True, False])
+def test_a_yaml_path_is_served_as_the_project_file(csv, with_data):
     project = csv.parent / "flowdash.yaml"
     project.write_text("theme:\n  title: Sales\n")
+    argv = [str(project), *([str(csv)] if with_data else [])]
+    routes, calls = recording_routes()
     with patch.object(Serve, "invoke", return_value=True), \
-         patch("lumen.flowdash.app.build_routes", return_value={}) as routes:
-        LumenServe(argparse.ArgumentParser()).invoke(parse(str(project)))
-    assert routes.call_args.args[0] == []
-    assert Path(routes.call_args.kwargs["project"]) == project
+         patch("lumen.flowdash.app.build_project_routes", side_effect=routes):
+        LumenServe(argparse.ArgumentParser()).invoke(parse(*argv, "--db-path", str(csv.parent / "dash.db")))
+    ((args, kwargs, served),) = calls
+    assert args[0] == ([str(csv)] if with_data else [])
+    assert Path(kwargs["project"]) == project
+    assert served_title(served["/"]()) == "Sales"
+
+
+def test_a_yaml_path_naming_an_admin_shows_no_admin_link(csv, capsys, admin_link_shown):
+    project = csv.parent / "flowdash.yaml"
+    project.write_text("general:\n  admins: [alice]\n")
+    invoke_serve(str(project), "--port", "5123")
+    assert "admin#token=" not in capsys.readouterr().out
 
 
 @pytest.mark.parametrize("argv, error", [
     (["a.yaml", "b.yml"], "Serve one project file"),
     (["a.yaml", "--project", "b.yaml"], "Serve one project file"),
+    (["--project", "a.yaml", "--project", "b.yaml"], "Serve one project file"),
+    (["--project=a.yaml", "--project=b.yaml"], "Serve one project file"),
     (["missing.yaml"], "The project file missing.yaml does not exist"),
 ])
 def test_project_files_are_checked(csv, argv, error):
-    with pytest.raises(ValueError, match=error):
+    for name in ("a.yaml", "b.yaml", "b.yml"):
+        (csv.parent / name).write_text("theme:\n  title: Sales\n")
+    with patch("lumen.flowdash.app.build_project_routes") as routes, pytest.raises(ValueError, match=error):
         LumenServe(argparse.ArgumentParser()).invoke(parse(*argv))
+    assert not routes.called
+
+
+CLASSIC_SPEC = """\
+sources:
+  penguins:
+    type: file
+    tables: {penguins: penguins.csv}
+layouts:
+  - title: Penguins
+    source: penguins
+    views: []
+"""
+
+
+@pytest.mark.parametrize("given", [True, False])
+def test_a_classic_dashboard_spec_is_refused(csv, admin_link_shown, given):
+    from panel_flowdash.admin import access
+
+    spec = csv.parent / ("penguins.yaml" if given else "flowdash.yaml")
+    spec.write_text(CLASSIC_SPEC)
+    argv = [str(spec)] if given else [str(csv)]
+    with patch.object(Serve, "invoke", return_value=True) as base_invoke, \
+         pytest.raises(ValueError, match="Lumen 1.x dashboard specification"):
+        LumenServe(argparse.ArgumentParser()).invoke(parse(*argv))
+    assert not base_invoke.called
+    assert access._TOKEN is None
+
+
+def test_the_working_directorys_project_file_is_read_strictly(csv, admin_link_shown):
+    from panel_flowdash.admin import access
+
+    (csv.parent / "data").mkdir()
+    data = csv.rename(csv.parent / "data" / "sales.csv")
+    (csv.parent / "flowdash.yaml").write_text("general:\n  admins: [alice\n")
+    for argv in ([str(data)], []):
+        with patch.object(Serve, "invoke", return_value=True) as base_invoke, pytest.raises(ValueError):
+            LumenServe(argparse.ArgumentParser()).invoke(parse(*argv))
+        assert not base_invoke.called
+        assert access._TOKEN is None
+
+
+def _no_token_or_server(csv, admin_link_shown, *argv):
+    from panel_flowdash.admin import access
+
+    with patch.object(Serve, "invoke", return_value=True) as base_invoke, \
+         patch("lumen.flowdash.app.build_project_routes") as routes, pytest.raises(ValueError):
+        LumenServe(argparse.ArgumentParser()).invoke(parse(*argv))
+    assert not base_invoke.called
+    assert not routes.called
+    assert access._TOKEN is None
+
+
+@pytest.mark.skipif(os.name == "nt" or (hasattr(os, "geteuid") and os.geteuid() == 0), reason="needs permissions")
+def test_an_inaccessible_working_project_file_stops_the_server(csv, admin_link_shown, tmp_path):
+    (tmp_path / "data").mkdir()
+    data = csv.rename(tmp_path / "data" / "sales.csv")
+    hidden = tmp_path / "hidden"
+    hidden.mkdir()
+    (hidden / "real.yaml").write_text("general:\n  admins: [alice]\n")
+    (tmp_path / "flowdash.yaml").symlink_to(hidden / "real.yaml")
+    hidden.chmod(0)
+    try:
+        _no_token_or_server(csv, admin_link_shown, str(data))
+    finally:
+        hidden.chmod(0o700)
+
+
+def test_a_dangling_project_file_stops_the_server(csv, admin_link_shown, tmp_path):
+    (tmp_path / "data").mkdir()
+    data = csv.rename(tmp_path / "data" / "sales.csv")
+    (tmp_path / "flowdash.yaml").symlink_to(tmp_path / "missing.yaml")
+    _no_token_or_server(csv, admin_link_shown, str(data))
+    (tmp_path / "data" / "flowdash.yaml").symlink_to(tmp_path / "missing.yaml")
+    _no_token_or_server(csv, admin_link_shown, str(data))
+
+
+def test_a_project_file_that_is_not_a_regular_file_stops_the_server(csv, admin_link_shown, tmp_path):
+    (tmp_path / "flowdash.yaml").mkdir()
+    _no_token_or_server(csv, admin_link_shown, str(csv))
+
+
+def _late_project_stops_the_server(*argv):
+    from panel_flowdash.admin import access
+
+    with patch.object(Serve, "invoke", return_value=True) as base_invoke, \
+         patch("panel_flowdash.admin.admin_token") as token, pytest.raises(ValueError):
+        LumenServe(argparse.ArgumentParser()).invoke(parse(*argv))
+    assert not base_invoke.called
+    assert not token.called
+    assert access._TOKEN is None
+
+
+def test_a_project_file_written_by_an_analysis_import_stops_the_server(csv, admin_link_shown):
+    module = csv.parent / "writes_project.py"
+    module.write_text(
+        "from pathlib import Path\n\n"
+        "from lumen.analysis import Analysis\n\n"
+        "Path('flowdash.yaml').write_text('general:\\n  admins: [alice\\n')\n\n\n"
+        "class Late(Analysis):\n    pass\n"
+    )
+    try:
+        _late_project_stops_the_server(str(csv), "--analysis", str(module))
+    finally:
+        sys.modules.pop("writes_project", None)
+
+
+def test_a_project_file_written_while_sources_resolve_stops_the_server(csv, admin_link_shown):
+    from lumen.flowdash import app
+
+    def resolve(data):
+        (csv.parent / "flowdash.yaml").write_text("general:\n  admins: [alice\n")
+        return resolve_sources(data)
+
+    with patch.object(app, "resolve_sources", side_effect=resolve):
+        _late_project_stops_the_server(str(csv))
+
+
+def test_a_broken_working_project_file_is_served_empty_for_python_callers(csv, caplog):
+    (csv.parent / "flowdash.yaml").write_text("general:\n  admins: [alice\n")
+    _, project = build_project_routes([str(csv)])
+    assert project.get("general") is None
+    assert "Not reading the project file" in caplog.text
+
+
+def test_the_admin_decision_reads_the_project_the_routes_were_built_from(csv, capsys, admin_link_shown):
+    project = csv.parent / "flowdash.yaml"
+    project.write_text("general:\n  admins: [alice]\n")
+
+    def routes(*args, **kwargs):
+        result = build_project_routes(*args, **kwargs)
+        project.write_text("theme:\n  title: Sales\n")
+        return result
+
+    with patch("lumen.flowdash.app.build_project_routes", side_effect=routes):
+        invoke_serve(str(csv), "--port", "5123")
+    assert "admin#token=" not in capsys.readouterr().out
+
+
+def test_the_working_directorys_project_file_applies(csv, capsys, admin_link_shown):
+    (csv.parent / "data").mkdir()
+    data = csv.rename(csv.parent / "data" / "sales.csv")
+    (csv.parent / "flowdash.yaml").write_text("general:\n  admins: [alice]\ntheme:\n  title: Sales\n")
+    routes, calls = recording_routes()
+    with patch("lumen.flowdash.app.build_project_routes", side_effect=routes):
+        invoke_serve(str(data), "--port", "5123")
+    assert "admin#token=" not in capsys.readouterr().out
+    ((_, _, served),) = calls
+    assert served_title(served["/"]()) == "Sales"
+
+
+def test_without_a_project_file_the_app_starts_with_an_admin_link(csv, capsys, admin_link_shown):
+    invoke_serve("--port", "5123")
+    assert "    http://localhost:5123/admin#token=" in capsys.readouterr().out
+
+
+SECRET = "sk-secret-sentinel"
+
+
+@pytest.mark.parametrize("argv", [
+    ["--api-key", SECRET],
+    [f"--api-key={SECRET}"],
+    ["--provider", "openai", "--api-key", SECRET],
+    ["--provider-endpoint", f"https://{SECRET}.example.com", "--model-kwargs", f'{{"key": "{SECRET}"}}'],
+    ["--flowdash", "--api-key", SECRET],
+])
+def test_retired_explorer_options_are_refused_without_their_values(csv, monkeypatch, capsys, argv):
+    from lumen import command
+
+    monkeypatch.setattr(sys, "argv", ["lumen", "serve", str(csv), *argv])
+    with patch.object(Serve, "invoke", return_value=True) as base_invoke, pytest.raises(SystemExit) as exit:
+        command.main()
+    assert exit.value.code == 2
+    assert not base_invoke.called
+    out, err = capsys.readouterr()
+    assert SECRET not in out and SECRET not in err
+    assert "lumen-ai serve" in err
+    assert "--api-key" in err or "--provider-endpoint" in err
+
+
+@pytest.mark.parametrize("argv", [["--apikey", SECRET], [f"--apikey={SECRET}"]])
+def test_unrecognized_options_are_reported_without_their_values(csv, monkeypatch, capsys, argv):
+    from lumen import command
+
+    monkeypatch.setattr(sys, "argv", ["lumen", "serve", str(csv), *argv])
+    with patch.object(Serve, "invoke", return_value=True), pytest.raises(SystemExit) as exit:
+        command.main()
+    assert exit.value.code == 2
+    err = capsys.readouterr().err
+    assert SECRET not in err
+    assert "unrecognized arguments: --apikey" in err
+
+
+def test_serve_help_describes_data_and_project_files(capsys):
+    from lumen import command
+
+    with pytest.raises(SystemExit):
+        command.main(["lumen", "serve", "--help"])
+    out = capsys.readouterr().out
+    assert "DATA-OR-PROJECT" in out
+    assert "DIRECTORY-OR-SCRIPT" not in out
+    assert "--flowdash" not in out
 
 
 def test_served_app_offers_lumen_nodes_over_the_data(csv):
@@ -177,7 +399,7 @@ def test_agent_toolsets_reach_lumens_assistant_and_explore_agent(csv):
     )
     session = routes["/"]().agent_session
     for runner in session.runners:
-        (toolset,) = session.extensions.for_run(runner._surface, runner.agent)
+        (toolset,) = session.extensions.for_run(runner.deps.profile, runner.agent)
         assert _tool_names(toolset) == {"count_cells"}
 
 
@@ -197,7 +419,7 @@ def test_repeated_agent_model_flags_reach_the_app(csv):
         "--agent-model", "test=Test", "--agent-model", "openai:gpt-6-luna=Luna",
     )
     with patch.object(Serve, "invoke", return_value=True), \
-         patch("lumen.flowdash.app.build_routes", return_value={}) as routes:
+         patch("lumen.flowdash.app.build_project_routes", return_value=({}, Project())) as routes:
         LumenServe(argparse.ArgumentParser()).invoke(args)
 
     assert routes.call_args.kwargs["agent_model"] == ["test=Test", "openai:gpt-6-luna=Luna"]
@@ -666,7 +888,7 @@ def test_flowdash_reads_the_project_file_given_or_found(csv, given):
     argv = [str(csv), *(["--project", str(project)] if given else [])]
     command = LumenServe(argparse.ArgumentParser())
     with patch.object(Serve, "invoke", return_value=True), \
-         patch("lumen.flowdash.app.build_routes", wraps=build_routes) as routes:
+         patch("lumen.flowdash.app.build_project_routes", wraps=build_project_routes) as routes:
         command.invoke(parse(*argv))
     assert Path(routes.call_args.kwargs["project"]) == project
 
@@ -865,7 +1087,7 @@ def analyses_file(csv):
 def served_analyses(*argv):
     command = LumenServe(argparse.ArgumentParser())
     with patch.object(Serve, "invoke", return_value=True), \
-         patch("lumen.flowdash.app.build_routes", wraps=build_routes) as routes:
+         patch("lumen.flowdash.app.build_project_routes", wraps=build_project_routes) as routes:
         command.invoke(parse(*argv))
     return routes.call_args.kwargs["analyses"], command
 
@@ -1029,12 +1251,13 @@ def test_lumen_serve_flowdash_serves_the_project_files_title_or_lumen(csv):
     served = []
 
     def routes(*args, **kwargs):
-        served.append(build_routes(*args, **kwargs))
-        return served[-1]
+        result = build_project_routes(*args, **kwargs)
+        served.append(result[0])
+        return result
 
     with patch.object(Serve, "invoke", return_value=True), \
          patch.object(application, "build_applications", wraps=application.build_applications) as built, \
-         patch("lumen.flowdash.app.build_routes", side_effect=routes):
+         patch("lumen.flowdash.app.build_project_routes", side_effect=routes):
         LumenServe(argparse.ArgumentParser()).invoke(parse(str(csv)))
         project.write_text("theme:\n  title: Flights\n")
         LumenServe(argparse.ArgumentParser()).invoke(parse(str(csv)))

@@ -30,7 +30,6 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 
 import panel as pn
-import panel_material_ui as pmui
 import param
 
 from panel.util import edit_readonly
@@ -291,34 +290,34 @@ class MetricEditor(Viewer):
         self.project = project
         self.editable = editable
         self._app = app if app is not None else current_app()
-        self._name = pmui.TextInput(
+        self._name = pn.ui.TextInput(
             label="Name", placeholder="capacity", sizing_mode="stretch_width", margin=0,
             css_classes=["flowdash-metric-name"],
         )
-        self._description = pmui.TextInput(
+        self._description = pn.ui.TextInput(
             label="Description", placeholder="What the number means and how it is counted",
             sizing_mode="stretch_width", margin=0, css_classes=["flowdash-metric-description"],
         )
-        self._source = pmui.Select(
+        self._source = pn.ui.Select(
             label="Source", options=self._sources(), sizing_mode="stretch_width", margin=0,
             css_classes=["flowdash-metric-source"],
         )
-        self._table = pmui.Select(
+        self._table = pn.ui.Select(
             label="Table", options={}, sizing_mode="stretch_width", margin=0,
             css_classes=["flowdash-metric-table"],
         )
-        self._yaml = pmui.TextAreaInput(
+        self._yaml = pn.ui.TextAreaInput(
             label="Measures, dimensions and parameters (YAML)", rows=9, max_rows=24, auto_grow=True,
             sizing_mode="stretch_width", margin=0, sx=_MONO_SX, css_classes=["flowdash-metric-yaml"],
             helper_text="Or a `sql:` query with :name parameters in place of a table.",
         )
         self._source.param.watch(lambda _event: self._sync_tables(), "value")
         self._table.param.watch(lambda _event: self._on_table(), "value")
-        self._dimension = pmui.Select(
+        self._dimension = pn.ui.Select(
             label="By", options=[], width=200, margin=0, visible=False,
             css_classes=["flowdash-metric-preview-by"], stylesheets=[COLUMN_ICON_CSS],
         )
-        self._run = pmui.Button(
+        self._run = pn.ui.Button(
             label="Run preview", icon="play_arrow", variant="outlined", margin=0,
             css_classes=["flowdash-metric-preview-run"],
         )
@@ -336,7 +335,7 @@ class MetricEditor(Viewer):
                 styles={"gap": "12px", "flex-wrap": "wrap"},
             ),
             self._yaml,
-            pmui.Typography("Preview", variant="overline", sx=_OVERLINE_SX, margin=(8, 0, 0, 0)),
+            pn.ui.Typography("Preview", variant="overline", sx=_OVERLINE_SX, margin=(8, 0, 0, 0)),
             caption(f"Runs read-only on the source, at most {PREVIEW_ROWS} rows in {PREVIEW_TIMEOUT} seconds."),
             pn.Row(
                 self._dimension, self._run, margin=0,
@@ -664,12 +663,12 @@ class MetricsSettings(Viewer):
         self._base: t.Any = UNSET
         # The metric whose row menu takes the focus when the drawer or the dialog closes; None for New metric.
         self._return_to: str | None = None
-        self._alert = pmui.Alert(
+        self._alert = pn.ui.Alert(
             object="", severity="error", visible=False, sizing_mode="stretch_width", margin=0
         )
         # A host that shows its own New metric button passes it, so focus can return to it.
         if new_button is None:
-            new_button = pmui.Button(
+            new_button = pn.ui.Button(
                 label="New metric", icon="add", variant="contained", margin=0,
                 disabled=not editable, visible=editable and show_new, css_classes=["flowdash-metrics-new"],
             )
@@ -680,7 +679,7 @@ class MetricsSettings(Viewer):
         self._new.on_click(lambda _event: self.open_metric(None))
         self._banner = pn.Column(margin=0, sizing_mode="stretch_width", visible=False,
                                  css_classes=["flowdash-metrics-banner"])
-        self._chips: dict[str, pmui.Chip] = {}
+        self._chips: dict[str, pn.ui.Chip] = {}
         self._chip_row = pn.Row(margin=0, styles={"gap": "8px", "flex-wrap": "wrap", "align-items": "center"})
         self._count = caption("", styles={"flex": "1 1 160px", "min-width": "0", "text-align": "right"})
         toolbar = pn.Row(
@@ -804,7 +803,7 @@ class MetricsSettings(Viewer):
                              status.origin or "", *measures, *dimensions]).lower()
         return all(word in haystack for word in self.query.lower().split())
 
-    def _chip(self, key: str) -> pmui.Chip:
+    def _chip(self, key: str) -> pn.ui.Chip:
         if key not in self._chips:
             css = "".join(c if c.isalnum() else "-" for c in key).lower()
             widget = ui_chip(key, "filter", css_classes=[f"filter-{css}"])
@@ -878,7 +877,7 @@ class MetricsSettings(Viewer):
         more = f" {len(failing) - 1} more metric{'s' if len(failing) > 2 else ''} cannot run either." if len(failing) > 1 else ""
         from .metric_page import problem_banner
 
-        open_it = pmui.Button(
+        open_it = pn.ui.Button(
             label=f"Open {status.name}", variant="text", size="small", margin=0,
             sx={"textTransform": "none"}, css_classes=["flowdash-metrics-banner-open"],
         )
@@ -963,18 +962,18 @@ class MetricsSettings(Viewer):
     # The drawer
 
     def _build_drawer(self):
-        self._drawer_title = pmui.Typography("", variant="h6", margin=0, sx={"fontWeight": 400})
+        self._drawer_title = pn.ui.Typography("", variant="h6", margin=0, sx={"fontWeight": 400})
         self._drawer_subtitle = caption(HELP)
-        close = pmui.IconButton(icon="close", description="Close", size="small", margin=0)
+        close = pn.ui.IconButton(icon="close", description="Close", size="small", margin=0)
         close.on_click(lambda _event: self.close_metric())
-        self._drawer_alert = pmui.Alert(
+        self._drawer_alert = pn.ui.Alert(
             object="", severity="error", visible=False, sizing_mode="stretch_width", margin=0
         )
-        self._cancel = cancel = pmui.Button(
+        self._cancel = cancel = pn.ui.Button(
             label="Cancel" if self.editable else "Done", variant="outlined", color="default", margin=0,
         )
         cancel.on_click(lambda _event: self.close_metric())
-        self._save = pmui.Button(
+        self._save = pn.ui.Button(
             label="Save", icon="save", variant="contained", margin=0, disabled=not self.editable,
             visible=self.editable, css_classes=["flowdash-metric-save"],
         )
@@ -1017,7 +1016,7 @@ class MetricsSettings(Viewer):
             styles={"height": "100vh", "display": "flex", "flex-direction": "column", "box-sizing": "border-box"},
             css_classes=["flowdash-admin-metric-drawer"],
         )
-        self._drawer = pmui.Drawer(
+        self._drawer = pn.ui.Drawer(
             body, anchor="right", variant="temporary", size=600, open=False,
             sx={"maxWidth": "100vw"},
         )
@@ -1134,14 +1133,14 @@ class MetricsSettings(Viewer):
         # What the dialog asks about: ("delete", name, its definition) or ("rename", name, new name).
         self._pending: tuple[str, str, t.Any] | None = None
         self._dialog_text = cell("", stylesheets=[_DIALOG_CSS])
-        self._dialog_alert = pmui.Alert(
+        self._dialog_alert = pn.ui.Alert(
             object="", severity="error", visible=False, sizing_mode="stretch_width", margin=0
         )
-        cancel = pmui.Button(label="Cancel", variant="text", color="default", margin=0)
+        cancel = pn.ui.Button(label="Cancel", variant="text", color="default", margin=0)
         cancel.on_click(lambda _event: self.cancel_delete())
-        self._confirm = pmui.Button(label="Delete metric", variant="contained", color="error", margin=0)
+        self._confirm = pn.ui.Button(label="Delete metric", variant="contained", color="error", margin=0)
         self._confirm.on_click(lambda _event: self.confirm())
-        self._dialog = pmui.Dialog(
+        self._dialog = pn.ui.Dialog(
             pn.Column(self._dialog_alert, self._dialog_text, margin=0, sizing_mode="stretch_width",
                       styles={"gap": "12px"}),
             actions=[cancel, self._confirm],

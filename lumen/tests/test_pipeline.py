@@ -1,6 +1,7 @@
 import pathlib
 
 import pandas as pd
+import panel as pn
 import pytest
 
 try:
@@ -13,6 +14,7 @@ except Exception:
 
 from lumen.filters.base import ConstantFilter, ParamFilter
 from lumen.pipeline import Pipeline
+from lumen.sources.base import InMemorySource
 from lumen.state import state
 from lumen.tests.utils import Polygon, gpd, requires_geopandas
 from lumen.transforms.base import Columns, Iloc, Transform
@@ -32,6 +34,14 @@ def test_pipeline_source_only(make_filesource, mixed_df):
 
     source.tables = {'test': 'test2.csv'}
     assert_df_equal(pipeline.data, mixed_df[::-1].reset_index(drop=True))
+
+def test_compute_data_without_sql():
+    """FlowDash calls _compute_data without arguments for non-SQL sources."""
+    frame = pd.DataFrame({'a': [1, 2], 'b': [3, 4]})
+    source = InMemorySource(tables={'t': frame})
+    pipeline = Pipeline(source=source, table='t', transforms=[Columns(columns=['a'])])
+
+    pd.testing.assert_frame_equal(pipeline._compute_data(), frame[['a']])
 
 def test_pipeline_change_table(make_filesource, mixed_df):
     root = pathlib.Path(__file__).parent / 'sources'
@@ -221,6 +231,33 @@ def test_pipeline_from_spec_unresolved_pipeline_error():
     }
     with pytest.raises(ValidationError, match='nonexistent_pipeline'):
         Pipeline.from_spec(spec)
+
+
+def test_failed_auto_update_keeps_last_frame(make_filesource):
+    """Reading data after a notified failure must not rerun the failing transform."""
+    source = make_filesource(str(pathlib.Path(__file__).parent / 'sources'))
+    query = Query(query='index >= 0')
+    pipeline = Pipeline(source=source, table='test', transforms=[query])
+    previous = pipeline.data
+    changes = []
+    pipeline.param.watch(changes.append, 'data')
+    with pn.config.set(notifications=True):
+        notifications = pn.state.notifications.notifications
+        before = len(notifications)
+        query.query = 'missing_column > 0'
+        assert pipeline.data is previous
+        assert len(pn.state.notifications.notifications) == before + 1
+    assert not changes
+
+
+def test_manual_update_publishes_data_before_clearing_stale(make_filesource):
+    source = make_filesource(str(pathlib.Path(__file__).parent / 'sources'))
+    pipeline = Pipeline(source=source, table='test', auto_update=False)
+    pipeline.transforms = [Query(query='index >= 0')]
+    events = []
+    pipeline.param.watch(lambda e: events.append(e.name), ['data', '_stale'])
+    pipeline.update = True
+    assert events == ['data', '_stale']
 
 
 def test_pipeline_update_data_resets_loading_on_error(make_filesource):

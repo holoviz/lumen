@@ -3,27 +3,39 @@ Model-free helpers for running model-written SQL against Lumen sources:
 read-only validation, bounded exploration queries, distinct-value listings
 and the compact text previews a language model reads back.
 """
+import asyncio
 import math
 import re
 import typing as t
+
+from dataclasses import dataclass
 
 import narwhals.stable.v2 as nw
 import pandas as pd
 import sqlglot
 
+from sqlglot import exp
 from sqlglot.dialects.tsql import TSQL
+from sqlglot.lineage import Node, lineage
+from sqlglot.optimizer import qualify
+from sqlglot.optimizer.scope import build_scope
+from sqlglot.schema import ensure_schema
 
 from ..config import SOURCE_TABLE_SEPARATOR
 from ..sources.base import BaseSQLSource
 from ..transforms.sql import SQLLimit
 from ..util import as_narwhals, as_pandas, is_lazyframe
 from .catalog import Metaset, resolve_table_slug
-from .sharing import (
-    MASK, pii_columns, shares_values, sharing,
+from .relations import (
+    cte_binding as _binding, physical_tables, with_of as _with_of,
 )
+from .sharing import (
+    MASK, looks_like_pii, masked, pii_columns, shares_values, sharing,
+)
+from .sql_review import in_memory_schemas
 from .utils import (
-    clean_sql, format_error, format_unknown_name, normalize_object_dtypes,
-    truncate_to_tokens,
+    clean_sql, format_error, format_unknown_name, model_error,
+    normalize_object_dtypes, results_by, truncate_to_tokens,
 )
 
 if t.TYPE_CHECKING:
@@ -59,30 +71,6 @@ def validate_read_only_sql(sql_query: str, dialect: str) -> None:
         )
     ):
         raise ValueError("Only one read-only SELECT query is allowed.")
-
-
-def _with_of(query: sqlglot.exp.Expression) -> sqlglot.exp.With | None:
-    return next((arg for arg in query.iter_expressions() if isinstance(arg, sqlglot.exp.With)), None)
-
-
-def _binding(table: sqlglot.exp.Table) -> sqlglot.exp.CTE | None:
-    """The CTE that ``table`` reads, following SQL's scoping: a CTE sees the ones before it, a recursive one itself too."""
-    name = table.name.lower()
-    child, node = table, table.parent
-    while node is not None:
-        if isinstance(node, sqlglot.exp.With):
-            index = node.expressions.index(child)
-            visible = node.expressions[:index + 1] if node.args.get("recursive") else node.expressions[:index]
-            if cte := next((c for c in visible if c.alias_or_name.lower() == name), None):
-                return cte
-            # The query owning the WITH clause is skipped: its body's scope does not reach into the clause.
-            child, node = node.parent, node.parent.parent if node.parent is not None else None
-            continue
-        if (with_ := _with_of(node)) is not None and child is not with_:
-            if cte := next((c for c in with_.expressions if c.alias_or_name.lower() == name), None):
-                return cte
-        child, node = node, node.parent
-    return None
 
 
 def _table_refs(tree: sqlglot.exp.Expression) -> list[tuple[sqlglot.exp.Table, sqlglot.exp.CTE | None]]:
@@ -158,7 +146,7 @@ def inline_tables(sql: str, tables: t.Mapping[str, str], dialect: str | None = N
         tree = sqlglot.parse_one(text, read=read)
         if not isinstance(tree, sqlglot.exp.Query):
             # DuckDB's top-level PIVOT takes no WITH clause; as a subquery it can follow one.
-            tree = sqlglot.select("*").from_(tree.subquery())
+            tree = sqlglot.select("*").from_(exp.Subquery(this=tree))
         return tree
 
     # References in a definition to its own name, which read the table of that name.
@@ -251,50 +239,472 @@ def inline_tables(sql: str, tables: t.Mapping[str, str], dialect: str | None = N
     return query.sql(dialect=read, pretty=pretty)
 
 
-# The shape ``format_exploration_result`` opens with, e.g. "at least 50 rows x 3 columns".
+# The shape ``format_exploration_result`` opens with, e.g. "at least 50 rows x 3 columns",
+# or only the rows, e.g. "50 rows", when the columns are withheld.
 EXPLORATION_SHAPE = "{least}{rows} rows x {columns} columns"
-_EXPLORATION_SHAPE = re.compile(
-    re.escape(EXPLORATION_SHAPE)
-    .replace(re.escape("{least}"), "(at least )?")
-    .replace(re.escape("{rows}"), r"(\d+)")
-    .replace(re.escape("{columns}"), r"(\d+)")
-)
+EXPLORATION_ROWS = "{least}{rows} rows"
+_EXPLORATION_SHAPE = re.compile(r"(at least )?(\d+) rows x (\d+) columns")
+_EXPLORATION_ROWS = re.compile(r"(?:^|: |\. )(at least )?(\d+) rows()$", re.MULTILINE)
 
 
-def exploration_shape(text: str) -> tuple[int, int, bool] | None:
-    """The rows, columns and whether the rows were capped, as ``format_exploration_result`` reports them in ``text``."""
-    if (found := _EXPLORATION_SHAPE.search(text)) is None:
-        return None
-    return int(found.group(2)), int(found.group(3)), bool(found.group(1))
-
-
-def withheld_note(subject: str = "the result") -> str | None:
+def exploration_shape(text: str) -> tuple[int, int | None, bool] | None:
     """
-    What the model is told when the sharing level keeps ``subject``'s values
-    from it, so it neither guesses them nor reports numbers it never saw;
-    None when values are shared.
+    The rows, columns and whether the rows were capped, as
+    ``format_exploration_result`` reports them in ``text``; the columns are
+    None when the result withheld them.
     """
-    if sharing.share == "sample":
+    if (found := _EXPLORATION_SHAPE.search(text) or _EXPLORATION_ROWS.search(text)) is None:
         return None
-    kept = "its columns and values are" if sharing.share == "none" else "its row values are"
-    return (
-        f"Data sharing is set to {sharing.share!r}, so {kept} withheld from you, but it ran and the user sees "
-        f"{subject} in full. Do not guess, invent or state values from it: describe what it holds and point the "
-        "user to the table or chart for the numbers."
+    columns = found.group(3) or None
+    return int(found.group(2)), None if columns is None else int(columns), bool(found.group(1))
+
+
+@dataclass(frozen=True)
+class Disclosure:
+    """
+    What of a query's result the model may read, as :func:`disclosure`
+    decides it from :data:`lumen.data.sharing.sharing` and the query.
+    """
+
+    #: Whether its column names and types may be shown
+    labels: bool = True
+    #: Whether any row values may be shown
+    values: bool = True
+    #: The columns whose values are masked, when values are shown
+    masked: frozenset = frozenset()
+
+
+def _counted(node: Node) -> bool:
+    expression = node.expression.unalias() if isinstance(node.expression, exp.Expression) else None
+    return isinstance(expression, (exp.Count, exp.ApproxDistinct))
+
+
+def _selects(tree: exp.Expression) -> bool:
+    """Whether ``tree`` picks columns by pattern, e.g. DuckDB's ``COLUMNS('name')``, which lineage cannot trace."""
+    return tree.find(exp.Columns) is not None
+
+
+def _branches(tree: exp.Expression) -> list[list[exp.Expression]]:
+    """The select lists of every branch of a set operation, or of ``tree`` itself."""
+    if isinstance(tree, exp.SetOperation):
+        return _branches(tree.left) + _branches(tree.right)
+    return [tree.selects] if isinstance(tree, exp.Query) else []
+
+
+def _personal(node: Node, leaf: t.Callable[[Node], bool]) -> bool:
+    """
+    Whether the lineage ``node`` reads a column that looks like personal
+    data, as ``leaf`` decides for a source column, other than to count it,
+    or picks its columns by a pattern.
+    """
+    if isinstance(node.expression, exp.Expression) and _selects(node.expression):
+        return True
+    if isinstance(node.source, exp.SetOperation):
+        # The node of a UNION carries its first branch's expression; each branch decides
+        return any(_personal(found, leaf) for found in node.downstream)
+    if _counted(node):
+        return False
+    if not node.downstream:
+        return leaf(node)
+    return any(_personal(found, leaf) for found in node.downstream)
+
+
+def _chain(query: exp.Expression) -> list[exp.SetOperation]:
+    """The set operations of the chain ``query`` heads, ``query`` first."""
+    if not isinstance(query, exp.SetOperation):
+        return []
+    return [query, *_chain(query.left), *_chain(query.right)]
+
+
+def _output_names(query: exp.Expression) -> list[str] | None:
+    """The names of ``query``'s output columns, lowercased; None when a branch's cannot be named."""
+    if isinstance(query, exp.SetOperation):
+        left, right = _output_names(query.left), _output_names(query.right)
+        if left is None or right is None:
+            return None
+        return left + [name for name in right if name not in left]
+    if not isinstance(query, exp.Select) or any(sel.is_star for sel in query.selects):
+        return None
+    names = [sel.alias_or_name.lower() for sel in query.selects]
+    return names if all(names) and len(set(names)) == len(names) else None
+
+
+def _by_position(tree: exp.Expression) -> exp.Expression | None:
+    """
+    ``tree`` with every set operation that matches its branches' columns
+    by name, e.g. DuckDB's ``UNION ALL BY NAME``, rewritten to match them
+    by position, a missing column as NULL, so lineage and the count
+    exemption read each output from the branch column that fills it. None
+    when a branch's columns cannot be named, or a chain mixes both kinds.
+    """
+    if not any(op.args.get("by_name") for op in tree.find_all(exp.SetOperation)):
+        return tree
+    tree = tree.copy()
+    heads = [op for op in tree.find_all(exp.SetOperation) if not isinstance(op.parent, exp.SetOperation)]
+    for head in heads:
+        chain = _chain(head)
+        if not any(op.args.get("by_name") for op in chain):
+            continue
+        if not all(op.args.get("by_name") for op in chain) or (order := _output_names(head)) is None:
+            return None
+        for op in chain:
+            op.set("by_name", None)
+            for branch in (op.left, op.right):
+                if isinstance(branch, exp.Select):
+                    by_name = {sel.alias_or_name.lower(): sel for sel in branch.selects}
+                    branch.set("expressions", [by_name.get(name) or exp.Null().as_(name) for name in order])
+    return tree
+
+
+#: Seconds a query's tables are sampled for before the result is formatted
+SAMPLE_TIMEOUT = 5
+
+#: What samples found of a source's tables: by :func:`relation_key`, each
+#: table's columns in order, each with whether it looks like personal data
+Samples = dict[str, dict[str, bool]]
+
+
+def relation_key(table: exp.Table) -> str:
+    """The name ``table`` is sampled, classified and authorized by: as written, lowercased, e.g. ``main.people``."""
+    return ".".join(part.name.lower() for part in table.parts)
+
+
+def read_relations(tree: exp.Expression) -> dict[str, exp.Table]:
+    """
+    The tables ``tree`` reads by name, by :func:`relation_key`; not a
+    table function, nor a reference a CTE binds in its own scope (names
+    compared without case, as the access checks compare them). A physical
+    table read inside the definition of a CTE of the same name is listed.
+    """
+    found: dict[str, exp.Table] = {}
+    for table in physical_tables(tree):
+        found.setdefault(relation_key(table), table)
+    return found
+
+
+def _sample_query(table: exp.Table, dialect: str | None) -> str:
+    """Up to 50 rows of ``table`` as the engine resolves it now, as the query that reads it does."""
+    relation = exp.Table(**{key: table.args[key].copy() for key in ("this", "db", "catalog") if table.args.get(key)})
+    return exp.select("*").from_(relation).limit(50).sql(dialect=dialect)
+
+
+def _classify(frame: t.Any) -> dict[str, bool]:
+    """The columns of ``frame`` in order, each with whether its name or values look like personal data."""
+    frame = as_pandas(frame)
+    return {str(col): looks_like_pii(str(col), frame[col].dropna().tolist()) for col in frame.columns}
+
+
+async def _read_sample(source: t.Any, query: str, timeout: float) -> dict[str, bool] | None:
+    """
+    The columns ``query`` returns on ``source`` in order, each with whether
+    its name or values look like personal data, classified off the event
+    loop; None when it fails.
+    """
+    try:
+        return await asyncio.to_thread(_classify, await source.execute_with_timeout(query, timeout))
+    except Exception:
+        return None
+
+
+def _read(dialect: str | None) -> str | None:
+    return None if dialect in (None, "any") else dialect
+
+
+async def prepare_disclosure(
+    sql: str | None, source: t.Any, timeout: float = SAMPLE_TIMEOUT, allowed: t.Collection[str] | None = None,
+) -> Samples | None:
+    """
+    Sample the tables ``sql`` reads on ``source``, off the event loop and
+    for at most ``timeout`` seconds in all, so that :func:`disclosure` can
+    tell which of its columns carry personal data without running a query.
+    Only when masking is on, and only the tables in ``allowed``, by
+    :func:`relation_key`, when given: the caller's session may read them.
+    A source bound to one thread cannot be queried off the loop and is not
+    sampled, nor is a table that cannot be read and classified in time.
+
+    Returns what the samples found of the tables ``sql`` reads, to pass to
+    :func:`disclosure` as ``samples``; None when nothing was sampled. No
+    sample is kept for a later call: a query reads the live tables, which
+    may change without the source dropping its cached data, so a result
+    classified without this call's samples withholds.
+    """
+    if sharing.share != "sample" or not sharing.mask_pii or not sql or source is None or timeout <= 0:
+        return None
+    if getattr(source, "_thread_bound", False):
+        return None
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout
+    dialect = getattr(source, "dialect", None)
+    try:
+        relations = read_relations(sqlglot.parse_one(sql, read=_read(dialect)))
+        allowed = None if allowed is None else {name.lower() for name in allowed}
+        queries = {
+            key: _sample_query(table, _read(dialect)) for key, table in relations.items()
+            if allowed is None or key in allowed
+        }
+    except Exception:
+        return None
+    found = await results_by({key: _read_sample(source, query, timeout) for key, query in queries.items()}, deadline)
+    return {key: sample for key, sample in found.items() if sample is not None} or None
+
+
+def _column_of(node: Node, dialect: str | None) -> str | None:
+    """The column a lineage leaf, e.g. ``mails."details.contact"``, names, as parsed; None when it does not parse to one."""
+    try:
+        parsed = sqlglot.parse_one(node.name, read=_read(dialect))
+    except Exception:
+        return None
+    return parsed.name if isinstance(parsed, exp.Column) and parsed.name else None
+
+
+def _source_leaf(samples: dict[str, dict[str, bool]], strict: bool, dialect: str | None) -> t.Callable[[Node], bool]:
+    """
+    Whether a lineage leaf, a column of a table the query reads, holds
+    personal data by its name or its sampled values. A table alias that
+    renames its columns, e.g. ``contacts AS c(area, ident)``, is resolved
+    by position to the table's own columns. When ``strict``, a leaf counts
+    as personal unless its table was sampled and has the column, or it is
+    a constant.
+    """
+    def leaf(node: Node) -> bool:
+        table = node.source if isinstance(node.source, exp.Table) else None
+        if table is None:
+            if strict and (
+                isinstance(node.source, exp.Placeholder)
+                or (isinstance(node.expression, exp.Expression) and node.expression.find(exp.Column, exp.Placeholder))
+            ):
+                # A column lineage could not resolve to a table, e.g. of a join side that was not sampled
+                return True
+            # Reads no table, e.g. a literal
+            return looks_like_pii(node.name)
+        if (column := _column_of(node, dialect)) is None:
+            return True
+        column = column.lower()
+        sample = samples.get(relation_key(table))
+        if sample is None:
+            return strict or looks_like_pii(column)
+        names = {col.lower(): col for col in sample}
+        order = list(names)
+        alias = table.args.get("alias")
+        if alias is not None and alias.columns:
+            renamed = [col.name.lower() for col in alias.columns]
+            if column not in renamed or renamed.index(column) >= len(order):
+                return True
+            column = order[renamed.index(column)]
+        if column not in names:
+            return True
+        return looks_like_pii(column) or sample[names[column]]
+
+    return leaf
+
+
+def _held_columns(source: t.Any, table: str) -> dict[str, str] | None:
+    """The columns of ``source``'s ``table`` it holds in memory, which costs no query and reads no file."""
+    cached = in_memory_schemas(source).get(table)
+    return {col: "TEXT" for col in cached if col != "__len__"} if isinstance(cached, dict) else None
+
+
+def _personal_outputs(
+    tree: exp.Expression, columns: list, source: t.Any, dialect: str | None, known: Samples | None = None,
+) -> set | None:
+    """
+    The ``columns`` of ``tree``'s result that carry the values of a column
+    that looks like personal data, by its name or its own sampled values,
+    under another name, e.g. ``full_name AS person`` or ``email || ''``;
+    None when a pivot turns them into column names. Columns whose origin
+    cannot be traced while the query reads personal data count as personal,
+    and with a source, so does every column of a table it was not sampled,
+    by the samples ``known`` of this result.
+    """
+    relations = read_relations(tree)
+    if source is not None:
+        known = known or {}
+        samples = {key: sample for key in relations if (sample := known.get(key)) is not None}
+    else:
+        samples = {}
+    strict = source is not None
+    unread = strict and any(key not in samples for key in relations)
+    refs = unread or any(looks_like_pii(col.name) for col in tree.find_all(exp.Column)) or any(
+        personal for sample in samples.values() for personal in sample.values()
     )
+    renamed = any(alias.columns for alias in tree.find_all(exp.TableAlias))
+    selects = _selects(tree)
+    if _value_headings(tree) and (
+        _personal_headings(tree, samples, refs, strict) or selects
+        or any(looks_like_pii("heading", [str(c)]) for c in columns)
+    ):
+        return None
+    if not refs and not renamed and not selects:
+        return set()
+    if (tree := _by_position(tree)) is None:
+        return set(columns)
+    schema = {}
+    for key, table in relations.items():
+        if table.db or table.catalog:
+            continue
+        if key in samples:
+            schema[table.name] = dict.fromkeys(samples[key], "TEXT")
+        elif (found := _held_columns(source, table.name)) is not None:
+            schema[table.name] = found
+    leaf = _source_leaf(samples, strict, dialect)
+    read = _read(dialect)
+    try:
+        # Qualified once for all columns, as lineage would qualify a copy for each
+        tree = qualify.qualify(
+            tree.copy(), dialect=read, schema=ensure_schema(schema or None, dialect=read),
+            validate_qualify_columns=False, identify=False,
+        )
+        scope = build_scope(tree)
+    except Exception:
+        scope = None
+    branches = _branches(tree)
+    positional = bool(branches) and all(
+        len(selects) == len(columns) and not any(isinstance(sel, exp.Star) or sel.is_star for sel in selects)
+        for selects in branches
+    )
+    personal = set()
+    for i, column in enumerate(columns):
+        # A count is exempt only when every branch of a UNION counts in its place
+        if positional and all(
+            isinstance(selects[i].unalias(), (exp.Count, exp.ApproxDistinct)) and not _selects(selects[i])
+            for selects in branches
+        ):
+            continue
+        try:
+            # One column at a time: older SQLGlot traces only a named column
+            node = lineage(
+                exp.column(exp.to_identifier(str(column))), tree, schema=schema or None, dialect=read, scope=scope,
+                copy=False,
+            )
+        except Exception:
+            node = None
+        if node is None or _personal(node, leaf):
+            personal.add(column)
+    return personal
 
 
-def format_exploration_result(df: "IntoFrame | Frame", *, capped: bool = False) -> str:
+def _personal_headings(tree: exp.Expression, samples: dict[str, dict[str, bool]], refs: bool, strict: bool) -> bool:
+    """
+    Whether a pivot of ``tree`` makes column names of the values of a
+    column that looks like personal data, by its name or its sampled
+    values. A pivot of anything but a table, e.g. of a CTE that renames its
+    columns, counts as personal when the query reads personal data at all
+    (``refs``), and when ``strict`` so does a pivot of a table that was not
+    sampled or lacks the columns it pivots on.
+    """
+    for pivot in tree.find_all(exp.Pivot):
+        if pivot.args.get("unpivot"):
+            continue
+        simplified = "using" in pivot.args
+        table = pivot.this if simplified else pivot.parent
+        alias = table.args.get("alias") if isinstance(table, exp.Table) else None
+        if not isinstance(table, exp.Table) or _binding(table) is not None or (alias is not None and alias.columns):
+            if refs:
+                return True
+            continue
+        sample = samples.get(relation_key(table))
+        if strict and sample is None:
+            return True
+        names = {col.lower(): col for col in sample or {}}
+        headings = pivot.expressions if simplified else pivot.args.get("fields") or []
+        found = [col.name for heading in headings for col in heading.find_all(exp.Column)]
+        if not found or any(looks_like_pii(name) for name in found):
+            return True
+        for name in found:
+            if sample is None:
+                continue
+            if (own := names.get(name.lower())) is None or sample[own]:
+                return True
+    return False
+
+
+def _value_headings(tree: exp.Expression) -> bool:
+    """Whether ``tree`` pivots, so that row values become its column names."""
+    return any(not pivot.args.get("unpivot") for pivot in tree.find_all(exp.Pivot))
+
+
+_PIVOT = re.compile(r"\bpivot\b", re.IGNORECASE)
+
+
+def disclosure(
+    frame: t.Any = None, sql: str | None = None, source: t.Any = None, samples: Samples | None = None,
+) -> Disclosure:
+    """
+    What of the result ``frame`` of the query ``sql`` on ``source`` the
+    model may read. At "none" nothing but its row count; at "schema" its
+    columns but no values, unless a pivot makes values its column names;
+    at "sample" everything unless ``mask_pii`` is on, which masks the
+    columns whose name or values look like personal data and those the
+    query computes from such columns under another name, and withholds
+    the columns of a pivot over them or over values that look like
+    personal data. A query that does not parse is taken to read personal
+    data in every column, and to pivot when it says PIVOT.
+    """
+    if sharing.share == "none":
+        return Disclosure(labels=False, values=False)
+    dialect = getattr(source, "dialect", None)
+    tree = None
+    if sql:
+        try:
+            tree = sqlglot.parse_one(sql, read=_read(dialect))
+        except Exception:
+            tree = None
+    unparsed = bool(sql) and tree is None
+    if unparsed and _PIVOT.search(sql) and (sharing.share == "schema" or sharing.mask_pii):
+        return Disclosure(labels=False, values=False)
+    if sharing.share == "schema":
+        return Disclosure(labels=tree is None or not _value_headings(tree), values=False)
+    if not sharing.mask_pii:
+        return Disclosure()
+    columns, labels = [], set()
+    if frame is not None:
+        frame = as_narwhals(frame)
+        if is_lazyframe(frame):
+            frame = frame.head(50).collect()
+        columns = list(frame.columns)
+        sample = as_pandas(frame.head(50))
+        labels = set(pii_columns(sample))
+    if unparsed:
+        labels |= set(columns)
+    elif tree is not None:
+        if (personal := _personal_outputs(tree, columns, source, dialect, samples)) is None:
+            return Disclosure(labels=False, values=False)
+        labels |= personal
+    return Disclosure(masked=frozenset(labels))
+
+
+def withheld_note(shown: Disclosure | None = None) -> str | None:
+    """
+    What the model is told when its result's values are withheld, so it
+    neither guesses them nor reports numbers it never saw; None when they
+    are shared. It does not say whether the user sees the result: a check
+    of the model's own is shown to nobody.
+    """
+    shown = shown or Disclosure(labels=sharing.share != "none", values=sharing.share == "sample")
+    if shown.values:
+        return None
+    if sharing.share == "sample":
+        reason = "Personal-data masking is on and its column names come from personal data"
+    else:
+        reason = f"Data sharing is set to {sharing.share!r}"
+    kept = "its row values are" if shown.labels else "its columns and values are"
+    return (f"{reason}, so {kept} withheld from you. Do not guess, invent or state values from it. Only a table "
+            "or chart shows the user the numbers: place one if they need to see this result.")
+
+
+def format_exploration_result(
+    df: "IntoFrame | Frame", *, capped: bool = False, shown: Disclosure | None = None,
+) -> str:
     """
     Render an exploration query result as a compact preview for the LLM.
 
     Reports the fetched row count (or a lower bound if capped), column dtypes,
     and a few example rows. Markdown omits index and alignment padding.
 
-    What it shows follows :data:`lumen.data.sharing.sharing`: at "schema"
-    the row count and column types but no rows, at "none" the row count
-    only, and with ``mask_pii`` the values of columns that look like
-    personal data masked.
+    What it shows follows ``shown``, by default :func:`disclosure` of the
+    result alone: at "schema" the row count and column types but no rows,
+    at "none" the row count only, and with ``mask_pii`` the values of
+    columns that look like personal data masked.
 
     Only the handful of cells actually rendered is converted to pandas, so a
     polars or pyarrow result reaches the model without the whole frame being
@@ -304,10 +714,12 @@ def format_exploration_result(df: "IntoFrame | Frame", *, capped: bool = False) 
     frame = as_narwhals(df)
     if is_lazyframe(frame):
         frame = frame.collect()
+    shown = shown or disclosure(frame)
     n_rows, n_cols = frame.shape
-    parts = [EXPLORATION_SHAPE.format(least="at least " if capped else "", rows=n_rows, columns=n_cols)]
-    if sharing.share == "none":
-        return "\n\n".join([*parts, withheld_note()])
+    least = "at least " if capped else ""
+    if not shown.labels:
+        return "\n\n".join([EXPLORATION_ROWS.format(least=least, rows=n_rows), withheld_note(shown)])
+    parts = [EXPLORATION_SHAPE.format(least=least, rows=n_rows, columns=n_cols)]
 
     # Normalised because which columns land on object varies by library:
     # pandas converts a DECIMAL to float itself, polars and pyarrow keep it,
@@ -326,15 +738,15 @@ def format_exploration_result(df: "IntoFrame | Frame", *, capped: bool = False) 
 
     if not n_rows:
         parts.append("The query returned no rows.")
-    elif not shares_values():
-        parts.append(withheld_note())
+    elif not shown.values:
+        parts.append(withheld_note(shown))
     else:
-        shown = min(n_rows, EXPLORATION_PREVIEW_ROWS)
-        label = "all rows" if shown == n_rows else f"first {shown} of {n_rows} rows"
-        if sharing.mask_pii and (masked := pii_columns(as_pandas(selected.head(50)))):
-            preview = preview.astype({col: object for col in masked})
-            preview[masked] = MASK
-            label += f"; {', '.join(map(str, masked))} look like personal data, so their values are masked as {MASK}; do not guess them"
+        shown_rows = min(n_rows, EXPLORATION_PREVIEW_ROWS)
+        label = "all rows" if shown_rows == n_rows else f"first {shown_rows} of {n_rows} rows"
+        preview, hidden = masked(preview, also=shown.masked)
+        if hidden:
+            label += (f"; masked columns: {', '.join(map(str, hidden))}, whose values are withheld as personal "
+                      f"data and shown as {MASK}; do not guess them")
         parts.append(f"Sample ({label}):\n" + preview.to_markdown(index=False))
 
     return truncate_to_tokens("\n\n".join(parts), EXPLORATION_MAX_TOKENS)
@@ -411,7 +823,7 @@ async def fetch_exploration_result(
     try:
         df = await base.execute_with_timeout(limited, timeout, fetch=True)
     except Exception as e:
-        raise ExplorationError(format_error(e)) from e
+        raise ExplorationError(model_error(e)) from e
 
     # A pyarrow Table has no .head(); narwhals gives every backend one.
     frame = as_narwhals(df)
@@ -537,7 +949,7 @@ async def execute_distinct_values(
         sql = build_distinct_values_sql(expr, column, source.dialect, like, limit)
         df = as_pandas(await source.execute_with_timeout(sql, timeout))
     except Exception as e:
-        return format_error(e)
+        return model_error(e)
     if on_query is not None:
         on_query()
     rows = list(df.itertuples(index=False, name=None))

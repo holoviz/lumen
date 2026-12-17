@@ -11,9 +11,9 @@ from typing import (
 import panel as pn
 import param  # type: ignore
 
+from panel.ui import Select
 from panel.util import classproperty
 from panel.widgets.base import WidgetBase
-from panel_material_ui import Select
 
 from ..base import MultiTypeComponent
 from ..schema import JSONSchema

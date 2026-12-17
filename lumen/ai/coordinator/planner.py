@@ -12,7 +12,7 @@ from typing import (
 import param
 
 from panel.io.state import state
-from panel_material_ui import ChatStep
+from panel.ui import ChatStep
 from pydantic import (
     BaseModel, Field, ValidationError, create_model, field_validator,
     model_validator,

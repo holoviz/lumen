@@ -35,8 +35,8 @@ except ImportError:
 from panel.command import Serve
 from panel.layout import Column, Row
 from panel.tests.util import async_wait_until
+from panel.ui import Container
 from panel.util import edit_readonly
-from panel_material_ui import Container
 from panel_splitjs import VSplit
 
 from lumen import __version__
@@ -1745,7 +1745,7 @@ class TestLumenAIServeRouting:
 
     @pytest.mark.parametrize("path", ["flowdash.yaml", "app.YML"])
     def test_yaml_files_point_to_lumen_serve(self, path):
-        with pytest.raises(ValueError, match="lumen serve flowdash.yaml"):
+        with pytest.raises(ValueError, match=r"lumen serve flowdash\.yaml"):
             LumenAIServe(argparse.ArgumentParser()).invoke(self._build_args(path))
 
     def test_data_files_still_use_aihandler_routing(self):
