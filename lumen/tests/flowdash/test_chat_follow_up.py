@@ -22,6 +22,7 @@ from pydantic_ai.models.function import FunctionModel
 
 from lumen.agent import _graph
 from lumen.flowdash import SOURCES_KEY
+from lumen.flowdash.nodes import result_table
 from lumen.sources.duckdb import DuckDBSource
 
 TABLES = {
@@ -137,21 +138,22 @@ async def test_a_follow_up_reads_its_copy_of_an_earlier_query_by_its_table(store
     assert rows("p_cap_peak") == {"p_cap": [1.5]}
 
 
-async def test_a_copy_named_like_a_host_source_is_refused_as_a_source(store, monkeypatch):
-    other = DuckDBSource(uri=":memory:", tables={"p_cap_distribution": "SELECT 88 AS p_cap, 123 AS n"})
+@pytest.mark.parametrize("disconnected", [False, True], ids=["ready", "disconnected"])
+@pytest.mark.parametrize("table", [None, "p_cap_distribution_2", ""], ids=["own-table", "copy-name", "default"])
+async def test_a_copy_named_like_a_host_source_is_refused_as_a_source(store, monkeypatch, table, disconnected):
+    host = "SELECT 88 AS p_cap, 123 AS n"
+    other = DuckDBSource(uri=":memory:", tables=dict.fromkeys(("p_cap_distribution", "p_cap_distribution_2"), host))
+    read = ("run_sql", {"source": "p_cap_distribution_2", "sql": "SELECT MAX(n) AS top FROM p_cap_distribution"})
+    follow = ("add_sql", {"source": "p_cap_distribution_2", "name": "p_cap_peak", "sql": PEAK})
     explore, pending = _scripted(
         [
             ("describe_table", {"table": "turbines"}),
             ("add_sql", {"source": "turbines", "name": "p_cap_distribution", "sql": DISTRIBUTION}),
         ],
+        [("add_sql", {"source": "turbines", "name": "p_cap_distribution", "sql": FINER}), read, follow],
         [
-            ("add_sql", {"source": "turbines", "name": "p_cap_distribution", "sql": FINER}),
-            ("run_sql", {"source": "p_cap_distribution_2", "sql": "SELECT MAX(n) AS top FROM p_cap_distribution"}),
-            ("add_sql", {"source": "p_cap_distribution_2", "name": "p_cap_peak", "sql": PEAK}),
-        ],
-        [
-            ("run_sql", {"source": "p_cap_distribution_2", "sql": "SELECT MAX(n) AS top FROM p_cap_distribution"}),
-            ("add_sql", {"source": "p_cap_distribution_2", "name": "p_cap_peak", "sql": PEAK}),
+            read,
+            follow,
             ("list_tables", {}),
             ("run_sql", {"source": "app:p_cap_distribution_2", "sql": "SELECT n FROM p_cap_distribution"}),
         ],
@@ -161,24 +163,35 @@ async def test_a_copy_named_like_a_host_source_is_refused_as_a_source(store, mon
     app._load_dashboard_sync(chat.asset_id)
     runner = app._agent_session.explore_runner
     await runner.run("How is p_cap distributed?")
-    await runner.run("Where does it peak, rounded to one decimal?")
-    changed = _result(runner, 3)
-    assert "cannot be passed as a source" in changed and "is a copy of" in changed, changed
-    for n in (4, 5):
-        result = _result(runner, n)
-        assert "ambiguous" in result and "123" not in result, result
-
-    # Without its input the copy has no result, and its name is still refused rather than read from the app's source.
     editor = app._agent_session.explorations.exploration().editor
     ops = DashboardOps(editor)
-    feeding = next(e["source"] for e in editor.graph.edges if e["target"] == "p_cap_distribution_2")
-    ops.disconnect(f"{feeding}.source", "p_cap_distribution_2.source")
-    await _graph.settled(ops, "p_cap_distribution_2")
+    if table is not None:
+        ops.set_config("p_cap_distribution", {"table": table})
+        await _graph.settled(ops, "p_cap_distribution")
+    await runner.run("Where does it peak, rounded to one decimal?")
+    editor = app._agent_session.explorations.exploration().editor
+    ops = DashboardOps(editor)
+    # The host also has a table under the name the copy's result is read by.
+    resolved = result_table(_graph.output(ops, "p_cap_distribution_2", "pipeline"))
+    other.tables = {**other.tables, resolved: host}
+    assert resolved in other.get_tables()
+    changed = _result(runner, 3)
+    assert "is a copy of" in changed and "ambiguous as a source; pass 'app:p_cap_distribution_2'" in changed, changed
+    for n in (4, 5):
+        result = _result(runner, n)
+        assert "ambiguous" in result and "123" not in result and "88" not in result, result
+
+    # On a later turn the copy is still refused, with a result or without its input.
+    if disconnected:
+        feeding = next(e["source"] for e in editor.graph.edges if e["target"] == "p_cap_distribution_2")
+        ops.disconnect(f"{feeding}.source", "p_cap_distribution_2.source")
+        await _graph.settled(ops, "p_cap_distribution_2")
     await runner.run("And the peak now?")
     assert not pending
     for n in (6, 7):
         result = _result(runner, n)
-        assert "ambiguous" in result and "app:p_cap_distribution_2" in result and "123" not in result, result
+        assert "ambiguous" in result and "app:p_cap_distribution_2" in result, result
+        assert "123" not in result and "88" not in result, result
     assert "p_cap_peak" not in {item["instance_id"] for item in editor._tile_items}
-    assert "- app:p_cap_distribution_2 (duckdb SQL): p_cap_distribution" in _result(runner, 8), _result(runner, 8)
+    assert "- app:p_cap_distribution_2 (duckdb SQL): " in _result(runner, 8), _result(runner, 8)
     assert "123" in _result(runner, 9), _result(runner, 9)

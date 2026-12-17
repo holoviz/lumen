@@ -9,13 +9,13 @@ import pytest
 pytest.importorskip("duckdb")
 pytest.importorskip("panel_flowdash")
 
-from panel_flowdash import FlowDash
+from panel_flowdash import AssetModel, FlowDash
 from panel_flowdash.agent import DashboardOps, FlowDashDeps
 from panel_flowdash.auth import Identity
 from pydantic_ai import ModelRetry
 
 from lumen.agent import _graph
-from lumen.agent.authoring import add_metric, add_sql
+from lumen.agent.authoring import _copy_note, add_metric, add_sql
 from lumen.agent.data import (
     describe_table, distinct_values, list_tables, run_sql,
 )
@@ -125,6 +125,36 @@ async def test_agent_refuses_unauthorized_source_for_sales_user():
             await run_sql(ctx, "SELECT * FROM employees", source="hr")
         with pytest.raises(ModelRetry, match="permission"):
             await add_sql(ctx, "hr", "emp_q", "SELECT * FROM employees")
+    finally:
+        session.close()
+
+
+async def test_a_copy_named_like_a_source_the_user_may_not_read_does_not_mention_it():
+    session, ctx = _session(Identity("sam", groups=frozenset({"sales"})))
+    try:
+        await add_sql(ctx, "sales", "orders_q", "SELECT COUNT(*) AS n FROM orders")
+        editor = session.editor
+        editor.dashboard = AssetModel(asset_id="dash", user_id="sam", title="Orders")
+        uid = editor.to_model().node(session.ops.instance_id("orders_q")).uid
+        editor.add_component(
+            "Lumen/sql", _graph.config_of(session.ops, "orders_q"), instance_id="hr",
+            copied_from={"asset": "dash", "uid": uid},
+        )
+        session.ops.connect(_graph.feeding_all(session.ops, "orders_q.source")[0], "hr.source")
+        await _graph.settled(session.ops, "hr")
+
+        listing = await list_tables(ctx)
+        assert "- hr: table" in listing and "app:hr" not in listing, listing
+        note = _copy_note(session.ops, "orders_q", "hr")
+        assert "cannot be passed as a source" in note and "app:" not in note, note
+        for read in (
+            lambda: run_sql(ctx, "SELECT n FROM orders_q", source="hr"),
+            lambda: add_sql(ctx, "hr", "n_q", "SELECT n FROM orders_q"),
+        ):
+            with pytest.raises(ModelRetry) as info:
+                await read()
+            assert "cannot be passed as a source" in str(info.value), info.value
+            assert "app:hr" not in str(info.value) and "the app provides" not in str(info.value), info.value
     finally:
         session.close()
 

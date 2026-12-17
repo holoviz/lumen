@@ -415,7 +415,10 @@ def _result_line(ops, name: str) -> str | None:
     columns = ", ".join(f"{column} {types.get(str(column), '')}".strip() for column in frame.columns)
     line = f"- {name}: table {result_table(pipeline) or pipeline.table!r} ({rows}); columns: {columns}"
     if _graph.shadowed(ops, name):
-        line += f"; its name is also the app's source 'app:{name}', so query a node reading it instead"
+        line += (
+            f"; its name is also the app's source 'app:{name}', so query a node reading it instead"
+            if _graph.host_shown(ops, name) else "; it cannot be passed as a source, so query a node reading it instead"
+        )
     return line
 
 

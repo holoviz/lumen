@@ -4,6 +4,7 @@ import pytest
 
 pytest.importorskip("duckdb")
 
+from panel_flowdash import AssetModel
 from pydantic_ai import ModelRetry
 from pydantic_ai.messages import (
     ModelResponse, TextPart, ToolCallPart, ToolReturnPart,
@@ -115,10 +116,36 @@ async def test_a_node_whose_result_table_is_renamed_leaves_its_name_to_the_app_s
     assert "123" in await run_sql(ctx, "SELECT n FROM orders", "orders")
 
 
+def _copy(session, original, name):
+    """Copy SQL node ``original`` as ``name`` as an edit does: its config and inputs, and ``copied_from`` provenance."""
+    editor, ops = session.editor, session.ops
+    if editor.dashboard is None:
+        editor.dashboard = AssetModel(asset_id="dash", user_id="me", title="Copies")
+    original_id = ops.instance_id(original)
+    uid = editor.to_model().node(original_id).uid
+    editor.add_component(
+        SQL_ID, _graph.config_of(ops, original), instance_id=name, copied_from={"asset": editor.dashboard.asset_id, "uid": uid},
+    )
+    for edge in list(editor.graph.edges):
+        if edge["target"] == original_id:
+            editor.connect(edge["source"], edge["source_port"], name, edge["target_port"])
+
+
+async def test_a_node_with_a_table_of_its_own_leaves_its_name_to_the_app_source(ctx, session):
+    host = DuckDBSource(uri=":memory:", tables={"totals": "SELECT 123 AS n"})
+    bind_source(session.editor, host, "energy")
+    session.ops.add_node(SQL_ID, {"sql": "SELECT COUNT(*) AS n FROM orders", "table": "summary"}, name="energy")
+    session.ops.connect("data.source", "energy.source")
+
+    assert "123" in await run_sql(ctx, "SELECT n FROM totals", "energy")
+
+
 async def test_a_copy_named_like_an_app_source_is_refused_and_the_source_is_read_as_app_ref(ctx, session):
     host = DuckDBSource(uri=":memory:", tables={"paid": "SELECT 123 AS n"})
     bind_source(session.editor, host, "paid_2")
-    session.ops.add_node(SQL_ID, {"sql": PAID, "table": "paid"}, name="paid_2")
+    session.add_sql("paid", PAID)
+    _copy(session, "paid", "paid_2")
+    await _graph.settled(session.ops, "paid_2")
 
     with pytest.raises(ModelRetry, match="'paid_2' names both a source the app provides and a copied"):
         await run_sql(ctx, "SELECT COUNT(*) AS n FROM paid", "paid_2")
@@ -127,6 +154,7 @@ async def test_a_copy_named_like_an_app_source_is_refused_and_the_source_is_read
     assert "n" not in _graph.nodes(session.ops)
     listed = await list_tables(ctx)
     assert "- app:paid_2 (duckdb SQL): paid" in listed and "- paid_2 (duckdb" not in listed, listed
+    assert "- paid_2: table 'paid'" in listed and "the app's source 'app:paid_2'" in listed, listed
     assert "123" in await run_sql(ctx, "SELECT n FROM paid", "app:paid_2")
 
 

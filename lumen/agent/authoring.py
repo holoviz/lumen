@@ -342,10 +342,7 @@ def _copy_note(ops, name: str, target: str) -> str:
     if target == name:
         return ""
     if _graph.shadowed(ops, target):
-        return (
-            f"\n\n{target!r} is a copy of {name!r}, but its name is also a source the app provides, so it "
-            f"cannot be passed as a source; pass 'app:{target}' to read that source, or query a node reading the copy."
-        )
+        return f"\n\n{target!r} is a copy of {name!r}. {_graph.shadow_refusal(ops, target)}"
     try:
         table = result_table(_graph.output(ops, target, "pipeline"))
     except OperationError:

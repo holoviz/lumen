@@ -19,7 +19,9 @@ from ..flowdash import (
     ANALYSIS_ID, METRIC_ID, bound_sources, host_analyses, host_metrics,
     view_kind,
 )
-from ..flowdash.access import can_access_analysis, can_access_metric
+from ..flowdash.access import (
+    authorized_sources, can_access_analysis, can_access_metric,
+)
 from ..flowdash.data import hidden_reads_of, metric_tables
 from ..flowdash.home import scope_of
 from ..flowdash.metrics import table_sql
@@ -269,20 +271,23 @@ def source_of(ops: DashboardOps, ref: str) -> Any:
 
 def copied(ops: DashboardOps, name: str) -> bool:
     """
-    Whether SQL or metric node ``name`` is a copy of an earlier node: a SQL
-    node whose configured table is not its own name, as a copy keeps its
-    original's, or a node an edit copied in this run. It is read from the
-    config, not the result, so it holds while the node is pending, failed
-    or unwired.
+    Whether SQL or metric node ``name`` is a copy an edit made of an earlier
+    node of the same chat or dashboard, which keeps its original's result
+    table: the node's ``copied_from`` provenance points at the open asset,
+    or an edit copied it in this run. It holds while the copy is pending,
+    failed or unwired.
     """
-    component = component_of(ops, name)
-    if component not in ("Lumen/sql", METRIC_ID):
+    if component_of(ops, name) not in ("Lumen/sql", METRIC_ID):
         return False
-    table = config_of(ops, name).get("table") if component == "Lumen/sql" else None
-    if table and table != name:
-        return True
     from panel_agents import current_run_id
+    from panel_flowdash.agent.tools import open_model
 
+    asset = getattr(open_model(ops), "asset_id", None)
+    if asset:
+        instance = next((iid for iid, n in ops.editor.node_names().items() if n == name), None)
+        item = ops.editor.to_model().node(instance) if instance is not None else None
+        if item is not None and (item.copied_from or {}).get("asset") == asset:
+            return True
     entry = _COPIES.get(ops)
     return entry is not None and entry[0] == current_run_id() and name in entry[1].values()
 
@@ -290,10 +295,31 @@ def copied(ops: DashboardOps, name: str) -> bool:
 def shadowed(ops: DashboardOps, name: str) -> bool:
     """
     Whether ``name`` is both a source the app provides and a copied SQL or
-    metric node, so the bare name could mean either and reads neither: the
-    source is read as ``app:<name>``.
+    metric node, so the bare name could mean either and reads neither.
     """
     return name in bound_sources(ops.editor) and name in nodes(ops) and copied(ops, name)
+
+
+def host_shown(ops: DashboardOps, ref: str) -> bool:
+    """Whether the app's source ``ref`` is one the agent may read in this chat or dashboard, as ``app:<ref>``."""
+    value = authorized_sources(ops.editor.context).get(ref)
+    scope = scope_of(ops)
+    return value is not None and (scope is None or scope.allows_source(value))
+
+
+def shadow_refusal(ops: DashboardOps, name: str) -> str:
+    """
+    Why the copied node ``name`` that ``shadowed`` holds for cannot be
+    passed as a source. The app's source of that name is mentioned only
+    when the agent may read it.
+    """
+    label = component_of(ops, name)
+    if host_shown(ops, name):
+        return (
+            f"{name!r} names both a source the app provides and a copied {label} node, so it is "
+            f"ambiguous as a source; pass 'app:{name}' to read that source, or query a node reading the copy."
+        )
+    return f"{name!r} is a copied {label} node that cannot be passed as a source; query a node reading it instead."
 
 
 def input_port(ops: DashboardOps, name: str) -> str | None:
@@ -301,19 +327,16 @@ def input_port(ops: DashboardOps, name: str) -> str | None:
     The output a new SQL node reading node ``name`` connects to: an earlier
     SQL or metric node's ``result``. A name the app provides a source under
     names that source, unless a copied SQL or metric node has it, which is
-    ambiguous and raises ``OperationError``. None for a source node or a name
-    that is no node; ``OperationError`` for any other node.
+    refused with ``OperationError``. None for a source node or a name that
+    is no node; ``OperationError`` for any other node.
     """
     if name not in nodes(ops):
         return None
-    component = component_of(ops, name)
+    if shadowed(ops, name):
+        raise OperationError(shadow_refusal(ops, name))
     if name in bound_sources(ops.editor):
-        if copied(ops, name):
-            raise OperationError(
-                f"{name!r} names both a source the app provides and a copied {component} node, so it is "
-                f"ambiguous as a source; pass 'app:{name}' to read that source, or query a node reading the copy."
-            )
         return None
+    component = component_of(ops, name)
     if component in ("Lumen/sql", METRIC_ID):
         return f"{name}.result"
     if component == "Lumen/source":
