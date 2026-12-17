@@ -88,12 +88,18 @@ def invalidate_metaset(source: Source) -> None:
     vars(source).pop(_METASET, None)
 
 
+# The form of ``_graph.host_aliases``: a name of it that no source has is refused rather than
+# read as the only source, as a model passing a table name is.
+_HOST_ALIAS = re.compile(r"app\d*:.+")
+
+
 def _sources_by_name(deps: FlowDashDeps) -> dict[str, tuple[str | None, Source | None]]:
     """
     The sources the agent can read, by name: each source node by its node
     name, then each source the app provides that no source node shows by its
-    ref, or by ``app:<ref>`` when a node has that name, as
-    ``(node or None, source)``. A node that has not resolved has no source.
+    ref, or by its alias from ``_graph.host_aliases`` when a source node or a
+    copied SQL or metric node has that name, as ``(node or None, source)``.
+    A node that has not resolved has no source.
     """
     ops = deps.ops
     context = ops.editor.context
@@ -110,11 +116,12 @@ def _sources_by_name(deps: FlowDashDeps) -> dict[str, tuple[str | None, Source |
             continue
         found[name] = (name, value if isinstance(value, Source) else None)
     shown = {id(value) for _, value in found.values() if value is not None}
+    aliases = _graph.host_aliases(ops)
     for ref, value in authorized_sources(context).items():
         if scope is not None and not scope.allows_source(value):
             continue
         if id(value) not in shown:
-            found[ref if ref not in found else f"app:{ref}"] = (None, value)
+            found[aliases[ref] if ref in found or _graph.shadowed(ops, ref) else ref] = (None, value)
             shown.add(id(value))
     return found
 
@@ -124,21 +131,39 @@ def _find(deps: FlowDashDeps, source: str | None, table: str | None = None) -> t
     context = deps.ops.editor.context
     if source in found:
         name = source
-    elif source is not None and (value := lookup_source(source, context)) is not None:
+    elif source is not None and (value := lookup_source(_graph.host_ref(deps.ops, source), context)) is not None:
         if not can_access_source(value, context):
             raise ModelRetry(refused(access_denied_source(source), "access", source))
         name = next((n for n, (_, v) in found.items() if v is value), source)
         found.setdefault(name, (None, value))
+    elif source is not None and _HOST_ALIAS.fullmatch(source):
+        raise ModelRetry(f"No source {source!r}. The sources are: {', '.join(found) or 'none'}.")
     else:
         named = list(found)
+        having = []
         if table is not None and len(found) > 1:
-            named = [
+            scope = scope_of(deps.ops)
+            having = [
                 n for n, (_, v) in found.items()
-                if v is not None and table.strip() in authorized_tables(v, context)
-            ] or named
+                if v is not None and table.strip() in _scoped_tables(deps.ops, v, scope)
+            ]
+            named = having or named
+        # Without a name, source nodes that all show one source are that source.
+        values = [found[n][1] for n in named]
+        if source is None and named and None not in values and len({id(v) for v in values}) == 1:
+            named = named[:1]
         if len(named) != 1:
             listed = ", ".join(found) or "none"
-            raise ModelRetry(f"No source {source!r}. The sources are: {listed}.")
+            if source is not None:
+                raise ModelRetry(f"No source {source!r}. The sources are: {listed}.")
+            if not found:
+                raise ModelRetry("There is no source to read. The sources are: none.")
+            if len(having) > 1:
+                raise ModelRetry(
+                    f"{table.strip()!r} is a table of several sources: {', '.join(having)}. "
+                    "Pass the one to read as source."
+                )
+            raise ModelRetry(f"There are several sources, so pass one as source: {listed}.")
         name = named[0]
     node, value = found[name]
     if not isinstance(value, BaseSQLSource):
@@ -396,7 +421,13 @@ def _result_line(ops, name: str) -> str | None:
     rows = f"{len(frame)} rows shown, the tile's limit; a query reads every row" if len(frame) >= ceiling else f"{len(frame)} row{'s' * (len(frame) != 1)}"
     types = {column: spec.get("type", "") for column, spec in (pipeline.schema or {}).items() if isinstance(spec, dict)}
     columns = ", ".join(f"{column} {types.get(str(column), '')}".strip() for column in frame.columns)
-    return f"- {name}: table {result_table(pipeline) or pipeline.table!r} ({rows}); columns: {columns}"
+    line = f"- {name}: table {result_table(pipeline) or pipeline.table!r} ({rows}); columns: {columns}"
+    if _graph.shadowed(ops, name):
+        line += (
+            f"; its name is also the app's source {_graph.host_aliases(ops)[name]!r}, so query a node reading it instead"
+            if _graph.host_shown(ops, name) else "; it cannot be passed as a source, so query a node reading it instead"
+        )
+    return line
 
 
 def earlier_results(ops) -> str | None:
