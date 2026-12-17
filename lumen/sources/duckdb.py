@@ -72,7 +72,9 @@ class DuckDBSource(BaseSQLSource):
         Whether to apply filters in SQL or in-memory.""")
 
     initializers = param.List(default=[], doc="""
-        SQL statements to run to initialize the connection.""")
+        SQL to run when opening the connection. Each list entry runs on
+        its own cursor. Use `SET GLOBAL` for settings that later entries
+        or queries need to see.""")
 
     mirrors = param.Dict(default={}, doc="""
         Mirrors the tables into the DuckDB database. The mirrors
