@@ -380,8 +380,8 @@ def _shared_aggregate(ops, upstream: str, method: str) -> tuple[str, str] | None
 def _provenance(ops, data: str, component: str, column: str, aggregate: str | None, keys: list[str],
                 columns: int = 1) -> str:
     """
-    How a card's number is computed, for its caption: the metric, or "Ad
-    hoc: <how>; no metric was used." as the "Ad hoc" provenance label words it.
+    How a card's number is computed, for its caption: the metric, or "Custom
+    query: <how>; no metric was used." as the "Custom query" provenance label words it.
     The provenance of a SQL node of ``columns`` columns describes all of
     them, so only a node of one column gives the card its caption.
     """

@@ -17,7 +17,7 @@ except ModuleNotFoundError:
     pytest.skip("lumen.ai could not be imported, skipping tests.", allow_module_level=True)
 
 from lumen.ai.controls.copy import CopyControls
-from lumen.tests.threads import collect
+from lumen.tests.threads import collect, referrer_chains
 
 
 class MockView:
@@ -381,7 +381,14 @@ def test_copy_controls_do_not_keep_the_editor_alive():
     assert button in Callback.registry
     editor_ref, button_ref = weakref.ref(view._editor), weakref.ref(button)
     del view, button
-    assert collect(until=lambda: editor_ref() is None and button_ref() is None)
+    report = {}
+    freed = collect(until=lambda: editor_ref() is None and button_ref() is None, report=report)
+    if not freed:
+        editor, button = editor_ref(), button_ref()
+        pytest.fail(
+            f"editor alive: {editor is not None}, button alive: {button is not None}, "
+            f"collect() report: {report}, referrers: {referrer_chains(editor, button)}"
+        )
 
 
 def test_copy_button_click_reads_the_rendered_editor():

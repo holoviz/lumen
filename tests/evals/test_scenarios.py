@@ -363,14 +363,14 @@ async def test_the_ad_hoc_label_is_read_from_the_provenance_of_what_the_turn_pla
     async with state_after("turbines", scripted(calls)) as state:
         assert state.output == "done"
         assert state.provenance(label) == (
-            "Ad hoc: SUM(t_cap) / 1000.0 by p_year of turbines, computed by its own SQL query; no metric was used.")
+            "Custom query: SUM(t_cap) / 1000.0 by p_year of turbines, computed by its own SQL query; no metric was used.")
         passed, detail = adhoc_label().run(state)
         assert passed, detail
 
 
 def test_the_ad_hoc_label_ignores_nodes_the_turn_did_not_touch():
     state = TurnState(prompt="x", graph={"nodes": {"chart": {"component": VIEW_ID}}}, before={}, output="done",
-                      provenance=lambda name: "Ad hoc: Sum of t_cap by p_year of turbines; no metric was used.")
+                      provenance=lambda name: "Custom query: Sum of t_cap by p_year of turbines; no metric was used.")
     assert adhoc_label().run(state)[0] is False
 
 

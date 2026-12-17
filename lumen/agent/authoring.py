@@ -38,7 +38,7 @@ from ..flowdash.catalog import hidden_reads, turned_off
 from ..flowdash.chart_design import chart_notes
 from ..flowdash.home import Scope, scope_of
 from ..flowdash.metrics import MetricError, default_limit, prepare
-from ..flowdash.nodes import default_table, metric_query
+from ..flowdash.nodes import default_table, metric_query, result_table
 from ..flowdash.results import expand, merge
 from ..pipeline import Pipeline
 from ..util import as_pandas
@@ -364,6 +364,28 @@ def _sql_notes(ops, name: str, shown: Disclosure) -> str:
     return _notes(name_notes(name, columns, _graph.config_of(ops, name).get("sql") or "", dialect))
 
 
+def _copy_note(ops, name: str, target: str) -> str:
+    """
+    Where a change of ``name`` that went to its copy ``target`` leaves the
+    copy's result: a copy keeps the table name of its original, so the
+    queries it and its followers run read the same tables as before.
+    """
+    if target == name:
+        return ""
+    if _graph.shadowed(ops, target):
+        return f"\n\n{target!r} is a copy of {name!r}. {_graph.shadow_refusal(ops, target)}"
+    try:
+        table = result_table(_graph.output(ops, target, "pipeline"))
+    except OperationError:
+        return ""
+    if not table or table == target:
+        return ""
+    return (
+        f"\n\n{target!r} is a copy of {name!r} and keeps its result table: a query passing "
+        f"{target!r} as source reads it as table {table!r}, not {target!r}."
+    )
+
+
 async def _change_sql(ctx: RunContext[FlowDashDeps], source: str | list[str], name: str, sql: str) -> str:
     """
     Change the query of SQL node ``name``, and what it reads when
@@ -409,7 +431,8 @@ async def _change_sql(ctx: RunContext[FlowDashDeps], source: str | list[str], na
     shown = shown_of(src, sql, frame, samples)
     problems = "".join(f"\n\n{problem}" for problem in await _follower_problems(ops, target, shown))
     return (f"Changed SQL node {target!r}{capped}: {preview(frame, shown)}"
-            f"{problems}" + _notes(await result_notes(src, sql, frame, shown)) + _sql_notes(ops, target, shown))
+            f"{problems}{_copy_note(ops, name, target)}" + _notes(await result_notes(src, sql, frame, shown))
+            + _sql_notes(ops, target, shown))
 
 
 def place_view(ctx: RunContext[FlowDashDeps], component: str, data: str, name: str,
