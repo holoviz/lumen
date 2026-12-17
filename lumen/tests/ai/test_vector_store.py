@@ -1,4 +1,5 @@
 import asyncio
+import json
 
 from pathlib import Path
 
@@ -956,3 +957,23 @@ class TestDocumentUploadFlow:
             f"First: {count_after_first}, Second: {count_after_second}"
         )
         assert set(ids1) == set(ids2), "Should return same IDs on duplicate upsert"
+
+
+@pytest.mark.parametrize("metadata", [None, {"page": 2}])
+async def test_situate_prompts_reach_a_cli_provider(monkeypatch, metadata):
+    from lumen.ai.llm import ClaudeCode
+
+    prompts = []
+    replies = iter(['{"yes": true}', '{"context": "The chunk\'s context."}'])
+
+    async def run_command(command, prompt, cwd=None):
+        prompts.append(prompt)
+        return json.dumps({"result": next(replies), "is_error": False})
+
+    llm = ClaudeCode()
+    monkeypatch.setattr(llm, "_run_command", run_command)
+    store = NumpyVectorStore(embeddings=NumpyEmbeddings(), llm=llm)
+    assert await store.should_situate_chunk("A chunk") is True
+    assert await store._generate_context("A document", "A chunk", metadata=metadata) == "The chunk's context."
+    assert "A document" in prompts[1]
+    assert '"context"' in prompts[1]

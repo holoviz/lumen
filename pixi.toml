@@ -216,6 +216,7 @@ build-pip = 'python -m build .'
 [feature.lint.dependencies]
 pre-commit = "*"
 pyright = "*"
+nodejs = ">=20"  # without a floor the solver picks nodejs 12, which cannot run pyright
 
 [feature.lint.tasks]
 lint = 'pre-commit run --all-files'

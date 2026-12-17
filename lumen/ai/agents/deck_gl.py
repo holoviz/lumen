@@ -167,8 +167,11 @@ class DeckGLAgent(BaseCodeAgent):
                 gridded=gridded,
                 **errors_context,
             )
+            output = None
             async for output in response:
                 step.stream(output.chain_of_thought, replace=True)
+            if output is None:
+                raise ValueError("The model returned no DeckGL specification.")
 
             step.stream(f"\n```json\n{output.json_spec}\n```", replace=False)
             step.success_title = "DeckGL specification created"
@@ -200,8 +203,11 @@ class DeckGLAgent(BaseCodeAgent):
                 **errors_context,
             )
 
+            output = None
             async for output in response:
                 step.stream(output.chain_of_thought, replace=True)
+            if output is None:
+                raise ValueError("The model returned no DeckGL code.")
 
             step.stream(f"\n```python\n{output.code}\n```\n", replace=False)
 

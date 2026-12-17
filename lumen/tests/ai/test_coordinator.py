@@ -4,7 +4,7 @@ import json
 import logging
 import re
 
-from typing import get_args
+from typing import NotRequired, get_args
 from unittest.mock import AsyncMock, patch
 
 import pandas as pd
@@ -29,6 +29,7 @@ from lumen.ai.agents import (
 )
 from lumen.ai.agents.sql import make_sql_model
 from lumen.ai.config import PROMPTS_DIR
+from lumen.ai.context import ContextModel
 from lumen.ai.controls.ingest import (
     BaseSourceControls, FileSourceControls, UploadedFileRow,
 )
@@ -36,6 +37,7 @@ from lumen.ai.coordinator import (
     Coordinator, DependencyResolver, Plan, Planner,
 )
 from lumen.ai.coordinator.base import Checklist
+from lumen.ai.coordinator.dependency import make_agent_model
 from lumen.ai.coordinator.planner import make_plan_model
 from lumen.ai.editors import SQLEditor
 from lumen.ai.models import ReplaceLine, RetrySpec, ThinkingYesNo
@@ -182,6 +184,88 @@ async def test_dependency_resolver_headless_raises_agent_errors(llm):
     resolver._choose_agent = AsyncMock(side_effect=RuntimeError("LLM unavailable"))
     with pytest.raises(RuntimeError, match="LLM unavailable"):
         await resolver.respond([{'role': 'user', 'content': 'Hello?'}], {})
+
+
+async def test_dependency_resolver_plans_single_agent_without_choosing(llm):
+    agent = ChatAgent()
+    resolver = DependencyResolver(llm=llm, agents=[agent], headless=True)
+    resolver._choose_agent = AsyncMock(side_effect=AssertionError("no choice needed"))
+    plan = await resolver._compute_plan([{'role': 'user', 'content': 'Hello?'}], {}, {"ChatAgent": agent}, {}, {})
+    assert [task.actor for task in plan] == [agent]
+
+
+class _RowsOutputs(ContextModel):
+
+    rows: list
+
+
+class _RowsInputs(ContextModel):
+
+    rows: list
+
+    note: NotRequired[str]
+
+
+class _RowsProvider(ChatAgent):
+
+    purpose = param.String(default="Loads rows.")
+
+    output_schema = _RowsOutputs
+
+
+class _OtherRowsProvider(_RowsProvider):
+
+    purpose = param.String(default="Loads other rows.")
+
+
+class _RowsConsumer(ChatAgent):
+
+    purpose = param.String(default="Summarizes rows.")
+
+    input_schema = _RowsInputs
+
+
+def _choice(names, choice, primary=False):
+    return make_agent_model(names, primary=primary)(chain_of_thought=f"Use {choice}.", agent_or_tool=choice)
+
+
+async def test_dependency_resolver_plans_a_provider_for_a_required_input(llm):
+    consumer, provider = _RowsConsumer(), _RowsProvider()
+    resolver = DependencyResolver(llm=llm, agents=[ChatAgent(), consumer, provider], headless=True)
+    names = ["ChatAgent", "_RowsConsumer", "_RowsProvider"]
+    llm.set_responses([_choice(names, "_RowsConsumer", primary=True)])
+    plan = await resolver.respond([{'role': 'user', 'content': 'Summarize the rows'}], {})
+    assert [task.actor for task in plan] == [provider, consumer]
+
+
+async def test_dependency_resolver_chooses_between_providers(llm):
+    consumer, provider, other = _RowsConsumer(), _RowsProvider(), _OtherRowsProvider()
+    resolver = DependencyResolver(llm=llm, agents=[consumer, provider, other], headless=True)
+    llm.set_responses([
+        _choice(["_RowsConsumer", "_RowsProvider", "_OtherRowsProvider"], "_RowsConsumer", primary=True),
+        _choice(["_RowsProvider", "_OtherRowsProvider"], "_OtherRowsProvider"),
+    ])
+    with patch.object(resolver, "_fill_model", wraps=resolver._fill_model) as fill:
+        plan = await resolver.respond([{'role': 'user', 'content': 'Summarize the rows'}], {})
+    assert [task.actor for task in plan] == [other, consumer]
+    system = fill.call_args.args[1]
+    assert "`_OtherRowsProvider`\n  Provides: ['rows']" in system
+    assert "('rows',)" in system
+
+
+async def test_dependency_resolver_reports_a_dependency_nothing_provides(llm):
+    resolver = DependencyResolver(llm=llm, agents=[ChatAgent(), _RowsConsumer()], headless=True)
+    llm.set_responses([_choice(["ChatAgent", "_RowsConsumer"], "_RowsConsumer", primary=True)])
+    with pytest.raises(ValueError, match="No agent or tool can provide rows"):
+        await resolver.respond([{'role': 'user', 'content': 'Summarize the rows'}], {})
+
+
+async def test_dependency_resolver_skips_optional_inputs(llm):
+    consumer = _RowsConsumer()
+    resolver = DependencyResolver(llm=llm, agents=[ChatAgent(), consumer], headless=True)
+    llm.set_responses([_choice(["ChatAgent", "_RowsConsumer"], "_RowsConsumer", primary=True)])
+    plan = await resolver.respond([{'role': 'user', 'content': 'Summarize the rows'}], {"rows": []})
+    assert [task.actor for task in plan] == [consumer]
 
 
 async def test_dependency_resolver_offers_actors_by_the_names_it_keys_them_by(llm, monkeypatch):

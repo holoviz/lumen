@@ -103,8 +103,8 @@ def make_source_table_model(sources: list[tuple[str, str]]):
     resolve = _table_reference_resolver(sources)
 
     class LiteralSourceTable(BaseModel):
-        source: t.Literal[tuple(sorted(set(src for src, _ in sources)))]
-        table: t.Literal[tuple(sorted(set(table for _, table in sources)))]
+        source: t.Literal[tuple(sorted(set(src for src, _ in sources)))]  # pyright: ignore[reportInvalidTypeForm]
+        table: t.Literal[tuple(sorted(set(table for _, table in sources)))]  # pyright: ignore[reportInvalidTypeForm]
 
         @model_validator(mode="before")
         @classmethod
@@ -298,7 +298,7 @@ def make_run_exploration_sql_tool(
         "(SELECT * FROM my_table), not with read_csv() or read_parquet()."
     )
     if len(names) > 1:
-        async def run_exploration_sql(sql_query: str, source: str | None = None) -> str:
+        async def run_exploration_sql(sql_query: str, source: str | None = None) -> str:  # pyright: ignore[reportRedeclaration]
             return await execute_exploration_sql(source, sql_query, sources=sources, timeout=timeout)
 
         params_doc = (
@@ -1583,6 +1583,7 @@ class SQLAgent(BaseLumenAgent):
         attempts: list[dict[str, t.Any]] = []
         with self.llm.trace() as events:
             budget = RequestBudget(events, self.max_request_llm_calls, attempts)
+            deadline = None
             try:
                 async with asyncio.timeout(self.request_timeout) as deadline:
                     out = await self._render_execute_query(
@@ -1598,7 +1599,7 @@ class SQLAgent(BaseLumenAgent):
                         budget=budget,
                     )
             except TimeoutError as e:
-                if not deadline.expired():
+                if deadline is None or not deadline.expired():
                     raise
                 raise RequestBudgetExceededError(
                     f"SQL request exceeded its {self.request_timeout}s time limit.{budget.last_error()}"

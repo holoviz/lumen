@@ -203,7 +203,7 @@ class MCPTool(Tool):
 
     @property
     def inputs(self):
-        return TypedDict(f"{self.tool_name}Inputs", {f: Any for f in self.requires})
+        return TypedDict(f"{self.tool_name}Inputs", {f: Any for f in self.requires})  # pyright: ignore[reportGeneralTypeIssues]
 
     # ------------------------------------------------------------------
     # Execute / Respond

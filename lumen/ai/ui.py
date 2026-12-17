@@ -572,13 +572,13 @@ class UI(Viewer):
         context = self.context if context is None else context
         await self._coordinator.respond(messages, context)
 
-    def _configure_context(self, data: DataT | list[DataT] | dict[DataT] | None):
+    def _configure_context(self, data: DataT | list[DataT] | dict[str, DataT] | None):
         """
         Configure the context with the resolved data.
 
         Parameters
         ----------
-        data: DataT | list[DataT] | dict[DataT] | None
+        data: DataT | list[DataT] | dict[str, DataT] | None
             The data to resolve.
         """
         self.context["provenance_chain"] = ["global"]
@@ -1576,7 +1576,7 @@ class UI(Viewer):
             if len(self.interface.objects) > num_objects:
                 suggestion_buttons.visible = False
 
-        async def use_suggestion(event):
+        async def use_suggestion(event) -> None:
             button = event.obj
             with button.param.update(loading=True), self._chat_input.param.update(loading=True):
                 # Find the original suggestion tuple to get the text
@@ -2517,7 +2517,7 @@ class ExplorerUI(UI):
         if len(title) > 25:
             title = f"{title[:25]}..."
 
-        task = next(task for task in exploration.plan if view in task.views)
+        task = next(task for task in exploration.plan if view in task.views)  # pyright: ignore[reportOptionalIterable]
         controls = view.render_controls(task, self.interface)
         editor = view.editor
         # Last in the tab, so the pop-out lookups still find the body at index 1
@@ -2585,7 +2585,7 @@ class ExplorerUI(UI):
     def _find_view_in_tabs(self, exploration: Exploration, out: LumenEditor):
         tabs = exploration.view[0]
         for i, tab in enumerate(tabs[1:], start=1):
-            content = tab[1][1] if isinstance(tab, tuple) and len(tab) > 1 else tab[1]
+            content = tab[1][1] if isinstance(tab, tuple) and len(tab) > 1 else tab[1]  # pyright: ignore[reportGeneralTypeIssues]
             if self._vsplit_has_view(content, out.view):
                 return i
         return None
@@ -2600,7 +2600,7 @@ class ExplorerUI(UI):
     def _add_views(self, exploration: Exploration, event: param.parameterized.Event | None = None, items: list | None = None):
         tabs = exploration.view[0]
         content = []
-        new_items = items if event is None else event.new
+        new_items = (items if event is None else event.new) or []
         for view in new_items:
             if not isinstance(view, LumenEditor) or (event and view in event.old):
                 continue

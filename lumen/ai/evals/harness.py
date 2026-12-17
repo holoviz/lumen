@@ -549,7 +549,7 @@ class LumenSubject:
         turns = []
         for prompt in inputs.prompts:
             before = len(interface.objects)
-            previous_plan = None if inputs.agents else ui._exploration["view"].plan
+            previous_plan = None if inputs.agents else ui._exploration["view"].plan  # pyright: ignore[reportPossiblyUnboundVariable]
             previous_tasks = tuple(previous_plan) if previous_plan is not None else ()
             plan = None
             interface.send(prompt, user="User", respond=False)
@@ -562,8 +562,8 @@ class LumenSubject:
                             await asyncio.wait_for(plan.execute(), timeout=120)
                         context.update(plan.out_context)
                     else:
-                        await asyncio.wait_for(ui._chat_invoke(prompt, "User", interface), timeout=120)
-                        plan = ui._exploration["view"].plan
+                        await asyncio.wait_for(ui._chat_invoke(prompt, "User", interface), timeout=120)  # pyright: ignore[reportPossiblyUnboundVariable]
+                        plan = ui._exploration["view"].plan  # pyright: ignore[reportPossiblyUnboundVariable]
                     if plan is previous_plan and (plan is None or all(task in previous_tasks for task in plan)):
                         plan = None
                     turn = _snapshot(prompt, plan, interface.objects[before:], previous_tasks if plan is previous_plan else ())
@@ -577,12 +577,11 @@ class LumenSubject:
                         turn.task_errors = [*(turn.task_errors or []), error]
                     else:
                         turn = Turn(prompt, "error", error, [], [], None, None, None, None, [], task_errors=[error])
-                finally:
-                    calls = scope.records
-                    turn.tool_calls = [ToolCall(call.name, call.arguments, call.result[:MAX_TOOL_RESULT_LENGTH]) for call in tool_calls if isinstance(call, ToolCall)]
-                    if calls:
-                        costs = [call.cost_usd for call in calls]
-                        turn.usage = Usage(sum(call.input_tokens for call in calls), sum(call.output_tokens for call in calls), sum(call.cached_tokens for call in calls), sum(costs) if all(cost is not None for cost in costs) else None)
+                calls = scope.records
+                turn.tool_calls = [ToolCall(call.name, call.arguments, call.result[:MAX_TOOL_RESULT_LENGTH]) for call in tool_calls if isinstance(call, ToolCall)]
+                if calls:
+                    costs = [call.cost_usd for call in calls]
+                    turn.usage = Usage(sum(call.input_tokens for call in calls), sum(call.output_tokens for call in calls), sum(call.cached_tokens for call in calls), sum(costs) if all(cost is not None for cost in costs) else None)
             turns.append(turn)
             if turn.status in ("error", "timeout"):
                 break

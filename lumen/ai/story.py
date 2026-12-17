@@ -214,7 +214,7 @@ class StoryReport(Report):
         # Popping leaves ``active`` pointing at the removed tab.
         self._tabs.active = 0
 
-    def _update_icon_visibility(self):
+    def _update_icon_visibility(self):  # pyright: ignore[reportIncompatibleVariableOverride]
         super()._update_icon_visibility()
         # Called once from the base __init__ before the story buttons exist.
         if not hasattr(self, "_annotate"):

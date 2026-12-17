@@ -204,6 +204,7 @@ class Interceptor(param.Parameterized):
         input_id = -1
         invocations = []
         prev_user_content = None
+        user_content = ""
         for invocation_id, invocation_messages, message_kwargs, response in invocation_data:
             messages = []
             for message in json.loads(invocation_messages):
@@ -310,6 +311,7 @@ class OpenAIInterceptor(Interceptor):
 
         async def stream_response(*args: Any, **kwargs: Any):
             content = ""
+            chunk = None
             response = await self._original_create_response(*args, **kwargs)
             async for chunk in response:
                 yield chunk

@@ -152,7 +152,7 @@ class DbtslLookup(VectorLookupTool, DbtslMixin):
                     async with asyncio.Semaphore(self.max_concurrent):
                         dimension_tasks = [
                             with_timeout(
-                                self._fetch_dimension_values(client, metric_name, dim, num_cols, step),
+                                self._fetch_dimension_values(client, metric_name, dim, num_cols, step),  # pyright: ignore[reportCallIssue]
                                 timeout_seconds=self.dimension_fetch_timeout,
                                 default_value=(
                                     dim.name.upper(), {"type": dim.type.value}),
@@ -168,7 +168,7 @@ class DbtslLookup(VectorLookupTool, DbtslMixin):
                         if metric_name not in dimension_results:
                             dimension_results[metric_name] = {}
 
-                        dim_name, dim_info = all_results[i]
+                        dim_name, dim_info = all_results[i]  # pyright: ignore[reportGeneralTypeIssues]
                         dimension_results[metric_name][dim_name] = dim_info
                 else:
                     dimension_results = {}
@@ -195,7 +195,7 @@ class DbtslLookup(VectorLookupTool, DbtslMixin):
                 if metrics:
                     step.stream("\n\nEvaluating if found metrics can answer the query...")
                     try:
-                        result = await self._invoke_prompt("main", messages, dbtsl_metaset=metaset)
+                        result = await self._invoke_prompt("main", messages, context, dbtsl_metaset=metaset)
                         can_answer_query = result.yes
                         step.stream(f"\n\n{result.chain_of_thought}")
                     except Exception as e:
