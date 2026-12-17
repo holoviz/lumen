@@ -770,8 +770,11 @@ def withhold_dashboard(ops, doc: Any, verified: bool = True) -> Any:
     node the model or the user wrote stays, e.g. SQL, a metric or the text
     of a heading no node feeds. Unless ``verified``, i.e. ``doc`` is the
     open dashboard, nothing tells what its nodes read, so every other
-    config is withheld. The widgets keep their values; only what the
-    model reads changes.
+    config is withheld. A global filter keeps its column where a node on the
+    open dashboard lists it and its values where every node with that
+    column shares them, and each step's generated summary, which may name a filter on a
+    withheld column, is withheld. The widgets keep their values; only
+    what the model reads changes.
     """
     if not _restricted() or not isinstance(doc, dict) or not isinstance(doc.get("nodes"), dict):
         return doc
@@ -809,7 +812,43 @@ def withhold_dashboard(ops, doc: Any, verified: bool = True) -> Any:
         inputs = of(feeders[0].split(".", 1)[0]) if feeders else Disclosure(labels=False, values=False)
         if isinstance(config, dict) and not (inputs.values and field not in inputs.masked):
             config.update({key: WITHHELD for key in _CONTROL_VALUES if key in config})
+    if isinstance(doc.get("filters"), list):
+        doc["filters"] = [_withhold_filter(ops, nodes, entry, of) for entry in doc["filters"]]
+    for turn in doc.get("turns") or []:
+        if isinstance(turn, dict) and turn.get("summary"):
+            # A generated summary repeats what each step did, e.g. the column of a filter since removed
+            turn["summary"] = WITHHELD
     return doc
+
+
+#: Config a global filter holds the values of its column in
+_FILTER_VALUES = ("value", "exclude")
+
+
+def _withhold_filter(ops, nodes: dict, entry: Any, of) -> Any:
+    """
+    The global filter ``entry`` with what data sharing withholds replaced
+    by :data:`WITHHELD`: its column and label unless a node on the open
+    dashboard lists that column, and its values, e.g. a default
+    selection, unless every node with that column shares its values.
+    """
+    if not isinstance(entry, dict):
+        return WITHHELD
+    column = entry.get("column")
+    shown: list[Disclosure] = []
+    for name in nodes:
+        try:
+            frame = _graph.output(ops, name, "data")
+            columns = {str(c) for c in frame.columns}
+        except Exception:
+            continue
+        if str(column) in columns:
+            shown.append(of(name))
+    if not any(d.labels for d in shown):
+        return {key: (value if key == "widget" else WITHHELD) for key, value in entry.items()}
+    if not all(d.values and column not in d.masked for d in shown):
+        return {key: (WITHHELD if key in _FILTER_VALUES else value) for key, value in entry.items()}
+    return entry
 
 
 #: What a dashboard tool returns instead of a dashboard, which carries no data

@@ -38,6 +38,9 @@ if TYPE_CHECKING:
 # DuckDB reports a geometry column carrying a CRS as GEOMETRY('EPSG:4326')
 GEOMETRY_CRS = re.compile(r"GEOMETRY\('(.+)'\)")
 
+# A call of one of DuckDB's read_* table functions, e.g. read_parquet('x.parquet'), but not thread_stats
+_READ_CALL = re.compile(r"\bread_\w+\s*\(")
+
 # A table expression that is a single table function call, e.g. read_csv('x.csv')
 TABLE_FUNCTION = re.compile(r"^[A-Za-z_]\w*\s*\(.*\)$", re.DOTALL)
 
@@ -796,8 +799,8 @@ class DuckDBSource(BaseSQLSource):
             ]
 
     def normalize_table(self, table: str):
-        # Listing the tables may scan the database, so only a read_* expression asks for them
-        if 'read_' in table and table not in self.get_tables():
+        # Listing the tables may scan the database, so only a read_*(...) call asks for them
+        if _READ_CALL.search(table) and table not in self.get_tables():
             # Extract table name from read_* function
             table = re.search(r"read_(\w+)\('(.+?)'", table).group(2)
         table = normalize_table_name(table)

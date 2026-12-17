@@ -461,7 +461,7 @@ async def test_masking_reaches_a_metric_dimension_and_an_analysis(session, ctx, 
 
 
 @pytest.fixture
-def places():
+def places(request):
     pytest.importorskip("geopandas")
     import geopandas as gpd
 
@@ -469,7 +469,8 @@ def places():
 
     from lumen.sources.data import read
 
-    source = read({"places": gpd.GeoDataFrame({"n": ["a", "b"]}, geometry=[Point(13.4, 52.5), Point(2.35, 48.86)])})
+    table = getattr(request, "param", "places")
+    source = read({table: gpd.GeoDataFrame({"n": ["a", "b"]}, geometry=[Point(13.4, 52.5), Point(2.35, 48.86)])})
     session = AgentSession(source, FunctionModel(lambda m, i: ModelResponse([TextPart("")])))
     yield SimpleNamespace(deps=session.deps)
     session.close()
@@ -487,10 +488,13 @@ async def test_a_spatial_self_join_without_a_predicate_is_reviewed_once(places):
             ).startswith("Placed SQL node 'pairs'")
 
 
+# thread_stats has read_ in its name but is no read_*(...) call, which only lists the tables
+@pytest.mark.parametrize("places", ["places", "thread_stats"], indirect=True)
 async def test_the_agent_review_lists_tables_once_off_the_event_loop(places, monkeypatch):
     from lumen.agent.data import review_once
 
     source = _graph.output(places.deps.ops, "data", "source")
+    [table] = source.get_tables()
     listings = []
     get_tables, get_sql_expr = source.get_tables, source.get_sql_expr
 
@@ -515,9 +519,9 @@ async def test_the_agent_review_lists_tables_once_off_the_event_loop(places, mon
 
     ticker = asyncio.create_task(tick())
     try:
-        assert await review_once(places.deps.ops, source, "SELECT n FROM places") is None
+        assert await review_once(places.deps.ops, source, f"SELECT n FROM {table}") is None
         assert listings == []
-        review = await review_once(places.deps.ops, source, "SELECT a.n FROM places a, places b")
+        review = await review_once(places.deps.ops, source, f"SELECT a.n FROM {table} a, {table} b")
     finally:
         ticker.cancel()
     assert "without a spatial predicate" in review
@@ -1094,6 +1098,28 @@ async def test_refusals_beyond_a_pivot_list_no_headings(ctx, monkeypatch, settin
     for text in (await list_tables(ctx, node="narrowed"), await list_tables(ctx)):
         assert "narrowed" in text and leaked(text, PERSONAL) == [], text
     assert _graph.config_of(ctx.deps.ops, "narrowed")["field"] == "Zebulon Quarry"
+
+
+@pytest.mark.parametrize("setting", [("share", "schema"), ("mask_pii", True)])
+@pytest.mark.parametrize("value_first", [True, False])
+async def test_a_filter_on_withheld_headings_stays_withheld_whatever_edge_was_connected_first(
+    ctx, monkeypatch, setting, value_first,
+):
+    monkeypatch.setattr(sharing, *setting)
+    await list_tables(ctx)
+    ops = ctx.deps.ops
+    await add_sql(ctx, "data", "pivoted", "SELECT * FROM (PIVOT people ON full_name USING sum(salary))")
+    await add_sql(ctx, "data", "picked", "SELECT score FROM people")
+    ops.add_node("Lumen/filter", {"field": "Zebulon Quarry"}, name="narrowed")
+    edges = [("picked.result", "narrowed.value"), ("pivoted.result", "narrowed.pipeline")]
+    for edge in edges if value_first else edges[::-1]:
+        ops.connect(*edge)
+    assert _graph.upstream(ops, "narrowed") == "pivoted"
+    texts = [await list_tables(ctx, node="narrowed"), await list_tables(ctx), await _dashboard_read(ctx)]
+    for text in texts:
+        assert "narrowed" in text and leaked(text, PERSONAL) == [], text
+    assert "filter on <withheld" not in texts[0] and "of pivoted" in texts[0]
+    assert _graph.config_of(ops, "narrowed")["field"] == "Zebulon Quarry"
 
 
 @pytest.mark.parametrize("setting", [("share", "schema"), ("mask_pii", True)])
@@ -1744,11 +1770,50 @@ async def _dashboard_read(ctx, tool="get_dashboard", args=None):
     from lumen.agent.data import WithheldDashboard
 
     async def handler(args):
-        return getattr(tools, tool)(ctx, **args)
+        result = getattr(tools, tool)(ctx, **args)
+        return await result if inspect.isawaitable(result) else result
 
     return await WithheldDashboard().wrap_tool_execute(
         ctx, call=None, tool_def=SimpleNamespace(name=tool), args=args or {}, handler=handler,
     )
+
+
+@pytest.mark.parametrize("setting", [("share", "schema"), ("share", "none"), ("mask_pii", True)])
+async def test_every_dashboard_read_withholds_global_filters_on_headings_and_step_summaries(ctx, monkeypatch, setting):
+    from panel_flowdash.asset_store import MemoryAssetStore
+
+    from lumen.agent.authoring import add_table
+
+    monkeypatch.setattr(sharing, *setting)
+    await list_tables(ctx)
+    ops = ctx.deps.ops
+    pivot = "SELECT * FROM (PIVOT (SELECT employer, full_name, salary FROM people) ON full_name USING sum(salary))"
+    await add_sql(ctx, "data", "pivoted", pivot)
+    add_table(ctx, "pivoted", "grid")
+    await add_sql(ctx, "data", "rows", "SELECT employer, score FROM people")
+    add_table(ctx, "rows", "rows_table")
+    ops.add_filter("Zebulon Quarry")
+    ops.add_filter("employer", value=["Xylograph Ltd"])
+    ops.add_filter("score", value=[-1000, 13])
+    ops.editor.store = MemoryAssetStore()
+    dashboard_id = ops.save()
+    stored = ops.get_dashboard(dashboard_id)
+    assert "Zebulon Quarry" in stored and "Xylograph Ltd" in stored and "-1000" in stored
+    texts = [await _dashboard_read(ctx), await _dashboard_read(ctx, args={"dashboard_id": dashboard_id}),
+             await _dashboard_read(ctx, "open_dashboard", args={"dashboard_id": dashboard_id})]
+    for text in texts:
+        assert leaked(text, PERSONAL) == [], text
+        turns = yaml.safe_load(text.split("\n", 1)[1] if text.startswith("#") else text)["turns"]
+        assert turns and all(turn["summary"] == "<withheld by data sharing>" for turn in turns), text
+    filters = yaml.safe_load(texts[0].split("\n", 1)[1])["filters"]
+    assert filters[0] == {"column": "<withheld by data sharing>", "widget": "range"}
+    # A filter on a column a node lists keeps it, and its values where every node with the column shares them
+    column = "<withheld by data sharing>" if setting == ("share", "none") else "employer"
+    assert filters[1] == {"column": column, "widget": "select", "value": "<withheld by data sharing>"}
+    value = [-1000, 13] if setting == ("mask_pii", True) else "<withheld by data sharing>"
+    column = "<withheld by data sharing>" if setting == ("share", "none") else "score"
+    assert filters[2] == {"column": column, "widget": "range", "value": value}
+    assert ops.get_dashboard(dashboard_id) == stored
 
 
 @pytest.mark.parametrize("setting", [("share", "schema"), ("share", "none"), ("mask_pii", True)])

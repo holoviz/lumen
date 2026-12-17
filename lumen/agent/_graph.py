@@ -199,9 +199,31 @@ def _edges(ops: DashboardOps) -> list[dict[str, str]]:
     return yaml.safe_load(ops.get_dashboard()).get("edges") or []
 
 
+#: The inputs a node reads its rows from, as opposed to e.g. a filter's value or a SQL node's parameters
+ROW_PORTS = ("pipeline", "data", "source")
+
+
 def upstream(ops: DashboardOps, name: str) -> str | None:
-    """The node feeding ``name``'s first connected input."""
-    return next((edge["from"].split(".")[0] for edge in _edges(ops) if edge["to"].split(".")[0] == name), None)
+    """
+    The node feeding ``name``'s rows: the one connected to its pipeline,
+    data or source input whatever order the edges were connected in, e.g.
+    a filter's pipeline rather than the control setting its value. A node
+    with such an input that nothing feeds has none; one without such an
+    input has the node feeding its first connected input.
+    """
+    edges = [edge for edge in _edges(ops) if edge["to"].split(".")[0] == name]
+    try:
+        spec = ops.editor.component_specs.get(component_of(ops, name))
+    except Exception:
+        spec = None
+    resolve = spec.resolve_name if spec is not None else str
+    for edge in edges:
+        port = edge["to"].partition(".")[2]
+        if not port or resolve(port) in ROW_PORTS:
+            return edge["from"].split(".")[0]
+    if spec is not None and {port.name for port in spec.inputs} & set(ROW_PORTS):
+        return None
+    return edges[0]["from"].split(".")[0] if edges else None
 
 
 def input_status(ops: DashboardOps, name: str) -> str | None:

@@ -400,7 +400,10 @@ def _unpredicated_joins(tree: exp.Expression, tables: dict[str, TableFacts]) -> 
     with_geometry = [name.lower() for name, facts in tables.items() if facts.geometry]
 
     def stored(table: exp.Expression) -> bool:
-        if not isinstance(table, exp.Table) or (not table.db and cte_binding(table) is not None):
+        # A table function, e.g. range(4), has no name to match a table by
+        if not isinstance(table, exp.Table) or not isinstance(table.this, exp.Identifier):
+            return False
+        if not table.db and cte_binding(table) is not None:
             return False
         # A table listed qualified, e.g. geo.places, as listed_reads matches it
         parts = written_parts(table)

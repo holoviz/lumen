@@ -394,6 +394,14 @@ def test_a_self_join_of_a_table_listed_with_its_schema_is_matched_by_schema(writ
     assert bool(findings) == warned, findings
 
 
+@pytest.mark.parametrize("sql", ["SELECT n FROM places CROSS JOIN range(4)", "SELECT n FROM range(4) CROSS JOIN places"])
+def test_a_join_with_a_table_function_is_no_join_of_two_geometries(sql):
+    import sqlglot
+
+    tree = sqlglot.parse_one(sql, read="duckdb")
+    assert _unpredicated_joins(tree, {"places": TableFacts(geometry={"geometry": True})}) == []
+
+
 async def test_a_review_lists_the_tables_once_and_authorizes_that_listing():
     class Counted(Places):
         def get_tables(self):
