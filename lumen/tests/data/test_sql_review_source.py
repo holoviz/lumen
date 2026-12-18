@@ -394,6 +394,24 @@ def test_a_self_join_of_a_table_listed_with_its_schema_is_matched_by_schema(writ
     assert bool(findings) == warned, findings
 
 
+@pytest.mark.parametrize(("written", "warned"), [
+    ("analytics..places", True),
+    ("places", False),
+])
+def test_a_catalog_qualified_table_shadowed_by_a_cte_is_still_reviewed(written, warned):
+    import sqlglot
+
+    tree = sqlglot.parse_one(
+        f"WITH places AS (SELECT 1 AS n) SELECT a.n FROM {written} a CROSS JOIN parks b",
+        read="snowflake",
+    )
+    findings = _unpredicated_joins(tree, {
+        "analytics.public.places": TableFacts(geometry={"geometry": True}),
+        "parks": TableFacts(geometry={"geometry": True}),
+    })
+    assert bool(findings) == warned, findings
+
+
 @pytest.mark.parametrize("sql", ["SELECT n FROM places CROSS JOIN range(4)", "SELECT n FROM range(4) CROSS JOIN places"])
 def test_a_join_with_a_table_function_is_no_join_of_two_geometries(sql):
     import sqlglot

@@ -42,7 +42,7 @@ def physical_tables(tree: exp.Expression) -> list[exp.Table]:
     """
     return [
         table for table in tree.find_all(exp.Table)
-        if isinstance(table.this, exp.Identifier) and (table.db or cte_binding(table) is None)
+        if isinstance(table.this, exp.Identifier) and (table.db or table.catalog or cte_binding(table) is None)
     ]
 
 
@@ -83,7 +83,7 @@ def listed_reads(
     found: dict[str, list[str]] = {}
     for table in physical_tables(tree):
         name = table.name.lower()
-        if not table.db and name in skip:
+        if not table.db and not table.catalog and name in skip:
             continue
         parts = written_parts(table)
         qualified = ".".join(part for part in parts if part)
