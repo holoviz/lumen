@@ -1,11 +1,16 @@
 """
-Spec values must never make a Param deserializer read a file from the server.
+Spec values must never read local files from the server.
 
 param.DataFrame, param.DataFrameLike and param.Array deserialize a string by
-loading it as a path, including with pandas.read_pickle and numpy.load.
+loading it as a path (including with pandas.read_pickle and numpy.load), and
+Panel's FileDownload widget and media/image/document panes open local paths
+passed via their ``file`` or ``object`` parameters.
 """
+import io
 import json
 import pickle
+import struct
+import zlib
 
 from pathlib import Path
 
@@ -16,9 +21,10 @@ import pytest
 
 from panel.widgets import Widget
 
+from lumen.state import state
 from lumen.util import refuse_file_path
-from lumen.variables.base import Variable
-from lumen.views.base import View
+from lumen.variables.base import Variable, Variables
+from lumen.views.base import DownloadView, View
 
 
 class DataWidget(Widget):
@@ -112,3 +118,189 @@ def test_refuse_file_path_only_refuses_strings_for_file_loading_parameters(ptype
     refuse_file_path('Owner', 'p', ptype(), None)
     refuse_file_path('Owner', 'p', param.String(), '/tmp/data.pkl')
     refuse_file_path('Owner', 'p', param.Path(), '/tmp/data.pkl')
+
+
+def _minimal_png_bytes() -> bytes:
+    def chunk(ctype: bytes, data: bytes) -> bytes:
+        c = ctype + data
+        return struct.pack('>I', len(data)) + c + struct.pack('>I', zlib.crc32(c) & 0xFFFFFFFF)
+
+    ihdr = struct.pack('>IIBBBBB', 1, 1, 8, 2, 0, 0, 0)
+    idat = zlib.compress(b'\x00\xff\x00\x00')
+    return b'\x89PNG\r\n\x1a\n' + chunk(b'IHDR', ihdr) + chunk(b'IDAT', idat) + chunk(b'IEND', b'')
+
+
+_PNG_BYTES = _minimal_png_bytes()
+_JPG_BYTES = b'\xff\xd8\xff\xc0\x00\x0b\x08\x00\x01\x00\x01\x01\x01\x11\x00\xff\xd9'
+_GIF_BYTES = b'GIF89a\x01\x00\x01\x00\x00\x00\x00;'
+_SVG_STR = '<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"></svg>'
+_PDF_BYTES = b'%PDF-1.4\n%%EOF\n'
+_AUDIO_BYTES = b'ID3'
+_VIDEO_BYTES = b'\x00\x00\x00\x18ftypmp42'
+
+MEDIA_PANES = [
+    ('panel.pane.Image', 'img.png', 'https://example.com/img.png', _PNG_BYTES),
+    ('panel.pane.PNG', 'img.png', 'https://example.com/img.png', _PNG_BYTES),
+    ('panel.pane.JPG', 'img.jpg', 'https://example.com/img.jpg', _JPG_BYTES),
+    ('panel.pane.GIF', 'img.gif', 'https://example.com/img.gif', _GIF_BYTES),
+    ('panel.pane.SVG', 'img.svg', 'https://example.com/img.svg', _SVG_STR),
+    ('panel.pane.PDF', 'doc.pdf', 'https://example.com/doc.pdf', _PDF_BYTES),
+    ('panel.pane.Video', 'clip.mp4', 'https://example.com/clip.mp4', _VIDEO_BYTES),
+    ('panel.pane.Audio', 'clip.mp3', 'https://example.com/clip.mp3', _AUDIO_BYTES),
+]
+
+
+@pytest.mark.parametrize('embed', [True, False])
+def test_file_download_refuses_local_file_path(tmp_path, embed):
+    secret = tmp_path / 'secret.txt'
+    secret.write_text('TOP_SECRET')
+    spec = {
+        'type': 'panel',
+        'spec': {
+            'type': 'panel.widgets.FileDownload',
+            'file': str(secret),
+            'embed': embed,
+        },
+    }
+    with pytest.raises(ValueError, match="FileDownload cannot read 'file' from a file path"):
+        View.from_spec(spec)
+
+
+@pytest.mark.parametrize('widget_type', ['panel.widgets.FileDownload', 'panel_material_ui.FileDownload'])
+def test_file_download_refuses_json_quoted_and_path_values(tmp_path, widget_type):
+    if widget_type.startswith('panel_material_ui'):
+        pytest.importorskip('panel_material_ui')
+    secret = tmp_path / 'secret.txt'
+    secret.write_text('TOP_SECRET')
+    for value in (json.dumps(str(secret)), secret, 'https://example.com/a.txt'):
+        spec = {'type': 'panel', 'spec': {'type': widget_type, 'file': value, 'embed': True}}
+        with pytest.raises(ValueError, match="FileDownload cannot read 'file' from a file path"):
+            View.from_spec(spec)
+
+
+def test_file_download_allows_inline_bytesio_and_none():
+    view = View.from_spec({
+        'type': 'panel',
+        'spec': {
+            'type': 'panel.widgets.FileDownload',
+            'file': io.BytesIO(b'hello'),
+            'filename': 'hello.txt',
+            'embed': True,
+        },
+    })
+    assert view.object.data is not None
+    assert view.object.filename == 'hello.txt'
+
+    empty = View.from_spec({'type': 'panel', 'spec': {'type': 'panel.widgets.FileDownload', 'file': None}})
+    assert empty.object.file is None
+
+
+def test_widget_variable_and_download_view_refuse_file_download_path(tmp_path):
+    secret = tmp_path / 'secret.txt'
+    secret.write_text('TOP_SECRET')
+    with pytest.raises(ValueError, match="Widget variable 'dl' cannot read 'file' from a file path"):
+        Variable.from_spec({
+            'type': 'widget', 'name': 'dl', 'kind': 'FileDownload', 'file': str(secret), 'embed': True,
+        })
+
+    dummy = object.__new__(DownloadView)
+    with pytest.raises(ValueError, match="DownloadView cannot read 'file' from a file path"):
+        dummy._normalize_params({'file': str(secret), 'embed': True})
+
+
+@pytest.mark.parametrize('pane_type,filename,url,inline', MEDIA_PANES)
+def test_media_pane_refuses_local_file_path(tmp_path, pane_type, filename, url, inline):
+    local = tmp_path / filename
+    local.write_bytes(inline.encode() if isinstance(inline, str) else inline)
+    cls_name = pane_type.rsplit('.', 1)[-1]
+    for bad in (str(local), json.dumps(str(local)), local, f'file://{local}', filename):
+        spec = {'type': 'panel', 'spec': {'type': pane_type, 'object': bad}}
+        with pytest.raises(ValueError, match=f"{cls_name} cannot read 'object' from a file path"):
+            View.from_spec(spec)
+
+
+@pytest.mark.parametrize('pane_type,filename,url,inline', MEDIA_PANES)
+def test_media_pane_allows_url_and_inline_data(pane_type, filename, url, inline):
+    url_view = View.from_spec({'type': 'panel', 'spec': {'type': pane_type, 'object': url}})
+    assert url_view.object.object == url
+
+    inline_view = View.from_spec({'type': 'panel', 'spec': {'type': pane_type, 'object': inline}})
+    assert inline_view.object.object == inline
+
+
+def test_svg_and_image_allow_inline_svg_and_bytesio():
+    img = View.from_spec({'type': 'panel', 'spec': {'type': 'panel.pane.Image', 'object': _SVG_STR}})
+    assert img.object.object == _SVG_STR
+
+    svg = View.from_spec({'type': 'panel', 'spec': {'type': 'panel.pane.SVG', 'object': io.BytesIO(_SVG_STR.encode())}})
+    assert isinstance(svg.object.object, io.BytesIO)
+
+
+def test_audio_and_video_allow_bytesio_and_empty():
+    for pane_type, data in (('panel.pane.Audio', _AUDIO_BYTES), ('panel.pane.Video', _VIDEO_BYTES)):
+        buf = io.BytesIO(data)
+        view = View.from_spec({'type': 'panel', 'spec': {'type': pane_type, 'object': buf}})
+        assert view.object.object is buf
+
+        empty = View.from_spec({'type': 'panel', 'spec': {'type': pane_type, 'object': None}})
+        assert empty.object.object is None
+
+
+def test_vtkjs_pane_refuses_local_path_and_allows_url_and_bytesio(tmp_path):
+    local = tmp_path / 'scene.vtkjs'
+    local.write_bytes(b'PK\x03\x04')
+    with pytest.raises(ValueError, match="VTKJS cannot read 'object' from a file path"):
+        View.from_spec({'type': 'panel', 'spec': {'type': 'panel.pane.vtk.vtk.VTKJS', 'object': str(local)}})
+
+    url = 'https://example.com/scene.vtkjs'
+    view = View.from_spec({'type': 'panel', 'spec': {'type': 'panel.pane.vtk.vtk.VTKJS', 'object': url}})
+    assert view.object.object == url
+
+    buf = io.BytesIO(b'PK\x03\x04')
+    buf_view = View.from_spec({'type': 'panel', 'spec': {'type': 'panel.pane.vtk.vtk.VTKJS', 'object': buf}})
+    assert buf_view.object.object is buf
+
+
+def test_layout_children_refuse_auto_dispatched_local_paths(tmp_path):
+    svg = tmp_path / 'secret.svg'
+    svg.write_text('SECRET')
+    pdf = tmp_path / 'secret.pdf'
+    pdf.write_bytes(_PDF_BYTES)
+    mp3 = tmp_path / 'secret.mp3'
+    mp3.write_bytes(_AUDIO_BYTES)
+
+    for path in (svg, pdf, mp3):
+        with pytest.raises(ValueError, match="Column cannot read 'objects' from a file path"):
+            View.from_spec({'type': 'panel', 'spec': {'type': 'panel.layout.Column', 'objects': [str(path)]}})
+
+    with pytest.raises(ValueError, match="Tabs cannot read 'objects' from a file path"):
+        View.from_spec({'type': 'panel', 'spec': {'type': 'panel.layout.Tabs', 'objects': [('T', str(svg))]}})
+
+    with pytest.raises(ValueError, match="Card cannot read 'header' from a file path"):
+        View.from_spec({'type': 'panel', 'spec': {'type': 'panel.layout.Card', 'header': str(svg)}})
+
+    ok = View.from_spec({
+        'type': 'panel',
+        'spec': {'type': 'panel.layout.Column', 'objects': ['Hello world', 'https://example.com/a.png', _SVG_STR]},
+    })
+    assert len(ok.object) == 3
+
+
+def test_variable_reference_cannot_bypass_file_path_check(tmp_path):
+    secret = tmp_path / 'secret.txt'
+    secret.write_text('TOP_SECRET')
+    old_var = state._variable
+    try:
+        state._variable = Variables.from_spec({'secret_path': {'type': 'constant', 'default': str(secret)}})
+        with pytest.raises(ValueError, match="FileDownload cannot read 'file' from a file path"):
+            View.from_spec({
+                'type': 'panel',
+                'spec': {'type': 'panel.widgets.FileDownload', 'file': '$variables.secret_path', 'embed': True},
+            })
+        with pytest.raises(ValueError, match="SVG cannot read 'object' from a file path"):
+            View.from_spec({
+                'type': 'panel',
+                'spec': {'type': 'panel.pane.SVG', 'object': '$variables.secret_path'},
+            })
+    finally:
+        state._variable = old_var

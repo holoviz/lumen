@@ -329,7 +329,10 @@ class Widget(Variable):
         deserialized = {}
         for k, v in params.items():
             if k in widget_type.param:
-                refuse_file_path(f"Widget variable {self.name!r}", k, widget_type.param[k], v)
+                refuse_file_path(
+                    f"Widget variable {self.name!r}", k, widget_type.param[k], v,
+                    owner_type=widget_type,
+                )
                 try:
                     v = widget_type.param[k].deserialize(v)
                 except Exception:
