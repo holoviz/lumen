@@ -343,7 +343,8 @@ class Plan(Section):
                     out, out_context = await task.execute(subcontext, **kwargs)
                 outputs += out
                 retry_step.success_title = f"✅ {task.title} successfully completed on retry"
-        return outputs, out_context
+                return outputs, out_context
+        raise AssertionError("The provider retry range did not include the failed task.")
 
     async def execute(self, context: TContext | None = None, **kwargs) -> tuple[list[Any], TContext]:
         context = context or self.context

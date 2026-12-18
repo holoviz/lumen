@@ -929,12 +929,14 @@ class VegaLiteAgent(BaseCodeAgent):
             log_debug("Skipping interaction_polish: every view already defines tooltips")
             return
         with out.param.update(loading=True):
+            step_name = next(iter(steps))
             for step_name, step_desc in steps.items():
                 # Only pass the vega lite 'spec' portion to prevent ballooning context
                 # Include the VegaLiteEditor so the LLM can see the current plot
-                step_name, update_dict = await self._update_spec_step(
+                updated_step_name, update_dict = await self._update_spec_step(
                     step_name, step_desc, out.spec, step_name, messages, context, doc=doc, out=out
                 )
+                step_name = updated_step_name
                 try:
                     # Validate merged spec, and keep what normalization added to it
                     merged_spec = self._deep_merge_dicts(out._spec_dict["spec"], update_dict)

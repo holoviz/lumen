@@ -133,13 +133,12 @@ def fuse_messages(messages: list[dict], max_user_messages: int = 2) -> list[dict
     if user_indices:
         first_user_index = user_indices[0] if len(user_indices) <= max_user_messages else user_indices[-max_user_messages]
         last_user_index = user_indices[-1]
-        last_user_message = messages[last_user_index]
     else:
         first_user_index = 0
         last_user_index = -1
     history_messages = messages[first_user_index:last_user_index]
     if not history_messages:
-        return [last_user_message] if user_indices else []
+        return [messages[last_user_index]] if user_indices else []
     formatted_history = "\n\n".join(
         f"{msg['role'].capitalize()}: {content_to_text(msg['content'])}"
         for msg in history_messages
@@ -149,7 +148,7 @@ def fuse_messages(messages: list[dict], max_user_messages: int = 2) -> list[dict
         "role": "system",
         "content": f"<Chat History>\n{formatted_history}\n</Chat History>"
     }
-    return [system_prompt] if last_user_index == -1 else [system_prompt, last_user_message]
+    return [system_prompt] if last_user_index == -1 else [system_prompt, messages[last_user_index]]
 
 
 def get_template_loader(

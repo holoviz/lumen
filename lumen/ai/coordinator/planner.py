@@ -688,7 +688,7 @@ class Planner(Coordinator):
         plan = None
         with self._add_step(title="Planning how to solve user query...", user="Planner", steps_layout=self.steps_layout) as istep:
             await asyncio.sleep(0.1)
-            while not planned:
+            while True:
                 if attempts > 0:
                     log_debug(f"\033[91m!! Attempt {attempts}\033[0m")
                 plan = None
@@ -747,6 +747,8 @@ class Planner(Coordinator):
                     e = RuntimeError("Planner failed to come up with viable plan after 5 attempts.")
                     print_task_exception(e)
                     raise e
+                if planned:
+                    break
 
             # Every successful exit above either creates the unanswerable
             # plan or resolves and validates a plan.
