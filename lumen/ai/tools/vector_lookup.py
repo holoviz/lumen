@@ -10,7 +10,7 @@ from ..config import PROMPTS_DIR
 from ..context import ContextModel, TContext
 from ..embeddings import NumpyEmbeddings
 from ..llm import Message
-from ..utils import log_debug, stream_details
+from ..utils import content_to_text, log_debug, stream_details
 from ..vector_store import NumpyVectorStore, VectorStore
 from .base import Tool, ToolUser
 
@@ -171,7 +171,7 @@ class VectorLookupTool(Tool):
         """
         results_description = self._format_results_for_refinement(results, context)
 
-        messages = [{"role": "user", "content": original_query}]
+        messages: list[Message] = [{"role": "user", "content": original_query}]
 
         try:
             output = await self._invoke_prompt(
@@ -301,7 +301,7 @@ class VectorLookupTool(Tool):
         str
             The response from the vector store
         """
-        query = messages[-1]["content"]
+        query = content_to_text(messages[-1]["content"])
 
         # Perform search with refinement
         results = await self._perform_search_with_refinement(query, context)

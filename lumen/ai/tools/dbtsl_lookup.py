@@ -12,7 +12,7 @@ from ..llm import Message
 from ..models import ThinkingYesNo
 from ..schemas import DbtslMetadata, DbtslMetaset
 from ..services import DbtslMixin
-from ..utils import process_enums, stream_details, with_timeout
+from ..utils import content_to_text, process_enums, stream_details, with_timeout
 from .vector_lookup import VectorLookupTool, make_refined_query_model
 
 
@@ -103,7 +103,7 @@ class DbtslLookup(VectorLookupTool, DbtslMixin):
         Fetches metrics based on the user query, populates the DbtslMetaset,
         and returns formatted context.
         """
-        query = messages[-1]["content"]
+        query = content_to_text(messages[-1]["content"])
 
         # Search for relevant metrics
         with self._add_step(title="dbt Semantic Layer Search") as search_step:

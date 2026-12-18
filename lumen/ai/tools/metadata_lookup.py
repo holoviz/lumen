@@ -15,7 +15,7 @@ from ..schemas import (
     Column, DocumentChunk, Metaset, TableCatalogEntry,
 )
 from ..table_stats import get_stats_store
-from ..utils import log_debug
+from ..utils import content_to_text, log_debug
 from .vector_lookup import VectorLookupTool, make_refined_query_model
 
 
@@ -532,7 +532,7 @@ class MetadataLookup(VectorLookupTool):
 
     async def _gather_info(self, messages: list[Message], context: TContext) -> MetadataLookupOutputs:
         """Gather relevant information about the tables based on the user query."""
-        query = messages[-1]["content"]
+        query = content_to_text(messages[-1]["content"])
         query_filters = {
             "type": self._item_type_name,
             "provenance_chain": self._get_provenance_chain(context),

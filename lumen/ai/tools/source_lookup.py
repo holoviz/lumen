@@ -17,7 +17,7 @@ from ..context import ContextModel, TContext
 from ..controls.ingest.base import BaseSourceControls
 from ..llm import Message
 from ..translate import doc_descriptions, function_to_model
-from ..utils import deterministic_hash, log_debug
+from ..utils import content_to_text, deterministic_hash, log_debug
 from .vector_lookup import VectorLookupTool, make_refined_query_model
 
 # ---------------------------------------------------------------------------
@@ -200,7 +200,7 @@ class SourceLookup(VectorLookupTool):
     async def _gather_info(
         self, messages: list[Message], context: TContext
     ) -> SourceLookupOutputs:
-        query = messages[-1]["content"]
+        query = content_to_text(messages[-1]["content"])
         filters = {"type": self._item_type_name}
 
         # Count total actions
