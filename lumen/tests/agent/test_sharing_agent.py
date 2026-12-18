@@ -1821,9 +1821,8 @@ async def test_every_dashboard_read_withholds_global_filters_on_headings_and_ste
     # A filter on a column a node lists keeps it, and its values where every node with the column shares them
     column = "<withheld by data sharing>" if setting == ("share", "none") else "employer"
     assert filters[1] == {"column": column, "widget": "select", "value": "<withheld by data sharing>"}
-    value = [-1000, 13] if setting == ("mask_pii", True) else "<withheld by data sharing>"
     column = "<withheld by data sharing>" if setting == ("share", "none") else "score"
-    assert filters[2] == {"column": column, "widget": "range", "value": value}
+    assert filters[2] == {"column": column, "widget": "range", "value": "<withheld by data sharing>"}
 
 
 def _summaries(text):
@@ -1892,7 +1891,7 @@ async def test_a_global_filter_default_is_withheld_where_any_node_masks_or_lacks
     filters = {entry["column"]: entry for entry in yaml.safe_load(text.split("\n", 1)[1])["filters"]}
     assert filters["copy"]["value"] == "<withheld by data sharing>", text
     assert filters["person"]["value"] == "<withheld by data sharing>", text
-    assert filters["score"]["value"] == [-1000, 13], text
+    assert filters["score"]["value"] == "<withheld by data sharing>", text
     # The nodes that carry the masked origin still hold it once no view shows them
     ops.remove_node("copied_table")
     ops.remove_node("heads_table")
@@ -1903,10 +1902,38 @@ async def test_a_global_filter_default_is_withheld_where_any_node_masks_or_lacks
     filters = {entry["column"]: entry for entry in yaml.safe_load(text.split("\n", 1)[1])["filters"]}
     assert filters["copy"]["value"] == "<withheld by data sharing>", text
     assert filters["person"]["value"] == "<withheld by data sharing>", text
-    assert filters["score"]["value"] == [-1000, 13], text
+    assert filters["score"]["value"] == "<withheld by data sharing>", text
 
 
-async def test_redacting_global_filters_runs_no_unrelated_query(ctx, monkeypatch):
+async def test_masked_filter_defaults_stay_withheld_after_source_pipelines_are_removed(ctx, monkeypatch):
+    from lumen.agent.authoring import add_table
+
+    monkeypatch.setattr(sharing, "mask_pii", True)
+    await list_tables(ctx)
+    ops = ctx.deps.ops
+    await add_sql(ctx, "data", "ssns", "SELECT ssn FROM contacts")
+    ops.add_node("Lumen/derive", {"column": "copy", "expression": "ssn"}, name="copied")
+    ops.connect("ssns.result", "copied.pipeline")
+    await _graph.settled(ops, "copied")
+    add_table(ctx, "copied", "copied_table")
+    await add_metric(ctx, "staff", "heads", ["headcount"], [])
+    add_table(ctx, "heads", "heads_table")
+    ops.add_filter("copy", value=[-999, 523456789])
+    ops.add_filter("person", value=["Zebulon Quarry"])
+    # Remove the masked source pipelines and replace them with unrelated columns of the same names
+    for name in ("copied_table", "copied", "ssns", "heads_table", "heads"):
+        ops.remove_node(name)
+    await add_sql(ctx, "data", "unrelated", "SELECT score AS copy, employer AS person FROM people")
+    add_table(ctx, "unrelated", "unrelated_table")
+    text = await _dashboard_read(ctx)
+    assert "523456789" not in text and "Zebulon" not in text, text
+    filters = {entry["column"]: entry for entry in yaml.safe_load(text.split("\n", 1)[1])["filters"]}
+    assert filters["copy"]["value"] == "<withheld by data sharing>", text
+    assert filters["person"]["value"] == "<withheld by data sharing>", text
+
+
+@pytest.mark.parametrize("metric_first", [False, True])
+async def test_redacting_global_filters_runs_no_unrelated_query(ctx, monkeypatch, metric_first):
     from panel_flowdash.asset_store import MemoryAssetStore
 
     from lumen.agent.authoring import add_table
@@ -1921,16 +1948,20 @@ async def test_redacting_global_filters_runs_no_unrelated_query(ctx, monkeypatch
     ops.editor.store = MemoryAssetStore()
     dashboard_id = ops.save()
     ops.new_dashboard("other")
-    await add_sql(ctx, "data", "firms", "SELECT employer FROM contacts")
-    add_table(ctx, "firms", "firms_table")
     calls = []
     for method in ("_fetch_df", "_execute_resolving_tables"):
         original = getattr(DuckDBSource, method)
         monkeypatch.setattr(DuckDBSource, method, lambda self, cursor, sql, *a, _o=original, **k: (
             calls.append(sql) if "sum(salary)" in sql.lower() else None, _o(self, cursor, sql, *a, **k))[1])
-    # A cold metric under the stored dashboard's node name, which nothing has computed
-    ops.add_node("Lumen/metric", {"metric": "pay", "measures": ["total_salary"], "dimensions": ["employer"]},
-                 name="rows")
+    if metric_first:
+        ops.add_node("Lumen/metric", {"metric": "pay", "measures": ["total_salary"], "dimensions": ["employer"]},
+                     name="rows")
+    await add_sql(ctx, "data", "firms", "SELECT employer FROM contacts")
+    add_table(ctx, "firms", "firms_table")
+    if not metric_first:
+        # A cold metric under the stored dashboard's node name, which nothing has computed
+        ops.add_node("Lumen/metric", {"metric": "pay", "measures": ["total_salary"], "dimensions": ["employer"]},
+                     name="rows")
     ops.add_filter("employer", value=["Quokka Works"])
     calls.clear()
     stored = await _dashboard_read(ctx, args={"dashboard_id": dashboard_id})

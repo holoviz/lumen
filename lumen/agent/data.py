@@ -713,6 +713,18 @@ def node_disclosure(ops, name: str, depth: int = 0) -> Disclosure:
         return Disclosure()
     if depth > 8:
         return Disclosure(labels=False, values=False)
+    if sharing.share == "schema":
+        try:
+            component = _graph.component_of(ops, name)
+            if component in (SQL_ID, METRIC_ID):
+                if (query := result_query(_graph.output(ops, name, "pipeline"))) is not None:
+                    return disclosure(None, query[1], query[0])
+                metric = _graph.metrics(ops).get(_graph.config_of(ops, name).get("metric"))
+                if component == SQL_ID or metric is None:
+                    return Disclosure(labels=False, values=False)
+                return metric_shown(metric, None)
+        except Exception:
+            return Disclosure(labels=False, values=False)
     try:
         frame = _graph.output(ops, name, "data")
     except OperationError:
@@ -879,7 +891,7 @@ def _withhold_filter(ops, nodes: dict, entry: Any, of, verified: bool) -> Any:
     carriers, complete = _carriers(ops, nodes, column)
     if not any(own and of(name).labels for name, own in carriers):
         return redacted
-    if sharing.share != "sample" or not (carriers and complete) or not all(
+    if sharing.share != "sample" or sharing.mask_pii or not (carriers and complete) or not all(
         own and of(name).values and column not in of(name).masked for name, own in carriers
     ):
         return {key: (WITHHELD if key in _FILTER_VALUES else value) for key, value in entry.items()}
