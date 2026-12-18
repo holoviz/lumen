@@ -1023,7 +1023,7 @@ def truncate_iterable(iterable, max_length=150) -> tuple[list, list, bool]:
     return cols_to_show, show_ellipsis
 
 
-async def with_timeout(coro, timeout_seconds=10, default_value=None, error_message=None):
+async def with_timeout(coro, timeout_seconds: float = 10, default_value=None, error_message=None):
     """
     Executes a coroutine with a timeout.
 

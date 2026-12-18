@@ -86,6 +86,7 @@ step_title_callback: ContextVar[Callable[[str], None] | None] = ContextVar("step
 
 
 class NullStep:
+    status: str | None
 
     def __init__(self, success_title: str | None = None):
         self.status = None

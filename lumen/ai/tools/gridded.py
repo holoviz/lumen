@@ -8,12 +8,15 @@ Kelvin read as Celsius.
 """
 from __future__ import annotations
 
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 import numpy as np
 
 from ...sources.xarray_sql import XArraySQLSource
 from .base import FunctionTool, define_tool
+
+if TYPE_CHECKING:
+    from xarray import Dataset
 
 #: Factor and offset from a unit to another, value_to = value * factor + offset
 _CONVERSIONS: dict[tuple[str, str], tuple[float, float]] = {
@@ -43,7 +46,9 @@ class _Grid:
     """A gridded table's dimension and variable names, calendar and units."""
 
     def __init__(self, source: XArraySQLSource, table: str):
-        ds = source._dataset
+        # Successful XArraySQLSource construction loads its dataset; clone()
+        # carries that dataset alongside the reused SQL context.
+        ds = cast("Dataset", source._dataset)
         var = ds[table]
         self.table, self.variable = table, table
         # str: a units attribute need not be a string
@@ -97,9 +102,11 @@ def _quote(name: str) -> str:
 def gridded_tools(sources: list[XArraySQLSource]) -> list[FunctionTool]:
     """The gridded SQL tools for these sources' tables."""
     # Only data variables: tables derived by a query have no grid attributes to read
-    tables = {
-        table: source for source in sources for table in source.get_tables() if table in source._dataset.data_vars
-    }
+    tables = {}
+    for source in sources:
+        # XArraySQLSource initializes _dataset before it can enter the context.
+        dataset = cast("Dataset", source._dataset)
+        tables.update({table: source for table in source.get_tables() if table in dataset.data_vars})
 
     def grid(table: str) -> _Grid | str:
         if table not in tables:
@@ -109,9 +116,9 @@ def gridded_tools(sources: list[XArraySQLSource]) -> list[FunctionTool]:
     def time_filter(g: _Grid, start: str | None, end: str | None) -> str:
         bounds = []
         if start:
-            bounds.append(f"{_quote(g.time)} >= TIMESTAMP '{start}'")
+            bounds.append(f"{_quote(cast(str, g.time))} >= TIMESTAMP '{start}'")
         if end:
-            bounds.append(f"{_quote(g.time)} < TIMESTAMP '{end}'")
+            bounds.append(f"{_quote(cast(str, g.time))} < TIMESTAMP '{end}'")
         return f" WHERE {' AND '.join(bounds)}" if bounds else ""
 
     @define_tool(purpose="SQL selecting a gridded table between two dates, every grid cell, end excluded.")
@@ -123,7 +130,8 @@ def gridded_tools(sources: list[XArraySQLSource]) -> list[FunctionTool]:
         if problem := g.need("time"):
             return problem
         columns = ", ".join(_quote(d) for d in [*g.dims, g.variable])
-        return f"SELECT {columns} FROM {_quote(g.table)}{time_filter(g, start, end)} ORDER BY {_quote(g.time)}"
+        time = cast(str, g.time)
+        return f"SELECT {columns} FROM {_quote(g.table)}{time_filter(g, start, end)} ORDER BY {_quote(time)}"
 
     @define_tool(purpose="SQL for the area-weighted mean of a gridded variable, per time step or overall.")
     def area_weighted_mean(table: str, start: str | None = None, end: str | None = None, per_time: bool = True) -> str:
@@ -136,13 +144,15 @@ def gridded_tools(sources: list[XArraySQLSource]) -> list[FunctionTool]:
             return g
         if problem := g.need("lat") or ((start or end or per_time) and g.need("time")):
             return problem
-        weight = f"COS(RADIANS({_quote(g.lat)}))"
+        latitude = cast(str, g.lat)
+        weight = f"COS(RADIANS({_quote(latitude)}))"
         mean = f"SUM({_quote(g.variable)} * {weight}) / SUM({weight}) AS {_quote(g.variable + '_weighted_mean')}"
         where = time_filter(g, start, end) if g.time else ""
         if per_time:
+            time = cast(str, g.time)
             return (
-                f"SELECT {_quote(g.time)}, {mean} FROM {_quote(g.table)}{where} "
-                f"GROUP BY {_quote(g.time)} ORDER BY {_quote(g.time)}"
+                f"SELECT {_quote(time)}, {mean} FROM {_quote(g.table)}{where} "
+                f"GROUP BY {_quote(time)} ORDER BY {_quote(time)}"
             )
         return f"SELECT {mean} FROM {_quote(g.table)}{where}"
 
@@ -154,8 +164,9 @@ def gridded_tools(sources: list[XArraySQLSource]) -> list[FunctionTool]:
             return g
         if problem := g.need("time"):
             return problem
-        part = f"EXTRACT({_PERIODS[period]} FROM {_quote(g.time)})"
-        cells = [_quote(d) for d in g.dims if d != g.time]
+        time = cast(str, g.time)
+        part = f"EXTRACT({_PERIODS[period]} FROM {_quote(time)})"
+        cells = [_quote(d) for d in g.dims if d != time]
         # Keys written out: gridded tables run on DataFusion, which has no GROUP BY ALL
         keys = ", ".join([part, *cells])
         return (
@@ -171,8 +182,9 @@ def gridded_tools(sources: list[XArraySQLSource]) -> list[FunctionTool]:
             return g
         if problem := g.need("time"):
             return problem
-        cells = [_quote(d) for d in g.dims if d != g.time]
-        partition = ", ".join([*cells, f"EXTRACT({_PERIODS[period]} FROM {_quote(g.time)})"])
+        time = cast(str, g.time)
+        cells = [_quote(d) for d in g.dims if d != time]
+        partition = ", ".join([*cells, f"EXTRACT({_PERIODS[period]} FROM {_quote(time)})"])
         columns = ", ".join(_quote(d) for d in g.dims)
         return (
             f"SELECT {columns}, {_quote(g.variable)} - AVG({_quote(g.variable)}) OVER (PARTITION BY {partition}) "
