@@ -154,7 +154,8 @@ def _describe(table: str, rows: int | None, columns: pd.DataFrame) -> str:
         columns = columns.copy()
         # Ranges are values too, e.g. of a birthdate or a phone number stored as int
         hidden = [
-            not shares_values(row.column, [row.min, row.max]) for row in columns.itertuples()
+            not shares_values(column, [minimum, maximum])
+            for column, _, minimum, maximum in columns.itertuples(index=False, name=None)
         ]
         columns.loc[hidden, ["min", "max"]] = None
     return f"Table {table} ({rows if rows is not None else 'unknown'} rows):\n" + columns[keep].to_csv(index=False, lineterminator="\n")

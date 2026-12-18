@@ -47,7 +47,7 @@ from pydantic import TypeAdapter
 from sqlglot.errors import ParseError
 from sqlglot.expressions.builders import func
 from sqlglot.expressions.core import (
-    Between, Column, EQ, Expression, GT, GTE, In, Literal, LT, LTE, NEQ,
+    Between, Column, EQ, Expression, GT, GTE, In, Literal as SQLLiteral, LT, LTE, NEQ,
     Neg, Placeholder,
 )
 from sqlglot.expressions.functions import Cast
@@ -456,7 +456,7 @@ def _resolve(data: DataT | Pipeline) -> tuple[Source, set[str] | None]:
             # The Planner's metadata describes the rows of the first
             # question, so new rows need a new Planner
             watcher = data.param.watch(lambda event, source=source: _drop_planner(source), "data")
-            data._ask_source = (data.table, source, watcher)
+            setattr(data, "_ask_source", (data.table, source, watcher))
         return source, None
     return data.source, {f"{data.source.name}{SOURCE_TABLE_SEPARATOR}{data.table}"}
 
@@ -486,7 +486,7 @@ def _as_input_type(df: pd.DataFrame, kinds: set[str]) -> Any:
 def _literal(node: Expression | None) -> Expression | None:
     """The literal a value is, inside a cast such as DATE '2024-01-01' too, or None."""
     inner = node.this if isinstance(node, Cast) else node
-    if isinstance(inner, Literal) or (isinstance(inner, Neg) and isinstance(inner.this, Literal)):
+    if isinstance(inner, SQLLiteral) or (isinstance(inner, Neg) and isinstance(inner.this, SQLLiteral)):
         return inner
     return None
 
@@ -606,7 +606,7 @@ def _vega_explorer_settings(spec: dict) -> dict[str, Any]:
     return {k: v for k, v in settings.items() if v is not None}
 
 
-def _explorer_settings(view: View) -> dict[str, Any]:
+def _explorer_settings(view: hvPlotBaseView | VegaLiteView) -> dict[str, Any]:
     """The hvPlotUIView params that redraw an answer's chart."""
     if isinstance(view, VegaLiteView):
         return _vega_explorer_settings(view.spec)

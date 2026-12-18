@@ -38,7 +38,7 @@ from jsonschema import ValidationError
 from panel_material_ui import Details
 from sqlglot.errors import ParseError, SqlglotError
 from sqlglot.expressions.core import (
-    Column, Expression, Func, Identifier, Literal, Paren, Star,
+    Column, Expression, Func, Identifier, Literal as SQLLiteral, Paren, Star,
     column as sqlglot_column, paren,
 )
 from sqlglot.expressions.query import Select, SetOperation, Table
@@ -57,7 +57,7 @@ from ..data.utils import (  # noqa: F401
     normalize_object_dtypes, parse_table_slug, process_enums,
     slug_to_table_name, truncate_string, truncate_to_tokens,
 )
-from ..filters.base import ConstantFilter
+from ..filters.base import ConstantFilter, Filter
 from ..pipeline import Pipeline
 from ..sources.base import Source
 from ..sources.xarray_sql import XArraySQLSource
@@ -71,6 +71,10 @@ from .config import (  # noqa: F401
 )
 
 if TYPE_CHECKING:
+    from dask.dataframe import DataFrame as DaskDataFrame
+
+    import narwhals.stable.v2 as nw
+
     from narwhals.stable.v2.typing import Frame, IntoFrame
     from panel.chat.step import ChatStep
 
@@ -520,7 +524,7 @@ def _select_relevant_columns(
     tuple[list[str], bool]
         The selected column names and whether any columns were dropped.
     """
-    columns = list(df.columns)
+    columns = cast(list[str], df.columns.tolist())
     if len(columns) <= max_cols and not priority_columns:
         return columns, False
 
@@ -529,7 +533,7 @@ def _select_relevant_columns(
 
     n_rows = len(df)
     scored = [
-        (_score_column_relevance(df[col], n_rows), idx, col)
+        (_score_column_relevance(cast(pd.Series, df[col]), n_rows), idx, col)
         for idx, col in enumerate(columns)
         if col not in priority_set
     ]
@@ -570,14 +574,16 @@ def _sample_for_summary(df: IntoFrame | Frame) -> tuple[pd.DataFrame, tuple[int,
         # A dask frame reports its shape as a Delayed, which none of the
         # branches below can act on. Sampling partitions would have to compute
         # the row count anyway, so compute the frame and profile the result.
-        df = df.compute()
+        df = cast(pd.DataFrame, cast("DaskDataFrame", df).compute())
 
     narwhals_df = df if isinstance(df, pd.DataFrame) else as_narwhals(df)
     if is_lazyframe(narwhals_df):
         # Collect in the frame's own library rather than through pandas; the
         # sample below is what keeps the conversion small.
-        narwhals_df = narwhals_df.collect()
+        narwhals_df = cast("nw.DataFrame[Any]", narwhals_df.collect())
     if is_narwhals(narwhals_df):
+        # is_lazyframe was handled above, so this branch is a materialized frame.
+        narwhals_df = cast("nw.DataFrame[Any]", narwhals_df)
         shape = narwhals_df.shape
         sampled = shape[0] > PROFILE_SAMPLE_ROWS
         if sampled:
@@ -586,6 +592,9 @@ def _sample_for_summary(df: IntoFrame | Frame) -> tuple[pd.DataFrame, tuple[int,
         # null an integer, instead of widening an id to 3.0 in the sample rows.
         return normalize_object_dtypes(as_pandas(narwhals_df)), shape, sampled
 
+    # A supported input not wrapped by Narwhals is pandas (Dask was computed
+    # above); the non-Narwhals branch is therefore the pandas path.
+    df = cast(pd.DataFrame, df)
     shape = df.shape
     sampled = shape[0] > PROFILE_SAMPLE_ROWS
     if sampled:
@@ -649,6 +658,12 @@ def describe_data_sync(
         return header + summary_df.to_markdown(index=False)
 
     summary_df = summary_df.sort_index()
+    column_names = cast(list[str], summary_df.columns.tolist())
+
+    def column_series(column: str) -> pd.Series:
+        # These per-column summary operations require the Series returned by
+        # selecting one of the frame's string column names.
+        return cast(pd.Series, summary_df[column])
 
     # Select the most informative columns before the (more expensive)
     # per-column stats below, so wide tables don't crowd out or truncate
@@ -659,22 +674,22 @@ def describe_data_sync(
     if sampled_columns:
         summary_df = summary_df[selected_columns]
 
-    for col in summary_df.columns:
-        if isinstance(summary_df[col].iloc[0], pd.Timestamp):
-            summary_df[col] = pd.to_datetime(summary_df[col])
+    for col in column_names:
+        if isinstance(column_series(col).iloc[0], pd.Timestamp):
+            summary_df[col] = pd.to_datetime(column_series(col))
 
     describe_df = summary_df.describe(percentiles=[])
     columns_to_drop = ["min", "max", "count", "top", "freq"] # present if any numeric or object
     columns_to_drop = [col for col in columns_to_drop if col in describe_df.columns]
     df_describe_dict = describe_df.drop(columns=columns_to_drop).to_dict()
 
-    for col in summary_df.select_dtypes(include=["object", "string", "category", "boolean", "bool"]).columns:
+    for col in cast(list[str], summary_df.select_dtypes(include=["object", "string", "category", "boolean", "bool"]).columns.tolist()):
         if col not in df_describe_dict:
             df_describe_dict[col] = {}
         try:
             # Get unique values for enum processing
-            unique_values = summary_df[col].dropna().unique().tolist()
-            if unique_values:
+            unique_values = column_series(col).dropna().unique().tolist()
+            if len(unique_values) > 0:
                 temp_spec = {"enum": unique_values}
                 updated_spec, _ = process_enums(
                     temp_spec,
@@ -686,23 +701,23 @@ def describe_data_sync(
                 if "enum" in updated_spec:
                     df_describe_dict[col]["enum"] = updated_spec["enum"]
 
-            df_describe_dict[col]["nunique"] = summary_df[col].nunique()
+            df_describe_dict[col]["nunique"] = column_series(col).nunique()
         except Exception:
             df_describe_dict[col]["nunique"] = 'unknown'
         try:
-            max_length = summary_df[col].str.len().max()
+            max_length = column_series(col).str.len().max()
             if pd.notna(max_length):
                 df_describe_dict[col]["max_length"] = int(max_length)
         except AttributeError:
             pass
 
     # Low-cardinality integer columns (e.g. status codes, ratings)
-    for col in summary_df.select_dtypes(include=["int64"]).columns:
-        nunique = summary_df[col].nunique()
+    for col in cast(list[str], summary_df.select_dtypes(include=["int64"]).columns.tolist()):
+        nunique = column_series(col).nunique()
         if nunique <= 10:
             if col not in df_describe_dict:
                 df_describe_dict[col] = {}
-            unique_values = sorted(summary_df[col].dropna().unique().tolist())
+            unique_values = sorted(column_series(col).dropna().unique().tolist())
             temp_spec = {"enum": unique_values}
             updated_spec, _ = process_enums(
                 temp_spec,
@@ -715,22 +730,22 @@ def describe_data_sync(
                 df_describe_dict[col]["enum"] = updated_spec["enum"]
             df_describe_dict[col]["nunique"] = int(nunique)
 
-    for col in summary_df.columns:
+    for col in column_names:
         if col not in df_describe_dict:
             df_describe_dict[col] = {}
-        nulls = int(summary_df[col].isnull().sum())
+        nulls = int(column_series(col).isnull().sum())
         if nulls > 0:
             df_describe_dict[col]["nulls"] = nulls
 
     # select datetime64 columns (including tz-aware)
-    for col in summary_df.columns:
-        if pd.api.types.is_datetime64_any_dtype(summary_df[col]):
+    for col in column_names:
+        if pd.api.types.is_datetime64_any_dtype(column_series(col)):
             for key in df_describe_dict[col]:
                 df_describe_dict[col][key] = str(df_describe_dict[col][key])
-            summary_df[col] = summary_df[col].astype(str)  # shorten output
+            summary_df[col] = column_series(col).astype(str)  # shorten output
 
     # select all numeric columns and round
-    for col in summary_df.select_dtypes(include=["int64", "float64"]).columns:
+    for col in cast(list[str], summary_df.select_dtypes(include=["int64", "float64"]).columns.tolist()):
         for key in df_describe_dict[col]:
             values = df_describe_dict[col][key]
             if isinstance(values, list):
@@ -739,8 +754,8 @@ def describe_data_sync(
                 values = format_float(values)
             df_describe_dict[col][key] = values
 
-    for col in summary_df.select_dtypes(include=["float64"]).columns:
-        summary_df[col] = summary_df[col].apply(format_float)
+    for col in cast(list[str], summary_df.select_dtypes(include=["float64"]).columns.tolist()):
+        summary_df[col] = column_series(col).apply(format_float)
 
     # Emit stats in the (relevance-first) column order so that if the
     # rendered summary is later truncated to a character/token budget by
@@ -754,8 +769,8 @@ def describe_data_sync(
     n_rows, n_cols = shape
 
     # Add head and tail samples (2 rows each); deduplicate if identical
-    head_sample = summary_df.head(2).to_dict('records')
-    tail_sample = summary_df.tail(2).to_dict('records')
+    head_sample = summary_df.head(2).to_dict(orient='records')
+    tail_sample = summary_df.tail(2).to_dict(orient='records')
 
     summary = {
         "n_cells": size,
@@ -1015,7 +1030,7 @@ def load_json(json_spec: str) -> dict:
     return json.loads(json_spec.encode().decode('unicode_escape'))
 
 
-def truncate_iterable(iterable, max_length=150) -> tuple[list, list, bool]:
+def truncate_iterable(iterable, max_length=150) -> tuple[list, bool]:
     iterable_list = list(iterable)
     if len(iterable_list) > max_length:
         half = max_length // 2
@@ -1600,7 +1615,7 @@ def subset_gridded_to_2d(
     collapse = [dim for dim in grid.dims if dim not in referenced]
     if not collapse:
         return pipeline
-    filters = [
+    filters: list[Filter] = [
         ConstantFilter(field=dim, value=_pin_value(grid, dim)) for dim in collapse
     ]
     return pipeline.chain(filters=filters)
@@ -1851,7 +1866,7 @@ def _root_expression(node) -> Expression | None:
             replacement = _root_expression(child)
             if replacement is None:
                 return None
-            if not isinstance(replacement, Column | Func | Literal | Paren):
+            if not isinstance(replacement, Column | Func | SQLLiteral | Paren):
                 replacement = paren(replacement)
         else:
             # VALUES, table functions etc. are base relations already.
