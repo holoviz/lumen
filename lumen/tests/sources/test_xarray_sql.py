@@ -760,6 +760,39 @@ class TestToDataset:
         assert "time" not in result.dims
         assert set(result.dims) == {"lat", "lon"}
 
+    @pytest.mark.parametrize("sql_engine", ["datafusion", "duckdb"])
+    @pytest.mark.parametrize("sql", [
+        # time renamed to month: no column is named after a dataset dim
+        "SELECT DATE_TRUNC('MONTH', time) AS month, AVG(temperature) AS t FROM temperature GROUP BY 1",
+        # one aggregate over the whole grid
+        "SELECT AVG(temperature) AS t FROM temperature",
+    ], ids=["renamed-dim", "scalar"])
+    def test_to_dataset_without_any_dim_is_none(self, synthetic_dataset, sql_engine, sql):
+        """A result that keeps none of the dataset's dims is a table, not a
+        grid. to_dataset returns None so callers fall back to the long-form
+        frame, instead of xarray-sql raising 'Could not convert object to
+        NumPy datetime' (#2491)."""
+        source = XArraySQLSource(_dataset=synthetic_dataset, sql_engine=sql_engine)
+        source = source.create_sql_expr_source({"result": sql})
+        assert source.to_dataset("result") is None
+        assert len(source.get("result")) >= 1
+
+    def test_pipeline_without_any_dim_falls_back_to_frame(self, synthetic_dataset):
+        """Pipeline.get_dataset backs the gridded view and answer.ds; with no
+        dim left it returns None and the pipeline's data is the frame."""
+        from lumen.pipeline import Pipeline
+
+        source = XArraySQLSource(_dataset=synthetic_dataset).create_sql_expr_source({
+            "monthly": (
+                "SELECT DATE_TRUNC('MONTH', time) AS month, AVG(temperature) AS t "
+                "FROM temperature GROUP BY 1"
+            )
+        })
+        pipeline = Pipeline(source=source, table="monthly")
+        assert pipeline.get_dataset() is None
+        assert list(pipeline.data.columns) == ["month", "t"]
+        assert len(pipeline.data) == 1   # the fixture's ten days are all in January 2020
+
     def test_get_still_returns_long_form(self, synthetic_dataset):
         """get() is unchanged: it returns the long-form pandas frame."""
         source = XArraySQLSource(_dataset=synthetic_dataset)
