@@ -455,33 +455,50 @@ class SQLGroupBy(SQLTransform):
 
 class SQLLimit(SQLTransform):
     """
-    Performs a LIMIT SQL operation on the query.
-    If the query already has a LIMIT clause, it will only be applied if the
-    existing limit is less than the new limit.
+    Performs a LIMIT (and optional OFFSET) SQL operation on the query.
+    If the query already has a LIMIT clause and no offset is requested,
+    it will only be applied if the existing limit is greater than or equal
+    to the new limit.
     """
 
     limit = param.Integer(default=1000, allow_None=True, doc="Limit on the number of rows to return")
 
+    offset = param.Integer(default=None, allow_None=True, doc="Number of rows to skip before returning results")
+
     transform_type: ClassVar[str] = 'sql_limit'
 
     def apply(self, sql_in: str) -> str:
-        if self.limit is None:
+        if self.limit is None and not self.offset:
             return sql_in
 
         parsed_expression = self.parse_sql(sql_in)
-        if existing_limit := parsed_expression.args.get("limit"):
+        existing_limit = parsed_expression.args.get("limit")
+        if existing_limit and self.limit is not None and not self.offset:
             if existing_limit.expression and int(existing_limit.expression.this) < self.limit:
                 # if existing limit is less than the new limit
                 # do not modify the original query
                 return sql_in
 
         # Limiting in place keeps the query engines quote in error messages
-        # identical to the one that was written.
-        if isinstance(parsed_expression, Select) and (existing_limit is None or isinstance(existing_limit, Limit)):
-            return self.to_sql(parsed_expression.limit(self.limit))
+        # identical to the one that was written. When an offset is requested on
+        # a query that already has a LIMIT, wrap it in a subquery so pagination
+        # cannot read past the original LIMIT.
+        if isinstance(parsed_expression, Select) and (
+            existing_limit is None or (isinstance(existing_limit, Limit) and not self.offset)
+        ):
+            expr = parsed_expression
+            if self.limit is not None:
+                expr = expr.limit(self.limit)
+            if self.offset:
+                expr = expr.offset(self.offset)
+            return self.to_sql(expr)
 
         subquery = self._to_subquery(parsed_expression)
-        expression = select("*").from_(subquery).limit(self.limit)
+        expression = select("*").from_(subquery)
+        if self.limit is not None:
+            expression = expression.limit(self.limit)
+        if self.offset:
+            expression = expression.offset(self.offset)
         return self.to_sql(expression)
 
 
