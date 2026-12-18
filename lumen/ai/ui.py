@@ -655,19 +655,21 @@ class UI(Viewer):
             self._logs = None
             return
 
+        logs = ChatLogs(filename=self.logs_db_path)
+
         def on_message(message, instance):
             message_id = id(message)
             message_index = instance.objects.index(message)
 
             def update_on_reaction(event):
-                self._logs.update_status(
+                logs.update_status(
                     message_id=message_id,
                     liked="like" in event.new,
                     disliked="dislike" in event.new,
                 )
 
             message.param.watch(update_on_reaction, 'reactions')
-            self._logs.upsert(
+            logs.upsert(
                 session_id=self._session_id,
                 message_id=message_id,
                 message_index=message_index,
@@ -675,7 +677,7 @@ class UI(Viewer):
                 message_content=message.serialize(),
             )
 
-        self._logs = ChatLogs(filename=self.logs_db_path)
+        self._logs = logs
         interface.message_params["reaction_icons"] = {"like": "thumb-up", "dislike": "thumb-down"}
         interface.post_hook = on_message
 
@@ -1578,6 +1580,8 @@ class UI(Viewer):
         hide_after_use: bool = True,
         context: TContext | None = None
     ):
+        suggestion_buttons: FlexBox
+
         async def hide_suggestions(_=None):
             if len(self._chat_feed.objects) > num_objects:
                 suggestion_buttons.visible = False
@@ -1667,7 +1671,7 @@ class UI(Viewer):
                 disabled=self._chat_feed.param.loading
             ))
         disable_js = "cb_obj.origin.disabled = true; setTimeout(() => cb_obj.origin.disabled = false, 3000)"
-        for b in suggestion_buttons:
+        for b in cast(list[Button], list(suggestion_buttons)):
             b.js_on_click(code=disable_js)
 
         if len(self._chat_feed):
@@ -1682,7 +1686,7 @@ class UI(Viewer):
                     message.footer_objects = footer_objects + [suggestion_buttons]
             self._chat_feed.param.watch(hide_suggestions, "objects")
         else:
-            self._splash[0][2].append(suggestion_buttons)
+            self._chat_splash.append(suggestion_buttons)
 
     async def _add_analysis_suggestions(self, plan: Plan):
         pipeline = plan.out_context["pipeline"]
@@ -2518,7 +2522,7 @@ class ExplorerUI(UI):
         )
         return pop_button
 
-    def _render_view(self, exploration: Exploration, view: LumenEditor) -> VSplit:
+    def _render_view(self, exploration: Exploration, view: LumenEditor) -> tuple[str, Column]:
         title = view.title or type(view).__name__.replace('Editor', '')
         if len(title) > 25:
             title = f"{title[:25]}..."
@@ -2529,9 +2533,9 @@ class ExplorerUI(UI):
         # Last in the tab, so the pop-out lookups still find the body at index 1
         box = [self._ask_box(view)] if isinstance(view.component, View) else []
         if editor is None:
-            view = Column(controls, view, *box)
-            controls.append(self._render_pop_out(exploration, view, title))
-            return (title, view)
+            rendered = Column(controls, view, *box)
+            controls.append(self._render_pop_out(exploration, rendered, title))
+            return (title, rendered)
 
         vsplit = VSplit(
             Column(view.editor, width_policy="max", scroll="y-auto"),
@@ -2548,20 +2552,20 @@ class ExplorerUI(UI):
         # the Column's body (a watcher swaps it in and out) rather than wrapped
         # in a reactive pane, so the pop-out helpers still find it as a VSplit.
         filter_paper = getattr(view, "_filter_paper", None)
-        view = Column(controls, vsplit, *box)
+        rendered = Column(controls, vsplit, *box)
         if filter_paper is not None:
             def _toggle_filter_pane(event):
                 if event.new:
-                    view[1] = VSplit(
+                    rendered[1] = VSplit(
                         filter_paper, vsplit,
                         expanded_sizes=(15, 85), sizes=(15, 85),
                         sizing_mode="stretch_both", styles={"overflow": "auto"},
                     )
                 else:
-                    view[1] = vsplit
+                    rendered[1] = vsplit
             filter_paper.param.watch(_toggle_filter_pane, "visible")
-        controls.append(self._render_pop_out(exploration, view, title))
-        return (title, view)
+        controls.append(self._render_pop_out(exploration, rendered, title))
+        return (title, rendered)
 
     def _ask_box(self, view: LumenEditor) -> Column:
         """

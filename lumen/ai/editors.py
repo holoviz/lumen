@@ -19,6 +19,7 @@ import vl_convert as vlc
 
 from panel.config import config
 from panel.layout import Column, Row
+from panel.layout.base import ListLike
 from panel.pane import PDF, DeckGL, Markdown, panel as as_panel
 from panel.pane.image import Image as PnImage
 from panel.param import ParamMethod
@@ -188,7 +189,7 @@ class LumenEditor(Viewer):
         name = re.sub(r'([A-Z]+)([A-Z][a-z])', r'\1_\2', cls.__name__)
         return re.sub(r'([a-z\d])([A-Z])', r'\1_\2', name).lower() + f'.{fmt}'
 
-    def render_controls(self, task: Task, interface: ChatFeed) -> Viewable | list[Viewable]:
+    def render_controls(self, task: Task, interface: ChatFeed) -> ListLike | list[Viewable]:
         export_menu = MenuButton(
             label=f"Export {self._label} as", variant='text', icon="file_download", margin=0,
             items=[
@@ -801,7 +802,7 @@ class SQLEditor(LumenEditor):
         ]
         self._filter_paper.visible = bool(len(self._filter_area))
 
-    def render_controls(self, task: Task, interface: ChatFeed):
+    def render_controls(self, task: Task, interface: ChatFeed) -> ListLike:
         controls = cast(Row, super().render_controls(task, interface))
         filter_controls = MenuToggle(
             items=self._filter_items(),
@@ -1021,7 +1022,7 @@ class DocumentEditor(LumenEditor):
     def _render_editor(self):
         return None
 
-    def render_controls(self, task: Task, interface: ChatFeed) -> Viewable | list[Viewable]:
+    def render_controls(self, task: Task, interface: ChatFeed) -> ListLike:
         controls = super().render_controls(task, interface)
         return Column(controls, FloatInput.from_param(self.param.min_similarity))
 
