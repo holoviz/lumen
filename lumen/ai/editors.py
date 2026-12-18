@@ -126,6 +126,8 @@ class LumenEditor(Viewer):
         interactive selection) so watchers can refresh the out-context without
         going through the spec/deserialize path.""")
 
+    _click_streams: list[object]
+
     export_formats = ("yaml",)
 
     language = "yaml"

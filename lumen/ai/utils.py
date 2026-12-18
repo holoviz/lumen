@@ -80,6 +80,7 @@ if TYPE_CHECKING:
 
     from .actor import NullStep
     from .editors import VegaLiteEditor
+    from .llm import Message
     from .models import (
         DeleteLine, InsertLine, LineEdit, ReplaceLine,
     )
@@ -930,7 +931,7 @@ def print_task_exception(e: BaseException) -> None:
         traceback.print_exception(e)
 
 
-def mutate_user_message(content: str, messages: list[dict[str, str]], suffix: bool = True, wrap: bool | str = False, inplace: bool = True) -> list[dict[str, str]]:
+def mutate_user_message(content: str, messages: list[Message], suffix: bool = True, wrap: bool | str = False, inplace: bool = True) -> list[Message]:
     """
     Helper to mutate the last user message in a list of messages. Suffixes the content by default, else prefixes.
     """

@@ -2535,7 +2535,8 @@ class ExplorerUI(UI):
         controls = view.render_controls(task, self._chat_feed)
         editor = view.editor
         # Last in the tab, so the pop-out lookups still find the body at index 1
-        box = [self._ask_box(view)] if isinstance(view.component, View) else []
+        component = view.component
+        box = [self._ask_box(view, component)] if isinstance(component, View) else []
         if editor is None:
             rendered = Column(controls, view, *box)
             controls.append(self._render_pop_out(exploration, rendered, title))
@@ -2571,7 +2572,7 @@ class ExplorerUI(UI):
         controls.append(self._render_pop_out(exploration, rendered, title))
         return (title, rendered)
 
-    def _ask_box(self, view: LumenEditor) -> Column:
+    def _ask_box(self, view: LumenEditor, component: View) -> MuiColumn:
         """
         A box for asking about a point clicked or selected on the view's
         chart; the question and the point's rows go to the chat as the next
@@ -2579,7 +2580,7 @@ class ExplorerUI(UI):
         """
         selected = Selected()
         # Kept on the editor so the streams live as long as the chart
-        view._click_streams = watch_clicks(view.component, lambda rows: setattr(selected, "selection", rows))
+        view._click_streams = watch_clicks(component, lambda rows: setattr(selected, "selection", rows))
 
         async def ask(question: str):
             self._chat_feed.send(about(question, selected.selection), respond=True)

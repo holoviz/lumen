@@ -497,8 +497,13 @@ def _literals(node: Expression) -> tuple[str, Any] | None:
     value, a BETWEEN pair or an IN list. None when that is not literals.
     """
     if isinstance(node, In):
-        literals = [_literal(e) for e in node.expressions]
-        return None if not literals or None in literals else ("in", tuple(e.to_py() for e in literals))
+        literals = []
+        for expression in node.expressions:
+            literal = _literal(expression)
+            if literal is None:
+                return None
+            literals.append(literal)
+        return None if not literals else ("in", tuple(literal.to_py() for literal in literals))
     if isinstance(node, Between):
         low, high = _literal(node.args["low"]), _literal(node.args["high"])
         return None if low is None or high is None else ("between", (low.to_py(), high.to_py()))
@@ -563,6 +568,8 @@ def _density_view(view: View, pipeline: Pipeline | None) -> View:
     blended; otherwise each pixel counts its points. Anything else, or
     without datashader, is returned as it is.
     """
+    if not isinstance(view, VegaLiteView):
+        return view
     chart = _point_chart(view)
     if chart is None or pipeline is None or len(pipeline.data) <= LARGE_POINTS:
         return view
@@ -723,7 +730,7 @@ def _write_tables(spec: Any, data_dir: Path) -> None:
         frames = {**{t: v for t, v in mirrors.items() if isinstance(v, dict) and "serializer" in v},
                   **{t: v for t, v in tables.items() if isinstance(v, dict)}}
         for table, serialized in frames.items():
-            Serializer.deserialize(serialized).to_parquet(data_dir / f"{table}.parquet")
+            cast(pd.DataFrame, Serializer.deserialize(serialized)).to_parquet(data_dir / f"{table}.parquet")
             # The script resolves $LUMEN_DATA to the data folder next to it
             tables[table] = f"SELECT * FROM read_parquet('$LUMEN_DATA/{table}.parquet')"
             mirrors.pop(table, None)
@@ -1371,7 +1378,7 @@ class Answer(param.Parameterized):
             agents=self._agents, backend=self._backend, context=self._context, data=self._data,
             editor=type(self._editor)(component=view) if self._editor is not None and vega else None,
             llm=self._llm, pipeline=self.pipeline, plan=self.plan, question=self.question,
-            source=self.source, spec=view.spec if vega else None, sql=self.sql,
+            source=self.source, spec=cast(VegaLiteView, view).spec if vega else None, sql=self.sql,
             status=self.status, truncated_at=self.truncated_at, usage=UsageCollector(),
             value=self.value, view=view,
         )
@@ -1507,11 +1514,12 @@ class Answer(param.Parameterized):
         and the query it wrote. answer.plan.graph() gives how the steps
         feed each other.
         """
-        if self.plan is None:
+        plan = self.plan
+        if plan is None:
             return []
         steps = []
-        for i, task in enumerate(self.plan):
-            seconds, calls = self.plan._runs.get(i, (None, None))
+        for i, task in enumerate(plan):
+            seconds, calls = plan._runs.get(i, (None, None))
             provides = task.output_schema.__required_keys__ | task.output_schema.__optional_keys__
             steps.append(Step(
                 title=task.title, actor=type(task.actor).__name__, instruction=task.instruction,
@@ -1846,14 +1854,14 @@ class Answer(param.Parameterized):
         if self.status in ("error", "unanswerable"):
             # The data lacking what was asked is not a failure, so it is not red
             severity = "info" if self.status == "unanswerable" else "error"
-            parts: list[Viewable | View | hvPlotView] = [Alert(object=self.error, severity=severity, title=self.value, sizing_mode="stretch_width")]
+            parts: list[Viewable | View | hvPlotView | Column] = [Alert(object=self.error, severity=severity, title=self.value, sizing_mode="stretch_width")]
             if self.sql:
                 parts.append(cast(Callable[..., Card], Card)(
                     Markdown(f"```sql\n{self.sql}\n```"), title="Failed SQL" if self._sql_failed else "SQL",
                     collapsed=not self._sql_failed, sizing_mode="stretch_width",
                 ))
         else:
-            parts: list[Viewable | View | hvPlotView] = [Markdown(self.value, sizing_mode="stretch_width")] if self.value else []
+            parts: list[Viewable | View | hvPlotView | Column] = [Markdown(self.value, sizing_mode="stretch_width")] if self.value else []
             if self.view is not None:
                 parts.append(self._chart_part(self.view))
                 parts.append(ask_box(self, self._ask_from_box))
@@ -1878,6 +1886,9 @@ class Answer(param.Parameterized):
     @property
     def _steps_text(self) -> str:
         """The why and each step as it ran, as Markdown; nothing for a plan with no steps."""
+        plan = self.plan
+        if plan is None:
+            return ""
         lines = []
         for i, step in enumerate(self.trace, 1):
             facts = [f"{step.seconds:.1f} s"] if step.seconds is not None else ["not run"]
@@ -1886,16 +1897,18 @@ class Answer(param.Parameterized):
             lines.append(f"{i}. **{step.actor}**: {step.title} · {', '.join(facts)}")
         if not lines:
             return ""
-        return "\n\n".join(part for part in (f"*{self.plan.reasoning}*" if self.plan.reasoning else "", "\n".join(lines)) if part)
+        return "\n\n".join(part for part in (f"*{plan.reasoning}*" if plan.reasoning else "", "\n".join(lines)) if part)
 
     @property
     def _plan_steps(self) -> str:
         """The planned steps as a numbered Markdown list."""
+        plan = cast(Plan, self.plan)
         return "\n".join(
-            f"{i}. **{type(task.actor).__name__}**: {task.instruction}" for i, task in enumerate(self.plan, 1)
+            f"{i}. **{type(task.actor).__name__}**: {task.instruction}" for i, task in enumerate(plan, 1)
         )
 
     def _planned_parts(self) -> list:
+        plan = cast(Plan, self.plan)
         run = Button(label="Run", icon="play_arrow", variant="contained")
 
         async def on_run(event):
@@ -1908,7 +1921,7 @@ class Answer(param.Parameterized):
         run.on_click(on_run)
         parts = [
             Alert(
-                object=self._plan_steps, title=f"Planned: {self.plan.title}", severity="info",
+                object=self._plan_steps, title=f"Planned: {plan.title}", severity="info",
                 sizing_mode="stretch_width",
             ),
             run,
@@ -1979,7 +1992,9 @@ class Answer(param.Parameterized):
                 error.visible = False
 
         def start(event):
-            editor.value = self._chart_spec()[1]
+            chart_spec = self._chart_spec()
+            assert chart_spec is not None
+            editor.value = chart_spec[1]
             editing(True)
 
         def apply(event):
@@ -2084,7 +2099,8 @@ class Answer(param.Parameterized):
     def _text(self) -> str:
         """The written answer, followed by the error or the row cap note."""
         if self.status == "planned":
-            return f"Planned: {self.plan.title}\n\n{self._plan_steps}\n\nRun it with answer.run()."
+            plan = cast(Plan, self.plan)
+            return f"Planned: {plan.title}\n\n{self._plan_steps}\n\nRun it with answer.run()."
         return "\n\n".join(part for part in (self.value, self.error, self._cap_note) if part)
 
     @property

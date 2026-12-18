@@ -92,7 +92,7 @@ class Task(Viewer):
     context = param.Dict(default={}, allow_refs=True, doc="""
         The context to pass to the task.""")
 
-    history = param.List(doc="""
+    history: param.List[list[Message]] = param.List(doc="""
         Conversation history to include as context for the task.""")
 
     include_in_export = param.Boolean(default=True, doc="""
@@ -133,6 +133,20 @@ class Task(Viewer):
     if TYPE_CHECKING:
         # Concrete tasks provide the heading level used by the report renderer.
         level: int
+
+        # TaskGroup invokes these contracts on every child task. The concrete
+        # implementations live on TaskGroup and ExecutableTask, respectively.
+        def invalidate(
+            self, keys: Iterable[str], start: int = 0, propagate: bool = True
+        ) -> tuple[list[Task], set[str]] | None: ...
+
+        def validate(
+            self,
+            context: TContext | None = None,
+            available_types: dict[str, Any] | None = None,
+            path: str | None = None,
+            raise_on_error: bool = True,
+        ) -> tuple[list[ValidationIssue], dict[str, Any]]: ...
 
     def __init_subclass__(cls, **kwargs):
         """
@@ -322,6 +336,9 @@ class TaskGroup(Task):
                 task = FunctionTool(task)
             if isinstance(task, Actor) and not issubclass(Actor, self.param._tasks.item_type):
                 task = ActorTask(task)
+            # TaskGroup stores Tasks; raw Actors and functions have been
+            # wrapped above, matching the _tasks parameter's item_type.
+            task = cast(Task, task)
             if isinstance(task, Task):
                 task.parent = self
                 self._task_watchers[task] = task.param.watch(
@@ -620,7 +637,9 @@ class TaskGroup(Task):
         for i, task in enumerate(self):
             if i < start:
                 continue
-            subtask_invalidated, subtask_keys = task.invalidate(keys, propagate=False)
+            subtask_invalidated, subtask_keys = cast(
+                tuple[list[Task], set[str]], task.invalidate(keys, propagate=False)
+            )
             if subtask_invalidated:
                 invalidated.append(i)
                 keys |= subtask_keys
