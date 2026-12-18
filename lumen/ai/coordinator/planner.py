@@ -618,7 +618,7 @@ class Planner(Coordinator):
         not_with = getattr(agents["ChatAgent"], "not_with", [])
         conflicts = [actor for actor in actors_in_graph if actor in not_with]
         if last_task and isinstance(last_task.actor, (SourceAgent, SQLAgent, Tool)) and not conflicts:
-            summarize_step = type(step)(
+            summarize_step = type(steps[-1])(
                 actor="ChatAgent",
                 instruction="Summarize the results.",
                 title="Summarizing results",
@@ -642,7 +642,7 @@ class Planner(Coordinator):
         ):
             # Not validated: ValidationAgent is kept out of the actor enum so
             # the model cannot plan it, but the planner still appends it.
-            validation_step = type(step).model_construct(
+            validation_step = type(steps[-1]).model_construct(
                 actor="ValidationAgent",
                 instruction="Validate whether the executed plan fully answered the user's original query.",
                 title="Validating results",
@@ -748,6 +748,10 @@ class Planner(Coordinator):
                     print_task_exception(e)
                     raise e
 
+            # Every successful exit above either creates the unanswerable
+            # plan or resolves and validates a plan.
+            assert plan is not None
+
             # Store the todo message reference for later updates
             if plan.unanswerable:
                 istep.success_title = "The data cannot answer this question"
@@ -755,6 +759,5 @@ class Planner(Coordinator):
                 istep.success_title = f"Plan with {len(raw_plan.steps)} steps created after {attempts + 1} attempts"
             else:
                 istep.success_title = f"Plan with {len(raw_plan.steps)} steps created"
-        if plan is not None:
-            plan.reasoning = raw_plan.chain_of_thought
+        plan.reasoning = raw_plan.chain_of_thought
         return plan

@@ -94,10 +94,10 @@ class Plan(Section):
     def __getitem__(self, index: int) -> ActorTask: ...
 
     @overload
-    def __getitem__(self, index: slice) -> list[ActorTask]: ...
+    def __getitem__(self, index: slice) -> list[Task]: ...
 
-    def __getitem__(self, index: int | slice) -> ActorTask | list[ActorTask]:
-        return cast(ActorTask | list[ActorTask], self._tasks[index])
+    def __getitem__(self, index: int | slice) -> ActorTask | list[Task]:
+        return cast(ActorTask | list[Task], self._tasks[index])
 
     # For each step run: (seconds, LLM calls), by the step's index
     _runs = param.Dict(default={})

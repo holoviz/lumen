@@ -7,7 +7,7 @@ from abc import abstractmethod
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from functools import partial
 from types import FunctionType
-from typing import TYPE_CHECKING, Any, cast, final
+from typing import TYPE_CHECKING, Any, cast, final, overload
 
 import panel as pn
 import param
@@ -190,7 +190,7 @@ class Task(Viewer):
         ]
 
     def _render_message_history(self, context: TContext | None) -> list[Message]:
-        messages = list(self.history)
+        messages: list[Message] = list(self.history)
         if not self.instruction or any(self.instruction in content_to_text(msg.get("content")) for msg in messages):
             return messages
 
@@ -202,13 +202,14 @@ class Task(Viewer):
                 break
 
         if last_user_idx is None:
-            return [*messages, {"role": "user", "content": self.instruction}]
+            user_message: Message = {"role": "user", "content": self.instruction}
+            return [*messages, user_message]
 
         user_msg = messages[last_user_idx]
         content = user_msg.get("content")
         text_content = content_to_text(content)
         updated_text = f"{text_content}\n\nInstruction: {self.instruction}"
-        updated_msg = {
+        updated_msg: Message = {
             **user_msg,
             "content": set_content_text(updated_text, content),
         }
@@ -369,7 +370,13 @@ class TaskGroup(Task):
     def __iter__(self) -> Iterator[Task]:
         return iter(self._tasks)
 
-    def __getitem__(self, index) -> Task:
+    @overload
+    def __getitem__(self, index: int) -> Task: ...
+
+    @overload
+    def __getitem__(self, index: slice) -> list[Task]: ...
+
+    def __getitem__(self, index: int | slice) -> Task | list[Task]:
         return self._tasks[index]
 
     def __contains__(self, value: Any):
@@ -454,7 +461,7 @@ class TaskGroup(Task):
         if self.title and not self._header:
             self._header = views = [self._title]
 
-        views = list(self._header)
+        views: list[object] = list(self._header)
         self.status = "running"
         for i, task in enumerate(self):
             new = []
@@ -806,7 +813,7 @@ class Section(TaskGroup):
                 self._task_previews.visible = False
 
     def _populate_view(self):
-        placeholders = [self._placeholder]
+        placeholders: list[Viewable | None] = [self._placeholder]
         if self._task_previews is not None:
             placeholders.append(self._task_previews)
         self._view[:] = self._header + placeholders + [self._task_view(task) for task in self._tasks]

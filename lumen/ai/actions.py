@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import MutableMapping
 from typing import TYPE_CHECKING, Any, TypedDict, cast
 
 import param
@@ -81,7 +82,7 @@ class SQLQuery(Action):
             params.append(f"title='{self.title}'")
         return f"{self.__class__.__name__}({', '.join(params)})"
 
-    async def _execute(self, context: TContext, **kwargs) -> tuple[list[Any], SQLQueryOutputs]:
+    async def _execute(self, context: TContext, **kwargs) -> tuple[list[Any], TContext]:
         """
         Executes the action.
 
@@ -126,4 +127,4 @@ class SQLQuery(Action):
             )
             caption = caption_out[0]
             outputs.append(Typography(caption.object))
-        return outputs, out_context
+        return outputs, cast(MutableMapping[str, Any], out_context)
