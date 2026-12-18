@@ -44,7 +44,14 @@ from panel_material_ui import (
     Alert, Button, Card, ChatInterface, Column, Row,
 )
 from pydantic import TypeAdapter
-from sqlglot import exp
+from sqlglot.errors import ParseError
+from sqlglot.expressions.builders import func
+from sqlglot.expressions.core import (
+    Between, Column, EQ, Expression, GT, GTE, In, Literal, LT, LTE, NEQ,
+    Neg, Placeholder,
+)
+from sqlglot.expressions.functions import Cast
+from sqlglot.expressions.query import Table
 
 from .. import __version__
 from ..config import SOURCE_TABLE_SEPARATOR, config
@@ -461,8 +468,8 @@ def _read_kinds(source: Source | None, sql: str | None) -> set[str]:
         return {kinds.get(None, "pandas")}
     read = set(kinds)
     if sql:
-        with suppress(sqlglot.errors.ParseError):
-            read &= {table.name for table in sqlglot.parse_one(sql, read="duckdb").find_all(sqlglot.exp.Table)}
+        with suppress(ParseError):
+            read &= {table.name for table in sqlglot.parse_one(sql, read="duckdb").find_all(Table)}
     return {kinds[table] for table in (read or kinds)}
 
 
@@ -476,39 +483,39 @@ def _as_input_type(df: pd.DataFrame, kinds: set[str]) -> Any:
     return df
 
 
-def _literal(node: exp.Expression | None) -> exp.Expression | None:
+def _literal(node: Expression | None) -> Expression | None:
     """The literal a value is, inside a cast such as DATE '2024-01-01' too, or None."""
-    inner = node.this if isinstance(node, exp.Cast) else node
-    if isinstance(inner, exp.Literal) or (isinstance(inner, exp.Neg) and isinstance(inner.this, exp.Literal)):
+    inner = node.this if isinstance(node, Cast) else node
+    if isinstance(inner, Literal) or (isinstance(inner, Neg) and isinstance(inner.this, Literal)):
         return inner
     return None
 
 
-def _literals(node: exp.Expression) -> tuple[str, Any] | None:
+def _literals(node: Expression) -> tuple[str, Any] | None:
     """
     What a comparison compares its column with, as (kind, values): one
     value, a BETWEEN pair or an IN list. None when that is not literals.
     """
-    if isinstance(node, exp.In):
+    if isinstance(node, In):
         literals = [_literal(e) for e in node.expressions]
         return None if not literals or None in literals else ("in", tuple(e.to_py() for e in literals))
-    if isinstance(node, exp.Between):
+    if isinstance(node, Between):
         low, high = _literal(node.args["low"]), _literal(node.args["high"])
         return None if low is None or high is None else ("between", (low.to_py(), high.to_py()))
     literal = _literal(node.expression)
     return None if literal is None else ("value", literal.to_py())
 
 
-def _parameterize(node: exp.Expression, kind: str, name: str) -> None:
+def _parameterize(node: Expression, kind: str, name: str) -> None:
     """Put the named parameter where the comparison had its literals."""
     if kind == "in":
         # One list parameter, whatever the number of values asked for later
-        node.replace(exp.func("list_contains", exp.Placeholder(this=name), node.this.copy(), dialect="duckdb"))
+        node.replace(func("list_contains", Placeholder(this=name), node.this.copy(), dialect="duckdb"))
     elif kind == "between":
-        _literal(node.args["low"]).replace(exp.Placeholder(this=f"{name}_low"))
-        _literal(node.args["high"]).replace(exp.Placeholder(this=f"{name}_high"))
+        _literal(node.args["low"]).replace(Placeholder(this=f"{name}_low"))
+        _literal(node.args["high"]).replace(Placeholder(this=f"{name}_high"))
     else:
-        _literal(node.expression).replace(exp.Placeholder(this=name))
+        _literal(node.expression).replace(Placeholder(this=name))
 
 
 def _binder(kind: str, name: str) -> Callable[[Any], dict[str, Any]]:
@@ -1587,20 +1594,20 @@ class Answer(param.Parameterized):
             raise ValueError("compile needs a DuckDB source, such as one from lumen.read.")
         try:
             tree = sqlglot.parse_one(self.sql, read="duckdb")
-        except sqlglot.errors.ParseError as e:
+        except ParseError as e:
             raise ValueError(f"The answer's query could not be parsed for compile: {e}") from e
         defaults: dict[str, Any] = {}
         binders: dict[str, Callable[[Any], dict[str, Any]]] = {}
         for i, name in enumerate(params or []):
             nodes = [
-                node for node in tree.find_all(exp.EQ, exp.NEQ, exp.GT, exp.GTE, exp.LT, exp.LTE, exp.In, exp.Between)
-                if isinstance(node.this, exp.Column) and node.this.name == name
+                node for node in tree.find_all(EQ, NEQ, GT, GTE, LT, LTE, In, Between)
+                if isinstance(node.this, Column) and node.this.name == name
             ]
             values = {_literals(node) for node in nodes} - {None}
             if not values:
                 compared = sorted({
-                    node.this.name for node in tree.find_all(exp.EQ, exp.NEQ, exp.GT, exp.GTE, exp.LT, exp.LTE, exp.In, exp.Between)
-                    if isinstance(node.this, exp.Column) and _literals(node) is not None
+                    node.this.name for node in tree.find_all(EQ, NEQ, GT, GTE, LT, LTE, In, Between)
+                    if isinstance(node.this, Column) and _literals(node) is not None
                 })
                 raise ValueError(f"The query compares no column {name!r} with a value. It compares: {', '.join(compared) or 'none'}.")
             if len(values) > 1:

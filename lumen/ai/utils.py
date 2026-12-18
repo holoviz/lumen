@@ -36,8 +36,14 @@ from jinja2 import (
 from jinja2.visitor import NodeVisitor
 from jsonschema import ValidationError
 from panel_material_ui import Details
-from sqlglot import exp
+from sqlglot.errors import ParseError, SqlglotError
+from sqlglot.expressions.core import (
+    Column, Expression, Func, Identifier, Literal, Paren, Star,
+    column as sqlglot_column, paren,
+)
+from sqlglot.expressions.query import Select, SetOperation, Table
 from sqlglot.lineage import lineage
+from sqlglot.schema import ensure_schema
 
 from ..config import dump_yaml
 from ..data.sharing import mask_frame, shares_values, sharing
@@ -1821,16 +1827,16 @@ def _add_geographic_items(vega_spec: dict, vega_spec_str: str) -> dict:
     return vega_spec
 
 
-def _root_expression(node) -> exp.Expression | None:
+def _root_expression(node) -> Expression | None:
     """
     Rebuild a lineage node's expression in terms of base table columns,
     inlining CTE and subquery aliases along the way.
     """
-    if isinstance(node.source, exp.SetOperation):
+    if isinstance(node.source, SetOperation):
         return None
     expression = node.expression.unalias().copy()
     children = {child.name: child for child in node.downstream}
-    columns = list(expression.find_all(exp.Column))
+    columns = list(expression.find_all(Column))
     # Unmatched children are set-operation branches (named "0", "1", ...).
     if set(children) - {column.sql() for column in columns}:
         return None
@@ -1838,15 +1844,15 @@ def _root_expression(node) -> exp.Expression | None:
         child = children.get(column.sql())
         if child is None:
             continue
-        if isinstance(child.source, exp.Table):
+        if isinstance(child.source, Table):
             # Table functions like read_parquet(...) have no name to qualify with.
-            replacement = exp.column(column.this.copy(), table=child.source.name or None)
-        elif isinstance(child.source, exp.Select | exp.SetOperation):
+            replacement = sqlglot_column(column.this.copy(), table=child.source.name or None)
+        elif isinstance(child.source, Select | SetOperation):
             replacement = _root_expression(child)
             if replacement is None:
                 return None
-            if not isinstance(replacement, exp.Column | exp.Func | exp.Literal | exp.Paren):
-                replacement = exp.paren(replacement)
+            if not isinstance(replacement, Column | Func | Literal | Paren):
+                replacement = paren(replacement)
         else:
             # VALUES, table functions etc. are base relations already.
             continue
@@ -1856,10 +1862,10 @@ def _root_expression(node) -> exp.Expression | None:
     return expression
 
 
-def _group_by(node) -> list[exp.Expression]:
+def _group_by(node) -> list[Expression]:
     """Return the first GROUP BY found along a lineage chain."""
     for n in node.walk():
-        if isinstance(n.source, exp.Select) and (group := n.source.args.get("group")):
+        if isinstance(n.source, Select) and (group := n.source.args.get("group")):
             return [e.copy() for e in group.expressions]
     return []
 
@@ -1875,18 +1881,18 @@ def column_tooltips(sql_query: str, dialect: str | None, columns: tuple[str, ...
     """
     try:
         select = sqlglot.parse_one(sql_query, read=dialect)
-    except sqlglot.errors.ParseError:
+    except ParseError:
         return {}
-    if not isinstance(select, exp.Select):
+    if not isinstance(select, Select):
         return {}
     # Lineage lowercases identifiers; restore them as the user wrote them.
-    spelling = {ident.name.lower(): ident.name for ident in select.find_all(exp.Identifier)}
+    spelling = {ident.name.lower(): ident.name for ident in select.find_all(Identifier)}
 
     projections = select.expressions
     # Unaliased names differ per dialect (DuckDB `sum(x)`, Postgres `sum`), so
     # match by position when every projection maps to exactly one column.
     positional = len(projections) == len(columns) and not any(
-        isinstance(p.unalias(), exp.Star) or (isinstance(p, exp.Column) and isinstance(p.this, exp.Star))
+        isinstance(p.unalias(), Star) or (isinstance(p, Column) and isinstance(p.this, Star))
         for p in projections
     )
     by_name = {col.lower(): col for col in columns}
@@ -1895,22 +1901,24 @@ def column_tooltips(sql_query: str, dialect: str | None, columns: tuple[str, ...
     for i, projection in enumerate(projections):
         name = projection.alias_or_name
         column = columns[i] if positional else by_name.get(name.lower())
-        if column is None or isinstance(projection.unalias(), exp.Star):
+        if column is None or isinstance(projection.unalias(), Star):
             continue
         traced = select
-        if not projection.alias and not isinstance(projection, exp.Column):
+        if not projection.alias and not isinstance(projection, Column):
             name = f"_col_{i}"
             traced = select.copy()
             traced.expressions[i] = projection.as_(name)
         try:
-            node = lineage(name, traced, schema=None, dialect=dialect)
-        except sqlglot.errors.SqlglotError:
+            node = lineage(
+                name, traced, schema=ensure_schema(None, dialect=dialect), dialect=dialect,
+            )
+        except SqlglotError:
             continue
         root = _root_expression(node)
-        if root is None or isinstance(root, exp.Column) or root.find(exp.Select):
+        if root is None or isinstance(root, Column) or root.find(Select):
             continue
         parts = [root, *_group_by(node)]
-        for identifier in (i for part in parts for i in part.find_all(exp.Identifier)):
+        for identifier in (i for part in parts for i in part.find_all(Identifier)):
             identifier.set("this", spelling.get(identifier.name.lower(), identifier.name))
         tooltip = root.sql(dialect=dialect)
         if len(parts) > 1:

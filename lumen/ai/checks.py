@@ -9,6 +9,10 @@ from dataclasses import dataclass, field
 from typing import Any
 
 import sqlglot
+from sqlglot.errors import ParseError
+from sqlglot.expressions.ddl import Alter, Command, DDL, Drop
+from sqlglot.expressions.dml import DML
+from sqlglot.expressions.query import Pivot, Query
 
 from pydantic import Field, create_model
 
@@ -59,17 +63,16 @@ class CheckResult:
         return self
 
 
-def _is_sql(rule: str, dialect: str) -> bool:
+def _is_sql(rule: str, dialect: str | None) -> bool:
     """Whether the rule is written as SQL rather than in plain language."""
     try:
         statements = sqlglot.parse(rule, read=dialect)
-    except sqlglot.errors.ParseError:
+    except ParseError:
         return False
     # Plain words can parse too, as a column with an alias or a comparison
     # such as "mass > 0"; only a statement is SQL, and a write is refused later
     return any(isinstance(statement, (
-        sqlglot.exp.Query, sqlglot.exp.Pivot, sqlglot.exp.DML, sqlglot.exp.DDL, sqlglot.exp.Drop,
-        sqlglot.exp.Alter, sqlglot.exp.Command,
+        Query, Pivot, DML, DDL, Drop, Alter, Command,
     )) for statement in statements)
 
 
