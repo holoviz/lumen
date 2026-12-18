@@ -476,6 +476,27 @@ def test_vega_datasets(set_root):
     pd.testing.assert_frame_equal(final_spec["datasets"]["test"], pipeline.data)
 
 
+def test_vega_inline_values_count_as_own_data(set_root):
+    """``values`` is Vega-Lite's key for inline data, so a spec carrying it must
+    keep it as primary data while the table is still registered for lookups."""
+    set_root(str(Path(__file__).parent.parent))
+    pipeline = Pipeline(source=FileSource(tables={'test': 'sources/test.csv'}), table="test")
+    spec = {
+        "data": {"values": [{"A": "a", "B": 1}]},
+        "transform": [{
+            "lookup": "A",
+            "from": {"data": {"name": "test"}, "key": "A", "fields": ["B"]},
+        }],
+        "mark": "bar",
+        "encoding": {"x": {"field": "A"}, "y": {"field": "B"}},
+    }
+
+    final_spec = VegaLiteView(spec=spec, pipeline=pipeline).get_panel().object
+
+    assert final_spec["data"] == {"values": [{"A": "a", "B": 1}]}
+    assert "test" in final_spec["datasets"]
+
+
 def _choropleth_spec(dataset_name):
     """A choropleth joining the table onto US state outlines via a lookup."""
     return {
@@ -545,6 +566,21 @@ def test_vega_lookup_with_its_own_data_is_left_alone(set_root):
 
 def _layered_spec(layer_data):
     return {"layer": [{"data": layer_data, "mark": "bar", "encoding": {"x": {"field": "A", "type": "quantitative"}}}]}
+
+
+def test_vega_layer_naming_the_table_registers_the_dataset(set_root):
+    """A layer pointing at the table by name needs the table registered under
+    that name; otherwise Vega overrides the view's data with a dataset that was
+    never defined and draws nothing."""
+    set_root(str(Path(__file__).parent.parent))
+    pipeline = Pipeline(source=FileSource(tables={'test': 'sources/test.csv'}), table="test")
+    spec = _layered_spec({"name": "test"})
+
+    final_spec = VegaLiteView(spec=spec, pipeline=pipeline).get_panel().object
+
+    assert final_spec["layer"][0]["data"] == {"name": "test"}
+    assert "test" in final_spec["datasets"]
+    assert "data" not in final_spec
 
 
 def test_vega_layer_naming_an_unknown_dataset_gets_the_table(set_root):
