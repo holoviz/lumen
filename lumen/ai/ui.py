@@ -77,6 +77,7 @@ from .vector_store import VectorStore
 
 if TYPE_CHECKING:
     from ..sources.data import DataT
+    from panel.io.location import Location
 
 PAGE_SX = {
     ".sidebar": {"transition": "width 0.2s ease-in-out"},
@@ -1717,14 +1718,14 @@ class UI(Viewer):
     def __panel__(self):
         return self._main
 
-    def _create_view(self, server: bool = False):
+    def _create_view(self, server: bool = False) -> Viewable:
         if server:
             panel_extension(
                 *{ext for agent in self._coordinator.agents for ext in agent._extensions} | {"filedropper", "jsoneditor", "texteditor"},
                 css_files=["https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.2/css/all.min.css"]
             )
-            return self._page
-        return super()._create_view()
+            return cast(Viewable, self._page)
+        return cast(Viewable, super()._create_view())
 
     def _repr_mimebundle_(self, include=None, exclude=None):
         panel_extension(
@@ -1734,12 +1735,32 @@ class UI(Viewer):
         )
         return self._create_view()._repr_mimebundle_(include, exclude)
 
-    def show(self, **kwargs):
-        return self._create_view(server=True).show(**kwargs)
+    def show(
+        self,
+        title: str | None = None,
+        port: int = 0,
+        address: str | None = None,
+        websocket_origin: str | None = None,
+        threaded: bool = False,
+        verbose: bool = True,
+        open: bool = True,
+        location: bool | Location = True,
+        **kwargs,
+    ):
+        return self._create_view(server=True).show(
+            title=title, port=port, address=address, websocket_origin=websocket_origin,
+            threaded=threaded, verbose=verbose, open=open, location=location, **kwargs,
+        )
 
-    def servable(self, title: str | None = None, **kwargs):
+    def servable(
+        self,
+        title: str | None = None,
+        location: bool | Location = True,
+        area: str = "main",
+        target: str | None = None,
+    ):
         server = bool(state.curdoc and state.curdoc.session_context)
-        return self._create_view(server=server).servable(title, **kwargs)
+        return self._create_view(server=server).servable(title, location, area, target)
 
 
 class ChatUI(UI):

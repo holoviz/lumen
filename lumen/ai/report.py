@@ -48,6 +48,9 @@ from .utils import (
     print_task_exception, set_content_text, wrap_logfire_on_method,
 )
 
+if TYPE_CHECKING:
+    from panel.io.location import Location
+
 
 def _export_checkbox(task, status_source, align="center"):
     """
@@ -1678,7 +1681,18 @@ class Action(ExecutableTask):
     render_outputs = param.Boolean(default=True, doc="""
          Whether the outputs should be rendered.""")
 
-    def show(self, **kwargs):
+    def show(
+        self,
+        title: str | None = None,
+        port: int = 0,
+        address: str | None = None,
+        websocket_origin: str | None = None,
+        threaded: bool = False,
+        verbose: bool = True,
+        open: bool = True,
+        location: bool | Location = True,
+        **kwargs,
+    ):
         """Show the Action wrapped in a minimal Report UI."""
         section_title = self.title or self.__class__.__name__
         report = Report(
@@ -1686,9 +1700,18 @@ class Action(ExecutableTask):
             title=section_title,
             auto_execute=True
         )
-        return report.show(**kwargs)
+        return report.show(
+            title=title, port=port, address=address, websocket_origin=websocket_origin,
+            threaded=threaded, verbose=verbose, open=open, location=location, **kwargs,
+        )
 
-    def servable(self, **kwargs):
+    def servable(
+        self,
+        title: str | None = None,
+        location: bool | Location = True,
+        area: str = "main",
+        target: str | None = None,
+    ):
         """Make the Action servable wrapped in a minimal Report UI."""
         section_title = self.title or self.__class__.__name__
         report = Report(
@@ -1696,7 +1719,7 @@ class Action(ExecutableTask):
             title=section_title,
             auto_execute=True
         )
-        return report.servable(**kwargs)
+        return report.servable(title, location, area, target)
 
     @final
     async def execute(self, context: TContext | None = None, **kwargs):
