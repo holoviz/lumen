@@ -205,6 +205,7 @@ class DbtslAgent(BaseLumenAgent, DbtslMixin):
         messages: list[Message],
         context: TContext,
         step_title: str | None = None,
+        **kwargs: t.Any,
     ) -> tuple[list[t.Any], DbtslOutputs]:
         """
         Responds to user messages by generating and executing a dbt Semantic Layer query.

@@ -1,13 +1,12 @@
 from __future__ import annotations
 
-from typing import (
-    Any, Literal, TypedDict, Union,
-)
+from typing import Any, Callable, Literal, TypedDict, Union, cast
 
 import param
 
 from panel.pane import panel as as_panel
 from pydantic import BaseModel, Field, create_model
+from pydantic.fields import FieldInfo
 
 from ...views.base import View
 from ..config import PROMPTS_DIR
@@ -26,7 +25,7 @@ JSON_TYPE_MAP = {
 }
 
 
-def _json_schema_to_field(field_spec: dict) -> tuple[type, Field]:
+def _json_schema_to_field(field_spec: dict) -> tuple[Any, FieldInfo]:
     """
     Convert a single JSON Schema property definition to a (type, FieldInfo) pair.
     """
@@ -68,7 +67,9 @@ def _json_schema_to_model(name: str, schema: dict) -> type[BaseModel]:
     properties = schema.get("properties", {})
     required_fields = set(schema.get("required", []))
 
-    fields: dict[str, tuple[type, Any]] = {}
+    # JSON Schema types are runtime-generated Pydantic annotations (including
+    # Literal and Union special forms), rather than necessarily concrete types.
+    fields: dict[str, tuple[Any, FieldInfo]] = {}
     for field_name, field_spec in properties.items():
         python_type, field_info = _json_schema_to_field(field_spec)
 
@@ -203,7 +204,8 @@ class MCPTool(Tool):
 
     @property
     def inputs(self):
-        return TypedDict(f"{self.tool_name}Inputs", {f: Any for f in self.requires})
+        typed_dict_factory = cast(Callable[[str, dict[str, Any]], type[ContextModel]], TypedDict)
+        return typed_dict_factory(f"{self.tool_name}Inputs", {f: Any for f in self.requires})
 
     # ------------------------------------------------------------------
     # Execute / Respond
@@ -248,7 +250,7 @@ class MCPTool(Tool):
         messages: list[Message],
         context: TContext,
         **kwargs: dict[str, Any],
-    ) -> tuple[list[Any], ContextModel]:
+    ) -> tuple[list[Any], ContextModel | TContext]:
         model_kwargs = {}
         if any(field not in self.requires for field in self._model.model_fields):
             kwargs = await self._invoke_prompt("main", messages, context, response_model=self._model, max_retries=3)

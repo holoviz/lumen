@@ -121,6 +121,7 @@ class Agent(Viewer, ToolUser, ContextProvider):
         messages: list[Message],
         context: TContext,
         step_title: str | None = None,
+        **kwargs: Any,
     ) -> tuple[list[Any], ContextModel | TContext]:
         """
         Provides a response to the user query.

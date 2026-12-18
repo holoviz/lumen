@@ -71,7 +71,9 @@ class Interceptor(param.Parameterized):
         return json.dumps(response_model.model_dump())
 
     @abstractmethod
-    def patch_client(self, client) -> None:
+    def patch_client(
+        self, client, mode: Literal["store_all", "store_inputs"] = "store_all"
+    ) -> None:
         """
         Patch the LLM client's create method to store messages and arguments in the database.
 

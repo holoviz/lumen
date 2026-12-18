@@ -76,14 +76,14 @@ from __future__ import annotations
 import ast
 
 from abc import ABC, abstractmethod
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 from pydantic import BaseModel, Field
 
 if TYPE_CHECKING:
     from pandas import DataFrame
 
-    from .llm import Llm
+    from .llm import Llm, Message
 
 # Forbidden attribute names - I/O, code execution, system calls
 FORBIDDEN_ATTRS = frozenset({
@@ -253,14 +253,22 @@ class CodeExecutor(ABC):
         tuple[bool, str]
             (is_safe, reasoning) - whether code is safe and the LLM's explanation
         """
-        messages = [{"role": "user", "content": f"Review this code for safety:\n```python\n{code}\n```"}]
+        messages: list[Message] = [{"role": "user", "content": f"Review this code for safety:\n```python\n{code}\n```"}]
 
-        result = await llm.invoke(
-            messages=messages,
-            system=system_prompt,
-            response_model=CodeSafetyCheck,
-            model_spec=model_spec,
-        )
+        if model_spec is None:
+            result = await llm.invoke(
+                messages=messages,
+                system=system_prompt,
+                response_model=CodeSafetyCheck,
+            )
+        else:
+            result = await llm.invoke(
+                messages=messages,
+                system=system_prompt,
+                response_model=CodeSafetyCheck,
+                model_spec=model_spec,
+            )
+        result = cast(CodeSafetyCheck, result)
 
         if result.contains_prompt_injection:
             return False, f"Prompt injection detected: {result.chain_of_thought}"

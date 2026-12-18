@@ -5,11 +5,11 @@ import inspect
 import re
 import warnings
 
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from inspect import Signature, signature
 from types import FunctionType, UnionType
 from typing import (
-    Any, Literal, TypeVar, Union, get_args, get_origin,
+    Any, Literal, TypeVar, Union, cast, get_args, get_origin,
 )
 
 import param
@@ -24,7 +24,7 @@ from pydantic.json_schema import SkipJsonSchema
 from pydantic_extra_types.color import Color
 
 DATE_TYPE = datetime.datetime | datetime.date
-PARAM_TYPE_MAPPING: dict[param.Parameter, type] = {
+PARAM_TYPE_MAPPING: dict[type[param.Parameter], Any] = {
     param.String: str,
     param.Integer: int,
     param.Number: float,
@@ -162,7 +162,7 @@ class UnwrappedValues(BaseModel):
         return unwrapped
 
 
-def _create_literal(obj: list[str | type]) -> type:
+def _create_literal(obj: Sequence[str | type]) -> Any:
     enum = []
     for item in obj:
         if item is None:
@@ -203,7 +203,7 @@ def _infer_docstring_style(doc: str) -> DocstringStyle:
     return "google"
 
 
-def parameter_to_field(parameter: param.Parameter, created_models: dict[str, type[BaseModel]], literals: list[str] | None) -> tuple[type, FieldInfo]:
+def parameter_to_field(parameter: param.Parameter, created_models: dict[str, type[BaseModel]], literals: list[str] | None) -> tuple[Any, FieldInfo]:
     param_type = parameter.__class__
     field_kwargs = {}
 
@@ -225,7 +225,11 @@ def parameter_to_field(parameter: param.Parameter, created_models: dict[str, typ
                 param_to_pydantic(parameter.class_, created_models=created_models, process_subclasses=True)
             if parameter.default is not None and inspect.isclass(parameter.default):
                 if hasattr(parameter.default, "param"):
-                    param_to_pydantic(parameter.default, created_models=created_models, process_subclasses=True)
+                    param_to_pydantic(
+                        cast(type[param.Parameterized], parameter.default),
+                        created_models=created_models,
+                        process_subclasses=True,
+                    )
 
             base_class_name = parameter.class_.__name__
             # Type should be the Pydantic model class itself, not an instance

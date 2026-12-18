@@ -14,7 +14,7 @@ import tempfile
 import time
 import traceback
 
-from collections.abc import Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from functools import lru_cache, partial
@@ -61,7 +61,7 @@ class Message(TypedDict):
     role: Literal["system", "user", "assistant", "tool"]
     content: str | Image | list[dict[str, Any]]
     name: NotRequired[str]
-    tool_call_id: NotRequired[str]
+    tool_call_id: NotRequired[str | None]
     tool_calls: NotRequired[list[dict[str, Any]]]
 
 
@@ -589,7 +589,7 @@ class Llm(param.Parameterized):
             error = None
             with self.capture_usage() as stream_usage:
                 try:
-                    async for chunk in result:
+                    async for chunk in cast(AsyncIterator[Any], result):
                         last = chunk
                         yield chunk
                 except Exception as exc:
@@ -608,6 +608,7 @@ class Llm(param.Parameterized):
 
     def _get_completion_method(self) -> Callable:
         """Get completion method from base client. Override for non-OpenAI APIs."""
+        assert self._base_client is not None
         return self._base_client.chat.completions.create
 
     def _get_cached_client(
@@ -1160,10 +1161,13 @@ class Llm(param.Parameterized):
                 from .tools import FunctionTool
                 tool = FunctionTool(tool)
             if hasattr(tool, "_model"):
-                tool_instances[tool.name] = tool  # type: ignore[assignment]
+                # Tool specs are a supported dynamic boundary; runtime expects
+                # the configured tool shape once ``_model`` is present.
+                tool_instance = cast(FunctionTool | MCPTool, tool)
+                tool_instances[tool_instance.name] = tool_instance
                 if tool_context is not None:
-                    tool_contexts[tool.name] = tool_context
-                tool_specs.append(cls._tool_spec_from_tool(tool))  # type: ignore[arg-type]
+                    tool_contexts[tool_instance.name] = tool_context
+                tool_specs.append(cls._tool_spec_from_tool(tool_instance))
             else:
                 tool_specs.append(tool)  # type: ignore[arg-type]
         return tool_specs, tool_instances, tool_contexts
@@ -1427,9 +1431,10 @@ class Llm(param.Parameterized):
         if isinstance(tool, MCPTool):
             return await tool.execute(**arguments)
         if isinstance(tool, FunctionTool):
-            if inspect.iscoroutinefunction(tool.function):
-                return await tool.function(**arguments)
-            return await asyncio.to_thread(tool.function, **arguments)
+            function = tool._function
+            if inspect.iscoroutinefunction(function):
+                return await function(**arguments)
+            return await asyncio.to_thread(function, **arguments)
         raise TypeError(f"Unsupported tool type for {tool.name!r}: {type(tool)!r}")
 
     async def _run_tool_calls(
@@ -1531,14 +1536,16 @@ class Llm(param.Parameterized):
         for i, (content, ok) in outcomes.items():
             contents[i] = content
             # Failures are not cached, so a transient error can be retried.
-            if ok and keys[i] is not None:
-                state.results[keys[i]] = content
+            key = keys[i]
+            if ok and key is not None:
+                state.results[key] = content
         for i, key in enumerate(keys):
             if key is None or i in outcomes:
                 continue
             earlier = state.results.get(key)
             if earlier is None:
                 earlier = contents[first[key]]
+            assert earlier is not None
             contents[i] = DUPLICATE_TOOL_CALL_NOTE + earlier
 
         if submission is not None:
@@ -1547,6 +1554,7 @@ class Llm(param.Parameterized):
 
         tool_messages: list[Message] = []
         for (name, arguments, call_id, _), content in zip(parsed, contents, strict=True):
+            assert content is not None
             record_trace(self, ToolCall(str(name), dict(arguments), content))
             tool_messages.append(Message(
                 role="tool",
@@ -1664,7 +1672,7 @@ class Llm(param.Parameterized):
         reasoning: dict[str, str] = {}
         response_id: str | None = None
         try:
-            async for chunk in chunks:
+            async for chunk in cast(AsyncIterator[Any], chunks):
                 chunk_response = getattr(chunk, "response", None)
                 chunk_response_id = getattr(chunk_response, "id", None)
                 if chunk_response_id:
@@ -2605,7 +2613,7 @@ class OpenAI(Llm, OpenAIMixin):
             meter_method(self, client.responses, "create", "openai")
         else:
             meter_method(self, client.chat.completions, "create", "openai")
-        if self.logfire_tags:
+        if self.logfire_tags and self._logfire is not None:
             self._logfire.instrument_openai(client)
         return client
 
@@ -3131,7 +3139,9 @@ class Anthropic(Llm, AnthropicMixin):
         else:
             return partial(self._get_completion_method(), model=model, **self._get_create_kwargs(response_model))
 
-    def _messages_to_contents(self, messages: list[Message]) -> tuple[list[Message], str | None]:
+    def _messages_to_contents(
+        self, messages: list[Message]
+    ) -> tuple[list[Message], str | Image | list[dict[str, Any]] | None]:
         """Extract system messages and convert tool messages to Anthropic format.
 
         Anthropic requires system to be passed separately, not in messages array.
@@ -3520,7 +3530,9 @@ class Bedrock(Llm, BedrockMixin):
             **kwargs
         )
 
-    def _messages_to_contents(self, messages: list[Message]) -> tuple[list[dict], str | None]:
+    def _messages_to_contents(
+        self, messages: list[Message]
+    ) -> tuple[list[dict[str, Any]], str | Image | list[dict[str, Any]] | None]:
         """Convert messages to Bedrock Converse API format.
 
         Extracts system messages and returns them separately since Bedrock

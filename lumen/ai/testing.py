@@ -24,13 +24,17 @@ from collections import defaultdict
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import param
 
 from pydantic import BaseModel
 
-from .llm import Llm, Message
+from .llm import Llm, Message, SubmitTool
+
+if TYPE_CHECKING:
+    from .tools import FunctionTool
+    from .tools.mcp import MCPTool
 
 #: Bumped when the key or the file layout changes, so old cassettes miss
 CASSETTE_VERSION = 2
@@ -109,10 +113,28 @@ def record(llm: Llm, path: str | Path, *, append: bool = False, preview: bool = 
     # An invoke set on the instance already, e.g. by an outer record
     previous = llm.__dict__.get("invoke")
 
-    async def recording(messages, system="", response_model=None, model_spec="default", **kwargs):
-        output = await invoke(messages, system=system, response_model=response_model, model_spec=model_spec, **kwargs)
+    async def recording(
+        messages: list[Message],
+        system: str = "",
+        response_model: type[BaseModel] | None = None,
+        allow_partial: bool = False,
+        model_spec: str | dict = "default",
+        tools: list[dict[str, Any] | FunctionTool | MCPTool] | None = None,
+        submit_tool: SubmitTool | None = None,
+        **input_kwargs: Any,
+    ) -> BaseModel | str:
+        output = await invoke(
+            messages,
+            system=system,
+            response_model=response_model,
+            allow_partial=allow_partial,
+            model_spec=model_spec,
+            tools=tools,
+            submit_tool=submit_tool,
+            **input_kwargs,
+        )
         # A text call can return the SDK's response object, itself a pydantic model
-        if response_model is not None and isinstance(output, BaseModel):
+        if isinstance(output, BaseModel) and response_model is not None:
             response = {"model": output.model_dump(mode="json")}
         else:
             response = {"text": output if isinstance(output, str) else llm._get_content(output)}
@@ -124,15 +146,15 @@ def record(llm: Llm, path: str | Path, *, append: bool = False, preview: bool = 
         return output
 
     streams = llm._supports_stream, llm._supports_model_stream
-    llm.invoke = recording
+    setattr(llm, "invoke", recording)
     llm._supports_stream = llm._supports_model_stream = False
     try:
         yield llm
     finally:
         if previous is None:
-            del llm.invoke
+            delattr(llm, "invoke")
         else:
-            llm.invoke = previous
+            setattr(llm, "invoke", previous)
         llm._supports_stream, llm._supports_model_stream = streams
     # Only a block that finished: a partial recording would replay a half test
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -164,9 +186,16 @@ class ReplayLLM(Llm):
         self._ready = True
 
     async def invoke(
-        self, messages: list[Message], system: str = "", response_model: type | None = None,
-        allow_partial: bool = False, model_spec: str | dict = "default", **kwargs,
-    ) -> Any:
+        self,
+        messages: list[Message],
+        system: str = "",
+        response_model: type[BaseModel] | None = None,
+        allow_partial: bool = False,
+        model_spec: str | dict = "default",
+        tools: list[dict[str, Any] | FunctionTool | MCPTool] | None = None,
+        submit_tool: SubmitTool | None = None,
+        **input_kwargs: Any,
+    ) -> BaseModel | str:
         key = _key(messages, system, response_model, model_spec)
         call = self._calls.get(key)
         if call is None or self._used[key] >= len(call["responses"]):
@@ -180,6 +209,7 @@ class ReplayLLM(Llm):
         response = call["responses"][self._used[key]]
         self._used[key] += 1
         if "model" in response:
+            assert response_model is not None
             return response_model.model_validate(response["model"])
         return response["text"]
 
