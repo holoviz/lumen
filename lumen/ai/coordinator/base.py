@@ -4,13 +4,13 @@ import asyncio
 import re
 import time
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from contextlib import nullcontext
 from functools import partial
 from textwrap import dedent, indent
 from types import FunctionType
 from typing import (
-    TYPE_CHECKING, Any, Self, cast, get_type_hints,
+    TYPE_CHECKING, Any, Self, cast, get_type_hints, overload,
 )
 
 import param
@@ -86,6 +86,18 @@ class Plan(Section):
         The planner's account of the question, which led to these steps.""")
 
     _tasks = param.List(item_type=ActorTask)
+
+    def __iter__(self) -> Iterator[ActorTask]:
+        return iter(cast(list[ActorTask], self._tasks))
+
+    @overload
+    def __getitem__(self, index: int) -> ActorTask: ...
+
+    @overload
+    def __getitem__(self, index: slice) -> list[ActorTask]: ...
+
+    def __getitem__(self, index: int | slice) -> ActorTask | list[ActorTask]:
+        return cast(ActorTask | list[ActorTask], self._tasks[index])
 
     # For each step run: (seconds, LLM calls), by the step's index
     _runs = param.Dict(default={})

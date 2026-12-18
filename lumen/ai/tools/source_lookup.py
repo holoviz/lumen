@@ -8,7 +8,7 @@ then returns a formatted listing of relevant actions with parameter schemas.
 from __future__ import annotations
 
 from collections.abc import Callable
-from typing import Any, NotRequired
+from typing import Any, NotRequired, Protocol, cast
 
 import param
 
@@ -24,6 +24,16 @@ from .vector_lookup import VectorLookupTool, make_refined_query_model
 # Helpers
 # ---------------------------------------------------------------------------
 
+class _ToolSourceControl(Protocol):
+    as_tools: Callable[..., list[tuple[str, Callable[..., object]]]]
+
+
+def _control_tools(
+    control: BaseSourceControls,
+) -> list[tuple[str, Callable[..., object]]]:
+    """Access the tool capability declared by ``_supports_tools``."""
+    return cast(_ToolSourceControl, control).as_tools()
+
 def _control_hash(ctrl: BaseSourceControls) -> str:
     """Stable hash for a control based on its class name + action signatures.
 
@@ -31,7 +41,7 @@ def _control_hash(ctrl: BaseSourceControls) -> str:
     re-instantiation (e.g. across page reloads).
     """
     parts = [type(ctrl).__qualname__]
-    for name, func in ctrl.as_tools():
+    for name, func in _control_tools(ctrl):
         sig = getattr(func, "__signature__", None)
         parts.append(f"{name}:{sig}")
     return format(deterministic_hash("|".join(parts)), "08x")
@@ -140,7 +150,7 @@ class SourceLookup(VectorLookupTool):
                 continue
             self._indexed_controls.add(ctrl_key)
 
-            for action_name, func in ctrl.as_tools():
+            for action_name, func in _control_tools(ctrl):
                 text = self._build_action_text(action_name, func)
                 entries.append({
                     "text": text,
@@ -195,7 +205,7 @@ class SourceLookup(VectorLookupTool):
 
         # Count total actions
         total_actions = sum(
-            len(ctrl.as_tools())
+            len(_control_tools(ctrl))
             for ctrl in context.get("source_controls", [])
             if ctrl._supports_tools
         )
@@ -225,7 +235,7 @@ class SourceLookup(VectorLookupTool):
             if ctrl is None:
                 continue
 
-            tools_dict = dict(ctrl.as_tools())
+            tools_dict = dict(_control_tools(ctrl))
             func = tools_dict.get(action_name)
             if func is None:
                 continue

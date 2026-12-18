@@ -24,12 +24,11 @@ from ...util import normalize_table_name
 from ..config import PROMPTS_DIR
 from ..context import ContextModel, TContext
 from ..controls.ingest.base import BaseSourceControls
-from ..controls.ingest.parametric import ParametricSourceControls
 from ..controls.ingest.result import SourceResult
 from ..llm import Message
 from ..schemas import Metaset, get_metaset
 from ..tools import FunctionTool
-from ..tools.source_lookup import _control_hash
+from ..tools.source_lookup import _control_hash, _control_tools
 from ..translate import doc_descriptions
 from ..utils import (
     describe_data, get_pipeline, log_debug, result_to_dataframe,
@@ -84,7 +83,7 @@ def _build_catalog_summary(context: TContext) -> str:
             continue
         ctrl_label = getattr(ctrl, "label", ctrl.__class__.__name__)
         lines.append(f"### {ctrl_label}")
-        tools = ctrl.as_tools()
+        tools = _control_tools(ctrl)
         if not tools:
             lines.append("  (no actions registered)")
             continue
@@ -274,7 +273,7 @@ class SourceAgent(Agent):
         tools: list[FunctionTool] = []
 
         def _make_tool(
-            ctrl: ParametricSourceControls,
+            ctrl: BaseSourceControls,
             action_name: str,
             func: t.Callable,
         ) -> FunctionTool | None:
@@ -304,7 +303,7 @@ class SourceAgent(Agent):
                 ctrl = ctrl_map.get(ctrl_key)
                 if ctrl is None:
                     continue
-                func = dict(ctrl.as_tools()).get(action_name)
+                func = dict(_control_tools(ctrl)).get(action_name)
                 if func is None:
                     continue
                 tool = _make_tool(ctrl, action_name, func)
@@ -312,7 +311,7 @@ class SourceAgent(Agent):
                     tools.append(tool)
         else:
             for ctrl in ctrl_map.values():
-                for action_name, func in ctrl.as_tools():
+                for action_name, func in _control_tools(ctrl):
                     tool = _make_tool(ctrl, action_name, func)
                     if tool is not None:
                         tools.append(tool)

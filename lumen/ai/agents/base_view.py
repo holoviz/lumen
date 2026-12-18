@@ -145,7 +145,7 @@ class BaseViewAgent(BaseLumenAgent):
                         title="Re-attempted view generation",
                         steps_layout=self._steps_layout,
                     ) as retry_step:
-                        revised = await self.revise(e, messages, context, spec=dump_yaml(spec), language="yaml")
+                        revised = await self.revise(error, messages, context, spec=dump_yaml(spec), language="yaml")
                         if "yaml_spec: " in revised:
                             revised = revised.split("yaml_spec: ")[-1].rstrip('"').rstrip("'")
                         retry_step.stream(f"\n\n```yaml\n{revised}\n```")

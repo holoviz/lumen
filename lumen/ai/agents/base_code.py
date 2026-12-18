@@ -28,6 +28,7 @@ if TYPE_CHECKING:
     from panel.chat.step import ChatStep
 
     from ...pipeline import Pipeline
+    from ..actor import NullStep
     from ..context import TContext
     from ..llm import Message
 
@@ -178,7 +179,7 @@ class BaseCodeAgent(BaseViewAgent):
         code: str,
         df: DataFrame,
         system: str | None = None,
-        step: ChatStep | None = None,
+        step: ChatStep | NullStep | None = None,
     ) -> Any | None:
         """Validate and execute code based on the code_execution mode.
 

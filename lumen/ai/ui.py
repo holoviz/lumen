@@ -45,6 +45,7 @@ from .agents import (
     DocumentSummarizerAgent, SourceAgent, SQLAgent, TableListAgent,
     ValidationAgent, VegaLiteAgent,
 )
+from .actor import ContextProvider
 from .config import (
     DEMO_MESSAGES, GETTING_STARTED_SUGGESTIONS, SOURCE_TABLE_SEPARATOR,
 )
@@ -2396,7 +2397,10 @@ class ExplorerUI(UI):
         else:
             parent.conversation = self._snapshot_messages(new=True)
         conversation = [msg for msg in self._chat_feed.objects if plan.is_followup or msg not in parent.conversation]
-        has_data = any("pipeline" in step.actor.output_schema.__required_keys__ for step in plan)
+        has_data = any(
+            "pipeline" in cast(ContextProvider, step.actor).output_schema.__required_keys__
+            for step in plan
+        )
         if has_data:
             initialized = False
             items = [("Data Source", Markdown("Waiting on data...", margin=(5, 20)))]
@@ -2704,7 +2708,8 @@ class ExplorerUI(UI):
         # Check if we are adding to existing exploration or creating a new one
         is_home = self._exploration['view'] is self._home
         new_exploration = (any(
-            {"pipeline", "view"} & set(step.actor.output_schema.__required_keys__)
+            {"pipeline", "view"}
+            & set(cast(ContextProvider, step.actor).output_schema.__required_keys__)
             for step in plan
         ) and "pipeline" in parent.context) or is_home
 

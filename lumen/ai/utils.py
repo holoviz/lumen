@@ -68,6 +68,7 @@ if TYPE_CHECKING:
     from narwhals.stable.v2.typing import Frame, IntoFrame
     from panel.chat.step import ChatStep
 
+    from .actor import NullStep
     from .editors import VegaLiteEditor
     from .models import (
         DeleteLine, InsertLine, LineEdit, ReplaceLine,
@@ -823,7 +824,7 @@ async def describe_data(
     )
 
 
-def report_error(exc: Exception, step: ChatStep, language: str = "python", context: str = "", status: str = "failed"):
+def report_error(exc: BaseException, step: ChatStep | NullStep, language: str = "python", context: str = "", status: str = "failed"):
     error_msg = str(exc)
     stream_details(f'\n\n```{language}\n{error_msg}\n```\n', step, title="Error")
     if context:
