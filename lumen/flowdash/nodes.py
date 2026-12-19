@@ -697,17 +697,19 @@ def filter_condition(value: Any) -> Any:
 def selection_conditions(selection: Selection) -> list[tuple[str, Any]]:
     """
     ``selection``'s predicates as filter conditions: a range closed on both
-    ends is a ``(start, end)`` tuple, one closed on the left a
+    ends is a ``(start, end)`` tuple, other ranges a
     ``lumen.data.predicates.Range``, and ``in`` a list. Raises
-    ``ValueError`` for a selection of rows by position.
+    ``ValueError`` for positional or multi-column predicates.
     """
     selection.check_filterable()
     conditions = []
     for predicate in selection.predicates:
         if predicate.op == "in":
             conditions.append((predicate.field, list(predicate.values)))
-        elif predicate.closed == "left":
-            conditions.append((predicate.field, Range(*predicate.values, closed="left")))
+        elif predicate.op != "range":
+            raise ValueError(f"{predicate.op!r} cannot be expressed as a single-column range or list.")
+        elif predicate.closed != "both":
+            conditions.append((predicate.field, Range(*predicate.values, closed=predicate.closed)))
         else:
             conditions.append((predicate.field, tuple(predicate.values)))
     return conditions
@@ -2299,17 +2301,31 @@ class QueryablePipeline:
     def apply_filters(self, predicates: Any) -> tuple[QueryablePipeline, list[Any]]:
         from panel_flowdash.queryable import UnappliedFilter
 
-        predicates = list(predicates)
         dimensions = metric_dimensions(self._pipeline)
-        pipeline, unapplied, conditions = self._pipeline, [], []
+        pipeline, unapplied, conditions, remaining = self._pipeline, [], [], []
+        shapes = []
         for predicate in predicates:
-            if predicate.field in dimensions:
+            if predicate.op == "within" and any(field in dimensions for field in predicate.fields):
+                # Only dimensions absent from the result need resolving here. The SQL
+                # compiler maps grouped dimensions, which the metric projects itself.
+                x, y = predicate.fields
+                shape = dataclasses.replace(
+                    predicate, field=dimensions[x][0] if x in dimensions else x,
+                    y=dimensions[y][0] if y in dimensions else y,
+                )
+                shapes.append((x, shape))
+            elif predicate.field in dimensions:
                 found, mismatched = global_conditions(self._pipeline, {predicate.field: predicate})
                 conditions += found
                 unapplied += [UnappliedFilter(column, reason) for column, reason in mismatched.items()]
+            else:
+                remaining.append(predicate)
         if conditions:
             pipeline = conditioned_pipeline(pipeline, conditions, self._ceiling)
-        filtered, rest = pipeline.apply_filters([p for p in predicates if p.field not in dimensions])
+        for field, shape in shapes:
+            pipeline, missed = pipeline.apply_filters([shape])
+            unapplied.extend(UnappliedFilter(field, error.reason) for error in missed)
+        filtered, rest = pipeline.apply_filters(remaining)
         return QueryablePipeline(filtered, self._ceiling, self._editor), [*unapplied, *rest]
 
     def to_frame(self, *, limit: int | None = None) -> Any:
@@ -2718,7 +2734,17 @@ class FilterNode(PipelineNode):
         if self.field:
             pipeline = filtered_pipeline(pipeline, self.field, self.value, limit)
         if self.selection is not None and not self.selection.empty:
-            pipeline = conditioned_pipeline(pipeline, selection_conditions(self.selection), limit, buckets=True)
+            selection = self.selection
+            shapes = [p for p in selection.predicates if p.op == "within"]
+            if shapes:
+                single = tuple(p for p in selection.predicates if p.op != "within")
+                selection = dataclasses.replace(selection, predicates=single)
+            pipeline = conditioned_pipeline(pipeline, selection_conditions(selection), limit, buckets=True)
+            if shapes:
+                selected, missed = pipeline_queryable(pipeline, self).apply_filters(shapes)
+                if missed:
+                    raise ValueError(" ".join(f"Cannot filter on {u.column!r}: {u.reason}." for u in missed))
+                pipeline = selected._pipeline
         return pipeline
 
     @param.output(param.Parameter)

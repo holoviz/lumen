@@ -23,7 +23,8 @@ from panel_flowdash.queryable import (
 )
 
 from lumen.data.predicates import (
-    And, Compare, Contains, Eq, In, Not, Or,
+    And, Compare, Contains, Eq, In, Not, Or, PredicateError, Within,
+    compile_predicate,
 )
 from lumen.pipeline import Pipeline
 from lumen.sources.base import InMemorySource
@@ -133,6 +134,65 @@ def backend_pipeline(request, tmp_path):
 
 
 class TestPipelineQueryableConformance:
+    def test_selection_ops(self, backend_pipeline):
+        backend, pipeline = backend_pipeline
+        ops = pipeline.predicate_ops()
+        assert {"in", "range"} <= ops
+        assert ("within" in ops) == (hasattr(Predicate, "y") and backend != "pandas")
+
+    @pytest.mark.parametrize("spatial", [False, True])
+    def test_lasso_filters_before_limit(self, spatial):
+        geometry = pytest.importorskip("panel_flowdash.geometry")
+        pipeline = _make_duckdb_pipeline()
+        if spatial:
+            import duckdb
+
+            try:
+                pipeline.source.connection.execute("LOAD spatial")
+            except duckdb.Error:
+                pytest.skip("DuckDB spatial not installed")
+        pipeline.sql_transforms = [SQLLimit(limit=1)]
+        polygon = geometry.Polygon([(2005, 2), (2015, 2), (2015, 4), (2005, 4)])
+        selected, missed = pipeline.apply_filters([Predicate("year", "within", (polygon,), y="mw")])
+        assert not missed
+        sql = selected.compiled_sql().upper()
+        assert "BETWEEN" in sql and ("ST_CONTAINS" if spatial else "CASE") in sql
+        assert selected.to_frame()["year"].to_list() == [2010]
+
+    @pytest.mark.parametrize("grouped", [False, True])
+    def test_within_filters_metric_input_not_aggregated_values(self, grouped):
+        geometry = pytest.importorskip("panel_flowdash.geometry")
+        source = _make_duckdb_pipeline().source
+        step = MetricAggregate(
+            columns=["year", "mw"], dimensions=[("date_key", "year")] if grouped else [],
+            measures=[("capacity", "SUM(mw)")], read="duckdb", write="duckdb",
+        )
+        pipeline = Pipeline(source=source, table="fleet", sql_transforms=[step])
+        brush = Predicate("date_key" if grouped else "year", "within", (geometry.Box(2001, 1, 2010, 3),), y="mw")
+        selected, missed = pipeline.apply_filters([brush])
+        assert not missed
+        assert selected.to_frame()["capacity"].sum() == 6.5
+
+    def test_within_rejects_an_invalid_shape(self):
+        pytest.importorskip("panel_flowdash.geometry")
+        with pytest.raises(PredicateError, match="shape"):
+            Within("year", "mw", object())
+
+    def test_within_rejects_unknown_sql_placeholders(self, monkeypatch):
+        geometry = pytest.importorskip("panel_flowdash.geometry")
+        monkeypatch.setattr(geometry, "within_sql", lambda *args, **kwargs: "x > 0 AND other < 1")
+        with pytest.raises(PredicateError, match="other"):
+            compile_predicate(Within("year", "mw", geometry.Box(0, 0, 1, 1)))
+
+    def test_within_needs_two_numeric_columns_and_a_sql_source(self):
+        geometry = pytest.importorskip("panel_flowdash.geometry")
+        for pipeline, y in [(_make_duckdb_pipeline(), "absent"), (_make_duckdb_pipeline(), "state"),
+                            (_make_pandas_pipeline(), "mw")]:
+            predicate = Predicate("year", "within", (geometry.Box(2000, 0, 2019, 3),), y=y)
+            selected, missed = pipeline.apply_filters([predicate])
+            assert selected is pipeline
+            assert len(missed) == 1
+
     def test_protocol_and_dual_schema_and_metadata(self):
         p = _make_duckdb_pipeline()
         assert isinstance(p, Queryable)

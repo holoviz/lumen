@@ -15,9 +15,11 @@ pytest.importorskip("panel_flowdash.selection")
 from panel.tests.util import serve_component, wait_until
 from panel_flowdash import FlowDash
 from panel_flowdash.agent import DashboardOps
+from playwright.sync_api import expect
 
 from lumen.flowdash import (
-    COMPONENTS, DATA_ID, FILTER_ID, SOURCE_ID, TABLE_ID, VIEW_ID, bind_source,
+    COMPONENTS, DATA_ID, FILTER_ID, SOURCE_ID, TABLE_ID, TABLE_VIEW_ID,
+    VIEW_ID, bind_source,
 )
 from lumen.sources.duckdb import DuckDBSource
 
@@ -63,7 +65,7 @@ def data_queries(executed):
     return [q for q in executed if "__count" not in q and not (q.endswith(" LIMIT 1") and "subquery" not in q)]
 
 
-def open_dashboard(page, spec):
+def open_dashboard(page, spec, *, linked=False):
     source = DuckDBSource.from_df({"sales": ROWS})
     editor = FlowDash(components=COMPONENTS, editable=False, notifications=False)
     bind_source(editor, source)
@@ -73,13 +75,19 @@ def open_dashboard(page, spec):
     ops.connect("data.source", "sales.source")
     ops.add_node(VIEW_ID, {"spec": spec}, name="chart")
     ops.connect("sales.pipeline", "chart.data")
-    ops.add_node(FILTER_ID, {}, name="brushed")
-    ops.connect("sales.pipeline", "brushed.pipeline")
-    ops.connect("chart.selection", "brushed.selection")
-    ops.add_node(DATA_ID, {}, name="rows")
-    ops.connect("brushed.filtered", "rows.pipeline")
-    ops.add_node("Widgets/KPI", {"label": "Orders"}, name="orders")
-    ops.connect("rows.data", "orders.value", [{"op": "column", "column": "price"}, {"op": "aggregate", "how": "count"}])
+    if linked:
+        ops.add_node(TABLE_VIEW_ID, {}, name="rows")
+        ops.connect("sales.pipeline", "rows.data")
+        ops.add_node("Widgets/KPI", {"label": "Orders", "column": "price", "aggregation": "count", "format": ",.0f"}, name="orders")
+        ops.connect("sales.pipeline", "orders.data")
+    else:
+        ops.add_node(FILTER_ID, {}, name="brushed")
+        ops.connect("sales.pipeline", "brushed.pipeline")
+        ops.connect("chart.selection", "brushed.selection")
+        ops.add_node(DATA_ID, {}, name="rows")
+        ops.connect("brushed.filtered", "rows.pipeline")
+        ops.add_node("Widgets/KPI", {"label": "Orders"}, name="orders")
+        ops.connect("rows.data", "orders.value", [{"op": "column", "column": "price"}, {"op": "aggregate", "how": "count"}])
     page.set_viewport_size({"width": 1400, "height": 1000})
     serve_component(page, editor)
     canvas = page.locator(".vega-embed canvas, .vega-embed svg").first
@@ -179,6 +187,29 @@ def test_brushing_a_chart_filters_the_dashboard_in_the_source_query(page, execut
     wait_until(lambda: kpi.value == N, page, timeout=10000)
     assert len(rows._object) == N
     assert data_queries(executed) == []
+
+
+def test_linked_selection_changes_the_kpi_and_table_without_replacing_the_chart(page):
+    pytest.importorskip("panel_flowdash.selection_queries")
+    ops, box = open_dashboard(page, SCATTER, linked=True)
+    chart, table = node(ops, "chart"), node(ops, "rows")
+    pane = chart._pane
+    value = page.locator(".fd-kpi-value")
+    expect(value).to_have_text(f"{N:,}", timeout=10000)
+    left, top, width, height = (box[k] for k in ("x", "y", "width", "height"))
+    page.mouse.move(left + width * 0.1, top + height * 0.2)
+    page.mouse.down()
+    page.mouse.move(left + width * 0.35, top + height * 0.72)
+    page.mouse.up()
+    wait_until(lambda: not chart.selection.empty, page)
+    selected = chart.selection.filter(ROWS)
+    assert 0 < len(selected) < N
+    expect(value).to_have_text(f"{len(selected):,}", timeout=10000)
+    assert len(table._last_frame) == len(selected)
+    assert chart._pane is pane and len(chart._last_frame) == N
+    page.mouse.click(left + width * 0.85, top + height * 0.5)
+    expect(value).to_have_text(f"{N:,}", timeout=10000)
+    assert len(table._last_frame) == N
 
 
 def test_a_fast_drag_runs_one_query(page, executed):

@@ -295,16 +295,18 @@ class ReasoningBudget(AbstractCapability[Any]):
 # Added for an agent that can place filter nodes and wire them, i.e. with the add_node tool.
 SELECTION_INSTRUCTIONS = """
 ## Linking a chart's selection to other views
-To let a brush or click on a chart filter the rest of the dashboard:
-- Give the chart a selection param on the fields to filter by, e.g.
-  "params": [{"name": "brush", "select": {"type": "interval", "encodings": ["x"]}}], and
-  show it, e.g. with an opacity condition on the param. A bar chart of an aggregate selects
-  its grouping field. Bin with a fixed step and use time units starting with the year,
-  e.g. yearmonth.
-- The chart reads the unfiltered table or SQL node, so it keeps showing everything with the
-  selection highlighted. Never feed it from the filter its selection drives.
-- Add a filter node on the same table or SQL node and connect the chart's selection output
-  to the filter's selection input. Feed the KPIs, tables and other charts from the filter.
+Connect charts, tables and text directly to their data. FlowDash links views by default.
+Charts keep all their rows and highlight those matching every selection, including their own.
+Tables and text show only the matches.
+- To brush or click a chart, give it a selection param on the fields to select, e.g.
+  "params": [{"name": "brush", "select": {"type": "interval", "encodings": ["x"]}}].
+  Select the grouping field of an aggregate bar chart. Bin with a fixed step and use
+  time units starting with the year, e.g. yearmonth.
+- Omit selection opacity conditions. Do not add filter nodes for charts, tables or text.
+- For a KPI over selected rows, connect the chart's selection and the original pipeline to
+  a Lumen filter node. Call add_kpi on the filter with aggregate, e.g. aggregate="count",
+  so SQL computes the number before the row ceiling. A KPI wired directly to the pipeline
+  aggregates only the capped rows.
 """
 
 # Added for an agent that can place any component, i.e. with the add_node tool.
@@ -457,9 +459,11 @@ EXPLORE_BUILD_ON = """\
   when the user asks to see rows, and use set_config only
   to fix a node you placed for the current question. The user can add an answer to the
   dashboard or report from its card.
-- When the question is about what the user will select on a view, e.g. "for the cells I
-  lasso", place that view and build the rest on its selection in the same answer. The feed
-  shows the view with what follows its selection, and adds them to a dashboard together.
+- Put charts and views that should respond to a selection in the same answer. Give each
+  brushable chart a selection param. FlowDash highlights the intersection on all charts
+  and filters tables and text. Do not add opacity conditions. A KPI wired directly to a
+  pipeline sees at most the row ceiling. Use add_kpi on a SQL aggregate and do not claim
+  it follows a brush unless the selection filters the input to that aggregate.
 """
 
 EXPLORE_FOLLOW_UPS = """\
