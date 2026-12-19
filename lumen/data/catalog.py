@@ -5,7 +5,7 @@ import warnings
 
 from dataclasses import dataclass, field
 from re import Match
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, TypedDict, cast
 
 import yaml
 
@@ -28,6 +28,18 @@ if TYPE_CHECKING:
 
 # Separators models use between a source and a table name.
 _SLUG_DELIMITERS = ("/", ".", SOURCE_TABLE_SEPARATOR.strip())
+
+
+class _ContextGenerationKwargs(TypedDict, total=False):
+    include_columns: bool
+    include_schema: bool
+    truncate: bool
+    include_sql: bool
+    include_metadata: bool
+    include_docs: bool
+    include_lineage: bool
+    schema_tables: list[str] | None
+    max_tokens: int | None
 
 
 def resolve_table_slug(reference: str, slugs: Iterable[str]) -> str:
@@ -648,7 +660,7 @@ class Metaset:
 
     def table_list(self, n: int | None = None, offset: int = 0, show_source: bool | None = None, n_others: int = 0, include_metadata: bool = False, include_lineage: bool = False, **override_kwargs) -> str:
         """Generate minimal table listing for planning - just table names and columns without schema details."""
-        generate_kwargs = {
+        generate_kwargs: _ContextGenerationKwargs = {
             "include_columns": False,
             "include_schema": False,
             "truncate": False,
@@ -657,11 +669,11 @@ class Metaset:
             "include_docs": False,
             "include_lineage": include_lineage,
         }
-        generate_kwargs.update(override_kwargs)
+        generate_kwargs.update(cast(_ContextGenerationKwargs, override_kwargs))
         return self._generate_context(**generate_kwargs, n=n, offset=offset, show_source=show_source, n_others=n_others)
 
     def table_context(self, n: int | None = None, offset: int = 0, show_source: bool | None = None, n_others: int = 0, include_metadata: bool = True, include_lineage: bool = True, **override_kwargs) -> str:
-        generate_kwargs = {
+        generate_kwargs: _ContextGenerationKwargs = {
             "include_columns": True,
             "include_schema": False,
             "truncate": False,
@@ -670,11 +682,11 @@ class Metaset:
             "include_docs": False,
             "include_lineage": include_lineage,
         }
-        generate_kwargs.update(override_kwargs)
+        generate_kwargs.update(cast(_ContextGenerationKwargs, override_kwargs))
         return self._generate_context(**generate_kwargs, n=n, offset=offset, show_source=show_source, n_others=n_others)
 
     def full_context(self, n: int | None = None, offset: int = 0, show_source: bool | None = None, n_others: int = 0, include_metadata: bool = True, include_lineage: bool = True, **override_kwargs) -> str:
-        generate_kwargs = {
+        generate_kwargs: _ContextGenerationKwargs = {
             "include_columns": True,
             "include_schema": True,
             "truncate": False,
@@ -683,11 +695,11 @@ class Metaset:
             "include_docs": True,
             "include_lineage": include_lineage,
         }
-        generate_kwargs.update(override_kwargs)
+        generate_kwargs.update(cast(_ContextGenerationKwargs, override_kwargs))
         return self._generate_context(**generate_kwargs, n=n, offset=offset, show_source=show_source, n_others=n_others)
 
     def compact_context(self, n: int | None = None, offset: int = 0, show_source: bool | None = None, n_others: int = 0, include_metadata: bool = True, include_lineage: bool = True, **override_kwargs) -> str:
-        generate_kwargs = {
+        generate_kwargs: _ContextGenerationKwargs = {
             "include_columns": True,
             "include_schema": True,
             "truncate": True,
@@ -696,7 +708,7 @@ class Metaset:
             "include_docs": False,
             "include_lineage": include_lineage,
         }
-        generate_kwargs.update(override_kwargs)
+        generate_kwargs.update(cast(_ContextGenerationKwargs, override_kwargs))
         return self._generate_context(**generate_kwargs, n=n, offset=offset, show_source=show_source, n_others=n_others)
 
     def __str__(self) -> str:
