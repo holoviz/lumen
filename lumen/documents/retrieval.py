@@ -1,11 +1,18 @@
-"""Direct reads of small collections. A search cursor belongs to one query and folder listing."""
+"""One evidence contract for direct reads and indexed assistant search."""
 
+import asyncio
 import re
+import unicodedata
 
 from dataclasses import dataclass, field
+from typing import TYPE_CHECKING, Literal
 
+from .chunking import WORD, SectionAnchor, fold
 from .library import DocumentLibrary
 from .models import Anchor, DocumentError, Page
+
+if TYPE_CHECKING:
+    from .index import PassageIndex
 
 _MAX_HITS = 24
 _SIGNS = '+\u2212-'
@@ -77,6 +84,146 @@ def _matches(page: Page, query: str):
             yield from _visible(page, start, end)
 
 
+@dataclass(frozen=True, slots=True)
+class SearchResult:
+    """Verbatim context and the exact source ranges of the matches in each span.
+
+    Heading-only hits have no match ranges. A partial result can contain useful
+    evidence but cannot establish absence.
+    """
+
+    status: Literal['ok', 'not_found', 'partial', 'index_unavailable']
+    hits: tuple[Anchor | SectionAnchor, ...] = ()
+    offsets: tuple[tuple[tuple[int, int], ...], ...] = ()
+
+
+def _ranges(text, start, phrase, terms, cuts):
+    literal = fold(text)
+    prefix = r'(?<![^\W_])' if phrase[0].isalnum() else ''
+    suffix = r'(?![^\W_])' if phrase[-1].isalnum() else ''
+    matches = [m.span() for m in re.finditer(prefix + re.escape(phrase) + suffix, literal)]
+    if not matches:
+        matches = [m.span() for m in WORD.finditer(literal) if m[0] in terms]
+    # One glyph can produce several searchable characters (e.g. the ffi ligature).
+    original = range(start, start + len(text)) if text.isascii() else [
+        start + i for i, char in enumerate(text) for _ in fold(char)
+    ]
+    ranges = []
+    for a, b in matches:
+        left, right = original[a], original[b - 1] + 1
+        while right < start + len(text) and unicodedata.combining(text[right - start]):
+            right += 1
+        if left in cuts:
+            left = cuts[left][0]
+        if right in cuts:
+            right = cuts[right][1]
+        if not ranges or ranges[-1] != (left, right):
+            ranges.append((left, right))
+    return tuple(ranges)
+
+
+def _candidates(rows, read, sources, phrase, terms):
+    for row in rows:
+        key = row['build'], row['locator']
+        if key not in sources:
+            source = read(row)
+            sources[key] = source, _number_cuts(source.text)
+        source, cuts = sources[key]
+        a, b = row['start'], row['end']
+        matches = _ranges(source.text[a:b], a, phrase, terms, cuts)
+        for left, right in matches or ((a, a + 1),):
+            yield row, key, left, right
+
+
+def _merge(spans, key, start, end, left, right):
+    """Coalesce adjacent context without dropping a higher-ranked match."""
+    merged = []
+    for i, (other, lo, hi, _) in enumerate(spans):
+        if key != other or start >= hi or end <= lo:
+            continue
+        if max(end, hi) - min(start, lo) <= 1024:
+            start, end = min(start, lo), max(end, hi)
+            merged.append(i)
+        elif left >= hi:
+            start = hi
+        elif right <= lo:
+            end = lo
+        else:
+            return None
+    return start, end, merged
+
+
+def ranked_passages(rows, phrase, terms, budget, partial, read) -> SearchResult:
+    """Expand matches into neighboring source text, within a single page or section."""
+    sources, spans = {}, []
+    for row, key, left, right in _candidates(rows, read, sources, phrase, terms):
+        if any(other == key and lo <= left and right <= hi for other, lo, hi, _ in spans):
+            continue
+        source, cuts = sources[key]
+        text = source.text
+        size = min(budget, 1024, right - left + 512)
+        start = max(0, left - (size - (right - left)) // 2)
+        end = min(len(text), start + size)
+        start, end = _trim(cuts, start, end)
+        if start > left or end < right:
+            partial = True
+            continue
+        combined = _merge(spans, key, start, end, left, right)
+        if not combined:
+            continue
+        start, end, merged = combined
+        # Clamping to a previous span's end can put the start on a range separator.
+        start, end = _trim(cuts, start, end)
+        if start > left or end < right:
+            partial = True
+            continue
+        quote = text[start:end]
+        if not quote.strip() or (isinstance(source, Page) and not any(source.quads[start:end])):
+            continue
+        for i in reversed(merged):
+            _, lo, hi, _ = spans.pop(i)
+            budget += hi - lo
+        spans.insert(merged[0] if merged else len(spans), (key, start, end, row))
+        budget -= end - start
+        if len(spans) == 8 or not budget:
+            break
+
+    hits, offsets = [], []
+    for key, start, end, row in spans:
+        source, cuts = sources[key]
+        quote = source.text[start:end]
+        if isinstance(source, Page):
+            hit = source.resolve(quote, start=start)
+        else:
+            hit = SectionAnchor(row['document_id'], row['version'], row['extraction_id'], source.locator, start, end, quote)
+        hits.append(hit)
+        offsets.append(_ranges(quote, start, phrase, terms, cuts))
+    status = 'partial' if partial else 'ok' if hits else 'not_found'
+    return SearchResult(status, tuple(hits), tuple(offsets))
+
+
+class IndexedLibrary(DocumentLibrary):
+    """Async adapter for a PDF project. Use a session-bound PassageIndex."""
+
+    def __init__(self, index: 'PassageIndex'):
+        super().__init__(index.store)
+        self.index = index
+
+    async def read(self, document_id: str, page: int = 1) -> Page:
+        self._check_open()
+        if type(page) is not int or page < 1:
+            raise DocumentError('invalid_page', 'Pages start at 1.')
+        source = await asyncio.to_thread(self.index.read, document_id, page)
+        self._check_open()
+        return source
+
+    async def search(self, query, documents):
+        self._check_open()
+        result = await asyncio.to_thread(self.index.search, query, documents)
+        self._check_open()
+        return result
+
+
 @dataclass
 class Search:
     """Read at most five pages per call, distinguishing a partial scan from a miss."""
@@ -94,6 +241,23 @@ class Search:
         return self.index < len(self.documents)
 
     async def scan(self, library: DocumentLibrary) -> list[Anchor]:
+        if isinstance(library, IndexedLibrary):
+            if not self.more:
+                return []
+            try:
+                result = await library.search(self.query, self.documents)
+            except DocumentError as exc:
+                self.errors.add(exc.code)
+                self.index = len(self.documents)
+                return []
+            self.index = len(self.documents)
+            if result.status in ('partial', 'index_unavailable'):
+                self.errors.add(result.status)
+            if any(not isinstance(hit, Anchor) for hit in result.hits):
+                raise DocumentError('unsupported', 'This library requires PDF pages.')
+            self.versions.update((hit.document_id, hit.version) for hit in result.hits)
+            self.matched = bool(result.hits)
+            return list(result.hits)
         hits = []
         for _ in range(5):
             if not self.more or len(hits) >= _MAX_HITS:
