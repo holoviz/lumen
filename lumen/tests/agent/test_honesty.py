@@ -243,6 +243,14 @@ def test_the_instructions_ask_for_scopes_and_limitations_in_the_answer():
     assert "never in a text node, title or caption" in assistant.INSTRUCTIONS
 
 
+def test_reading_a_document_does_not_count_as_placing_a_query():
+    messages = [ModelResponse([
+        ToolCallPart("run_sql", {"sql": "SELECT 1"}), ToolCallPart("read_passage", {}),
+    ])]
+    assert assistant.answered_from_run_sql(messages)
+    assert {"list_documents", "search_documents", "read_passage", "quote_passage"} <= honesty.READING_TOOLS
+
+
 def test_lumen_tools_have_step_labels():
     from lumen.agent.authoring import authoring_toolset
     from lumen.agent.controls import controls_toolset, kpi_toolset

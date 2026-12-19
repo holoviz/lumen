@@ -12,7 +12,9 @@ from panel_flowdash.agent import (
     LAYOUT_TOOLS, TOOLS as FLOWDASH_TOOLS, FlowDashDeps,
     create_agent as create_flowdash_agent,
 )
-from pydantic_ai import Agent, ModelRetry, RunContext
+from pydantic_ai import (
+    Agent, FunctionToolset, ModelRetry, RunContext,
+)
 from pydantic_ai.capabilities import AbstractCapability, ProcessHistory
 from pydantic_ai.exceptions import (
     ModelAPIError, ModelRequestRejectedError, RetryModelRequest,
@@ -22,7 +24,7 @@ from pydantic_ai.messages import (
     ToolCallPart, UserPromptPart,
 )
 
-from . import _graph
+from . import _graph, documents
 from .authoring import CheckedConfig, authoring_toolset
 from .controls import controls_toolset, kpi_toolset
 from .data import WithheldDashboard, data_toolset
@@ -511,6 +513,31 @@ class _LayoutInstructions(AbstractCapability[FlowDashDeps]):
             for part in params.instruction_parts
         ]
         return dataclasses.replace(request_context, model_request_parameters=dataclasses.replace(params, instruction_parts=parts))
+
+
+def create_document_agent(model: Any, *, instructions: str = "", model_settings: dict | None = None):
+    """The read-only FlowDash agent. Never give document text to a tool that can edit the dashboard."""
+    model = resolve_model(model)
+    settings: Any = (lambda ctx: model_settings_for(ctx.model)) if model_settings is None else dict(model_settings)
+    text = documents.INSTRUCTIONS + (f"\n{instructions}" if instructions else "")
+    tools = FunctionToolset[FlowDashDeps](list(documents.DOCUMENT_TOOLS), sequential=True)
+    agent = create_flowdash_agent(
+        model, instructions=text, tools=(), model_settings=settings,
+        default_instructions=False, catalogue="none", toolsets=[tools],
+        capabilities=[TurnGuard(), FlowDashToolCalls(tools.tools, editing=()), documents.DocumentRequests(),
+                      ReasoningRequired(), OllamaContext(), *([ReasoningBudget()] if model_settings is None else [])],
+    )
+
+    # Do not inherit process-wide Agent.instrument_all() for private document traffic.
+    agent.instrument = False
+
+    @agent.output_validator
+    async def verify(ctx: RunContext[FlowDashDeps], output: str) -> str:
+        if ctx.partial_output:
+            return output
+        return await documents.verify_answer(ctx, output)
+
+    return agent
 
 
 def create_agent(model: Any = None, *, instructions: str | None = None, model_settings: dict[str, Any] | None = None,

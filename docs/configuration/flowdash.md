@@ -39,6 +39,36 @@ Names that clash get `_2`, `_3` and so on in the order you list the data, for ta
 
 Dashboards saved with earlier names keep working where the name is unambiguous. Refs: `data` names the first source and `data_2`, `data_3` and so on the next ones, in the order earlier releases read them (database files and connections first, then the data files), and `files`, `local`, the name of a served folder, each file's stem and the tagged names `shop_db` and `turbines_files` also resolve, so a dashboard saved on a folder keeps its source when files are served beside it. Tables: the earlier `turbines_csv` and the path as given (`x_sales_csv` for `x/sales.csv`) still work in queries, though only the new names are listed. A name two files or two sources had resolves to neither, so the query or source node reports it rather than reading the wrong data, and a source's own ref always wins over an earlier name.
 
+## Ask about a PDF folder in Python
+
+Install `lumen[docs]` alongside the FlowDash agent dependencies. On a POSIX machine, put up to ten trusted PDFs (10 MiB total) in `reports/`. This example uses a [local Ollama model](local_models.md) and needs no SQL source.
+
+``` python
+import asyncio
+
+from contextlib import closing
+
+from lumen.agent import AgentSession
+from lumen.documents import DocumentLibrary
+
+
+async def ask():
+    with DocumentLibrary.from_folder("reports") as library, closing(
+        AgentSession(None, "ollama:gpt-oss:20b", documents=library, allow_document_text=True)
+    ) as session:
+        turn = await session.ask("What final value does the report give on page 8?")
+        print(turn.error or turn.output)
+        for number, source in enumerate(turn.citations, 1):
+            print(number, source.title, source.page, source.quote)
+
+
+asyncio.run(ask())
+```
+
+The library stays on your machine, but `allow_document_text=True` lets this model receive filenames and excerpts. Leave it off unless you trust the model provider. Lumen also requires `sharing.share == "sample"` and `sharing.mask_pii == False` because it cannot yet mask personal information in prose. Document sessions are read-only and do not record raw model traces.
+
+Search scans five pages at a time for literal text. A partial search, a scan that needs OCR or an unreadable PDF can leave evidence missing. Lumen verifies the quoted text and numbers against the cited passages, not the model's interpretation. Each citation includes the file version and PDF quads for the exact text. A follow-up gets the previous question and cited passages only after Lumen checks access and reopens the current versions.
+
 ## Metrics
 
 A metric is a named, described query over one of the app's sources, defined once in the `metrics:` section of the project file, `flowdash.yaml`, and shared by every dashboard and the agent. The file is panel-flowdash's project file: Lumen registers its `metrics:` section, and sections nothing registered are ignored with a warning, so the app's other settings live in the same file.
