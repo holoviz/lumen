@@ -55,9 +55,9 @@ async def _snapshot(library: DocumentLibrary, citation: Citation) -> bytes:
 async def _evidence(answer: Answer, index: int, viewer_types):
     citation = answer.citations[index]
     access = answer._document_access
-    library = access.library
-    if not access.permits(answer._llm):
+    if access is None or not access.permits(answer._llm):
         raise PermissionError(STALE)
+    library = access.library
     data = None
     try:
         documents = await library.list()

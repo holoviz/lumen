@@ -268,13 +268,15 @@ class AgentBackend:
         agent may query the data again.
         """
         if answer.status == "error":
-            raise ValueError("This answer failed, so it has no chart to refine. Use answer.retry() to ask again.")
+            raise ValueError("This answer failed. Use answer.retry() to ask again.")
         state = answer._context
         if not isinstance(state, AgentState):
             raise ValueError("refine needs the conversation this answer was made in.")
         messages = [*state.seen, {"role": "user", "content": instruction}]
-        refined = await self._turn(state, answer.question, messages, answer._data, answer._agents)
-        refined._conversation, refined._history = answer._conversation, answer._history
+        question = instruction if self.document_access is not None else answer.question
+        refined = await self._turn(state, question, messages, answer._data, answer._agents)
+        refined._conversation = answer._conversation
+        refined._history = ([], state) if self.document_access is not None else answer._history
         return refined
 
     async def typed(self, answer: Answer, returns: Any) -> None:

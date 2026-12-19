@@ -335,8 +335,8 @@ class AgentSession:
                 if turn.titles is None:
                     # Even a fresh turn must not call the model on a closed library.
                     await turn.listing()
-            except DocumentError:
-                result.error = STALE
+            except DocumentError as exc:
+                result.error = str(exc) if exc.code == "limit" else STALE
                 return result
             output = await self.runner.run(document_prompt(prompt, previous, evidence), run_id=turn.run_id)
             if self.runner.error is not None:

@@ -28,8 +28,12 @@ from lumen.tests.documents.test_pdf import line, make_pdf
 pytestmark = pytest.mark.skipif(os.name != "posix", reason="Local PDF folders require POSIX")
 
 
-def test_citation_click_reads_exact_text_and_rechecks_access(page, tmp_path, monkeypatch):
-    monkeypatch.setitem(sys.modules, "panel_pdf", None)
+@pytest.mark.parametrize("viewer", [False, True], ids=["text", "pdf"])
+def test_citation_click_opens_passage_and_rechecks_access(page, tmp_path, monkeypatch, viewer):
+    if viewer:
+        pytest.importorskip("panel_pdf")
+    else:
+        monkeypatch.setitem(sys.modules, "panel_pdf", None)
     (tmp_path / "Survey.pdf").write_bytes(make_pdf(line("South <b>28.4</b>")))
 
     def respond(messages, info):
@@ -43,12 +47,21 @@ def test_citation_click_reads_exact_text_and_rechecks_access(page, tmp_path, mon
             answer = ask("Where?", llm=FunctionModel(respond), documents=library, allow_document_text=True)
             serve_component(page, answer.__panel__())
             button = page.get_by_role("button", name="[1] Survey.pdf, page 1")
+            reader = page.locator(".pdf-reader")
             quote = page.get_by_text("South <b>28.4</b>", exact=True)
+            expect(button).to_be_visible()
+            expect(reader).to_be_hidden()
             expect(quote).to_have_count(0)
             button.click()
-            expect(quote).to_be_visible()
+            if viewer:
+                highlight = reader.get_by_role("button", name="Citation 1")
+                expect(highlight).to_be_visible(timeout=15000)
+                expect(highlight).to_be_in_viewport()
+            else:
+                expect(quote).to_be_visible()
         button.click()
         expect(page.get_by_text("Document access or contents changed.", exact=False)).to_be_visible()
+        expect(reader).to_be_hidden()
         expect(quote).to_have_count(0)
     finally:
         pn.state.kill_all_servers()
@@ -97,4 +110,8 @@ def test_notebook_opens_verified_highlight_in_live_kernel(page, tmp_path, output
         cell.screenshot(path=f"{output_path}/DX26-notebook.png", animations="disabled")
     finally:
         server.terminate()
-        server.wait(timeout=15)
+        try:
+            server.wait(timeout=15)
+        except subprocess.TimeoutExpired:
+            server.kill()
+            server.wait()

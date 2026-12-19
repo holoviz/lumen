@@ -2,6 +2,7 @@ import json
 import os
 import sys
 
+from dataclasses import replace
 from io import BytesIO
 
 import pytest
@@ -20,10 +21,10 @@ import lumen.ai.answer as answer_module
 
 from lumen.ai._agent_backend import AgentBackend, AgentState, Conversation
 from lumen.ai.answer import (
-    aask, ask, chat, configure,
+    Answer, aask, ask, chat, configure,
 )
 from lumen.data.sharing import sharing
-from lumen.documents import DocumentLibrary
+from lumen.documents import DocumentLibrary, Page
 from lumen.documents.policy import Access, Policy
 from lumen.documents.store import SQLiteStore
 from lumen.pipeline import Pipeline
@@ -427,6 +428,10 @@ def test_ask_documents_without_tables_or_viewer(library, reader, monkeypatch):
     for index in (-1, 1, True):
         with pytest.raises(IndexError):
             answer.open_citation(index)
+    with pytest.raises(PermissionError, match="Document access"):
+        Answer(citations=answer.citations).open_citation(0)
+    with pytest.raises(ValueError, match="Use refine"):
+        answer.ask_about("Which rows?")
     assert answer.retry("Check again").citations == answer.citations
     assert prompts == ["Which basin?", "Which basin?\n\nCheck again"]
     library.close()
@@ -434,6 +439,36 @@ def test_ask_documents_without_tables_or_viewer(library, reader, monkeypatch):
         answer.open_citation(0)
     assert answer.retry().status == answer.refine("Again?").status == "error"
     assert len(prompts) == 2
+
+
+@pytest.mark.parametrize("in_chat", [False, True])
+def test_retry_document_follow_up_reissues_the_original_evidence(library, reader, in_chat):
+    model, prompts = reader
+    options = dict(documents=library, llm=model, allow_document_text=True)
+    if in_chat:
+        conversation = chat(**options)
+        first = conversation.ask("Which basin?")
+        conversation.ask("Unrelated?")
+    else:
+        first = ask("Which basin?", **options)
+    follow_up = first.refine("What day?")
+    retried = follow_up.retry("Check again")
+    assert follow_up.question == retried.question == "What day?"
+    assert retried.retry().citations == retried.citations == first.citations
+    for prompt in prompts[-3:]:
+        assert "Which basin?" in prompt and first.citations[0].quote in prompt
+        assert "Unrelated?" not in prompt and first.value not in prompt
+    assert prompts[-2].endswith("What day?\n\nCheck again")
+    assert prompts[-1].endswith("What day?")
+
+
+def test_document_exports_keep_markup_inert_after_carriage_returns(library, reader):
+    conversation = chat(documents=library, llm=reader[0], allow_document_text=True)
+    answer = conversation.ask("Which basin?")
+    answer.value = "South\r\nTuesday\r![image](https://example.test/image) [1]"
+    assert "<img" not in conversation.to_html()
+    assert answer._prose(answer.value) == "    South\n    Tuesday\n    ![image](https://example.test/image) [1]"
+    assert answer._prose("") == ""
 
 
 async def test_documents_bypass_data_cache_and_do_not_expand_pipeline_scope(library, reader):
@@ -486,6 +521,13 @@ async def test_document_consent_and_unsupported_combinations(library, reader, ll
     model, prompts = reader
     denied = await aask(question="Q", documents=library, llm=model)
     assert denied.status == "error" and "not enabled" in denied.error
+    with pytest.raises(ValueError, match="retry") as exc:
+        denied.refine("Again?")
+    assert "chart" not in str(exc.value)
+    with pytest.raises(ValueError, match="requires documents"):
+        await aask(question="Q", llm=model, allow_document_text=True)
+    with pytest.raises(TypeError, match="DocumentLibrary"):
+        chat(documents="Survey.pdf", llm=model)
     with pytest.raises(TypeError, match="agent backend"):
         await aask(None, "Q", documents=library, llm=llm, allow_document_text=True)
     with pytest.raises(ValueError, match="custom agents"):
@@ -495,6 +537,29 @@ async def test_document_consent_and_unsupported_combinations(library, reader, ll
     with pytest.raises(NotImplementedError, match="confirm"):
         chat(documents=library, llm=model, allow_document_text=True).ask("Q", confirm=True)
     assert not prompts
+
+
+def test_oversize_folder_reports_the_limit_before_calling_the_model(library, report, reader):
+    model, prompts = reader
+    for index in range(10):
+        (report.parent / f"{index}.pdf").touch()
+    answer = ask("Which basin?", documents=library, llm=model, allow_document_text=True)
+    assert answer.status == "error" and "at most 10 PDFs" in answer.error
+    assert not prompts
+
+
+@pytest.mark.parametrize("quads", [(), (((0, 0),) * 4,)], ids=["empty", "degenerate"])
+def test_unusable_highlight_shows_verified_text(library, reader, monkeypatch, quads):
+    pytest.importorskip("panel_pdf")
+    resolve = Page.resolve
+
+    def resolve_without_geometry(self, quote, *, start=None):
+        return replace(resolve(self, quote, start=start), quads=quads)
+
+    monkeypatch.setattr(Page, "resolve", resolve_without_geometry)
+    answer = ask("Which basin?", documents=library, llm=reader[0], allow_document_text=True)
+    assert answer.citations[0].quads == quads
+    assert answer.open_citation(0).object == "Tuesday &lt;b&gt;South&lt;/b&gt; 28.4"
 
 
 def test_oversize_document_uses_text_without_loading_a_viewer_snapshot(library, reader, monkeypatch):

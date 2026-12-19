@@ -89,6 +89,7 @@ if TYPE_CHECKING:
     from ..agent.citations import Citation
     from ..documents import DocumentLibrary
     from ..sources.data import DataT
+    from ._agent_backend import AgentState
     from .backends import AnswerBackend
 
 
@@ -767,13 +768,6 @@ async def aask(
     data: DataT | Pipeline
         A Source, a Pipeline (limits the question to its table and filters)
         or anything lumen.read accepts. Optional with documents.
-    documents: DocumentLibrary | None
-        A caller-owned private library. Document questions use the read-only
-        agent, even when data is supplied. They do not query tables or use
-        the answer cache. Keep the library open to follow up or view a source.
-    allow_document_text: bool
-        Allow this model to see PDF titles and passages. Requires sample
-        sharing with PII masking off. Defaults to False.
     question: str
         The question, in plain language.
     llm: Llm | Model | str | None
@@ -788,6 +782,13 @@ async def aask(
         The type to give the answer in as answer.result, e.g. int,
         list[str] or a pydantic model. A result already in that shape is
         used as it is; otherwise one more LLM call reads it from the answer.
+    documents: DocumentLibrary | None
+        A caller-owned private library. Document questions use the read-only
+        agent, even when data is supplied. They do not query tables or use
+        the answer cache. Keep the library open to follow up or view a source.
+    allow_document_text: bool
+        Allow this model to see PDF titles and passages. Requires sample
+        sharing with PII masking off. Defaults to False.
 
     Returns
     -------
@@ -1167,7 +1168,7 @@ class Chat(param.Parameterized):
 
     async def _turn(
         self, question: str, messages: list[dict[str, str]],
-        history: list[dict[str, str]], prior: dict[str, Any] | None, confirm: bool = False,
+        history: list[dict[str, str]], prior: dict[str, Any] | AgentState | None, confirm: bool = False,
         returns: Any = None, in_widget: bool = False,
     ) -> Answer:
         """Answer messages from the conversation as it stood (history and its context), and record the turn."""
@@ -1336,9 +1337,8 @@ class Answer(param.Parameterized):
         self._citations = citations
         self._document_access = getattr(backend, "document_access", None)
         self._visible_slugs = visible_slugs
-        # Set by a Chat, so retry stays in the conversation
-        self._conversation: Chat | None = None
-        self._history: tuple[list[dict[str, str]], dict[str, Any] | None] = ([], None)
+        # Retry starts from the same chat history or verified document evidence.
+        self._history: tuple[list[dict[str, str]], dict[str, Any] | AgentState | None] = ([], None)
         # The plan's views with refined charts swapped in, for explore
         self._views: list | None = None
         # What was asked and with which agents, so retry asks the same way
@@ -1514,12 +1514,14 @@ class Answer(param.Parameterized):
         return await _on_loop(self._aretry(hint))
 
     async def _aretry(self, hint: str | None = None) -> Answer:
+        history, prior = self._history
         messages = [{"role": "user", "content": self.question}]
         if self._document_access is not None:
             if hint:
                 messages[0]["content"] += f"\n\n{hint}"
             if self._conversation is None:
-                retried, _ = await self._backend.respond(self.question, messages, data=self._data)
+                retried, _ = await self._backend.respond(self.question, messages, state=prior, data=self._data)
+                retried._history = self._history
                 return retried
         elif hint:
             outcome = {
@@ -1529,7 +1531,6 @@ class Answer(param.Parameterized):
                 outcome += f"\n\nThe SQL was:\n{self.sql}"
             messages += [{"role": "assistant", "content": outcome}, {"role": "user", "content": hint}]
         if self._conversation is not None:
-            history, prior = self._history
             return await self._conversation._turn(self.question, [*history, *messages], history, prior)
         data = self.source if self._data is None else self._data
         return await _aask_messages(
@@ -2259,7 +2260,8 @@ class Answer(param.Parameterized):
 
     def _prose(self, text: str) -> str:
         # Document text is untrusted. Keep even model-quoted markup inert in Markdown exports.
-        if self._document_access is not None:
+        if self._document_access is not None and text:
+            text = text.replace("\r\n", "\n").replace("\r", "\n")
             return "    " + text.replace("\n", "\n    ")
         return text
 
