@@ -34,6 +34,7 @@ from pydantic_ai.models.wrapper import WrapperModel
 
 from ..ai.tool_trace import ToolCall
 from ..ai.usage import Usage, UsageCollector
+from ..documents import DocumentError, DocumentLibrary
 from ..flowdash import (
     ANALYSES_ACCESS_KEY, ANALYSES_KEY, COMPONENTS, METRIC_ID, METRICS_KEY,
     SOURCE_ID, SQL_ID, VIEW_ID, bind_source, host_analyses, unbind_source,
@@ -43,7 +44,14 @@ from ..pipeline import Pipeline
 from ..sources.base import Source
 from . import _graph
 from ._graph import node_sql
-from .assistant import create_agent
+from .assistant import create_agent, create_document_agent
+from .citations import Citation
+from .documents import (
+    DOCUMENT_TOOLS, DOCUMENTS_KEY, STALE, WITHHELD, DocumentAccess,
+    DocumentTurn,
+)
+from .history import document_prompt
+from .local import resolve_model
 
 _GENERATED_NAME = re.compile(r"^[A-Za-z]*Source\d+$")
 
@@ -84,7 +92,7 @@ def streamable(model: Any) -> Any:
                 yield {index: DeltaToolCall(name=part.tool_name, json_args=part.args_as_json_str(),
                                             tool_call_id=part.tool_call_id)}
 
-    return FunctionModel(function, stream_function=stream, model_name=model.model_name)
+    return FunctionModel(function, stream_function=stream, model_name=model.model_name, profile=model.profile)
 
 
 class Meter(WrapperModel):
@@ -126,6 +134,8 @@ class TurnResult:
     tool_errors: list[str] = field(default_factory=list)
     """The ids of the tool calls whose result was an error or a refusal, e.g. a retry the model was asked to fix."""
     error: str | None = None
+    citations: list[Citation] = field(default_factory=list)
+    """Verified passages in order of their numbered references in the text."""
 
 
 class AgentSession:
@@ -136,7 +146,12 @@ class AgentSession:
     Parameters
     ----------
     source
-        The Lumen source the source node is bound to.
+        The Lumen source the source node is bound to, or None for a PDF folder.
+    documents
+        A caller-owned library for a read-only session without a source or custom agent.
+        Raw traces, messages and tool arguments and results are withheld in this mode.
+    allow_document_text
+        Permit this model to see PDF titles and passages while data sharing allows it.
     model
         The pydantic-ai model of every run, e.g. a ``Cassette`` to play a recording back.
     agent
@@ -165,20 +180,32 @@ class AgentSession:
         they are refused.
     """
 
-    def __init__(self, source: Source, model: Any, *, agent: Any = None, instructions: str = "",
+    def __init__(self, source: Source | None, model: Any, *, agent: Any = None, instructions: str = "",
+                 documents: DocumentLibrary | None = None, allow_document_text: bool = False,
                  model_settings: dict[str, Any] | None = None,
                  trace: str | os.PathLike | None = None, metrics: Mapping[str, Any] | None = None,
                  analyses: Mapping[str, Any] | Sequence[Any] | None = None,
                  analysis_access: Mapping[str, Any] | None = None,
                  approve: Callable[[str, dict[str, Any]], bool] | None = None):
+        if (source is None) == (documents is None):
+            raise ValueError("Supply either a source or a document library.")
+        if documents is not None and agent is not None:
+            raise ValueError("Document sessions require the read-only agent.")
         self.source = source
-        self.model = Meter(streamable(model))
+        self.model = Meter(streamable(resolve_model(model) if documents is not None else model))
+        self._documents = None
+        self._previous: tuple[str, list[Citation]] = ("", [])
+        if documents is not None:
+            self._documents = DocumentAccess(documents, self.model, allow_document_text)
+            agent = create_document_agent(self.model, instructions=instructions, model_settings=model_settings)
+            trace = None
         self.editor = FlowDash(components=COMPONENTS)
         # A new dashboard, as the app opens one to edit, so the agent can title it.
         self.editor.new_dashboard("Untitled")
         self.ops = DashboardOps(self.editor)
-        self.source_node = source_node_name(source)
-        bind_source(self.editor, source, self.source_node)
+        self.source_node = source_node_name(source) if source is not None else None
+        if source is not None:
+            bind_source(self.editor, source, self.source_node)
         if metrics:
             self.editor.context[METRICS_KEY] = metrics
         if analyses:
@@ -187,7 +214,8 @@ class AgentSession:
             self.editor.context[ANALYSES_ACCESS_KEY] = parse_analysis_access(
                 analysis_access, known=host_analyses(self.editor.context),
             )
-        self.ops.add_node(SOURCE_ID, {"ref": self.source_node}, name=self.source_node)
+        if source is not None:
+            self.ops.add_node(SOURCE_ID, {"ref": self.source_node}, name=self.source_node)
         if agent is None:
             agent = create_agent(self.model, instructions=instructions or None, model_settings=model_settings)
         self.agent = agent
@@ -202,7 +230,10 @@ class AgentSession:
 
     def _on_event(self, event: ev.Event):
         if isinstance(event, ev.ToolCallResult):
-            self._results[event.tool_call_id] = event.content if isinstance(event.content, str) else str(event.content)
+            if self._documents is not None:
+                self._results[event.tool_call_id] = "[withheld]"
+            else:
+                self._results[event.tool_call_id] = event.content if isinstance(event.content, str) else str(event.content)
             if event.is_error:
                 self._errors.append(event.tool_call_id)
         if isinstance(event, ev.ApprovalRequested):
@@ -232,6 +263,8 @@ class AgentSession:
 
     async def ask(self, prompt: str) -> TurnResult:
         """Run the agent on ``prompt``, continuing the conversation, and report what the turn did."""
+        if self._documents is not None:
+            return await self._ask_documents(prompt)
         before = self._configs()
         self._results, self._errors = {}, []
         history = len(self.runner.messages)
@@ -258,12 +291,70 @@ class AgentSession:
             error=f"{type(error).__name__}: {error}" if error is not None else None,
         )
 
+    def _document_steps(self, turn: DocumentTurn, result: TurnResult):
+        # Keep usage and step names, not model text, arguments, provider details or even caller-supplied IDs.
+        names = {tool.__name__ for tool in DOCUMENT_TOOLS}
+        for response in self.model.responses:
+            calls = []
+            for part in response.parts:
+                if not isinstance(part, ToolCallPart) or part.tool_name not in names:
+                    continue
+                call = ToolCallPart(part.tool_name, {})
+                calls.append(call)
+                status = turn.outcomes.get(part.tool_call_id, "[withheld]")
+                if part.tool_call_id in self._results:
+                    result.tool_results[call.tool_call_id] = status
+                if status == "error" or part.tool_call_id in self._errors:
+                    result.tool_errors.append(call.tool_call_id)
+            result.responses.append(ModelResponse(calls, usage=response.usage, model_name=response.model_name))
+
+    async def _ask_documents(self, prompt: str) -> TurnResult:
+        if DOCUMENTS_KEY in self.editor.context:
+            raise RuntimeError("Wait for the current document question to finish.")
+        previous, sources = self._previous
+        self._previous = ("", [])
+        result = TurnResult(prompt, None, self.graph(), [])
+        if not self._documents.permits(self.model):
+            result.error = WITHHELD
+            return result
+        turn = DocumentTurn(self._documents, self.model, prompt)
+        self.editor.context[DOCUMENTS_KEY] = turn
+        self.runner.clear()
+        self.deps.start_request()
+        try:
+            try:
+                evidence = await turn.reissue(sources, previous)
+            except DocumentError:
+                result.error = STALE
+                return result
+            output = await self.runner.run(document_prompt(prompt, previous, evidence), run_id=turn.run_id)
+            if self.runner.error is not None:
+                result.error = STALE if isinstance(self.runner.error, PermissionError) else "Document request failed."
+            elif not self._documents.permits(self.model) or not await turn.current():
+                result.error = STALE
+            else:
+                result.output = output
+                result.citations = turn.citations
+                self._previous = (prompt, turn.citations.copy())
+            self._document_steps(turn, result)
+            return result
+        finally:
+            self.deps.end_request()
+            self.editor.context.pop(DOCUMENTS_KEY, None)
+            self.runner.clear()
+            self.runner.state.reset()
+            self.model.responses.clear()
+            self._results.clear()
+            self._errors.clear()
+
     def close(self):
+        self._previous = ("", [])
         if self.recorder is not None:
             self.recorder.close()
         self._unsubscribe()
         self.runner.close()
-        unbind_source(self.editor, self.source_node)
+        if self.source is not None:
+            unbind_source(self.editor, self.source_node)
         self.editor.dispose()
 
 
@@ -459,6 +550,8 @@ class AnswerParts:
     """The tokens and, where priced, cost of every model request of the turn, failed runs included."""
     steps: list[TurnStep]
     """The turn's tool calls."""
+    citations: list[Citation] = field(default_factory=list)
+    """The exact, versioned passages behind the answer's numbered references."""
 
 
 def _copy_step(step: Any) -> Any:
@@ -491,4 +584,5 @@ def answer_parts(session: AgentSession, turn: TurnResult) -> AnswerParts:
         spec=spec,
         usage=_turn_usage(turn.responses),
         steps=_turn_steps(turn),
+        citations=turn.citations,
     )
