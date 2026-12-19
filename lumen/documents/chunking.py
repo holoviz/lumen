@@ -9,8 +9,8 @@ from dataclasses import dataclass, field
 from .models import Block, Page
 
 # Offline estimate: up to three ASCII letters or two digits per token. Count
-# punctuation, whitespace and non-ASCII characters individually.
-_TOKEN = re.compile(r'[a-zA-Z]{1,3}|[0-9]{1,2}|.', re.DOTALL)
+# punctuation, whitespace and non-ASCII characters individually, keeping CRLF together.
+_TOKEN = re.compile(r'[a-zA-Z]{1,3}|[0-9]{1,2}|\r\n|.', re.DOTALL)
 WORD = re.compile(r'[^\W_]+')
 
 

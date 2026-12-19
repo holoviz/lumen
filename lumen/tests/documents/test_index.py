@@ -16,7 +16,7 @@ from lumen.documents.coords import PageGeometry, quad
 from lumen.documents.index import PassageIndex
 from lumen.documents.models import Page
 from lumen.documents.policy import Access, Policy
-from lumen.documents.retrieval import IndexedLibrary, Search
+from lumen.documents.retrieval import IndexedLibrary, Search, cuts_number
 from lumen.documents.store import SQLiteStore
 
 pytestmark = pytest.mark.skipif(os.name != 'posix', reason='Local storage requires POSIX')
@@ -139,6 +139,36 @@ def test_incomplete_or_failed_extraction_cannot_replace_index(passages, collecti
     assert passages.search('new').status == 'not_found'
 
 
+def test_duplicate_section_locator_is_rejected(passages, collection):
+    sections = [Section('slide:1', 'first'), Section('slide:1', 'second')]
+    with pytest.raises(ValueError, match='locator'):
+        publish(passages, collection, 'slides', extract=lambda *_: sections)
+
+
+def test_stage_expires_between_batches(passages, store, collection):
+    def extract(stream, version):
+        for i in range(32):
+            yield Section(str(i), 'pending')
+        with store.transaction(write=True) as db:
+            db.execute('UPDATE passage_builds SET touched = 0 WHERE extraction_id IS NULL')
+        store.cleanup()
+        yield Section('last', 'pending')
+
+    with pytest.raises(DocumentError) as exc:
+        publish(passages, collection, 'slides', extract=extract)
+    assert exc.value.code == 'changed'
+    assert not passages.search('pending').hits
+
+
+@pytest.mark.parametrize('field', ['version', 'parser_profile'])
+def test_add_rejects_mismatched_version_before_staging(passages, store, collection, field):
+    current = store.publish(store.prepare(collection, 'file'), BytesIO(b'alpha'), title='Report', parser_profile='pdf-1')
+    check = Mock()
+    with pytest.raises(DocumentError, match='unavailable'):
+        passages.add(replace(current, **{field: 'stale'}), [Section('one', 'alpha')], check=check)
+    check.assert_not_called()
+
+
 def test_sql_failure_rolls_back_activation(passages, store, collection):
     first = publish(passages, collection, 'old')
     with store.transaction(write=True) as db:
@@ -183,8 +213,15 @@ def test_authorization_and_chat_scope_precede_ranking(passages, store, collectio
     bob = store.with_access(lambda *args: Access('Bob', write=True))
     other = PassageIndex(bob)
     private = publish(other, bob.create_collection(Policy(assistant=True)), decoys)
+    alice_doc, = store.list(assistant=True)
+    bob_doc, = bob.list(assistant=True)
+    assert alice_doc.title == bob_doc.title == 'Report'
+    assert alice_doc.document_id == allowed.document_id
+    assert bob_doc.document_id == private.document_id
+    assert alice_doc.document_id != bob_doc.document_id
+    assert {h.document_id for h in expected.hits} == {alice_doc.document_id}
     assert passages.search('needle') == expected
-    assert {h.document_id for h in other.search('needle').hits} == {private.document_id}
+    assert {h.document_id for h in other.search('needle').hits} == {bob_doc.document_id}
     assert not other.search('needle', (allowed.document_id,)).hits
     with pytest.raises(DocumentError, match='unavailable'):
         other.read(allowed.document_id)
@@ -268,6 +305,40 @@ def test_distant_numbers_in_one_chunk_have_distinct_offsets(passages, collection
     assert second.quote.endswith('-28.4%')
 
 
+def test_clamped_context_does_not_turn_a_range_into_a_negative_number(passages, collection):
+    # The first context ends just before the hyphen. The union exceeds the anchor limit.
+    text = 'abc ' * 64 + 'find' + ' abc' * 63 + '  10-20' + ' abc' * 62 + ' find' + ' abc' * 64
+    version = publish(passages, collection, text)
+    source = passages.read(version.document_id)
+    first, second = passages.search('find').hits
+    assert first.quote.endswith('10')
+    assert second.quote.startswith('20')
+    assert all(not cuts_number(source, hit) for hit in (first, second))
+
+
+@pytest.mark.parametrize(('query', 'text', 'match'), [
+    ('28.4', '128.45 in abstract, and 28.4 in body.', '28.4'),
+    ('28.4', '128.45 in abstract, and -28.4% in body.', '-28.4%'),
+    ('cat', 'The catalog has a cat.', 'cat'),
+    ('cafe', 'The cafe\u0301 is open.', 'cafe\u0301'),
+])
+def test_match_offsets_cover_only_whole_source_tokens(passages, collection, query, text, match):
+    publish(passages, collection, text)
+    start = text.rindex(match)
+    assert passages.search(query).offsets == (((start, start + len(match)),),)
+
+
+@pytest.mark.parametrize('separator', ['-', '/', '_'])
+def test_bare_separators_do_not_boost_identifiers(passages, collection, separator):
+    publish(passages, collection, f'revenue foo{separator}bar|revenue revenue revenue')
+    assert passages.search(f'revenue {separator} missing2024').hits[0].page == 2
+
+
+def test_repeated_query_identifier_counts_once(passages, collection):
+    publish(passages, collection, 'Q1|Q2 Q2 Q2')
+    assert passages.search('Q1 Q1 Q2').hits[0].page == 2
+
+
 def test_literal_phrase_and_identifier_boost(passages, collection):
     publish(passages, collection, 'a b 123 ' * 50 + '|The latest A-B/123 report|latest report A-B/123')
     assert passages.search('latest A-B/123').hits[0].page == 2
@@ -306,6 +377,35 @@ def test_overlap_neighbor_context_and_budget(passages, collection):
     assert len(passages.search('target', budget=12).hits) == 2
 
 
+@pytest.mark.parametrize('documents', ['abc', b'abc'])
+def test_search_rejects_a_bare_document_id(passages, documents):
+    with pytest.raises(TypeError, match='documents'):
+        passages.search('alpha', documents)
+
+
+@pytest.mark.parametrize(('query', 'budget'), [(None, 1), (b'alpha', 1), ('alpha', True), ('alpha', 1.5), ('alpha', 0)])
+def test_search_requires_text_and_a_positive_integer_budget(passages, query, budget):
+    with pytest.raises(ValueError):
+        passages.search(query, budget=budget)
+
+
+def test_read_rejects_boolean_page(passages, collection):
+    version = publish(passages, collection, 'alpha')
+    with pytest.raises(DocumentError) as exc:
+        passages.read(version.document_id, True)
+    assert exc.value.code == 'invalid_page'
+
+
+async def test_indexed_pdf_search_rejects_section_hits(passages, collection):
+    version = publish(passages, collection, 'slides', extract=lambda *_: [Section('slide:1', 'alpha')])
+    with IndexedLibrary(passages) as library:
+        search = Search('alpha', (version.document_id,))
+        with pytest.raises(DocumentError) as exc:
+            await search.scan(library)
+        assert exc.value.code == 'unsupported'
+        assert not search.more
+
+
 async def test_empty_partial_ocr_and_promotion(passages, store, collection):
     assert passages.search('alpha').status == 'not_found'
     first = store.publish(store.prepare(collection, 'file'), BytesIO(b'alpha'), title='Report', parser_profile='pdf-1')
@@ -337,5 +437,10 @@ async def test_missing_fts5_does_not_break_direct_reads(store, collection, monke
 
     version = store.publish(store.prepare(collection, 'file'), BytesIO(make_pdf(line('alpha'))),
                             title='Report', parser_profile=DocumentLibrary.parser_profile())
+    with IndexedLibrary(passages) as library:
+        search = Search('alpha', (version.document_id,))
+        assert await search.scan(library) == []
+        assert search.errors == {'index_unavailable'}
+        assert not search.more and not search.matched
     with DocumentLibrary(store) as library:
         assert (await library.read(version.document_id)).text == 'alpha'

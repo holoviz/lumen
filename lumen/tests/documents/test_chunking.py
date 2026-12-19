@@ -9,6 +9,12 @@ def test_windows_target_overlap_and_line_breaks():
     assert list(windows('')) == []
 
 
+@pytest.mark.parametrize('ending', ['\n', '\r', '\r\n'])
+def test_windows_keep_line_endings_intact(ending):
+    text = f'abc{ending}def{ending}ghijkl'
+    assert [text[a:b] for a, b in windows(text, target=2, overlap=0, cap=3)] == text.splitlines(keepends=True)
+
+
 def test_long_words_split_at_hard_cap():
     text = 'x' * 5000
     ranges = list(windows(text))

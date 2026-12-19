@@ -190,6 +190,8 @@ class SQLiteStore:
 
     def _search_scope(self, db, documents: tuple[str, ...] | None) -> None:
         """Materialize allowed current extractions only for this connection and read snapshot."""
+        if isinstance(documents, (str, bytes)):
+            raise TypeError('Pass documents as a collection of document IDs.')
         requested = None if documents is None else set(documents)
         db.execute('CREATE TEMP TABLE scope (extraction_id TEXT PRIMARY KEY, document_id TEXT, version TEXT)')
         rows = db.execute(_CURRENT, (self.project,))

@@ -2,6 +2,7 @@
 
 import asyncio
 import re
+import unicodedata
 
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Literal
@@ -98,7 +99,9 @@ class SearchResult:
 
 def _ranges(text, start, phrase, terms, cuts):
     literal = fold(text)
-    matches = [m.span() for m in re.finditer(re.escape(phrase), literal)]
+    prefix = r'(?<![^\W_])' if phrase[0].isalnum() else ''
+    suffix = r'(?![^\W_])' if phrase[-1].isalnum() else ''
+    matches = [m.span() for m in re.finditer(prefix + re.escape(phrase) + suffix, literal)]
     if not matches:
         matches = [m.span() for m in WORD.finditer(literal) if m[0] in terms]
     # One glyph can produce several searchable characters (e.g. the ffi ligature).
@@ -108,6 +111,8 @@ def _ranges(text, start, phrase, terms, cuts):
     ranges = []
     for a, b in matches:
         left, right = original[a], original[b - 1] + 1
+        while right < start + len(text) and unicodedata.combining(text[right - start]):
+            right += 1
         if left in cuts:
             left = cuts[left][0]
         if right in cuts:
@@ -167,6 +172,11 @@ def ranked_passages(rows, phrase, terms, budget, partial, read) -> SearchResult:
         if not combined:
             continue
         start, end, merged = combined
+        # Clamping to a previous span's end can put the start on a range separator.
+        start, end = _trim(cuts, start, end)
+        if start > left or end < right:
+            partial = True
+            continue
         quote = text[start:end]
         if not quote.strip() or (isinstance(source, Page) and not any(source.quads[start:end])):
             continue

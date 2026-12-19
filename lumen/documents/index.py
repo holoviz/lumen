@@ -149,6 +149,7 @@ def _terms(words):
 def _rows(build, version, sources):
     pages = number = 0
     expected = None
+    locators = set()
     for number, source in enumerate(sources, 1):
         if isinstance(source, Page):
             pages += 1
@@ -164,6 +165,9 @@ def _rows(build, version, sources):
         else:
             if pages or not isinstance(source.locator, str) or not source.locator.strip():
                 raise ValueError('Provide only pages or only named sections.')
+            if source.locator in locators:
+                raise ValueError('Section locators must be unique.')
+            locators.add(source.locator)
             heading = _terms(WORD.findall(fold(' '.join(source.headings))))
         data = _encode(build, source)
         partial = isinstance(source, Page) and source.status == 'needs_ocr'
@@ -181,7 +185,9 @@ def _rows(build, version, sources):
 def _rank(db, phrase, terms):
     if not terms:
         return ()
-    identifiers = [w for w in phrase.split() if any(c.isdigit() or c in '-_/' for c in w)]
+    identifiers = {
+        word for word in phrase.split() if WORD.search(word) and any(c.isdigit() or c in '-_/' for c in word)
+    }
     db.create_function('ln', 1, math.log)
     db.create_function('occurrences', 2, lambda text, term: text.count(f' {term} '))
     db.create_function('identifier_hits', 1, lambda text: sum(w in text for w in identifiers))
@@ -227,14 +233,18 @@ class PassageIndex:
 
     def add(self, version: Version, sources: Iterable[Source], *, check: Check | None = None) -> None:
         """Index cached pages of a current extraction. Never replace immutable evidence."""
-        with self.store.transaction() as db:
-            row = self.store._current(db, version.document_id, extraction_id=version.extraction_id, write=True)
-            revision = row['policy_revision']
-        with self._stage(version, lambda: sources, check) as db:
+        def current_revision(db):
             row = self.store._current(
                 db, version.document_id, version=version.version, extraction_id=version.extraction_id, write=True,
             )
-            if revision != row['policy_revision'] or row['parser_profile'] != version.parser_profile:
+            if row['parser_profile'] != version.parser_profile:
+                raise unavailable()
+            return row['policy_revision']
+
+        with self.store.transaction() as db:
+            revision = current_revision(db)
+        with self._stage(version, lambda: sources, check) as db:
+            if current_revision(db) != revision:
                 raise unavailable()
 
     @contextmanager
@@ -280,7 +290,9 @@ class PassageIndex:
             with self.store.transaction(write=True) as db:
                 if check:
                     check(db)
-                db.execute('UPDATE passage_builds SET touched = ? WHERE build = ?', (time.time(), build))
+                touched = db.execute('UPDATE passage_builds SET touched = ? WHERE build = ?', (time.time(), build))
+                if not touched.rowcount:
+                    raise DocumentError('changed', 'Index stage expired or was superseded.')
                 db.executemany('INSERT INTO passage_sources VALUES (?, ?, ?, ?, ?, ?)', records)
                 db.executemany('INSERT INTO passage_chunks VALUES (NULL, ?, ?, ?, ?, ?, ?, ?, ?)', chunks)
         return partial, count, tokens
@@ -288,6 +300,8 @@ class PassageIndex:
     def read(self, document_id: str, page: int | str = 1) -> Source:
         """Read an authorized page or structural locator without reopening the original."""
         self._require()
+        if not isinstance(page, str) and (type(page) is not int or page < 1):
+            raise DocumentError('invalid_page', 'Provide a positive page number or section locator.')
         with self.store.transaction() as db:
             current = self.store._current(db, document_id, assistant=True)
             row = db.execute(
@@ -308,8 +322,10 @@ class PassageIndex:
         """
         if not self.available:
             return SearchResult('index_unavailable')
-        if not query.strip() or len(query) > 512 or budget < 1:
-            raise ValueError('Use 1 to 512 characters and a positive budget.')
+        if not isinstance(query, str) or not query.strip() or len(query) > 512:
+            raise ValueError('Use a nonblank query of at most 512 characters.')
+        if type(budget) is not int or budget < 1:
+            raise ValueError('Use a positive integer budget.')
         phrase = fold(query.strip())
         words = list(dict.fromkeys(WORD.findall(phrase)))
         terms = words[:32]
