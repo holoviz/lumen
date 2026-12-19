@@ -39,6 +39,40 @@ def test_missing_principal_or_host_admin_cannot_read_private_documents(tmp_path,
             store.create_collection()
 
 
+@pytest.mark.parametrize('write', [False, 1])
+def test_owner_needs_explicit_host_write_permission(tmp_path, write):
+    grant = Access('Alice', True)
+    store = SQLiteStore(tmp_path, 'reports', lambda *args: grant)
+    collection = store.create_collection()
+    doc = publish(store, collection).document_id
+    target = store.prepare(collection, 'file')
+    grant = Access('Alice', write=write)
+    assert store.snapshot(doc).data == b'private'
+    with pytest.raises(DocumentError):
+        store.create_collection()
+    with pytest.raises(DocumentError):
+        store.prepare(collection, 'file')
+    with pytest.raises(DocumentError):
+        store.publish(target, BytesIO(b'new'), title='New', parser_profile='pdf-1')
+    with pytest.raises(DocumentError):
+        store.set_policy(collection, Policy(assistant=True))
+    with pytest.raises(DocumentError):
+        store.delete(doc)
+    assert store.snapshot(doc).data == b'private'
+
+
+def test_document_can_disable_assistant_for_owner(tmp_path):
+    owner = SQLiteStore(tmp_path, 'reports', lambda *args: Access('Alice', True))
+    collection = owner.create_collection(Policy(assistant=True))
+    doc = publish(owner, collection).document_id
+    assert owner.snapshot(doc, assistant=True).data == b'private'
+    owner.set_policy(collection, Policy(), document_id=doc)
+    assert owner.list(assistant=True) == ()
+    with pytest.raises(DocumentError):
+        owner.snapshot(doc, assistant=True)
+    assert owner.snapshot(doc).data == b'private'
+
+
 def test_overrides_only_restrict_and_do_not_grant_write_access(tmp_path):
     owner = SQLiteStore(tmp_path, 'reports', lambda *args: Access('Alice', True))
     collection = owner.create_collection(Policy(frozenset({'Bob'}), assistant=True))
@@ -46,8 +80,8 @@ def test_overrides_only_restrict_and_do_not_grant_write_access(tmp_path):
     restricted = publish(owner, collection, 'restricted').document_id
     owner.set_policy(collection, Policy(frozenset({'Eve'}), assistant=True), document_id=restricted)
     owner.set_policy(collection, Policy(frozenset({'Bob'})), document_id=shared)
-    bob = SQLiteStore(tmp_path, 'reports', lambda *args: Access('Bob', True))
-    eve = SQLiteStore(tmp_path, 'reports', lambda *args: Access('Eve', True))
+    bob = owner.with_access(lambda *args: Access('Bob', True))
+    eve = owner.with_access(lambda *args: Access('Eve', True))
     assert eve.list() == ()
     assert [doc.document_id for doc in bob.list()] == [shared]
     assert bob.list(assistant=True) == ()

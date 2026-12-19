@@ -29,7 +29,10 @@ class Repository(Protocol):
 
     def snapshot(self, document_id: str, *, assistant: bool) -> Snapshot: ...
 
-    def resolve(self, document_id: str, *, version: str, extraction_id: str, assistant: bool) -> Version: ...
+    def resolve(
+        self, document_id: str, *, version: str | None = None, extraction_id: str | None = None,
+        assistant: bool,
+    ) -> Version: ...
 
 
 class DocumentLibrary:
@@ -46,6 +49,11 @@ class DocumentLibrary:
         self._closed = False
         self._cache: OrderedDict[tuple[str, int], Page] = OrderedDict()
         self._active: asyncio.Task | None = None
+
+    @staticmethod
+    def parser_profile() -> str:
+        """Use this profile when publishing PDFs for the installed page reader."""
+        return _profile()
 
     @classmethod
     def from_folder(cls, root: str | os.PathLike) -> 'DocumentLibrary':
@@ -81,17 +89,18 @@ class DocumentLibrary:
         self._check_open()
         return documents
 
-    def _snapshot(self, document_id: str) -> Snapshot:
+    def _lookup(self, document_id: str) -> tuple[Version, bytes | None]:
+        """Only a local folder needs the bytes to identify the current version."""
         if isinstance(self._folder, LocalFolder):
             data, digest = self._folder.snapshot(document_id)
-            profile = _profile()
+            profile = self.parser_profile()
             version_id = f'{digest}:{profile}'
             extraction_id = uuid5(UUID(document_id), version_id).hex
-            return Snapshot(Version(document_id, version_id, extraction_id, profile), data)
-        snapshot = self._folder.snapshot(document_id, assistant=True)
-        if snapshot.version.parser_profile != _profile():
+            return Version(document_id, version_id, extraction_id, profile), data
+        current = self._folder.resolve(document_id, assistant=True)
+        if current.parser_profile != self.parser_profile():
             raise DocumentError('changed', 'Reprocess this document with the installed parser before reading it.')
-        return snapshot
+        return current, None
 
     async def read(self, document_id: str, page: int = 1) -> Page:
         """Recheck access and version even on cache hits."""
@@ -99,16 +108,22 @@ class DocumentLibrary:
             self._check_open()
             if type(page) is not int or page < 1:
                 raise DocumentError('invalid_page', 'Pages start at 1.')
-            snapshot = await asyncio.to_thread(self._snapshot, document_id)
+            current, data = await asyncio.to_thread(self._lookup, document_id)
             self._check_open()
-            current = snapshot.version
             key = current.extraction_id, page
             if key in self._cache:
                 self._cache.move_to_end(key)
                 return self._cache[key]
 
+            if data is None:
+                assert not isinstance(self._folder, LocalFolder)
+                snapshot = await asyncio.to_thread(self._folder.snapshot, document_id, assistant=True)
+                self._check_open()
+                if snapshot.version != current:
+                    raise DocumentError('changed', 'The document changed. Retry the read.')
+                data = snapshot.data
             self._active = asyncio.create_task(worker.read_page(
-                snapshot.data, document_id, current.version, current.extraction_id, page,
+                data, document_id, current.version, current.extraction_id, page,
             ))
             try:
                 result = await self._active

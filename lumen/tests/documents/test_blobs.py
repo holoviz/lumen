@@ -2,6 +2,7 @@ import os
 import sqlite3
 
 from io import BytesIO
+from pathlib import Path
 from uuid import uuid4
 
 import pytest
@@ -26,13 +27,36 @@ def test_scoped_private_paths_never_use_display_names_or_provider_keys(tmp_path)
     target = store.prepare(store.create_collection(), '../../external')
     store.publish(target, BytesIO(b'ok'), title='../../name', parser_profile='pdf-1')
     path, = tmp_path.glob('*/blobs/*')
-    for private in (path.parent.parent, path.parent, path):
+    project = path.parent.parent
+    for private in (project, project / 'initialize.lock', path.parent, path):
         assert private.stat().st_mode & 0o077 == 0
     assert path.read_bytes() == b'ok'
     assert len(path.name) == 32
     path.parent.chmod(0o755)
     with pytest.raises(ValueError, match='private'):
         SQLiteStore(tmp_path, '../project', owner)
+
+
+@pytest.mark.parametrize('static_roots', ['static', b'static', Path('static')])
+def test_static_roots_requires_a_collection(tmp_path, static_roots):
+    with pytest.raises(TypeError, match='static_roots'):
+        SQLiteStore(tmp_path, 'reports', owner, static_roots=static_roots)
+    assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.parametrize('project', [None, 42, '  '])
+def test_project_requires_a_nonblank_name(tmp_path, project):
+    with pytest.raises(ValueError, match='project'):
+        SQLiteStore(tmp_path, project, owner)
+
+
+@pytest.mark.parametrize('component', ['.', 'blobs'])
+def test_private_directories_cannot_be_symlinks(tmp_path, component):
+    directory = blobs.project_directory(tmp_path, 'reports', ()) / component
+    moved = directory.rename(tmp_path / 'moved')
+    directory.symlink_to(moved, target_is_directory=True)
+    with pytest.raises(ValueError, match='private'):
+        SQLiteStore(tmp_path, 'reports', owner)
 
 
 @pytest.mark.parametrize(('payload', 'code'), [(b'', 'empty'), (b'x' * 100, 'limit')])

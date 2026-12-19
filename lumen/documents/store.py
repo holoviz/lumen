@@ -1,9 +1,10 @@
 """One SQLite WAL database per project, shared by local sessions and workers.
 
 Use a trusted, operator-owned local state root, never a network mount. Pass all
-static roots served by the host. Bind ``access`` to the verified session, or to
-an explicit local identity for trusted offline use. It must be a fast live check
-that also works on worker threads. A missing grant always denies access.
+static roots served by the host. Open the store once per project, then use
+``with_access`` for each verified session. For trusted offline use, supply an
+explicit local identity. The access callback must be fast and work on worker
+threads. A missing grant always denies access.
 
 Capture ``prepare`` before fetching a provider item. Pass that same target to
 ``publish`` on retry, not a fresh target for old bytes. The external ID is a
@@ -19,6 +20,7 @@ import time
 
 from collections.abc import Callable, Iterator
 from contextlib import closing, contextmanager
+from copy import copy
 from dataclasses import dataclass
 from pathlib import Path
 from typing import BinaryIO
@@ -61,6 +63,8 @@ _CURRENT = """
 
 
 def _encode(policy: Policy) -> str:
+    if not isinstance(policy, Policy):
+        raise TypeError('Expected a Policy instance.')
     return json.dumps({'readers': sorted(policy.readers), 'assistant': policy.assistant})
 
 
@@ -100,6 +104,22 @@ class SQLiteStore:
         directory = blobs.project_directory(Path(root), project, static_roots)
         self._directory = directory / 'blobs'
         self._database = directory / 'documents.sqlite3'
+        with self.transaction() as db:
+            initialized = (
+                db.execute('PRAGMA user_version').fetchone()[0] == 1 and
+                db.execute('PRAGMA journal_mode').fetchone()[0] == 'wal'
+            )
+        if not initialized:
+            self._initialize(directory)
+        self.cleanup()
+
+    def with_access(self, access: Authorize) -> 'SQLiteStore':
+        """Bind a live session callback without reopening or sweeping the project."""
+        session = copy(self)
+        session._access = access
+        return session
+
+    def _initialize(self, directory: Path) -> None:
         with blobs.initializing(directory), self.transaction(write=True, initialize=True) as db:
             version = db.execute('PRAGMA user_version').fetchone()[0]
             if version == 0:
@@ -108,7 +128,6 @@ class SQLiteStore:
                 db.execute('PRAGMA user_version = 1')
             elif version != 1:
                 raise DocumentError('schema', 'Unsupported document database version.')
-        self.cleanup()
 
     @contextmanager
     def _connection(self) -> Iterator[sqlite3.Connection]:
@@ -212,7 +231,7 @@ class SQLiteStore:
         return self._current(db, row[0], write=True) if row else None
 
     def prepare(self, collection_id: str, external_id: str) -> Target:
-        if not external_id:
+        if not isinstance(external_id, str) or not external_id.strip():
             raise ValueError('A stable external ID is required.')
         with self.transaction() as db:
             collection = self._collection(db, collection_id)
@@ -227,7 +246,9 @@ class SQLiteStore:
         validate: Callable[[BinaryIO], None] | None = None,
     ) -> Version:
         """Stage and validate outside the writer transaction. Exceptions abort publication."""
-        if not parser_profile:
+        if not isinstance(title, str) or not title.strip():
+            raise ValueError('A document title is required.')
+        if not isinstance(parser_profile, str) or not parser_profile.strip():
             raise ValueError('A parser profile is required.')
         if self.prepare(target.collection_id, target.external_id).policy_revision != target.policy_revision:
             raise unavailable()

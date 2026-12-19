@@ -3,6 +3,7 @@
 import hashlib
 import os
 import re
+import stat
 
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
@@ -20,7 +21,9 @@ from .models import DocumentError
 def project_directory(root: Path, project: str, static_roots: tuple[Path, ...]) -> Path:
     if os.name != 'posix':
         raise NotImplementedError('The document store requires a local POSIX filesystem.')
-    if not project.strip() or not root.is_absolute() or str(root).startswith('//'):
+    if isinstance(static_roots, (str, bytes, os.PathLike)):
+        raise TypeError('Pass a collection of paths for static_roots, not a single path.')
+    if not isinstance(project, str) or not project.strip() or not root.is_absolute() or str(root).startswith('//'):
         raise ValueError('Specify a project and an absolute local state directory.')
     directory = root.resolve() / hashlib.sha256(project.encode()).hexdigest()
     for static in static_roots:
@@ -30,7 +33,7 @@ def project_directory(root: Path, project: str, static_roots: tuple[Path, ...]) 
     for path in (directory, directory / 'blobs'):
         path.mkdir(mode=0o700, parents=True, exist_ok=True)
         info = path.lstat()
-        if path.is_symlink() or info.st_uid != os.geteuid() or info.st_mode & 0o077:
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o077:
             raise ValueError('Document state requires a private directory.')
     return directory
 
@@ -38,7 +41,7 @@ def project_directory(root: Path, project: str, static_roots: tuple[Path, ...]) 
 @contextmanager
 def initializing(directory: Path) -> Iterator[None]:
     # Concurrent transitions to WAL can fail immediately, ignoring SQLite's busy timeout.
-    with (directory / 'initialize.lock').open('a') as lock:
+    with os.fdopen(os.open(directory / 'initialize.lock', os.O_WRONLY | os.O_CREAT, 0o600), 'w') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         yield
 

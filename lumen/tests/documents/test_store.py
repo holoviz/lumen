@@ -2,15 +2,16 @@ import os
 import sqlite3
 
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from io import BytesIO
 from threading import Barrier
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
 from lumen.documents import (
-    DocumentError, DocumentLibrary, library, store, worker,
+    DocumentError, DocumentLibrary, blobs, library, store, worker,
 )
 from lumen.documents.policy import Access, Policy
 from lumen.documents.store import SQLiteStore
@@ -51,6 +52,46 @@ def test_database_per_project_and_reopen(tmp_path, repository):
         db.execute('PRAGMA user_version = 99')
     with pytest.raises(DocumentError, match='version'):
         SQLiteStore(tmp_path, 'reports', owner)
+
+
+def test_reopen_restores_wal_for_an_existing_schema(tmp_path, repository):
+    database, = tmp_path.glob('*/documents.sqlite3')
+    with closing(sqlite3.connect(database)) as db:
+        assert db.execute('PRAGMA journal_mode = DELETE').fetchone()[0] == 'delete'
+    reopened = SQLiteStore(tmp_path, 'reports', owner)
+    with reopened.transaction() as db:
+        assert db.execute('PRAGMA journal_mode').fetchone()[0] == 'wal'
+
+
+def test_reopen_skips_schema_lock_and_session_binding_skips_cleanup(tmp_path, repository, monkeypatch):
+    first = publish(repository, repository.prepare(repository.create_collection(), 'file'))
+    monkeypatch.setattr(blobs, 'initializing', Mock(side_effect=AssertionError('already initialized')))
+    reopened = SQLiteStore(tmp_path, 'reports', owner)
+    monkeypatch.setattr(SQLiteStore, 'cleanup', Mock(side_effect=AssertionError('unexpected cleanup')))
+    session = reopened.with_access(lambda *args: Access('Bob'))
+    assert session.list() == ()
+    assert reopened.resolve(first.document_id) == first
+
+
+@pytest.mark.parametrize('invalid', ['', '  ', 123])
+def test_publication_requires_nonblank_strings(repository, invalid):
+    collection = repository.create_collection()
+    with pytest.raises(ValueError, match='external ID'):
+        repository.prepare(collection, invalid)
+    target = repository.prepare(collection, 'file')
+    with pytest.raises(ValueError, match='title'):
+        repository.publish(target, BytesIO(b'ok'), title=invalid, parser_profile='pdf-1')
+    with pytest.raises(ValueError, match='parser profile'):
+        publish(repository, target, profile=invalid)
+    assert repository.list() == ()
+
+
+def test_only_policy_objects_can_set_grants(repository):
+    with pytest.raises(TypeError, match='Policy'):
+        repository.create_collection({'assistant': True})
+    collection = repository.create_collection()
+    with pytest.raises(TypeError, match='Policy'):
+        repository.set_policy(collection, True)
 
 
 def test_simultaneous_first_open(tmp_path):
@@ -201,6 +242,26 @@ def test_expiry_keeps_blob_shared_with_current_parser(tmp_path):
     assert not list(tmp_path.glob('*/blobs/*'))
 
 
+async def test_library_resolves_a_quote_from_a_published_pdf(repository):
+    pytest.importorskip('pypdfium2')
+    pytest.importorskip('pypdf')
+    from lumen.tests.documents.test_pdf import line, make_pdf
+
+    collection = repository.create_collection(Policy(assistant=True))
+    first = publish(
+        repository, repository.prepare(collection, 'file'), make_pdf(line('Revenue 28.4')),
+        profile=DocumentLibrary.parser_profile(),
+    )
+    with DocumentLibrary(repository) as documents:
+        page = await documents.read(first.document_id)
+    anchor = page.resolve('28.4')
+    assert (anchor.page, anchor.start, anchor.end) == (1, 8, 12)
+    assert anchor.quads
+    assert repository.resolve(
+        anchor.document_id, version=anchor.version, extraction_id=anchor.extraction_id, assistant=True,
+    ) == first
+
+
 async def test_assistant_rechecks_policy_on_cache_hits_and_after_parsing(repository, monkeypatch):
     collection = repository.create_collection()
     first = publish(repository, repository.prepare(collection, 'file'))
@@ -213,16 +274,36 @@ async def test_assistant_rechecks_policy_on_cache_hits_and_after_parsing(reposit
         assert await documents.list() == ()
         repository.set_policy(collection, Policy(assistant=True))
         assert await documents.list() == repository.list()
+        snapshot = Mock(wraps=repository.snapshot)
+        monkeypatch.setattr(repository, 'snapshot', snapshot)
         assert await documents.read(doc) is result
         assert await documents.read(doc) is result
+        snapshot.assert_called_once_with(doc, assistant=True)
         parser.assert_awaited_once_with(b'first', doc, first.version, first.extraction_id, 1)
         repository.set_policy(collection, Policy())
         with pytest.raises(DocumentError):
             await documents.read(doc)
+        snapshot.assert_called_once_with(doc, assistant=True)
         repository.set_policy(collection, Policy(assistant=True))
         parser.side_effect = lambda *args: repository.delete(doc)
         with pytest.raises(DocumentError):
             await documents.read(doc, 2)
+
+
+async def test_library_rechecks_profile_if_replaced_before_snapshot(repository, monkeypatch):
+    collection = repository.create_collection(Policy(assistant=True))
+    first = publish(repository, repository.prepare(collection, 'file'))
+    monkeypatch.setattr(library, '_profile', lambda: 'pdf-1')
+    snapshot = repository.snapshot
+
+    def replace_before_read(document_id, **kwargs):
+        publish(repository, repository.prepare(collection, 'file'), profile='pdf-2')
+        return snapshot(document_id, **kwargs)
+
+    monkeypatch.setattr(repository, 'snapshot', replace_before_read)
+    with DocumentLibrary(repository) as documents, pytest.raises(DocumentError) as error:
+        await documents.read(first.document_id)
+    assert error.value.code == 'changed'
 
 
 async def test_library_never_relabels_a_different_parser(repository, monkeypatch):
