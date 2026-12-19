@@ -867,11 +867,11 @@ class SQLEditor(LumenEditor):
 
     @classmethod
     def _deserialize_component(
-        cls, component: Component, sql_spec: str, spec_dict: dict[str, Any], pipeline: Pipeline | None = None
+        cls, component: Component, yaml_spec: str, spec_dict: dict[str, Any], pipeline: Pipeline | None = None
     ) -> Component:
         spec_dict = deepcopy(spec_dict)
         pipeline_component = cast(Pipeline, component)
-        spec_dict["source"]["tables"][pipeline_component.table] = sql_spec
+        spec_dict["source"]["tables"][pipeline_component.table] = yaml_spec
         return type(pipeline_component).from_spec(spec_dict)
 
     def __panel__(self):

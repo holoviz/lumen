@@ -2,7 +2,7 @@ import base64
 
 from collections import Counter
 from functools import partial
-from typing import Any
+from typing import Any, cast
 
 import param
 import requests
@@ -399,7 +399,7 @@ class VegaLiteAgent(BaseCodeAgent):
         try:
             image_io = out.export("png")
             log_debug("Successfully exported plot image for vision analysis")
-            return image_io.getvalue()
+            return cast(bytes, image_io.getvalue())
         except Exception as e:
             log_debug(f"Failed to export plot image: {e}")
             return None

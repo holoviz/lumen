@@ -550,7 +550,7 @@ def _point_chart(view: View) -> tuple[str, dict] | None:
     if any(key in spec for key in ("layer", "facet", "repeat", "concat", "hconcat", "vconcat", "transform")):
         return None
     mark = spec.get("mark")
-    kind = _POINT_KINDS.get(mark.get("type") if isinstance(mark, dict) else mark)
+    kind = cast(dict[object, str], _POINT_KINDS).get(mark.get("type") if isinstance(mark, dict) else mark)
     encoding = spec.get("encoding", {})
     axes = [encoding.get(axis) for axis in ("x", "y")]
     if kind is None or not all(isinstance(a, dict) and a.get("field") for a in axes):
@@ -593,7 +593,7 @@ def _vega_explorer_settings(spec: dict) -> dict[str, Any]:
     """hvPlot equivalents of a Vega-Lite chart's mark and encoding."""
     spec = spec["layer"][0] if spec.get("layer") else spec
     mark = spec.get("mark")
-    kind = _EXPLORER_KINDS.get(mark.get("type") if isinstance(mark, dict) else mark)
+    kind = cast(dict[object, str], _EXPLORER_KINDS).get(mark.get("type") if isinstance(mark, dict) else mark)
     if kind is None:
         raise ValueError("hvPlot has no kind for this chart's Vega-Lite mark, so it cannot be tweaked.")
     encoding = spec.get("encoding", {})
@@ -855,7 +855,9 @@ async def _gather(data: Source | Pipeline, jobs: list[tuple[str, Llm, list | Non
         nonlocal answered
         async with limit:
             if outer is not None:
-                step_title_callback.set(lambda title: outer(f"{answered} of {len(jobs)} answered · {title}"))
+                step_title_callback.set(
+                    lambda title, callback=outer: callback(f"{answered} of {len(jobs)} answered · {title}")
+                )
             start = time.monotonic()
             messages = [{"role": "user", "content": question}]
             try:
@@ -1347,7 +1349,9 @@ class Answer(param.Parameterized):
         self.param.update({key: value for key, value in other.param.values().items() if key != "name"})
         self._editor, self._context, self._sql_failed = other._editor, other._context, other._sql_failed
         if self._card is not None:
-            self._card[:] = self._card_parts()
+            card_objects = list(self._card)
+            card_objects[:] = self._card_parts()
+            setattr(self._card, "objects", card_objects)
 
     def with_spec(self, spec: dict | str) -> Answer:
         """
@@ -1611,7 +1615,7 @@ class Answer(param.Parameterized):
                 node for node in tree.find_all(EQ, NEQ, GT, GTE, LT, LTE, In, Between)
                 if isinstance(node.this, Column) and node.this.name == name
             ]
-            values = {_literals(node) for node in nodes} - {None}
+            values = {value for node in nodes if (value := _literals(node)) is not None}
             if not values:
                 compared = sorted({
                     node.this.name for node in tree.find_all(EQ, NEQ, GT, GTE, LT, LTE, In, Between)
@@ -1648,7 +1652,7 @@ class Answer(param.Parameterized):
                 inspect.Parameter(name, inspect.Parameter.KEYWORD_ONLY, default=value) for name, value in defaults.items()
             ])
         run.__doc__ = f"{self.question}\n\n{sql}"
-        run.sql = sql
+        setattr(run, "sql", sql)
         return run
 
     def _input_kinds(self) -> set[str]:
@@ -1963,7 +1967,7 @@ class Answer(param.Parameterized):
         if isinstance(view, hvPlotView) and view.kwargs.get("responsive"):
             # A responsive plot stretches to its container, and a notebook
             # output has no height to give it, so it would collapse
-            return Column(view, min_height=400, sizing_mode="stretch_both")
+            return cast(Callable[..., Column], Column)(view, min_height=400, sizing_mode="stretch_both")
         return view
 
     def _spec_card(self, language: str, text: str, chart_index: int) -> Card:
@@ -2007,7 +2011,11 @@ class Answer(param.Parameterized):
             self.param.update(spec=redrawn.spec, view=redrawn.view)
             self._editor = redrawn._editor
             redrawn_view = cast(View, redrawn.view)
-            self._card[chart_index] = self._chart_part(redrawn_view)
+            card = self._card
+            assert card is not None
+            card_objects = list(card)
+            card_objects[chart_index] = self._chart_part(redrawn_view)
+            setattr(card, "objects", card_objects)
             chart_spec = self._chart_spec()
             assert chart_spec is not None
             code.object = "```{}\n{}\n```".format(*chart_spec)

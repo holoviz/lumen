@@ -1273,7 +1273,7 @@ def wrap_logfire_on_method(cls, method_name: str):
     original_method = getattr(cls, method_name)
     if not hasattr(original_method, '_logfire_wrapped'):
         wrapped_method = wrap_logfire()(original_method)
-        wrapped_method._logfire_wrapped = True
+        setattr(wrapped_method, "_logfire_wrapped", True)
         setattr(cls, method_name, wrapped_method)
 
 

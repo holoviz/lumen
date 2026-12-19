@@ -7,7 +7,8 @@ from typing import Any
 
 import param
 
-from panel.custom import Child, JSComponent
+from panel.custom import JSComponent
+from panel.viewable import Child
 
 
 class Details(JSComponent):
@@ -43,9 +44,9 @@ class Details(JSComponent):
         """Send message to JS when collapsed state changes in Python"""
         self._send_msg({"type": "update_collapsed", "collapsed": self.collapsed})
 
-    def _handle_msg(self, msg):
+    def _handle_msg(self, data):
         """Handle messages from JS"""
-        if 'collapsed' in msg:
-            collapsed = msg['collapsed']
+        if 'collapsed' in data:
+            collapsed = data['collapsed']
             with param.discard_events(self):
                 self.collapsed = collapsed

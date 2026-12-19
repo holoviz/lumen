@@ -305,9 +305,9 @@ class MetadataLookup(VectorLookupTool):
                 or known_count < current_table_count
             ):
                 if isinstance(source, DuckDBSource):
-                    self._raw_metadata[source.name] = source.get_metadata()
+                    self._raw_metadata[source.name] = source.get_metadata(None)
                 else:
-                    metadata_task = asyncio.create_task(asyncio.to_thread(source.get_metadata))
+                    metadata_task = asyncio.create_task(asyncio.to_thread(source.get_metadata, None))
                     self._raw_metadata[source.name] = metadata_task
                     tasks.append(metadata_task)
 

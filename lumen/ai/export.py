@@ -96,13 +96,13 @@ def format_output(output: Any, spec: dict | None = None, load_spec: str = "yaml.
 
     with config.param.update(serializer='csv'):
         try:
-            spec = yaml.dump(component.to_spec() if spec is None else spec, sort_keys=False)
+            yaml_spec = yaml.dump(component.to_spec() if spec is None else spec, sort_keys=False)
         except (TypeError, yaml.YAMLError):
             return None, None
     read_code = [
         # A repr, not a triple-quoted string, so no value in the data or SQL
         # can end the string and run as code
-        f'yaml_spec = {spec!r}',
+        f'yaml_spec = {yaml_spec!r}',
         f'spec = {load_spec}',
     ]
     if isinstance(component, Pipeline):
