@@ -8,7 +8,8 @@ from .library import DocumentLibrary
 from .models import Anchor, DocumentError, Page
 
 _MAX_HITS = 24
-NUMBER = re.compile(r'(?:(?<![\w.,])[+\u2212-])?(?:\d+(?:[.,]\d+)*|[.,]\d+)(?:[eE][+-]?\d+)?%?')
+_SIGNS = '+\u2212-'
+NUMBER = re.compile(rf'(?:(?<![\w.,])[{_SIGNS}])?(?:\d+(?:[.,]\d+)*|[.,]\d+)(?:[eE][+-]?\d+)?%?')
 
 
 def _number_cuts(text: str):
@@ -19,7 +20,7 @@ def _number_cuts(text: str):
         for offset in range(start + 1, end):
             cuts[offset] = span
         # Starting at the separator in 10-20 would turn the second value into -20.
-        if start and text[start - 1] in '+\u2212-':
+        if start and text[start - 1] in _SIGNS and text[start] not in _SIGNS:
             cuts[start - 1] = (start - 1, start)
     return cuts
 
@@ -69,7 +70,7 @@ def _matches(page: Page, query: str):
             # Keep the entire matched number, even when it extends beyond the context window.
             start = cuts[left][0] if left in cuts else left
             end = cuts[right][1] if right in cuts else right
-            if start in cuts:
+            if start > 0 and start in cuts:
                 # Include the number preceding a matched range separator.
                 start = cuts[start - 1][0] if start - 1 in cuts else start - 1
         if end - start <= 1024:

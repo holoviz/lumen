@@ -335,6 +335,18 @@ async def test_search_context_keeps_numbers_and_range_signs_intact(text, query):
         assert not await Citation.from_anchor(page.resolve('-20'), 'report.pdf').verify(library)
 
 
+@pytest.mark.parametrize(('text', 'query'), [
+    ('--20', '--20'), ('+-20', '+-20'), ('\u2212-20', '\u2212-20'), ('--2024 report', '--2024'),
+])
+async def test_consecutive_signs_at_page_start_preserve_the_full_passage(text, query):
+    page = text_page(text)
+    library = SimpleNamespace(read=AsyncMock(return_value=page))
+    hit, = await Search(query, ('doc',)).scan(library)
+    passage, = passages(page)
+    assert hit == passage == page.resolve(text, start=0)
+    assert await Citation.from_anchor(hit, 'report.pdf').verify(library)
+
+
 async def test_non_visible_text_has_no_passage_or_search_marker():
     page = replace(text_page('target'), quads=(None,) * 6)
     library = SimpleNamespace(read=AsyncMock(return_value=page))
