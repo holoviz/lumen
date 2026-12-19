@@ -1490,7 +1490,7 @@ class ExecutableTask(Task, ContextProvider):
         subpath = f"{path} -> {self.name}" if path else self.name
         value_ctx = dict((self.context or {}), **(context or {}))
         issues = validate_task_inputs(
-            self, value_ctx, available_types, subpath
+            self, value_ctx, available_types or {}, subpath
         )
         types_out = collect_task_outputs(self)
         if path is None and issues and raise_on_error:

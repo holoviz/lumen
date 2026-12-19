@@ -36,6 +36,7 @@ from lumen.config import SOURCE_TABLE_SEPARATOR
 from lumen.data.catalog import get_metaset
 from lumen.pipeline import Pipeline
 from lumen.util import as_pandas
+from lumen.views import VegaLiteView
 
 MAX_ROWS = 20
 MAX_ANSWER_LENGTH = 4000
@@ -398,7 +399,7 @@ def _snapshot(prompt: str, plan: Any, messages: list[Any], previous_tasks: tuple
     for task in tasks:
         for view in task.views:
             if isinstance(view, VegaLiteEditor):
-                spec = view.component.spec
+                spec = cast(VegaLiteView, view.component).spec
                 layers = spec.get("layer", [spec]) if isinstance(spec, dict) else []
                 for layer in layers:
                     mark = layer.get("mark") if isinstance(layer, dict) else None
@@ -505,13 +506,16 @@ class LumenSubject:
 
     async def run(self, inputs: Inputs, model: Any, source: Any, documents: list[Any] | None = None) -> Output:
         llm = model
+        ui: ExplorerUI | None
         if inputs.agents:
+            ui = None
             context = {"source": source, "sources": [source]}
             interface = ChatInterface()
         else:
             ui = ExplorerUI(data=source, llm=llm, **(self.ui_params or {}))
             context = ui.context
-            interface = ui.interface
+            # ExplorerUI configures a ChatInterface during construction.
+            interface = cast(ChatInterface, ui.interface)
             source = context["source"]
         slugs = [f"{source.name}{SOURCE_TABLE_SEPARATOR}{table}" for table in source.get_tables()]
         context["metaset"] = await get_metaset([source], slugs)
@@ -529,13 +533,13 @@ class LumenSubject:
         turns = []
         for prompt in inputs.prompts:
             before = len(interface.objects)
-            previous_plan = None if inputs.agents else ui._exploration["view"].plan
+            previous_plan = None if ui is None else ui._exploration["view"].plan
             previous_tasks = tuple(previous_plan) if previous_plan is not None else ()
             plan = None
             interface.send(prompt, user="User", respond=False)
             with llm.capture_usage() as scope, llm.trace() as tool_calls:
                 try:
-                    if inputs.agents:
+                    if ui is None:
                         plan = _direct_plan(inputs, llm, context, interface, prompt, self.agent_params, self.sql_cleanup)
                         with warnings.catch_warnings():
                             warnings.filterwarnings("ignore", message="Widget.name is deprecated", category=PendingDeprecationWarning)
