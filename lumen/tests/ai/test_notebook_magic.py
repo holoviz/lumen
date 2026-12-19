@@ -7,9 +7,13 @@ import pytest
 
 IPython = pytest.importorskip("IPython")
 
+import pandas as pd
+
 from IPython.core.error import UsageError
 from IPython.core.interactiveshell import InteractiveShell
+from pydantic_ai.models.test import TestModel as OfflineModel
 
+from lumen.ai import configure, read
 from lumen.ai.notebook import load_ipython_extension
 
 
@@ -26,19 +30,24 @@ def shell():
 def test_cell_magic_asks_the_cell_with_variables_filled_in(shell):
     with patch("lumen.ai.notebook.ask", return_value="answer") as ask:
         result = shell.run_cell_magic("lumen", "penguins --as heaviest", "Which species was heaviest in {year}?\n")
-    ask.assert_called_once_with("the source", "Which species was heaviest in 2008?", confirm=False)
+    ask.assert_called_once_with("the source", "Which species was heaviest in 2008?")
     assert result == "answer" and shell.user_ns["heaviest"] == "answer"
 
 
 def test_line_magic_asks_the_rest_of_the_line(shell):
-    with patch("lumen.ai.notebook.ask", return_value="answer") as ask:
-        # Run as a cell, so IPython expands {year} on the line as it does in a notebook
-        shell.run_cell("%lumen penguins --confirm How many penguins in {year}?")
-    ask.assert_called_once_with("the source", "How many penguins in 2008?", confirm=True)
-    assert shell.user_ns["_lumen"] == "answer"
+    shell.user_ns["penguins"] = read(pd.DataFrame({"year": [2008]}))
+    previous = configure()["llm"]
+    try:
+        configure(llm=OfflineModel(call_tools=[], custom_output_text="One."))
+        shell.run_cell("%lumen penguins How many penguins in {year}?")
+    finally:
+        configure(llm=previous)
+    assert shell.user_ns["_lumen"].value == "One."
+    assert shell.user_ns["_lumen"].question == "How many penguins in 2008?"
 
 
 @pytest.mark.parametrize("line, cell, message", [
+    ("penguins --confirm", "Rows?", "--confirm is no longer supported"),
     ("nothing", "Rows?", "No variable named 'nothing'"),
     ("penguins", "Rows in {month}?", "names {month}"),
     ("penguins", "   ", "Write the question"),
@@ -65,5 +74,5 @@ def test_a_quote_in_the_question_is_kept(shell):
 
 @pytest.mark.parametrize("cell", ["Rows {", "Row {0}", "Row {year.nope}"])
 def test_a_stray_brace_is_a_usage_error(shell, cell):
-    with pytest.raises(UsageError, match="brace|variable"):
+    with pytest.raises(UsageError, match=r"brace|variable"):
         shell.run_cell_magic("lumen", "penguins", cell)

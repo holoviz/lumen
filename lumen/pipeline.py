@@ -45,6 +45,7 @@ from .validation import ValidationError, match_suggestion_message
 
 if TYPE_CHECKING:
     from panel_flowdash.queryable import ColumnMeta, Predicate, UnappliedFilter
+    from pydantic_ai.models import Model
 
     from .ai.answer import Answer, Answers
     from .ai.llm import Llm
@@ -366,36 +367,34 @@ class Pipeline(Viewer, Component):
         self._update_data()
 
     def ask(
-        self, question: str, *, llm: Llm | None = None, agents: list | None = None, confirm: bool = False,
-        returns: Any = None,
+        self, question: str, *, llm: Llm | Model | str | None = None,
+        returns: Any = None, **options,
     ) -> Answer:
         """
         Ask this pipeline's table a question with Lumen AI and return the Answer.
 
-        ``llm`` defaults to the first provider with an API key set, and
-        ``agents`` to the ones :func:`lumen.ai.answer.ask` picks for the data.
+        ``llm`` defaults to the first provider with an API key set.
         """
         # Deferred: lumen.ai pulls in the Panel UI stack, which import lumen avoids
         from .ai.answer import ask
-        return ask(self, question, llm=llm, agents=agents, confirm=confirm, returns=returns)
+        return ask(self, question, llm=llm, returns=returns, **options)
 
     async def aask(
-        self, question: str, *, llm: Llm | None = None, agents: list | None = None, confirm: bool = False,
-        returns: Any = None,
+        self, question: str, *, llm: Llm | Model | str | None = None,
+        returns: Any = None, **options,
     ) -> Answer:
         """
         Ask this pipeline's table a question with Lumen AI and await the Answer.
 
-        ``llm`` defaults to the first provider with an API key set, and
-        ``agents`` to the ones :func:`lumen.ai.answer.aask` picks for the data.
+        ``llm`` defaults to the first provider with an API key set.
         """
         # Deferred: lumen.ai pulls in the Panel UI stack, which import lumen avoids
         from .ai.answer import aask
-        return await aask(self, question, llm=llm, agents=agents, confirm=confirm, returns=returns)
+        return await aask(self, question, llm=llm, returns=returns, **options)
 
     def ask_many(
-        self, questions: list[str], *, llm: Llm | None = None, agents: list | None = None,
-        returns: Any = None, concurrency: int = 4,
+        self, questions: list[str], *, llm: Llm | Model | str | None = None,
+        returns: Any = None, concurrency: int = 4, **options,
     ) -> Answers:
         """
         Ask this pipeline's table several independent questions at once and return their
@@ -403,11 +402,11 @@ class Pipeline(Viewer, Component):
         """
         # Deferred: lumen.ai pulls in the Panel UI stack, which import lumen avoids
         from .ai.answer import ask_many
-        return ask_many(self, questions, llm=llm, agents=agents, returns=returns, concurrency=concurrency)
+        return ask_many(self, questions, llm=llm, returns=returns, concurrency=concurrency, **options)
 
     async def aask_many(
-        self, questions: list[str], *, llm: Llm | None = None, agents: list | None = None,
-        returns: Any = None, concurrency: int = 4,
+        self, questions: list[str], *, llm: Llm | Model | str | None = None,
+        returns: Any = None, concurrency: int = 4, **options,
     ) -> Answers:
         """
         Ask this pipeline's table several independent questions at once and await their
@@ -415,7 +414,7 @@ class Pipeline(Viewer, Component):
         """
         # Deferred: lumen.ai pulls in the Panel UI stack, which import lumen avoids
         from .ai.answer import aask_many
-        return await aask_many(self, questions, llm=llm, agents=agents, returns=returns, concurrency=concurrency)
+        return await aask_many(self, questions, llm=llm, returns=returns, concurrency=concurrency, **options)
 
     def __panel__(self) -> Viewer:
         """

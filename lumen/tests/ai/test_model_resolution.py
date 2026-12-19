@@ -1,6 +1,8 @@
 import pandas as pd
 import pytest
 
+from pydantic_ai.models.test import TestModel as OfflineModel
+
 import lumen.ai.answer as answer_module
 
 from lumen.ai import llm as L
@@ -8,7 +10,6 @@ from lumen.ai.answer import aask, configure
 from lumen.ai.models import (
     model_fingerprint, model_label, resolve_model, to_pydantic_ai,
 )
-from lumen.tests.ai.conftest import MockLLM
 
 
 def _require(provider):
@@ -19,7 +20,7 @@ def _require(provider):
 
 @pytest.fixture(autouse=True)
 def fresh_settings(monkeypatch):
-    monkeypatch.setattr(answer_module, "_settings", {"agents": None, "llm": None, "backend": None, "cache": False})
+    monkeypatch.setattr(answer_module, "_settings", {"max_rows": 1_000_000, "llm": None, "cache": False})
     for var in ("LUMEN_AI_BACKEND", "LUMEN_AI_PROVIDER", "LUMEN_AI_MODEL"):
         monkeypatch.delenv(var, raising=False)
 
@@ -104,85 +105,36 @@ def test_to_pydantic_ai_refuses_llms_without_a_pydantic_ai_model(make):
         to_pydantic_ai(make())
 
 
-def test_an_llm_resolves_to_itself_on_the_legacy_backend():
-    llm = L.OpenAI(api_key="k")
-    resolved = resolve_model(llm)
-    assert resolved.model is llm
-    assert resolved.kind == "legacy"
-    assert resolved.label == "openai:gpt-6-luna"
-    assert resolved.fingerprint == model_fingerprint(llm)
-
-
-def test_a_pydantic_ai_model_resolves_to_the_agent_backend():
-    pytest.importorskip("pydantic_ai")
-    from pydantic_ai.models.test import TestModel
-
-    model = TestModel()
+def test_a_pydantic_ai_model_is_used_as_given():
+    model = OfflineModel()
     resolved = resolve_model(model)
     assert resolved.model is model
-    assert resolved.kind == "agent"
     assert resolved.label == f"test:{model.model_name}"
 
 
-def test_a_pydantic_ai_provider_string_resolves_to_a_pydantic_ai_model(monkeypatch):
+def test_a_provider_string_uses_the_native_model(monkeypatch):
     _require("openai")
     monkeypatch.setenv("OPENAI_API_KEY", "k")
     resolved = resolve_model("openai:gpt-5.4-mini")
-    assert resolved.kind == "agent"
     assert resolved.model.system == "openai"
-    assert resolved.model.model_name == "gpt-5.4-mini"
     assert resolved.label == "openai:gpt-5.4-mini"
 
 
-def test_a_lumen_only_provider_string_builds_a_lumen_llm():
-    resolved = resolve_model("kilo:anthropic/claude-x")
-    assert isinstance(resolved.model, L.Kilo)
-    assert resolved.kind == "legacy"
-    assert resolved.model.model_kwargs["default"]["model"] == "anthropic/claude-x"
-    assert resolved.label == "kilo:anthropic/claude-x"
-
-
-def test_a_provider_string_without_a_model_uses_the_class_default():
-    resolved = resolve_model("kilo")
-    assert isinstance(resolved.model, L.Kilo)
-    assert resolved.model.model_kwargs == L.Kilo.param.model_kwargs.default
-
-
-def test_the_legacy_backend_builds_a_lumen_llm_from_any_lumen_provider():
-    resolved = resolve_model("openai:gpt-x", backend="legacy")
-    assert isinstance(resolved.model, L.OpenAI)
-    assert resolved.model.model_kwargs["default"]["model"] == "gpt-x"
-
-
-def test_the_agent_backend_converts_an_llm():
+@pytest.mark.parametrize("spec", ["kilo", "kilo:anthropic/claude-x", L.Kilo()])
+def test_kilo_uses_its_openai_compatible_endpoint_without_a_key(spec, monkeypatch):
     _require("openai")
-    resolved = resolve_model(L.OpenAI(api_key="k"), backend="agent")
-    assert resolved.kind == "agent"
-    assert resolved.model.model_name == "gpt-6-luna"
+    monkeypatch.delenv("KILO_API_KEY", raising=False)
+    resolved = resolve_model(spec)
+    model = resolved.model
+    assert resolved.label == model_label(model) == f"kilo:{model.model_name}"
+    assert model.model_name == ("anthropic/claude-x" if spec == "kilo:anthropic/claude-x" else L.Kilo().model_kwargs["default"]["model"])
+    assert model.base_url == "https://api.kilo.ai/api/gateway/"
 
 
-def test_the_agent_backend_converts_a_lumen_only_provider_string():
-    _require("openai")
-    resolved = resolve_model("kilo:anthropic/claude-x", backend="agent")
-    assert resolved.kind == "agent"
-    assert resolved.model.model_name == "anthropic/claude-x"
-    assert resolved.model.base_url == "https://api.kilo.ai/api/gateway/"
-
-
-def test_the_backend_comes_from_the_environment(monkeypatch):
-    monkeypatch.setenv("LUMEN_AI_BACKEND", "legacy")
-    assert resolve_model("openai:gpt-x").kind == "legacy"
-    monkeypatch.setenv("LUMEN_AI_BACKEND", "nonsense")
-    with pytest.raises(ValueError, match="backend must be one of"):
-        resolve_model("openai:gpt-x")
-
-
-def test_the_legacy_backend_refuses_a_pydantic_ai_model():
-    pytest.importorskip("pydantic_ai")
-    from pydantic_ai.models.test import TestModel
-
-    with pytest.raises(TypeError, match="legacy backend runs Lumen Llm"):
-        resolve_model(TestModel(), backend="legacy")
+@pytest.mark.parametrize("spec", ["claude-code", "mlx", "litellm", "llama-cpp", "webllm", "azure-mistral", L.CodexCli()])
+def test_unconvertible_provider_names_an_alternative(spec):
+    with pytest.raises(TypeError, match="OpenAI-compatible server"):
+        resolve_model(spec)
 
 
 def test_resolve_model_refuses_other_objects():
@@ -221,108 +173,48 @@ def test_model_label_without_a_model_name():
     assert model_label(L.ClaudeCode()) == "claude-code"
 
 
-def test_configure_keeps_an_llm_as_it_is():
-    llm = MockLLM()
-    settings = configure(llm=llm)
-    assert settings["llm"] is llm
-    assert settings["backend"] is None
-
-
-def test_configure_keeps_a_string_and_builds_one_lumen_llm_from_it():
-    assert configure(llm="kilo:kilo-auto/free")["llm"] == "kilo:kilo-auto/free"
-    llm = answer_module._default_llm()
-    assert isinstance(llm, L.Kilo)
-    assert answer_module._default_llm() is llm
-
-
-def test_configure_lowercases_the_backend():
-    assert configure(backend="AGENT")["backend"] == "agent"
-
-
-def test_configure_refuses_an_unknown_backend():
-    with pytest.raises(ValueError, match="backend must be one of"):
-        configure(backend="other")
-
-
-def test_configure_applies_the_backend_to_the_llm_given_with_it():
-    configure(llm="openai:gpt-x", backend="legacy")
-    assert isinstance(answer_module._default_llm(), L.OpenAI)
-
-
-def test_a_backend_set_after_the_llm_still_applies_to_it(monkeypatch):
-    # Nothing is built at configure time, so no key or pydantic-ai is needed
-    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
-    configure(llm="openai:gpt-x")
-    configure(backend="legacy")
-    llm = answer_module._default_llm()
-    assert isinstance(llm, L.OpenAI)
-    assert llm.model_kwargs["default"]["model"] == "gpt-x"
-
-
-def test_lumen_ai_backend_is_read_when_asking(monkeypatch):
-    configure(llm="openai:gpt-x")
-    monkeypatch.setenv("LUMEN_AI_BACKEND", "legacy")
-    assert isinstance(answer_module._default_llm(), L.OpenAI)
-
-
-async def test_a_pydantic_ai_string_runs_on_the_agent_backend(monkeypatch):
-    _require("openai")
-    from lumen.ai._agent_backend import AgentBackend
-
-    monkeypatch.setenv("OPENAI_API_KEY", "dummy")
-    configure(llm="openai:gpt-x")
-    backend = await answer_module._backend(answer_module.read(pd.DataFrame({"a": [1]})), None, None, None)
-    assert isinstance(backend, AgentBackend)
-    assert backend.model.model_name == "gpt-x"
-
-
-async def test_a_pydantic_ai_model_runs_on_the_agent_backend():
-    pytest.importorskip("pydantic_ai")
-    from pydantic_ai.models.test import TestModel
-
-    from lumen.ai._agent_backend import AgentBackend
-
-    model = TestModel()
-    configure(llm=model)
-    backend = await answer_module._backend(answer_module.read(pd.DataFrame({"a": [1]})), None, None, None)
-    assert isinstance(backend, AgentBackend) and backend.model is model
-
-
-async def test_an_llm_stays_on_the_legacy_backend_under_auto():
-    llm = MockLLM()
+@pytest.mark.parametrize("llm", [L.Kilo(), "kilo:kilo-auto/free", OfflineModel()])
+def test_configured_model_is_shared(llm):
     configure(llm=llm)
-    backend = await answer_module._backend(answer_module.read(pd.DataFrame({"a": [1]})), None, None, None)
-    assert isinstance(backend, answer_module.LegacyBackend) and backend.planner.llm is llm
+    first = answer_module._answer_model()
+    assert first is answer_module._answer_model()
+    override = OfflineModel()
+    assert answer_module._answer_model(override) is override
 
 
-def test_to_pydantic_ai_refuses_an_llm_it_does_not_know():
-    with pytest.raises(TypeError, match="no pydantic-ai equivalent"):
-        to_pydantic_ai(MockLLM())
+def test_environment_provider_and_model(monkeypatch):
+    monkeypatch.setenv("LUMEN_AI_PROVIDER", "kilo")
+    monkeypatch.setenv("LUMEN_AI_MODEL", "custom")
+    model = answer_module._answer_model()
+    assert model.model_name == "custom" and "kilo.ai" in model.base_url
+    configure(llm=OfflineModel())
+    assert isinstance(answer_module._answer_model(), OfflineModel)
 
 
-async def test_asking_an_llm_on_the_agent_backend_converts_it_or_says_why_not():
-    configure(llm=MockLLM())
-    configure(backend="agent")
-    with pytest.raises(TypeError, match="no pydantic-ai equivalent"):
-        await aask(pd.DataFrame({"a": [2]}), "How many rows?")
+def test_unsupported_environment_provider_names_an_alternative(monkeypatch):
+    monkeypatch.setenv("LUMEN_AI_PROVIDER", "webllm")
+    with pytest.raises(TypeError, match="OpenAI-compatible server"):
+        answer_module._answer_model()
 
 
-async def test_lumen_ai_backend_agent_converts_an_llm(monkeypatch):
-    _require("openai")
-    from lumen.ai._agent_backend import AgentBackend
-
-    monkeypatch.setenv("LUMEN_AI_BACKEND", "agent")
-    llm = L.OpenAI(api_key="k", model_kwargs={"default": {"model": "gpt-x"}})
-    backend = await answer_module._backend(answer_module.read(pd.DataFrame({"a": [1]})), llm, None, None)
-    assert isinstance(backend, AgentBackend) and backend.model.model_name == "gpt-x"
-    again = await answer_module._backend(answer_module.read(pd.DataFrame({"a": [1]})), llm, None, None)
-    assert again.model is backend.model
+def test_provider_key_order(monkeypatch):
+    monkeypatch.setenv("OPENAI_API_KEY", "k")
+    monkeypatch.setenv("GROQ_API_KEY", "k")
+    answer_module._env_model.cache_clear()
+    try:
+        assert answer_module._answer_model().system == "openai"
+    finally:
+        answer_module._env_model.cache_clear()
 
 
-def test_legacy_only_helpers_still_refuse_a_pydantic_ai_model():
-    pytest.importorskip("pydantic_ai")
-    from pydantic_ai.models.test import TestModel
-
-    configure(llm=TestModel())
-    with pytest.raises(NotImplementedError, match="needs a Lumen LLM"):
-        answer_module._default_llm()
+async def test_backend_settings_warn_and_do_not_route_to_legacy(monkeypatch):
+    model = OfflineModel(call_tools=[], custom_output_text="OK")
+    with pytest.warns(FutureWarning, match="agent backend is the only"):
+        assert "backend" not in configure(llm=model, backend="legacy")
+    source = answer_module.read(pd.DataFrame({"a": [1]}))
+    with pytest.warns(FutureWarning, match="agent backend is the only"):
+        assert source.ask("Q?", backend="auto").value == "OK"
+    monkeypatch.setenv("LUMEN_AI_BACKEND", "legacy")
+    with pytest.warns(FutureWarning, match="LUMEN_AI_BACKEND") as caught:
+        assert (await aask(source, "Q?")).value == "OK"
+    assert len(caught) == 1

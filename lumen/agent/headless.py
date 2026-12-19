@@ -11,6 +11,7 @@ import asyncio
 import copy
 import os
 import re
+import time
 
 from collections.abc import (
     Callable, Iterable, Iterator, Mapping, Sequence,
@@ -126,6 +127,7 @@ class TurnResult:
     tool_errors: list[str] = field(default_factory=list)
     """The ids of the tool calls whose result was an error or a refusal, e.g. a retry the model was asked to fix."""
     error: str | None = None
+    tool_seconds: dict[str, float] = field(default_factory=dict)
 
 
 class AgentSession:
@@ -197,11 +199,18 @@ class AgentSession:
         self.approve = approve
         self._results: dict[str, str] = {}
         self._errors: list[str] = []
+        self._started: dict[str, float] = {}
+        self._seconds: dict[str, float] = {}
         self._unsubscribe = self.runner.state.subscribe(self._on_event)
         self.recorder = ModelTraceRecorder(self.runner, trace) if trace is not None else None
 
     def _on_event(self, event: ev.Event):
+        if isinstance(event, ev.ToolCallEnd):
+            # ToolCallEnd marks the end of argument streaming, before execution.
+            self._started[event.tool_call_id] = time.monotonic()
         if isinstance(event, ev.ToolCallResult):
+            if (start := self._started.pop(event.tool_call_id, None)) is not None:
+                self._seconds[event.tool_call_id] = time.monotonic() - start
             self._results[event.tool_call_id] = event.content if isinstance(event.content, str) else str(event.content)
             if event.is_error:
                 self._errors.append(event.tool_call_id)
@@ -234,6 +243,7 @@ class AgentSession:
         """Run the agent on ``prompt``, continuing the conversation, and report what the turn did."""
         before = self._configs()
         self._results, self._errors = {}, []
+        self._started, self._seconds = {}, {}
         history = len(self.runner.messages)
         metered = len(self.model.responses)
         self.deps.start_request()
@@ -255,6 +265,7 @@ class AgentSession:
             responses=self.model.responses[metered:],
             tool_results=dict(self._results),
             tool_errors=list(self._errors),
+            tool_seconds=self._seconds,
             error=f"{type(error).__name__}: {error}" if error is not None else None,
         )
 
@@ -341,6 +352,7 @@ class TurnStep:
     ``"success"``; ``"error"`` when the tool refused or the model was asked to
     retry it; or ``"interrupted"`` when the run failed before the call returned.
     """
+    seconds: float | None = None
 
 
 def _turn_steps(turn: TurnResult) -> list[TurnStep]:
@@ -368,7 +380,10 @@ def _turn_steps(turn: TurnResult) -> list[TurnStep]:
                 steps.append(TurnStep(part.tool_name, part.args_as_dict(), "", "interrupted"))
                 continue
             failed = part.tool_call_id in errors or isinstance(result, RetryPromptPart)
-            steps.append(TurnStep(part.tool_name, part.args_as_dict(), content, "error" if failed else "success"))
+            steps.append(TurnStep(
+                part.tool_name, part.args_as_dict(), content, "error" if failed else "success",
+                turn.tool_seconds.get(part.tool_call_id),
+            ))
     return steps
 
 

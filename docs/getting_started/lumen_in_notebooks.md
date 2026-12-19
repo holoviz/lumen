@@ -1,13 +1,13 @@
 # :material-notebook: Lumen in notebooks
 
-Ask your data questions from a notebook cell and get back an answer, the SQL that produced it and a chart.
+Ask a question from a notebook cell. Lumen uses the same FlowDash agent as the app to inspect your tables, write SQL and draw charts.
 
-[![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/holoviz/lumen/blob/main/examples/notebooks/ask_in_a_notebook.ipynb)
+[![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/holoviz/lumen/blob/branch_2.0/examples/notebooks/ask_in_a_notebook.ipynb)
 
 ## Load data and ask
 
 ``` bash
-pip install "lumen[ai-openai]" "hvsampledata>=0.1.5"
+pip install "lumen[ai-openai] @ git+https://github.com/holoviz/lumen.git@branch_2.0" "hvsampledata>=0.1.5"
 ```
 
 ``` py title="Ask a question"
@@ -30,10 +30,10 @@ answer
 ## Look at the data first
 
 ``` py
-source.overview()
+source.overview(llm=Kilo())
 ```
 
-The overview lists each table's columns with their types, nulls, distinct counts and ranges, flags what looks wrong in the first 5,000 rows (missing values, duplicate rows, padded text, numbers stored as text, constant columns, outliers) and suggests five questions. In a notebook each question is a button that asks it and shows the answer below. Writing the questions is one LLM call, sent only what `share` allows; `source.overview(questions=False)` skips it. For a large table the distinct counts and ranges come from a sample, and the overview says so.
+The overview lists each table's columns with their types, nulls, distinct counts and ranges, flags what looks wrong in the first 5,000 rows (missing values, duplicate rows, padded text, numbers stored as text, constant columns, outliers) and suggests five questions. In a notebook each question is a button that asks it and shows the answer below. The model gets only what `share` allows when suggesting questions; `source.overview(questions=False)` skips it. For a large table the distinct counts and ranges come from a sample, and the overview says so.
 
 ## The answer
 
@@ -48,11 +48,11 @@ An `Answer` renders as a card with the text, the chart, and collapsed SQL, Spec 
 | `chart` | The chart to keep working with: an Altair chart for Vega-Lite (needs `altair`), the HoloViews object for hvPlot, so `answer.chart + other` and `.opts(...)` work |
 | `to_vega()` | The chart as a self-contained Vega-Lite spec with its data |
 | `view` / `spec` | The chart as a Lumen View and its Vega-Lite spec |
-| `plan` / `status` | The steps the planner ran and how they ended: `"success"`, `"error"` or `"unanswerable"` |
+| `plan` / `status` | The tools the agent called, in order, and whether the turn ended in `"success"` or `"error"` |
 | `error` | Why the question failed or cannot be answered |
 | `usage` | Tokens and, when the provider prices them, the cost of the answer's LLM calls, e.g. `answer.usage.input_tokens`; the card ends with a one-line summary |
 | `result` | The answer in the type asked for with `returns=`, see below |
-| `why` / `trace` | The planner's reasoning, and each step as it ran: actor, instruction, what it needed and provided, seconds, LLM calls and its SQL. `answer.plan.graph()` and `answer.plan.to_mermaid()` give how the steps feed each other |
+| `why` / `trace` | A summary and a list of steps. Each step records the tool, arguments, result, what it provided, seconds and SQL, if any |
 
 While a question runs, one line under the cell shows the step it is on. Interrupt the kernel to stop a `source.ask(...)` or `chat.ask(...)`; Lumen cancels the question and its LLM calls. An awaited `aask` is cancelled like any other task.
 
@@ -64,7 +64,7 @@ chat.ask("What is the average body mass per species?")
 chat.ask("Only keep the species above 4000 g")  # (1)!
 ```
 
-1. Each follow-up sees the earlier questions and runs on the data the last answer left.
+1. The agent sees the earlier questions and can reuse the previous result or query the original data.
 
 Displaying `chat` in a notebook shows it as a chat widget, starting with the answers so far. A question typed into it is asked with `chat.ask`, so the widget and your code share one conversation.
 
@@ -119,7 +119,7 @@ def test_penguins_in_2008():
     assert answer.result == 114
 ```
 
-`cassette` replays by default. Run the tests once with `LUMEN_AI_RECORD=1` to record with your LLM (or pass one, `cassette(path, llm)`), and commit the JSON file. A call that was not recorded, e.g. after a prompt changed, raises `MissingRecording` naming the closest recorded one; record again. `record(llm, path)` and `ReplayLLM(path)` are the two halves, for use outside a `with` block. Calls the LLM makes to tools are replayed as their final answer, without running the tools again.
+`cassette` replays by default. Run once with `LUMEN_AI_RECORD=1` to record with the configured model or one you pass to `cassette(path, llm)`. Replay returns the recorded pydantic-ai responses in order. The tools still run locally, so the test needs its input data. A changed prompt or a missing response raises `MissingRecording`. Record older Lumen cassettes again. For separate recording and replay, use `with record(llm, path) as model:` and `ReplayModel(path)`.
 
 Recording again replaces the file, so calls a changed prompt no longer makes do not linger; `record(llm, path, append=True)` keeps them. A cassette holds every response and the start of each prompt, and at the default `share="sample"` both can carry values from your data, such as sample rows. Check the file before committing it, or record with `cassette(path, preview=False)` to leave the prompts out (a replay miss then cannot name the closest call).
 
@@ -136,10 +136,6 @@ answer.ask_about("Show its history", rows={"island": "Dream"})
 
 The LLM gets the question, the rows (up to 20, with personal-looking columns withheld under `mask_pii`) and the answer before, and answers from the rows when they hold what is asked, querying the data filtered on them otherwise. In a chat, or in the chat UI's explorations, the follow-up joins the conversation. It sends row values, so it needs `share="sample"`. Static outputs (PNG, a saved notebook) have no box.
 
-## Maps over time
-
-A map of a grid with several time steps, such as `air_temperature`'s 20, gets a slider over time instead of drawing every step on top of the others; the card notes the slider, which a saved notebook or PNG cannot show. A grid is rasterized by the cells of one step, not all of them.
-
 ## Large results
 
 A scatter or line chart of more than 5,000 points is drawn with hvPlot and datashader as a density image, which stays fast however many rows there are, instead of a Vega-Lite chart with one mark per row; a chart coloured by a category blends the categories. The card says so. Without datashader installed the chart stays Vega-Lite and the card suggests installing it.
@@ -151,7 +147,7 @@ answer = source.ask("Plot the average body mass per species as a bar chart", llm
 answer.refine("Color the bars by species and sort them by mass")  # (1)!
 ```
 
-1. `refine` changes only the chart, with one LLM call and no new SQL. It returns a new answer and leaves the old one as it was.
+1. `refine` asks for a chart change in the same conversation. The agent can reuse the data or run another query. You get a new answer and keep the original.
 
 To change the chart by hand, open the card's Spec section, press Edit, change the spec and press Redraw. `answer.with_spec(...)` does the same from code, taking the spec as a dict or as JSON or YAML text, and needs no LLM.
 
@@ -164,7 +160,7 @@ explorer.settings()        # the hvPlot keywords you ended up with
 
 ## When a question fails
 
-A failure during planning or execution returns an `Answer` with `status` set to `"error"`. Its card shows the error and opens the failed SQL if there is any. For a temporary model provider outage, use `answer.retry()` once the provider is available again. You can also retry with a hint:
+A failure during a turn returns an `Answer` with `status` set to `"error"`. Inspect the error and open Steps to see which tools ran. For a temporary model provider outage, use `answer.retry()` once the provider is available again. You can also retry with a hint:
 
 ``` py
 answer = source.ask("Average flipper length by island in cm?", llm=Kilo())
@@ -174,15 +170,7 @@ if answer.status == "error":
 
 `retry()` without a hint asks the same question again. In a script, check `answer.status` before using the result.
 
-When the data does not hold what a question needs, such as a column or a year it lacks, the answer comes back with `status` set to `"unanswerable"` and `error` saying why, without running a query:
-
-``` py
-answer = source.ask("What is the average beak colour of each species?", llm=Kilo())
-answer.status  # "unanswerable"
-answer.error   # e.g. "No table records beak colour."
-```
-
-`answer.data` follows the input only for data read with `lumen.read`; for a Source built by hand it is pandas. Claude Code reports the cost of its calls at API prices, which is not what a subscription is billed.
+If the data cannot answer your question, the agent can explain why in `answer.value` without running SQL. Check that `answer.pipeline` is not `None` before reading the result. For a Source built by hand, `answer.data` returns a pandas DataFrame.
 
 ## Typed answers
 
@@ -209,7 +197,7 @@ A result already in the shape of the type is used as it is, with no extra LLM ca
 - `answer.code` is Lumen code that rebuilds the result without an LLM. In-memory data is embedded, so keep it for small results. Source settings go in as they are, so check it for credentials (a database URI with a password, say) before sharing it.
 - `answer.to_cell()` puts that code into a new cell below, in Jupyter.
 - `answer.export("my_answer")` writes `my_answer/answer.py` and the data as Parquet files under `my_answer/data/`, so large answers stay small and portable.
-- `answer.explore()` opens the chat UI on the same source and LLM, with the answer as its first exploration.
+- `answer.explore()` opens the FlowDash editor on the conversation's Explore view. A cached answer starts a new session with its query.
 
 ## Spatial and gridded questions
 
@@ -226,7 +214,8 @@ grid = lumen.read(xr.open_dataset("era5_t2m.nc"))
 grid.ask("Which month had the highest area-weighted global mean temperature?")
 ```
 
-When a table has a geometry column or is a grid, Lumen gives the model extra rules for it: distances and areas in metres on a sphere or an equal-area CRS rather than in degrees, longitude before latitude, a spatial predicate in every join; filters on the grid's dimensions, latitude weights for means and Kelvin to Celsius.
+- **SQL review before execution.** Lumen asks the agent to check distances or areas measured in degrees, spatial joins without a spatial predicate and comparisons between Kelvin and Celsius. It flags each query once. If the agent submits the same SQL again, Lumen runs it.
+- **Units in the schema.** For xarray data, Lumen includes each variable's CF `units` and `standard_name` in the column description when available, along with any nonstandard calendar. For example, the agent can see that `air` is in Kelvin before it writes a query for degrees Celsius.
 
 Public remote data reads in one line, without credentials. A box keeps (Geo)Parquet to the area you ask about, read once into memory; `variables` and `sel` cut a Zarr store before any SQL runs:
 
@@ -244,12 +233,6 @@ era5 = lumen.read(
 
 `https://` URLs (Source Cooperative's `https://data.source.coop/...` among them) and public `s3://` and `gs://` buckets work; private buckets are not supported yet. Overture's `bbox` column lets the read skip the files outside the box, but a box still scans the release's file metadata, so expect about a minute.
 
-Three more things keep these answers right:
-
-- **A review before the query runs.** Lumen checks the SQL for mistakes that run without an error: a buffer or distance in degrees on longitude and latitude, an area or length that comes out in degrees, two geometry tables joined without a spatial predicate, and a Kelvin column compared with a Celsius value (or the other way round). It tells the model once; a query it resubmits unchanged runs as it is.
-- **Units in the schema.** For a grid, each column's description carries its CF `units`, `standard_name` and, when it is not the standard one, its calendar, e.g. `air -- 4xDaily Air temperature [degK]`.
-- **Tools for common grid operations.** The model can ask for the SQL of a time slice, an area-weighted mean, a monthly (or quarterly, daily, hourly) climatology, anomalies from it, and a unit conversion (K to degC, Pa to hPa, kg m-2 s-1 to mm day-1 and more). Each uses the grid's own dimension names, so `latitude` on ERA5 and `lat` elsewhere, and says so when a 360-day calendar cannot be read as dates in SQL.
-
 ## Workflow
 
 **Describe your data.** The LLM writes better SQL when it knows what tables and columns mean:
@@ -263,15 +246,16 @@ source.describe(
 
 Your text replaces any description the database has, and the next question sees it.
 
-**Check the plan first.** `confirm=True` stops once the question is planned. The card lists the steps with a Run button, and `run()` runs exactly those steps without planning again:
+**Inspect the steps.** The agent chooses each tool after seeing earlier results, so there is no plan to approve up front. Remove `confirm=True` and `--confirm`. Open Steps or inspect the calls afterwards:
 
 ``` py
-plan = source.ask("Which island has the heaviest penguins?", confirm=True)
-plan.status   # "planned"
-plan.run()    # the same answer object, now with its result
+for step in answer.trace:
+    print(step.tool, step.seconds, step.provides)
+print(answer.plan.graph())       # dependencies between calls
+print(answer.plan.to_mermaid())  # the same graph as Mermaid text
 ```
 
-**Cache answers.** With `configure(cache=True)`, asking the same question of the same Source or Pipeline and model again returns the earlier answer straight away, marked "From the answer cache". The key covers the question, the data's columns, types, row counts and descriptions as Lumen last read them, the model's and agents' settings, the row cap, the sharing settings and Lumen's prompts. Lumen caches a source's metadata, so a file or database whose values change, or whose row count changes after the first question, is not noticed: call `lumen.ai.clear_cache()` after such a change. Data you pass as a DataFrame or dict is read afresh for each question, so those answers are never cached. A cache hit gets its own pipeline and chart, so a filter added to one does not show in another. Retries are never cached. Up to 128 answers and 2,000,000 rows of their data are kept, oldest dropped first.
+**Cache answers.** With `configure(cache=True)`, asking the same question of the same Source or Pipeline and model again returns the earlier answer straight away, marked "From the answer cache". The key covers the question, the data's columns, types, row counts and descriptions as Lumen last read them, the model settings, the row cap, the sharing settings and the requested result type. Lumen caches a source's metadata, so a file or database whose values change, or whose row count changes after the first question, is not noticed: call `lumen.ai.clear_cache()` after such a change. Data you pass as a DataFrame or dict is read afresh for each question, so those answers are never cached. A cache hit gets its own pipeline and chart, so a filter added to one does not show in another. Retries are never cached. Up to 128 answers and 2,000,000 rows of their data are kept, oldest dropped first.
 
 **Ask from a cell.** The `%%lumen` magic takes the source and the question; `{name}` fills in a variable:
 
@@ -284,14 +268,14 @@ plan.run()    # the same answer object, now with its result
 Which species was heaviest in {year}?
 ```
 
-`%lumen source How many rows?` asks in one line, and `--confirm` previews the plan.
+`%lumen source How many rows?` asks in one line.
 
 ## Maps and grids
 
-[![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/holoviz/lumen/blob/main/examples/notebooks/maps_and_grids.ipynb)
+[![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/holoviz/lumen/blob/branch_2.0/examples/notebooks/maps_and_grids.ipynb)
 
 ``` bash
-pip install "lumen[ai-openai,xarray,geo]" "hvsampledata>=0.1.5" lonboard
+pip install "lumen[ai-openai,xarray,geo] @ git+https://github.com/holoviz/lumen.git@branch_2.0" "hvsampledata>=0.1.5" lonboard
 ```
 
 ``` py title="Shapes, points and a grid"
@@ -304,14 +288,14 @@ states = lumen.read({"states": hvsampledata.us_states("geopandas")})
 quakes = lumen.read({"quakes": hvsampledata.earthquakes("pandas")})
 air = lumen.read({"air": hvsampledata.air_temperature("xarray")})
 
-income = states.ask("Map median household income by state", llm=Kilo())  # (1)!
+income = states.ask("Return each state, median_income and geometry in a table", llm=Kilo())  # (1)!
 quake_map = quakes.ask("Map the earthquakes, coloured by magnitude", llm=Kilo())  # (2)!
-mean_air = air.ask("Map the mean air temperature in degrees Celsius", llm=Kilo())  # (3)!
+mean_air = air.ask("What is the unweighted average of air over all cells and times in degrees Celsius? Use SQL.", llm=Kilo())  # (3)!
 ```
 
-1. US states are polygons in a GeoDataFrame, so the answer is a choropleth on a basemap.
-2. A table with `lat` and `lon` columns is drawn as points on a basemap.
-3. The air temperature grid is drawn as a quadmesh over coastlines.
+1. Keep the state polygons in the result to draw them with `income.map()`.
+2. The model can use `lat` and `lon` to plot points.
+3. The agent can query a grid as a table. It cannot draw native grid charts yet.
 
 An answer over a table with a geometry column, or over an xarray Dataset, has a few more fields:
 
@@ -326,14 +310,14 @@ An answer over a table with a geometry column, or over an xarray Dataset, has a 
 income.gdf.head()               # a GeoDataFrame in EPSG:4326
 income.to_file("income.parquet", overwrite=True)  # GeoParquet, CRS kept
 income.map()                    # lonboard, or hvPlot on a basemap
-mean_air.ds                     # an xarray Dataset on lat and lon
+mean_air.pipeline.data          # one row with the mean
 ```
-
-Map charts of longitude and latitude data sit on basemap tiles when geoviews is installed (the tiles are fetched from OpenStreetMap while you view the map), and large grids and point clouds are rasterized when datashader is installed. A colour that shows a number gets a [colorcet](https://colorcet.holoviz.org) map that fits it: `coolwarm` centred on zero for an anomaly or a change, `colorwheel` for a direction or an hour of day, `fire` or `kbc_r` for a magnitude. Ask for another one, or `refine` the answer, to change it. Where the card cannot render, such as a saved notebook, an answer over a table with a geometry column falls back to a static Vega-Lite map. Maps drawn from longitude and latitude columns and grids have no static fallback yet. `lumen[geo]` installs all of this.
 
 ## Settings
 
-`lumen.ai.configure` sets the defaults for every question in the session. A question's own `llm=` or `agents=` still wins.
+The notebook API uses pydantic-ai models. Pass a model object, a `"provider:model"` string such as `"openai:gpt-6-luna"`, or a supported Lumen `Llm` such as `Kilo()`. Lumen converts the latter to a pydantic-ai model. A question's `llm=` overrides `configure(llm=...)`, which overrides the environment.
+
+`backend=` and `LUMEN_AI_BACKEND` now warn and always use the FlowDash agent. Remove `agents=` before asking a question. Coding CLIs, LiteLLM, Azure Mistral and in-process local models are not supported here. For a local model, use an OpenAI-compatible server such as Ollama, LM Studio, llama.cpp or MLX.
 
 ``` py
 from lumen.ai import configure
@@ -345,7 +329,6 @@ configure(llm=Kilo(), max_rows=100_000, share="schema", mask_pii=True)
 | Setting | Environment variable | What it does |
 |---------|----------------------|--------------|
 | `llm` | `LUMEN_AI_PROVIDER`, `LUMEN_AI_MODEL` | The LLM, e.g. `LUMEN_AI_PROVIDER=kilo`. Without either, the first provider with an API key |
-| `agents` | | The agents the planner may use |
 | `max_rows` | | Rows an answer's data holds, as a LIMIT on its query (1,000,000 by default, `None` for all). The card notes when a result hits it |
 | `share` | `LUMEN_AI_SHARE` | What of the data prompts contain, see below |
 | `mask_pii` | `LUMEN_AI_MASK_PII` | Withhold the values of columns that look like personal data |
@@ -363,7 +346,7 @@ Files, globs and URLs stay on disk and are queried in place, so `lumen.read({"sa
 | marimo | A static card with the answer, a PNG and the SQL. Pick the Vega-Lite output in the cell's output menu for the interactive chart |
 | Python REPL or script | Echoing `answer` shows its status and first line; `answer.value` and `answer.sql` hold the full text |
 
-The PNG and plain-output fallbacks cover Vega-Lite charts only. An hvPlot chart (gridded data, geometry) shows in the interactive card and nowhere else.
+The PNG and plain-output fallbacks cover Vega-Lite charts only. An hvPlot chart shows in the interactive card and nowhere else.
 
 For VS Code, install the widget bridge into the same environment as the kernel:
 

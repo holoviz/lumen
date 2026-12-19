@@ -6,7 +6,7 @@ built on lumen.ai run fast, offline and the same every time.
 
     def test_heaviest_species():
         with cassette("tests/cassettes/heaviest.json") as llm:
-            answer = source.ask("Which species is heaviest?", llm=llm)
+            answer = source.ask("Which species is heaviest?", llm=llm, returns=str)
         assert answer.result == "Gentoo"
 
 The cassette replays by default. With LUMEN_AI_RECORD=1 set it records
@@ -22,18 +22,24 @@ import re
 
 from collections import defaultdict
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import asynccontextmanager, contextmanager
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-import param
+from panel_agents.adapters.model_trace import fingerprint
+from pydantic_ai.messages import (
+    ModelMessage, ModelMessagesTypeAdapter, ModelResponse, UserPromptPart,
+)
+from pydantic_ai.models import (
+    CompletedStreamedResponse, Model, ModelRequestParameters,
+)
+from pydantic_ai.models.test import TestModel
+from pydantic_ai.models.wrapper import WrapperModel
 
-from pydantic import BaseModel
+if TYPE_CHECKING:
+    from .llm import Llm
 
-from .llm import Llm, Message
-
-#: Bumped when the key or the file layout changes, so old cassettes miss
-CASSETTE_VERSION = 2
+CASSETTE_VERSION = 3
 
 # What changes from run to run without changing the question: the counter
 # param gives unnamed objects (MetadataLookup00348, or MetadataLookup100348
@@ -56,28 +62,24 @@ def _normalize(text: str) -> str:
     return text
 
 
-def _key(messages: list[Message], system: str, response_model: type | None, model_spec: Any) -> str:
-    """What identifies a call: its prompts, the type it returns and the model it asks."""
-    if response_model is None:
-        returns = None
-    elif isinstance(response_model, type) and issubclass(response_model, BaseModel):
-        # The fields, so a changed model misses instead of failing to validate
-        returns = response_model.model_json_schema()
-    else:
-        returns = response_model.__name__
-    payload = json.dumps({
-        "messages": messages, "system": system, "response_model": returns,
-        # A routing config hands invoke the resolved settings, which a
-        # replay never sees, so only a named spec is part of the key
-        "model_spec": model_spec if isinstance(model_spec, str) else "default",
-    }, sort_keys=True, default=str)
+def _key(messages: list[ModelMessage], params: ModelRequestParameters) -> str:
+    """Match prompts, tool calls and results, instructions and the requested output schema."""
+    history = ModelMessagesTypeAdapter.dump_python(messages, mode="json")
+    parts = [
+        [{k: v for k, v in part.items() if k not in ("timestamp", "tool_call_id", "id")} for part in m["parts"]]
+        for m in history
+    ]
+    outputs = [(t.name, t.parameters_json_schema) for t in params.output_tools]
+    payload = json.dumps([parts, fingerprint(params, messages), outputs], sort_keys=True)
     return hashlib.sha256(_normalize(payload).encode()).hexdigest()
 
 
-def _prompt(messages: list[Message]) -> str:
-    """The last message as text, kept beside each call so a miss can name the closest one."""
-    content = messages[-1].get("content", "") if messages else ""
-    return _normalize(content if isinstance(content, str) else json.dumps(content, default=str))[:500]
+def _prompt(messages: list[ModelMessage]) -> str:
+    for message in reversed(messages):
+        for part in message.parts:
+            if isinstance(part, UserPromptPart):
+                return _normalize(str(part.content))[:500]
+    return ""
 
 
 def _load(path: Path) -> dict[str, Any]:
@@ -89,85 +91,65 @@ def _load(path: Path) -> dict[str, Any]:
     return cassette
 
 
+class _CassetteModel(WrapperModel):
+    """Bypass the answer cache so playback and recording see the same calls."""
+
+
+class _RecordingModel(_CassetteModel):
+    def __init__(self, model: Model, calls: dict, preview: bool):
+        from ..agent.headless import streamable
+
+        super().__init__(streamable(model))
+        self.calls = calls
+        self.preview = preview
+
+    def _save(self, key: str, prompt: str, response: ModelResponse):
+        call = self.calls.setdefault(key, {"prompt": prompt if self.preview else "", "responses": []})
+        # Exclude provider metadata and run ids. Only the response is needed to play a request back.
+        data, = ModelMessagesTypeAdapter.dump_python([response], mode="json")
+        call["responses"].append({k: data[k] for k in ("kind", "parts", "model_name", "usage", "finish_reason")})
+
+    async def request(self, messages, model_settings, model_request_parameters):
+        key = _key(messages, model_request_parameters)
+        response = await super().request(messages, model_settings, model_request_parameters)
+        self._save(key, _prompt(messages), response)
+        return response
+
+    @asynccontextmanager
+    async def request_stream(self, messages, model_settings, model_request_parameters, run_context=None):
+        key = _key(messages, model_request_parameters)
+        async with super().request_stream(messages, model_settings, model_request_parameters, run_context) as stream:
+            yield stream
+            self._save(key, _prompt(messages), stream.get())
+
+
 @contextmanager
-def record(llm: Llm, path: str | Path, *, append: bool = False, preview: bool = True) -> Iterator[Llm]:
+def record(llm: Llm | Model | str | None, path: str | Path, *, append: bool = False, preview: bool = True) -> Iterator[Model]:
     """
-    Record every call llm makes inside the block into the cassette at
-    path, written once the block finishes without an error. The cassette
-    starts empty, so calls a changed prompt no longer makes do not linger;
-    with append the calls already in it are kept. Streaming is turned off
-    while recording, so each call is stored as one whole response.
+    Yield a model that records calls, replacing the file on successful exit.
+    With append, keep earlier calls too. Responses and the first 500 characters
+    of each prompt can contain data. Use preview=False to omit prompt text.
+    """
+    from .answer import _answer_model
 
-    The cassette holds every response and, with preview, the first 500
-    characters of each call's last message, which name the closest call
-    when a replay misses. Both can hold values from your data; pass
-    preview=False to keep the prompts out.
-    """
     path = Path(path)
-    cassette = _load(path) if append else {"version": CASSETTE_VERSION, "calls": {}}
-    invoke = llm.invoke
-    # An invoke set on the instance already, e.g. by an outer record
-    previous = llm.__dict__.get("invoke")
-
-    async def recording(messages, system="", response_model=None, model_spec="default", **kwargs):
-        output = await invoke(messages, system=system, response_model=response_model, model_spec=model_spec, **kwargs)
-        # A text call can return the SDK's response object, itself a pydantic model
-        if response_model is not None and isinstance(output, BaseModel):
-            response = {"model": output.model_dump(mode="json")}
-        else:
-            response = {"text": output if isinstance(output, str) else llm._get_content(output)}
-        call = cassette["calls"].setdefault(
-            _key(messages, system, response_model, model_spec),
-            {"prompt": _prompt(messages) if preview else "", "responses": []},
-        )
-        call["responses"].append(response)
-        return output
-
-    streams = llm._supports_stream, llm._supports_model_stream
-    llm.invoke = recording
-    llm._supports_stream = llm._supports_model_stream = False
-    try:
-        yield llm
-    finally:
-        if previous is None:
-            del llm.invoke
-        else:
-            llm.invoke = previous
-        llm._supports_stream, llm._supports_model_stream = streams
-    # Only a block that finished: a partial recording would replay a half test
+    data = _load(path) if append else {"version": CASSETTE_VERSION, "calls": {}}
+    yield _RecordingModel(_answer_model(llm), data["calls"], preview)
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(cassette, indent=1, sort_keys=True) + "\n", encoding="utf-8")
+    path.write_text(json.dumps(data, indent=1, sort_keys=True) + "\n", encoding="utf-8")
 
 
-class ReplayLLM(Llm):
-    """
-    An LLM that answers from a cassette written by record, calling no
-    provider. A call that was not recorded raises MissingRecording naming the
-    closest recorded prompt. The same call made more than once gets the
-    recorded responses in order.
-    """
+class ReplayModel(_CassetteModel):
+    """An offline model that plays repeated requests back in recorded order."""
 
-    model_kwargs = param.Dict(default={"default": {"model": "replay"}})
-
-    path = param.Path(check_exists=False, doc="The cassette to replay.")
-
-    # One whole response per call, as recorded
-    _supports_stream = False
-    _supports_model_stream = False
-
-    def __init__(self, path: str | Path, **params):
-        super().__init__(path=str(path), **params)
-        self._calls = _load(Path(path))["calls"]
+    def __init__(self, path: str | Path):
+        super().__init__(TestModel())
+        self.path = Path(path)
+        self._calls = _load(self.path)["calls"]
         self._used: defaultdict[str, int] = defaultdict(int)
 
-    async def initialize(self, log_level: str):
-        self._ready = True
-
-    async def invoke(
-        self, messages: list[Message], system: str = "", response_model: type | None = None,
-        allow_partial: bool = False, model_spec: str | dict = "default", **kwargs,
-    ) -> Any:
-        key = _key(messages, system, response_model, model_spec)
+    async def request(self, messages, model_settings, model_request_parameters) -> ModelResponse:
+        key = _key(messages, model_request_parameters)
         call = self._calls.get(key)
         if call is None or self._used[key] >= len(call["responses"]):
             prompts = [c["prompt"] for c in self._calls.values() if c["prompt"]]
@@ -179,22 +161,19 @@ class ReplayLLM(Llm):
             )
         response = call["responses"][self._used[key]]
         self._used[key] += 1
-        if "model" in response:
-            return response_model.model_validate(response["model"])
-        return response["text"]
+        return ModelMessagesTypeAdapter.validate_python([response])[0]
+
+    @asynccontextmanager
+    async def request_stream(self, messages, model_settings, model_request_parameters, run_context=None):
+        response = await self.request(messages, model_settings, model_request_parameters)
+        yield CompletedStreamedResponse(response, model_request_parameters=model_request_parameters, replay_events=True)
 
 
 @contextmanager
-def cassette(path: str | Path, llm: Llm | None = None, *, preview: bool = True) -> Iterator[Llm]:
-    """
-    An LLM for a test: one replaying the cassette at path, or with
-    LUMEN_AI_RECORD=1 set, llm (or the one lumen.ai would pick) recording
-    into it. preview is passed on to record.
-    """
+def cassette(path: str | Path, llm: Llm | Model | str | None = None, *, preview: bool = True) -> Iterator[Model]:
+    """Replay offline, or record with the given or configured model if LUMEN_AI_RECORD=1."""
     if os.environ.get("LUMEN_AI_RECORD", "").lower() in ("1", "true"):
-        # Deferred: answer pulls in the Panel UI stack, which replaying never needs
-        from .answer import _default_llm
-        with record(llm or _default_llm(), path, preview=preview) as recording:
+        with record(llm, path, preview=preview) as recording:
             yield recording
     else:
-        yield ReplayLLM(path)
+        yield ReplayModel(path)

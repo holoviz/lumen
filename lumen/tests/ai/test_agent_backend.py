@@ -1,3 +1,6 @@
+import subprocess
+import sys
+
 import pytest
 
 pytest.importorskip("duckdb")
@@ -39,7 +42,7 @@ CHART_TURN = [
 
 @pytest.fixture(autouse=True)
 def fresh_settings(monkeypatch):
-    monkeypatch.setattr(answer_module, "_settings", {"agents": None, "llm": None, "backend": None, "cache": False})
+    monkeypatch.setattr(answer_module, "_settings", {"max_rows": 1_000_000, "llm": None, "cache": False})
     monkeypatch.delenv("LUMEN_AI_BACKEND", raising=False)
 
 
@@ -80,7 +83,14 @@ async def test_an_agent_answer_has_the_data_chart_usage_and_steps(source):
     assert "GROUP BY region" in " ".join(answer.sql.split())
     assert answer.pipeline.data.to_dict("records") == [{"region": "north", "total": 15}, {"region": "south", "total": 20}]
     assert answer.spec["mark"] == "bar" and isinstance(answer.view, VegaLiteView)
-    assert answer.plan is None and isinstance(answer._backend, AgentBackend)
+    assert isinstance(answer._backend, AgentBackend)
+    assert answer.plan.graph() == [("add_sql", "add_chart", "by_region")]
+    assert 's1 -->|"by_region"| s2' in answer.plan.to_mermaid()
+    assert list(answer.plan) == answer.trace
+    assert all(step.seconds >= 0 and step.result for step in answer.trace)
+    assert answer.trace[1].arguments["sql"] == BY_REGION
+    assert answer.trace[1].provides == ("by_region",)
+    assert "add_chart" in answer.why and BY_REGION in answer.why
     assert len(answer.usage.records) == 4 and answer.usage.input_tokens > 0
     assert [(step.title, step.actor, step.status) for step in answer.trace] == [
         ("describe_table", "Agent", "success"), ("add_sql", "Agent", "success"), ("add_chart", "Agent", "success"),
@@ -88,6 +98,16 @@ async def test_an_agent_answer_has_the_data_chart_usage_and_steps(source):
     assert answer.trace[1].sql == BY_REGION
     assert "add_sql" in answer._steps_text and "not run" not in answer._steps_text
     assert model.prompts == ["Totals by region?"]
+
+
+async def test_describing_the_same_table_twice_does_not_create_a_dependency(source):
+    model = Scripted(DESCRIBE, [ToolCallPart("describe_table", {"table": "orders"})], [TextPart("Three orders.")])
+    answer = await aask(source, "How many orders?", llm=model.model)
+
+    assert [step.requires for step in answer.trace] == [("orders",), ("orders",)]
+    assert all(step.status == "success" and not step.provides for step in answer.trace)
+    assert answer.plan.graph() == []
+    assert "→ orders" not in answer.why
 
 
 async def test_the_answer_keeps_its_pipeline_and_chart_once_the_session_closes(source):
@@ -196,10 +216,50 @@ async def test_usage_collects_every_model_call_inside_the_block(source):
     assert len(usage.records) == 4 and usage.input_tokens == answer.usage.input_tokens
 
 
-async def test_confirm_is_not_supported_yet(source):
-    backend = AgentBackend(Scripted().model, source)
-    with pytest.raises(NotImplementedError, match="confirm=True"):
-        await backend.respond("Totals?", [{"role": "user", "content": "Totals?"}], confirm=True)
+async def test_confirm_fails_before_the_agent_runs(source):
+    model = Scripted()
+    with pytest.raises(ValueError, match="confirm=True"):
+        await source.aask("Totals?", llm=model.model, confirm=True)
+    with pytest.raises(ValueError, match="confirm=True"):
+        source.chat(llm=model.model).ask("Totals?", confirm=True)
+    assert not model.prompts
+
+
+def test_notebook_calls_do_not_load_the_classic_stack():
+    code = """
+import sys
+import pandas as pd
+from pydantic_ai.models.test import TestModel
+import lumen
+from lumen.ai import Answer, configure
+from lumen.ai.testing import cassette
+
+source = lumen.read({"orders": pd.DataFrame({"amount": [10, 20]})})
+configure(llm=TestModel(call_tools=[], custom_output_text="Two rows."))
+answer = source.ask("How many?")
+assert isinstance(answer, Answer) and answer.value == "Two rows."
+assert source.overview(llm=TestModel(custom_output_args={"questions": ["Total?"]})).questions == ["Total?"]
+assert source.check("positive", llm=TestModel(custom_output_args={"query": "SELECT * FROM orders WHERE amount < 0"}))
+legacy = {"lumen.ai." + name for name in ("_legacy_backend", "agents", "coordinator", "llm", "actor", "ui", "editors")}
+assert not legacy.intersection(sys.modules), legacy.intersection(sys.modules)
+"""
+    subprocess.run([sys.executable, "-c", code], check=True, timeout=90)
+
+
+def test_grid_questions_run_on_the_agent_and_explain_the_chart_limit():
+    xr = pytest.importorskip("xarray")
+    pytest.importorskip("xarray_sql")
+    from lumen import read
+
+    grid = read(xr.Dataset({"temp": ("x", [4., 5.])}, coords={"x": [0, 1]}))
+    model = Scripted(
+        [ToolCallPart("describe_table", {"table": "temp"})],
+        [ToolCallPart("add_sql", {"source": "data", "name": "average", "sql": "SELECT AVG(temp) AS mean FROM temp"})],
+        [TextPart("Mean 4.5.")],
+    )
+    answer = grid.ask("Mean temperature?", llm=model.model)
+    assert answer.status == "success" and "Grid charts are not available" in answer.value
+    assert answer.pipeline.data.iloc[0, 0] == 4.5
 
 
 async def test_a_retry_outside_a_chat_starts_a_session_with_the_earlier_turn(source):
