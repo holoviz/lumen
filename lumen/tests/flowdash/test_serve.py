@@ -3,12 +3,14 @@ import json
 import os
 import re
 import sys
+import traceback
 
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
 import bokeh.command.subcommands.serve as bokeh_serve
+import panel as pn
 import pytest
 
 pytest.importorskip("duckdb")
@@ -16,12 +18,13 @@ pytest.importorskip("duckdb")
 from bokeh.document import Document
 from panel.command import Serve
 from panel.io.resources import DEFAULT_TITLE
+from panel_agents import events as ev
 from panel_flowdash import FlowDash
 from panel_flowdash.agent import DashboardOps
 
 from lumen.command.serve import LumenServe
 from lumen.flowdash import (
-    DATA_ID, SOURCE_ALIASES_KEY, SOURCE_ID, TABLE_ID, bound_sources,
+    DATA_ID, SOURCE_ALIASES_KEY, SOURCE_ID, TABLE_ID, bound_sources, documents,
     listed_tables,
 )
 from lumen.flowdash.app import (
@@ -340,52 +343,134 @@ def test_serve_help_describes_data_and_project_files(capsys):
     assert "--documents DIR" in out
 
 
+@pytest.fixture
+def document_dir(tmp_path, monkeypatch):
+    # Project routes can install a process-wide authorization callback.
+    monkeypatch.setattr(pn.config, "authorize_callback", None)
+    monkeypatch.chdir(tmp_path)
+    return tmp_path
+
+
 @pytest.mark.parametrize("options", [
     ["--address", "0.0.0.0"], ["--address", "::"], ["--num-procs", "2"], ["--num-procs", "0"],
     ["--use-xheaders"], ["--allow-websocket-origin", "*"], ["--basic-auth", "users.json"],
     ["--oauth-provider", "github"], ["--auth-module", "proxy.py"], ["--reuse-sessions"],
     ["--static-dirs", "public=reports"], ["--admin"], ["--session-history", "1"], ["--dev"],
     ["--db-path", "shared.db"], ["--upload-dir", "uploads"], ["--analysis", "analytics"],
-    ["--project", "shared.yaml"], ["sales.csv"], ["--documents", "second"], ["--agent-model", "other"],
+    ["--project", "shared.yaml"], ["sales.csv"],
 ])
-def test_documents_requires_a_dedicated_loopback_server(csv, options):
-    with patch.object(Serve, "invoke") as serve, pytest.raises(ValueError, match="--documents"):
+def test_documents_requires_a_dedicated_loopback_server(document_dir, options):
+    with patch.object(Serve, "invoke") as serve, pytest.raises(ValueError, match="dedicated single-user loopback"):
         LumenServe(argparse.ArgumentParser()).invoke(parse("--documents", ".", "--agent-model", "test", *options))
     serve.assert_not_called()
 
 
-def test_documents_needs_explicit_model_and_no_project(csv):
-    with pytest.raises(ValueError, match="--agent-model"):
-        invoke_serve("--documents", ".")
-    with pytest.raises(ValueError, match="--agent-model"):
-        invoke_serve("--documents", ".", "--agent-model", "first,second")
-    (csv.parent / "flowdash.yaml").write_text("ai: {}")
+@pytest.mark.parametrize("options", [
+    [], ["--agent-model", "first,second"], ["--agent-model", "first", "--agent-model", "second"],
+    ["--agent-model", "test", "--documents", "second"],
+])
+def test_documents_needs_one_folder_and_model(document_dir, options):
+    with pytest.raises(ValueError, match="Give one --documents folder and one --agent-model"):
+        invoke_serve("--documents", ".", *options)
+
+
+def test_documents_rejects_project(document_dir):
+    (document_dir / "flowdash.yaml").write_text("ai: {}")
     with pytest.raises(ValueError, match="outside a FlowDash project"):
         invoke_serve("--documents", ".", "--agent-model", "test")
 
 
-@pytest.mark.parametrize("setting", ["BOKEH_ALLOW_WS_ORIGIN", "PANEL_OAUTH_PROVIDER", "BOKEH_AUTH_MODULE"])
-def test_documents_rejects_shared_server_environment(csv, setting, monkeypatch):
-    monkeypatch.setenv(setting, "example")
+def test_documents_stops_if_project_cannot_be_checked(document_dir, monkeypatch):
+    lstat = os.lstat
+
+    def check(path, *args, **kwargs):
+        if path == Path("flowdash.yaml"):
+            raise PermissionError
+        return lstat(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "lstat", check)
+    with pytest.raises(ValueError, match="cannot be examined"):
+        invoke_serve("--documents", ".", "--agent-model", "test")
+
+
+@pytest.mark.parametrize("setting", [
+    "BOKEH_ALLOW_WS_ORIGIN", "PANEL_OAUTH_PROVIDER", "BOKEH_AUTH_MODULE", "BOKEH_SSL_CERTFILE",
+    "BOKEH_SSL_KEYFILE", "BOKEH_SIGN_SESSIONS", "PANEL_NUM_THREADS",
+])
+def test_documents_rejects_shared_server_environment(document_dir, setting, monkeypatch):
+    monkeypatch.setenv(setting, "1")
     with pytest.raises(ValueError, match="loopback"):
         invoke_serve("--documents", ".", "--agent-model", "test")
 
 
-def test_documents_missing_extra_before_server_start(csv):
+@pytest.mark.parametrize("setting", ["authorize_callback", "autoreload", "session_key_func"])
+def test_documents_rejects_shared_panel_config(document_dir, setting, monkeypatch):
+    monkeypatch.setattr(pn.config, setting, True if setting == "autoreload" else lambda request: True)
+    with pytest.raises(ValueError, match="loopback"):
+        invoke_serve("--documents", ".", "--agent-model", "test")
+
+
+def test_documents_missing_extra_before_server_start(document_dir):
     with patch("lumen.flowdash.documents.find_spec", return_value=None), pytest.raises(ValueError, match=r"lumen\[docs\]"):
         invoke_serve("--documents", ".", "--agent-model", "test")
 
 
 @pytest.mark.skipif(os.name != "posix", reason="Local PDF folders require POSIX")
-def test_documents_does_not_open_a_project_or_print_a_link(csv, capsys, admin_link_shown):
+def test_documents_does_not_open_a_project_or_print_a_link(document_dir, capsys, admin_link_shown):
     pytest.importorskip("pypdfium2")
+    pytest.importorskip("pypdf")
     command = invoke_serve("--documents", ".", "--agent-model", "test", "--port", "5123")
     assert list(command._flowdash_apps) == ["/"]
     assert "/admin" not in capsys.readouterr().out
-    assert list(csv.parent.iterdir()) == [csv]
+    assert not list(document_dir.iterdir())
+    missing = "private-path"
     with pytest.raises(ValueError, match="readable local directory") as error:
-        invoke_serve("--documents", "private-path", "--agent-model", "test")
-    assert "private-path" not in str(error.value)
+        invoke_serve("--documents", missing, "--agent-model", "test")
+    assert missing not in "".join(traceback.format_exception(error.value))
+
+
+@pytest.mark.parametrize("headers", [
+    {}, {"Host": "example.org"}, {"Host": "localhost:evil"}, {"Host": "127.0.0.1:65536"},
+    {"Host": "localhost:5006", "Via": "1.1 proxy"},
+])
+def test_document_page_requires_direct_loopback_host(monkeypatch, headers):
+    monkeypatch.setattr(type(pn.state), "headers", headers)
+    page = documents._document_page(".", "test")
+    assert isinstance(page, pn.ui.Alert)
+    assert page.severity == "error"
+
+
+def test_document_setup_failure_closes_folder(monkeypatch):
+    monkeypatch.setattr(type(pn.state), "headers", {"Host": "localhost"})
+    monkeypatch.setattr(pn.state, "on_session_destroyed", lambda callback: None)
+    with (
+        patch.object(documents, "lumen_explore_agent"),
+        patch.object(documents.DocumentLibrary, "from_folder") as open_folder,
+        patch.object(documents, "DocumentAccess", side_effect=RuntimeError("setup failed")),
+    ):
+        page = documents._document_page(".", "test")
+        enable, = page.main[0].select(pn.ui.Button)
+        with pytest.raises(RuntimeError, match="setup failed"):
+            enable.clicks += 1
+        open_folder.return_value.close.assert_called_once_with()
+
+
+def test_document_source_key_keeps_each_title_and_quote_on_one_line():
+    citation = SimpleNamespace(title="Results\n    [final].pdf", page=8, quote="  Net growth\r\n\r\n    was *28* percent.")
+    answer = documents._answer("Growth [1]", SimpleNamespace(citations=[citation]))
+    assert answer.split("\n\n") == [
+        r"Growth \[1\]", "**Sources**", r"\[1\] Results \[final\]\.pdf, page 8", r"“Net growth was \*28\* percent\.”",
+    ]
+
+
+def test_document_steps_remain_distinct_when_provider_reuses_ids():
+    state = documents._DocumentState()
+    state.start(SimpleNamespace(run_id="run", outcomes={}), "Question")
+    for tool in ("list_documents", "read_passage", "quote_passage"):
+        state.apply(ev.ToolCallStart(run_id="run", tool_call_id="call_0", tool_name=tool))
+        state.apply(ev.ToolCallResult(run_id="run", tool_call_id="call_0"))
+    assert len(state.tool_calls) == 3
+    assert "call_0" not in state.tool_calls
 
 
 def test_served_app_offers_lumen_nodes_over_the_data(csv):

@@ -99,7 +99,7 @@ class LumenServe(Serve):
         from panel_flowdash.agent import parse_models
 
         from ..flowdash.documents import document_routes
-        from ..flowdash.project import PROJECT_FILE
+        from ..flowdash.project import PROJECT_FILE, existing_project_file
 
         # Opt in to server options rather than inheriting new ways to mount apps,
         # proxy requests, persist sessions or change the server after this check.
@@ -112,14 +112,15 @@ class LumenServe(Serve):
             extra or args.files or args.address not in (None, "localhost", "127.0.0.1")
             or config.basic_auth or config.oauth_provider or config.authorize_callback
             or config.reuse_sessions or config.session_history or config.admin
+            or config.nthreads is not None or config.autoreload or config.session_key_func is not None
             or settings.auth_module() or settings.allowed_ws_origin()
+            or settings.ssl_certfile() or settings.ssl_keyfile() or settings.sign_sessions()
         ):
             raise ValueError(
                 "--documents needs a dedicated single-user loopback server. Use only --agent-model, "
                 "--port and --show, without other data, authentication, proxies or shared sessions."
             )
-        project = Path(PROJECT_FILE)
-        if project.exists() or project.is_symlink():
+        if existing_project_file(Path(PROJECT_FILE)) is not None:
             raise ValueError("Run --documents outside a FlowDash project, in a directory without flowdash.yaml.")
         models = parse_models(args.agent_model, source="--agent-model")
         if len(args.documents) != 1 or len(models) != 1:

@@ -1,8 +1,11 @@
 """Exercise the local PDF route with the real Explore composer and a streaming model."""
 
+import asyncio
 import json
 import os
 import re
+
+from threading import Event
 
 import panel as pn
 import pytest
@@ -29,6 +32,7 @@ pytestmark = [
 
 @pytest.fixture
 def reports(tmp_path, monkeypatch):
+    monkeypatch.setattr(pn.config, "authorize_callback", None)
     monkeypatch.chdir(tmp_path)
     root = tmp_path / "private-reports"
     root.mkdir()
@@ -94,10 +98,8 @@ def _ask(page, question):
     composer.press("Enter")
 
 
-def test_ask_with_consent_and_follow_up(page, monkeypatch, requests, reports):
-    page.set_viewport_size({"width": 1360, "height": 860})
-    frames = []
-    page.on("websocket", lambda socket: socket.on("framereceived", frames.append))
+@pytest.fixture
+def closed(monkeypatch):
     closed = []
     close = DocumentLibrary.close
 
@@ -106,6 +108,13 @@ def test_ask_with_consent_and_follow_up(page, monkeypatch, requests, reports):
         closed.append(library)
 
     monkeypatch.setattr(DocumentLibrary, "close", record_close)
+    return closed
+
+
+def test_ask_with_consent_and_follow_up(page, monkeypatch, requests, reports, closed):
+    page.set_viewport_size({"width": 1360, "height": 860})
+    frames = []
+    page.on("websocket", lambda socket: socket.on("framereceived", frames.append))
     enable = _serve(page, monkeypatch)
     expect(page.get_by_text(re.compile("filenames and passages to scripted"))).to_be_visible(timeout=20000)
     expect(page.locator(".flowdash-explore textarea")).to_have_count(0)
@@ -164,7 +173,8 @@ def test_forwarded_request_does_not_offer_document_access(page, monkeypatch, req
     assert not requests
 
 
-def test_consent_does_not_override_sharing_policy(page, monkeypatch, requests, reports):
+def test_consent_does_not_override_sharing_policy(page, monkeypatch, requests, reports, closed):
+    page.set_viewport_size({"width": 390, "height": 844})
     monkeypatch.setattr(sharing, "mask_pii", True)
     enable = _serve(page, monkeypatch)
     enable.click()
@@ -174,10 +184,35 @@ def test_consent_does_not_override_sharing_policy(page, monkeypatch, requests, r
     monkeypatch.setattr(sharing, "mask_pii", False)
     enable.click()
     expect(page.locator(".fd-chat-scope").first).to_be_visible()
+    closed.clear()
+    page.locator(".fd-chat-back button").click()
+    expect(enable).to_be_visible()
+    expect(page.get_by_text("Document text is not enabled", exact=False)).to_have_count(0)
+    assert len(closed) == 1
+    enable.click()
+    expect(page.locator(".fd-chat-scope").first).to_be_visible()
     monkeypatch.setattr(sharing, "share", "schema")
     _ask(page, "How much did we grow?")
     expect(page.get_by_text("Document text is not enabled", exact=False)).to_be_visible()
     assert not requests
+
+
+def test_stop_reports_cancellation(page, monkeypatch, reports):
+    started = Event()
+
+    async def stream(messages, info):
+        started.set()
+        yield "Draft"
+        await asyncio.Event().wait()
+
+    model = FunctionModel(stream_function=stream)
+    monkeypatch.setattr(assistant, "resolve_model", lambda model_id: model)
+    _serve(page, monkeypatch).click()
+    _ask(page, "What is the growth rate?")
+    wait_until(started.is_set, page, timeout=10000)
+    page.get_by_role("button", name="Stop", exact=True).click(timeout=10000)
+    expect(page.get_by_text("Run cancelled.", exact=True)).to_be_visible()
+    expect(page.get_by_text("Document request failed.", exact=False)).to_have_count(0)
 
 
 def test_unverified_drafts_never_reach_the_browser(page, monkeypatch, reports):

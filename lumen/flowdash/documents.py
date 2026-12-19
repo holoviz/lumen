@@ -2,19 +2,21 @@
 
 from __future__ import annotations
 
+import asyncio
+import re
+
 from importlib.util import find_spec
 
 import panel as pn
 
 from panel_agents import RunState, events as ev
 from panel_agents.adapters.pydantic_ai import AgentRunner
-from panel_agents.security import _escape_markdown as chat_text
 from panel_flowdash import FlowDash, MemoryAssetStore
 from panel_flowdash.agent import DashboardOps, FlowDashDeps
 from panel_flowdash.asset_store import CHAT_KIND
 from panel_flowdash.home import DataChip, chat_scope, set_chat_scope
 from panel_flowdash.ui.text import escape_markdown
-from pydantic_ai.exceptions import UserError
+from pydantic_ai.exceptions import RunCancelled, UserError
 
 from ..agent.documents import (
     DOCUMENTS_KEY, STALE, WITHHELD, DocumentAccess, DocumentTurn,
@@ -27,27 +29,35 @@ from .app import lumen_explore_agent
 _FOLDER = DataChip(id="documents", label="Local PDFs")
 
 
+def _chat_text(text: str) -> str:
+    """Keep chat text literal, including URL punctuation and math delimiters."""
+    return re.sub(r'''([\\`*_{}\[\]()#+\-.!|<>~$&:"'=])''', r"\\\1", text)
+
+
 def _answer(output: str, turn: DocumentTurn) -> str:
-    parts = [chat_text(output)]
+    parts = [_chat_text(output)]
     if turn.citations:
         parts.append("**Sources**")
         for number, citation in enumerate(turn.citations, 1):
-            quote = citation.quote[:240]
-            suffix = "…" if len(quote) < len(citation.quote) else ""
-            parts.append(chat_text(
-                f'[{number}] {citation.title}, page {citation.page}\n\n“{quote}”{suffix}'
+            title = " ".join(citation.title.split())
+            quote = " ".join(citation.quote.split())
+            suffix = "…" if len(quote) > 240 else ""
+            parts.append(_chat_text(
+                f'[{number}] {title}, page {citation.page}\n\n“{quote[:240]}”{suffix}'
             ))
     elif turn.searches:
         terms = ", ".join(f'“{query}”' for query in turn.searches)
-        parts.append(chat_text(f"Searched the local PDFs for {terms}."))
+        parts.append(_chat_text(f"Searched the local PDFs for {terms}."))
     return "\n\n".join(parts)
 
 
 def _document_page(root: str, model: str):
     headers = {key.lower(): value for key, value in pn.state.headers.items()}
-    host = str(headers.get("host", "localhost")).partition(":")[0].lower()
+    host, separator, port = str(headers.get("host", "")).strip().partition(":")
+    local = host.lower() in ("localhost", "127.0.0.1")
+    valid_port = not separator or (re.fullmatch(r"[0-9]{1,5}", port) and 1 <= int(port) <= 65535)
     proxy_headers = ("forwarded", "x-forwarded-", "x-auth-", "x-remote-", "x-real-ip", "authorization")
-    if host not in ("localhost", "127.0.0.1") or any(key.startswith(proxy_headers) for key in headers):
+    if not local or not valid_port or "via" in headers or any(key.startswith(proxy_headers) for key in headers):
         return pn.ui.Alert("Local PDF chat cannot run behind a proxy.", severity="error")
 
     enable = pn.ui.Button(label="Enable document chat", icon="description", variant="contained", color="primary")
@@ -77,28 +87,33 @@ def _document_page(root: str, model: str):
 
     def back():
         close()
+        error.param.update(object="", visible=False)
         main.objects = [consent]
 
     def start(_event):
         nonlocal runner
         if runner is not None:
             return
+        error.param.update(object="", visible=False)
         try:
             agent = lumen_explore_agent(model, documents=True)
             library = DocumentLibrary.from_folder(root)
         except (ValueError, ImportError, OSError, UserError):  # cleanup: ignore[silent-except] Show the error inline.
             error.param.update(object="Check the PDF folder and model configuration, then try again.", visible=True)
             return
-        access = DocumentAccess(library, agent.model, allowed=True)
-        if not access.permits(agent.model):
-            library.close()
-            error.param.update(object=WITHHELD, visible=True)
-            return
-        store = MemoryAssetStore()
-        chat = store.create_asset("local", "Ask about local PDFs", kind=CHAT_KIND)
-        set_chat_scope(chat, [_FOLDER])
-        editor = FlowDash(user="local", store=store, dashboard=chat, history=False)
-        runner = _DocumentRunner(editor, agent, access)
+        try:
+            access = DocumentAccess(library, agent.model, allowed=True)
+            if not access.permits(agent.model):
+                error.param.update(object=WITHHELD, visible=True)
+                return
+            store = MemoryAssetStore()
+            chat = store.create_asset("local", "Ask about local PDFs", kind=CHAT_KIND)
+            set_chat_scope(chat, [_FOLDER])
+            editor = FlowDash(user="local", store=store, dashboard=chat, history=False)
+            runner = _DocumentRunner(editor, agent, access)
+        finally:
+            if runner is None:
+                library.close()
         feed = editor.explore_feed
         with pn.io.hold():
             feed.page_actions["back"] = back
@@ -121,8 +136,8 @@ def document_routes(root: str, model: str):
     try:
         with DocumentLibrary.from_folder(root):
             pass
-    except (OSError, ValueError) as exc:
-        raise ValueError("--documents requires a readable local directory without symbolic links.") from exc
+    except (OSError, ValueError):
+        raise ValueError("--documents requires a readable local directory without symbolic links.") from None
     return {"/": lambda: _document_page(root, model)}
 
 
@@ -146,7 +161,8 @@ class _DocumentState(RunState):
     def start(self, turn, question):
         self.turn = turn
         self._steps = {}
-        self._message("user", chat_text(question))
+        self._step_count = 0
+        self._message("user", _chat_text(question))
         super().apply(ev.RunStarted(run_id=turn.run_id))
 
     def finish(self, text):
@@ -160,7 +176,8 @@ class _DocumentState(RunState):
             return
         # Even the call IDs can be model-supplied. Keep them out of the chat.
         if isinstance(event, ev.ToolCallStart) and event.tool_name in DOCUMENT_STEPS:
-            key = f"{event.run_id}-{len(self._steps)}"
+            key = f"{event.run_id}-{self._step_count}"
+            self._step_count += 1
             self._steps[event.tool_call_id] = key
             super().apply(ev.ToolCallStart(run_id=event.run_id, tool_call_id=key, tool_name=event.tool_name), notify)
             super().apply(ev.ToolCallEnd(run_id=event.run_id, tool_call_id=key), notify)
@@ -196,11 +213,16 @@ class _DocumentRunner(AgentRunner):
                 return
             evidence = await turn.reissue(citations, previous)
             output = await super().run(document_prompt(prompt, previous, evidence), run_id=turn.run_id, model=model)
-            if self.access is None or not access.permits(model) or not await turn.current():
+            if isinstance(self.error, RunCancelled):
+                message = "Run cancelled."
+            elif self.access is None or not access.permits(model) or not await turn.current():
                 message = STALE
             elif self.error is None and output is not None:
                 message = _answer(output, turn)
                 self._previous = (prompt, turn.citations.copy())
+        except asyncio.CancelledError:
+            message = "Run cancelled."
+            raise
         except DocumentError:
             message = STALE
         finally:
