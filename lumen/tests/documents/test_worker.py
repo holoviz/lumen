@@ -260,16 +260,27 @@ async def test_normal_exit_does_not_signal_reaped_group(queue, helper, monkeypat
     kill.assert_not_called()
 
 
-async def test_timeout_kills_descendants_even_if_parent_exited(queue, helper):
+@pytest.mark.parametrize(('size', 'failure'), [(0, Failure.TIMEOUT), (513, Failure.OUTPUT)])
+async def test_limits_kill_descendants_after_parent_exit(queue, helper, monkeypatch, size, failure):
     marker = helper.parent / 'child'
     helper.write_text(
-        'import subprocess, sys, pathlib\n'
-        'child = subprocess.Popen([sys.executable, "-I", "-c", "import time; time.sleep(20)"])\n'
+        'import os, subprocess, sys, pathlib\n'
+        'child = subprocess.Popen([sys.executable, "-I", "-c", "import time; time.sleep(5)"])\n'
         f'pathlib.Path({str(marker)!r}).write_text(str(child.pid))\n'
+        f'os.write(1, b"x" * {size})\n'
     )
+    collect = worker._collect
+
+    async def collect_after_exit(process, limit):
+        # Force the leader to be reaped before the output limit trips, with stdout still open.
+        while process.returncode is None:
+            await asyncio.sleep(0.01)
+        return await collect(process, limit)
+
+    monkeypatch.setattr(worker, '_collect', collect_after_exit)
     job = stage(queue)
-    await DocumentWorker(queue, limits=Limits(seconds=1)).drain()
-    assert queue.progress(job).error is Failure.TIMEOUT
+    await DocumentWorker(queue, limits=Limits(output=512, seconds=1)).drain()
+    assert queue.progress(job).error is failure
     child = int(marker.read_text())
     try:
         async with asyncio.timeout(3):

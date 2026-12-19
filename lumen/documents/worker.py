@@ -194,16 +194,13 @@ async def _execute(data, helper, args, limits, scratch):
     finally:
         async def cleanup():
             process = await spawn
-            # asyncio can reap the leader while a descendant still holds stdout open.
-            pending_pipe = output is not None and not output.done() and not process.stdout.at_eof()
-            running = process.returncode is None
-            if running or pending_pipe:
-                with suppress(ProcessLookupError):
-                    os.killpg(process.pid, signal.SIGKILL)
             if output is not None:
                 output.cancel()
                 await asyncio.gather(output, return_exceptions=True)
-            if running or not process.stdout.at_eof():
+            # A descendant can hold stdout open after both the leader and collector exit.
+            if process.returncode is None or not process.stdout.at_eof():
+                with suppress(ProcessLookupError):
+                    os.killpg(process.pid, signal.SIGKILL)
                 await _reap(process)
 
         # A second cancellation must not release the slot before the group exits.
