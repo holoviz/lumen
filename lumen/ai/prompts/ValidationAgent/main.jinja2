@@ -63,7 +63,14 @@ Fill `checks` first; `chain_of_thought` one sentence; `suggestions` only for uns
 {% if 'data' in previous_keys %}(From previous plan) {% endif %}Data overview (summary of query result, not full rows):
 {{ memory["data"] }}
 {%- endif -%}
-{% if memory.get('view') %}
+{% if memory.get('views') and 'views' not in previous_keys %}
+Generated Views ({{ memory["views"] | length }} charts):
+{% for view in (views_spec if views_spec is defined else memory["views"]) %}
+```yaml
+{{ view | json_to_yaml }}
+```
+{% endfor %}
+{%- elif memory.get('view') %}
 {% if 'view' in previous_keys %}(From previous plan) {% endif %}Generated View:
 ```yaml
 {{ (view_spec if view_spec is defined else memory["view"]) | json_to_yaml }}

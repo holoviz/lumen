@@ -65,6 +65,8 @@ class ValidationInputs(ContextModel):
 
     view: NotRequired[Any]
 
+    views: NotRequired[list[Any]]
+
 
 class ValidationOutputs(ContextModel):
 
@@ -117,6 +119,8 @@ class ValidationAgent(Agent):
         ctx["previous_keys"] = self._previous_keys(context)
         if context.get("view"):
             ctx["view_spec"] = self._compact_view(context["view"])
+        if context.get("views"):
+            ctx["views_spec"] = [self._compact_view(view) for view in context["views"]]
         return ctx
 
     def _previous_keys(self, context: TContext) -> set[str]:
@@ -129,7 +133,7 @@ class ValidationAgent(Agent):
             if task.actor is not self:
                 required_keys |= input_dependency_keys(task.input_schema)
         produced = {k for task in plan for k in task.out_context}
-        for key in ("chat", "sql", "data", "view", "listing"):
+        for key in ("chat", "sql", "data", "view", "views", "listing"):
             if key in context and key not in produced and key not in required_keys:
                 previous_keys.add(key)
         return previous_keys
