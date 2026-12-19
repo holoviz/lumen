@@ -6,6 +6,7 @@ import os
 import tempfile
 import traceback
 
+from collections.abc import Awaitable, Callable, Coroutine
 from contextlib import contextmanager
 from functools import partial
 from io import StringIO
@@ -647,7 +648,7 @@ class UI(Viewer):
         """
         log_debug("New Session: \033[92mStarted\033[0m", show_sep="above")
         self._session_id = id(self)
-        state.onload(self._initialize_new_llm)
+        state.onload(cast(Callable[[], Coroutine[Any, Any, None] | None], self._initialize_new_llm))
         if state.curdoc and state.curdoc.session_context:
             state.on_session_destroyed(self._destroy)
 
@@ -1287,7 +1288,10 @@ class UI(Viewer):
         def _schedule_visibility_change(event):
             async def _do_sync():
                 await self._on_visibility_changed(event)
-            param.parameterized.async_executor(_do_sync)
+            cast(
+                Callable[[Callable[[], Awaitable[None]]], None],
+                getattr(param.parameterized, "async_executor"),
+            )(_do_sync)
         self._source_catalog.param.watch(_schedule_visibility_change, 'visibility_changed')
 
         # Register xarray upload handlers (if xarray-sql is available)
@@ -1533,7 +1537,11 @@ class UI(Viewer):
             agent.llm = new_llm
 
         # Initialize the new LLM asynchronously
-        param.parameterized.async_executor(self._initialize_new_llm)
+        callback = cast(Callable[[], Coroutine[Any, Any, None]], self._initialize_new_llm)
+        cast(
+            Callable[[Callable[[], Awaitable[None]]], None],
+            getattr(param.parameterized, "async_executor"),
+        )(callback)
 
     def _open_sources_dialog(self, event=None):
         """Open the sources dialog when the vector store badge is clicked."""
