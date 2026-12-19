@@ -1805,9 +1805,21 @@ class VegaLiteView(View):
         if not isinstance(node, dict):
             return False
         data = node.get("data")
-        if isinstance(data, dict) and ("url" in data or "inline" in data):
+        if isinstance(data, dict) and ("url" in data or "values" in data):
             return True
         return any(cls._declares_own_data(value) for value in node.values())
+
+    @classmethod
+    def _names_dataset(cls, node: Any, name: str) -> bool:
+        """Whether the spec references a named dataset matching ``name`` anywhere."""
+        if isinstance(node, list):
+            return any(cls._names_dataset(item, name) for item in node)
+        if not isinstance(node, dict):
+            return False
+        data = node.get("data")
+        if isinstance(data, dict) and data.get("name") == name:
+            return True
+        return any(cls._names_dataset(value, name) for value in node.values())
 
     @classmethod
     def _retarget_lookup_datasets(cls, node: Any, known: set[str], table: str) -> None:
@@ -1983,7 +1995,9 @@ class VegaLiteView(View):
         spec = self._coerce_temporal(spec, df)
         spec = self._escape_field_names(spec, set(df.columns))
 
-        if self._declares_own_data(spec):
+        if self._declares_own_data(spec) or (
+            not is_geodataframe(df) and self._names_dataset(spec, self.pipeline.table)
+        ):
             # The spec brings its own data (e.g. map boundaries), so the pipeline
             # travels as a named dataset for lookups to join against rather than
             # replacing it.
