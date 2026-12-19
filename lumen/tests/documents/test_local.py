@@ -1,6 +1,9 @@
 import asyncio
 import os
 
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
 import pytest
 
 from lumen.documents import (
@@ -8,9 +11,16 @@ from lumen.documents import (
 )
 from lumen.documents.connectors import local
 
-pytestmark = pytest.mark.skipif(os.name != 'posix', reason='Requires descriptor-relative directory opens')
+requires_posix = pytest.mark.skipif(os.name != 'posix', reason='Requires descriptor-relative directory opens')
 
 
+def test_non_posix_fails_closed(monkeypatch, tmp_path):
+    monkeypatch.setattr(local, 'os', SimpleNamespace(name='nt'))
+    with pytest.raises(NotImplementedError, match='POSIX'):
+        DocumentLibrary.from_folder(tmp_path)
+
+
+@requires_posix
 async def test_cold_discovery_is_private_and_needs_no_parser(tmp_path, monkeypatch):
     for folder in ('draft', 'final'):
         directory = tmp_path / folder
@@ -42,8 +52,11 @@ async def test_cold_discovery_is_private_and_needs_no_parser(tmp_path, monkeypat
         await first.list()
     with pytest.raises(DocumentError, match='closed'):
         await first.read(a.document_id)
+    with pytest.raises(DocumentError, match='closed'):
+        await first.read(a.document_id, page=0)
 
 
+@requires_posix
 async def test_links_and_special_files_are_not_documents(tmp_path):
     outside = tmp_path / 'outside'
     outside.mkdir()
@@ -63,6 +76,7 @@ async def test_links_and_special_files_are_not_documents(tmp_path):
         DocumentLibrary.from_folder(root / '..')
 
 
+@requires_posix
 @pytest.mark.parametrize('component', ['file', 'directory', 'fifo'])
 async def test_swap_between_discovery_and_open_fails_closed(tmp_path, monkeypatch, component):
     root = tmp_path / 'root'
@@ -95,6 +109,7 @@ async def test_swap_between_discovery_and_open_fails_closed(tmp_path, monkeypatc
         assert error.value.code in ('changed', 'unavailable')
 
 
+@requires_posix
 async def test_library_stays_with_pinned_root(tmp_path):
     root = tmp_path / 'reports'
     root.mkdir()
@@ -107,6 +122,7 @@ async def test_library_stays_with_pinned_root(tmp_path):
         assert doc.title == 'first.pdf'
 
 
+@requires_posix
 async def test_folder_limits_are_aggregate_and_rechecked_on_read(tmp_path):
     for i in range(10):
         with (tmp_path / f'{i}.pdf').open('wb') as stream:
@@ -124,6 +140,7 @@ async def test_folder_limits_are_aggregate_and_rechecked_on_read(tmp_path):
             await documents.list()
 
 
+@requires_posix
 async def test_eviction_and_minimal_helper_environment(tmp_path, monkeypatch):
     helper = tmp_path / 'probe.py'
     helper.write_text(
@@ -146,6 +163,20 @@ async def test_eviction_and_minimal_helper_environment(tmp_path, monkeypatch):
         assert reloaded == first and reloaded is not first
 
 
+@requires_posix
+async def test_character_budget_evicts_least_recently_read_page(tmp_path, monkeypatch):
+    (tmp_path / 'report.pdf').write_bytes(b'input')
+    monkeypatch.setattr(library, '_profile', lambda: 'test')
+    read_page = AsyncMock(return_value=SimpleNamespace(text='x' * 50_000))
+    monkeypatch.setattr(worker, 'read_page', read_page)
+    with DocumentLibrary.from_folder(tmp_path) as documents:
+        doc, = await documents.list()
+        for number in [1, 2, 1, 3, 1, 2]:
+            await documents.read(doc.document_id, number)
+    assert [call.args[-1] for call in read_page.await_args_list] == [1, 2, 3, 2]
+
+
+@requires_posix
 @pytest.mark.parametrize('action', ['cancel', 'timeout', 'overflow', 'close'])
 async def test_reap_helper(tmp_path, monkeypatch, action):
     helper = tmp_path / 'slow.py'
@@ -164,6 +195,13 @@ async def test_reap_helper(tmp_path, monkeypatch, action):
 
     async def record(*args, **kwargs):
         process = await create(*args, **kwargs)
+        read = process.stdout.read
+
+        async def bounded_read(n=-1):
+            assert 0 < n <= 65536
+            return await read(n)
+
+        monkeypatch.setattr(process.stdout, 'read', bounded_read)
         spawned.set_result(process)
         return process
 
@@ -174,7 +212,23 @@ async def test_reap_helper(tmp_path, monkeypatch, action):
         process = await spawned
         if action in ('cancel', 'close'):
             if action == 'cancel':
+                waiting = asyncio.Event()
+                resume = asyncio.Event()
+                reaped = asyncio.Event()
+                wait = process.wait
+
+                async def wait_for_exit():
+                    waiting.set()
+                    await resume.wait()
+                    code = await wait()
+                    reaped.set()
+                    return code
+
+                monkeypatch.setattr(process, 'wait', wait_for_exit)
                 task.cancel()
+                await asyncio.wait_for(waiting.wait(), timeout=5)
+                task.cancel()
+                resume.set()
             else:
                 documents.close()
             with pytest.raises(asyncio.CancelledError):
@@ -184,3 +238,12 @@ async def test_reap_helper(tmp_path, monkeypatch, action):
                 await task
             assert error.value.code == ('output_limit' if action == 'overflow' else 'timeout')
         assert process.returncode is not None
+        if action == 'cancel':
+            assert reaped.is_set()
+            monkeypatch.setattr(asyncio, 'create_subprocess_exec', create)
+            helper.write_text(
+                'import json, sys\nsys.stdin.buffer.read()\n'
+                'print(json.dumps(dict(page_count=1, media_box=[0,0,1,1], crop_box=[0,0,1,1], '
+                'rotation=0, user_unit=1, text="A", boxes=[[0,0,1,1]], status="ok")))\n'
+            )
+            assert (await documents.read(doc.document_id)).text == 'A'

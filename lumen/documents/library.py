@@ -61,10 +61,10 @@ class DocumentLibrary:
 
     async def read(self, document_id: str, page: int = 1) -> Page:
         """Read one page by opaque ID. Recheck the file and folder limits even on cache hits."""
-        if type(page) is not int or page < 1:
-            raise DocumentError('invalid_page', 'Pages start at 1.')
         async with self._lock:
             self._check_open()
+            if type(page) is not int or page < 1:
+                raise DocumentError('invalid_page', 'Pages start at 1.')
             data, digest = await asyncio.to_thread(self._folder.snapshot, document_id)
             profile = await asyncio.to_thread(_profile)
             self._check_open()

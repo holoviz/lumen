@@ -21,9 +21,17 @@ _ERRORS = {
     'corrupt': 'Cannot read this PDF. It may be damaged or incomplete.',
     'page_limit': 'PDF exceeds 500 pages.',
     'output_limit': 'Page exceeds the extraction output limit.',
+    'memory_limit': 'PDF extraction exceeded the available memory.',
     'invalid_page': 'Page number outside document.',
     'unmappable': 'Page contains glyphs without a reliable Unicode mapping.',
 }
+
+
+async def _reap(process):
+    # The transport may pause reading a full pipe, which also stalls wait().
+    while await process.stdout.read(65536):
+        pass
+    await process.wait()
 
 
 async def _run(data: bytes, number: int) -> bytes:
@@ -49,9 +57,16 @@ async def _run(data: bytes, number: int) -> bytes:
         if process.returncode is None:
             with suppress(ProcessLookupError):
                 process.kill()
-            # Drain the pipe so the subprocess transport can finish even on overflow.
-            await process.stdout.read()
-            await process.wait()
+            # A second cancellation must not release the library lock before the helper exits.
+            cleanup = asyncio.create_task(_reap(process))
+            cancelled = False
+            while not cleanup.done():
+                try:
+                    await asyncio.shield(cleanup)
+                except asyncio.CancelledError:
+                    cancelled = True
+            if cancelled:
+                raise asyncio.CancelledError
 
 
 def _decode(payload, document_id, version, extraction_id, number):

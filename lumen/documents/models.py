@@ -70,6 +70,8 @@ class Page:
         """Anchor an exact quote. Repeated matches require an explicit page offset."""
         if not 1 <= len(quote) <= 1024 or not quote.strip():
             raise ValueError('Provide a nonblank quote of at most 1024 characters.')
+        if start is not None and type(start) is not int:
+            raise ValueError('Start offset must be an integer.')
         if start is None:
             start = self.text.find(quote)
             if start >= 0 and self.text.find(quote, start + 1) >= 0:

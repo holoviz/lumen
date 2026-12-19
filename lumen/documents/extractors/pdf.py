@@ -8,8 +8,25 @@ from io import BytesIO
 MAX_CHARS = 50_000
 
 
+def _limit_memory(resource):
+    # Limit allocations without charging all of PDFium's mapped address space.
+    limit = 512 * 1024**2
+    for bound in resource.getrlimit(resource.RLIMIT_DATA):
+        if bound != resource.RLIM_INFINITY:
+            limit = min(limit, bound)
+    resource.setrlimit(resource.RLIMIT_DATA, (limit, limit))
+
+
+def _rectangle(rect):
+    # PDF rectangles can specify either diagonal in either direction.
+    x0, y0, x1, y1 = map(float, rect)
+    return [min(x0, x1), min(y0, y1), max(x0, x1), max(y0, y1)]
+
+
 def _glyphs(textpage, raw):
     count = textpage.count_chars()
+    if count < 0:
+        return {'error': 'corrupt'}
     if count > MAX_CHARS:
         return {'error': 'output_limit'}
     chars, boxes = [], []
@@ -44,17 +61,20 @@ def _extract(data, number):
     except ImportError:
         return {'error': 'missing_extra'}
 
-    if not data.rstrip().endswith(b'%%EOF'):
+    if b'%%EOF' not in data[-1024:]:
         return {'error': 'corrupt'}
     try:
         # PDFium rejects zero-page files, has no UserUnit accessor and can miss
         # inherited boxes. Check the page tree before asking either parser to walk it.
-        reader = PdfReader(BytesIO(data), strict=True)
+        reader = PdfReader(BytesIO(data), strict=False)
         if reader.is_encrypted:
             return {'error': 'encrypted'}
-        count = reader.root_object['/Pages']['/Count']
-        if count == 0 and not reader.root_object['/Pages']['/Kids']:
-            return {'error': 'empty'}
+        pages = reader.root_object['/Pages']
+        count = pages['/Count']
+        if not isinstance(count, int) or count < 0:
+            return {'error': 'corrupt'}
+        if count == 0:
+            return {'error': 'corrupt' if pages['/Kids'] else 'empty'}
         if count > 500:
             return {'error': 'page_limit'}
         if not 1 <= number <= count:
@@ -69,14 +89,17 @@ def _extract(data, number):
                 return result
             status = 'ok'
             if not result['text'].strip():
+                result = {'text': '', 'boxes': []}
                 images = page.get_objects(filter=[raw.FPDF_PAGEOBJ_IMAGE])
                 status = 'needs_ocr' if next(images, None) is not None else 'empty'
             result.update(
                 status=status, page_count=count, rotation=page.get_rotation(),
-                media_box=list(map(float, metadata.mediabox)),
-                crop_box=list(map(float, metadata.cropbox)), user_unit=float(metadata.user_unit),
+                media_box=_rectangle(metadata.mediabox), crop_box=_rectangle(metadata.cropbox),
+                user_unit=float(metadata.user_unit),
             )
             return result
+    except MemoryError:
+        return {'error': 'memory_limit'}
     except DependencyError:
         # pypdf needs an additional crypto backend to open some encrypted files.
         return {'error': 'encrypted'}
@@ -92,6 +115,9 @@ if __name__ == '__main__':
     if sys.platform == 'linux':
         import resource
 
-        resource.setrlimit(resource.RLIMIT_AS, (512 * 1024**2, 512 * 1024**2))
-    result = _extract(sys.stdin.buffer.read(), int(sys.argv[1]))
-    sys.stdout.write(json.dumps(result, allow_nan=False, separators=(',', ':')))
+        _limit_memory(resource)
+    try:
+        result = _extract(sys.stdin.buffer.read(), int(sys.argv[1]))
+        sys.stdout.write(json.dumps(result, allow_nan=False, separators=(',', ':')))
+    except MemoryError:
+        sys.stdout.write('{"error":"memory_limit"}')

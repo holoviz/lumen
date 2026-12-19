@@ -3,6 +3,7 @@ import hashlib
 import os
 
 from io import BytesIO
+from unittest.mock import Mock
 
 import pytest
 
@@ -10,6 +11,7 @@ from lumen.documents import (
     DocumentError, DocumentLibrary, PageGeometry, library as library_module,
     worker,
 )
+from lumen.documents.extractors import pdf
 
 pytestmark = pytest.mark.skipif(os.name != 'posix', reason='Requires descriptor-relative directory opens')
 pytest.importorskip('pypdfium2')
@@ -17,11 +19,11 @@ pypdf = pytest.importorskip('pypdf')
 
 from pypdf.generic import (
     DecodedStreamObject, DictionaryObject, FloatObject, NameObject,
-    RectangleObject,
+    NumberObject, RectangleObject,
 )
 
 
-def make_pdf(*contents, password=None):
+def make_pdf(*contents, password=None, unicode_a=None):
     writer = pypdf.PdfWriter()
     font = DictionaryObject({
         NameObject('/Type'): NameObject('/Font'),
@@ -29,6 +31,13 @@ def make_pdf(*contents, password=None):
         NameObject('/BaseFont'): NameObject('/Helvetica'),
         NameObject('/Encoding'): NameObject('/WinAnsiEncoding'),
     })
+    if unicode_a:
+        cmap = DecodedStreamObject()
+        cmap.set_data(
+            b'begincmap 1 begincodespacerange <00> <FF> endcodespacerange '
+            b'2 beginbfchar <41> <' + unicode_a + b'> <42> <0042> endbfchar endcmap'
+        )
+        font[NameObject('/ToUnicode')] = writer._add_object(cmap)
     for number, content in enumerate(contents, 1):
         page = writer.add_blank_page(600, 800)
         page[NameObject('/Resources')] = DictionaryObject({
@@ -44,6 +53,10 @@ def make_pdf(*contents, password=None):
         page.replace_contents(stream)
     if password is not None:
         writer.encrypt(password)
+    return _serialize(writer)
+
+
+def _serialize(writer):
     output = BytesIO()
     writer.write(output)
     return output.getvalue()
@@ -93,7 +106,9 @@ async def test_exact_quote_uses_page_offsets_and_original_coordinates(report):
     assert last.resolve('28.4', start=5).quads[0][0][0] < 120
     assert last.resolve('Café').end == 4
     assert 'Café' not in repr(last)
-    for quote, start in [('café', None), ('28.4', -4), ('28.4', 21), ('', None), (' ', None), ('x' * 1025, None)]:
+    for quote, start in [
+        ('café', None), ('afé', True), ('28.4', -4), ('28.4', 21), ('', None), (' ', None), ('x' * 1025, None),
+    ]:
         with pytest.raises(ValueError):
             last.resolve(quote, start=start)
 
@@ -133,9 +148,47 @@ async def test_serial_cache_rehashes_same_size_replacement(report, monkeypatch):
         assert error.value.code == 'unavailable'
 
 
-async def test_blank_and_scan_are_not_passages(tmp_path):
+async def test_helper_reads_snapshot_at_input_limit(tmp_path):
+    data = make_pdf(line('at the limit'))
+    padding = b' ' * (10 * 1024**2 - len(data) - 1) + b'\n'
+    (tmp_path / 'large.pdf').write_bytes(data.replace(b'startxref', padding + b'startxref'))
+    with DocumentLibrary.from_folder(tmp_path) as library:
+        doc, = await library.list()
+        page = await library.read(doc.document_id)
+    assert page.text == 'at the limit'
+
+
+async def test_inherited_geometry_normalizes_opposite_corners(tmp_path):
+    writer = pypdf.PdfWriter(clone_from=BytesIO(make_pdf(line('abc'))))
+    page = writer.pages[0]
+    del page['/MediaBox']
+    parent = page['/Parent']
+    parent[NameObject('/MediaBox')] = RectangleObject([550, 780, -50, -20])
+    parent[NameObject('/CropBox')] = RectangleObject([10, 720, 500, 30])
+    parent[NameObject('/Rotate')] = NumberObject(90)
+    (tmp_path / 'inherited.pdf').write_bytes(_serialize(writer))
+    with DocumentLibrary.from_folder(tmp_path) as library:
+        doc, = await library.list()
+        result = await library.read(doc.document_id)
+    assert result.geometry == PageGeometry((-50, -20, 550, 780), (10, 30, 500, 720), 90, 1)
+    assert result.text == 'abc'
+
+
+async def test_surrogate_pair_occupies_one_quote_offset(tmp_path):
+    (tmp_path / 'pair.pdf').write_bytes(make_pdf(line('AB'), unicode_a=b'D83DDE00'))
+    with DocumentLibrary.from_folder(tmp_path) as library:
+        doc, = await library.list()
+        page = await library.read(doc.document_id)
+    assert page.text == '😀B'
+    assert len(page.quads) == 2
+    assert page.resolve('😀').quads == page.quads[:1]
+    assert page.resolve('B').start == 1
+
+
+@pytest.mark.parametrize('padding', [b'', line('   ') + b' '])
+async def test_blank_and_scan_are_not_passages(tmp_path, padding):
     image = b'q 200 0 0 200 0 0 cm BI /W 1 /H 1 /BPC 8 /CS /RGB ID \xff\x00\x00 EI Q'
-    (tmp_path / 'mixed.pdf').write_bytes(make_pdf(b'', image))
+    (tmp_path / 'mixed.pdf').write_bytes(make_pdf(padding, padding + image))
     with DocumentLibrary.from_folder(tmp_path) as library:
         doc, = await library.list()
         blank = await library.read(doc.document_id)
@@ -143,11 +196,53 @@ async def test_blank_and_scan_are_not_passages(tmp_path):
     assert (blank.status, scan.status) == ('empty', 'needs_ocr')
     assert not blank.text and not scan.text
     assert not blank.blocks and not scan.blocks
+    assert not blank.quads and not scan.quads
+
+
+@pytest.mark.parametrize('suffix', [b'\x00' * 8, b'% producer comment\n'])
+def test_padding_after_eof(suffix):
+    assert pdf._extract(make_pdf(line('abc')) + suffix, 1)['text'] == 'abc'
+
+
+def test_duplicate_trailer_key():
+    data = make_pdf(line('abc')).replace(b'trailer\n<<', b'trailer\n<< /Lumen 1 /Lumen 1')
+    assert pdf._extract(data, 1)['text'] == 'abc'
+
+
+@pytest.mark.parametrize('count', [NumberObject(-1), NumberObject(0), FloatObject(1.5)])
+def test_invalid_page_count_is_corrupt(count):
+    writer = pypdf.PdfWriter(clone_from=BytesIO(make_pdf(b'')))
+    writer.pages[0]['/Parent'][NameObject('/Count')] = count
+    assert pdf._extract(_serialize(writer), 1) == {'error': 'corrupt'}
+
+
+def test_failed_character_count_is_not_an_empty_page():
+    textpage = Mock()
+    textpage.count_chars.return_value = -1
+    assert pdf._glyphs(textpage, None) == {'error': 'corrupt'}
+
+
+def test_parser_memory_limit_is_reported(monkeypatch):
+    data = make_pdf(b'')
+    monkeypatch.setattr(pypdf, 'PdfReader', Mock(side_effect=MemoryError))
+    assert pdf._extract(data, 1) == {'error': 'memory_limit'}
+    with pytest.raises(DocumentError) as error:
+        worker._decode(b'{"error":"memory_limit"}', 'doc', 'version', 'extraction', 1)
+    assert error.value.code == 'memory_limit'
+
+
+@pytest.mark.parametrize(('soft', 'hard', 'expected'), [(-1, -1, 512), (128, 256, 128), (256, 256, 256)])
+def test_memory_cap_respects_host_limits(soft, hard, expected):
+    resource = Mock(RLIM_INFINITY=-1)
+    resource.getrlimit.return_value = tuple(n * 1024**2 if n >= 0 else n for n in (soft, hard))
+    pdf._limit_memory(resource)
+    resource.setrlimit.assert_called_once_with(resource.RLIMIT_DATA, (expected * 1024**2,) * 2)
 
 
 @pytest.mark.parametrize(('data', 'code'), [
     (lambda: b'', 'empty'),
-    (lambda: make_pdf(), 'empty'),
+    (make_pdf, 'empty'),
+    (lambda: make_pdf(line('AB'), unicode_a=b'0000'), 'unmappable'),
     (lambda: make_pdf(b'', password='test'), 'encrypted'),
     (lambda: make_pdf(line('partial'))[:-20], 'corrupt'),
     (lambda: b'invalid %%EOF', 'corrupt'),

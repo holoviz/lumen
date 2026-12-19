@@ -108,6 +108,7 @@ class LocalFolder:
                 raise DocumentError('closed', 'Document library is closed.')
             root = os.dup(self._fd)
         try:
+            # Reopen '.' so concurrent scans don't share the directory offset of the duplicated fd.
             with _directory(root, '.') as directory:
                 files = {}
                 total = 0
