@@ -74,7 +74,7 @@ def _document_page(root: str, model: str):
                 "The model may run remotely and its provider may keep this data."
             ),
             enable, error, sx={"p": 3, "gap": 1}, sizing_mode="stretch_width",
-        ), width_option="sm", margin=(60, 0), sizing_mode="stretch_width",
+        ), width_option="sm", margin=(48, 0), sizing_mode="stretch_width",
     )
     main = pn.ui.Column(consent, sizing_mode="stretch_both")
     runner = None
