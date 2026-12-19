@@ -44,6 +44,10 @@ class LumenServe(Serve):
         # FlowDash is what lumen serve serves; the flag is accepted so existing scripts keep working.
         group.add_argument("--flowdash", action="store_true", help=argparse.SUPPRESS)
         group.add_argument(
+            "--documents", metavar="DIR", action="append",
+            help="Ask about PDFs in one trusted local folder. Requires one --agent-model and a dedicated loopback server.",
+        )
+        group.add_argument(
             "--db-path",
             help="The SQLite database dashboards are saved in (default: dashboards.db).",
         )
@@ -90,6 +94,39 @@ class LumenServe(Serve):
             """,
         )
 
+    def _document_routes(self, args):
+        from panel import config
+        from panel_flowdash.agent import parse_models
+
+        from ..flowdash.documents import document_routes
+        from ..flowdash.project import PROJECT_FILE
+
+        # Opt in to server options rather than inheriting new ways to mount apps,
+        # proxy requests, persist sessions or change the server after this check.
+        allowed = {"address", "agent_model", "documents", "files", "flowdash", "port", "show"}
+        extra = any(
+            action.dest not in allowed and getattr(args, action.dest, action.default) != action.default
+            for action in self.parser._actions
+        )
+        if (
+            extra or args.files or args.address not in (None, "localhost", "127.0.0.1")
+            or config.basic_auth or config.oauth_provider or config.authorize_callback
+            or config.reuse_sessions or config.session_history or config.admin
+            or settings.auth_module() or settings.allowed_ws_origin()
+        ):
+            raise ValueError(
+                "--documents needs a dedicated single-user loopback server. Use only --agent-model, "
+                "--port and --show, without other data, authentication, proxies or shared sessions."
+            )
+        project = Path(PROJECT_FILE)
+        if project.exists() or project.is_symlink():
+            raise ValueError("Run --documents outside a FlowDash project, in a directory without flowdash.yaml.")
+        models = parse_models(args.agent_model, source="--agent-model")
+        if len(args.documents) != 1 or len(models) != 1:
+            raise ValueError("Give one --documents folder and one --agent-model.")
+        args.address = "127.0.0.1"
+        return document_routes(args.documents[0], models[0]["id"])
+
     def invoke(self, args: argparse.Namespace) -> bool:
         from panel.io.application import build_applications
 
@@ -98,6 +135,11 @@ class LumenServe(Serve):
                 "--flowdash is no longer needed: lumen serve serves the FlowDash app.",
                 FutureWarning, stacklevel=2,
             )
+
+        if args.documents:
+            self._flowdash_apps = build_applications(self._document_routes(args), location=False)
+            self._admin_link_prefix = None
+            return self._serve(args)
 
         from panel_flowdash.admin import project_admins
 
@@ -141,6 +183,9 @@ class LumenServe(Serve):
             # Bokeh forks --num-procs workers, so that every worker accepts the same link.
             admin_token()
             self._admin_link_prefix = "/" + args.prefix.strip("/") if args.prefix else ""
+        return self._serve(args)
+
+    def _serve(self, args):
         # The base command would read the data files as apps; the routes above serve them.
         bokeh.command.subcommands.serve.build_single_handler_applications = _BUILD_SINGLE_HANDLER_APPLICATIONS
         args.files = []

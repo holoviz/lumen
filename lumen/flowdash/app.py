@@ -361,8 +361,13 @@ def lumen_agent(model: Any, choice: Any = None, **kwargs: Any):
     return create_agent(model, dashboard_tools="layout", **kwargs)
 
 
-def lumen_explore_agent(model: Any, choice: Any = None, **kwargs: Any):
+def lumen_explore_agent(model: Any, choice: Any = None, *, documents: bool = False, **kwargs: Any):
     """Lumen's Explore agent on a model FlowDash resolved, as its ``explore_agent_factory``."""
+    if documents:
+        from ..agent.assistant import create_document_agent
+
+        return create_document_agent(model, **kwargs)
+
     from ..agent import create_explore_agent
 
     return create_explore_agent(model, **kwargs)

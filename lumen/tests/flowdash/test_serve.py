@@ -337,6 +337,55 @@ def test_serve_help_describes_data_and_project_files(capsys):
     assert "DATA-OR-PROJECT" in out
     assert "DIRECTORY-OR-SCRIPT" not in out
     assert "--flowdash" not in out
+    assert "--documents DIR" in out
+
+
+@pytest.mark.parametrize("options", [
+    ["--address", "0.0.0.0"], ["--address", "::"], ["--num-procs", "2"], ["--num-procs", "0"],
+    ["--use-xheaders"], ["--allow-websocket-origin", "*"], ["--basic-auth", "users.json"],
+    ["--oauth-provider", "github"], ["--auth-module", "proxy.py"], ["--reuse-sessions"],
+    ["--static-dirs", "public=reports"], ["--admin"], ["--session-history", "1"], ["--dev"],
+    ["--db-path", "shared.db"], ["--upload-dir", "uploads"], ["--analysis", "analytics"],
+    ["--project", "shared.yaml"], ["sales.csv"], ["--documents", "second"], ["--agent-model", "other"],
+])
+def test_documents_requires_a_dedicated_loopback_server(csv, options):
+    with patch.object(Serve, "invoke") as serve, pytest.raises(ValueError, match="--documents"):
+        LumenServe(argparse.ArgumentParser()).invoke(parse("--documents", ".", "--agent-model", "test", *options))
+    serve.assert_not_called()
+
+
+def test_documents_needs_explicit_model_and_no_project(csv):
+    with pytest.raises(ValueError, match="--agent-model"):
+        invoke_serve("--documents", ".")
+    with pytest.raises(ValueError, match="--agent-model"):
+        invoke_serve("--documents", ".", "--agent-model", "first,second")
+    (csv.parent / "flowdash.yaml").write_text("ai: {}")
+    with pytest.raises(ValueError, match="outside a FlowDash project"):
+        invoke_serve("--documents", ".", "--agent-model", "test")
+
+
+@pytest.mark.parametrize("setting", ["BOKEH_ALLOW_WS_ORIGIN", "PANEL_OAUTH_PROVIDER", "BOKEH_AUTH_MODULE"])
+def test_documents_rejects_shared_server_environment(csv, setting, monkeypatch):
+    monkeypatch.setenv(setting, "example")
+    with pytest.raises(ValueError, match="loopback"):
+        invoke_serve("--documents", ".", "--agent-model", "test")
+
+
+def test_documents_missing_extra_before_server_start(csv):
+    with patch("lumen.flowdash.documents.find_spec", return_value=None), pytest.raises(ValueError, match=r"lumen\[docs\]"):
+        invoke_serve("--documents", ".", "--agent-model", "test")
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Local PDF folders require POSIX")
+def test_documents_does_not_open_a_project_or_print_a_link(csv, capsys, admin_link_shown):
+    pytest.importorskip("pypdfium2")
+    command = invoke_serve("--documents", ".", "--agent-model", "test", "--port", "5123")
+    assert list(command._flowdash_apps) == ["/"]
+    assert "/admin" not in capsys.readouterr().out
+    assert list(csv.parent.iterdir()) == [csv]
+    with pytest.raises(ValueError, match="readable local directory") as error:
+        invoke_serve("--documents", "private-path", "--agent-model", "test")
+    assert "private-path" not in str(error.value)
 
 
 def test_served_app_offers_lumen_nodes_over_the_data(csv):
