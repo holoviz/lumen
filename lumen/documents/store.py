@@ -241,6 +241,11 @@ class SQLiteStore:
             row = self._current(db, document_id, version=version, extraction_id=extraction_id, assistant=assistant)
         if row['size'] > self._max_bytes:
             raise DocumentError('limit', 'Document exceeds the configured byte limit.')
+        data = self._read_blob(row)
+        current = self.resolve(document_id, version=row['version'], assistant=assistant)
+        return Snapshot(current, data)
+
+    def _read_blob(self, row) -> bytes:
         try:
             with (self._directory / row['blob_key']).open('rb') as stream:
                 data = stream.read(row['size'] + 1)
@@ -248,8 +253,7 @@ class SQLiteStore:
             raise unavailable() from None
         if len(data) != row['size'] or hashlib.sha256(data).hexdigest() != row['digest']:
             raise unavailable()
-        current = self.resolve(document_id, version=row['version'], assistant=assistant)
-        return Snapshot(current, data)
+        return data
 
     def _item(self, db, collection_id, external_id):
         row = db.execute(

@@ -1,6 +1,7 @@
 import asyncio
 import os
 import signal
+import subprocess
 import sys
 import threading
 
@@ -12,7 +13,7 @@ import pytest
 
 from lumen.documents import DocumentError, DocumentLibrary, worker
 from lumen.documents.jobs import JobQueue
-from lumen.documents.policy import Access
+from lumen.documents.policy import Access, Policy
 from lumen.documents.progress import Failure
 from lumen.documents.store import SQLiteStore
 from lumen.documents.worker import DocumentWorker, Limits
@@ -38,11 +39,15 @@ def helper(tmp_path, monkeypatch):
     return path
 
 
-def pdf(pages=2):
+def pdf(pages=2, *, encrypted=False, padding=0):
     pytest.importorskip('pypdfium2')
     writer = pytest.importorskip('pypdf').PdfWriter()
     for _ in range(pages):
         writer.add_blank_page(600, 800)
+    if encrypted:
+        writer.encrypt('test')
+    if padding:
+        writer.add_metadata({'/Subject': 'a' * padding})
     output = BytesIO()
     writer.write(output)
     return output.getvalue()
@@ -64,6 +69,73 @@ async def test_real_pdf_validation(queue, limits, error):
         assert (progress.state, progress.completed, progress.total) == ('succeeded', 2, 2)
         document, = queue.store.list()
         assert queue.store.snapshot(document.document_id).data == data
+
+
+@pytest.mark.parametrize(('data', 'error'), [
+    (lambda: pdf(encrypted=True), Failure.ENCRYPTED),
+    (lambda: pdf(0), Failure.EMPTY),
+    (lambda: pdf()[:-20], Failure.CORRUPT),
+    (lambda: pdf().replace(b'/Count 2', b'/Count 0'), Failure.CORRUPT),
+])
+async def test_refused_pdf(queue, data, error):
+    job = stage(queue, data(), profile=DocumentLibrary.parser_profile())
+    await DocumentWorker(queue).drain()
+    assert queue.progress(job).error is error
+    assert not queue.store.list()
+
+
+@pytest.mark.parametrize('cause', ['dependency', 'password', 'security'])
+def test_parser_encryption_errors(monkeypatch, cause):
+    data = pdf()
+    import pypdf
+    import pypdfium2 as pdfium
+
+    monkeypatch.setattr(sys, 'stdin', Mock(buffer=BytesIO(data)))
+    if cause == 'dependency':
+        monkeypatch.setattr(pypdf, 'PdfReader', Mock(side_effect=pypdf.errors.DependencyError))
+    else:
+        code = pdfium.raw.FPDF_ERR_PASSWORD if cause == 'password' else pdfium.raw.FPDF_ERR_SECURITY
+        monkeypatch.setattr(pdfium, 'PdfDocument', Mock(side_effect=pdfium.PdfiumError('encrypted', code)))
+    assert worker._validate_pdf(500, 40_000_000) == {'error': 'encrypted'}
+
+
+async def test_read_respects_larger_store_byte_limit(tmp_path):
+    data = pdf(1, padding=worker.MAX_BYTES)
+    store = SQLiteStore(tmp_path, 'reports', lambda *_: Access('owner', write=True), max_bytes=len(data))
+    target = store.prepare(store.create_collection(Policy(assistant=True)), 'item')
+    version = store.publish(target, BytesIO(data), title='Report', parser_profile=DocumentLibrary.parser_profile())
+    with DocumentLibrary(store) as library:
+        assert (await library.read(version.document_id)).page_count == 1
+
+
+def test_boolean_time_limits_are_invalid(queue):
+    with pytest.raises(ValueError):
+        Limits(seconds=True)
+    with pytest.raises(ValueError):
+        DocumentWorker(queue, poll=True)
+
+
+async def test_worker_must_be_constructed_after_fork(queue):
+    runner = DocumentWorker(queue)
+    runner._pid = os.getpid() + 1
+    with pytest.raises(RuntimeError, match='after fork'):
+        await runner.drain()
+
+
+async def test_revocation_during_validation_prevents_publication(queue, monkeypatch):
+    job = stage(queue)
+    access = queue.store._access
+
+    async def revoke(*args):
+        queue.store._access = lambda *_: None
+        return b'{"pages":1}'
+
+    monkeypatch.setattr(DocumentLibrary, 'parser_profile', lambda: 'test')
+    monkeypatch.setattr(worker, '_parse', revoke)
+    await DocumentWorker(queue).drain()
+    queue.store._access = access
+    assert queue.progress(job).error is Failure.UNAVAILABLE
+    assert not queue.store.list()
 
 
 async def test_enforce_byte_limit_while_staging(queue):
@@ -168,6 +240,24 @@ async def test_bounded_children_and_recovery(queue, helper, script, limits, fail
     else:
         assert result.state == 'failed'
         assert not list(queue.store._directory.iterdir())
+
+
+@pytest.mark.parametrize('error', [FileNotFoundError(), subprocess.TimeoutExpired('ps', 2), ValueError()])
+def test_monitor_errors_are_scrubbed(monkeypatch, error):
+    monkeypatch.setattr(subprocess, 'run', Mock(side_effect=error))
+    with pytest.raises(DocumentError) as exc:
+        worker._rss(123)
+    assert exc.value.code == 'parser_failed'
+
+
+async def test_normal_exit_does_not_signal_reaped_group(queue, helper, monkeypatch):
+    helper.write_text('print(\'{"pages":1}\')')
+    kill = Mock()
+    monkeypatch.setattr(os, 'killpg', kill)
+    job = stage(queue)
+    await DocumentWorker(queue).drain()
+    assert queue.progress(job).state == 'succeeded'
+    kill.assert_not_called()
 
 
 async def test_timeout_kills_descendants_even_if_parent_exited(queue, helper):

@@ -6,6 +6,7 @@ import asyncio
 import json
 import math
 import os
+import shutil
 import signal
 import subprocess
 import sys
@@ -48,7 +49,8 @@ def _validate_pdf(max_pages, max_pixels):
         import pypdfium2 as pdfium
 
         from pypdf import PdfReader
-        from pypdf.errors import PyPdfError
+        from pypdf.errors import DependencyError, PyPdfError
+        from pypdfium2 import raw
     except ImportError:
         return {'error': 'missing_extra'}
 
@@ -59,11 +61,12 @@ def _validate_pdf(max_pages, max_pixels):
         reader = PdfReader(BytesIO(data), strict=False)
         if reader.is_encrypted:
             return {'error': 'encrypted'}
-        count = reader.root_object['/Pages']['/Count']
-        if not isinstance(count, int) or count < 0:
+        pages = reader.root_object['/Pages']
+        count = pages['/Count']
+        if not isinstance(count, int) or isinstance(count, bool) or count < 0:
             return {'error': 'corrupt'}
         if not count:
-            return {'error': 'empty'}
+            return {'error': 'corrupt' if pages['/Kids'] else 'empty'}
         if count > max_pages:
             return {'error': 'page_limit'}
         with pdfium.PdfDocument(data) as document:
@@ -72,12 +75,18 @@ def _validate_pdf(max_pages, max_pixels):
             for i, page in enumerate(reader.pages):
                 unit = float(page.user_unit)
                 width, height = document.get_page_size(i)
-                if min(unit, width, height) <= 0:
+                if not all(math.isfinite(v) and v > 0 for v in (unit, width, height)):
                     return {'error': 'corrupt'}
                 if math.ceil(width * unit) * math.ceil(height * unit) > max_pixels:
                     return {'error': 'pixel_limit'}
         return {'pages': count}
-    except (PyPdfError, pdfium.PdfiumError, ValueError, OverflowError, TypeError, IndexError, KeyError, RecursionError):
+    except DependencyError:
+        return {'error': 'encrypted'}
+    except pdfium.PdfiumError as exc:
+        if exc.err_code in (raw.FPDF_ERR_PASSWORD, raw.FPDF_ERR_SECURITY):
+            return {'error': 'encrypted'}
+        return {'error': 'corrupt'}
+    except (PyPdfError, ValueError, OverflowError, TypeError, IndexError, KeyError, RecursionError):
         return {'error': 'corrupt'}
 
 
@@ -111,7 +120,10 @@ class Limits:
 
     def __post_init__(self):
         sizes = (self.max_bytes, self.pages, self.pixels, self.rss, self.output)
-        if any(type(n) is not int or n <= 0 for n in sizes) or not math.isfinite(self.seconds) or self.seconds <= 0:
+        if (
+            any(type(n) is not int or n <= 0 for n in sizes) or
+            isinstance(self.seconds, bool) or not math.isfinite(self.seconds) or self.seconds <= 0
+        ):
             raise ValueError('Specify positive parser limits.')
         if self.pages > 500:
             raise ValueError('The page reader supports at most 500 pages.')
@@ -133,12 +145,16 @@ class ContainedLauncher(Protocol):
 
 def _rss(pid):
     # The new session and process group both have the child's PID. ps reports KiB.
-    result = subprocess.run(
-        ['/bin/ps', '-g', str(pid), '-o', 'rss='], stdout=PIPE, stderr=DEVNULL, env={}, timeout=2, check=False,
-    )
-    if result.returncode not in (0, 1):
-        raise DocumentError('parser_failed', 'Cannot monitor parser memory.')
-    return sum(map(int, result.stdout.split())) * 1024
+    try:
+        ps = shutil.which('ps') or '/bin/ps'
+        result = subprocess.run(
+            [ps, '-g', str(pid), '-o', 'rss='], stdout=PIPE, stderr=DEVNULL, env={}, timeout=2, check=False,
+        )
+        if result.returncode != 1:  # ps returns 1 when the group has exited.
+            result.check_returncode()
+        return sum(map(int, result.stdout.split())) * 1024
+    except (OSError, subprocess.SubprocessError, ValueError):
+        raise DocumentError('parser_failed', 'Cannot monitor parser memory.') from None
 
 
 async def _reap(process):
@@ -169,6 +185,7 @@ async def _execute(data, helper, args, limits, scratch):
         process.stdin.write(data)
         process.stdin.close()
         output = asyncio.create_task(_collect(process, limits.output))
+        await asyncio.wait([output], timeout=0.05)
         while not output.done():
             if await asyncio.to_thread(_rss, process.pid) > limits.rss:
                 raise DocumentError('memory_limit', _ERRORS['memory_limit'])
@@ -177,12 +194,17 @@ async def _execute(data, helper, args, limits, scratch):
     finally:
         async def cleanup():
             process = await spawn
-            with suppress(ProcessLookupError):
-                os.killpg(process.pid, signal.SIGKILL)
+            # asyncio can reap the leader while a descendant still holds stdout open.
+            pending_pipe = output is not None and not output.done() and not process.stdout.at_eof()
+            running = process.returncode is None
+            if running or pending_pipe:
+                with suppress(ProcessLookupError):
+                    os.killpg(process.pid, signal.SIGKILL)
             if output is not None:
                 output.cancel()
                 await asyncio.gather(output, return_exceptions=True)
-            await _reap(process)
+            if running or not process.stdout.at_eof():
+                await _reap(process)
 
         # A second cancellation must not release the slot before the group exits.
         task = asyncio.create_task(cleanup())
@@ -198,8 +220,7 @@ async def _execute(data, helper, args, limits, scratch):
 
 
 async def _parse(data, helper, args, limits):
-    if len(data) > limits.max_bytes:
-        raise DocumentError('limit', 'Input exceeds the worker byte limit.')
+    # The repository snapshot or queue read enforces its own byte limit before parsing.
     scratch = tempfile.TemporaryDirectory(prefix='lumen-parser-')
     try:
         async with asyncio.timeout(limits.seconds):
@@ -257,7 +278,10 @@ class DocumentWorker:
     """Start once per owner after fork. No browser, UI document or session owns this loop."""
 
     def __init__(self, queue: JobQueue, *, parsers=2, io=4, limits: Limits | None = None, poll=0.5):
-        if any(type(n) is not int or n < 1 for n in (parsers, io)) or not math.isfinite(poll) or poll <= 0:
+        if (
+            any(type(n) is not int or n < 1 for n in (parsers, io)) or
+            isinstance(poll, bool) or not math.isfinite(poll) or poll <= 0
+        ):
             raise ValueError('Specify positive worker limits.')
         self.queue = queue
         self.limits = limits if limits is not None else Limits()
@@ -304,7 +328,7 @@ class DocumentWorker:
         stop = asyncio.create_task(self._stop.wait())
         try:
             while not parser.done():
-                await asyncio.wait([parser, stop], timeout=min(1, queue.lease_seconds / 3), return_when=asyncio.FIRST_COMPLETED)
+                await asyncio.wait([parser, stop], timeout=queue.lease_seconds / 3, return_when=asyncio.FIRST_COMPLETED)
                 if self._stop.is_set():
                     return
                 if not parser.done():

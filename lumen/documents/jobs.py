@@ -1,6 +1,5 @@
 """Durable staged jobs for one project owner. Call from worker threads, not Tornado."""
 
-import hashlib
 import math
 import random
 import time
@@ -46,7 +45,7 @@ class TransientError(Exception):
     """A provider may supply Retry-After as a delay in seconds."""
 
     def __init__(self, retry_after: float = 0):
-        if not math.isfinite(retry_after) or retry_after < 0:
+        if isinstance(retry_after, bool) or not math.isfinite(retry_after) or retry_after < 0:
             raise ValueError('Specify a nonnegative delay.')
         self.retry_after = retry_after
 
@@ -55,7 +54,10 @@ class JobQueue:
     """Internal API. Bind a live, thread-safe owner callback independent of any session."""
 
     def __init__(self, store: SQLiteStore, *, lease_seconds=30, per_collection=1, clock=time.time):
-        if not math.isfinite(lease_seconds) or lease_seconds <= 0 or type(per_collection) is not int or per_collection < 1:
+        if (
+            isinstance(lease_seconds, bool) or not math.isfinite(lease_seconds) or lease_seconds <= 0 or
+            type(per_collection) is not int or per_collection < 1
+        ):
             raise ValueError('Specify positive lease and concurrency limits.')
         access = store._access(store.project, None, None)
         if not access or not access.identified or access.write is not True:
@@ -152,31 +154,50 @@ class JobQueue:
             _finish(db, job_id, 'cancelled')
         self._discard(row)
 
+    def _reap(self, db, now):
+        expired = db.execute(
+            'SELECT id, attempt, blob_key FROM jobs JOIN collections USING (collection_id) '
+            "WHERE owner=? AND state='running' AND expires<=?", (self.owner, now),
+        ).fetchall()
+        failed = []
+        for row in expired:
+            if row['attempt'] >= _MAX_ATTEMPTS:
+                _finish(db, row['id'], 'failed', Failure.EXPIRED)
+                failed.append(row)
+            else:
+                db.execute(
+                    "UPDATE jobs SET state='queued', error=?, token=NULL, expires=NULL WHERE id=?",
+                    (Failure.EXPIRED, row['id']),
+                )
+        return failed
+
+    def _claim(self, db, row, now):
+        self._target(db, row)
+        token = uuid4().hex
+        db.execute(
+            "UPDATE jobs SET state='running', attempt=attempt+1, token=?, expires=?, error=NULL, "
+            'completed=0, total=0, turn=(SELECT max(turn)+1 FROM jobs) WHERE id=?',
+            (token, now + self.lease_seconds, row['id']),
+        )
+        return Lease(row['id'], token, row['attempt'] + 1, bool(row['trusted']), row['profile'])
+
     def claim(self, stage='validate') -> Lease | None:
         """Serialize selection with reaping and assignment, never with parsing or I/O."""
         while True:
             with self.store.transaction(write=True) as db:
                 now = self.clock()
-                db.execute(
-                    "UPDATE jobs SET state=CASE WHEN attempt>=? THEN 'failed' ELSE 'queued' END, "
-                    'blob_key=CASE WHEN attempt>=? THEN NULL ELSE blob_key END, error=?, token=NULL, expires=NULL '
-                    "WHERE state='running' AND expires<=?", (_MAX_ATTEMPTS, _MAX_ATTEMPTS, Failure.EXPIRED, now),
-                )
+                failed = self._reap(db, now)
                 row = db.execute(_NEXT, (self.owner, stage, now, self.per_collection)).fetchone()
-                if not row:
-                    return None
                 try:
-                    self._target(db, row)
-                except DocumentError:
-                    _finish(db, row['id'], 'cancelled', Failure.UNAVAILABLE)
-                else:
-                    token = uuid4().hex
-                    db.execute(
-                        "UPDATE jobs SET state='running', attempt=attempt+1, token=?, expires=?, error=NULL, "
-                        'completed=0, total=0, turn=(SELECT max(turn)+1 FROM jobs) WHERE id=?',
-                        (token, now + self.lease_seconds, row['id']),
-                    )
-                    return Lease(row['id'], token, row['attempt'] + 1, bool(row['trusted']), row['profile'])
+                    lease = self._claim(db, row, now) if row else None
+                except DocumentError as exc:
+                    code = Failure(exc.code) if exc.code in Failure else Failure.UNAVAILABLE
+                    _finish(db, row['id'], 'cancelled', code)
+                    lease = None
+            for stale in failed:
+                self._discard(stale)
+            if not row or lease:
+                return lease
             self._discard(row)
 
     def _leased(self, db, lease):
@@ -206,11 +227,7 @@ class JobQueue:
             self._target(db, row)
         if row['size'] > min(self.store._max_bytes, max_bytes):
             raise DocumentError('limit', 'Input exceeds the worker byte limit.')
-        with (self.store._directory / row['blob_key']).open('rb') as stream:
-            data = stream.read(row['size'] + 1)
-        if len(data) != row['size'] or hashlib.sha256(data).hexdigest() != row['digest']:
-            raise unavailable()
-        return data
+        return self.store._read_blob(row)
 
     def complete(self, lease: Lease) -> Version:
         """Publish the validated, immutable input and release its lease atomically."""

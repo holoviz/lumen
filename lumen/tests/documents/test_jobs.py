@@ -80,6 +80,54 @@ def test_atomic_claim_and_recovery_after_restart(tmp_path, queue, target):
     assert queue.claim() is None
 
 
+def test_only_owner_can_reap_an_expired_lease(queue, target):
+    other = JobQueue(queue.store.with_access(lambda *_: Access('Bob', write=True)), clock=queue.clock)
+    job = submit(queue, target)
+    for attempt in range(1, 5):
+        assert queue.claim().attempt == attempt
+        running = queue.progress(job)
+        queue.clock.return_value = running.expires
+        assert other.claim() is None
+        assert queue.progress(job) == running
+    assert queue.claim() is None
+    assert queue.progress(job).error is Failure.EXPIRED
+    assert not list(queue.store._directory.iterdir())
+
+
+def test_changed_while_queued(queue, target):
+    job = submit(queue, target)
+    queue.store.publish(target, BytesIO(b'new'), title='Other', parser_profile='two')
+    assert queue.claim() is None
+    assert queue.progress(job).error is Failure.CHANGED
+
+
+def test_missing_staged_input_is_unavailable(queue, target):
+    job = submit(queue, target)
+    lease = queue.claim()
+    blob, = queue.store._directory.iterdir()
+    blob.unlink()
+    with pytest.raises(DocumentError) as error:
+        queue.read(lease, 3)
+    queue.fail(lease, error.value)
+    assert queue.progress(job).error is Failure.UNAVAILABLE
+    assert str(blob) not in str(error.value)
+
+
+def test_cannot_publish_untrusted_job_directly(queue, target):
+    queue.enqueue(target, BytesIO(b'pdf'), title='Report', profile='pdf-1')
+    with pytest.raises(DocumentError) as error:
+        queue.complete(queue.claim())
+    assert error.value.code == 'containment_required'
+    assert not queue.store.list()
+
+
+def test_boolean_delays_are_invalid(queue):
+    with pytest.raises(ValueError):
+        JobQueue(queue.store, lease_seconds=True)
+    with pytest.raises(ValueError):
+        TransientError(retry_after=False)
+
+
 def test_paused_and_cancelled_jobs_fence_active_attempts(tmp_path, queue, target):
     job = submit(queue, target)
     first = queue.claim()
@@ -195,7 +243,6 @@ def test_four_attempt_limit(queue, target, cause):
     snapshot = queue.progress(job)
     assert snapshot.state == 'failed' and snapshot.attempt == 4
     assert snapshot.error is (Failure.EXPIRED if cause == 'crash' else Failure.TRANSIENT)
-    queue.store.cleanup()
     assert not list(queue.store._directory.iterdir())
 
 
