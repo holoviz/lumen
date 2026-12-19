@@ -153,6 +153,7 @@ pytest-github-actions-annotate-failures = "*"
 pytest-rerunfailures = "*"
 pytest-xdist = "*"
 pytest-asyncio = "*"
+pytest-timeout = "*"
 
 [feature.test-core.tasks]
 test-unit = 'pytest lumen/tests tests/evals -n logical --dist loadgroup'
@@ -165,6 +166,10 @@ polars = "*"
 matplotlib-base = ">=3.4" # Ubuntu + Python 3.9 installs old version matplotlib (3.3.2)
 msgpack-python = "*"
 toolz = "*"
+
+[feature.test.pypi-dependencies]
+pypdfium2 = ">=5"
+pypdf = ">=6.8"
 
 [feature.test-ui.dependencies]
 playwright = "*"
