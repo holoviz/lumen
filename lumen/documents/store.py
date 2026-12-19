@@ -28,6 +28,7 @@ from uuid import uuid4
 
 from . import blobs
 from .connectors.local import MAX_BYTES
+from .index import cleanup_index
 from .models import (
     Document, DocumentError, Snapshot, Version,
 )
@@ -187,6 +188,17 @@ class SQLiteStore:
             raise unavailable()
         return row
 
+    def _search_scope(self, db, documents: tuple[str, ...] | None) -> None:
+        """Materialize allowed current extractions only for this connection and read snapshot."""
+        requested = None if documents is None else set(documents)
+        db.execute('CREATE TEMP TABLE scope (extraction_id TEXT PRIMARY KEY, document_id TEXT, version TEXT)')
+        rows = db.execute(_CURRENT, (self.project,))
+        db.executemany(
+            'INSERT INTO scope VALUES (?, ?, ?)',
+            ((row['extraction_id'], row['document_id'], row['version']) for row in rows
+             if (requested is None or row['document_id'] in requested) and self._allowed(row, assistant=True)),
+        )
+
     def list(self, *, assistant: bool = False) -> tuple[Document, ...]:
         with self.transaction() as db:
             rows = db.execute(_CURRENT + ' ORDER BY d.title, d.document_id', (self.project,))
@@ -246,6 +258,15 @@ class SQLiteStore:
         validate: Callable[[BinaryIO], None] | None = None,
     ) -> Version:
         """Stage and validate outside the writer transaction. Exceptions abort publication."""
+        with self._staging(target, source, title, parser_profile) as staged:
+            if validate is not None:
+                with staged.path.open('rb') as stream:
+                    validate(stream)
+            with self.transaction(write=True) as db:
+                return self._publish(db, target, staged, title, parser_profile)
+
+    @contextmanager
+    def _staging(self, target, source, title, parser_profile):
         if not isinstance(title, str) or not title.strip():
             raise ValueError('A document title is required.')
         if not isinstance(parser_profile, str) or not parser_profile.strip():
@@ -253,16 +274,20 @@ class SQLiteStore:
         if self.prepare(target.collection_id, target.external_id).policy_revision != target.policy_revision:
             raise unavailable()
         with blobs.stage(self._directory, source, self._max_bytes) as staged:
-            if validate is not None:
-                with staged.path.open('rb') as stream:
-                    validate(stream)
-            with self.transaction(write=True) as db:
-                result = self._publish(db, target, staged, title, parser_profile)
+            yield staged
         if not self._retention:
             self.cleanup()
-        return result
 
-    def _publish(self, db, target, staged, title, profile):
+    def _candidate(self, target, staged, profile) -> Version:
+        """Assign evidence IDs before extraction. A retry may already be current."""
+        with self.transaction() as db:
+            current = self._item(db, target.collection_id, target.external_id)
+            if current and current['digest'] == staged.digest and current['parser_profile'] == profile:
+                return _version(current)
+            document_id = current['document_id'] if current else uuid4().hex
+            return Version(document_id, uuid4().hex, uuid4().hex, profile)
+
+    def _publish(self, db, target, staged, title, profile, *, candidate: Version | None = None):
         collection = self._collection(db, target.collection_id)
         if target.policy_revision != collection['policy_revision']:
             raise unavailable()
@@ -289,7 +314,7 @@ class SQLiteStore:
                 (time.time() + self._retention, current['version']),
             )
         else:
-            document_id = uuid4().hex
+            document_id = candidate.document_id if candidate else uuid4().hex
             access = self._access(self.project, target.collection_id, document_id)
             if not _decode(collection['policy']).allows(access, collection['owner'], write=True):
                 raise unavailable()
@@ -304,7 +329,7 @@ class SQLiteStore:
             (document_id, staged.digest),
         ).fetchone()
         key = match[0] if match else staged.install()
-        result = Version(document_id, uuid4().hex, uuid4().hex, profile)
+        result = candidate or Version(document_id, uuid4().hex, uuid4().hex, profile)
         db.execute(
             'INSERT INTO versions(version, document_id, extraction_id, parser_profile, blob_key, digest, size) '
             'VALUES (?, ?, ?, ?, ?, ?, ?)',
@@ -353,6 +378,7 @@ class SQLiteStore:
         with self.transaction(write=True) as db:
             db.execute('DELETE FROM documents WHERE expires_at <= ?', (now,))
             db.execute('DELETE FROM versions WHERE expires_at <= ?', (now,))
+            cleanup_index(db, now)
         with self._connection() as db:
             def referenced(key):
                 return db.execute('SELECT 1 FROM versions WHERE blob_key = ? LIMIT 1', (key,)).fetchone() is not None

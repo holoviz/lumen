@@ -1,0 +1,341 @@
+import asyncio
+import os
+import sqlite3
+
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
+from io import BytesIO
+from threading import Barrier
+from unittest.mock import Mock
+
+import pytest
+
+from lumen.documents import DocumentError, DocumentLibrary, index
+from lumen.documents.chunking import Section
+from lumen.documents.coords import PageGeometry, quad
+from lumen.documents.index import PassageIndex
+from lumen.documents.models import Page
+from lumen.documents.policy import Access, Policy
+from lumen.documents.retrieval import IndexedLibrary, Search
+from lumen.documents.store import SQLiteStore
+
+pytestmark = pytest.mark.skipif(os.name != 'posix', reason='Local storage requires POSIX')
+
+
+@pytest.fixture
+def store(tmp_path):
+    return SQLiteStore(tmp_path, 'reports', lambda *args: Access('Alice', write=True))
+
+
+@pytest.fixture
+def collection(store):
+    return store.create_collection(Policy(assistant=True))
+
+
+@pytest.fixture
+def passages(store):
+    result = PassageIndex(store)
+    if not result.available:
+        pytest.skip('SQLite lacks FTS5')
+    return result
+
+
+def page(version, text, number=1, count=1):
+    geometry = PageGeometry((-5, 0, 800, 900), (0, 0, 790, 820), 90, 2.5)
+    glyphs = tuple(None if c.isspace() else quad((i, 1, i + 1, 2)) for i, c in enumerate(text))
+    return Page(version.document_id, version.version, version.extraction_id, number, count, geometry,
+                'ok' if text else 'empty', text, glyphs)
+
+
+def pages(stream, version):
+    texts = stream.read().decode().split('|')
+    for number, text in enumerate(texts, 1):
+        yield page(version, text, number, len(texts))
+
+
+def publish(passages, collection, text, key='file', *, extract=pages, **kwargs):
+    return passages.publish(
+        passages.store.prepare(collection, key), BytesIO(text.encode()), title='Report',
+        parser_profile='pdf-1', extract=extract, **kwargs,
+    )
+
+
+def test_replace_and_delete_exclude_stale_postings_before_cleanup(passages, store, collection):
+    first = publish(passages, collection, 'alpha|beta')
+    assert passages.search('beta').hits[0].page == 2
+    second = publish(passages, collection, 'alpha|gamma')
+    assert second.document_id == first.document_id
+    assert passages.search('beta').status == 'not_found'
+    assert passages.search('gamma').hits[0].version == second.version
+    assert passages.search('alpha').hits[0].extraction_id == second.extraction_id
+    store.cleanup()
+    with store.transaction() as db:
+        assert db.execute('SELECT count(*) FROM passage_sources').fetchone()[0] == 2
+        assert not db.execute("SELECT 1 FROM passage_fts WHERE passage_fts MATCH 'beta'").fetchone()
+    store.delete(second.document_id)
+    assert not passages.search('gamma').hits
+    with pytest.raises(DocumentError):
+        passages.read(second.document_id)
+    store.cleanup()
+    with store.transaction() as db:
+        for table in ('passage_builds', 'passage_sources', 'passage_chunks'):
+            assert not db.execute(f'SELECT 1 FROM {table}').fetchone()
+
+
+def test_retry_with_original_target_skips_extraction(passages, store, collection):
+    target = store.prepare(collection, 'file')
+    first = publish(passages, collection, 'alpha')
+    retry = passages.publish(target, BytesIO(b'alpha'), title='Report', parser_profile='pdf-1',
+                             extract=Mock(side_effect=AssertionError))
+    assert retry == first
+    assert passages.search('alpha').hits[0].version == first.version
+
+
+def test_stage_hidden_and_cancelled_final_transaction_keeps_old_hits(passages, store, collection):
+    old = publish(passages, collection, 'old')
+
+    def cancel(db):
+        if db.execute('SELECT count(*) FROM passage_chunks').fetchone()[0] == 34:
+            raise asyncio.CancelledError
+
+    def extract(stream, version):
+        for i in range(33):
+            yield Section(str(i), 'pending')
+        assert passages.search('old').hits[0].version == old.version
+        assert passages.search('pending').status == 'not_found'
+        store.cleanup()
+
+    with pytest.raises(asyncio.CancelledError):
+        publish(passages, collection, 'new', extract=extract, check=cancel)
+    assert store.snapshot(old.document_id).data == b'old'
+    assert passages.search('old').hits[0].version == old.version
+    with store.transaction() as db:
+        assert db.execute('SELECT count(*) FROM passage_chunks').fetchone()[0] == 1
+
+
+@pytest.mark.parametrize('failure', ['missing', 'wrong_version', 'short_map', 'duplicate', 'empty', 'parser'])
+def test_incomplete_or_failed_extraction_cannot_replace_index(passages, collection, failure):
+    old = publish(passages, collection, 'old')
+
+    def fail(stream, version):
+        first = page(version, 'new', count=2)
+        if failure == 'empty':
+            return
+        if failure == 'wrong_version':
+            yield replace(first, extraction_id=old.extraction_id)
+        elif failure == 'short_map':
+            yield replace(first, quads=())
+        elif failure == 'duplicate':
+            yield first
+            yield first
+        elif failure == 'parser':
+            raise DocumentError('corrupt', 'Corrupt PDF.')
+        else:
+            yield first
+
+    with pytest.raises(DocumentError):
+        publish(passages, collection, 'new', extract=fail)
+    assert passages.search('old').hits[0].version == old.version
+    assert passages.search('new').status == 'not_found'
+
+
+def test_sql_failure_rolls_back_activation(passages, store, collection):
+    first = publish(passages, collection, 'old')
+    with store.transaction(write=True) as db:
+        db.execute('''CREATE TRIGGER fail BEFORE UPDATE OF extraction_id ON passage_builds
+                      BEGIN SELECT RAISE(ABORT, 'activation'); END''')
+    with pytest.raises(sqlite3.IntegrityError, match='activation'):
+        publish(passages, collection, 'replacement')
+    assert store.snapshot(first.document_id).version == first
+    assert passages.search('old').hits[0].version == first.version
+
+
+def test_concurrent_publication_cannot_mix_versions(passages, collection):
+    publish(passages, collection, 'old')
+    ready = Barrier(2, timeout=10)
+
+    def extract(stream, version):
+        yield from pages(stream, version)
+        ready.wait()
+
+    def update(text):
+        try:
+            return publish(passages, collection, text, extract=extract)
+        except DocumentError as exc:
+            return exc.code
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(update, ['left', 'right']))
+    assert results.count('changed') == 1
+    loser = results.index('changed')
+    assert not passages.search(('left', 'right')[loser]).hits
+    hit, = passages.search(('right', 'left')[loser]).hits
+    assert hit.version == results[1 - loser].version
+    assert passages.read(hit.document_id).text == hit.quote
+
+
+def test_authorization_and_chat_scope_precede_ranking(passages, store, collection):
+    allowed = publish(passages, collection, 'large report about the needle')
+    expected = passages.search('needle')
+    decoys = '|'.join(['needle ' * 20] * 80)
+    restricted = publish(passages, collection, decoys, 'restricted')
+    store.set_policy(collection, Policy(), document_id=restricted.document_id)
+    bob = store.with_access(lambda *args: Access('Bob', write=True))
+    other = PassageIndex(bob)
+    private = publish(other, bob.create_collection(Policy(assistant=True)), decoys)
+    assert passages.search('needle') == expected
+    assert {h.document_id for h in other.search('needle').hits} == {private.document_id}
+    assert not other.search('needle', (allowed.document_id,)).hits
+    with pytest.raises(DocumentError, match='unavailable'):
+        other.read(allowed.document_id)
+    extra = publish(passages, collection, decoys, 'in-project')
+    assert passages.search('needle', (allowed.document_id,)) == expected
+    assert passages.search('needle', ()).status == 'not_found'
+    session = PassageIndex(store.with_access(lambda p, c, d: None if d == extra.document_id else Access('Alice')))
+    assert session.search('needle') == expected
+    store.set_policy(collection, Policy())
+    assert session.search('needle').status == 'not_found'
+
+
+def test_denied_documents_do_not_change_term_weights(passages, store, collection):
+    publish(passages, collection, 'rare|common|common|common')
+    before = passages.search('common rare')
+    assert before.hits[0].quote == 'rare'
+    private = store.create_collection(Policy())
+    publish(passages, private, '|'.join(['rare'] * 80))
+    assert passages.search('common rare') == before
+
+
+def test_revocation_before_delivery_stops_search(passages, store, collection, monkeypatch):
+    publish(passages, collection, 'private')
+    read = index._read
+
+    def revoke(*args):
+        source = read(*args)
+        store.set_policy(collection, Policy())
+        return source
+
+    monkeypatch.setattr(index, '_read', revoke)
+    with pytest.raises(DocumentError, match='unavailable'):
+        passages.search('private')
+
+
+def test_revocation_during_staging_fences_publication(passages, store, collection):
+    old = publish(passages, collection, 'before')
+
+    def revoke(stream, version):
+        yield from pages(stream, version)
+        store.set_policy(collection, Policy())
+
+    with pytest.raises(DocumentError):
+        publish(passages, collection, 'after', extract=revoke)
+    assert not passages.search('before').hits
+    store.set_policy(collection, Policy(assistant=True))
+    assert passages.search('before').hits[0].version == old.version
+
+
+def test_repeated_numbers_ligatures_and_rebuild(passages, collection, store):
+    text = '28.4 in the abstract\r\nThe oﬃce recorded 28.4 here.'
+    version = publish(passages, collection, text)
+    source = passages.read(version.document_id)
+    assert source == page(version, text)
+    assert source.blocks[1].start == text.index('The')
+    result = passages.search('28.4')
+    hit, = result.hits
+    second = text.rindex('28.4')
+    assert result.offsets == (((0, 4), (second, second + 4)),)
+    assert hit == source.resolve(text, start=0)
+    assert source.resolve('28.4', start=second).quads == source.quads[second:second + 4]
+    assert passages.search('OFFICE').offsets == (((text.index('oﬃce'), text.index('oﬃce') + 4),),)
+    with store.transaction(write=True) as db:
+        db.execute("INSERT INTO passage_fts(passage_fts) VALUES ('delete-all')")
+    assert not passages.search('28.4').hits
+    with store.transaction(write=True) as db:
+        db.execute('DROP TABLE passage_fts')
+    assert passages.search('28.4').status == 'index_unavailable'
+    passages.rebuild()
+    assert passages.search('28.4') == result
+    assert publish(passages, collection, text, extract=Mock(side_effect=AssertionError)) == version
+
+
+def test_distant_numbers_in_one_chunk_have_distinct_offsets(passages, collection):
+    text = '28.4 ' + 'abc ' * 200 + ' -28.4%'
+    publish(passages, collection, text)
+    result = passages.search('28.4')
+    assert result.offsets == (((0, 4),), ((text.index('-'), len(text)),))
+    first, second = result.hits
+    assert first.end <= second.start
+    assert second.quote.endswith('-28.4%')
+
+
+def test_literal_phrase_and_identifier_boost(passages, collection):
+    publish(passages, collection, 'a b 123 ' * 50 + '|The latest A-B/123 report|latest report A-B/123')
+    assert passages.search('latest A-B/123').hits[0].page == 2
+    assert passages.search('missing A-B/123').hits[0].page != 1
+    assert passages.search('" OR (something) NEAR * : ^').status == 'not_found'
+    assert passages.search('"\'()!@#*%^:').status == 'not_found'
+    assert passages.search('A-B/123').hits[0].page != 1
+    assert passages.search(' '.join(str(i) for i in range(33))).status == 'partial'
+
+
+def test_structure_headings_do_not_enter_quotes(passages, collection):
+    sections = [Section('sheet:Q2!A3', '28.4', ('Quarterly', 'Revenue')), Section('slide:6', 'Costs')]
+    version = publish(passages, collection, 'workbook', extract=lambda *_: sections)
+    result = passages.search('Revenue')
+    hit, = result.hits
+    assert hit.locator == 'sheet:Q2!A3'
+    assert not hasattr(hit, 'page')
+    assert hit.quote == '28.4'
+    assert result.offsets == ((),)
+    assert passages.read(version.document_id, hit.locator) == sections[0]
+
+
+def test_overlap_neighbor_context_and_budget(passages, collection):
+    text = '文' * 380 + ' target ' + '字' * 600
+    publish(passages, collection, text)
+    result = passages.search('target')
+    hit, = result.hits
+    assert hit.start < 360 and hit.end > 400
+    assert result.offsets == (((381, 387),),)
+    assert hit.quote == text[hit.start:hit.end]
+    narrow, = passages.search('target', budget=6).hits
+    assert narrow.quote == 'target'
+    assert passages.search('target', budget=2).status == 'partial'
+    publish(passages, collection, '|'.join(['target'] * 12))
+    assert len(passages.search('target').hits) == 8
+    assert len(passages.search('target', budget=12).hits) == 2
+
+
+async def test_empty_partial_ocr_and_promotion(passages, store, collection):
+    assert passages.search('alpha').status == 'not_found'
+    first = store.publish(store.prepare(collection, 'file'), BytesIO(b'alpha'), title='Report', parser_profile='pdf-1')
+    assert passages.search('alpha').status == 'partial'
+    passages.add(first, [page(first, 'alpha')])
+    assert passages.search('alpha').status == 'ok'
+    assert passages.search('missing').status == 'not_found'
+    publish(passages, collection, 'image', key='scan', extract=lambda _, v: [replace(page(v, ''), status='needs_ocr')])
+    with IndexedLibrary(passages) as library:
+        docs = await library.list()
+        search = Search('alpha', tuple(doc.document_id for doc in docs))
+        hit, = await search.scan(library)
+        assert hit == (await library.read(first.document_id)).resolve('alpha')
+        assert not search.more and search.matched
+        assert search.errors == {'partial'}
+        assert search.versions == {first.document_id: first.version}
+        assert await search.scan(library) == []
+    with pytest.raises(DocumentError, match='closed'):
+        await library.read(first.document_id)
+
+
+async def test_missing_fts5_does_not_break_direct_reads(store, collection, monkeypatch):
+    monkeypatch.setattr(index, '_fts5', lambda db: False)
+    passages = PassageIndex(store)
+    assert passages.search('alpha').status == 'index_unavailable'
+    with pytest.raises(DocumentError, match='FTS5'):
+        publish(passages, collection, 'alpha')
+    from lumen.tests.documents.test_pdf import line, make_pdf
+
+    version = store.publish(store.prepare(collection, 'file'), BytesIO(make_pdf(line('alpha'))),
+                            title='Report', parser_profile=DocumentLibrary.parser_profile())
+    with DocumentLibrary(store) as library:
+        assert (await library.read(version.document_id)).text == 'alpha'

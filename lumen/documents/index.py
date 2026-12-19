@@ -1,0 +1,329 @@
+"""Incremental lexical search in the project store's WAL database.
+
+Use ``PassageIndex(store).publish`` instead of publishing bytes first. The
+trusted extractor receives a binary stream and the proposed Version. Yield
+all Pages in order, or Sections with unique locators. Raise on cancellation
+or failure. ``add`` promotes an existing extraction without reading the blob.
+Both accept a short ``check(db)`` fence, including in the activation transaction.
+
+For assistant reads bind the index to ``store.with_access(...)``. Pass the
+chat's document IDs to ``search``; None means all authorized documents. These
+are synchronous worker operations. ``IndexedLibrary`` in retrieval provides
+async PDF reads. A host without FTS5 can still use DocumentLibrary directly.
+"""
+
+import json
+import math
+import sqlite3
+import time
+
+from collections.abc import Callable, Iterable, Iterator
+from contextlib import contextmanager
+from itertools import batched
+from typing import TYPE_CHECKING, BinaryIO
+from uuid import uuid4
+
+from .chunking import (
+    WORD, Section, Source, fold, windows,
+)
+from .coords import PageGeometry
+from .models import DocumentError, Page, Version
+from .policy import unavailable
+from .retrieval import SearchResult, ranked_passages
+
+if TYPE_CHECKING:
+    from .store import SQLiteStore, Target
+
+type Check = Callable[[sqlite3.Connection], None]
+
+_SCHEMA = (
+    # Only the activation transaction sets extraction_id. Staged chunks cannot join scope.
+    '''CREATE TABLE IF NOT EXISTS passage_builds (
+        build TEXT PRIMARY KEY, extraction_id TEXT UNIQUE, touched REAL, partial INTEGER,
+        chunks INTEGER, tokens INTEGER
+    )''',
+    '''CREATE TABLE IF NOT EXISTS passage_sources (
+        build TEXT REFERENCES passage_builds ON DELETE CASCADE, locator NOT NULL,
+        blocks TEXT, headings TEXT, geometry TEXT, glyphs TEXT, PRIMARY KEY (build, locator)
+    )''',
+    '''CREATE TABLE IF NOT EXISTS passage_chunks (
+        id INTEGER PRIMARY KEY, build TEXT REFERENCES passage_builds ON DELETE CASCADE,
+        locator NOT NULL, start INTEGER, end INTEGER, literal TEXT, body TEXT, heading TEXT, tokens INTEGER
+    )''',
+    'CREATE INDEX IF NOT EXISTS chunks_by_build ON passage_chunks(build)',
+    '''CREATE VIRTUAL TABLE IF NOT EXISTS passage_fts USING fts5(
+        body, heading, content='passage_chunks', content_rowid='id', tokenize='ascii'
+    )''',
+    '''CREATE TRIGGER IF NOT EXISTS passage_insert AFTER INSERT ON passage_chunks BEGIN
+        INSERT INTO passage_fts(rowid, body, heading) VALUES (new.id, new.body, new.heading);
+    END''',
+    '''CREATE TRIGGER IF NOT EXISTS passage_delete AFTER DELETE ON passage_chunks BEGIN
+        INSERT INTO passage_fts(passage_fts, rowid, body, heading) VALUES ('delete', old.id, old.body, old.heading);
+    END''',
+)
+
+# FTS5's built-in bm25 uses global corpus statistics, including denied and
+# staged rows. Compute BM25 on the scoped postings instead (k1=1.2, b=0.75).
+_RANK = '''
+    WITH corpus AS (
+        SELECT sum(chunks) AS n, sum(tokens) * 1.0 / sum(chunks) AS avg_len
+        FROM scope JOIN passage_builds USING (extraction_id)
+    ), hits AS MATERIALIZED (
+        SELECT c.id, term.value, c.tokens,
+               occurrences(c.body, term.value) + 0.5 * occurrences(c.heading, term.value) AS tf
+        FROM json_each(:terms) term CROSS JOIN passage_fts f
+        JOIN passage_chunks c ON c.id = f.rowid
+        JOIN passage_builds b USING (build) JOIN scope USING (extraction_id)
+        WHERE passage_fts MATCH ('"' || replace(term.value, '"', '""') || '"')
+    ), frequencies AS (
+        SELECT *, count(*) OVER (PARTITION BY value) AS df FROM hits
+    ), scores AS (
+        SELECT id, sum(ln(1 + (n - df + 0.5) / (df + 0.5)) *
+               tf * 2.2 / (tf + 1.2 * (0.25 + 0.75 * tokens / avg_len))) AS score
+        FROM frequencies CROSS JOIN corpus GROUP BY id
+    )
+    SELECT s.*, c.build, c.locator, c.start, c.end
+    FROM scores JOIN passage_chunks c USING (id)
+    JOIN passage_builds b USING (build) JOIN scope s USING (extraction_id)
+    ORDER BY instr(c.literal, :phrase) > 0 DESC, identifier_hits(c.literal) DESC,
+             score DESC, s.document_id, c.locator, c.start LIMIT 64
+'''
+
+
+def _fts5(db):
+    return db.execute("SELECT 1 FROM pragma_module_list WHERE name = 'fts5'").fetchone() is not None
+
+
+def _installed(db):
+    return db.execute("SELECT 1 FROM sqlite_master WHERE name = 'passage_fts'").fetchone() is not None
+
+
+def cleanup_index(db: sqlite3.Connection, now: float) -> None:
+    """Sweep stale text independently of trash retention. Allow an hour between staging writes."""
+    if _installed(db) and _fts5(db):
+        db.execute('''
+            DELETE FROM passage_builds WHERE
+                (extraction_id IS NULL AND touched < ?) OR
+                (extraction_id IS NOT NULL AND extraction_id NOT IN (
+                    SELECT v.extraction_id FROM documents d JOIN versions v ON d.current_version = v.version
+                    WHERE d.deleted_at IS NULL
+                ))
+        ''', (now - 3600,))
+
+
+def _encode(build, source):
+    geometry = glyphs = None
+    headings = ()
+    if isinstance(source, Page):
+        locator = source.page
+        g = source.geometry
+        geometry = json.dumps((g.media_box, g.crop_box, g.rotation, g.user_unit, source.page_count, source.status))
+        glyphs = json.dumps(source.quads, separators=(',', ':'), allow_nan=False)
+    else:
+        locator = source.locator
+        headings = source.headings
+    blocks = json.dumps([(b.start, b.text) for b in source.blocks], ensure_ascii=False)
+    return build, locator, blocks, json.dumps(headings), geometry, glyphs
+
+
+def _read(db, row, locator) -> Source:
+    data = db.execute(
+        'SELECT * FROM passage_sources WHERE build = ? AND locator = ?', (row['build'], locator),
+    ).fetchone()
+    if not data:
+        raise DocumentError('invalid_page', 'No such page or section.')
+    text = ''.join(line for _, line in json.loads(data['blocks']))
+    if data['geometry'] is None:
+        return Section(locator, text, tuple(json.loads(data['headings'])))
+    media, crop, rotation, unit, count, status = json.loads(data['geometry'])
+    geometry = PageGeometry(tuple(media), tuple(crop), rotation, unit)
+    glyphs = tuple(tuple(map(tuple, q)) if q else None for q in json.loads(data['glyphs']))
+    return Page(row['document_id'], row['version'], row['extraction_id'], locator, count, geometry, status, text, glyphs)
+
+
+def _terms(words):
+    # Double spaces let str.count count adjacent occurrences with both word boundaries.
+    return ' ' + '  '.join(words) + ' '
+
+
+def _rows(build, version, sources):
+    pages = number = 0
+    expected = None
+    for number, source in enumerate(sources, 1):
+        if isinstance(source, Page):
+            pages += 1
+            expected = source.page_count if expected is None else expected
+            if (
+                source.page != number or pages != number or source.page_count != expected or
+                (source.document_id, source.version, source.extraction_id) != (
+                    version.document_id, version.version, version.extraction_id
+                ) or len(source.quads) != len(source.text)
+            ):
+                raise DocumentError('invalid_page', 'Inconsistent page sequence or glyphs.')
+            heading = ''
+        else:
+            if pages or not isinstance(source.locator, str) or not source.locator.strip():
+                raise ValueError('Provide only pages or only named sections.')
+            heading = _terms(WORD.findall(fold(' '.join(source.headings))))
+        data = _encode(build, source)
+        partial = isinstance(source, Page) and source.status == 'needs_ocr'
+        if not source.text:
+            yield data, None, partial
+        for start, end in windows(source.text):
+            literal = fold(source.text[start:end])
+            words = WORD.findall(literal)
+            chunk = build, data[1], start, end, literal, _terms(words), heading, max(1, len(words))
+            yield data if start == 0 else None, chunk, partial
+    if not number or (pages and pages != expected):
+        raise DocumentError('incomplete', 'Expected a complete extraction.')
+
+
+def _rank(db, phrase, terms):
+    if not terms:
+        return ()
+    identifiers = [w for w in phrase.split() if any(c.isdigit() or c in '-_/' for c in w)]
+    db.create_function('ln', 1, math.log)
+    db.create_function('occurrences', 2, lambda text, term: text.count(f' {term} '))
+    db.create_function('identifier_hits', 1, lambda text: sum(w in text for w in identifiers))
+    return db.execute(_RANK, {'terms': json.dumps(terms), 'phrase': phrase})
+
+
+class PassageIndex:
+    """Session-bound project index. No query or authorization survives a search."""
+
+    def __init__(self, store: 'SQLiteStore'):
+        self.store = store
+        with store.transaction() as db:
+            self.available = _fts5(db)
+            if not self.available or _installed(db):
+                return
+        self.rebuild()
+
+    def _require(self):
+        if not self.available:
+            raise DocumentError('index_unavailable', 'SQLite FTS5 is unavailable.')
+
+    def rebuild(self) -> None:
+        """Recreate postings from stored chunk text in a maintenance transaction."""
+        self._require()
+        with self.store.transaction(write=True) as db:
+            for statement in _SCHEMA:
+                db.execute(statement)
+            db.execute("INSERT INTO passage_fts(passage_fts) VALUES ('rebuild')")
+
+    def publish(
+        self, target: 'Target', source: BinaryIO, *, title: str, parser_profile: str,
+        extract: Callable[[BinaryIO, Version], Iterable[Source]], check: Check | None = None,
+    ) -> Version:
+        """Publish the blob and complete search index in one compare-and-swap."""
+        self._require()
+        with self.store._staging(target, source, title, parser_profile) as staged:
+            candidate = self.store._candidate(target, staged, parser_profile)
+            with staged.path.open('rb') as stream, self._stage(candidate, lambda: extract(stream, candidate), check) as db:
+                result = self.store._publish(db, target, staged, title, parser_profile, candidate=candidate)
+                if result != candidate:
+                    raise DocumentError('changed', 'Another update has already been published.')
+                return result
+
+    def add(self, version: Version, sources: Iterable[Source], *, check: Check | None = None) -> None:
+        """Index cached pages of a current extraction. Never replace immutable evidence."""
+        with self.store.transaction() as db:
+            row = self.store._current(db, version.document_id, extraction_id=version.extraction_id, write=True)
+            revision = row['policy_revision']
+        with self._stage(version, lambda: sources, check) as db:
+            row = self.store._current(
+                db, version.document_id, version=version.version, extraction_id=version.extraction_id, write=True,
+            )
+            if revision != row['policy_revision'] or row['parser_profile'] != version.parser_profile:
+                raise unavailable()
+
+    @contextmanager
+    def _stage(self, version, extract, check) -> Iterator[sqlite3.Connection]:
+        self._require()
+        build = uuid4().hex
+        with self.store.transaction(write=True) as db:
+            if check:
+                check(db)
+            if db.execute('SELECT 1 FROM passage_builds WHERE extraction_id = ?', (version.extraction_id,)).fetchone():
+                yield db
+                return
+            db.execute('INSERT INTO passage_builds(build, touched) VALUES (?, ?)', (build, time.time()))
+        committed = False
+        try:
+            partial, count, tokens = self._write(build, version, extract(), check)
+            with self.store.transaction(write=True) as db:
+                if check:
+                    check(db)
+                yield db
+                changed = db.execute('''
+                    UPDATE OR IGNORE passage_builds SET extraction_id = ?, partial = ?, chunks = ?, tokens = ?
+                    WHERE build = ?
+                ''', (version.extraction_id, partial, count, tokens, build))
+                if not changed.rowcount:
+                    raise DocumentError('changed', 'Index stage expired or was superseded.')
+            committed = True
+        finally:
+            if not committed:
+                with self.store.transaction(write=True) as db:
+                    db.execute('DELETE FROM passage_builds WHERE build = ? AND extraction_id IS NULL', (build,))
+
+    def _write(self, build, version, sources, check):
+        count = tokens = 0
+        partial = False
+        # Pull parser output and serialize glyphs before taking the writer lock.
+        for batch in batched(_rows(build, version, sources), 32):
+            records = [row for row, _, _ in batch if row]
+            chunks = [chunk for _, chunk, _ in batch if chunk]
+            partial |= any(missing for _, _, missing in batch)
+            count += len(chunks)
+            tokens += sum(chunk[-1] for chunk in chunks)
+            with self.store.transaction(write=True) as db:
+                if check:
+                    check(db)
+                db.execute('UPDATE passage_builds SET touched = ? WHERE build = ?', (time.time(), build))
+                db.executemany('INSERT INTO passage_sources VALUES (?, ?, ?, ?, ?, ?)', records)
+                db.executemany('INSERT INTO passage_chunks VALUES (NULL, ?, ?, ?, ?, ?, ?, ?, ?)', chunks)
+        return partial, count, tokens
+
+    def read(self, document_id: str, page: int | str = 1) -> Source:
+        """Read an authorized page or structural locator without reopening the original."""
+        self._require()
+        with self.store.transaction() as db:
+            current = self.store._current(db, document_id, assistant=True)
+            row = db.execute(
+                'SELECT * FROM versions JOIN passage_builds USING (extraction_id) WHERE version = ?',
+                (current['version'],),
+            ).fetchone()
+            if not row:
+                raise unavailable()
+            result = _read(db, row, page)
+        self.store.resolve(document_id, extraction_id=row['extraction_id'], assistant=True)
+        return result
+
+    def search(self, query: str, documents: tuple[str, ...] | None = None, *, budget: int = 4096) -> SearchResult:
+        """Rank up to 32 distinct literal terms and return up to eight spans.
+
+        ``budget`` counts Unicode characters of verbatim context. Truncating
+        the query or searching an unfinished collection reports partial coverage.
+        """
+        if not self.available:
+            return SearchResult('index_unavailable')
+        if not query.strip() or len(query) > 512 or budget < 1:
+            raise ValueError('Use 1 to 512 characters and a positive budget.')
+        phrase = fold(query.strip())
+        words = list(dict.fromkeys(WORD.findall(phrase)))
+        terms = words[:32]
+        with self.store.transaction() as db:
+            if not _installed(db):
+                return SearchResult('index_unavailable')
+            self.store._search_scope(db, documents)
+            partial = len(words) > len(terms) or bool(db.execute('''
+                SELECT 1 FROM scope LEFT JOIN passage_builds USING (extraction_id)
+                WHERE build IS NULL OR partial LIMIT 1
+            ''').fetchone())
+            result = ranked_passages(
+                _rank(db, phrase, terms), phrase, set(terms), budget, partial, lambda r: _read(db, r, r['locator']),
+            )
+        for key, extraction in {(hit.document_id, hit.extraction_id) for hit in result.hits}:
+            self.store.resolve(key, extraction_id=extraction, assistant=True)
+        return result
