@@ -60,7 +60,7 @@ class DependencyResolver(Coordinator):
     )
 
     async def _choose_agent(
-        self, messages: list[Message], context: TContext, agents: list[Agent] | None = None, primary: bool = False, unmet_dependencies: tuple[str] | None = None
+        self, messages: list[Message], context: TContext, agents: list[Agent] | None = None, primary: bool = False, unmet_dependencies: tuple[str, ...] | None = None
     ):
         if agents is None:
             agents = self.agents

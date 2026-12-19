@@ -193,7 +193,8 @@ class Plan(Section):
             return await self._run_actor_task(i, task, context, **kwargs)
         start = time.monotonic()
         # The agent's own LLM is the one it calls, set by the coordinator
-        llm = task.actor.llm or task.llm or self.llm
+        actor = cast(Actor, task.actor)
+        llm = actor.llm or task.llm or self.llm
         with capture_usage(llm) if llm is not None else nullcontext() as usage:
             try:
                 return await self._run_actor_task(i, task, context, **kwargs)
@@ -297,7 +298,9 @@ class Plan(Section):
             return
 
         for idx in reversed(range(failed_index)):
-            task = self._tasks[idx]
+            # This method handles task groups as well as actor tasks, even
+            # though plans normally store only ActorTask instances.
+            task: Task = self._tasks[idx]
             # Check if this task provides pipeline or other relevant context
             if isinstance(task, ActorTask):
                 if "pipeline" in task.output_schema.__annotations__:
@@ -575,12 +578,15 @@ class Coordinator(Viewer, VectorLookupToolUser):
             llm=llm, agents=instantiated, interface=interface, vector_store=vector_store,
             document_vector_store=document_vector_store, context=context, llm_tools=llm_tools, **params
         )
-        for tools in self._tools.values():
-            for tool in tools:
+        # ToolUser builds this mapping from the Tool classes, instances, and
+        # functions accepted by _process_tools (functions become FunctionTool).
+        tools_by_prompt = cast(dict[str, list[Tool]], self._tools)
+        for prompt_tools in tools_by_prompt.values():
+            for tool in prompt_tools:
                 state.execute(partial(tool.prepare, context))
 
     @wrap_logfire(span_name="Chat Invoke")
-    async def _chat_invoke(self, contents: list | str, user: str, instance: ChatInterface) -> Plan:
+    async def _chat_invoke(self, contents: list | str, user: str, instance: ChatInterface) -> Plan | None:
         log_debug(f"New Message: \033[91m{contents!r}\033[0m", show_sep="above")
         return await self.respond(contents, self.context)
 
