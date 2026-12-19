@@ -176,7 +176,7 @@ async def test_explore_cannot_change_a_node_that_replaced_its_own_mid_run():
 
 @register(component=True, config_schema={"type": "object", "properties": {"text": {"type": "string", "default": ""}}})
 def note(config=None, **kwargs):
-    return pn.pane.Markdown("note")
+    return pn.ui.Markdown("note")
 
 
 async def test_explore_cannot_change_a_function_component_it_did_not_place(monkeypatch):

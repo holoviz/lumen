@@ -112,7 +112,7 @@ The `__call__` method contains the core visualization logic:
             fontsize=14, 
             fontweight="bold"
         )
-        return pn.pane.Matplotlib(fig, sizing_mode="stretch_both") # (4)!
+        return pn.ui.Matplotlib(fig, sizing_mode="stretch_both") # (4)!
 ```
 
 1. Filter to the most recent sounding
@@ -291,7 +291,7 @@ class SkewTAnalysis(lmai.analysis.Analysis):
 
         time_str = latest_time.strftime("%Y-%m-%d %H:%M UTC")
         plt.title(f"Atmospheric Sounding - Oakland, CA\n{time_str}", fontsize=14, fontweight="bold")
-        return pn.pane.Matplotlib(fig, sizing_mode="stretch_both")
+        return pn.ui.Matplotlib(fig, sizing_mode="stretch_both")
 
 
 source = DuckDBSource(

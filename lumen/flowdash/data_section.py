@@ -156,13 +156,13 @@ def _update_menu(menu: pn.ui.MenuList, items: list[dict[str, t.Any]], active: tu
         menu.active = active
 
 
-def _heading(title: str, description: str, *actions: t.Any) -> pn.Column:
-    return pn.Column(
-        pn.Row(
+def _heading(title: str, description: str, *actions: t.Any) -> pn.ui.Column:
+    return pn.ui.Column(
+        pn.ui.Row(
             pn.ui.Typography(title, variant="h4", margin=0, sx=_TITLE_SX, css_classes=["lumen-data-title"]),
-            pn.layout.HSpacer(),
+            pn.ui.HSpacer(),
             *actions,
-            margin=0, sizing_mode="stretch_width", styles={"align-items": "center", "gap": "8px"},
+            margin=0, sizing_mode="stretch_width", sx={"alignItems": "center", "gap": "8px"},
         ),
         pn.ui.Typography(description, variant="body2", margin=(4, 0, 0, 0),
                         sx={"color": "text.secondary", "letterSpacing": "0.25px"}),
@@ -186,11 +186,11 @@ class DataPage(Viewer):
         self.project = project
         self.admin = admin
         self._navigate = navigate
-        self._nav_column: pn.Column | None = None
+        self._nav_column: pn.ui.Column | None = None
         self._path, self._search = path, search
         self._layout = self._build(path, search)
 
-    def _build(self, path: str, search: str) -> pn.Row:
+    def _build(self, path: str, search: str) -> pn.ui.Row:
         from .catalog import raw_section
         from .data import metric_statuses
         from .uploads import UPLOADS_KEY
@@ -226,16 +226,16 @@ class DataPage(Viewer):
             content = self._tables_page(query)
         if self.page != "tables":
             self._list_sources()
-        return pn.Row(
+        return pn.ui.Row(
             self._nav(query.get("source")),
-            pn.Column(
+            pn.ui.Column(
                 self._narrow_nav(), content, margin=0, sizing_mode="stretch_width", min_width=0,
                 # The page fills the window and its content scrolls on its own, so the nav beside it
                 # keeps its full height and stays put.
                 styles={"flex": "1 1 auto", "max-height": "100%", "overflow-y": "auto"},
             ),
             sizing_mode="stretch_both", margin=0, min_width=0,
-            styles={"min-height": "100%", "align-items": "stretch"},
+            sx={"alignItems": "stretch"}, styles={"min-height": "100%"},
             css_classes=["lumen-data-page", f"lumen-data-{self.page}"],
         )
 
@@ -336,7 +336,7 @@ class DataPage(Viewer):
             return "Admins add sources and define metrics. You can add files from Tables."
         return "Admins add sources and define metrics. Adding files is open to some people in this app."
 
-    def _nav(self, source: str | None) -> pn.Column:
+    def _nav(self, source: str | None) -> pn.ui.Column:
         """
         The section's nav, built once and updated in place: a new nav on each
         visit would be mounted anew in the browser, blanking it for a frame.
@@ -361,14 +361,14 @@ class DataPage(Viewer):
                 sx={**_CAPTION_SX, "borderTop": 1, "borderColor": "divider", "display": "block", "px": 3, "py": 2},
                 css_classes=["lumen-data-footer"],
             )
-            self._nav_column = pn.Column(
+            self._nav_column = pn.ui.Column(
                 pn.ui.Typography("Data", variant="h6", margin=(24, 24, 0, 24), sx={"fontWeight": 400}),
                 self._summary_text,
                 self._pages_menu,
                 pn.ui.Typography("Sources", variant="body2", margin=(24, 24, 4, 24),
                                 sx={"color": "text.secondary", "fontSize": "0.8125rem", "letterSpacing": "0.4px"}),
                 self._no_sources,
-                pn.layout.VSpacer(),
+                pn.ui.VSpacer(),
                 self._footer_text,
                 # Its width is CSS's alone: a width Panel knows would count towards the page's least width on phones.
                 margin=0, sizing_mode="stretch_height", css_classes=[SECTION_NAV_CLASS],
@@ -416,7 +416,7 @@ class DataPage(Viewer):
         other.active = None
         self.navigate(item["url"])
 
-    def _narrow_nav(self) -> pn.Row:
+    def _narrow_nav(self) -> pn.ui.Row:
         """Tables, Metrics and Integrations as buttons above the page on narrow screens."""
         entries = [
             ("Tables", f"/{ROUTE}", self.page == "tables"),
@@ -428,15 +428,15 @@ class DataPage(Viewer):
             button = pn.ui.Button(label=label, variant="contained" if current else "outlined", size="small", margin=0)
             button.on_click(lambda _event, url=url: self.navigate(url))
             buttons.append(button)
-        return pn.Row(
-            *buttons, margin=(16, 16, 0, 16), styles={"gap": "8px"}, css_classes=["lumen-data-narrow-nav"],
+        return pn.ui.Row(
+            *buttons, margin=(16, 16, 0, 16), sx={"gap": "8px"}, css_classes=["lumen-data-narrow-nav"],
             stylesheets=[f"@media (min-width: {_WIDE}px) {{ :host {{ display: none !important; }} }}"],
         )
 
     # ------------------------------------------------------------------
     # Tables
 
-    def _tables_page(self, query: dict[str, str]) -> pn.Column:
+    def _tables_page(self, query: dict[str, str]) -> pn.ui.Column:
         from .access_editor import build_access_dialog
         from .catalog_admin import CatalogSettings
 
@@ -461,7 +461,7 @@ class DataPage(Viewer):
             # The Ask home's Add data links here with ?add=1.
             self.catalog.add_data()
         if not self.sources:
-            return self._content(heading, self._empty(), self.catalog._upload_dialog or pn.Spacer(height=0))
+            return self._content(heading, self._empty(), self.catalog._upload_dialog or pn.ui.Spacer(height=0))
         if (source := query.get("source")) and source in {s.ref for s in self.sources}:
             self.catalog.filter = f"source:{source}"
         if (table := query.get("table")) and "." in table:
@@ -473,10 +473,10 @@ class DataPage(Viewer):
             *([self._access_dialog] if self._access_dialog is not None else []),
         )
 
-    def _content(self, *objects: t.Any) -> pn.Column:
-        return pn.Column(
+    def _content(self, *objects: t.Any) -> pn.ui.Column:
+        return pn.ui.Column(
             *objects, margin=0, sizing_mode="stretch_width", min_width=0,
-            styles={**page_column("wide"), "padding-top": "24px", "padding-bottom": "48px", "gap": "0"},
+            styles={**page_column("wide"), "padding-top": "24px", "padding-bottom": "48px"},
             stylesheets=[f"@media (max-width: {_WIDE - 0.05}px) {{ :host {{ padding-top: 16px !important; padding-bottom: 16px !important; }} }}"],
             css_classes=["lumen-data-column"],
         )
@@ -489,7 +489,7 @@ class DataPage(Viewer):
             add = pn.ui.Button(label="Add data", icon="add", variant="contained", margin=(16, 0, 0, 0), align="center",
                               css_classes=["lumen-data-empty-add"])
             add.on_click(lambda _event: self.catalog.add_data())
-            actions = [pn.Row(pn.layout.HSpacer(), add, pn.layout.HSpacer(), margin=0, sizing_mode="stretch_width")]
+            actions = [pn.ui.Row(pn.ui.HSpacer(), add, pn.ui.HSpacer(), margin=0, sizing_mode="stretch_width")]
         else:
             text, actions = "An admin can add files or connect a database.", []
         note = (
@@ -580,7 +580,7 @@ class DataPage(Viewer):
                               else self.remove_source(summary.ref))
                 parts.append(menu)
             cards.append(pn.ui.Paper(
-                pn.Row(*parts, margin=0, sizing_mode="stretch_width", styles={"align-items": "flex-start"}),
+                pn.ui.Row(*parts, margin=0, sizing_mode="stretch_width", sx={"alignItems": "flex-start"}),
                 variant="outlined", margin=0, sizing_mode="stretch_width",
                 styles={"flex": "1 1 280px", "min-width": "0", "max-width": "100%"},
                 sx={"p": "16px 12px 16px 16px", "borderRadius": 2},
@@ -588,8 +588,8 @@ class DataPage(Viewer):
             ))
         return cards
 
-    def _cards(self) -> pn.FlexBox:
-        return pn.FlexBox(
+    def _cards(self) -> pn.ui.FlexBox:
+        return pn.ui.FlexBox(
             *self._card_items(), gap="12px", flex_wrap="wrap", margin=(0, 0, 16, 0), sizing_mode="stretch_width",
             css_classes=["lumen-data-sources"],
         )
@@ -679,7 +679,7 @@ class DataPage(Viewer):
             on_open=lambda name: self.navigate(f"/{ROUTE}/metrics/{quote(name, safe='')}"), **params,
         )
 
-    def _metrics_page(self) -> pn.Column:
+    def _metrics_page(self) -> pn.ui.Column:
         new = pn.ui.Button(label="New metric", icon="add", variant="contained", margin=0, visible=self.admin,
                           css_classes=["lumen-data-new-metric"])
         self.metrics = self._metrics_controller(
@@ -714,7 +714,7 @@ class DataPage(Viewer):
     # ------------------------------------------------------------------
     # Integrations (MCP servers)
 
-    def _integrations_page(self) -> pn.Column:
+    def _integrations_page(self) -> pn.ui.Column:
         from .mcp import integrations_view
 
         self.integrations_view = integrations_view(

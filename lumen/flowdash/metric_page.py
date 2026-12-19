@@ -51,12 +51,12 @@ _ERROR_SVG = (
 )
 
 
-def problem_banner(title: str, text: str, actions: t.Sequence[t.Any] = (), **params) -> pn.Column:
+def problem_banner(title: str, text: str, actions: t.Sequence[t.Any] = (), **params) -> pn.ui.Column:
     """A tinted banner saying what cannot run and why, with ``actions`` under the text."""
     body = cell(f'<div class="banner">{_ERROR_SVG}<div><b>{esc(title)}</b><p>{esc(text)}</p></div></div>',
                 stylesheets=[_BANNER_CSS])
-    return pn.Column(
-        body, *([pn.Row(*actions, margin=(4, 0, 0, 24), styles={"gap": "8px"})] if actions else []),
+    return pn.ui.Column(
+        body, *([pn.ui.Row(*actions, margin=(4, 0, 0, 24), sx={"gap": "8px"})] if actions else []),
         margin=0, sizing_mode="stretch_width",
         styles={"background": "rgba(var(--mui-palette-error-mainChannel) / 0.08)", "border-radius": "var(--fd-radius-md, 8px)",
                 "padding": "12px 16px 8px 16px", "box-sizing": "border-box"},
@@ -207,7 +207,7 @@ class MetricPage(Viewer):
                     sx={"textTransform": "none", "minWidth": 0}, css_classes=["lumen-metric-access-edit"],
                 )
                 self._access_btn.on_click(lambda _event: self.open_access_editor())
-                self._access_panel: t.Any = pn.Column(
+                self._access_panel: t.Any = pn.ui.Column(
                     self._access_editor, margin=(4, 0, 4, 0), sizing_mode="stretch_width", visible=False,
                     css_classes=["lumen-metric-access-editor"],
                 )
@@ -216,24 +216,26 @@ class MetricPage(Viewer):
             self._render_access()
         else:
             self._access_summary = self._access_btn = self._access_editor = self._access_panel = None
-        main = pn.Column(
+        main = pn.ui.Column(
             self._head(),
             *self._problem(),
             self._facts(),
             *([self._access_panel] if self._access_panel is not None else []),
             *self._definition(),
             margin=0, sizing_mode="stretch_width", min_width=0,
-            styles={"padding": "24px 32px 48px 32px", "box-sizing": "border-box", "min-width": "0", "gap": "12px",
+            sx={"gap": "12px"},
+            styles={"padding": "24px 32px 48px 32px", "box-sizing": "border-box", "min-width": "0",
                     "flex": "1 1 auto"},
             stylesheets=[f"@media (max-width: {_STACKED - 0.05}px) {{ :host {{ padding: 16px !important; }} }}"],
             css_classes=["lumen-metric-definition"],
         )
-        side = pn.Column(
+        side = pn.ui.Column(
             *self._try_it(),
             margin=0, sizing_mode="stretch_width", min_width=0,
+            sx={"gap": "12px"},
             styles={"flex": "0 0 380px", "max-width": "380px", "padding": "24px 24px 48px 24px",
                     "box-sizing": "border-box", "border-left": "1px solid var(--mui-palette-divider)",
-                    "min-height": "calc(100vh - 56px)", "gap": "12px"},
+                    "min-height": "calc(100vh - 56px)"},
             stylesheets=[f"@media (max-width: {_STACKED - 0.05}px) {{ :host {{ max-width: none !important; "
                          "border-left: none !important; min-height: 0 !important; }} }}"],
             css_classes=["lumen-metric-try"],
@@ -242,16 +244,15 @@ class MetricPage(Viewer):
         if controller is not None and not status.read_only:
             parts += [controller._drawer, controller._dialog, controller._focus_guard]
         # An explicit least width, so Panel does not add up its children's into one a phone cannot fit.
-        self._layout = pn.Row(
+        self._layout = pn.ui.Row(
             *parts, margin=0, sizing_mode="stretch_width", min_width=0, css_classes=["lumen-metric-page"],
-            styles={"align-items": "stretch"},
-            stylesheets=[f"@media (max-width: {_STACKED - 0.05}px) {{ :host {{ flex-direction: column !important; }} }}"],
+            sx={"alignItems": "stretch", f"@media (max-width: {_STACKED - 0.05}px)": {"flexDirection": "column"}},
         )
 
     # ------------------------------------------------------------------
     # The definition
 
-    def _head(self) -> pn.Row:
+    def _head(self) -> pn.ui.Row:
         from .data import CHECKS
 
         status = self.status
@@ -283,8 +284,8 @@ class MetricPage(Viewer):
             )
             menu.on_click(lambda item: self.controller.run(item.get("action"), status.name))
             actions = [edit, menu]
-        return pn.Row(head, pn.layout.HSpacer(), *actions, margin=0, sizing_mode="stretch_width",
-                      styles={"align-items": "flex-start", "gap": "8px"})
+        return pn.ui.Row(head, pn.ui.HSpacer(), *actions, margin=0, sizing_mode="stretch_width",
+                         sx={"alignItems": "flex-start", "gap": "8px"})
 
     def _where_it_shows(self) -> str:
         if not self.used:
@@ -320,16 +321,16 @@ class MetricPage(Viewer):
         button.on_click(lambda _event: self._navigate(url))
         return button
 
-    def _fact(self, label: str, *value: t.Any) -> pn.Row:
-        return pn.Row(
+    def _fact(self, label: str, *value: t.Any) -> pn.ui.Row:
+        return pn.ui.Row(
             pn.ui.Typography(label, variant="body2", margin=0,
                             sx={"color": "text.secondary"}, styles={"flex": "0 0 120px", "width": "120px"}),
-            pn.Row(*value, margin=0, sizing_mode="stretch_width",
-                   styles={"flex-wrap": "wrap", "align-items": "center", "gap": "0 8px", "min-height": "30px"}),
-            margin=0, sizing_mode="stretch_width", styles={"gap": "16px", "align-items": "center"},
+            pn.ui.Row(*value, margin=0, sizing_mode="stretch_width",
+                      sx={"flexWrap": "wrap", "alignItems": "center", "gap": "0 8px"}, styles={"min-height": "30px"}),
+            margin=0, sizing_mode="stretch_width", sx={"gap": "16px", "alignItems": "center"},
         )
 
-    def _facts(self) -> pn.Column:
+    def _facts(self) -> pn.ui.Column:
         from .data import hidden_reads_of, metric_tables
 
         status, spec = self.status, self.status.spec
@@ -364,8 +365,8 @@ class MetricPage(Viewer):
             )
             access_row.css_classes = ["lumen-metric-access-row"]
             rows.append(access_row)
-        return pn.Column(*rows, margin=(4, 0, 4, 0), sizing_mode="stretch_width", styles={"gap": "4px"},
-                         css_classes=["lumen-metric-facts"])
+        return pn.ui.Column(*rows, margin=(4, 0, 4, 0), sizing_mode="stretch_width", sx={"gap": "4px"},
+                            css_classes=["lumen-metric-facts"])
 
     def _effective_access(self):
         from .catalog import raw_section as raw_catalog_section
@@ -522,8 +523,8 @@ class MetricPage(Viewer):
                                          sizing_mode="stretch_width", css_classes=["lumen-try-order"])
             self._limit = pn.ui.IntInput(label="limit", value=5, start=1, end=PREVIEW_ROWS, margin=0, width=110,
                                         css_classes=["lumen-try-limit"])
-            parts.append(pn.Row(self._order, self._limit, margin=0, sizing_mode="stretch_width",
-                                styles={"gap": "12px"}))
+            parts.append(pn.ui.Row(self._order, self._limit, margin=0, sizing_mode="stretch_width",
+                                   sx={"gap": "12px"}))
         else:
             self._order = self._limit = None
         self._run_button = pn.ui.Button(label="Run", icon="play_arrow", variant="outlined", margin=0,

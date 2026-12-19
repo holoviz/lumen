@@ -2,6 +2,8 @@
 "Save as metric…" from a KPI's node menu, driven through the browser.
 Runs where pytest-playwright is installed.
 """
+import re
+
 import pytest
 
 pytest.importorskip("duckdb")
@@ -100,6 +102,18 @@ def test_an_admin_saves_a_corrected_metric_and_points_the_kpi_at_it(page, tmp_pa
     wait_until(lambda: editor.graph.get_state(kpi).value == CAPACITY, page, timeout=10000)
     expect(page.locator(".fd-inspector-provenance")).to_contain_text("Metric: capacity", timeout=10000)
     assert "capacity_metric" in {n["name"] for n in ops.nodes()}
+
+
+def test_invalid_metric_preview_shows_an_error(page, tmp_path):
+    _serve(page, tmp_path, admin=True)
+    _open_node_menu(page)
+    page.get_by_role("menuitem", name="Save as metric…").click()
+    dialog = page.locator(".lumen-save-metric")
+    dialog.locator(".lumen-save-metric-name input").fill("invalid name")
+    dialog.get_by_role("button", name="Preview").click()
+    alert = dialog.locator(".lumen-save-metric-message").get_by_role("alert")
+    expect(alert).to_contain_text("letters, digits and underscores")
+    expect(alert).to_have_class(re.compile("MuiAlert-colorError"))
 
 
 def test_a_viewer_is_not_offered_the_action(page, tmp_path):

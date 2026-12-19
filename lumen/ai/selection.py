@@ -13,9 +13,9 @@ import pandas as pd
 import panel as pn
 import param
 
-from panel.pane import Markdown, Vega
+from panel.pane import HoloViews  # Base of classic and panel.ui panes.
 from panel.ui import (
-    Alert, Button, Column, Row,
+    Alert, Button, Column, Markdown, Row, Vega,
 )
 
 from ..util import as_pandas, geometry_columns
@@ -139,7 +139,7 @@ def watch_clicks(view: View, on_rows: Callable[[pd.DataFrame | None], None]) -> 
         pane.param.watch(add_click, "object")
         pane.param.watch(watch_selection, "selection")
         return []
-    if not isinstance(pane, pn.pane.HoloViews):
+    if not isinstance(pane, HoloViews):
         return []
     streams: list = []
 
@@ -266,7 +266,7 @@ def ask_box(owner: param.Parameterized, ask: Callable[[str], Awaitable[Any]]) ->
     under the box, or None when it shows the answer elsewhere.
     """
     selected = Markdown(sizing_mode="stretch_width")
-    question = pn.widgets.TextInput(placeholder="Ask about this, e.g. what is this?", sizing_mode="stretch_width")
+    question = pn.ui.TextInput(placeholder="Ask about this, e.g. what is this?", sizing_mode="stretch_width")
     button = Button(label="Ask", variant="contained")
     answers = Column(sizing_mode="stretch_width")
     box = Column(selected, Row(question, button, sizing_mode="stretch_width"), answers, visible=False, sizing_mode="stretch_width")
@@ -290,7 +290,10 @@ def ask_box(owner: param.Parameterized, ask: Callable[[str], Awaitable[Any]]) ->
         else:
             if shown is not None:
                 answers.append(shown)
-            question.value = question.value_input = ""
+            question.value = ""
+            if question.value_input:
+                # Before blur, value may already be empty, so its watcher hasn't run.
+                question.param.trigger("value")
         finally:
             button.loading = False
 

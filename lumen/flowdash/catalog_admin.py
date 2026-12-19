@@ -274,7 +274,7 @@ class CatalogSettings(Viewer):
             object="", severity="error", visible=False, sizing_mode="stretch_width", margin=0
         )
         self._chips: dict[str, pn.ui.Chip] = {}
-        self._chip_row = pn.Row(margin=0, styles={"gap": "8px", "flex-wrap": "wrap", "align-items": "center"})
+        self._chip_row = pn.ui.Row(margin=0, sx={"gap": "8px", "flexWrap": "wrap", "alignItems": "center"})
         self.uploads = (project.context or {}).get(UPLOADS_KEY)
         self._upload_dialog = (
             AddDataDialog(self.uploads, self._app, on_added=self._on_uploaded) if self.uploads is not None else None
@@ -284,14 +284,15 @@ class CatalogSettings(Viewer):
             visible=show_add and self.may_add(), css_classes=["flowdash-catalog-upload"],
         )
         self._upload.on_click(lambda _event: self.add_data())
-        toolbar = pn.Row(
+        toolbar = pn.ui.Row(
             self._chip_row,
-            pn.layout.HSpacer(),
+            pn.ui.HSpacer(),
             self._upload,
             margin=0,
             sizing_mode="stretch_width",
+            sx={"alignItems": "center", "gap": "8px", "flexWrap": "wrap"},
             styles={
-                "padding": "8px 12px", "align-items": "center", "gap": "8px", "flex-wrap": "wrap",
+                "padding": "8px 12px",
                 "border-bottom": "1px solid var(--mui-palette-divider)",
             },
         )
@@ -323,7 +324,7 @@ class CatalogSettings(Viewer):
         # Search runs in the browser; ``query`` follows it, and setting ``query`` searches the table.
         self._table.param.watch(lambda event: setattr(self, "query", event.new or ""), "search")
         self._build_drawer()
-        self._layout = pn.Column(
+        self._layout = pn.ui.Column(
             self._alert,
             self._table,
             self._drawer,
@@ -836,18 +837,18 @@ class CatalogSettings(Viewer):
         self._drawer_switch = pn.ui.Switch(value=True, margin=0, css_classes=["flowdash-catalog-drawer-assistant"])
         self._drawer_switch.param.watch(self._on_drawer_switch, "value")
         self._switch_text = pn.ui.Typography("", variant="body2", margin=0)
-        self._switch_row = pn.Row(
+        self._switch_row = pn.ui.Row(
             pn.ui.Typography("Assistant", variant="body2", margin=0, sx={"color": "text.secondary"}, width=120),
             self._drawer_switch, self._switch_text,
             margin=0, sizing_mode="stretch_width", visible=self.editable,
-            styles={"align-items": "center", "gap": "16px"},
+            sx={"alignItems": "center", "gap": "16px"},
         )
-        self._used_links = pn.Row(margin=0, sizing_mode="stretch_width", styles={"flex-wrap": "wrap", "gap": "0 4px"})
-        self._used_row = pn.Row(
+        self._used_links = pn.ui.Row(margin=0, sizing_mode="stretch_width", sx={"flexWrap": "wrap", "gap": "0 4px"})
+        self._used_row = pn.ui.Row(
             pn.ui.Typography("Used by", variant="body2", margin=(4, 0, 0, 0), sx={"color": "text.secondary"},
                             width=120, styles={"flex": "0 0 120px"}),
             self._used_links,
-            margin=0, sizing_mode="stretch_width", styles={"gap": "16px", "align-items": "flex-start"},
+            margin=0, sizing_mode="stretch_width", sx={"gap": "16px", "alignItems": "flex-start"},
             css_classes=["flowdash-catalog-used-by"],
         )
         self._drawer_menu = pn.ui.MenuButton(
@@ -875,24 +876,24 @@ class CatalogSettings(Viewer):
             visible=self.editable and self._access_editor is not None, css_classes=["flowdash-catalog-access"],
         )
         self._access_btn.on_click(lambda _event: self.open_access_editor())
-        self._drawer_actions = pn.Row(
+        self._drawer_actions = pn.ui.Row(
             self._edit_desc_btn,
             self._access_btn,
             margin=0, sizing_mode="stretch_width",
-            styles={"gap": "8px", "flex-wrap": "wrap", "align-items": "center"},
+            sx={"gap": "8px", "flexWrap": "wrap", "alignItems": "center"},
             css_classes=["flowdash-catalog-drawer-actions"],
         )
         self._build_enrich_panel()
         self._access_summary = cell("", stylesheets=[ACCESS_CSS], css_classes=["flowdash-catalog-access-text"])
-        self._access_row = pn.Row(
+        self._access_row = pn.ui.Row(
             pn.ui.Typography("Access", variant="body2", margin=(2, 0, 0, 0), sx={"color": "text.secondary"},
                             width=120, styles={"flex": "0 0 120px"}),
             self._access_summary,
             margin=0, sizing_mode="stretch_width", visible=self.editable,
-            styles={"gap": "16px", "align-items": "flex-start"},
+            sx={"gap": "16px", "alignItems": "flex-start"},
             css_classes=["flowdash-catalog-access-summary"],
         )
-        self._access_panel = pn.Column(
+        self._access_panel = pn.ui.Column(
             *([self._access_editor] if self._access_editor is not None else []),
             margin=0, sizing_mode="stretch_width", visible=False, styles=_GROW,
             css_classes=["flowdash-catalog-access-editor"],
@@ -901,31 +902,32 @@ class CatalogSettings(Viewer):
             self._sample, title="First rows", collapsible=True, collapsed=False, margin=0, title_variant="body1",
             sizing_mode="stretch_width", styles=_GROW, css_classes=["flowdash-catalog-first-rows"],
         )
-        self._detail_body = pn.Column(
+        self._detail_body = pn.ui.Column(
             pn.ui.Typography("Columns", variant="overline", sx=_OVERLINE_SX, margin=(12, 0, 0, 0)),
             self._columns,
             self._first_rows,
             margin=0,
             sizing_mode="stretch_width",
-            styles={"gap": "8px", **_GROW},
+            sx={"gap": "8px"}, styles=_GROW,
             css_classes=["flowdash-catalog-detail"],
         )
         self._loading = pn.ui.LoadingSpinner(value=True, size=28, margin=(24, 0), visible=False)
         done = pn.ui.Button(label="Done", variant="contained", margin=0)
         done.on_click(lambda _event: self.close_table())
         self._build_confirm()
-        head = pn.Row(
-            pn.Column(self._drawer_title, self._drawer_subtitle, margin=0, sizing_mode="stretch_width"),
+        head = pn.ui.Row(
+            pn.ui.Column(self._drawer_title, self._drawer_subtitle, margin=0, sizing_mode="stretch_width"),
             self._drawer_menu,
             close,
             margin=0,
             sizing_mode="stretch_width",
+            sx={"alignItems": "flex-start", "gap": "8px"},
             styles={
-                "align-items": "flex-start", "gap": "8px", "padding": "16px 24px 12px 24px",
+                "padding": "16px 24px 12px 24px",
                 "box-sizing": "border-box", "flex": "0 0 auto",
             },
         )
-        fields = pn.Column(
+        fields = pn.ui.Column(
             self._drawer_actions,
             self._enrich_panel,
             self._access_panel,
@@ -937,26 +939,28 @@ class CatalogSettings(Viewer):
             self._detail_body,
             margin=0,
             sizing_mode="stretch_width",
+            sx={"gap": "12px"},
             styles={
-                "gap": "12px", "padding": "4px 24px 24px 24px", "overflow-y": "auto", "flex": "1 1 auto",
+                "padding": "4px 24px 24px 24px", "overflow-y": "auto", "flex": "1 1 auto",
                 "min-height": "0", "box-sizing": "border-box",
             },
         )
-        foot = pn.Row(
-            pn.layout.HSpacer(),
+        foot = pn.ui.Row(
+            pn.ui.HSpacer(),
             done,
             margin=0,
             sizing_mode="stretch_width",
+            sx={"gap": "8px"},
             styles={
-                "gap": "8px", "border-top": "1px solid var(--mui-palette-divider)", "padding": "16px 24px",
+                "border-top": "1px solid var(--mui-palette-divider)", "padding": "16px 24px",
                 "box-sizing": "border-box", "flex": "0 0 auto",
             },
         )
-        body = pn.Column(
+        body = pn.ui.Column(
             head, fields, foot,
             margin=0,
             sizing_mode="stretch_width",
-            styles={"height": "100vh", "display": "flex", "flex-direction": "column", "box-sizing": "border-box"},
+            styles={"height": "100vh", "box-sizing": "border-box"},
             css_classes=["flowdash-admin-catalog-drawer"],
         )
         self._drawer = pn.ui.Drawer(
@@ -977,18 +981,18 @@ class CatalogSettings(Viewer):
         self._enrich_alert = pn.ui.Alert(
             object="", severity="error", visible=False, sizing_mode="stretch_width", margin=(0, 0, 8, 0),
         )
-        self._enrich_spinner = pn.Row(
+        self._enrich_spinner = pn.ui.Row(
             pn.ui.LoadingSpinner(value=True, size=20, margin=0),
             pn.ui.Typography("Generating descriptions with the app's model…", variant="body2", margin=0),
-            visible=False, margin=(4, 0), styles={"align-items": "center", "gap": "8px"},
+            visible=False, margin=(4, 0), sx={"alignItems": "center", "gap": "8px"},
         )
         self._enrich_table_input = pn.ui.TextAreaInput(
             label="Table description", value="", rows=2, sizing_mode="stretch_width", margin=0,
             css_classes=["flowdash-enrich-table-desc"],
         )
-        self._enrich_cols_box = pn.Column(
+        self._enrich_cols_box = pn.ui.Column(
             margin=0, sizing_mode="stretch_width",
-            styles={"gap": "8px", "max-height": "280px", "overflow-y": "auto", "padding-top": "4px"},
+            sx={"gap": "8px"}, styles={"max-height": "280px", "overflow-y": "auto", "padding-top": "4px"},
         )
         self._enrich_cancel = pn.ui.Button(
             label="Cancel", variant="outlined", color="default", size="small", margin=0,
@@ -1005,18 +1009,18 @@ class CatalogSettings(Viewer):
             css_classes=["flowdash-enrich-save"],
         )
         self._enrich_save.on_click(lambda _event: self.save_descriptions())
-        self._enrich_form = pn.Column(
+        self._enrich_form = pn.ui.Column(
             self._enrich_table_input,
             pn.ui.Typography("Column descriptions", variant="overline", sx=_OVERLINE_SX, margin=(8, 0, 0, 0)),
             self._enrich_cols_box,
-            pn.Row(
-                pn.layout.HSpacer(), self._enrich_cancel, self._enrich_regenerate, self._enrich_save,
-                margin=(12, 0, 0, 0), sizing_mode="stretch_width", styles={"gap": "8px"},
+            pn.ui.Row(
+                pn.ui.HSpacer(), self._enrich_cancel, self._enrich_regenerate, self._enrich_save,
+                margin=(12, 0, 0, 0), sizing_mode="stretch_width", sx={"gap": "8px"},
             ),
-            margin=0, sizing_mode="stretch_width", styles={"gap": "4px"},
+            margin=0, sizing_mode="stretch_width", sx={"gap": "4px"},
         )
         self._enrich_panel = pn.ui.Paper(
-            pn.Column(
+            pn.ui.Column(
                 self._enrich_title,
                 self._enrich_caption,
                 self._enrich_alert,
@@ -1236,11 +1240,11 @@ class CatalogSettings(Viewer):
         )
         confirm.on_click(lambda _event: self.delete_upload())
         self._confirm_dialog = pn.ui.Dialog(
-            pn.Column(
+            pn.ui.Column(
                 self._confirm_text,
-                pn.Row(pn.layout.HSpacer(), cancel, confirm, margin=0, sizing_mode="stretch_width",
-                       styles={"gap": "8px"}),
-                margin=0, sizing_mode="stretch_width", styles={"gap": "16px"},
+                pn.ui.Row(pn.ui.HSpacer(), cancel, confirm, margin=0, sizing_mode="stretch_width",
+                       sx={"gap": "8px"}),
+                margin=0, sizing_mode="stretch_width", sx={"gap": "16px"},
             ),
             title="Delete upload?", open=False, show_close_button=True, width_option="sm",
         )

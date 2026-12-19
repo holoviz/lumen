@@ -64,6 +64,7 @@ from panel_flowdash import (
 )
 from panel_flowdash.dataflow_engine import failure_text
 from panel_flowdash.selection import SELECTION_TYPE, Selection
+from panel_flowdash.ui.text import text_alert
 from panel_flowdash.util import is_failure
 
 from ..data import predicates as P
@@ -1766,7 +1767,7 @@ class _PreviewFrame(pd.DataFrame):
         return (self._row_count, len(self.columns))
 
 
-def data_table(data: Any) -> pn.widgets.Tabulator:
+def data_table(data: Any) -> pn.ui.Tabulator:
     """
     A read-only table of ``data`` for a node's tile, which leaves out an
     unnamed integer index: row numbers pandas made up (and a sort or filter
@@ -1777,7 +1778,7 @@ def data_table(data: Any) -> pn.widgets.Tabulator:
         isinstance(index, pd.Index) and index.nlevels == 1 and index.name is None
         and pd.api.types.is_integer_dtype(index.dtype)
     )
-    return pn.widgets.Tabulator(data, disabled=True, show_index=not numbered, sizing_mode="stretch_both")
+    return pn.ui.Tabulator(data, disabled=True, show_index=not numbered, sizing_mode="stretch_both")
 
 
 def _preview_frame(frame: pd.DataFrame, count: int) -> pd.DataFrame:
@@ -2058,11 +2059,11 @@ class LumenNode(Viewer):
     @param.depends("_object", "_error", "_global_filters")
     def _render(self):
         if self._error:
-            return pn.pane.Alert(self._error, alert_type="danger")
+            return text_alert(self._error, severity="error")
         return self._body()
 
     def _body(self):
-        return pn.pane.Str(str(self._object))
+        return pn.ui.Str(str(self._object))
 
     def __flowdash_preview__(self, output: str | None = None) -> Any:
         if self._error is not None or self._object is None:
@@ -2195,8 +2196,8 @@ class SourceNode(LumenNode):
     def _body(self):
         source = self._object
         if source is None:
-            return pn.pane.Markdown("No source")
-        return pn.pane.Markdown(f"{self.ref}: {', '.join(authorized_tables(source, self._context))}")
+            return pn.ui.Markdown("No source")
+        return pn.ui.Markdown(f"{self.ref}: {', '.join(authorized_tables(source, self._context))}")
 
     def __flowdash_preview__(self, output: str | None = None) -> pd.DataFrame | str | None:
         if self._error is not None or self._object is None:
@@ -2554,7 +2555,7 @@ class SQLNode(GlobalFilterTarget, LumenNode):
     def _body(self):
         pipeline = self._object
         if pipeline is None:
-            return pn.pane.Markdown("Waiting for a source and a query")
+            return pn.ui.Markdown("Waiting for a source and a query")
         data = fetch(self._shown(pipeline), row_ceiling(self.editor)) if self._global_filters else pipeline.data
         return data_table(data)
 
@@ -2618,12 +2619,12 @@ class PipelineNode(GlobalFilterTarget, LumenNode):
     def _body(self):
         pipeline = self._object
         if pipeline is None:
-            return pn.pane.Markdown(self._waiting)
+            return pn.ui.Markdown(self._waiting)
         preview = fetch(self._shown(pipeline), PREVIEW_ROWS)
         return data_table(preview)
 
     def __panel__(self):
-        return pn.param.ParamMethod(self._render, lazy=True, sizing_mode="stretch_both")
+        return pn.ui.ParamMethod(self._render, lazy=True, sizing_mode="stretch_both")
 
 
 @register(
@@ -3154,8 +3155,8 @@ class ParameterNode(LumenNode):
 
     def _body(self):
         if self._object is None:
-            return pn.pane.Markdown("Pick a parameter")
-        return pn.pane.Markdown(", ".join(f"`{k}` = {v!r}" for k, v in self._object.items()))
+            return pn.ui.Markdown("Pick a parameter")
+        return pn.ui.Markdown(", ".join(f"`{k}` = {v!r}" for k, v in self._object.items()))
 
 
 @register(
@@ -3193,7 +3194,7 @@ class DataNode(GlobalFilterTarget, LumenNode):
 
     def _body(self):
         if self._object is None:
-            return pn.pane.Markdown("Waiting for a pipeline")
+            return pn.ui.Markdown("Waiting for a pipeline")
         data = fetch(self._shown(self.pipeline), row_ceiling(self.editor)) if self._global_filters else self._object
         return data_table(data)
 

@@ -2531,7 +2531,7 @@ async def test_a_click_in_an_exploration_chart_asks_the_chat_about_it(explorer_u
     editor.component._panel.selection.param.update(**{CLICK: [{column: value}]})
     assert box.visible
     _selected, (question, ask), _answers = box
-    question.value_input = "What is this?"
+    question.value = "What is this?"
     ask.clicks += 1
     await async_wait_until(lambda: len(sent) == 1)
     message, kwargs = sent[0]

@@ -327,24 +327,24 @@ class MetricEditor(Viewer):
             stylesheets=[_PREVIEW_CSS], css_classes=["flowdash-metric-preview"],
         )
         self._template = template()
-        self._layout = pn.Column(
+        self._layout = pn.ui.Column(
             self._name,
             self._description,
-            pn.Row(
+            pn.ui.Row(
                 self._source, self._table, margin=0, sizing_mode="stretch_width",
-                styles={"gap": "12px", "flex-wrap": "wrap"},
+                sx={"gap": "12px", "flexWrap": "wrap"},
             ),
             self._yaml,
             pn.ui.Typography("Preview", variant="overline", sx=_OVERLINE_SX, margin=(8, 0, 0, 0)),
             caption(f"Runs read-only on the source, at most {PREVIEW_ROWS} rows in {PREVIEW_TIMEOUT} seconds."),
-            pn.Row(
+            pn.ui.Row(
                 self._dimension, self._run, margin=0,
-                styles={"gap": "12px", "align-items": "center", "flex-wrap": "wrap"},
+                sx={"gap": "12px", "alignItems": "center", "flexWrap": "wrap"},
             ),
             self._preview,
             margin=0,
             sizing_mode="stretch_width",
-            styles={"gap": "12px"},
+            sx={"gap": "12px"},
             css_classes=["flowdash-metric-editor"],
         )
         self._preview_parts = list(self._layout[4:])
@@ -566,8 +566,8 @@ document.addEventListener("pointerdown", seen, true)
 """
 
 
-def _focus_guard() -> pn.widgets.TextInput:
-    guard = pn.widgets.TextInput(value="", visible=False, margin=0)
+def _focus_guard() -> pn.ui.TextInput:
+    guard = pn.ui.TextInput(value="", visible=False, margin=0)
     guard.jscallback(value=_FOCUS_GUARD_JS)
     return guard
 
@@ -605,7 +605,7 @@ class _RowFocus:
     """Focuses an element of the page by CSS selector, like a widget's ``focus()``."""
 
     def __init__(self):
-        self.widget = pn.widgets.TextInput(value="", visible=False, margin=0)
+        self.widget = pn.ui.TextInput(value="", visible=False, margin=0)
         self.widget.jscallback(value=_FOCUS_ROW_JS)
         self._count = 0
         self.selector = ""
@@ -677,19 +677,20 @@ class MetricsSettings(Viewer):
             toolbar_new = []
         self._new = new_button
         self._new.on_click(lambda _event: self.open_metric(None))
-        self._banner = pn.Column(margin=0, sizing_mode="stretch_width", visible=False,
-                                 css_classes=["flowdash-metrics-banner"])
+        self._banner = pn.ui.Column(margin=0, sizing_mode="stretch_width", visible=False,
+                                    css_classes=["flowdash-metrics-banner"])
         self._chips: dict[str, pn.ui.Chip] = {}
-        self._chip_row = pn.Row(margin=0, styles={"gap": "8px", "flex-wrap": "wrap", "align-items": "center"})
+        self._chip_row = pn.ui.Row(margin=0, sx={"gap": "8px", "flexWrap": "wrap", "alignItems": "center"})
         self._count = caption("", styles={"flex": "1 1 160px", "min-width": "0", "text-align": "right"})
-        toolbar = pn.Row(
+        toolbar = pn.ui.Row(
             self._chip_row,
             self._count,
             *toolbar_new,
             margin=0,
             sizing_mode="stretch_width",
+            sx={"alignItems": "center", "gap": "8px", "flexWrap": "wrap"},
             styles={
-                "padding": "8px 12px", "align-items": "center", "gap": "8px", "flex-wrap": "wrap",
+                "padding": "8px 12px",
                 "border-bottom": "1px solid var(--mui-palette-divider)",
             },
         )
@@ -739,7 +740,7 @@ class MetricsSettings(Viewer):
         self._build_drawer()
         self._build_dialog()
         self._focus_guard = _focus_guard()
-        self._layout = pn.Column(
+        self._layout = pn.ui.Column(
             self._alert,
             self._banner,
             self._table,
@@ -978,42 +979,45 @@ class MetricsSettings(Viewer):
             visible=self.editable, css_classes=["flowdash-metric-save"],
         )
         self._save.on_click(lambda _event: self.save())
-        head = pn.Row(
-            pn.Column(self._drawer_title, self._drawer_subtitle, margin=0, sizing_mode="stretch_width"),
+        head = pn.ui.Row(
+            pn.ui.Column(self._drawer_title, self._drawer_subtitle, margin=0, sizing_mode="stretch_width"),
             close,
             margin=0,
             sizing_mode="stretch_width",
+            sx={"alignItems": "flex-start", "gap": "8px"},
             styles={
-                "align-items": "flex-start", "gap": "8px", "padding": "16px 24px 12px 24px",
+                "padding": "16px 24px 12px 24px",
                 "box-sizing": "border-box", "flex": "0 0 auto",
             },
         )
-        fields = pn.Column(
+        fields = pn.ui.Column(
             self._drawer_alert,
             self._editor,
             margin=0,
             sizing_mode="stretch_width",
+            sx={"gap": "12px"},
             styles={
-                "gap": "12px", "padding": "8px 24px 24px 24px", "overflow-y": "auto", "flex": "1 1 auto",
+                "padding": "8px 24px 24px 24px", "overflow-y": "auto", "flex": "1 1 auto",
                 "min-height": "0", "box-sizing": "border-box",
             },
         )
-        foot = pn.Row(
-            pn.layout.HSpacer(),
+        foot = pn.ui.Row(
+            pn.ui.HSpacer(),
             cancel,
             self._save,
             margin=0,
             sizing_mode="stretch_width",
+            sx={"gap": "8px"},
             styles={
-                "gap": "8px", "border-top": "1px solid var(--mui-palette-divider)", "padding": "16px 24px",
+                "border-top": "1px solid var(--mui-palette-divider)", "padding": "16px 24px",
                 "box-sizing": "border-box", "flex": "0 0 auto",
             },
         )
-        body = pn.Column(
+        body = pn.ui.Column(
             head, fields, foot,
             margin=0,
             sizing_mode="stretch_width",
-            styles={"height": "100vh", "display": "flex", "flex-direction": "column", "box-sizing": "border-box"},
+            styles={"height": "100vh", "box-sizing": "border-box"},
             css_classes=["flowdash-admin-metric-drawer"],
         )
         self._drawer = pn.ui.Drawer(
@@ -1141,8 +1145,8 @@ class MetricsSettings(Viewer):
         self._confirm = pn.ui.Button(label="Delete metric", variant="contained", color="error", margin=0)
         self._confirm.on_click(lambda _event: self.confirm())
         self._dialog = pn.ui.Dialog(
-            pn.Column(self._dialog_alert, self._dialog_text, margin=0, sizing_mode="stretch_width",
-                      styles={"gap": "12px"}),
+            pn.ui.Column(self._dialog_alert, self._dialog_text, margin=0, sizing_mode="stretch_width",
+                         sx={"gap": "12px"}),
             actions=[cancel, self._confirm],
             title="",
             open=False,
@@ -1307,7 +1311,7 @@ class KeyNumbersStep(WizardStep):
                 f"{len(dimensions)} dimension{'' if len(dimensions) == 1 else 's'}"]
 
     def view(self):
-        return pn.Column(
+        return pn.ui.Column(
             heading("Your data", margin=(0, 0, 4, 0)),
             cell(self._sources_html(), margin=(0, 0, 16, 0)),
             heading("A first metric", margin=(0, 0, 8, 0)),

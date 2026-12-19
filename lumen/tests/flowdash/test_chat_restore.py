@@ -96,7 +96,7 @@ def _shows_chart(feed, run, node):
 
     card = feed._render_answer(run, node)
     waiting = [p for p in card.select(WaitingPlaceholder) if p.visible]
-    return not waiting and "no longer live" not in str(card) and bool(card.select(pn.pane.Vega))
+    return not waiting and "no longer live" not in str(card) and bool(card.select(pn.ui.Vega))
 
 
 @pytest.fixture
