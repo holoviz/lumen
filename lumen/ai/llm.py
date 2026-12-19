@@ -144,13 +144,16 @@ def inline_schema_refs(schema: dict[str, Any]) -> dict[str, Any]:
             ref = node.get("$ref")
             if isinstance(ref, str) and ref.startswith("#/$defs/"):
                 target = resolve(defs[ref.rsplit("/", 1)[-1]])
-                return {**target, **{k: resolve(v) for k, v in node.items() if k != "$ref"}}
+                return {
+                    **cast(dict[str, Any], target),
+                    **{k: resolve(v) for k, v in node.items() if k != "$ref"},
+                }
             return {k: resolve(v) for k, v in node.items() if k != "$defs"}
         if isinstance(node, list):
             return [resolve(item) for item in node]
         return node
 
-    return resolve(schema)
+    return cast(dict[str, Any], resolve(schema))
 
 
 def format_validation_error(error: ValidationError, skip: tuple[str, ...] | list[str] = ()) -> str:
@@ -3705,7 +3708,7 @@ class Google(Llm, GenAIMixin):
     @classmethod
     def _messages_to_contents(
         cls, messages: list[Message]
-    ) -> tuple[list[dict[str, Any]], str | None, list[dict[str, Any]]]:
+    ) -> tuple[list[dict[str, Any]], str | Image | list[dict[str, Any]] | None, list[dict[str, Any]]]:
         """
         Transform messages into contents format expected by Google GenAI API.
 
@@ -3721,7 +3724,7 @@ class Google(Llm, GenAIMixin):
 
         Returns
         -------
-        tuple[list[dict[str, Any]], str | None, list[dict[str, Any]]]
+        tuple[list[dict[str, Any]], str | Image | list[dict[str, Any]] | None, list[dict[str, Any]]]
             Tuple of (contents list, system_instruction, instructor_messages)
         """
         # Normalize roles up front: Gemini (and instructor's Gemini converter)
@@ -3777,7 +3780,7 @@ class Google(Llm, GenAIMixin):
             if isinstance(content, Image):
                 contents.append({
                     "role": role,
-                    "parts": [content.to_genai()]
+                    "parts": [cast(Image, content).to_genai()]
                 })
             else:
                 contents.append({
@@ -3908,7 +3911,7 @@ class Google(Llm, GenAIMixin):
         tools = self._translate_tool_specs(kwargs.pop("tools", []))
         client = await self.get_client(model_spec, **kwargs)
         contents, system_instruction, instructor_messages = self._messages_to_contents(messages)
-        config_kwargs = dict(
+        config_kwargs: dict[str, Any] = dict(
             http_options=http_options,
             thinking_config=thinking_config,
             system_instruction=system_instruction,
