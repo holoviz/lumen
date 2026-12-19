@@ -265,3 +265,18 @@ Shows all available flags including Panel server options.
 ## FlowDash app
 
 `lumen serve data.csv` (or `lumen serve flowdash.yaml data.csv` with a project file) serves the data in a FlowDash app built from Lumen's nodes. See [FlowDash app](flowdash.md).
+
+### Ask about local PDFs
+
+On a trusted, single-user POSIX computer, put up to ten PDFs (10 MiB total) in `reports/`. Run this from a directory without a `flowdash.yaml`. The example uses a [running Ollama model](local_models.md).
+
+``` bash
+pip install 'lumen[docs]'
+lumen serve --documents ./reports --agent-model ollama:gpt-oss:20b --show
+```
+
+**Anyone who can reach the server can read the PDFs.** Lumen binds to `127.0.0.1`. Do not forward the port or put a proxy in front of it. This mode requires one process and one model. It runs separately from project data, uploads and saved dashboards, without authentication or sharing.
+
+Read the model name before choosing **Enable document chat**. Lumen reads files locally and keeps the chat in memory for this session. The model receives your questions, filenames and passages, which a remote provider may retain. Lumen refuses document chat if `LUMEN_AI_SHARE` restricts sharing to `schema` or `none`, or if `LUMEN_AI_MASK_PII` is on.
+
+In Ask, try “What final value does the report give on page 8?” Match each number in brackets to the filename, PDF page and excerpt under **Sources**. Lumen verifies the quoted text and numbers, not the model's interpretation. A follow-up can reuse the previous question and passages after Lumen checks the files again. Search looks for literal text, so a miss, an incomplete search or a scan that needs OCR doesn't rule out an answer.
