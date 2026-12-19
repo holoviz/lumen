@@ -576,6 +576,26 @@ def test_vega_layer_with_resolvable_data_is_left_alone(set_root, layer_data):
     assert final_spec["layer"][0]["data"] == layer_data
 
 
+def test_vega_layer_naming_pipeline_table_registers_dataset(set_root):
+    """A layer explicitly naming the pipeline table should get it registered in
+    datasets rather than having its data node stripped."""
+    set_root(str(Path(__file__).parent.parent))
+    pipeline = Pipeline(source=FileSource(tables={'test': 'sources/test.csv'}), table="test")
+    spec = _layered_spec({"name": "test"})
+
+    final_spec = VegaLiteView(spec=spec, pipeline=pipeline).get_panel().object
+
+    assert final_spec["layer"][0]["data"] == {"name": "test"}
+    assert "test" in final_spec["datasets"]
+    pd.testing.assert_frame_equal(final_spec["datasets"]["test"], pipeline.data)
+
+
+def test_vega_declares_own_data_recognizes_values_not_inline():
+    assert VegaLiteView._declares_own_data({"data": {"values": [{"A": 1}]}}) is True
+    assert VegaLiteView._declares_own_data({"data": {"url": "https://example.com/a.csv"}}) is True
+    assert VegaLiteView._declares_own_data({"data": {"inline": [{"A": 1}]}}) is False
+
+
 def test_vega_datasets_are_not_accumulated_across_renders(set_root):
     """self.spec is reused between renders, so registering into its own datasets
     dict would leave a DataFrame behind on the caller's spec."""
