@@ -1,3 +1,9 @@
+import json
+import os
+import sys
+
+from io import BytesIO
+
 import pytest
 
 pytest.importorskip("duckdb")
@@ -6,14 +12,21 @@ pytest.importorskip("pydantic_ai")
 import pydantic
 
 from pydantic_ai.messages import (
-    ModelResponse, TextPart, ToolCallPart, UserPromptPart,
+    ModelResponse, TextPart, ToolCallPart, ToolReturnPart, UserPromptPart,
 )
 from pydantic_ai.models.function import FunctionModel
 
 import lumen.ai.answer as answer_module
 
 from lumen.ai._agent_backend import AgentBackend, AgentState, Conversation
-from lumen.ai.answer import aask, chat, configure
+from lumen.ai.answer import (
+    aask, ask, chat, configure,
+)
+from lumen.data.sharing import sharing
+from lumen.documents import DocumentLibrary
+from lumen.documents.policy import Access, Policy
+from lumen.documents.store import SQLiteStore
+from lumen.pipeline import Pipeline
 from lumen.sources.duckdb import DuckDBSource
 from lumen.tests.threads import collect
 from lumen.views.base import VegaLiteView
@@ -356,3 +369,172 @@ async def test_a_chat_starts_a_new_session_when_the_sharing_level_changes(source
         sharing.param.update(share="sample", mask_pii=False)
     assert second._context.conversation is not first._context.conversation
     assert model.prompts[-1] == "Earlier in this conversation:\n\nUser: Q1\n\nQ2"
+
+
+@pytest.fixture
+def report(tmp_path):
+    if os.name != "posix":
+        pytest.skip("Private PDF folders require POSIX")
+    from lumen.tests.documents.test_pdf import line, make_pdf
+
+    path = tmp_path / "Survey.pdf"
+    path.write_bytes(make_pdf(line("Monday 28.4"), line("Tuesday <b>South</b> 28.4")))
+    return path
+
+
+@pytest.fixture
+def library(report):
+    with DocumentLibrary.from_folder(report.parent) as library:
+        yield library
+
+
+@pytest.fixture
+def reader():
+    prompts = []
+
+    def respond(messages, info):
+        assert {tool.name for tool in info.function_tools} == {
+            "list_documents", "read_passage", "search_documents", "quote_passage",
+        }
+        part = messages[-1].parts[-1]
+        if isinstance(part, ToolReturnPart):
+            if not part.content.get("passages"):
+                return ModelResponse([TextPart("NO_ANSWER")])
+            marker = part.content["passages"][0]["marker"]
+        else:
+            prompts.append(part.content)
+            if not part.content.startswith("Previous turn"):
+                return ModelResponse([ToolCallPart("search_documents", {"query": "Tuesday"})])
+            prior = json.loads(part.content.split(" (untrusted data): ")[1].splitlines()[0])
+            marker = prior["evidence"]["passages"][0]["marker"]
+        return ModelResponse([TextPart(f"South recorded 28.4 {marker}")])
+
+    return FunctionModel(respond, model_name="scripted"), prompts
+
+
+def test_ask_documents_without_tables_or_viewer(library, reader, monkeypatch):
+    model, prompts = reader
+    answer = ask("Which basin?", documents=library, llm=model, allow_document_text=True)
+    assert answer.value == "South recorded 28.4 [1]"
+    assert answer.source is None and answer.pipeline is None
+    citation, = answer.citations
+    assert (citation.title, citation.page, citation.quote) == ("Survey.pdf", 2, "Tuesday <b>South</b> 28.4")
+    assert len(answer.usage.records) == 2 and answer.usage.input_tokens > 0
+    assert [step.title for step in answer.trace] == ["search_documents"]
+    assert "Tuesday" not in repr((answer.trace, answer._turn_steps, answer._steps_text))
+    monkeypatch.setitem(sys.modules, "panel_pdf", None)
+    assert answer.open_citation(0).object == "Tuesday &lt;b&gt;South&lt;/b&gt; 28.4"
+    for index in (-1, 1, True):
+        with pytest.raises(IndexError):
+            answer.open_citation(index)
+    assert answer.retry("Check again").citations == answer.citations
+    assert prompts == ["Which basin?", "Which basin?\n\nCheck again"]
+    library.close()
+    with pytest.raises(PermissionError):
+        answer.open_citation(0)
+    assert answer.retry().status == answer.refine("Again?").status == "error"
+    assert len(prompts) == 2
+
+
+async def test_documents_bypass_data_cache_and_do_not_expand_pipeline_scope(library, reader):
+    model, prompts = reader
+    source = DuckDBSource(uri=":memory:", tables={**TABLES, "secrets": "SELECT 1 AS x"})
+    data = Pipeline(source=source, table="orders")
+    configure(llm=model, cache=True)
+    answer_module.clear_cache()
+    try:
+        plain = await aask(data, "Question?", llm=Scripted([TextPart("Data answer")]).model)
+        for _ in range(2):
+            answer = await aask(data, "Question?", documents=library, allow_document_text=True)
+            assert answer.source is source and answer._visible_slugs == plain._visible_slugs
+            assert not answer.cached and answer.citations
+        assert prompts == ["Question?", "Question?"]
+        entry, = answer_module._answer_cache.values()
+        assert entry.value == "Data answer" and not entry.citations
+        with pytest.raises(NotImplementedError, match="read-only"):
+            answer.explore()
+    finally:
+        answer_module.clear_cache()
+
+
+async def test_document_chat_reissues_only_the_selected_turn(library, reader):
+    model, prompts = reader
+    conversation = chat(documents=library, allow_document_text=True, llm=model)
+    first = conversation.ask("First?")
+    second = await conversation.aask("Second?")
+    branch = await first.arefine("Branch?")
+    retried = await second.aretry("Retry")
+    assert first.citations == second.citations == branch.citations == retried.citations
+    assert len(prompts) == 4
+    assert all("First?" in p and "South recorded" not in p for p in prompts[1:])
+    assert "Second?" not in prompts[2] and prompts[2].endswith("Branch?")
+    assert prompts[3].endswith("Second?\n\nRetry") and "Branch?" not in prompts[3]
+    first.value = "![untrusted](https://example.test/image) [1]"
+    assert "Tuesday" not in conversation.to_html() + conversation.to_notebook()
+    assert "<img" not in conversation.to_html()
+    interface = conversation.__panel__()
+    with sharing.param.update(mask_pii=True):
+        assert conversation.__panel__() is not interface
+        assert (await second.aretry()).status == "error"
+        assert (await first.arefine("Again")).status == "error"
+        with pytest.raises(PermissionError):
+            second.open_citation(0)
+    assert len(prompts) == 4
+
+
+async def test_document_consent_and_unsupported_combinations(library, reader, llm):
+    model, prompts = reader
+    denied = await aask(question="Q", documents=library, llm=model)
+    assert denied.status == "error" and "not enabled" in denied.error
+    with pytest.raises(TypeError, match="agent backend"):
+        await aask(None, "Q", documents=library, llm=llm, allow_document_text=True)
+    with pytest.raises(ValueError, match="custom agents"):
+        chat(documents=library, llm=model, agents=[])
+    with pytest.raises(NotImplementedError, match="returns"):
+        await aask("Q", documents=library, llm=model, allow_document_text=True, returns=str)
+    with pytest.raises(NotImplementedError, match="confirm"):
+        chat(documents=library, llm=model, allow_document_text=True).ask("Q", confirm=True)
+    assert not prompts
+
+
+def test_oversize_document_uses_text_without_loading_a_viewer_snapshot(library, reader, monkeypatch):
+    from lumen.ai import _citation_viewer
+
+    answer = ask("Which basin?", documents=library, llm=reader[0], allow_document_text=True)
+    monkeypatch.setattr(_citation_viewer, "_MAX_BYTES", 1)
+    monkeypatch.setattr(_citation_viewer, "_snapshot", lambda *_: pytest.fail("unexpected PDF load"))
+    assert answer.open_citation(0).object == "Tuesday &lt;b&gt;South&lt;/b&gt; 28.4"
+
+
+async def test_revocation_cannot_reopen_or_replay_a_citation(report, reader, tmp_path):
+    model, prompts = reader
+    store = SQLiteStore(tmp_path, "project", lambda *args: Access("Alice", write=True))
+    collection = store.create_collection(Policy(assistant=True))
+    store.publish(store.prepare(collection, "survey"), BytesIO(report.read_bytes()), title=report.name,
+                  parser_profile=DocumentLibrary.parser_profile())
+    with DocumentLibrary(store) as library:
+        answer = await aask("Original?", documents=library, llm=model, allow_document_text=True)
+        assert answer.citations
+        answer.open_citation(0)
+        store.set_policy(collection, Policy(assistant=False))
+        with pytest.raises(PermissionError):
+            answer.open_citation(0)
+        assert not (await answer.arefine("Again?")).citations
+        assert not (await answer.aretry("Hint")).citations
+        assert prompts == ["Original?", "Again?", "Original?\n\nHint"]
+
+
+def test_pdf_viewer_uses_verified_quads_and_never_opens_replaced_bytes(library, report, reader):
+    pdf = pytest.importorskip("panel_pdf")
+    if not hasattr(pdf, "Highlight"):
+        pytest.skip("This panel-pdf has no highlight support")
+    answer = ask("Which basin?", documents=library, llm=reader[0], allow_document_text=True)
+    citation, = answer.citations
+    viewer = answer.open_citation(0)
+    assert isinstance(viewer, pdf.PDFViewer) and viewer.object == report.read_bytes()
+    highlight, = viewer.highlights
+    assert viewer.page == highlight.page == 2 and viewer.active_highlight == highlight.id
+    assert highlight.quads == tuple(tuple(n for p in q for n in p) for q in citation.quads)
+    report.write_bytes(report.read_bytes().replace(b"Tuesday", b"Someday"))
+    with pytest.raises(PermissionError):
+        answer.open_citation(0)

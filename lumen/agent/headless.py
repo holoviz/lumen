@@ -261,10 +261,18 @@ class AgentSession:
     def graph(self) -> str:
         return dashboard_to_yaml(self.editor)
 
-    async def ask(self, prompt: str) -> TurnResult:
-        """Run the agent on ``prompt``, continuing the conversation, and report what the turn did."""
+    async def ask(
+        self, prompt: str, *, previous: tuple[str, list[Citation]] | None = None,
+    ) -> TurnResult:
+        """Continue the conversation, optionally branching from a prior document turn.
+
+        Only reverified passages from ``previous`` can reach the model, never the
+        earlier assistant's prose or tool history.
+        """
         if self._documents is not None:
-            return await self._ask_documents(prompt)
+            return await self._ask_documents(prompt, previous)
+        if previous is not None:
+            raise ValueError("Only document sessions accept prior citations.")
         before = self._configs()
         self._results, self._errors = {}, []
         history = len(self.runner.messages)
@@ -308,10 +316,10 @@ class AgentSession:
                     result.tool_errors.append(call.tool_call_id)
             result.responses.append(ModelResponse(calls, usage=response.usage, model_name=response.model_name))
 
-    async def _ask_documents(self, prompt: str) -> TurnResult:
+    async def _ask_documents(self, prompt: str, prior: tuple[str, list[Citation]] | None) -> TurnResult:
         if DOCUMENTS_KEY in self.editor.context:
             raise RuntimeError("Wait for the current document question to finish.")
-        previous, sources = self._previous
+        previous, sources = prior or self._previous
         self._previous = ("", [])
         result = TurnResult(prompt, None, self.graph(), [])
         if not self._documents.permits(self.model):
@@ -324,6 +332,9 @@ class AgentSession:
         try:
             try:
                 evidence = await turn.reissue(sources, previous)
+                if turn.titles is None:
+                    # Even a fresh turn must not call the model on a closed library.
+                    await turn.listing()
             except DocumentError:
                 result.error = STALE
                 return result
