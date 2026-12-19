@@ -7,25 +7,73 @@ from dataclasses import dataclass, field
 from .library import DocumentLibrary
 from .models import Anchor, DocumentError, Page
 
+_MAX_HITS = 24
+NUMBER = re.compile(r'(?:(?<![\w.,])[+\u2212-])?(?:\d+(?:[.,]\d+)*|[.,]\d+)(?:[eE][+-]?\d+)?%?')
+
+
+def _number_cuts(text: str):
+    """Map unsafe cuts to the nearest end on the left and start on the right."""
+    cuts = {}
+    for number in NUMBER.finditer(text):
+        start, end = span = number.span()
+        for offset in range(start + 1, end):
+            cuts[offset] = span
+        # Starting at the separator in 10-20 would turn the second value into -20.
+        if start and text[start - 1] in '+\u2212-':
+            cuts[start - 1] = (start - 1, start)
+    return cuts
+
+
+def _trim(cuts, start, end):
+    while start in cuts:
+        start = cuts[start][1]
+    return start, cuts[end][0] if end in cuts else end
+
+
+def cuts_number(page: Page, anchor: Anchor) -> bool:
+    return _trim(_number_cuts(page.text), anchor.start, anchor.end) != (anchor.start, anchor.end)
+
+
+def _visible(page: Page, start: int, end: int):
+    quote = page.text[start:end]
+    if quote.strip() and any(page.quads[start:end]):
+        yield page.resolve(quote, start=start)
+
 
 def passages(page: Page, start: int = 0):
     """Split long lines at the anchor limit without normalizing the source text."""
+    cuts = _number_cuts(page.text)
     for block in page.blocks:
         end = block.start + len(block.text.rstrip('\r\n'))
-        for offset in range(max(start, block.start), end, 1024):
-            quote = page.text[offset:min(end, offset + 1024)]
-            if quote.strip():
-                yield page.resolve(quote, start=offset)
+        offset = max(start, block.start)
+        while offset < end:
+            limit = min(end, offset + 1024)
+            left, right = _trim(cuts, offset, limit)
+            if right <= offset:
+                # The remaining number alone exceeds the anchor limit.
+                offset = cuts[limit][1]
+                continue
+            yield from _visible(page, left, right)
+            offset = right
 
 
 def _matches(page: Page, query: str):
+    cuts = _number_cuts(page.text)
     end = 0
     for match in re.finditer(re.escape(query), page.text, re.IGNORECASE):
         if match.end() <= end:
             continue
-        start = max(0, match.start() - 256)
-        end = match.end() + 256
-        yield page.resolve(page.text[start:end], start=start)
+        left, right = match.span()
+        start, end = _trim(cuts, max(0, left - 256), min(len(page.text), right + 256))
+        if start > left or end < right:
+            # Keep the entire matched number, even when it extends beyond the context window.
+            start = cuts[left][0] if left in cuts else left
+            end = cuts[right][1] if right in cuts else right
+            if start in cuts:
+                # Include the number preceding a matched range separator.
+                start = cuts[start - 1][0] if start - 1 in cuts else start - 1
+        if end - start <= 1024:
+            yield from _visible(page, start, end)
 
 
 @dataclass
@@ -47,7 +95,7 @@ class Search:
     async def scan(self, library: DocumentLibrary) -> list[Anchor]:
         hits = []
         for _ in range(5):
-            if not self.more:
+            if not self.more or len(hits) >= _MAX_HITS:
                 break
             key = self.documents[self.index]
             try:
@@ -57,7 +105,7 @@ class Search:
                 if page.status == 'needs_ocr':
                     self.errors.add('needs_ocr')
                 for anchor in _matches(page, self.query):
-                    if len(hits) >= 24:
+                    if len(hits) >= _MAX_HITS:
                         self.errors.add('truncated')
                         break
                     hits.append(anchor)

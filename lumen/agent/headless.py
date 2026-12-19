@@ -584,5 +584,5 @@ def answer_parts(session: AgentSession, turn: TurnResult) -> AnswerParts:
         spec=spec,
         usage=_turn_usage(turn.responses),
         steps=_turn_steps(turn),
-        citations=turn.citations,
+        citations=list(turn.citations),
     )

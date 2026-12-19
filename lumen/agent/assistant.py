@@ -513,13 +513,15 @@ class _LayoutInstructions(AbstractCapability[FlowDashDeps]):
 
 def create_document_agent(model: Any, *, instructions: str = "", model_settings: dict | None = None):
     """The read-only FlowDash agent. Never give document text to a tool that can edit the dashboard."""
+    model = resolve_model(model)
+    settings: Any = (lambda ctx: model_settings_for(ctx.model)) if model_settings is None else dict(model_settings)
+    text = documents.INSTRUCTIONS + (f"\n{instructions}" if instructions else "")
     tools = FunctionToolset[FlowDashDeps](list(documents.DOCUMENT_TOOLS), sequential=True)
     agent = create_flowdash_agent(
-        model, instructions=f"{documents.INSTRUCTIONS}\n{instructions}", tools=(),
+        model, instructions=text, tools=(), model_settings=settings,
         default_instructions=False, catalogue="none", toolsets=[tools],
-        model_settings=model_settings_for(model) if model_settings is None else model_settings,
         capabilities=[TurnGuard(), FlowDashToolCalls(tools.tools, editing=()), documents.DocumentRequests(),
-                      ReasoningRequired(), OllamaContext(), ReasoningBudget()],
+                      ReasoningRequired(), OllamaContext(), *([ReasoningBudget()] if model_settings is None else [])],
     )
 
     # Do not inherit process-wide Agent.instrument_all() for private document traffic.

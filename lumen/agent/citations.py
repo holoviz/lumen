@@ -5,9 +5,9 @@ import re
 from dataclasses import dataclass
 
 from ..documents import Anchor, DocumentError, DocumentLibrary
+from ..documents.retrieval import NUMBER, cuts_number
 
 _CLAIM = re.compile(r'([^\[\]]+?)\s*(\[\[[a-f0-9]{24}\]\])[.!?]?')
-_NUMBER = re.compile(r'[+\u2212-]?(?:\d+(?:[.,]\d+)*|[.,]\d+)(?:[eE][+-]?\d+)?%?')
 _QUOTE = re.compile(r'''"([^"]+)"|“([^”]+)”|(?<!\w)'(.+?)'(?!\w)|\u2018(.+?)\u2019|`([^`]+)`''')
 
 
@@ -28,13 +28,7 @@ class Citation(Anchor):
             anchor = page.resolve(self.quote, start=self.start)
         except (DocumentError, ValueError):
             return False
-        # A narrower span must not turn a suffix of 128.4 into evidence for 28.4.
-        for number in _NUMBER.finditer(page.text):
-            if number.start() >= self.end:
-                break
-            if number.start() < self.start < number.end() or number.start() < self.end < number.end():
-                return False
-        return self == Citation.from_anchor(anchor, self.title)
+        return not cuts_number(page, anchor) and self == Citation.from_anchor(anchor, self.title)
 
 
 def cited_answer(output: str, evidence: dict[str, Citation]) -> tuple[str, list[Citation]] | None:
@@ -47,8 +41,8 @@ def cited_answer(output: str, evidence: dict[str, Citation]) -> tuple[str, list[
         if not match or (source := evidence.get(match[2])) is None:
             return None
         claim = match[1].strip()
-        numbers = set(_NUMBER.findall(source.quote))
-        if not claim or not numbers.issuperset(_NUMBER.findall(claim)):
+        numbers = set(NUMBER.findall(source.quote))
+        if not claim or not numbers.issuperset(NUMBER.findall(claim)):
             return None
         for quote in _QUOTE.finditer(claim):
             phrase = next(filter(None, quote.groups()))

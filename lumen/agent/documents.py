@@ -17,7 +17,7 @@ from pydantic_ai.models.wrapper import WrapperModel
 
 from ..data.sharing import sharing
 from ..documents import DocumentError, DocumentLibrary
-from ..documents.retrieval import Search, passages
+from ..documents.retrieval import Search, cuts_number, passages
 from .citations import Citation, cited_answer
 
 DOCUMENTS_KEY = 'lumen.documents.turn'
@@ -105,6 +105,8 @@ async def quote_passage(ctx: RunContext[FlowDashDeps], marker: str, quote: str, 
         return {'status': 'error', 'reason': 'Use an exact visible quote and a start offset for repeated text.'}
     if page.version != source.version or anchor.start < source.start or anchor.end > source.end:
         return {'status': 'error', 'reason': 'Quote outside the returned passage.'}
+    if cuts_number(page, anchor):
+        return {'status': 'error', 'reason': 'Include the whole number in the quote.'}
     return turn.deliver([anchor])
 
 
@@ -209,17 +211,24 @@ class DocumentTurn:
         for source in previous:
             if titles.get(source.document_id) != source.title or not await source.verify(self.library):
                 return None
+        spent, errors = self.spent, self.errors.copy()
         self.spent += _size(question)
-        return self.deliver(previous)
+        result = self.deliver(previous)
+        if not result['passages']:
+            self.spent, self.errors = spent, errors
+            return None
+        return result
 
     def limitation(self):
+        messages = []
         if self.errors:
             reasons = {'needs_ocr': 'scanned pages need OCR', 'missing_extra': 'install lumen[docs] to read PDF pages',
                        'truncated': 'truncated results', 'corrupt': 'corrupt PDF'}
-            return 'I could not finish reading the PDFs: ' + ', '.join(reasons.get(e, e) for e in sorted(self.errors)) + '.'
+            details = ', '.join(reasons.get(e, e) for e in sorted(self.errors))
+            messages.append(f'I could not finish reading the PDFs: {details}.')
         if any(search.more for search in self.searches.values()):
-            return 'The search is incomplete. There are more pages to read.'
-        return ''
+            messages.append('The search is incomplete. There are more pages to read.')
+        return ' '.join(messages)
 
     async def answer(self, output: str):
         limitation = self.limitation()
