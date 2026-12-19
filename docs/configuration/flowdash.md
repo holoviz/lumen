@@ -69,6 +69,38 @@ The library stays on your machine, but `allow_document_text=True` lets this mode
 
 Search scans five pages at a time for literal text. A partial search, a scan that needs OCR or an unreadable PDF can leave evidence missing. Lumen verifies the quoted text and numbers against the cited passages, not the model's interpretation. Each citation includes the file version and PDF quads for the exact text. A follow-up gets the previous question and cited passages only after Lumen checks access and reopens the current versions.
 
+### Run a local PDF queue without a browser
+
+Use `lumen[docs]` on a POSIX host with a private local state directory outside every static root. Keep the SQLite WAL database and blobs on the same host. This example validates a trusted local PDF and publishes it for on-demand page reads. It doesn't grant the assistant access or build a search index.
+
+```python
+import asyncio
+from pathlib import Path
+
+from lumen.documents import DocumentLibrary
+from lumen.documents.jobs import JobQueue
+from lumen.documents.policy import Access
+from lumen.documents.store import SQLiteStore
+from lumen.documents.worker import DocumentWorker
+
+store = SQLiteStore(Path.home() / ".lumen-documents", "reports", lambda *_: Access("local", write=True))
+collection = store.create_collection()  # Save this ID for subsequent updates.
+queue = JobQueue(store)
+target = store.prepare(collection, "annual-report")
+with open("reports/annual.pdf", "rb") as source:
+    job = queue.enqueue(target, source, title="Annual report", profile=DocumentLibrary.parser_profile(), trusted=True)
+asyncio.run(DocumentWorker(queue).drain())
+print(queue.progress(job))
+```
+
+For a service, construct the worker **after fork**, once per project owner, with a thread-safe callback that checks live permissions. Never use the example's fixed grant for a shared service. Call `worker.start()` in the running event loop, supervise its task and `await worker.stop()` at shutdown. Use `await worker.enqueue(...)` to bound staging I/O. Run synchronous store and queue calls with `asyncio.to_thread` and schedule `store.cleanup()` periodically. Don't start workers in browser sessions.
+
+`drain()` stops when no eligible jobs remain. Run it again for delayed retries and leases left by a stopped or crashed worker. Leases default to 30 seconds. Transient errors get up to four attempts. Use `queue.pause(job)`, `queue.resume(job)` or `queue.cancel(job)` to control a job across restarts. A higher `priority` goes first. A failed replacement leaves the previous version readable while access still permits it.
+
+Only set `trusted=True` for operator-trusted files. The process group limits the lifetime of a parser, **not its access to the host**. Uploads and remote files require a no-network sandbox with OS resource limits. Without a supported launcher, untrusted jobs fail with `containment_required`.
+
+By default a worker runs up to two parsers, one per collection, and four concurrent input transfers. `Limits` defaults to 10 MiB per file, 500 pages, 40 million pixels per page at 72 dpi, 60 seconds, 512 MiB RSS and 8 MiB of output. The parent samples process-group RSS and the validator checks its peak before returning. These are local safeguards, not hard isolation.
+
 ## Metrics
 
 A metric is a named, described query over one of the app's sources, defined once in the `metrics:` section of the project file, `flowdash.yaml`, and shared by every dashboard and the agent. The file is panel-flowdash's project file: Lumen registers its `metrics:` section, and sections nothing registered are ignored with a warning, so the app's other settings live in the same file.
