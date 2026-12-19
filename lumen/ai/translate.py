@@ -373,7 +373,7 @@ def param_to_pydantic(
     created_models: dict[str, type[BaseModel]] | None = None,  # MODIFIED type hint
     schema: dict[str, Any] | None = None,
     excluded: str | list[str] = "_internal_params",
-    extra_fields: dict[str, tuple[type, FieldInfo]] | None = None,
+    extra_fields: dict[str, tuple[type | UnionType, FieldInfo]] | None = None,
     process_subclasses: bool = True,  # ADDED parameter
 ) -> dict[str, type[BaseModel]]:  # MODIFIED return type hint
     if created_models is None:

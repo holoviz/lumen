@@ -183,10 +183,11 @@ class DbtslAgent(BaseLumenAgent, DbtslMixin):
                 # Log the compiled SQL for debugging
                 step.stream(f"\nCompiled SQL:\n```sql\n{sql_query}\n```", replace=False)
 
-            sql_expr_source = self.source.create_sql_expr_source({expr_slug: sql_query})
+            source = t.cast(BaseSQLSource, self.source)
+            sql_expr_source = source.create_sql_expr_source({expr_slug: sql_query})
 
             # Apply transforms
-            sql_transforms = [SQLLimit(limit=1_000_000, write=self.source.dialect, pretty=True, identify=False)]
+            sql_transforms = [SQLLimit(limit=1_000_000, write=source.dialect, pretty=True, identify=False)]
             transformed_sql_query = sql_query
             for sql_transform in sql_transforms:
                 transformed_sql_query = sql_transform.apply(transformed_sql_query)

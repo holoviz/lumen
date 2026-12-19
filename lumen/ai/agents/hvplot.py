@@ -1,7 +1,7 @@
 import importlib.util
 import re
 
-from typing import Any, Literal
+from typing import Any, Literal, cast
 
 import pandas as pd
 import param
@@ -81,12 +81,14 @@ class hvPlotAgent(BaseViewAgent):
 
     view_type = hvPlotView
 
-    def _get_model(self, prompt_name: str, schema: dict[str, Any] | None = None) -> type[BaseModel]:
+    def _get_model(
+        self, prompt_name: str, schema: dict[str, Any] | None = None, **context
+    ) -> type[BaseModel]:
         # Only the main prompt describes the view. Every other prompt, revise
         # among them, carries its own response model and is passed no schema,
         # and revise is what runs when a spec fails to render.
         if schema is None:
-            return super()._get_model(prompt_name)
+            return super()._get_model(prompt_name, **context)
 
         # Find parameters
         excluded = self.view_type._internal_params + [
@@ -201,7 +203,9 @@ class hvPlotAgent(BaseViewAgent):
         if (
             spec.get("kind") in ("points", "scatter") and _is_lon_lat(spec, data)
             and not is_geodataframe(data) and len(data) > 1
-            and data[x].nunique() * data[y].nunique() == len(data)
+            and isinstance(x, str) and isinstance(y, str)
+            and cast(pd.Series, data[x]).nunique()
+            * cast(pd.Series, data[y]).nunique() == len(data)
         ):
             spec["kind"] = "quadmesh"
         values = [
@@ -231,7 +235,9 @@ class hvPlotAgent(BaseViewAgent):
         self._drop_unknown_columns(spec, set(data.columns))
         self._complete_axes(spec, data)
         colour = next((spec[k] for k in ("z", "c", "color") if spec.get(k) in data.columns), None)
-        if colour is not None and "cmap" not in spec and (cmap := _default_cmap(data[colour])):
+        if colour is not None and "cmap" not in spec and (
+            cmap := _default_cmap(cast(pd.Series, data[colour]))
+        ):
             spec["cmap"] = cmap
             if cmap == "coolwarm":
                 # Centred on zero, so the colours split where the sign does
@@ -262,7 +268,7 @@ class hvPlotAgent(BaseViewAgent):
             # other; a slider over time shows one at a time
             spec["groupby"] = [*(spec.get("groupby") or []), time]
         for column in spec.get("groupby") or []:
-            frames *= max(data[column].nunique(), 1)
+            frames *= max(cast(pd.Series, data[column]).nunique(), 1)
         # Rasterizing and datashading need datashader, which is not a dependency
         datashader = importlib.util.find_spec("datashader") is not None
         if datashader and spec.get("kind") in GRIDDED_KINDS and len(data) / frames > GRID_RASTERIZE_CELLS:
