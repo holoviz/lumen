@@ -386,8 +386,9 @@ def test_failing_preview_fetch_is_named_by_its_type_in_the_live_view(pipeline):
 
     with patch.object(Pipeline, "_to_frame", boom):
         viewer = PipelineViewer(pipeline=pipeline)
-    alerts = [a.object for a in viewer.__panel__().select(pn.ui.Alert)]
-    assert alerts == ["Could not load a preview (RuntimeError)."]
+    alert, = viewer.__panel__().select(pn.ui.Alert)
+    assert alert.object == "Could not load a preview (RuntimeError)."
+    assert alert.severity == "warning"
     assert not _css(viewer, "lumen-pipeline-preview")
 
 

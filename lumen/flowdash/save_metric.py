@@ -843,7 +843,7 @@ class SaveMetricDialog(Viewer):
             theme="github_dark" if _dark() else "github_light_default",
         )
         self._notes = pn.ui.Alert(
-            object=_literal(" ".join(draft.notes)), alert_type="info", visible=bool(draft.notes), sizing_mode="stretch_width",
+            object=_literal(" ".join(draft.notes)), severity="info", visible=bool(draft.notes), sizing_mode="stretch_width",
             css_classes=["lumen-save-metric-notes"],
         )
         self._now = _stat("The node shows now", _shown(draft.current), "lumen-save-metric-now")
@@ -854,7 +854,7 @@ class SaveMetricDialog(Viewer):
             theme="github_dark" if _dark() else "github_light_default",
         )
         self._rows = pn.ui.DataFrame(None, max_rows=PREVIEW_ROWS, visible=False, sizing_mode="stretch_width")
-        self._message = pn.ui.Alert(object="", alert_type="error", visible=False, sizing_mode="stretch_width",
+        self._message = pn.ui.Alert(object="", severity="error", visible=False, sizing_mode="stretch_width",
                                    css_classes=["lumen-save-metric-message"])
         self._preview_button = pn.ui.Button(label="Preview", icon="play_arrow", variant="outlined",
                                            css_classes=["lumen-save-metric-preview"])
@@ -925,7 +925,7 @@ class SaveMetricDialog(Viewer):
         return preview
 
     def _fail(self, message: str):
-        self._message.param.update(object=_literal(message), alert_type="error", visible=True)
+        self._message.param.update(object=_literal(message), severity="error", visible=True)
         self._save.disabled = True
         self._metric[1].object = "-"
         self._verdict.object = ""
@@ -944,7 +944,7 @@ class SaveMetricDialog(Viewer):
             return False
         self.saved = self.metric_name
         self._message.param.update(
-            object=_literal(f"Saved the metric {self.metric_name} to the project file."), alert_type="success",
+            object=_literal(f"Saved the metric {self.metric_name} to the project file."), severity="success",
             visible=True)
         self._save.visible = False
         self._preview_button.visible = False

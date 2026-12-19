@@ -10,6 +10,7 @@ from panel_flowdash import FlowDash
 from panel_flowdash.agent import (
     DashboardOps, OperationError, dashboard_from_yaml, dashboard_to_yaml,
 )
+from panel_flowdash.ui.text import escape_markdown
 
 from lumen.analysis import Analysis
 from lumen.flowdash import (
@@ -121,6 +122,12 @@ def _setup(duck, analyses=None):
     ops = DashboardOps(editor)
     ops.add_node(TABLE_ID, {"ref": "data", "table": "sales"}, name="sales")
     return editor, ops
+
+
+def test_analysis_controls_use_panel_ui():
+    controls = ScaleAmount.instance().controls({})
+    assert isinstance(controls, pn.ui.Param)
+    assert controls.parameters == ["factor"]
 
 
 def test_analysis_node_registered_and_wraps_pipeline_output(duck):
@@ -346,7 +353,7 @@ class Broken(Analysis):
     """Fails with an error that is not a ValueError."""
 
     def __call__(self, pipeline, context):
-        raise RuntimeError("analysis exploded")
+        raise RuntimeError("analysis exploded on <b>amount</b>")
 
 
 def test_a_field_param_that_is_not_a_selector_is_checked_against_the_columns():
@@ -522,7 +529,7 @@ def test_an_analysis_raising_another_error_shows_it_on_the_node(duck):
         assert node._object is None and "analysis exploded" in node._error
         alert = node._render()
         assert isinstance(alert, pn.ui.Alert)
-        assert alert.severity == "error" and alert.object == node._error
+        assert alert.severity == "error" and alert.object == escape_markdown(node._error)
     finally:
         editor.dispose()
 

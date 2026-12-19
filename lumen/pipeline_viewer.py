@@ -658,7 +658,7 @@ class PipelineViewer(Viewer):
     def _alerts(self, summary: PipelineSummary) -> list[Any]:
         from panel_flowdash.ui.text import text_alert
 
-        return [text_alert(error, alert_type="warning", sizing_mode="stretch_width") for error in summary.errors]
+        return [text_alert(error, severity="warning", sizing_mode="stretch_width") for error in summary.errors]
 
     def _tabs(self, summary: PipelineSummary) -> list[tuple[str, Any]]:
         from panel_flowdash.ui.text import markdown_pane

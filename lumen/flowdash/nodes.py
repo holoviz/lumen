@@ -64,6 +64,7 @@ from panel_flowdash import (
 )
 from panel_flowdash.dataflow_engine import failure_text
 from panel_flowdash.selection import SELECTION_TYPE, Selection
+from panel_flowdash.ui.text import text_alert
 from panel_flowdash.util import is_failure
 
 from ..data import predicates as P
@@ -2058,7 +2059,7 @@ class LumenNode(Viewer):
     @param.depends("_object", "_error", "_global_filters")
     def _render(self):
         if self._error:
-            return pn.ui.Alert(object=self._error, severity="error")
+            return text_alert(self._error, severity="error")
         return self._body()
 
     def _body(self):

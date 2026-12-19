@@ -13,6 +13,7 @@ import pandas as pd
 import panel as pn
 import param
 
+from panel.pane import HoloViews  # Base of classic and panel.ui panes.
 from panel.ui import (
     Alert, Button, Column, Markdown, Row, Vega,
 )
@@ -138,8 +139,7 @@ def watch_clicks(view: View, on_rows: Callable[[pd.DataFrame | None], None]) -> 
         pane.param.watch(add_click, "object")
         pane.param.watch(watch_selection, "selection")
         return []
-    # Classic views can wrap the plot in the base pane rather than the UI subclass.
-    if not pn.ui.HoloViews.applies(getattr(pane, "object", None)):
+    if not isinstance(pane, HoloViews):
         return []
     streams: list = []
 
@@ -291,6 +291,9 @@ def ask_box(owner: param.Parameterized, ask: Callable[[str], Awaitable[Any]]) ->
             if shown is not None:
                 answers.append(shown)
             question.value = ""
+            if question.value_input:
+                # Before blur, value may already be empty, so its watcher hasn't run.
+                question.param.trigger("value")
         finally:
             button.loading = False
 

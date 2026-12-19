@@ -18,7 +18,7 @@ pytest.importorskip("panel_flowdash.sidebar")
 import panel_flowdash
 
 from packaging.version import Version
-from panel.tests.util import serve_component
+from panel.tests.util import serve_component, wait_until
 from panel_flowdash import AssetItem, AssetStore
 from playwright.sync_api import expect
 
@@ -119,9 +119,15 @@ def test_the_data_section_shows_the_tables_and_the_metrics(page, tmp_path, monke
     preview = page.locator(".lumen-metric-try")
     wide = definition.bounding_box()
     assert preview.bounding_box()["x"] >= wide["x"] + wide["width"] - 1
+
+    def check_stacked():
+        narrow = definition.bounding_box()
+        below = preview.bounding_box()
+        assert narrow and below
+        assert below["y"] >= narrow["y"] + narrow["height"] - 1
+
     page.set_viewport_size({"width": 1000, "height": 900})
-    narrow = definition.bounding_box()
-    assert preview.bounding_box()["y"] >= narrow["y"] + narrow["height"] - 1
+    wait_until(check_stacked, page)
     page.set_viewport_size({"width": 1440, "height": 900})
 
     page.goto(f"{base}/data/metrics/output")

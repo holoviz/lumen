@@ -52,6 +52,7 @@ import param
 
 from panel_flowdash import dashboard_context, register
 from panel_flowdash.dataflow_engine import failure_text
+from panel_flowdash.ui.text import text_alert
 from panel_flowdash.util import is_failure
 
 from ..pipeline import Pipeline
@@ -819,7 +820,7 @@ class AnalysisNode(GlobalFilterTarget, LumenNode):
             try:
                 result = self._filtered_result()
             except Exception as exc:
-                return pn.ui.Alert(object=str(exc), severity="error")
+                return text_alert(str(exc), severity="error")
         if result.kind in ("view", "object"):
             body = result.view
         elif result.kind == "data":

@@ -23,6 +23,7 @@ except ModuleNotFoundError:
 from panel.config import panel_extension
 from panel.tests.util import async_wait_until
 from panel.ui import Card
+from panel.util import edit_readonly
 
 import lumen.ai.answer as answer_module
 
@@ -2290,6 +2291,29 @@ def test_a_tap_on_an_hvplot_chart_selects_the_tapped_rows(frame_source):
     assert answer.selection is None
 
 
+def test_clicks_work_when_the_plot_arrives_after_the_pane():
+    import holoviews as hv
+
+    from lumen.ai.selection import watch_clicks
+
+    pane = pn.ui.HoloViews()
+    selected = []
+    streams = watch_clicks(MagicMock(_panel=pane), selected.append)
+    pane.object = hv.Scatter([(1, 2), (3, 4)])
+    stream, = streams
+    stream.event(index=[1])
+    assert selected[0].values.tolist() == [[3, 4]]
+
+
+def test_a_plot_inside_an_unrelated_object_is_not_a_holoviews_pane():
+    import holoviews as hv
+
+    from lumen.ai.selection import watch_clicks
+
+    pane = MagicMock(object=hv.Scatter([(1, 2)]))
+    assert watch_clicks(MagicMock(_panel=pane), lambda rows: None) == []
+
+
 def test_a_density_image_with_a_legend_reads_taps_not_the_legends_points():
     import holoviews as hv
 
@@ -2428,7 +2452,8 @@ def test_the_static_card_has_no_ask_box(chart_answer):
     assert "Ask about this" not in html_card
 
 
-async def test_the_ask_box_asks_about_the_selection(chart_answer, monkeypatch):
+@pytest.mark.parametrize("committed", [True, False])
+async def test_the_ask_box_asks_about_the_selection(chart_answer, monkeypatch, committed):
     chart_answer.pipeline = chart_answer.view.pipeline
     asked = []
 
@@ -2440,7 +2465,12 @@ async def test_the_ask_box_asks_about_the_selection(chart_answer, monkeypatch):
     box = chart_answer.__panel__()[2]
     chart_answer.selection = chart_answer.pipeline.data.iloc[[1]]
     _selected, (question, ask), answers = box
-    question.value = "What is this?"
+    if committed:
+        question.value = "What is this?"
+    else:
+        with edit_readonly(question):
+            question.value_input = "What is this?"
+        assert question.value == ""
     ask.clicks += 1
     await async_wait_until(lambda: len(answers) == 1)
     assert asked == [("What is this?", ["B"])] and answers[0][0].object == "Category B."
