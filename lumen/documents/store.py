@@ -28,7 +28,6 @@ from uuid import uuid4
 
 from . import blobs
 from .connectors.local import MAX_BYTES
-from .index import cleanup_index
 from .models import (
     Document, DocumentError, Snapshot, Version,
 )
@@ -54,6 +53,30 @@ _SCHEMA = (
     )""",
     'CREATE INDEX version_blobs ON versions(blob_key)',
     'CREATE INDEX document_content ON versions(document_id, digest)',
+)
+# Additive to schema 1. A job owns its input until the same transaction either
+# transfers the blob to a version or drops the reference.
+_JOB_SCHEMA = (
+    """CREATE TABLE jobs (
+        id TEXT PRIMARY KEY, collection_id TEXT NOT NULL REFERENCES collections,
+        external_id TEXT NOT NULL, expected TEXT, generation INTEGER NOT NULL,
+        policy_revision INTEGER NOT NULL, stage TEXT NOT NULL, profile TEXT NOT NULL,
+        title TEXT NOT NULL, trusted INTEGER NOT NULL, blob_key TEXT, digest TEXT NOT NULL,
+        size INTEGER NOT NULL, priority INTEGER NOT NULL, state TEXT NOT NULL,
+        attempt INTEGER NOT NULL DEFAULT 0, token TEXT, expires REAL, error TEXT,
+        ready REAL NOT NULL, turn INTEGER NOT NULL DEFAULT 0,
+        completed INTEGER NOT NULL DEFAULT 0, total INTEGER NOT NULL DEFAULT 0
+    )""",
+    """CREATE UNIQUE INDEX active_job ON jobs(collection_id, external_id, stage, profile)
+        WHERE blob_key IS NOT NULL""",
+    'CREATE INDEX job_inputs ON jobs(blob_key)',
+    'CREATE INDEX job_schedule ON jobs(state, ready)',
+    'CREATE INDEX job_turn ON jobs(turn)',
+    'CREATE INDEX collection_turn ON jobs(collection_id, turn)',
+    """CREATE TRIGGER revoke_jobs AFTER UPDATE OF policy_revision ON collections BEGIN
+        UPDATE jobs SET state='cancelled', error='unavailable', token=NULL, expires=NULL, blob_key=NULL
+        WHERE collection_id=NEW.collection_id AND blob_key IS NOT NULL;
+    END""",
 )
 _CURRENT = """
     SELECT c.*, d.restriction, d.title, d.generation, v.*
@@ -108,7 +131,8 @@ class SQLiteStore:
         with self.transaction() as db:
             initialized = (
                 db.execute('PRAGMA user_version').fetchone()[0] == 1 and
-                db.execute('PRAGMA journal_mode').fetchone()[0] == 'wal'
+                db.execute('PRAGMA journal_mode').fetchone()[0] == 'wal' and
+                db.execute("SELECT 1 FROM sqlite_master WHERE name='jobs'").fetchone() is not None
             )
         if not initialized:
             self._initialize(directory)
@@ -129,6 +153,9 @@ class SQLiteStore:
                 db.execute('PRAGMA user_version = 1')
             elif version != 1:
                 raise DocumentError('schema', 'Unsupported document database version.')
+            if not db.execute("SELECT 1 FROM sqlite_master WHERE name='jobs'").fetchone():
+                for statement in _JOB_SCHEMA:
+                    db.execute(statement)
 
     @contextmanager
     def _connection(self) -> Iterator[sqlite3.Connection]:
@@ -227,6 +254,11 @@ class SQLiteStore:
             row = self._current(db, document_id, version=version, extraction_id=extraction_id, assistant=assistant)
         if row['size'] > self._max_bytes:
             raise DocumentError('limit', 'Document exceeds the configured byte limit.')
+        data = self._read_blob(row)
+        current = self.resolve(document_id, version=row['version'], assistant=assistant)
+        return Snapshot(current, data)
+
+    def _read_blob(self, row) -> bytes:
         try:
             with (self._directory / row['blob_key']).open('rb') as stream:
                 data = stream.read(row['size'] + 1)
@@ -234,8 +266,7 @@ class SQLiteStore:
             raise unavailable() from None
         if len(data) != row['size'] or hashlib.sha256(data).hexdigest() != row['digest']:
             raise unavailable()
-        current = self.resolve(document_id, version=row['version'], assistant=assistant)
-        return Snapshot(current, data)
+        return data
 
     def _item(self, db, collection_id, external_id):
         row = db.execute(
@@ -248,12 +279,15 @@ class SQLiteStore:
         if not isinstance(external_id, str) or not external_id.strip():
             raise ValueError('A stable external ID is required.')
         with self.transaction() as db:
-            collection = self._collection(db, collection_id)
-            current = self._item(db, collection_id, external_id)
-            return Target(
-                collection_id, external_id, collection['policy_revision'],
-                _version(current) if current else None, current['generation'] if current else 0,
-            )
+            return self._prepare(db, collection_id, external_id)
+
+    def _prepare(self, db, collection_id, external_id):
+        collection = self._collection(db, collection_id)
+        current = self._item(db, collection_id, external_id)
+        return Target(
+            collection_id, external_id, collection['policy_revision'],
+            _version(current) if current else None, current['generation'] if current else 0,
+        )
 
     def publish(
         self, target: Target, source: BinaryIO, *, title: str, parser_profile: str,
@@ -289,7 +323,9 @@ class SQLiteStore:
             document_id = current['document_id'] if current else uuid4().hex
             return Version(document_id, uuid4().hex, uuid4().hex, profile)
 
-    def _publish(self, db, target, staged, title, profile, *, candidate: Version | None = None):
+    def _publish(
+        self, db, target, staged, title, profile, *, installed_key=None, candidate: Version | None = None,
+    ):
         collection = self._collection(db, target.collection_id)
         if target.policy_revision != collection['policy_revision']:
             raise unavailable()
@@ -330,7 +366,7 @@ class SQLiteStore:
             'SELECT blob_key FROM versions WHERE document_id = ? AND digest = ? LIMIT 1',
             (document_id, staged.digest),
         ).fetchone()
-        key = match[0] if match else staged.install()
+        key = match[0] if match else installed_key or staged.install()
         result = candidate or Version(document_id, uuid4().hex, uuid4().hex, profile)
         db.execute(
             'INSERT INTO versions(version, document_id, extraction_id, parser_profile, blob_key, digest, size) '
@@ -376,6 +412,9 @@ class SQLiteStore:
 
     def cleanup(self) -> None:
         """Commit expiry before unlinking, so a crash can leave only unreachable files."""
+        # Index retrieval subclasses DocumentLibrary, which imports this store through worker jobs.
+        from .index import cleanup_index
+
         now = time.time()
         with self.transaction(write=True) as db:
             db.execute('DELETE FROM documents WHERE expires_at <= ?', (now,))
@@ -383,6 +422,9 @@ class SQLiteStore:
             cleanup_index(db, now)
         with self._connection() as db:
             def referenced(key):
-                return db.execute('SELECT 1 FROM versions WHERE blob_key = ? LIMIT 1', (key,)).fetchone() is not None
+                return db.execute(
+                    'SELECT 1 FROM versions WHERE blob_key = ? UNION ALL SELECT 1 FROM jobs WHERE blob_key = ? LIMIT 1',
+                    (key, key),
+                ).fetchone() is not None
 
             blobs.sweep(self._directory, referenced)
