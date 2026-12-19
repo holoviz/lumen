@@ -1,4 +1,4 @@
-"""Immutable direct-read results. Offsets count Python Unicode code points."""
+"""Immutable document records. Offsets count Python Unicode code points."""
 
 from dataclasses import dataclass, field
 from typing import Literal
@@ -19,6 +19,22 @@ class Document:
     document_id: str
     title: str
     size: int
+
+
+@dataclass(frozen=True, slots=True)
+class Version:
+    """One publication. A parser change also invalidates existing anchors."""
+
+    document_id: str
+    version: str
+    extraction_id: str
+    parser_profile: str
+
+
+@dataclass(frozen=True, slots=True)
+class Snapshot:
+    version: Version
+    data: bytes = field(repr=False)
 
 
 @dataclass(frozen=True, slots=True)

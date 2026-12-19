@@ -1,15 +1,18 @@
-"""Private, on-demand access to small local PDF collections."""
+"""On-demand PDF reads from a trusted folder or an authorized project store."""
 
 import asyncio
 import os
 
 from collections import OrderedDict
 from importlib.metadata import PackageNotFoundError, version
+from typing import Protocol
 from uuid import UUID, uuid5
 
 from . import worker
 from .connectors.local import LocalFolder
-from .models import Document, DocumentError, Page
+from .models import (
+    Document, DocumentError, Page, Snapshot, Version,
+)
 
 
 def _profile():
@@ -19,15 +22,38 @@ def _profile():
         raise DocumentError('missing_extra', 'Install lumen[docs] to read PDF pages.') from exc
 
 
-class DocumentLibrary:
-    """Use one handle per session and event loop. Closing it releases the root and page cache."""
+class Repository(Protocol):
+    """Each read checks live permissions, including the assistant grant."""
 
-    def __init__(self, folder: LocalFolder):
+    def list(self, *, assistant: bool) -> tuple[Document, ...]: ...
+
+    def snapshot(self, document_id: str, *, assistant: bool) -> Snapshot: ...
+
+    def resolve(
+        self, document_id: str, *, version: str | None = None, extraction_id: str | None = None,
+        assistant: bool,
+    ) -> Version: ...
+
+
+class DocumentLibrary:
+    """Use one handle per session and event loop.
+
+    Pass a session-bound repository for project assistant reads. The host still
+    checks model consent and chat scope. Closing drops the cache and releases
+    a local folder, but does not close the project's store.
+    """
+
+    def __init__(self, folder: LocalFolder | Repository):
         self._folder = folder
         self._lock = asyncio.Lock()
         self._closed = False
         self._cache: OrderedDict[tuple[str, int], Page] = OrderedDict()
         self._active: asyncio.Task | None = None
+
+    @staticmethod
+    def parser_profile() -> str:
+        """Use this profile when publishing PDFs for the installed page reader."""
+        return _profile()
 
     @classmethod
     def from_folder(cls, root: str | os.PathLike) -> 'DocumentLibrary':
@@ -45,7 +71,8 @@ class DocumentLibrary:
         self._closed = True
         if self._active is not None:
             self._active.cancel()
-        self._folder.close()
+        if isinstance(self._folder, LocalFolder):
+            self._folder.close()
         self._cache.clear()
 
     def _check_open(self):
@@ -55,31 +82,58 @@ class DocumentLibrary:
     async def list(self) -> tuple[Document, ...]:
         """Discover PDF metadata without reading contents or loading the optional parsers."""
         self._check_open()
-        documents = await asyncio.to_thread(self._folder.list)
+        if isinstance(self._folder, LocalFolder):
+            documents = await asyncio.to_thread(self._folder.list)
+        else:
+            documents = await asyncio.to_thread(self._folder.list, assistant=True)
         self._check_open()
         return documents
 
+    def _lookup(self, document_id: str) -> tuple[Version, bytes | None]:
+        """Only a local folder needs the bytes to identify the current version."""
+        if isinstance(self._folder, LocalFolder):
+            data, digest = self._folder.snapshot(document_id)
+            profile = self.parser_profile()
+            version_id = f'{digest}:{profile}'
+            extraction_id = uuid5(UUID(document_id), version_id).hex
+            return Version(document_id, version_id, extraction_id, profile), data
+        current = self._folder.resolve(document_id, assistant=True)
+        if current.parser_profile != self.parser_profile():
+            raise DocumentError('changed', 'Reprocess this document with the installed parser before reading it.')
+        return current, None
+
     async def read(self, document_id: str, page: int = 1) -> Page:
-        """Read one page by opaque ID. Recheck the file and folder limits even on cache hits."""
+        """Recheck access and version even on cache hits."""
         async with self._lock:
             self._check_open()
             if type(page) is not int or page < 1:
                 raise DocumentError('invalid_page', 'Pages start at 1.')
-            data, digest = await asyncio.to_thread(self._folder.snapshot, document_id)
-            profile = await asyncio.to_thread(_profile)
+            current, data = await asyncio.to_thread(self._lookup, document_id)
             self._check_open()
-            version_id = f'{digest}:{profile}'
-            extraction_id = uuid5(UUID(document_id), version_id).hex
-            key = extraction_id, page
+            key = current.extraction_id, page
             if key in self._cache:
                 self._cache.move_to_end(key)
                 return self._cache[key]
 
-            self._active = asyncio.create_task(worker.read_page(data, document_id, version_id, extraction_id, page))
+            if data is None:
+                assert not isinstance(self._folder, LocalFolder)
+                snapshot = await asyncio.to_thread(self._folder.snapshot, document_id, assistant=True)
+                self._check_open()
+                if snapshot.version != current:
+                    raise DocumentError('changed', 'The document changed. Retry the read.')
+                data = snapshot.data
+            self._active = asyncio.create_task(worker.read_page(
+                data, document_id, current.version, current.extraction_id, page,
+            ))
             try:
                 result = await self._active
             finally:
                 self._active = None
+            if not isinstance(self._folder, LocalFolder):
+                await asyncio.to_thread(
+                    self._folder.resolve, document_id, version=current.version,
+                    extraction_id=current.extraction_id, assistant=True,
+                )
             self._check_open()
             self._cache[key] = result
             while len(self._cache) > 16 or sum(len(p.text) for p in self._cache.values()) > 100_000:
