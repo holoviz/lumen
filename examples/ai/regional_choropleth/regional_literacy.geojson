@@ -1,0 +1,12 @@
+{
+"type": "FeatureCollection",
+"name": "regional_literacy",
+"crs": { "type": "name", "properties": { "name": "urn:ogc:def:crs:OGC:1.3:CRS84" } },
+"features": [
+{ "type": "Feature", "properties": { "region_name": "North Zone", "population_millions": 42.5, "literacy_rate": 81.2, "urban_pct": 34.0 }, "geometry": { "type": "Polygon", "coordinates": [ [ [ 74.0, 28.0 ], [ 80.0, 28.0 ], [ 80.0, 32.0 ], [ 74.0, 32.0 ], [ 74.0, 28.0 ] ] ] } },
+{ "type": "Feature", "properties": { "region_name": "South Zone", "population_millions": 38.0, "literacy_rate": 88.6, "urban_pct": 49.5 }, "geometry": { "type": "Polygon", "coordinates": [ [ [ 74.0, 10.0 ], [ 80.0, 10.0 ], [ 80.0, 16.0 ], [ 74.0, 16.0 ], [ 74.0, 10.0 ] ] ] } },
+{ "type": "Feature", "properties": { "region_name": "East Zone", "population_millions": 51.2, "literacy_rate": 76.4, "urban_pct": 26.8 }, "geometry": { "type": "Polygon", "coordinates": [ [ [ 82.0, 20.0 ], [ 88.0, 20.0 ], [ 88.0, 26.0 ], [ 82.0, 26.0 ], [ 82.0, 20.0 ] ] ] } },
+{ "type": "Feature", "properties": { "region_name": "West Zone", "population_millions": 46.8, "literacy_rate": 84.9, "urban_pct": 45.2 }, "geometry": { "type": "Polygon", "coordinates": [ [ [ 70.0, 20.0 ], [ 75.0, 20.0 ], [ 75.0, 26.0 ], [ 70.0, 26.0 ], [ 70.0, 20.0 ] ] ] } },
+{ "type": "Feature", "properties": { "region_name": "Central Zone", "population_millions": 35.4, "literacy_rate": 79.1, "urban_pct": 31.4 }, "geometry": { "type": "Polygon", "coordinates": [ [ [ 75.0, 20.0 ], [ 82.0, 20.0 ], [ 82.0, 26.0 ], [ 75.0, 26.0 ], [ 75.0, 20.0 ] ] ] } }
+]
+}

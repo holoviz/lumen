@@ -1,0 +1,45 @@
+﻿{
+  "type": "FeatureCollection",
+  "features": [
+    {
+      "type": "Feature",
+      "properties": { "region_name": "North Zone" },
+      "geometry": {
+        "type": "Polygon",
+        "coordinates": [[[74.0, 28.0], [80.0, 28.0], [80.0, 32.0], [74.0, 32.0], [74.0, 28.0]]]
+      }
+    },
+    {
+      "type": "Feature",
+      "properties": { "region_name": "South Zone" },
+      "geometry": {
+        "type": "Polygon",
+        "coordinates": [[[74.0, 10.0], [80.0, 10.0], [80.0, 16.0], [74.0, 16.0], [74.0, 10.0]]]
+      }
+    },
+    {
+      "type": "Feature",
+      "properties": { "region_name": "East Zone" },
+      "geometry": {
+        "type": "Polygon",
+        "coordinates": [[[82.0, 20.0], [88.0, 20.0], [88.0, 26.0], [82.0, 26.0], [82.0, 20.0]]]
+      }
+    },
+    {
+      "type": "Feature",
+      "properties": { "region_name": "West Zone" },
+      "geometry": {
+        "type": "Polygon",
+        "coordinates": [[[70.0, 20.0], [75.0, 20.0], [75.0, 26.0], [70.0, 26.0], [70.0, 20.0]]]
+      }
+    },
+    {
+      "type": "Feature",
+      "properties": { "region_name": "Central Zone" },
+      "geometry": {
+        "type": "Polygon",
+        "coordinates": [[[75.0, 20.0], [82.0, 20.0], [82.0, 26.0], [75.0, 26.0], [75.0, 20.0]]]
+      }
+    }
+  ]
+}
