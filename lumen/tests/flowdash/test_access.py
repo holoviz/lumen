@@ -467,7 +467,7 @@ def test_a_route_serving_no_app_is_served_as_it_is():
     from bokeh.document import Document
     from panel.io.document import set_curdoc
 
-    page = pn.pane.Markdown("Not invited")
+    page = pn.ui.Markdown("Not invited")
     uploads = SimpleNamespace(attach=lambda app: pytest.fail("a page that isn't an app got uploads"))
     marks = []
 

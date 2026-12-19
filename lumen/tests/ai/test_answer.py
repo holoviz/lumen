@@ -2200,7 +2200,7 @@ def test_chat_to_notebook_runs_without_an_llm(two_answer_chat, tmp_path):
 def test_chat_to_report_has_each_answer_and_its_chart(two_answer_chat, refinable_answer):
     report = two_answer_chat.to_report("Penguins")
     assert report.title == "Penguins"
-    titles = [view.object.splitlines()[0] for view in report.views if isinstance(view, pn.pane.Markdown)]
+    titles = [view.object.splitlines()[0] for view in report.views if isinstance(view, pn.ui.Markdown)]
     assert titles == ["## Value by category?", "## Total value?", "## Wingspan?"]
     assert refinable_answer._editor in report.views
     assert "## Total value?" in report.to_notebook()
@@ -2440,10 +2440,11 @@ async def test_the_ask_box_asks_about_the_selection(chart_answer, monkeypatch):
     box = chart_answer.__panel__()[2]
     chart_answer.selection = chart_answer.pipeline.data.iloc[[1]]
     _selected, (question, ask), answers = box
-    question.value_input = "What is this?"
+    question.value = "What is this?"
     ask.clicks += 1
     await async_wait_until(lambda: len(answers) == 1)
     assert asked == [("What is this?", ["B"])] and answers[0][0].object == "Category B."
+    assert question.value == question.value_input == ""
 
 
 def test_a_pick_on_a_lonboard_map_selects_the_row():

@@ -72,14 +72,14 @@ class SummaryView(Analysis):
 
     def __call__(self, pipeline, context):
         total = pipeline.data["amount"].sum()
-        return pn.pane.Markdown(f"## {self.heading}\nTotal: {total}")
+        return pn.ui.Markdown(f"## {self.heading}\nTotal: {total}")
 
 
 class LumenViewAnalysis(Analysis):
     """Return a Lumen Panel View wrapping a Markdown pane."""
 
     def __call__(self, pipeline, context):
-        return LumenPanelView(object=pn.pane.Markdown(f"Rows: {len(pipeline.data)}"), pipeline=pipeline)
+        return LumenPanelView(object=pn.ui.Markdown(f"Rows: {len(pipeline.data)}"), pipeline=pipeline)
 
 
 class AsyncAnalysis(Analysis):
@@ -180,7 +180,7 @@ def test_analysis_returning_viewable_and_lumen_view(duck):
         ops.connect("sales.pipeline", "summary.pipeline")
 
         view = _output(ops, "summary", "view")
-        assert isinstance(view, pn.pane.Markdown)
+        assert isinstance(view, pn.ui.Markdown)
         assert "Sales" in view.object and "35" in view.object
         assert _output(ops, "summary", "result") is None
         assert _output(ops, "summary", "data") is None
@@ -391,7 +391,7 @@ def test_an_analysis_on_a_capped_input_says_so(duck):
         ops.add_node(ANALYSIS_ID, {"analysis": "SummaryView"}, name="summary")
         ops.connect("sales.pipeline", "summary.pipeline")
         node = _component(ops, "summary")
-        assert not isinstance(node._body(), pn.Column)
+        assert not isinstance(node._body(), pn.ui.Column)
         provenance, by = editor.node_provenance(ops.instance_id("summary"))
         assert by == ops.instance_id("summary")
         assert (provenance.label, provenance.kind) == ("First 2 rows", "capped") and _warns(provenance)
@@ -508,7 +508,7 @@ def test_an_analysis_returning_more_rows_than_the_ceiling_says_its_output_is_cut
         assert _warns(provenance)
         assert provenance.detail == ("The Repeat analysis returned more than 5 rows, of which only the first 5 "
                                      "are passed on, so its results may leave rows out.")
-        assert isinstance(_component(ops, "repeated")._body(), pn.widgets.Tabulator)
+        assert isinstance(_component(ops, "repeated")._body(), pn.ui.Tabulator)
     finally:
         editor.dispose()
 
@@ -520,6 +520,9 @@ def test_an_analysis_raising_another_error_shows_it_on_the_node(duck):
         ops.connect("sales.pipeline", "broken.pipeline")
         node = _component(ops, "broken")
         assert node._object is None and "analysis exploded" in node._error
+        alert = node._render()
+        assert isinstance(alert, pn.ui.Alert)
+        assert alert.severity == "error" and alert.object == node._error
     finally:
         editor.dispose()
 

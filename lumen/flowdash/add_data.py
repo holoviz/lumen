@@ -133,10 +133,10 @@ class AddDataDialog(Viewer):
             sizing_mode="stretch_width", margin=0, css_classes=["flowdash-upload-sheet"],
         )
         self._sheet.param.watch(lambda _event: self._refresh_preview(), "value")
-        self._upload_pane = pn.Column(
-            pn.Row(self._file, self._chosen, margin=0, styles={"align-items": "center", "gap": "12px"}),
-            pn.Row(self._name, self._sheet, margin=0, sizing_mode="stretch_width", styles={"gap": "12px"}),
-            margin=0, sizing_mode="stretch_width", styles={"gap": "16px"},
+        self._upload_pane = pn.ui.Column(
+            pn.ui.Row(self._file, self._chosen, margin=0, sx={"alignItems": "center", "gap": "12px"}),
+            pn.ui.Row(self._name, self._sheet, margin=0, sizing_mode="stretch_width", sx={"gap": "12px"}),
+            margin=0, sizing_mode="stretch_width", sx={"gap": "16px"},
         )
         # Connect a source
         self._connector = pn.ui.Select(
@@ -158,34 +158,34 @@ class AddDataDialog(Viewer):
         self._read.on_click(lambda _event: self._refresh_preview())
         # Each connector's field widgets by field name, made the first time it is picked.
         self._fields: dict[str, dict[str, t.Any]] = {LOCATION.name: {"location": self._location}}
-        self._form = pn.Column(margin=0, sizing_mode="stretch_width", styles={"gap": "12px"},
-                               css_classes=["flowdash-connect-form"])
+        self._form = pn.ui.Column(margin=0, sizing_mode="stretch_width", sx={"gap": "12px"},
+                                  css_classes=["flowdash-connect-form"])
         self._hint = pn.ui.Typography(
             LOCATION.hint, variant="caption", margin=0, sx={"color": "text.secondary"}, styles={"flex": "1 1 auto"},
         )
-        self._connect_pane = pn.Column(
-            pn.Row(self._connector, self._ref, margin=0, sizing_mode="stretch_width", styles={"gap": "12px"}),
+        self._connect_pane = pn.ui.Column(
+            pn.ui.Row(self._connector, self._ref, margin=0, sizing_mode="stretch_width", sx={"gap": "12px"}),
             self._form,
-            pn.Row(
+            pn.ui.Row(
                 self._hint,
-                self._read, margin=0, sizing_mode="stretch_width", styles={"gap": "12px", "align-items": "center"},
+                self._read, margin=0, sizing_mode="stretch_width", sx={"gap": "12px", "alignItems": "center"},
             ),
-            margin=0, sizing_mode="stretch_width", styles={"gap": "12px"}, visible=False,
+            margin=0, sizing_mode="stretch_width", sx={"gap": "12px"}, visible=False,
         )
         self._previewing = pn.ui.LinearProgress(variant="indeterminate", visible=False, margin=0, sizing_mode="stretch_width")
-        self._preview_pane = pn.pane.HTML("", margin=0, sizing_mode="stretch_width", stylesheets=[_PREVIEW_CSS],
-                                          css_classes=["flowdash-add-data-preview"])
+        self._preview_pane = pn.ui.HTML("", margin=0, sizing_mode="stretch_width", stylesheets=[_PREVIEW_CSS],
+                                        css_classes=["flowdash-add-data-preview"])
         self._alert = pn.ui.Alert(object="", severity="error", visible=False, sizing_mode="stretch_width", margin=0)
         self._assistant = pn.ui.Switch(value=True, margin=0, css_classes=["flowdash-add-data-assistant"])
-        assistant = pn.Row(
-            pn.Column(
+        assistant = pn.ui.Row(
+            pn.ui.Column(
                 pn.ui.Typography("The assistant can use it", variant="body1", margin=0),
                 pn.ui.Typography("Off keeps the assistant from listing, describing or querying it.", variant="caption",
                                 margin=0, sx={"color": "text.secondary"}),
                 margin=0, sizing_mode="stretch_width",
             ),
             self._assistant,
-            margin=0, sizing_mode="stretch_width", styles={"align-items": "center", "gap": "12px"},
+            margin=0, sizing_mode="stretch_width", sx={"alignItems": "center", "gap": "12px"},
         )
         self._note = pn.ui.Typography("", variant="caption", margin=0, sx={"color": "text.secondary"},
                                      styles={"flex": "1 1 auto", "min-width": "0"})
@@ -197,7 +197,7 @@ class AddDataDialog(Viewer):
         )
         self._submit.on_click(self._on_submit)
         self._dialog = pn.ui.Dialog(
-            pn.Column(
+            pn.ui.Column(
                 self._limits,
                 self._mode,
                 self._upload_pane,
@@ -206,9 +206,9 @@ class AddDataDialog(Viewer):
                 self._preview_pane,
                 self._alert,
                 assistant,
-                pn.Row(self._note, self._cancel, self._submit, margin=0, sizing_mode="stretch_width",
-                       styles={"gap": "8px", "align-items": "center"}),
-                margin=0, sizing_mode="stretch_width", styles={"gap": "12px", "min-width": "min(560px, 80vw)"},
+                pn.ui.Row(self._note, self._cancel, self._submit, margin=0, sizing_mode="stretch_width",
+                          sx={"gap": "8px", "alignItems": "center"}),
+                margin=0, sizing_mode="stretch_width", sx={"gap": "12px"}, styles={"min-width": "min(560px, 80vw)"},
                 css_classes=["flowdash-upload-dialog"],
             ),
             title="Add data", open=False, show_close_button=True, close_on_click=False, width_option="md",
@@ -570,7 +570,7 @@ class UploadButton(Viewer):
             description="Add data: upload a file as a table for everyone", css_classes=["flowdash-add-data"],
         )
         self.button.on_click(lambda _event: self.open())
-        self._layout = pn.Row(self.button, self.dialog, margin=0, visible=False, sizing_mode="fixed")
+        self._layout = pn.ui.Row(self.button, self.dialog, margin=0, visible=False, sizing_mode="fixed")
         editor = getattr(app, "editor", None)
         if editor is not None:
             editor.param.watch(lambda _event: self.sync(), "editable")

@@ -115,6 +115,15 @@ def test_the_data_section_shows_the_tables_and_the_metrics(page, tmp_path, monke
     expect(result).to_contain_text("CA", timeout=15000)
     expect(result).to_contain_text("TX")
 
+    definition = page.locator(".lumen-metric-definition")
+    preview = page.locator(".lumen-metric-try")
+    wide = definition.bounding_box()
+    assert preview.bounding_box()["x"] >= wide["x"] + wide["width"] - 1
+    page.set_viewport_size({"width": 1000, "height": 900})
+    narrow = definition.bounding_box()
+    assert preview.bounding_box()["y"] >= narrow["y"] + narrow["height"] - 1
+    page.set_viewport_size({"width": 1440, "height": 900})
+
     page.goto(f"{base}/data/metrics/output")
     expect(page.locator(".lumen-metric-problem")).to_contain_text("has no table 'hourly_output'", timeout=20000)
     expect(page.locator(".lumen-metric-blocked")).to_contain_text("the table it reads is missing")

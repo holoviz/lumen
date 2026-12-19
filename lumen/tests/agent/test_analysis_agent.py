@@ -65,7 +65,7 @@ class ExecutiveCard(Analysis):
 
     def __call__(self, pipeline, context):
         total = pipeline.data["amount"].sum()
-        return pn.pane.Markdown(f"### {self.title}: {total}")
+        return pn.ui.Markdown(f"### {self.title}: {total}")
 
 
 class InternalOnly(Analysis):
@@ -181,7 +181,7 @@ async def test_add_analysis_view_output_shows_tile_and_refuses_charting(ctx, ses
     result = await add_analysis(ctx, "sales_rows", "ExecutiveCard", "total_card", {"title": "Revenue"})
     assert result == "Placed analysis node 'total_card' (ExecutiveCard) on 'sales_rows': view (Markdown)."
     view = _graph.output(session.ops, "total_card", "view")
-    assert isinstance(view, pn.pane.Markdown) and "Revenue: 60" in view.object
+    assert isinstance(view, pn.ui.Markdown) and "Revenue: 60" in view.object
 
     # Tile is made visible on the dashboard so the user sees the view.
     state = dashboard_state(session.ops)

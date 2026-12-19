@@ -9,9 +9,8 @@ import html
 import pandas as pd
 import param
 
-from panel.pane import DataFrame as DataFramePane, Markdown
 from panel.ui import (
-    Alert, Button, Column, FlexBox,
+    Alert, Button, Column, DataFrame as DataFramePane, FlexBox, Markdown,
 )
 from pydantic import Field, create_model
 

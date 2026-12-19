@@ -36,12 +36,11 @@ import yaml
 
 from markdown_it import MarkdownIt
 from panel.config import panel_extension
-from panel.pane import Markdown, Vega
-from panel.pane.vega import ds_to_records
+from panel.pane.vega import ds_to_records  # Not exported by panel.ui.
 from panel.ui import (
-    Alert, Button, Card, ChatInterface, Column, Row,
+    Alert, Button, Card, ChatInterface, CodeEditor, Column, Markdown, Row,
+    Vega,
 )
-from panel.widgets import CodeEditor
 from pydantic import TypeAdapter
 from sqlglot import exp
 

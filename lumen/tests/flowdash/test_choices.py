@@ -122,9 +122,8 @@ async def test_inspector_shows_the_tables_as_a_dropdown(source):
     node = ops.instance_id("table")
     select_on_canvas(editor._flow, node_id=node)
     await settle()
-    form = next(iter(pn.Column(*editor._inspector._body).select(pn.Param)))
-    table = form._widgets["table"]
-    assert isinstance(table, pn.ui.Select)
+    selects = pn.ui.Column(*editor._inspector._body).select(pn.ui.Select)
+    table = next(widget for widget in selects if widget.label == "Table")
     assert list(table.options.values()) == ["", "regions", "sales"]
     table.value = "sales"
     await settle()
@@ -389,7 +388,7 @@ async def test_inspector_offers_the_filter_values_as_a_dropdown(orders):
     select_on_canvas(editor._flow, node_id=node)
     await settle()
     selects = [
-        w for w in pn.Column(*editor._inspector._body).select(pn.ui.Select)
+        w for w in pn.ui.Column(*editor._inspector._body).select(pn.ui.Select)
         if list(w.options.values())[-2:] == ["A", "B"]
     ]
     assert selects

@@ -320,7 +320,7 @@ class Transform(MultiTypeComponent):
 
     @property
     def control_panel(self) -> Viewable:
-        return pn.Param(
+        return pn.ui.Param(
             self.param, parameters=self.controls, sizing_mode='stretch_width',
             margin=(-10, 0, 5, 0)
         )

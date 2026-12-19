@@ -23,9 +23,8 @@ import sqlglot
 from panel.io.cache import _generate_hash
 from panel.io.document import unlocked
 from panel.io.state import state as pn_state
-from panel.layout import Column
+from panel.ui.widgets import Widget
 from panel.viewable import Viewer
-from panel.widgets import Widget
 from sqlglot import exp
 
 from .base import Component
@@ -1799,8 +1798,8 @@ class Pipeline(Viewer, Component):
         return objects
 
     @property
-    def control_panel(self) -> Column:
-        col = Column()
+    def control_panel(self) -> pn.ui.Column:
+        col = pn.ui.Column()
         filters = [filt.panel for filt in self.traverse('filters')]
         if any(filters):
             col.append('<div style="font-size: 1.5em; font-weight: bold;">Filters</div>')
