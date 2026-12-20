@@ -111,6 +111,27 @@ def test_ask_confirms_model_and_clears_the_answer_when_access_ends(page, reports
     _shot(page, 'revoked')
 
 
+def test_index_completion_updates_coverage_without_removing_the_answer(page, reports_chat):
+    from lumen.tests.documents.test_index import page as indexed_page
+
+    routes, _, owner, _ = reports_chat
+    serve_component(page, routes, subpaths=True)
+    chips = page.locator('.flowdash-home-chips')
+    chips.get_by_text(re.compile('Collection .*2 PDFs')).click(timeout=20000)
+    composer = page.locator('.flowdash-home-ask textarea').first
+    composer.fill('How did revenue change?')
+    composer.press('Enter')
+    page.get_by_role('button', name='Allow this question').click(timeout=15000)
+    answer = page.locator('.fd-private-answer:visible')
+    expect(answer).to_contain_text('Sources', timeout=15000)
+    expect(answer).to_contain_text('1 of 2 PDFs indexed')
+    forecast = next(d for d in owner.list() if d.title == 'Forecast.pdf')
+    version = owner._store.resolve(forecast.document_id)
+    PassageIndex(owner._store).add(version, [indexed_page(version, 'Forecast')])
+    expect(answer).to_contain_text('2 of 2 PDFs indexed', timeout=10000)
+    expect(answer).to_contain_text('Annual report.pdf, page 1')
+
+
 def test_choose_a_document_in_the_dashboard_drawer(page, reports_chat, tmp_path):
     from panel_flowdash import AssetStore
 

@@ -227,11 +227,13 @@ Only the collection's admin owner sees the queue and can pause, resume, cancel o
 
 #### Ask about signed-in documents
 
-To enable private chat, list each approved model under `documents.assistant_models` and pass its ID to `--agent-model` at startup. For example, set `assistant_models: ["ollama:gemma3"]` and run `lumen serve flowdash.yaml --agent-model ollama:gemma3` with your sign-in options. Without FlowDash's private chat policy, the library remains available but chat stays off.
+To enable private chat, list each approved model under `documents.assistant_models` and pass its ID to `--agent-model` at startup. For example, set `assistant_models: ["ollama:gemma3"]` and run `lumen serve flowdash.yaml --agent-model ollama:gemma3` with your sign-in options. If a model can't load, check its ID and provider credentials. Without compatible FlowDash private chat hooks, the library remains available but chat stays off.
 
-Turn on **Allow assistant access** for the collection. Ask lists only documents you and the assistant can read. Pick a collection or individual PDF before asking. Check the model and coverage, then choose **Allow this question** to send your question, filenames and excerpts. You can change the selection in Explore or use **Documents for this chat** in the dashboard drawer. Document questions can't run SQL or edit a dashboard. Schema-only sharing and personal data masking disable document chat.
+Turn on **Allow assistant access** for the collection. Ask lists only documents you and the assistant can read. Pick a collection or individual PDF before asking. Match each PDF to its collection by the first eight characters of the collection ID. Admins who manage a connected folder also see its root alias.
 
-Small unindexed selections use direct page reads. For an indexed selection, search covers the published index and marks partial coverage if some files or pages are missing. Check the numbered passages under **Sources**. A follow-up can reuse verified passages from the last question only while the files, model, selection and permissions still match. Private answers aren't saved. Revocation can't recall text already sent to a model or browser.
+Check the model and coverage, then choose **Allow this question** to send your question, filenames and excerpts. The prompt tells you when it will also send your last question and verified passages. Lumen can reuse them only if the model, selection and permissions still match. You can change the selection in Explore or use **Documents for this chat** in the dashboard drawer. Document questions can't run SQL or edit a dashboard. Schema-only sharing and personal data masking disable document chat.
+
+Small unindexed selections use direct page reads. For an indexed selection, search covers the published index and marks partial coverage if some files or pages are missing. As indexing finishes, the coverage count updates without rerunning your question. Check the numbered passages under **Sources**. A change to the selected files or their permissions clears the answer and selection. Changes to other collections leave the chat open. Private answers aren't saved. Revocation can't recall text already sent to a model or browser.
 
 #### Share and remove files
 

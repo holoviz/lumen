@@ -31,22 +31,12 @@ pytestmark = pytest.mark.skipif(os.name != 'posix', reason='Local folders requir
 
 
 @pytest.fixture
-def hosted(tmp_path, monkeypatch):
-    pytest.importorskip('panel_flowdash.agent.chat_policy')
+def hosted_project(tmp_path, monkeypatch):
     import panel as pn
     import yaml
 
-    from panel_flowdash.auth import Identity
-    from pydantic_ai.models.function import DeltaToolCall
-
-    from lumen.documents.index import PassageIndex
-    from lumen.documents.policy import Policy
-    from lumen.flowdash.app import build_project_routes
-    from lumen.flowdash.project import DOCUMENT_SERVICE, load_project
-    from lumen.tests.documents.test_index import publish
-    from lumen.tests.flowdash.test_documents import app
-
     monkeypatch.chdir(tmp_path)
+    (tmp_path / 'input').mkdir()
     monkeypatch.setattr(pn.config, 'authorize_callback', None)
     path = tmp_path / 'flowdash.yaml'
     path.write_text(yaml.safe_dump({
@@ -54,8 +44,28 @@ def hosted(tmp_path, monkeypatch):
         'documents': {
             'project_id': 'reports', 'storage': str(tmp_path / 'private'), 'image': 'a' * 64,
             'access': {'allow_users': ['alice', 'bob']}, 'assistant_models': ['test', 'second'],
+            'roots': {'annual': str(tmp_path / 'input')},
         },
     }))
+    return path
+
+
+@pytest.fixture
+def hosted(hosted_project, monkeypatch):
+    pytest.importorskip('panel_flowdash.agent.chat_policy')
+    from panel_flowdash.auth import Identity
+    from pydantic_ai.models.function import DeltaToolCall
+
+    from lumen.documents.index import PassageIndex
+    from lumen.documents.policy import Policy
+    from lumen.flowdash.app import build_project_routes
+    from lumen.flowdash.project import (
+        DOCUMENT_SERVICE, DOCUMENT_SESSION, load_project,
+    )
+    from lumen.tests.documents.test_index import publish
+    from lumen.tests.flowdash.test_documents import app
+
+    path = hosted_project
     calls, steps = [], []
 
     async def stream(messages, info):
@@ -69,7 +79,7 @@ def hosted(tmp_path, monkeypatch):
 
     models = {key: FunctionModel(stream_function=stream, model_name=key) for key in ('test', 'second')}
     monkeypatch.setattr('lumen.agent.local.resolve_model', lambda key: models.get(key, key) if isinstance(key, str) else key)
-    routes, project = build_project_routes(project=load_project(path), project_dir=tmp_path, agent_model='test,second')
+    routes, project = build_project_routes(project=load_project(path), project_dir=path.parent, agent_model='test,second')
     service = project.context[DOCUMENT_SERVICE]
     owner = service.session(app())
     key = owner.create_collection()
@@ -91,7 +101,7 @@ def hosted(tmp_path, monkeypatch):
     yield SimpleNamespace(open=open_session, owner=owner, key=key, first=first, second=second, models=models,
                           calls=calls, steps=steps, service=service, path=path, index=index)
     for host in sessions:
-        host.document_chat.session.close()
+        host.editor.context[DOCUMENT_SESSION].close()
         host.editor.dispose()
         host.store.close()
 
@@ -102,7 +112,7 @@ def _scope(host, *ids):
     host.document_chat.set_scope([DataChip(key, 'FORGED') for key in ids])
 
 
-async def _ask(host, question='CANARY question', surface='explore'):
+async def _ask(host, question='CANARY question', surface='explore', confirmations=None):
     import panel as pn
 
     session = host.agent_session
@@ -112,6 +122,8 @@ async def _ask(host, question='CANARY question', surface='explore'):
     def confirm(event):
         for button in slot.select(pn.ui.Button):
             if button.label == 'Allow this question':
+                if confirmations is not None:
+                    confirmations.extend(t.object for t in slot.select(pn.ui.Typography) if 'Send your question' in t.object)
                 button.clicks += 1
 
     watcher = slot.param.watch(confirm, 'objects')
@@ -138,7 +150,9 @@ async def test_hosted_private_answer_and_follow_up(hosted, kind, surface, caplog
         ('list_documents', {}), ('search_documents', {'query': 'revenue'}),
         lambda data: 'Revenue 45 ' + data['passages'][0]['marker'],
     ])
-    slot = await _ask(host, surface=surface)
+    confirmations = []
+    slot = await _ask(host, surface=surface, confirmations=confirmations)
+    assert len(confirmations) == 1 and 'last question' not in confirmations[0]
     assert len(hosted.calls) == 3
     assert slot.visible and 'Sources' in slot[2].object and 'CANARY' in slot[2].object
     assert all(tools == {'list_documents', 'search_documents', 'read_passage', 'quote_passage'} for _, tools in hosted.calls)
@@ -149,7 +163,8 @@ async def test_hosted_private_answer_and_follow_up(hosted, kind, surface, caplog
     assert 'CANARY' not in repr(host.store._load_any(host.editor.dashboard.asset_id).to_dict())
     assert 'CANARY' not in caplog.text
     hosted.steps.append('NO_ANSWER')
-    await _ask(host, 'Again?', surface)
+    await _ask(host, 'Again?', surface, confirmations)
+    assert len(confirmations) == 2 and 'last question' in confirmations[1]
     assert 'CANARY' in repr(hosted.calls[-1])
     assert len(hosted.calls) == 4
     assert 'ToolCallPart' not in repr(hosted.calls[-1][0])
@@ -211,8 +226,8 @@ async def test_hosted_tools_and_notices_use_the_same_selection(hosted, user):
         assert not buttons
 
 
-@pytest.mark.parametrize('change', ['model', 'scope', 'policy', 'mask', 'uncited_file'])
-async def test_hosted_discards_the_whole_prior_question(hosted, change):
+@pytest.mark.parametrize('change', ['model', 'scope', 'policy', 'mask', 'uncited_file', 'unverified'])
+async def test_hosted_discards_the_whole_prior_question(hosted, change, monkeypatch):
     from lumen.documents.policy import Policy
     from lumen.flowdash.home import COLLECTION_PREFIX, DOCUMENT_PREFIX
 
@@ -233,12 +248,110 @@ async def test_hosted_discards_the_whole_prior_question(hosted, change):
         host.agent_session.explore_runner.model = hosted.models['second']
     elif change == 'policy':
         hosted.owner.set_policy(hosted.key, Policy(assistant=True))
+    elif change == 'unverified':
+        monkeypatch.setattr(Citation, 'verify', AsyncMock(return_value=False))
     else:
         hosted.owner.delete(hosted.second)
     hosted.steps.append('NO_ANSWER')
-    await _ask(host, 'Again?')
+    confirmations = []
+    await _ask(host, 'Again?', confirmations=confirmations)
+    assert len(confirmations) == 1 and 'last question' not in confirmations[0]
     assert len(hosted.calls) == 3
     assert 'CANARY' not in repr(hosted.calls[-1])
+
+
+@pytest.mark.parametrize('selected', [False, True])
+async def test_hosted_sync_preserves_the_answer_until_a_selected_file_changes(hosted, selected):
+    from lumen.documents.policy import Policy
+    from lumen.flowdash.home import DOCUMENT_PREFIX
+    from lumen.tests.documents.test_index import page
+    from lumen.tests.flowdash.test_documents import publish
+
+    key = hosted.owner.create_collection()
+    hosted.owner.set_policy(key, Policy(assistant=True))
+    waiting = publish(hosted.service, key, 'Waiting.pdf')
+    host = hosted.open()
+    chat = host.document_chat
+    ids = [DOCUMENT_PREFIX + hosted.first]
+    if selected:
+        ids.append(DOCUMENT_PREFIX + waiting)
+    _scope(host, *ids)
+    hosted.steps.extend([
+        ('search_documents', {'query': 'CANARY'}), lambda data: 'Revenue 45 ' + data['passages'][0]['marker'],
+    ])
+    slot = await _ask(host)
+    previous = chat.previous
+    scope = chat.turns.scope(host.editor.dashboard)
+    assert previous and slot.visible
+    other = publish(hosted.service, key, 'New.pdf')
+    chat.refresh()
+    assert slot.visible and chat.previous is previous and chat.turns.scope(host.editor.dashboard) is scope
+    assert DOCUMENT_PREFIX + other in chat.picker.options.values()
+    assert DOCUMENT_PREFIX + other in {c.id for c in host.editor.explore_feed.scope_chip.offered}
+    version = hosted.owner._store.resolve(waiting)
+    hosted.index.add(version, [page(version, 'Ready')])
+    chat.refresh()
+    assert slot.visible and chat.previous is previous and chat.turns.scope(host.editor.dashboard) is scope
+    assert ('2 of 2 PDFs' if selected else '1 of 1 PDF') in slot[3][0].object
+    hosted.steps.extend([
+        ('search_documents', {'query': 'CANARY'}), lambda data: 'Revenue 45 ' + data['passages'][0]['marker'],
+    ])
+    await _ask(host, 'Again?')
+    assert 'Previous turn' in repr(hosted.calls[-2]) and chat.previous
+    offered = host.editor.explore_feed.scope_chip.offered
+    chat.turns.scopes['unrelated'] = (next(c for c in offered if c.id == DOCUMENT_PREFIX + other),)
+    hosted.owner.set_policy(hosted.key, Policy())
+    chat.refresh()
+    assert not slot.visible and not chat.previous and not chat.turns.scope(host.editor.dashboard)
+    assert chat.turns.scopes['unrelated'][0].id == DOCUMENT_PREFIX + other
+
+
+async def test_hosted_revocation_between_polls_clears_a_new_selection(hosted):
+    from lumen.documents.policy import Policy
+    from lumen.flowdash.home import DOCUMENT_PREFIX
+    from lumen.tests.documents.test_index import publish
+
+    host = hosted.open()
+    key = hosted.owner.create_collection()
+    hosted.owner.set_policy(key, Policy(assistant=True))
+    report = publish(hosted.index, key, 'CANARY revenue 45')
+    _scope(host, DOCUMENT_PREFIX + report.document_id)
+    hosted.steps.extend([
+        ('search_documents', {'query': 'CANARY'}), lambda data: 'Revenue 45 ' + data['passages'][0]['marker'],
+    ])
+    slot = await _ask(host)
+    assert slot.visible and host.document_chat.previous
+    hosted.owner.set_policy(key, Policy())
+    host.document_chat.refresh()
+    assert not slot.visible and not host.document_chat.previous
+
+
+def test_hosted_idle_poll_checks_the_session_without_relisting_files(hosted, monkeypatch):
+    host = hosted.open()
+    chat = host.document_chat
+    with monkeypatch.context() as patch:
+        patch.setattr(chat.session, 'chat_files', lambda *args: pytest.fail('Unchanged catalog was fetched'))
+        chat.refresh()
+    hosted.path.write_text('documents: {}')
+    chat.refresh()
+    assert not chat.picker.options and not chat.chips(host.identity)
+
+
+def test_hosted_folder_alias_is_only_shown_to_the_manager(hosted):
+    from lumen.documents.policy import Policy
+    from lumen.flowdash.documents import Folder
+    from lumen.flowdash.home import COLLECTION_PREFIX
+    from lumen.tests.flowdash.test_documents import publish
+
+    key = hosted.owner.add_folder(Folder('annual'))
+    hosted.owner.set_policy(key, Policy(assistant=True, readers=frozenset({'bob'})))
+    publish(hosted.service, key, 'New.pdf')
+    for user in ('alice', 'bob'):
+        host = hosted.open(user)
+        chips = host.document_chat.chips(host.identity)
+        label = next(c['label'] for c in chips if c['id'] == COLLECTION_PREFIX + key)
+        assert key[:8] in label
+        assert ('annual' in repr(chips)) == (user == 'alice')
 
 
 async def test_hosted_revocation_before_display_discards_the_draft(hosted):
@@ -327,12 +440,64 @@ async def test_hosted_cannot_follow_a_mutation_from_document_text(hosted):
     assert 'CANARY' not in repr(host.agent_session.runner.state.events)
 
 
-def test_older_host_disables_document_chat(monkeypatch):
+def test_older_host_disables_document_chat(hosted_project, monkeypatch):
+    from panel_flowdash.app import FlowDashApp
+    from panel_flowdash.auth import Identity
+
     from lumen.flowdash import documents
+    from lumen.flowdash.app import build_project_routes
+    from lumen.flowdash.home import data_chips
+    from lumen.flowdash.project import DOCUMENT_SESSION
 
     monkeypatch.setattr(documents, 'chat_policy', None)
-    _, options = documents.document_app([{'id': 'test'}])
-    assert options == {'agent': False, 'explore_agent': False}
+    monkeypatch.setattr('panel_flowdash.app.resolve_identity', lambda *a, **kw: Identity('alice', oauth_user='alice'))
+    routes, _ = build_project_routes(project=hosted_project, project_dir=hosted_project.parent, agent_model='test')
+    host = routes['/']()
+    try:
+        assert type(host) is FlowDashApp and host.agent_session is None
+        assert host.editor.context[DOCUMENT_SESSION].chat is None
+        assert not data_chips(host.editor.context)
+    finally:
+        host.editor.dispose()
+        host.store.close()
+
+
+def test_hosted_model_error_names_the_setting_not_provider_details(hosted_project, monkeypatch):
+    pytest.importorskip('panel_flowdash.agent.chat_policy')
+    from pydantic_ai.exceptions import UserError
+
+    from lumen.flowdash.app import build_project_routes
+    from lumen.flowdash.project import ProjectError
+
+    def fail(model):
+        raise UserError('CANARY provider details')
+
+    monkeypatch.setattr('lumen.agent.local.resolve_model', fail)
+    with pytest.raises(ProjectError, match='--agent-model') as error:
+        build_project_routes(project=hosted_project, project_dir=hosted_project.parent, agent_model='test')
+    assert error.value.problems[0].section == 'documents'
+    assert 'test' in str(error.value) and 'CANARY' not in str(error.value)
+
+
+def test_hosted_incompatible_drawer_leaves_the_library_available(hosted, monkeypatch, caplog):
+    from panel_flowdash.agent.session import AgentSession
+
+    from lumen.flowdash.home import data_chips
+    from lumen.flowdash.project import DOCUMENT_SESSION
+
+    def changed(self, notice):
+        if getattr(notice, 'label', None) == 'Documents for this chat':
+            raise AttributeError('CANARY private layout')
+        original(self, notice)
+
+    original = AgentSession._place_notice
+    monkeypatch.setattr(AgentSession, '_place_notice', changed)
+    host = hosted.open()
+    session = host.editor.context[DOCUMENT_SESSION]
+    assert session.list() and session.chat is None and host.document_chat.session is None
+    assert not data_chips(host.editor.context)
+    assert not host._ask_from_home('Question', [object()])
+    assert 'document chat' in caplog.text and 'CANARY' not in caplog.text
 
 
 @pytest.fixture

@@ -13,9 +13,9 @@ import weakref
 
 from collections import Counter
 from collections.abc import AsyncIterator, Callable, Sequence
-from contextlib import asynccontextmanager, contextmanager
+from contextlib import ExitStack, asynccontextmanager, contextmanager
 from contextvars import Context
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from functools import partial
 from hashlib import blake2s
 from importlib.util import find_spec
@@ -58,10 +58,11 @@ from ..documents.sync import (
     VISIBLE_WORK, SyncJob, prioritize, run_ocr,
 )
 from .access import can_access
-from .app import lumen_agent, lumen_explore_agent
+from .app import lumen_explore_agent
 from .audit import record_document
 from .home import (
-    COLLECTION_PREFIX, DOCUMENT_PREFIX, Scope, attach_home, count_text,
+    CHIP_SEPARATOR, COLLECTION_PREFIX, DOCUMENT_PREFIX, Scope, attach_home,
+    count_text,
 )
 from .project import (
     DOCUMENT_SECTIONS, DOCUMENT_SESSION, DocumentSettings, Project,
@@ -102,6 +103,21 @@ def _library_page(db, row, number):
         else:
             return source if isinstance(source, Page) else None
     return None
+
+
+def _fingerprint(files):
+    return frozenset((d.document_id, d.version, d.revision, d.collection) for d in files)
+
+
+def _selected(files, requested):
+    resolved = set()
+    selected = []
+    for d in files:
+        match = requested.intersection((DOCUMENT_PREFIX + d.document_id, COLLECTION_PREFIX + d.collection))
+        if match:
+            resolved.update(match)
+            selected.append(d)
+    return tuple(selected) if resolved == requested else ()
 
 
 def _chat_text(text: str) -> str:
@@ -221,9 +237,10 @@ def document_routes(root: str, model: str):
     return {"/": lambda: _document_page(root, model)}
 
 
-def document_app(models):
+def document_app(project, models):
     """Never build a public agent as a fallback for a private project."""
-    if not models or not hasattr(chat_policy, "ChatPolicyApp"):
+    hooks = ("ChatPolicyApp", "ChatPolicy", "PrivateRun", "PrivateAnswer")
+    if not models or not all(callable(getattr(chat_policy, name, None)) for name in hooks):
         return FlowDashApp, dict(agent=False, explore_agent=False)
     from pydantic_ai.models import infer_model
 
@@ -231,7 +248,12 @@ def document_app(models):
 
     # Pin a concrete target, not a string that a provider can resolve again later.
     for entry in models:
-        entry["model"] = infer_model(resolve_model(entry["id"]))
+        try:
+            entry["model"] = infer_model(resolve_model(entry["id"]))
+        except Exception:
+            # Provider constructors raise their own exceptions, sometimes with credentials.
+            message = f"Could not load agent model {entry['id']}. Check --agent-model and provider configuration."
+            raise ProjectError([project.problem(("documents",), message)]) from None
 
     class DocumentApp(chat_policy.ChatPolicyApp):
         def __init__(self, **params):
@@ -239,15 +261,17 @@ def document_app(models):
             super().__init__(chat_policy=self.document_chat.policy, **params)
 
         def _ask_from_home(self, question, chips=(), model_id=None):
+            if self.document_chat.session is None:
+                return False
             if not chips:
                 self._notify("info", "Pick a PDF or collection to ask about.")
                 return False
             return super()._ask_from_home(question, chips, model_id)
 
+    factory = partial(lumen_explore_agent, documents=True)
     return DocumentApp, dict(
         home="explore", agent_model=models[0]["id"], agent_models=models,
-        agent_factory=partial(lumen_agent, documents=True),
-        explore_agent_factory=partial(lumen_explore_agent, documents=True),
+        agent_factory=factory, explore_agent_factory=factory,
     )
 
 
@@ -519,6 +543,7 @@ class ProjectDocuments:
         self._scheduler: asyncio.Task | None = None
         self._parsed = None
         self._last_config = config
+        self._schema = (None, frozenset())
         self._gate = self._resolver = None
         try:
             self.check_static(static_roots)
@@ -633,9 +658,14 @@ class ProjectDocuments:
         except DocumentError:  # cleanup: ignore[silent-except] No handle for an unauthorized session.
             return
         context[DOCUMENT_SESSION] = session
-        if hasattr(app, "document_chat") and app.agent_session is not None:
-            session.chat = app.document_chat
-            session.chat.attach(session, doc)
+        if hasattr(app, "document_chat") and getattr(app, "agent_session", None) is not None:
+            try:
+                app.document_chat.attach(session, doc)
+            except Exception:  # cleanup: ignore[blind-except] Optional host hooks can raise with private session data.
+                app.document_chat.close()
+                logger.warning("Could not attach private document chat. The document library is still available.")
+            else:
+                session.chat = app.document_chat
         if doc is not None:
             doc.on_session_destroyed(lambda session_context: session.close())
             if self._resolver and self._resolver.bind_session(doc.session_context, app.identity):
@@ -666,6 +696,15 @@ class ProjectDocuments:
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
+
+    def _tables(self, db):
+        # Indexing and the first sync install their tables lazily.
+        version = db.execute("PRAGMA schema_version").fetchone()[0]
+        cached, tables = self._schema
+        if version != cached:
+            tables = frozenset(r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'"))
+            self._schema = version, tables
+        return tables
 
     def _folders(self, db, config):
         folders = {key: Folder(alias, seconds=seconds) for key, (alias, seconds) in config.schedule.items()}
@@ -963,7 +1002,7 @@ class DocumentSession:
         matches = 0
         selection = page = priority = None
         with self._store.transaction() as db:
-            tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            tables = self._service._tables(db)
             collections, scans = self._managed_collections(db, tables)
             managed = {s.collection for s in scans if s.state != "cancelled"}
             # Current versions are readable under the file grant. Only an authorized
@@ -1140,7 +1179,8 @@ class DocumentSession:
         if not self._rights.assistant:
             raise unavailable()
         with self._store.transaction() as db:
-            tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            tables = self._service._tables(db)
+            folders = self._service._folders(db, self._rights.settings) if requested is None and self._rights.admin else {}
             builds = "passage_builds" if "passage_builds" in tables else "(SELECT NULL extraction_id, NULL build, NULL partial WHERE 0)"
             sync = "sync_jobs" if "sync_jobs" in tables else "(SELECT NULL collection_id, NULL state WHERE 0)"
             where = ""
@@ -1157,11 +1197,18 @@ class DocumentSession:
                 {where}
                 ORDER BY title, document_id
             """, args)
-            return tuple(
-                _ChatFile(r["document_id"], r["title"], r["size"], r["collection_id"], r["version"], r["policy_revision"],
-                          bool(r["build"]), bool(r["partial"]) or r["state"] not in (None, "complete", "idle"))
-                for r in rows if self._store._allowed(r, assistant=True)
-            )
+            files = []
+            for row in rows:
+                if not self._store._allowed(row, assistant=True):
+                    continue
+                folder = folders.get(row["collection_id"])
+                files.append(_ChatFile(
+                    row["document_id"], row["title"], row["size"], row["collection_id"], row["version"],
+                    row["policy_revision"], bool(row["build"]),
+                    bool(row["partial"]) or row["state"] not in (None, "complete", "idle"),
+                    folder.alias if folder and self._store._allowed(row, write=True) else None,
+                ))
+            return tuple(files)
 
     def for_assistant(self, model: str, *, consent: bool = False) -> tuple[Document, ...]:
         """Only metadata, and only for an explicitly selected and approved model."""
@@ -1268,6 +1315,11 @@ class _ChatFile:
     revision: int
     indexed: bool
     partial: bool
+    alias: str | None
+
+    @property
+    def collection_label(self):
+        return f"{self.alias or 'Collection'} {self.collection[:8]}"
 
 
 @dataclass(repr=False)
@@ -1276,14 +1328,25 @@ class _Selection:
     run: Any
     documents: tuple[_ChatFile, ...]
     generation: int
+    caption: Any = field(init=False)
+    buttons: dict = field(default_factory=dict)
 
     def current(self):
         chat, run = self.chat, self.run
         return (
             chat.generation == self.generation and chat.session is not None and chat.session.chat is chat and
             chat.app.identity == run.identity and run.scope is chat.turns.scopes.get(run.chat_id) and
-            self.documents == chat.selection(run)
+            _fingerprint(self.documents) == _fingerprint(chat.selection(run) or ())
         )
+
+    def refresh(self, selected, files):
+        # The request keeps its original search strategy and limitations.
+        self.caption.object = replace(self, documents=selected).coverage
+        if self.buttons:
+            offered = {DOCUMENT_PREFIX + d.document_id for d in files}
+            for doc_id, button in self.buttons.items():
+                if doc_id not in offered:
+                    button.param.update(visible=False, label="")
 
     @property
     def direct(self):
@@ -1318,6 +1381,8 @@ class _DocumentChat:
         self.session = None
         self.previous = None
         self.pending = {}
+        self._views = {}
+        self._cleanup = ExitStack()
         self.generation = 0
         self._syncing = False
 
@@ -1327,26 +1392,42 @@ class _DocumentChat:
     def attach(self, session, doc):
         from ..data.sharing import sharing
 
-        self.session = session
-        self._watcher = sharing.param.watch(self._sharing_changed, ["share", "mask_pii"])
+        def watch(obj, callback, names):
+            self._cleanup.callback(obj.param.unwatch, obj.param.watch(callback, names))
+
         agent = self.app.agent_session
         self.turns = agent.chat_turns
+        feed = self.app.editor.explore_feed
+        if not (
+            self.turns and callable(self.turns.cancel) and callable(feed._sync_scope) and
+            callable(self.app._notify) and hasattr(self.app, "_home_page") and
+            callable(chat_policy.ChatPolicyApp._ask_from_home) and "offered" in feed.scope_chip.param
+        ):
+            raise AttributeError("Missing private chat hooks")
+        self.session = session
+        # data_version is comparable only on the same connection. Never use it to authorize a request.
+        self._monitor = sqlite3.connect(session._store._database, check_same_thread=False)
+        self._cleanup.callback(self._monitor.close)
+        self._version = self._monitor.execute("PRAGMA data_version").fetchone()
         self._catalog = self.files()
+        watch(sharing, self._sharing_changed, ["share", "mask_pii"])
         for runner in agent.runners:
-            runner.param.watch(self.forget, "model")
-        self.app.editor.param.watch(self.forget, "dashboard")
-        self.app.editor.explore_feed.scope_chip.param.watch(self.forget, "scope")
+            watch(runner, self.forget, "model")
+        watch(self.app.editor, self.forget, "dashboard")
+        watch(feed.scope_chip, self._scope_changed, "scope")
         self.picker = pn.ui.MultiChoice(label="Documents for this chat", sizing_mode="stretch_width")
-        self.picker.param.watch(self._pick, "value")
-        agent.drawer.param.watch(self._sync_picker, "open")
+        watch(self.picker, self._pick, "value")
+        watch(agent.drawer, self._sync_picker, "open")
+        self._cleanup.callback(self.picker.param.update, visible=False, options={}, value=[])
         agent._place_notice(self.picker)
-        self.app.data_overview = self.overview
+        self._cleanup.enter_context(self.app.param.update(data_overview=self.overview))
         attach_home(self.app)
         if doc is not None:
-            doc.add_periodic_callback(self.refresh, 2000)
+            callback = doc.add_periodic_callback(self.refresh, 2000)
+            self._cleanup.callback(doc.remove_periodic_callback, callback)
 
     async def overview(self, identity):
-        # The default Ask subtitle promises a saved SQL query, even for private chats.
+        # Replace the SQL promise until panel-extensions/panel-flowdash#629 exposes the subtitle.
         from panel_flowdash.ui import home
 
         page = self.app._home_page
@@ -1360,6 +1441,12 @@ class _DocumentChat:
 
     def forget(self, *_):
         self.previous = None
+        self._views.clear()
+
+    def _scope_changed(self, event):
+        # FlowDash also republishes the same chips when the composer refreshes.
+        if event.new != event.old:
+            self.forget()
 
     def _sharing_changed(self, *_):
         self.generation += 1
@@ -1367,24 +1454,70 @@ class _DocumentChat:
         self._catalog = None
 
     def close(self):
-        from ..data.sharing import sharing
-
-        sharing.param.unwatch(self._watcher)
-        self.forget()
+        attached = self.session is not None and self.session.chat is self
         self.session = None
-        self.turns.clear()
+        self.forget()
+        self._catalog = ()
+        self._cleanup.close()
+        if attached:
+            self.turns.clear()
 
     def refresh(self):
         if self.session is None:
             return
-        files = self.files()
-        if self._catalog == files:
-            return
-        self._catalog = files
-        self.forget()
-        self.app.clear_private_chat()
-        self._sync_picker()
-        self.app._notify("info", "Document access or contents changed. Select your documents again.")
+        try:
+            self.session._check()
+            version = self._monitor.execute("PRAGMA data_version").fetchone()
+            if self._catalog is not None and self._version == version:
+                return
+            self._version = version
+            files = self.files()
+        except (DocumentError, sqlite3.Error):
+            self._version, files = None, ()
+        previous, self._catalog = self._catalog, files
+        # A file selected between polls can disappear again before the catalog comparison.
+        with pn.io.hold():
+            if previous is None:
+                # Sharing policy changed, even if it changed back between polls.
+                self.app.clear_private_chat()
+            else:
+                self._refresh_scopes(previous, files)
+            chips = self._chips(files)
+            if previous != files and self._chips(previous or ()) != chips:
+                feed = self.app.editor.explore_feed
+                feed._offered_chips = [DataChip.coerce(c) for c in chips]
+                feed.scope_chip.offered = feed._offered_chips
+                page = self.app._home_page
+                if page and page.ask:
+                    page.ask.load_chips()
+            self._sync_picker(chips=chips)
+
+    def _refresh_scopes(self, previous, files):
+        turns = self.turns
+        current = self.app.editor.dashboard
+        for key, chips in list(turns.scopes.items()):
+            requested = {c.id for c in chips if c.id.startswith(CHIP_SEPARATOR)}
+            if not requested:
+                continue
+            selected = _selected(files, requested)
+            views = [s for s in self._views.values() if s.run.scope is chips]
+            before = [s.documents for s in views] or [_selected(previous, requested)]
+            fingerprint = _fingerprint(selected)
+            if selected and all(_fingerprint(old) == fingerprint for old in before):
+                for selection in views:
+                    selection.refresh(selected, files)
+                continue
+            del turns.scopes[key]
+            for selection in views:
+                surface = selection.run.surface
+                turns.cancel(surface)
+                turns.slots[surface].param.update(objects=[], visible=False)
+                del self._views[surface]
+                if self.previous and self.previous[0].selection is selection:
+                    self.previous = None
+            if current is not None and key == current.asset_id:
+                self.app.editor.explore_feed._sync_scope()
+                self.app._notify("info", "Document access or contents changed. Select your documents again.")
 
     def files(self, requested=None):
         from ..data.sharing import sharing
@@ -1395,33 +1528,30 @@ class _DocumentChat:
         try:
             return self.session.chat_files(requested)
         except (DocumentError, sqlite3.Error):
-            # Never keep an old picker or answer visible after a failed access check.
+            # Clear on failure and retry even if the database hasn't changed.
+            self._version = None
             return ()
 
     def chips(self, identity):
         if identity != self.app.identity:
             return []
-        files = self.files()
+        return self._chips(self.files())
+
+    @staticmethod
+    def _chips(files):
         counts = Counter(d.collection for d in files)
+        labels = {d.collection: d.collection_label for d in files}
         return [
             dict(id=COLLECTION_PREFIX + key, kind="collection", icon="folder",
-                 label=f"Collection {key[:8]}", detail=count_text(count, "PDF"))
+                 label=labels[key], detail=count_text(count, "PDF"))
             for key, count in counts.items()
         ] + [
             dict(id=DOCUMENT_PREFIX + d.document_id, kind="document", icon="description",
-                 label=" ".join(d.title.split()) or "PDF", detail=d.collection[:8]) for d in files
+                 label=" ".join(d.title.split()) or "PDF", detail=d.collection_label) for d in files
         ]
 
     def select(self, requested):
-        files = self.files(requested)
-        resolved = set()
-        selected = []
-        for d in files:
-            match = requested.intersection((DOCUMENT_PREFIX + d.document_id, COLLECTION_PREFIX + d.collection))
-            if match:
-                resolved.update(match)
-                selected.append(d)
-        return tuple(selected) if resolved == requested else ()
+        return _selected(self.files(requested), requested)
 
     def selection(self, run):
         if run.model_id not in self.models or run.model_id not in self.session._rights.settings.models:
@@ -1429,8 +1559,9 @@ class _DocumentChat:
         scope = Scope.of(run.scope, self.app.editor.context)
         return scope.documents if scope else ()
 
-    def _sync_picker(self, *_):
-        chips = self.chips(self.app.identity)
+    def _sync_picker(self, *_, chips=None):
+        if chips is None:
+            chips = self.chips(self.app.identity)
         scope = self.turns.scope(self.app.editor.dashboard)
         options = {f"{i}. {c['label']} · {c['detail']}": c['id'] for i, c in enumerate(chips, 1)}
         self._syncing = True
@@ -1440,7 +1571,7 @@ class _DocumentChat:
             self._syncing = False
 
     def _pick(self, event):
-        if self._syncing:
+        if self._syncing or self.session is None:
             return
         offered = {c["id"]: DataChip.coerce(c) for c in self.chips(self.app.identity)}
         self.set_scope([offered[key] for key in event.new] if offered.keys() >= set(event.new) else [])
@@ -1456,7 +1587,10 @@ class _DocumentChat:
 
     def begin(self, run):
         previous, self.previous = self.previous, None
-        if self.session is None or not (files := self.selection(run)):
+        if self.session is None:
+            return None
+        self._views.pop(run.surface, None)
+        if not (files := self.selection(run)):
             self.app._notify("info", "Pick an available document or collection to ask about.")
             return None
         selection = _Selection(self, run, files, self.generation)
@@ -1465,22 +1599,25 @@ class _DocumentChat:
         if not selection.direct and not any(d.indexed for d in files):
             self.app._notify("info", "Wait for indexing or select fewer, smaller documents.")
             return None
-        request = self.pending[id(run)] = _PrivateRequest(selection, previous)
+        selection.caption = pn.ui.Typography(selection.coverage, variant="caption")
+        self._views[run.surface] = selection
+        request = self.pending[run.run_id] = _PrivateRequest(selection, previous)
         return chat_policy.PrivateRun(request, progress="Review document access")
 
     async def final(self, run, output):
-        request = self.pending[id(run)]
+        request = self.pending[run.run_id]
         turn = request.turn
         if output != turn.verified or not await turn.current() or not turn.access.permits(request.model):
             return None
         if turn.citations:
             self.previous = turn.access, turn.citations.copy()
-        view = pn.ui.Column(pn.ui.Typography(request.selection.coverage, variant="caption"))
+        view = pn.ui.Column(request.selection.caption)
         for chip in self.chips(run.identity) if turn.outside else ():
             if chip["kind"] != "document" or chip["id"].removeprefix(DOCUMENT_PREFIX) not in turn.outside:
                 continue
             button = pn.ui.Button(label=f"Add to chat: {chip['label']}", variant="text")
             button.on_click(partial(self.add, request.selection, chip["id"]))
+            request.selection.buttons[chip["id"]] = button
             view.append(button)
         return chat_policy.PrivateAnswer(_answer(output, turn), view=view)
 
@@ -1493,9 +1630,11 @@ class _DocumentChat:
                 break
 
     def cleanup(self, run):
-        request = self.pending.pop(id(run), None)
+        request = self.pending.pop(run.run_id, None)
         if request and request.turn:
             request.turn.library.close()
+        if request and self._views.get(run.surface) is request.selection and not self.turns.slots[run.surface].visible:
+            del self._views[run.surface]
 
 
 class _PrivateRequest:
@@ -1507,7 +1646,7 @@ class _PrivateRequest:
         self.model = selection.chat.models[selection.run.model_id]
         self.turn = None
 
-    async def consent(self):
+    async def consent(self, reuse):
         run = self.selection.run
         slot = self.selection.chat.turns.slots[run.surface]
         approve = pn.ui.Button(label="Allow this question", color="primary", variant="contained")
@@ -1517,12 +1656,13 @@ class _PrivateRequest:
         titles = ", ".join(" ".join(d.title.split())[:100] for d in files[:3])
         if len(files) > 3:
             titles += f" and {len(files) - 3} more"
+        message = f"Send your question, selected filenames and passages to {run.model_id}? "
+        if reuse:
+            message += "This includes your last question and its verified passages. "
         confirmation = pn.ui.Paper(
-            pn.ui.Typography(self.selection.coverage, variant="subtitle2"),
-            text_typography(titles, variant="body2"),
-            text_typography(f"Send your question, selected filenames and passages to {run.model_id}? "
-                            "This includes relevant evidence from your last question. Tables are not queried.",
-                            variant="body2"), approve, sx={"p": 1}, sizing_mode="stretch_width",
+            self.selection.caption, text_typography(titles, variant="body2"),
+            text_typography(message + "Tables are not queried.", variant="body2"),
+            approve, sx={"p": 1}, sizing_mode="stretch_width",
         )
         slot.append(confirmation)
         await decision
@@ -1530,6 +1670,7 @@ class _PrivateRequest:
 
     @asynccontextmanager
     async def run_stream_events(self, prompt, *, deps, model, **kwargs):
+        from ..agent.assistant import create_document_agent
         from ..agent.documents import DocumentAccess, DocumentTurn
         from ..agent.history import document_prompt
 
@@ -1537,11 +1678,7 @@ class _PrivateRequest:
         chat, run = selection.chat, selection.run
         if deps is not run or model is not self.model or not selection.current():
             raise unavailable()
-        await self.consent()
-        if not selection.current():
-            raise unavailable()
         session = chat.session
-        record_document(session._service._project, "assistant_list")
         if selection.direct:
             library = DocumentLibrary(session._store, launcher=session._rights.settings.launcher)
         else:
@@ -1553,16 +1690,22 @@ class _PrivateRequest:
             raise unavailable()
         if selection.partial:
             turn.errors.add("partial")
+        evidence = None
         if self.previous:
             previous_access, citations = self.previous
             prior = previous_access.selection
             if (prior.run.surface == run.surface and prior.run.model_id == run.model_id and
                     prior.run.chat_id == run.chat_id and prior.run.scope is run.scope and
-                    prior.documents == selection.documents and previous_access.permits(model)):
+                    _fingerprint(prior.documents) == _fingerprint(selection.documents) and previous_access.permits(model)):
                 evidence = await turn.reissue(citations, prior.run.question)
                 prompt = document_prompt(prompt, prior.run.question, evidence)
-        factory = lumen_explore_agent if run.surface == "explore" else lumen_agent
-        agent = factory(model, documents=True)
+        if not access.permits(model):
+            raise unavailable()
+        await self.consent(bool(evidence))
+        if not access.permits(model):
+            raise unavailable()
+        record_document(session._service._project, "assistant_list")
+        agent = create_document_agent(model)
         private = FlowDashDeps(DashboardOps(chat.app.editor), surface=run.surface)
         private.document_turn = turn
         async with agent.run_stream_events(prompt, deps=private, model=model, **kwargs) as events:

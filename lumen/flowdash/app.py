@@ -390,17 +390,13 @@ def source_aliases(refs: Mapping[str, Source]) -> dict[str, str]:
     return {alias: ref for alias, ref in aliases.items() if alias not in refs}
 
 
-def lumen_agent(model: Any, choice: Any = None, *, documents: bool = False, **kwargs: Any):
+def lumen_agent(model: Any, choice: Any = None, **kwargs: Any):
     """
     Lumen's assistant on a model FlowDash resolved, as its ``agent_factory``.
 
     The drawer's assistant builds dashboards, so it also wires nodes and lays
     out tiles; the Explore view keeps its own agent for answering questions.
     """
-    if documents:
-        from ..agent.assistant import create_document_agent
-
-        return create_document_agent(model, **kwargs)
     from ..agent import create_agent
 
     return create_agent(model, dashboard_tools="layout", **kwargs)
@@ -587,7 +583,7 @@ def build_project_routes(
         models = parse_models(agent_model, source="agent_model")
         if any(m["id"] not in candidate.get("documents").models for m in models):
             raise ProjectError([candidate.problem(("documents",), "List each agent model in documents.assistant_models.")])
-        app_class, chat_options = document_app(models)
+        app_class, chat_options = document_app(candidate, models)
         service = candidate.context.get(DOCUMENT_SERVICE)
         if service is None:
             service = ProjectDocuments(candidate, static_roots)
