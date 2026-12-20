@@ -164,9 +164,21 @@ Check the original before using the suggestions. Confidence is a heuristic, not 
 
 For hosted files use `PDFTables(launcher=launcher)` after checking the launcher below. Install `pdfplumber>=0.11.7,<0.12` in the same pinned image and copy `extractors/pdf_tables.py` alongside `pdf.py`. Never use the local profile for an upload.
 
+### Recognize scanned PDF pages
+
+OCR is off by default. In **Data > Documents**, open a PDF marked **Needs OCR**. If you have write access, check the page estimate, select the language and choose **Run OCR**. To recognize new and changed PDFs in a folder, select **Run local OCR on scans during sync** when connecting it. In Python, pass `ocr_language="eng"` to `SyncJob` for each sync, or call `await run_ocr(job.index, document_id, version, "eng", trusted=True)` from `lumen.documents.sync` for one trusted local publication. Use `launcher=launcher` instead of `trusted=True` for hosted files.
+
+Install Tesseract 5 and the language packs yourself. For trusted local use, put `tesseract` on PATH. For hosted use, install them in the parser image below. Install language packs in Tesseract's default data directory because the worker does not inherit `TESSDATA_PREFIX`. Lumen never downloads language data or sends images to a model. The same sharing rules apply to recognized text as to other passages.
+
+PDFium renders only pages with little text and substantial image coverage or unreadable encoding. Pages with no content skip OCR. If a scanned blank or photo yields no new words, Lumen keeps any native text and continues with the other pages. The index stores word boxes in original PDF coordinates. Check numbers and names against the original: `citation.ocr_confidence` gives the lowest Tesseract word score in the quote (0 to 100, not a probability), or `None` for native text.
+
+Folder sync recognizes the first 25 pages that need OCR per PDF and leaves the rest marked **Needs OCR**. For **Run OCR**, split larger files into PDFs with at most 25 such pages each. Lumen renders at 216 dpi with a limit of 12 million pixels per page, subject to the worker's lower limits and per-page timeout (60 seconds by default). If processing fails or you cancel before publication, the previous text stays searchable. Check the language pack or replace a poor scan and retry.
+
+**Upgrading:** The parser profile changed to detect scans and unreadable text, so the next sync reprocesses all previously published PDFs, even with OCR off. Rebuild the hosted parser image and update its ID before syncing.
+
 ### Run a hosted PDF queue on Linux
 
-Keep uploads and remote downloads out of trusted folders. Run a separate queue for hosted documents with `PodmanLauncher` and the default `trusted=False`. Only the operator can choose the trust setting, launcher path and image ID. `SQLiteStore.publish()` is for trusted inputs only. The hosted profile supports PDF validation and page reads. It doesn't install Office or OCR parsers.
+Keep uploads and remote downloads out of trusted folders. Run a separate queue for hosted documents with `PodmanLauncher` and the default `trusted=False`. Only the operator can choose the trust setting, launcher path and image ID. `SQLiteStore.publish()` is for trusted inputs only. The hosted profile supports PDF validation, page reads and optional local OCR.
 
 Install rootless Podman 5.6 or later on the Linux host and use a dedicated unprivileged service account. Give it subordinate UID/GID ranges, a systemd user session with `/run/user/<uid>`, and cgroup v2 with CPU, memory, swap and PID controls delegated. Keep Podman local, with its default seccomp profile, no automatic host mounts, secrets, hooks or remote connections. The service doesn't need a privileged container socket. Trust the launcher, its configuration and the image as part of your deployment.
 
@@ -176,10 +188,13 @@ Build the image as that account from the matching Lumen checkout. Pin the base i
 podman build -t localhost/lumen-pdf -f - lumen/documents <<'EOF'
 FROM docker.io/library/python:3.14-slim
 RUN python -m pip install --no-cache-dir 'pypdf>=6.8' 'pypdfium2>=5'
-COPY --chmod=0444 isolation.py extractors/pdf.py /opt/parser/
+# Optional for English OCR. Install other language packs here as needed.
+RUN apt-get update && apt-get install -y --no-install-recommends tesseract-ocr tesseract-ocr-eng && rm -rf /var/lib/apt/lists/*
+COPY --chmod=0555 isolation.py extractors/pdf.py extractors/ocr.py /opt/parser/
 EOF
 export LUMEN_TEST_PARSER_IMAGE=$(podman image inspect --format '{{.Id}}' localhost/lumen-pdf)
-pytest --timeout=90 lumen/tests/documents/test_isolation.py -k linux
+# Omit LUMEN_TEST_TESSERACT if the image lacks English OCR.
+LUMEN_TEST_TESSERACT=1 pytest --timeout=90 lumen/tests/documents/test_isolation.py -k linux
 ```
 
 Run the integration tests under the service account before enabling uploads. Configure the full 64-character image ID in your service. Lumen never pulls an image. Reprocess the documents when you change images: a stored version names the image required to read its pages.

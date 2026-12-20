@@ -34,7 +34,8 @@ from .chunking import (
 )
 from .coords import PageGeometry, Quad
 from .models import (
-    DocumentError, LayoutSpan, Page, TableCandidate, TableCell, Version,
+    DocumentError, LayoutSpan, OCRWord, Page, TableCandidate, TableCell,
+    Version,
 )
 from .policy import unavailable
 from .retrieval import SearchResult, ranked_passages
@@ -201,7 +202,9 @@ def _encode(build, source):
         locator = source.page
         g = source.geometry
         layout = [(s.start, s.end, s.kind, s.region) for s in source.layout]
-        geometry = json.dumps((g.media_box, g.crop_box, g.rotation, g.user_unit, source.page_count, source.status, layout))
+        words = [(w.start, w.end, w.confidence) for w in source.ocr_words]
+        geometry = json.dumps((g.media_box, g.crop_box, g.rotation, g.user_unit, source.page_count, source.status,
+                               layout, words, source.ocr_reason))
         if source.tables or source.table_error:
             headings = {'tables': [asdict(table) for table in source.tables], 'error': source.table_error}
         glyphs = Glyphs.pack(source.quads)
@@ -225,6 +228,11 @@ def _table(record):
     return TableCandidate(**record)
 
 
+def ocr_count(db, build):
+    return db.execute("""SELECT count(*) FROM passage_sources WHERE build=?
+                         AND json_extract(geometry, '$[5]')='needs_ocr'""", (build,)).fetchone()[0]
+
+
 def _read(db, row, locator) -> Source:
     data = db.execute(
         'SELECT * FROM passage_sources WHERE build = ? AND locator = ?', (row['build'], locator),
@@ -235,8 +243,10 @@ def _read(db, row, locator) -> Source:
     if data['geometry'] is None:
         return Section(locator, text, tuple(json.loads(data['headings'])))
     media, crop, rotation, unit, count, status, *annotations = json.loads(data['geometry'])
-    layout = tuple(LayoutSpan(a, b, kind, tuple(region) if region else None)
-                   for spans in annotations for a, b, kind, region in spans)
+    # Older builds may lack OCR metadata and, before layout extraction, spans.
+    spans = annotations[0] if annotations else ()
+    words, reason = annotations[1:] or ((), None)
+    layout = tuple(LayoutSpan(a, b, kind, tuple(region) if region else None) for a, b, kind, region in spans)
     geometry = PageGeometry(tuple(media), tuple(crop), rotation, unit)
     if isinstance(data['glyphs'], bytes):
         glyphs = Glyphs(data['glyphs'])
@@ -247,7 +257,8 @@ def _read(db, row, locator) -> Source:
         raise DocumentError('corrupt', 'Glyph data does not match the page text.')
     metadata = json.loads(data['headings'] or '[]') or {}
     return Page(row['document_id'], row['version'], row['extraction_id'], locator, count, geometry, status, text,
-                glyphs, layout, tuple(map(_table, metadata.get('tables', ()))), metadata.get('error'))
+                glyphs, layout, tuple(OCRWord(*w) for w in words), reason,
+                tables=tuple(map(_table, metadata.get('tables', ()))), table_error=metadata.get('error'))
 
 
 def _terms(words):

@@ -122,6 +122,15 @@ class TableCandidate:
 
 
 @dataclass(frozen=True, slots=True)
+class OCRWord:
+    """Offsets into Page.text; each character shares the word's PDF quad."""
+
+    start: int
+    end: int
+    confidence: float
+
+
+@dataclass(frozen=True, slots=True)
 class Anchor:
     document_id: str
     version: str
@@ -133,6 +142,7 @@ class Anchor:
     quads: tuple[Quad, ...] = field(repr=False)
     # A region locates the illustration, never evidence of its unseen values.
     figure: LayoutSpan | None = field(default=None, kw_only=True)
+    ocr_confidence: float | None = field(default=None, kw_only=True)
     cell: TableCell | None = field(default=None, kw_only=True)
     candidate_id: str | None = field(default=None, kw_only=True)
 
@@ -151,6 +161,8 @@ class Page:
     text: str = field(repr=False)
     quads: Sequence[Quad | None] = field(repr=False)
     layout: tuple[LayoutSpan, ...] = ()
+    ocr_words: tuple[OCRWord, ...] = ()
+    ocr_reason: str | None = None
     tables: tuple[TableCandidate, ...] = ()
     table_error: str | None = None
 
@@ -229,6 +241,7 @@ class Page:
         figure = next((
             span for span in self._groups() if span.kind == 'caption' and span.start <= start and end <= span.end
         ), None)
+        confidence = min((w.confidence for w in self.ocr_words if w.start < end and start < w.end), default=None)
         identity, cell = next(((key, cell) for a, b, key, cell in self.cell_ranges() if a <= start and end <= b), (None, None))
         return Anchor(self.document_id, self.version, self.extraction_id, self.page, start, end, quote, quads,
-                      figure=figure, candidate_id=identity, cell=cell)
+                      figure=figure, candidate_id=identity, cell=cell, ocr_confidence=confidence)

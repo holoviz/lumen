@@ -193,6 +193,8 @@ class DocumentTurn:
                 marker = f'[[{secrets.token_hex(12)}]]'
                 row = {'document_id': item.document_id, 'title': citation.title, 'page': item.page,
                        'start': item.start, 'quote': item.quote, 'marker': marker}
+                if item.ocr_confidence is not None:
+                    row.update(ocr_min_confidence=item.ocr_confidence, warning='OCR may misread text and numbers.')
                 if item.figure:
                     row.update(evidence='caption_only', figure_region=item.figure.region)
             used += _size(row) + 2

@@ -14,24 +14,14 @@ from lumen.documents.connectors.base import (
 )
 from lumen.documents.connectors.local import LocalConnector
 from lumen.documents.index import PassageIndex
-from lumen.documents.jobs import HOSTED_PROFILE, JobQueue, TransientError
+from lumen.documents.jobs import HOSTED_PROFILE, TransientError
 from lumen.documents.models import Version
 from lumen.documents.policy import Access, Policy
-from lumen.documents.store import SQLiteStore
 from lumen.documents.strategy import ReadPolicy
 from lumen.documents.sync import SyncJob
 from lumen.tests.documents.test_index import page
 
 pytestmark = pytest.mark.skipif(os.name != 'posix', reason='Local storage requires POSIX')
-
-
-@pytest.fixture
-def queue(tmp_path):
-    store = SQLiteStore(tmp_path / 'state', 'project', lambda *_: Access('Ada', write=True))
-    with store.transaction() as db:
-        if not db.execute("SELECT 1 FROM pragma_module_list WHERE name='fts5'").fetchone():
-            pytest.skip('SQLite lacks FTS5')
-    return JobQueue(store)
 
 
 @pytest.fixture

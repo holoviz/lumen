@@ -10,6 +10,7 @@ from uuid import UUID, uuid5
 
 from . import worker
 from .connectors.local import LocalFolder
+from .extractors import ocr
 from .isolation import PodmanLauncher
 from .jobs import HOSTED_PROFILE
 from .models import (
@@ -20,9 +21,14 @@ from .strategy import ReadPolicy, Tier
 
 def _profile():
     try:
-        return f"layout-v2:pypdfium2-{version('pypdfium2')}:pypdf-{version('pypdf')}"
+        return f"layout-v2:pypdfium2-{version('pypdfium2')}:pypdf-{version('pypdf')}:scan-v1"
     except PackageNotFoundError as exc:
         raise DocumentError('missing_extra', 'Install lumen[docs] to read PDF pages.') from exc
+
+
+def _check_encoding(page):
+    if getattr(page, 'ocr_reason', None) == 'encoding':
+        raise DocumentError('unmappable', 'Page needs OCR. Sync with local OCR enabled.')
 
 
 def pdf_pages(version, load, reader, cached, check, batch_reader=None, *, count=None):
@@ -134,7 +140,7 @@ class DocumentLibrary:
         if current.parser_profile.startswith(HOSTED_PROFILE) and self._launcher is None:
             raise DocumentError('containment_required', 'Hosted documents require the matching sandbox launcher.')
         profile = self.parser_profile() if self._launcher is None else self._launcher.profile
-        if current.parser_profile != profile:
+        if not ocr.matches(current.parser_profile, profile):
             raise DocumentError('changed', 'Reprocess this document with the installed parser before reading it.')
         return current, None
 
@@ -188,6 +194,18 @@ class DocumentLibrary:
                 self._cache.move_to_end(key)
                 return self._cache[key]
 
+            if data is None and ocr.native_profile(current.parser_profile) != current.parser_profile:
+                # OCR evidence is immutable. Never rerun it on a cache miss.
+                from .index import PassageIndex
+
+                def indexed():
+                    return PassageIndex(self._folder).read(document_id, page)
+
+                result = await asyncio.to_thread(indexed)
+                self._check_open()
+                if result.extraction_id != current.extraction_id:
+                    raise DocumentError('changed', 'The document changed. Retry the read.')
+                return result
             if data is None:
                 assert not isinstance(self._folder, LocalFolder)
                 snapshot = await asyncio.to_thread(self._folder.snapshot, document_id, assistant=True)
@@ -201,6 +219,7 @@ class DocumentLibrary:
             ))
             try:
                 result = await self._active
+                _check_encoding(result)
             finally:
                 self._active = None
             if not isinstance(self._folder, LocalFolder):

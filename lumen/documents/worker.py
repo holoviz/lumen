@@ -237,7 +237,7 @@ def _decode(payload, document_id, version, extraction_id, number, limits=None):
             raise ValueError('Too many page elements.')
         result = _result(payload, {
             'media_box', 'crop_box', 'rotation', 'user_unit', 'text', 'boxes', 'status', 'page_count',
-        }, optional={'layout'})
+        }, optional={'layout', 'ocr_reason'})
         rotation, unit, count = result['rotation'], result['user_unit'], result['page_count']
         if (
             type(count) is not int or not 1 <= number <= count <= limits.pages or
@@ -246,18 +246,21 @@ def _decode(payload, document_id, version, extraction_id, number, limits=None):
             raise ValueError('Invalid page metadata.')
         geometry = PageGeometry(_bounds(result['media_box']), _bounds(result['crop_box']), rotation, unit)
         text, boxes, status = result['text'], result['boxes'], result['status']
+        reason = result.get('ocr_reason')
         if (
             not isinstance(text, str) or not isinstance(boxes, list) or
             len(text) != len(boxes) or len(text) > MAX_CHARS or
             status not in ('ok', 'empty', 'needs_ocr') or
-            (not text.strip() if status == 'ok' else bool(text))
+            (status == 'ok' and not text.strip()) or (status == 'empty' and text) or
+            (reason is not None and (status != 'needs_ocr' or reason not in ('image', 'encoding'))) or
+            (status == 'needs_ocr' and text and (reason != 'image' or len(text.strip()) > 64))
         ):
             raise ValueError('Invalid glyph data.')
         text.encode('utf-8')  # Reject unpaired surrogates before caching or indexing.
         return Page(
             document_id, version, extraction_id, number, count, geometry,
             status, text, tuple(None if b is None else quad(_bounds(b)) for b in boxes),
-            tuple(_layout(result.get('layout', []), text)),
+            tuple(_layout(result.get('layout', []), text)), ocr_reason=reason,
         )
     except (ValueError, KeyError, TypeError, OverflowError, RecursionError) as exc:
         raise DocumentError('corrupt', _ERRORS['corrupt']) from exc
