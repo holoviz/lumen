@@ -690,6 +690,19 @@ def can_access(
     return _admin_value(admin)
 
 
+def _app_context(app: t.Any) -> Mapping[str, t.Any]:
+    """
+    The context ``app`` serves its sessions from, for checks that run outside
+    a component (admin pages, background work), where ``dashboard_context()``
+    is empty and would otherwise drop the catalog's access rules.
+    """
+    for holder in ("editor", "project"):
+        context = getattr(getattr(app, holder, None), "context", None)
+        if context:
+            return context
+    return {}
+
+
 def _resolve_session(
     context: Mapping[str, t.Any] | None,
     *,
@@ -700,7 +713,7 @@ def _resolve_session(
     if context is None:
         from panel_flowdash import dashboard_context
 
-        context = dashboard_context()
+        context = dashboard_context() or _app_context(app)
     resolved_identity = session_identity(context, app=app) if identity is _UNSET else identity
     if admin is None:
         session = context

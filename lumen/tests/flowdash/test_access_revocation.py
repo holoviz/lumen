@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 
+from types import SimpleNamespace
+
 import pytest
 
 pytest.importorskip("duckdb")
@@ -21,6 +23,7 @@ from lumen.flowdash.metadata import enrich_table
 from lumen.flowdash.metrics_admin import MetricsSettings
 from lumen.flowdash.project import PROJECT_FILE
 from lumen.flowdash.source_registry import SourceRegistry
+from lumen.flowdash.uploads import Uploads
 
 from .test_access import HR_TABLES, FakeApp, _make_context
 
@@ -211,6 +214,24 @@ def test_an_admin_denied_a_table_cannot_enrich_it(tmp_path):
     catalog._row = lambda ref, table: {"ref": ref, "table": table, "source": hr}
     catalog._schedule = lambda work, done: pytest.fail("the enrichment ran")
     assert catalog.start_enrich(model=object()) is False
+
+
+@pytest.mark.parametrize("holder", ["editor", "project"])
+def test_an_admin_denied_a_table_cannot_enrich_it_outside_a_component(holder):
+    _, context, hr, _ = _make_context()
+    admin = FakeApp(user="blocked_admin", admin=True)
+    setattr(admin, holder, SimpleNamespace(context=context))
+    with pytest.raises(PermissionError, match="cannot be described"):
+        asyncio.run(enrich_table(hr, "salaries", ref="hr", app=admin, model=object()))
+
+
+def test_an_admin_denied_a_source_cannot_check_it(tmp_path):
+    project, context, hr, sales = _make_context(tmp_path=tmp_path)
+    uploads = Uploads(tmp_path / "uploads", {"hr": hr, "sales": sales}, project=project)
+    denied = SourceRegistry(uploads=uploads, app=FakeApp(user="contractor", admin=True)).check("hr")
+    assert not denied.ok and "may not check" in denied.message
+    allowed = SourceRegistry(uploads=uploads, app=FakeApp(user="root", admin=True)).check("hr")
+    assert "may not check" not in allowed.message
 
 
 def test_a_demotion_found_by_a_live_check_ends_the_remembered_admin_status(monkeypatch):

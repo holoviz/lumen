@@ -289,7 +289,9 @@ class SourceRegistry(_SourceRegistry):
         from .access import can_access_source, is_admin
 
         # An explicit deny holds for admins too
-        if not is_admin(self.app) or not can_access_source(name, app=self.app):
+        context = getattr(self.uploads, "project", None)
+        context = getattr(context, "context", None)
+        if not is_admin(self.app) or not can_access_source(name, context, app=self.app):
             return SourceCheck(False, f"You may not check {name!r}.")
         if self.uploads.connection(name) is None and (source := self._served().get(name)) is not None:
             return self._check_served(source)
