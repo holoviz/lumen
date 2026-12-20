@@ -34,6 +34,7 @@ from panel_flowdash.ui import (
     BREAKPOINTS, COLUMN_ICON_CSS, DataTable, chip as ui_chip, column_icon_html,
     column_type, style_chip,
 )
+from panel_flowdash.ui.text import escape_markdown
 from panel_flowdash.value_text import error_text
 
 from ..sources.base import Source
@@ -445,7 +446,9 @@ class CatalogSettings(Viewer):
         return [row for row in self.rows() if self._passes(row)]
 
     def _show_problems(self, problems: Sequence[Problem]):
-        self._alert.param.update(object="\n\n".join(p.message for p in problems), visible=bool(problems))
+        self._alert.param.update(
+            object="\n\n".join(escape_markdown(p.message) for p in problems), visible=bool(problems),
+        )
 
     # ------------------------------------------------------------------
     # Reading the tables' metadata
@@ -1166,7 +1169,7 @@ class CatalogSettings(Viewer):
                 return
             self._enrich_spinner.visible = False
             if errors:
-                self._enrich_alert.param.update(object=errors[0], visible=True)
+                self._enrich_alert.param.update(object=escape_markdown(errors[0]), visible=True)
                 self._enrich_form.visible = False
                 self._enrich_panel.visible = True
                 return
@@ -1196,7 +1199,9 @@ class CatalogSettings(Viewer):
                 ref, table, description, columns, source=source, app=self._app, origin=self._enrich_origin,
             )
         if problems:
-            self._enrich_alert.param.update(object="\n\n".join(p.message for p in problems), visible=True)
+            self._enrich_alert.param.update(
+                object="\n\n".join(escape_markdown(p.message) for p in problems), visible=True,
+            )
             return False
         if self._detail is not None:
             self._detail.description = description
@@ -1421,9 +1426,9 @@ class CatalogSettings(Viewer):
             return
         source, detail = row["source"], self._detail
         info = row["info"]
-        self._drawer_title.object = table
+        self._drawer_title.object = escape_markdown(table)
         kind = "an uploaded" if row["upload"] is not None else f"a {_type_name(source)}"
-        self._drawer_subtitle.object = f"Table of {ref}, {kind} source"
+        self._drawer_subtitle.object = escape_markdown(f"Table of {ref}, {kind} source")
         actions = self.table_actions(row, drawer=True)
         self._drawer_menu.param.update(items=actions, visible=bool(actions))
         loaded = self._detail is not None

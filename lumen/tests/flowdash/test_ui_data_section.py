@@ -196,6 +196,27 @@ def test_the_data_section_hides_what_the_session_may_not_access(page, tmp_path, 
     expect(page.locator("body")).not_to_contain_text("Restricted readings")
 
 
+def test_a_metric_name_from_the_url_shows_as_text(page, tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "turbines.csv").write_text("p_name,p_cap\nAlta,6.0\n")
+    (tmp_path / PROJECT_FILE).write_text(f"general:\n  admins: [{getpass.getuser()}]\n")
+    routes = build_routes(["turbines.csv"], db_path=tmp_path / "dash.db", project=tmp_path / PROJECT_FILE)
+    dialogs = []
+    page.on("dialog", lambda dialog: (dialogs.append(dialog.message), dialog.dismiss()))
+    serve_component(page, routes, suffix="/data", subpaths=True)
+    base = "{0.scheme}://{0.netloc}".format(urlsplit(page.url))
+    expect(page.locator(".lumen-data-title")).to_have_text("Tables", timeout=20000)
+
+    # Browsers send "<", ">", "`" and spaces in a path percent-encoded, but not Markdown's other markup.
+    name = "**bold**[link](https:x)$$x$$"
+    page.goto(f"{base}/data/metrics/{name}")
+    title = page.locator(".lumen-data-title")
+    expect(title).to_have_text(name, timeout=20000)
+    expect(title.locator("strong, a, mjx-container")).to_have_count(0)
+    expect(page.locator("body")).to_contain_text("The project defines no metric of this name")
+    assert dialogs == []
+
+
 def test_the_tables_show_before_a_slow_source_counts_their_rows(page, tmp_path, monkeypatch):
     import threading
 

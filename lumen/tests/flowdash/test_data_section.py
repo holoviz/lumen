@@ -27,6 +27,9 @@ from lumen.flowdash.metrics import ProjectMetrics
 from lumen.flowdash.project import PROJECT_FILE, load_project
 from lumen.flowdash.uploads import UPLOADS_KEY, Uploads
 from lumen.sources.duckdb import DuckDBSource
+from lumen.tests.flowdash.util import (
+    MARKUP, assert_shown_as_text, markdown_html,
+)
 
 TABLES = {"orders": "SELECT * FROM (VALUES (1, 'paid', 30), (2, 'open', 20), (3, 'paid', 5)) AS t(order_id, status, amount)"}
 
@@ -822,3 +825,21 @@ def test_sessions_reading_the_same_table_at_once_read_it_once(monkeypatch):
     first.join(5)
     second.join(5)
     assert results == ["rows", "rows"] and calls == [1]
+
+
+def test_the_page_of_an_unknown_metric_shows_the_name_from_the_url_as_text(project):
+    view = page(project, f"metrics/{MARKUP}")
+    html = markdown_html(view.__panel__())
+    assert_shown_as_text(html)
+    assert "<p>The project defines no metric of this name, or no longer does.</p>" in html
+
+
+def test_a_failing_metric_page_shows_the_table_and_dashboard_names_as_text(project):
+    project.set("metrics", {"hourly": {"source": "shop", "table": MARKUP, "measures": {"output": "SUM(kw)"}}})
+    store = MemoryAssetStore()
+    model = store.create_asset("bo", MARKUP)
+    model.items = [AssetItem("m", METRIC_ID, config={"metric": "hourly"})]
+    store.save_asset(model)
+    view = page(project, "metrics/hourly", admin=True, store=store)
+    assert view.metric.status.check == "table"
+    assert_shown_as_text(markdown_html(view.__panel__()))

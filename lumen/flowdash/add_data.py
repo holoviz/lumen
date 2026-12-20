@@ -23,6 +23,7 @@ from pathlib import Path
 import panel as pn
 
 from panel.viewable import Viewer
+from panel_flowdash.ui.text import escape_markdown, text_typography
 
 from .access import is_admin
 from .connectors import (
@@ -174,7 +175,7 @@ class AddDataDialog(Viewer):
         self._fields: dict[str, dict[str, t.Any]] = {LOCATION.name: {"location": self._location}}
         self._form = pn.ui.Column(margin=0, sizing_mode="stretch_width", sx={"gap": "12px"},
                                   css_classes=["flowdash-connect-form"])
-        self._hint = pn.ui.Typography(
+        self._hint = text_typography(
             LOCATION.hint, variant="caption", margin=0, sx={"color": "text.secondary"}, styles={"flex": "1 1 auto"},
         )
         self._connect_pane = pn.ui.Column(
@@ -270,7 +271,7 @@ class AddDataDialog(Viewer):
                 widgets[field.name] = self._widget(field)
         with pn.io.hold():
             self._form[:] = [widgets[field.name] for field in connector.fields]
-            self._hint.object = connector.hint
+            self._hint.object = escape_markdown(connector.hint)
             self._preview, self._source = None, None
             self._preview_pane.object = ""
             missing = connector.missing()
@@ -308,7 +309,7 @@ class AddDataDialog(Viewer):
         self._limits.object = (
             "A database, a database file or a data file, as lumen serve takes them, or a warehouse such as "
             "Snowflake or BigQuery." if self.connecting
-            else f"{types}, up to {self.uploads.settings().max_mb} MB."
+            else f"{escape_markdown(types)}, up to {escape_markdown(self.uploads.settings().max_mb)} MB."
         )
 
     def _show_mode(self):
@@ -332,7 +333,8 @@ class AddDataDialog(Viewer):
             self._note.object = "Everyone who can open the app can read what you add in dashboards."
         else:
             self._note.object = (
-                f"Added as the source {preview.ref}. Everyone who can open the app can read it in dashboards."
+                f"Added as the source {escape_markdown(preview.ref)}. Everyone who can open the app can read it "
+                "in dashboards."
             )
 
     def open(
@@ -406,7 +408,7 @@ class AddDataDialog(Viewer):
                 widget.value_input = value
 
     def _fail(self, message: str):
-        self._alert.param.update(object=message, visible=True)
+        self._alert.param.update(object=escape_markdown(message), visible=True)
 
     # ------------------------------------------------------------------
     # Choosing and previewing
@@ -437,7 +439,7 @@ class AddDataDialog(Viewer):
             sheets = excel_sheets(content) if extension_of(filename) == "xlsx" else []
         with pn.io.hold():
             more = f", {len(sheets)} sheets" if len(sheets) > 1 else ""
-            self._chosen.object = f"{self._filename}, {file_size(len(content))}{more}"
+            self._chosen.object = escape_markdown(f"{self._filename}, {file_size(len(content))}{more}")
             self._file.label = f"Uploaded {self._filename}"
             self._sheet.param.update(
                 options={ALL_SHEETS: "", **{s: s for s in sheets}}, value="", visible=len(sheets) > 1,

@@ -984,7 +984,7 @@ class SaveMetricDialog(Viewer):
 
 def _stat(label: str, value: str, css: str):
     return pn.ui.Column(
-        pn.ui.Typography(label, variant="caption", margin=0, sx={"color": "text.secondary"}),
+        pn.ui.Typography(_literal(label), variant="caption", margin=0, sx={"color": "text.secondary"}),
         pn.ui.Typography(_literal(value), variant="h5", margin=0),
         margin=(8, 24, 0, 0), css_classes=[css],
     )
