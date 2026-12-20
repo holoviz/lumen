@@ -514,6 +514,48 @@ class TestAggregationAndMetricPushdown:
         assert unapplied == []
         assert p_empty.column_span("online") is None
 
+    @pytest.mark.parametrize("sql", [
+        "SELECT * FROM t",
+        "SELECT ts, v FROM t",
+        "SELECT raw_ts AS ts, v FROM aliased",
+        "SELECT ts + INTERVAL 0 DAY AS ts, v FROM t",
+        "SELECT ts, v FROM t LIMIT 10",
+        "SELECT ts, SUM(v) AS v FROM t GROUP BY ts",
+    ], ids=["star", "named", "aliased", "computed", "limited", "grouped"])
+    def test_time_dimension_named_like_its_column_keeps_whole_buckets(self, sql):
+        from lumen.sources.duckdb import DuckDBSource
+
+        df = pd.DataFrame({
+            "ts": pd.to_datetime(["2025-01-01", "2025-01-15", "2025-02-03"]),
+            "v": [10, 20, 40],
+        })
+        src = DuckDBSource.from_df({"t": df, "aliased": df.rename(columns={"ts": "raw_ts"})})
+        src.tables = {"sales": sql}
+        monthly = MetricAggregate(
+            dimensions=[("ts", "DATE_TRUNC('month', ts)")],
+            measures=[("total", "SUM(v)")],
+            columns=["ts", "v"],
+            temporal=["ts"],
+            read="duckdb",
+            write="duckdb",
+        )
+        p = Pipeline(source=src, table="sales", sql_transforms=[monthly])
+        jan, feb = dt.datetime(2025, 1, 1), dt.datetime(2025, 2, 1)
+
+        # A point or a set picks whole months
+        for pred, expected in [
+            (Eq("ts", jan), [30]),
+            (Predicate("ts", "in", (jan, feb)), [30, 40]),
+        ]:
+            filtered, unapplied = p.apply_filters([pred])
+            assert unapplied == []
+            assert sorted(filtered.to_frame()["total"].to_list()) == expected
+
+        # A range still filters the rows' own times
+        days, unapplied = p.apply_filters([Predicate("ts", "range", (dt.datetime(2025, 1, 10), feb))])
+        assert unapplied == []
+        assert days.to_frame()["total"].to_list() == [20]
+
     def test_compiled_input_sql_holds_the_predicates_that_filter_before_a_step(self):
         pytest.importorskip("duckdb")
         from lumen.sources.duckdb import DuckDBSource
