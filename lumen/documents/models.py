@@ -5,6 +5,16 @@ from typing import Literal
 
 from .coords import PageGeometry, Quad
 
+# Characters a reader never sees: bidirectional embeddings, overrides and isolates, and Unicode tags.
+# The PDF helper keeps its own copy because it runs without the package.
+HIDDEN = frozenset([*range(0x202A, 0x202F), *range(0x2066, 0x206A), *range(0xE0000, 0xE0080)])
+_STRIP = dict.fromkeys(HIDDEN)
+
+
+def strip_hidden(text: str) -> str:
+    """Remove characters that can reorder or hide text from a reader but not from a model."""
+    return text.translate(_STRIP)
+
 
 class DocumentError(Exception):
     """A refused read. ``code`` distinguishes unavailable evidence from a blank page."""

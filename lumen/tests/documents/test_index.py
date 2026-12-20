@@ -1,4 +1,5 @@
 import asyncio
+import json
 import os
 import sqlite3
 
@@ -444,3 +445,85 @@ async def test_missing_fts5_does_not_break_direct_reads(store, collection, monke
         assert not search.more and not search.matched
     with DocumentLibrary(store) as library:
         assert (await library.read(version.document_id)).text == 'alpha'
+
+
+def test_search_without_a_readable_document_never_ranks_shared_postings(passages, store, collection, monkeypatch):
+    publish(passages, collection, 'needle')
+    bob = PassageIndex(store.with_access(lambda *args: None))
+    monkeypatch.setattr(index, '_rank', Mock(side_effect=AssertionError('ranked without scope')))
+    assert bob.search('needle').status == 'not_found'
+    assert passages.search('needle', ()).status == 'not_found'
+
+
+def test_delete_removes_searchable_text_before_retention_ends(passages, store, collection):
+    deleted = publish(passages, collection, 'alpha|gamma')
+    kept = publish(passages, collection, 'beta', 'kept')
+    store.delete(deleted.document_id)
+    with store.transaction() as db:
+        assert db.execute('PRAGMA secure_delete').fetchone()[0] == 1
+        assert not db.execute("SELECT 1 FROM passage_fts WHERE passage_fts MATCH 'gamma'").fetchone()
+        assert [r[0] for r in db.execute('SELECT extraction_id FROM passage_builds')] == [kept.extraction_id]
+        # The blob stays for the retention period.
+        assert db.execute('SELECT count(*) FROM versions').fetchone()[0] == 2
+    assert passages.search('beta').hits[0].document_id == kept.document_id
+
+
+def test_glyphs_are_stored_compactly_and_decoded_on_access(passages, store, collection):
+    text = 'needle ' * 5000
+    version = publish(passages, collection, text)
+    with store.transaction() as db:
+        stored = db.execute('SELECT glyphs FROM passage_sources').fetchone()[0]
+    assert isinstance(stored, bytes)
+    assert len(stored) * 4 < len(json.dumps(page(version, text).quads, separators=(',', ':')))
+    result = passages.read(version.document_id)
+    assert isinstance(result.quads, index.Glyphs)
+    assert result == page(version, text)
+    assert result.quads[6] is None and result.quads[-2] == quad((len(text) - 2, 1, len(text) - 1, 2))
+    assert result.quads[:2] == page(version, text).quads[:2]
+    hit = passages.search('needle').hits[0]
+    assert hit.quads == tuple(q for q in page(version, text).quads[hit.start:hit.end] if q)
+
+
+def test_json_glyphs_from_an_earlier_index_still_read(passages, store, collection):
+    version = publish(passages, collection, 'a b')
+    with store.transaction(write=True) as db:
+        db.execute('UPDATE passage_sources SET glyphs = ?', ('[[[0,2],[1,2],[1,1],[0,1]],null,[[2,2],[3,2],[3,1],[2,1]]]',))
+    assert passages.read(version.document_id) == page(version, 'a b')
+
+
+def test_document_text_beyond_the_index_limit_is_refused(store, collection):
+    limited = PassageIndex(store, max_chars=12)
+    if not limited.available:
+        pytest.skip('SQLite lacks FTS5')
+    publish(limited, collection, 'alpha|beta', 'small')
+    with pytest.raises(DocumentError) as error:
+        publish(limited, collection, 'alpha|beta|gamma', 'large')
+    assert error.value.code == 'output_limit'
+    assert [d.title for d in store.list()] == ['Report']
+    with pytest.raises(ValueError):
+        PassageIndex(store, max_chars=0)
+
+
+def test_search_loads_a_bounded_number_of_pages(passages, collection, monkeypatch):
+    from lumen.documents import retrieval
+
+    publish(passages, collection, '|'.join(['needle'] * 12))
+    reads = []
+    read = index._read
+    monkeypatch.setattr(index, '_read', lambda *args: reads.append(args[2]) or read(*args))
+    monkeypatch.setattr(retrieval, '_MAX_SOURCES', 3)
+    result = passages.search('needle')
+    assert len(reads) == 3 and len(result.hits) == 3 and result.status == 'partial'
+
+
+def test_titles_drop_characters_that_hide_or_reorder_text(passages, store, collection):
+    passages.publish(
+        store.prepare(collection, 'file'), BytesIO(b'alpha'), title='invoice‮txt.exe\U000e0041',
+        parser_profile='pdf-1', extract=pages,
+    )
+    assert [d.title for d in store.list()] == ['invoicetxt.exe']
+    with pytest.raises(ValueError):
+        passages.publish(
+            store.prepare(collection, 'other'), BytesIO(b'beta'), title='⁦⁩',
+            parser_profile='pdf-1', extract=pages,
+        )
