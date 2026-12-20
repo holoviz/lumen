@@ -101,6 +101,48 @@ Only set `trusted=True` for operator-trusted files. The process group limits the
 
 By default a worker runs up to two parsers, one per collection, and four concurrent input transfers. `Limits` defaults to 10 MiB per file, 500 pages, 40 million pixels per page at 72 dpi, 60 seconds, 512 MiB RSS and 8 MiB of output. The parent samples process-group RSS and the validator checks its peak before returning. These are local safeguards, not hard isolation.
 
+### Run a hosted PDF queue on Linux
+
+Keep uploads and remote downloads out of trusted folders. Run a separate queue for hosted documents with `PodmanLauncher` and the default `trusted=False`. Only the operator can choose the trust setting, launcher path and image ID. `SQLiteStore.publish()` is for trusted inputs only. The hosted profile supports PDF validation and page reads. It doesn't install Office or OCR parsers.
+
+Install rootless Podman 5.6 or later on the Linux host and use a dedicated unprivileged service account. Give it subordinate UID/GID ranges, a systemd user session with `/run/user/<uid>`, and cgroup v2 with CPU, memory, swap and PID controls delegated. Keep Podman local, with its default seccomp profile, no automatic host mounts, secrets, hooks or remote connections. The service doesn't need a privileged container socket. Trust the launcher, its configuration and the image as part of your deployment.
+
+Build the image as that account from the matching Lumen checkout. Pin the base image digest and parser wheel versions in production. Don't put credentials or application state in the build context.
+
+```bash
+podman build -t localhost/lumen-pdf -f - lumen/documents <<'EOF'
+FROM docker.io/library/python:3.14-slim
+RUN python -m pip install --no-cache-dir 'pypdf>=6.8' 'pypdfium2>=5'
+COPY --chmod=0444 worker.py isolation.py extractors/pdf.py /opt/parser/
+EOF
+export LUMEN_TEST_PARSER_IMAGE=$(podman image inspect --format '{{.Id}}' localhost/lumen-pdf)
+pytest --timeout=90 lumen/tests/documents/test_isolation.py -k linux
+```
+
+Run the integration tests under the service account before enabling uploads. Configure the full 64-character image ID in your service. Lumen never pulls an image. Reprocess the documents when you change images: a stored version names the image required to read its pages.
+
+```python
+import asyncio
+
+from lumen.documents.isolation import PodmanLauncher
+from lumen.documents.worker import DocumentWorker
+
+
+async def ingest(queue, target, source, image_id):
+    launcher = PodmanLauncher(image_id)
+    worker = DocumentWorker(queue, launcher=launcher)
+    await launcher.check()  # Check at service startup before accepting uploads.
+    job = await worker.enqueue(target, source, title="Report", profile=launcher.profile)
+    await worker.drain()
+    return await asyncio.to_thread(queue.progress, job)
+```
+
+For a running service, reuse the launcher and pass it to `DocumentLibrary(session_store, launcher=launcher)` for each authorized session. `start()` and `drain()` probe the profile before claiming jobs. If the check fails, keep ingestion disabled and check Podman, the image, the mount configuration and cgroup delegation. A missing launcher never selects a local parser for a hosted version.
+
+Each invocation gets a read-only runtime and one read-only file at `/input`, a private 64 MiB `/tmp`, and no external network. The parser runs as a non-root user without host credentials or extra descriptors. The default limits per container are one CPU, 60 seconds, 16 tasks, 512 MiB of memory with no swap and 64 open descriptors per process. The host accepts at most 1 KiB of validation output or 8 MiB per page and checks the JSON before publication or caching. Use `PodmanLauncher(image_id, limits=Limits(...))` to change the document, time, memory and output limits. `Limits.rss` sets the container memory limit. The page reader also caps its data segment (`RLIMIT_DATA`) at 512 MiB, even if you raise the container limit.
+
+Cancellation removes the container, including descendants, and deletes the staged file. After a host crash, check for leftover `lumen-parser-*` containers and staging directories under `/tmp` as the service account while workers are stopped. The container runtime enforces its own deadline even if the worker exits.
+
 ## Metrics
 
 A metric is a named, described query over one of the app's sources, defined once in the `metrics:` section of the project file, `flowdash.yaml`, and shared by every dashboard and the agent. The file is panel-flowdash's project file: Lumen registers its `metrics:` section, and sections nothing registered are ignored with a warning, so the app's other settings live in the same file.

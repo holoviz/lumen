@@ -10,6 +10,8 @@ from uuid import UUID, uuid5
 
 from . import worker
 from .connectors.local import LocalFolder
+from .isolation import PodmanLauncher
+from .jobs import HOSTED_PROFILE
 from .models import (
     Document, DocumentError, Page, Snapshot, Version,
 )
@@ -43,7 +45,10 @@ class DocumentLibrary:
     a local folder, but does not close the project's store.
     """
 
-    def __init__(self, folder: LocalFolder | Repository):
+    def __init__(self, folder: LocalFolder | Repository, *, launcher: PodmanLauncher | None = None):
+        if isinstance(folder, LocalFolder) and launcher is not None:
+            raise ValueError('Hosted reads require a project repository.')
+        self._launcher = launcher
         self._folder = folder
         self._lock = asyncio.Lock()
         self._closed = False
@@ -98,7 +103,10 @@ class DocumentLibrary:
             extraction_id = uuid5(UUID(document_id), version_id).hex
             return Version(document_id, version_id, extraction_id, profile), data
         current = self._folder.resolve(document_id, assistant=True)
-        if current.parser_profile != self.parser_profile():
+        if current.parser_profile.startswith(HOSTED_PROFILE) and self._launcher is None:
+            raise DocumentError('containment_required', 'Hosted documents require the matching sandbox launcher.')
+        profile = self.parser_profile() if self._launcher is None else self._launcher.profile
+        if current.parser_profile != profile:
             raise DocumentError('changed', 'Reprocess this document with the installed parser before reading it.')
         return current, None
 
@@ -122,7 +130,8 @@ class DocumentLibrary:
                 if snapshot.version != current:
                     raise DocumentError('changed', 'The document changed. Retry the read.')
                 data = snapshot.data
-            self._active = asyncio.create_task(worker.read_page(
+            read_page = worker.read_page if self._launcher is None else self._launcher.read_page
+            self._active = asyncio.create_task(read_page(
                 data, document_id, current.version, current.extraction_id, page,
             ))
             try:
