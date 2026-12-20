@@ -44,8 +44,8 @@ from .checks import (
 )
 from .choices import pipeline_column_types
 from .nodes import (
-    PIPELINE_TYPE, PipelineNode, _clone, _free_table, fetch, reads_as_data,
-    row_ceiling,
+    PIPELINE_TYPE, PipelineNode, _clone, _free_table, _limit_start, fetch,
+    reads_as_data, row_ceiling,
 )
 
 AGGREGATE_ID = "Lumen/aggregate"
@@ -204,7 +204,11 @@ def settled_pipeline(pipeline: Pipeline) -> Pipeline | None:
     kwargs = {"materialize": False} if isinstance(source, DuckDBSource) else {}
     derived = source.create_sql_expr_source({table: sql}, **kwargs)
     reads_from(derived, source)
-    return Pipeline(source=derived, table=table, schema=dict(pipeline.schema or {}), name=table)
+    transforms = pipeline.sql_transforms
+    return Pipeline(
+        source=derived, table=table, schema=dict(pipeline.schema or {}), name=table,
+        sql_transforms=transforms[_limit_start(transforms):],
+    )
 
 
 def step_dialect(pipeline: Pipeline) -> str:

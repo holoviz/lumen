@@ -7,6 +7,7 @@ import uuid
 from pathlib import Path
 
 import pandas as pd
+import param
 import pytest
 import yaml
 
@@ -17,15 +18,20 @@ from panel_flowdash.agent import (
     DashboardOps, OperationError, dashboard_from_yaml, dashboard_to_yaml,
 )
 from panel_flowdash.graph_ops import copy_nodes
+from panel_flowdash.port_types import port_type_color
 from panel_flowdash.ui.node_preview import hook_preview, summarize_value
 
 from lumen.flowdash import (
     COMPONENTS, DATA_ID, FILTER_ID, NODE_TIMEOUT, PREVIEW_ROWS, RESULT_LIMIT,
-    SOURCE_ID, SOURCES_KEY, SQL_ID, TABLE_ID, VIEW_ID, SQLNode, bind_source,
-    check_chart, check_query, compile_sql, nodes as flowdash_nodes,
-    primed_result, result_sql, set_row_ceiling, unbind_source,
+    SOURCE_ID, SOURCES_KEY, SQL_ID, TABLE_ID, TABLE_VIEW_ID, VIEW_ID, SQLNode,
+    bind_source, check_chart, check_query, compile_sql,
+    nodes as flowdash_nodes, primed_result, result_sql, set_row_ceiling,
+    unbind_source,
 )
-from lumen.flowdash.nodes import ParameterNode, SourceNode, default_table
+from lumen.flowdash.nodes import (
+    PIPELINE_TYPE, SOURCE_TYPE, ParameterNode, SourceNode, default_table,
+    fetch, table_pipeline,
+)
 from lumen.pipeline import Pipeline
 from lumen.sources.base import InMemorySource
 from lumen.sources.duckdb import DuckDBSource
@@ -83,6 +89,41 @@ def dashboard(source, sql=QUERY):
     ops.add_node(VIEW_ID, {"spec": SPEC}, name="chart")
     ops.connect("by_category.pipeline", "chart.data")
     return ops
+
+
+@pytest.mark.parametrize("sql", [False, True], ids=["table", "sql"])
+@pytest.mark.parametrize("rows", [3, 4])
+def test_view_warns_only_when_the_pipeline_has_more_rows_than_the_ceiling(sql, rows):
+    source = DuckDBSource(uri=":memory:", tables={"nums": f"SELECT * FROM range({rows}) AS t(i)"})
+    ops = editor_with(source)
+    set_row_ceiling(ops.editor, 3)
+    if sql:
+        ops.add_node(SQL_ID, {"sql": "SELECT * FROM nums"}, name="numbers")
+    else:
+        ops.add_node(TABLE_ID, {"table": "nums"}, name="numbers")
+    ops.connect("data.source", "numbers.source")
+    ops.add_node(TABLE_VIEW_ID, {"row_limit": 3}, name="view")
+    ops.connect("numbers.pipeline", "view.data")
+    view = _instance(ops, "view")
+    assert len(view._last_frame) == 3
+    assert (view.truncation_note is not None) == (rows > 3)
+    assert len(fetch(output(ops, "numbers", "pipeline"))) == 3
+    ops.set_config("numbers", {"limit": 2})
+    assert len(view._last_frame) == 2
+    assert view.truncation_note is None
+
+
+def test_view_probe_reuses_rows_without_raising_the_pipeline_limit(executed):
+    source = DuckDBSource(uri=":memory:", tables={"nums": "SELECT * FROM range(10) AS t(i)"})
+    pipeline = table_pipeline(source, "nums", limit=3)
+    query = flowdash_nodes.QueryablePipeline(pipeline, ceiling=3)
+    assert len(fetch(pipeline)) == 3
+    assert len(query.to_frame(limit=4)) == 4
+    executed.clear()
+    assert len(query.to_frame(limit=4)) == 4
+    assert len(query.to_frame(limit=10)) == 3
+    assert len(fetch(pipeline)) == 3
+    assert not executed
 
 
 def test_sql_node_runs_query_once_in_source_engine(source, executed):
@@ -210,6 +251,16 @@ def test_node_path_stops_slow_query_after_node_timeout(source):
     ops.set_config("by_category", {"sql": endless})
     assert "did not finish" in failure(ops, "by_category")
     assert time.monotonic() - started < NODE_TIMEOUT + 5
+
+
+@pytest.mark.parametrize("multiple", [False, True])
+def test_sql_node_reports_upstream_failure_before_checking_access(source, multiple, monkeypatch):
+    failed = param.ReactiveError(ValueError("Unavailable warehouse"))
+    checked = []
+    monkeypatch.setattr(flowdash_nodes, "can_access_source", lambda src, ctx: checked.append(src) or True)
+    node = SQLNode(source=[source, failed] if multiple else failed, sql=QUERY)
+    assert checked == []
+    assert node._error == "The source failed: ValueError: Unavailable warehouse"
 
 
 def test_sql_node_reports_failed_source(source):
@@ -557,6 +608,31 @@ def test_table_and_filter_node_previews_cap_rows_and_cache(executed):
     assert _instance(ops, "bad_table").__flowdash_preview__() is None
 
 
+def test_compiled_query_preview_does_not_claim_a_capped_count_is_exact(source):
+    pipeline = compile_sql(source, "SELECT * FROM sales", "subset", limit=2)
+    assert summarize_value(flowdash_nodes._fetched_preview(pipeline)) == "2+ rows, 2 columns"
+
+
+@pytest.mark.parametrize("compiled", [False, True])
+def test_fetch_isolates_each_reader_of_one_pipeline(source, compiled):
+    pipeline = compile_sql(source, "SELECT * FROM sales", "subset") if compiled else table_pipeline(source, "sales")
+    first = fetch(pipeline)
+    expected = first.copy()
+    first["amount"].array[0] = 999
+    fetch(pipeline, 1)["amount"].array[0] = 888
+    flowdash_nodes._fetched_preview(pipeline)["amount"].array[0] = 777
+    pd.testing.assert_frame_equal(fetch(pipeline), expected)
+    if compiled:
+        pd.testing.assert_frame_equal(pipeline.data, expected)
+
+
+def test_fetch_isolates_nested_values_on_the_same_pipeline():
+    source = DuckDBSource(uri=":memory:", tables={"items": "SELECT [1, 2] AS ids"})
+    pipeline = table_pipeline(source, "items")
+    fetch(pipeline).at[0, "ids"][0] = 999
+    assert list(fetch(pipeline).at[0, "ids"]) == [1, 2]
+
+
 def test_table_preview_caption_counts_rows_not_the_preview_cap():
     _, ops = numbers_editor(rows=120)
     node = _instance(ops, "nums")
@@ -694,35 +770,9 @@ def test_sql_is_a_code_field_and_the_view_spec_uses_the_spec_editor():
     assert SQLNode.param.sql.metadata == {"flowdash": {"widget": "code", "language": "sql"}}
 
 
-def test_register_port_type_passes_the_options_panel_flowdash_accepts(monkeypatch):
-    calls = []
-
-    def with_color(name, *, aliases=(), subtype_of=(), columns=None, color=None):
-        calls.append((name, color, columns))
-        return name.lower()
-
-    def without_color(name, *, aliases=(), subtype_of=(), columns=None):
-        calls.append((name, None, columns))
-        return name.lower()
-
-    def neither(name, *, aliases=(), subtype_of=()):
-        calls.append((name, None, None))
-        return name.lower()
-
-    def any_options(name, **options):
-        calls.append((name, options.get("color"), options.get("columns")))
-        return name.lower()
-
-    for register, expected in [
-        (with_color, ("lumen.Pipeline", "#0072B5", len)),
-        (without_color, ("lumen.Pipeline", None, len)),
-        (neither, ("lumen.Pipeline", None, None)),
-        (any_options, ("lumen.Pipeline", "#0072B5", len)),
-    ]:
-        calls.clear()
-        monkeypatch.setattr(flowdash_nodes, "register_port_type", register)
-        assert flowdash_nodes._register_port_type("lumen.Pipeline", color="#0072B5", columns=len) == "lumen.pipeline"
-        assert calls == [expected]
+@pytest.mark.parametrize("port", [SOURCE_TYPE, PIPELINE_TYPE])
+def test_lumen_ports_follow_the_theme(port):
+    assert port_type_color(port, dark=True) != port_type_color(port, dark=False)
 
 
 def test_sql_completions_offer_tables_and_columns(source):
@@ -749,6 +799,37 @@ def test_sql_error_names_line_and_column_and_clears_on_a_fix(source):
     assert "\x1b" not in node._error
     node.sql = QUERY
     assert node._error is None and node._object is not None
+
+
+@pytest.mark.parametrize("served", [False, True])
+async def test_sql_refresh_publishes_one_state_per_result(source, monkeypatch, served):
+    node = SQLNode(source=source, sql=QUERY)
+    monkeypatch.setattr(flowdash_nodes, "_in_served_session", lambda: served)
+    states = []
+    updated = asyncio.Event()
+
+    def record(*events):
+        states.append((node._object is not None, node._error is not None))
+        if node._object is not None or node._error is not None:
+            updated.set()
+
+    node.param.watch(record, ["_object", "_error"])
+    for sql in ("SELECT nope FROM sales", QUERY):
+        updated.clear()
+        node.sql = sql
+        await asyncio.wait_for(updated.wait(), timeout=5)
+    assert states == [(False, True), (True, False)]
+
+
+async def test_rejected_document_callback_is_not_run_elsewhere():
+    class ClosedDocument:
+        def add_next_tick_callback(self, callback):
+            raise RuntimeError("closed")
+
+    called = []
+    for loop in (None, asyncio.get_running_loop()):
+        await asyncio.to_thread(flowdash_nodes._schedule, lambda: called.append(True), ClosedDocument(), loop)
+    assert not called
 
 
 async def test_sql_node_runs_the_query_off_the_event_loop(source, monkeypatch):
