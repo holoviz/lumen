@@ -255,7 +255,7 @@ class CitationAnswer:
 
     def _authorize(self, number):
         selection = self.selection
-        if self.closed or selection.chat._views.get(selection.run.surface) is not selection:
+        if self.closed or not selection.active():
             return None
         citation = self.citations[number - 1]
         for doc in selection.current_files():
@@ -349,6 +349,9 @@ class CitationAnswer:
         self.view.clear()
 
     def unavailable(self):
+        if self.selection.restored:
+            self.selection.chat.hide_history()
+            return
         self.dispose()
         self.selection.chat.previous = None
         self.view.append(plain_text("Source unavailable. Check your access and ask again."))
