@@ -71,8 +71,8 @@ def _confirmation(title, question, button, note, action, cancel):
         await action()
 
     return pn.ui.Paper(
-        pn.ui.Typography(question, variant="h6", margin=0), plain_text(title),
-        pn.ui.Typography(note, variant="body2", margin=0),
+        pn.ui.Typography(escape_markdown(question), variant="h6", margin=0), plain_text(title),
+        pn.ui.Typography(escape_markdown(note), variant="body2", margin=0),
         _flex(_button(button, submit, color="error", variant="contained"), _button("Cancel", cancel, variant="text")),
         variant="outlined", sizing_mode="stretch_width", sx={"p": 2, "gap": 1.5},
     )
@@ -193,7 +193,7 @@ class _Management:
         readers = sharing.collection.readers & policy.readers
         audience = f"{len(readers)} invited" if readers else "Private"
         assistant = "On" if policy.assistant and sharing.collection.assistant else "Off"
-        heading = pn.ui.Typography(f"Overview · {audience} · Assistant: {assistant}", variant="subtitle2", margin=0)
+        heading = pn.ui.Typography(f"Overview · {escape_markdown(audience)} · Assistant: {escape_markdown(assistant)}", variant="subtitle2", margin=0)
         self.layout.objects = [_flex(heading, pn.ui.HSpacer(), *buttons), panel]
 
 
@@ -284,7 +284,7 @@ class DocumentsView(pn.viewable.Viewer):
         )
         return pn.ui.Paper(
             plain_text(item.title),
-            _flex(pn.ui.Typography(f"Expires {date}", variant="body2", margin=0), pn.ui.HSpacer(), recovery,
+            _flex(pn.ui.Typography(f"Expires {escape_markdown(date)}", variant="body2", margin=0), pn.ui.HSpacer(), recovery,
                   _button("Purge", confirm, color="error", variant="text")), panel,
             variant="outlined", sizing_mode="stretch_width", sx={"p": 2, "gap": 1},
         )
