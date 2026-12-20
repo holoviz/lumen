@@ -337,6 +337,21 @@ class PassageIndex:
                 SELECT 1 FROM scope LEFT JOIN passage_builds USING (extraction_id)
                 WHERE build IS NULL OR partial LIMIT 1
             ''').fetchone())
+            # Only a collection in this reader's authorized scope can affect coverage.
+            if not partial and db.execute("SELECT 1 FROM sqlite_master WHERE name='sync_jobs'").fetchone():
+                if documents is None:
+                    # Discovery and the first publication have no document rows yet.
+                    collections = db.execute('''
+                        SELECT c.*, NULL AS document_id, NULL AS restriction
+                        FROM collections c JOIN sync_jobs s USING (collection_id)
+                        WHERE c.project=? AND s.state NOT IN ('idle', 'complete')
+                    ''', (self.store.project,))
+                    partial = any(self.store._allowed(row, assistant=True) for row in collections)
+                else:
+                    partial = bool(db.execute('''
+                        SELECT 1 FROM scope JOIN documents USING (document_id) JOIN sync_jobs USING (collection_id)
+                        WHERE sync_jobs.state NOT IN ('idle', 'complete') LIMIT 1
+                    ''').fetchone())
             result = ranked_passages(
                 _rank(db, phrase, terms), phrase, set(terms), budget, partial, lambda r: _read(db, r, r['locator']),
             )

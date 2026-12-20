@@ -254,6 +254,15 @@ class JobQueue:
             self.store.cleanup()
         return version
 
+    def retry_at(self, attempt: int, error: Exception) -> float | None:
+        """Share bounded backoff and provider Retry-After with folder scans."""
+        if attempt >= _MAX_ATTEMPTS:
+            return None
+        delay = random.uniform(0.5, 1) * 2 ** (attempt - 1)
+        if isinstance(error, TransientError):
+            delay = max(delay, error.retry_after)
+        return self.clock() + delay
+
     def fail(self, lease: Lease, error: Exception) -> None:
         code = Failure.FAILED
         if isinstance(error, TransientError):
@@ -262,13 +271,11 @@ class JobQueue:
             code = Failure(error.code)
         with self.store.transaction(write=True) as db:
             row = self._leased(db, lease)
-            if code in (Failure.TRANSIENT, Failure.PARSER) and row['attempt'] < _MAX_ATTEMPTS:
-                delay = random.uniform(0.5, 1) * 2 ** (row['attempt'] - 1)
-                if isinstance(error, TransientError):
-                    delay = max(delay, error.retry_after)
+            retry = self.retry_at(row['attempt'], error) if code in (Failure.TRANSIENT, Failure.PARSER) else None
+            if retry is not None:
                 db.execute(
                     "UPDATE jobs SET state='queued', ready=?, error=?, token=NULL, expires=NULL WHERE id=?",
-                    (self.clock() + delay, code, lease.id),
+                    (retry, code, lease.id),
                 )
                 return
             _finish(db, lease.id, 'failed', code)
