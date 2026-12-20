@@ -278,16 +278,14 @@ async def test_add_analysis_in_explore_copies_earlier_answer_and_protects_dashbo
     import panel_agents
 
     from panel_flowdash import agent_edits
+    from panel_flowdash.agent import ExplorationOps, FlowDashDeps
 
-    flowdash_agent = pytest.importorskip("panel_flowdash.agent")
-    if not hasattr(flowdash_agent, "ExplorationOps"):
-        pytest.skip("panel-flowdash without ExplorationOps")
     session.editor.new_dashboard("Sales")
     session.ops.add_node("Lumen/source", {"ref": session.source_node}, name=session.source_node)
     session.add_sql("sales_rows", "SELECT category, amount FROM sales")
     await add_analysis(SimpleNamespace(deps=session.deps), "sales_rows", "NormalizeAmount", "dash_norm", {"scale": 10.0})
-    explored = flowdash_agent.ExplorationOps(session.ops)
-    ctx = SimpleNamespace(deps=flowdash_agent.FlowDashDeps(explored))
+    explored = ExplorationOps(session.ops)
+    ctx = SimpleNamespace(deps=FlowDashDeps(explored))
     run = {"id": "r1"}
     monkeypatch.setattr(panel_agents, "current_run_id", lambda: run["id"])
     try:

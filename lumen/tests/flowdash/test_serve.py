@@ -708,7 +708,9 @@ def test_document_setup_failure_closes_folder(monkeypatch):
 
 
 def test_document_source_key_keeps_each_title_and_quote_on_one_line():
-    citation = SimpleNamespace(title="Results\n    [final].pdf", page=8, quote="  Net growth\r\n\r\n    was *28* percent.")
+    citation = SimpleNamespace(
+        title="Results\n    [final].pdf", page=8, quote="  Net growth\r\n\r\n    was *28* percent.", ocr_confidence=None,
+    )
     answer = documents._answer("Growth [1]", SimpleNamespace(citations=[citation]))
     assert answer.split("\n\n") == [
         r"Growth \[1\]", "**Sources**", r"\[1\] Results \[final\]\.pdf, page 8", r"“Net growth was \*28\* percent\.”",
@@ -767,13 +769,8 @@ def _tool_names(toolset) -> set[str]:
 
 def test_agent_toolsets_reach_lumens_assistant_and_explore_agent(csv):
     pytest.importorskip("pydantic_ai")
-    import panel_flowdash.agent
-
+    from panel_flowdash.agent import AgentTools
     from pydantic_ai import FunctionToolset
-
-    AgentTools = getattr(panel_flowdash.agent, "AgentTools", None)
-    if AgentTools is None:
-        pytest.skip("panel-flowdash without agent toolsets")
 
     def count_cells() -> str:
         """Count the cells."""
@@ -1634,6 +1631,12 @@ def test_the_app_takes_the_project_files_title_then_the_servers_then_lumen(csv, 
 
     assert served_title(app, served_as) == title
     assert app.title == title
+
+
+def test_a_host_can_override_the_default_title(csv):
+    app = build_routes([str(csv)], db_path=csv.parent / "dash.db", default_title="Fleet")["/"]()
+
+    assert served_title(app) == "Fleet"
 
 
 def test_a_title_given_in_code_wins_over_the_project_files_and_the_servers(csv):

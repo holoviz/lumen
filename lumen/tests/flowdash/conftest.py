@@ -1,4 +1,11 @@
+import asyncio
+import threading
+
+from unittest.mock import AsyncMock
+
+import panel as pn
 import pytest
+import yaml
 
 TABLES = {"sales": "SELECT * FROM (VALUES ('A', 10), ('B', 20), ('A', 5)) AS t(category, amount)"}
 
@@ -22,3 +29,73 @@ def executed(monkeypatch):
 def source():
     duckdb_source = pytest.importorskip("lumen.sources.duckdb")
     return duckdb_source.DuckDBSource(uri=":memory:", tables=TABLES)
+
+
+@pytest.fixture
+def reports(tmp_path, monkeypatch):
+    from panel_flowdash.auth import Identity
+
+    from lumen.documents import DocumentError
+    from lumen.documents.connectors.local import LocalConnector
+    from lumen.documents.isolation import PodmanLauncher
+    from lumen.documents.models import Version
+    from lumen.flowdash.app import build_project_routes
+    from lumen.flowdash.documents import ProjectDocuments
+    from lumen.flowdash.project import DOCUMENT_SERVICE, load_project
+    from lumen.tests.documents.test_index import page as pdf_page
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(pn.config, "authorize_callback", None)
+    monkeypatch.setattr("panel_flowdash.app.resolve_identity", lambda *a, **kw: Identity("alice", oauth_user="alice"))
+    root = tmp_path / "private-root"
+    root.mkdir()
+    for name in ("Annual report", "Budget", "Contract", "Forecast"):
+        (root / f"{name}.pdf").write_bytes(name.encode())
+    path = tmp_path / "flowdash.yaml"
+    path.write_text(yaml.safe_dump({
+        "general": {"admins": ["auth:alice"]},
+        "documents": {
+            "project_id": "reports", "storage": str(tmp_path / "private"), "image": "a" * 64,
+            "roots": {"Finance": str(root)}, "access": {"allow_users": ["alice", "bob"]},
+        },
+    }))
+    gate = threading.Event()
+    stream = LocalConnector.stream
+    attach = ProjectDocuments.attach
+
+    def start(self, app, doc):
+        attach(self, app, doc)
+        if self._loop is None:
+            doc.add_next_tick_callback(self.start)
+
+    async def slow(self, item, limit):
+        if item.label == "Budget.pdf":
+            await asyncio.to_thread(gate.wait, 45)
+        async for part in stream(self, item, limit):
+            yield part
+
+    failures = {b"Budget", b"Contract"}
+
+    async def validate(self, data):
+        if bytes(data) in failures:
+            failures.remove(bytes(data))
+            raise DocumentError("encrypted", "private-root must never be shown")
+        return 1
+
+    async def read_page(self, data, doc, version, extraction, number):
+        return pdf_page(Version(doc, version, extraction, self.profile), "Annual revenue increased by 8%.\n<b>Summary</b>")
+
+    monkeypatch.setattr(ProjectDocuments, "attach", start)
+    monkeypatch.setattr(LocalConnector, "stream", slow)
+    monkeypatch.setattr(PodmanLauncher, "check", AsyncMock())
+    monkeypatch.setattr(PodmanLauncher, "validate", validate)
+    monkeypatch.setattr(PodmanLauncher, "read_page", read_page)
+    routes, project = build_project_routes(project=load_project(path), project_dir=tmp_path)
+    service = project.context[DOCUMENT_SERVICE]
+    try:
+        yield routes, gate, service
+    finally:
+        gate.set()
+        if service._loop and service._loop.is_running():
+            asyncio.run_coroutine_threadsafe(service.close(), service._loop).result(10)
+        pn.state.kill_all_servers()

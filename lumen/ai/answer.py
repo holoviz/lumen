@@ -5,29 +5,39 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import collections.abc
+import dataclasses
+import enum
 import hashlib
 import html
 import importlib.util
 import inspect
+import itertools
 import json
+import math
 import os
 import re
 import sys
 import threading
 import time
+import types
+import typing
 import warnings
 import weakref
 
 from collections import OrderedDict
 from collections.abc import Callable
-from concurrent.futures import TimeoutError as FutureTimeoutError
+from concurrent.futures import wait as wait_for_futures
 from contextlib import suppress
 from contextvars import ContextVar
 from copy import deepcopy
 from dataclasses import dataclass
 from functools import cache
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal
+from typing import (
+    TYPE_CHECKING, Annotated, Any, Literal, TypeAliasType, get_args,
+    get_origin,
+)
 
 import hvplot.pandas  # noqa: F401  registers .hvplot, used by answer.map
 import nbformat
@@ -37,7 +47,6 @@ import param
 import sqlglot
 import yaml
 
-from markdown_it import MarkdownIt
 from panel.config import panel_extension
 from panel.io.cache import _generate_hash
 from panel.pane.vega import ds_to_records  # Not exported by panel.ui.
@@ -68,7 +77,13 @@ from ._agent_backend import (
     AgentBackend, AgentState, Same, data_revision, held_policy, model_identity,
     policy_changes, sharing_level,
 )
-from .export import format_output, make_md_cell, make_preamble
+from ._text import (
+    code_block, escape_markdown, markdown_pane, text_alert,
+)
+from .export import (
+    _MARKDOWN, format_output, inert_html, inert_markdown, make_md_cell,
+    make_preamble,
+)
 from .models import _check_options, as_model
 from .selection import (
     about, ask_box, require_row_sharing, watch_clicks,
@@ -88,7 +103,19 @@ if TYPE_CHECKING:
 
 
 # HTML off: the answer is LLM output and goes into the notebook's text/html
-_MARKDOWN = MarkdownIt("gfm-like", {"html": False})
+def _text_markdown(text: str = "", **params):
+    """
+    A Markdown pane for LLM or data text: formatting is kept, raw HTML shows
+    as typed and MathJax is off in the browser too.
+    """
+    return markdown_pane(text, renderer_options={"html": False}, **params)
+
+
+def _image_width(width: Any) -> str:
+    """The ``width`` attribute for a chart image: only a positive finite number, else none."""
+    if isinstance(width, bool) or not isinstance(width, (int, float)) or not math.isfinite(width) or width <= 0:
+        return ""
+    return f' width="{width:g}"'
 
 
 def _load_extensions() -> None:
@@ -112,9 +139,10 @@ _settings: dict[str, Any] = {
     "cache": os.environ.get("LUMEN_AI_CACHE", "").lower() in ("1", "true", "yes"),
 }
 
-# Finished answers by question, data, model and prompt version, kept for
-# configure(cache=True). A cached Answer holds its source, so its id stays
-# unique for as long as the entry lives.
+# Finished answers by question, data, model and settings, kept for
+# configure(cache=True). An entry holds no backend, model, session, source
+# or the caller's data: its pipeline and chart are a detached description,
+# with its own copy of the rows, which a hit rebuilds on the caller's source.
 _answer_cache: OrderedDict[str, Answer] = OrderedDict()
 _ANSWER_CACHE_SIZE = 128
 # Each cached answer holds its result, so the rows across them are bounded too
@@ -146,7 +174,14 @@ def configure(
 
     cache keeps answers in memory, so asking the same question of the same
     data with the same model again returns the answer without LLM calls.
-    LUMEN_AI_CACHE=1 turns it on too; clear_cache() empties it.
+    The question must match character for character, and refreshing the
+    source (source.clear_cache()), describe() or a write through a Lumen
+    source in this process asks again. A change made to the data any other
+    way goes unnoticed until then. Answers from sources whose changes Lumen
+    cannot track, e.g. one with cache_data=False, a remote JSON or a database
+    other than DuckDB, from a model class other than pydantic-ai's own, or
+    whose result cannot be copied, are not reused. LUMEN_AI_CACHE=1 turns it
+    on too; clear_cache() empties it.
 
     Returns the settings now in effect.
     """
@@ -163,20 +198,8 @@ def configure(
     return {**_settings, "mask_pii": sharing.mask_pii, "share": sharing.share}
 
 
-def _clone(obj: Any, **overrides) -> Any:
-    """A new instance of a Lumen component with the same parameter values, or those given."""
-    # None is left out so the parameter takes its default: a list parameter's default is [], not None.
-    # Lists are copied, so appending to the clone's leaves the original's alone.
-    values = {
-        key: list(value) if isinstance(value, list) else value
-        for key, value in obj.param.values().items() if key != "name" and value is not None
-    }
-    return type(obj)(**{**values, **overrides})
-
-
 def _cached_rows() -> int:
-    # The data is already loaded, so its length costs no query
-    return sum(len(answer.pipeline.data) for answer in _answer_cache.values() if answer.pipeline is not None)
+    return sum(answer._detached[0].rows for answer in _answer_cache.values() if answer._detached is not None)
 
 
 def clear_cache() -> None:
@@ -184,38 +207,281 @@ def clear_cache() -> None:
     _answer_cache.clear()
 
 
-def _type_key(returns: Any) -> str:
+_identities: dict[int, int] = {}
+_next_identity = itertools.count()
+
+
+def _identity(obj: Any) -> int | None:
     """
-    The type returns= asks for, by its schema and identity: a pydantic class
-    redefined in a notebook keeps its repr but is another class.
+    A number for obj that no other object gets in this process, not even one
+    made at the same address once obj is gone; None for an object no weak
+    reference can follow, whose address could be reused unnoticed.
     """
-    if returns is None:
-        return ""
-    return f"{id(returns)}:{json.dumps(TypeAdapter(returns).json_schema(), sort_keys=True)}"
+    key = id(obj)
+    if key not in _identities:
+        try:
+            weakref.finalize(obj, _identities.pop, key, None)
+        except TypeError:
+            return None
+        _identities[key] = next(_next_identity)
+    return _identities[key]
+
+
+# Generics whose meaning is their arguments, so list[int] written twice is one type
+_STRUCTURAL_GENERICS = frozenset({
+    list, dict, tuple, set, frozenset, collections.abc.Sequence, collections.abc.Mapping, collections.abc.Set,
+})
+# int | None and Optional[int] are one type, whose origin differs before Python 3.14
+_UNIONS = frozenset({typing.Union, types.UnionType})
+_PLAIN = (str, int, float, bool, bytes, type(None))
+
+
+def _object_key(obj: Any) -> str | None:
+    """
+    A value of a built-in type by its repr, an enum member by its class's
+    identity and its name, anything else by its identity; None when that
+    cannot be told. A subclass of a built-in type, e.g. an IntEnum, shares
+    its repr with one redefined in a notebook, so it is not keyed by value.
+    """
+    if type(obj) in _PLAIN:
+        return f"{type(obj).__name__}:{obj!r}"
+    if isinstance(obj, enum.Enum):
+        cls = _object_key(type(obj))
+        return None if cls is None else f"{cls}.{obj.name}"
+    return None if (token := _identity(obj)) is None else f"{type(obj).__qualname__}#{token}"
+
+
+def _type_identity(returns: Any, aliases: frozenset[int] = frozenset()) -> str | None:
+    """
+    The type returns= asks for, with everything that decides how it
+    validates. Known structural generics, e.g. list[int] or int | None, and
+    type aliases are compared by what they contain, so one written twice is
+    the same type. Classes and Annotated metadata such as validators are
+    compared by identity: one redefined in a notebook keeps its repr and
+    schema but is another type. None when an identity cannot be told, e.g.
+    for a validator no weak reference can follow, so the answer is not reused.
+    """
+    origin, args = get_origin(returns), get_args(returns)
+    if isinstance(alias := returns if origin is None else origin, TypeAliasType):
+        if id(alias) in aliases:
+            # A recursive alias
+            return None
+        value = _type_identity(alias.__value__, aliases | {id(alias)})
+        if origin is None:
+            return value
+        tag, parts = _object_key(alias), [value, *(_type_identity(arg, aliases) for arg in args)]
+    elif origin is None:
+        return _object_key(returns)
+    elif origin is Annotated:
+        tag, parts = "Annotated", [_type_identity(args[0], aliases), *(_object_key(item) for item in args[1:])]
+    elif origin is Literal:
+        tag, parts = "Literal", [_object_key(arg) for arg in args]
+    elif origin in _UNIONS:
+        tag, parts = "Union", [_type_identity(arg, aliases) for arg in args]
+    elif origin in _STRUCTURAL_GENERICS or isinstance(origin, type):
+        tag, parts = _object_key(origin), [_type_identity(arg, aliases) for arg in args]
+    else:
+        return None
+    return None if None in (tag, *parts) else f"{tag}[{', '.join(parts)}]"
+
+
+class _Unknown(Exception):
+    pass
+
+
+# Containers other than plain lists, tuples and dicts, whose contents can
+# change in place under one identity, so neither identity nor repr keys them
+_MUTABLE_CONTAINERS = (
+    collections.abc.Mapping, collections.abc.MutableSequence, collections.abc.Set, bytearray,
+)
+
+
+def _value_key(value: Any, settings: bool = False) -> str:
+    """
+    A value a model is made with: built-in values, and lists, tuples and
+    dicts with string keys made of them, by their contents, anything else,
+    e.g. a client, by identity. Raises _Unknown for a dict with other keys,
+    whose order no sort can settle, any other container, e.g. an
+    OrderedDict or a set, which can change in place unseen, and an object
+    whose identity cannot be told. With ``settings``, what the model sends
+    with each request, only built-in values and enum members are accepted,
+    since a setting is read on every request, not when the model is made.
+    """
+    kind = type(value)
+    if kind is dict:
+        if not all(type(key) is str for key in value):
+            raise _Unknown
+        return "{" + ", ".join(f"{key!r}: {_value_key(value[key], settings)}" for key in sorted(value)) + "}"
+    if kind in (list, tuple):
+        return f"{kind.__name__}[" + ", ".join(_value_key(item, settings) for item in value) + "]"
+    if isinstance(value, _MUTABLE_CONTAINERS) or (settings and not (kind in _PLAIN or isinstance(value, enum.Enum))):
+        raise _Unknown
+    if (key := _object_key(value)) is None:
+        raise _Unknown
+    return key
+
+
+def _model_identity(model: Model) -> str | None:
+    """
+    The model clients that answer, down any wrapper or fallback chain: each
+    one's identity, name, endpoint and settings, and what it was made with,
+    e.g. its provider, a FunctionModel's function or a wrapper's model, but
+    not what it records while it runs, e.g. TestModel's last request. Only
+    pydantic-ai's own model classes are told apart: what decides which
+    client a subclass calls, e.g. a routing table and its selector, can
+    live in any attribute. None for any other model, and when one cannot be
+    told apart reliably, so the answer is neither looked up nor kept.
+    """
+    from pydantic_ai.models import Model
+
+    if not (type(model).__module__.startswith("pydantic_ai.models.") and dataclasses.is_dataclass(model)):
+        return None
+    try:
+        parts = [
+            _object_key(model), model.system, model.model_name, str(model.base_url),
+            _value_key(model.settings, settings=True),
+        ]
+        for field in dataclasses.fields(model):
+            if not field.init:
+                continue
+            value = getattr(model, field.name, None)
+            if isinstance(value, Model):
+                part = _model_identity(value)
+            elif isinstance(value, list | tuple) and value and all(isinstance(item, Model) for item in value):
+                items = [_model_identity(item) for item in value]
+                part = None if None in items else "\0".join(items)
+            else:
+                part = _value_key(value, settings=field.name == "settings")
+            parts.append(part and f"{field.name}={part}")
+    except (_Unknown, RecursionError):
+        return None
+    return None if None in parts else "\0".join(parts)
 
 
 def _cache_key(
     source: Source, question: str, backend: AgentBackend, visible_slugs: set[str] | None, returns: Any = None,
 ) -> str | None:
     """
-    What decides an answer: the question, the data, the model, the settings
-    and the type. None when the model client's credentials are unknown, so
-    nothing tells whether another client acts as the same account, or a
-    part of the data's state could not be read.
+    What decides an answer: the question as written, this model client, its
+    settings and account, this source at its revision with the state of the
+    data asked, the tables, the sharing level
+    and the type. None when one of them cannot be told apart reliably, e.g.
+    the model client's credentials or a part of the data's state, so the
+    answer is neither looked up nor kept.
     """
-    if (client := model_identity(backend.model)) is None or (data := _state_key(backend.data_state)) is None:
+    try:
+        model, data, revision = _model_identity(backend.model), _identity(source), source._revision()
+        type_key = "" if returns is None else _type_identity(returns)
+        # Who the client acts as and where it sends, and the state of the data asked: its
+        # settings, filters and transforms, and the rows its mirrored Pipelines hold
+        client, state = model_identity(backend.model), _state_key(backend.data_state)
+        if None in (model, data, revision, type_key, client, state):
+            return None
+        parts = (
+            question, model, client, str(data), repr(revision), str(data_revision(source)), state,
+            source._get_source_hash(), backend._instructions(),
+            str(backend.max_rows), sharing.share, str(sharing.mask_pii), str(sorted(visible_slugs or [])),
+            __version__, type_key, "" if returns is None else json.dumps(TypeAdapter(returns).json_schema(), sort_keys=True),
+        )
+        return hashlib.sha256("\0".join(parts).encode()).hexdigest()
+    except Exception as e:
+        # Whatever cannot be keyed is asked again rather than failing the question
+        log.debug(f"Not caching the answer: it could not be keyed: {e}")
         return None
-    parts = (
-        " ".join(question.lower().split()), str(id(source)), source._get_source_hash(),
-        # A mirrored Pipeline's rows, which change with its filters and transforms, the state of the
-        # data asked (settings, cache generation, filters and transforms) and who the client acts as
-        str(data_revision(source)), data, client,
-        # Columns, types, row counts and descriptions, so a schema change or describe() misses
-        json.dumps(source.get_metadata(None), sort_keys=True, default=str),
-        backend.fingerprint(), sharing.share, str(sharing.mask_pii),
-        str(sorted(visible_slugs or [])), __version__, _type_key(returns),
-    )
-    return hashlib.sha256("\0".join(parts).encode()).hexdigest()
+
+
+@dataclass(frozen=True)
+class _DetachedComponent:
+    """
+    A Lumen component by its type and settings, nested ones such as a
+    view's Download described the same way. The pipeline, source or view
+    a setting refers to is left out: the component made again gets its
+    own from whatever builds it, so it keeps none of the caller's alive.
+    """
+
+    kind: type
+    settings: dict[str, Any]
+
+    @classmethod
+    def detach(cls, component: param.Parameterized) -> _DetachedComponent:
+        from ..agent.headless import plain_copy
+
+        settings = {}
+        for name, value in component.param.values().items():
+            if name == "name" or isinstance(value, Pipeline | Source | View):
+                continue
+            if value is None and not component.param[name].allow_None:
+                continue
+            settings[name] = cls.detach(value) if isinstance(value, param.Parameterized) else plain_copy(value, strict=True)
+        return cls(type(component), settings)
+
+    def attach(self, **overrides) -> param.Parameterized:
+        from ..agent.headless import plain_copy
+
+        settings = {
+            name: value.attach() if isinstance(value, _DetachedComponent) else plain_copy(value)
+            for name, value in self.settings.items()
+        }
+        return self.kind(**settings, **overrides)
+
+
+@dataclass(frozen=True)
+class _DetachedPipeline:
+    """
+    A cached answer's pipeline without the source it queries, which keeps
+    the caller's data, connection and mirrored pipelines alive: its own copy
+    of the rows and steps, and how a hit makes the source again from the
+    caller's, which the cache key matched.
+    """
+
+    params: dict[str, Any]
+    # None for the caller's source itself, else the tables and their query
+    # parameters of a source the answer made from it on its connection
+    tables: tuple[dict, dict] | None
+    upstream: _DetachedPipeline | None
+
+    @property
+    def rows(self) -> int:
+        """The rows this holds, with those of the pipelines it is chained to."""
+        data = self.params.get("data")
+        return (0 if data is None else len(data)) + (0 if self.upstream is None else self.upstream.rows)
+
+    @classmethod
+    def detach(cls, pipeline: Pipeline, source: Source) -> _DetachedPipeline | None:
+        """pipeline without its source, or None for one not made from source, which the cache cannot rebuild."""
+        from ..agent.headless import deep_copy, own_pipeline_params
+
+        if pipeline.source is source:
+            tables = None
+        elif (
+            type(pipeline.source) is type(source) is DuckDBSource and pipeline.source._connection is source._connection
+            and isinstance(pipeline.source.tables, dict)
+        ):
+            tables = deep_copy((pipeline.source.tables, pipeline.source.table_params), strict=True)
+        else:
+            return None
+        upstream = None
+        if pipeline.pipeline is not None and (upstream := cls.detach(pipeline.pipeline, source)) is None:
+            return None
+        return cls(own_pipeline_params(pipeline.param.values(), strict=True), tables, upstream)
+
+    def attach(self, source: Source) -> Pipeline:
+        """A new pipeline with its own copy of these rows, steps and schema, querying source or one made from it."""
+        from ..agent.headless import deep_copy, own_pipeline_params
+
+        if self.tables is not None:
+            tables, params = deep_copy(self.tables)
+            source = source.create_sql_expr_source(tables, materialize=False, params=params or None)
+        upstream = None if self.upstream is None else self.upstream.attach(source)
+        return Pipeline(source=source, pipeline=upstream, **own_pipeline_params(self.params))
+
+
+_FRAME_LIBRARIES = frozenset({"pandas", "geopandas", "polars", "pyarrow", "narwhals"})
+
+
+def _plain_result(result: Any) -> bool:
+    """Whether result is a value deepcopy copies, e.g. a dict or a Pydantic model, not rows of a dataframe library."""
+    return type(result).__module__.split(".")[0] not in _FRAME_LIBRARIES
 
 
 def _without_values(spec: Any) -> Any:
@@ -708,15 +974,15 @@ def _run(coro, first_step: str = "Asking"):
     future = asyncio.run_coroutine_threadsafe(tracked(), _loop())
     with _StatusLine(first_step) as status:
         try:
-            while True:
-                try:
-                    return future.result(timeout=0.25)
-                except FutureTimeoutError:
-                    status.show(titles[-1] if titles else first_step)
+            # Waits for the question to end, never reading its result: a question
+            # that raised TimeoutError would read like one still running
+            while not wait_for_futures([future], timeout=0.25).done:
+                status.show(titles[-1] if titles else first_step)
         except KeyboardInterrupt:
             # Cancels the task on the loop, as the report stop button does
             future.cancel()
             raise
+    return future.result()
 
 
 async def _on_loop(coro):
@@ -932,18 +1198,31 @@ async def _aask_messages(
         key = _cache_key(source, question, backend, visible_slugs, returns)
         if key is not None and (hit := _answer_cache.get(key)) is not None:
             _answer_cache.move_to_end(key)
-            # The hit's answer, bound to this caller's model and data, so retry, refine and Explore use them
-            return hit._cached_copy(backend, data)
+            try:
+                # The hit's answer, bound to this caller's backend and data, so retry, refine and Explore use them
+                return hit._cached_copy(backend, data)
+            except Exception as e:
+                log.debug(f"Asking again: the cached answer could not be copied: {e}")
+                _answer_cache.pop(key, None)
     with policy_changes() as changes:
         answer, _ = await backend.respond(question, messages, data=data)
         if returns is not None:
             await backend.typed(answer, returns)
-    # A turn the sharing level changed during is keyed under a level that does not cover it
-    if key is not None and answer.status == "success" and not changes:
-        # A copy, so changes to the answer handed back reach no later hit
-        _answer_cache[key] = answer._cached_copy()
-        while len(_answer_cache) > _ANSWER_CACHE_SIZE or _cached_rows() > _ANSWER_CACHE_ROWS:
-            _answer_cache.popitem(last=False)
+    # Kept only if nothing it depends on, e.g. a write to the data or the sharing level, changed while it ran
+    if key is not None and answer.status == "success" and not changes and key == _cache_key(
+        source, question, backend, visible_slugs, returns
+    ):
+        try:
+            # A detached copy, so changes to the answer handed back reach no later hit
+            entry = answer._cache_entry()
+        except Exception as e:
+            # A result or rows that cannot be copied, e.g. a model holding a lock, are not kept
+            log.debug(f"Not caching the answer: it could not be copied: {e}")
+            entry = None
+        if entry is not None:
+            _answer_cache[key] = entry
+            while len(_answer_cache) > _ANSWER_CACHE_SIZE or _cached_rows() > _ANSWER_CACHE_ROWS:
+                _answer_cache.popitem(last=False)
     return answer
 
 
@@ -1212,7 +1491,7 @@ class Chat(param.Parameterized):
             answer = await _on_loop(self._aask(contents, in_widget=True))
         except Exception as e:
             # A failed call, e.g. a rate limit, must not leave the widget dead
-            return Alert(object=format_error(e), title="Lumen could not answer", severity="error")
+            return text_alert(format_error(e), title="Lumen could not answer", severity="error")
         return answer.__panel__()
 
     def _repr_mimebundle_(self, include=None, exclude=None):
@@ -1250,7 +1529,7 @@ class Chat(param.Parameterized):
         cells, extensions = [], []
         for answer in self.answers:
             text = answer.value if not answer.error else f"{answer.value}\n\n{answer.error}"
-            cells.append(make_md_cell(f"## {answer.question}\n\n{answer._prose(text)}"))
+            cells.append(make_md_cell(f"## {escape_markdown(answer.question)}\n\n{inert_markdown(answer._prose(text))}"))
             component = answer.view if answer.view is not None else answer.pipeline
             if answer.status != "success" or component is None:
                 continue
@@ -1276,17 +1555,23 @@ class Chat(param.Parameterized):
 
         views: list = []
         for answer in self.answers:
-            views.append(Markdown(f"## {answer.question}\n\n{answer._prose(answer.value)}", sizing_mode="stretch_width"))
+            # The question is shown literally, the answer keeps its formatting
+            heading = markdown_pane(f"## {escape_markdown(answer.question)}", sizing_mode="stretch_width")
+            # Word takes the heading as plain text, not as the escaped Markdown source
+            heading._docx_heading = (2, answer.question)
+            views.append(heading)
+            if prose := answer._prose(answer.value):
+                views.append(_text_markdown(prose, sizing_mode="stretch_width"))
             if answer.view is not None:
                 views.append(LumenEditor(component=answer.view))
         return Report.from_views(views, title=title)
 
     def _html(self) -> str:
         """Each question as a heading over its answer's static card."""
-        return "\n".join(
+        return inert_html("\n".join(
             f"<h3>{html.escape(answer.question)}</h3>\n{answer._static_bundle(answer._chart_bundle())['text/html']}"
             for answer in self.answers
-        )
+        ))
 
     async def aask(self, question: str, *, returns: Any = None, **options) -> Answer:
         """Ask the next question and wait for the Answer."""
@@ -1389,25 +1674,32 @@ class Answers(list):
             {
                 "question": answer.question, "status": answer.status, "value": answer.value,
                 "sql": answer.sql, "seconds": round(seconds, 2),
-                "input_tokens": answer.usage.input_tokens, "output_tokens": answer.usage.output_tokens,
-                "cost_usd": answer.usage.cost_usd,
+                # A question that failed before its answer was made has no usage to report,
+                # and a call without a price has no cost, while a cache hit cost nothing
+                **({"input_tokens": None, "output_tokens": None, "cost_usd": None} if answer.usage is None else {
+                    "input_tokens": answer.usage.input_tokens, "output_tokens": answer.usage.output_tokens,
+                    "cost_usd": 0.0 if answer.cached else answer.usage.cost_usd,
+                }),
                 **({"result": answer.result} if answer._returns is not None else {}),
             }
             for answer, seconds in zip(self, self.seconds, strict=True)
         ]
-        return pd.DataFrame(rows)
+        frame = pd.DataFrame(rows)
+        if rows:
+            frame = frame.astype({"input_tokens": "Int64", "output_tokens": "Int64", "cost_usd": "Float64"})
+        return frame
 
     def __panel__(self) -> Column:
         return Column(*(
             part for i, answer in enumerate(self)
-            for part in (Markdown(f"### {html.escape(self._heading(i))}"), answer.__panel__())
+            for part in (markdown_pane(f"### {escape_markdown(self._heading(i))}"), answer.__panel__())
         ), sizing_mode="stretch_width")
 
     def _html(self) -> str:
-        return "\n".join(
+        return inert_html("\n".join(
             f"<h3>{html.escape(self._heading(i))}</h3>\n{answer._static_bundle(answer._chart_bundle())['text/html']}"
             for i, answer in enumerate(self)
-        )
+        ))
 
     def _repr_mimebundle_(self, include=None, exclude=None):
         if not _in_kernel():
@@ -1518,6 +1810,8 @@ class Answer(param.Parameterized):
         self._streams: list = []
         # What data sharing lets a model read of the agent backend's answer rows, traced in its session
         self._shown = None
+        # A cache entry's pipeline and chart, without the source they query
+        self._detached: tuple[_DetachedPipeline, _DetachedComponent | None] | None = None
 
     @property
     def citations(self) -> tuple[Citation, ...]:
@@ -1578,40 +1872,73 @@ class Answer(param.Parameterized):
         first = "Reading documents" if self._document_access is not None else "Revising the chart"
         return _run(self._arefine(instruction), first)
 
-    def _cached_copy(self, backend: AgentBackend | None = None, data: DataT | Pipeline | None = None) -> Answer:
-        """
-        This answer again, for a cache hit, with its own card, pipeline,
-        chart and plan, so a change to one hit shows up in no other, and no
-        calls counted. backend and data, if given, are the caller's, which
-        its follow-ups use.
-        """
-        values = {key: value for key, value in self.param.values().items() if key != "name"}
-        values["plan"] = deepcopy(self.plan)
-        pipeline, view = self.pipeline, self.view
-        if pipeline is not None:
-            pipeline = _clone(
-                pipeline, filters=[_clone(f) for f in pipeline.filters],
-                transforms=[_clone(t) for t in pipeline.transforms],
-                sql_transforms=[_clone(t) for t in pipeline.sql_transforms],
-            )
-        if view is not None:
-            # Keywords that are not params, e.g. hvPlot's responsive or grid
-            view = _clone(view, pipeline=pipeline, **view.kwargs)
-        # A backend's state may hold a live session, which the cache must not keep open or share
-        context = self._context.detached() if self._context is not None else None
-        if backend is not None and context is not None and context.scope is not None:
-            # The cache key holds every part of the identity but the client object, so the hit is
-            # the caller's: made for their model client, data, tables, ceiling and sharing level
-            context.scope = backend.identity()
+    def _copy(self, backend: AgentBackend | None, data: DataT | Pipeline | None, **values) -> Answer:
+        """This answer with its own spec, result, plan and messages, bound to backend and data, no calls counted."""
+        from ..agent.headless import copy_frame
+
+        result = self.result
+        values = {
+            **{key: value for key, value in self.param.values().items() if key != "name"},
+            "plan": deepcopy(self.plan), "spec": deepcopy(self.spec),
+            "result": deepcopy(result) if _plain_result(result) else copy_frame(result, strict=True),
+            "selection": copy_frame(self.selection, strict=True),
+            "source": None if backend is None else backend.source, **values,
+        }
+        # The cache must not keep a session open or share one; the hit's messages
+        # were written for the caller's model and data, which the cache key matched
+        # The cache key holds every part of the identity but the client object, so the hit is the
+        # caller's: made for their model client, data, tables, ceiling and sharing level
+        context = self._context
+        if context is not None:
+            scope = None if backend is None else backend.identity()
+            context = AgentState(None, deepcopy(context.seen), scope)
         copy = Answer(
-            **{**values, "pipeline": pipeline, "view": view},
-            _backend=self._backend if backend is None else backend, context=context,
-            data=self._data if data is None else data,
-            llm=self._llm if backend is None else backend.requested, sql_failed=self._sql_failed,
+            **values, _backend=backend, context=context, data=data,
+            llm=None if backend is None else backend.requested, sql_failed=self._sql_failed,
         )
         copy.param.update(cached=True, usage=UsageCollector())
         copy._returns, copy._shown = self._returns, self._shown
         return copy
+
+    def _cache_entry(self) -> Answer | None:
+        """
+        This answer for the cache: no backend, model, session, caller's data
+        or source, and its pipeline and chart only as a description a hit
+        rebuilds on the caller's source. None for one whose pipeline the
+        cache could not rebuild, which is not kept.
+        """
+        from ..agent.headless import plain_copy
+
+        detached = None
+        if self.pipeline is not None:
+            if self._backend is None or (pipeline := _DetachedPipeline.detach(self.pipeline, self._backend.source)) is None:
+                return None
+            chart = None
+            if self.view is not None:
+                chart = _DetachedComponent.detach(self.view)
+                if "kwargs" not in self.view.param:
+                    # Keywords that are not params, e.g. hvPlot's responsive or grid
+                    chart.settings.update(plain_copy(self.view.kwargs, strict=True))
+            detached = (pipeline, chart)
+        elif self.view is not None:
+            return None
+        entry = self._copy(None, None, pipeline=None, view=None)
+        entry._detached = detached
+        return entry
+
+    def _cached_copy(self, backend: AgentBackend, data: DataT | Pipeline) -> Answer:
+        """
+        This cache entry as a hit for the caller: bound to its backend and data,
+        which its follow-ups use, with its own pipeline on the caller's source
+        and chart, so a change to one hit shows up in no other.
+        """
+        pipeline = view = None
+        if self._detached is not None:
+            detached, chart = self._detached
+            pipeline = detached.attach(backend.source)
+            if chart is not None:
+                view = chart.attach(pipeline=pipeline)
+        return self._copy(backend, data, pipeline=pipeline, view=view)
 
     def with_spec(self, spec: dict | str) -> Answer:
         """
@@ -2128,10 +2455,10 @@ class Answer(param.Parameterized):
         if self.status in ("error", "unanswerable"):
             # The data lacking what was asked is not a failure, so it is not red
             severity = "info" if self.status == "unanswerable" else "error"
-            parts = [Alert(object=self.error, severity=severity, title=self.value, sizing_mode="stretch_width")]
+            parts = [text_alert(self.error, severity=severity, title=self.value, sizing_mode="stretch_width")]
             if self.sql:
                 parts.append(Card(
-                    Markdown(f"```sql\n{self.sql}\n```"), title="Failed SQL" if self._sql_failed else "SQL",
+                    markdown_pane(code_block(self.sql, "sql")), title="Failed SQL" if self._sql_failed else "SQL",
                     collapsed=not self._sql_failed, sizing_mode="stretch_width",
                 ))
         else:
@@ -2140,22 +2467,22 @@ class Answer(param.Parameterized):
 
                 parts = document_parts(self)
             else:
-                parts = [Markdown(self.value, sizing_mode="stretch_width")] if self.value else []
+                parts = [_text_markdown(self.value, sizing_mode="stretch_width")] if self.value else []
             if self.view is not None:
                 parts.append(self._chart_part(self.view))
                 parts.append(ask_box(self, self._ask_from_box))
             if self._cap_note:
-                parts.append(Alert(object=self._cap_note, severity="info", sizing_mode="stretch_width"))
+                parts.append(text_alert(self._cap_note, severity="info", sizing_mode="stretch_width"))
             if self.sql:
                 parts.append(Card(
-                    Markdown(f"```sql\n{self.sql}\n```"), title="SQL", collapsed=True,
+                    markdown_pane(code_block(self.sql, "sql")), title="SQL", collapsed=True,
                     sizing_mode="stretch_width",
                 ))
             if (chart_spec := self._chart_spec()) is not None:
                 parts.append(self._spec_card(*chart_spec, chart_index=1 if self.value else 0))
         if self._steps_text:
             parts.append(Card(
-                Markdown(self._steps_text, sizing_mode="stretch_width"), title="Steps", collapsed=True,
+                _text_markdown(self._steps_text, sizing_mode="stretch_width"), title="Steps", collapsed=True,
                 sizing_mode="stretch_width",
             ))
         if self._usage_note:
@@ -2196,8 +2523,8 @@ class Answer(param.Parameterized):
             # notebook shows none, so the chart would just be missing
             view.get_panel()
         except Exception as e:
-            return Alert(
-                object=f"{type(e).__name__}: {e}", title="The chart could not be drawn",
+            return text_alert(
+                f"{type(e).__name__}: {e}", title="The chart could not be drawn",
                 severity="error", sizing_mode="stretch_width",
             )
         self._streams += watch_clicks(view, lambda rows: setattr(self, "selection", rows))
@@ -2214,7 +2541,7 @@ class Answer(param.Parameterized):
         Unlike with_spec, which returns a new Answer, a redraw here changes
         this answer, since the card shows it.
         """
-        code = Markdown(f"```{language}\n{text}\n```", sizing_mode="stretch_width")
+        code = markdown_pane(code_block(text, language), sizing_mode="stretch_width")
         edit = Button(label="Edit", icon="edit", variant="outlined")
         editor = CodeEditor(
             value=text, language=language, sizing_mode="stretch_width", visible=False,
@@ -2240,12 +2567,13 @@ class Answer(param.Parameterized):
             try:
                 redrawn = self.with_spec(editor.value)
             except Exception as e:
-                error.param.update(object=f"{type(e).__name__}: {e}", visible=True)
+                error.param.update(object=escape_markdown(f"{type(e).__name__}: {e}"), visible=True)
                 return
             # The card shows this answer, so it takes the redrawn chart
             self.param.update(spec=redrawn.spec, view=redrawn.view)
             self._card[chart_index] = self._chart_part(redrawn.view)
-            code.object = "```{}\n{}\n```".format(*self._chart_spec())
+            spec_language, spec_text = self._chart_spec()
+            code.object = code_block(spec_text, spec_language)
             editing(False)
 
         edit.on_click(start)
@@ -2375,11 +2703,11 @@ class Answer(param.Parameterized):
     def _static_bundle(self, chart: dict | None) -> dict:
         # A viewer shows one mime type per output, so the HTML carries the
         # whole card (answer, chart, SQL) and is what notebook viewers prefer
-        sql = f"\n\n```sql\n{self.sql}\n```" if self.sql else ""
+        sql = f"\n\n{code_block(self.sql, 'sql')}" if self.sql else ""
         chart_spec = self._chart_spec()
         if chart_spec is not None:
-            sql += f"\n\n```{chart_spec[0]}\n{chart_spec[1]}\n```"
-        bundle = {"text/plain": repr(self), "text/markdown": f"{self._prose(self._text)}{sql}"}
+            sql += f"\n\n{code_block(chart_spec[1], chart_spec[0])}"
+        bundle = {"text/plain": repr(self), "text/markdown": f"{inert_markdown(self._prose(self._text))}{sql}"}
         prose = self._prose(self.value)
         card = [_MARKDOWN.render(prose)] if prose else []
         if self.error:
@@ -2388,8 +2716,7 @@ class Answer(param.Parameterized):
             bundle.update({k: v for k, v in chart.items() if k != "text/plain"})
             # Rendered at twice the size for sharpness, shown at the spec
             # width; a faceted or concatenated chart has none of its own
-            width = chart["application/vnd.vegalite.v5+json"].get("width")
-            size = f' width="{width}"' if width else ""
+            size = _image_width(chart["application/vnd.vegalite.v5+json"].get("width"))
             card.append(f'<img src="data:image/png;base64,{chart["image/png"]}"{size} style="max-width: 100%">')
         if self._cap_note:
             card.append(f"<p><em>{html.escape(self._cap_note)}</em></p>")
@@ -2402,7 +2729,7 @@ class Answer(param.Parameterized):
         if self._usage_note:
             card.append(f"<p><small>{html.escape(self._usage_note)}</small></p>")
             bundle["text/markdown"] += f"\n\n*{self._usage_note}*"
-        bundle["text/html"] = "\n".join(card)
+        bundle["text/html"] = inert_html("\n".join(card))
         return bundle
 
     def _repr_mimebundle_(self, include=None, exclude=None):
@@ -2423,13 +2750,15 @@ class Answer(param.Parameterized):
         # tooltips. IPython is present, since this runs in a kernel.
         from IPython.display import display
         if self._text:
-            display({"text/markdown": self._text, "text/plain": self._text}, raw=True)
+            # Front-ends render raw HTML and math in either rich type, so both are inert
+            text_html = inert_markdown(self._text)
+            display({"text/html": text_html, "text/markdown": text_html, "text/plain": self._text}, raw=True)
         if (chart := self._chart_bundle()) is not None:
             display(chart, raw=True)
         if not self.sql:
             return {"text/plain": ""}
         return {
-            "text/markdown": f"```sql\n{self.sql}\n```",
+            "text/markdown": code_block(self.sql, "sql"),
             "text/html": self._sql_html(),
             "text/plain": self.sql,
         }

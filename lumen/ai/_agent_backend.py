@@ -25,9 +25,7 @@ from ..data.utils import format_error
 from ..sources.data import joins_grids
 from ..sources.xarray_sql import XArraySQLSource
 from ..util import as_pandas, log
-from .models import (
-    _shapes, model_fingerprint, model_identity, shared_rows,
-)
+from .models import _shapes, model_identity, shared_rows
 from .usage import UsageCollector
 
 if TYPE_CHECKING:
@@ -230,9 +228,6 @@ class AgentState:
             return conversation
         return None
 
-    def detached(self) -> AgentState:
-        """These messages without the session, e.g. for the answer cache, which must not keep sessions open."""
-        return AgentState(None, self.seen, self.scope)
 
 
 def _close_later(session: AgentSession) -> None:
@@ -627,14 +622,6 @@ class AgentBackend:
         editor._lumen_conversation = conversation
         editor.param.update(explore=True, **params)
         return editor
-
-    def fingerprint(self) -> str:
-        """
-        The model's settings, the backend and the tables the agent is told to
-        answer from. lumen.agent's prompts and tools are not in it, so a cached
-        answer outlives a change to them within one process.
-        """
-        return "\0".join(("agent", model_fingerprint(self.model), self._instructions(), str(self.max_rows)))
 
     @contextmanager
     def usage(self):

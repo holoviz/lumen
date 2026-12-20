@@ -42,12 +42,12 @@ def _lower(resource, kind, value):
     resource.setrlimit(kind, (limit, limit))
 
 
-def limit_resources(resource, memory=MAX_MEMORY, seconds=MAX_SECONDS):
+def limit_resources(resource, memory=MAX_MEMORY, seconds=MAX_SECONDS, *, file_size=1024**2):
     """Bound CPU time and file writes everywhere, and memory and new processes on Linux."""
     _lower(resource, resource.RLIMIT_CPU, math.ceil(seconds))
     # Fail writes with EFBIG rather than killing the helper, e.g. when caching bytecode.
     signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
-    _lower(resource, resource.RLIMIT_FSIZE, 1024**2)
+    _lower(resource, resource.RLIMIT_FSIZE, file_size)
     if sys.platform == 'linux':
         # Limit allocations without charging all of PDFium's mapped address space.
         _lower(resource, resource.RLIMIT_DATA, memory)
@@ -383,19 +383,48 @@ def _layout(document, page, number, visible, raw, tables):
     return {'text': ''.join(output), 'boxes': glyphs, 'layout': layout}
 
 
+def _scan_reason(page, raw, visible, text):
+    # A single private-use bullet in otherwise legible text isn't a broken font.
+    errors = sum(c == '\ufffd' or unicodedata.category(c) == 'Co' for c in text)
+    if errors and errors * 4 >= len(text.strip()):
+        return 'encoding'
+    if len(text.strip()) > 64:
+        return None
+    l, b, r, t = visible
+    area = (r - l) * (t - b)
+    if area <= 0:
+        return None
+    # Include tiled scans. A small logo beside a short native title isn't a scan.
+    coverage = 0
+    for i, image in enumerate(page.get_objects(filter=[raw.FPDF_PAGEOBJ_IMAGE])):
+        if i >= _MAX_DRAWING_OBJECTS:
+            break
+        x, y, x1, y1 = _visible(visible, image.get_bounds())
+        coverage += max(0, x1 - x) * max(0, y1 - y)
+        if coverage >= area * (.5 if text.strip() else .05):
+            return 'image'
+    return None
+
+
 def _page(document, reader, number, raw, tables):
     metadata = reader.pages[number - 1]
     media, crop = _rectangle(metadata.mediabox), _rectangle(metadata.cropbox)
     page = document[number - 1]
     try:
-        result = _layout(document, page, number, _visible(media, crop), raw, tables)
-        if 'error' in result:
+        visible = _visible(media, crop)
+        result = _layout(document, page, number, visible, raw, tables)
+        if result.get('error') == 'unmappable':
+            reason = 'encoding'
+        elif 'error' in result:
             return result
-        status = 'ok'
-        if not result['text'].strip():
+        else:
+            reason = _scan_reason(page, raw, visible, result['text'])
+        if reason == 'encoding' or not result['text'].strip():
             result = {'text': '', 'boxes': []}
-            images = page.get_objects(filter=[raw.FPDF_PAGEOBJ_IMAGE])
-            status = 'needs_ocr' if next(images, None) is not None else 'empty'
+        status = 'ok' if result['text'] else 'empty'
+        if reason:
+            result['ocr_reason'] = reason
+            status = 'needs_ocr'
         result.update(
             status=status, page_count=len(document), rotation=page.get_rotation(),
             media_box=media, crop_box=crop, user_unit=float(metadata.user_unit),

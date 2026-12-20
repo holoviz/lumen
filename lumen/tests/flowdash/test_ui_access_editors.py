@@ -9,7 +9,6 @@ import pytest
 
 pytest.importorskip("duckdb")
 pytest.importorskip("pytest_playwright")
-pytest.importorskip("panel_flowdash.admin.wizard")
 
 from panel.tests.util import serve_component
 from panel_flowdash import MemoryAssetStore
@@ -19,7 +18,6 @@ from playwright.sync_api import expect
 from lumen.flowdash import (
     CATALOG_KEY, METRICS_KEY, SOURCES_KEY, ProjectCatalog,
 )
-from lumen.flowdash.access_editor import permission_editor_supported
 from lumen.flowdash.catalog import raw_section as raw_catalog
 from lumen.flowdash.data_section import DataPage
 from lumen.flowdash.metrics import ProjectMetrics
@@ -29,11 +27,6 @@ from lumen.flowdash.uploads import UPLOADS_KEY, Uploads
 from lumen.sources.duckdb import DuckDBSource
 
 pytestmark = pytest.mark.filterwarnings("ignore:reference already known")
-
-needs_permission_editor = pytest.mark.skipif(
-    not permission_editor_supported(),
-    reason="requires panel_flowdash.admin.permission_editor (panel-extensions/panel-flowdash#312)",
-)
 
 PROJECT_YAML = """\
 general:
@@ -117,7 +110,6 @@ def _make_project(tmp_path, yaml_text: str = PROJECT_YAML):
     return project
 
 
-@needs_permission_editor
 def test_admin_edits_source_table_and_metric_access_rules(page, tmp_path):
     project = _make_project(tmp_path)
     session = _Session(project, admin=True, user="ana", groups=("admins",))

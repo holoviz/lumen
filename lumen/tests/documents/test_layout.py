@@ -369,15 +369,15 @@ async def test_batch_keeps_the_single_worker_output_limit(monkeypatch):
     assert error.value.code == 'output_limit'
 
 
-def test_bad_unicode_in_a_batch_never_replaces_active_evidence(index):
+def test_bad_unicode_in_a_batch_only_excludes_the_unreadable_page(index):
     collection = index.store.create_collection(Policy(assistant=True))
     old = publish(index, make_pdf(at(30, 600, 'previous')), collection)
     replacement = make_pdf(at(30, 600, 'B'), at(30, 600, 'B'), at(30, 600, 'AB'), unicode_a=b'0000')
-    with pytest.raises(DocumentError) as error:
-        publish(index, replacement, collection)
-    assert error.value.code == 'unmappable'
-    assert index.search('previous').hits[0].version == old.version
-    assert not index.search('B').hits
+    current = publish(index, replacement, collection)
+    assert current.document_id == old.document_id and current.version != old.version
+    assert not index.search('previous').hits
+    assert {hit.page for hit in index.search('B').hits} == {1, 2}
+    assert index.read(current.document_id, 3).ocr_reason == 'encoding'
 
 
 @pytest.mark.parametrize('layout', [

@@ -11,8 +11,7 @@ import weakref
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from functools import cache, partial
-from importlib.util import find_spec
+from functools import partial
 from pathlib import Path, PurePosixPath
 from typing import Any
 from urllib.parse import parse_qsl, urlsplit
@@ -26,7 +25,6 @@ from panel_flowdash.project import parse_project_data
 
 from ..config import config
 from ..sources.base import Source, source_root
-from ..sources.data import PROVIDED_SOURCE_NAME
 from .access import parse_analysis_access
 from .analysis import (
     ANALYSES_ACCESS_KEY, ANALYSES_KEY, ANALYSIS_ID,
@@ -52,6 +50,7 @@ from .project import (
     existing_project_file, load_document_project, load_project,
     reject_classic_data, reject_classic_spec,
 )
+from .source_registry import attach_source_registry, lineage_reads
 from .transforms import AGGREGATE_ID
 from .uploads import (
     UPLOAD_DIR, UPLOADS_KEY, Uploads, upload_formats,
@@ -244,7 +243,7 @@ def resolve_sources(
     dashboard reads. The names earlier releases gave the tables still
     work in queries where only one file had them, but are not listed.
     """
-    from ..sources.data import resolve_data
+    from ..sources.data import PROVIDED_SOURCE_NAME, resolve_data
     from .nodes import add_legacy_tables, set_served_files
 
     if project_dir is not None:
@@ -569,17 +568,22 @@ def build_project_routes(
             if project is not None or strict_project:
                 raise
             candidate = None
-    # Only FlowDash versions with the sign-in gate consume this routing option.
-    routing = {"url_prefix": url_prefix} if url_prefix and hasattr(FlowDashApp, "_access_gate") else {}
+    routing = {"url_prefix": url_prefix} if url_prefix else {}
     if candidate is not None and "documents" in candidate:
-        from .documents import ProjectDocuments
+        # Register the drop zone model before Bokeh sends the initial document.
+        from . import add_documents  # noqa: F401
+        from .documents import ProjectDocuments, document_app
 
         if (
-            data or analyses or analysis_access or upload_handlers or upload_dir or agent_model or decision_model
+            data or analyses or analysis_access or upload_handlers or upload_dir or decision_model
             or params or candidate.context.get(SOURCES_KEY) or candidate.context.get(UPLOADS_KEY)
         ):
             raise ProjectError([candidate.problem(("documents",), "Hosted documents require a documents-only project.")])
         load_document_project(candidate)
+        models = parse_models(agent_model, source="agent_model")
+        if any(m["id"] not in candidate.get("documents").models for m in models):
+            raise ProjectError([candidate.problem(("documents",), "List each agent model in documents.assistant_models.")])
+        app_class, chat_options = document_app(candidate, models)
         service = candidate.context.get(DOCUMENT_SERVICE)
         if service is None:
             service = ProjectDocuments(candidate, static_roots)
@@ -591,15 +595,15 @@ def build_project_routes(
                 problem = candidate.problem(("documents",), "Check private document storage and input roots.")
                 raise ProjectError([problem]) from None
         _with_data_section(routing)
-        routes = FlowDashApp.build_routes(
+        routes = app_class.build_routes(
             project_dir=str(directory), project=candidate, registry={},
             store=AssetStore(str(db_path)),
-            include_builtin_components=False, agent=False, explore_agent=False,
+            include_builtin_components=False, default_title="Lumen", **chat_options,
             **routing, **({"title": title} if title else {}),
         )
         service.capture_gate(url_prefix)
         return {
-            path: _lumen_session(factory, project_dir=directory, documents=service, default_title=None if title else "Lumen")
+            path: _lumen_session(factory, project_dir=directory, documents=service)
             for path, factory in routes.items()
         }, candidate
     params.update(routing)
@@ -670,10 +674,8 @@ def build_project_routes(
     editor_options["context"] = context
     # Lumen opens on a question about the data; Browse keeps the dashboards a click away.
     params.setdefault("home", "explore")
-    if "lineage_reads" in FlowDashApp.param:
-        from .source_registry import lineage_reads
-
-        params.setdefault("lineage_reads", lineage_reads)
+    params.setdefault("default_title", "Lumen")
+    params.setdefault("lineage_reads", lineage_reads)
     data = _with_data_section(params)
     if data:
         _with_moved_admin_sections(params)
@@ -687,9 +689,8 @@ def build_project_routes(
         project=project,
         **params,
     )
-    default_title = "Lumen" if title is None else None
     return {
-        path: _lumen_session(factory, uploads, data, default_title, directory) for path, factory in routes.items()
+        path: _lumen_session(factory, uploads, data, directory) for path, factory in routes.items()
     }, project
 
 
@@ -737,20 +738,14 @@ def project_theme(project: Project | str | os.PathLike | None) -> Mapping[str, A
 
 
 def _with_data_section(params: dict[str, Any]) -> bool:
-    """
-    Add the Data section to the sidebar sections in ``params``, the
-    ``FlowDashApp`` parameters, where panel-flowdash has sidebar sections
-    and the app shows them; returns whether it did. A section of the host's
-    with the same id takes its place.
-    """
-    section = data_section()
-    if section is None or params.get("nav_variant", FlowDashApp.param.nav_variant.default) != "rail":
+    """Add Data to the rail unless the host supplies its own section with that id."""
+    if params.get("nav_variant", FlowDashApp.param.nav_variant.default) != "rail":
         return False
     given = params.get("sections")
     given = list((given() if callable(given) else given) or [])
     if any(getattr(other, "id", None) == DATA_SECTION_ID for other in given):
         return False
-    params["sections"] = [section, *given]
+    params["sections"] = [data_section(), *given]
     return True
 
 
@@ -767,25 +762,15 @@ def _with_moved_admin_sections(params: dict[str, Any]) -> None:
     params["admin_section_redirects"] = redirects
 
 
-@cache
-def _has_source_registry() -> bool:
-    """Whether panel-flowdash has the admin view's Sources section that ``source_registry`` fills."""
-    try:
-        return find_spec("panel_flowdash.sources") is not None
-    except (ImportError, ValueError):
-        return False
-
-
 def _lumen_session(
-    factory: Any, uploads: Uploads | None = None, data: bool = False, default_title: str | None = None,
+    factory: Any, uploads: Uploads | None = None, data: bool = False,
     project_dir: Path | None = None, *, documents: Any = None,
 ) -> Any:
     """
     ``factory`` marking each session it serves as a Lumen app's, which shows
     the Lumen admin sections, and with ``data`` as one with the Data
     section, which leaves the catalog and the metrics out of the admin
-    view; giving it the app's uploads; and serving it titled
-    ``default_title`` where the server gives no title.
+    view; and giving it the app's uploads.
 
     A route that serves something other than an app, such as FlowDash's
     sign-in pages (``/no-access``, ``/invite/<id>``), is served as it is.
@@ -807,8 +792,6 @@ def _lumen_session(
         if not isinstance(app, FlowDashApp):
             unserve(doc)
             return app
-        if default_title:
-            app.default_title = default_title
         from .access import attach_access
 
         attach_access(app)
@@ -818,10 +801,7 @@ def _lumen_session(
         require_tool_approval(app)
         if uploads is not None:
             uploads.attach(app)
-            if _has_source_registry():
-                from .source_registry import attach_source_registry
-
-                attach_source_registry(app, uploads)
+            attach_source_registry(app, uploads)
         attach_home(app, _add_data_action(app, uploads) if data else None, f"/{DATA_ROUTE}" if data else None)
         attach_answers(app)
         return app

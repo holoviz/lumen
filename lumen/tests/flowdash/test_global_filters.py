@@ -1,8 +1,6 @@
 import datetime as dt
 import threading
 
-from importlib.util import find_spec
-
 import pandas as pd
 import pytest
 import sqlglot
@@ -25,23 +23,6 @@ from lumen.flowdash import (
 from lumen.flowdash.nodes import condition_predicate
 from lumen.sources.duckdb import DuckDBSource
 from lumen.util import geometry_columns
-
-GLOBAL_FILTERS = find_spec("panel_flowdash.global_filters") is not None
-needs_global_filters = pytest.mark.skipif(
-    not GLOBAL_FILTERS, reason="panel-flowdash without global filters"
-)
-REPORTS_SKIPPED = GLOBAL_FILTERS and hasattr(
-    __import__("panel_flowdash.global_filters").global_filters, "request_filters"
-)
-needs_reported_filters = pytest.mark.skipif(
-    not REPORTS_SKIPPED, reason="panel-flowdash without request_filters"
-)
-TYPED_COLUMNS = GLOBAL_FILTERS and hasattr(
-    __import__("panel_flowdash.ui.global_filters").ui.global_filters.GlobalFilters, "column_types"
-)
-needs_typed_columns = pytest.mark.skipif(
-    not TYPED_COLUMNS, reason="panel-flowdash without typed filter columns"
-)
 
 SALES = (
     "SELECT * FROM (VALUES ('A', 10, 'TX'), ('B', 20, 'OK'), ('A', 5, 'TX'), ('C', 7, 'NM')) "
@@ -227,9 +208,9 @@ class TestColumnValues:
         assert column_values(table_pipeline(sqlite_source, "sales"), "state") == ["NM", "OK", "TX"]
 
     def test_the_limit_is_panel_flowdash_s(self):
-        if GLOBAL_FILTERS:
-            from panel_flowdash.global_filters import MAX_OPTIONS
-            assert FILTER_OPTIONS == MAX_OPTIONS
+        from panel_flowdash.global_filters import MAX_OPTIONS
+
+        assert FILTER_OPTIONS == MAX_OPTIONS
 
     def test_column_values_are_shared_within_a_session_and_forgotten(self, duckdb_source, executed, session):
         from lumen.flowdash import forget
@@ -575,7 +556,6 @@ class TestNodes:
         assert node(ops, "totals").__flowdash_columns__() == {"category": "string", "amount": "number"}
         ops.editor.dispose()
 
-    @needs_typed_columns
     @pytest.mark.parametrize("downstream", [False, True], ids=["sql-tile", "with-view"])
     def test_the_add_filter_menu_shows_the_types_of_a_sql_result(self, duckdb_source, downstream):
         from panel_flowdash.ui.global_filters import FilterBar
@@ -650,7 +630,6 @@ class TestNodes:
         assert node(ops, "by_category").__flowdash_column_values__("state") is None
         ops.editor.dispose()
 
-    @needs_global_filters
     def test_the_filter_bar_reaches_lumen_views(self, duckdb_source):
         ops = dashboard(duckdb_source)
         editor = ops.editor
@@ -660,7 +639,6 @@ class TestNodes:
         assert chart_rows(ops, "chart") == chart_rows(ops, "reference") == [("A", 5), ("A", 10)]
         editor.dispose()
 
-    @needs_global_filters
     def test_a_view_opts_out(self, duckdb_source):
         ops = dashboard(duckdb_source)
         editor = ops.editor
@@ -674,7 +652,6 @@ class TestNodes:
         assert chart_rows(ops, "reference") == [("A", 5), ("A", 10)]
         editor.dispose()
 
-    @needs_global_filters
     def test_a_view_fed_by_an_aggregate_without_the_column_says_so(self, duckdb_source):
         ops = dashboard(duckdb_source)
         editor = ops.editor
@@ -685,7 +662,6 @@ class TestNodes:
         assert "no column 'state'" in detail
         editor.dispose()
 
-    @needs_global_filters
     def test_a_range_filter_offers_the_span(self, duckdb_source):
         ops = dashboard(duckdb_source)
         editor = ops.editor
@@ -695,7 +671,6 @@ class TestNodes:
         assert chart_rows(ops, "chart") == [("A", 10), ("B", 20)]
         editor.dispose()
 
-    @needs_global_filters
     def test_filters_reach_a_view_whose_columns_arrive_later(self, duckdb_source):
         editor = FlowDash(components=COMPONENTS, notifications=False)
         bind_source(editor, duckdb_source)
@@ -796,7 +771,6 @@ class TestReporting:
         assert requested == []
         ops.editor.dispose()
 
-    @needs_reported_filters
     def test_the_tile_says_why_a_filter_is_skipped(self, duckdb_source):
         ops = dashboard(duckdb_source)
         editor = ops.editor

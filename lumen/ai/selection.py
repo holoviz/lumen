@@ -15,11 +15,12 @@ import param
 
 from panel.pane import HoloViews  # Base of classic and panel.ui panes.
 from panel.ui import (
-    Alert, Button, Column, Markdown, Row, Vega,
+    Button, Column, Row, Vega,
 )
 
 from ..util import as_pandas, geometry_columns
 from ..views import View
+from ._text import escape_markdown, markdown_pane, text_alert
 from .sharing import shares_values, sharing
 from .utils import format_error
 
@@ -270,7 +271,7 @@ def ask_box(owner: param.Parameterized, ask: Callable[[str], Awaitable[Any]]) ->
     until something is. ask gets the question and returns what to show
     under the box, or None when it shows the answer elsewhere.
     """
-    selected = Markdown(sizing_mode="stretch_width")
+    selected = markdown_pane(sizing_mode="stretch_width")
     question = pn.ui.TextInput(placeholder="Ask about this, e.g. what is this?", sizing_mode="stretch_width")
     button = Button(label="Ask", variant="contained")
     answers = Column(sizing_mode="stretch_width")
@@ -281,7 +282,10 @@ def ask_box(owner: param.Parameterized, ask: Callable[[str], Awaitable[Any]]) ->
         box.visible = rows is not None and not rows.empty
         if box.visible:
             # Floats to a readable precision; the question gets the full values
-            first = ", ".join(f"{k}: {v:.6g}" if isinstance(v, float) else f"{k}: {v}" for k, v in rows.iloc[0].items())
+            first = ", ".join(
+                f"{escape_markdown(k)}: {escape_markdown(f'{v:.6g}' if isinstance(v, float) else v)}"
+                for k, v in rows.iloc[0].items()
+            )
             selected.object = f"**Selected:** {first}" if len(rows) == 1 else f"**Selected:** {len(rows)} rows"
 
     async def on_ask(event):
@@ -291,7 +295,7 @@ def ask_box(owner: param.Parameterized, ask: Callable[[str], Awaitable[Any]]) ->
         try:
             shown = await ask(question.value_input.strip())
         except Exception as e:
-            answers.append(Alert(object=format_error(e), title="Lumen could not answer", severity="error"))
+            answers.append(text_alert(format_error(e), title="Lumen could not answer", severity="error"))
         else:
             if shown is not None:
                 answers.append(shown)

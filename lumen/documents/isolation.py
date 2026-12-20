@@ -20,10 +20,11 @@ from uuid import uuid4
 if __name__ == '__main__':
     import resource
 else:
-    from .jobs import HOSTED_PROFILE
+    from .jobs import HOSTED_PROFILE, TABLES_HINT
     from .models import DocumentError, Page
     from .worker import (
-        Limits, _collect, _decode, _finish_cleanup, _page_count, _reap,
+        PARSER_SLOTS, Limits, _collect, _decode, _finish_cleanup, _page_count,
+        _reap, _table_args,
     )
 
 _SANDBOX_ERROR = 125  # Podman's exit status for a runtime failure.
@@ -87,11 +88,21 @@ def _inside():
 
         if not (pypdf.PdfReader and pypdfium2.PdfDocument and sys.stdin.buffer.read() == _PROBE):
             sys.exit(_SANDBOX_ERROR)
+        if sys.argv[5:] == ['tables']:
+            try:
+                import pdfplumber
+
+                if not callable(pdfplumber.open):
+                    sys.exit(_SANDBOX_ERROR)
+                runpy.run_path('/opt/parser/pdf_tables.py')
+            except (ImportError, OSError):
+                sys.stdout.buffer.write(b'missing_extra')
+                return
         sys.stdout.buffer.write(_PROBE)
         return
-    if operation not in ('validate', 'page'):
+    if operation not in ('validate', 'page', 'ocr', 'tables'):
         sys.exit(_SANDBOX_ERROR)
-    helper = '/opt/parser/pdf.py'
+    helper = {'tables': '/opt/parser/pdf_tables.py', 'ocr': '/opt/parser/ocr.py'}.get(operation, '/opt/parser/pdf.py')
     sys.argv = [helper, *sys.argv[4:]]
     runpy.run_path(helper, run_name='__main__')
 
@@ -209,7 +220,7 @@ class PodmanLauncher:
                         *command, 'start', '--attach', name, **options, stdout=PIPE,
                     ))
                     process = await asyncio.shield(spawn)
-                    bound = limits.output if operation == 'page' else min(limits.output, 1024)
+                    bound = limits.output if operation in ('page', 'ocr', 'tables') else min(limits.output, 1024)
                     try:
                         return await _collect(process, bound)
                     except DocumentError as exc:
@@ -225,13 +236,15 @@ class PodmanLauncher:
         except (OSError, subprocess.SubprocessError):
             raise DocumentError('containment_required', 'Cannot run or remove the rootless Podman parser.') from None
 
-    async def check(self) -> None:
+    async def check(self, *, tables: bool = False) -> None:
         """Exercise the complete profile without exposing any document bytes."""
         message = 'Hosted ingestion disabled. Check rootless Podman, the parser image, mounts and cgroup v2 limits.'
         try:
-            result = await self._run(_PROBE, 'check')
+            result = await self._run(_PROBE, 'check', 'tables') if tables else await self._run(_PROBE, 'check')
         except DocumentError as exc:
             raise DocumentError('containment_required', message) from exc
+        if tables and result == b'missing_extra':
+            raise DocumentError('missing_extra', f'{TABLES_HINT} Include pdf_tables.py in the parser image.')
         if result != _PROBE:
             raise DocumentError('containment_required', message)
 
@@ -239,6 +252,11 @@ class PodmanLauncher:
         limits = self.limits
         payload = await self._run(data, 'validate', limits.pages, limits.pixels, limits.rss)
         return _page_count(payload, limits)
+
+    async def detect_tables(self, data: bytes, numbers: list[int]) -> bytes:
+        args = _table_args(numbers, self.limits)
+        async with PARSER_SLOTS.acquire(self.limits.seconds):
+            return await self._run(data, *args, math.ceil(self.limits.seconds))
 
     async def read_page(
         self, data: bytes, document_id: str, version: str, extraction_id: str, number: int,

@@ -9,16 +9,16 @@ from .answer import (
     Answer, Answers, Chat, aask, aask_many, ask, ask_many, chat, clear_cache,
     configure,
 )
-from .decisions import (
-    Choice, DecisionModel, DecisionResult, Jev, Noul, OpenRouterDecisionModel,
-    Score,
-)
 
 if TYPE_CHECKING:
     from . import (
         actor, agents, embeddings, llm,
     )
     from .coordinator import Coordinator, DependencyResolver, Planner
+    from .decisions import (
+        Choice, DecisionModel, DecisionResult, Jev, Noul,
+        OpenRouterDecisionModel, Score,
+    )
     from .ui import ChatUI, ExplorerUI
     from .vector_store import DuckDBVectorStore, NumpyVectorStore
 
@@ -28,6 +28,7 @@ def __getattr__(name):
     if name in ("actor", "agents", "embeddings", "llm"):
         return import_module(f".{name}", __name__)
     for module, exports in {
+        "decisions": ("Choice", "DecisionModel", "DecisionResult", "Jev", "Noul", "OpenRouterDecisionModel", "Score"),
         "coordinator": ("Coordinator", "DependencyResolver", "Planner"),
         "ui": ("ChatUI", "ExplorerUI"),
         "vector_store": ("DuckDBVectorStore", "NumpyVectorStore"),

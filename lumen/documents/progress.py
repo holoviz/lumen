@@ -15,6 +15,8 @@ class Failure(StrEnum):
     OUTPUT = 'output_limit'
     TIMEOUT = 'timeout'
     MISSING_EXTRA = 'missing_extra'
+    OCR_MISSING = 'ocr_missing'
+    OCR_FAILED = 'ocr_failed'
     ENCRYPTED = 'encrypted'
     CORRUPT = 'corrupt'
     EMPTY = 'empty'

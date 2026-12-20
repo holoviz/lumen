@@ -1,8 +1,7 @@
 """
 The catalog's view: the sources the app serves and their tables, and which
-of them Lumen's assistant may use. The Data section shows it, and so does
-panel-flowdash's admin view as its Catalog section where there are no
-sidebar sections.
+of them Lumen's assistant may use. The admin view shows the Catalog
+when the app has no Data section.
 
 The table lists every table of every source with its row and column
 counts, read off the event loop; its switch turns a table off or on for
@@ -806,8 +805,7 @@ class CatalogSettings(Viewer):
                 items.append(enrich)
             if not drawer:
                 items.append({"label": "Edit descriptions", "icon": "edit", "action": "describe"})
-                if self._access_editor is not None:
-                    items.append({"label": "Edit access rules", "icon": "lock_open", "action": "access"})
+                items.append({"label": "Edit access rules", "icon": "lock_open", "action": "access"})
         if self.uploads is not None and self.uploads.may_delete(row["upload"], self._app):
             items.append({"label": "Delete upload", "icon": "delete", "action": "delete"})
         return items
@@ -896,7 +894,7 @@ class CatalogSettings(Viewer):
         )
         self._access_btn = pn.ui.Button(
             label="Access", icon="lock_open", variant="outlined", size="small", margin=0,
-            visible=self.editable and self._access_editor is not None, css_classes=["flowdash-catalog-access"],
+            visible=self.editable, css_classes=["flowdash-catalog-access"],
         )
         self._access_btn.on_click(lambda _event: self.open_access_editor())
         self._drawer_actions = pn.ui.Row(
@@ -1228,7 +1226,7 @@ class CatalogSettings(Viewer):
 
     def open_access_editor(self) -> bool:
         """Open the inline access rules editor for the selected table (admins only)."""
-        if not self.editable or self.selected is None or self._access_editor is None:
+        if not self.editable or self.selected is None:
             return False
         ref, table = self.selected
         row = self._row(ref, table)
@@ -1438,7 +1436,7 @@ class CatalogSettings(Viewer):
             self._access_summary.object = effective_access_html(effective, compact=True)
             self._access_row.visible = True
             self._access_btn.param.update(
-                visible=self._access_editor is not None, icon="lock" if not effective.is_empty else "lock_open",
+                visible=True, icon="lock" if not effective.is_empty else "lock_open",
             )
         else:
             self._access_row.visible = False

@@ -35,6 +35,7 @@ _TIMEOUT = 60
 _MAX_OUTPUT = 8 * 1024 * 1024
 _ERRORS = {
     'missing_extra': 'Install lumen[docs] to read PDF pages.',
+    'limit': 'Too many page elements for table detection.',
     'encrypted': 'Encrypted PDFs are not supported.',
     'empty': 'PDF has no pages.',
     'corrupt': 'Cannot read this PDF. It may be damaged or incomplete.',
@@ -237,7 +238,7 @@ def _decode(payload, document_id, version, extraction_id, number, limits=None):
             raise ValueError('Too many page elements.')
         result = _result(payload, {
             'media_box', 'crop_box', 'rotation', 'user_unit', 'text', 'boxes', 'status', 'page_count',
-        }, optional={'layout'})
+        }, optional={'layout', 'ocr_reason'})
         rotation, unit, count = result['rotation'], result['user_unit'], result['page_count']
         if (
             type(count) is not int or not 1 <= number <= count <= limits.pages or
@@ -246,18 +247,21 @@ def _decode(payload, document_id, version, extraction_id, number, limits=None):
             raise ValueError('Invalid page metadata.')
         geometry = PageGeometry(_bounds(result['media_box']), _bounds(result['crop_box']), rotation, unit)
         text, boxes, status = result['text'], result['boxes'], result['status']
+        reason = result.get('ocr_reason')
         if (
             not isinstance(text, str) or not isinstance(boxes, list) or
             len(text) != len(boxes) or len(text) > MAX_CHARS or
             status not in ('ok', 'empty', 'needs_ocr') or
-            (not text.strip() if status == 'ok' else bool(text))
+            (status == 'ok' and not text.strip()) or (status == 'empty' and text) or
+            (reason is not None and (status != 'needs_ocr' or reason not in ('image', 'encoding'))) or
+            (status == 'needs_ocr' and text and (reason != 'image' or len(text.strip()) > 64))
         ):
             raise ValueError('Invalid glyph data.')
         text.encode('utf-8')  # Reject unpaired surrogates before caching or indexing.
         return Page(
             document_id, version, extraction_id, number, count, geometry,
             status, text, tuple(None if b is None else quad(_bounds(b)) for b in boxes),
-            tuple(_layout(result.get('layout', []), text)),
+            tuple(_layout(result.get('layout', []), text)), ocr_reason=reason,
         )
     except (ValueError, KeyError, TypeError, OverflowError, RecursionError) as exc:
         raise DocumentError('corrupt', _ERRORS['corrupt']) from exc
@@ -297,6 +301,26 @@ async def read_pages(data, document_id, version, extraction_id, numbers):
         raise DocumentError('corrupt', _ERRORS['corrupt'])
     return [await asyncio.to_thread(_decode, line, document_id, version, extraction_id, n)
             for n, line in zip(numbers, lines, strict=True)]
+
+
+def _table_args(numbers, limits):
+    if not 1 <= len(numbers) <= MAX_BATCH or any(type(n) is not int or not 1 <= n <= limits.pages for n in numbers):
+        raise DocumentError('invalid_page', _ERRORS['invalid_page'])
+    return 'tables', json.dumps(numbers), limits.rss
+
+
+async def detect_tables(data: bytes, numbers: list[int], limits: Limits) -> bytes:
+    helper = _HELPER.with_name('pdf_tables.py')
+    return await _parse(data, helper, _table_args(numbers, limits), limits)
+
+
+def table_result(payload):
+    try:
+        if len(payload) > 1024 * 1024 or payload.count(b',') > 65536:
+            raise ValueError('Too many table elements.')
+        return _result(payload, {'method', 'grids'})
+    except (ValueError, KeyError, TypeError, RecursionError, OverflowError) as exc:
+        raise DocumentError('invalid_grid', 'Invalid table result.') from exc
 
 
 def _page_count(payload, limits):

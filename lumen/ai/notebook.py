@@ -7,7 +7,8 @@ The %%lumen and %lumen magics: ask a source a question from a cell.
     Which species was heaviest in {year}?
 
 The cell is the question, with `{name}` filled in from the notebook's
-variables (`{{` and `}}` for literal braces). The answer is shown and kept
+variables (`{{` and `}}` for literal braces). Only plain variable names
+are filled in: no attributes, items or format specs. The answer is shown and kept
 as `heaviest`, or `_lumen` without --as. `%lumen penguins How many rows?`
 asks in one line, where IPython fills in `{name}` itself.
 """
@@ -22,6 +23,7 @@ from .answer import ask
 
 _USAGE = "%lumen source [--as name] question"
 _FLAG = re.compile(r"\s*--(?:(confirm)|as[ =]\s*(\S+))(?=\s|$)")
+_FIELD = re.compile(r"\{\{|\}\}|\{([^{}]*)\}|[{}]")
 
 
 def _parse(line: str) -> tuple[str, str, str]:
@@ -45,6 +47,24 @@ def _parse(line: str) -> tuple[str, str, str]:
     return source, name, rest.strip()
 
 
+def _fill(text: str, namespace: dict) -> str:
+    """``text`` with each ``{name}`` replaced by that variable, and ``{{``/``}}`` by a brace."""
+    def field(match: re.Match) -> str:
+        token = match.group(0)
+        if token in ("{{", "}}"):
+            return token[0]
+        name = match.group(1)
+        if name is None or not name.isidentifier():
+            raise UsageError(
+                f"The question has a brace that is not a variable ({token!r}); "
+                "write {{ and }} for a literal brace, and {name} for a variable."
+            )
+        if name not in namespace:
+            raise UsageError(f"The question names {{{name}}}, which is not a variable here.")
+        return str(namespace[name])
+    return _FIELD.sub(field, text)
+
+
 @magics_class
 class LumenMagics(Magics):
 
@@ -63,14 +83,7 @@ class LumenMagics(Magics):
                 f"put the question in the cell. {_USAGE}"
             )
         else:
-            try:
-                question = cell.strip().format_map(namespace)
-            except KeyError as e:
-                raise UsageError(f"The question names {{{e.args[0]}}}, which is not a variable here.") from e
-            except (ValueError, IndexError, AttributeError) as e:
-                raise UsageError(
-                    f"The question has a brace that is not a variable ({e}); write {{{{ and }}}} for a literal brace."
-                ) from e
+            question = _fill(cell.strip(), namespace)
         if not question:
             raise UsageError("Write the question after the source, or in the cell below %%lumen.")
         answer = ask(namespace[source], question)

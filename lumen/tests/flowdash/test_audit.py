@@ -10,7 +10,6 @@ from types import SimpleNamespace
 import pytest
 
 pytest.importorskip("duckdb")
-pytest.importorskip("panel_flowdash")
 
 from bokeh.document import Document
 from panel.io.document import set_curdoc

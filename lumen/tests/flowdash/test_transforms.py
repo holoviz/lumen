@@ -4,9 +4,8 @@ import pandas as pd
 import pytest
 
 pytest.importorskip("duckdb")
-config_choices = pytest.importorskip("panel_flowdash.config_choices")
 
-from panel_flowdash import FlowDash
+from panel_flowdash import FlowDash, config_choices
 from panel_flowdash.agent import DashboardOps, OperationError
 
 from lumen.flowdash import (

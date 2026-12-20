@@ -318,8 +318,6 @@ def test_an_admin_connects_a_source_that_comes_back_after_a_restart(context, tmp
 # ---------------------------------------------------------------------------
 # A connected source's credentials
 
-pytest.importorskip("panel_flowdash.secret_store")
-
 SECRET_URL = "postgresql://ana:hunter2@db.example.com/fleet"
 
 

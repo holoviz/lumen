@@ -4,8 +4,7 @@ reusable ``PermissionEditor`` and ``PermissionDialog`` in Lumen's Data section.
 
 Shows each resource's effective access rule including inheritance (source to
 table, source and tables to metric), previews changes live, warns and refuses
-rules that would lock out the saving admin, and hides interactive editors when
-running against a ``panel-flowdash`` release without ``permission_editor``.
+rules that would lock out the saving admin.
 """
 from __future__ import annotations
 
@@ -13,14 +12,18 @@ import typing as t
 
 from collections.abc import Callable, Sequence
 
-from panel_flowdash.admin import chip
+import panel as pn
+
+from panel_flowdash.admin import PermissionDialog, PermissionEditor, chip
 from panel_flowdash.auth import Permission
 from panel_flowdash.project import Problem
 
+from ..documents.policy import Policy
 from .access import (
     EffectiveAccess, access_badge, describe_permission, lockout_reason,
     session_identity,
 )
+from .doc_viewer_pane import plain_text
 from .markup import esc
 
 ACCESS_CSS = """
@@ -33,17 +36,85 @@ ACCESS_CSS = """
 """
 
 
-def _permission_editor_classes() -> tuple[t.Any, t.Any] | None:
-    try:
-        from panel_flowdash.admin import PermissionDialog, PermissionEditor
-    except ImportError:
-        return None
-    return PermissionEditor, PermissionDialog
+def document_access_editor(sharing, rules, *, document, on_save, on_cancel):
+    """Preview exact sign-in IDs. The general permission editor also accepts groups and public grants."""
+    parent = sharing.collection
+    current = (sharing.restriction or parent) if document else parent
+    inherit = pn.ui.Checkbox(label="Use collection settings", value=document and sharing.restriction is None,
+                             visible=document, margin=0)
+    if document:
+        readers = pn.ui.MultiChoice(label="Collection readers", options=sorted(parent.readers),
+                                    value=sorted(current.readers & parent.readers), sizing_mode="stretch_width")
+        field = "value"
+    else:
+        readers = pn.ui.TextAreaInput(label="Reader IDs", value="\n".join(sorted(current.readers)), rows=2,
+                                       helper_text="One sign-in ID per line. Leave empty for owner only.",
+                                       sizing_mode="stretch_width")
+        field = "value_input"
+    readers.margin = 0
+    assistant = pn.ui.Switch(label="Allow assistant access", margin=0,
+                             value=current.assistant and (not document or parent.assistant))
+    summary = plain_text()
+    warning = pn.ui.Typography("", color="warning", variant="body2", margin=0)
+    save = pn.ui.Button(label="Save access", variant="contained", color="primary", margin=0)
+    cancel = pn.ui.Button(label="Cancel", variant="text", margin=0)
 
+    def draft():
+        if inherit.value and document:
+            return None
+        if sharing.delegated:
+            ids = frozenset()
+        elif document:
+            ids = parent.readers.intersection(readers.value)
+        else:
+            ids = frozenset(s.strip() for s in readers.value_input.split("\n") if s.strip()) - {sharing.owner}
+        return Policy(ids, assistant.value and (not document or parent.assistant))
 
-def permission_editor_supported() -> bool:
-    """Whether ``panel_flowdash`` provides the reusable ``PermissionEditor`` and ``PermissionDialog``."""
-    return _permission_editor_classes() is not None
+    def preview(*events):
+        policy = draft() or parent
+        names = ", ".join(sorted(policy.readers)) or "Owner only"
+        reason = ""
+        if not document and any(r != r.strip() or "\n" in r or "\r" in r for r in current.readers):
+            reason = "An existing ID cannot be edited one per line. Ask the administrator to update the policy."
+        elif sharing.principal != sharing.owner and sharing.principal not in policy.readers:
+            reason = "This change would remove your access. Keep your sign-in ID in the list."
+        with pn.io.hold():
+            readers.visible = not sharing.delegated and not inherit.value
+            assistant.visible = not inherit.value
+            assistant.disabled = document and not parent.assistant
+            save.disabled = bool(reason)
+            warning.object = reason
+            summary.object = f"Readers: {names} · Assistant: {'On' if policy.assistant else 'Off'}"
+
+    async def submit(event):
+        if not save.disabled:
+            save.disabled = True
+            try:
+                await on_save(draft())
+            finally:
+                preview()
+
+    readers.param.watch(preview, field)
+    assistant.param.watch(preview, "value")
+    inherit.param.watch(preview, "value")
+    save.on_click(submit)
+    cancel.on_click(on_cancel)
+    preview()
+    inherited = [f"{name}: {describe_permission(rule)}" for name, rule in rules.items()
+                 if rule and not rule.is_empty and (document or name != "Document")]
+    if document:
+        inherited.append(f"Collection assistant: {'On' if parent.assistant else 'Off'}")
+    if sharing.delegated:
+        inherited.append("Delegated collection: only the owner can read these files.")
+    return pn.ui.Paper(
+        pn.ui.Typography("Document access" if document else "Collection access", variant="h6", margin=0),
+        plain_text(f"Owner: {sharing.owner}"), inherit, readers, assistant,
+        pn.ui.Typography("Effective access", variant="subtitle2", margin=0), summary,
+        plain_text("\n".join(inherited)),
+        pn.ui.Typography("Readers must also pass every applicable project rule. Assistant use requires model consent.",
+                         variant="body2", margin=0), warning,
+        pn.ui.Row(save, cancel, sx={"gap": 1}), variant="outlined", sizing_mode="stretch_width", sx={"p": 2, "gap": 1.5},
+    )
 
 
 def effective_access_html(effective: EffectiveAccess, *, compact: bool = False) -> str:
@@ -118,12 +189,7 @@ def build_access_editor(
     project: t.Any = None,
     on_save: Callable[[Permission], Sequence[Problem]] | None = None,
     on_cancel: Callable[[], t.Any] | None = None,
-) -> t.Any:
-    """Create a ``PermissionEditor`` configured for Lumen's Data pages, or None if unavailable."""
-    classes = _permission_editor_classes()
-    if classes is None:
-        return None
-    PermissionEditor, _ = classes
+) -> PermissionEditor:
     return PermissionEditor(
         title=title,
         caption_text="Comma-separated user or group names. Leave all fields empty to clear this resource's own rule.",
@@ -139,12 +205,7 @@ def build_access_editor(
     )
 
 
-def build_access_dialog(*, app: t.Any = None, project: t.Any = None) -> t.Any:
-    """Create a ``PermissionDialog`` configured for Lumen's source cards, or None if unavailable."""
-    classes = _permission_editor_classes()
-    if classes is None:
-        return None
-    _, PermissionDialog = classes
+def build_access_dialog(*, app: t.Any = None, project: t.Any = None) -> PermissionDialog:
     return PermissionDialog(
         app=app,
         project=project,

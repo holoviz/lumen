@@ -69,10 +69,9 @@ import panel as pn
 import param
 
 from ..sources.base import Source, source_root
-from ..sources.ingest import read_file_to_dataframes
 from .access import is_admin
 from .project import (
-    Problem, Project, ProjectError, ProjectSection, Section, register_section,
+    Problem, Project, ProjectError, Section, register_section,
 )
 
 if t.TYPE_CHECKING:
@@ -230,6 +229,7 @@ def read_frames(context: dict[str, t.Any], file: t.BinaryIO, alias: str, filenam
     stored as Parquet in the upload's directory for a DuckDB source to read.
     """
     from ..sources.data import resolve_data
+    from ..sources.ingest import read_file_to_dataframes
 
     result = read_file_to_dataframes(file, extension_of(filename), alias=alias, sheet_name=context.get("sheet") or None)
     if result is None or not result.tables:
@@ -359,15 +359,11 @@ def _settings_view(project: Project, editable: bool) -> t.Any:
 def _register() -> None:
     from .metrics import _LumenSection
 
-    admin = {
-        key: value for key, value in {"settings_view": _settings_view, "group": "Data"}.items()
-        if key in getattr(ProjectSection, "__dataclass_fields__", {})
-    }
-    register_section((_LumenSection if admin else ProjectSection)(
+    register_section(_LumenSection(
         SECTION, load_section, title="Uploads", icon="upload_file",
         description="Let people add data files to the app. An upload is a source everyone who can open the app "
         "can use in dashboards and, unless its table is turned off for it, the assistant.",
-        **admin,
+        settings_view=_settings_view, group="Data",
     ))
 
 

@@ -4,6 +4,7 @@ import os
 import re
 import warnings
 
+from collections.abc import Iterator
 from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import (
@@ -201,6 +202,14 @@ PYDANTIC_AI_PROVIDERS = frozenset({
 })
 
 _SECRET_PARAM = re.compile(r"key|secret|token|password|credential", re.IGNORECASE)
+# Settings named like a secret that are limits on the output, kept when their value is a number
+_TOKEN_LIMITS = frozenset({"max_tokens", "max_output_tokens", "max_completion_tokens", "max_new_tokens"})
+
+
+def _is_secret(name: str, value: Any) -> bool:
+    if name in _TOKEN_LIMITS and (value is None or (isinstance(value, int) and not isinstance(value, bool))):
+        return False
+    return bool(_SECRET_PARAM.search(name))
 
 
 @dataclass(frozen=True)
@@ -224,7 +233,7 @@ def _fingerprint(obj: param.Parameterized) -> str:
     settings = {
         key: value for key, value in values.items()
         # Private params, e.g. _ready, are state, not settings
-        if key != "name" and not key.startswith("_") and not _SECRET_PARAM.search(key)
+        if key != "name" and not key.startswith("_") and not _is_secret(key, value)
         and isinstance(value, (str, int, float, bool, type(None), list, dict))
     }
     # An agent can bring an LLM of its own, which answers in place of the Planner's
@@ -297,7 +306,11 @@ def _client_settings(model: "Model") -> list | None:
 
     settings = []
     while True:
-        settings.append(json.dumps(getattr(model, "settings", None), sort_keys=True, default=repr))
+        try:
+            settings.append(json.dumps(getattr(model, "settings", None), sort_keys=True, default=repr))
+        except (TypeError, ValueError):
+            # Keys no sort can order, e.g. str and int mixed, tell no account apart reliably
+            return None
         if not isinstance(model, WrapperModel):
             break
         model = model.wrapped
@@ -358,7 +371,7 @@ def _public_settings(settings: dict | None) -> dict | None:
     """Model settings without credentials: headers can carry an Authorization token."""
     if not settings:
         return settings
-    return {k: v for k, v in settings.items() if k != "extra_headers" and not _SECRET_PARAM.search(k)}
+    return {k: v for k, v in settings.items() if k != "extra_headers" and not _is_secret(k, v)}
 
 
 def _unsupported_provider(name: str) -> TypeError:
@@ -454,25 +467,28 @@ async def shared_rows(answer: Any, rows: "pd.DataFrame") -> "pd.DataFrame | None
     return masked(rows, also=shown.masked)[0]
 
 
-def _shapes(df: "pd.DataFrame | None") -> list:
+def _shapes(df: "pd.DataFrame | None") -> Iterator[Any]:
     """
-    The result in each shape a type could take it in: the cell of a
-    one-cell result, the values of a one-column one, the row of a one-row
-    one, and the rows as records. Only the shapes the result has.
+    Yield the shapes the result has: a single cell, the values of a single
+    column, a single row, then all rows as records. Values are Python
+    objects with missing values represented by None.
     """
     if df is None or df.empty:
-        return []
-    # object dtype hands back Python numbers rather than numpy ones
-    records = df.astype(object).where(df.notna(), None).to_dict("records")
-    shapes: list = []
+        return
     if len(df.columns) == 1:
-        column = [row[df.columns[0]] for row in records]
-        shapes += [column[0]] if len(column) == 1 else []
-        shapes.append(column)
+        column = df.iloc[:, 0]
+        if column.hasnans:
+            column = column.astype(object).where(column.notna(), None)
+        values = column.tolist()
+        if len(values) == 1:
+            yield values[0]
+        yield values
+        records = [{column.name: value} for value in values]
+    else:
+        records = df.astype(object).where(df.notna(), None).to_dict("records")
     if len(records) == 1:
-        shapes.append(records[0])
-    shapes.append(records)
-    return shapes
+        yield records[0]
+    yield records
 
 
 def _openai_identity(llm: "Llm") -> dict[str, str]:

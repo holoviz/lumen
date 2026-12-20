@@ -1,11 +1,14 @@
 """Durable staged jobs for one project owner. Call from worker threads, not Tornado."""
 
+import asyncio
 import math
 import random
 import time
 
-from dataclasses import dataclass
-from typing import BinaryIO
+from dataclasses import dataclass, replace
+from importlib.metadata import PackageNotFoundError, version as package_version
+from itertools import batched
+from typing import TYPE_CHECKING, BinaryIO
 from uuid import uuid4
 
 from . import blobs
@@ -13,8 +16,14 @@ from .models import DocumentError, Version
 from .policy import unavailable
 from .progress import Failure, Progress
 from .store import SQLiteStore, Target
+from .tables import annotate
+
+if TYPE_CHECKING:
+    from .isolation import PodmanLauncher
 
 HOSTED_PROFILE = 'podman-v1:'
+TABLES_SUFFIX = ':tables-v1'
+TABLES_HINT = 'Install lumen[docs-tables] to detect PDF tables.'
 _MAX_ATTEMPTS = 4
 _NEXT = """
     SELECT j.* FROM jobs j JOIN collections c USING (collection_id)
@@ -31,6 +40,93 @@ def _finish(db, job_id, state, error=None):
         'UPDATE jobs SET state=?, error=?, blob_key=NULL, token=NULL, expires=NULL WHERE id=?',
         (state, error, job_id),
     )
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class PDFTables:
+    """Extract tables from trusted PDFs. A launcher requires prior validation by the hosted queue."""
+
+    launcher: 'PodmanLauncher | None' = None
+
+    @property
+    def profile(self) -> str:
+        # The library and worker depend on the queue defined in this module.
+        from .library import DocumentLibrary
+
+        if self.launcher is not None:
+            return self.launcher.profile + TABLES_SUFFIX
+        try:
+            detector = package_version('pdfplumber')
+        except PackageNotFoundError as exc:
+            raise DocumentError('missing_extra', TABLES_HINT) from exc
+        return f'{DocumentLibrary.parser_profile()}{TABLES_SUFFIX}:pdfplumber-{detector}'
+
+    @staticmethod
+    def matches(current: str, base: str) -> bool:
+        """Direct reads need the same text parser, not the optional table detector."""
+        profile = base + TABLES_SUFFIX
+        if base.startswith(HOSTED_PROFILE):
+            return current == profile
+        prefix, _, detector = current.partition(':pdfplumber-')
+        return prefix == profile and bool(detector) and ':' not in detector
+
+    @staticmethod
+    def _annotate(page, payload):
+        from . import worker  # The worker imports JobQueue from this module.
+
+        try:
+            return annotate(page, worker.table_result(payload))
+        except DocumentError as exc:
+            if exc.code == 'missing_extra':
+                raise
+            return replace(page, table_error=exc.code)
+        except (ValueError, KeyError, TypeError, RecursionError, OverflowError):
+            return replace(page, table_error='invalid_grid')
+
+    async def _detect(self, pages, data, limits):
+        from . import worker
+
+        numbers = [page.page for page in pages if page.status == 'ok']
+        if not numbers:
+            return pages
+        try:
+            if self.launcher is None:
+                payload = await worker.detect_tables(data, numbers, limits)
+            else:
+                payload = await self.launcher.detect_tables(data, numbers)
+            lines = payload.splitlines()
+            if len(lines) != len(numbers):
+                if len(lines) == 1:
+                    # A document-level refusal precedes the individual page responses.
+                    worker.table_result(lines[0])
+                raise DocumentError('invalid_grid', 'Expected one table result per page.')
+            results = dict(zip(numbers, lines, strict=True))
+            return [self._annotate(page, results[page.page]) if page.page in results else page for page in pages]
+        except DocumentError as exc:
+            if exc.code == 'missing_extra':
+                raise DocumentError(exc.code, TABLES_HINT) from exc
+            if exc.code == 'containment_required':
+                raise
+            return [replace(page, table_error=exc.code) if page.page in numbers else page for page in pages]
+
+    def __call__(self, stream: BinaryIO, version: Version):
+        from . import worker
+        from .library import pdf_pages
+
+        if version.parser_profile != self.profile:
+            raise DocumentError('changed', 'Use the matching table extraction profile.')
+        limits = self.launcher.limits if self.launcher is not None else worker.Limits()
+        data = stream.read(limits.max_bytes + 1)
+        if len(data) > limits.max_bytes:
+            raise DocumentError('limit', 'Input exceeds the worker byte limit.')
+        reader = self.launcher.read_page if self.launcher is not None else worker.read_page
+        batch_reader = None if self.launcher is not None else worker.read_pages
+        pages = pdf_pages(version, lambda: data, reader, {}, lambda: None, batch_reader)
+        with asyncio.Runner() as runner:
+            if self.launcher is not None:
+                runner.run(self.launcher.check(tables=True))
+            for batch in batched(pages, worker.MAX_BATCH):
+                yield from runner.run(self._detect(batch, data, limits))
 
 
 @dataclass(frozen=True, slots=True)
@@ -99,16 +195,21 @@ class JobQueue:
                     db.execute('UPDATE jobs SET priority=max(priority, ?) WHERE id=?', (priority, old['id']))
                     return old['id']
                 _finish(db, old['id'], 'cancelled', Failure.CHANGED)
-            job_id = uuid4().hex
-            db.execute(
-                'INSERT INTO jobs(collection_id,external_id,stage,profile,id,expected,generation,policy_revision,'
-                'title,trusted,blob_key,digest,size,priority,state,ready) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
-                (*key, job_id, target.expected.version if target.expected else None, target.generation,
-                 target.policy_revision, title, trusted, staged.install(), staged.digest, staged.size,
-                 priority, 'queued', self.clock()),
-            )
+            job_id = self._insert(db, target, staged, title, stage, profile, trusted, priority)
         if old:
             self._discard(old)
+        return job_id
+
+    def _insert(self, db, target, staged, title, stage, profile, trusted, priority):
+        job_id = uuid4().hex
+        db.execute(
+            'INSERT INTO jobs(collection_id,external_id,stage,profile,id,expected,generation,policy_revision,'
+            'title,trusted,blob_key,digest,size,priority,state,ready) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+            (target.collection_id, target.external_id, stage, profile, job_id,
+             target.expected.version if target.expected else None, target.generation,
+             target.policy_revision, title, trusted, staged.install(), staged.digest, staged.size,
+             priority, 'queued', self.clock()),
+        )
         return job_id
 
     def _discard(self, row):
@@ -250,17 +351,34 @@ class JobQueue:
         """Publish a validated trusted input and release its lease atomically."""
         return self._complete(lease, contained_profile=None)
 
-    def _complete(self, lease: Lease, *, contained_profile: str | None) -> Version:
-        with self.store.transaction(write=True) as db:
-            row = self._leased(db, lease)
-            target = self._target(db, row)
-            if not row['trusted'] and (
-                row['profile'] != contained_profile or not row['profile'].startswith(HOSTED_PROFILE)
-            ):
-                raise DocumentError('containment_required', 'Untrusted input requires a supported sandbox launcher.')
+    def _publication(self, db, lease, contained_profile):
+        row = self._leased(db, lease)
+        target = self._target(db, row)
+        if row['trusted']:
+            valid = contained_profile is None
+        else:
+            valid = row['profile'] == contained_profile and row['profile'].startswith(HOSTED_PROFILE)
+        if not valid:
+            raise DocumentError(Failure.CONTAINMENT, 'Job requires the matching parser and trust profile.')
+        staged = blobs.StagedBlob(self.store._directory / row['blob_key'], row['digest'], row['size'])
+        return row, target, staged
+
+    def _complete(self, lease: Lease, *, contained_profile: str | None, stage_index=None) -> Version:
+        candidate = None
+        if stage_index is None:
+            transaction = self.store.transaction(write=True)
+        else:
+            # Extract outside the writer lock. The index hands back its final transaction
+            # so the evidence, current version and job status become visible together.
+            with self.store.transaction() as db:
+                row, target, staged = self._publication(db, lease, contained_profile)
+            candidate = self.store._candidate(target, staged, row['profile'])
+            transaction = stage_index(candidate)
+        with transaction as db:
+            row, target, staged = self._publication(db, lease, contained_profile)
             key = row['blob_key']
-            staged = blobs.StagedBlob(self.store._directory / key, row['digest'], row['size'])
-            version = self.store._publish(db, target, staged, row['title'], row['profile'], installed_key=key)
+            version = self.store._publish(db, target, staged, row['title'], row['profile'],
+                                          installed_key=key, candidate=candidate)
             self._leased(db, lease)
             _finish(db, lease.id, 'succeeded')
             reused = db.execute('SELECT blob_key FROM versions WHERE version=?', (version.version,)).fetchone()[0] != key

@@ -14,24 +14,14 @@ from lumen.documents.connectors.base import (
 )
 from lumen.documents.connectors.local import LocalConnector
 from lumen.documents.index import PassageIndex
-from lumen.documents.jobs import HOSTED_PROFILE, JobQueue, TransientError
+from lumen.documents.jobs import HOSTED_PROFILE, TransientError
 from lumen.documents.models import Version
 from lumen.documents.policy import Access, Policy
-from lumen.documents.store import SQLiteStore
 from lumen.documents.strategy import ReadPolicy
 from lumen.documents.sync import SyncJob
 from lumen.tests.documents.test_index import page
 
 pytestmark = pytest.mark.skipif(os.name != 'posix', reason='Local storage requires POSIX')
-
-
-@pytest.fixture
-def queue(tmp_path):
-    store = SQLiteStore(tmp_path / 'state', 'project', lambda *_: Access('Ada', write=True))
-    with store.transaction() as db:
-        if not db.execute("SELECT 1 FROM pragma_module_list WHERE name='fts5'").fetchone():
-            pytest.skip('SQLite lacks FTS5')
-    return JobQueue(store)
 
 
 @pytest.fixture
@@ -474,7 +464,38 @@ async def test_reject_invalid_settings(job, queue, folder):
             SyncJob(queue, job.collection, folder, trusted=True)
 
 
-@pytest.mark.parametrize('metadata', [dict(external_id=1), dict(validator=1), dict(validator=' '), dict(label=1), dict(mime=1)])
+@pytest.mark.parametrize(('original', 'current', 'replaced'), [
+    (dict(content_hash='a'), dict(content_hash='a', changed_at=2), False),
+    (dict(content_hash='a'), dict(content_hash='b'), True),
+    (dict(content_hash='a'), dict(changed_at=2), False),
+    (dict(changed_at=1), dict(changed_at=1), False),
+    (dict(changed_at=1), dict(changed_at=2), True),
+    ({}, {}, False),
+])
+async def test_sync_compares_provider_content_not_validators(job, folder, original, current, replaced):
+    folder.put('a', b'original')
+    folder.items['a'] = replace(folder.items['a'], **original)
+    assert (await job.run()).ready == 1
+    old, = job.store.list()
+    job.store.delete(old.document_id)
+    folder.put('a', b'modified' if replaced else b'original', 'v2')
+    folder.items['a'] = replace(folder.items['a'], **current)
+    progress = await job.run()
+    assert progress.state == 'complete'
+    if replaced:
+        assert progress.ready == 1
+        new, = job.store.list()
+        assert new.document_id != old.document_id
+    else:
+        assert progress.discovered == 0
+        assert not job.store.list()
+        assert folder.downloads == ['a']
+
+
+@pytest.mark.parametrize('metadata', [
+    dict(external_id=1), dict(validator=1), dict(validator=' '), dict(label=1), dict(mime=1),
+    dict(content_hash=1), dict(content_hash=' '), dict(changed_at='unknown'), dict(changed_at=float('inf')), dict(changed_at=float('nan')),
+])
 def test_invalid_provider_metadata(metadata):
     item = RemoteItem('a', 'a', 1, 'application/pdf', 'v1')
     with pytest.raises(ValueError):

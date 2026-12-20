@@ -1,5 +1,6 @@
 """Playwright UI test for the browser tab's title in Lumen's FlowDash app."""
 import getpass
+import re
 
 import pytest
 
@@ -21,6 +22,13 @@ def stop_servers():
     from panel.io.state import state
 
     state.kill_all_servers()
+
+
+def test_the_tab_uses_the_hosts_default_title(page, tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    routes = build_routes([], db_path=tmp_path / "dash.db", default_title="Fleet")
+    serve_component(page, routes, subpaths=True)
+    expect(page).to_have_title(re.compile(r"(?:^| · )Fleet$"), timeout=20000)
 
 
 def test_the_tab_reads_lumen_until_an_admin_saves_a_title(page, tmp_path, monkeypatch):

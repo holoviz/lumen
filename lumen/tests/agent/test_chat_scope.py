@@ -4,7 +4,6 @@ from types import SimpleNamespace
 import pytest
 
 pytest.importorskip("duckdb")
-pytest.importorskip("panel_flowdash.home")
 
 from panel_flowdash import AssetModel
 from panel_flowdash.home import DataChip, set_chat_scope
@@ -45,6 +44,19 @@ def ctx(session):
 
 def scope(session, *ids):
     set_chat_scope(session.editor.dashboard, [DataChip(id=i, label=i) for i in ids])
+
+
+@pytest.mark.parametrize('value', ['::document:' + '0' * 32, '::collection:gone', '::unknown', '::document:data::orders'])
+async def test_unresolved_document_chips_never_grant_a_table(ctx, session, value):
+    scope(session, value)
+    selected = Scope.of(session.deps.scope, session.editor.context)
+    assert selected.documents == ()
+    with pytest.raises(ModelRetry, match='The sources are: none'):
+        await list_tables(ctx)
+    mixed = Scope.of([value, chip_id('data', 'orders')], session.editor.context)
+    assert mixed.documents == ()
+    assert mixed.describe().startswith('data.orders')
+    assert value not in mixed.describe()
 
 
 async def test_without_chips_the_agent_uses_all_the_data(ctx, session):
