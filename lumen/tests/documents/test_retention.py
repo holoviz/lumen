@@ -13,13 +13,15 @@ from unittest.mock import AsyncMock, Mock
 import pytest
 
 from lumen.documents import DocumentError, store
+from lumen.documents.connectors.base import ConnectionDenied
 from lumen.documents.connectors.local import LocalConnector
 from lumen.documents.index import PassageIndex
 from lumen.documents.isolation import PodmanLauncher
-from lumen.documents.jobs import JobQueue
+from lumen.documents.jobs import JobQueue, TransientError
 from lumen.documents.models import Version
 from lumen.documents.policy import Access, Policy
 from lumen.documents.store import SQLiteStore
+from lumen.documents.strategy import ReadPolicy
 from lumen.flowdash.documents import Folder, ProjectDocuments
 from lumen.tests.documents.test_index import page, publish
 from lumen.tests.flowdash.test_documents import (
@@ -345,6 +347,69 @@ async def test_connected_exclusion_survives_rescan_and_restart(project, synced_f
         assert not restarted.list()
 
 
+@pytest.mark.parametrize('case', ['file_cap', 'byte_cap', 'unreadable', 'oversized'])
+async def test_removed_files_do_not_count_toward_sync(synced_file, case, monkeypatch):
+    session, key, doc, path = synced_file
+    session.delete(doc)
+    os.utime(path, (1, 1))  # Force a content check even with a cached validator.
+    job, _ = session._job(key)
+    expected = (0, 0)
+    if case == 'unreadable':
+        monkeypatch.setattr(job.connector, 'stat', AsyncMock(side_effect=PermissionError))
+    elif case == 'oversized':
+        job.limit = path.stat().st_size - 1
+    else:
+        expected = (1, 4)
+        path.with_name('Keep.pdf').write_bytes(b'keep')
+        job.policy = ReadPolicy(confirm_files=1) if case == 'file_cap' else ReadPolicy(confirm_bytes=4)
+
+    progress = await job.run()
+    assert progress.state == 'complete'
+    assert progress.failed == 0
+    assert (progress.discovered, progress.size) == expected
+    with session._store.transaction() as db:
+        assert db.execute('SELECT count(*) FROM sync_work').fetchone()[0] == expected[0]
+    scan, = session.library().scans
+    assert (scan.files, scan.size) == expected
+    assert not scan.queued and not scan.errors
+
+
+@pytest.mark.parametrize('error', [ConnectionDenied, TransientError])
+async def test_exclusion_check_preserves_provider_failures(synced_file, monkeypatch, error):
+    session, key, doc, path = synced_file
+    session.delete(doc)
+    os.utime(path, (1, 1))
+    job, _ = session._job(key)
+    monkeypatch.setattr(job.connector, 'stat', AsyncMock(side_effect=error))
+    now = 0
+    job.queue.clock = lambda: now
+    if error is TransientError:
+        for _ in range(3):
+            progress = await job.run()
+            assert progress.state == 'retrying' and progress.queued == 0
+            now = progress.retry_at
+    progress = await job.run()
+    assert progress.state == 'failed'
+    assert progress.discovered == progress.failed == 0
+
+
+async def test_removed_file_is_read_only_when_its_validator_changes(synced_file, monkeypatch):
+    session, key, doc, path = synced_file
+    path.write_bytes(b'changed before removal')
+    session.delete(doc)
+    job, _ = session._job(key)
+    read = Mock(wraps=job.connector._read)
+    monkeypatch.setattr(job.connector, '_read', read)
+    assert (await job.run()).discovered == 0
+    read.assert_not_called()
+    os.utime(path, (1, 1))
+    assert (await job.run()).discovered == 0
+    assert read.called
+    read.reset_mock()
+    assert (await job.run()).discovered == 0
+    read.assert_not_called()
+
+
 @pytest.mark.parametrize('change', ['edit_before', 'rename', 'chmod', 'utime', 'xattr', 'rewrite', 'edit_after'])
 async def test_only_new_content_republishes_a_removed_file(synced_file, change):
     session, key, doc, path = synced_file
@@ -383,7 +448,7 @@ async def test_only_new_content_republishes_a_removed_file(synced_file, change):
         assert not session.list()
 
 
-@pytest.mark.parametrize('state', ['in_trash', 'purged', 'upgraded', 'future_mtime'])
+@pytest.mark.parametrize('state', ['in_trash', 'purged', 'upgraded', 'no_validator', 'future_mtime'])
 async def test_reused_provider_id_gets_a_new_document(project, synced_file, state):
     """Only a change after removal can replace the file, even if the last sync was stale."""
     session, key, doc, path = synced_file
@@ -394,11 +459,13 @@ async def test_reused_provider_id_gets_a_new_document(project, synced_file, stat
     session.delete(doc)
     if state == 'purged':
         session.purge(doc)
-    elif state == 'upgraded':
+    elif state in ('upgraded', 'no_validator'):
         with session._store.transaction(write=True) as db:
-            db.execute('ALTER TABLE sync_exclusions DROP COLUMN content_digest')
-            db.execute('ALTER TABLE sync_manifest DROP COLUMN content_digest')
-            db.execute('ALTER TABLE documents DROP COLUMN displaced')
+            db.execute('ALTER TABLE sync_exclusions DROP COLUMN validator')
+            if state == 'upgraded':
+                db.execute('ALTER TABLE sync_exclusions DROP COLUMN content_digest')
+                db.execute('ALTER TABLE sync_manifest DROP COLUMN content_digest')
+                db.execute('ALTER TABLE documents DROP COLUMN displaced')
     restarted = ProjectDocuments(project).session(app())
     job, _ = restarted._job(key)
     assert (await job.run()).discovered == 0

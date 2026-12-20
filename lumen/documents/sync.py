@@ -56,6 +56,10 @@ _SCHEMA = (
     )''',
 )
 
+# Pending content checks count only once publication releases the exclusion.
+VISIBLE_WORK = '''SELECT w.* FROM sync_work w LEFT JOIN sync_exclusions e USING (collection_id, external_id)
+                  WHERE e.external_id IS NULL'''
+
 
 def prioritize(db, collection, external_id):
     db.execute("UPDATE sync_work SET priority=1 WHERE collection_id=? AND external_id=? AND state='queued'",
@@ -284,10 +288,10 @@ class SyncJob:
     def _progress(self, db):
         job = self._job(db)
         state = 'retrying' if job['retry_at'] is not None else job['state']
-        row = db.execute('''SELECT count(*), coalesce(sum(size), 0), total(state='queued'), total(state='unchanged'),
-                            total(state='ready'), total(state='failed'), max(partial)
-                            FROM sync_work LEFT JOIN passage_builds USING (extraction_id)
-                            WHERE collection_id=?''', (self.collection,)).fetchone()
+        row = db.execute(f'''SELECT count(*), coalesce(sum(size), 0), total(state='queued'), total(state='unchanged'),
+                             total(state='ready'), total(state='failed'), max(partial)
+                             FROM ({VISIBLE_WORK}) LEFT JOIN passage_builds USING (extraction_id)
+                             WHERE collection_id=?''', (self.collection,)).fetchone()
         return SyncProgress(state, *map(int, row[:6]), state != 'complete' or bool(row[6]), job['retry_at'])
 
     def progress(self) -> SyncProgress:
@@ -342,8 +346,13 @@ class SyncJob:
             try:
                 if page.cursor is not None:
                     db.execute('INSERT INTO sync_cursors VALUES (?, ?)', (self.collection, page.cursor))
-                db.executemany('INSERT INTO sync_work(collection_id, external_id, item, size) VALUES (?,?,?,?)',
-                               ((self.collection, i.external_id, json.dumps(asdict(i)), i.size) for i in page.items))
+                # Only a local snapshot pins a validator to the bytes checked at removal.
+                db.executemany('''INSERT INTO sync_work(collection_id, external_id, item, size)
+                                  SELECT ?1, ?2, ?3, ?4 WHERE NOT EXISTS (
+                                      SELECT 1 FROM sync_exclusions
+                                      WHERE collection_id=?1 AND external_id=?2 AND validator=?5)''',
+                               ((self.collection, i.external_id, json.dumps(asdict(i)), i.size, i.validator)
+                                for i in page.items))
             except sqlite3.IntegrityError as exc:
                 raise DocumentError('incomplete', 'Repeated cursor or item.') from exc
             state = 'indexing' if page.complete else 'discovering'
@@ -388,9 +397,11 @@ class SyncJob:
         with self._write(token) as db:
             if exclusion:
                 previous = exclusion['content_digest']
-                if previous is None:
-                    db.execute('UPDATE sync_exclusions SET content_digest=? WHERE collection_id=? AND external_id=?',
-                               (content_digest, self.collection, item.external_id))
+                local = isinstance(self.connector, LocalConnector)
+                if content_digest and (previous is None or (local and previous == content_digest)):
+                    db.execute('''UPDATE sync_exclusions SET content_digest=?, validator=?
+                                  WHERE collection_id=? AND external_id=?''',
+                               (content_digest, item.validator if local else None, self.collection, item.external_id))
                 # Only compare like fingerprints. Missing evidence never releases a removed item.
                 if (previous and content_digest and previous != content_digest and
                         previous.partition(':')[0] == content_digest.partition(':')[0]):
@@ -545,14 +556,21 @@ class SyncJob:
         return bytes(data)
 
     async def _process(self, token, item, exclusion):
-        if await self.connector.stat(item) != item:
-            raise DocumentError('changed', 'File changed after discovery.')
         data = None
         content_digest = item.fingerprint
-        if exclusion and isinstance(self.connector, LocalConnector):
-            # Keep discovery metadata-only and reuse these exact bytes for publication.
-            data = await self._download(item)
-            content_digest = 'sha256:' + hashlib.sha256(data).hexdigest()
+        try:
+            if await self.connector.stat(item) != item:
+                raise DocumentError('changed', 'File changed after discovery.')
+            if exclusion and isinstance(self.connector, LocalConnector):
+                # Reuse the exact bytes checked for publication.
+                data = await self._download(item)
+                content_digest = 'sha256:' + hashlib.sha256(data).hexdigest()
+        except ConnectionDenied:
+            raise
+        except (OSError, DocumentError):
+            if not exclusion:
+                raise
+            content_digest = None
         prepared = await asyncio.to_thread(self._prepare, token, item, exclusion, content_digest)
         if not prepared:
             return
@@ -581,6 +599,9 @@ class SyncJob:
                     page = await self.connector.list_page(work, self.page_size)
                     await asyncio.to_thread(self._checkpoint, token, page)
             except (OSError, DocumentError, TransientError) as exc:
+                if exclusion and isinstance(exc, TransientError):
+                    # Exhausted provider retries fail the scan, not the hidden file.
+                    item = None
                 result = await asyncio.to_thread(self._failure, token, item, exc)
                 if result:
                     return result

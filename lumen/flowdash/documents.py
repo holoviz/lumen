@@ -50,7 +50,9 @@ from ..documents.policy import Access, Policy, unavailable
 from ..documents.progress import SyncProgress
 from ..documents.store import Sharing, SQLiteStore
 from ..documents.strategy import ReadPolicy
-from ..documents.sync import SyncJob, prioritize, run_ocr
+from ..documents.sync import (
+    VISIBLE_WORK, SyncJob, prioritize, run_ocr,
+)
 from .access import can_access
 from .app import lumen_explore_agent
 from .audit import record_document
@@ -892,12 +894,13 @@ class DocumentSession:
             if job:
                 files, queued, size = db.execute(
                     "SELECT count(*), coalesce(sum(state='queued'),0), coalesce(sum(size),0) "
-                    "FROM sync_work WHERE collection_id=?", (key,),
+                    f"FROM ({VISIBLE_WORK}) WHERE collection_id=?", (key,),
                 ).fetchone()
                 # Older scans didn't store failure codes.
                 field = "failure" if any(r[1] == "failure" for r in db.execute("PRAGMA table_info(sync_work)")) else "NULL"
                 errors = dict(db.execute(
-                    f"SELECT {field}, count(*) FROM sync_work WHERE collection_id=? AND state='failed' GROUP BY 1", (key,),
+                    f"SELECT {field}, count(*) FROM ({VISIBLE_WORK}) WHERE collection_id=? AND state='failed' GROUP BY 1",
+                    (key,),
                 ))
             scans.append(Scan(key, folders[key].alias, state, files, queued, size, errors, key in running,
                               folders[key].ocr_language))
@@ -920,9 +923,7 @@ class DocumentSession:
             if managed and "sync_work" in tables:
                 db.execute("CREATE TEMP TABLE managed (collection_id TEXT PRIMARY KEY)")
                 db.executemany("INSERT INTO managed VALUES (?)", ((k,) for k in managed))
-                work = """SELECT w.* FROM sync_work w JOIN managed USING (collection_id)
-                          LEFT JOIN sync_exclusions e USING (collection_id, external_id)
-                          WHERE e.external_id IS NULL"""
+                work = f"SELECT w.* FROM ({VISIBLE_WORK}) w JOIN managed USING (collection_id)"
             builds = "passage_builds" if "passage_builds" in tables else "(SELECT NULL extraction_id, NULL build, NULL partial WHERE 0)"
             rows = db.execute(f"""
                 WITH work AS ({work})

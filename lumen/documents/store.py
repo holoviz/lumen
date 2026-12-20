@@ -162,7 +162,7 @@ class SQLiteStore:
                 db.execute('PRAGMA user_version').fetchone()[0] == 1 and
                 db.execute('PRAGMA journal_mode').fetchone()[0] == 'wal' and
                 db.execute("SELECT 1 FROM sqlite_master WHERE name='jobs'").fetchone() and
-                db.execute("SELECT 1 FROM pragma_table_info('sync_exclusions') WHERE name='content_digest'").fetchone()
+                {'content_digest', 'validator'} <= {r['name'] for r in db.execute('PRAGMA table_info(sync_exclusions)')}
             )
         if not initialized:
             self._initialize(directory)
@@ -201,7 +201,10 @@ class SQLiteStore:
                                   (SELECT collection_id, external_id FROM sync_exclusions)''')
             if not db.execute("SELECT 1 FROM pragma_table_info('documents') WHERE name='displaced'").fetchone():
                 db.execute('ALTER TABLE documents ADD COLUMN displaced INTEGER NOT NULL DEFAULT 0')
-            if not db.execute("SELECT 1 FROM pragma_table_info('sync_exclusions') WHERE name='content_digest'").fetchone():
+            exclusions = {r['name'] for r in db.execute('PRAGMA table_info(sync_exclusions)')}
+            if 'validator' not in exclusions:
+                db.execute('ALTER TABLE sync_exclusions ADD COLUMN validator TEXT')
+            if 'content_digest' not in exclusions:
                 # The indexed copy may predate removal. Use the first live scan for older exclusions.
                 db.execute('ALTER TABLE sync_exclusions ADD COLUMN content_digest TEXT')
                 columns = {r['name'] for r in db.execute('PRAGMA table_info(sync_manifest)')}
@@ -529,14 +532,14 @@ class SQLiteStore:
     def _local_source(self, collection):
         return self._local_sources.get(collection)
 
-    def _source_digest(self, collection, source, external_id):
+    def _source_fingerprint(self, collection, source, external_id):
         try:
             folder = self._local_source(collection)
             if folder and folder.source_id == source:
-                return folder.content_digest(external_id, self._max_bytes)
-        except (OSError, DocumentError):  # cleanup: ignore[silent-except] Allow removal but not recovery.
-            return None
-        return None
+                return folder.content_fingerprint(external_id, self._max_bytes)
+        except (OSError, DocumentError):  # Allow removal but not recovery.
+            return None, None
+        return None, None
 
     def delete(self, document_id: str, *, version: str | None = None) -> str:
         """Tombstone now. Expiry never extends a superseded version's lifetime."""
@@ -549,8 +552,9 @@ class SQLiteStore:
             connected = self._sync_source(db, row)
         if connected:
             source, digest = connected
+            validator = None
             if source.startswith('local:'):
-                live = self._source_digest(collection, source, row['external_id'])
+                live, validator = self._source_fingerprint(collection, source, row['external_id'])
                 digest = f'sha256:{live}' if live else None
         with self.transaction(write=True) as db:
             current = self._current(db, document_id, version=row['version'])
@@ -562,8 +566,8 @@ class SQLiteStore:
                           WHERE document_id=?''', (now, now + self._retention, document_id))
             self._invalidate(db, collection)
             if connected:
-                db.execute('''INSERT INTO sync_exclusions(collection_id, external_id, source, content_digest)
-                              VALUES (?, ?, ?, ?)''', (collection, row['external_id'], source, digest))
+                db.execute('''INSERT INTO sync_exclusions(collection_id, external_id, source, content_digest, validator)
+                              VALUES (?, ?, ?, ?, ?)''', (collection, row['external_id'], source, digest, validator))
                 db.execute('DELETE FROM sync_work WHERE collection_id=? AND external_id=?',
                            (collection, row['external_id']))
             db.execute("UPDATE jobs SET title='', digest='' WHERE collection_id=? AND external_id=?",
@@ -610,10 +614,10 @@ class SQLiteStore:
         if row['displaced'] or row['deadline'] <= time.time() or row['size'] > self._max_bytes:
             raise unavailable()
         self._read_blob(row)
-        if row['source'] is not None and self._source_digest(
-            row['collection_id'], row['source'], row['external_id'],
-        ) != row['digest']:
-            raise unavailable()
+        if row['source'] is not None:
+            live, _ = self._source_fingerprint(row['collection_id'], row['source'], row['external_id'])
+            if live != row['digest']:
+                raise unavailable()
         with self._recovery_transaction(write=True) as (db, check):
             if self._deleted(db, check, document_id, row['version']) != row or row['deadline'] <= time.time():
                 raise unavailable()
