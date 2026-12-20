@@ -7,9 +7,15 @@ import pytest
 pytest.importorskip("duckdb")
 pytest.importorskip("panel_flowdash")
 
-from lumen.flowdash.metrics_admin import MetricsSettings
+from panel_flowdash.auth import Identity
 
-from .test_access import FakeApp, _make_context
+from lumen.flowdash import CATALOG_KEY, SOURCES_KEY, ProjectCatalog
+from lumen.flowdash.access import sql_access_denied
+from lumen.flowdash.metrics_admin import MetricsSettings
+from lumen.flowdash.project import PROJECT_FILE, parse_project
+from lumen.sources.duckdb import DuckDBSource
+
+from .test_access import PROJECT_YAML, FakeApp, _make_context
 
 
 def _shown(editor) -> str:
@@ -51,3 +57,20 @@ def test_demoted_admin_metric_editor_lists_nothing(tmp_path):
     app.admin = False
     editor._source.value = "sales"
     assert "orders" not in editor._table.options
+
+
+def test_a_restricted_table_cannot_be_read_through_its_definition():
+    tables = {
+        "employees": "SELECT * FROM (VALUES (1, 'Ada', 'eng')) AS t(id, name, dept)",
+        "salaries": "SELECT * FROM raw_salaries",
+    }
+    hr = DuckDBSource(uri=":memory:", tables=tables, initializers=["CREATE TABLE raw_salaries AS SELECT 1 AS salary"])
+    _, context, _, _ = _make_context(hr_tables=tables)
+    context[SOURCES_KEY]["hr"] = hr
+    project = parse_project(PROJECT_YAML, PROJECT_FILE, context)
+    context[CATALOG_KEY] = ProjectCatalog(project)
+    finance = Identity("bob", groups=frozenset({"finance"}))
+    hr_user = Identity("alice", groups=frozenset({"hr"}))
+    assert sql_access_denied("SELECT * FROM raw_salaries", hr, context, identity=finance)
+    assert sql_access_denied("SELECT * FROM employees", hr, context, identity=finance) is None
+    assert sql_access_denied("SELECT * FROM raw_salaries", hr, context, identity=hr_user) is None

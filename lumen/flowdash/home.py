@@ -20,7 +20,9 @@ import typing as t
 from collections.abc import Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 
-from .access import authorized_sources, authorized_tables, session_identity
+from .access import (
+    authorized_sources, authorized_tables, session_identity, table_key,
+)
 from .catalog import hidden_tables
 
 if t.TYPE_CHECKING:
@@ -240,12 +242,15 @@ class Scope:
 
         Scope is enforced as a blocklist of the tables the source lists, so
         a query reading something it does not list (a DuckDB table function,
-        a table in another schema) is not refused here. That is enough
-        because a scope only narrows what the session may access: the
-        access checks (``sql_access_denied``) still run on every query.
+        a table in another schema) is not refused here, except the stored
+        tables an out-of-scope table is defined over; the agent refuses
+        table functions and files while a scope is set.
         """
+        from .catalog import _with_legacy_names
+
         root = self._root(source)
-        return frozenset(table for table in root.get_tables() if not self.allows_table(root, table))
+        outside = {table for table in root.get_tables() if not self.allows_table(root, table)}
+        return _with_legacy_names(root, outside) if outside else frozenset()
 
     def refuse_reads(self, sql: str, source: Source) -> str | None:
         """
@@ -381,19 +386,18 @@ def _source_tables(
 ) -> list[str]:
     """
     The tables named by a source's chips, a None standing for all the
-    session may give the assistant. A whole-source chip whose tables cannot
-    be listed is left out, keeping the tables picked by name.
+    session may give the assistant, which alone a chip may name: the chip
+    ids come from the browser. Nothing when the tables cannot be listed.
     """
+    try:
+        allowed = chip_tables(source, context, identity)
+    except Exception as exc:
+        logger.warning("Could not list the tables of %r for suggested questions: %s", source.name, exc)
+        return []
+    by_key = {table_key(name): name for name in allowed}
     found: list[str] = []
     for table in tables:
-        if table:
-            names = [table]
-        else:
-            try:
-                names = chip_tables(source, context, identity)
-            except Exception as exc:
-                logger.warning("Could not list the tables of %r for suggested questions: %s", source.name, exc)
-                continue
+        names = allowed if not table else [by_key[key]] if (key := table_key(table)) in by_key else []
         found.extend(name for name in names if name not in found)
     return found
 
