@@ -19,13 +19,16 @@ from playwright.sync_api import expect
 
 from lumen.documents import DocumentError
 from lumen.documents.connectors.local import LocalConnector
+from lumen.documents.index import PassageIndex
 from lumen.documents.isolation import PodmanLauncher
 from lumen.documents.models import Version
 from lumen.documents.policy import Policy
 from lumen.flowdash.app import build_project_routes
 from lumen.flowdash.documents import ProjectDocuments
 from lumen.flowdash.project import DOCUMENT_SERVICE, load_project
-from lumen.tests.documents.test_index import page as pdf_page
+from lumen.tests.documents.test_index import (
+    page as pdf_page, publish as publish_pages,
+)
 from lumen.tests.flowdash.test_documents import app, publish
 
 pytestmark = [
@@ -123,6 +126,30 @@ def test_read_while_indexing_and_recover(page, reports):
     search.press("Enter")
     expect(page.get_by_text("1 to 1 of 1")).to_be_visible()
     expect(page.get_by_role("button", name="Budget.pdf")).to_be_visible()
+
+
+def test_page_turns_after_a_shorter_replacement(page, reports):
+    routes, _, service = reports
+    owner = service.session(app())
+    collection = owner.create_collection()
+    index = PassageIndex(owner._store)
+    publish_pages(index, collection, "First|Second")
+    serve_component(page, routes, suffix="/data/documents", subpaths=True)
+    page.get_by_role("button", name="Report", exact=True).click(timeout=15000)
+    next_page = page.get_by_role("button", name="Next page")
+    previous = page.get_by_role("button", name="Previous page")
+    next_page.click()
+    expect(page.get_by_text("Second", exact=True)).to_be_visible()
+    previous.click()
+    expect(page.get_by_text("First", exact=True)).to_be_visible()
+    next_page.click()
+    expect(next_page).to_be_disabled()
+    publish_pages(index, collection, "Replacement")
+    service._notify()
+    expect(page.get_by_text("Replacement", exact=True)).to_be_visible()
+    expect(next_page).to_be_hidden()
+    page.get_by_role("button", name="Back to documents").click()
+    expect(page.get_by_role("button", name="Report", exact=True)).to_be_visible()
 
 
 def test_reader_loses_shared_file_while_idle(page, reports, monkeypatch):

@@ -52,6 +52,11 @@ _SCHEMA = (
 )
 
 
+def prioritize(db, collection, external_id):
+    db.execute("UPDATE sync_work SET priority=1 WHERE collection_id=? AND external_id=? AND state='queued'",
+               (collection, external_id))
+
+
 class _Parser:
     """Forward cancellation to the parser running in the synchronous index writer's thread."""
 
@@ -194,8 +199,7 @@ class SyncJob:
         """Process a pending item next when the owner opens it."""
         with self.store.transaction(write=True) as db:
             self._job(db)
-            db.execute("UPDATE sync_work SET priority=1 WHERE collection_id=? AND external_id=? AND state='queued'",
-                       (self.collection, external_id))
+            prioritize(db, self.collection, external_id)
 
     def pause(self):
         """Fence the current lease without approving an over-cap discovery."""
@@ -203,15 +207,15 @@ class SyncJob:
             row = self._job(db)
             if row['state'] not in ('discovering', 'indexing'):
                 raise unavailable()
-            db.execute("UPDATE sync_jobs SET state='held_' || state, token=NULL, expires=NULL WHERE collection_id=?",
-                       (self.collection,))
+            db.execute("UPDATE sync_jobs SET state='held_' || state, token=NULL, expires=NULL, retry_at=NULL "
+                       "WHERE collection_id=?", (self.collection,))
 
     def resume(self):
         with self.store.transaction(write=True) as db:
             row = self._job(db)
             if not row['state'].startswith('held_'):
                 raise unavailable()
-            db.execute('UPDATE sync_jobs SET state=? WHERE collection_id=?',
+            db.execute('UPDATE sync_jobs SET state=?, retry_at=NULL WHERE collection_id=?',
                        (row['state'].removeprefix('held_'), self.collection))
 
     def retry_failed(self):

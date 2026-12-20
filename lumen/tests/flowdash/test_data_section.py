@@ -2,6 +2,8 @@
 import getpass
 import sys
 
+from types import SimpleNamespace
+
 import panel as pn
 import pytest
 
@@ -24,7 +26,7 @@ from lumen.flowdash.data_section import (
     SECTION_ID, DataPage, data_section, data_view,
 )
 from lumen.flowdash.metrics import ProjectMetrics
-from lumen.flowdash.project import PROJECT_FILE, load_project
+from lumen.flowdash.project import DOCUMENT_SESSION, PROJECT_FILE, load_project
 from lumen.flowdash.uploads import UPLOADS_KEY, Uploads
 from lumen.sources.duckdb import DuckDBSource
 
@@ -208,6 +210,30 @@ def test_a_visit_within_the_section_updates_the_sessions_page_in_place(project):
     assert data_view(Context(context.app), "").admin is False
 
 
+async def test_documents_only_navigation_releases_the_session(tmp_path):
+    path = tmp_path / PROJECT_FILE
+    path.write_text(f'''documents:
+  project_id: reports
+  storage: /private
+  image: "{'a' * 64}"
+  access: {{allow_users: [bo]}}
+''')
+    project = load_project(path)
+    app = Session(project)
+    session = SimpleNamespace()
+    app.editor = SimpleNamespace(context={DOCUMENT_SESSION: session})
+    view = DataPage(app, project)
+    assert view.documents.session is session and session.on_change
+    view.show('metrics')
+    assert view.documents is None and session.on_change is session.on_close is None
+    assert 'This page is unavailable' in _text(view)
+    assert [item['label'] for item in view._pages_menu.items] == ['Documents']
+    app.editor.context.clear()
+    view.show('documents')
+    assert 'This page is unavailable' in _text(view)
+    assert not view._pages_menu.items and not view._narrow_nav().objects
+
+
 def test_the_nav_column_carries_the_section_nav_class(project):
     nav = page(project, admin=True).__panel__()[0]
     assert "flowdash-section-nav" in nav.css_classes
@@ -270,7 +296,7 @@ def test_the_nav_counts_the_data_and_filters_by_source(project):
     view = page(project, admin=True)
     text = _text(view)
     assert "1 source · 1 table · 2 metrics" in text and "Admin, Uploads" in text
-    nav = [o for o in view.__panel__().select() if "lumen-data-nav-sources" in getattr(o, "css_classes", [])][0]
+    nav = next(o for o in view.__panel__().select() if "lumen-data-nav-sources" in getattr(o, "css_classes", []))
     nav._process_click({}, (0,), nav.items[0])
     assert view.opened == ["/data?source=shop"]
     assert page(project, search="?source=shop", admin=True).catalog.filter == "source:shop"

@@ -2,6 +2,8 @@
 
 import panel as pn
 
+from ..documents.models import Page
+
 
 def plain_text(text=""):
     return pn.ui.Str(
@@ -37,8 +39,8 @@ class DocumentDetail(pn.viewable.Viewer):
         if item and item.status in ("Indexing", "Failed"):
             self.note.object = item.status + (". Showing the last good version." if item.version else "")
         self.version.object = f"Version {item.version}" if item and item.version else ""
-        self.pager.visible = bool(page and page.page_count > 1)
-        if page:
+        self.pager.visible = isinstance(page, Page) and page.page_count > 1
+        if isinstance(page, Page):
             self.version.object += f"\nPage {page.page} of {page.page_count} · Characters 0:{len(page.text)}"
             self.text.object = page.text or "No text on this page."
             self.previous.disabled = page.page == 1

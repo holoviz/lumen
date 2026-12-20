@@ -5,9 +5,12 @@ from __future__ import annotations
 import asyncio
 import sqlite3
 
+from contextlib import suppress
 from functools import partial
 
 import panel as pn
+
+from panel_flowdash.ui.text import escape_markdown
 
 from ..documents import DocumentError
 from .doc_viewer_pane import DocumentDetail
@@ -30,7 +33,13 @@ _BASE = "/data/documents"
 
 
 def _bytes(size):
-    return f"{size:,} bytes" if size < 1024 else f"{size / 1024:,.1f} KiB"
+    if size < 1024:
+        return f"{size:,} bytes"
+    for unit in ("KiB", "MiB", "GiB"):
+        size /= 1024
+        if size < 1024:
+            return f"{size:,.1f} {unit}"
+    return f"{size / 1024:,.1f} TiB"
 
 
 def _flex(*items):
@@ -60,7 +69,6 @@ class _ScanCard:
         state = scan.state
         held = state.startswith("held_")
         stage = "Paused" if held else "Awaiting confirmation" if state == "paused" else state.capitalize()
-        self.heading.object = f"**{scan.alias}** · {scan.collection[:8]} · {stage}"
         done = scan.files - scan.queued
         self.summary.object = f"{done:,} of {scan.files:,} processed · {scan.queued:,} queued · {_bytes(scan.size)}"
         self.progress.visible = bool(scan.files)
@@ -78,8 +86,12 @@ class _ScanCard:
             actions = {"resume", "cancel"}
         elif state in ("indexing", "discovering", "retrying"):
             actions = {"pause", "cancel"}
+        elif scan.running:
+            stage = "Starting"
+            actions = {"cancel"}
         else:
             actions = {"sync", "retry"} if scan.errors and state == "failed" else {"sync"}
+        self.heading.object = f"**{escape_markdown(scan.alias)}** · {scan.collection[:8]} · {stage}"
         for key, button in self.buttons.items():
             button.visible = key in actions
             button.disabled = scan.running and key not in ("pause", "cancel")
@@ -131,9 +143,10 @@ class DocumentsView(pn.viewable.Viewer):
             "Manual": 0, "Hourly": 3600, "Daily": 86400, "Weekly": 604800,
         })
         self.estimate = pn.ui.Typography("", variant="body2")
+        self.start = _button("Start sync", self._start)
         self.form = pn.ui.Paper(
             _flex(self.root, self.folder, self.patterns, self.schedule),
-            _flex(_button("Estimate", self._estimate, variant="outlined"), _button("Start sync", self._start), self.estimate),
+            _flex(_button("Estimate", self._estimate, variant="outlined"), self.start, self.estimate),
             margin=0, sizing_mode="stretch_width", variant="outlined", visible=False, sx={"p": 2, "gap": 1},
         )
 
@@ -149,20 +162,26 @@ class DocumentsView(pn.viewable.Viewer):
         try:
             count, size, over = await asyncio.to_thread(self.session.estimate, choice)
         except _ERRORS:
-            self.estimate.object = "Check the folder and globs."
-            return
-        if choice == self._folder():
+            message = "Check the folder and globs."
+        else:
             suffix = " or more. Sync will pause for confirmation." if over else ""
-            self.estimate.object = f"{count:,} PDFs · {_bytes(size)}{suffix}"
+            message = f"{count:,} PDFs · {_bytes(size)}{suffix}"
+        if choice == self._folder():
+            self.estimate.object = message
 
     async def _start(self, event):
+        if self.start.disabled:
+            return
+        self.start.disabled = True
         try:
             collection = await asyncio.to_thread(self.session.add_folder, self._folder())
         except _ERRORS:
             self.message.object = "Cannot connect. Check the approved folder and your access."
-            return
-        self.form.visible = False
-        await self._control(collection, "sync", event)
+        else:
+            self.form.visible = False
+            await self._control(collection, "sync", event)
+        finally:
+            self.start.disabled = False
 
     async def _control(self, collection, action, event):
         self.message.object = ""
@@ -198,7 +217,8 @@ class DocumentsView(pn.viewable.Viewer):
         self._refresh()
 
     def _leave(self, event):
-        self.stop()
+        if (event.new or "").rstrip("/") != (event.old or "").rstrip("/"):
+            self.stop()
 
     def stop(self):
         if not self._active:
@@ -212,12 +232,13 @@ class DocumentsView(pn.viewable.Viewer):
         for pending in (self._timer, self._task):
             if pending:
                 pending.cancel()
-        if self._tick is not None:
-            self._doc.remove_next_tick_callback(self._tick)
+        if self._tick is not None and self._doc is not None:
+            with suppress(ValueError):  # Bokeh may have removed it during teardown.
+                self._doc.remove_next_tick_callback(self._tick)
         self._timer = self._task = self._tick = None
 
     def _invalidate(self):
-        if self._active:
+        if self._active and not self._loop.is_closed():
             self._loop.call_soon_threadsafe(self._refresh)
 
     def _refresh(self):
@@ -240,7 +261,9 @@ class DocumentsView(pn.viewable.Viewer):
             snapshot = await asyncio.to_thread(self.session.library, **query)
         except _ERRORS:
             snapshot = None
-        self._task = None
+        finally:
+            if self._task is asyncio.current_task():
+                self._task = None
         if self._active:
             self._tick = self._doc.add_next_tick_callback(partial(self._apply, generation, snapshot))
 
@@ -257,7 +280,9 @@ class DocumentsView(pn.viewable.Viewer):
             return
         self._boost = False
         with pn.io.hold():
+            self.message.object = ""
             if self._selected:
+                self._number = snapshot.page.page if snapshot.page else 1
                 self.detail.update(snapshot.selected, snapshot.page)
                 content = self.detail.__panel__()
             else:

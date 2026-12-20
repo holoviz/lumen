@@ -46,7 +46,7 @@ from ..documents.policy import Access, Policy, unavailable
 from ..documents.progress import SyncProgress
 from ..documents.store import SQLiteStore
 from ..documents.strategy import ReadPolicy
-from ..documents.sync import SyncJob
+from ..documents.sync import SyncJob, prioritize
 from .access import can_access
 from .app import lumen_explore_agent
 from .audit import record_document
@@ -61,7 +61,27 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+PAGE_SIZE = 12
 _FOLDER = DataChip(id="documents", label="Local PDFs")
+
+
+def _can_sync(project, config, owner):
+    return not config.access.deny_groups and owner in admin_names(project_admins(project), signed_in=True)
+
+
+def _library_page(db, row, number):
+    # A shorter replacement can invalidate the page a reader has open.
+    # SQLite accepts only signed 64-bit integers as locators.
+    locators = (number, 1) if 1 < number < 2**63 else (1,)
+    for locator in locators:
+        try:
+            source = _read(db, row, locator)
+        except DocumentError as exc:
+            if exc.code != "invalid_page":
+                raise
+        else:
+            return source if isinstance(source, Page) else None
+    return None
 
 
 def _chat_text(text: str) -> str:
@@ -297,6 +317,7 @@ class _Rights:
     identity: Identity
     admin: bool
     assistant: bool
+    can_sync: bool = False
 
     def access(self, project, collection, document):
         config = self.settings
@@ -383,9 +404,6 @@ class LibraryPage:
     page: Page | None
 
 
-PAGE_SIZE = 12
-
-
 class ProjectDocuments:
     """One private store per project. Only the server starts and stops its jobs."""
 
@@ -396,6 +414,8 @@ class ProjectDocuments:
         self._closed = False
         self._loop: asyncio.AbstractEventLoop | None = None
         self._tasks: dict[str, asyncio.Task] = {}
+        self._controls: weakref.WeakValueDictionary[str, asyncio.Lock] = weakref.WeakValueDictionary()
+        self._closing = False
         self._sessions = weakref.WeakSet()
         self._scheduler: asyncio.Task | None = None
         self._parsed = None
@@ -480,6 +500,11 @@ class ProjectDocuments:
         self._scheduler = self._loop.create_task(self._tick(), context=Context())
 
     async def close(self):
+        self._closing = True
+        # Let an accepted control finish registering its task before taking the shutdown snapshot.
+        for lock in list(self._controls.values()):
+            async with lock:
+                pass
         self._closed = True
         for session in list(self._sessions):
             session.close()
@@ -527,7 +552,7 @@ class ProjectDocuments:
         if any(not store._access(config.project_id, collection, key) for key in restricted):
             raise unavailable()
         if detached:
-            rules = [config.access, config.collections.get(collection), *(config.documents[key] for key in restricted)]
+            rules = [config.collections.get(collection), *(config.documents[key] for key in restricted)]
             if any(rule and rule.deny_groups for rule in rules):
                 raise unavailable()
         source = folder.connect(self)
@@ -548,7 +573,7 @@ class ProjectDocuments:
             project, current = self._current()
             if current != config or self._owner(collection) != (owner, revision):
                 raise unavailable()
-            if owner not in admin_names(project_admins(project), signed_in=True):
+            if not _can_sync(project, current, owner):
                 raise unavailable()
             session = origin() if origin else None
             if session and (session._revoked or not session._closed):
@@ -581,7 +606,8 @@ class ProjectDocuments:
             raise unavailable() from None
         if self._closed or self._loop is not loop or type(confirm) is not bool:
             raise unavailable()
-        if collection in self._tasks:
+        lock = self._controls.get(collection)
+        if collection in self._tasks or (prepared is None and (self._closing or (lock and lock.locked()))):
             if origin is not None:
                 raise unavailable()
             return
@@ -688,7 +714,7 @@ class DocumentSession:
             # Auth providers may include claim values in errors. Never fall back
             # to the editor's identity or admin status from session creation.
             raise unavailable() from None
-        rights = _Rights(config, identity, admin, assistant)
+        rights = _Rights(config, identity, admin, assistant, admin and _can_sync(project, config, identity.user))
         if not rights.access(config.project_id, None, None):
             raise unavailable()
         return rights
@@ -759,6 +785,8 @@ class DocumentSession:
 
     def library(self, *, name="", collection="", kind="", status="", offset=0, selected="", number=1, boost=False):
         """Filter within the live grant before counting, paging or resolving a selection."""
+        if type(number) is not int or number < 1:
+            raise DocumentError("invalid_page", "Provide a positive page number.")
         files, counts, collections = [], Counter(), set()
         matches = 0
         selection = page = priority = None
@@ -787,7 +815,8 @@ class DocumentSession:
                 UNION ALL
                 SELECT c.*, NULL, NULL, w.external_id, json_extract(w.item, '$.label'), w.size, NULL, NULL, NULL, w.state
                 FROM collections c JOIN work w USING (collection_id)
-                LEFT JOIN documents d USING (collection_id, external_id)
+                LEFT JOIN documents d ON d.collection_id=w.collection_id AND d.external_id=w.external_id
+                                     AND d.deleted_at IS NULL
                 WHERE c.project=? AND d.document_id IS NULL AND w.state IN ('queued','failed')
                 ORDER BY title COLLATE NOCASE, external_id
             """, (self._store.project, self._store.project))
@@ -808,7 +837,7 @@ class DocumentSession:
                         if boost and state == "queued":
                             priority = key, row["external_id"]
                         if row["build"]:
-                            page = _read(db, row, number)
+                            page = _library_page(db, row, number)
                 if (name.casefold() not in title.casefold() or (collection and key != collection) or
                         (status and stage != status) or (kind and not title.lower().endswith("." + kind.lower()))):
                     continue
@@ -816,8 +845,10 @@ class DocumentSession:
                     files.append(item)
                 matches += 1
         if priority:
-            self._job(priority[0])[0].boost(priority[1])
-        roots = tuple(self._rights.settings.roots) if self._rights.admin else ()
+            with self._store.transaction(write=True) as db:
+                self._store._collection(db, priority[0])
+                prioritize(db, *priority)
+        roots = tuple(self._rights.settings.roots) if self._rights.can_sync else ()
         return LibraryPage(files, matches, counts, collections, scans, roots, selection, page)
 
     def estimate(self, folder: Folder) -> tuple[int, int, bool]:
@@ -830,7 +861,10 @@ class DocumentSession:
         cursor = None
         with folder.connect(self._service) as source:
             while True:
-                page = source._page(cursor, 256)
+                try:
+                    page = source._page(cursor, 256)
+                except OSError:
+                    raise unavailable() from None
                 self._check()
                 files += len(page.items)
                 size += sum(item.size for item in page.items)
@@ -841,7 +875,7 @@ class DocumentSession:
 
     def add_folder(self, folder: Folder) -> str:
         self._check()
-        if not self._rights.admin or folder.seconds not in (0, 3600, 86400, 604800):
+        if not self._rights.can_sync or folder.seconds not in (0, 3600, 86400, 604800):
             raise unavailable()
         folder.connect(self._service)
         key = self.create_collection()
@@ -854,25 +888,28 @@ class DocumentSession:
     async def control(self, collection, action):
         """Keep store, mount and policy checks off the document loop."""
         service = self._service
-        await asyncio.to_thread(self._check)
-        if service._loop is not asyncio.get_running_loop():
+        if service._closing or service._closed or service._loop is not asyncio.get_running_loop():
             raise unavailable()
-        if action in ("pause", "cancel"):
-            job, _ = await asyncio.to_thread(self._job, collection)
-            await asyncio.to_thread(job.pause if action == "pause" else job.cancel)
-            if task := service._tasks.get(collection):
-                task.cancel()
-                await asyncio.gather(task, return_exceptions=True)
-        else:
-            if action not in ("sync", "confirm", "resume", "retry") or collection in service._tasks:
+        async with service._controls.setdefault(collection, asyncio.Lock()):
+            await asyncio.to_thread(self._check)
+            if service._closing:
                 raise unavailable()
-            config = self._rights.settings
-            job = await asyncio.to_thread(service._background_job, collection, config, weakref.ref(self))
-            if action == "confirm" and (await asyncio.to_thread(job.progress)).state != "paused":
-                raise unavailable()
-            if action in ("resume", "retry"):
-                await asyncio.to_thread(job.resume if action == "resume" else job.retry_failed)
-            service._start_sync(collection, config, self, action == "confirm", prepared=job)
+            if action in ("pause", "cancel"):
+                job, _ = await asyncio.to_thread(self._job, collection)
+                await asyncio.to_thread(job.pause if action == "pause" else job.cancel)
+                if task := service._tasks.get(collection):
+                    task.cancel()
+                    await asyncio.gather(task, return_exceptions=True)
+            else:
+                if action not in ("sync", "confirm", "resume", "retry") or collection in service._tasks:
+                    raise unavailable()
+                config = self._rights.settings
+                job = await asyncio.to_thread(service._background_job, collection, config, weakref.ref(self))
+                if service._closing or (action == "confirm" and (await asyncio.to_thread(job.progress)).state != "paused"):
+                    raise unavailable()
+                if action in ("resume", "retry"):
+                    await asyncio.to_thread(job.resume if action == "resume" else job.retry_failed)
+                service._start_sync(collection, config, self, action == "confirm", prepared=job)
         record_document(service._project, action, collection)
         service._notify()
 
