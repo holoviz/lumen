@@ -7,14 +7,19 @@ from __future__ import annotations
 import asyncio
 import copy
 import hashlib
+import json
 import weakref
 
-from contextlib import closing, contextmanager, suppress
+from contextlib import (
+    asynccontextmanager, closing, contextmanager, suppress,
+)
+from contextvars import ContextVar
 from typing import TYPE_CHECKING, Any
 
 import sqlglot
 
 from pydantic import TypeAdapter, ValidationError, create_model
+from pydantic_ai.models.wrapper import WrapperModel
 from sqlglot import exp
 
 from ..config import SOURCE_TABLE_SEPARATOR
@@ -74,16 +79,66 @@ class Same:
         return f"Same({type(self.obj).__name__} at {id(self.obj):#x})"
 
 
-def model_identity(model: Model) -> str:
+def _client_settings(model: Model) -> list | None:
+    """
+    Who a model client acts as and where it sends requests: its keys,
+    tokens, organization, project, region and endpoint, for the SDK clients
+    whose settings are known, and nothing for a local FunctionModel or
+    TestModel. None for any other client, which nothing then tells apart
+    from another, so it is never taken for one.
+    """
+    from pydantic_ai.models.function import FunctionModel
+    from pydantic_ai.models.test import TestModel
+
+    while isinstance(model, WrapperModel):
+        model = model.wrapped
+    if isinstance(model, FunctionModel | TestModel):
+        return []
+    try:
+        client = model.client
+    except Exception:
+        return None
+    module = type(client).__module__.split(".")[0]
+    if module in ("openai", "anthropic", "groq"):
+        if getattr(client, "_azure_ad_token_provider", None) is not None:
+            # A callable gives the token at request time
+            return None
+        names = (
+            "api_key", "auth_token", "organization", "project", "base_url", "_api_version",
+            "_azure_ad_token", "_custom_headers",
+        )
+        return [module, type(client).__name__, *(str(getattr(client, name, None)) for name in names)]
+    if module == "google":
+        api = getattr(client, "_api_client", None)
+        if api is None or api.vertexai or getattr(api, "_credentials", None) is not None:
+            # Vertex AI acts as whichever account its credentials hold
+            return None
+        return ["google", str(api.api_key), str(api._http_options.base_url)]
+    if module == "botocore":
+        from botocore.credentials import Credentials
+
+        credentials = getattr(getattr(client, "_request_signer", None), "_credentials", None)
+        if type(credentials) is not Credentials:
+            # Refreshable or absent credentials say nothing about the account they will act as
+            return None
+        return [
+            "bedrock", credentials.access_key, credentials.secret_key, str(credentials.token),
+            client.meta.region_name, client.meta.endpoint_url,
+        ]
+    return None
+
+
+def model_identity(model: Model) -> str | None:
     """
     What a model client is: its class, model name, endpoint and settings
-    (see model_fingerprint) and a digest of its key, never the key itself.
+    (see model_fingerprint) and a digest of who it acts as (see
+    _client_settings), never a credential itself. None for a client whose
+    credentials are unknown: only the same client object is then the same.
     """
-    try:
-        key = getattr(getattr(model, "client", None), "api_key", None)
-    except Exception:
-        key = None
-    digest = hashlib.sha256(str(key).encode()).hexdigest()[:16] if key else ""
+    settings = _client_settings(model)
+    if settings is None:
+        return None
+    digest = hashlib.sha256(json.dumps(settings, default=str).encode()).hexdigest()[:16]
     return f"{model_fingerprint(model)}\0{digest}"
 
 
@@ -109,6 +164,70 @@ def policy_changes():
         yield changes
     finally:
         sharing.param.unwatch(watcher)
+
+
+class PolicyChanged(RuntimeError):
+    """The sharing level changed while a turn ran, so the turn sends nothing more."""
+
+
+class TurnPolicy:
+    """
+    The sharing level a turn runs under. Every model request of the turn
+    checks it first, so nothing read under another level is ever sent.
+    """
+
+    def __init__(self, level: tuple[str, bool]):
+        self.level = level
+        # Whether the level changed during the turn, even there and back, and whether that stopped a request
+        self.changed = sharing_level() != level
+        self.stopped = False
+
+    def check(self) -> None:
+        if self.changed or sharing_level() != self.level:
+            self.changed = self.stopped = True
+            raise PolicyChanged(
+                "The data sharing settings changed while Lumen was answering, so it stopped. Ask again."
+            )
+
+
+_turn_policy: ContextVar[TurnPolicy | None] = ContextVar("lumen_turn_policy", default=None)
+
+
+@contextmanager
+def held_policy(level: tuple[str, bool]):
+    """Run the block as one turn under the sharing level given, yielding its TurnPolicy."""
+    from .sharing import sharing
+
+    policy = TurnPolicy(level)
+
+    def changed(*events):
+        policy.changed = True
+
+    watcher = sharing.param.watch(changed, ["share", "mask_pii"])
+    token = _turn_policy.set(policy)
+    try:
+        yield policy
+    finally:
+        _turn_policy.reset(token)
+        sharing.param.unwatch(watcher)
+
+
+class PolicyGuard(WrapperModel):
+    """Sends a request only while the sharing level is still the one its turn runs under (see held_policy)."""
+
+    def _check(self) -> None:
+        if (policy := _turn_policy.get()) is not None:
+            policy.check()
+
+    async def request(self, *args, **kwargs):
+        self._check()
+        return await super().request(*args, **kwargs)
+
+    @asynccontextmanager
+    async def request_stream(self, *args, **kwargs):
+        self._check()
+        async with super().request_stream(*args, **kwargs) as stream:
+            yield stream
 
 
 class Conversation:
@@ -172,14 +291,6 @@ class AgentState:
         return AgentState(None, self.seen, self.scope)
 
 
-def questions_only(messages: list[dict[str, str]]) -> list[dict[str, str]]:
-    """
-    The user's own questions in messages, without the replies, SQL or rows
-    sent with them, for a conversation that goes on under another identity.
-    """
-    return [{"role": "user", "content": m.get("question", m["content"])} for m in messages if m["role"] == "user"]
-
-
 def _close_later(session: AgentSession) -> None:
     """Close session on the loop it was made on, from whichever thread collects it."""
     from .answer import _loop
@@ -232,7 +343,7 @@ class AgentBackend:
     def __init__(
         self, model: Model, source: Source | None, visible_slugs: set[str] | None = None, *,
         max_rows: int | None = 1_000_000, documents: DocumentLibrary | None = None, allow_document_text: bool = False,
-        requested: Any = _PINNED,
+        requested: Any = _PINNED, data_state: tuple = (),
     ):
         self.max_rows = max_rows
         self.model = model
@@ -240,6 +351,9 @@ class AgentBackend:
         self.requested = model if requested is _PINNED else requested
         self.source = source
         self.visible_slugs = visible_slugs
+        # What decides the rows the data asked holds, as it was when this backend was made (see answer._data_state)
+        self.data_state = data_state
+        self.allow_document_text = allow_document_text
         self._scopes: list[UsageCollector] = []
         self.document_access = None
         if documents is not None:
@@ -263,7 +377,9 @@ class AgentBackend:
             return Conversation(AgentSession(
                 None, self.model, documents=access.library, allow_document_text=access.permits(self.model),
             ))
-        session = AgentSession(self.source, self.model, instructions=self._instructions())
+        from ..agent.headless import streamable
+
+        session = AgentSession(self.source, PolicyGuard(streamable(self.model)), instructions=self._instructions())
         set_row_ceiling(session.editor, self.max_rows if self.max_rows is not None else 2**63 - 1)
         if self.visible_slugs is not None:
             self._keep_to_visible(session)
@@ -274,17 +390,19 @@ class AgentBackend:
     def identity(self) -> tuple:
         """
         Everything that decides what the model may see, as it is now: the
-        model client (what it is and which object), the data (which source
-        and the revision of the rows it mirrors, so a changed filter or
-        transform counts), the tables it may read, the row ceiling and the
-        sharing level. A session, its history and its answers' rows belong
-        to the identity they were made under, and a turn under any other
-        starts afresh. Take it once per turn, before anything is sent.
+        model client (what it is, who it acts as and which object), the data
+        (which source, the revision of the rows it mirrors and the state of
+        the Source or Pipeline asked: its settings, table, filters and their
+        values, transforms, predicates and parent pipelines), the tables it
+        may read, the row ceiling and the sharing level, always last. A
+        session, its history and its answers' rows belong to the identity
+        they were made under, and a turn under any other starts afresh. Take
+        it once per turn, before anything is sent.
         """
         slugs = None if self.visible_slugs is None else tuple(sorted(self.visible_slugs))
         return (
             model_identity(self.model), Same(self.model), Same(self.source), data_revision(self.source),
-            slugs, self.max_rows, sharing_level(),
+            self.data_state, slugs, self.max_rows, sharing_level(),
         )
 
     def _keep_to_visible(self, session: AgentSession) -> None:
@@ -400,22 +518,27 @@ class AgentBackend:
 
         identity = self.identity() if identity is None else identity
         if state is not None and not state.carries_to(identity):
-            # Replies, SQL and rows were shared with another model, about other data or under
-            # another sharing level, so only the questions carry over
-            messages, state = questions_only(messages), None
-        with policy_changes() as changes:
+            # The conversation so far went to another model, was about other data or was shared under
+            # another sharing level, and the user's own messages can hold the data too: only this
+            # turn's request goes
+            messages, state = messages[len(state.seen):] or messages[-1:], None
+        with held_policy(identity[-1]) as policy:
             if self.document_access is not None:
                 context, parts, shown = await self._document_turn(state, messages, identity)
             else:
                 context, parts, shown = await self._data_turn(state, messages, identity)
-        if changes or sharing_level() != identity[-1]:
-            # The sharing level changed during the turn, so no one level covers what was sent and
-            # replied: the session and its history go no further, and later turns start afresh
+        if policy.changed:
+            # No one level covers what was sent and replied: the session and its history go no
+            # further, and later turns start afresh
             context.scope = None
             if context.conversation is not None:
                 context.conversation.binding = None
         self._count(parts.usage)
         failed = parts.status != "success"
+        if policy.stopped:
+            failed, parts.error = True, (
+                "The data sharing settings changed while Lumen was answering, so it stopped. Ask again."
+            )
         if not failed and not parts.value.strip() and parts.pipeline is None:
             failed, parts.error = True, "The agent finished without querying the data or writing an answer."
         if not failed and (outside := self._outside(parts)):
@@ -489,16 +612,22 @@ class AgentBackend:
                 answer.result = adapter.validate_python(shape)
                 return
         name = getattr(returns, "__name__", repr(returns))
-        content = f"Question: {answer.question}\n\nAnswer: {answer.value}"
-        if df is not None and (rows := await shared_rows(answer, df.head(20))) is not None:
-            csv = rows.to_csv(index=False, lineterminator="\n")
-            content += f"\n\nThe data the answer was written from:\n{csv}"
-        agent = Agent(
-            self.model, output_type=create_model("Result", result=(returns, ...)),
-            instructions=f"Give the answer as {name}, using only the answer and data given.",
-        )
+        state = getattr(answer, "_context", None)
+        # The level the answer was made under; None when it changed during that turn
+        level = sharing_level() if not isinstance(state, AgentState) else None if state.scope is None else state.scope[-1]
         try:
-            result = await agent.run(content)
+            if level is None:
+                raise PolicyChanged("The data sharing settings changed while Lumen was answering. Ask again.")
+            with held_policy(level):
+                content = f"Question: {answer.question}\n\nAnswer: {answer.value}"
+                if df is not None and (rows := await shared_rows(answer, df.head(20))) is not None:
+                    csv = rows.to_csv(index=False, lineterminator="\n")
+                    content += f"\n\nThe data the answer was written from:\n{csv}"
+                agent = Agent(
+                    PolicyGuard(self.model), output_type=create_model("Result", result=(returns, ...)),
+                    instructions=f"Give the answer as {name}, using only the answer and data given.",
+                )
+                result = await agent.run(content)
         except MissingRecording:
             raise
         except Exception as e:

@@ -433,7 +433,7 @@ async def test_a_chat_starts_a_new_session_when_the_sharing_level_changes(source
     finally:
         sharing.param.update(share="sample", mask_pii=False)
     assert second._context.conversation is not first._context.conversation
-    assert model.prompts[-1] == "Earlier in this conversation:\n\nUser: Q1\n\nQ2"
+    assert model.prompts[-1] == "Q2" and "Q1" not in model.requests[-1]
 
 
 @pytest.fixture
@@ -866,7 +866,7 @@ async def test_a_pipeline_question_never_shows_the_model_another_table():
     assert _turned_off(answer._backend) == {"secrets"}
 
 
-async def test_a_chat_on_a_new_model_sends_it_only_the_earlier_questions(source):
+async def test_a_chat_on_a_new_model_sends_it_only_the_new_question(source):
     first_model = Scripted(DESCRIBE, *total_turn("Thirty-five-A", "a"), [TextPart("Because-B")])
     second_model = Scripted([TextPart("Later-C")])
     answer_module._settings.update(llm=first_model.model)
@@ -877,8 +877,8 @@ async def test_a_chat_on_a_new_model_sends_it_only_the_earlier_questions(source)
     answer_module._settings.update(llm=second_model.model)
     await conversation.aask("Q3")
     request, = second_model.requests
-    assert "Q1" in request and "Why that total?" in request and "Q3" in request
-    for leak in ("Thirty-five-A", "Because-B", "This is about", "SUM(amount)"):
+    assert "Q3" in request
+    for leak in ("Q1", "Why that total?", "Thirty-five-A", "Because-B", "This is about", "SUM(amount)"):
         assert leak not in request, leak
 
 
@@ -898,8 +898,8 @@ async def test_a_retry_after_tighter_sharing_keeps_earlier_replies_from_later_tu
     finally:
         sharing.param.update(share="sample", mask_pii=False)
     later = model.requests[sent:]
-    assert len(later) == 2 and "Count only north." in later[0] and "Q1" in later[1] and "Q3" in later[1]
-    for leak in ("OLD-ANSWER", "SECOND-ANSWER", "SUM(amount)"):
+    assert len(later) == 2 and "Q2" in later[0] and "Count only north." in later[0] and "Q3" in later[1]
+    for leak in ("Q1", "OLD-ANSWER", "SECOND-ANSWER", "SUM(amount)"):
         assert not [request for request in later if leak in request], leak
 
 
@@ -922,7 +922,7 @@ async def test_a_chat_follows_its_pipelines_table_and_filters(change):
     second = await conversation.aask("Q2")
     assert second._context.conversation is not first._context.conversation
     request = model.requests[sent]
-    assert "Q1" in request and "Thirty-five-A" not in request and "SUM(amount)" not in request
+    assert "Q2" in request and not [leak for leak in ("Q1", "Thirty-five-A", "SUM(amount)") if leak in request]
     if change == "table":
         assert _turned_off(second._backend) == {"orders"}
     else:
@@ -989,7 +989,7 @@ async def test_a_chat_follows_a_new_default_model_and_row_ceiling():
     assert first.status == "success"
     assert len(first_model.requests) == 3 and len(second_model.requests) == 3
     assert second._context.conversation is not first._context.conversation
-    assert second_model.prompts[0].startswith("Earlier in this conversation:")
+    assert second_model.prompts[0] == "Q2"
     assert second.truncated_at == 1 and len(second.pipeline.data) == 1
 
 
@@ -1006,8 +1006,8 @@ async def test_tighter_sharing_keeps_earlier_replies_rows_and_sql_from_every_req
     finally:
         sharing.param.update(share="sample", mask_pii=False)
     later = model.requests[sent:]
-    assert later and "Q1" in later[0] and "Why that total?" in later[0]
-    for leak in ("Thirty-five-A", "Because-B", "This is about", "SUM(amount)"):
+    assert later and "Q3" in later[0]
+    for leak in ("Q1", "Why that total?", "Thirty-five-A", "Because-B", "This is about", "SUM(amount)"):
         assert not [request for request in later if leak in request], leak
 
 
@@ -1096,7 +1096,7 @@ def _change(change, pipeline, region, after, monkeypatch):
 
 @pytest.mark.parametrize("in_chat", [True, False])
 @pytest.mark.parametrize("change", IDENTITY_CHANGES)
-async def test_a_change_to_what_a_session_is_for_starts_afresh_and_sends_nothing_from_before(
+async def test_a_change_to_what_a_session_is_for_starts_a_new_one_with_only_the_new_request(
     change, in_chat, monkeypatch,
 ):
     from lumen.filters.base import ConstantFilter
@@ -1127,12 +1127,16 @@ async def test_a_change_to_what_a_session_is_for_starts_afresh_and_sends_nothing
     requests = before.requests[sent:] + after.requests
     assert len(requests) == len(later) and all(answer.status == "success" for answer in later)
     if change is None:
-        # The control: the same session goes on, with its earlier reply
+        # The control: the session goes on, and every request has the earlier question and reply
         assert later[0]._context.conversation is first._context.conversation
-        assert "Thirty-five-A" in repr(before.requests[sent:]) or in_chat
+        for request in requests:
+            assert "Q1" in request and "Thirty-five-A" in request
         return
     assert not [answer for answer in later if answer._context.conversation is first._context.conversation]
-    assert "Q1" in requests[0]
+    # Only the new request: the chat's next question, the refinement, and the question the retry asks again
+    assert "Q2" in requests[0] if in_chat else ("Make it red" in requests[0] and "Q1" not in requests[0])
+    if not in_chat:
+        assert "Q1" in requests[1] and "Count only north." in requests[1]
     for leak in ("Thirty-five-A", "SUM(amount)"):
         assert not [request for request in requests if leak in request], leak
     if change in ("model", "environment"):
@@ -1196,8 +1200,8 @@ async def test_a_sharing_change_during_a_turn_keeps_that_turn_from_every_later_r
     finally:
         sharing.param.update(share="sample", mask_pii=False)
     later = model.requests[sent:]
-    assert later and "Why that total?" in later[0]
-    for leak in ("Thirty-five-A", "Because-B", "This is about", "SUM(amount)"):
+    assert later and ("Q3" if in_chat else "Make it red") in later[0]
+    for leak in ("Q1", "Why that total?", "Thirty-five-A", "Because-B", "This is about", "SUM(amount)"):
         assert not [request for request in later if leak in request], leak
 
 
@@ -1214,7 +1218,8 @@ async def test_an_old_cards_selection_and_rows_stay_with_the_model_and_data_they
     else:
         answer_module._settings.update(llm=after.model)
     sent = len(before.requests)
-    for rows in (None, [0]):
+    # A position past the old rows refuses too: they are never read
+    for rows in (None, [0], [99]):
         with pytest.raises(ValueError, match="changed since this answer was made"):
             await first.aask_about("Explain the selection?", rows=rows)
     assert before.requests[sent:] == after.requests == []
@@ -1276,3 +1281,161 @@ async def test_explore_refuses_an_answer_made_for_other_data_or_another_model(ch
         answer_module._settings.update(llm=after.model)
     with pytest.raises(ValueError, match="Ask again to explore"):
         answer.explore()
+
+
+@pytest.mark.parametrize(("start", "end"), [("none", "sample"), ("sample", "none")])
+async def test_a_sharing_change_mid_turn_stops_it_before_another_request_and_caches_nothing(source, start, end):
+    def switch(info):
+        sharing.param.update(share=end)
+        return DESCRIBE
+
+    model = Scripted(switch, DESCRIBE, *total_turn("Thirty-five-A", "a"))
+    answer_module._answer_cache.clear()
+    answer_module._settings["cache"] = True
+    sharing.param.update(share=start)
+    try:
+        answer = await aask(source, "Total?", llm=model.model, returns=int)
+        stopped = list(model.requests)
+        sharing.param.update(share=start)
+        again = await aask(source, "Total?", llm=model.model, returns=int)
+    finally:
+        sharing.param.update(share="sample", mask_pii=False)
+        answer_module._answer_cache.clear()
+    # The describe_table result, read under the new level, never went out
+    assert len(stopped) == 1 and "north" not in stopped[0]
+    assert answer.status == "error" and "sharing settings changed" in answer.error and answer.result is None
+    assert not again.cached and again.status == "success" and again.result == 35
+    assert "Thirty-five-A" not in repr(model.requests[1:])
+
+
+SELECTIONS = {
+    # How the data is given, what the first question reads, how it changes and what the next one reads
+    "predicate": (lambda source, region: Pipeline(source=source, table="orders").apply_filters(
+        [__import__("panel_flowdash.queryable", fromlist=["Predicate"]).Predicate("region", "eq", "north")])[0],
+        15, None, 15),
+    "chained": (lambda source, region: Pipeline(source=source, table="orders", filters=[region]).chain(),
+                15, "filter", 20),
+    # DuckDBSource keeps the views it made for the old tables, so only the session is checked here
+    "source tables": (lambda source, region: Pipeline(source=source, table="orders"), 35, "tables", None),
+    "transformed source tables": (lambda source, region: Pipeline(
+        source=source, table="orders", transforms=[__import__("lumen.transforms.base", fromlist=["Iloc"]).Iloc(end=10)],
+    ), 35, "tables", 900),
+}
+
+
+@pytest.mark.parametrize("mode", ["chat", "standalone", "detached"])
+@pytest.mark.parametrize("kind", list(SELECTIONS))
+async def test_what_a_pipeline_selects_now_is_what_is_asked(kind, mode):
+    from lumen.filters.base import ConstantFilter
+
+    make, first_total, change, second_total = SELECTIONS[kind]
+    source = DuckDBSource(uri=":memory:", tables=dict(TABLES))
+    region = ConstantFilter(field="region", value="north")
+    data = make(source, region)
+    model = Scripted(DESCRIBE, *total_turn("First-A", "a"), DESCRIBE, *total_turn("Second-B", "b"))
+    conversation = chat(data, llm=model.model) if mode == "chat" else None
+    first = await (conversation.aask("Q1") if conversation else aask(data, "Q1", llm=model.model))
+    if mode == "detached":
+        first._context = first._context.detached()
+    sent = len(model.requests)
+    if change == "filter":
+        region.value = "south"
+    elif change == "tables":
+        source.tables = {"orders": "SELECT * FROM (VALUES ('east', 900)) AS t(region, amount)"}
+    second = await (conversation.aask("Q2") if conversation else first.aretry())
+    assert first.pipeline.data["total"].tolist() == [first_total]
+    assert second.status == "success"
+    if second_total is not None:
+        assert second.pipeline.data["total"].tolist() == [second_total]
+    if change is not None:
+        assert second._context.conversation is not first._context.conversation
+        assert not [request for request in model.requests[sent:] if "First-A" in request]
+        if conversation is not None:
+            assert "Q1" not in model.requests[sent]
+
+
+def _openai(**settings):
+    from openai import AsyncOpenAI
+    from pydantic_ai.models.openai import OpenAIChatModel
+    from pydantic_ai.providers.openai import OpenAIProvider
+
+    return OpenAIChatModel("gpt-4o", provider=OpenAIProvider(openai_client=AsyncOpenAI(**settings)))
+
+
+def _google(key):
+    pytest.importorskip("google.genai")
+    from pydantic_ai.models.google import GoogleModel
+    from pydantic_ai.providers.google import GoogleProvider
+
+    return GoogleModel("gemini-2.0-flash", provider=GoogleProvider(api_key=key))
+
+
+def _bedrock(secret):
+    pytest.importorskip("boto3")
+    from pydantic_ai.models.bedrock import BedrockConverseModel
+    from pydantic_ai.providers.bedrock import BedrockProvider
+
+    return BedrockConverseModel("us.amazon.nova-micro-v1:0", provider=BedrockProvider(
+        region_name="us-east-1", aws_access_key_id="dummy-id", aws_secret_access_key=secret,
+    ))
+
+
+@pytest.mark.parametrize("make", [
+    lambda value: _openai(api_key=value),
+    lambda value: _openai(api_key="dummy", organization=value),
+    lambda value: _openai(api_key="dummy", project=value),
+    _google,
+    _bedrock,
+], ids=["openai key", "openai organization", "openai project", "google key", "bedrock secret"])
+def test_clients_acting_as_another_account_never_share_a_cache_entry(source, make):
+    from lumen.ai.answer import _cache_key
+
+    def key(model):
+        return _cache_key(source, "Total?", AgentBackend(model, source), None)
+
+    assert key(make("dummy-a")) == key(make("dummy-a"))
+    assert key(make("dummy-a")) != key(make("dummy-b"))
+
+
+def test_a_client_whose_account_is_unknown_is_never_cached(source):
+    from pydantic_ai.models.fallback import FallbackModel
+
+    from lumen.ai._agent_backend import model_identity
+    from lumen.ai.answer import _cache_key
+
+    model = FallbackModel(_openai(api_key="dummy-a"), _openai(api_key="dummy-b"))
+    assert model_identity(model) is None
+    assert _cache_key(source, "Total?", AgentBackend(model, source), None) is None
+
+
+@pytest.mark.parametrize("in_chat", [False, True])
+@pytest.mark.parametrize("pinned", [False, True])
+def test_a_document_follow_up_never_carries_its_permission_to_another_model(library, reader, in_chat, pinned):
+    model, prompts = reader
+    other = Scripted()
+    answer_module._settings.update(llm=model)
+    options = dict(documents=library, allow_document_text=True, **({"llm": model} if pinned else {}))
+    first = chat(**options).ask("Which basin?") if in_chat else ask("Which basin?", **options)
+    assert first.status == "success"
+    answer_module._settings.update(llm=other.model)
+    if pinned:
+        assert first.retry().status == first.refine("What day?").status == "success"
+        assert len(prompts) == 3
+    else:
+        for follow_up in (first.retry, lambda: first.refine("What day?")):
+            with pytest.raises(ValueError, match="allow_document_text=True"):
+                follow_up()
+        assert len(prompts) == 1
+    assert other.requests == []
+
+
+@pytest.mark.parametrize("in_chat", [False, True])
+def test_a_document_follow_up_without_text_goes_to_the_current_default_model(library, reader, in_chat):
+    model, prompts = reader
+    other = Scripted()
+    answer_module._settings.update(llm=model)
+    first = chat(documents=library).ask("Which basin?") if in_chat else ask("Which basin?", documents=library)
+    answer_module._settings.update(llm=other.model)
+    retried = first.retry()
+    assert retried._backend.model is other.model and not retried._backend.allow_document_text
+    assert prompts == [] and other.requests == []

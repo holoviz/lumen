@@ -64,7 +64,8 @@ from ..util import (
 from ..views import VegaLiteView, View, hvPlotView
 from ..views.base import GRIDDED_KINDS, hvPlotBaseView, hvPlotUIView
 from ._agent_backend import (
-    AgentBackend, AgentState, data_revision, model_identity, questions_only,
+    AgentBackend, AgentState, Same, data_revision, model_identity,
+    policy_changes,
 )
 from .export import format_output, make_md_cell, make_preamble
 from .models import _check_options, as_model
@@ -192,12 +193,18 @@ def _type_key(returns: Any) -> str:
 
 def _cache_key(
     source: Source, question: str, backend: AgentBackend, visible_slugs: set[str] | None, returns: Any = None,
-) -> str:
-    """What decides an answer: the question, the data, the model, the settings and the type."""
+) -> str | None:
+    """
+    What decides an answer: the question, the data, the model, the settings
+    and the type. None when the model client's credentials are unknown, so
+    nothing tells whether another client acts as the same account.
+    """
+    if (client := model_identity(backend.model)) is None:
+        return None
     parts = (
         " ".join(question.lower().split()), str(id(source)), source._get_source_hash(),
-        # A mirrored Pipeline's rows, which change with its filters and transforms, and the client's key digest
-        str(data_revision(source)), model_identity(backend.model),
+        # A mirrored Pipeline's rows, which change with its filters and transforms, and who the client acts as
+        str(data_revision(source)), client,
         # Columns, types, row counts and descriptions, so a schema change or describe() misses
         json.dumps(source.get_metadata(None), sort_keys=True, default=str),
         backend.fingerprint(), sharing.share, str(sharing.mask_pii),
@@ -352,26 +359,59 @@ if os.name == "posix":  # Windows cannot fork
     )
 
 
+def _reads_whole_table(pipeline: Pipeline) -> bool:
+    """
+    Whether a Pipeline selects every row of its table as it is: a plain
+    Pipeline with no filters, transforms, predicates or parent pipeline.
+    Anything else is asked through a copy of the rows it selects.
+    """
+    return type(pipeline) is Pipeline and not (
+        pipeline.filters or pipeline.transforms or pipeline.sql_transforms or pipeline.predicates
+        or pipeline.pipeline is not None
+    )
+
+
+def _data_state(data: Source | Pipeline) -> tuple:
+    """
+    What decides the rows a question of data reads, as it is now: the
+    settings and cache generation of each source involved and, for a
+    Pipeline, its table, filters and their values, transforms and
+    predicates, and those of the pipelines it chains from.
+    """
+    if not isinstance(data, Pipeline):
+        return (Same(data), data._get_source_hash(), getattr(data, "_cache_generation", 0))
+    sources, pipeline = [], data
+    while pipeline is not None:
+        sources.append(_data_state(pipeline.source))
+        pipeline = pipeline.pipeline
+    return (data._lean_state(), *sources)
+
+
 def _resolve(data: DataT | Pipeline) -> tuple[Source, set[str] | None]:
     """Return the Source to ask and the table slugs it is limited to."""
     if not isinstance(data, Pipeline):
         return (data if isinstance(data, Source) else read(data)), None
-    if data.filters or data.transforms or data.sql_transforms:
-        if data._stale:
-            # add_filter and add_transform only mark the data stale; the copy must hold what it selects now
-            data._update_data(force=True)
-        # The rows the pipeline selects have to be what gets queried. The
-        # copy follows the pipeline's updates, so one per pipeline and table
-        # is enough, and it is freed with the pipeline.
-        table, source = data.__dict__.get("_ask_source", (None, None))
-        if source is None or table != data.table:
-            if source is not None:
-                # The old table's copy keeps what it holds for earlier answers but stops following
-                source.stop_mirroring()
-            source = read({data.table: data})
-            data._ask_source = (data.table, source)
-        return source, None
-    return data.source, {f"{data.source.name}{SOURCE_TABLE_SEPARATOR}{data.table}"}
+    if _reads_whole_table(data):
+        return data.source, {f"{data.source.name}{SOURCE_TABLE_SEPARATOR}{data.table}"}
+    # The rows the pipeline selects have to be what gets queried. The copy
+    # follows the pipeline's updates, so one per pipeline and table is
+    # enough, and it is freed with the pipeline.
+    table, source, synced = data.__dict__.get("_ask_source", (None, None, None))
+    state = _data_state(data)
+    if data._stale or (synced is not None and synced != state):
+        # add_filter and add_transform only mark the data stale, and a changed source or parent
+        # pipeline may not update it at all: the copy must hold what the pipeline selects now
+        data._update_data(force=True)
+    if source is None or table != data.table:
+        if source is not None:
+            # The old table's copy keeps what it holds for earlier answers but stops following
+            source.stop_mirroring()
+        source = read({data.table: data})
+    elif synced != state:
+        # The copy's revision moves on even when the rows come out the same
+        source.mirror_revision += 1
+    data._ask_source = (data.table, source, state)
+    return source, None
 
 
 def _read_kinds(source: Source | None, sql: str | None) -> set[str]:
@@ -698,13 +738,42 @@ async def aask(
     ))
 
 
-def _data_backend(source: Source, visible_slugs: set[str] | None, llm: Llm | Model | str | None) -> AgentBackend:
+def _data_backend(
+    data: DataT | Pipeline, source: Source, visible_slugs: set[str] | None, llm: Llm | Model | str | None,
+) -> AgentBackend:
     """
     The backend for a data question now: the model given resolved now, the
-    data and tables given, at the current row ceiling. Its answers keep llm
-    as given, so their follow-ups resolve it again.
+    source and tables data resolved to, at the current row ceiling. Its
+    answers keep llm as given, so their follow-ups resolve it again.
     """
-    return AgentBackend(_answer_model(llm), source, visible_slugs, max_rows=_settings["max_rows"], requested=llm)
+    state = _data_state(data if isinstance(data, Source | Pipeline) else source)
+    return AgentBackend(
+        _answer_model(llm), source, visible_slugs, max_rows=_settings["max_rows"], requested=llm, data_state=state,
+    )
+
+
+def _document_backend(backend: AgentBackend, llm: Llm | Model | str | None) -> AgentBackend:
+    """
+    The backend a document follow-up runs on: backend while llm still
+    resolves to its model, else one on the model llm resolves to now.
+    Permission to read document text was given for the earlier model only,
+    so a follow-up that had it refuses rather than pass it on.
+    """
+    model = _answer_model(llm)
+    if model is backend.model:
+        return backend
+    if backend.allow_document_text:
+        raise ValueError(
+            "The model changed since document text was allowed for this question. Ask again, with "
+            "allow_document_text=True, to let the new model read the documents."
+        )
+    from .testing import uses_cassette
+
+    if uses_cassette(model):
+        raise ValueError("Document questions cannot use cassettes: prompts and responses can contain private text.")
+    return AgentBackend(
+        model, backend.source, backend.visible_slugs, documents=backend.document_access.library, requested=llm,
+    )
 
 
 def _notebook_inputs(
@@ -728,7 +797,7 @@ def _notebook_inputs(
         raise ValueError("Document questions cannot use cassettes: prompts and responses can contain private text.")
     source, slugs = (None, None) if data is None else _resolve(data)
     backend = AgentBackend(
-        model, source, slugs, documents=documents, allow_document_text=allow_document_text,
+        model, source, slugs, documents=documents, allow_document_text=allow_document_text, requested=llm,
     )
     return source, slugs, backend
 
@@ -761,7 +830,7 @@ async def _aask_messages(
         # Never look up or store document answers in the process-wide data cache.
         answer, _ = await backend.respond(question, messages, data=data)
         return answer
-    backend = _data_backend(source, visible_slugs, llm)
+    backend = _data_backend(data, source, visible_slugs, llm)
     # Each question reads its own copy of a frame or dict, so no later
     # question could hit it. A cassette must see every request, even repeats.
     key = None
@@ -770,14 +839,16 @@ async def _aask_messages(
     reusable = isinstance(data, Source | Pipeline) and not uses_cassette(backend.model)
     if _settings["cache"] and use_cache and reusable and len(messages) == 1:
         key = _cache_key(source, question, backend, visible_slugs, returns)
-        if (hit := _answer_cache.get(key)) is not None:
+        if key is not None and (hit := _answer_cache.get(key)) is not None:
             _answer_cache.move_to_end(key)
             # The hit's answer, bound to this caller's model and data, so retry, refine and Explore use them
             return hit._cached_copy(backend, data)
-    answer, _ = await backend.respond(question, messages, data=data)
-    if returns is not None:
-        await backend.typed(answer, returns)
-    if key is not None and answer.status == "success":
+    with policy_changes() as changes:
+        answer, _ = await backend.respond(question, messages, data=data)
+        if returns is not None:
+            await backend.typed(answer, returns)
+    # A turn the sharing level changed during is keyed under a level that does not cover it
+    if key is not None and answer.status == "success" and not changes:
         # A copy, so changes to the answer handed back reach no later hit
         _answer_cache[key] = answer._cached_copy()
         while len(_answer_cache) > _ANSWER_CACHE_SIZE or _cached_rows() > _ANSWER_CACHE_ROWS:
@@ -1136,10 +1207,7 @@ class Chat(param.Parameterized):
         content: str | None = None, backend: AgentBackend | None = None, identity: tuple | None = None,
     ) -> Answer:
         """Ask question, sending content as the message if given, e.g. the question with the rows it is about."""
-        message = {"role": "user", "content": question}
-        if content is not None:
-            # The raw question too, which is all that carries over if the sharing level changes
-            message.update(content=content, question=question)
+        message = {"role": "user", "content": question if content is None else content}
         messages = [*self._messages, message]
         return await self._turn(question, messages, self._messages, self._context, returns, in_widget, backend, identity)
 
@@ -1159,12 +1227,10 @@ class Chat(param.Parameterized):
         backend = self._backend() if backend is None else backend
         identity = backend.identity() if identity is None else identity
         if prior is not None and not prior.carries_to(identity):
-            # The replies, SQL and rows so far went to another model, were about other data or were
-            # shared under another sharing level: only the questions carry over, in this turn and the
-            # history it records alike
-            tail = messages[len(history):]
-            history, prior = questions_only(history), None
-            messages = [*history, *tail]
+            # The conversation so far went to another model, was about other data or was shared under
+            # another sharing level, and the user's own messages can hold the data too: only this
+            # turn's request goes, in this turn and the history it records alike
+            messages, history, prior = messages[len(history):], [], None
         answer, out_context = await backend.respond(question, messages, prior, data=self._data, identity=identity)
         # So answer.retry() asks again within this conversation
         answer._conversation, answer._history = self, (history, prior)
@@ -1195,11 +1261,12 @@ class Chat(param.Parameterized):
         filters and visible tables as they are now, and the current row ceiling.
         """
         if self._document_backend is not None:
+            self._document_backend = _document_backend(self._document_backend, self._llm)
             return self._document_backend
         if isinstance(self._data, Pipeline):
             # A frame or dict was read once, into the copy every turn asks
             self._source, self._visible_slugs = _resolve(self._data)
-        return _data_backend(self._source, self._visible_slugs, self._llm)
+        return _data_backend(self._data, self._source, self._visible_slugs, self._llm)
 
     def ask(self, question: str, *, returns: Any = None, **options) -> Answer:
         """Ask the next question and return the Answer."""
@@ -1263,9 +1330,19 @@ class Answers(list):
         return bundle or {"text/plain": repr(self), "text/html": self._html()}
 
 
-def _supplied(rows: Any) -> bool:
-    """Whether rows are data the caller passed in, rather than the selection or positions in an answer's rows."""
-    return isinstance(rows, pd.DataFrame | dict) or (isinstance(rows, list) and all(isinstance(row, dict) for row in rows))
+def _supplied(rows: Any) -> pd.DataFrame | None:
+    """
+    rows as a DataFrame when they are data the caller passed in (a
+    DataFrame, a dict or a list of dicts); None when they are the selection
+    or positions in an answer's rows.
+    """
+    if isinstance(rows, pd.DataFrame):
+        return rows
+    if isinstance(rows, dict):
+        return pd.DataFrame([rows])
+    if isinstance(rows, list) and rows and all(isinstance(row, dict) for row in rows):
+        return pd.DataFrame(rows)
+    return None
 
 
 class Answer(param.Parameterized):
@@ -1382,13 +1459,15 @@ class Answer(param.Parameterized):
         answer's model as the caller gave it, resolved now (configure(llm=...)
         reaches it; an explicit pydantic-ai model stays itself), on its data's
         current table and filters at the current row ceiling. A document
-        answer keeps its own. Resolve it once per follow-up.
+        answer goes on with the model it resolves to now too (see
+        _document_backend). Resolve it once per follow-up.
         """
-        if self._document_access is not None:
-            return self._backend
         if self._conversation is not None:
             return self._conversation._backend()
-        return _data_backend(*_resolve(self._followup_data()), self._llm)
+        if self._document_access is not None:
+            return _document_backend(self._backend, self._llm)
+        data = self._followup_data()
+        return _data_backend(data, *_resolve(data), self._llm)
 
     def _followup_data(self) -> Source | Pipeline:
         """What a follow-up outside a chat asks: the Source or Pipeline as it is now, else the copy this answer read."""
@@ -1500,15 +1579,13 @@ class Answer(param.Parameterized):
     async def _aretry(self, hint: str | None = None) -> Answer:
         history, prior = self._history
         messages = [{"role": "user", "content": self.question}]
-        backend = identity = None
-        if self._document_access is None:
-            backend = self._followup_backend()
-            identity = backend.identity()
+        backend = self._followup_backend()
+        identity = backend.identity()
         if self._document_access is not None:
             if hint:
                 messages[0]["content"] += f"\n\n{hint}"
             if self._conversation is None:
-                retried, _ = await self._backend.respond(self.question, messages, state=prior, data=self._data)
+                retried, _ = await backend.respond(self.question, messages, state=prior, data=self._data)
                 retried._history = self._history
                 return retried
         elif hint and not self._carries_over(identity):
@@ -1636,23 +1713,31 @@ class Answer(param.Parameterized):
     async def _aask_about(self, question: str, rows: Any) -> Answer:
         if self._document_access is not None:
             raise ValueError("Use refine() to follow up on a document answer, not ask_about(rows=...).")
-        content = about(question, self._selected(rows))
+        if (supplied := _supplied(rows)) is not None:
+            # The caller's own data, which no change of model or data keeps from going
+            content = about(question, supplied)
+        elif rows is None and (self.selection is None or self.selection.empty):
+            raise ValueError("Nothing is selected. Click a point on the chart, or pass rows=.")
+        # Nothing is awaited from here to the request, so the rows go under the sharing level identity holds
         backend = self._followup_backend()
         identity = backend.identity()
-        if not _supplied(rows) and not self._carries_over(identity):
-            # The selection and the rows by position belong to the model and data this answer was made
-            # for; under another identity only rows passed in as data may go
-            raise ValueError(
-                "The model, data or sharing settings changed since this answer was made, so its selection "
-                "and rows are not sent. Select on a new answer, or pass the rows as a DataFrame or dicts."
-            )
+        carries = self._carries_over(identity)
+        if supplied is None:
+            if not carries:
+                # The selection and the rows by position belong to the model and data this answer was
+                # made for, so they are not even read under another identity
+                raise ValueError(
+                    "The model, data or sharing settings changed since this answer was made, so its selection "
+                    "and rows are not sent. Select on a new answer, or pass the rows as a DataFrame or dicts."
+                )
+            content = about(question, self._selected(rows))
         if self._conversation is not None:
             return await self._conversation._aask(question, content=content, backend=backend, identity=identity)
-        messages = [{"role": "user", "content": self.question}]
-        if self._carries_over(identity):
+        messages = []
+        if carries:
             outcome = self.value + (f"\n\nThe SQL was:\n{self.sql}" if self.sql else "")
-            messages.append({"role": "assistant", "content": outcome})
-        messages.append({"role": "user", "content": content, "question": question})
+            messages += [{"role": "user", "content": self.question}, {"role": "assistant", "content": outcome}]
+        messages.append({"role": "user", "content": content})
         data = self._followup_data()
         return await _aask_messages(data, question, messages, self._llm, backend=backend, identity=identity)
 
@@ -1661,17 +1746,9 @@ class Answer(param.Parameterized):
         return _run(self._aask_about(question, rows))
 
     def _selected(self, rows: Any) -> pd.DataFrame:
-        """The rows a question is about, as a DataFrame."""
+        """The rows of this answer a question is about, as a DataFrame: the selection, or rows by position."""
         if rows is None:
-            if self.selection is None or self.selection.empty:
-                raise ValueError("Nothing is selected. Click a point on the chart, or pass rows=.")
             return self.selection
-        if isinstance(rows, pd.DataFrame):
-            return rows
-        if isinstance(rows, dict):
-            return pd.DataFrame([rows])
-        if isinstance(rows, list) and all(isinstance(row, dict) for row in rows):
-            return pd.DataFrame(rows)
         if self.pipeline is None:
             raise ValueError("This answer has no data to pick rows from.")
         return as_pandas(self.pipeline.data).iloc[list(rows)]
