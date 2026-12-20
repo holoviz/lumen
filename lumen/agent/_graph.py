@@ -24,9 +24,10 @@ from ..flowdash.access import (
     authorized_sources, can_access_analysis, can_access_metric,
 )
 from ..flowdash.data import hidden_reads_of, metric_tables
+from ..flowdash.documents_tables import document_read
 from ..flowdash.home import scope_of
 from ..flowdash.metrics import table_sql
-from ..flowdash.nodes import lookup_source
+from ..flowdash.nodes import _raw_source, lookup_source
 from ..pipeline import Pipeline
 from ..transforms.sql import MetricAggregate
 
@@ -65,7 +66,9 @@ def metrics(ops: DashboardOps) -> dict[str, Any]:
     for name, metric in snapshot.items():
         try:
             if (
-                can_access_metric(metric, ops.editor.context) and not hidden_reads_of(metric, ops.editor.context)
+                can_access_metric(metric, ops.editor.context)
+                and not document_read(_raw_source(metric.source, ops.editor.context))
+                and not hidden_reads_of(metric, ops.editor.context)
                 and (scope is None or _in_scope(metric, scope, ops.editor.context))
             ):
                 allowed[name] = metric
@@ -365,7 +368,7 @@ def host_shown(ops: DashboardOps, ref: str) -> bool:
     """Whether the app's source ``ref`` is one the agent may read in this chat or dashboard, as ``app:<ref>``."""
     value = authorized_sources(ops.editor.context).get(ref)
     scope = scope_of(ops)
-    return value is not None and (scope is None or scope.allows_source(value))
+    return value is not None and not document_read(value) and (scope is None or scope.allows_source(value))
 
 
 def shadow_refusal(ops: DashboardOps, name: str) -> str:

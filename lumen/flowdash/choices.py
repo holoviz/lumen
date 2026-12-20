@@ -30,6 +30,7 @@ from ..pipeline import Pipeline
 from ..sources.base import Source
 from ..transforms.sql import SQLDistinct, SQLLimit
 from .checks import pipeline_columns
+from .documents_tables import require_access
 
 IGNORED_REF = "ignored while a source is connected"
 
@@ -382,14 +383,16 @@ async def filter_choices(config: dict[str, Any], inputs: dict[str, Any]) -> dict
     dashboard file cannot hold as literals, and fields with more than
     ``DISTINCT_LIMIT`` values offer none.
     """
-    choices = metric_field_choices(config, inputs)
     pipeline, field = inputs.get("pipeline"), config.get("field")
+    require_access(pipeline)
+    choices = metric_field_choices(config, inputs)
     if not field or not isinstance(pipeline, Pipeline) or is_failure(pipeline):
         return choices
     from .nodes import row_ceiling
 
     future = _distinct_future(pipeline, field, row_ceiling(current_dashboard()))
     values = await asyncio.shield(asyncio.wrap_future(future))
+    require_access(pipeline)
     if values:
         choices["value"] = Choices(values, restrict=False)
     return choices

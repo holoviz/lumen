@@ -16,6 +16,7 @@ from typing import Any
 from ..data.sql import inline_tables
 from ..sources.base import BaseSQLSource, Source
 from ..sources.duckdb import DuckDBSource
+from .documents_tables import _Read, document_read, require_access
 
 # Derived source -> (root source, {result table: query written against the parent source}).
 _DERIVED: weakref.WeakKeyDictionary[Source, tuple[BaseSQLSource, dict[str, str]]] = weakref.WeakKeyDictionary()
@@ -51,7 +52,8 @@ def expand(sql: str, source: BaseSQLSource) -> tuple[BaseSQLSource, str]:
     return root, inline_tables(sql, definitions, root.dialect)
 
 
-def derive(source: BaseSQLSource, table: str, sql: str, schema: dict[str, Any] | None = None) -> BaseSQLSource:
+def derive(source: BaseSQLSource, table: str, sql: str, schema: dict[str, Any] | None = None,
+           *, read: _Read | None = None) -> BaseSQLSource:
     """
     ``source`` plus a table ``table`` defined by ``sql``, a query on
     ``source``. Each result table is declared by its expanded statement, so
@@ -60,6 +62,7 @@ def derive(source: BaseSQLSource, table: str, sql: str, schema: dict[str, Any] |
     their types; value ranges and counts are left out, since the schema may
     come from a capped fetch.
     """
+    require_access(source)
     root, definitions = _DERIVED.get(source, (source, {}))
     stored = {**(source._get_schema_cache() or {})}
     if schema is not None:
@@ -67,12 +70,15 @@ def derive(source: BaseSQLSource, table: str, sql: str, schema: dict[str, Any] |
             column: {key: spec[key] for key in ("type", "format") if key in spec}
             for column, spec in schema.items() if isinstance(spec, dict)
         }
-    return _derived(root, {**definitions, table: sql}, stored)
+    return _derived(root, {**definitions, table: sql}, stored, read or document_read(source))
 
 
-def _derived(root: BaseSQLSource, definitions: dict[str, str], stored: dict[str, Any]) -> BaseSQLSource:
+def _derived(root: BaseSQLSource, definitions: dict[str, str], stored: dict[str, Any],
+             read: _Read | None) -> BaseSQLSource:
     results = {name: inline_tables(text, definitions, root.dialect) for name, text in definitions.items()}
-    if isinstance(root, DuckDBSource):
+    if read:
+        derived = root.create_sql_expr_source(results, read=read)
+    elif isinstance(root, DuckDBSource):
         derived = root.create_sql_expr_source(results, materialize=False)
     else:
         tables = dict(root.tables) if isinstance(root.tables, dict) else {name: name for name in root.get_tables()}
@@ -113,7 +119,11 @@ def merge(sources: Any) -> Any:
     (root,) = roots.values()
     definitions: dict[str, str] = {}
     stored: dict[str, Any] = {}
+    read = document_read(root)
     for source in sources:
+        if read and (parent := document_read(source)):
+            parent.require()
+            read = read.narrow(*parent.checks)
         for table, sql in results_of(source).items():
             clash = next((name for name in definitions if name.lower() == table.lower()), None)
             if clash is not None and definitions[clash] != sql:
@@ -122,4 +132,4 @@ def merge(sources: Any) -> Any:
                 )
             definitions[table] = sql
         stored.update(source._get_schema_cache() or {})
-    return _derived(root, definitions, stored) if definitions else root
+    return _derived(root, definitions, stored, read) if definitions else root

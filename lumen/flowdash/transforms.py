@@ -43,6 +43,7 @@ from .checks import (
     _function_name, _read, denied_function, pipeline_columns,
 )
 from .choices import pipeline_column_types
+from .documents_tables import _DocumentSource, document_read, make_pipeline
 from .nodes import (
     PIPELINE_TYPE, PipelineNode, _clone, _free_table, _limit_start, fetch,
     reads_as_data, row_ceiling,
@@ -180,9 +181,12 @@ def frame_pipeline(pipeline: Pipeline) -> Pipeline:
     """
     rows = as_pandas(fetch(pipeline, sys.maxsize)).copy()
     table = re.sub(r"\W+", "_", pipeline.table or "").strip("_") or "frame"
-    source = DuckDBSource.from_df({table: rows})
+    if read := document_read(pipeline):
+        source = _DocumentSource.from_frame(read, table, rows)
+    else:
+        source = DuckDBSource.from_df({table: rows})
     reads_from(source, query_source_of(pipeline.source))
-    return Pipeline(source=source, table=table, name=table)
+    return make_pipeline(source=source, table=table, name=table)
 
 
 def settled_pipeline(pipeline: Pipeline) -> Pipeline | None:
@@ -203,7 +207,7 @@ def settled_pipeline(pipeline: Pipeline) -> Pipeline | None:
     derived = source.create_sql_expr_source({table: sql}, **kwargs)
     reads_from(derived, source)
     transforms = pipeline.sql_transforms
-    return Pipeline(
+    return make_pipeline(
         source=derived, table=table, schema=dict(pipeline.schema or {}), name=table,
         sql_transforms=transforms[_limit_start(transforms):],
     )
