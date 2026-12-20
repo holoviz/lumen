@@ -25,6 +25,7 @@ import numpy as np
 import pandas as pd
 import param
 import pytest
+import sqlglot
 
 pytest.importorskip("duckdb")
 
@@ -1182,17 +1183,20 @@ def joined():
         yield event
 
 
-def _csv_source(tmp_path, rows):
+def _blind_source(tmp_path, rows):
     """
-    A file-backed DuckDB source with a view `data` over a CSV, whose changes
-    the modification token is made blind to (see `blind_csv`), so only
+    A file-backed DuckDB source listing a table `data` whose changes the
+    modification token is made blind to (see `blind_tokens`), so only
     invalidation reveals them.
     """
-    csv = tmp_path / "data.csv"
-    _write_csv(csv, rows)
     source = DuckDBSource(uri=str(tmp_path / "data.duckdb"), read_only=False)
-    source._connection.execute(f"CREATE VIEW data AS SELECT * FROM read_csv_auto('{csv}')")
-    return source, str(csv)
+    source.tables = {"data": "SELECT * FROM data"}
+    _refill(source, rows)
+    return source
+
+
+def _refill(source, rows):
+    source._connection.execute(f"CREATE OR REPLACE TABLE data AS SELECT range::INTEGER AS i FROM range({rows})")
 
 
 def _write_csv(path, rows):
@@ -1200,16 +1204,9 @@ def _write_csv(path, rows):
 
 
 @pytest.fixture
-def blind_csv():
-    """Modification tokens that do not see CSV files change, e.g. on a coarse-grained file system."""
-    original = stats_module._stat_token
-
-    def blind(paths, journals=()):
-        if paths and all(path.endswith(".csv") for path in paths):
-            return "blind"
-        return original(paths, journals)
-
-    with patch.object(stats_module, "_stat_token", side_effect=blind):
+def blind_tokens():
+    """DuckDB modification tokens that never change, e.g. on a coarse-grained file system."""
+    with patch.object(stats_module.DuckDBStatsAdapter, "modified", return_value="blind"):
         yield
 
 
@@ -1267,7 +1264,7 @@ class TestBoundStatistics:
         def bound(value):
             source = SQLAlchemySource(url=f"sqlite:///{path}", tables=["nums"])
             return source.create_sql_expr_source(
-                {"q": "SELECT i FROM nums WHERE i < ?"}, params={"q": [value]}
+                {"nums": "SELECT * FROM nums", "q": "SELECT i FROM nums WHERE i < ?"}, params={"q": [value]}
             )
 
         # SQLite binds a NumPy integer as a blob, which compares greater
@@ -1439,13 +1436,13 @@ class TestBoundStatistics:
         assert store.compute(derived, "q").rows == 8
 
     @pytest.mark.parametrize("fails", ["unlink", "rename", "marker"])
-    def test_failed_removal_is_not_loaded_on_reopen(self, tmp_path, caplog, fails, blind_csv):
-        source, csv = _csv_source(tmp_path, 2)
+    def test_failed_removal_is_not_loaded_on_reopen(self, tmp_path, caplog, fails, blind_tokens):
+        source = _blind_source(tmp_path, 2)
         cache = tmp_path / "cache"
         store = TableStatsStore(cache_dir=cache)
-        assert store.compute(_bound(source, _CSV_SQL, [csv, 10]), "q").rows == 2
+        assert store.compute(_bound(source, _CSV_SQL, ["data", 10]), "q").rows == 2
         [entry] = cache.glob("*.json")
-        _write_csv(tmp_path / "data.csv", 4)
+        _refill(source, 4)
         unlink, rename, os_open = Path.unlink, Path.rename, os.open
 
         def locked_unlink(path, **kwargs):
@@ -1466,9 +1463,9 @@ class TestBoundStatistics:
         with patch.object(Path, "unlink", autospec=True, side_effect=locked_unlink), \
              patch.object(Path, "rename", autospec=True, side_effect=locked_rename), \
              patch("os.open", side_effect=locked_open):
-            store.invalidate(_bound(source, _CSV_SQL, [csv, 10]), "q")
+            store.invalidate(_bound(source, _CSV_SQL, ["data", 10]), "q")
             # Reopened before anything is recomputed.
-            reopened = TableStatsStore(cache_dir=cache).compute(_bound(source, _CSV_SQL, [csv, 10]), "q").rows
+            reopened = TableStatsStore(cache_dir=cache).compute(_bound(source, _CSV_SQL, ["data", 10]), "q").rows
         if fails == "marker":
             # Neither renamed nor marked, so the warning says so.
             assert "other processes may still load them" in caplog.text
@@ -1477,10 +1474,10 @@ class TestBoundStatistics:
             return
         assert "ignored until recomputed" in caplog.text
         assert reopened == 4
-        assert store.compute(_bound(source, _CSV_SQL, [csv, 10]), "q").rows == 4
+        assert store.compute(_bound(source, _CSV_SQL, ["data", 10]), "q").rows == 4
         assert not list(cache.glob("*.invalid"))
         with patch.object(TableProfiler, "profile", side_effect=AssertionError("recomputed")):
-            assert TableStatsStore(cache_dir=cache).compute(_bound(source, _CSV_SQL, [csv, 10]), "q").rows == 4
+            assert TableStatsStore(cache_dir=cache).compute(_bound(source, _CSV_SQL, ["data", 10]), "q").rows == 4
         source.close()
 
     @pytest.mark.parametrize("reopen", [False, True], ids=["memory", "disk"])
@@ -1562,18 +1559,18 @@ class TestBoundStatistics:
         finally:
             sqlite3.adapters.pop((Limit, sqlite3.PrepareProtocol), None)
 
-    def test_invalidating_a_table_removes_evicted_variants(self, tmp_path, blind_csv):
-        source, csv = _csv_source(tmp_path, 2)
+    def test_invalidating_a_table_removes_evicted_variants(self, tmp_path, blind_tokens):
+        source = _blind_source(tmp_path, 2)
         cache = tmp_path / "cache"
         store = TableStatsStore(cache_dir=cache, max_entries=1)
-        assert store.compute(_bound(source, _CSV_SQL, [csv, 10]), "q").rows == 2
-        assert store.compute(_bound(source, _CSV_SQL, [csv, 20]), "q").rows == 2
-        _write_csv(tmp_path / "data.csv", 4)
-        store.invalidate(_bound(source, _CSV_SQL, [csv, 20]), "q")
+        assert store.compute(_bound(source, _CSV_SQL, ["data", 10]), "q").rows == 2
+        assert store.compute(_bound(source, _CSV_SQL, ["data", 20]), "q").rows == 2
+        _refill(source, 4)
+        store.invalidate(_bound(source, _CSV_SQL, ["data", 20]), "q")
         assert not list(cache.glob("*.json"))
-        assert store.compute(_bound(source, _CSV_SQL, [csv, 10]), "q").rows == 4
+        assert store.compute(_bound(source, _CSV_SQL, ["data", 10]), "q").rows == 4
         reopened = TableStatsStore(cache_dir=cache)
-        assert reopened.compute(_bound(source, _CSV_SQL, [csv, 20]), "q").rows == 4
+        assert reopened.compute(_bound(source, _CSV_SQL, ["data", 20]), "q").rows == 4
         source.close()
 
 
@@ -1612,8 +1609,8 @@ class TestBoundStatistics:
 
         def templated(offset):
             return file_base_source.create_sql_expr_source(
-                {"q": "range(10)"}, materialize=False, params={"q": [1]},
-                sql_expr=f"SELECT * FROM {{table}} WHERE range <= $1 + {offset}",
+                {"q": "base"}, materialize=False, params={"q": [1]},
+                sql_expr=f"SELECT * FROM {{table}} WHERE i <= $1 + {offset}",
             )
 
         low, high = templated(0), templated(6)
@@ -1670,7 +1667,9 @@ class TestBoundStatistics:
         assert adapter.bare_name("q") is None
         if reopen:
             store = TableStatsStore(cache_dir=cache)
-            with patch.object(TableProfiler, "profile", side_effect=AssertionError("recomputed")):
+            # Table functions are never cached, so only plain tables reopen unprofiled.
+            unprofiled = patch.object(TableProfiler, "profile", side_effect=AssertionError("recomputed"))
+            with unprofiled if definition == "base" else contextlib.nullcontext():
                 assert (store.compute(high, "q").rows, store.compute(low, "q").rows) == (8, 2)
 
     def test_templates_apply_to_listed_tables(self, base_source):
@@ -1700,7 +1699,7 @@ class TestBoundStatistics:
         def bound(value):
             source = SQLAlchemySource(url=f"sqlite:///{path}", tables=["nums"])
             return source.create_sql_expr_source(
-                {"q": "SELECT i FROM nums WHERE i < ?"}, params={"q": [value]}
+                {"nums": "SELECT * FROM nums", "q": "SELECT i FROM nums WHERE i < ?"}, params={"q": [value]}
             )
 
         adapters = sqlite3.adapters
@@ -1786,13 +1785,14 @@ class _Limited(DuckDBSource):
 def _rendered_template_case(tmp_path, how):
     """
     Two sources on one database file whose only difference is the template
-    applied to `range($1)`: set on the instance, as the class default (in
-    effect inside the returned scope) or in a subclass. Returns the plain
-    source, the scope and a factory for each of the two.
+    applied to the table `base`: set on the instance, as the class default
+    (in effect inside the returned scope) or in a subclass. Returns the
+    plain source, the scope and a factory for each of the two.
     """
-    tables, params = {"q": "range($1)"}, {"q": [10]}
+    tables, params = {"base": "SELECT * FROM base", "q": "base"}, {}
     uri = str(tmp_path / "templates.duckdb")
     plain = DuckDBSource(uri=uri, read_only=False)
+    plain._connection.execute("CREATE TABLE base AS SELECT range::INTEGER AS i FROM range(10)")
     scope = contextlib.nullcontext
 
     def unrestricted():
@@ -1856,23 +1856,19 @@ class TestRenderedSQLKey:
         assert store.compute(source, "q").rows == 3
         base.close()
 
-    def test_invalidation_removes_evicted_template_variants(self, tmp_path, blind_csv):
-        data = tmp_path / "data"
-        data.mkdir()
-        _write_csv(data / "a.csv", 2)
-        base = DuckDBSource(uri=str(tmp_path / "data.duckdb"), read_only=False)
+    def test_invalidation_removes_evicted_template_variants(self, tmp_path, blind_tokens):
+        base = _blind_source(tmp_path, 2)
 
         def variant(limit):
             return base.create_sql_expr_source(
-                {"q": f"read_csv_auto('{data / 'a.csv'}')"}, materialize=False,
-                sql_expr=f"SELECT * FROM {{table}} WHERE i < {limit}",
+                {"q": "data"}, materialize=False, sql_expr=f"SELECT * FROM {{table}} WHERE i < {limit}",
             )
 
         cache = tmp_path / "cache"
         store = TableStatsStore(cache_dir=cache, max_entries=1)
         assert (store.compute(variant(10), "q").rows, store.compute(variant(20), "q").rows) == (2, 2)
         assert len(list(cache.glob("*.json"))) == 2
-        _write_csv(data / "a.csv", 4)
+        _refill(base, 4)
         store.invalidate(variant(20), "q")
         assert not list(cache.glob("*.json"))
         reopened = TableStatsStore(cache_dir=cache)
@@ -2018,24 +2014,24 @@ class TestInvalidationFence:
         assert store.get(duckdb_source, "orders") is fresh
         assert hold.calls == 2
 
-    def test_reload_during_invalidation_sees_the_new_data(self, tmp_path, blind_csv):
-        source, csv = _csv_source(tmp_path, 2)
+    def test_reload_during_invalidation_sees_the_new_data(self, tmp_path, blind_tokens):
+        source = _blind_source(tmp_path, 2)
         cache = tmp_path / "cache"
         store = TableStatsStore(cache_dir=cache)
-        assert store.compute(_bound(source, _CSV_SQL, [csv, 10]), "q").rows == 2
-        _write_csv(tmp_path / "data.csv", 4)
+        assert store.compute(_bound(source, _CSV_SQL, ["data", 10]), "q").rows == 2
+        _refill(source, 4)
         hold = _Hold(Path.unlink, before=True, first=1, when=lambda path, **kw: path.suffix == ".json")
         with patch.object(Path, "unlink", autospec=True, side_effect=hold), ThreadPoolExecutor(2) as pool:
-            invalidating = pool.submit(store.invalidate, _bound(source, _CSV_SQL, [csv, 10]), "q")
+            invalidating = pool.submit(store.invalidate, _bound(source, _CSV_SQL, ["data", 10]), "q")
             # The generation has advanced and the file is about to go.
             assert hold.entered.wait(10)
-            reader = pool.submit(store.compute, _bound(source, _CSV_SQL, [csv, 10]), "q")
+            reader = pool.submit(store.compute, _bound(source, _CSV_SQL, ["data", 10]), "q")
             with pytest.raises(FutureTimeout):
                 reader.result(0.2)
             hold.release.set()
             invalidating.result(10)
             assert reader.result(10).rows == 4
-        assert store.compute(_bound(source, _CSV_SQL, [csv, 10]), "q").rows == 4
+        assert store.compute(_bound(source, _CSV_SQL, ["data", 10]), "q").rows == 4
         source.close()
 
 
@@ -2049,24 +2045,36 @@ def _orders_file_source(tmp_path):
 class TestCacheableShapes:
     """
     Statistics are cached only when the SQL renders, parses and reads
-    nothing but tables, views expanding to them, literal local files and
-    series generators; anything else is profiled afresh and kept nowhere.
+    nothing but plain references to stored tables the source lists, or
+    literal VALUES; anything else is profiled afresh and kept nowhere.
     """
 
     @pytest.mark.parametrize("definition, sql_expr, params, cached", [
         ("base", "WITH base AS (SELECT * FROM main.{table} WHERE i >= 0) SELECT * FROM base", None, True),
         ("base", "SELECT * FROM {table} WHERE i >= 0", None, True),
         ("base", "SELECT * FROM {table} WHERE i >= $1", [0], True),
-        ("over_base", None, None, True),
-        ("over_csv", None, None, True),
-        ("read_csv_auto('<csv>')", None, None, True),
-        ("over_glob", None, None, False),
+        ("SELECT * FROM base JOIN (SELECT i AS j FROM base) AS s ON i = j", None, None, True),
+        ("unlisted", None, None, False),
+        ("SELECT * FROM memory.main.base", None, None, False),
+        ("over_base", None, None, False),
+        ("over_csv", None, None, False),
+        ("read_csv_auto('<csv>')", None, None, False),
+        ("SELECT * FROM LATERAL read_csv_auto('<csv>')", None, None, False),
+        ("SELECT * FROM LATERAL query_table($1)", None, ["base"], False),
+        ("SELECT * FROM base, LATERAL (SELECT * FROM read_csv_auto('<csv>')) AS f", None, None, False),
+        ("SELECT * FROM base WHERE i < (SELECT count(*) FROM read_csv_auto('<csv>'))", None, None, False),
+        ("SELECT * FROM '<csv>'", None, None, False),
         ("read_csv_auto('<dir>/*.csv')", None, None, False),
         ("read_csv_auto($1)", None, ["<csv>"], False),
         ("query_table($1)", None, ["base"], False),
+        ("range(3)", None, None, False),
+        ("SELECT * FROM (VALUES (1)) AS v(i)", None, None, True),
+        ("SELECT * FROM (VALUES ((SELECT count(*) FROM read_csv_auto('<csv>')))) AS v(i)", None, None, False),
     ], ids=[
-        "cte-shadowing-its-table", "filtered", "bound", "view", "view-over-file", "file",
-        "view-over-glob", "glob", "bound-file", "bound-table-function",
+        "cte-shadowing-its-table", "filtered", "bound", "join-and-subquery", "unlisted-table", "catalog",
+        "view", "view-over-file", "file", "lateral-file", "lateral-table-function", "lateral-subquery",
+        "scalar-subquery-file", "replacement-scan", "glob", "bound-file", "bound-table-function", "series",
+        "values", "values-reading-a-file",
     ])
     def test_statistics_are_fresh_or_not_cached(self, tmp_path, definition, sql_expr, params, cached):
         csv = tmp_path / "data" / "a.csv"
@@ -2079,56 +2087,120 @@ class TestCacheableShapes:
         base = DuckDBSource(uri=":memory:")
         connection = base._connection
         connection.execute("CREATE TABLE base AS SELECT range::INTEGER AS i FROM range(2)")
+        connection.execute("CREATE TABLE unlisted AS SELECT * FROM base")
         connection.execute("CREATE VIEW over_base AS SELECT * FROM base")
         connection.execute(f"CREATE VIEW over_csv AS SELECT * FROM read_csv_auto('{csv}')")
-        connection.execute(f"CREATE VIEW over_glob AS SELECT * FROM read_csv_auto('{csv.parent}/*.csv')")
+        base.tables = {name: f"SELECT * FROM {name}" for name in ("base", "over_base", "over_csv")}
         kwargs = {"sql_expr": sql_expr} if sql_expr else {}
         if params:
             kwargs["params"] = {"q": [fill(p) for p in params]}
-        source = base.create_sql_expr_source({"q": fill(definition)}, materialize=False, **kwargs)
+
+        def derive():
+            return base.create_sql_expr_source({"q": fill(definition)}, materialize=False, **kwargs)
+
+        source = derive()
         store = TableStatsStore(cache_dir=None)
-        assert store.compute(source, "q").rows == 2
+        assert store.compute(source, "q").rows == len(source.get("q"))
         assert (store.get(source, "q") is not None) == cached
         connection.execute("INSERT INTO base VALUES (2)")
+        connection.execute("INSERT INTO unlisted VALUES (2)")
         _write_csv(csv, 3)
-        assert len(source.get("q")) == 3
-        assert store.compute(source, "q").rows == 3
+        # A fresh source, since `get` caches what it read.
+        assert store.compute(source, "q").rows == len(derive().get("q"))
         base.close()
+
+    @pytest.mark.parametrize("name", ["base", "BASE", "main.base", '"Base"', 'main."base"', "db.main.base", " base "])
+    def test_table_spellings_are_one_table(self, name):
+        assert stats_module._table_id(name) == "base"
+
+    @pytest.mark.parametrize("tables, sql, expected", [
+        (["proj.ds.events"], "SELECT * FROM proj.ds.events WHERE x > 0", {"events"}),
+        (["proj.ds.events"], "SELECT * FROM `proj.ds.Events`", {"events"}),
+        (["proj.ds.events"], "SELECT * FROM proj.ds.other", None),
+        (None, "SELECT * FROM proj.ds.events", {"events"}),
+        (None, "SELECT * FROM UNNEST([1, 2])", None),
+    ], ids=["listed", "quoted", "unlisted", "whole-database", "unnest"])
+    def test_remote_engines_track_qualified_tables(self, tables, sql, expected):
+        source = types.SimpleNamespace(tables=tables, dialect="bigquery", get_tables=lambda: list(tables or []))
+        dependencies = StatsAdapter(source)._dependencies(sql)
+        assert dependencies == (None if expected is None else frozenset(expected))
+
+    @pytest.mark.parametrize("reopen", [False, True], ids=["memory", "disk"])
+    @pytest.mark.parametrize("name", ["data", "DATA", "main.data", '"data"', "main.DATA"])
+    def test_invalidating_a_read_table_drops_its_readers(self, tmp_path, blind_tokens, name, reopen):
+        source = _blind_source(tmp_path, 2)
+        cache = tmp_path / "cache"
+        store = TableStatsStore(cache_dir=cache, max_entries=1)
+
+        def below(limit):
+            # Listed qualified, as a derived source would rename it.
+            source.tables = {"main.data": "SELECT * FROM main.data", "q": f"SELECT * FROM data WHERE i < {limit}"}
+            return source
+
+        assert (store.compute(below(10), "q").rows, store.compute(below(20), "q").rows) == (2, 2)
+        assert len(list(cache.glob("*.json"))) == 2
+        _refill(source, 4)
+        store.invalidate(source, name)
+        assert not store._memory
+        assert not list(cache.glob("*.json"))
+        if reopen:
+            store = TableStatsStore(cache_dir=cache)
+        assert store.compute(below(10), "q").rows == 4
+        assert store.compute(below(20), "q").rows == 4
+        source.close()
+
+    @pytest.mark.parametrize("name", ["q", "Q", '"q"', "main.q"])
+    def test_invalidating_a_reader_by_any_spelling_drops_it(self, tmp_path, blind_tokens, name):
+        source = _blind_source(tmp_path, 2)
+        derived = _bound(source, _CSV_SQL, ["data", 10])
+        cache = tmp_path / "cache"
+        store = TableStatsStore(cache_dir=cache)
+        assert store.compute(derived, "q").rows == 2
+        _refill(source, 4)
+        store.invalidate(derived, name)
+        assert not store._memory
+        assert not list(cache.glob("*.json"))
+        assert TableStatsStore(cache_dir=cache).compute(derived, "q").rows == 4
+        source.close()
+
+    @pytest.mark.parametrize("read", ["v", "base"], ids=["view", "table"])
+    def test_sqlite_views_are_not_cached(self, tmp_path, read):
+        pytest.importorskip("sqlalchemy")
+        path = tmp_path / "db.sqlite"
+        with closing(sqlite3.connect(path)) as conn, conn:
+            conn.execute("CREATE TABLE base (i INTEGER)")
+            conn.executemany("INSERT INTO base VALUES (?)", [(0,), (1,)])
+            conn.execute("CREATE VIEW v AS SELECT * FROM base")
+        source = SQLAlchemySource(url=f"sqlite:///{path}").create_sql_expr_source({
+            "base": "SELECT * FROM base", "v": "SELECT * FROM v", "q": f"SELECT * FROM {read} WHERE i >= 0",
+        })
+        store = TableStatsStore(cache_dir=tmp_path / "cache")
+        assert store.compute(source, "q").rows == 2
+        assert (store.get(source, "q") is not None) == (read == "base")
+        mtime = path.stat().st_mtime_ns
+        with closing(sqlite3.connect(path)) as conn, conn:
+            conn.execute("INSERT INTO base VALUES (2)")
+        # Restored, so only invalidation can reveal the insert.
+        os.utime(path, ns=(mtime, mtime))
+        store.invalidate(source, "base")
+        assert store.compute(source, "q").rows == 3
+        assert TableStatsStore(cache_dir=tmp_path / "cache").compute(source, "q").rows == 3
 
     def test_render_failures_cache_nothing(self, tmp_path):
         base = DuckDBSource(uri=str(tmp_path / "base.duckdb"), read_only=False)
         base._connection.execute("CREATE TABLE base AS SELECT range::INTEGER AS i FROM range(2)")
         source = base.create_sql_expr_source({"q": "base"}, materialize=False, sql_expr="SELECT * FROM {table} WHERE (")
-        with pytest.raises(Exception):
+        with pytest.raises(sqlglot.errors.ParseError):
             source.get("q")
         cache = tmp_path / "cache"
         store = TableStatsStore(cache_dir=cache)
-        with pytest.raises(Exception):
+        with pytest.raises(sqlglot.errors.ParseError):
             store.compute(source, "q")
         assert asyncio.run(store.ensure(source, ["q"])) == {}
         assert store.get(source, "q") is None
         assert not store._memory
         assert not list(cache.glob("*.json"))
         base.close()
-
-    @pytest.mark.parametrize("name", ["data", "DATA"])
-    def test_invalidating_a_read_table_drops_its_readers(self, tmp_path, blind_csv, name):
-        source, csv = _csv_source(tmp_path, 2)
-        cache = tmp_path / "cache"
-        store = TableStatsStore(cache_dir=cache, max_entries=1)
-
-        def below(limit):
-            return source.create_sql_expr_source({"q": f"SELECT * FROM data WHERE i < {limit}"}, materialize=False)
-
-        assert (store.compute(below(10), "q").rows, store.compute(below(20), "q").rows) == (2, 2)
-        assert len(list(cache.glob("*.json"))) == 2
-        _write_csv(Path(csv), 4)
-        store.invalidate(source, name)
-        assert not store._memory
-        assert not list(cache.glob("*.json"))
-        assert TableStatsStore(cache_dir=cache).compute(below(10), "q").rows == 4
-        assert store.compute(below(20), "q").rows == 4
-        source.close()
 
     def test_invalidating_a_read_table_during_a_profile_is_not_published(self, base_source):
         store = TableStatsStore(cache_dir=None)

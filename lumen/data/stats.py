@@ -366,11 +366,9 @@ class _Pin(NamedTuple):
     key_definition: str
     #: The SQL the source runs, None when it has none.
     sql: str | None
-    #: The lowercased names of the tables and views the SQL reads, views
-    #: expanded; None when they cannot all be resolved, so nothing is cached.
+    #: The `_table_id` of every table the SQL reads; None unless each is a
+    #: plain stored table the source lists, so nothing is cached.
     dependencies: frozenset[str] | None
-    #: The local files the SQL reads through table functions.
-    files: tuple[str, ...]
 
 
 class StatsAdapter:
@@ -453,15 +451,15 @@ class StatsAdapter:
         # when the source reads the whole table under that name.
         if bare and isinstance(read, str) and not self._scans(read, bare):
             bare = None
-        resolved: tuple[frozenset[str], tuple[str, ...]] | None
+        dependencies: frozenset[str] | None
         if not hasattr(self.source, "execute"):
             # Described by its schema alone, which depends on nothing else.
-            resolved = frozenset({table.lower()}), ()
+            dependencies = frozenset({_table_id(table)})
         elif isinstance(read, Exception):
             # The SQL could not be rendered: never read the bare table instead.
-            bare, resolved = None, None
+            bare, dependencies = None, None
         else:
-            resolved = self._dependencies(f"SELECT * FROM {_quote_qualified(bare, self.dialect)}" if bare else read)
+            dependencies = self._dependencies(f"SELECT * FROM {_quote_qualified(bare, self.dialect)}" if bare else read)
         relation: str | Exception
         if bare:
             relation = _quote_qualified(bare, self.dialect)
@@ -470,40 +468,62 @@ class StatsAdapter:
         else:
             relation = f"({read}) {self.alias('lumen_t')}"
         sql = read if isinstance(read, str) else None
-        dependencies, files = resolved if resolved is not None else (None, ())
         self._pinned = {
             **self._pinned,
-            table: _Pin(definition, bare, relation, params, key_definition, sql, dependencies, files),
+            table: _Pin(definition, bare, relation, params, key_definition, sql, dependencies),
         }
         return params
 
     def dependencies(self, table: str) -> frozenset[str] | None:
         """
-        The lowercased names of the tables and views `table` reads, or None
-        when they are not all known, in which case its statistics are never
-        cached: a change to an unknown dependency could not be seen.
+        The `_table_id` of every table `table` reads, or None unless each is
+        a plain stored table, in which case its statistics are never cached:
+        a change to anything else could not be seen.
         """
         if table not in self._pinned:
             self.pin(table, lambda params: params)
         return self._pinned[table].dependencies
 
-    def _dependencies(self, sql: str) -> tuple[frozenset[str], tuple[str, ...]] | None:
+    def _dependencies(self, sql: str) -> frozenset[str] | None:
         """
-        The tables and local files `sql` reads, or None unless it parses as
-        a query whose every relation is a named table or a table function
-        reading one literal local file (see `_reads`).
+        The `_table_id` of every table `sql` reads, or None unless it parses
+        as a query reading only plain table references (see `_reads`), each
+        one a table the source lists and the engine stores (see `_stored`).
         """
         try:
             tree = sqlglot.parse_one(sql, read=self.dialect or None)
         except Exception:
             return None
-        if (reads := _reads(tree)) is None:
+        if (refs := _reads(tree)) is None:
             return None
-        return self._resolve(*reads)
+        names = {name for *_, name in refs}
+        if names and (listed := self._listed()) is not None and not names <= listed:
+            return None
+        if not self._stored(refs):
+            return None
+        return frozenset(names)
 
-    def _resolve(self, names: set[str], files: set[str]) -> tuple[frozenset[str], tuple[str, ...]] | None:
-        """`names` and `files` as dependencies, views among `names` expanded where the engine allows."""
-        return frozenset(names), tuple(sorted(files))
+    def _listed(self) -> set[str] | None:
+        """
+        The `_table_id` of every table the source lists, or None when it
+        lists the whole database of a remote engine, where listing costs a
+        round trip on every lookup and would name each table anyway.
+        """
+        if not self.local and not isinstance(getattr(self.source, "tables", None), dict | list):
+            return None
+        try:
+            return {_table_id(name) for name in self.source.get_tables()}
+        except Exception:
+            return set()
+
+    def _stored(self, refs: set[tuple[str | None, str | None, str]]) -> bool:
+        """
+        Whether every `(catalog, schema, _table_id)` in `refs` is a stored
+        table rather than a view, which hides what it reads. Engines whose
+        catalog costs a remote round trip are trusted to list only what
+        they store.
+        """
+        return True
 
     def key_definition(self, table: str) -> str:
         """The definition `table`'s statistics are keyed by."""
@@ -665,56 +685,49 @@ def _bare_name(definition: Any) -> str | None:
     return None
 
 
-#: DuckDB table functions reading the file named by their first argument.
-_FILE_READERS = frozenset({
-    "read_csv", "read_csv_auto", "read_parquet", "parquet_scan",
-    "read_json", "read_json_auto", "read_ndjson", "read_ndjson_auto",
-})
+def _table_id(name: str) -> str:
+    """
+    The name a table is tracked by in cache keys, freshness and
+    invalidation: its last identifier, unquoted and lowercased, so
+    `main.base`, `"Base"` and `base` are one table. Tables of the same name
+    in different schemas share it, which only invalidates more.
+    """
+    parts = re.findall(r'"(?:[^"]|"")*"|`[^`]*`|\[[^\]]*\]|[^.]+', name.strip())
+    last = parts[-1].strip() if parts else name.strip()
+    if last[:1] == '"' and last[-1:] == '"' and len(last) > 1:
+        last = last[1:-1].replace('""', '"')
+    elif last[:1] in "`[" and len(last) > 1:
+        last = last[1:-1]
+    return last.lower()
 
 
-def _reads(tree: exp.Expression) -> tuple[set[str], set[str]] | None:
+def _reads(tree: exp.Expression) -> set[tuple[str | None, str | None, str]] | None:
     """
-    The lowercased names of the stored tables (or views) a query reads and
-    the local files it reads through table functions, CTE references
-    excluded by SQL's scoping; series generators read nothing. None for
-    anything else, e.g. a statement
-    that is no query or a table function reading a glob, a bound or a
-    remote path: what such a query depends on is unknown.
+    The stored tables a query reads, as `(catalog, schema, _table_id)` with
+    the qualifiers lowercased or None, CTE references excluded by SQL's
+    scoping. None unless `tree` is a query whose every FROM and JOIN item
+    is a plain table reference, a subquery or VALUES, each checked the
+    same way: a table function, a LATERAL item, UNNEST or anything else
+    reads what is unknown.
     """
-    if not isinstance(tree, exp.Query):
+    if not isinstance(tree, exp.Query) or tree.find(exp.Lateral) is not None:
         return None
-    physical = {id(t) for t in physical_tables(tree)}
-    names: set[str] = set()
-    files: set[str] = set()
-    for table in tree.find_all(exp.Table):
-        if isinstance(table.this, exp.Identifier):
-            if id(table) in physical:
-                names.add(table.name.lower())
-        elif isinstance(table.this, exp.GenerateSeries):
-            # range() and generate_series() read nothing: the SQL and its
-            # bound values, both keyed, fix what they produce. A subquery in
-            # their arguments is a table of the query of its own.
-            continue
-        elif (path := _file_read(table.this)) is not None:
-            files.add(path)
-        else:
+    for clause in tree.find_all(exp.From, exp.Join):
+        if not isinstance(clause.this, exp.Table | exp.Subquery | exp.Values):
             return None
-    return names, files
-
-
-def _file_read(call: exp.Expression) -> str | None:
-    """The resolved local file a `_FILE_READERS` call reads, if it reads one existing file named literally."""
-    if not isinstance(call, exp.Func):
-        return None
-    name = call.sql(dialect="duckdb").split("(", 1)[0].strip().lower()
-    first = next(call.iter_expressions(), None)
-    if name not in _FILE_READERS or not isinstance(first, exp.Literal) or not first.is_string:
-        return None
-    candidate = first.this
-    if "://" in candidate or any(ch in candidate for ch in "*?[{"):
-        return None
-    path = Path(candidate).expanduser()
-    return str(path.resolve()) if path.is_file() else None
+    physical = {id(t) for t in physical_tables(tree)}
+    refs: set[tuple[str | None, str | None, str]] = set()
+    for table in tree.find_all(exp.Table):
+        if not isinstance(table.this, exp.Identifier):
+            return None
+        if id(table) in physical:
+            catalog, schema = (table.args.get(part) for part in ("catalog", "db"))
+            refs.add((
+                catalog.name.lower() if catalog else None,
+                schema.name.lower() if schema else None,
+                _table_id(table.this.sql()),
+            ))
+    return refs
 
 
 def _percent(rows: int, total: int | None) -> float:
@@ -745,10 +758,6 @@ class DuckDBStatsAdapter(StatsAdapter):
             # What the table depends on is unknown, so it is never reused.
             return f"unknown:{uuid.uuid4().hex}"
         tokens = []
-        if files := self._pinned[table].files:
-            if (token := _stat_token(list(files))) is None:
-                return None
-            tokens.append(token)
         if identity := self.identity():
             if (db := _stat_token([identity.removeprefix("duckdb:")], (".wal",))) is None:
                 return None
@@ -758,54 +767,40 @@ class DuckDBStatsAdapter(StatsAdapter):
             try:
                 df = self.execute(
                     "SELECT lower(table_name) AS name, table_oid AS oid, estimated_size AS size "
-                    f"FROM duckdb_tables() WHERE lower(table_name) IN ({placeholders}) "
-                    "UNION ALL SELECT lower(view_name), view_oid, NULL FROM duckdb_views() "
-                    f"WHERE NOT internal AND lower(view_name) IN ({placeholders}) ORDER BY 1, 2",
-                    [*names, *names], 5,
+                    f"FROM duckdb_tables() WHERE lower(table_name) IN ({placeholders}) ORDER BY 1, 2",
+                    names, 5,
                 )
             except Exception:
                 return None
             tokens.append(";".join(f"{name}:{oid}:{size}" for name, oid, size in df.itertuples(index=False)))
         return "|".join(tokens) or None
 
-    def _resolve(self, names, files):
+    def _stored(self, refs):
         """
-        Every view among `names` is expanded to what its definition reads,
-        so a dependency of a view is one of the table's; a name the catalog
-        lists neither as table nor view leaves the dependencies unknown.
-        The catalog is only read where that costs no remote round trip.
+        Every reference names a table of an open database, outside any
+        attached one whose file the freshness token does not watch, and no
+        view or registered DataFrame shadows or shares its name. The catalog
+        is only read where that costs no remote round trip.
         """
         if not self.local:
-            return super()._resolve(names, files)
-        names, files = set(names), set(files)
-        pending, seen = sorted(names), set()
-        while pending:
-            if (name := pending.pop()) in seen:
-                continue
-            seen.add(name)
+            return super()._stored(refs)
+        for catalog, schema, name in refs:
+            if catalog is not None:
+                return False
             try:
                 found = self.execute(
-                    "SELECT NULL AS sql FROM duckdb_tables() WHERE lower(table_name) = ? "
-                    "UNION ALL SELECT sql FROM duckdb_views() WHERE NOT internal AND lower(view_name) = ?",
+                    "SELECT 'table' AS kind, lower(schema_name) AS schema FROM duckdb_tables() "
+                    "WHERE lower(table_name) = ? UNION ALL SELECT 'view', lower(schema_name) "
+                    "FROM duckdb_views() WHERE NOT internal AND lower(view_name) = ?",
                     [name, name], 5,
                 )
             except Exception:
-                return None
-            if found.empty:
-                return None
-            # A registered DataFrame is listed as a view without SQL; like a
-            # table, replacing it changes its oid.
-            for view in (sql for sql in found["sql"] if isinstance(sql, str) and sql.strip()):
-                try:
-                    tree = sqlglot.parse_one(view, read="duckdb")
-                except Exception:
-                    return None
-                if (reads := _reads(tree.expression if isinstance(tree, exp.Create) else tree)) is None:
-                    return None
-                names |= reads[0]
-                files |= reads[1]
-                pending.extend(reads[0] - seen)
-        return frozenset(names), tuple(sorted(files))
+                return False
+            kinds = set(found["kind"])
+            schemas = set(found.loc[found["kind"] == "table", "schema"])
+            if kinds != {"table"} or (schema is not None and schema not in schemas):
+                return False
+        return True
 
     def execute(self, sql: str, params=None, timeout: float | None = None) -> pd.DataFrame:
         # A cursor per statement so interrupt() only stops this one.
@@ -1064,6 +1059,25 @@ class SQLAlchemyStatsAdapter(StatsAdapter):
             if _is_pg_timeout(e) or time.monotonic() - start >= timeout:
                 raise StatementTimeout(f"statement exceeded {timeout:g}s") from e
             raise
+
+    def _stored(self, refs):
+        """In SQLite, every reference names a table of the main or temporary schema, never a view."""
+        if self.dialect != "sqlite":
+            return super()._stored(refs)
+        for catalog, schema, name in refs:
+            if catalog is not None or schema not in (None, "main", "temp"):
+                return False
+            try:
+                found = self.execute(
+                    "SELECT type FROM sqlite_master WHERE lower(name) = ? "
+                    "UNION ALL SELECT type FROM sqlite_temp_master WHERE lower(name) = ?",
+                    [name, name], 5,
+                )
+            except Exception:
+                return False
+            if set(found["type"]) != {"table"}:
+                return False
+        return True
 
     def row_estimate(self, table):
         split = self._split(table)
@@ -2663,8 +2677,10 @@ class TableStatsStore(param.Parameterized):
         except Exception:
             return
 
+        name = None if table is None else _table_id(table)
+
         def matches(key):
-            return key[0] == identity and (table is None or key[1] == table or table.lower() in key[4])
+            return key[0] == identity and (name is None or _table_id(key[1]) == name or name in key[4])
 
         # One step for new readers: a computation that starts after the
         # generation advances finds neither the old entry nor its file.
@@ -2672,7 +2688,7 @@ class TableStatsStore(param.Parameterized):
             if table is None:
                 self._source_generations[identity] = self._source_generations.get(identity, 0) + 1
             else:
-                gen_key = (identity, table.lower())
+                gen_key = (identity, name)
                 self._table_generations[gen_key] = self._table_generations.get(gen_key, 0) + 1
             removed = [k for k in self._memory if matches(k)]
             for key in removed:
@@ -2792,7 +2808,7 @@ class TableStatsStore(param.Parameterized):
         """
         for tokens in list(self._isolated.values()):
             for tbl, (_, token, ident) in list(tokens.items()):
-                if token in keys or (ident == identity and (table is None or tbl == table)):
+                if token in keys or (ident == identity and (table is None or _table_id(tbl) == _table_id(table))):
                     del tokens[tbl]
 
     def _isolated_binding(self, source: Source, identity: str, table: str, snapshot: Any) -> str:
@@ -2840,9 +2856,9 @@ class TableStatsStore(param.Parameterized):
     def _generation(self, key: tuple) -> tuple:
         """
         What invalidation has advanced for `key`: everything, its database,
-        and the table and each table or view it reads, by lowercased name.
+        and the table and each table it reads, by `_table_id`.
         """
-        names = sorted({key[1].lower(), *key[4]})
+        names = sorted({_table_id(key[1]), *key[4]})
         return (
             self._epoch,
             self._source_generations.get(key[0], 0),
@@ -2864,7 +2880,7 @@ class TableStatsStore(param.Parameterized):
         settings = [p.exact_row_limit, p.sample_rows, p.group_by_row_limit, p.enum_limit, p.top_values, p.seed]
         digest = hashlib.sha1(json.dumps([*key, settings], default=str).encode()).hexdigest()
         read = "_".join(_short(name, 12) for name in dependencies) or "none"
-        return Path(self.cache_dir) / f"{_short(identity)}-{_short([identity, table])}-{read}-{digest}.json"
+        return Path(self.cache_dir) / f"{_short(identity)}-{_short([identity, _table_id(table)])}-{read}-{digest}.json"
 
     @staticmethod
     def _names_any(path: Path, identity: str, names: set[str] | None) -> bool:
@@ -2879,7 +2895,8 @@ class TableStatsStore(param.Parameterized):
         if len(parts) != 4:
             return False
         reads = set(parts[2].split("_"))
-        return any(parts[1] == _short([identity, name]) or _short(name.lower(), 12) in reads for name in names)
+        ids = {_table_id(name) for name in names}
+        return any(parts[1] == _short([identity, name]) or _short(name, 12) in reads for name in ids)
 
     @staticmethod
     def _fingerprint(signature: str | None, token: str | None) -> str:
