@@ -4,6 +4,11 @@ import pytest
 from lumen.sources.duckdb import DuckDBSource
 
 
+def values(enum):
+    # Dialects and pandas versions differ in returning NULL as None or NaN
+    return {value if isinstance(value, str) else None for value in enum}
+
+
 @pytest.fixture
 def wide_source():
     source = DuckDBSource(uri=':memory:', ephemeral=True)
@@ -26,7 +31,7 @@ def test_schema_stats_skip_the_values_of_a_high_cardinality_column(wide_source, 
     count, enums, minmax = wide_source._get_schema_stats(sql_expr, [], ['many', 'few'], ['n'], batch=batch)
     assert count == 30
     assert enums['many'] is None
-    assert sorted(enums['few'], key=str) == sorted([None, 'a', 'b', 'c'], key=str)
+    assert values(enums['few']) == {None, 'a', 'b', 'c'}
     assert minmax['n'] == (0, 29)
     if not batch:
         assert any('LIMIT 11' in sql for sql in executed)
@@ -35,7 +40,7 @@ def test_schema_stats_skip_the_values_of_a_high_cardinality_column(wide_source, 
 def test_full_schema_lists_no_enum_for_a_high_cardinality_column(wide_source):
     schema = wide_source.get_schema('wide')
     assert schema['many'] == {'type': 'string'}
-    assert sorted(schema['few']['enum'], key=str) == sorted([None, 'a', 'b', 'c'], key=str)
+    assert values(schema['few']['enum']) == {None, 'a', 'b', 'c'}
 
 
 def test_a_column_at_the_cap_keeps_its_enum(wide_source):
