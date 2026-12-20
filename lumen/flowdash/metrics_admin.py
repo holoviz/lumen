@@ -49,7 +49,10 @@ from ruamel.yaml import YAML
 from ruamel.yaml.error import YAMLError
 from ruamel.yaml.nodes import MappingNode, SequenceNode
 
-from .access import is_admin
+from ..sources.base import Source
+from .access import (
+    authorized_sources, authorized_tables, can_access_table, is_admin,
+)
 from .catalog_admin import used_icons
 from .data import (
     CHECKS, DashboardRef, MetricStatus, metric_statuses, metric_usage,
@@ -362,28 +365,39 @@ class MetricEditor(Viewer):
     def _context(self) -> Mapping[str, t.Any]:
         return self.project.context or {}
 
-    def _sources(self) -> list[str]:
-        from .nodes import host_sources
+    def _lists(self) -> bool:
+        """
+        Whether the form may offer the sources, tables and columns to define
+        a metric over: only while it edits, for a session that is still an
+        admin, as the browser can pick any source or table it sends.
+        """
+        return self.editable and is_admin(self._app)
 
-        return sorted(host_sources(self._context()))
+    def _authorized(self) -> dict[str, Source]:
+        if not self._lists():
+            return {}
+        return authorized_sources(self._context(), app=self._app)
+
+    def _sources(self) -> list[str]:
+        return sorted(self._authorized())
+
+    def _listed_source(self, ref: str | None) -> Source | None:
+        """The source ``ref`` names, if the form may list it and the session may access it."""
+        return self._authorized().get(ref) if ref else None
 
     def _tables(self, ref: str | None) -> list[str]:
-        from .nodes import lookup_source
-
-        source = lookup_source(ref, self._context()) if ref else None
-        if source is None:
+        if (source := self._listed_source(ref)) is None:
             return []
         try:
-            return sorted(source.get_tables())
+            return sorted(authorized_tables(source, self._context(), app=self._app))
         except Exception as exc:
             logger.warning("Could not list the tables of source %r: %s", ref, error_text(exc))
             return []
 
     def _columns(self, ref: str | None, table: str | None) -> list[str]:
-        from .nodes import lookup_source
-
-        source = lookup_source(ref, self._context()) if ref and table else None
-        if source is None:
+        # Only a table the form lists, as it lists it: the browser can send any name
+        source = self._listed_source(ref) if table and table in self._tables(ref) else None
+        if source is None or not can_access_table(source, table, self._context(), app=self._app):
             return []
         try:
             schema = {str(c): spec for c, spec in source.get_schema(table).items() if c != "__len__"}
@@ -507,7 +521,9 @@ class MetricEditor(Viewer):
         if problems:
             self.show_problems(problems)
             return []
-        problems, results = preview_metric(self.project, self.metric_name or "preview", spec, self._dimension.value)
+        problems, results = preview_metric(
+            self.project, self.metric_name or "preview", spec, self._dimension.value, app=self._app,
+        )
         general = self.show_problems(problems)
         _, dimensions = _fields(spec)
         declared = spec.get("dimensions")

@@ -31,7 +31,7 @@ from ..flowdash.transforms import AGGREGATE_ID, COUNT_COLUMN
 from ..pipeline import Pipeline
 from . import _graph
 from .authoring import _upstream_port
-from .data import columns_clause, node_disclosure
+from .data import columns_clause, lineage_refusal, node_disclosure
 
 KPI_ID = "Widgets/KPI"
 DATA_ID = "Lumen/data"
@@ -98,6 +98,9 @@ def _free(ops, *names: str) -> None:
 
 
 def _pipeline(ops, data: str, port: str) -> Pipeline:
+    """The pipeline node ``data`` outputs on ``port``, unless it reads a table kept from the assistant."""
+    if refusal := lineage_refusal(ops, data):
+        raise ModelRetry(refusal)
     try:
         pipeline = _graph.output(ops, data, port)
     except OperationError as exc:

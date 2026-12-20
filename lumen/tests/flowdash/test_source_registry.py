@@ -324,6 +324,8 @@ def test_a_served_lumen_app_lists_the_sources_it_was_given(tmp_path, monkeypatch
     (tmp_path / PROJECT_FILE).write_text("uploads:\n  enabled: true\n")
     routes = build_routes([str(csv_file)], db_path=tmp_path / "dash.db", project=tmp_path / PROJECT_FILE)
     registry = routes["/"]().source_registry
+    # The admin page asks for a live admin before a check
+    registry.app.still_admin = lambda: True
     (source,) = registry.sources()
     assert (source.name, source.defined_in) == ("turbines", "code")
     assert registry.check("turbines").ok

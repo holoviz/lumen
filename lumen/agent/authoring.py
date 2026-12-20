@@ -23,34 +23,32 @@ from pydantic_ai.messages import ToolReturn
 from ..data.sql import Disclosure
 from ..data.utils import clean_sql, format_error, model_error
 from ..flowdash import (
-    ANALYSIS_ID, DECKGL_ID, METRIC_ID, QUERY_TIMEOUT, SQL_ID, TABLE_VIEW_ID,
-    VIEW_ID, CheckDiagnostic, check_query, check_sql_config, effective_limit,
-    fetch, hidden_tables, pipeline_columns, primed_result, result_sql,
+    ANALYSIS_ID, DECKGL_ID, METRIC_ID, QUERY_TIMEOUT, SQL_ID, TABLE_ID,
+    TABLE_VIEW_ID, VIEW_ID, CheckDiagnostic, check_query, check_sql_config,
+    effective_limit, fetch, pipeline_columns, primed_result, result_sql,
     row_ceiling, selection_warnings,
 )
-from ..flowdash.access import (
-    access_denied_source, can_access_source, sql_access_denial,
-)
+from ..flowdash.access import access_denied_source, can_access_source
 from ..flowdash.analysis import (
     _bounded_pipeline, build_analysis, missing_columns,
 )
-from ..flowdash.catalog import hidden_reads, turned_off
 from ..flowdash.chart_design import chart_notes
 from ..flowdash.home import Scope, scope_of
 from ..flowdash.metrics import MetricError, default_limit, prepare
 from ..flowdash.nodes import default_table, metric_query, result_table
 from ..flowdash.results import expand, merge
 from ..pipeline import Pipeline
+from ..sources.base import Source
 from ..util import as_pandas
 from . import _graph
 from ._graph import (
     DIVIDER_ID, HEADING_ID, MARKDOWN_ID, TEXT_FIELDS,
 )
 from .data import (
-    _sources_by_name, looked_at, metric_shown, name_problems, node_disclosure,
-    node_shown, prepare_metric, prepare_node, prepare_shown, preview,
-    refuse_reads, resolve_source, result_notes, review_once, shown_of,
-    source_output,
+    _sources_by_name, lineage_refusal, looked_at, metric_shown, name_problems,
+    node_disclosure, node_shown, prepare_metric, prepare_node, prepare_shown,
+    preview, read_refusal, resolve_source, result_notes, review_once, shown_of,
+    source_output, table_node_source, table_refusal,
 )
 from .edits import (
     PATCH_DEPTH, changed_layers, depth, kind, merge_chart_layers, merge_patch,
@@ -137,14 +135,9 @@ async def _test_run(
     try:
         sql = clean_sql(str(sql).strip(), src.dialect, prettify=True)
         check_query(sql, src, context, assistant=True)
-        if context is not None:
-            if not can_access_source(src, context):
-                raise ModelRetry(refused(access_denied_source(src.name), "access", src.name, source=src, context=context))
-            if denial := sql_access_denial(sql, src, context):
-                raise ModelRetry(refused(denial[0], "access", src.name, denial[1], source=src, context=context))
-            if read := hidden_reads(sql, src, hidden_tables(src, context)):
-                raise ModelRetry(refused(turned_off(read), "turned_off", src.name, read, source=src, context=context))
-        if refusal := refuse_reads(scope, sql, src, src.name, context):
+        if context is not None and not can_access_source(src, context):
+            raise ModelRetry(refused(access_denied_source(src.name), "access", src.name, source=src, context=context))
+        if refusal := read_refusal(src, sql, src.name, context, scope):
             raise ModelRetry(refusal)
         if problems := name_problems(sql, src, seen):
             raise ModelRetry(problems)
@@ -448,6 +441,8 @@ def place_view(ctx: RunContext[FlowDashDeps], component: str, data: str, name: s
     """
     ops = ctx.deps.ops
     port = _upstream_port(ctx.deps, data)
+    if refusal := lineage_refusal(ops, data):
+        raise ModelRetry(refusal)
     try:
         pipeline = _graph.output(ops, data, port)
     except OperationError as exc:
@@ -631,6 +626,8 @@ async def add_analysis(
         )
     entry = available[analysis]
     port = _upstream_port(ctx.deps, data)
+    if refusal := lineage_refusal(ops, data):
+        raise ModelRetry(refusal)
     try:
         pipeline = _graph.output(ops, data, port)
     except OperationError as exc:
@@ -1038,6 +1035,8 @@ def update_chart(ctx: RunContext[FlowDashDeps], name: str, changes: dict[str, An
     except RecursionError:
         return "Refused: the changes nest too deeply to merge. Nothing was changed."
     data = _graph.upstream(ops, name)
+    if data and (refusal := lineage_refusal(ops, data)):
+        raise ModelRetry(refusal)
     port = _graph.pipeline_port(ops, data) if data else None
     try:
         pipeline = _graph.output(ops, data, port) if port else None
@@ -1110,18 +1109,64 @@ def _refused(result: Any) -> bool:
     return isinstance(text, str) and text.startswith(("Refused:", "Not available:"))
 
 
+def _check_wiring(ops, output: Any, target: Any) -> None:
+    """
+    Raise ``ModelRetry`` when connecting ``output`` to ``target`` would run
+    a SQL node's query on a source it may not read, as add_sql refuses it:
+    a query written while the node was not connected, which ``set_config``
+    could not check against a source.
+    """
+    if not isinstance(output, str) or not isinstance(target, str) or "." not in target:
+        return
+    name, _, port = target.rpartition(".")
+    if name not in _graph.nodes(ops) or (component := _graph.component_of(ops, name)) not in (SQL_ID, TABLE_ID):
+        return
+    spec = ops.editor.component_specs.get(component)
+    if (spec.resolve_name(port) if spec is not None else port) != "source":
+        return
+    if component == TABLE_ID:
+        if not (table := _graph.config_of(ops, name).get("table")):
+            return
+        try:
+            src = _graph.source_of(ops, output)
+        except (OperationError, ValueError) as exc:
+            raise ModelRetry(f"{name!r} cannot read {output}: {format_error(exc)}") from exc
+        if isinstance(src, Source) and (refusal := table_refusal(ops, name, src, str(table))):
+            raise ModelRetry(refusal)
+        return
+    sql = _graph.config_of(ops, name).get("sql")
+    if not sql:
+        return
+    try:
+        ports = [*_graph.feeding_all(ops, target), output]
+        src = merge([_graph.source_of(ops, port) for port in dict.fromkeys(ports)])
+        sql = clean_sql(str(sql).strip(), src.dialect)
+        check_query(sql, src, ops.editor.context, assistant=True)
+        if not can_access_source(src, ops.editor.context):
+            raise ModelRetry(access_denied_source(name))
+        if refusal := read_refusal(src, sql, name, ops.editor.context, scope_of(ops)):
+            raise ModelRetry(refusal)
+    except (OperationError, ValueError, sqlglot.errors.SqlglotError) as exc:
+        raise ModelRetry(f"{name!r} cannot read {output}: {format_error(exc)}") from exc
+
+
 class CheckedConfig(AbstractCapability[FlowDashDeps]):
     """
     Checks what ``set_config`` gives a Lumen SQL or view node as add_sql and
     add_chart check it, before the node changes: SQL is cleaned, checked and
     run, a view's spec is checked by its ``check_spec`` against its data's
     columns, and the text of a heading, Markdown or divider as add_text
-    checks it. A problem comes back for the model to fix, and a changed
+    checks it. A table or metric node only takes a table or metric the
+    assistant may read, and no node's config is checked against data it
+    may not. A problem comes back for the model to fix, and a changed
     query reports its result and which SQL nodes reading its result
     directly its change breaks.
     """
 
     async def wrap_tool_execute(self, ctx, *, call, tool_def, args, handler):
+        if tool_def.name == "connect":
+            _check_wiring(ctx.deps.ops, args.get("source"), args.get("target"))
+            return await handler(args)
         config = args.get("config") if tool_def.name == "set_config" else None
         if not isinstance(config, dict):
             return await handler(args)
@@ -1134,6 +1179,8 @@ class CheckedConfig(AbstractCapability[FlowDashDeps]):
             return await handler(args)
         if (view := _graph.view_kind(component)) is not None and "spec" in config:
             data = _graph.upstream(ops, name)
+            if data and (refusal := lineage_refusal(ops, data)):
+                raise ModelRetry(refusal)
             port = _graph.pipeline_port(ops, data) if data else None
             try:
                 pipeline = _graph.output(ops, data, port) if port else None
@@ -1155,6 +1202,8 @@ class CheckedConfig(AbstractCapability[FlowDashDeps]):
                         f"No analysis {analysis_name!r}. The analyses are: {', '.join(sorted(available)) or 'none'}."
                     )
                 upstream = _graph.upstream(ops, name)
+                if upstream and (refusal := lineage_refusal(ops, upstream)):
+                    raise ModelRetry(refusal)
                 port = _graph.pipeline_port(ops, upstream) if upstream else None
                 try:
                     pipeline = _graph.output(ops, upstream, port) if port else None
@@ -1162,6 +1211,21 @@ class CheckedConfig(AbstractCapability[FlowDashDeps]):
                     pipeline = None
                 columns = pipeline_columns(pipeline) if isinstance(pipeline, Pipeline) else None
                 _check_analysis(ops, analysis_name, available[analysis_name], merged.get("params"), upstream, columns)
+            return await handler(args)
+        if component == TABLE_ID:
+            merged = {**_graph.config_of(ops, name), **config}
+            if table := merged.get("table"):
+                try:
+                    src = table_node_source(ops, name, merged.get("ref"))
+                except OperationError as exc:
+                    raise ModelRetry(str(exc)) from exc
+                if isinstance(src, Source) and (refusal := table_refusal(ops, name, src, str(table))):
+                    raise ModelRetry(refusal)
+            return await handler(args)
+        if component == METRIC_ID:
+            metric = {**_graph.config_of(ops, name), **config}.get("metric")
+            if metric and metric not in (available := _graph.metrics(ops)):
+                raise ModelRetry(f"No metric {metric!r}. The metrics are: {', '.join(sorted(available)) or 'none'}.")
             return await handler(args)
         if component != SQL_ID:
             return await handler(args)

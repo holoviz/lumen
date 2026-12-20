@@ -47,11 +47,11 @@ import sqlglot
 
 from panel_flowdash.auth import Permission
 
-from ..data.relations import listed_reads
+from ..data.relations import listed_reads, physical_tables, written_parts
 from ..sources.base import BaseSQLSource, Source
 from ..transforms.sql import SQLLimit
 from .access import (
-    access_to_dict, authorized_tables, is_admin, lockout_reason,
+    TableNames, access_to_dict, authorized_tables, is_admin, lockout_reason,
     normalize_access, parse_access, session_identity,
 )
 from .audit import record_query
@@ -256,20 +256,43 @@ def _root(source: Source) -> Source:
     return root_of(source) if is_derived(source) else source
 
 
-def _with_legacy_names(source: Source, hidden: set[str]) -> frozenset[str]:
-    """``hidden`` with the unlisted names that only keep an earlier name of one of its tables."""
+def _with_legacy_names(source: Source, hidden: set[str]) -> TableNames:
+    """
+    ``hidden`` with the unlisted names that only keep an earlier name of
+    one of its tables, and the stored tables the definitions of its tables
+    read that the source does not declare, e.g. ``raw_pay`` of a table
+    defined as ``SELECT * FROM raw_pay``, as reading one by that name
+    reads the table.
+    """
     from .nodes import LEGACY_TABLE
 
+    names = TableNames(hidden)
     declared = getattr(source, "tables", None)
-    if isinstance(declared, Mapping):
-        for name, sql in declared.items():
-            if isinstance(sql, str) and LEGACY_TABLE in sql and (match := _LEGACY_TARGET.search(sql)):
-                if match.group(1).replace('""', '"') in hidden:
-                    hidden.add(name)
-    return frozenset(hidden)
+    if not isinstance(declared, Mapping):
+        return TableNames(hidden)
+    own = TableNames(declared)
+    for name, sql in declared.items():
+        if not isinstance(sql, str):
+            continue
+        if LEGACY_TABLE in sql and (match := _LEGACY_TARGET.search(sql)):
+            if match.group(1).replace('""', '"') in names:
+                hidden.add(name)
+        elif name in names:
+            hidden.update(_stored_reads(source, sql, own))
+    return TableNames(hidden)
 
 
-def hidden_tables(source: Source, context: Mapping[str, Any] | None = None) -> frozenset[str]:
+def _stored_reads(source: Source, sql: str, own: TableNames) -> set[str]:
+    """The stored tables ``sql``, a table's definition on ``source``, reads that are not in ``own``, as written."""
+    try:
+        parsed = sqlglot.parse_one(sql, read=getattr(source, "dialect", None))
+    except sqlglot.errors.SqlglotError:
+        return set()
+    reads = {".".join(part for part in written_parts(table) if part) for table in physical_tables(parsed)}
+    return {name for name in reads if name not in own}
+
+
+def hidden_tables(source: Source, context: Mapping[str, Any] | None = None) -> TableNames:
     """
     The tables of ``source``, a host source or a SQL node's result over
     one, that the catalog in ``context`` (or ``dashboard_context()``) turns
@@ -284,13 +307,13 @@ def hidden_tables(source: Source, context: Mapping[str, Any] | None = None) -> f
     catalog = context.get(CATALOG_KEY)
     hidden_by_ref = getattr(catalog, "hidden", None)
     if not hidden_by_ref:
-        return frozenset()
+        return TableNames()
     root = _root(source)
     hidden: set[str] = set()
     for ref, tables in hidden_by_ref.items():
         if lookup_source(ref, context) is root:
             hidden |= tables
-    return _with_legacy_names(root, hidden) if hidden else frozenset()
+    return _with_legacy_names(root, hidden) if hidden else TableNames()
 
 
 def assistant_tables(
@@ -784,8 +807,9 @@ def table_detail(
     """
     The columns of ``table`` with their types, statistics, value ranges and
     descriptions, its other metadata and, for a SQL source, its first rows.
-    An inferred join to a table of ``source`` outside ``visible``, when
-    given, is left out, so a viewer never sees a restricted table's name.
+    A join, declared or inferred, to a table of ``source`` outside
+    ``visible``, when given, is left out, so a viewer never sees a
+    restricted table's name.
     Reading the schema and computing ``TableStatsStore`` statistics query
     the table; run this off the event loop. Statistics not cached yet are
     waited for at most ``stats_timeout`` seconds (``stats_pending`` is then
@@ -842,10 +866,12 @@ def table_detail(
         column = columns_meta.get(name)
         column = column if isinstance(column, Mapping) else {"description": column} if isinstance(column, str) else {}
         scol = stats_by_name.get(str(name))
-        inferred = scol is not None and bool(scol.references and scol.references_inferred)
-        if inferred and visible is not None and not any(scol.references.startswith(f"{t}.") for t in visible):
+        if scol is not None and scol.references and visible is not None and not any(
+            scol.references.lower().startswith(f"{t.lower()}.") for t in visible
+        ):
+            # A join, declared by the database or inferred, names the table it points to
             scol = dataclasses.replace(scol, references=None, references_inferred=False)
-            inferred = False
+        inferred = scol is not None and bool(scol.references and scol.references_inferred)
         sql_type = compact_geometry_type(scol.type) if scol is not None and scol.type else ""
         stats_summary = _format_stats_summary(scol, stats) if scol is not None else ""
         values = _values(spec) or stats_summary

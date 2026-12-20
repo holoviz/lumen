@@ -256,3 +256,58 @@ def test_no_cross_owner_claims_or_raw_errors(queue, target):
     assert queue.progress(job).error is Failure.FAILED
     with queue.store.transaction() as db:
         assert 'private' not in repr(tuple(db.execute('SELECT * FROM jobs').fetchone()))
+
+
+def test_a_job_for_a_document_the_session_lost_is_unavailable(tmp_path):
+    denied = set()
+
+    def access(project, collection_id, document_id):
+        return None if document_id in denied else Access('Alice', write=True)
+
+    queue = JobQueue(SQLiteStore(tmp_path, 'reports', access), clock=Mock(return_value=100))
+    target = queue.store.prepare(queue.store.create_collection(), 'file')
+    lease = queue.claim() if submit(queue, target) else None
+    version = queue.complete(lease)
+    job = submit(queue, queue.store.prepare(target.collection_id, 'file'), data=b'pdf v2')
+    assert queue.progress(job).state == 'queued'
+
+    denied.add(version.document_id)
+    for action in (queue.progress, queue.pause, queue.resume, queue.cancel):
+        with pytest.raises(DocumentError):
+            action(job)
+
+
+def test_a_job_for_a_deleted_document_the_session_lost_is_unavailable(tmp_path):
+    denied = set()
+
+    def access(project, collection_id, document_id):
+        return None if document_id in denied else Access('Alice', write=True)
+
+    queue = JobQueue(SQLiteStore(tmp_path, 'reports', access), clock=Mock(return_value=100))
+    target = queue.store.prepare(queue.store.create_collection(), 'file')
+    version = queue.complete(queue.claim()) if submit(queue, target) else None
+    job = submit(queue, queue.store.prepare(target.collection_id, 'file'), data=b'pdf v2')
+    queue.store.delete(version.document_id)
+    assert queue.progress(job).state == 'cancelled'
+    denied.add(version.document_id)
+    for action in (queue.progress, queue.pause, queue.resume, queue.cancel):
+        with pytest.raises(DocumentError):
+            action(job)
+
+
+def test_a_queue_whose_owner_lost_write_access_does_not_reap(tmp_path):
+    revoked = []
+
+    def access(project, collection_id, document_id):
+        return Access('Alice', write=not revoked)
+
+    queue = JobQueue(SQLiteStore(tmp_path, 'reports', access), clock=Mock(return_value=100))
+    job = submit(queue, queue.store.prepare(queue.store.create_collection(), 'file'))
+    running = queue.claim()
+    assert running is not None
+    revoked.append(True)
+    queue.clock = Mock(return_value=10_000)
+    with pytest.raises(DocumentError):
+        queue.claim()
+    revoked.clear()
+    assert queue.progress(job).state == 'running'
