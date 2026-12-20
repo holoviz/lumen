@@ -5,11 +5,12 @@ import threading
 import weakref
 
 from pathlib import Path
+from unittest.mock import patch
 
 import pandas as pd
 import pytest
 
-from lumen.sources.base import Source, cached
+from lumen.sources.base import FileSource, Source, cached
 from lumen.tests.utils import makeMixedDataFrame
 from lumen.transforms.sql import SQLLimit
 
@@ -153,13 +154,85 @@ def test_file_source_get_query_cache_to_file(make_filesource, cachedir):
     source = make_filesource(root, cache_dir=cachedir)
     source.get('test', A=(1, 2))
 
-    cache_key = source._get_key('test', A=(1, 2))
-    cache_path = Path(cachedir) / f'{cache_key}_test.parq'
+    cache_path, = Path(cachedir).glob('*.parq')
     df = pd.read_parquet(cache_path)
     assert_df_equal(
         df,
         makeMixedDataFrame().iloc[1:3]
     )
+
+
+@pytest.mark.parametrize('query', [{}, {'id': 1}])
+def test_shared_cache_separates_relative_files_and_clears_only_its_own(tmp_path, query):
+    cache = tmp_path / 'cache'
+    cache.mkdir()
+    sources = []
+    for value in ('first', 'second'):
+        root = tmp_path / value
+        root.mkdir()
+        (root / 'data.csv').write_text(f'id,value\n1,{value}\n2,other\n')
+        source = FileSource(
+            name='same', tables={'t': 'data.csv'}, root=root, cache_dir=str(cache), use_dask=False
+        )
+        assert source.get('t', **query)['value'].iloc[0] == value
+        source.get_schema('t')
+        sources.append(source)
+
+    first, second = sources
+    first.clear_cache()
+    second._cache.clear()
+    second._schema_cache.clear()
+    with patch.object(second, '_load_table', side_effect=AssertionError('evicted peer')):
+        assert second.get('t', **query)['value'].iloc[0] == 'second'
+        with patch.object(second, 'get', side_effect=AssertionError('evicted peer schema')):
+            assert second.get_schema('t')
+    with patch.object(first, '_load_table', wraps=first._load_table) as load:
+        first.get('t', **query)
+        load.assert_called_once()
+
+
+@pytest.mark.parametrize('dask', [False, True])
+def test_selecting_a_warm_cache_reuses_the_query(tmp_path, dask):
+    if dask:
+        pytest.importorskip('dask.dataframe')
+    (tmp_path / 'data.csv').write_text('id\n1\n2\n')
+    params = dict(root=tmp_path, tables={'t': 'data.csv'}, use_dask=dask, dask=dask)
+    first = FileSource(**params, cache_dir='cache')
+    first.get('t', id=1)
+    first.get('t', id=2)
+    reopened = FileSource(**params)
+    reopened.cache_dir = 'cache'
+    with patch.object(reopened, '_load_table', side_effect=AssertionError('unexpected load')):
+        for value in (1, 2):
+            rows = reopened.get('t', id=value)
+            if dask:
+                rows = rows.compute()
+            assert rows['id'].tolist() == [value]
+    reopened.clear_cache()
+    assert not list((tmp_path / 'cache').iterdir())
+
+
+def test_row_cache_ignores_unscoped_files(tmp_path):
+    old = tmp_path / 't.parq'
+    pd.DataFrame({'id': [0]}).to_parquet(old)
+    (tmp_path / 'data.csv').write_text('id\n1\n')
+    source = FileSource(root=tmp_path, cache_dir='.', tables={'t': 'data.csv'}, use_dask=False)
+    assert source.get('t')['id'].tolist() == [1]
+    source.clear_cache()
+    assert old.is_file()
+    assert (tmp_path / 'data.csv').is_file()
+
+
+def test_cache_data_off_bypasses_warm_disk_cache(tmp_path):
+    path = tmp_path / 'data.csv'
+    params = dict(root=tmp_path, cache_dir='cache', tables={'t': 'data.csv'}, use_dask=False)
+    path.write_text('id\n1\n')
+    assert FileSource(**params).get('t')['id'].tolist() == [1]
+    uncached = FileSource(**params, cache_data=False)
+    for value in (2, 3):
+        path.write_text(f'id\n{value}\n')
+        assert uncached.get('t')['id'].tolist() == [value]
+    assert FileSource(**params).get('t')['id'].tolist() == [1]
 
 
 def test_file_source_get_tables(source):

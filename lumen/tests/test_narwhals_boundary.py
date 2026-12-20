@@ -172,7 +172,7 @@ def test_disk_cache_roundtrip(tmp_path, constructor):
     frame = constructor({"i": [0, 1]})
     source = InMemorySource(tables={}, cache_dir=str(tmp_path))
     source._set_cache(frame, "t")
-    assert (tmp_path / "t.parq").is_file()
+    assert len(list(tmp_path.glob("*.parq"))) == 1
     cached, _ = source._get_cache("t")
     assert type(cached) is type(frame)
     assert as_pandas(cached)["i"].tolist() == [0, 1]
@@ -183,8 +183,9 @@ def test_set_cache_failure_keeps_other_cached_tables(tmp_path):
     source = InMemorySource(tables={}, cache_dir=str(tmp_path))
     source._set_cache(pd.DataFrame({"i": [0, 1]}), "keep")
     source._set_cache(object(), "broken")
-    assert (tmp_path / "keep.parq").is_file()
-    assert not (tmp_path / "broken.parq").exists()
+    source._cache.clear()
+    assert source._get_cache("keep")[0]["i"].tolist() == [0, 1]
+    assert source._get_cache("broken")[0] is None
 
 
 def test_view_materializes_to_pandas(constructor):
@@ -305,11 +306,24 @@ def test_disk_cache_keeps_its_backend(tmp_path, constructor):
     assert as_pandas(from_disk)["i"].tolist() == [0, 1]
 
 
+def test_shared_directory_keeps_each_backend_with_its_rows(tmp_path):
+    pl = pytest.importorskip("polars")
+    first, second = [InMemorySource(cache_dir=str(tmp_path)) for _ in range(2)]
+    first._set_cache(pl.DataFrame({"i": [0]}), "t")
+    second._set_cache(pd.DataFrame({"i": [1]}), "t")
+    second.clear_cache()
+    first._cache.clear()
+    cached, _ = first._get_cache("t")
+    assert isinstance(cached, pl.DataFrame)
+    assert cached["i"].to_list() == [0]
+
+
 def test_disk_cache_survives_an_uninstallable_backend(tmp_path):
     pl = pytest.importorskip("polars")
     source = InMemorySource(tables={}, cache_dir=str(tmp_path))
     source._set_cache(pl.DataFrame({"i": [0, 1]}), "t")
-    (tmp_path / "t.backend").write_text("a_library_nobody_has")
+    backend, = tmp_path.glob("*.backend")
+    backend.write_text("a_library_nobody_has")
     source._cache.clear()
     from_disk, _ = source._get_cache("t")
     assert isinstance(from_disk, pd.DataFrame)

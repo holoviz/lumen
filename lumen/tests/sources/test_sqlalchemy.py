@@ -56,6 +56,18 @@ def memory_source(mixed_df):
     source.close()
 
 
+@pytest.mark.parametrize('url', ['sqlite://', 'sqlite:///:memory:'])
+def test_sqlite_memory_caches_are_connection_local(tmp_path, url):
+    for value in (1, 2):
+        source = SQLAlchemySource(url=url, name='same', tables=['t'], cache_dir=str(tmp_path))
+        try:
+            with source._engine.begin() as conn:
+                conn.execute(text(f'CREATE TABLE t AS SELECT {value} AS id'))
+            assert source.get('t')['id'].tolist() == [value]
+        finally:
+            source.close()
+
+
 def test_sqlalchemy_resolve_module_type():
     assert SQLAlchemySource._get_type('lumen.sources.sqlalchemy.SQLAlchemySource') is SQLAlchemySource
     assert SQLAlchemySource.source_type == 'sqlalchemy'

@@ -382,6 +382,36 @@ def test_duckdb_transforms_cache(duckdb_source, source_tables):
     assert cache_key in duckdb_source._cache
 
 
+@pytest.mark.parametrize('query', [{}, {'id': (0, 1)}])
+def test_in_memory_databases_never_share_rows(tmp_path, query):
+    for value in (0, 1):
+        source = DuckDBSource(name='same', uri=':memory:', tables=['t'], cache_dir=str(tmp_path))
+        try:
+            source.execute(f'CREATE TABLE t AS SELECT {value} AS id')
+            assert source.get('t', **query)['id'].tolist() == [value]
+        finally:
+            source.close()
+
+
+def test_persistent_row_cache_includes_bindings(duckdb_file_source, tmp_path):
+    params = dict(
+        uri=duckdb_file_source.uri, tables=['test'], cache_dir=str(tmp_path),
+        sql_expr='SELECT * FROM {table} WHERE id = ?',
+    )
+    for value in (1, 2):
+        source = DuckDBSource(**params, table_params={'test': [value]})
+        try:
+            assert source.get('test')['id'].tolist() == [value]
+        finally:
+            source.close()
+    reopened = DuckDBSource(**params, table_params={'test': [1]})
+    try:
+        with patch.object(reopened, 'fetch', side_effect=AssertionError('unexpected fetch')):
+            assert reopened.get('test')['id'].tolist() == [1]
+    finally:
+        reopened.close()
+
+
 def test_duckdb_clear_cache(duckdb_source):
     duckdb_source.get('test_sql')
     duckdb_source.get_schema('test_sql')
@@ -2152,11 +2182,23 @@ def test_describe_wins_over_a_description_the_database_has(described_source):
         assert described_source.get_metadata("orders")["description"] == "Mine"
 
 
-def test_describe_keeps_the_data_cache(described_source):
-    described_source.get("orders")
-    cached = dict(described_source._cache)
-    described_source.describe("orders", "One row per order")
-    assert described_source._cache == cached and described_source.descriptions["orders"]["description"] == "One row per order"
+@pytest.mark.parametrize('disk', [False, True])
+def test_describe_keeps_the_data_cache(described_source, tmp_path, disk):
+    source = described_source
+    if disk:
+        source.cache_dir = str(tmp_path)
+    with patch.object(source, 'fetch', wraps=source.fetch) as fetch:
+        orders = source.get('orders', status='paid')
+        schema = source.get_schema('orders')
+        source.describe('orders', 'One row per order')
+        if disk:
+            source._cache.clear()
+            source._schema_cache.clear()
+        pd.testing.assert_frame_equal(source.get('orders', status='paid'), orders)
+        fetch.assert_called_once()
+        with patch.object(source, '_get_schema_stats', side_effect=AssertionError('unexpected schema load')):
+            assert source.get_schema('orders') == schema
+    assert source.get_metadata('orders')['description'] == 'One row per order'
 
 
 def test_describe_survives_a_round_trip_through_the_spec(described_source):
