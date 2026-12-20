@@ -57,7 +57,7 @@ def inert_markdown(text: str) -> str:
 
 # NumPy dtype kinds a spec may hold: booleans, numbers, text, datetimes and
 # objects, whose elements the dumper then represents one by one
-_SPEC_KINDS = frozenset("biufUMO")
+_SPEC_KINDS = frozenset("biufUTMO")
 
 
 class _SpecDumper(yaml.SafeDumper):
@@ -83,6 +83,9 @@ class _SpecDumper(yaml.SafeDumper):
 
     def represent_numpy(self, data):
         if data.dtype.kind not in _SPEC_KINDS:
+            raise yaml.representer.RepresenterError(f"cannot represent {data!r} in a spec")
+        if isinstance(np.zeros(1, data.dtype).tolist()[0], np.generic):
+            # Extended-precision floats stay NumPy scalars under tolist(), which would redispatch here forever
             raise yaml.representer.RepresenterError(f"cannot represent {data!r} in a spec")
         if data.dtype.kind == "M" and np.datetime_data(data.dtype)[0] in ("h", "m", "s", "ms", "ns", "ps", "fs", "as"):
             # Units finer than microseconds have no Python datetime, so tolist() gives ints

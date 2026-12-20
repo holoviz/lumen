@@ -152,6 +152,20 @@ def test_spec_dump_refuses_values_safe_load_cannot_rebuild(value):
         dump_spec({"value": value})
 
 
+@pytest.mark.skipif(not hasattr(np.dtypes, "StringDType"), reason="needs NumPy 2 StringDType")
+def test_spec_dump_keeps_variable_width_strings():
+    value = np.array(["Alpha", "Beta"], dtype=np.dtypes.StringDType())
+    assert yaml.safe_load(dump_spec({"value": value})) == {"value": ["Alpha", "Beta"]}
+
+
+@pytest.mark.parametrize("value", [
+    np.longdouble("0.5"), np.array(np.longdouble("0.5")), np.array([np.longdouble("0.5")]),
+], ids=["scalar", "0d", "vector"])
+def test_spec_dump_refuses_extended_precision_floats(value):
+    with pytest.raises(yaml.YAMLError):
+        dump_spec({"value": value})
+
+
 def test_spec_dump_refuses_python_objects():
     with pytest.raises(yaml.YAMLError):
         dump_spec({"value": object()})
