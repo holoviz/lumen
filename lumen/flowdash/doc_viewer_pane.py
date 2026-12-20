@@ -171,7 +171,7 @@ class DocumentDetail(pn.viewable.Viewer):
         if self.ocr.visible and not self.cancel.visible:
             self.run.disabled = self.language.disabled = item.ocr_limited
             count = item.ocr_pages
-            self.progress.object = f"{count} page{'s' if count != 1 else ''} · Local Tesseract"
+            self.progress.object = f"{count:,d} page{'s' if count != 1 else ''} · Local Tesseract"
             if item.ocr_limited:
                 self.progress.object += f" · Split the PDF into files with at most {ocr.MAX_PAGES} scanned pages each."
         self.title.object = item.title if item else "Document unavailable"

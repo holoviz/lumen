@@ -407,7 +407,7 @@ class DocumentsView(pn.viewable.Viewer):
                 self.message.object = "OCR cancelled. Run OCR again to retry."
         except _ERRORS as exc:
             code = exc.code if isinstance(exc, DocumentError) else "unavailable"
-            self.message.object = _REMEDY.get(code, "Check the local parser image and your access, then retry OCR.")
+            self.message.object = escape_markdown(_REMEDY.get(code, "Check the local parser image and your access, then retry OCR."))
         finally:
             self._ocr_task = None
             with pn.io.hold():
@@ -606,7 +606,7 @@ class DocumentsView(pn.viewable.Viewer):
             summary.insert(0, f"{snapshot.counts['Queued']:,} queued")
         if snapshot.counts["Needs OCR"]:
             summary.append(f"{snapshot.counts['Needs OCR']:,} need OCR")
-        self.summary.object = " · ".join(summary)
+        self.summary.object = " · ".join(map(escape_markdown, summary))
         cards = {}
         for scan in snapshot.scans:
             card = cards[scan.collection] = self._cards.get(scan.collection) or _ScanCard(scan, self._control)
