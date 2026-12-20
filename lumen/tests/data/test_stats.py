@@ -1090,3 +1090,162 @@ def test_geoparquet_crs_is_shown_as_its_code():
     projjson = pyproj.CRS.from_epsg(4326).to_json()
     line = render_column(ColumnStats(name="geometry", type=f"GEOMETRY('{projjson}')"), detail="types")
     assert line == "geometry GEOMETRY('EPSG:4326')"
+
+
+# ---------------------------------------------------------------
+# Bound queries and stale publication
+# ---------------------------------------------------------------
+
+@pytest.fixture
+def numbers_source():
+    source = DuckDBSource(uri=":memory:")
+    source._connection.execute("CREATE TABLE base AS SELECT range AS i FROM range(10)")
+    source.tables = {"base": "SELECT * FROM base"}
+    yield source
+    source.close()
+
+
+@pytest.mark.parametrize("sql, low, high", [
+    ("SELECT i FROM base WHERE i < ?", [2], [8]),
+    ("SELECT i FROM base WHERE i < $n", {"n": 2}, {"n": 8}),
+], ids=["positional", "named"])
+def test_bound_tables_are_profiled_per_binding(numbers_source, sql, low, high):
+    store = TableStatsStore(cache_dir=None)
+    small = numbers_source.create_sql_expr_source({"v": sql}, params={"v": low})
+    large = numbers_source.create_sql_expr_source({"v": sql}, params={"v": high})
+    assert store.compute(small, "v").rows == 2
+    assert store.compute(large, "v").rows == 8
+    assert store.get(small, "v") is None
+
+
+def test_rebinding_a_table_profiles_the_new_binding(numbers_source):
+    store = TableStatsStore(cache_dir=None)
+    derived = numbers_source.create_sql_expr_source({"v": "SELECT i FROM base WHERE i < ?"}, params={"v": [2]})
+    assert store.compute(derived, "v").rows == 2
+    derived.table_params = {"v": [5]}
+    assert store.compute(derived, "v").rows == 5
+
+
+async def test_concurrent_bound_tables_do_not_share_a_task(numbers_source):
+    store = TableStatsStore(cache_dir=None)
+    sql = {"v": "SELECT i FROM base WHERE i < ?"}
+    small = numbers_source.create_sql_expr_source(sql, params={"v": [2]})
+    large = numbers_source.create_sql_expr_source(sql, params={"v": [8]})
+    first, second = await asyncio.gather(store.ensure(small, ["v"], timeout=10), store.ensure(large, ["v"], timeout=10))
+    assert (first["v"].rows, second["v"].rows) == (2, 8)
+
+
+def test_bound_tables_are_not_persisted(tmp_path):
+    import duckdb
+
+    path = tmp_path / "numbers.duckdb"
+    with closing(duckdb.connect(str(path))) as conn:
+        conn.execute("CREATE TABLE base AS SELECT range AS i FROM range(10)")
+    source = DuckDBSource(uri=str(path), tables={"base": "SELECT * FROM base"})
+    cache = tmp_path / "cache"
+    sql = {"v": "SELECT i FROM base WHERE i < ?"}
+    try:
+        assert TableStatsStore(cache_dir=cache).compute(
+            source.create_sql_expr_source(sql, params={"v": [2]}), "v"
+        ).rows == 2
+        assert not list(cache.glob("*.json"))
+        reopened = TableStatsStore(cache_dir=cache)
+        assert reopened.compute(source.create_sql_expr_source(sql, params={"v": [8]}), "v").rows == 8
+    finally:
+        source.close()
+
+
+def test_unbound_parent_stats_are_reused_by_bound_derivations(duckdb_source):
+    store = TableStatsStore(cache_dir=None)
+    stats = store.compute(duckdb_source, "orders")
+    derived = duckdb_source.create_sql_expr_source(
+        {"big": "SELECT * FROM orders WHERE amount > ?"}, params={"big": [10]}
+    )
+    assert store.get(derived, "orders") is stats
+    assert store.compute(derived, "big").rows == 2
+
+
+def test_concurrent_misses_profile_once(duckdb_source):
+    store = TableStatsStore(cache_dir=None)
+    original = store.profiler.profile
+    entered = threading.Event()
+    calls = []
+
+    def profile(*args, **kwargs):
+        calls.append(1)
+        entered.set()
+        time.sleep(0.2)
+        return original(*args, **kwargs)
+
+    with patch.object(store.profiler, "profile", side_effect=profile), ThreadPoolExecutor(2) as pool:
+        first = pool.submit(store.compute, duckdb_source, "orders")
+        entered.wait(5)
+        second = pool.submit(store.compute, duckdb_source, "orders")
+        assert first.result(timeout=10) is second.result(timeout=10)
+    assert len(calls) == 1
+
+
+@pytest.mark.parametrize("refresh", ["table", "source", "clear"])
+def test_refresh_during_profile_is_not_overwritten(sqlite_path, tmp_path, refresh):
+    pytest.importorskip("sqlalchemy")
+    cache = tmp_path / "cache"
+    store = TableStatsStore(cache_dir=cache)
+    source = _sqlite_source(sqlite_path)
+    original = store.profiler.profile
+
+    def profile(*args, **kwargs):
+        result = original(*args, **kwargs)
+        if refresh == "table":
+            store.invalidate(source, "account")
+        elif refresh == "source":
+            store.invalidate(source)
+        else:
+            store.clear()
+        return result
+
+    with patch.object(store.profiler, "profile", side_effect=profile):
+        assert store.compute(source, "account").rows == 5
+    assert store.get(source, "account") is None
+    assert not list(cache.glob("*.json"))
+    # The next computation publishes normally.
+    store.compute(source, "account")
+    assert store.get(source, "account") is not None
+    assert len(list(cache.glob("*.json"))) == 1
+
+
+def test_refresh_between_check_and_replace_wins(sqlite_path, tmp_path):
+    pytest.importorskip("sqlalchemy")
+    cache = tmp_path / "cache"
+    store = TableStatsStore(cache_dir=cache)
+    source = _sqlite_source(sqlite_path)
+    original = store._remember
+
+    def remember(*args, **kwargs):
+        published = original(*args, **kwargs)
+        store.invalidate(source, "account")
+        return published
+
+    with patch.object(store, "_remember", side_effect=remember):
+        store.compute(source, "account")
+    assert store.get(source, "account") is None
+    assert not list(cache.glob("*.json"))
+
+
+async def test_cancelled_ensure_leaves_the_table_computable(duckdb_source):
+    store = TableStatsStore(cache_dir=None)
+    original = store.profiler.profile
+
+    def slow(*args, **kwargs):
+        time.sleep(0.3)
+        return original(*args, **kwargs)
+
+    with patch.object(store.profiler, "profile", side_effect=slow):
+        waiting = asyncio.ensure_future(store.ensure(duckdb_source, ["orders"], timeout=10))
+        await asyncio.sleep(0.05)
+        for task in store._tasks.values():
+            task.cancel()
+        waiting.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await waiting
+    result = await store.ensure(duckdb_source, ["orders"], timeout=10)
+    assert result["orders"].rows == 4
