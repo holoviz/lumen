@@ -3,8 +3,7 @@ The Data section of a Lumen FlowDash app's sidebar: the tables of the
 sources the app serves, the sources people uploaded or an admin connected,
 and the app's metrics, for everyone who can open the app.
 
-``lumen serve`` registers it on a panel-flowdash with sidebar
-sections (``panel_flowdash.sidebar``), served at ``/data`` (the tables,
+``lumen serve`` registers it in the rail at ``/data`` (the tables,
 ``?table=<ref>.<table>`` opening one's drawer and ``?source=<ref>``
 filtering by source), ``/data/metrics`` and ``/data/metrics/<name>``. It
 shows the catalog (``catalog_admin.CatalogSettings``) and the metrics
@@ -12,9 +11,7 @@ shows the catalog (``catalog_admin.CatalogSettings``) and the metrics
 leave the admin view, whose old routes lead here. Everyone sees it all;
 only an admin turns tables off for the assistant, connects and removes
 sources, and defines metrics; anyone the uploads settings let upload may
-add files and delete their own upload, an admin anyone's. Where
-panel-flowdash has no sidebar sections, ``data_section`` gives None and
-the admin view keeps its Catalog and Metrics.
+add files and delete their own upload, an admin anyone's.
 """
 from __future__ import annotations
 
@@ -29,7 +26,7 @@ import panel as pn
 
 from panel.viewable import Viewer
 from panel_flowdash.admin import cell
-from panel_flowdash.sidebar import SECTION_NAV_CLASS
+from panel_flowdash.sidebar import SECTION_NAV_CLASS, SidebarSection
 from panel_flowdash.ui import BREAKPOINTS, page_column
 from panel_flowdash.ui.text import escape_markdown, text_typography
 
@@ -118,12 +115,7 @@ UPLOAD_SVG = (
 )
 
 
-def data_section() -> t.Any:
-    """The Data section, a ``panel_flowdash.SidebarSection``; None on a panel-flowdash without sidebar sections."""
-    try:
-        from panel_flowdash.sidebar import SidebarSection
-    except ImportError:
-        return None
+def data_section() -> SidebarSection:
     return SidebarSection(
         id=SECTION_ID, label="Data", icon="storage", order=50, route=ROUTE, view=data_view,
     )
@@ -577,7 +569,7 @@ class DataPage(Viewer):
             open_it = pn.ui.Clickable(object=body, sizing_mode="stretch_width", margin=0)
             open_it.on_click(lambda *_args, ref=summary.ref: self.navigate(f"/{ROUTE}?source={quote(ref, safe='')}"))
             parts: list[t.Any] = [open_it]
-            if self.admin and getattr(self, "_access_dialog", None) is not None:
+            if self.admin:
                 restricted = effective is not None and not effective.is_empty
                 access_btn = pn.ui.IconButton(
                     icon="lock" if restricted else "lock_open", size="small", margin=0,
@@ -638,7 +630,7 @@ class DataPage(Viewer):
         from .access_editor import open_access_dialog
         from .catalog import raw_section, set_source_access
 
-        if not self.admin or getattr(self, "_access_dialog", None) is None:
+        if not self.admin:
             return False
         try:
             section: dict[str, t.Any] | None = raw_section(self.project)

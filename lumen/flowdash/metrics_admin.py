@@ -1,9 +1,8 @@
 """
 The metrics' view and the setup wizard's step: the agreed definitions of
 the app's key numbers, which dashboards and the assistant use instead of
-writing their own SQL. The Data section shows the view, and so does
-panel-flowdash's admin view as its Metrics section where there are no
-sidebar sections.
+writing their own SQL. The admin view shows Metrics when the app has
+no Data section.
 
 It edits the project file's ``metrics:`` section (see
 ``lumen.flowdash.metrics``) through ``lumen.flowdash.metrics_edit``. The
@@ -66,7 +65,7 @@ from .metrics import (
 from .metrics_edit import (
     NAME_KEY, NOT_ADMIN_PREVIEW, PREVIEW_ROWS, PREVIEW_TIMEOUT, UNSET,
     PreviewResult, check_metric, delete_metric, literal_blocks, masked,
-    metric_problems, preview_metric, raw_section, replace_metric, save_metric,
+    preview_metric, raw_section, replace_metric, save_metric,
 )
 
 logger = logging.getLogger(__name__)
@@ -814,15 +813,6 @@ class MetricsSettings(Viewer):
             return False
         return not (self.filter.startswith("source:") and status.spec.get("source") != self.filter[7:])
 
-    def _passes(self, status: MetricStatus) -> bool:
-        """Whether ``status`` passes the filter chip and the search, as the browser shows the rows."""
-        if not self._filter_passes(status):
-            return False
-        measures, dimensions = _fields(status.spec)
-        haystack = " ".join([status.name, status.description, str(status.spec.get("table") or ""),
-                             status.origin or "", *measures, *dimensions]).lower()
-        return all(word in haystack for word in self.query.lower().split())
-
     def _chip(self, key: str) -> pn.ui.Chip:
         if key not in self._chips:
             css = "".join(c if c.isalnum() else "-" for c in key).lower()
@@ -923,13 +913,6 @@ class MetricsSettings(Viewer):
     def _on_row_action(self, name: str, action: str):
         if name in self._menus and name in self._row_ids:
             self.run(action, name)
-
-    def problems(self, section: Mapping[str, t.Any]) -> dict[str | None, list[str]]:
-        """
-        Why the app does not use each metric of ``section``, e.g. after a hand
-        edit of the file, by metric name; None for problems of no one metric.
-        """
-        return metric_problems(self.project, section)
 
     def _cells(self, status: MetricStatus, used: Sequence[DashboardRef]) -> dict[str, t.Any]:
         """The DataTable row of a metric."""

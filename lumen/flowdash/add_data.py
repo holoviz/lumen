@@ -594,10 +594,6 @@ class AddDataDialog(Viewer):
         return self._dialog
 
 
-# The dialog of #2427 that uploads a file, by the name it had.
-UploadDialog = AddDataDialog
-
-
 def _icon_only(editing: bool) -> list[str]:
     """
     The stylesheet that shows only the button's icon, with its name as a

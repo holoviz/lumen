@@ -63,7 +63,6 @@ from .access import (
     parse_access, parse_access_spec,
 )
 from .checks import CheckDiagnostic, pipeline_columns
-from .choices import palette_presets
 from .nodes import (
     NODE_TIMEOUT, PIPELINE_TYPE, PREVIEW_ROWS, RESULT_LIMIT,
     GlobalFilterTarget, LumenNode, _clone, _pipeline_preview, _preview_frame,
@@ -744,7 +743,7 @@ def _track_analysis(node: LumenNode) -> None:
         {"key": "view"},
     ],
     port_aliases={"data": ("result", "DataFrame")},
-    **palette_presets(analysis_presets),
+    palette_presets=analysis_presets,
 )
 class AnalysisNode(GlobalFilterTarget, LumenNode):
     pipeline = param.Parameter(doc="The upstream pipeline.")

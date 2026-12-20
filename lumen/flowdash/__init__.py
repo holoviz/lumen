@@ -36,9 +36,8 @@ from .catalog import (
 from .checks import (
     PROBE_TIMEOUT, CheckDiagnostic, check_chart, check_columns,
     check_filter_config, check_query, check_source_config, check_sql_config,
-    check_table_config, check_view_config, check_view_spec,
-    extract_sql_error_location, forget_probes, pipeline_columns, probe_query,
-    selection_warnings,
+    check_table_config, extract_sql_error_location, forget_probes,
+    pipeline_columns, probe_query, selection_warnings,
 )
 from .metadata import DESCRIPTIONS_KEY, DescriptionStore
 from .nodes import (
@@ -166,8 +165,6 @@ __all__ = [
     "check_source_config",
     "check_sql_config",
     "check_table_config",
-    "check_view_config",
-    "check_view_spec",
     "column_values",
     "compile_sql",
     "current_view_id",

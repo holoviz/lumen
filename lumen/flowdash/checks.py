@@ -17,6 +17,8 @@ from typing import Any
 
 import sqlglot
 
+from panel_flowdash import CheckWarning as _unverified
+from panel_flowdash.config_check import CheckDiagnostic, stored_config
 from sqlglot import exp
 from sqlglot.errors import OptimizeError
 from sqlglot.optimizer.qualify import qualify
@@ -34,11 +36,6 @@ from ..transforms.sql import SQLLimit
 from ..util import normalize_table_name
 from .defaults import field_column
 from .results import expand, merge
-
-try:
-    from panel_flowdash.config_check import stored_config
-except ImportError:
-    stored_config = None
 
 # Seconds the engine may take to plan a query in ``check_sql_config``, waiting
 # for the source's previous probe included.
@@ -87,47 +84,6 @@ _LINE_BLOCK_RE = re.compile(
     r"(?m)^(?P<prefix>LINE\s+(?P<line>\d+):\s?)(?P<snippet>[^\n]*)\n(?P<carets>[ \t]*\^+)"
 )
 _LINE_COL_RE = re.compile(r"Line\s+(\d+),\s*Col:\s*(\d+)")
-
-
-class CheckDiagnostic(str):
-    """A config check error message with optional 1-based position and suggestion.
-
-    Subclasses ``str`` so callers expecting a plain string from a check
-    continue to work unchanged.
-    """
-
-    line: int | None
-    column: int | None
-    end_column: int | None
-    field: str | None
-    suggestion: str | None
-
-    def __new__(
-        cls,
-        message: str,
-        *,
-        line: int | None = None,
-        column: int | None = None,
-        end_column: int | None = None,
-        field: str | None = None,
-        suggestion: str | None = None,
-    ) -> CheckDiagnostic:
-        obj = super().__new__(cls, message)
-        obj.line = line
-        obj.column = column
-        obj.end_column = end_column
-        obj.field = field
-        obj.suggestion = suggestion
-        return obj
-
-    def __repr__(self) -> str:
-        attrs = []
-        for name in ("line", "column", "end_column", "field", "suggestion"):
-            value = getattr(self, name)
-            if value is not None:
-                attrs.append(f"{name}={value!r}")
-        suffix = f", {', '.join(attrs)}" if attrs else ""
-        return f"CheckDiagnostic({super().__repr__()}{suffix})"
 
 
 class _DiagnosticError(ValueError):
@@ -826,15 +782,6 @@ def check_unbound_sql(sql: str) -> None:
         ) from errors[0]
 
 
-def _unverified(message: str) -> Any:
-    """A warning that does not refuse the config, on panel-flowdash versions that have one."""
-    try:
-        from panel_flowdash import CheckWarning
-    except ImportError:
-        return None
-    return CheckWarning(message)
-
-
 async def check_sql_config(config: dict[str, Any], inputs: dict[str, Any]) -> Any:
     """
     Check a ``Lumen/sql`` config without running the full query.
@@ -856,8 +803,7 @@ async def check_sql_config(config: dict[str, Any], inputs: dict[str, Any]) -> An
             f"The table name {table!r} should be letters, digits and underscores, "
             f"e.g. {normalize_table_name(table) or 'result'!r}."
         )
-        # Without stored_config a saved name cannot be told from a new one, so neither is refused.
-        if stored_config is not None and ((stored := stored_config()) is None or stored.get("table") != table):
+        if (stored := stored_config()) is None or stored.get("table") != table:
             return CheckDiagnostic(message, field="table")
         warning = _unverified(message)
         if not (config.get("sql") or "").strip():
@@ -1003,56 +949,3 @@ def selection_warnings(spec: dict[str, Any]) -> list[str]:
                 "position and no filter can use it; give it `fields`."
             )
     return list(dict.fromkeys(warnings))
-
-
-def check_view_spec(
-    config: dict[str, Any], inputs: dict[str, Any], *, settings: Any = (),
-    check: Any = None, warnings: Any = None, requires_spec: bool = True,
-) -> Any:
-    """
-    Check the ``spec`` of a view node's config. The problems of the spec's
-    declared ``settings`` (``panel_flowdash.SpecSetting``) come first. Then,
-    with an input pipeline, ``check(spec, columns)`` checks the spec against
-    the pipeline's columns and raises ``ValueError`` saying what to fix, and
-    ``warnings(spec)`` lists problems shown with the config without refusing
-    it. An empty spec is not checked unless the view draws without one
-    (``requires_spec=False``).
-    """
-    pipeline, spec = inputs.get("pipeline"), config.get("spec") or {}
-    if not spec and requires_spec:
-        return None
-    if settings and spec:
-        try:
-            from panel_flowdash.spec_settings import problems
-        except ImportError:  # panel-flowdash without spec settings
-            problems = None
-        if problems is not None and (found := problems(spec, settings)):
-            return " ".join(found)
-    if pipeline is None:
-        return None
-    if check is not None:
-        try:
-            check(spec, pipeline_columns(pipeline))
-        except _DiagnosticError as exc:
-            return exc.diagnostic
-        except ValueError as exc:
-            return CheckDiagnostic(str(exc), field="spec")
-    if warnings is None:
-        return None
-    found = [w for w in map(_unverified, warnings(spec)) if w is not None]
-    return found or None
-
-
-def check_view_config(config: dict[str, Any], inputs: dict[str, Any]) -> Any:
-    """
-    Check a chart's config with ``check_chart`` against the columns of its
-    input pipeline, ``data`` (``pipeline`` in dashboards saved before the
-    built-in views), warning about selections a filter cannot apply exactly.
-    """
-    from panel_flowdash.views import VEGA_LITE_SETTINGS
-
-    pipeline = inputs.get("data", inputs.get("pipeline"))
-    return check_view_spec(
-        config, {} if pipeline is None else {"pipeline": pipeline}, settings=VEGA_LITE_SETTINGS,
-        check=check_chart, warnings=selection_warnings,
-    )

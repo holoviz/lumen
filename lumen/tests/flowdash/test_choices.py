@@ -6,11 +6,10 @@ import pandas as pd
 import pytest
 
 pytest.importorskip("duckdb")
-config_choices = pytest.importorskip("panel_flowdash.config_choices")
 
 import panel as pn
 
-from panel_flowdash import FlowDash, columns_of
+from panel_flowdash import FlowDash, columns_of, config_choices
 from panel_flowdash.agent import DashboardOps
 from panel_flowdash.ui.status_bar import select_on_canvas
 
@@ -19,7 +18,7 @@ from lumen.flowdash import (
     SOURCES_KEY, SQL_ID, TABLE_ID, choices as lumen_choices,
 )
 from lumen.flowdash.choices import (
-    palette_presets, pipeline_column_types, source_presets, table_presets,
+    pipeline_column_types, source_presets, table_presets,
 )
 from lumen.flowdash.nodes import table_pipeline
 from lumen.sources.base import InMemorySource
@@ -130,11 +129,6 @@ async def test_inspector_shows_the_tables_as_a_dropdown(source):
     assert editor.node_component(node).table == "sales"
 
 
-needs_presets = pytest.mark.skipif(
-    not palette_presets(source_presets), reason="panel-flowdash without palette_presets"
-)
-
-
 def test_presets_list_each_source_and_table(source):
     other = DuckDBSource(uri=":memory:", tables={"plants": "SELECT 1 AS x"})
     context = {SOURCES_KEY: {"shop": source, "energy": other}}
@@ -148,7 +142,6 @@ def test_presets_list_each_source_and_table(source):
     assert source_presets({}) == table_presets({}) == []
 
 
-@needs_presets
 def test_a_table_preset_places_one_working_node(source):
     editor = FlowDash(components=COMPONENTS, context={SOURCES_KEY: {"shop": source}}, notifications=False)
     items = {item["label"]: item for group in editor._palette.items for item in group["items"]}
@@ -162,7 +155,6 @@ def test_a_table_preset_places_one_working_node(source):
     assert pipeline.source is source and pipeline.table == "sales"
 
 
-@needs_presets
 def test_a_table_preset_wired_to_a_source_node_reads_it(source):
     editor = FlowDash(components=COMPONENTS, context={SOURCES_KEY: {"shop": source}}, notifications=False)
     items = {item["label"]: item for group in editor._palette.items for item in group["items"]}

@@ -5,7 +5,6 @@ from __future__ import annotations
 import pytest
 
 pytest.importorskip("duckdb")
-pytest.importorskip("panel_flowdash.admin.wizard")
 
 from panel_flowdash import MemoryAssetStore
 from panel_flowdash.auth import Identity, Permission
@@ -21,12 +20,6 @@ from lumen.flowdash.access import (
 )
 from lumen.flowdash.access_editor import (
     build_access_editor, effective_access_html, load_access_editor,
-    permission_editor_supported,
-)
-
-needs_permission_editor = pytest.mark.skipif(
-    not permission_editor_supported(),
-    reason="requires panel_flowdash.admin.permission_editor (panel-extensions/panel-flowdash#312)",
 )
 from lumen.flowdash.catalog import (
     NOT_ADMIN_ACCESS, raw_section as raw_catalog, set_assistant,
@@ -392,7 +385,6 @@ def test_set_metric_access_and_save_metric_lockout(tmp_path):
 # UI components (headless): DataPage, CatalogSettings drawer, MetricPage
 
 
-@needs_permission_editor
 def test_access_rule_editor_live_preview_and_lockout(tmp_path):
     project, _ = _make_project(tmp_path)
     admin = FakeSession(project, user="ana", groups=("admins",), admin=True)
@@ -420,7 +412,6 @@ def test_access_rule_editor_live_preview_and_lockout(tmp_path):
     assert saved == [Permission.from_spec(allow_groups=["hr"])]
 
 
-@needs_permission_editor
 def test_source_card_and_table_drawer_access_editors_admin_vs_viewer(tmp_path):
     project, _ = _make_project(tmp_path)
 
@@ -495,7 +486,6 @@ def test_a_table_with_its_own_rule_says_so_in_the_tables_list(tmp_path):
     assert not [row for row in viewer._table.object if row.get("name", {}).get("badges")]
 
 
-@needs_permission_editor
 def test_metric_page_access_editor_admin_vs_viewer(tmp_path):
     project, _ = _make_project(tmp_path)
 
@@ -542,37 +532,6 @@ def test_metric_page_access_editor_admin_vs_viewer(tmp_path):
     assert not any("lumen-metric-access" in c for o in viewer_metric.__panel__().select() for c in getattr(o, "css_classes", []))
 
 
-def test_access_editors_hidden_without_permission_editor(tmp_path, monkeypatch):
-    from lumen.flowdash import access_editor
-
-    monkeypatch.setattr(access_editor, "_permission_editor_classes", lambda: None)
-    assert not access_editor.permission_editor_supported()
-
-    project, _ = _make_project(tmp_path)
-    admin_session = FakeSession(project, user="ana", groups=("admins",), admin=True)
-    admin_view = DataPage(admin_session, project, admin=True, navigate=lambda _url: None)
-    assert admin_view._access_dialog is None
-    assert not admin_view.edit_source_access("hr")
-    assert not any("lumen-data-source-access" in getattr(o, "css_classes", []) for o in admin_view.__panel__().select())
-    assert "Access: Allow groups finance, hr; deny user contractor" in _text(admin_view)
-
-    admin_view.catalog.open_table("hr", "employees")
-    assert admin_view.catalog._access_editor is None
-    assert not admin_view.catalog._access_btn.visible
-    assert not admin_view.catalog.open_access_editor()
-    assert admin_view.catalog._access_row.visible
-    assert "Inherited from Source &#x27;hr&#x27;" in admin_view.catalog._access_summary.object
-
-    metric_page = DataPage(admin_session, project, "metrics/payroll", admin=True, navigate=lambda _url: None)
-    metric_view = metric_page.metric
-    assert metric_view._access_editor is None
-    assert metric_view._access_btn is None
-    assert metric_view._access_panel is None
-    assert not metric_view.open_access_editor()
-    assert metric_view._access_summary is not None
-    assert "Inherited from Table hr.salaries" in metric_view._access_summary.object
-
-
 def test_source_card_falls_back_to_loaded_catalog_on_read_error(tmp_path):
     project, _ = _make_project(tmp_path)
     admin_session = FakeSession(project, user="ana", groups=("admins",), admin=True)
@@ -581,11 +540,10 @@ def test_source_card_falls_back_to_loaded_catalog_on_read_error(tmp_path):
     (tmp_path / PROJECT_FILE).write_text("catalog: [unterminated\n", encoding="utf-8")
     admin_view = DataPage(admin_session, project, admin=True, navigate=lambda _url: None)
     assert "Access: Allow groups finance, hr; deny user contractor" in _text(admin_view)
-    if permission_editor_supported():
-        assert admin_view.edit_source_access("hr")
-        assert admin_view._access_dialog.editor.permission() == Permission.from_spec(
-            allow_groups=["hr", "finance"], deny_users=["contractor"],
-        )
+    assert admin_view.edit_source_access("hr")
+    assert admin_view._access_dialog.editor.permission() == Permission.from_spec(
+        allow_groups=["hr", "finance"], deny_users=["contractor"],
+    )
 
 
 def test_source_card_shows_count_for_multiple_inherited_rules(tmp_path):

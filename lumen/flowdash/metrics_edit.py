@@ -1,8 +1,7 @@
 """
 Reading, checking, previewing and writing the project file's ``metrics:``
 section (see ``lumen.flowdash.metrics``), for any view that edits it: the
-Data section, the admin view's Metrics on a panel-flowdash without sidebar
-sections, the setup wizard and Save as metric.
+Data section, the admin view, the setup wizard and Save as metric.
 
 ``raw_section`` reads the section as the file has it now; ``check_metric``
 says why a definition would be refused, by the field each problem
@@ -110,23 +109,6 @@ def load_metrics(project: Project, section: Mapping[str, t.Any]) -> tuple[Metric
     if SOURCES_KEY not in project.context:
         return metrics, []
     return check_metrics(metrics, project.context)
-
-
-def metric_problems(project: Project, section: Mapping[str, t.Any]) -> dict[str | None, list[str]]:
-    """
-    Why the app does not use each metric of ``section``, e.g. after a hand
-    edit of the file, by metric name; None for problems of no one metric.
-    Checking runs each metric's query on its source.
-    """
-    if not section:
-        return {}
-    _, problems = load_metrics(project, section)
-    by_metric: dict[str | None, list[str]] = {}
-    for problem in masked(problems):
-        keys = tuple(problem.keys or ())
-        name = keys[0] if problem.section in (None, SECTION) and keys and keys[0] in section else None
-        by_metric.setdefault(name, []).append(problem.message)
-    return by_metric
 
 
 def _readonly_origin(project: Project, name: str) -> str | None:

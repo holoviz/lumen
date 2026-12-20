@@ -5,7 +5,6 @@ from __future__ import annotations
 import pytest
 
 pytest.importorskip("duckdb")
-pytest.importorskip("panel_flowdash")
 
 from panel_flowdash.auth import Identity
 

@@ -14,7 +14,6 @@ inspector stays on the node runs no query.
 from __future__ import annotations
 
 import asyncio
-import inspect
 import re
 import threading
 import weakref
@@ -23,7 +22,7 @@ from collections.abc import Callable, Mapping
 from concurrent.futures import Future
 from typing import Any
 
-from panel_flowdash import Choices, current_dashboard, register
+from panel_flowdash import Choices, current_dashboard
 from panel_flowdash.util import is_failure
 
 from ..pipeline import Pipeline
@@ -266,8 +265,9 @@ def metric_presets(context: Mapping[str, Any]) -> list[dict[str, Any]]:
 
 
 def palette_presets(hook: Callable[[Mapping[str, Any]], list[dict[str, Any]]]) -> dict[str, Any]:
-    """``register`` arguments offering ``hook``'s presets, where panel-flowdash supports them."""
-    return {"palette_presets": hook} if "palette_presets" in inspect.signature(register).parameters else {}
+    return {"palette_presets": hook}
+
+
 def _distinct_sql(pipeline: Pipeline, field: str, limit: int) -> str | None:
     """
     The statement reading at most ``limit`` distinct values of ``field`` of

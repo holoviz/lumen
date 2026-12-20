@@ -9,7 +9,6 @@ from types import SimpleNamespace
 import pytest
 
 pytest.importorskip("duckdb")
-pytest.importorskip("panel_flowdash")
 
 from panel_flowdash import FlowDash
 from panel_flowdash.agent import DashboardOps, OperationError
@@ -476,7 +475,7 @@ def test_a_route_serving_no_app_is_served_as_it_is():
         return page
 
     with set_curdoc(Document()):
-        assert _lumen_session(factory, uploads, data=True, default_title="Lumen")() is page
+        assert _lumen_session(factory, uploads, data=True)() is page
         assert marks == [(True, True)]
         assert (serves_lumen(), shows_data()) == (False, False)
 

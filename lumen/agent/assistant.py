@@ -2,15 +2,13 @@
 from __future__ import annotations
 
 import dataclasses
-import inspect
 import re
 
 from collections.abc import Collection
 from typing import Any
 
 from panel_flowdash.agent import (
-    LAYOUT_TOOLS, TOOLS as FLOWDASH_TOOLS, FlowDashDeps,
-    create_agent as create_flowdash_agent,
+    LAYOUT_TOOLS, FlowDashDeps, create_agent as create_flowdash_agent,
 )
 from pydantic_ai import (
     Agent, FunctionToolset, ModelRetry, RunContext,
@@ -29,13 +27,12 @@ from .authoring import CheckedConfig, authoring_toolset
 from .controls import controls_toolset, kpi_toolset
 from .data import WithheldDashboard, data_toolset
 from .edits import KeepTileSlots, add_dashboard_state
-from .explore import OwnNodesOnly
 from .history import stub_superseded_lookups
 from .honesty import REVIEW_MARK, TurnGuard
 from .labels import register_tool_labels
 from .local import OllamaContext, resolve_model
 from .notices import register as register_notices
-from .report import HAS_REPORT_HOOKS, REPORT_INSTRUCTIONS
+from .report import REPORT_INSTRUCTIONS
 from .step_text import register as register_step_text
 from .tool_calls import FlowDashToolCalls
 
@@ -341,13 +338,6 @@ GLOBAL_FILTER = 'Build a filter with add_filter_control only when the user asks 
 LOCAL_FILTER = ("Add a filter, dropdown or slider the user asks for with add_filter_control on the node the views read; "
                 "it filters the views you list, or every view reading that node.")
 
-_FLOWDASH_TOOL_NAMES = {tool.__name__ for tool in FLOWDASH_TOOLS}
-# FlowDash releases before arrange_tiles have no tool to lay all tiles out again.
-HAS_ARRANGE_TILES = "arrange_tiles" in _FLOWDASH_TOOL_NAMES
-# FlowDash releases before add_filter have no tool for the global filter bar.
-HAS_ADD_FILTER = "add_filter" in _FLOWDASH_TOOL_NAMES
-# FlowDash releases before run_pending have no tool to answer pending report questions.
-HAS_RUN_PENDING = "run_pending" in _FLOWDASH_TOOL_NAMES
 # FlowDash's run_pending tool tells the model to build the answer with add_node and connect,
 # which a Lumen agent replaces with its own data and authoring tools.
 RUN_PENDING_INSTRUCTIONS = """
@@ -355,12 +345,6 @@ RUN_PENDING_INSTRUCTIONS = """
   with Lumen's tools (add_sql, add_metric, add_analysis, add_chart, add_table, add_map)
   rather than generic FlowDash nodes.
 """
-# FlowDash's own set for an assistant that lays out a dashboard, with its report, title and filter
-# tools, where FlowDash has one.
-FLOWDASH_LAYOUT_TOOLS: tuple[str, ...] | None = LAYOUT_TOOLS
-# Where FlowDash's create_agent takes it, add_filter(scope="local") points the model to
-# add_filter_control in the runs of the agents create_agent gives that tool.
-ROUTES_LOCAL_FILTER = "local_filter" in inspect.signature(create_flowdash_agent).parameters
 
 # Whether agents review their turns with ``TurnGuard`` unless told otherwise, see ``create_agent``.
 # Off: in replays of the recorded scenarios the review changed no check while adding about half
@@ -488,11 +472,7 @@ DASHBOARD_TOOLS = {
     # Answering questions: change or remove a node the agent can see in list_tables.
     "data": ("set_config", "remove_node"),
     # Also arranging what it placed: wiring nodes and placing them as tiles.
-    "layout": tuple(FLOWDASH_LAYOUT_TOOLS) if FLOWDASH_LAYOUT_TOOLS is not None else (
-        "set_config", "remove_node", "connect", "disconnect", "place_tile",
-        *(("arrange_tiles",) if HAS_ARRANGE_TILES else ()),
-        *(("add_filter",) if HAS_ADD_FILTER else ()),
-    ),
+    "layout": tuple(LAYOUT_TOOLS),
 }
 DATA_DASHBOARD_TOOLS = DASHBOARD_TOOLS["data"]
 
@@ -632,11 +612,11 @@ def create_agent(model: Any = None, *, instructions: str | None = None, model_se
         dashboard_instructions = dashboard_tools is None
     if dashboard_tools is None or "add_node" in dashboard_tools:
         text += SELECTION_INSTRUCTIONS + TABLE_INSTRUCTIONS
-    if HAS_REPORT_HOOKS and (dashboard_tools is None or {"edit_report", "set_report"} & set(dashboard_tools)):
+    if dashboard_tools is None or {"edit_report", "set_report"} & set(dashboard_tools):
         text += REPORT_INSTRUCTIONS
     if dashboard_tools is None or "new_dashboard_from_template" in dashboard_tools:
         text += TEMPLATE_INSTRUCTIONS
-    if HAS_RUN_PENDING and (dashboard_tools is None or "run_pending" in dashboard_tools):
+    if dashboard_tools is None or "run_pending" in dashboard_tools:
         text += RUN_PENDING_INSTRUCTIONS
     if dashboard_tools is not None and "place_tile" in dashboard_tools:
         arrange = " arrange_tiles does that, keeping place_tile sizes." if "arrange_tiles" in dashboard_tools else ""
@@ -644,7 +624,7 @@ def create_agent(model: Any = None, *, instructions: str | None = None, model_se
         layout = LAYOUT_INSTRUCTIONS.format(arrange=arrange, filters=filters)
         text += layout
         capabilities.append(_LayoutInstructions(layout.strip()))
-    if lays_out and ROUTES_LOCAL_FILTER:
+    if lays_out:
         kwargs.setdefault("local_filter", "add_filter_control")
     agent = create_flowdash_agent(
         model, instructions=text, toolsets=toolsets, tools=dashboard_tools, model_settings=settings,
@@ -683,10 +663,9 @@ def create_explore_agent(model: Any = None, **kwargs: Any) -> Agent[FlowDashDeps
     builds every follow-up on the earlier answer with
     ``add_sql(source=<its SQL node>)``, so the dashboard and earlier
     answers stay as they are. Of FlowDash's dashboard tools it only gets
-    ``set_config``, which ``OwnNodesOnly`` limits to the nodes the current
-    question placed. ``kwargs`` are passed on to ``create_agent``.
+    ``set_config``. FlowDash runs it on ``ExplorationOps``. ``kwargs``
+    are passed on to ``create_agent``.
     """
     kwargs.setdefault("name", "Explore")
     kwargs.setdefault("dashboard_tools", EXPLORE_DASHBOARD_TOOLS)
-    kwargs["capabilities"] = [OwnNodesOnly(), *kwargs.get("capabilities", [])]
     return create_agent(model, base_instructions=EXPLORE_INSTRUCTIONS, **kwargs)

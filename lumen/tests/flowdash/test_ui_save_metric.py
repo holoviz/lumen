@@ -8,9 +8,6 @@ import pytest
 
 pytest.importorskip("duckdb")
 pytest.importorskip("pytest_playwright")
-node_actions = pytest.importorskip("panel_flowdash.node_actions")
-if not hasattr(node_actions, "NodeActionContext"):
-    pytest.skip("panel-flowdash without node action contexts", allow_module_level=True)
 
 import yaml
 

@@ -12,7 +12,6 @@ from types import SimpleNamespace
 import pytest
 
 pytest.importorskip("duckdb")
-pytest.importorskip("panel_flowdash.admin.wizard")
 
 from panel_flowdash import FlowDash
 from panel_flowdash.admin import using_app
@@ -27,7 +26,7 @@ from lumen.flowdash import (
     CATALOG_KEY, COMPONENTS, SOURCES_KEY, ProjectCatalog, hidden_tables,
     uploads as uploads_module,
 )
-from lumen.flowdash.add_data import UploadDialog
+from lumen.flowdash.add_data import AddDataDialog
 from lumen.flowdash.app import build_routes
 from lumen.flowdash.catalog import raw_section
 from lumen.flowdash.catalog_admin import CatalogSettings, set_assistant
@@ -551,7 +550,7 @@ def test_the_add_data_button_shows_on_dashboards_for_someone_who_may_upload(proj
 def test_the_dialog_uploads_the_file_chosen(uploads):
     pytest.importorskip("openpyxl")
     app = App()
-    dialog = UploadDialog(uploads, app)
+    dialog = AddDataDialog(uploads, app)
     dialog.open()
     dialog.choose(_excel(Q1={"x": [1]}, Q2={"x": [2]}), "Book 1.xlsx")
     assert dialog._name.value == "book_1" and dialog._sheet.visible
@@ -571,7 +570,7 @@ def test_the_dialog_refuses_a_file_before_reading_it(project, uploads, monkeypat
     read = []
     monkeypatch.setattr(add_data, "excel_sheets", lambda content: read.append(content) or ["Q1"])
     project.set("uploads", {})
-    dialog = UploadDialog(uploads, App())
+    dialog = AddDataDialog(uploads, App())
     dialog.choose(b"PK\x03\x04 not read", "Book 1.xlsx")
     assert read == [] and dialog._content is None and dialog._submit.disabled
     assert "turned off" in dialog._alert.object and dialog._alert.visible
@@ -591,7 +590,7 @@ async def test_the_dialog_lists_sheets_off_the_event_loop_only_for_an_uploader(p
         return ["Q1", "Q2"]
 
     monkeypatch.setattr(add_data, "excel_sheets", sheets)
-    dialog = UploadDialog(uploads, App())
+    dialog = AddDataDialog(uploads, App())
     dialog.open()
     dialog._file.filename = "Book 1.xlsx"
     await dialog._on_file(SimpleNamespace(new=_excel(Q1={"x": [1]}, Q2={"x": [2]})))
@@ -617,7 +616,7 @@ async def test_closing_the_dialog_drops_a_sheet_listing_still_in_flight(uploads,
         return ["Q1", "Q2"]
 
     monkeypatch.setattr(add_data, "excel_sheets", sheets)
-    dialog = UploadDialog(uploads, App())
+    dialog = AddDataDialog(uploads, App())
     dialog.open()
     dialog._file.filename = "Book 1.xlsx"
     picking = asyncio.create_task(dialog._on_file(SimpleNamespace(new=b"PK\x03\x04")))
@@ -632,7 +631,7 @@ async def test_closing_the_dialog_drops_a_sheet_listing_still_in_flight(uploads,
 
 def test_a_refused_file_clears_the_file_chosen_before(project, uploads):
     pytest.importorskip("openpyxl")
-    dialog = UploadDialog(uploads, App())
+    dialog = AddDataDialog(uploads, App())
     dialog.open()
     dialog.choose(_excel(Q1={"x": [1]}, Q2={"x": [2]}), "Book 1.xlsx")
     assert dialog._sheet.visible and dialog._filename == "Book 1.xlsx"
@@ -774,7 +773,7 @@ def test_the_catalog_switch_applies_to_uploaded_tables(project, uploads):
 
 
 def test_the_dialog_shows_a_chosen_files_name_as_text(uploads):
-    dialog = UploadDialog(uploads, App())
+    dialog = AddDataDialog(uploads, App())
     dialog.open()
     dialog.choose(CSV, f"{MARKUP}.csv")
     assert_shown_as_text(markdown_html(dialog._chosen))

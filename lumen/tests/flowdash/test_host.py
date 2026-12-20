@@ -11,7 +11,7 @@ import pytest
 
 pytest.importorskip("duckdb")
 
-from panel_flowdash import AssetStore, FlowDash
+from panel_flowdash import AssetStore, CheckWarning, FlowDash
 from panel_flowdash.agent import (
     DashboardOps, OperationError, dashboard_to_yaml,
 )
@@ -266,12 +266,7 @@ async def test_a_probe_that_times_out_is_a_warning(source, monkeypatch):
 
     monkeypatch.setattr(source, "execute_with_timeout", slow)
     result = await check_sql_config({"sql": BROKEN}, {"source": source})
-    try:
-        from panel_flowdash import CheckWarning
-    except ImportError:
-        assert result is None
-    else:
-        assert isinstance(result, CheckWarning) and "Could not verify the query" in result
+    assert isinstance(result, CheckWarning) and "Could not verify the query" in result
 
 
 async def test_probes_run_one_at_a_time_per_source(source, monkeypatch):
