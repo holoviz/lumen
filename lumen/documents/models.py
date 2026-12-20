@@ -81,6 +81,15 @@ class Block:
 
 
 @dataclass(frozen=True, slots=True)
+class OCRWord:
+    """Offsets into Page.text; each character shares the word's PDF quad."""
+
+    start: int
+    end: int
+    confidence: float
+
+
+@dataclass(frozen=True, slots=True)
 class Anchor:
     document_id: str
     version: str
@@ -92,6 +101,7 @@ class Anchor:
     quads: tuple[Quad, ...] = field(repr=False)
     # A region locates the illustration, never evidence of its unseen values.
     figure: LayoutSpan | None = field(default=None, kw_only=True)
+    ocr_confidence: float | None = field(default=None, kw_only=True)
 
 
 @dataclass(frozen=True, slots=True)
@@ -108,6 +118,8 @@ class Page:
     text: str = field(repr=False)
     quads: Sequence[Quad | None] = field(repr=False)
     layout: tuple[LayoutSpan, ...] = ()
+    ocr_words: tuple[OCRWord, ...] = ()
+    ocr_reason: str | None = None
 
     @property
     def blocks(self) -> tuple[Block, ...]:
@@ -164,4 +176,6 @@ class Page:
         figure = next((
             span for span in self._groups() if span.kind == 'caption' and span.start <= start and end <= span.end
         ), None)
-        return Anchor(self.document_id, self.version, self.extraction_id, self.page, start, end, quote, quads, figure=figure)
+        confidence = min((w.confidence for w in self.ocr_words if w.start < end and start < w.end), default=None)
+        return Anchor(self.document_id, self.version, self.extraction_id, self.page, start, end, quote, quads,
+                      figure=figure, ocr_confidence=confidence)
