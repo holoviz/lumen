@@ -48,6 +48,34 @@ ACCESS_KEYS = frozenset({"allow_users", "allow_groups", "deny_users", "deny_grou
 
 _UNSET: t.Any = object()
 
+def table_key(name: str) -> str:
+    """``name`` as table rules compare it: without surrounding space or double quotes, ignoring case."""
+    return name.strip().strip('"').lower()
+
+
+class TableNames(frozenset):
+    """
+    Table names as the catalog configures them, matching a table however
+    its source lists it: ``"SALARIES" in TableNames({"salaries"})`` is true,
+    as for ``can_access_table``, so a list filtered by them never keeps a
+    table the rules name in another case (Snowflake lists its tables in
+    uppercase while YAML usually names them in lowercase).
+    """
+
+    def __new__(cls, names: t.Iterable[str] = ()):
+        self = super().__new__(cls, names)
+        self._keys = frozenset(table_key(name) for name in self if isinstance(name, str))
+        return self
+
+    def __contains__(self, name: object) -> bool:
+        return isinstance(name, str) and table_key(name) in self._keys
+
+    def __or__(self, other: t.Iterable[str]) -> TableNames:
+        return TableNames([*self, *other])
+
+    __ror__ = __or__
+
+
 # What a malformed raw ``access:`` mapping (one read outside the section loader,
 # which reports it) evaluates to: an allowlist naming no real user, so it is
 # admins only. Admins still reach the resource, e.g. to see and fix a broken metric.
@@ -824,10 +852,10 @@ def restricted_tables(
     app: t.Any = None,
     identity: t.Any = _UNSET,
     admin: bool | Callable[[], bool] | None = None,
-) -> frozenset[str]:
+) -> TableNames:
     """
     The tables of ``source`` (including legacy aliases) that the session is
-    not permitted to read.
+    not permitted to read, matching listed names in any case.
     """
     from .catalog import _with_legacy_names
     from .nodes import lookup_source
@@ -841,13 +869,13 @@ def restricted_tables(
     root = _root(source)
     if not can_access_source(root, context, identity=resolved_identity, admin=resolved_admin):
         try:
-            return frozenset(root.get_tables())
+            return TableNames(root.get_tables())
         except Exception:
-            return frozenset()
+            return TableNames()
     catalog = _catalog_of(context)
     table_access = getattr(catalog, "table_access", None)
     if not table_access:
-        return frozenset()
+        return TableNames()
     denied: set[str] = set()
     for ref, tables_map in table_access.items():
         if lookup_source(ref, context) is not root:
@@ -855,7 +883,7 @@ def restricted_tables(
         for table, perm in tables_map.items():
             if not can_access(perm, resolved_identity, admin=resolved_admin):
                 denied.add(table)
-    return _with_legacy_names(root, denied) if denied else frozenset()
+    return _with_legacy_names(root, denied) if denied else TableNames()
 
 
 def unauthorized_reads(
@@ -1305,6 +1333,7 @@ __all__ = [
     "session_is_admin",
     "source_permissions",
     "sql_access_denied",
+    "table_key",
     "table_permissions",
     "unauthorized_reads",
 ]

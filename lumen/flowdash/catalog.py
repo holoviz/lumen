@@ -51,7 +51,7 @@ from ..data.relations import listed_reads
 from ..sources.base import BaseSQLSource, Source
 from ..transforms.sql import SQLLimit
 from .access import (
-    access_to_dict, authorized_tables, is_admin, lockout_reason,
+    TableNames, access_to_dict, authorized_tables, is_admin, lockout_reason,
     normalize_access, parse_access, session_identity,
 )
 from .audit import record_query
@@ -256,20 +256,21 @@ def _root(source: Source) -> Source:
     return root_of(source) if is_derived(source) else source
 
 
-def _with_legacy_names(source: Source, hidden: set[str]) -> frozenset[str]:
+def _with_legacy_names(source: Source, hidden: set[str]) -> TableNames:
     """``hidden`` with the unlisted names that only keep an earlier name of one of its tables."""
     from .nodes import LEGACY_TABLE
 
+    names = TableNames(hidden)
     declared = getattr(source, "tables", None)
     if isinstance(declared, Mapping):
         for name, sql in declared.items():
             if isinstance(sql, str) and LEGACY_TABLE in sql and (match := _LEGACY_TARGET.search(sql)):
-                if match.group(1).replace('""', '"') in hidden:
+                if match.group(1).replace('""', '"') in names:
                     hidden.add(name)
-    return frozenset(hidden)
+    return TableNames(hidden)
 
 
-def hidden_tables(source: Source, context: Mapping[str, Any] | None = None) -> frozenset[str]:
+def hidden_tables(source: Source, context: Mapping[str, Any] | None = None) -> TableNames:
     """
     The tables of ``source``, a host source or a SQL node's result over
     one, that the catalog in ``context`` (or ``dashboard_context()``) turns
@@ -284,13 +285,13 @@ def hidden_tables(source: Source, context: Mapping[str, Any] | None = None) -> f
     catalog = context.get(CATALOG_KEY)
     hidden_by_ref = getattr(catalog, "hidden", None)
     if not hidden_by_ref:
-        return frozenset()
+        return TableNames()
     root = _root(source)
     hidden: set[str] = set()
     for ref, tables in hidden_by_ref.items():
         if lookup_source(ref, context) is root:
             hidden |= tables
-    return _with_legacy_names(root, hidden) if hidden else frozenset()
+    return _with_legacy_names(root, hidden) if hidden else TableNames()
 
 
 def assistant_tables(
