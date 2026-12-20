@@ -416,7 +416,10 @@ async def test_empty_partial_ocr_and_promotion(passages, store, collection):
     assert passages.search('alpha').status == 'not_found'
     first = store.publish(store.prepare(collection, 'file'), BytesIO(b'alpha'), title='Report', parser_profile='pdf-1')
     assert passages.search('alpha').status == 'partial'
+    pending = passages.search('alpha', (first.document_id,))
+    assert pending.status == 'partial' and pending.not_indexed and not pending.hits
     passages.add(first, [page(first, 'alpha')])
+    assert not passages.search('alpha', (first.document_id,)).not_indexed
     assert passages.search('alpha').status == 'ok'
     assert passages.search('missing').status == 'not_found'
     publish(passages, collection, 'image', key='scan', extract=lambda _, v: [replace(page(v, ''), status='needs_ocr')])

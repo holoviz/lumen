@@ -315,7 +315,8 @@ async def comparison_hits(library, documents, topics, *, exact=(), timeout=30):
     """Give every report its own ranking. Scan direct PDFs once for all topics.
 
     Limit individual reads, not whole files: the fifth file shouldn't have
-    to wait for a long scan to finish. Cancellation must reach the readers.
+    to wait for a long scan to finish. Cancellation stops the async tasks,
+    but an index search already running in a worker thread may finish later.
     """
     slots = asyncio.Semaphore(4)
     results = {key: [CellSearch() for _ in topics] for key in documents}

@@ -74,7 +74,7 @@ def comparison(hosted_project, monkeypatch, require_document_chat):
 def test_keyboard_inspection_and_narrow_comparison(page, comparison):
     routes, owner, key = comparison
     errors = []
-    page.on('pageerror', errors.append)
+    page.on('pageerror', lambda error: errors.append(error))
     page.set_viewport_size({'width': 1360, 'height': 850})
     serve_component(page, routes, subpaths=True)
     page.locator('.flowdash-home-chips').get_by_text(re.compile('Collection .*3 PDFs')).click(timeout=20000)

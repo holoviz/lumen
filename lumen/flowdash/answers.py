@@ -213,7 +213,7 @@ class CitationBadge(JSComponent):
 
 
 class ComparisonTable(JSComponent):
-    """Native row and column headers with a server-bound badge inside each verified cell."""
+    """Render a snapshot of one answer. Build a new table if rows or headings change."""
 
     badges = Children(doc="""Citation controls in row order.""")
 

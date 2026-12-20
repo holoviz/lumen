@@ -34,6 +34,7 @@ class ComparisonHistory:
     documents: dict[str, str]
     topics: list[str]
     citations: list[Evidence]
+    exact_topics: set[str]
 
 
 def referenced_documents(prompt: str, documents: dict[str, str]) -> tuple[str, ...]:

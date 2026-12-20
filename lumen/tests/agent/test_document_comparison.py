@@ -14,7 +14,7 @@ from pydantic_ai.messages import ToolCallPart
 
 from lumen.agent import AgentSession
 from lumen.agent.documents import (
-    UNVERIFIED, DocumentAccess, DocumentTurn, compare_documents,
+    STALE, UNVERIFIED, DocumentAccess, DocumentTurn, compare_documents,
 )
 from lumen.agent.history import referenced_documents
 from lumen.documents import DocumentError
@@ -110,26 +110,41 @@ async def test_only_the_cells_own_marker_and_exact_value_are_accepted(bad):
     assert len(calls) == 3
 
 
-async def test_follow_up_reuses_only_authorized_scope_including_empty_rows():
-    library = TextLibrary([('A', 'Guidance 4%'), ('B', 'ITS-09/b 10'), ('C', 'Hidden 50%')])
+@pytest.mark.parametrize('question', ['Does B say the same?', 'Does B mention it?'])
+async def test_cited_follow_up_can_still_list_and_search_other_reports(question):
+    library = TextLibrary([('A', 'Guidance 4%'), ('B', 'Outlook 5%')])
+    model, calls = scripted(
+        ToolCallPart('search_documents', {'query': 'Guidance'}),
+        lambda data: f'Guidance 4% {data["passages"][0]["marker"]}',
+        ToolCallPart('list_documents', {}), ToolCallPart('search_documents', {'query': 'Outlook'}),
+        lambda data: f'Outlook 5% {data["passages"][0]["marker"]}',
+    )
+    with closing(AgentSession(None, model, documents=library, allow_document_text=True)) as session:
+        first = await session.ask('What guidance does A give?')
+        second = await session.ask(question)
+    assert first.citations[0].title == 'A'
+    assert {doc['title'] for doc in calls[3][0][-1].parts[-1].content['documents']} == {'A', 'B'}
+    assert second.citations[0].title == 'B'
+
+
+async def test_comparison_hint_includes_empty_rows_without_hiding_other_selected_reports():
+    library = TextLibrary([('A', 'Guidance 4%'), ('B', 'ITS-09/b 10'), ('C', 'ITS-09/b 50')])
     a, b, c = [doc.document_id for doc in await library.list()]
-    question = 'For them, compare "ITS-09/b".'
+    question = 'Add C to their comparison and show only "ITS-09/b".'
     model, calls = scripted(
         _compare([a, b], ['Guidance']),
         lambda data: json.dumps([_value(data['rows'][0]['cells'][0], '4%')]),
-        _compare([a, b, c], ['ITS-09/b']), _compare([b], ['ITS-09/b']),
-        lambda data: json.dumps([_value(data['rows'][0]['cells'][0], '10')]),
+        _compare([a, b, c], ['ITS-09/b']),
+        lambda data: json.dumps([_value(data['rows'][1]['cells'][0], '10'), _value(data['rows'][2]['cells'][0], '50')]),
     )
     with closing(AgentSession(None, model, documents=library, allow_document_text=True)) as session:
         first = await session.ask('Compare A and B on Guidance.')
         second = await session.ask(question)
     assert 'Not found' in first.output
-    assert len(calls) == 5
+    assert len(calls) == 4
     prompt = calls[2][0][0].parts[-1].content
     assert prompt.endswith(question) and a in prompt and b in prompt and c not in prompt
-    assert 'Hidden' not in repr(calls)
-    assert calls[3][0][-1].parts[-1].content == {'status': 'error', 'reason': 'unavailable'}
-    assert second.output == 'B · ITS-09/b: 10 [1]'
+    assert second.output.splitlines() == ['A · ITS-09/b: Not found', 'B · ITS-09/b: 10 [1]', 'C · ITS-09/b: 50 [2]']
 
 
 @pytest.mark.parametrize(('question', 'ids'), [
@@ -163,6 +178,43 @@ async def test_quoted_identifier_does_not_match_case_variants():
     result = await compare_documents(ctx, list(turn.titles), ['ITS-09/b'])
     assert 'its-09/b 12' not in repr(result)
     assert 'ITS-09/b 30' in repr(result)
+
+
+@pytest.mark.parametrize(('question', 'exact', 'variant', 'row', 'value'), [
+    ('Now only their ITS-09/b values.', 'ITS-09/b', 'its-09/b', 1, '30'),
+    ('Now compare "its-09/b" instead.', 'its-09/b', 'ITS-09/b', 0, '12'),
+])
+async def test_follow_up_keeps_exact_topics_unless_explicitly_requoted(question, exact, variant, row, value):
+    library = TextLibrary([('A', 'its-09/b 12'), ('B', 'ITS-09/b 30')])
+    ids = [doc.document_id for doc in await library.list()]
+    model, calls = scripted(
+        _compare(ids, ['ITS-09/b']), '[]',
+        _compare(ids, [variant]), _compare(ids, [exact]),
+        lambda data: json.dumps([_value(data['rows'][row]['cells'][0], value)]),
+    )
+    with closing(AgentSession(None, model, documents=library, allow_document_text=True)) as session:
+        first = await session.ask('Compare "ITS-09/b".')
+        second = await session.ask(question)
+    assert 'B · ITS-09/b: No verified value' in first.output
+    assert calls[3][0][-1].parts[-1].content['status'] == 'error'
+    rows = calls[-1][0][-1].parts[-1].content['rows']
+    assert 'passages' not in rows[1 - row]['cells'][0]
+    assert second.output.splitlines()[row].endswith(f'{exact}: {value} [1]')
+
+
+async def test_pdf_version_change_mid_comparison_invalidates_the_turn():
+    async def listing():
+        return [SimpleNamespace(document_id='doc', title='Report.pdf')]
+
+    async def read(key, number):
+        return replace(text_page('Guidance 4%', number, 2), version=f'v{number}')
+
+    library = SimpleNamespace(list=listing, read=read)
+    model, _ = scripted(_compare(['doc'], ['Guidance']), 'NO_ANSWER')
+    with closing(AgentSession(None, model, documents=library, allow_document_text=True)) as session:
+        result = await session.ask('Compare guidance.')
+    assert result.error == STALE
+    assert not result.output and not result.citations
 
 
 async def test_charge_one_budget_and_do_not_issue_truncated_markers():

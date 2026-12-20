@@ -52,7 +52,7 @@ class _Extract(BaseModel):
 _EXTRACTS = TypeAdapter(list[_Extract])
 _STATUS = {
     'absent': 'Not found', 'not_indexed': 'Not indexed yet', 'failed': 'Read failed',
-    'budget': 'Context limit', 'incomplete': 'Incomplete search', 'ok': 'No verified value',
+    'budget': 'Context limit', 'incomplete': 'Incomplete search', 'unverified': 'No verified value',
 }
 
 

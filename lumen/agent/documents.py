@@ -36,8 +36,9 @@ Write one short statement per line. End EACH line with exactly one marker copied
 from the passage supporting it. Copy numbers and quoted text exactly. Do not write source
 labels, links or page references yourself. If evidence is insufficient, reply only NO_ANSWER.
 For comparisons call compare_documents once with explicit IDs and short literal topics.
-Use list_documents for IDs. For pronouns use only the referenced documents from the previous
-turn. Preserve quoted identifiers exactly, without the enclosing quotes. Never aggregate.
+Use list_documents for IDs. Resolve pronouns from the previous comparison without adding
+reports unless the user names them. Preserve quoted identifiers exactly, without the enclosing
+quotes. Never aggregate.
 After compare_documents reply ONLY with a JSON array, not prose. For each supported cell copy
 one exact value and that cell's own marker: [{"cell":1,"value":"28%","marker":"[[...]]"}].
 Omit unsupported cells. A missing value is not zero."""
@@ -145,7 +146,11 @@ async def compare_documents(ctx: RunContext[FlowDashDeps], document_ids: list[st
     if not turn.titles.keys() >= set(document_ids):
         return {'status': 'error', 'reason': 'unavailable'}
     literals = quoted_literals(turn.prompt)
-    if any(topic not in literals and topic.casefold() == literal.casefold() for topic in topics for literal in literals):
+    # An explicitly quoted spelling takes precedence over the previous comparison.
+    quoted = {literal.casefold() for literal in literals}
+    literals.update(topic for topic in turn.exact_topics if topic.casefold() not in quoted)
+    folded = {literal.casefold() for literal in literals}
+    if any(topic not in literals and topic.casefold() in folded for topic in topics):
         return {'status': 'error', 'reason': 'Copy quoted identifiers exactly.'}
     comparison = Comparison({key: turn.titles[key] for key in document_ids}, topics)
     result = {'status': 'ok', 'topics': topics, 'rows': []}
@@ -160,6 +165,7 @@ async def compare_documents(ctx: RunContext[FlowDashDeps], document_ids: list[st
             cells[index] = {'cell': index, 'status': 'not_indexed'}
             row['cells'].append(cells[index])
     turn.comparison = comparison
+    turn.exact_topics = literals.intersection(topics)
     if _size(result) > turn.limit - turn.spent:
         turn.errors.add('truncated')
         return {'status': 'incomplete', 'reason': 'Context limit. Reply [].'}
@@ -191,7 +197,7 @@ def _issue_comparison(turn, comparison, result, cells, results):
             continue
         used += cost
         cell.update(updated)
-        comparison.statuses[index] = status
+        comparison.statuses[index] = 'unverified' if status == 'ok' else status
         marker = passage['marker']
         comparison.issued[marker] = index
         turn.evidence[marker] = citation
@@ -238,8 +244,7 @@ class DocumentTurn:
         self.outcomes: dict[str, str] = {}
         self.retried = False
         self.prompt = prompt
-        self.focus: tuple[str, ...] = ()
-        self.catalog: dict[str, str] | None = None
+        self.exact_topics: set[str] = set()
         self.comparison: Comparison | None = None
         self.compared_versions: dict[str, str] = {}
         # Unknown profiles get a conservative 16k window. Reserve room for tools and the reply.
@@ -251,14 +256,15 @@ class DocumentTurn:
         selection = self.access.selection
         docs = selection.documents if selection is not None else await self.library.list()
         titles = {doc.document_id: doc.title for doc in docs}
-        if self.catalog is not None and titles != self.catalog:
+        if self.titles is not None and titles != self.titles:
             raise DocumentError('changed', STALE)
-        self.catalog = titles
-        self.titles = {key: titles[key] for key in self.focus} if self.focus else titles
+        self.titles = titles
         return self.titles
 
     async def current(self):
         """Recheck exposed files before sending the model another copy of a tool result."""
+        if 'changed' in self.errors:
+            return False
         if self.titles is None:
             return True
         try:
@@ -327,7 +333,9 @@ class DocumentTurn:
 
     def history(self):
         if self.comparison and self.comparison.rows:
-            return ComparisonHistory(self.comparison.documents, self.comparison.topics, self.citations.copy())
+            return ComparisonHistory(
+                self.comparison.documents, self.comparison.topics, self.citations.copy(), self.exact_topics,
+            )
         return self.citations.copy()
 
     async def reissue(self, previous: list[Evidence] | ComparisonHistory, question: str):
@@ -342,17 +350,17 @@ class DocumentTurn:
         for source in sources:
             if titles.get(source.document_id) != source.title or not await source.verify(self.library):
                 return None
-        self.focus = referenced_documents(self.prompt, documents)
-        if self.focus:
-            self.titles = {key: titles[key] for key in self.focus}
-            sources = [s for s in sources if s.document_id in self.focus]
         if comparison:
-            # Keep even rows with no hits. Re-read the requested fields, not the old matrix.
-            scope = {'documents': self.titles if self.focus else documents, 'topics': comparison.topics}
+            # Pronouns narrow the history hint, never the user's selection.
+            focus = referenced_documents(self.prompt, documents)
+            if focus:
+                documents = {key: documents[key] for key in focus}
+            scope = {'documents': documents, 'topics': comparison.topics}
             result = {'passages': [], 'comparison': scope}
             cost = _size(result) + _size(question)
             if cost > self.limit:
                 return None
+            self.exact_topics = comparison.exact_topics
             self.spent += cost
             return result
         spent, errors = self.spent, self.errors.copy()
