@@ -63,17 +63,18 @@ DENIED_FUNCTIONS = frozenset({
     "fts3_tokenizer", "current_query", "txid_current", "current_role",
     # PostgreSQL: files on the database server, other databases, and the
     # contents or definitions of tables the query does not name
-    "pg_read_file", "pg_read_binary_file", "pg_stat_file", "pg_file_write", "pg_logdir_ls",
-    "lo_import", "lo_export", "lo_get", "lo_open", "loread", "lo_from_bytea",
+    "pg_read_file", "pg_read_binary_file", "pg_stat_file", "pg_logdir_ls", "loread", "lowrite",
     "pg_get_viewdef", "pg_get_functiondef", "pg_get_ruledef", "pg_get_triggerdef",
+    "pg_get_indexdef", "pg_get_constraintdef",
     "pg_reload_conf", "pg_terminate_backend", "pg_cancel_backend",
-    # DuckDB: the secrets the engine holds
-    "which_secret",
+    # DuckDB: the secrets the engine holds and the databases it has attached
+    "which_secret", "duckdb_secrets", "pragma_database_list",
 })
 
 # Families of the denied functions above, by name prefix or suffix, e.g.
-# query_to_xml and table_to_xmlschema, pg_ls_dir and pg_ls_logdir, or dblink_exec.
-DENIED_PREFIXES = ("pg_ls_", "dblink", "lo_", "system$")
+# query_to_xml and table_to_xmlschema, pg_ls_dir and pg_ls_logdir, pg_file_write
+# and pg_file_unlink, lo_import and lo_export, or dblink_exec.
+DENIED_PREFIXES = ("pg_ls_", "pg_file_", "dblink", "lo_", "system$")
 DENIED_SUFFIXES = ("_to_xml", "_to_xmlschema", "_to_xml_and_xmlschema")
 
 

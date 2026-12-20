@@ -228,6 +228,17 @@ class PostgresSource(DuckDBSource):
     "lo_get(16384)",
     "dblink('host=internal', 'SELECT 1')",
     "pg_get_viewdef('salaries_view')",
+    "pg_get_indexdef(16384)",
+    "pg_get_constraintdef(16384)",
+    "pg_catalog.pg_read_file('/etc/passwd')",
+    "public.dblink('host=internal', 'SELECT 1')",
+    "table_to_xmlschema('salaries', true, true, '')",
+    "query_to_xml_and_xmlschema('SELECT * FROM salaries', true, true, '')",
+    "loread(0, 10)",
+    "lowrite(0, 'abc')",
+    "pg_file_write('f', 'x', false)",
+    "pg_file_rename('a', 'b')",
+    "pg_file_unlink('a')",
 ])
 def test_check_query_refuses_postgres_functions_that_read_other_tables_or_files(call):
     source = PostgresSource(uri=":memory:", tables={"sales": "SELECT 1 AS revenue"})
@@ -236,7 +247,17 @@ def test_check_query_refuses_postgres_functions_that_read_other_tables_or_files(
     check_query("SELECT revenue, upper('x') AS label FROM sales", source)
 
 
-def test_check_query_refuses_duckdb_secret_lookups():
+@pytest.mark.parametrize("call", ["which_secret('s3://bucket/x', 's3')", "duckdb_secrets()", "pragma_database_list()"])
+def test_check_query_refuses_duckdb_secret_and_catalog_lookups(call):
     source = DuckDBSource(uri=":memory:", tables={"sales": "SELECT 1 AS revenue"})
-    with pytest.raises(ValueError, match=r"calls which_secret\(\)"):
-        check_query("SELECT revenue, which_secret('s3://bucket/x', 's3') AS s FROM sales", source)
+    with pytest.raises(ValueError, match=r"calls \w+\(\)"):
+        check_query(f"SELECT revenue, {call} AS s FROM sales", source)
+
+
+def test_check_query_refuses_snowflake_system_functions():
+    class SnowflakeSource(DuckDBSource):
+        dialect = "snowflake"
+
+    source = SnowflakeSource(uri=":memory:", tables={"sales": "SELECT 1 AS revenue"})
+    with pytest.raises(ValueError, match=r"calls system\$allowlist\(\)"):
+        check_query("SELECT revenue, SYSTEM$ALLOWLIST() AS s FROM sales", source)

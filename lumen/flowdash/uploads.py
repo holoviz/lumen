@@ -768,7 +768,11 @@ class Uploads:
             raise UploadError(f"{upload.filename} could not be read as {upload_format.label}.")
         if isinstance(source, DuckDBSource):
             # Queries on an upload, the assistant's included, may read its own files and nothing else.
-            source.lock_down([directory])
+            try:
+                source.lock_down([directory])
+            except Exception:
+                source.close()
+                raise
         with param.edit_constant(source):
             source.name = upload.ref
         return source
@@ -777,8 +781,9 @@ class Uploads:
     def _rename_legacy_file(upload: Upload, directory: Path) -> None:
         """Move a file kept under the name it was uploaded as to its stored name, so it is read by that name."""
         stored = directory / stored_name(upload)
-        legacy = directory / Path(upload.filename).name
-        if not stored.exists() and legacy != stored and legacy.is_file():
+        legacy = directory / Path(str(upload.filename).replace("\\", "/")).name
+        # A link would let the stored name read a file outside the folder
+        if not stored.exists() and legacy != stored and not legacy.is_symlink() and legacy.is_file():
             legacy.rename(stored)
 
     def _check(self, source: Source) -> list[str]:

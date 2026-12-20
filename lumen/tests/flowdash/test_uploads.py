@@ -276,6 +276,63 @@ def test_queries_on_an_upload_read_only_its_own_files(tmp_path, uploads):
             source.execute(sql)
 
 
+def _frames_as(extension, tmp_path):
+    import pandas as pd
+
+    frame = pd.DataFrame({"region": ["North", "South"], "revenue": [120.5, 98.0]})
+    if extension == "parquet":
+        frame.to_parquet(tmp_path / "f.parquet")
+        return (tmp_path / "f.parquet").read_bytes()
+    if extension == "xlsx":
+        pytest.importorskip("openpyxl")
+        return _excel(Sheet1=frame)
+    return frame.to_json(orient="records", lines=extension == "jsonl").encode()
+
+
+@pytest.mark.parametrize("extension", ["parquet", "jsonl", "json", "xlsx"])
+def test_every_upload_format_is_confined_to_its_own_folder(tmp_path, uploads, extension):
+    import duckdb
+
+    outside = tmp_path / "private.csv"
+    outside.write_text("secret\nyes\n")
+    upload = uploads.add(_frames_as(extension, tmp_path), f"sales.{extension}", app=App())
+    source = uploads.sources[upload.ref]
+    table = upload.tables[0]
+    assert source.execute(f'SELECT SUM(revenue) AS total FROM "{table}"')["total"].tolist() == [218.5]
+    with pytest.raises(duckdb.PermissionException):
+        source.execute(f"SELECT * FROM read_csv('{outside}')")
+
+
+def test_an_upload_whose_connection_cannot_be_confined_is_refused(tmp_path, uploads, monkeypatch):
+    upload = uploads.add(CSV, "sales.csv", app=App())
+    closed = []
+
+    def fail(self, directories):
+        raise RuntimeError("allowed_directories needs DuckDB 1.3")
+
+    monkeypatch.setattr(DuckDBSource, "lock_down", fail)
+    monkeypatch.setattr(DuckDBSource, "close", lambda self: closed.append(self))
+    with pytest.raises(UploadError):
+        uploads.add(CSV, "other.csv", app=App())
+    assert "other" not in uploads.sources and closed
+    restored = Uploads(tmp_path / "uploads", {})
+    restored.restore()
+    assert upload.ref not in restored.sources
+
+
+def test_a_link_under_an_uploads_old_name_is_not_moved_to_its_stored_name(tmp_path, uploads):
+    upload = uploads.add(CSV, "sales.csv", app=App())
+    folder = uploads.folder(upload)
+    (folder / "data.csv").unlink()
+    secret = tmp_path / "secret.csv"
+    secret.write_text("secret\nyes\n")
+    (folder / "sales.csv").symlink_to(secret)
+    restored = Uploads(tmp_path / "uploads", {})
+    restored.restore()
+    assert "sales" not in restored.sources
+    assert not (folder / "data.csv").exists()
+
+
 def test_an_upload_kept_under_its_uploaded_name_is_moved_to_its_stored_name(tmp_path, uploads):
     upload = uploads.add(CSV, "sales.csv", app=App())
     folder = uploads.folder(upload)

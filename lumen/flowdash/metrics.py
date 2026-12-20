@@ -487,16 +487,6 @@ def parse_expression(text: str, dialect: str | None = None) -> exp.Expression:
     return _parse(text, dialect).copy()
 
 
-def _denied(name: str) -> bool:
-    from .checks import denied_function
-
-    return denied_function(name)
-
-
-def _function_name(func: exp.Func) -> str:
-    return (func.name if isinstance(func, exp.Anonymous) else func.sql_name()).lower()
-
-
 def check_expression(text: str, aggregate: bool, dialect: str | None = None) -> exp.Expression:
     """
     ``text`` parsed as one scalar expression over the table's columns, or
@@ -504,6 +494,8 @@ def check_expression(text: str, aggregate: bool, dialect: str | None = None) -> 
     ``COUNT(*)``, none of the functions ``check_query`` denies, and an
     aggregate for a measure (``aggregate``) or none for a dimension.
     """
+    from .checks import _function_name, denied_function
+
     if not isinstance(text, str) or not text.strip():
         raise ValueError("expected a SQL expression")
     try:
@@ -518,8 +510,8 @@ def check_expression(text: str, aggregate: bool, dialect: str | None = None) -> 
         if not isinstance(star.parent, exp.Count):
             raise ValueError("may only use * inside COUNT(*)")
     for func in parsed.find_all(exp.Func):
-        if _denied(_function_name(func)):
-            raise ValueError(f"calls {_function_name(func)}(), which reads the engine's settings, environment, files or other tables")
+        if denied_function(name := _function_name(func)):
+            raise ValueError(f"calls {name}(), which reads the engine's settings, environment, files or other tables")
     for column in parsed.find_all(exp.Column):
         if column.table:
             raise ValueError(f"names {column.sql()}; name the table's columns without a table")

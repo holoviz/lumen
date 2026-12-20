@@ -232,15 +232,22 @@ class DuckDBSource(BaseSQLSource):
         installed or loaded and no secret stored, with the configuration
         locked so no query can lift it. Views created before keep working.
         Raises if the connection cannot be confined (DuckDB before 1.3 has
-        no ``allowed_directories``), so a caller never uses one left half-open.
+        no ``allowed_directories``), so a caller never uses one left half-open,
+        and if ``directories`` is a single path or names an empty one, which
+        would otherwise open every directory its characters spell or the
+        working directory.
 
         Every source sharing the connection is confined with it.
         """
-        allowed = []
+        if isinstance(directories, (str, bytes, os.PathLike)):
+            raise TypeError("lock_down takes a list of directories, not a single path.")
+        allowed: dict[str, None] = {}
         for directory in directories:
+            if not str(os.fspath(directory)).strip():
+                raise ValueError("lock_down cannot confine a connection to an empty directory path.")
             # DuckDB compares the paths as written, so a view reading a relative path needs the relative form too
-            for path in {os.path.normpath(directory), os.path.abspath(directory), os.path.realpath(directory)}:
-                allowed.append(path.rstrip(os.sep) + os.sep)
+            for path in (os.path.normpath(directory), os.path.abspath(directory), os.path.realpath(directory)):
+                allowed[path.rstrip(os.sep) + os.sep] = None
         listed = ", ".join("'{}'".format(path.replace("'", "''")) for path in allowed)
         with self._connection.cursor() as cursor:
             for statement in (
@@ -249,6 +256,9 @@ class DuckDBSource(BaseSQLSource):
                 "SET allow_community_extensions = false",
                 "SET allow_unsigned_extensions = false",
                 "SET allow_persistent_secrets = false",
+                # DuckDB adds its temp directory (.tmp in the working directory, shared
+                # by every connection) to the allowed ones unless it is unset.
+                "SET temp_directory = ''",
                 f"SET allowed_directories = [{listed}]",
                 "SET enable_external_access = false",
                 "SET lock_configuration = true",
