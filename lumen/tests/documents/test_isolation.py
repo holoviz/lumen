@@ -8,16 +8,19 @@ import sys
 from dataclasses import replace
 from io import BytesIO
 from pathlib import Path
-from unittest.mock import AsyncMock, Mock
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock, mock_open
 
 import pytest
 
 from lumen.documents import (
     DocumentError, DocumentLibrary, isolation, worker,
 )
+from lumen.documents.connectors.local import LocalFolder
 from lumen.documents.isolation import PodmanLauncher
 from lumen.documents.jobs import JobQueue
 from lumen.documents.policy import Access, Policy
+from lumen.documents.progress import Failure
 from lumen.documents.store import SQLiteStore
 from lumen.documents.worker import DocumentWorker, Limits
 
@@ -49,6 +52,80 @@ def test_refuse_invalid_page_result(fields):
     assert error.value.code == 'corrupt'
 
 
+def test_refuse_excess_page_elements_before_decoding(monkeypatch):
+    monkeypatch.setattr(json, 'loads', lambda *_args, **_kwargs: pytest.fail('must not decode oversized array'))
+    payload = b'[' + b'0,' * 250_033 + b'0]'
+    with pytest.raises(DocumentError) as error:
+        worker._decode(payload, 'doc', 'version', 'extraction', 1)
+    assert error.value.code == 'corrupt'
+
+
+def test_refuse_zero_page_number_in_result():
+    with pytest.raises(DocumentError) as error:
+        worker._decode(json.dumps(_PAGE).encode(), 'doc', 'version', 'extraction', 0)
+    assert error.value.code == 'corrupt'
+
+
+@pytest.mark.parametrize('fault', [
+    None, 'cpu.max', 'memory.max', 'memory.swap.max', 'pids.max', 'missing', 'privileges',
+    'mount', 'shm', 'noexec', 'nosuid', 'nodev', 'fd', 'network', 'rlimit', 'probe',
+])
+def test_inside_checks_effective_profile(tmp_path, monkeypatch, fault):
+    """Only a fully restricted container can echo the staged probe."""
+    def path(name):
+        return tmp_path / name.lstrip('/')
+
+    monkeypatch.setattr(isolation, 'Path', path)
+    cgroup = path('/sys/fs/cgroup')
+    cgroup.mkdir(parents=True)
+    for name, value in [('cpu.max', '100 100'), ('memory.max', '1024'), ('memory.swap.max', '0'), ('pids.max', '16')]:
+        if fault == 'missing' and name == 'memory.max':
+            continue
+        (cgroup / name).write_text('max' if fault == name else value)
+    path('/proc/self').mkdir(parents=True)
+    path('/proc/self/status').write_text(f'NoNewPrivs: {int(fault != "privileges")}\nCapEff: 0\nSeccomp: 2')
+    path('/proc/net').mkdir()
+    path('/proc/net/dev').write_text('header\nheader\nlo: 0\n' + ('eth0: 0\n' if fault == 'network' else ''))
+    mounts = ['/tmp', '/input']
+    if fault in ('mount', 'shm'):
+        mounts.append('/dev/shm' if fault == 'shm' else '/extra')
+    path('/proc/self/mountinfo').write_text(''.join(f'1 2 0:1 / {mount} rw - tmpfs tmpfs rw\n' for mount in mounts))
+
+    system = Mock(ST_RDONLY=1, ST_NOSUID=2, ST_NODEV=4, ST_NOEXEC=8)
+    system.geteuid.return_value = 65534
+    system.getpid.return_value = 1
+    system.stat.return_value.st_ino = 43
+    flags = system.ST_NOEXEC | system.ST_NOSUID | system.ST_NODEV
+    if fault in ('noexec', 'nosuid', 'nodev'):
+        flags &= ~getattr(system, f'ST_{fault.upper()}')
+    scratch = SimpleNamespace(f_flag=flags, f_blocks=1, f_frsize=4096)
+    system.statvfs.side_effect = lambda name: scratch if name == '/tmp' else SimpleNamespace(f_flag=1)
+    system.listdir.return_value = ['0', '1', '2', '3']
+    system.path.islink.return_value = fault == 'fd'
+    monkeypatch.setattr(isolation, 'os', system)
+    resource = Mock()
+    resource.getrlimit.return_value = (1, 1000 if fault == 'rlimit' else 1)
+    monkeypatch.setattr(isolation, 'resource', resource, raising=False)
+    monkeypatch.setattr(isolation, 'open', mock_open(), raising=False)
+    monkeypatch.setitem(sys.modules, 'pypdf', Mock())
+    monkeypatch.setitem(sys.modules, 'pypdfium2', Mock())
+    stdin = SimpleNamespace(buffer=BytesIO(b'wrong' if fault == 'probe' else isolation._PROBE))
+    stdout = SimpleNamespace(buffer=BytesIO())
+    monkeypatch.setattr(isolation, 'sys', SimpleNamespace(
+        argv=['parser', '1024', '60', '42', 'check'], stdin=stdin, stdout=stdout, exit=sys.exit,
+    ))
+    if fault is None:
+        isolation._inside()
+        assert stdout.buffer.getvalue() == isolation._PROBE
+    else:
+        with pytest.raises(SystemExit) as error:
+            isolation._inside()
+        assert error.value.code == 125
+        assert not stdout.buffer.getvalue()
+        if fault != 'probe':
+            system.dup2.assert_not_called()
+
+
 @pytest.fixture
 def sandbox(tmp_path, monkeypatch):
     """Use a real subprocess and disposable mounts, without Podman or Linux."""
@@ -76,9 +153,11 @@ elif args[0] == "start":
     if create[-1] == "check":
         if Path("incomplete").exists():
             sys.exit(125)
-        sys.stdout.buffer.write(data)
+        sys.stdout.buffer.write(data + (b" " * 1024 if Path("oversize").exists() else b""))
     else:
         assert data == b"pdf"
+        if Path("exit").exists():
+            sys.exit(int(Path("exit").read_text()))
         if Path("hang").exists():
             Path("active").touch()
             time.sleep(20)
@@ -116,9 +195,24 @@ async def test_profile_and_staging(sandbox, tmp_path):
     assert not list(tmp_path.glob('lumen-parser-*'))
 
 
+@pytest.mark.parametrize('image', [None, 'latest'])
+def test_missing_or_unpinned_image(image):
+    with pytest.raises(DocumentError, match='image ID') as error:
+        PodmanLauncher(image)
+    assert error.value.code == 'containment_required'
+
+
+def test_launcher_configuration(tmp_path):
+    executable = tmp_path / 'podman'
+    assert PodmanLauncher('a' * 64, executable=str(executable)).executable == executable
+    with pytest.raises(DocumentError, match='Podman') as error:
+        PodmanLauncher('a' * 64, executable=None)
+    assert error.value.code == 'containment_required'
+    with pytest.raises(TypeError, match='Limits'):
+        PodmanLauncher('a' * 64, limits=None)
+
+
 async def test_missing_configuration_disables_hosted_jobs(tmp_path):
-    with pytest.raises(DocumentError, match='image ID'):
-        PodmanLauncher('latest')
     with pytest.raises(DocumentError, match='Podman'):
         await PodmanLauncher('a' * 64, executable=tmp_path / 'missing').check()
     source = BytesIO(b'pdf')
@@ -144,6 +238,56 @@ async def test_hosted_worker_rejects_trust_override_and_stale_profile(sandbox):
     runner.queue.enqueue.assert_not_called()
 
 
+def test_hosted_configuration_rejects_mixed_profiles(sandbox):
+    with pytest.raises(ValueError, match='limits on the launcher'):
+        DocumentWorker(Mock(), limits=Limits(pages=2), launcher=sandbox)
+    with pytest.raises(ValueError, match='project repository'):
+        DocumentLibrary(Mock(spec=LocalFolder), launcher=sandbox)
+
+
+@pytest.mark.parametrize('number', [0, 501, True])
+async def test_invalid_page_never_starts_container(sandbox, tmp_path, number):
+    with pytest.raises(DocumentError) as error:
+        await sandbox.read_page(b'pdf', 'doc', 'version', 'extraction', number)
+    assert error.value.code == 'invalid_page'
+    assert not (tmp_path / 'commands').exists()
+
+
+@pytest.mark.parametrize(('status', 'code'), [(125, 'containment_required'), (1, 'parser_failed')])
+async def test_hosted_exit_status(sandbox, tmp_path, status, code):
+    (tmp_path / 'exit').write_text(str(status))
+    with pytest.raises(DocumentError) as validation:
+        await sandbox.validate(b'pdf')
+    assert validation.value.code == code
+    with pytest.raises(DocumentError) as read:
+        await sandbox.read_page(b'pdf', 'doc', 'version', 'extraction', 1)
+    assert read.value.code == code
+
+
+@pytest.mark.skipif(os.name != 'posix', reason='Local storage requires POSIX')
+async def test_failed_sandbox_check_is_not_retried(sandbox, tmp_path):
+    store = SQLiteStore(tmp_path / 'state', 'reports', lambda *_: Access('owner', write=True))
+    target = store.prepare(store.create_collection(), 'report')
+    queue = JobQueue(store)
+    job = queue.enqueue(target, BytesIO(b'pdf'), title='Report', profile=sandbox.profile)
+    (tmp_path / 'exit').write_text('125')
+    await DocumentWorker(queue, launcher=sandbox).drain()
+    progress = queue.progress(job)
+    assert (progress.state, progress.attempt, progress.error) == ('failed', 1, Failure.CONTAINMENT)
+    assert not store.list()
+
+
+async def test_probe_and_validation_output_caps(sandbox, tmp_path):
+    (tmp_path / 'reply').write_bytes(b'{"pages":1}'.ljust(1024))
+    assert await sandbox.validate(b'pdf') == 1
+    (tmp_path / 'reply').write_bytes(b'{"pages":1}'.ljust(1025))
+    with pytest.raises(DocumentError, match='output limit'):
+        await sandbox.validate(b'pdf')
+    (tmp_path / 'oversize').touch()
+    with pytest.raises(DocumentError, match='output limit'):
+        await sandbox._run(isolation._PROBE, 'check')
+
+
 async def test_hosted_byte_limits(sandbox, tmp_path):
     launcher = replace(sandbox, limits=Limits(output=64, max_bytes=3))
     with pytest.raises(DocumentError, match='byte limit'):
@@ -156,7 +300,19 @@ async def test_hosted_byte_limits(sandbox, tmp_path):
 
 
 @pytest.mark.parametrize('cancel', [True, False])
-async def test_stop_removes_container_and_staging(sandbox, tmp_path, cancel):
+async def test_stop_removes_container_and_staging(sandbox, tmp_path, cancel, monkeypatch):
+    reaping = asyncio.Event()
+    resume = asyncio.Event()
+    reaped = asyncio.Event()
+
+    async def reap(process):
+        reaping.set()
+        await resume.wait()
+        await worker._reap(process)
+        reaped.set()
+
+    if cancel:
+        monkeypatch.setattr(isolation, '_reap', reap)
     (tmp_path / 'hang').touch()
     launcher = replace(sandbox, limits=Limits(seconds=10 if cancel else 1))
     task = asyncio.create_task(launcher.validate(b'pdf'))
@@ -165,8 +321,12 @@ async def test_stop_removes_container_and_staging(sandbox, tmp_path, cancel):
             while not (tmp_path / 'active').exists():
                 await asyncio.sleep(0.01)
         task.cancel()
+        await asyncio.wait_for(reaping.wait(), timeout=5)
+        task.cancel()
+        resume.set()
         with pytest.raises(asyncio.CancelledError):
             await task
+        assert reaped.is_set()
     else:
         with pytest.raises(DocumentError, match='timed out'):
             await task
@@ -321,4 +481,4 @@ else:
     assert not path.parent.exists()
     for pid in pids:
         assert not Path(f'/proc/{pid}').exists()
-    assert subprocess.run([launcher.executable, 'container', 'exists', name], timeout=10).returncode == 1
+    assert subprocess.run([launcher.executable, 'container', 'exists', name], check=False, timeout=10).returncode == 1

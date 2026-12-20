@@ -262,7 +262,7 @@ def _decode(payload, document_id, version, extraction_id, number, limits=None):
         })
         rotation, unit, count = result['rotation'], result['user_unit'], result['page_count']
         if (
-            type(count) is not int or not number <= count <= limits.pages or
+            type(count) is not int or not 1 <= number <= count <= limits.pages or
             type(rotation) is not int or type(unit) not in (int, float)
         ):
             raise ValueError('Invalid page metadata.')

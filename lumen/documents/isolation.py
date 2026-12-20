@@ -26,19 +26,18 @@ else:
         Limits, _collect, _decode, _finish_cleanup, _page_count, _reap,
     )
 
+_SANDBOX_ERROR = 125  # Podman's exit status for a runtime failure.
 _PROBE = b'lumen-podman-v1'
 _PROCESSES = 16
 _FILES = 64
 _SCRATCH = 64 * 1024**2
 
 
-def _inside():
-    """Check effective restrictions in the image before handing stdin to either helper."""
-    memory, seconds, host_net = map(int, sys.argv[1:4])
-    operation = sys.argv[4]
+def _check_profile(memory, seconds, host_net):
     cgroup = Path('/sys/fs/cgroup')
     quota, period = map(int, (cgroup / 'cpu.max').read_text().split())
     scratch = os.statvfs('/tmp')
+    required = os.ST_NOEXEC | os.ST_NOSUID | os.ST_NODEV
     status = dict(line.split(':', 1) for line in Path('/proc/self/status').read_text().splitlines())
     if not (
         os.geteuid() != 0 and os.getpid() == 1 and
@@ -46,7 +45,8 @@ def _inside():
         os.stat('/proc/self/ns/net').st_ino != host_net and
         all(line.split(':')[0].strip() == 'lo' for line in Path('/proc/net/dev').read_text().splitlines()[2:]) and
         os.statvfs('/').f_flag & os.ST_RDONLY and os.statvfs('/input').f_flag & os.ST_RDONLY and
-        not scratch.f_flag & os.ST_RDONLY and 0 < scratch.f_blocks * scratch.f_frsize <= _SCRATCH and
+        scratch.f_flag & required == required and not scratch.f_flag & os.ST_RDONLY and
+        0 < scratch.f_blocks * scratch.f_frsize <= _SCRATCH and
         0 < int((cgroup / 'memory.max').read_text()) <= memory and
         int((cgroup / 'memory.swap.max').read_text()) == 0 and
         0 < int((cgroup / 'pids.max').read_text()) <= _PROCESSES and 0 < quota <= period and
@@ -54,7 +54,7 @@ def _inside():
         0 < resource.getrlimit(resource.RLIMIT_CPU)[1] <= seconds and
         0 < resource.getrlimit(resource.RLIMIT_FSIZE)[1] <= _SCRATCH
     ):
-        sys.exit(125)
+        sys.exit(_SANDBOX_ERROR)
     mounts = {}
     for line in Path('/proc/self/mountinfo').read_text().splitlines():
         mount = line.split()[4]
@@ -62,21 +62,32 @@ def _inside():
         if mount in ('/', '/input', '/tmp', '/run/.containerenv'):
             continue
         if mount.split('/')[1] not in ('proc', 'sys', 'dev'):
-            sys.exit(125)
-    if mounts.get('/tmp') != 'tmpfs' or '/input' not in mounts:
-        sys.exit(125)
-    for fd in Path('/proc/self/fd').iterdir():
-        if int(fd.name) > 2 and fd.is_symlink():
-            sys.exit(125)
-    os.environ.clear()
-    with open('/input', 'rb') as source:
-        os.dup2(source.fileno(), 0)
+            sys.exit(_SANDBOX_ERROR)
+    if mounts.get('/tmp') != 'tmpfs' or '/input' not in mounts or '/dev/shm' in mounts:
+        sys.exit(_SANDBOX_ERROR)
+    for fd in os.listdir('/proc/self/fd'):
+        if int(fd) > 2 and os.path.islink(f'/proc/self/fd/{fd}'):
+            sys.exit(_SANDBOX_ERROR)
+
+
+def _inside():
+    """Check effective restrictions in the image before handing stdin to either helper."""
+    try:
+        memory, seconds, host_net = map(int, sys.argv[1:4])
+        operation = sys.argv[4]
+        _check_profile(memory, seconds, host_net)
+        os.environ.clear()
+        with open('/input', 'rb') as source:
+            os.dup2(source.fileno(), 0)
+    except (OSError, ValueError, KeyError, IndexError):
+        sys.exit(_SANDBOX_ERROR)
     if operation == 'check':
         import pypdf
         import pypdfium2
 
-        if pypdf.PdfReader and pypdfium2.PdfDocument and sys.stdin.buffer.read() == _PROBE:
-            sys.stdout.buffer.write(_PROBE)
+        if not (pypdf.PdfReader and pypdfium2.PdfDocument and sys.stdin.buffer.read() == _PROBE):
+            sys.exit(_SANDBOX_ERROR)
+        sys.stdout.buffer.write(_PROBE)
         return
     helper = {'validate': '/opt/parser/worker.py', 'page': '/opt/parser/pdf.py'}[operation]
     sys.argv = [helper, *sys.argv[5:]]
@@ -106,12 +117,19 @@ class PodmanLauncher:
     """Pin a locally installed parser image by its full Podman image ID."""
 
     image: str
-    executable: Path = Path('/usr/bin/podman')
+    executable: str | os.PathLike[str] = Path('/usr/bin/podman')
     limits: Limits = field(default_factory=Limits)
 
     def __post_init__(self):
-        if not re.fullmatch('[a-f0-9]{64}', self.image):
+        if not isinstance(self.image, str) or not re.fullmatch('[a-f0-9]{64}', self.image):
             raise DocumentError('containment_required', 'Specify a full local parser image ID, not a tag.')
+        try:
+            executable = Path(self.executable)
+        except TypeError as exc:
+            raise DocumentError('containment_required', 'Specify a path to the Podman executable.') from exc
+        object.__setattr__(self, 'executable', executable)
+        if not isinstance(self.limits, Limits):
+            raise TypeError('Specify a Limits instance.')
 
     @property
     def profile(self) -> str:
@@ -149,12 +167,12 @@ class PodmanLauncher:
             subprocess.run([*command, *arguments], **options, stdout=DEVNULL, check=True, timeout=15)
 
         def prepare():
-            path = Path(directory) / 'input'
+            path = Path(directory.name) / 'input'
             path.write_bytes(data)
             path.chmod(0o444)  # Only the file is mounted, inside a private 0700 host directory.
             control(*self._create(name, path, network, operation, args))
 
-        async def cleanup():
+        async def remove():
             # Never race rm against a still-running create, even if the caller cancelled twice.
             await asyncio.gather(create, return_exceptions=True)
             process = None
@@ -172,21 +190,34 @@ class PodmanLauncher:
                     if process is not None:
                         await _reap(process)
 
+        async def cleanup():
+            try:
+                await remove()
+            finally:
+                await asyncio.to_thread(directory.cleanup)
+
         try:
-            with tempfile.TemporaryDirectory(prefix='lumen-parser-', dir=root) as directory:
-                spawn = None
-                create = asyncio.create_task(asyncio.to_thread(prepare))
-                try:
-                    async with asyncio.timeout(limits.seconds):
-                        await asyncio.shield(create)
-                        spawn = asyncio.create_task(asyncio.create_subprocess_exec(
-                            *command, 'start', '--attach', name, **options, stdout=PIPE,
-                        ))
-                        process = await asyncio.shield(spawn)
-                        bound = min(limits.output, 1024) if operation == 'validate' else limits.output
+            directory = tempfile.TemporaryDirectory(prefix='lumen-parser-', dir=root)
+            spawn = None
+            create = asyncio.create_task(asyncio.to_thread(prepare))
+            try:
+                async with asyncio.timeout(limits.seconds):
+                    await asyncio.shield(create)
+                    spawn = asyncio.create_task(asyncio.create_subprocess_exec(
+                        *command, 'start', '--attach', name, **options, stdout=PIPE,
+                    ))
+                    process = await asyncio.shield(spawn)
+                    bound = limits.output if operation == 'page' else min(limits.output, 1024)
+                    try:
                         return await _collect(process, bound)
-                finally:
-                    await _finish_cleanup(cleanup())
+                    except DocumentError as exc:
+                        if exc.code == 'parser_failed' and process.returncode == _SANDBOX_ERROR:
+                            raise DocumentError(
+                                'containment_required', 'Contained parser failed its sandbox checks.',
+                            ) from exc
+                        raise
+            finally:
+                await _finish_cleanup(cleanup())
         except TimeoutError:
             raise DocumentError('timeout', 'Contained parser timed out.') from None
         except (OSError, subprocess.SubprocessError):

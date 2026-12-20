@@ -113,7 +113,7 @@ Build the image as that account from the matching Lumen checkout. Pin the base i
 podman build -t localhost/lumen-pdf -f - lumen/documents <<'EOF'
 FROM docker.io/library/python:3.14-slim
 RUN python -m pip install --no-cache-dir 'pypdf>=6.8' 'pypdfium2>=5'
-COPY worker.py isolation.py extractors/pdf.py /opt/parser/
+COPY --chmod=0444 worker.py isolation.py extractors/pdf.py /opt/parser/
 EOF
 export LUMEN_TEST_PARSER_IMAGE=$(podman image inspect --format '{{.Id}}' localhost/lumen-pdf)
 pytest --timeout=90 lumen/tests/documents/test_isolation.py -k linux
@@ -139,7 +139,7 @@ async def ingest(queue, target, source, image_id):
 
 For a running service, reuse the launcher and pass it to `DocumentLibrary(session_store, launcher=launcher)` for each authorized session. `start()` and `drain()` probe the profile before claiming jobs. If the check fails, keep ingestion disabled and check Podman, the image, the mount configuration and cgroup delegation. A missing launcher never selects a local parser for a hosted version.
 
-Each invocation gets a read-only runtime and one read-only file at `/input`, a private 64 MiB `/tmp`, and no external network. The parser runs as a non-root user without host credentials or extra descriptors. The default limits per container are one CPU, 60 seconds, 16 tasks, 512 MiB of memory with no swap and 64 open descriptors per process. The host accepts at most 1 KiB of validation output or 8 MiB per page and checks the JSON before publication or caching. Use `PodmanLauncher(image_id, limits=Limits(...))` to change the document, time, memory and output limits.
+Each invocation gets a read-only runtime and one read-only file at `/input`, a private 64 MiB `/tmp`, and no external network. The parser runs as a non-root user without host credentials or extra descriptors. The default limits per container are one CPU, 60 seconds, 16 tasks, 512 MiB of memory with no swap and 64 open descriptors per process. The host accepts at most 1 KiB of validation output or 8 MiB per page and checks the JSON before publication or caching. Use `PodmanLauncher(image_id, limits=Limits(...))` to change the document, time, memory and output limits. `Limits.rss` sets the container memory limit. The page reader also caps its data segment (`RLIMIT_DATA`) at 512 MiB, even if you raise the container limit.
 
 Cancellation removes the container, including descendants, and deletes the staged file. After a host crash, check for leftover `lumen-parser-*` containers and staging directories under `/tmp` as the service account while workers are stopped. The container runtime enforces its own deadline even if the worker exits.
 
