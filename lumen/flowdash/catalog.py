@@ -39,7 +39,7 @@ from collections.abc import (
 )
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import sqlglot
 
@@ -56,6 +56,9 @@ from .documents_tables import document_read, require_access
 from .project import (
     Problem, Project, ProjectError, Section, register_section,
 )
+
+if TYPE_CHECKING:
+    from ..data.stats import TableStats
 
 logger = logging.getLogger(__name__)
 
@@ -831,6 +834,7 @@ def table_detail(
     include_sample: bool = True,
     visible: Collection[str] | None = None,
     ref: str | None = None,
+    stats: TableStats | None = None,
 ) -> TableDetail:
     """
     The columns of ``table`` with their types, statistics, value ranges and
@@ -841,7 +845,8 @@ def table_detail(
     Reading the schema and computing ``TableStatsStore`` statistics query
     the table; run this off the event loop. Statistics not cached yet are
     waited for at most ``stats_timeout`` seconds (``stats_pending`` is then
-    the future that keeps computing them) unless ``compute_stats``. Reading
+    the future that keeps computing them) unless ``compute_stats``, or
+    ``stats`` already computed for the table are shown as given. Reading
     the sample goes into the session's audit log under ``ref``, the
     source's ref, when given.
     """
@@ -860,17 +865,17 @@ def table_detail(
     except Exception as exc:
         schema = {}
         detail.error = detail.error or safe_error(exc)
-    stats = None
-    if not document_read(source):
+    # Document reads never share statistics, not even ones passed in.
+    store = None if document_read(source) else get_stats_store()
+    if stats is None and store is not None:
         try:
-            store = get_stats_store()
             if compute_stats:
                 stats = store.compute(source, table)
             elif (stats := store.get(source, table)) is None:
                 stats, detail.stats_pending = store.compute_within(source, table, stats_timeout)
         except Exception as exc:
             logger.debug("Could not compute TableStatsStore stats for %r: %s", table, type(exc).__name__)
-    if stats is not None and stats.columns:
+    if stats is not None and stats.columns and store is not None:
         try:
             # Joins to the other profiled tables, which the drawer marks as inferred.
             store.infer_references(source, [table])

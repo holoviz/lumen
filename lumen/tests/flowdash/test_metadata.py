@@ -370,6 +370,28 @@ def test_drawer_shows_stats_that_take_longer_than_it_waits(project, source, monk
     assert "<th>Nulls</th>" in view._columns.object
 
 
+def test_drawer_shows_the_awaited_stats_without_computing_them_again(project, source, monkeypatch):
+    from concurrent.futures import Future
+
+    store = get_stats_store()
+    computed = store.compute(source, "orders")
+    # Uncached, like a bound query's statistics, so only the awaited result has them.
+    store.invalidate(source, "orders")
+    pending: Future = Future()
+    pending.set_result(computed)
+    calls = []
+
+    def compute_within(src, table, timeout):
+        calls.append(table)
+        return None, pending
+
+    monkeypatch.setattr(store, "compute_within", compute_within)
+    view = CatalogSettings(project, editable=True, app=Session(project, admin=True))
+    view.open_table("shop", "orders")
+    assert view._detail.stats is computed
+    assert calls == ["orders"]
+
+
 def test_table_detail_and_drawer_show_table_stats_store_metrics(project, source):
     detail = table_detail(source, "orders")
     assert detail.stats is not None

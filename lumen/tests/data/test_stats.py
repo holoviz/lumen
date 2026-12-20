@@ -8,8 +8,9 @@ import time
 import types
 import warnings
 
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, wait
 from contextlib import closing
+from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pandas as pd
@@ -1133,6 +1134,8 @@ async def test_concurrent_bound_tables_do_not_share_a_task(numbers_source):
     large = numbers_source.create_sql_expr_source(sql, params={"v": [8]})
     first, second = await asyncio.gather(store.ensure(small, ["v"], timeout=10), store.ensure(large, ["v"], timeout=10))
     assert (first["v"].rows, second["v"].rows) == (2, 8)
+    # Nothing a warm-up computes for them would be kept.
+    assert store.schedule(small, ["v"]) == []
 
 
 def test_bound_tables_are_not_persisted(tmp_path):
@@ -1163,26 +1166,6 @@ def test_unbound_parent_stats_are_reused_by_bound_derivations(duckdb_source):
     )
     assert store.get(derived, "orders") is stats
     assert store.compute(derived, "big").rows == 2
-
-
-def test_concurrent_misses_profile_once(duckdb_source):
-    store = TableStatsStore(cache_dir=None)
-    original = store.profiler.profile
-    entered = threading.Event()
-    calls = []
-
-    def profile(*args, **kwargs):
-        calls.append(1)
-        entered.set()
-        time.sleep(0.2)
-        return original(*args, **kwargs)
-
-    with patch.object(store.profiler, "profile", side_effect=profile), ThreadPoolExecutor(2) as pool:
-        first = pool.submit(store.compute, duckdb_source, "orders")
-        entered.wait(5)
-        second = pool.submit(store.compute, duckdb_source, "orders")
-        assert first.result(timeout=10) is second.result(timeout=10)
-    assert len(calls) == 1
 
 
 @pytest.mark.parametrize("refresh", ["table", "source", "clear"])
@@ -1249,3 +1232,149 @@ async def test_cancelled_ensure_leaves_the_table_computable(duckdb_source):
             await waiting
     result = await store.ensure(duckdb_source, ["orders"], timeout=10)
     assert result["orders"].rows == 4
+
+
+def _file_duckdb(tmp_path):
+    import duckdb
+
+    path = tmp_path / "numbers.duckdb"
+    with closing(duckdb.connect(str(path))) as conn:
+        conn.execute("CREATE TABLE base AS SELECT range AS i FROM range(10)")
+    return DuckDBSource(uri=str(path), tables={"base": "SELECT * FROM base"})
+
+
+@pytest.mark.parametrize("change_back", [False, True], ids=["rebound", "rebound-and-restored"])
+def test_rebinding_during_a_profile_does_not_leak_into_its_key(tmp_path, change_back):
+    source = _file_duckdb(tmp_path)
+    unbound = {"v": "SELECT i FROM base WHERE i < 8"}
+    changed = source.create_sql_expr_source(unbound)
+    peer = source.create_sql_expr_source(unbound)
+    cache = tmp_path / "cache"
+    store = TableStatsStore(cache_dir=cache)
+    original = store.profiler.profile
+
+    def profile(*args, **kwargs):
+        changed.tables = {"v": "SELECT i FROM base WHERE i < ?"}
+        changed.table_params = {"v": [2]}
+        try:
+            return original(*args, **kwargs)
+        finally:
+            if change_back:
+                changed.tables, changed.table_params = dict(unbound), {}
+
+    try:
+        with patch.object(store.profiler, "profile", side_effect=profile):
+            assert store.compute(changed, "v").rows == 8
+        assert store.compute(peer, "v").rows == 8
+        assert TableStatsStore(cache_dir=cache).compute(peer, "v").rows == 8
+    finally:
+        source.close()
+
+
+async def test_rebinding_before_a_scheduled_profile_runs(numbers_source):
+    store = TableStatsStore(cache_dir=None)
+    unbound = {"v": "SELECT i FROM base WHERE i < 8"}
+    changed = numbers_source.create_sql_expr_source(unbound)
+    peer = numbers_source.create_sql_expr_source(unbound)
+    tasks = store.schedule(changed, ["v"]) + store.schedule(peer, ["v"])
+    changed.tables = {"v": "SELECT i FROM base WHERE i < ?"}
+    changed.table_params = {"v": [2]}
+    assert [stats.rows for stats in await asyncio.gather(*tasks)] == [8, 8]
+    assert store.get(peer, "v").rows == 8
+
+
+def test_reader_during_invalidate_cannot_reload_the_removed_file(tmp_path):
+    import duckdb
+
+    csvs = tmp_path / "csv"
+    csvs.mkdir()
+    (csvs / "a.csv").write_text("i\n1\n2\n")
+    db = tmp_path / "files.duckdb"
+    duckdb.connect(str(db)).close()
+    # A glob gives no modification token, so only invalidate() reveals a new file.
+    source = DuckDBSource(uri=str(db), tables={"t": f"SELECT * FROM read_csv('{csvs}/*.csv')"})
+    cache = tmp_path / "cache"
+    try:
+        assert TableStatsStore(cache_dir=cache).compute(source, "t").rows == 2
+        store = TableStatsStore(cache_dir=cache)
+        (csvs / "b.csv").write_text("i\n3\n")
+        at_unlink, release = threading.Event(), threading.Event()
+        unlink = Path.unlink
+
+        def paused(self, *args, **kwargs):
+            if self.parent == cache and not at_unlink.is_set():
+                at_unlink.set()
+                release.wait(10)
+            return unlink(self, *args, **kwargs)
+
+        with patch.object(Path, "unlink", paused), ThreadPoolExecutor(2) as pool:
+            refresh = pool.submit(store.invalidate, source, "t")
+            assert at_unlink.wait(10)
+            reader = pool.submit(store.compute, source, "t")
+            # The reader cannot finish before the file is gone.
+            assert not wait([reader], timeout=0.5).done
+            release.set()
+            refresh.result(10)
+            assert reader.result(10).rows == 3
+        assert store.compute(source, "t").rows == 3
+    finally:
+        source.close()
+
+
+class _Joins(dict):
+    """Flights that count the callers joining a running computation."""
+
+    def __init__(self, expected):
+        super().__init__()
+        self.expected = expected
+        self.joined = 0
+        self.all_joined = threading.Event()
+
+    def get(self, key, default=None):
+        found = super().get(key, default)
+        if found is not None and not self.all_joined.is_set():
+            self.joined += 1
+            if self.joined >= self.expected:
+                self.all_joined.set()
+        return found
+
+
+@pytest.mark.parametrize("described", [True, False], ids=["expired", "undescribed"])
+async def test_overlapping_callers_share_one_uncached_result(described):
+    source = DuckDBSource(uri=":memory:", tables={"t": "SELECT 42 AS i"})
+    # max_age=0 expires the entry at once, so waiters cannot rely on the cache.
+    store = TableStatsStore(cache_dir=None, max_age=0)
+    store._flights = joins = _Joins(expected=2)
+    original = store.profiler.profile
+    entered, release = threading.Event(), threading.Event()
+    calls = []
+
+    def profile(*args, **kwargs):
+        calls.append(1)
+        entered.set()
+        assert release.wait(10)
+        if not described:
+            return TableStats(table="t", computed_at=time.time())
+        return original(*args, **kwargs)
+
+    try:
+        with patch.object(store.profiler, "profile", side_effect=profile), ThreadPoolExecutor(2) as pool:
+            owner = pool.submit(store.compute, source, "t")
+            assert await asyncio.to_thread(entered.wait, 10)
+            waiting = asyncio.ensure_future(store.ensure(source, ["t"], timeout=10))
+            cancelled = asyncio.ensure_future(store.ensure(source, ["t"], timeout=10))
+            waiter = pool.submit(store.compute, source, "t")
+            assert await asyncio.to_thread(joins.all_joined.wait, 10)
+            cancelled.cancel()
+            release.set()
+            stats = await asyncio.wrap_future(owner)
+            assert waiter.result(10) is stats
+            assert (await waiting)["t"] is stats
+            with pytest.raises(asyncio.CancelledError):
+                await cancelled
+            assert len(calls) == 1
+            # Nothing was kept, so a later call computes again.
+            store.compute(source, "t")
+            assert len(calls) == 2
+    finally:
+        source.close()

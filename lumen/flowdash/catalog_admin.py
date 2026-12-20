@@ -1401,10 +1401,12 @@ class CatalogSettings(Viewer):
 
         def work():
             try:
-                pending.result()
+                stats = pending.result()
             except Exception:
                 return
-            result.append(table_detail(source, table, visible=visible, ref=ref))
+            # The awaited result is shown as is: a bound query's statistics
+            # are not cached, so looking them up again would profile again.
+            result.append(table_detail(source, table, visible=visible, ref=ref, stats=stats))
 
         def done():
             if result and self.selected == (ref, table) and self._detail is not None and not self._enrich_panel.visible:

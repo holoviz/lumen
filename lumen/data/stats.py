@@ -27,6 +27,7 @@ real data values (ranges, frequent values, examples); set
 from __future__ import annotations
 
 import asyncio
+import copy
 import datetime as dt
 import decimal
 import functools
@@ -45,7 +46,6 @@ from collections.abc import Callable, Sequence
 from concurrent.futures import (
     Future, ThreadPoolExecutor, TimeoutError as FutureTimeout,
 )
-from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -385,7 +385,47 @@ class StatsAdapter:
         """A string identifying the database, or None when not stable across processes."""
         return None
 
+    def pin(self, table: str) -> bool:
+        """
+        Fix the definition, relation and bindings of `table` this adapter
+        reads to their current values, so a change to the source while the
+        table is profiled cannot mix two versions of it. Returns False when
+        the source changed while it was read, so the pin may be inconsistent.
+        """
+        def read():
+            try:
+                relation = self.relation(table)
+            except Exception as e:
+                relation = e
+            params = self.params(table)
+            try:
+                params = copy.deepcopy(params)
+            except Exception:
+                # Uncopyable bindings may change in place: an object never
+                # equals itself here, so the pin reads as inconsistent.
+                params = (params, object())
+            return self.definition(table), self.bare_name(table), relation, params
+
+        def comparable(pin):
+            definition, bare, relation, params = pin
+            relation = repr(relation) if isinstance(relation, Exception) else relation
+            return definition, bare, relation, params
+
+        self._pins = getattr(self, "_pins", {})
+        self._pins.pop(table, None)
+        first, second = read(), read()
+        self._pins[table] = first
+        try:
+            return bool(comparable(first) == comparable(second))
+        except Exception:
+            return False
+
+    def _pinned(self, table: str):
+        return getattr(self, "_pins", {}).get(table)
+
     def definition(self, table: str) -> str:
+        if (pinned := self._pinned(table)) is not None:
+            return pinned[0]
         tables = getattr(self.source, "tables", None)
         # Non-SQL sources may map names to DataFrames, whose repr is no definition.
         if isinstance(tables, dict) and isinstance(tables.get(table), str):
@@ -417,6 +457,8 @@ class StatsAdapter:
 
     def bare_name(self, table: str) -> str | None:
         """The physical table name if `table` is not defined by an expression."""
+        if (pinned := self._pinned(table)) is not None:
+            return pinned[1]
         tables = getattr(self.source, "tables", None)
         definition = tables[table] if isinstance(tables, dict) and table in tables else table
         if not isinstance(definition, str):
@@ -429,11 +471,17 @@ class StatsAdapter:
 
     def relation(self, table: str) -> str:
         """A FROM-clause item for `table`."""
+        if (pinned := self._pinned(table)) is not None:
+            if isinstance(pinned[2], Exception):
+                raise pinned[2]
+            return pinned[2]
         if name := self.bare_name(table):
             return _quote_qualified(name, self.dialect)
         return f"({self.source.get_sql_expr(table)}) {self.alias('lumen_t')}"
 
     def params(self, table: str):
+        if (pinned := self._pinned(table)) is not None:
+            return pinned[3]
         return (getattr(self.source, "table_params", None) or {}).get(table) or None
 
     # Dialect -------------------------------------------------------------------
@@ -1281,13 +1329,18 @@ class TableProfiler(param.Parameterized):
     max_bytes_billed = param.Integer(default=10 * 1024**3, allow_None=True, doc="""
         Per-query cap on bytes billed for BigQuery statistics queries.""")
 
-    def profile(self, source: Source, table: str, budget: _Budget | None = None) -> TableStats:
+    def profile(
+        self, source: Source, table: str, budget: _Budget | None = None, adapter: StatsAdapter | None = None
+    ) -> TableStats:
+        """
+        Profile `table`, through `adapter` when given, e.g. one pinned to
+        the table's definition and bindings.
+        """
         budget = budget or _Budget(None)
         with budget:
-            return self._profile(source, table, budget)
+            return self._profile(source, table, budget, adapter or get_adapter(source, self.max_bytes_billed))
 
-    def _profile(self, source: Source, table: str, budget: _Budget) -> TableStats:
-        adapter = get_adapter(source, self.max_bytes_billed)
+    def _profile(self, source: Source, table: str, budget: _Budget, adapter: StatsAdapter) -> TableStats:
         stats = TableStats(table=table, computed_at=time.time())
         relation = adapter.relation(table)
         params = adapter.params(table)
@@ -2107,6 +2160,14 @@ class _Entry:
     checked_at: float
 
 
+@dataclass(frozen=True)
+class _Snapshot:
+    key: tuple
+    adapter: StatsAdapter
+    #: Whether the statistics may not be cached or shared under `key`.
+    bound: bool
+
+
 #: Profiling runs here rather than in the event loop's default executor,
 #: which also serves LLM tool calls and query execution.
 _PROFILE_EXECUTOR = ThreadPoolExecutor(max_workers=8, thread_name_prefix="lumen-table-stats")
@@ -2174,9 +2235,9 @@ class TableStatsStore(param.Parameterized):
         # Join checks by database identity, keyed by the tables' versions.
         self._joins: dict[str, dict[tuple, Any]] = {}
         self._join_locks: dict[str, threading.Lock] = {}
-        # One lock per key being computed, with its number of users, so
-        # concurrent misses wait for a single profile.
-        self._flights: dict[tuple, list] = {}
+        # The result of the computation running for a key and generation,
+        # which concurrent misses wait for instead of profiling again.
+        self._flights: dict[tuple, Future] = {}
         # Advanced by clear() and invalidate(), per database and per table,
         # so a computation that started before either never publishes.
         self._epoch = 0
@@ -2208,6 +2269,14 @@ class TableStatsStore(param.Parameterized):
         except Exception:
             return
         removed: list[tuple] = []
+        for tbl in [table] if table is not None else tables:
+            try:
+                removed.append((identity, tbl, adapter.definition(tbl)))
+            except Exception:
+                continue
+        # Files are removed under the lock that publishes the new generation,
+        # so a reader that sees it can no longer load them, and _persist
+        # replaces them only under the same lock.
         with self._lock:
             fence = (identity,) if table is None else (identity, table)
             self._generations[fence] = self._generations.get(fence, 0) + 1
@@ -2216,23 +2285,20 @@ class TableStatsStore(param.Parameterized):
                 if k[0] == identity and (table is None or k[1] == table)
             ]:
                 del self._memory[key]
-                removed.append(key)
+                if key not in removed:
+                    removed.append(key)
             for key in [
                 k for k in self._tasks
                 if k[0] == identity and (table is None or k[1] == table)
             ]:
                 del self._tasks[key]
-        for tbl in [table] if table is not None else tables:
-            try:
-                exact_key = (identity, tbl, adapter.definition(tbl))
-            except Exception:
-                continue
-            if exact_key not in removed:
-                removed.append(exact_key)
-        for key in removed:
-            path = self._path(key)
-            if path is not None:
-                path.unlink(missing_ok=True)
+            for key in removed:
+                path = self._path(key)
+                if path is not None:
+                    try:
+                        path.unlink(missing_ok=True)
+                    except OSError as e:
+                        log_debug(f"[table_stats] could not remove cached stats for {key[1]!r}: {e}")
 
     # Keys ----------------------------------------------------------------------
 
@@ -2272,9 +2338,17 @@ class TableStatsStore(param.Parameterized):
             for slots in list(self._async_slots.values()):
                 slots.pop(identity, None)
 
-    def _key(self, source: Source, table: str) -> tuple[tuple, StatsAdapter]:
+    def _snapshot(self, source: Source, table: str) -> _Snapshot:
+        """
+        The key of `table` and an adapter pinned to the definition and
+        bindings the key was built from, which every later step reads.
+        """
         adapter = self._adapter(source)
-        return (self._identity(source, adapter), table, adapter.definition(table)), adapter
+        consistent = adapter.pin(table)
+        key = (self._identity(source, adapter), table, adapter.definition(table))
+        # The key holds no bound values, so statistics of a bound query, or
+        # of a table that changed while it was read, are neither cached nor shared.
+        return _Snapshot(key, adapter, not consistent or adapter.params(table) is not None)
 
     def _path(self, key: tuple) -> Path | None:
         if self.cache_dir is None or str(key[0]).startswith("memory:"):
@@ -2286,33 +2360,11 @@ class TableStatsStore(param.Parameterized):
         digest = hashlib.sha1(json.dumps([*key, settings], default=str).encode()).hexdigest()
         return Path(self.cache_dir) / f"{digest}.json"
 
-    @staticmethod
-    def _bound(adapter: StatsAdapter, table: str) -> bool:
-        """
-        Whether `table` is a query with bound parameters. The key does not
-        hold the values, so its statistics are never cached or shared.
-        """
-        return adapter.params(table) is not None
-
     def _generation(self, key: tuple) -> tuple[int, int, int]:
         with self._lock:
             return (
                 self._epoch, self._generations.get(key[:1], 0), self._generations.get(key[:2], 0)
             )
-
-    @contextmanager
-    def _flight(self, key: tuple):
-        with self._lock:
-            flight = self._flights.setdefault(key, [threading.Lock(), 0])
-            flight[1] += 1
-        try:
-            with flight[0]:
-                yield
-        finally:
-            with self._lock:
-                flight[1] -= 1
-                if not flight[1] and self._flights.get(key) is flight:
-                    del self._flights[key]
 
     @staticmethod
     def _fingerprint(signature: str | None, token: str | None) -> str:
@@ -2455,52 +2507,78 @@ class TableStatsStore(param.Parameterized):
         remote engines, so it is safe to call from the event loop.
         """
         try:
-            key, adapter = self._key(source, table)
-            if self._bound(adapter, table):
-                return None
+            snapshot = self._snapshot(source, table)
         except Exception:
             return None
-        return self._lookup(key, adapter, table)
+        if snapshot.bound:
+            return None
+        return self._lookup(snapshot.key, snapshot.adapter, table)
 
     def _slot(self, identity: str) -> threading.BoundedSemaphore:
         with self._lock:
             return self._slots.setdefault(identity, threading.BoundedSemaphore(self.concurrency))
 
-    def _profile(self, source: Source, table: str, identity: str) -> TableStats:
+    def _profile(self, source: Source, table: str, snapshot: _Snapshot) -> TableStats:
         if hasattr(source, "execute"):
-            return self.profiler.profile(source, table, self._budget(identity))
+            return self.profiler.profile(source, table, self._budget(snapshot.key[0]), snapshot.adapter)
         return self._from_schema(source, table)
 
     def compute(self, source: Source, table: str) -> TableStats:
         """Compute (or load) statistics synchronously."""
-        key, adapter = self._key(source, table)
-        if self._bound(adapter, table):
+        return self._compute(source, table, self._snapshot(source, table))
+
+    def _compute(self, source: Source, table: str, snapshot: _Snapshot) -> TableStats:
+        key, adapter = snapshot.key, snapshot.adapter
+        if snapshot.bound:
             with self._slot(key[0]):
-                return self._profile(source, table, key[0])
+                return self._profile(source, table, snapshot)
         if (cached := self._lookup(key, adapter, table, validate="all")) is not None:
             return cached
-        with self._flight(key):
-            # Invalid entries were dropped above, so anything here was just
-            # computed by another thread.
-            if (cached := self._lookup(key, adapter, table, validate="none")) is not None:
-                return cached
+        # Callers that miss while a computation for the same key and
+        # generation runs wait for its result, cached or not.
+        with self._lock:
             generation = self._generation(key)
-            with self._slot(key[0]):
-                if (loaded := self._load(key, adapter, table, generation)) is not None:
-                    return loaded
-                # Read before profiling: a change during the profile then leaves
-                # the entry with a stale token, so the next lookup recomputes.
-                token = self._token(adapter, table)
-                stats = self._profile(source, table, key[0])
-            if not stats.columns:
-                # Not even described; caching that would hide the table until
-                # retry_after, though the cause (e.g. a transient error) may pass.
-                return stats
-            stats.fingerprint = self._fingerprint(stats.signature, token)
-            if self._remember(key, stats, token, generation):
-                path = self._path(key)
-                if path is not None and stats.method != TYPES_ONLY:
-                    self._persist(key, path, stats, generation)
+            flight = (key, generation)
+            future = self._flights.get(flight)
+            if owner := future is None:
+                future = self._flights[flight] = Future()
+        if not owner:
+            return future.result()
+        try:
+            stats = self._miss(source, table, snapshot, generation)
+        except BaseException as e:
+            future.set_exception(e)
+            raise
+        else:
+            future.set_result(stats)
+        finally:
+            with self._lock:
+                if self._flights.get(flight) is future:
+                    del self._flights[flight]
+        return stats
+
+    def _miss(self, source: Source, table: str, snapshot: _Snapshot, generation: tuple) -> TableStats:
+        key, adapter = snapshot.key, snapshot.adapter
+        # Invalid entries were dropped by the caller, so anything here was
+        # just computed by a flight that ended before this one started.
+        if (cached := self._lookup(key, adapter, table, validate="none")) is not None:
+            return cached
+        with self._slot(key[0]):
+            if (loaded := self._load(key, adapter, table, generation)) is not None:
+                return loaded
+            # Read before profiling: a change during the profile then leaves
+            # the entry with a stale token, so the next lookup recomputes.
+            token = self._token(adapter, table)
+            stats = self._profile(source, table, snapshot)
+        if not stats.columns:
+            # Not even described; caching that would hide the table until
+            # retry_after, though the cause (e.g. a transient error) may pass.
+            return stats
+        stats.fingerprint = self._fingerprint(stats.signature, token)
+        if self._remember(key, stats, token, generation):
+            path = self._path(key)
+            if path is not None and stats.method != TYPES_ONLY:
+                self._persist(key, path, stats, generation)
         return stats
 
     def infer_references(
@@ -2535,10 +2613,11 @@ class TableStatsStore(param.Parameterized):
             if table in stats:
                 continue
             try:
-                if adapter.definition(table) == definition:
-                    stats[table] = found
+                snapshot = self._snapshot(source, table)
             except Exception:
                 continue
+            if not snapshot.bound and snapshot.key[2] == definition:
+                stats[table] = found
         if not stats:
             return []
         with self._lock:
@@ -2560,12 +2639,14 @@ class TableStatsStore(param.Parameterized):
         """
         Compute (or load) statistics, waiting at most ``timeout`` seconds.
         Returns the statistics, or None and the future of the computation,
-        which keeps running on the profiling pool and caches its result.
-        A thread-bound source is computed in the calling thread.
+        which keeps running on the profiling pool and resolves to its result;
+        that result is cached unless the table is a bound query. A
+        thread-bound source is computed in the calling thread.
         """
-        if self._adapter(source).thread_bound:
-            return self.compute(source, table), None
-        future = _PROFILE_EXECUTOR.submit(self.compute, source, table)
+        snapshot = self._snapshot(source, table)
+        if snapshot.adapter.thread_bound:
+            return self._compute(source, table, snapshot), None
+        future = _PROFILE_EXECUTOR.submit(self._compute, source, table, snapshot)
         try:
             return future.result(timeout=timeout), None
         except FutureTimeout:
@@ -2580,13 +2661,20 @@ class TableStatsStore(param.Parameterized):
             return slots.setdefault(identity, asyncio.Semaphore(self.concurrency))
 
     def schedule(self, source: Source, tables: list[str]) -> list[asyncio.Future]:
-        """Start computing statistics for `tables` in the background."""
-        return list(self._schedule(source, tables)[1].values())
+        """
+        Start computing statistics for `tables` in the background, so they
+        are cached by the time they are needed. Bound queries are skipped,
+        since their statistics are never cached.
+        """
+        return list(self._schedule(source, tables, cacheable=True)[1].values())
 
     def _schedule(
-        self, source: Source, tables: list[str]
+        self, source: Source, tables: list[str], cacheable: bool = False
     ) -> tuple[dict[str, TableStats], dict[str, asyncio.Future]]:
-        """Validated cached statistics, and tasks for the tables that need computing."""
+        """
+        Validated cached statistics, and tasks for the tables that need
+        computing, only for those whose statistics are cached if `cacheable`.
+        """
         try:
             loop = asyncio.get_running_loop()
         except RuntimeError:
@@ -2594,12 +2682,13 @@ class TableStatsStore(param.Parameterized):
         ready, futures = {}, {}
         for table in tables:
             try:
-                key, adapter = self._key(source, table)
-                bound = self._bound(adapter, table)
+                snapshot = self._snapshot(source, table)
             except Exception:
                 continue
-            if bound:
-                futures[table] = loop.create_task(self._run(source, table, None, key[0]))
+            key, adapter = snapshot.key, snapshot.adapter
+            if snapshot.bound:
+                if not cacheable:
+                    futures[table] = loop.create_task(self._run(source, table, snapshot, None))
                 continue
             cached = self._lookup(key, adapter, table)
             if cached is not None:
@@ -2609,23 +2698,23 @@ class TableStatsStore(param.Parameterized):
             with self._lock:
                 task = self._tasks.get(key)
                 if task is None or task.done() or task.get_loop() is not loop:
-                    task = loop.create_task(self._run(source, table, key, key[0]))
+                    task = loop.create_task(self._run(source, table, snapshot, key))
                     self._tasks[key] = task
             futures[table] = task
         return ready, futures
 
-    async def _run(self, source, table, key, identity):
+    async def _run(self, source, table, snapshot, key):
         try:
             # Tables wait for a slot here rather than in a worker thread, so
             # a large catalog holds no threads while queued.
-            async with self._async_slot(identity):
-                if self._adapter(source).thread_bound:
+            async with self._async_slot(snapshot.key[0]):
+                if snapshot.adapter.thread_bound:
                     # Only the thread that created the data sees it, which
                     # is normally the loop's; the statement timeout still
                     # bounds how long the loop is blocked.
-                    return self.compute(source, table)
+                    return self._compute(source, table, snapshot)
                 loop = asyncio.get_running_loop()
-                return await loop.run_in_executor(_PROFILE_EXECUTOR, self.compute, source, table)
+                return await loop.run_in_executor(_PROFILE_EXECUTOR, self._compute, source, table, snapshot)
         except Exception as e:
             log_debug(f"[table_stats] failed for {table!r}: {e}")
             return None
