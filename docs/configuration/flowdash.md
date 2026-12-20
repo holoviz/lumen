@@ -268,6 +268,22 @@ As a named admin, choose **Connect folder**, an approved root alias and optional
 
 Only the collection's admin owner sees the queue and can pause, resume, cancel or retry it. Opening a queued file prioritizes it. **Retry failed** retries only the failed files from that scan. Use **Sync now** instead if files have changed. Pausing keeps the checkpoint across restarts. Closing the page stops progress updates, not the sync.
 
+#### Sync a PDF from a URL
+
+Set `FLOWDASH_SECRET_KEY` and list the approved HTTPS origins in the server environment before starting the [signed-in project](#enable-documents-in-a-signed-in-project). Separate origins with spaces and include each redirect destination. For example:
+
+```bash
+export LUMEN_DOCUMENT_HTTPS_ORIGINS="https://files.example.org https://cdn.example.org"
+```
+
+The default is no remote access. To allow a public file over plain HTTP, list its origin separately in `LUMEN_DOCUMENT_PUBLIC_HTTP_ORIGINS`. Never use HTTP for private files. It accepts neither credentials nor query strings. See [outbound policy](#connect-a-remote-document-worker) for the network checks.
+
+As a named admin, open **Data > Documents > Connect remote**. Enter one PDF URL and, for HTTPS, an optional bearer token. Choose a size limit and a manual, hourly, daily or weekly schedule. **Test connection** sends a HEAD request and estimates transfer from `Content-Length` when available. The server must support HEAD and GET and return an uncompressed `application/pdf` response. The smaller of the chosen limit, the worker limit and 64 MiB applies even if the server doesn't report a size.
+
+Choose **Save and sync** to create a private collection with assistant access off by default. Lumen stores the URL and credentials encrypted and labels the file `Remote document.pdf`. It doesn't follow links in the file. **Edit connection** lets you change the schedule or replace the token. Leave the token blank to keep it. Use a new connection for a different URL or size limit.
+
+**Sync now** checks the file immediately. For direct HTTPS downloads, Lumen sends the previous ETag or last modification date when available. A `304 Not Modified` skips the download and parsing for an indexed file. For redirects, public HTTP and files without validators, Lumen compares the downloaded bytes. A failed transfer or parse leaves the last good version available. If sync receives 401, 403, 404 or 410, it hides the file until a successful sync.
+
 #### Upload private PDFs
 
 Set `documents.uploads: true` for admins only. To set byte limits or allow specific groups, use a mapping under `documents`. Omit `groups` to keep uploads admin-only. If you list groups, even admins must belong to one. The project access rules still apply.

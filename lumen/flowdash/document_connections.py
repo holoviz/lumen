@@ -8,11 +8,12 @@ Never put either object in an editor context, browser model or agent tool.
 import asyncio
 import hashlib
 import json
+import os
 import sqlite3
 
 from collections.abc import Callable, Mapping
 from contextlib import aclosing
-from dataclasses import asdict, replace
+from dataclasses import asdict, dataclass, replace
 from functools import wraps
 from types import MappingProxyType
 from uuid import uuid4
@@ -22,14 +23,27 @@ from panel_flowdash import secret_store
 from ..documents.connectors.base import (
     ConnectionDenied, Listing, RemoteConnection, RemoteItem, StorageConnector,
 )
+from ..documents.connectors.http import HTTPConnector
 from ..documents.connectors.transport import OutboundPolicy
 from ..documents.jobs import TransientError
 from ..documents.models import DocumentError
+from ..documents.policy import Policy
 from ..documents.store import SQLiteStore
 from .audit import record_document
 from .connectors import (
-    Connector, masked, resolved_values, reuse_secrets, stored_values,
+    Connector, Field, masked, resolved_values, reuse_secrets, stored_values,
 )
+
+HTTP = Connector(
+    'http', 'Web PDF', (
+        Field('endpoint', 'Document URL', required=True),
+        Field('token', 'Bearer token (optional)', secret=True),
+        Field('max_bytes', 'PDF size limit', options={'Server limit': str(64 << 20), '4 MiB': str(4 << 20),
+                                                     '1 MiB': str(1 << 20)}),
+    ), HTTPConnector, lambda _: 'Web PDF',
+)
+PROVIDERS = {HTTP.name: HTTP}
+SCHEDULE = {'Manual': 0, 'Hourly': 3600, 'Daily': 86400, 'Weekly': 604800}
 
 
 def _private(operation):
@@ -109,6 +123,8 @@ class DocumentConnections:
                 collection_id TEXT PRIMARY KEY REFERENCES collections, ref TEXT UNIQUE,
                 kind TEXT NOT NULL, sealed TEXT NOT NULL
             )''')
+            if not any(row[1] == 'seconds' for row in db.execute('PRAGMA table_info(document_connections)')):
+                db.execute('ALTER TABLE document_connections ADD COLUMN seconds INTEGER')
             db.execute('''CREATE TABLE IF NOT EXISTS document_checkpoints (
                 ref TEXT REFERENCES document_connections(ref) ON DELETE CASCADE,
                 handle TEXT, sealed TEXT NOT NULL, PRIMARY KEY(ref, handle)
@@ -136,11 +152,16 @@ class DocumentConnections:
         return record
 
     @_private
-    def save(self, collection: str, values: Mapping[str, str], *, replaces=None, use_identity=False) -> str:
+    def save(self, collection: str, values: Mapping[str, str], *, replaces=None, use_identity=False,
+             seconds=None, revision=None) -> str:
         """Save from a trusted admin callback. Only return the opaque reference."""
         connector = self._connector
         with self._store.transaction(write=True) as db:
-            self._store._collection(db, collection)
+            current = self._store._collection(db, collection)
+            if revision is not None and current['policy_revision'] != revision:
+                raise ConnectionDenied()
+            if seconds is not None and seconds not in SCHEDULE.values():
+                raise ConnectionDenied()
             if secret_store.storage_blocked(signed_in=True) or type(use_identity) is not bool:
                 raise ConnectionDenied()
             if set(values) - {f.name for f in connector.fields} or (use_identity and self._identity is None):
@@ -164,7 +185,7 @@ class DocumentConnections:
                     # Never inherit publications or a resumable scan from another account.
                     raise ConnectionDenied()
                 db.execute('DELETE FROM document_connections WHERE ref=?', (replaces,))
-                db.execute('UPDATE collections SET policy_revision=policy_revision+1 WHERE collection_id=?', (collection,))
+                self._store._invalidate(db, collection)
             supplied = any(f.secret and values.get(f.name) for f in connector.fields)
             if connector.problems(values) or (supplied and use_identity):
                 raise ConnectionDenied()
@@ -173,7 +194,8 @@ class DocumentConnections:
             options, secret = stored_values(connector, values, signed_in=True)
             record = dict(options=options, secret=secret, identity=use_identity, revision=uuid4().hex)
             sealed = _seal(self._binding(collection, ref), record)
-            db.execute('INSERT INTO document_connections VALUES (?, ?, ?, ?)', (collection, ref, connector.name, sealed))
+            db.execute('INSERT INTO document_connections VALUES (?, ?, ?, ?, ?)',
+                       (collection, ref, connector.name, sealed, seconds))
         record_document(self._project, 'connection_saved', ref)
         return ref
 
@@ -187,7 +209,128 @@ class DocumentConnections:
     def bind(self, collection: str, ref: str) -> StorageConnector:
         # Defer secret resolution until SyncJob can suspend publications on denial.
         self.describe(collection, ref)
-        return _BoundConnector(self, collection, ref)
+        cls = _BoundHTTP if self._connector.build is HTTPConnector else _BoundConnector
+        return cls(self, collection, ref)
+
+
+@dataclass(frozen=True)
+class RemoteCollection:
+    kind: str
+    alias: str
+    ref: str
+    seconds: int
+    revision: int
+    ocr_language = None
+
+
+class RemoteDocuments:
+    """Only the operator can enable providers or approve destinations."""
+
+    def __init__(self, store, project):
+        self._project = project
+        https = os.getenv('LUMEN_DOCUMENT_HTTPS_ORIGINS', '').split()
+        public = os.getenv('LUMEN_DOCUMENT_PUBLIC_HTTP_ORIGINS', '').split()
+        self._policy = OutboundPolicy(https=https, public_http=public, max_bytes=min(store._max_bytes, 64 << 20))
+        self._installed = {key: spec for key, spec in PROVIDERS.items() if spec.available()}
+        self.providers = self._installed if https or public else {}
+        for kind in self._installed:
+            self._connections(store, kind)
+
+    def _connections(self, store, kind):
+        return DocumentConnections(store, self._project, self._installed[kind], self._policy)
+
+    def collections(self, db):
+        if not self._installed:
+            return {}
+        # A NULL interval belongs to an external worker, not the Data scheduler.
+        rows = db.execute('''SELECT collection_id, kind, ref, seconds, policy_revision FROM document_connections
+                             JOIN collections USING (collection_id) WHERE seconds IS NOT NULL''')
+        return {key: RemoteCollection(kind, self._installed[kind].label, ref, seconds, revision)
+                for key, kind, ref, seconds, revision in rows if kind in self._installed}
+
+    def bind(self, store, collection, remote):
+        return self._connections(store, remote.kind).bind(collection, remote.ref)
+
+
+class RemoteSetup:
+    """A session-scoped form submission. No provider values cross back to the browser."""
+
+    def __init__(self, session, kind, values, collection=None, remote=None):
+        self._session = session
+        self._kind = kind
+        self._values = dict(values)
+        self._collection = collection
+        self._remote = remote
+        self._tested = False
+
+    @_private
+    def _prepare(self):
+        session = self._session
+        session._check()
+        registry = session._service._remotes
+        if (not session._rights.can_sync or self._kind not in registry.providers or
+                secret_store.storage_blocked(signed_in=True)):
+            raise ConnectionDenied()
+        service = registry._connections(session._store, self._kind)
+        connector = service._connector
+        if self._values.keys() - {f.name for f in connector.fields}:
+            raise ConnectionDenied()
+        values = {k: v.strip() for k, v in self._values.items() if v.strip()}
+        if self._remote:
+            with session._store.transaction() as db:
+                current = registry.collections(db).get(self._collection)
+                if current != self._remote or current.kind != self._kind:
+                    raise ConnectionDenied()
+                old = service._read(db, self._collection, current.ref)
+            if set(values) - {f.name for f in connector.fields if f.secret}:
+                raise ConnectionDenied()
+            values.update(connector.location(old['options']))
+            stored = masked(connector, old['options']) | resolved_values(connector, {}, old['secret'])
+            reuse_secrets(connector, values, stored, old['options'])
+        if connector.problems(values) or any(
+            f.options and values.get(f.name, f.default) not in f.options.values() for f in connector.active(values)
+        ):
+            raise ConnectionDenied()
+        return service, values
+
+    @_private
+    def _preview(self):
+        service, values = self._prepare()
+        connector = service._connector
+        location = connector.location(values)
+        transport = service._policy.transport(location['endpoint'])
+        options, secret = stored_values(connector, values, signed_in=True)
+
+        def credentials():
+            self._session._check()
+            data = resolved_values(connector, options, secret)
+            return {f.name: data[f.name] for f in connector.fields if f.secret and f.name in data}
+
+        return connector.build(RemoteConnection('preview', location, credentials, lambda: transport))
+
+    async def estimate(self):
+        self._tested = False
+        try:
+            provider = await asyncio.to_thread(self._preview)
+            result = await provider.estimate()
+            await asyncio.to_thread(self._session._check)
+            self._tested = True
+            return result
+        except Exception as exc:  # cleanup: ignore[blind-except] Never expose a provider response to the form.
+            error = _provider_error(exc)
+        raise error
+
+    @_private
+    def save(self, seconds, assistant):
+        if not self._tested or type(seconds) is not int or seconds not in SCHEDULE.values():
+            raise ConnectionDenied()
+        self._tested = False
+        service, values = self._prepare()
+        remote = self._remote
+        collection = self._collection if remote else self._session.create_collection(policy=Policy(assistant=assistant))
+        service.save(collection, values, seconds=seconds, replaces=remote.ref if remote else None,
+                     revision=remote.revision if remote else None)
+        return collection
 
 
 class _BoundConnector:
@@ -298,11 +441,15 @@ class _BoundConnector:
             error = _provider_error(exc, item=True)
         raise error
 
-    async def stream(self, item: RemoteItem, max_bytes: int):
+    def stream(self, item: RemoteItem, max_bytes: int):
+        return self._chunks(item, max_bytes)
+
+    async def _chunks(self, item, max_bytes, interval=None):
         try:
             provider = await asyncio.to_thread(self._provider)
-            raw = await asyncio.to_thread(self._restore, item.locator, 'item')
-            async with aclosing(provider.stream(RemoteItem(**raw), max_bytes)) as chunks:
+            raw = RemoteItem(**await asyncio.to_thread(self._restore, item.locator, 'item'))
+            source = provider.stream(raw, max_bytes) if interval is None else provider.read_range(raw, *interval)
+            async with aclosing(source) as chunks:
                 async for chunk in chunks:
                     max_bytes -= len(chunk)
                     if max_bytes < 0:
@@ -312,3 +459,20 @@ class _BoundConnector:
         except Exception as exc:  # cleanup: ignore[blind-except] Never chain a provider exception.
             error = _provider_error(exc, item=True)
         raise error
+
+
+class _BoundHTTP(_BoundConnector):
+    def _provider(self):
+        initial = self._source is None
+        provider = super()._provider()
+        if initial:
+            # One URL has exactly one item checkpoint and no listing cursors.
+            with self._service._store.transaction() as db:
+                self._read(db)
+                row = db.execute('SELECT handle FROM document_checkpoints WHERE ref=?', (self.source_id,)).fetchone()
+            if row:
+                provider.previous = RemoteItem(**self._restore(row[0], 'item'))
+        return provider
+
+    def read_range(self, item: RemoteItem, start: int, stop: int):
+        return self._chunks(item, stop-start, (start, stop))

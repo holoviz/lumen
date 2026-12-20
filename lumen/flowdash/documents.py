@@ -63,6 +63,7 @@ from ..documents.sync import (
 from .access import can_access
 from .app import lumen_explore_agent
 from .audit import record_document
+from .document_connections import RemoteCollection, RemoteDocuments
 from .home import (
     CHIP_SEPARATOR, COLLECTION_PREFIX, DOCUMENT_PREFIX, Scope, attach_home,
     count_text,
@@ -558,6 +559,7 @@ class Scan:
     errors: dict[str, int]
     running: bool
     ocr_language: str | None = None
+    remote: RemoteCollection | None = None
 
 
 @dataclass(frozen=True)
@@ -577,6 +579,7 @@ class LibraryPage:
     upload_limit: int
     upload_progress: dict[str, str]
     uploads_pending: bool
+    providers: tuple[str, ...]
 
 
 class ProjectDocuments:
@@ -606,6 +609,7 @@ class ProjectDocuments:
                 retention_days=config.retention_days,
             )
             self._store._service = self
+            self._remotes = RemoteDocuments(self._store, project)
             with self._store.transaction(write=True) as db:
                 UploadQueue.initialize(db)
                 db.execute("""CREATE TABLE IF NOT EXISTS folder_syncs (
@@ -786,6 +790,9 @@ class ProjectDocuments:
                 folders[key] = Folder(alias, subfolder, patterns, seconds, language)
         return folders
 
+    def _syncs(self, db, config):
+        return self._folders(db, config) | self._remotes.collections(db)
+
     def _notify(self):
         for session in list(self._sessions):
             if callback := session.on_change:
@@ -806,7 +813,7 @@ class ProjectDocuments:
         # worker also cannot prove absence from a group with old sign-in claims.
         with store.transaction() as db:
             store._collection(db, collection)
-            folder = self._folders(db, config).get(collection)
+            folder = self._syncs(db, config).get(collection)
             if not folder:
                 raise unavailable()
             ids = {row[0] for row in db.execute(
@@ -819,7 +826,10 @@ class ProjectDocuments:
             rules = [config.collections.get(collection), *(config.documents[key] for key in restricted)]
             if any(rule and rule.deny_groups for rule in rules):
                 raise unavailable()
-        source = folder.connect(self)
+        if isinstance(folder, RemoteCollection):
+            source = self._remotes.bind(store, collection, folder)
+        else:
+            source = folder.connect(self)
         job = SyncJob(JobQueue(store), collection, source, launcher=config.launcher, ocr_language=folder.ocr_language)
         job.interval = folder.seconds or None
         return job
@@ -889,7 +899,7 @@ class ProjectDocuments:
         _, config = self._current()
         now = time.time()
         with self._store.transaction() as db:
-            folders = self._folders(db, config)
+            folders = self._syncs(db, config)
             due = {key for key, folder in folders.items() if folder.seconds}
             if folders:
                 if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='sync_jobs'").fetchone():
@@ -1046,7 +1056,7 @@ class DocumentSession:
         if not self._rights.admin:
             return collections, scans
         config = self._rights.settings
-        folders = self._service._folders(db, config)
+        folders = self._service._syncs(db, config)
         running = self._service._tasks.copy()
         for row in db.execute("SELECT *, NULL AS document_id, NULL AS restriction FROM collections WHERE project=?",
                               (config.project_id,)):
@@ -1081,8 +1091,9 @@ class DocumentSession:
                     f"SELECT {field}, count(*) FROM ({VISIBLE_WORK}) WHERE collection_id=? AND state='failed' GROUP BY 1",
                     (key,),
                 ))
-            scans.append(Scan(key, folders[key].alias, state, files, queued, size, errors, key in running,
-                              folders[key].ocr_language))
+            folder = folders[key]
+            scans.append(Scan(key, folder.alias, state, files, queued, size, errors, key in running,
+                              folder.ocr_language, folder if isinstance(folder, RemoteCollection) else None))
         return collections, scans
 
     def library(self, *, name="", collection="", kind="", status="", offset=0, selected="", number=1, boost=False,
@@ -1218,7 +1229,8 @@ class DocumentSession:
         if resume and self._service._loop:
             self._service._loop.call_soon_threadsafe(self._service._resume_uploads, self, queue)
         return LibraryPage(files, matches, counts, collections, scans, roots, selection, page, sharing, rules,
-                           self._rights.admin, destinations, queue.limit if queue else 0, progress, uploads_pending)
+                           self._rights.admin, destinations, queue.limit if queue else 0, progress, uploads_pending,
+                           tuple(self._service._remotes.providers) if self._rights.can_sync else ())
 
     def estimate(self, folder: Folder) -> tuple[int, int, bool]:
         """Stop counting at the discovery cap. Never open a file to estimate."""
@@ -1368,8 +1380,8 @@ class DocumentSession:
         record_document(self._service._project, "assistant_list")
         return documents
 
-    def create_collection(self, *, delegated=False) -> str:
-        collection = self._store.create_collection(delegated=delegated)
+    def create_collection(self, *, delegated=False, policy=None) -> str:
+        collection = self._store.create_collection(policy, delegated=delegated)
         record_document(self._service._project, "create", collection)
         return collection
 
