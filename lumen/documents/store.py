@@ -541,6 +541,9 @@ class SQLiteStore:
             return None, None
         return None, None
 
+    def _check_removal(self, db, row):
+        self._sharing(db, row['collection_id'], row['document_id'])
+
     def delete(self, document_id: str, *, version: str | None = None) -> str:
         """Tombstone now. Expiry never extends a superseded version's lifetime."""
         from .index import cleanup_index
@@ -548,7 +551,7 @@ class SQLiteStore:
         with self.transaction() as db:
             row = self._current(db, document_id, version=version)
             collection = row['collection_id']
-            self._sharing(db, collection, document_id)
+            self._check_removal(db, row)
             connected = self._sync_source(db, row)
         if connected:
             source, digest = connected
@@ -558,7 +561,7 @@ class SQLiteStore:
                 digest = f'sha256:{live}' if live else None
         with self.transaction(write=True) as db:
             current = self._current(db, document_id, version=row['version'])
-            self._sharing(db, collection, document_id)
+            self._check_removal(db, current)
             if self._sync_source(db, current) != connected:
                 raise unavailable()
             now = time.time()
@@ -637,10 +640,13 @@ class SQLiteStore:
             self._invalidate(db, collection)
             return result
 
+    def _can_purge(self):
+        access = self._access(self.project, None, None)
+        return access and access.identified and access.admin is True
+
     def purge(self, document_id: str, *, version: str | None = None) -> None:
         with self._recovery_transaction(write=True) as (db, check):
-            access = self._access(self.project, None, None)
-            if not access or not access.identified or access.admin is not True:
+            if not self._can_purge():
                 raise unavailable()
             if db.execute('SELECT 1 FROM documents WHERE document_id=?', (document_id,)).fetchone():
                 self._deleted(db, check, document_id, version)
