@@ -419,7 +419,7 @@ class _DetachedPipeline:
     @classmethod
     def detach(cls, pipeline: Pipeline, source: Source) -> _DetachedPipeline | None:
         """pipeline without its source, or None for one not made from source, which the cache cannot rebuild."""
-        from ..agent.headless import own_pipeline_params, plain_copy
+        from ..agent.headless import deep_copy, own_pipeline_params
 
         if pipeline.source is source:
             tables = None
@@ -427,7 +427,7 @@ class _DetachedPipeline:
             type(pipeline.source) is type(source) is DuckDBSource and pipeline.source._connection is source._connection
             and isinstance(pipeline.source.tables, dict)
         ):
-            tables = plain_copy((pipeline.source.tables, pipeline.source.table_params), strict=True)
+            tables = deep_copy((pipeline.source.tables, pipeline.source.table_params), strict=True)
         else:
             return None
         upstream = None
@@ -437,10 +437,10 @@ class _DetachedPipeline:
 
     def attach(self, source: Source) -> Pipeline:
         """A new pipeline with its own copy of these rows, steps and schema, querying source or one made from it."""
-        from ..agent.headless import own_pipeline_params, plain_copy
+        from ..agent.headless import deep_copy, own_pipeline_params
 
         if self.tables is not None:
-            tables, params = plain_copy(self.tables)
+            tables, params = deep_copy(self.tables)
             source = source.create_sql_expr_source(tables, materialize=False, params=params or None)
         upstream = None if self.upstream is None else self.upstream.attach(source)
         return Pipeline(source=source, pipeline=upstream, **own_pipeline_params(self.params))

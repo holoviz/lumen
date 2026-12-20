@@ -1393,11 +1393,11 @@ def test_cached_and_snapshot_rows_are_copies_in_every_dataframe_library(backend)
     pipeline = Pipeline(source=source, table="orders")
     assert type(pipeline.data).__module__.split(".")[0] == backend
     detached = answer_module._DetachedPipeline.detach(pipeline, source)
-    for copy in (detached.attach(source), snapshot_pipeline(pipeline)):
+    for clone in (detached.attach(source), snapshot_pipeline(pipeline)):
         if backend == "pandas":
-            copy.data.iloc[0, 1] = -99
+            clone.data.iloc[0, 1] = -99
         else:
-            copy.data[0, "amount"] = -99
+            clone.data[0, "amount"] = -99
     for other in (pipeline, detached.attach(source)):
         assert other.data["amount"][0] == 10
 
@@ -1716,6 +1716,27 @@ def test_closing_a_mirrors_sources_in_any_order_ends_its_watcher(first):
     assert watchers() == before and owner._connection is child._connection is None
 
 
+@pytest.mark.parametrize("first", ["owner", "child"])
+def test_replacing_a_mirror_under_its_name_ends_the_old_watcher(first):
+    import pandas as pd
+
+    upstream = Pipeline(source=DuckDBSource(uri=":memory:", tables=TABLES), table="orders")
+
+    def watchers():
+        return len(upstream.param.watchers.get("data", {}).get("value", []))
+    before = watchers()
+    for _ in range(3):
+        owner = DuckDBSource(uri=":memory:", mirrors={"orders": upstream})
+        assert watchers() == before + 1
+        frame = pd.DataFrame({"region": ["north"], "amount": [7]})
+        child = owner.create_sql_expr_source({}, materialize=False, mirrors={"orders": frame})
+        assert watchers() == before
+        assert child.execute("SELECT SUM(amount) AS total FROM orders")["total"][0] == 7
+        for closed in ((owner, child) if first == "owner" else (child, owner)):
+            closed.close()
+        assert watchers() == before
+
+
 @pytest.mark.parametrize("mirrored", [False, True])
 def test_the_mirror_cache_index_keeps_only_results_still_cached(mirrored):
     import pandas as pd
@@ -1898,12 +1919,42 @@ def test_cached_sql_parameters_are_copied_on_detach_and_attach(source, param):
     assert second.source.table_params["one"][0] == original
 
 
+@pytest.mark.parametrize("dtype", [object, [("v", object)]], ids=["object", "record"])
+def test_cached_sql_parameters_with_objects_in_arrays_are_copied_on_detach_and_attach(source, dtype):
+    import numpy as np
+
+    value = np.empty(1, dtype=dtype)
+    (value["v"] if value.dtype.names else value)[0] = [1, 2]
+    derived = source.create_sql_expr_source({"one": "SELECT ? AS x"}, params={"one": [value]}, materialize=False)
+    detached = answer_module._DetachedPipeline.detach(Pipeline(source=derived, table="one"), source)
+    first, second = detached.attach(source), detached.attach(source)
+
+    def item(params):
+        array = params["one"][0]
+        return (array["v"] if array.dtype.names else array)[0]
+
+    item(derived.table_params).append(3)
+    item(first.source.table_params).append(4)
+    assert item(detached.tables[1]) == item(second.source.table_params) == [1, 2]
+    assert item(first.source.table_params) == [1, 2, 4] and item(derived.table_params) == [1, 2, 3]
+
+
 @pytest.mark.parametrize("value", [threading.Lock(), object(), lambda: None, [threading.Lock()], (object(),)])
 def test_sql_parameters_the_cache_cannot_copy_keep_the_answer_out(value):
     from lumen.agent.headless import plain_copy
 
     with pytest.raises(TypeError):
         plain_copy({"one": [value]}, strict=True)
+
+
+@pytest.mark.parametrize("value", [threading.Lock(), [threading.Lock()], {"k": (threading.Lock(),)}])
+def test_cached_pipeline_values_deepcopy_cannot_copy_keep_the_answer_out(value):
+    from lumen.agent.headless import deep_copy, own_pipeline_params
+
+    with pytest.raises(TypeError):
+        deep_copy(({"one": "SELECT ? AS x"}, {"one": [value]}), strict=True)
+    with pytest.raises(TypeError):
+        own_pipeline_params({"schema": {"one": value}}, strict=True)
 
 
 def _filtered_answer(source):

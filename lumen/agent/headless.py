@@ -632,8 +632,11 @@ def plain_copy(value: Any, strict: bool = False) -> Any:
     if kind is bytearray:
         return bytearray(value)
     if kind is np.ndarray:
-        if value.dtype != object:
+        if not value.dtype.hasobject:
             return value.copy()
+        if value.dtype != object:
+            # e.g. a structured array with an object field
+            return deep_copy(value, strict)
         # e.g. the values of a LIST column in a schema's enum
         copied = np.empty(value.shape, dtype=object)
         for index, item in np.ndenumerate(value):
@@ -646,6 +649,19 @@ def plain_copy(value: Any, strict: bool = False) -> Any:
     if strict:
         raise TypeError(f"Cannot copy a {kind.__qualname__}.")
     return value
+
+
+def deep_copy(value: Any, strict: bool = False) -> Any:
+    """
+    ``copy.deepcopy`` of ``value``; one it cannot copy, e.g. a lock, is
+    shared, or with ``strict`` raises TypeError.
+    """
+    try:
+        return copy.deepcopy(value)
+    except Exception as e:
+        if strict:
+            raise TypeError(f"Cannot copy a {type(value).__qualname__}: {e}") from e
+        return value
 
 
 def copy_component(component: Any, strict: bool = False, **overrides) -> Any:
@@ -725,16 +741,16 @@ _PIPELINE_STEPS = ("filters", "transforms", "sql_transforms")
 def own_pipeline_params(params: dict[str, Any], strict: bool = False) -> dict[str, Any]:
     """
     A pipeline's parameters, but its name, source and upstream pipeline,
-    with their own copy of its rows, steps and of every list and dict, e.g.
-    its schema, at every depth. With ``strict``, rows or settings that
-    cannot be copied raise TypeError, see ``copy_frame`` and ``plain_copy``.
+    with their own copy of its rows and steps and a deep copy of every other
+    value, e.g. its schema. With ``strict``, rows or settings that cannot be
+    copied raise TypeError, see ``copy_frame``, ``plain_copy`` and ``deep_copy``.
     """
     return {
         name: copy_frame(value, strict=strict) if name == "data"
         else [copy_component(step, strict) for step in value] if name in _PIPELINE_STEPS
         # The pipeline wraps a plain dict in its own schema type again
-        else plain_copy(dict(value), strict) if name == "schema" and isinstance(value, dict)
-        else plain_copy(value, strict)
+        else deep_copy(dict(value), strict) if name == "schema" and isinstance(value, dict)
+        else deep_copy(value, strict)
         for name, value in params.items() if name not in ("name", "source", "pipeline")
     }
 

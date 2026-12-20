@@ -311,6 +311,9 @@ class DuckDBSource(BaseSQLSource):
                     self._mirrors.append(current)
                     continue
                 registration = exposed[key] = _MirrorRegistration(mirror, table, self._views, self)
+            if current is not None:
+                # The mirror it replaces on the connection stops following its upstream now
+                current._unwatch()
             self._mirrors.append(registration)
             if isinstance(mirror, pd.DataFrame):
                 df = mirror
