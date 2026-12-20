@@ -14,6 +14,7 @@ assistant.
 from __future__ import annotations
 
 import asyncio
+import types
 import typing as t
 
 from collections.abc import Callable
@@ -49,6 +50,16 @@ _PREVIEW_CSS = """
 .k .muted { color: var(--mui-palette-text-secondary); }
 .k .error-text { color: var(--mui-palette-error-main, #d32f2f); }
 """
+
+
+def _redacted_log(widget, msg: str, *args, level: str = "debug") -> None:
+    type(widget)._log(widget, msg, *("<redacted>" for _ in args), level=level)
+
+
+def _keep_out_of_log(widget: t.Any) -> t.Any:
+    """``widget``, with the values it receives left out of Panel's debug log, as they may be secrets."""
+    widget._log = types.MethodType(_redacted_log, widget)
+    return widget
 
 
 def file_size(size: float) -> str:
@@ -146,10 +157,11 @@ class AddDataDialog(Viewer):
             sizing_mode="stretch_width", margin=0, css_classes=["flowdash-connect-type"],
         )
         self._connector.param.watch(lambda _event: self._show_connector(), "value")
-        self._location = pn.ui.TextInput(
+        # A connection string may hold a password.
+        self._location = _keep_out_of_log(pn.ui.TextInput(
             label=LOCATION.fields[0].label, placeholder=LOCATION.fields[0].placeholder,
             sizing_mode="stretch_width", margin=0, css_classes=["flowdash-connect-location"],
-        )
+        ))
         self._ref = pn.ui.TextInput(
             label="Source name", placeholder="e.g. windfarm", width=220, margin=0,
             css_classes=["flowdash-connect-name"],
@@ -241,10 +253,13 @@ class AddDataDialog(Viewer):
             widget.param.watch(lambda _event: self._sync_fields(), "value")
             return widget
         if field.multiline:
-            return pn.ui.TextAreaInput(label=label, placeholder=field.placeholder, rows=4,
-                                      sizing_mode="stretch_width", margin=0, css_classes=css)
-        cls = pn.ui.PasswordInput if field.secret else pn.ui.TextInput
-        return cls(label=label, placeholder=field.placeholder, sizing_mode="stretch_width", margin=0, css_classes=css)
+            widget = pn.ui.TextAreaInput(label=label, placeholder=field.placeholder, rows=4,
+                                         sizing_mode="stretch_width", margin=0, css_classes=css)
+        else:
+            cls = pn.ui.PasswordInput if field.secret else pn.ui.TextInput
+            widget = cls(label=label, placeholder=field.placeholder, sizing_mode="stretch_width", margin=0,
+                         css_classes=css)
+        return _keep_out_of_log(widget) if field.secret else widget
 
     def _show_connector(self):
         """Show the picked connector's fields, its hint and, if it can't be used here, why."""

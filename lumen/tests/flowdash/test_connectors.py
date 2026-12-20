@@ -1,4 +1,5 @@
 import json
+import logging
 
 import param
 import pytest
@@ -320,6 +321,36 @@ def test_the_dialog_reads_again_when_a_field_changed_after_the_preview(project, 
     added = dialog.submit()
     assert added.options["account"] == "acme-other"
     assert warehouse.built[-1]["account"] == "acme-other" and len(warehouse.built) == 2
+
+
+_SECRET_FIELDS = [("location", "location")] + [
+    (name, f.name) for name, connector in connectors().items() for f in connector.fields if f.secret
+]
+
+
+def _logged(widget, caplog, value):
+    """What Panel's debug log records when the browser sends ``value`` to ``widget``."""
+    # Panel's logger does not propagate, so listen to it directly.
+    caplog.set_level(logging.DEBUG, logger=widget._logger.name)
+    widget._logger.addHandler(caplog.handler)
+    try:
+        widget._process_events({"value": value})
+    finally:
+        widget._logger.removeHandler(caplog.handler)
+    return caplog.text
+
+
+@pytest.mark.parametrize(("connector", "field"), _SECRET_FIELDS, ids=lambda v: v)
+def test_the_dialog_keeps_secret_fields_out_of_the_debug_log(project, caplog, connector, field):
+    dialog = _dialog(project, connector)
+    logged = _logged(dialog._fields[connector][field], caplog, "postgresql://ana:hunter2-typed@db/fleet")
+    assert "received events" in logged and "hunter2-typed" not in logged
+    assert dialog._fields[connector][field].value == "postgresql://ana:hunter2-typed@db/fleet"
+
+
+def test_the_dialog_still_logs_fields_that_are_not_secret(project, caplog):
+    dialog = _dialog(project, "snowflake")
+    assert "acme-prod" in _logged(dialog._fields["snowflake"]["account"], caplog, "acme-prod")
 
 
 def test_the_dialog_says_which_fields_are_missing_before_reading(project, warehouse):
@@ -748,6 +779,17 @@ def test_a_source_put_in_the_place_of_another_keeps_its_record_and_gets_the_new_
     assert [c.ref for c in uploads.connections()] == ["sales"]
     with pytest.raises(UploadError, match="no connected source 'gone'"):
         uploads.connect(name="x", app=Admin(), connector="warehouse", values=VALUES, replaces="gone")
+
+
+def test_a_source_put_in_the_place_of_another_without_a_name_keeps_its_name(project, secret_key, warehouse):
+    uploads = project.context[UPLOADS_KEY]
+    before = uploads.connect(app=Admin(), connector="warehouse", values=VALUES)
+    assert before.ref == "analytics"
+    after = uploads.connect(app=Admin(), connector="warehouse", values={**VALUES, "user": "LUMEN2"}, replaces="analytics")
+    assert (after.ref, after.id) == ("analytics", before.id)
+    assert [c.ref for c in uploads.connections()] == ["analytics"] and "analytics_2" not in uploads.sources
+    # A new connection under the same name still gets a name of its own.
+    assert uploads.connect(app=Admin(), connector="warehouse", values=VALUES).ref == "analytics_2"
 
 
 def test_a_renamed_source_keeps_its_catalog_settings_and_descriptions(project, secret_key, warehouse):

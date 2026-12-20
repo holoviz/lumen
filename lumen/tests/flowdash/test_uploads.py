@@ -4,6 +4,7 @@ import hashlib
 import io
 import json
 import logging
+import threading
 
 from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
@@ -186,6 +187,37 @@ def test_an_upload_becomes_a_source_with_who_uploaded_it(tmp_path, uploads):
         "sha256": hashlib.sha256(CSV).hexdigest(),
     }
     assert uploads.add(CSV, "regional_sales.csv", app=App()).ref == "regional_sales_2"
+
+
+def test_uploads_of_the_same_name_at_once_each_get_a_name_of_their_own(tmp_path, uploads, monkeypatch):
+    both_reading = threading.Barrier(2, timeout=10)
+    read = Uploads._read
+
+    def slow_read(self, upload, content=None, directory=None):
+        both_reading.wait()
+        return read(self, upload, content, directory)
+
+    monkeypatch.setattr(Uploads, "_read", slow_read)
+    contents = [b"region,revenue\nNorth,1\n", b"region,revenue\nSouth,2\n"]
+    with ThreadPoolExecutor(2) as pool:
+        added = list(pool.map(lambda content: uploads.add(content, "sales.csv", app=App()), contents))
+    assert sorted(u.ref for u in added) == ["sales", "sales_2"]
+    assert sorted(u.ref for u in uploads.uploads()) == ["sales", "sales_2"]
+    for upload, content in zip(added, contents, strict=True):
+        assert uploads.sources[upload.ref].get(upload.tables[0])["revenue"].tolist() == [int(content[-2:-1])]
+    manifest = json.loads((tmp_path / "uploads" / "manifest.json").read_text())
+    assert sorted(entry["ref"] for entry in manifest["uploads"]) == ["sales", "sales_2"]
+
+
+def test_a_failed_upload_frees_its_name(uploads, monkeypatch):
+    def broken(self, upload, content=None, directory=None):
+        raise ValueError("unreadable")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Uploads, "_read", broken)
+        with pytest.raises(UploadError, match="could not be read"):
+            uploads.add(CSV, "sales.csv", app=App())
+    assert uploads.add(CSV, "sales.csv", app=App()).ref == "sales"
 
 
 def test_excel_gives_a_table_per_sheet_or_the_sheet_picked(uploads):
