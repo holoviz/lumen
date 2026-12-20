@@ -371,7 +371,7 @@ def test_helper_reports_memory_over_its_cap():
     import sys
 
     result = subprocess.run(
-        [sys.executable, '-I', pdf.__file__, '1', str(pdf.MAX_PIXELS), str(1024**2), '10'],
+        [sys.executable, '-I', pdf.__file__, 'page', '1', str(pdf.MAX_PIXELS), str(1024**2), '10'],
         input=make_pdf(line('x')), capture_output=True, timeout=60, check=False,
     )
     assert result.stdout == b'{"error":"memory_limit"}'

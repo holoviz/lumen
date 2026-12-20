@@ -183,13 +183,13 @@ class DataPage(Viewer):
         self.project = project
         self.admin = admin
         self._navigate = navigate
+        self.documents = None
         self._nav_column: pn.ui.Column | None = None
         self._path, self._search = path, search
         self._layout = self._build(path, search)
 
     def _build(self, path: str, search: str) -> pn.ui.Row:
-        from .catalog import raw_section
-        from .data import metric_statuses
+        from .project import DOCUMENT_SESSION
         from .uploads import UPLOADS_KEY
 
         project = self.project
@@ -197,22 +197,27 @@ class DataPage(Viewer):
         self.uploads = self.context.get(UPLOADS_KEY)
         parts = [part for part in path.strip("/").split("/") if part]
         self.page = "metric" if parts[:1] == ["metrics"] and len(parts) > 1 else (parts[0] if parts else "tables")
+        editor = getattr(self.app, "editor", None)
+        self._session = (getattr(editor, "context", None) or {}).get(DOCUMENT_SESSION)
+        self._documents_only = "documents" in project
+        if self._documents_only and not parts:
+            self.page = "documents"
+        if self.documents is not None and (self.page != "documents" or self.documents.session is not self._session):
+            self.documents.stop()
+            self.documents = None
         self._query = query = _query(search)
-        try:
-            section = raw_section(project)
-        except Exception:
-            section = {}
-        from .access import can_access_metric
-        from .mcp import visible_mcp_servers
+        if not self._documents_only:
+            self._read_catalog()
+        if self.page == "documents" and self._session is not None:
+            from .documents_ui import DocumentsView
 
-        self._read_sources(section)
-        statuses, _ = metric_statuses(project)
-        self.statuses = [
-            status for status in statuses
-            if can_access_metric(status, self.context, app=self.app)
-        ]
-        self.integrations = visible_mcp_servers(project, self.app, admin=self.admin)
-        if self.page == "metrics":
+            if self.documents is None:
+                self.documents = DocumentsView(self._session, self.navigate)
+            self.documents.show("/".join(parts[1:]))
+            content = self._content(self.documents)
+        elif self._documents_only:
+            content = self._content(pn.ui.Typography("This page is unavailable."))
+        elif self.page == "metrics":
             content = self._metrics_page()
         elif self.page == "metric":
             content = self._metric_page("/".join(parts[1:]))
@@ -221,7 +226,7 @@ class DataPage(Viewer):
         else:
             self.page = "tables"
             content = self._tables_page(query)
-        if self.page != "tables":
+        if self.page != "tables" and not self._documents_only:
             self._list_sources()
         return pn.ui.Row(
             self._nav(query.get("source")),
@@ -235,6 +240,24 @@ class DataPage(Viewer):
             sx={"alignItems": "stretch"}, styles={"min-height": "100%"},
             css_classes=["lumen-data-page", f"lumen-data-{self.page}"],
         )
+
+    def _read_catalog(self):
+        from .access import can_access_metric
+        from .catalog import raw_section
+        from .data import metric_statuses
+        from .mcp import visible_mcp_servers
+
+        try:
+            section = raw_section(self.project)
+        except Exception:
+            section = {}
+        self._read_sources(section)
+        statuses, _ = metric_statuses(self.project)
+        self.statuses = [
+            status for status in statuses
+            if can_access_metric(status, self.context, app=self.app)
+        ]
+        self.integrations = visible_mcp_servers(self.project, self.app, admin=self.admin)
 
     def _read_sources(self, section: dict[str, t.Any]) -> None:
         """
@@ -373,6 +396,14 @@ class DataPage(Viewer):
                         "height": "100%"},
                 stylesheets=[f"@media (max-width: {_WIDE - 0.05}px) {{ :host {{ display: none !important; }} }}"],
             )
+            if self._documents_only:
+                self._nav_column[:] = [self._nav_column[0], self._pages_menu]
+        documents = {"label": "Documents", "icon": "description", "url": f"/{ROUTE}/documents"}
+        if self._documents_only:
+            available = self._session is not None
+            _update_menu(self._pages_menu, [documents] if available else [],
+                         (0,) if available and self.page == "documents" else None)
+            return self._nav_column
         nav_items = [
             {"label": "Tables", "icon": "table_chart", "secondary": str(self.n_tables), "url": f"/{ROUTE}"},
             {"label": "Metrics", "icon": "functions", "secondary": str(len(self.statuses)),
@@ -380,8 +411,12 @@ class DataPage(Viewer):
             {"label": "Integrations", "icon": "extension", "secondary": str(len(self.integrations)),
              "url": f"/{ROUTE}/integrations"},
         ]
-        if self.page in ("metrics", "metric"):
-            active: tuple[int, ...] | None = (1,)
+        if self._session is not None:
+            nav_items.append(documents)
+        if self.page == "documents" and self._session is not None:
+            active: tuple[int, ...] | None = (len(nav_items) - 1,)
+        elif self.page in ("metrics", "metric"):
+            active = (1,)
         elif self.page == "integrations":
             active = (2,)
         elif not source:
@@ -420,6 +455,10 @@ class DataPage(Viewer):
             ("Metrics", f"/{ROUTE}/metrics", self.page in ("metrics", "metric")),
             ("Integrations", f"/{ROUTE}/integrations", self.page == "integrations"),
         ]
+        if self._documents_only:
+            entries = []
+        if self._session is not None:
+            entries.append(("Documents", f"/{ROUTE}/documents", self.page == "documents"))
         buttons = []
         for label, url, current in entries:
             button = pn.ui.Button(label=label, variant="contained" if current else "outlined", size="small", margin=0)
@@ -746,6 +785,10 @@ def data_view(ctx: t.Any, path: str) -> DataPage:
     search = (location.search or "") if location is not None else ""
     page = _PAGES.get(ctx.app)
     if page is None or page.admin != ctx.is_admin:
+        if page is not None and page.documents is not None:
+            page.documents.stop()
+        if page is None and (doc := pn.state.curdoc) is not None:
+            doc.on_session_destroyed(lambda session_context: _PAGES.pop(ctx.app, None))
         page = _PAGES[ctx.app] = DataPage(
             ctx.app, ctx.app.settings_project(), path, search, admin=ctx.is_admin, navigate=ctx.navigate,
         )

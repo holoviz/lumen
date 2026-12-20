@@ -57,6 +57,18 @@ def test_a_table_dragged_from_the_palette_reads_its_source(page):
     expect(page.locator(".react-flow__node")).to_have_count(1)
 
 
+def test_table_view_warns_when_the_source_exceeds_the_row_ceiling(page):
+    source = DuckDBSource(uri=":memory:", tables={"nums": "SELECT * FROM range(100001) AS t(i)"})
+    editor = FlowDash(components=COMPONENTS, notifications=False, context={SOURCES_KEY: {"shop": source}})
+    ops = DashboardOps(editor)
+    ops.add_node(TABLE_ID, {"ref": "shop", "table": "nums"}, name="numbers")
+    ops.add_node(TABLE_VIEW_ID, {}, name="rows")
+    ops.connect("numbers.pipeline", "rows.data")
+    editor.mode = "dashboard"
+    serve_component(page, editor)
+    expect(page.get_by_text("Showing the first 100,000 rows")).to_be_visible(timeout=20000)
+
+
 def serve_hours(page, formatter):
     source = DuckDBSource(uri=":memory:", tables={
         "cases": "SELECT * FROM (VALUES ('open', NULL::DOUBLE), ('closed', 1234.56::DOUBLE), ('new', 0.0::DOUBLE)) AS t(status, hours)",

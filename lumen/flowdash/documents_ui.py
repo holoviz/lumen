@@ -1,0 +1,337 @@
+"""The signed-in session's Documents page in Data."""
+
+from __future__ import annotations
+
+import asyncio
+import sqlite3
+
+from contextlib import suppress
+from functools import partial
+
+import panel as pn
+
+from panel_flowdash.ui.text import escape_markdown
+
+from ..documents import DocumentError
+from .doc_viewer_pane import DocumentDetail
+from .documents import PAGE_SIZE, Folder
+
+_ERRORS = (DocumentError, OSError, sqlite3.Error, ValueError)
+_UNAVAILABLE = "Documents unavailable. Reopen the session to check your access."
+_REMEDY = {
+    "encrypted": "Remove password protection and sync again.",
+    "empty": "Replace empty PDFs and sync again.",
+    "corrupt": "Repair damaged PDFs and sync again.",
+    "limit": "Reduce the file size and sync again.",
+    "changed": "Files changed during indexing. Sync again.",
+    "unavailable": "Check folder access and retry.",
+}
+_ACTIONS = {
+    "sync": "Sync now", "pause": "Pause", "resume": "Resume", "cancel": "Cancel",
+    "retry": "Retry failed", "confirm": "Confirm large sync",
+}
+_BASE = "/data/documents"
+
+
+def _bytes(size):
+    if size < 1024:
+        return f"{size:,} bytes"
+    for unit in ("KiB", "MiB", "GiB"):
+        size /= 1024
+        if size < 1024:
+            return f"{size:,.1f} {unit}"
+    return f"{size / 1024:,.1f} TiB"
+
+
+def _flex(*items):
+    return pn.ui.FlexBox(*items, margin=0, sizing_mode="stretch_width", sx={"gap": 1, "alignItems": "center"})
+
+
+def _button(label, callback, **kwargs):
+    button = pn.ui.Button(label=label, margin=0, size="small", **kwargs)
+    button.on_click(callback)
+    return button
+
+
+class _ScanCard:
+    def __init__(self, scan, control):
+        self.heading = pn.ui.Typography("", variant="subtitle1", margin=0)
+        self.summary = pn.ui.Typography("", variant="body2", margin=0)
+        self.progress = pn.ui.LinearProgress(value=0, margin=0, sizing_mode="stretch_width")
+        self.problems = pn.ui.Typography("", color="warning", variant="body2", margin=0)
+        self.buttons = {key: _button(label, partial(control, scan.collection, key), variant="outlined")
+                        for key, label in _ACTIONS.items()}
+        self.layout = pn.ui.Paper(
+            self.heading, self.summary, self.progress, self.problems, _flex(*self.buttons.values()),
+            variant="outlined", margin=0, sizing_mode="stretch_width", sx={"p": 2, "gap": 1},
+        )
+
+    def update(self, scan):
+        state = scan.state
+        held = state.startswith("held_")
+        stage = "Paused" if held else "Awaiting confirmation" if state == "paused" else state.capitalize()
+        done = scan.files - scan.queued
+        self.summary.object = f"{done:,} of {scan.files:,} processed · {scan.queued:,} queued · {_bytes(scan.size)}"
+        self.progress.visible = bool(scan.files)
+        self.progress.value = round(100 * done / max(scan.files, 1))
+        problems = [f"{count} failed: {_REMEDY.get(code, 'Check the PDF and retry.')}" for code, count in scan.errors.items()]
+        if state == "paused":
+            problems.append("This folder exceeds the discovery limit. Confirm to continue, or cancel and narrow the folder.")
+        elif state == "failed" and not problems:
+            problems.append("Discovery stopped. Check the mount and folder access, then sync again.")
+        self.problems.object = "\n\n".join(problems)
+        self.problems.visible = bool(problems)
+        if state == "paused":
+            actions = {"confirm", "cancel"}
+        elif held:
+            actions = {"resume", "cancel"}
+        elif state in ("indexing", "discovering", "retrying"):
+            actions = {"pause", "cancel"}
+        elif scan.running:
+            stage = "Starting"
+            actions = {"cancel"}
+        else:
+            actions = {"sync", "retry"} if scan.errors and state == "failed" else {"sync"}
+        self.heading.object = f"**{escape_markdown(scan.alias)}** · {scan.collection[:8]} · {stage}"
+        for key, button in self.buttons.items():
+            button.visible = key in actions
+            button.disabled = scan.running and key not in ("pause", "cancel")
+
+
+class DocumentsView(pn.viewable.Viewer):
+    """Keep the controls mounted. Only the server loop reads or updates widgets."""
+
+    def __init__(self, session, navigate):
+        super().__init__()
+        self.session = session
+        self._navigate = navigate
+        self._active = False
+        self._timer = self._task = self._watcher = self._tick = None
+        self._generation = self._offset = self._next_read = 0
+        self._cards = {}
+        self._rows = {}
+        self._selected = ""
+        self.message = pn.ui.Typography("", variant="body2", color="warning", margin=0)
+        self.summary = pn.ui.Typography("", variant="body2", margin=0)
+        self.jobs = pn.ui.Column(margin=0, sizing_mode="stretch_width", sx={"gap": 1})
+        self.rows = pn.ui.Column(margin=0, sizing_mode="stretch_width", sx={"gap": 1})
+        self.add = _button("Connect folder", self._toggle, icon="create_new_folder", visible=False)
+        self._build_form()
+        self.search = pn.ui.TextInput(label="Find by name", size="small", width=190)
+        self.collection = pn.ui.Select(label="Collection", options={"All": ""}, size="small", width=165)
+        self.kind = pn.ui.Select(label="Type", options={"All": "", "PDF": "pdf"}, size="small", width=100)
+        self.status = pn.ui.Select(label="Status", options={"All": "", **{k: k for k in ("Direct", "Indexing", "Ready", "Failed")}},
+                                   size="small", width=135)
+        for widget in (self.search, self.collection, self.kind, self.status):
+            widget.param.watch(self._filter, "value")
+        self.previous = _button("Previous", partial(self._move, -PAGE_SIZE), variant="text")
+        self.next = _button("Next", partial(self._move, PAGE_SIZE), variant="text")
+        self.range = pn.ui.Typography("", variant="caption")
+        self.library = pn.ui.Column(
+            _flex(pn.ui.Typography("Documents", variant="h5", margin=0), pn.ui.HSpacer(), self.add),
+            self.form, self.summary, self.jobs, _flex(self.search, self.collection, self.kind, self.status),
+            self.rows, _flex(self.previous, self.range, self.next),
+            margin=0, sizing_mode="stretch_width", min_width=0, sx={"gap": 2}, visible=False,
+        )
+        self.detail = DocumentDetail(lambda: self._navigate(_BASE), self._turn)
+        self._layout = pn.ui.Column(self.message, margin=0, sizing_mode="stretch_width", min_width=0)
+
+    def _build_form(self):
+        self.root = pn.ui.Select(label="Approved root", options=[], width=180, size="small")
+        self.folder = pn.ui.TextInput(label="Relative subfolder", max_length=512, width=200, size="small")
+        self.patterns = pn.ui.TextInput(label="Filename globs", placeholder="*.pdf, *.PDF", width=200, size="small")
+        self.schedule = pn.ui.Select(label="Schedule", width=160, size="small", options={
+            "Manual": 0, "Hourly": 3600, "Daily": 86400, "Weekly": 604800,
+        })
+        self.estimate = pn.ui.Typography("", variant="body2")
+        self.start = _button("Start sync", self._start)
+        self.form = pn.ui.Paper(
+            _flex(self.root, self.folder, self.patterns, self.schedule),
+            _flex(_button("Estimate", self._estimate, variant="outlined"), self.start, self.estimate),
+            margin=0, sizing_mode="stretch_width", variant="outlined", visible=False, sx={"p": 2, "gap": 1},
+        )
+
+    def _toggle(self, event):
+        self.estimate.object = ""
+        self.form.visible = not self.form.visible
+
+    def _folder(self):
+        return Folder(self.root.value, self.folder.value, self.patterns.value, self.schedule.value)
+
+    async def _estimate(self, event):
+        choice = self._folder()
+        try:
+            count, size, over = await asyncio.to_thread(self.session.estimate, choice)
+        except _ERRORS:
+            message = "Check the folder and globs."
+        else:
+            suffix = " or more. Sync will pause for confirmation." if over else ""
+            message = f"{count:,} PDFs · {_bytes(size)}{suffix}"
+        if choice == self._folder():
+            self.estimate.object = message
+
+    async def _start(self, event):
+        if self.start.disabled:
+            return
+        self.message.object = ""
+        self.start.disabled = True
+        try:
+            collection = await asyncio.to_thread(self.session.add_folder, self._folder())
+        except _ERRORS:
+            self.message.object = "Cannot connect. Check the approved folder and your access."
+        else:
+            self.form.visible = False
+            await self._control(collection, "sync", event)
+        finally:
+            self.start.disabled = False
+
+    async def _control(self, collection, action, event):
+        self.message.object = ""
+        try:
+            await self.session.control(collection, action)
+        except _ERRORS:
+            self.message.object = "Cannot change this sync. Check the mount and your access."
+        self._refresh()
+
+    def _filter(self, event):
+        self._offset = 0
+        self._refresh()
+
+    def _move(self, delta, event):
+        self._offset = max(0, self._offset + delta)
+        self._refresh()
+
+    def _turn(self, delta):
+        self._number = max(1, self._number + delta)
+        self._refresh()
+
+    def show(self, selected=""):
+        if not self._active or selected != self._selected:
+            self.message.object = ""
+        self._selected, self._number, self._boost = selected, 1, bool(selected)
+        if not self._active:
+            self._doc = pn.state.curdoc
+            self._loop = asyncio.get_running_loop()
+            self._active = True
+            self.session.on_change = self._invalidate
+            self.session.on_close = self.stop
+            self._location = pn.state.location
+            if self._location is not None:
+                self._watcher = self._location.param.watch(self._leave, "pathname")
+        self._refresh()
+
+    def _leave(self, event):
+        if (event.new or "").rstrip("/") != (event.old or "").rstrip("/"):
+            self.stop()
+
+    def stop(self):
+        if not self._active:
+            return
+        self._active = False
+        self._generation += 1
+        self.session.on_change = self.session.on_close = None
+        if self._watcher:
+            self._location.param.unwatch(self._watcher)
+            self._watcher = None
+        for pending in (self._timer, self._task):
+            if pending:
+                pending.cancel()
+        if self._tick is not None and self._doc is not None:
+            with suppress(ValueError):  # Bokeh may have removed it during teardown.
+                self._doc.remove_next_tick_callback(self._tick)
+        self._timer = self._task = self._tick = None
+
+    def _invalidate(self):
+        if self._active and not self._loop.is_closed():
+            self._loop.call_soon_threadsafe(self._refresh)
+
+    def _refresh(self):
+        if not self._active:
+            return
+        self._generation += 1
+        if not self._timer and not self._task and self._tick is None:
+            self._timer = self._loop.call_at(max(self._loop.time(), self._next_read), self._begin)
+
+    def _begin(self):
+        self._timer = None
+        self._next_read = self._loop.time() + 0.5
+        query = dict(name=self.search.value or "", collection=self.collection.value, kind=self.kind.value,
+                     status=self.status.value, offset=self._offset, selected=self._selected, number=self._number,
+                     boost=self._boost)
+        self._task = self._loop.create_task(self._read(self._generation, query))
+
+    async def _read(self, generation, query):
+        try:
+            snapshot = await asyncio.to_thread(self.session.library, **query)
+        except _ERRORS:
+            snapshot = None
+        finally:
+            if self._task is asyncio.current_task():
+                self._task = None
+        if self._active:
+            self._tick = self._doc.add_next_tick_callback(partial(self._apply, generation, snapshot))
+
+    def _apply(self, generation, snapshot):
+        self._tick = None
+        if not self._active:
+            return
+        if generation != self._generation:
+            self._refresh()
+            return
+        if snapshot is None:
+            self.message.object = _UNAVAILABLE
+            self._layout[:] = [self.message]
+            return
+        self._boost = False
+        with pn.io.hold():
+            if self.message.object == _UNAVAILABLE:
+                self.message.object = ""
+            if self._selected:
+                self._number = snapshot.page.page if snapshot.page else 1
+                self.detail.update(snapshot.selected, snapshot.page)
+                content = self.detail.__panel__()
+            else:
+                self._update(snapshot)
+                content = self.library
+            if len(self._layout) != 2 or self._layout[1] is not content:
+                self._layout[:] = [self.message, content]
+        if any(s.running for s in snapshot.scans):
+            self._refresh()
+
+    def _update(self, snapshot):
+        self.library.visible = True
+        self.add.visible = bool(snapshot.roots)
+        if self.root.options != list(snapshot.roots):
+            self.root.options = list(snapshot.roots)
+        options = {"All": "", **{key[:8]: key for key in sorted(snapshot.collections)}}
+        if options != self.collection.options:
+            self.collection.options = options
+        self.summary.object = " · ".join(f"{snapshot.counts[k]:,} {k.lower()}" for k in ("Direct", "Indexing", "Ready", "Failed"))
+        cards = {}
+        for scan in snapshot.scans:
+            card = cards[scan.collection] = self._cards.get(scan.collection) or _ScanCard(scan, self._control)
+            card.update(scan)
+        if list(cards) != list(self._cards):
+            self.jobs[:] = [card.layout for card in cards.values()]
+        self._cards = cards
+        rows = {}
+        for item in snapshot.files:
+            row = self._rows.get(item.key)
+            if row is None:
+                open_file = _button(item.title, lambda _, key=item.key: self._navigate(f"{_BASE}/{key}"),
+                                    icon="description", variant="text", sx={"textTransform": "none", "overflowWrap": "anywhere"})
+                row = _flex(open_file, pn.ui.HSpacer(), pn.ui.Typography("", variant="body2", margin=0))
+            rows[item.key] = row
+            row[0].label = item.title
+            warning = " · Last good version" if item.version and item.status in ("Failed", "Indexing") else ""
+            row[-1].object = f"{item.collection[:8]} · {_bytes(item.size)} · **{item.status}**{warning}"
+        if list(rows) != list(self._rows):
+            self.rows[:] = list(rows.values())
+        self._rows = rows
+        total = snapshot.matches
+        self.previous.disabled = self._offset == 0
+        self.next.disabled = self._offset + len(rows) >= total
+        self.range.object = f"{self._offset + 1} to {self._offset + len(rows)} of {total}" if rows else "No matching documents"
+
+    def __panel__(self):
+        return self._layout

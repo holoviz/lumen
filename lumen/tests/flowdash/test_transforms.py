@@ -182,6 +182,18 @@ def test_a_step_after_a_filter_node_reads_the_filtered_rows(make_source, tmp_pat
     assert fetch(ops.node_output("total.result"))["amount"].tolist() == [15]
 
 
+def test_a_filter_keeps_the_table_limit_on_the_aggregate_result(tmp_path):
+    ops = chain(duckdb_source(tmp_path), data=False)
+    ops.set_config("sales", {"limit": 1})
+    ops.add_node(FILTER_ID, {"field": "category"}, name="filtered")
+    ops.set_inputs("filtered", {"value": ["A", "B"]})
+    ops.connect("sales.pipeline", "filtered.pipeline")
+    ops.add_node(AGGREGATE_ID, {"by": ["category"], "columns": ["amount"], "method": "sum"}, name="total")
+    ops.connect("filtered.filtered", "total.pipeline")
+    result = fetch(ops.node_output("total.result"))
+    assert result.values.tolist() == [["A", 15]]
+
+
 def test_a_step_on_a_sql_node_result_is_pushed_into_its_query(executed, tmp_path):
     source = duckdb_source(tmp_path)
     editor = FlowDash(components=COMPONENTS)

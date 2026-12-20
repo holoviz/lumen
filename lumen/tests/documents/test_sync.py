@@ -165,6 +165,37 @@ async def test_transient_retry_respects_provider_delay_across_restart(job, folde
     assert folder.cursors == [None]
 
 
+@pytest.mark.parametrize('stage', ['discovering', 'indexing'])
+async def test_resume_overrides_a_pending_retry(job, folder, queue, stage):
+    queue.clock = lambda: 100
+    folder.put('a', b'water')
+    if stage == 'discovering':
+        folder.list_page = AsyncMock(side_effect=TransientError(300))
+    else:
+        folder.failures['a'] = TransientError(300)
+    assert (await job.run()).state == 'retrying'
+    if stage == 'discovering':
+        del folder.list_page
+    job.pause()
+    assert job.progress().state == f'held_{stage}'
+    assert job.progress().retry_at is None and await job.run() is None
+    job.resume()
+    assert (await job.run()).ready == 1
+
+
+@pytest.mark.parametrize('reason', ['partial', 'revision'])
+async def test_retry_requires_a_complete_listing_and_current_policy(job, folder, reason):
+    folder.put('a', b'broken')
+    if reason == 'partial':
+        folder.list_page = AsyncMock(side_effect=[Listing(tuple(folder.items.values()), 'next'), OSError()])
+    assert (await job.run()).state == 'failed'
+    if reason == 'revision':
+        job.store.set_policy(job.collection, Policy())
+    with pytest.raises(DocumentError):
+        job.retry_failed()
+    assert job.progress().state == 'failed'
+
+
 async def test_cancel_during_discovery_resumes_only_after_durable_page(job, folder, queue):
     for key in ('one', 'two', 'three'):
         folder.put(key, key.encode())
@@ -291,7 +322,7 @@ async def test_scan_needs_ocr_counts_as_partial(job, folder):
     assert (await job.run()).partial
 
 
-async def test_mounted_folder_with_real_pdf_and_replaced_mount(tmp_path, queue):
+async def test_mounted_folder_with_real_pdf_and_replaced_mount(tmp_path, queue, monkeypatch):
     pytest.importorskip('pypdfium2')
     pytest.importorskip('pypdf')
     from lumen.tests.documents.test_pdf import line, make_pdf
@@ -305,7 +336,10 @@ async def test_mounted_folder_with_real_pdf_and_replaced_mount(tmp_path, queue):
     collection = queue.store.create_collection(Policy(assistant=True))
     connector = LocalConnector(root)
     job = SyncJob(queue, collection, connector, trusted=True, page_size=1)
+    batch = AsyncMock(wraps=worker.read_pages)
+    monkeypatch.setattr(worker, 'read_pages', batch)
     assert (await job.run()).discovered == 1
+    assert batch.await_args.args[-1] == [1, 2]
     before, = job.index.search('ocean').hits
     assert before.page == 2
     path.rename(root / 'second.pdf')

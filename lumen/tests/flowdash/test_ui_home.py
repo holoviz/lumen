@@ -18,6 +18,7 @@ from playwright.sync_api import expect
 
 from lumen.flowdash.app import build_routes
 from lumen.flowdash.project import PROJECT_FILE
+from lumen.sources.duckdb import DuckDBSource
 
 # Panel warns of a model it already sent, which the test's warning filters would turn into an error.
 pytestmark = pytest.mark.filterwarnings("ignore:reference already known")
@@ -90,6 +91,19 @@ def test_lumen_opens_on_ask_with_its_data_chips(page, tmp_path, monkeypatch):
     chips.get_by_text("Add data", exact=True).click()
     expect(page.locator(".flowdash-upload-file")).to_be_visible(timeout=20000)
     assert urlsplit(page.url).path == "/data"
+
+
+def test_your_data_shows_counts_after_suggestions_sample_the_tables(page, tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(DuckDBSource, "description", "Wind fleet warehouse", raising=False)
+    _serve(page, tmp_path, agent_model="test")
+    expect(page.locator(".flowdash-home-suggestions")).to_contain_text("P cap over time in turbines", timeout=20000)
+
+    page.reload()
+    card = page.locator(".lumen-home-overview")
+    expect(card).to_contain_text("3 rows · 4 columns", timeout=20000)
+    expect(card).to_contain_text("2 rows · 2 columns")
+    expect(card).not_to_contain_text("Wind fleet warehouse")
 
 
 def test_lumen_without_a_model_opens_on_browse(page, tmp_path, monkeypatch):

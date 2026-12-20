@@ -206,19 +206,24 @@ async def test_the_provider_answers_about_the_whole_input_and_counts_its_cost(du
 
 async def test_the_nodes_cost_cap_stops_the_decision_model_after_the_call_that_passes_it(duck, jev):
     ledger = UsageLedger()
-    provider = LumenDecisionProvider(JEV, AI, concurrency=1)
+    provider = LumenDecisionProvider(JEV, AI, cache_size=2, concurrency=1)
     editor, ops = _editor(duck, _service(provider, ledger), per_row=True, cost_cap=0.0015)
     try:
         node = _node(ops)
         assert await node.regenerate() is None
+        assert len(jev.requests) == len(provider.cache) == 2
+        assert "cap" in node.message and node.table is None
+        assert ledger.month(JEV) == (pytest.approx(0.002), 2)
+
+        # The third answer evicts one of the first two, but the retry needs all three.
+        node.cost_cap = 0.01
+        await node.regenerate()
+        assert node.message == ""
+        assert list(node.table["p_yes"]) == pytest.approx([0.95, 0.55, 0.91])
+        assert len(jev.requests) == 3
+        assert ledger.month(JEV) == (pytest.approx(0.003), 3)
     finally:
         editor.dispose()
-    # The second call takes the run to $0.002, over the cap: no third call starts.
-    assert len(jev.requests) == 2
-    assert "cap" in node.message and node.table is None
-    assert ledger.month(JEV) == (pytest.approx(0.002), 2)
-    # What the calls answered is kept, so a run under a higher cap doesn't pay for them again.
-    assert len(provider.cache) == 2
 
 
 async def test_rows_decided_before_are_not_asked_about_again(duck, jev):
@@ -255,6 +260,48 @@ async def test_a_failing_decision_model_stops_early_and_keeps_no_answer(duck, je
     assert len(jev.requests) == 1
     assert node.message.startswith("The model could not answer") and "401" in node.message
     assert node.table is None and not provider.cache
+
+
+@pytest.mark.parametrize("size", [0, 1, 2])
+async def test_a_batch_larger_than_the_cache_keeps_duplicate_row_order(jev, size):
+    provider = LumenDecisionProvider(JEV, AI, cache_size=size)
+    values = [0.2, 0.8, 0.3, 0.2, 0.8]
+    rows = [{"hr": value} for value in values]
+    request = fd_decisions.DecisionRequest(Question("noul", "Q?"), [str(v) for v in values], rows)
+
+    answers = await provider(request)
+
+    assert [answer["probabilities"]["yes"] for answer in answers] == pytest.approx(values)
+    assert len(jev.requests) == 3
+    assert len(provider.cache) == size
+
+
+async def test_changing_the_project_endpoint_reasks_the_same_question(jev):
+    config = {**AI["providers"]["openrouter"], "base_url": "https://first.example/api/v1"}
+    provider = LumenDecisionProvider(JEV, lambda: {"providers": {"openrouter": config}})
+    request = fd_decisions.DecisionRequest(Question("noul", "Q?"), ["x"])
+    await provider(request)
+    config["base_url"] = "https://second.example/api/v1"
+    await provider(request)
+    config["base_url"] = "https://first.example/api/v1"
+    await provider(request)
+
+    assert [r.url.host for r in jev.requests] == ["first.example", "second.example"]
+
+
+def test_provider_identity_tracks_the_effective_endpoint_without_resolving_secrets():
+    config = {"api_key": "${UNSET_KEY}", "base_url": "https://first.example/api/v1/"}
+    provider = LumenDecisionProvider(JEV, lambda: {"providers": {"openrouter": config}})
+    direct = LumenDecisionProvider(ai_decisions.OpenRouterDecisionModel(
+        api_key="private", base_url="https://user:pass@first.example/api?key=value#fragment",
+    ))
+
+    first = provider.cache_identity
+    assert first == direct.cache_identity
+    assert first[1:] == ("https://first.example/api", "~typesafe/jev-latest")
+    config["base_url"] = "https://second.example/api/v1/"
+    assert provider.cache_identity != first
+    assert provider.label == JEV
 
 
 async def test_a_new_key_in_the_project_makes_the_decision_model_again(jev, monkeypatch):

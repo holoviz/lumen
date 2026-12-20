@@ -90,6 +90,21 @@ def test_a_chip_describes_its_table_from_the_catalog_else_its_source(context, mo
     assert chips["energy::fleet"]["description"] == "The turbines in service."
 
 
+def test_overview_uses_only_table_descriptions_before_and_after_full_read(context, monkeypatch):
+    energy = context[SOURCES_KEY]["energy"]
+    monkeypatch.setattr(energy, "description", "Wind fleet warehouse", raising=False)
+    energy.descriptions = {"fleet": {"description": "Turbines in service"}}
+    for table in ("fleet", "codes"):
+        table_columns(energy, table)
+    sampled = overview_html(context, Identity("bob"))
+    assert "Turbines in service" in sampled
+    assert "Wind fleet warehouse" not in sampled
+
+    for table in ("fleet", "codes"):
+        energy.get_schema(table)
+    assert overview_html(context, Identity("bob")) == sampled
+
+
 def test_a_chip_without_a_description_has_none(context):
     assert all("description" not in chip for chip in data_chips(context, Identity("bob")))
 
@@ -119,6 +134,8 @@ def test_questions_come_from_a_tables_time_measure_and_category_columns(context)
         {"text": "Show fleet", "columns": [], "icon": "table_rows"},
     ]
     assert table_columns(energy, "fleet") is columns
+    assert "3 rows · 4 columns" in overview_html(context, Identity("bob"))
+    assert "fleet" not in energy._schema_cache
 
 
 async def test_suggestions_ask_about_each_picked_table_first(context):

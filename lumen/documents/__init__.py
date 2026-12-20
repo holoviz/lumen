@@ -3,7 +3,7 @@
 from .coords import PageGeometry
 from .library import DocumentLibrary
 from .models import (
-    Anchor, Block, Document, DocumentError, Page,
+    Anchor, Block, Document, DocumentError, LayoutSpan, Page,
 )
 
-__all__ = ['Anchor', 'Block', 'Document', 'DocumentError', 'DocumentLibrary', 'Page', 'PageGeometry']
+__all__ = ['Anchor', 'Block', 'Document', 'DocumentError', 'DocumentLibrary', 'LayoutSpan', 'Page', 'PageGeometry']
