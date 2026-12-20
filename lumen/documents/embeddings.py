@@ -18,15 +18,16 @@ import subprocess
 import sys
 import time
 
+from collections import deque
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from threading import Lock
+from threading import Lock, Thread
 from typing import TYPE_CHECKING
 from uuid import uuid4
 
 import numpy as np
 
-if sys.platform != 'win32':
+if os.name == 'posix':
     import resource
 
 if TYPE_CHECKING:
@@ -35,6 +36,7 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 _MIB = 1024**2
+_WORKER_MEMORY = 1024 * _MIB
 _LIMIT = 64
 _BLOCK = 1024
 _ACTIVE = '''
@@ -111,6 +113,10 @@ def _load(root, profile):
 
 
 def _worker(fd, root, tier):
+    if sys.platform == 'linux':
+        inherited = resource.getrlimit(resource.RLIMIT_DATA)
+        limit = min([_WORKER_MEMORY, *(n for n in inherited if n != resource.RLIM_INFINITY)])
+        resource.setrlimit(resource.RLIMIT_DATA, (limit, limit))
     profile = _PROFILES[tier]
     fingerprint, encode = _load(Path(root), profile)
     with socket.socket(fileno=int(fd)) as channel, channel.makefile('rb') as requests:
@@ -119,7 +125,7 @@ def _worker(fd, root, tier):
             texts = json.loads(line)
             vectors = np.asarray(encode(texts), dtype='<f4')
             rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
-            if rss * (1 if sys.platform == 'darwin' else 1024) > 1024 * _MIB:
+            if rss * (1 if sys.platform == 'darwin' else 1024) > _WORKER_MEMORY:
                 raise MemoryError
             if vectors.shape != (len(texts), profile.dimensions):
                 raise ValueError('Wrong encoder dimensions.')
@@ -146,9 +152,16 @@ def _fuse(lexical, dense):
         for rank, row in enumerate(ranking, 1):
             key = row['id']
             scores[key] = scores.get(key, 0) + 1 / (60 + rank)
-            rows[key] = row
+            rows.setdefault(key, row)  # Keep the lexical row for heading-only matches.
     # Stable ties prefer lexical rank, including exact identifiers.
     return [rows[key] for key in sorted(scores, key=scores.get, reverse=True)[:_LIMIT]]
+
+
+def _drain_stderr(stream, tail):
+    # Drain continuously so a verbose native library cannot block the worker.
+    with stream:
+        while data := stream.read(1024):
+            tail.append(data)
 
 
 class LocalEncoder:
@@ -159,6 +172,7 @@ class LocalEncoder:
         self.profile = _PROFILES[tier]
         self._lock = Lock()
         self._process = None
+        self._reader = None
         self._closed = False
         self.fingerprint = None
 
@@ -168,6 +182,11 @@ class LocalEncoder:
             self._channel.close()
             self._process.kill()
             self._process.wait()
+            if self._reader is not None:
+                self._reader.join()
+                self._reader = None
+            else:
+                self._process.stderr.close()
             self._process = None
 
     def close(self):
@@ -193,6 +212,7 @@ class LocalEncoder:
                 return
             if not self.directory.is_dir():
                 raise FileNotFoundError('Document model directory unavailable.')
+            tail = deque(maxlen=2)
             self._channel, child = socket.socketpair()
             try:
                 with child:
@@ -200,12 +220,17 @@ class LocalEncoder:
                     self._process = subprocess.Popen(
                         [sys.executable, '-I', __file__, str(fd), self.directory, self.profile.tier],
                         pass_fds=(fd,), env={'TOKENIZERS_PARALLELISM': 'false', 'OPENBLAS_NUM_THREADS': '1'},
-                        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
                     )
+                reader = Thread(target=_drain_stderr, args=(self._process.stderr, tail), daemon=True)
+                reader.start()
+                self._reader = reader
                 self.fingerprint = self._receive(64, time.monotonic() + 15).decode()
-            except OSError:
+            except BaseException as exc:
                 self._channel.close()
                 self._stop()
+                if tail:
+                    exc.add_note(b''.join(tail).decode(errors='replace').strip())
                 raise
 
     def encode(self, texts, fingerprint, timeout):
@@ -238,6 +263,7 @@ class SemanticIndex:
         self.batch_size = batch_size
         self.timeout = timeout
         self._building = Lock()
+        self._retry_at = 0
         self._closed = False
         self.status = 'pending'
 
@@ -245,6 +271,9 @@ class SemanticIndex:
     def configured(cls):
         path = os.environ.get('LUMEN_DOCUMENT_MODEL')
         if not path:
+            return None
+        if os.name != 'posix':
+            logger.warning('Local document encoders require POSIX. Using lexical search.')
             return None
         tier = os.environ.get('LUMEN_DOCUMENT_ENCODER', 'static')
         if tier not in _PROFILES or not Path(path).is_absolute():
@@ -295,7 +324,12 @@ class SemanticIndex:
             head = (None, None)
             if db.execute("SELECT 1 FROM sqlite_master WHERE name='passage_dense'").fetchone():
                 head = _head(db)
-        self.encoder.start()
+        try:
+            self.encoder.start()
+        except (OSError, ValueError, RuntimeError, AssertionError, MemoryError, subprocess.SubprocessError) as exc:
+            self._retry_at = time.monotonic() + 600
+            logger.warning('Document encoder failed to start. Retrying in 10 minutes.', exc_info=True)
+            return type(exc).__name__
         fingerprint = self.encoder.fingerprint
         missing = set(active)
         if head[1] == fingerprint:
@@ -327,13 +361,18 @@ class SemanticIndex:
         return 'ready'
 
     def backfill(self, store: SQLiteStore) -> str:
-        """Run on a trusted worker, not a session or the event loop. Retry on the next tick."""
+        """Run on a trusted worker, not a session or the event loop."""
         with self._building:
+            if time.monotonic() < self._retry_at:
+                return self.status
             try:
                 self.status = self._backfill(store)
             except (OSError, ValueError, RuntimeError, MemoryError, sqlite3.Error) as exc:
                 self.status = type(exc).__name__
                 logger.warning('Document vector backfill failed (%s). Using lexical search.', self.status)
+            except Exception as exc:  # cleanup: ignore[blind-except] The scheduler must observe every worker failure.
+                self.status = type(exc).__name__
+                logger.exception('Unexpected document vector backfill failure. Using lexical search.')
             return self.status
 
     def _score(self, db, query, fingerprint):
@@ -364,7 +403,7 @@ class SemanticIndex:
         if seen != count:
             raise RuntimeError('Incomplete vector generation.')
         return db.execute('''
-            SELECT s.*, c.id, c.build, c.locator, c.start, c.end FROM json_each(?) j
+            SELECT s.*, c.id, c.build, c.locator, c.start, c.end, 1 AS semantic_only FROM json_each(?) j
             JOIN passage_chunks c ON c.id=j.value JOIN passage_builds USING (build)
             JOIN scope s USING (extraction_id) ORDER BY j.key
         ''', (json.dumps([key for _, key in best]),)).fetchall()

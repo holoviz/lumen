@@ -757,7 +757,7 @@ class ProjectDocuments:
         if self._semantic:
             await asyncio.to_thread(self._semantic.close)
         if self._backfill:
-            await self._backfill
+            await asyncio.gather(self._backfill, return_exceptions=True)
 
     def _resume_uploads(self, session, queue):
         if self._closing or session._closed or queue.owner in self._uploads:

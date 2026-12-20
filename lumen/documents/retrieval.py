@@ -157,15 +157,27 @@ def _candidates(rows, read, sources, phrase, terms):
             groups[key] = dict(table_windows(source)) if isinstance(source, Page) else {}
         source, cuts, ranges = sources[key]
         a, b = row['start'], row['end']
-        if group := groups[key].get((a, b)):
+        group = groups[key].get((a, b))
+        if group:
             # A header boosts the row group but cannot stand in for a matched cell.
-            for ref in group.refs:
-                for left, right in _ranges(source.text[ref.start:ref.end], ref.start, phrase, terms, cuts):
-                    yield row, key, left, right
-            continue
-        matches = ranges[a, b] = _ranges(source.text[a:b], a, phrase, terms, cuts)
-        for left, right in matches or ((a, a + 1),):
-            yield row, key, left, right
+            matches = [
+                match for ref in group.refs
+                for match in _ranges(source.text[ref.start:ref.end], ref.start, phrase, terms, cuts)
+            ]
+        else:
+            matches = ranges[a, b] = _ranges(source.text[a:b], a, phrase, terms, cuts)
+        if matches:
+            for left, right in matches:
+                yield row, key, left, right, False
+        elif row['semantic_only']:
+            # A dense score locates a chunk, not a particular word within it.
+            if group:
+                for ref in group.refs:
+                    yield row, key, ref.start, ref.end, True
+            else:
+                yield row, key, a, b, True
+        elif not group:
+            yield row, key, a, a + 1, False
 
 
 def _merge(spans, key, start, end, left, right, lower, upper):
@@ -193,12 +205,18 @@ def ranked_passages(rows, phrase, terms, budget, partial, read) -> SearchResult:
         if candidate is None:
             partial = True
             break
-        row, key, left, right = candidate
-        if any(other == key and lo <= left and right <= hi for other, lo, hi, _ in spans):
-            continue
+        row, key, left, right, semantic_only = candidate
         source, cuts, _ = sources[key]
         text = source.text
-        size = min(budget, 1024, right - left + 512)
+        if semantic_only:
+            left, right = _trim(cuts, left, min(right, left + min(budget, 1024)))
+            if right <= left:
+                continue
+            size = right - left
+        else:
+            size = min(budget, 1024, right - left + 512)
+        if any(other == key and lo <= left and right <= hi for other, lo, hi, _ in spans):
+            continue
         lo, hi = 0, len(text)
         if isinstance(source, Page) and (source.layout or source.tables):
             bounds = next(((a, b) for a, b in source.search_ranges() if a <= left < b), None)

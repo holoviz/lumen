@@ -1,10 +1,12 @@
 import asyncio
 import os
+import signal
 import threading
 
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from io import BytesIO
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import numpy as np
@@ -14,8 +16,8 @@ from lumen.documents import DocumentError, embeddings, index
 from lumen.documents.chunking import Section
 from lumen.documents.embeddings import LocalEncoder, Profile, SemanticIndex
 from lumen.documents.index import PassageIndex
-from lumen.documents.models import LayoutSpan
-from lumen.documents.policy import Access, Policy
+from lumen.documents.models import LayoutSpan, TableCandidate, TableCell
+from lumen.documents.policy import Policy
 from lumen.documents.retrieval import IndexedLibrary, Search
 from lumen.tests.documents.test_index import (
     collection, page, passages, publish, store,
@@ -40,6 +42,100 @@ def test_configuration_is_off_by_default_and_static_is_local(tmp_path, monkeypat
     assert SemanticIndex.configured().encoder.profile.tier == 'bge'
     monkeypatch.setenv('LUMEN_DOCUMENT_MODEL', 'organization/remote-model')
     assert SemanticIndex.configured() is None
+
+
+def test_configured_encoder_requires_posix(tmp_path, monkeypatch, caplog):
+    monkeypatch.setenv('LUMEN_DOCUMENT_MODEL', str(tmp_path))
+    monkeypatch.setattr(embeddings, 'os', SimpleNamespace(name='nt', environ=os.environ))
+    assert SemanticIndex.configured() is None
+    assert 'POSIX' in caplog.text
+
+
+@pytest.fixture
+def model_dir(tmp_path):
+    pytest.importorskip('model2vec')
+    from safetensors.numpy import save_file
+    from tokenizers import Tokenizer, models, pre_tokenizers
+
+    vocab = {'[UNK]': 0, 'river': 1, 'stream': 2, 'desert': 3}
+    tokenizer = Tokenizer(models.WordLevel(vocab, unk_token='[UNK]'))
+    tokenizer.pre_tokenizer = pre_tokenizers.Whitespace()
+    tokenizer.save(str(tmp_path / 'tokenizer.json'))
+    weights = np.zeros((len(vocab), 256), dtype=np.float32)
+    weights[1:3, 0] = 1
+    weights[3, 1] = 1
+    save_file({'embeddings': weights}, tmp_path / 'model.safetensors')
+    return tmp_path
+
+
+def test_local_worker_restarts_after_a_query_timeout(passages, collection, model_dir):
+    publish(passages, collection, 'River|Desert')
+    encoder = LocalEncoder(model_dir)
+    semantic = passages.semantic = SemanticIndex(encoder)
+    try:
+        assert semantic.backfill(passages.store) == 'ready'
+        fingerprint = encoder.fingerprint
+        assert len(fingerprint) == 64
+        result = passages.search('stream')
+        assert [hit.quote for hit in result.hits] == ['River']
+        process = encoder._process
+        process.send_signal(signal.SIGSTOP)
+        os.waitpid(process.pid, os.WUNTRACED)
+        semantic.timeout = 0.1
+        fallback = passages.search('desert')
+        assert fallback.strategy == 'lexical: TimeoutError'
+        assert [hit.quote for hit in fallback.hits] == ['Desert']
+        assert process.poll() is not None
+        assert encoder.fingerprint is None
+        semantic.timeout = 2
+        assert semantic.backfill(passages.store) == 'ready'
+        assert encoder.fingerprint == fingerprint
+        assert passages.search('stream') == result
+    finally:
+        semantic.close()
+
+
+@pytest.mark.parametrize(('failure', 'cause'), [('missing', 'model.safetensors'), ('shape', 'Expected Potion')])
+def test_failed_start_reports_cause_once_and_backs_off(
+    passages, collection, model_dir, monkeypatch, caplog, failure, cause,
+):
+    from safetensors.numpy import save_file
+
+    model = model_dir / 'model.safetensors'
+    weights = model.read_bytes()
+    if failure == 'missing':
+        model.unlink()
+    else:
+        save_file({'embeddings': np.zeros((4, 2), dtype=np.float32)}, model)
+    publish(passages, collection, 'River')
+    semantic = passages.semantic = SemanticIndex(LocalEncoder(model_dir))
+    clock = Mock(wraps=embeddings.time)
+    monkeypatch.setattr(embeddings, 'time', clock)
+    try:
+        assert semantic.backfill(passages.store) == 'OSError'
+        assert cause in caplog.text
+        assert passages.search('river').strategy == 'lexical: OSError'
+        model.write_bytes(weights)
+        assert semantic.backfill(passages.store) == 'OSError'
+        assert len(caplog.records) == 1
+        clock.monotonic.return_value = embeddings.time.monotonic() + 601
+        assert semantic.backfill(passages.store) == 'ready'
+    finally:
+        semantic.close()
+
+
+def test_spawn_failure_closes_both_sockets(passages, collection, tmp_path, monkeypatch):
+    publish(passages, collection, 'River')
+    pair = embeddings.socket.socketpair()
+    monkeypatch.setattr(embeddings.socket, 'socketpair', lambda: pair)
+    monkeypatch.setattr(embeddings.subprocess, 'Popen', Mock(side_effect=AssertionError))
+    semantic = passages.semantic = SemanticIndex(LocalEncoder(tmp_path))
+    try:
+        assert semantic.backfill(passages.store) != 'ready'
+        assert all(sock.fileno() == -1 for sock in pair)
+        assert passages.search('river').hits[0].quote == 'River'
+    finally:
+        semantic.close()
 
 
 @pytest.mark.parametrize('change', [
@@ -67,6 +163,37 @@ def test_cosine_and_fusion_preserve_lexical_and_verbatim_evidence(passages, coll
     assert sum(len(h.quote) for h in narrow.hits) <= 6
     assert semantic.encoder.batches[0] == ['p:depth only', 'p:river gauge', 'p:water meter']
     assert semantic.encoder.batches[1] == ['q:water depth']
+
+
+def test_semantic_only_quote_covers_the_scored_chunk(passages, store, collection, semantic):
+    text = 'sample ' * 450 + 'river gauge reading ' + 'sample ' * 250
+    publish(passages, collection, text)
+    with store.transaction() as db:
+        (start, end), = db.execute("SELECT start, end FROM passage_chunks WHERE literal LIKE '%river%'")
+    assert 0 < start < end < len(text)
+    assert semantic.backfill(store) == 'ready'
+    result = passages.search('paraphrase')
+    hit, = result.hits
+    assert start <= hit.start < hit.end <= end
+    assert hit.quote == text[hit.start:hit.end]
+    assert 'river gauge reading' in hit.quote
+    assert result.offsets == ((),)
+
+
+def test_semantic_table_hits_stay_in_cells_and_headings_do_not_match_data(passages, collection, semantic):
+    def extract(stream, version):
+        source = page(version, 'Site River Gauge')
+        header = TableCell(0, 0, 'Site', ((0, 4),), page=1, quad=source.quads[0])
+        first = TableCell(1, 0, 'River', ((5, 10),), page=1, quad=source.quads[5])
+        second = TableCell(2, 0, 'Gauge', ((11, 16),), page=1, quad=source.quads[11])
+        table = TableCandidate('a', version.document_id, version.version, version.extraction_id,
+                               'ruled', '', ('Site',), ((header,), (first,), (second,)), 1.0, ())
+        yield replace(source, tables=(table,))
+
+    publish(passages, collection, 'file', extract=extract)
+    assert semantic.backfill(passages.store) == 'ready'
+    assert [h.quote for h in passages.search('paraphrase').hits] == ['River', 'Gauge']
+    assert [h.quote for h in passages.search('site').hits] == ['Site']
 
 
 def test_overlapping_windows_return_one_copy_of_a_match(passages, collection, semantic):
@@ -179,7 +306,7 @@ def test_late_backfill_cannot_publish_over_a_new_generation(passages, collection
             assert not db.execute('SELECT 1 FROM passage_vectors').fetchone()
 
 
-@pytest.mark.parametrize('failure', ['missing', 'quota', 'timeout', 'bad_shape', 'nan', 'failed_batch'])
+@pytest.mark.parametrize('failure', ['missing', 'quota', 'timeout', 'bad_shape', 'nan', 'failed_batch', 'unexpected'])
 def test_failed_backfill_never_publishes_partial_vectors(tmp_path, passages, store, collection, semantic, failure):
     publish(passages, collection, 'River|Water|River|River')
     expected = PassageIndex(store).search('water')
@@ -191,7 +318,7 @@ def test_failed_backfill_never_publishes_partial_vectors(tmp_path, passages, sto
         broken.max_bytes = 1
     else:
         error = {'timeout': TimeoutError(), 'bad_shape': [[1]], 'nan': [[1, np.nan]] * 2,
-                 'failed_batch': RuntimeError('private error')}[failure]
+                 'failed_batch': RuntimeError('private error'), 'unexpected': KeyError('unknown output')}[failure]
         broken.encoder.encode = Mock(side_effect=[np.ones((2, 2)), error])
     try:
         assert broken.backfill(store) != 'ready'

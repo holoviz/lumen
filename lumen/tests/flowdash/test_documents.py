@@ -651,6 +651,16 @@ def test_rollback_on_revocation_between_authorization_and_commit(service):
 
 
 @posix
+async def test_failed_document_backfill_does_not_break_shutdown(service):
+    async def fail():
+        raise RuntimeError("Worker failed")
+
+    service._backfill = asyncio.create_task(fail())
+    await service.close()
+    assert service._backfill.done()
+
+
+@posix
 async def test_failed_probe_never_starts_workers(service, monkeypatch):
     monkeypatch.setattr(PodmanLauncher, "check", AsyncMock(side_effect=DocumentError("containment_required", "offline")))
     with pytest.raises(DocumentError, match="offline"):

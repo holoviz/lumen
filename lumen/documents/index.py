@@ -99,7 +99,7 @@ _RANK = '''
                tf * 2.2 / (tf + 1.2 * (0.25 + 0.75 * tokens / avg_len))) AS score
         FROM frequencies CROSS JOIN corpus GROUP BY id
     )
-    SELECT s.*, c.id, c.build, c.locator, c.start, c.end
+    SELECT s.*, c.id, c.build, c.locator, c.start, c.end, 0 AS semantic_only
     FROM scores JOIN passage_chunks c USING (id)
     JOIN passage_builds b USING (build) JOIN scope s USING (extraction_id)
     ORDER BY instr(c.literal, :phrase) > 0 DESC, CASE WHEN :boost THEN identifier_hits(c.literal) END DESC,

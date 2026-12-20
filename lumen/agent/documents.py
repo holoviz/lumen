@@ -71,7 +71,7 @@ async def list_documents(ctx: RunContext[FlowDashDeps]) -> dict:
 
 
 async def search_documents(ctx: RunContext[FlowDashDeps], query: str) -> dict:
-    """Search document text. Hybrid search also returns related passages. Repeat while more is true."""
+    """Search document text, ignoring case. Hybrid search also returns related passages. Repeat while more is true."""
     turn = _turn(ctx)
     if not query.strip() or len(query) > 512:
         return {'status': 'error', 'reason': 'Use 1 to 512 characters.'}
