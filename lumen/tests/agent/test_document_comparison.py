@@ -12,6 +12,9 @@ import pytest
 
 from pydantic_ai.messages import ToolCallPart
 
+# lumen.flowdash.access imports duckdb, which the minimal test-core environment omits.
+pytest.importorskip("duckdb")
+
 from lumen.agent import AgentSession
 from lumen.agent.documents import (
     STALE, UNVERIFIED, DocumentAccess, DocumentTurn, compare_documents,
