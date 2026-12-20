@@ -67,7 +67,7 @@ from pathlib import Path
 import panel as pn
 import param
 
-from ..sources.base import Source
+from ..sources.base import Source, source_root
 from ..sources.ingest import read_file_to_dataframes
 from .access import is_admin
 from .project import (
@@ -196,7 +196,7 @@ def read_file(context: dict[str, t.Any], file: t.BinaryIO, alias: str, filename:
     """CSV, TSV, Parquet and JSON Lines: a DuckDB source reading the stored file, as ``lumen serve`` reads a served one."""
     from ..sources.data import resolve_data
 
-    (source,) = resolve_data([(alias, str(context["path"]))], root=context.get("project_dir"))
+    (source,) = resolve_data([(alias, str(context["path"]))])
     return source
 
 
@@ -230,7 +230,7 @@ def read_frames(context: dict[str, t.Any], file: t.BinaryIO, alias: str, filenam
         path = directory / f"{table}.parquet"
         _write_parquet(frame, path)
         items.append((table, str(path)))
-    (source,) = resolve_data(items, root=context.get("project_dir"))
+    (source,) = resolve_data(items)
     return source
 
 
@@ -604,10 +604,10 @@ class Uploads:
     def __init__(
         self, directory: str | os.PathLike, sources: dict[str, Source],
         formats: Mapping[str, UploadFormat] | None = None, project: Project | None = None,
-        trash_days: float = TRASH_DAYS, *, project_dir: Path | None = None,
+        trash_days: float = TRASH_DAYS, *, project_dir: str | os.PathLike | None = None,
     ):
-        self.directory = Path(directory)
-        self.project_dir = project_dir
+        self.project_dir = Path(project_dir).resolve() if project_dir is not None else None
+        self.directory = self.project_dir / directory if self.project_dir is not None else Path(directory)
         self.sources = sources
         self.formats = dict(upload_formats() if formats is None else formats)
         self.project = project
@@ -751,7 +751,8 @@ class Uploads:
         context = {"path": path, "directory": directory, "sheet": upload.sheet, "user": upload.uploaded_by}
         if self.project_dir is not None:
             context["project_dir"] = self.project_dir
-        source = upload_format.handler(context, io.BytesIO(content), upload.ref, upload.filename)
+        with source_root(self.project_dir):
+            source = upload_format.handler(context, io.BytesIO(content), upload.ref, upload.filename)
         if source is None:
             raise UploadError(f"{upload.filename} could not be read as {upload_format.label}.")
         with param.edit_constant(source):
@@ -1018,7 +1019,8 @@ class Uploads:
         if problems := connector.problems(values):
             raise UploadError(" ".join(problems))
         try:
-            source = connector.build(values)
+            with source_root(self.project_dir):
+                source = connector.build(values)
         except (ConnectorError, UploadError) as exc:
             raise UploadError(str(exc)) from None
         with param.edit_constant(source):

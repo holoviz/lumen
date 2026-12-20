@@ -15,7 +15,7 @@ from functools import cache, partial
 from importlib.util import find_spec
 from pathlib import Path, PurePosixPath
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import parse_qsl, urlsplit
 
 import param
 
@@ -25,7 +25,7 @@ from panel_flowdash.app import FlowDashApp
 from panel_flowdash.project import parse_project_data
 
 from ..config import config
-from ..sources.base import Source
+from ..sources.base import Source, source_root
 from ..sources.data import PROVIDED_SOURCE_NAME
 from .access import parse_analysis_access
 from .analysis import (
@@ -83,7 +83,9 @@ class _DataFile:
     """A data file ``lumen serve`` reads into the one DuckDB source of all data files."""
 
     text: str
-    """The path or URL as given."""
+    """The path or URL to read."""
+    given: str
+    """The path without the app's directory prefix, for saved table names."""
     key: str
     """The resolved path, or the URL, so a file given twice is read once."""
     stem: str
@@ -92,7 +94,7 @@ class _DataFile:
     remote: bool
 
     @classmethod
-    def of(cls, text: str) -> _DataFile | None:
+    def of(cls, text: str, root: Path | None = None) -> _DataFile | None:
         remote = "://" in text
         path = PurePosixPath(urlsplit(text).path) if remote else Path(text).resolve()
         name = path.name
@@ -100,9 +102,12 @@ class _DataFile:
             return None
         stem, _, extension = name.rpartition(".")
         # A folder counts only when given, never the working directory's name.
-        given_folder = remote or Path(text).parent != Path(".")
-        return cls(text, text if remote else str(path), _slug(stem) or "data", _slug(extension),
-                   _slug(path.parent.name) if given_folder else "", remote)
+        given = text
+        if not remote and root is not None and Path(text).is_relative_to(root):
+            given = str(Path(text).relative_to(root))
+        parent = path.parent if remote else Path(given).parent
+        return cls(text, given, text if remote else str(path), _slug(stem) or "data", _slug(extension),
+                   _slug(parent.name), remote)
 
 
 def _slug(text: str) -> str:
@@ -135,7 +140,7 @@ def _numbered(names: Sequence[str]) -> list[str]:
 
 
 def _served_files(
-    data: Sequence[str | os.PathLike | Source],
+    data: Sequence[str | os.PathLike | Source], root: Path,
 ) -> tuple[list[_DataFile], str | None, list[str]]:
     """
     The data files of ``data`` in command-line order, a folder standing for
@@ -158,7 +163,7 @@ def _served_files(
         else:
             continue
         for entry in texts:
-            if (file := _DataFile.of(entry)) is not None:
+            if (file := _DataFile.of(entry, root)) is not None:
                 files.setdefault(file.key, file)
     folder = given[0] if len(given) == 1 else None
     return list(files.values()), folder, sorted({name for name in given if name})
@@ -173,7 +178,7 @@ def _source_name(files: Sequence[_DataFile], folder: str | None) -> str:
     return "data" if any(file.remote for file in files) else "local"
 
 
-def _legacy_tables(files: Sequence[_DataFile], tables: Sequence[str], root: Path) -> dict[str, str]:
+def _legacy_tables(files: Sequence[_DataFile], tables: Sequence[str]) -> dict[str, str]:
     """
     Names earlier releases gave the files' tables, by the table each now
     names: the path as given (``x_a_csv`` for ``x/a.csv``) and the file name
@@ -184,10 +189,7 @@ def _legacy_tables(files: Sequence[_DataFile], tables: Sequence[str], root: Path
 
     claims: dict[str, set[str]] = {}
     for file, table in zip(files, tables, strict=True):
-        names = {normalize_table_name(file.text), f"{file.stem}_{file.extension}"}
-        # Saved queries may use the relative path from before the app anchored it.
-        if not file.remote and Path(file.text).is_relative_to(root):
-            names.add(normalize_table_name(str(Path(file.text).relative_to(root))))
+        names = {normalize_table_name(file.given), f"{file.stem}_{file.extension}"}
         if file.parent:
             names.add(f"{file.parent}_{file.stem}_{file.extension}")
         for name in names:
@@ -204,16 +206,24 @@ def data_path(path: str, directory: Path) -> str:
         return path
     if "://" not in path:
         return str(directory / path)
-    if path.startswith(("sqlite:///", "duckdb:///")):
-        scheme, file = path.split(":///", 1)
-        file, mark, query = file.partition("?")
-        if file and file != ":memory:" and not Path(file).is_absolute():
-            return f"{scheme}:///{directory / file}{mark}{query}"
-    return path
+    if not path.startswith(("sqlite:///", "duckdb:///")):
+        return path
+    scheme, file = path.split(":///", 1)
+    file, mark, query = file.partition("?")
+    prefix = ""
+    if scheme == "sqlite":
+        if ("mode", "memory") in parse_qsl(query):
+            return path
+        # SQLite recognizes URI options only when the filename starts with file:.
+        if file.startswith("file:"):
+            prefix, file = "file:", file.removeprefix("file:")
+    if not file or file == ":memory:" or file.startswith("/") or Path(file).is_absolute():
+        return path
+    return f"{scheme}:///{prefix}{(directory / file).as_posix()}{mark}{query}"
 
 
 def resolve_sources(
-    data: Sequence[str | os.PathLike | Source], *, project_dir: Path | None = None,
+    data: Sequence[str | os.PathLike | Source], *, project_dir: str | os.PathLike | None = None,
 ) -> list[Source]:
     """
     Sources for files, folders, URLs, database connection strings or
@@ -233,10 +243,11 @@ def resolve_sources(
     from .nodes import add_legacy_tables, set_served_files
 
     if project_dir is not None:
+        project_dir = Path(project_dir).resolve()
         data = [
             data_path(str(item), project_dir) if isinstance(item, (str, os.PathLike)) else item for item in data
         ]
-    files, folder, folders = _served_files(data)
+    files, folder, folders = _served_files(data, project_dir or Path.cwd())
     tables = _numbered([file.stem for file in files])
     stems = [file.stem for file in files]
     if clashing := [(table, file) for file, table in zip(files, tables, strict=True) if stems.count(file.stem) > 1]:
@@ -260,7 +271,8 @@ def resolve_sources(
             continue
         items.append(text)
         positions.append(position)
-    sources = resolve_data(items, root=project_dir)
+    with source_root(project_dir):
+        sources = resolve_data(items)
     provided = next((s for s in sources if s.name == PROVIDED_SOURCE_NAME), None) if files else None
     others = [s for s in sources if s is not provided]
     passed = {id(item) for item in data if isinstance(item, Source)}
@@ -268,7 +280,7 @@ def resolve_sources(
     if provided is not None:
         with param.edit_constant(provided):
             provided.name = _source_name(files, folder)
-        add_legacy_tables(provided, _legacy_tables(files, tables, provided.root))
+        add_legacy_tables(provided, _legacy_tables(files, tables))
         _FILES[provided] = (files, folders)
         set_served_files(provided, {table: file.text for file, table in zip(files, tables, strict=True)})
     if len(others) != len(positions):
@@ -516,18 +528,13 @@ def build_project_routes(
         so a library such as lumen-anndata needs no agent factory of its own.
     """
     root = Path(project_dir).resolve() if project_dir is not None else None
-    if root is not None:
-        directory = root
-        if project is not None and not isinstance(project, Project):
-            project = directory / project
-        if db_path != ":memory:":
-            db_path = directory / (db_path or "dashboards.db")
-        if upload_dir:
-            upload_dir = directory / upload_dir
-    else:
-        path = project.path if isinstance(project, Project) else project
-        directory = Path(path).resolve().parent if path else Path.cwd()
-        db_path = db_path or Path.cwd() / "dashboards.db"
+    base = root or Path.cwd()
+    if project is not None and not isinstance(project, Project):
+        project = (base / project).resolve()
+    path = project.path if isinstance(project, Project) else project
+    directory = root or (Path(path).resolve().parent if path else base)
+    if str(db_path) != ":memory:":
+        db_path = base / (db_path or "dashboards.db")
     sources = source_refs(resolve_sources(data, project_dir=root))
     aliases = source_aliases(sources)
     name_sources(sources)

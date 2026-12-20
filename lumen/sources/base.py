@@ -14,6 +14,7 @@ import warnings
 import weakref
 
 from concurrent import futures
+from contextvars import ContextVar
 from functools import wraps
 from itertools import product
 from os.path import basename
@@ -72,6 +73,19 @@ if TYPE_CHECKING:
     except ImportError:
         dd = None  # type: ignore
         DataFrameTypes = (pd.DataFrame,)
+
+
+_SOURCE_ROOT: ContextVar[Path | None] = ContextVar('lumen_source_root', default=None)
+
+
+@contextlib.contextmanager
+def source_root(root: Path | None):
+    """Default cache root for sources a factory builds, including outside a Panel session."""
+    token = _SOURCE_ROOT.set(root)
+    try:
+        yield
+    finally:
+        _SOURCE_ROOT.reset(token)
 
 
 def _to_enum_list(values: Any, has_nulls: bool) -> list:
@@ -457,7 +471,8 @@ class Source(MultiTypeComponent):
         return source_type(refs=refs, **resolved_spec)
 
     def __init__(self, **params):
-        params['root'] = Path(params['root'] if 'root' in params else config.root)
+        root = params.get('root')
+        params['root'] = Path(root if root is not None else _SOURCE_ROOT.get() or config.root)
         super().__init__(**params)
         self.param.watch(self.clear_cache, self._reload_params)
         self._cache = {}
