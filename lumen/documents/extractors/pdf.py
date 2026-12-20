@@ -3,6 +3,7 @@
 import json
 import math
 import sys
+import unicodedata
 
 from io import BytesIO
 
@@ -13,8 +14,9 @@ MAX_SECONDS = 60
 # Characters a reader never sees: bidirectional embeddings, overrides and isolates, and Unicode tags.
 # Keep in sync with lumen.documents.models.HIDDEN; this helper runs without the package.
 HIDDEN = frozenset([*range(0x202A, 0x202F), *range(0x2066, 0x206A), *range(0xE0000, 0xE0080)])
-# A font box shorter than this, in PDF units, is too small to read at any normal zoom.
+# A font box shorter or narrower than this, in PDF units, is too small to read at any normal zoom.
 MIN_HEIGHT = 1.0
+MIN_WIDTH = 0.5
 
 
 def _lower(resource, kind, value):
@@ -49,16 +51,22 @@ def _rectangle(rect):
     return [min(x0, x1), min(y0, y1), max(x0, x1), max(y0, y1)]
 
 
-def _hidden(textpage, index, bounds, crop):
-    """Whether a placed glyph lies entirely outside the crop box or is too small to read."""
+def _visible(media, crop):
+    """The area a viewer renders: the crop box clipped to the media box."""
+    return [max(media[0], crop[0]), max(media[1], crop[1]), min(media[2], crop[2]), min(media[3], crop[3])]
+
+
+def _hidden(textpage, index, char, bounds, visible):
+    """Whether a placed glyph lies outside the visible area or is too small to read."""
     left, bottom, right, top = bounds
-    if right < crop[0] or left > crop[2] or top < crop[1] or bottom > crop[3]:
+    if right <= visible[0] or left >= visible[2] or top <= visible[1] or bottom >= visible[3]:
         return True
-    _, low, _, high = textpage.get_charbox(index, loose=True)
-    return high - low < MIN_HEIGHT
+    l_left, low, l_right, high = textpage.get_charbox(index, loose=True)
+    # Combining marks can legitimately have no advance width of their own.
+    return high - low < MIN_HEIGHT or (l_right - l_left < MIN_WIDTH and not unicodedata.combining(char))
 
 
-def _glyphs(textpage, raw, crop):
+def _glyphs(textpage, raw, visible):
     """Text and boxes of the glyphs a reader can see, dropping hidden characters and placements."""
     count = textpage.count_chars()
     if count < 0:
@@ -84,7 +92,7 @@ def _glyphs(textpage, raw, crop):
         if 0xD800 <= code <= 0xDFFF:
             return {'error': 'unmappable'}
         char = chr(code)
-        if code in HIDDEN or (bounds is not None and not char.isspace() and _hidden(textpage, index, bounds, crop)):
+        if code in HIDDEN or (bounds is not None and not char.isspace() and _hidden(textpage, index, char, bounds, visible)):
             continue
         chars.append(char)
         boxes.append(bounds)
@@ -130,8 +138,8 @@ def _extract(data, number, pixels=MAX_PIXELS):
                 return {'error': 'corrupt'}
             if math.ceil(width * unit) * math.ceil(height * unit) > pixels:
                 return {'error': 'pixel_limit'}
-            crop = _rectangle(metadata.cropbox)
-            result = _glyphs(page.get_textpage(), raw, crop)
+            media, crop = _rectangle(metadata.mediabox), _rectangle(metadata.cropbox)
+            result = _glyphs(page.get_textpage(), raw, _visible(media, crop))
             if 'error' in result:
                 return result
             status = 'ok'
@@ -141,7 +149,7 @@ def _extract(data, number, pixels=MAX_PIXELS):
                 status = 'needs_ocr' if next(images, None) is not None else 'empty'
             result.update(
                 status=status, page_count=count, rotation=page.get_rotation(),
-                media_box=_rectangle(metadata.mediabox), crop_box=crop, user_unit=unit,
+                media_box=media, crop_box=crop, user_unit=unit,
             )
             return result
     except MemoryError:
@@ -157,10 +165,19 @@ def _extract(data, number, pixels=MAX_PIXELS):
         return {'error': 'corrupt'}
 
 
+def _arguments(argv):
+    """Page number, then optional pixel, memory and CPU-second limits, each defaulting on its own."""
+    number, *rest = map(int, argv)
+    defaults = (MAX_PIXELS, MAX_MEMORY, MAX_SECONDS)
+    if len(rest) > len(defaults):
+        raise SystemExit('usage: pdf.py PAGE [PIXELS [MEMORY [SECONDS]]]')
+    return (number, *rest, *defaults[len(rest):])
+
+
 if __name__ == '__main__':
     import resource
 
-    number, pixels, memory, seconds = map(int, [*sys.argv[1:], MAX_PIXELS, MAX_MEMORY, MAX_SECONDS][:4])
+    number, pixels, memory, seconds = _arguments(sys.argv[1:])
     try:
         limit_resources(resource, memory, seconds)
         result = _extract(sys.stdin.buffer.read(), number, pixels)

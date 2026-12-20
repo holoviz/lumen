@@ -384,6 +384,10 @@ class SQLiteStore:
             'UPDATE documents SET current_version = ?, title = ?, generation = generation + 1 WHERE document_id = ?',
             (result.version, title, document_id),
         )
+        if current:
+            # The replaced version's text stops being searchable now, as on delete().
+            from .index import cleanup_index
+            cleanup_index(db, time.time())
         return result
 
     def set_policy(self, collection_id: str, policy: Policy, *, document_id: str | None = None) -> None:

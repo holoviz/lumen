@@ -2,6 +2,7 @@ import asyncio
 import json
 import os
 import sqlite3
+import zlib
 
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
@@ -69,6 +70,10 @@ def test_replace_and_delete_exclude_stale_postings_before_cleanup(passages, stor
     assert passages.search('beta').status == 'not_found'
     assert passages.search('gamma').hits[0].version == second.version
     assert passages.search('alpha').hits[0].extraction_id == second.extraction_id
+    with store.transaction() as db:
+        # Replacing a version removes its text at once, as deleting does.
+        assert not db.execute("SELECT 1 FROM passage_fts WHERE passage_fts MATCH 'beta'").fetchone()
+        assert [r[0] for r in db.execute('SELECT extraction_id FROM passage_builds')] == [second.extraction_id]
     store.cleanup()
     with store.transaction() as db:
         assert db.execute('SELECT count(*) FROM passage_sources').fetchone()[0] == 2
@@ -476,12 +481,26 @@ def test_glyphs_are_stored_compactly_and_decoded_on_access(passages, store, coll
     assert isinstance(stored, bytes)
     assert len(stored) * 4 < len(json.dumps(page(version, text).quads, separators=(',', ':')))
     result = passages.read(version.document_id)
-    assert isinstance(result.quads, index.Glyphs)
+    assert isinstance(result.quads, index.Glyphs) and result.quads._values is None
     assert result == page(version, text)
     assert result.quads[6] is None and result.quads[-2] == quad((len(text) - 2, 1, len(text) - 1, 2))
     assert result.quads[:2] == page(version, text).quads[:2]
     hit = passages.search('needle').hits[0]
     assert hit.quads == tuple(q for q in page(version, text).quads[hit.start:hit.end] if q)
+
+
+@pytest.mark.parametrize('data', [b'G1', b'G1\x01\x00\x00\x00not zlib', b'G1\x01\x00\x00\x00' + zlib.compress(b'odd')])
+def test_corrupt_glyph_data_is_reported_as_corrupt(data):
+    with pytest.raises(DocumentError) as error:
+        index.Glyphs(data)[0]
+    assert error.value.code == 'corrupt'
+
+
+def test_glyphs_compare_like_a_tuple():
+    quads = (quad((0, 1, 1, 2)), None)
+    glyphs = index.Glyphs(index.Glyphs.pack(quads))
+    assert glyphs == quads and hash(glyphs) == hash(quads)
+    assert glyphs != list(quads)
 
 
 def test_json_glyphs_from_an_earlier_index_still_read(passages, store, collection):
@@ -518,12 +537,12 @@ def test_search_loads_a_bounded_number_of_pages(passages, collection, monkeypatc
 
 def test_titles_drop_characters_that_hide_or_reorder_text(passages, store, collection):
     passages.publish(
-        store.prepare(collection, 'file'), BytesIO(b'alpha'), title='invoice‮txt.exe\U000e0041',
+        store.prepare(collection, 'file'), BytesIO(b'alpha'), title='invoice\u202etxt.exe\U000e0041',
         parser_profile='pdf-1', extract=pages,
     )
     assert [d.title for d in store.list()] == ['invoicetxt.exe']
     with pytest.raises(ValueError):
         passages.publish(
-            store.prepare(collection, 'other'), BytesIO(b'beta'), title='⁦⁩',
+            store.prepare(collection, 'other'), BytesIO(b'beta'), title='\u2066\u2069',
             parser_profile='pdf-1', extract=pages,
         )

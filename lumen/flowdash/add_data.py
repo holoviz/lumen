@@ -331,9 +331,14 @@ class AddDataDialog(Viewer):
         to enter a source's credentials again.
         """
         admin = is_admin(self._app)
+        # Whatever was still being listed or read belongs to the file chosen before.
+        self._picked += 1
+        self._run += 1
         with pn.io.hold():
             self._content, self._filename, self._preview, self._source = None, "", None, None
+            self._previewing.visible = False
             self._chosen.object = "No file chosen"
+            self._file.label = "Choose a file"
             self._name.value = ""
             self._sheet.param.update(options={ALL_SHEETS: ""}, value="", visible=False)
             self._location.value = location
@@ -362,6 +367,9 @@ class AddDataDialog(Viewer):
 
     def _forget(self):
         """Drop the file, the source read and every secret typed, including a location's password."""
+        self._picked += 1
+        self._run += 1
+        self._previewing.visible = False
         self._content = None
         self._source = None
         self._read_inputs = None
@@ -400,8 +408,12 @@ class AddDataDialog(Viewer):
         if refusal is not None:
             self._run += 1
             with pn.io.hold():
-                self._content, self._preview, self._source = None, None, None
+                self._content, self._filename, self._preview, self._source = None, "", None, None
                 self._preview_pane.object = ""
+                self._previewing.visible = False
+                self._chosen.object = "No file chosen"
+                self._file.label = "Choose a file"
+                self._sheet.param.update(options={ALL_SHEETS: ""}, value="", visible=False)
                 self._sync_submit()
                 self._fail(refusal)
             return

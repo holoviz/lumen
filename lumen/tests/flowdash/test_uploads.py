@@ -1,4 +1,5 @@
 """Uploading data files: the handler registry, the uploads: section, the store, the dialog and the catalog."""
+import asyncio
 import hashlib
 import io
 import json
@@ -448,6 +449,46 @@ async def test_the_dialog_lists_sheets_off_the_event_loop_only_for_an_uploader(p
     assert len(threads) == 1 and dialog._content is None and "turned off" in dialog._alert.object
 
 
+async def test_closing_the_dialog_drops_a_sheet_listing_still_in_flight(uploads, monkeypatch):
+    import threading
+
+    from lumen.flowdash import add_data
+
+    started, release = threading.Event(), threading.Event()
+
+    def sheets(content):
+        started.set()
+        release.wait(5)
+        return ["Q1", "Q2"]
+
+    monkeypatch.setattr(add_data, "excel_sheets", sheets)
+    dialog = UploadDialog(uploads, App())
+    dialog.open()
+    dialog._file.filename = "Book 1.xlsx"
+    picking = asyncio.create_task(dialog._on_file(SimpleNamespace(new=b"PK\x03\x04")))
+    await asyncio.to_thread(started.wait, 5)
+    dialog.close()
+    dialog.open()
+    release.set()
+    await picking
+    assert dialog._content is None and dialog._filename == "" and not dialog._sheet.visible
+    assert dialog._chosen.object == "No file chosen" and not dialog._previewing.visible
+
+
+def test_a_refused_file_clears_the_file_chosen_before(project, uploads):
+    pytest.importorskip("openpyxl")
+    dialog = UploadDialog(uploads, App())
+    dialog.open()
+    dialog.choose(_excel(Q1={"x": [1]}, Q2={"x": [2]}), "Book 1.xlsx")
+    assert dialog._sheet.visible and dialog._filename == "Book 1.xlsx"
+    dialog._previewing.visible = True
+    dialog.choose(CSV, "notes.txt")
+    assert dialog._content is None and dialog._filename == "" and dialog._submit.disabled
+    assert dialog._chosen.object == "No file chosen" and dialog._file.label == "Choose a file"
+    assert not dialog._sheet.visible and list(dialog._sheet.options.values()) == [""]
+    assert not dialog._previewing.visible and "not a file type" in dialog._alert.object
+
+
 def test_the_add_data_button_has_no_file_input_until_someone_who_may_upload_opens_it(project, uploads):
     project.set("uploads", {})
     app = App(editor=FlowDash(components=COMPONENTS, context={SOURCES_KEY: {}}))
@@ -518,7 +559,7 @@ def test_the_catalog_upload_button_is_for_admins(project, uploads):
     with using_app(App(admin=True)):
         view = CatalogSettings(project)
     assert view._upload.visible
-    view._upload_dialog.open()
+    view.add_data()
     view._upload_dialog.choose(CSV, "sales.csv")
     assert view._upload_dialog.submit() is not None
     assert [r["table"] for r in view.rows()] == ["sales"]

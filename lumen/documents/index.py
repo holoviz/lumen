@@ -131,7 +131,7 @@ class Glyphs(Sequence):
     __slots__ = ('_data', '_length', '_values')
 
     def __init__(self, data: bytes):
-        if data[:2] != _GLYPHS:
+        if data[:2] != _GLYPHS or len(data) < 6:
             raise DocumentError('corrupt', 'Unsupported glyph encoding.')
         self._data = data
         self._values = None
@@ -148,7 +148,10 @@ class Glyphs(Sequence):
 
     def _decoded(self):
         if self._values is None:
-            values = array('d', zlib.decompress(self._data[6:]))
+            try:
+                values = array('d', zlib.decompress(self._data[6:]))
+            except (zlib.error, ValueError) as exc:
+                raise DocumentError('corrupt', 'Glyph data cannot be decoded.') from exc
             if sys.byteorder != 'little':
                 values.byteswap()
             if len(values) != 8 * self._length:
@@ -176,7 +179,8 @@ class Glyphs(Sequence):
         return self._quad(key)
 
     def __eq__(self, other):
-        if isinstance(other, Sequence) and not isinstance(other, (str, bytes)):
+        # Like a tuple, so equal values hash alike.
+        if isinstance(other, (Glyphs, tuple)):
             return len(self) == len(other) and tuple(self) == tuple(other)
         return NotImplemented
 

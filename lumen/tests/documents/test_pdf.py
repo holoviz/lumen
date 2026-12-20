@@ -309,6 +309,48 @@ async def test_text_outside_the_crop_box_or_too_small_to_read_is_not_extracted(t
     assert page.resolve('Visible').quads[0][0][1] > 500
 
 
+def test_text_outside_the_media_box_is_hidden_even_inside_a_larger_crop_box():
+    writer = pypdf.PdfWriter(clone_from=BytesIO(make_pdf(
+        b'BT /F 12 Tf 80 500 Td (Visible) Tj ET BT /F 12 Tf 80 900 Td (Outside) Tj ET'
+    )))
+    writer.pages[0].cropbox = RectangleObject([0, 0, 1200, 1200])
+    result = pdf._extract(_serialize(writer), 1)
+    assert result['text'].split() == ['Visible']
+    assert result['media_box'] == [0, 0, 600, 800] and result['crop_box'] == [0, 0, 1200, 1200]
+
+
+@pytest.mark.parametrize('squash', [b'0.001 0 0 12 80 400 Tm', b'0.5 Tz 80 400 Td'])
+def test_horizontally_squashed_text_is_hidden(squash):
+    content = b'BT /F 12 Tf 80 500 Td (Visible) Tj ET BT /F 12 Tf ' + squash + b' (Squashed) Tj ET'
+    assert pdf._extract(make_pdf(content), 1)['text'].split() == ['Visible']
+
+
+def test_small_rotated_text_stays_readable():
+    content = b'BT /F 6 Tf 0 1 -1 0 300 300 Tm (iiii) Tj ET'
+    assert pdf._extract(make_pdf(content), 1)['text'] == 'iiii'
+
+
+@pytest.mark.parametrize(('argv', 'expected'), [
+    (['3'], (3, pdf.MAX_PIXELS, pdf.MAX_MEMORY, pdf.MAX_SECONDS)),
+    (['3', '1000'], (3, 1000, pdf.MAX_MEMORY, pdf.MAX_SECONDS)),
+    (['3', '1000', '2048'], (3, 1000, 2048, pdf.MAX_SECONDS)),
+    (['3', '1000', '2048', '5'], (3, 1000, 2048, 5)),
+])
+def test_helper_arguments_keep_their_own_defaults(argv, expected):
+    assert pdf._arguments(argv) == expected
+
+
+def test_helper_refuses_extra_arguments():
+    with pytest.raises(SystemExit):
+        pdf._arguments(['1', '2', '3', '4', '5'])
+
+
+def test_hidden_characters_match_the_package():
+    from lumen.documents import models
+
+    assert pdf.HIDDEN == models.HIDDEN
+
+
 @pytest.mark.parametrize('code', [b'202E', b'2066', b'DB40DC41'])
 async def test_characters_that_hide_or_reorder_text_are_dropped(tmp_path, code):
     (tmp_path / 'bidi.pdf').write_bytes(make_pdf(line('AB'), unicode_a=code))

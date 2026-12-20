@@ -1,5 +1,6 @@
 """Immutable document records. Offsets count Python Unicode code points."""
 
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Literal
 
@@ -80,7 +81,7 @@ class Page:
     geometry: PageGeometry
     status: Literal['ok', 'empty', 'needs_ocr']
     text: str = field(repr=False)
-    quads: tuple[Quad | None, ...] = field(repr=False)
+    quads: Sequence[Quad | None] = field(repr=False)
 
     @property
     def blocks(self) -> tuple[Block, ...]:
