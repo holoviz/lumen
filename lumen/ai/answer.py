@@ -9,6 +9,7 @@ import hashlib
 import html
 import importlib.util
 import inspect
+import itertools
 import json
 import os
 import re
@@ -20,14 +21,16 @@ import weakref
 
 from collections import OrderedDict
 from collections.abc import Callable
-from concurrent.futures import TimeoutError as FutureTimeoutError
+from concurrent.futures import wait as wait_for_futures
 from contextlib import suppress
 from contextvars import ContextVar
 from copy import deepcopy
 from dataclasses import dataclass
 from functools import cache
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal
+from typing import (
+    TYPE_CHECKING, Any, Literal, get_args, get_origin,
+)
 
 import hvplot.pandas  # noqa: F401  registers .hvplot, used by answer.map
 import nbformat
@@ -106,9 +109,9 @@ _settings: dict[str, Any] = {
     "cache": os.environ.get("LUMEN_AI_CACHE", "").lower() in ("1", "true", "yes"),
 }
 
-# Finished answers by question, data, model and prompt version, kept for
-# configure(cache=True). A cached Answer holds its source, so its id stays
-# unique for as long as the entry lives.
+# Finished answers by question, data, model and settings, kept for
+# configure(cache=True). An entry holds no backend, model or caller's data:
+# a hit is bound to the caller's.
 _answer_cache: OrderedDict[str, Answer] = OrderedDict()
 _ANSWER_CACHE_SIZE = 128
 # Each cached answer holds its result, so the rows across them are bounded too
@@ -140,7 +143,10 @@ def configure(
 
     cache keeps answers in memory, so asking the same question of the same
     data with the same model again returns the answer without LLM calls.
-    LUMEN_AI_CACHE=1 turns it on too; clear_cache() empties it.
+    The question must match character for character, and refreshing the
+    source (source.clear_cache()) or describe() asks again. A change made to
+    the data outside Lumen goes unnoticed until then. LUMEN_AI_CACHE=1 turns
+    it on too; clear_cache() empties it.
 
     Returns the settings now in effect.
     """
@@ -157,17 +163,6 @@ def configure(
     return {**_settings, "mask_pii": sharing.mask_pii, "share": sharing.share}
 
 
-def _clone(obj: Any, **overrides) -> Any:
-    """A new instance of a Lumen component with the same parameter values, or those given."""
-    # None is left out so the parameter takes its default: a list parameter's default is [], not None.
-    # Lists are copied, so appending to the clone's leaves the original's alone.
-    values = {
-        key: list(value) if isinstance(value, list) else value
-        for key, value in obj.param.values().items() if key != "name" and value is not None
-    }
-    return type(obj)(**{**values, **overrides})
-
-
 def _cached_rows() -> int:
     # The data is already loaded, so its length costs no query
     return sum(len(answer.pipeline.data) for answer in _answer_cache.values() if answer.pipeline is not None)
@@ -178,26 +173,58 @@ def clear_cache() -> None:
     _answer_cache.clear()
 
 
-def _type_key(returns: Any) -> str:
+_identities: dict[int, int] = {}
+_next_identity = itertools.count()
+
+
+def _identity(obj: Any) -> int | None:
     """
-    The type returns= asks for, by its schema and identity: a pydantic class
-    redefined in a notebook keeps its repr but is another class.
+    A number for obj that no other object gets in this process, not even one
+    made at the same address once obj is gone; None for an object no weak
+    reference can follow, whose address could be reused unnoticed.
     """
-    if returns is None:
-        return ""
-    return f"{id(returns)}:{json.dumps(TypeAdapter(returns).json_schema(), sort_keys=True)}"
+    key = id(obj)
+    if key not in _identities:
+        try:
+            weakref.finalize(obj, _identities.pop, key, None)
+        except TypeError:
+            return None
+        _identities[key] = next(_next_identity)
+    return _identities[key]
+
+
+def _type_identity(returns: Any) -> str | None:
+    """
+    The type returns= asks for, with the identity of every class in it: a
+    pydantic class redefined in a notebook keeps its repr but is another class,
+    while list[int] written twice is the same type.
+    """
+    if isinstance(returns, type):
+        return None if (token := _identity(returns)) is None else f"{returns.__qualname__}#{token}"
+    if not (args := get_args(returns)):
+        return repr(returns)
+    parts = [_type_identity(arg) for arg in args]
+    return None if None in parts else f"{get_origin(returns)!r}[{', '.join(parts)}]"
 
 
 def _cache_key(
     source: Source, question: str, backend: AgentBackend, visible_slugs: set[str] | None, returns: Any = None,
-) -> str:
-    """What decides an answer: the question, the data, the model, the settings and the type."""
+) -> str | None:
+    """
+    What decides an answer: the question as written, this model client and
+    its settings, this source at its revision, the tables, the sharing level
+    and the type. None when one of them cannot be told apart reliably, so
+    the answer is neither looked up nor kept.
+    """
+    model, data, revision = _identity(backend.model), _identity(source), source._revision()
+    type_key = "" if returns is None else _type_identity(returns)
+    if None in (model, data, revision, type_key):
+        return None
     parts = (
-        " ".join(question.lower().split()), str(id(source)), source._get_source_hash(),
-        # Columns, types, row counts and descriptions, so a schema change or describe() misses
-        json.dumps(source.get_metadata(None), sort_keys=True, default=str),
-        backend.fingerprint(), sharing.share, str(sharing.mask_pii),
-        str(sorted(visible_slugs or [])), __version__, _type_key(returns),
+        question, str(model), json.dumps(backend.model.settings, sort_keys=True, default=repr),
+        str(data), repr(revision), source._get_source_hash(), backend._instructions(), str(backend.max_rows),
+        sharing.share, str(sharing.mask_pii), str(sorted(visible_slugs or [])), __version__, type_key,
+        "" if returns is None else json.dumps(TypeAdapter(returns).json_schema(), sort_keys=True),
     )
     return hashlib.sha256("\0".join(parts).encode()).hexdigest()
 
@@ -589,15 +616,15 @@ def _run(coro, first_step: str = "Asking"):
     future = asyncio.run_coroutine_threadsafe(tracked(), _loop())
     with _StatusLine(first_step) as status:
         try:
-            while True:
-                try:
-                    return future.result(timeout=0.25)
-                except FutureTimeoutError:
-                    status.show(titles[-1] if titles else first_step)
+            # Waits for the question to end, never reading its result: a question
+            # that raised TimeoutError would read like one still running
+            while not wait_for_futures([future], timeout=0.25).done:
+                status.show(titles[-1] if titles else first_step)
         except KeyboardInterrupt:
             # Cancels the task on the loop, as the report stop button does
             future.cancel()
             raise
+    return future.result()
 
 
 async def _on_loop(coro):
@@ -745,15 +772,15 @@ async def _aask_messages(
     reusable = isinstance(data, Source | Pipeline) and not uses_cassette(backend.model)
     if _settings["cache"] and use_cache and reusable and len(messages) == 1:
         key = _cache_key(source, question, backend, visible_slugs, returns)
-        if (hit := _answer_cache.get(key)) is not None:
+        if key is not None and (hit := _answer_cache.get(key)) is not None:
             _answer_cache.move_to_end(key)
-            # The hit's answer, bound to this caller's model and data, so retry, refine and Explore use them
+            # The hit's answer, bound to this caller's backend and data, so retry, refine and Explore use them
             return hit._cached_copy(backend, data)
     answer, _ = await backend.respond(question, messages, data=data)
     if returns is not None:
         await backend.typed(answer, returns)
     if key is not None and answer.status == "success":
-        # A copy, so changes to the answer handed back reach no later hit
+        # A detached copy, so changes to the answer handed back reach no later hit
         _answer_cache[key] = answer._cached_copy()
         while len(_answer_cache) > _ANSWER_CACHE_SIZE or _cached_rows() > _ANSWER_CACHE_ROWS:
             _answer_cache.popitem(last=False)
@@ -1197,13 +1224,20 @@ class Answers(list):
             {
                 "question": answer.question, "status": answer.status, "value": answer.value,
                 "sql": answer.sql, "seconds": round(seconds, 2),
-                "input_tokens": answer.usage.input_tokens, "output_tokens": answer.usage.output_tokens,
-                "cost_usd": answer.usage.cost_usd,
+                # A question that failed before its answer was made has no usage to report,
+                # which is not the zero of a cache hit
+                **({"input_tokens": None, "output_tokens": None, "cost_usd": None} if answer.usage is None else {
+                    "input_tokens": answer.usage.input_tokens, "output_tokens": answer.usage.output_tokens,
+                    "cost_usd": answer.usage.cost_usd,
+                }),
                 **({"result": answer.result} if answer._returns is not None else {}),
             }
             for answer, seconds in zip(self, self.seconds, strict=True)
         ]
-        return pd.DataFrame(rows)
+        frame = pd.DataFrame(rows)
+        if rows:
+            frame = frame.astype({"input_tokens": "Int64", "output_tokens": "Int64", "cost_usd": "Float64"})
+        return frame
 
     def __panel__(self) -> Column:
         return Column(*(
@@ -1370,30 +1404,31 @@ class Answer(param.Parameterized):
 
     def _cached_copy(self, backend: AgentBackend | None = None, data: DataT | Pipeline | None = None) -> Answer:
         """
-        This answer again, for a cache hit, with its own card, pipeline,
-        chart and plan, so a change to one hit shows up in no other, and no
-        calls counted. backend and data, if given, are the caller's, which
-        its follow-ups use.
+        This answer again, with its own pipeline, chart, spec, result and plan,
+        so a change to one copy shows up in no other, and no calls counted.
+        Without backend it is the cache's entry, holding no backend, model,
+        session or caller's data; a hit binds the caller's backend and data,
+        which its follow-ups use.
         """
+        from ..agent.headless import copy_component, snapshot_pipeline
+
         values = {key: value for key, value in self.param.values().items() if key != "name"}
-        values["plan"] = deepcopy(self.plan)
+        values.update(plan=deepcopy(self.plan), spec=deepcopy(self.spec), result=deepcopy(self.result))
         pipeline, view = self.pipeline, self.view
         if pipeline is not None:
-            pipeline = _clone(
-                pipeline, filters=[_clone(f) for f in pipeline.filters],
-                transforms=[_clone(t) for t in pipeline.transforms],
-                sql_transforms=[_clone(t) for t in pipeline.sql_transforms],
-            )
+            pipeline = snapshot_pipeline(pipeline)
         if view is not None:
             # Keywords that are not params, e.g. hvPlot's responsive or grid
-            view = _clone(view, pipeline=pipeline, **view.kwargs)
-        # A backend's state may hold a live session, which the cache must not keep open or share
-        context = self._context.detached() if self._context is not None else None
+            view = copy_component(view, pipeline=pipeline, **view.kwargs)
+        # The cache must not keep a session open or share one; the hit's messages
+        # were written for the caller's model and data, which the cache key matched
+        context = self._context
+        if context is not None:
+            context = AgentState(None, context.seen, context.level, None if backend is None else backend.scope())
         copy = Answer(
             **{**values, "pipeline": pipeline, "view": view},
-            _backend=self._backend if backend is None else backend, context=context,
-            data=self._data if data is None else data,
-            llm=self._llm if backend is None else backend.model, sql_failed=self._sql_failed,
+            _backend=backend, context=context, data=data,
+            llm=None if backend is None else backend.model, sql_failed=self._sql_failed,
         )
         copy.param.update(cached=True, usage=UsageCollector())
         copy._returns, copy._shown = self._returns, self._shown

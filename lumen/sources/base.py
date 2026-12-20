@@ -383,6 +383,9 @@ class Source(MultiTypeComponent):
     # Valid keys incude all parameters (except _internal_params)
     _valid_keys: ClassVar[list[str] | Literal['params'] | None] = 'params'
 
+    # Bumped on each instance when its data may have changed, so caches of query results refresh
+    _cache_generation: int = 0
+
     @property
     def _reload_params(self) -> list[str]:
         "List of parameters that trigger a data reload."
@@ -499,6 +502,14 @@ class Source(MultiTypeComponent):
             sha.update(k.encode('utf-8'))
             sha.update(_generate_hash(v))
         return sha.hexdigest()
+
+    def _revision(self) -> tuple | None:
+        """
+        What changes whenever this source's data or metadata may have changed
+        through Lumen: a refresh, a parameter change, a mirror update or
+        describe(). None when that cannot be told.
+        """
+        return (self._cache_generation, self._metadata_revision)
 
     def _get_metadata_cache(self) -> dict[str, dict[str, Any]]:
         metadata = self._metadata_cache if self._metadata_cache else None
@@ -691,7 +702,7 @@ class Source(MultiTypeComponent):
         self._cache = {}
         self._schema_cache = {}
         self._metadata_cache = {}
-        self._cache_generation = getattr(self, "_cache_generation", 0) + 1
+        self._cache_generation += 1
         if self.cache_dir:
             path = self.root / self.cache_dir
             if path.is_dir():
@@ -2050,6 +2061,10 @@ class JoinedSource(Source):
         for source in self.sources.values():
             source.clear_cache()
 
+    def _revision(self) -> tuple | None:
+        revisions = [source._revision() for source in self.sources.values()]
+        return None if None in revisions else (*super()._revision(), *revisions)
+
 
 
 class DerivedSource(Source):
@@ -2164,5 +2179,10 @@ class DerivedSource(Source):
                 spec['source'].clear_cache()
         else:
             self.source.clear_cache()
+
+    def _revision(self) -> tuple | None:
+        sources = [spec['source'] for spec in self.tables.values()] if self.tables else [self.source]
+        revisions = [source._revision() for source in sources]
+        return None if None in revisions else (*super()._revision(), *revisions)
 
 __all__ = [name for name, obj in locals().items() if isinstance(obj, type) and issubclass(obj, Source)]

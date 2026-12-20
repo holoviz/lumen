@@ -34,8 +34,8 @@ import lumen.ai.answer as answer_module
 
 from lumen.ai.answer import (
     _LOOP_LOCK, Answer, _after_fork, _env_model, _loop, _records, _resolve,
-    _row_cap_hit, _run, _StatusLine, _type_key, _write_tables, aask, ask, chat,
-    clear_cache, configure,
+    _row_cap_hit, _run, _StatusLine, _type_identity, _write_tables, aask, ask,
+    chat, clear_cache, configure,
 )
 from lumen.ai.sharing import sharing
 from lumen.ai.testing import MissingRecording, ReplayModel, record
@@ -256,9 +256,9 @@ def test_fork_resets_the_loop_and_caches(frame_source):
 
 def test_interrupting_sync_ask_cancels_the_question(frame_source):
     future = MagicMock()
-    future.result.side_effect = KeyboardInterrupt
     with patch("lumen.ai.answer._aask_messages", new=MagicMock()), \
-            patch("lumen.ai.answer.asyncio.run_coroutine_threadsafe", return_value=future):
+            patch("lumen.ai.answer.asyncio.run_coroutine_threadsafe", return_value=future), \
+            patch("lumen.ai.answer.wait_for_futures", side_effect=KeyboardInterrupt):
         with pytest.raises(KeyboardInterrupt):
             ask(frame_source, "q")
     future.cancel.assert_called_once()
@@ -1034,7 +1034,7 @@ async def test_a_cached_question_makes_no_llm_calls(frame_source):
     configure(cache=True)
     model = Scripted([TextPart("Three rows.")])
     first = await _cached_ask(model.model, frame_source)
-    again = await aask(frame_source, "  how many  ROWS? ", llm=model.model)
+    again = await aask(frame_source, "How many rows?", llm=model.model)
     assert model.prompts == ["How many rows?"] and again is not first
     assert again.cached and again.value == first.value == "Three rows."
     assert again._usage_note == "From the answer cache, no LLM calls"
@@ -1230,7 +1230,10 @@ def test_a_redefined_class_is_another_cache_key():
         note: str = ""
 
     assert repr(first) == repr(Total)
-    assert _type_key(first) != _type_key(Total) and _type_key(first) == _type_key(first)
+    assert _type_identity(first) != _type_identity(Total) and _type_identity(first) == _type_identity(first)
+    assert _type_identity(list[first]) != _type_identity(list[Total])
+    # The same type written twice is the same key, though each is a new object
+    assert _type_identity(list[first]) == _type_identity(list[first])
 
 
 async def test_retry_asks_for_the_same_type(frame_source):
@@ -2099,3 +2102,38 @@ def test_answer_export_keeps_table_files_in_the_data_folder(tmp_path):
         for sql in source["tables"].values():
             (file,) = re.findall(r"read_parquet\('\$LUMEN_DATA/([A-Za-z0-9_-]+\.parquet)'\)", sql)
             assert pd.read_parquet(data_dir / file)["x"].tolist() == [1, 2]
+
+
+async def test_run_raises_a_timeout_the_question_raised_at_once():
+    async def question():
+        raise TimeoutError("The metadata query timed out.")
+
+    polls = []
+
+    def show(self, title):
+        polls.append(title)
+        if len(polls) > 20:
+            raise AssertionError("_run kept polling a question that had already failed")
+
+    start = time.monotonic()
+    with patch.object(_StatusLine, "show", show), pytest.raises(TimeoutError, match="metadata query timed out"):
+        _run(question())
+    assert time.monotonic() - start < 5 and len(polls) <= 1
+
+
+async def test_answers_table_keeps_failed_questions_with_unknown_usage(frame_source, monkeypatch):
+    real = answer_module._aask_messages
+
+    async def fail_one(data, question, *args, **kwargs):
+        if question == QUESTIONS[1]:
+            raise TimeoutError("The metadata query timed out.")
+        return await real(data, question, *args, **kwargs)
+
+    monkeypatch.setattr(answer_module, "_aask_messages", fail_one)
+    answers = await answer_module.aask_many(frame_source, QUESTIONS, llm=KeyedModel(QUESTIONS))
+    table = answers.to_frame()
+    assert table["status"].tolist() == ["success", "error", "success"]
+    assert answers[1].usage is None and "timed out" in answers[1].error
+    assert table["input_tokens"].isna().tolist() == [False, True, False]
+    assert table["output_tokens"].isna().tolist() == [False, True, False]
+    assert (table["input_tokens"].dropna() > 0).all()

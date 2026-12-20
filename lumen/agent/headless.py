@@ -597,11 +597,34 @@ class AnswerParts:
     """The name of the node that answers the turn, see ``answer_shown``."""
 
 
-def _copy_step(step: Any) -> Any:
-    """A new filter or transform like ``step``, so a pipeline clone doesn't follow changes to ``step``."""
-    values = {name: copy.copy(value) if isinstance(value, (list, dict)) else value
-              for name, value in step.param.values().items() if name != "name"}
-    return type(step)(**values)
+def _plain_copy(value: Any) -> Any:
+    """``value`` with its lists and dicts copied at every depth, and anything else, e.g. a Source, shared."""
+    if isinstance(value, dict):
+        return {key: _plain_copy(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_plain_copy(item) for item in value]
+    return value
+
+
+def copy_component(component: Any, **overrides) -> Any:
+    """
+    A new Lumen filter, transform or view with the settings of ``component``,
+    its lists and dicts copied, so it follows no later change to ``component``.
+    A None the parameter cannot take is left out, so it gets its default.
+    """
+    values = {
+        name: _plain_copy(value) for name, value in component.param.values().items()
+        if name != "name" and (value is not None or component.param[name].allow_None)
+    }
+    return type(component)(**{**values, **overrides})
+
+
+def snapshot_pipeline(pipeline: Pipeline) -> Pipeline:
+    """A clone of ``pipeline`` with its rows and its own copies of its filters and transforms."""
+    return pipeline.clone(**{
+        steps: [copy_component(step) for step in getattr(pipeline, steps)]
+        for steps in ("filters", "transforms", "sql_transforms")
+    })
 
 
 def answer_parts(session: AgentSession, turn: TurnResult) -> AnswerParts:
@@ -613,10 +636,7 @@ def answer_parts(session: AgentSession, turn: TurnResult) -> AnswerParts:
     reading = read_turn(session, turn)
     pipeline = _node_pipeline(session.ops, reading.data) if reading.data is not None else None
     if pipeline is not None:
-        pipeline = pipeline.clone(**{
-            steps: [_copy_step(step) for step in getattr(pipeline, steps)]
-            for steps in ("filters", "transforms", "sql_transforms")
-        })
+        pipeline = snapshot_pipeline(pipeline)
     spec = copy.deepcopy(reading.specs[-1]) if reading.specs and reading.specs[-1] else None
     return AnswerParts(
         status="error" if reading.errors else "success",

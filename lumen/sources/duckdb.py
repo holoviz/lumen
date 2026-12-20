@@ -205,6 +205,7 @@ class DuckDBSource(BaseSQLSource):
                     for col in df.select_dtypes(include=['string']).columns:
                         df[col] = df[col].astype(object)
                     self._ingest_table(table, df)
+                    self._cache_generation += 1
                     self._set_cache(df, table)
                 self._mirror_watchers.append((mirror, mirror.param.watch(update, 'data')))
             df = as_pandas(df)

@@ -199,7 +199,8 @@ PYDANTIC_AI_PROVIDERS = frozenset({
     "anthropic", "bedrock", "google", "groq", "mistral", "ollama", "openai", "openrouter",
 })
 
-_SECRET_PARAM = re.compile(r"key|secret|token|password|credential", re.IGNORECASE)
+# A token, not a count of tokens such as max_tokens
+_SECRET_PARAM = re.compile(r"key|secret|token(?!s)|password|credential", re.IGNORECASE)
 
 
 @dataclass(frozen=True)

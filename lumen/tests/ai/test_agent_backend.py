@@ -300,15 +300,28 @@ async def test_explore_opens_the_sessions_dashboard_on_explore(source):
     assert "totals" in session.graph()
 
 
-def test_the_fingerprint_follows_the_model_and_the_tables(source):
+def test_the_cache_key_follows_the_model_its_settings_and_the_tables(source):
     from lumen.config import SOURCE_TABLE_SEPARATOR
 
     a, b = Scripted().model, FunctionModel(lambda m, i: None, model_name="other")
-    assert AgentBackend(a, source).fingerprint() == AgentBackend(a, source).fingerprint()
-    assert AgentBackend(a, source).fingerprint() != AgentBackend(b, source).fingerprint()
-    scoped = AgentBackend(a, source, {f"{source.name}{SOURCE_TABLE_SEPARATOR}orders"})
-    assert scoped.fingerprint() != AgentBackend(a, source).fingerprint()
-    assert scoped._instructions() == "Answer from the table orders only."
+    capped = FunctionModel(lambda m, i: None, model_name="other", settings={"max_tokens": 5})
+
+    def key(model, slugs=None):
+        return answer_module._cache_key(source, "Q", AgentBackend(model, source, slugs), slugs)
+
+    assert key(a) == key(a)
+    assert len({key(a), key(b), key(capped)}) == 3
+    slugs = {f"{source.name}{SOURCE_TABLE_SEPARATOR}orders"}
+    assert key(a, slugs) != key(a)
+    assert AgentBackend(a, source, slugs)._instructions() == "Answer from the table orders only."
+
+
+def test_a_model_fingerprint_keeps_output_settings_and_leaves_out_credentials():
+    from lumen.ai.models import model_fingerprint
+
+    model = FunctionModel(lambda m, i: None, settings={"max_tokens": 5, "extra_headers": {"Authorization": "x"}})
+    fingerprint = model_fingerprint(model)
+    assert '"max_tokens": 5' in fingerprint and "Authorization" not in fingerprint
 
 
 def total_turn(text, call_id):
@@ -418,7 +431,6 @@ def test_an_answer_state_is_live_only_at_the_tip_of_its_conversation():
     assert state.live() is conversation
     conversation.seen = [*conversation.seen, {"role": "assistant", "content": "A1"}]
     assert state.live() is None
-    assert state.detached().conversation is None and state.detached().seen == state.seen
 
 
 async def test_a_chat_starts_a_new_session_when_the_sharing_level_changes(source):
@@ -1026,20 +1038,20 @@ async def test_a_hinted_retry_or_refine_after_tighter_sharing_sends_no_earlier_r
     assert not [request for request in later if "Thirty-five-A" in request or "SUM(amount)" in request]
 
 
-async def test_a_cache_hit_answers_follow_ups_with_the_callers_model(source):
+async def test_a_cache_hit_answers_follow_ups_with_the_callers_backend(source):
     answer_module._answer_cache.clear()
     answer_module._settings["cache"] = True
-    first, second = Scripted(*CHART_TURN), Scripted(*total_turn("Retried.", "r"), *total_turn("Refined.", "f"))
+    model = Scripted(*CHART_TURN, *total_turn("Retried.", "r"), *total_turn("Refined.", "f"))
     try:
-        await aask(source, "Totals by region?", llm=first.model)
-        hit = await aask(source, "Totals by region?", llm=second.model)
-        assert hit.cached and hit._backend.model is second.model and hit._llm is second.model
-        calls = len(first.requests)
+        answer = await aask(source, "Totals by region?", llm=model.model)
+        hit = await aask(source, "Totals by region?", llm=model.model)
+        assert hit.cached and hit._backend is not answer._backend and hit._llm is model.model
         await hit.aretry()
         await hit.arefine("Make it red")
         editor = hit.explore()
-        assert len(first.requests) == calls and len(second.requests) == 4
-        assert editor._lumen_conversation.binding[0] == id(second.model)
+        assert len(model.responses) == 0
+        assert editor._lumen_conversation.binding[0] == id(model.model)
+        assert editor._lumen_conversation is not answer._context.conversation
     finally:
         answer_module._answer_cache.clear()
 
@@ -1069,3 +1081,103 @@ async def test_updating_a_chart_depends_on_the_call_that_made_it(source):
     assert [step.tool for step in answer.trace] == ["describe_table", "add_sql", "add_chart", "update_chart"]
     assert answer.plan.graph() == [("add_sql", "add_chart", "by_region"), ("add_chart", "update_chart", "totals")]
     assert 's2 -->|"totals"| s3' in answer.plan.to_mermaid()
+
+
+@pytest.fixture
+def cached():
+    answer_module._answer_cache.clear()
+    answer_module._settings["cache"] = True
+    yield
+    answer_module._answer_cache.clear()
+
+
+def count_turn(text, call_id):
+    return [[ToolCallPart("add_sql", {"source": "data", "name": f"count_{call_id}", "sql": TOTAL}, tool_call_id=call_id)],
+            [TextPart(text)]]
+
+
+@pytest.mark.parametrize("first, second", [
+    ('Count code = "ABC"', 'Count code = "abc"'),
+    ("Count region = 'north  east'", "Count region = 'north east'"),
+])
+async def test_the_cache_keys_on_the_exact_question(source, cached, first, second):
+    model = Scripted(DESCRIBE, *count_turn("One.", "a"), *count_turn("Two.", "b"))
+    await aask(source, first, llm=model.model)
+    answer = await aask(source, second, llm=model.model)
+    assert not answer.cached and answer.value == "Two." and model.prompts == [first, second]
+
+
+async def test_the_cache_keeps_two_models_with_one_name_apart(source, cached):
+    first, second = Scripted(*CHART_TURN), Scripted(*CHART_TURN)
+    assert first.model.model_name == second.model.model_name
+    await aask(source, "Totals by region?", llm=first.model)
+    answer = await aask(source, "Totals by region?", llm=second.model)
+    assert not answer.cached and second.prompts == ["Totals by region?"]
+    assert answer._backend.model is second.model
+
+
+async def test_a_cache_entry_holds_no_backend_and_a_hit_binds_the_caller(source, cached):
+    model = Scripted(*CHART_TURN, *total_turn("Retried.", "r"))
+    answer = await aask(source, "Totals by region?", llm=model.model)
+    hit = await aask(source, "Totals by region?", llm=model.model)
+    (entry,) = answer_module._answer_cache.values()
+    assert entry._backend is None and entry._llm is None and entry._data is None
+    assert hit.cached and hit._backend is not answer._backend and hit._backend.model is model.model
+    assert hit._data is source and hit.source is source
+    retried = await hit.aretry()
+    assert retried.value == "Retried." and retried._backend.model is model.model
+
+
+async def test_changing_a_hits_spec_and_result_changes_no_other_answer(source, cached):
+    model = Scripted(*CHART_TURN).model
+    answer = await aask(source, "Totals by region?", llm=model, returns=list[dict])
+    hit = await aask(source, "Totals by region?", llm=model, returns=list[dict])
+    assert hit.cached and hit.result == answer.result
+    hit.spec["mark"] = "line"
+    hit.view.spec["mark"] = "line"
+    hit.result[0]["total"] = -1
+    again = await aask(source, "Totals by region?", llm=model, returns=list[dict])
+    for other in (answer, again):
+        assert other.spec["mark"] == "bar" and other.view.spec["mark"] == "bar"
+        assert other.result[0]["total"] != -1
+
+
+async def test_refreshing_the_source_misses_the_cache(source, cached):
+    model = Scripted(*count_turn("Before.", "a"), *count_turn("After.", "b"))
+    await aask(source, "Total?", llm=model.model)
+    source.clear_cache()
+    answer = await aask(source, "Total?", llm=model.model)
+    assert not answer.cached and answer.value == "After."
+
+
+async def test_a_mirror_update_with_as_many_rows_misses_the_cache(cached):
+    import pandas as pd
+
+    upstream = Pipeline(source=DuckDBSource(uri=":memory:", tables=TABLES), table="orders")
+    source = DuckDBSource(uri=":memory:", mirrors={"orders": upstream})
+    model = Scripted(*count_turn("Before.", "a"), *count_turn("After.", "b"))
+    await aask(source, "Total?", llm=model.model)
+    upstream.data = pd.DataFrame({"region": ["east", "west", "east"], "amount": [1, 2, 3]})
+    answer = await aask(source, "Total?", llm=model.model)
+    assert not answer.cached and answer.value == "After."
+
+
+def test_the_cache_key_runs_no_query(monkeypatch):
+    source = DuckDBSource(uri=":memory:", tables={f"t{i}": "SELECT 1 AS x" for i in range(10)})
+    executed = []
+    monkeypatch.setattr(type(source), "execute", lambda self, sql, *a, **k: executed.append(sql))
+    answer_module._cache_key(source, "Total?", AgentBackend(Scripted().model, source), None)
+    assert executed == []
+
+
+async def test_a_chat_switched_to_another_model_runs_every_call_on_it(source):
+    first, second = Scripted(DESCRIBE, *total_turn("35.", "a")), Scripted(DESCRIBE, *total_turn("Still 35.", "b"))
+    answer_module._settings.update(llm=first.model)
+    conversation = chat(source)
+    await conversation.aask("Q1")
+    sent = len(first.requests)
+    answer_module._settings.update(llm=second.model)
+    answer = await conversation.aask("Q2", returns=int)
+    assert len(first.requests) == sent
+    assert answer._llm is second.model and answer._backend.model is second.model and answer.result == 35
+    assert answer._context.conversation.binding[0] == id(second.model)
