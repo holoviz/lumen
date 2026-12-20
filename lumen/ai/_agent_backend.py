@@ -18,9 +18,8 @@ from sqlglot import exp
 
 from ..config import SOURCE_TABLE_SEPARATOR
 from ..util import as_pandas, log
-from ._legacy_backend import _shapes
+from ._legacy_backend import _shapes, shared_rows
 from .models import model_fingerprint
-from .sharing import mask_frame, sharing
 from .usage import UsageCollector
 from .utils import format_error
 
@@ -160,7 +159,7 @@ class AgentBackend:
             self.document_access = DocumentAccess(documents, model, allow_document_text)
 
     def _instructions(self) -> str:
-        if not self.visible_slugs:
+        if self.visible_slugs is None:
             return ""
         tables = sorted(slug.split(SOURCE_TABLE_SEPARATOR, 1)[-1] for slug in self.visible_slugs)
         return f"Answer from the table{'s' if len(tables) > 1 else ''} {', '.join(tables)} only."
@@ -174,27 +173,57 @@ class AgentBackend:
             return Conversation(AgentSession(
                 None, self.model, documents=access.library, allow_document_text=access.permits(self.model),
             ))
-        return Conversation(AgentSession(self.source, self.model, instructions=self._instructions()))
+        session = AgentSession(self.source, self.model, instructions=self._instructions())
+        if self.visible_slugs is not None:
+            self._keep_to_visible(session)
+        return Conversation(session)
+
+    def _keep_to_visible(self, session: AgentSession) -> None:
+        """
+        Turn the source's tables outside the visible ones off for the
+        session's agent, so every tool refuses to list, describe or query
+        them, as the catalog does for tables an admin turns off.
+        """
+        from ..flowdash.catalog import CATALOG_KEY, Catalog
+
+        hidden = frozenset(self._hidden().values())
+        if hidden:
+            session.editor.context[CATALOG_KEY] = Catalog(hidden={session.source_node: hidden})
 
     def _count(self, usage: UsageCollector) -> None:
         for scope in self._scopes:
             for record in usage.records:
                 scope.add(record)
 
+    def _hidden(self) -> dict[str, str]:
+        """The source's tables outside the visible ones, by their lowercased names, as engines match them."""
+        visible = {slug.split(SOURCE_TABLE_SEPARATOR, 1)[-1].lower() for slug in self.visible_slugs or ()}
+        return {table.lower(): table for table in self.source.get_tables() if table.lower() not in visible}
+
     def _outside(self, parts: AnswerParts) -> list[str]:
-        """The source's tables outside the visible ones that the turn's SQL reads."""
-        if not self.visible_slugs:
+        """
+        The source's tables outside the visible ones that the turn's SQL
+        reads; all of them when a query that did not fail does not parse,
+        since nothing then tells what it read.
+        """
+        if self.visible_slugs is None:
             return []
-        queries = [parts.sql, *(step.arguments.get("sql") for step in parts.steps)]
-        if not any(queries):
+        queries = [(parts.sql, True), *((step.arguments.get("sql"), step.status != "error") for step in parts.steps)]
+        if not any(sql for sql, _ in queries) or not (hidden := self._hidden()):
             return []
-        visible = {slug.split(SOURCE_TABLE_SEPARATOR, 1)[-1] for slug in self.visible_slugs}
-        hidden = {table for table in self.source.get_tables() if table not in visible}
+        dialect = getattr(self.source, "dialect", None)
         read = set()
-        for sql in filter(None, queries):
-            with suppress(Exception):
-                read |= {table.name for table in sqlglot.parse_one(sql, read="duckdb").find_all(exp.Table)}
-        return sorted(read & hidden)
+        for sql, ran in queries:
+            if not sql:
+                continue
+            try:
+                tree = sqlglot.parse_one(sql, read=None if dialect in (None, "any") else dialect)
+            except Exception:
+                if ran:
+                    return sorted(hidden.values())
+                continue
+            read |= {table.name.lower() for table in tree.find_all(exp.Table)}
+        return sorted(hidden[name] for name in read & hidden.keys())
 
     async def _turn(
         self, state: AgentState | None, question: str, messages: list[dict[str, str]],
@@ -206,8 +235,10 @@ class AgentBackend:
         as a transcript.
         """
         from ..agent import answer_parts
+        from ..agent.headless import answer_shown
         from .answer import Answer
 
+        shown = None
         if self.document_access is not None:
             # The document runner clears its history after every turn. Keep only
             # what it can reissue, so branches never replay assistant text.
@@ -224,6 +255,7 @@ class AgentBackend:
             session = conversation.session
             turn = await session.ask(_render(_unseen(conversation.seen, messages)))
             parts = answer_parts(session, turn)
+            shown = await answer_shown(session, parts)
             conversation.seen = [*messages, {"role": "assistant", "content": parts.value}]
             context = AgentState(conversation, conversation.seen)
         self._count(parts.usage)
@@ -231,7 +263,7 @@ class AgentBackend:
         if not failed and not parts.value.strip() and parts.pipeline is None:
             failed, parts.error = True, "The agent finished without querying the data or writing an answer."
         if not failed and (outside := self._outside(parts)):
-            # The agent's source holds every table; it is only told which to use
+            # A backstop: the session's catalog already turns the other tables off
             failed, parts.error = True, f"The agent read {', '.join(outside)}, which this question is not about."
         answer = Answer(
             agents=agents, backend=self, citations=tuple(parts.citations), context=context, data=data, llm=self.model,
@@ -240,7 +272,7 @@ class AgentBackend:
             usage=parts.usage, value=parts.value or (f"Lumen could not answer {question!r}." if failed else ""),
             view=_legacy_view(parts), visible_slugs=self.visible_slugs,
         )
-        answer._turn_steps = parts.steps
+        answer._turn_steps, answer._shown = parts.steps, shown
         return answer
 
     async def respond(
@@ -299,8 +331,8 @@ class AgentBackend:
                 return
         name = getattr(returns, "__name__", repr(returns))
         content = f"Question: {answer.question}\n\nAnswer: {answer.value}"
-        if df is not None and sharing.share == "sample":
-            csv = mask_frame(df.head(20)).to_csv(index=False, lineterminator="\n")
+        if df is not None and (rows := await shared_rows(answer, df.head(20))) is not None:
+            csv = rows.to_csv(index=False, lineterminator="\n")
             content += f"\n\nThe data the answer was written from:\n{csv}"
         agent = Agent(
             self.model, output_type=create_model("Result", result=(returns, ...)),

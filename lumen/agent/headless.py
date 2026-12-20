@@ -34,6 +34,7 @@ from pydantic_ai.models.wrapper import WrapperModel
 
 from ..ai.tool_trace import ToolCall
 from ..ai.usage import Usage, UsageCollector
+from ..data.sql import Disclosure
 from ..documents import DocumentError, DocumentLibrary
 from ..flowdash import (
     ANALYSES_ACCESS_KEY, ANALYSES_KEY, COMPONENTS, METRIC_ID, METRICS_KEY,
@@ -46,6 +47,7 @@ from . import _graph
 from ._graph import node_sql
 from .assistant import create_agent, create_document_agent
 from .citations import Citation
+from .data import node_shown, prepare_node
 from .documents import (
     DOCUMENT_TOOLS, DOCUMENTS_KEY, STALE, WITHHELD, DocumentAccess,
     DocumentTurn,
@@ -572,6 +574,8 @@ class AnswerParts:
     """The turn's tool calls."""
     citations: list[Citation] = field(default_factory=list)
     """The exact, versioned passages behind the answer's numbered references."""
+    node: str | None = None
+    """The name of the node that answers the turn, see ``answer_shown``."""
 
 
 def _copy_step(step: Any) -> Any:
@@ -605,4 +609,23 @@ def answer_parts(session: AgentSession, turn: TurnResult) -> AnswerParts:
         usage=_turn_usage(turn.responses),
         steps=_turn_steps(turn),
         citations=list(turn.citations),
+        node=reading.data,
     )
+
+
+async def answer_shown(session: AgentSession, parts: AnswerParts) -> Disclosure | None:
+    """
+    What data sharing lets a model read of the rows of the node answering
+    ``parts``' turn, traced through the session's dashboard to the tables
+    they come from, so a column an earlier node renamed from personal data
+    stays masked. None without an answering node. Call it before
+    ``session.close()``.
+    """
+    if parts.node is None:
+        return None
+    ops = session.ops
+    try:
+        samples = await prepare_node(ops, parts.node)
+        return node_shown(ops, parts.node, _graph.output(ops, parts.node, "data"), samples=samples)
+    except Exception:
+        return Disclosure(labels=False, values=False)

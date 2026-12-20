@@ -1374,6 +1374,8 @@ class Answer(param.Parameterized):
         self._streams: list = []
         # The agent backend's tool calls, which trace shows in place of a plan
         self._turn_steps: list = []
+        # What data sharing lets a model read of the agent backend's answer rows, traced in its session
+        self._shown = None
 
     @property
     def citations(self) -> tuple[Citation, ...]:
@@ -1461,7 +1463,7 @@ class Answer(param.Parameterized):
             editor=editor, llm=self._llm, sql_failed=self._sql_failed,
         )
         copy.param.update(cached=True, usage=UsageCollector())
-        copy._returns, copy._turn_steps = self._returns, self._turn_steps
+        copy._returns, copy._turn_steps, copy._shown = self._returns, self._turn_steps, self._shown
         return copy
 
     def _take(self, other: Answer) -> None:
