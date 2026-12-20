@@ -11,6 +11,7 @@ from panel_flowdash.auth import Identity
 from playwright.sync_api import expect
 
 from lumen.documents.index import PassageIndex
+from lumen.documents.policy import Policy
 from lumen.tests.documents.test_index import publish
 from lumen.tests.flowdash.test_documents import app
 from lumen.tests.flowdash.test_ui_documents import reports
@@ -62,6 +63,20 @@ def test_narrow_access_while_a_reader_has_the_page_open(page, reports, monkeypat
     expect(reader.get_by_text("No matching documents")).to_be_visible()
     expect(reader.get_by_role("button", name="Trash")).to_be_hidden()
     reader.close()
+
+
+def test_invited_admin_can_manage_an_empty_collection(page, reports):
+    routes, _, service = reports
+    owner = service.session(app("bob"))
+    key = owner.create_collection()
+    owner.set_policy(key, Policy(frozenset({"alice"})))
+    doc = publish(PassageIndex(owner._store), key, "Forecast").document_id
+    owner.delete(doc)
+    serve_component(page, routes, suffix="/data/documents", subpaths=True)
+    page.get_by_role("combobox", name="Collection").click(timeout=15000)
+    page.get_by_role("option", name=key[:8]).click(timeout=5000)
+    page.get_by_role("button", name="Collection access").click()
+    expect(page.get_by_role("textbox", name="Reader IDs")).to_have_value("alice")
 
 
 def test_delete_confirm_restore_and_purge(page, reports, tmp_path):

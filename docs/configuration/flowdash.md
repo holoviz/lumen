@@ -206,13 +206,15 @@ Only the collection's admin owner sees the queue and can pause, resume, cancel o
 
 #### Share and remove files
 
-Select a collection or open a file, then choose **Collection access**. Owners and admins who can read the resource can change sharing. Enter one exact sign-in ID per line. The owner always has a stored grant. An admin can't remove their own grant while editing. To restrict one file, open **Document access**, clear **Use collection settings** and choose a subset of the collection readers. Leaving the list empty makes the file private. The project rules below still apply.
+Only current admins with read access can change sharing, manage assistant access or remove files. An owner who loses the admin role keeps their stored read grant but can no longer manage the collection. Select a collection or open a file, then choose **Collection access**. Enter one exact sign-in ID per line. An admin can't remove their own grant while editing. To restrict one file, open **Document access**, clear **Use collection settings** and choose a subset of the collection readers. Leaving the list empty makes the file private. The project rules below still apply.
 
-**Allow assistant access** starts off. A document can turn it off even if the collection allows it. Readers can still preview the file. Saving a change stops outstanding work under the previous permissions and refreshes other open tabs. It cannot recall content a reader already received.
+**Allow assistant access** starts off. A document can turn it off even if the collection allows it. Readers can still preview the file. Saving a change stops outstanding work under the previous permissions and refreshes other open tabs. The scheduler restarts interrupted folder scans under the new permissions, including manual scans. A change cannot recall content a reader already received.
 
-Choose **Remove** and confirm to withdraw a file, including its indexed text. The original in a connected folder stays in place. Sync skips that item even after the trash expires. Only an admin with access can use **Trash** to **Restore privately** or **Purge** a file. If the owner is a different user, they must still be a named admin whose access can be verified without group claims. Restoration requires the same readable upstream file and bytes. It creates a private version with assistant access off. Old citations stay unavailable. Sync the folder again to rebuild its index.
+Choose **Remove** and confirm to withdraw a file, including its indexed text. The original in a connected folder stays in place. Sync skips the unchanged file even after the trash expires. If the file changes or another file takes its place, sync imports it as a new document under the collection settings. You can purge the old copy but can’t restore it over the replacement.
 
-Set `documents.retention_days` to change the 30-day recovery period for future removals and replacements. Zero disables recovery. Restart after changing this setting. The server cleans up unreferenced files on startup and every five minutes.
+Only an admin with access can use **Trash** to **Restore privately** or **Purge** a file. If the owner is a different user, they must still be a named admin whose access can be verified without group claims. Restoration requires the same readable upstream file and bytes. It creates a private version with assistant access off. Old citations stay unavailable. Sync the folder again to rebuild its index.
+
+Set `documents.retention_days` to change the 30-day recovery period for future removals and replacements. Zero disables recovery. Reopen the session after changing this setting. Existing recovery deadlines stay the same. The server cleans up unreferenced files on startup and every five minutes.
 
 #### Restrict access and schedule sync
 

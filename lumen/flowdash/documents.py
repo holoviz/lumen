@@ -68,8 +68,10 @@ PAGE_SIZE = 12
 _FOLDER = DataChip(id="documents", label="Local PDFs")
 
 
-def _can_sync(project, config, owner):
-    return not config.access.deny_groups and owner in admin_names(project_admins(project), signed_in=True)
+def _sync_owners(project, config):
+    if config.access.deny_groups:
+        return frozenset()
+    return frozenset(admin_names(project_admins(project), signed_in=True))
 
 
 def _library_page(db, row, number):
@@ -320,7 +322,11 @@ class _Rights:
     identity: Identity
     admin: bool
     assistant: bool
-    can_sync: bool = False
+    sync_owners: frozenset[str] = frozenset()
+
+    @property
+    def can_sync(self):
+        return self.identity.user in self.sync_owners
 
     def access(self, project, collection, document):
         config = self.settings
@@ -328,7 +334,7 @@ class _Rights:
             return None
         rules = (config.access, config.collections.get(collection), config.documents.get(document))
         if all(can_access(rule, self.identity, admin=self.admin) for rule in rules):
-            return Access(self.identity.user, write=self.admin, admin=self.admin, manage_own=True)
+            return Access(self.identity.user, write=self.admin, admin=self.admin)
         return None
 
 
@@ -346,10 +352,10 @@ class _ProjectStore(SQLiteStore):
             return
         # Another admin can't supply the owner's group claims. Only accept a
         # named owner with no group denies, as for detached sync.
-        project, config = self._service._current()
+        config = self._rights.settings
         rules = (config.collections.get(row["collection_id"]), config.documents.get(row["document_id"]))
         identity = Identity(user=owner, oauth_user=owner)
-        if not _can_sync(project, config, owner) or any(rule and rule.deny_groups for rule in rules):
+        if owner not in self._rights.sync_owners or any(rule and rule.deny_groups for rule in rules):
             raise unavailable()
         if not _Rights(config, identity, True, False).access(config.project_id, row["collection_id"], row["document_id"]):
             raise unavailable()
@@ -390,6 +396,7 @@ class _ProjectStore(SQLiteStore):
     def scoped(self, rights, check):
         store = self.with_access(rights.access)
         store._rights = rights
+        store._retention = rights.settings.retention_days * 86400
         store._check = check
         return store
 
@@ -517,8 +524,7 @@ class ProjectDocuments:
             # Never redirect a running service to new inputs, storage or a new parser.
             if not config or set(project.data) - DOCUMENT_SECTIONS or (
                 config.storage != self._config.storage or config.project_id != self._config.project_id or
-                config.roots != self._config.roots or config.launcher != self._config.launcher or
-                config.retention_days != self._config.retention_days
+                config.roots != self._config.roots or config.launcher != self._config.launcher
             ):
                 raise unavailable()
             return project, config
@@ -670,7 +676,7 @@ class ProjectDocuments:
             project, current = self._current()
             if current != config or self._owner(collection) != (owner, revision):
                 raise unavailable()
-            if not _can_sync(project, current, owner):
+            if owner not in _sync_owners(project, current):
                 raise unavailable()
             session = origin() if origin else None
             if session and (session._revoked or not session._closed):
@@ -745,9 +751,10 @@ class ProjectDocuments:
         while not self._closed:
             try:
                 if time.monotonic() >= sweep:
-                    await asyncio.to_thread(self._store.cleanup)
+                    expired = await asyncio.to_thread(self._store.cleanup)
                     sweep = time.monotonic() + 300
-                    self._notify()
+                    if expired:
+                        self._notify()
                 config, due = await asyncio.to_thread(self._due)
                 if config != self._last_config:
                     self._last_config = config
@@ -817,7 +824,7 @@ class DocumentSession:
             # Auth providers may include claim values in errors. Never fall back
             # to the editor's identity or admin status from session creation.
             raise unavailable() from None
-        rights = _Rights(config, identity, admin, assistant, admin and _can_sync(project, config, identity.user))
+        rights = _Rights(config, identity, admin, assistant, _sync_owners(project, config) if admin else frozenset())
         if not rights.access(config.project_id, None, None):
             raise unavailable()
         return rights
@@ -848,16 +855,20 @@ class DocumentSession:
         record_document(self._service._project, "list")
         return documents
 
-    def _scans(self, db, tables):
+    def _managed_collections(self, db, tables):
+        collections, scans = set(), []
         if not self._rights.admin:
-            return []
+            return collections, scans
         config = self._rights.settings
         folders = self._service._folders(db, config)
         running = self._service._tasks.copy()
-        scans = []
         for row in db.execute("SELECT *, NULL AS document_id, NULL AS restriction FROM collections WHERE project=?",
                               (config.project_id,)):
             key = row["collection_id"]
+            if not self._store._allowed(row):
+                continue
+            # Admin readers can still manage a collection after its last file is removed.
+            collections.add(key)
             if key not in folders or not self._store._allowed(row, write=True):
                 continue
             if config.documents and any(
@@ -884,24 +895,18 @@ class DocumentSession:
                     f"SELECT {field}, count(*) FROM sync_work WHERE collection_id=? AND state='failed' GROUP BY 1", (key,),
                 ))
             scans.append(Scan(key, folders[key].alias, state, files, queued, size, errors, key in running))
-        return scans
+        return collections, scans
 
     def library(self, *, name="", collection="", kind="", status="", offset=0, selected="", number=1, boost=False):
         """Filter within the live grant before counting, paging or resolving a selection."""
         if type(number) is not int or number < 1:
             raise DocumentError("invalid_page", "Provide a positive page number.")
-        files, counts, collections = [], Counter(), set()
+        files, counts = [], Counter()
         matches = 0
         selection = page = priority = None
         with self._store.transaction() as db:
             tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-            scans = self._scans(db, tables)
-            collections.update(s.collection for s in scans)
-            # Keep empty collections manageable, including after the last file is removed.
-            for parent in db.execute("SELECT *, NULL AS document_id, NULL AS restriction FROM collections "
-                                     "WHERE project=? AND owner=?", (self._store.project, self._rights.identity.user)):
-                if self._store._allowed(parent):
-                    collections.add(parent["collection_id"])
+            collections, scans = self._managed_collections(db, tables)
             managed = {s.collection for s in scans if s.state != "cancelled"}
             # Current versions are readable under the file grant. Only an authorized
             # owner may see unpublished work or the outcome of an attempted update.

@@ -450,5 +450,5 @@ class PassageIndex:
             result = ranked_passages(
                 _rank(db, phrase, terms), phrase, set(terms), budget, partial, lambda r: _read(db, r, r['locator']),
             )
-        self.store._check_delivery(result.hits)
+        self.store.check_delivery(result.hits)
         return result

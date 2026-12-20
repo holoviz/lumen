@@ -86,7 +86,7 @@ _CURRENT = """
 """
 _TRASH = """
     SELECT c.*, d.restriction, d.title, d.external_id, d.generation, d.expires_at AS deadline, v.*,
-           e.source
+           e.source, d.displaced
     FROM collections c JOIN documents d USING (collection_id)
     JOIN versions v ON v.document_id=d.document_id AND v.expires_at IS NULL
     LEFT JOIN sync_exclusions e USING (collection_id, external_id)
@@ -159,7 +159,8 @@ class SQLiteStore:
             initialized = (
                 db.execute('PRAGMA user_version').fetchone()[0] == 1 and
                 db.execute('PRAGMA journal_mode').fetchone()[0] == 'wal' and
-                db.execute("SELECT count(*) FROM sqlite_master WHERE name IN ('jobs', 'sync_exclusions')").fetchone()[0] == 2
+                db.execute("SELECT 1 FROM sqlite_master WHERE name='jobs'").fetchone() and
+                db.execute("SELECT 1 FROM pragma_table_info('sync_exclusions') WHERE name='validator'").fetchone()
             )
         if not initialized:
             self._initialize(directory)
@@ -196,6 +197,14 @@ class SQLiteStore:
                                   WHERE deleted_at IS NOT NULL AND current_version IS NULL''')
                     db.execute('''DELETE FROM sync_work WHERE (collection_id, external_id) IN
                                   (SELECT collection_id, external_id FROM sync_exclusions)''')
+            if not db.execute("SELECT 1 FROM pragma_table_info('sync_exclusions') WHERE name='validator'").fetchone():
+                db.execute('ALTER TABLE documents ADD COLUMN displaced INTEGER NOT NULL DEFAULT 0')
+                db.execute('ALTER TABLE sync_exclusions ADD COLUMN validator TEXT')
+                if db.execute("SELECT 1 FROM sqlite_master WHERE name='sync_manifest'").fetchone():
+                    db.execute('''UPDATE sync_exclusions SET validator=(
+                        SELECT validator FROM documents JOIN sync_manifest USING (document_id)
+                        WHERE documents.collection_id=sync_exclusions.collection_id
+                        AND documents.external_id=sync_exclusions.external_id)''')
 
     @contextmanager
     def _connection(self) -> Iterator[sqlite3.Connection]:
@@ -278,8 +287,8 @@ class SQLiteStore:
              if (requested is None or row['document_id'] in requested) and self._allowed(row, assistant=True)),
         )
 
-    def _check_delivery(self, hits):
-        # Never deliver ranked text without checking the entire batch in a new snapshot.
+    def check_delivery(self, hits) -> None:
+        """Recheck all ranked hits in a fresh snapshot before delivering their text."""
         expected = {(hit.document_id, hit.extraction_id) for hit in hits}
         if not expected:
             return
@@ -329,9 +338,14 @@ class SQLiteStore:
             raise unavailable()
         return data
 
-    def _item(self, db, collection_id, external_id):
-        if db.execute('SELECT 1 FROM sync_exclusions WHERE collection_id=? AND external_id=?',
-                      (collection_id, external_id)).fetchone():
+    def _item(self, db, collection_id, external_id, *, validator=None):
+        excluded = db.execute('SELECT validator FROM sync_exclusions WHERE collection_id=? AND external_id=?',
+                              (collection_id, external_id)).fetchone()
+        if excluded:
+            # A replacement is a new document. Keep the exclusion in place until
+            # the connector has verified the bytes and can commit the new item.
+            if validator and excluded[0] and validator != excluded[0]:
+                return None
             raise unavailable()
         row = db.execute(
             'SELECT document_id FROM documents WHERE collection_id = ? AND external_id = ?',
@@ -345,9 +359,9 @@ class SQLiteStore:
         with self.transaction() as db:
             return self._prepare(db, collection_id, external_id)
 
-    def _prepare(self, db, collection_id, external_id):
+    def _prepare(self, db, collection_id, external_id, *, validator=None):
         collection = self._collection(db, collection_id)
-        current = self._item(db, collection_id, external_id)
+        current = self._item(db, collection_id, external_id, validator=validator)
         return Target(
             collection_id, external_id, collection['policy_revision'],
             _version(current) if current else None, current['generation'] if current else 0,
@@ -458,9 +472,7 @@ class SQLiteStore:
         access = self._access(self.project, row['collection_id'], row['document_id'])
         if not self._permits(row, access):
             raise unavailable()
-        if access.admin is not True and (
-            admin or access.principal != row['owner'] or not (access.write is True or access.manage_own is True)
-        ):
+        if access.admin is not True and (admin or access.principal != row['owner'] or access.write is not True):
             raise unavailable()
         return access.principal
 
@@ -481,20 +493,22 @@ class SQLiteStore:
 
     @staticmethod
     def _invalidate(db, collection):
-        # The revision trigger cancels queued and leased inputs. Fence a concurrent
-        # folder scan too, without waiting for a worker's next heartbeat.
+        # Fence the old lease. The revision mismatch forces fresh discovery on
+        # the next tick, even for manual scans or a recently synced folder.
         db.execute('UPDATE collections SET policy_revision=policy_revision+1 WHERE collection_id=?', (collection,))
         if db.execute("SELECT 1 FROM sqlite_master WHERE name='sync_jobs'").fetchone():
-            db.execute("UPDATE sync_jobs SET state='cancelled', token=NULL, expires=NULL, retry_at=NULL "
+            db.execute("UPDATE sync_jobs SET state='discovering', token=NULL, expires=NULL, retry_at=NULL, finished=NULL "
                        "WHERE collection_id=? AND state IN ('discovering','indexing')", (collection,))
 
     def set_policy(
         self, collection_id: str, policy: Policy | None, *, document_id: str | None = None, revision: int | None = None,
     ) -> None:
-        """Document rules intersect the parent. None explicitly resumes inheritance."""
+        """Document rules intersect the parent. None resumes inheritance for a document."""
+        if policy is None and document_id is None:
+            raise ValueError('A collection needs a policy.')
         with self.transaction(write=True) as db:
             current = self._sharing(db, collection_id, document_id)
-            encoded = None if policy is None and document_id is not None else _encode(policy)
+            encoded = None if policy is None else _encode(policy)
             if revision is not None and revision != current.revision:
                 raise DocumentError('changed', 'Access has changed. Reopen the editor.')
             if policy and current.delegated and policy.readers:
@@ -520,8 +534,10 @@ class SQLiteStore:
                           WHERE document_id=?''', (now, now + self._retention, document_id))
             self._invalidate(db, collection)
             if db.execute("SELECT 1 FROM sqlite_master WHERE name='sync_jobs'").fetchone():
-                db.execute('INSERT INTO sync_exclusions SELECT collection_id, ?, source FROM sync_jobs '
-                           'WHERE collection_id=?', (row['external_id'], collection))
+                db.execute('''INSERT INTO sync_exclusions(collection_id, external_id, source, validator)
+                              SELECT collection_id, ?, source, validator FROM sync_jobs
+                              LEFT JOIN sync_manifest ON document_id=? WHERE collection_id=?''',
+                           (row['external_id'], document_id, collection))
                 db.execute('DELETE FROM sync_work WHERE collection_id=? AND external_id=?',
                            (collection, row['external_id']))
             db.execute("UPDATE jobs SET title='', digest='' WHERE collection_id=? AND external_id=?",
@@ -564,7 +580,7 @@ class SQLiteStore:
         """Restore privately with new evidence IDs, never reactivating old links or indexes."""
         with self.transaction() as db:
             row = self._deleted(db, document_id, version)
-        if row['deadline'] <= time.time() or row['size'] > self._max_bytes:
+        if row['displaced'] or row['deadline'] <= time.time() or row['size'] > self._max_bytes:
             raise unavailable()
         data = self._read_blob(row)
         if row['source'] is not None:
@@ -598,14 +614,14 @@ class SQLiteStore:
                 db.execute('DELETE FROM documents WHERE document_id=?', (document_id,))
         self.cleanup()
 
-    def cleanup(self) -> None:
-        """Commit expiry before unlinking, so a crash can leave only unreachable files."""
+    def cleanup(self) -> int:
+        """Return the number of expired documents. Commit before unlinking unreachable files."""
         # Index retrieval subclasses DocumentLibrary, which imports this store through worker jobs.
         from .index import cleanup_index
 
         now = time.time()
         with self.transaction(write=True) as db:
-            db.execute('DELETE FROM documents WHERE expires_at <= ?', (now,))
+            expired = db.execute('DELETE FROM documents WHERE expires_at <= ?', (now,)).rowcount
             db.execute('DELETE FROM versions WHERE expires_at <= ?', (now,))
             cleanup_index(db, now)
         with self._connection() as db:
@@ -620,3 +636,4 @@ class SQLiteStore:
                 ).fetchone() is not None
 
             blobs.sweep(self._directory, live, referenced)
+        return expired

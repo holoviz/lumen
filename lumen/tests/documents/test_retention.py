@@ -1,7 +1,9 @@
 """Document management across independent sessions, workers and restarts."""
 
+import asyncio
 import os
 
+from contextlib import suppress
 from io import BytesIO
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
@@ -9,6 +11,7 @@ from unittest.mock import AsyncMock, Mock
 import pytest
 
 from lumen.documents import DocumentError, store
+from lumen.documents.connectors.local import LocalConnector
 from lumen.documents.index import PassageIndex
 from lumen.documents.isolation import PodmanLauncher
 from lumen.documents.jobs import JobQueue
@@ -109,6 +112,7 @@ def test_purge_preserves_live_references(tmp_path, repository, monkeypatch, expi
         assert not repository.trash()
         with pytest.raises(DocumentError):
             repository.restore(first.document_id)
+        assert repository.cleanup() == 1
         repository = SQLiteStore(tmp_path, 'reports', admin)
     else:
         repository.purge(first.document_id)
@@ -120,18 +124,40 @@ def test_purge_preserves_live_references(tmp_path, repository, monkeypatch, expi
     assert not list(repository._directory.iterdir())
 
 
-def test_live_owner_cannot_recover_without_admin(service):
-    owner = service.session(app())
+def test_demoted_owner_can_read_but_not_manage(service):
+    actor = app()
+    owner = service.session(actor)
     key = owner.create_collection()
     doc = publish(PassageIndex(owner._store), key, 'secret').document_id
-    session = service.session(app(admin=False))
-    session.set_policy(key, Policy(assistant=True))
-    session.delete(doc)
+    actor.still_admin = lambda: False
+    session = service.session(actor)
+    assert session.library(selected=doc).sharing is None
+    assert session.list()[0].document_id == doc
+    for handle in (owner, session):
+        for policy in (Policy(frozenset({'bob'})), Policy(assistant=True)):
+            with pytest.raises(DocumentError):
+                handle.set_policy(key, policy)
+        with pytest.raises(DocumentError):
+            handle.delete(doc)
+    assert not service.session(app('bob')).list()
+    owner = service.session(app())
+    owner.delete(doc)
     assert not session.trash()
     for action in (session.restore, session.purge):
         with pytest.raises(DocumentError):
             action(doc)
     assert owner.restore(doc).document_id == doc
+
+
+def test_only_documents_can_inherit_policy(service):
+    session = service.session(app())
+    key = session.create_collection()
+    with pytest.raises(ValueError, match='collection needs a policy'):
+        session.set_policy(key, None)
+    doc = publish(PassageIndex(session._store), key, 'secret').document_id
+    session.set_policy(key, Policy(), document_id=doc)
+    session.set_policy(key, None, document_id=doc)
+    assert session.access(key, doc).restriction is None
 
 
 def test_cleanup_skips_live_blobs_and_search_rechecks_once(repository, monkeypatch):
@@ -145,17 +171,23 @@ def test_cleanup_skips_live_blobs_and_search_rechecks_once(repository, monkeypat
     assert connect.call_count == 2  # Ranking snapshot, then a fresh authorization snapshot.
     lock = Mock(wraps=store.blobs.fcntl.flock)
     monkeypatch.setattr(store.blobs.fcntl, 'flock', lock)
-    repository.cleanup()
+    assert repository.cleanup() == 0
     lock.assert_not_called()
 
 
-def test_immediate_expiry_in_hosted_project(project):
-    project.set('documents', {**project.raw('documents'), 'retention_days': 0})
-    owner = ProjectDocuments(project).session(app())
+def test_retention_change_applies_only_to_future_removals(service, project):
+    owner = service.session(app())
     key = owner.create_collection()
-    doc = publish(PassageIndex(owner._store), key, 'secret').document_id
-    owner.delete(doc)
-    assert not owner.trash() and not list(owner._store._directory.iterdir())
+    index = PassageIndex(owner._store)
+    first, second = (publish(index, key, name, key=name).document_id for name in ('one', 'two'))
+    owner.delete(first)
+    original = owner.trash()
+    project.set('documents', {**project.raw('documents'), 'retention_days': 0})
+    reopened = service.session(app())
+    assert reopened.list()[0].document_id == second
+    reopened.delete(second)
+    assert reopened.trash() == original
+    assert len(list(reopened._store._directory.iterdir())) == 1
 
 
 def test_shared_admin_needs_live_owner_policy_for_recovery(service, project):
@@ -171,6 +203,20 @@ def test_shared_admin_needs_live_owner_policy_for_recovery(service, project):
     assert not other.trash()
     with pytest.raises(DocumentError):
         other.restore(doc)
+
+
+def test_trash_checks_other_owners_once_per_snapshot(service, monkeypatch):
+    owner = service.session(app())
+    key = owner.create_collection()
+    owner.set_policy(key, Policy(frozenset({'bob'})))
+    other = service.session(app('bob'))
+    index = PassageIndex(owner._store)
+    for name in ('one', 'two', 'three'):
+        owner.delete(publish(index, key, name, key=name).document_id)
+    current = Mock(wraps=service._current)
+    monkeypatch.setattr(service, '_current', current)
+    assert len(other.trash()) == 3
+    assert current.call_count == 2  # Check the session before and after the read.
 
 
 def test_revision_and_lockout_checks(service):
@@ -209,14 +255,18 @@ def test_denied_admin_cannot_see_trash_or_restore(service, project, level):
                 action(doc)
 
 
-@pytest.mark.parametrize('change', ['missing', 'changed', 'restore', 'purge'])
-async def test_connected_exclusion_survives_rescan_and_restart(service, project, monkeypatch, change):
+@pytest.fixture
+def parser(monkeypatch):
     async def read(self, data, doc, version, extraction, number):
-        return page(Version(doc, version, extraction, self.profile), 'original')
+        return page(Version(doc, version, extraction, self.profile), data.decode())
 
     monkeypatch.setattr(PodmanLauncher, 'check', AsyncMock())
     monkeypatch.setattr(PodmanLauncher, 'validate', AsyncMock(return_value=1))
     monkeypatch.setattr(PodmanLauncher, 'read_page', read)
+
+
+@pytest.fixture
+async def removed_file(service, parser):
     path = service._config.roots['annual'] / 'File.pdf'
     path.write_bytes(b'original')
     session = service.session(app())
@@ -225,6 +275,12 @@ async def test_connected_exclusion_survives_rescan_and_restart(service, project,
     assert (await job.run()).ready == 1
     doc = session.list()[0].document_id
     session.delete(doc)
+    return session, key, doc, path
+
+
+@pytest.mark.parametrize('change', ['missing', 'changed', 'restore', 'purge'])
+async def test_connected_exclusion_survives_rescan_and_restart(project, removed_file, change):
+    session, key, doc, path = removed_file
     if change == 'purge':
         session.purge(doc)
     restarted = ProjectDocuments(project).session(app())
@@ -245,3 +301,69 @@ async def test_connected_exclusion_survives_rescan_and_restart(service, project,
         with pytest.raises(DocumentError):
             restarted.restore(doc)
         assert not restarted.list()
+
+
+@pytest.mark.parametrize('state', ['in_trash', 'purged', 'upgraded'])
+async def test_reused_provider_id_gets_a_new_document(project, removed_file, state):
+    session, key, doc, path = removed_file
+    if state == 'purged':
+        session.purge(doc)
+    elif state == 'upgraded':
+        with session._store.transaction(write=True) as db:
+            db.execute('ALTER TABLE sync_exclusions DROP COLUMN validator')
+            db.execute('ALTER TABLE documents DROP COLUMN displaced')
+    restarted = ProjectDocuments(project).session(app())
+    job, _ = restarted._job(key)
+    assert (await job.run()).discovered == 0
+    # Writing in place gives a new validator with the same provider ID.
+    path.write_bytes(b'replacement')
+    assert (await job.run()).ready == 1
+    new, = restarted.list()
+    assert new.document_id != doc
+    assert restarted.library(selected=new.document_id).page.text == 'replacement'
+    with pytest.raises(DocumentError):
+        restarted.restore(doc)
+    if state != 'purged':
+        assert restarted.trash()[0].document_id == doc
+        restarted.purge(doc)
+    assert (await job.run()).unchanged == 1
+
+
+@pytest.mark.parametrize('seconds', [0, 3600])
+async def test_removal_mid_index_restarts_the_other_files(service, parser, monkeypatch, seconds):
+    owner = service.session(app())
+    key = owner.add_folder(Folder('annual', seconds=seconds))
+    job, _ = owner._job(key)
+    assert (await job.run()).state == 'complete'
+    for name in ('first', 'second', 'third'):
+        (service._config.roots['annual'] / f'{name}.pdf').write_bytes(name.encode())
+    started = asyncio.Event()
+    stream = LocalConnector.stream
+
+    async def block_second(self, item, limit):
+        if not started.is_set() and owner.list():
+            started.set()
+            await asyncio.Future()
+        async for part in stream(self, item, limit):
+            yield part
+
+    monkeypatch.setattr(LocalConnector, 'stream', block_second)
+    monkeypatch.setattr(service, '_tick', asyncio.Event().wait)
+    await service.start()
+    try:
+        owner.sync(key)
+        task = service._tasks[key]
+        await asyncio.wait_for(started.wait(), 10)
+        removed, = owner.list()
+        owner.delete(removed.document_id)
+        with suppress(asyncio.CancelledError):
+            await task
+        config, due = service._due()
+        assert key in due
+        service._start_sync(key, config)
+        await service._tasks[key]
+        assert owner.progress(key).ready == 2
+        assert {file.status for file in owner.library().files} == {'Ready'}
+        assert removed not in owner.list()
+    finally:
+        await service.close()

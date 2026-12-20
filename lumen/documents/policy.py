@@ -11,15 +11,14 @@ class Access:
     """The host returns None on denial, even for an authenticated principal.
 
     Check project membership and any applicable collection/document restrictions
-    on every call. Write permits publication by the owner. Hosts can also
-    grant owners management only, or authorize an admin to manage readable
-    resources and recover trash. None of these flags bypasses a read rule.
+    on every call. Write permits publication and management by the owner.
+    Admins may manage readable resources and recover trash. Neither grant
+    bypasses a read rule.
     """
 
     principal: str
     write: bool = False
     admin: bool = False
-    manage_own: bool = False
 
     @property
     def identified(self) -> bool:
