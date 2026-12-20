@@ -26,7 +26,7 @@ from lumen.sources.duckdb import DuckDBSource
 
 MODEL = "Models/Model"
 JEV = "openrouter:~typesafe/jev-latest"
-AI = {"providers": {"openrouter": {"api_key": "${PROJECT_OPENROUTER_KEY}"}}}
+AI = {"providers": {"openrouter": {"api_key": "${FLOWDASH_AI_OPENROUTER_KEY}"}}}
 GENES = "SELECT * FROM (VALUES ('EGFR', 0.95, 'a'), ('KRAS', 0.55, 'b'), ('MET', 0.91, 'a')) AS t(gene, hr, kind)"
 
 
@@ -36,7 +36,7 @@ def clean(monkeypatch):
     fd_decisions._ROW_CACHE.clear()
     monkeypatch.setattr(model_node, "estimate_cost", lambda *_a: None)
     monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
-    monkeypatch.setenv("PROJECT_OPENROUTER_KEY", "project-key")
+    monkeypatch.setenv("FLOWDASH_AI_OPENROUTER_KEY", "project-key")
     yield
     model_node._CACHE.clear()
     fd_decisions._ROW_CACHE.clear()
@@ -152,7 +152,7 @@ async def test_a_decide_node_in_a_lumen_app_asks_the_configured_decision_model(t
     csv = tmp_path / "genes.csv"
     csv.write_text("gene,hr\nEGFR,0.95\nKRAS,0.55\n")
     project = tmp_path / "flowdash.yaml"
-    project.write_text(f"decisions:\n  model: {JEV}\n  timeout: 30\nai:\n  providers:\n    openrouter:\n      api_key: ${{PROJECT_OPENROUTER_KEY}}\n")
+    project.write_text(f"decisions:\n  model: {JEV}\n  timeout: 30\nai:\n  providers:\n    openrouter:\n      api_key: ${{FLOWDASH_AI_OPENROUTER_KEY}}\n")
     routes = build_routes([str(csv)], db_path=tmp_path / "dash.db", project=project)
     app = routes["/"]()
     try:

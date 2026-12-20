@@ -119,6 +119,9 @@ class Session:
         self.identity = Identity(user, groups=frozenset(groups))
         self.is_admin = admin
 
+    def still_admin(self):
+        return self.is_admin
+
     @property
     def default_allow(self):
         return False

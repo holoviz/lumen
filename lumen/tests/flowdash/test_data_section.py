@@ -128,11 +128,12 @@ def _serve(tmp_path, monkeypatch, **params):
 @needs_sidebar
 def test_the_data_section_takes_the_catalog_and_metrics_out_of_the_admin_view(tmp_path, monkeypatch):
     routes = _serve(tmp_path, monkeypatch)
-    assert "/data" in routes and any(path.startswith("/data/") for path in routes)
     with set_curdoc(Document()):
         app = routes["/"]()
         # Lumen opens on Ask, which lists chats beside the dashboards and reports.
         assert [s.id for s in app.sections] == ["dashboards", "chats", "reports", SECTION_ID]
+        # Served below the app's root, which reads /data and /data/<page> from the URL.
+        assert app.sections[-1].route == "data"
         names = _admin_names()
         assert "catalog" not in names and "metrics" not in names
         assert "uploads" in names

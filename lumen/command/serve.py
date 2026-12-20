@@ -194,26 +194,35 @@ class LumenServe(Serve):
         return super().invoke(args)
 
     def customize_applications(self, args, applications):
-        return self._flowdash_apps
+        # The app reads its page from the URL (/asset/<id>, /data, /no-access...),
+        # so it is served on every path below the root, as flowdash serve does.
+        args.subpaths = []
+        return super().customize_applications(args, self._flowdash_apps)
 
     def customize_kwargs(self, args, server_kwargs):
         from bokeh.embed.bundle import extension_dirs
         from bokeh.server.views.multi_root_static_handler import (
             MultiRootStaticHandler,
         )
+        from panel_flowdash.routing import trailing_slash_redirect
 
         kwargs = super().customize_kwargs(args, server_kwargs)
         # Resolved by Bokeh from --ssl-certfile or BOKEH_SSL_CERTFILE.
         self._ssl = bool(kwargs.get("ssl_certfile"))
         # Dashboard pages live below the root, e.g. /asset/<id>, and load
         # extension resources relative to it.
-        kwargs["extra_patterns"].append(
-            (r"/.+/static/extensions/(.*)", MultiRootStaticHandler, dict(root=extension_dirs))
-        )
+        kwargs["extra_patterns"].extend([
+            (r"/.+/static/extensions/(.*)", MultiRootStaticHandler, dict(root=extension_dirs)),
+            trailing_slash_redirect(),
+        ])
         return kwargs
 
     def customize_server(self, server):
+        from panel_flowdash.routing import claim_components_endpoints
+
         server = super().customize_server(server)
+        if (tornado_app := getattr(server, "_tornado", None)) is not None:
+            claim_components_endpoints(tornado_app)
         # With --num-procs every forked worker gets here; the first one prints the link.
         if self._admin_link_prefix is not None and not task_id():
             from panel_flowdash.admin import show_admin_link

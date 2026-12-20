@@ -6,6 +6,7 @@ import asyncio
 import re
 
 from importlib.util import find_spec
+from typing import TYPE_CHECKING
 
 import panel as pn
 
@@ -18,13 +19,13 @@ from panel_flowdash.home import DataChip, chat_scope, set_chat_scope
 from panel_flowdash.ui.text import escape_markdown
 from pydantic_ai.exceptions import RunCancelled, UserError
 
-from ..agent.documents import (
-    DOCUMENTS_KEY, STALE, WITHHELD, DocumentAccess, DocumentTurn,
-)
-from ..agent.history import document_prompt
-from ..agent.step_text import DOCUMENT_STEPS
 from ..documents import DocumentError, DocumentLibrary
 from .app import lumen_explore_agent
+
+# lumen.agent loads parts of lumen.ai, which importing lumen.flowdash must not,
+# so it is imported where a session uses it.
+if TYPE_CHECKING:
+    from ..agent.documents import DocumentTurn
 
 _FOLDER = DataChip(id="documents", label="Local PDFs")
 
@@ -91,6 +92,8 @@ def _document_page(root: str, model: str):
         main.objects = [consent]
 
     def start(_event):
+        from ..agent.documents import WITHHELD, DocumentAccess
+
         nonlocal runner
         if runner is not None:
             return
@@ -172,6 +175,8 @@ class _DocumentState(RunState):
         self._steps.clear()
 
     def apply(self, event, notify=True):
+        from ..agent.step_text import DOCUMENT_STEPS
+
         if self.turn is None or event.run_id != self.turn.run_id:
             return
         # Even the call IDs can be model-supplied. Keep them out of the chat.
@@ -196,6 +201,11 @@ class _DocumentRunner(AgentRunner):
         self._previous = ("", [])
 
     async def run(self, prompt):
+        from ..agent.documents import (
+            DOCUMENTS_KEY, STALE, WITHHELD, DocumentTurn,
+        )
+        from ..agent.history import document_prompt
+
         editor = self.deps.ops.editor
         if self.access is None or DOCUMENTS_KEY in editor.context:
             return
@@ -234,6 +244,8 @@ class _DocumentRunner(AgentRunner):
             self.state.finish(message)
 
     def close(self):
+        from ..agent.documents import DOCUMENTS_KEY
+
         super().close()
         self._previous = ("", [])
         if self.access is None:

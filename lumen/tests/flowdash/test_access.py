@@ -499,9 +499,9 @@ def test_a_route_serving_an_app_marks_its_document(tmp_path, isolated_flowdash):
 def test_build_routes_serves_flowdash_sign_in_pages(tmp_path, monkeypatch, isolated_flowdash):
     import panel as pn
 
-    users = pytest.importorskip("panel_flowdash.users")
-    if not hasattr(users, "NO_ACCESS_ROUTE"):
-        pytest.skip("panel-flowdash has no sign-in pages")
+    from bokeh.document import Document
+    from panel.io.document import set_curdoc
+    from panel_flowdash import users
     from panel_flowdash.app import FlowDashApp
 
     monkeypatch.chdir(tmp_path)
@@ -510,8 +510,15 @@ def test_build_routes_serves_flowdash_sign_in_pages(tmp_path, monkeypatch, isola
     project = tmp_path / "flowdash.yaml"
     project.write_text("users:\n  access: invited\n", encoding="utf-8")
     routes = build_routes([str(csv)], db_path=tmp_path / "dash.db", project=project)
-    for route in (users.NO_ACCESS_ROUTE, users.INVITE_ROUTE, f"{users.INVITE_ROUTE}/[^/]+"):
-        page = routes[route]()
+    # The app is served on every path below the root and reads the page from the URL.
+    assert list(routes) == ["/"]
+    for path in (users.NO_ACCESS_ROUTE, users.INVITE_ROUTE, f"{users.INVITE_ROUTE}/abc"):
+        doc = Document()
+        request = SimpleNamespace(app_path=path, path=path, cookies={}, headers={}, arguments={}, protocol="http", host="localhost")
+        context = SimpleNamespace(request=request, server_context=None)
+        doc._session_context = lambda context=context: context
+        with set_curdoc(doc):
+            page = routes["/"]()
         assert isinstance(page, pn.viewable.Viewable)
         assert not isinstance(page, FlowDashApp)
 

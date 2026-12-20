@@ -21,6 +21,7 @@ from panel.io.resources import DEFAULT_TITLE
 from panel_agents import events as ev
 from panel_flowdash import FlowDash
 from panel_flowdash.agent import DashboardOps
+from panel_flowdash.routing import trailing_slash_redirect
 
 from lumen.command.serve import LumenServe
 from lumen.flowdash import (
@@ -81,7 +82,20 @@ def test_serve_gives_flowdash_routes_without_an_llm(csv):
     assert args.files == []
     assert bokeh_serve.build_single_handler_applications is original
     assert "/" in command._flowdash_apps
-    assert command.customize_applications(args, {}) is command._flowdash_apps
+
+
+def test_serve_serves_the_app_on_every_path_below_the_root(csv):
+    # FlowDash reads the page from the URL: /asset/<id>, /data, /no-access, /invite/<id>.
+    args = parse(str(csv), "--db-path", str(csv.parent / "dash.db"))
+    command = LumenServe(argparse.ArgumentParser())
+    with patch.object(Serve, "invoke", return_value=True):
+        command.invoke(args)
+
+    (route, app), = command.customize_applications(args, {}).items()
+    assert app is command._flowdash_apps["/"]
+    assert all(re.fullmatch(route, path) for path in ("", "/asset/abc", "/data/metrics", "/no-access"))
+    patterns = [pattern[0] for pattern in command.customize_kwargs(args, {})["extra_patterns"]]
+    assert trailing_slash_redirect()[0] in patterns
 
 
 def test_the_flowdash_flag_is_still_accepted(csv):
@@ -446,7 +460,7 @@ def test_document_setup_failure_closes_folder(monkeypatch):
     with (
         patch.object(documents, "lumen_explore_agent"),
         patch.object(documents.DocumentLibrary, "from_folder") as open_folder,
-        patch.object(documents, "DocumentAccess", side_effect=RuntimeError("setup failed")),
+        patch("lumen.agent.documents.DocumentAccess", side_effect=RuntimeError("setup failed")),
     ):
         page = documents._document_page(".", "test")
         enable, = page.main[0].select(pn.ui.Button)
@@ -616,7 +630,7 @@ def configure_models(path, *models, default=None):
         for m in models
     )
     path.write_text(
-        "ai:\n  providers:\n    openai:\n      api_key: ${LUMEN_TEST_OPENAI_KEY}\n"
+        "ai:\n  providers:\n    openai:\n      api_key: ${FLOWDASH_AI_TEST_OPENAI_KEY}\n"
         f"  models:\n{entries}" + (f"  default: {default}\n" if default else "")
     )
     return path
@@ -629,7 +643,7 @@ def project_models(csv, monkeypatch):
     monkeypatch.delenv("OPENAI_API_KEY", raising=False)
     for name in ("FLOWDASH_AGENT_MODEL", "FLOWDASH_AGENT_MODELS"):
         monkeypatch.delenv(name, raising=False)
-    monkeypatch.setenv("LUMEN_TEST_OPENAI_KEY", "sk-from-the-project")
+    monkeypatch.setenv("FLOWDASH_AI_TEST_OPENAI_KEY", "sk-from-the-project")
     return configure_models(
         csv.parent / "flowdash.yaml",
         {"id": "openai:gpt-6-luna", "label": "Luna"},
@@ -727,7 +741,7 @@ def test_models_changed_in_the_project_file_apply_from_the_next_session(csv, pro
 
     # As Admin > AI saves it.
     first.project.set("ai", {
-        "providers": {"openai": {"api_key": "${LUMEN_TEST_OPENAI_KEY}"}},
+        "providers": {"openai": {"api_key": "${FLOWDASH_AI_TEST_OPENAI_KEY}"}},
         "models": [{"id": "openai:gpt-6-terra", "label": "Terra"}],
     })
     app = routes["/"]()
@@ -1490,6 +1504,7 @@ import sys
 from bokeh.document import Document
 from panel.io.state import set_curdoc
 from panel_flowdash.agent import DashboardOps
+from panel_flowdash.routing import trailing_slash_redirect
 from lumen.flowdash import SOURCE_ID, TABLE_ID, VIEW_ID
 from lumen.flowdash.app import build_routes
 
