@@ -51,6 +51,8 @@ class BigQuerySource(BaseSQLSource):
 
     dialect = "bigquery"
 
+    _cache_by_params = True
+
     # Mapping from Python types to BigQuery parameter types
     _BQ_TYPE_MAPPING = {
         bool: "BOOL",

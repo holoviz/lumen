@@ -67,7 +67,13 @@ asyncio.run(ask())
 
 The library stays on your machine, but `allow_document_text=True` lets this model receive filenames and excerpts. Leave it off unless you trust the model provider. Lumen also requires `sharing.share == "sample"` and `sharing.mask_pii == False` because it cannot yet mask personal information in prose. Document sessions are read-only and do not record raw model traces.
 
-Search scans five pages at a time for literal text. A partial search, a scan that needs OCR or an unreadable PDF can leave evidence missing. Lumen verifies the quoted text and numbers against the cited passages, not the model's interpretation. Each citation includes the file version and PDF quads for the exact text. A follow-up gets the previous question and cited passages only after Lumen checks access and reopens the current versions.
+Direct search scans five pages at a time. Search ignores case, accents and ligature differences, but the citation quotes the extracted text. For two-column pages Lumen looks for a repeated gap between columns and reads down the left column first, restarting at headings that span the gap. Running headers, footers and page numbers remain on the page but don't contribute search hits when detected.
+
+A figure citation supports **only the caption**. When `source.figure` is present, `source.figure.region` gives the nearby image or vector bounds as `(left, bottom, right, top)` in the original, unrotated PDF coordinates. The region is `None` if the match is ambiguous or missing. Check the original figure for values that don't appear in the caption.
+
+Reprocess local PDFs published under the earlier parser profile to use layout-aware search. The new reading order can change offsets. Old citations remain tied to the original extraction.
+
+A partial search, a scan that needs OCR or an unreadable PDF can leave evidence missing. Lumen verifies the quoted text and numbers against the cited passages, not the model's interpretation. Each citation includes the file version and PDF quads for the exact text. A follow-up gets the previous question and cited passages only after Lumen checks access and reopens the current versions.
 
 ### Run a local PDF queue without a browser
 
@@ -99,7 +105,7 @@ For a service, construct the worker **after fork**, once per project owner, with
 
 Only set `trusted=True` for operator-trusted files. The process group limits the lifetime of a parser, **not its access to the host**. Uploads and remote files require a no-network sandbox with OS resource limits. Without a supported launcher, untrusted jobs fail with `containment_required`.
 
-By default a worker runs up to two parsers, one per collection, and four concurrent input transfers. `Limits` defaults to 10 MiB per file, 500 pages, 40 million pixels per page at 72 dpi, 60 seconds, 512 MiB RSS and 8 MiB of output. The parent samples process-group RSS and the validator checks its peak before returning. These are local safeguards, not hard isolation.
+By default a worker runs up to two parsers, one per collection, and four concurrent input transfers. `Limits` defaults to 10 MiB per file, 500 pages, 40 million pixels per page at 72 dpi, 60 seconds, 512 MiB RSS and 8 MiB of output. The parent samples process-group RSS and each parser checks its peak before returning. Local indexing batches up to five pages under the same output limit. These are local safeguards, not hard isolation.
 
 ### Sync a local or mounted PDF folder
 
@@ -139,7 +145,7 @@ Build the image as that account from the matching Lumen checkout. Pin the base i
 podman build -t localhost/lumen-pdf -f - lumen/documents <<'EOF'
 FROM docker.io/library/python:3.14-slim
 RUN python -m pip install --no-cache-dir 'pypdf>=6.8' 'pypdfium2>=5'
-COPY --chmod=0444 worker.py isolation.py extractors/pdf.py /opt/parser/
+COPY --chmod=0444 isolation.py extractors/pdf.py /opt/parser/
 EOF
 export LUMEN_TEST_PARSER_IMAGE=$(podman image inspect --format '{{.Id}}' localhost/lumen-pdf)
 pytest --timeout=90 lumen/tests/documents/test_isolation.py -k linux

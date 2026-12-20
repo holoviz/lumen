@@ -116,11 +116,15 @@ class SnowflakeSource(BaseSQLSource):
 
     dialect = 'snowflake'
 
+    _cache_by_params = True
+
     cancels_queries: ClassVar[bool] = True
 
     def __init__(self, **params):
         conn = params.pop('conn', None)
         super().__init__(**params)
+        if conn is not None:
+            self._cache_by_params = False
         conn_kwargs = self.conn_kwargs.copy()
         if self.account is not None:
             conn_kwargs['account'] = self.account

@@ -213,6 +213,14 @@ class DuckDBSource(BaseSQLSource):
 
             self.tables = processed_tables
 
+        if (
+            self._owns_connection and self.uri and not self.uri.startswith(':memory:')
+            and not self.ephemeral and not self.mirrors
+        ):
+            # Two files can produce the same SELECT once exposed as views.
+            uri = self.uri if '://' in self.uri or self.uri.startswith('md:') else os.path.abspath(self.uri)
+            self._cache_scope = (uri, self._file_based_tables)
+
         for table, mirror in self.mirrors.items():
             if isinstance(mirror, pd.DataFrame):
                 df = mirror
