@@ -11,6 +11,8 @@ _SCHEMA_DISTINCT = re.compile(
 
 # Raw HTML, a MathJax block with a styling command, and a code span.
 MARKUP = "<img src=x onerror=alert(1)> $$\\style{color:red}{x}$$ `tick`"
+# The same for a file name, which cannot hold a backslash: one is a path separator.
+FILENAME_MARKUP = "<img src=x onerror=alert(1)> $$x^2$$ `tick`"
 
 
 def read_output(ops, name, port):
