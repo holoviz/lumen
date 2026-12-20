@@ -15,6 +15,7 @@ from .jobs import HOSTED_PROFILE
 from .models import (
     Document, DocumentError, Page, Snapshot, Version,
 )
+from .strategy import ReadPolicy, Tier
 
 
 def _profile():
@@ -22,6 +23,25 @@ def _profile():
         return f"glyphs-v1:pypdfium2-{version('pypdfium2')}:pypdf-{version('pypdf')}"
     except PackageNotFoundError as exc:
         raise DocumentError('missing_extra', 'Install lumen[docs] to read PDF pages.') from exc
+
+
+def pdf_pages(version, load, launcher, cached, check):
+    """Feed the synchronous index one page at a time on a worker thread."""
+    data = None
+    reader = launcher.read_page if launcher else worker.read_page
+    with asyncio.Runner() as runner:
+        number = 1
+        while True:
+            check()
+            page = cached.get((version.extraction_id, number))
+            if page is None:
+                if data is None:
+                    data = load()
+                page = runner.run(reader(data, version.document_id, version.version, version.extraction_id, number))
+            yield page
+            if number >= page.page_count:
+                return
+            number += 1
 
 
 class Repository(Protocol):
@@ -109,6 +129,41 @@ class DocumentLibrary:
         if current.parser_profile != profile:
             raise DocumentError('changed', 'Reprocess this document with the installed parser before reading it.')
         return current, None
+
+    async def prepare_search(
+        self, index, *, pages=None, tokens=None, remaining=None, origin='local', policy: ReadPolicy | None = None,
+    ):
+        """Choose a session reader for the current project selection.
+
+        Re-evaluate after additions or a change in context. Index-on-add needs
+        owner access. For background collections the host runs SyncJob and the
+        reader searches only committed extractions.
+        """
+        # The retrieval adapters subclass DocumentLibrary.
+        from .retrieval import IndexedLibrary
+
+        if index.store is not self._folder:
+            raise ValueError('Use the same session store for reads and indexing.')
+        docs = await self.list()
+        tier = (policy or ReadPolicy()).choose(
+            len(docs), sum(d.size for d in docs), pages=pages, tokens=tokens, remaining=remaining, origin=origin,
+        )
+        if tier == Tier.DIRECT:
+            return tier, self
+        if tier == Tier.INDEX:
+            for doc in docs:
+                current, _ = await asyncio.to_thread(self._lookup, doc.document_id)
+                cached = dict(self._cache)
+                await asyncio.to_thread(self._promote, index, current, cached)
+                self._check_open()
+        return tier, IndexedLibrary(index)
+
+    def _promote(self, index, current, cached):
+        def load():
+            return index.store.snapshot(current.document_id, version=current.version, assistant=True).data
+
+        sources = pdf_pages(current, load, self._launcher, cached, self._check_open)
+        index.add(current, sources)
 
     async def read(self, document_id: str, page: int = 1) -> Page:
         """Recheck access and version even on cache hits."""

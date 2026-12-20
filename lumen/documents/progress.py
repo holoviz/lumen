@@ -25,6 +25,21 @@ class Failure(StrEnum):
 
 
 @dataclass(frozen=True, slots=True)
+class SyncProgress:
+    """Current scan only. Unchanged and newly ready files are disjoint."""
+
+    state: str
+    discovered: int
+    size: int
+    queued: int
+    unchanged: int
+    ready: int
+    failed: int
+    partial: bool
+    retry_at: float | None
+
+
+@dataclass(frozen=True, slots=True)
 class Progress:
     id: str
     stage: str

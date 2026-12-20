@@ -1,5 +1,6 @@
 """Metadata discovery and bounded reads relative to a pinned directory."""
 
+import asyncio
 import hashlib
 import os
 import stat
@@ -11,6 +12,7 @@ from pathlib import Path
 from uuid import uuid4, uuid5
 
 from ..models import Document, DocumentError
+from .base import Listing, RemoteItem
 
 MAX_BYTES = 10 * 1024 * 1024
 MAX_FILES = 10
@@ -41,6 +43,7 @@ def _open_root(root):
 def _walk(directory, prefix=()):
     if len(prefix) > 32:
         raise DocumentError('limit', 'Folder nesting exceeds 32 levels.')
+    before = os.fstat(directory)
     with os.scandir(directory) as entries:
         for entry in entries:
             parts = (*prefix, entry.name)
@@ -49,6 +52,8 @@ def _walk(directory, prefix=()):
             if stat.S_ISDIR(info.st_mode):
                 with _directory(directory, entry.name) as child:
                     yield from _walk(child, parts)
+    if os.fstat(directory).st_mtime_ns != before.st_mtime_ns:
+        raise DocumentError('changed', 'Directory changed during discovery.')
 
 
 def _check_file(info, expected):
@@ -87,6 +92,15 @@ def _snapshot(directory, parts, expected):
     if not data:
         raise DocumentError('empty', 'PDF contains no bytes.')
     return bytes(data), digest.hexdigest()
+
+
+def _remote(parts, info):
+    key = f'{info.st_dev}:{info.st_ino}'
+    if hasattr(info, 'st_birthtime_ns'):
+        key += f':{info.st_birthtime_ns}'
+    validator = f'{key}:{info.st_mtime_ns}:{info.st_ctime_ns}:{info.st_size}'
+    return RemoteItem(key, parts[-1], info.st_size, 'application/pdf', validator,
+                      locator=os.fsencode('/'.join(parts)).hex())
 
 
 class LocalFolder:
@@ -140,3 +154,118 @@ class LocalFolder:
             if document_id not in files:
                 raise DocumentError('unavailable', 'Unknown or unavailable document.')
             return _snapshot(directory, *files[document_id])
+
+
+class LocalConnector:
+    """One operator-approved POSIX root, including a mounted network share.
+
+    Never treat an empty replacement directory under a lost mount as a
+    successful scan. Reopening also catches a changed root after a restart.
+    """
+
+    def __init__(self, root):
+        self._root = Path(root).absolute()
+        fd = _open_root(root)
+        try:
+            info = os.fstat(fd)
+        finally:
+            os.close(fd)
+        self.source_id = f'local:{info.st_dev}:{info.st_ino}'
+        self._lock = threading.Lock()
+        self._pages = None
+        self._cursor = None
+
+    @contextmanager
+    def _open(self):
+        fd = _open_root(self._root)
+        try:
+            info = os.fstat(fd)
+            if self.source_id != f'local:{info.st_dev}:{info.st_ino}':
+                raise DocumentError('unavailable', 'The approved mount changed.')
+            yield fd
+        finally:
+            os.close(fd)
+
+    def check_mount(self):
+        with self._open():
+            pass
+
+    def _discover(self, limit):
+        with self._open() as root:
+            device = os.fstat(root).st_dev
+            batch = []
+            digest = hashlib.sha256()
+            for i, (parts, info) in enumerate(_walk(root), 1):
+                if info.st_dev != device:
+                    raise DocumentError('unavailable', 'Configure nested mounts separately.')
+                if stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and parts[-1].lower().endswith('.pdf'):
+                    item = _remote(parts, info)
+                    batch.append(item)
+                    digest.update(f'{item.locator}:{item.validator};'.encode())
+                if not i % limit:
+                    yield Listing(tuple(batch), f'{i}:{digest.hexdigest()}')
+                    batch.clear()
+            yield Listing(tuple(batch), complete=True)
+
+    def close(self):
+        with self._lock:
+            if self._pages is not None:
+                self._pages.close()
+                self._pages = None
+
+    def _page(self, cursor, limit):
+        with self._lock, self._open():
+            if self._pages is None or cursor is None or cursor != self._cursor:
+                if self._pages is not None:
+                    self._pages.close()
+                self._pages = self._discover(limit)
+                # A restart may replay the prefix only if every item still matches.
+                if cursor is not None:
+                    for page in self._pages:
+                        if page.cursor == cursor:
+                            break
+                    else:
+                        raise DocumentError('changed', 'Folder changed since the checkpoint.')
+            page = next(self._pages, None)
+            if page is None:
+                raise DocumentError('changed', 'Folder listing expired.')
+            self._cursor = page.cursor
+            if page.complete:
+                self._pages.close()
+                self._pages = None
+            return page
+
+    async def list_page(self, cursor: str | None, limit: int) -> Listing:
+        return await asyncio.to_thread(self._page, cursor, limit)
+
+    def _read(self, item, download):
+        parts = os.fsdecode(bytes.fromhex(item.locator)).split('/')
+        if any(part in ('', '.', '..') for part in parts) or not parts[-1].lower().endswith('.pdf'):
+            raise DocumentError('unavailable', 'Invalid folder item.')
+        with self._open() as root, ExitStack() as stack:
+            directory = root
+            for name in parts[:-1]:
+                directory = stack.enter_context(_directory(directory, name))
+            info = os.stat(parts[-1], dir_fd=directory, follow_symlinks=False)
+            _check_file(info, info)
+            actual = _remote(parts, info)
+            if actual != item or info.st_dev != os.fstat(root).st_dev:
+                raise DocumentError('changed', 'File changed after discovery.')
+            if download:
+                return _snapshot(root, parts, info)[0]
+            # Metadata access alone does not establish read permission.
+            flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_NOCTTY
+            fd = os.open(parts[-1], flags, dir_fd=directory)
+            stack.callback(os.close, fd)
+            _check_file(os.fstat(fd), info)
+            return actual
+
+    async def stat(self, item: RemoteItem) -> RemoteItem:
+        return await asyncio.to_thread(self._read, item, False)
+
+    async def stream(self, item: RemoteItem, max_bytes: int):
+        if item.size > max_bytes:
+            raise DocumentError('limit', 'PDF exceeds the transfer limit.')
+        data = await asyncio.to_thread(self._read, item, True)
+        for start in range(0, len(data), 65536):
+            yield data[start:start + 65536]

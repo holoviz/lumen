@@ -101,6 +101,34 @@ Only set `trusted=True` for operator-trusted files. The process group limits the
 
 By default a worker runs up to two parsers, one per collection, and four concurrent input transfers. `Limits` defaults to 10 MiB per file, 500 pages, 40 million pixels per page at 72 dpi, 60 seconds, 512 MiB RSS and 8 MiB of output. The parent samples process-group RSS and the validator checks its peak before returning. These are local safeguards, not hard isolation.
 
+### Sync a local or mounted PDF folder
+
+For a folder that changes, use a dedicated collection and keep its ID for the next run. The folder can be a POSIX network mount with stable device and inode numbers. Keep the database and blobs on local disk. This example uses the trusted local `store` and `queue` above and explicitly grants the assistant access.
+
+```python
+from contextlib import closing
+
+from lumen.documents.connectors.local import LocalConnector
+from lumen.documents.policy import Policy
+from lumen.documents.retrieval import IndexedLibrary
+from lumen.documents.sync import SyncJob
+
+collection = store.create_collection(Policy(assistant=True))
+with closing(LocalConnector("reports")) as folder:
+    job = SyncJob(queue, collection, folder, trusted=True)
+    print(asyncio.run(job.run()))
+    with IndexedLibrary(job.index) as library:
+        print(asyncio.run(library.list()))
+```
+
+Pass `library` to `AgentSession` as in the first example. In a service, bind `PassageIndex` to the reader's session store instead of sharing the owner's index. For untrusted inputs pass `launcher=launcher` instead of `trusted=True`.
+
+Discovery pauses above 10,000 files or 25 GiB. Check `job.progress()` and call `await job.run(confirm=True)` to continue. Each file becomes searchable when its pages commit. `ready` counts new publications separately from `unchanged`. Check `partial` before concluding that a search found nothing. A failed replacement leaves the previous version readable, but a permission denial hides it immediately. Only a successful scan removes missing files. If the mount identity changes, verify the location and use a new collection.
+
+Call `await job.run(interval=3600)` from a scheduler tick to sync at most hourly. Early and overlapping ticks return `None`. When a provider asks for a retry, `job.progress().retry_at` gives the earliest retry time in Unix seconds. Cancel the task to resume from its checkpoint later. Use `job.cancel()` to abandon a scan, `job.boost(external_id)` to move a queued file ahead of others and `await job.run()` to rescan after failures.
+
+For PDFs already published to a project store, `await reader.prepare_search(index, pages=pages, tokens=tokens, remaining=remaining)` returns a tier and a library. Use a `DocumentLibrary` and `PassageIndex` bound to the same owner store. Pass upper bounds for the whole selection and repeat after additions. `ReadPolicy` defaults to direct reads for local files and uploads through ten files, 10 MiB and the smaller of 32,000 tokens or a quarter of remaining context. Larger selections through 200 files, 500 MiB and 5,000 pages reuse cached pages to index on add. If neither bound is known to fit, or for synced remote collections, run the sync job in the background. The returned indexed reader searches committed files while it runs.
+
 ### Run a hosted PDF queue on Linux
 
 Keep uploads and remote downloads out of trusted folders. Run a separate queue for hosted documents with `PodmanLauncher` and the default `trusted=False`. Only the operator can choose the trust setting, launcher path and image ID. `SQLiteStore.publish()` is for trusted inputs only. The hosted profile supports PDF validation and page reads. It doesn't install Office or OCR parsers.
