@@ -498,7 +498,9 @@ class DuckDBSource(BaseSQLSource):
 
     def to_spec(self, context: dict[str, Any] | None = None) -> dict[str, Any]:
         spec = super().to_spec(context)
-        if self.ephemeral:
+        if self._excluded_from_spec('tables'):
+            pass
+        elif self.ephemeral:
             spec['tables'] = self._serialize_tables()
         # Handle tables that are either a list or dictionary
         elif isinstance(self.tables, list):

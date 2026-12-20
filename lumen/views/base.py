@@ -267,13 +267,32 @@ class View(MultiTypeComponent, Viewer):
             self._init_link_selections()
         self._initialized = False
 
-    @classproperty
-    def _valid_keys_(cls) -> list[str] | None:
+    @classmethod
+    def _unserializable_param(cls, key: str) -> param.Parameter | None:
+        # Keys that are not View parameters configure the pipeline the
+        # view builds or are passed on to its pane, so the trait is
+        # checked on those too.
+        if key in cls.param:
+            return super()._unserializable_param(key)
+        pobj = Pipeline._unserializable_param(key)
+        if pobj is not None:
+            return pobj
+        panel_type = cls._panel_type_or_none()
+        pobj = panel_type.param[key] if panel_type is not None and key in panel_type.param else None
+        return pobj if pobj is not None and not pobj.serializable else None
+
+    @classmethod
+    def _panel_type_or_none(cls) -> type[Viewable] | None:
         try:
             panel_type = cls._panel_type
         except Exception:
-            panel_type = None
-        if panel_type is None or isinstance(panel_type, property):
+            return None
+        return None if isinstance(panel_type, property) else panel_type
+
+    @classproperty
+    def _valid_keys_(cls) -> list[str] | None:
+        panel_type = cls._panel_type_or_none()
+        if panel_type is None:
             return None
         valid = super()._valid_keys_
         return valid + list(panel_type.param)
@@ -545,6 +564,7 @@ class View(MultiTypeComponent, Viewer):
         view_type = View._get_type(type_spec)
         if view_type is not cls:
             return view_type.from_spec(dict(spec, type=type_spec), source=source, filters=filters, pipeline=pipeline)
+        view_type._refuse_unserializable_(spec)
         resolved_spec, refs = {}, {}
 
         # Resolve pipeline
@@ -723,7 +743,10 @@ class View(MultiTypeComponent, Viewer):
         Declarative specification of this component.
         """
         spec = super().to_spec(context)
-        spec.update(self.kwargs)
+        spec.update({
+            k: v for k, v in self.kwargs.items()
+            if self._unserializable_param(k) is None
+        })
         if context is None:
             return spec
         for name, pipeline in context.get('pipelines', {}).items():
@@ -874,7 +897,8 @@ class Panel(View):
 
     def to_spec(self, context: dict[str, Any] | None = None) -> dict[str, Any]:
         spec = super().to_spec(context)
-        spec['object'] = self._serialize_parameterized(self.object)
+        if not self._excluded_from_spec('object'):
+            spec['object'] = self._serialize_parameterized(self.object)
         return spec
 
     def get_panel(self):
@@ -922,11 +946,13 @@ class HoloViews(View):
 
     def to_spec(self, context: dict[str, Any] | None = None) -> dict[str, Any]:
         spec = super().to_spec(context)
-        obj_spec = self._serialize_parameterized(self.object)
-        if obj_spec['type'] == 'panel.pane.holoviews.HoloViews':
-            obj_spec = obj_spec['object']
-        spec['object'] = obj_spec
-        spec['streaming'] = self.streaming
+        if not self._excluded_from_spec('object'):
+            obj_spec = self._serialize_parameterized(self.object)
+            if obj_spec['type'] == 'panel.pane.holoviews.HoloViews':
+                obj_spec = obj_spec['object']
+            spec['object'] = obj_spec
+        if not self._excluded_from_spec('streaming'):
+            spec['streaming'] = self.streaming
         return spec
 
     @classmethod

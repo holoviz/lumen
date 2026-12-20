@@ -116,6 +116,7 @@ class Filter(MultiTypeComponent):
             return source_filters[spec]
         spec = dict(spec)
         filter_type = Filter._get_type(spec.pop('type', None))
+        filter_type._refuse_unserializable_(spec)
         if not filter_type._requires_field:
             return filter_type(**spec)
         elif 'field' not in spec:
@@ -321,7 +322,9 @@ class WidgetFilter(BaseWidgetFilter):
 
     def to_spec(self, context: dict[str, Any] | None = None) -> dict[str, Any]:
         spec = super().to_spec(context=context)
-        if self._inferred_widget:
+        if 'widget' not in spec:
+            return spec
+        elif self._inferred_widget:
             del spec['widget']
         else:
             wtype = type(spec['widget'])

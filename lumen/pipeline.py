@@ -1577,6 +1577,7 @@ class Pipeline(Viewer, Component):
         elif isinstance(spec, Pipeline):
             return spec
 
+        cls._refuse_unserializable_(spec)
         spec = spec.copy()
         if source is not None:
             spec['source'] = source

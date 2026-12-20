@@ -212,6 +212,8 @@ class Component(Parameterized):
         prefs = obj._param__private.refs
         params = {}
         for p, pobj in obj.param.objects().items():
+            if not pobj.serializable:
+                continue
             value = getattr(obj, p)
             if p in prefs:
                 pref = prefs[p]
@@ -371,13 +373,48 @@ class Component(Parameterized):
     def _valid_keys_(cls) -> list[str] | None:
         if cls._valid_keys == 'params':
             internal = cls._internal_params
-            valid = [p for p in cls.param if p not in internal and cls.param[p].serializable]
+            valid = [p for p in cls.param if p not in internal]
         else:
             valid = cls._valid_keys
         return valid if valid is None else valid + cls._legacy_params
 
     @classmethod
+    def _unserializable_param(cls, key: str) -> param.Parameter | None:
+        """
+        The parameter ``key`` refers to if it is declared with
+        ``serializable=False``, i.e. runtime state a spec may not set.
+        """
+        pobj = cls.param[key] if key in cls.param else None
+        return pobj if pobj is not None and not pobj.serializable else None
+
+    @classmethod
+    def _refuse_unserializable_(cls, spec: dict[str, Any]):
+        """
+        Raises a ValidationError if the spec sets a parameter declared
+        with ``serializable=False``. Loaders call it on the resolved
+        class with the spec as supplied, before resolving references or
+        constructing anything, so a spec cannot inject runtime state
+        even where the class accepts arbitrary keys.
+        """
+        for key in spec:
+            if cls._unserializable_param(key) is None:
+                continue
+            msg = f'{cls.__name__} component specification contained unknown key {key!r}.'
+            msg = match_suggestion_message(key, cls._valid_keys_ or [], msg)
+            raise ValidationError(msg, spec, key)
+
+    def _excluded_from_spec(self, p: str) -> bool:
+        """
+        Whether parameter ``p`` is left out of this instance's spec,
+        honouring a ``serializable`` trait switched off on the instance.
+        """
+        if p in self._internal_params:
+            return True
+        return p in self.param and not self.param[p].serializable
+
+    @classmethod
     def _validate_keys_(cls, spec: dict[str, Any]):
+        cls._refuse_unserializable_(spec)
         valid_keys = cls._valid_keys_
         for key in spec:
             if valid_keys is None or key in valid_keys:
@@ -608,6 +645,7 @@ class Component(Parameterized):
                 "Component cannot be materialized by reference. Please pass "
                 "full specification for the component."
             )
+        cls._refuse_unserializable_(spec)
         return cls(**spec)
 
     def to_spec(self, context: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -626,14 +664,15 @@ class Component(Parameterized):
             Declarative specification of this component.
         """
         spec = {}
-        internal = self._internal_params
         for p, value in self.param.values().items():
+            if self._excluded_from_spec(p):
+                continue
             pobj = self.param[p]
             try:
                 is_equal = value is pobj.default or value == pobj.default
             except Exception:
                 is_equal = False
-            if p in internal or not pobj.serializable or is_equal:
+            if is_equal:
                 continue
             elif self._is_component_key(p):
                 if value is None:
@@ -652,7 +691,7 @@ class Component(Parameterized):
                 module_spec = f'{func_type.__module__}.{func_type.__name__}'
                 func_params = {
                     vp: v for vp, v in value.param.values().items()
-                    if vp != 'name' and v != value.param[vp].default
+                    if vp != 'name' and value.param[vp].serializable and v != value.param[vp].default
                 }
                 value = dict(func_params, type=module_spec)
             elif self._is_list_param_function(p):
@@ -662,13 +701,16 @@ class Component(Parameterized):
                     module_spec = f'{func_type.__module__}.{func_type.__name__}'
                     func_params = {
                         vp: v for vp, v in val.param.values().items()
-                        if vp != 'name' and v != val.param[vp].default
+                        if vp != 'name' and val.param[vp].serializable and v != val.param[vp].default
                     }
                     vs.append(dict(func_params, type=module_spec))
                 value = vs
             spec[p] = value
         if context is not None:
-            spec.update(self._refs)
+            spec.update({
+                key: ref for key, ref in self._refs.items()
+                if not self._excluded_from_spec(key.split('.')[0])
+            })
         return spec
 
     @classmethod
@@ -804,6 +846,7 @@ class MultiTypeComponent(Component):
             )
         spec = dict(spec)
         component_cls = cls._get_type(spec.pop('type'), spec)
+        component_cls._refuse_unserializable_(spec)
         return component_cls(**spec)
 
     def to_spec(self, context: dict[str, Any] | None = None) -> dict[str, Any]:

@@ -96,7 +96,9 @@ class Download(MultiTypeComponent, Viewer):
     def from_spec(cls, spec: dict[str, Any] | str) -> MultiTypeComponent | None:
         spec = dict(spec)
         cls_type = spec.pop("type", "default")
-        return cls._get_type(cls_type)(**spec)
+        download_type = cls._get_type(cls_type)
+        download_type._refuse_unserializable_(spec)
+        return download_type(**spec)
 
     def to_spec(self, context: dict[str, Any] | None = None) -> dict[str, Any]:
         spec = super().to_spec(context)

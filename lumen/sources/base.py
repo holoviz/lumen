@@ -465,6 +465,7 @@ class Source(MultiTypeComponent):
         if cls is Source:
             spec['type'] = src_type_name
             return source_type.from_spec(spec)
+        source_type._refuse_unserializable_(spec)
         resolved_spec, refs = source_type._recursive_resolve(spec, source_type)
         return source_type(refs=refs, **resolved_spec)
 
