@@ -19,7 +19,9 @@ from threading import Lock
 from uuid import uuid4
 
 from . import blobs, worker
-from .connectors.base import Listing, RemoteItem, StorageConnector
+from .connectors.base import (
+    ConnectionDenied, Listing, RemoteItem, StorageConnector,
+)
 from .connectors.local import LocalConnector
 from .index import PassageIndex
 from .isolation import PodmanLauncher
@@ -327,6 +329,8 @@ class SyncJob:
                     db.execute('UPDATE sync_jobs SET attempt=?, retry_at=? WHERE collection_id=?',
                                (attempt, retry, self.collection))
                     return self._progress(db)
+            if isinstance(exc, ConnectionDenied):
+                item = None
             if isinstance(exc, PermissionError):
                 if item:
                     self._hide(db, 'external_id=?', (item.external_id,))

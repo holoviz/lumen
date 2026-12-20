@@ -236,6 +236,28 @@ Call `content_url(document_id, version)` on the document session and give the vi
 
 `HEAD` returns the full length. `GET` accepts one byte range (`206`), including suffix and open-ended ranges. Invalid, multiple or unsatisfiable ranges return `416`. The URL grants no access: missing, replaced, deleted and unauthorized versions all return `404`. The server rechecks access between 256 KiB chunks and closes an interrupted stream. Revocation cannot recall bytes already delivered.
 
+### Connect a remote document worker
+
+Remote providers are a server-side extension point. The project file and Data dialog don't register providers. Give each provider a dedicated collection and use the owner's scoped `SQLiteStore`, so a connection ID alone never grants access.
+
+For example, to allow a download host and its redirect target, share one policy across the worker's jobs:
+
+```python
+from lumen.documents.connectors.transport import OutboundPolicy
+
+policy = OutboundPolicy(https=["https://files.example.org", "https://cdn.example.org"])
+```
+
+The default policy allows no destinations. Origins match the scheme, host and port exactly. Each request starts on the connection's origin. The worker checks every DNS answer on every hop, connects directly to a checked public address and verifies TLS against the hostname. It ignores proxy environment variables and drops caller headers on an origin change. Only list an origin under `public_http` for public files without credentials, query strings or custom headers. HTTPS cannot redirect to HTTP.
+
+The defaults are 120 requests per minute per policy (including redirects), three redirects, 30 seconds from DNS through the last byte and 64 MiB per response. The transport accepts uncompressed GET and HEAD responses. For an SDK that opens its own sockets, pass explicit, nonblank credentials to `transport.sdk(credentials)`. The operator must install an `sdk_egress` factory for that exact HTTPS origin and enforce the destination with a network policy. The factory must disable redirects, proxies and default credential discovery, honor `timeout` and `max_bytes`, and call `before_request()` for each request. Leave the mapping empty if you cannot enforce these constraints.
+
+For a server integration, construct `lumen.flowdash.document_connections.DocumentConnections(store, project, connector, policy)` with a `lumen.flowdash.connectors.Connector` whose fields include `endpoint` and whose `build` accepts a `RemoteConnection`. Resolve credentials with `connection.credentials()` at request time and stream the body with `async for chunk in response.chunks()` inside `async with connection.transport().open("GET", url) as response`. Use only the plain display label in titles and keep provider metadata and responses out of logs.
+
+Set `FLOWDASH_SECRET_KEY` on the signed-in server. Call `save(collection, values)` on a worker thread and keep only the returned reference in configuration. `describe(collection, ref)` returns the public card; pass `bind(collection, ref)` to `SyncJob`. Locations and checkpoints are encrypted in private project storage. `${VARIABLE}` credentials follow `FLOWDASH_CONNECTOR_SECRET_ENV_VARS` and are checked again at use. There is no ambient cloud login. To switch to operator identity, supply a location-specific `identity` callback, leave credential fields blank and pass `use_identity=True` on save. This discards the saved credentials.
+
+When editing with `replaces=ref`, blank secrets retain their values only if every location field is unchanged. Once you have bound a sync job, use a new collection for a different destination. Raise `PermissionError` from `stat` or `stream` to hide just that item. A `ConnectionDenied` error, including an HTTP 401 or 403 from the transport, hides the whole collection until a successful resync. A timeout or rate limit keeps the previous authorized versions available for retry.
+
 ## Metrics
 
 A metric is a named, described query over one of the app's sources, defined once in the `metrics:` section of the project file, `flowdash.yaml`, and shared by every dashboard and the agent. The file is panel-flowdash's project file: Lumen registers its `metrics:` section, and sections nothing registered are ignored with a warning, so the app's other settings live in the same file.

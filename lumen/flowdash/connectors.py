@@ -76,7 +76,7 @@ class Field:
 
 
 @dataclass(frozen=True)
-class Connector:
+class Connector[Input, Output]:
     """
     A kind of source: its fields, ``build``, which makes the source from
     their values, and ``describe``, the location a source card shows for
@@ -86,7 +86,7 @@ class Connector:
     name: str
     label: str
     fields: tuple[Field, ...]
-    build: Callable[[dict[str, str]], Source]
+    build: Callable[[Input], Output]
     describe: Callable[[dict[str, str]], str]
     hint: str = ""
     requires: tuple[str, ...] = ()
@@ -114,6 +114,12 @@ class Connector:
     def active(self, values: Mapping[str, str]) -> list[Field]:
         """The fields that apply to ``values``: those without a ``when`` and those whose ``when`` holds."""
         return [f for f in self.fields if f.when is None or value_of(self, values, f.when[0]) == f.when[1]]
+
+    def location(self, values: Mapping[str, str]) -> dict[str, str]:
+        """The active destination fields, including defaults omitted from storage."""
+        return {
+            f.name: value_of(self, values, f.name) for f in self.active(values) if f.name in self.location_fields
+        }
 
     def problems(self, values: Mapping[str, str]) -> list[str]:
         problems = [f"{f.label} is required." for f in self.active(values) if f.required and not values.get(f.name)]
@@ -202,6 +208,19 @@ def value_of(connector: Connector, values: Mapping[str, str], name: str) -> str:
     if (value := values.get(name)):
         return value
     return next((f.default for f in connector.fields if f.name == name), "")
+
+
+def reuse_secrets(
+    connector: Connector, values: dict[str, str], stored: Mapping[str, str], options: Mapping[str, str],
+) -> None:
+    """Restore empty secret fields only for the same destination."""
+    empty = [f for f in connector.fields if f.secret and not values.get(f.name) and stored.get(f.name)]
+    if empty and connector.location(values) != connector.location(options):
+        raise ConnectorError(
+            f"Enter the {' and '.join(f.label.lower() for f in empty)} again when you change where it connects."
+        )
+    for f in empty:
+        values[f.name] = stored[f.name]
 
 
 def stored_values(
@@ -548,6 +567,6 @@ __all__ = [
     "BIGQUERY", "DEFAULT_SECRET_ENV_VARS", "LOCATION", "POSTGRES", "S3", "SECRET_ENV_VARS_ENV", "SNOWFLAKE",
     "Connector",
     "ConnectorError", "Field", "allowed_env_vars", "check_references", "connectors", "expand_references",
-    "expanded_values", "get_connector", "masked", "register_connector", "resolved_values", "stored_values",
-    "value_of",
+    "expanded_values", "get_connector", "masked", "register_connector", "resolved_values", "reuse_secrets",
+    "stored_values", "value_of",
 ]
