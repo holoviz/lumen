@@ -473,11 +473,34 @@ def test_repeated_sql_metric_filters_narrow_one_subquery_of_the_table(orders):
 
 @pytest.mark.parametrize("sql, expected", [
     ("SELECT main.orders.id FROM main.orders WHERE main.orders.id < 3 ORDER BY 1", [(0,), (1,), (2,)]),
+    ("SELECT main.orders.id FROM orders WHERE main.orders.id < 3 ORDER BY 1", [(0,), (1,), (2,)]),
     ("SELECT main.orders.id AS n, (SELECT count(*) FROM orders i WHERE i.amount = main.orders.amount) AS total "
      "FROM main.orders WHERE main.orders.id = 0", [(0, 143)]),
 ])
 def test_a_sql_metric_filter_rebinds_columns_qualified_with_the_schema(orders, sql, expected):
     assert run(filtered_pipeline(sql_metric(orders, sql), "region", "west")) == expected
+
+
+@pytest.mark.parametrize("struct, expected", [("payload", [(42,)]), ("main", None)])
+def test_a_sql_metric_filter_keeps_a_struct_field_named_like_a_qualified_column(struct, expected):
+    source = DuckDBSource(uri=":memory:", tables={"orders": "SELECT * FROM orders"})
+    source._connection.execute(
+        "CREATE TABLE orders AS SELECT * FROM (VALUES (1, 'west', {'orders': {'id': 42}}), "
+        f"(2, 'east', {{'orders': {{'id': 99}}}})) t(id, region, {struct})"
+    )
+    pipeline = sql_metric(source, f"SELECT SUM({struct}.orders.id) AS n FROM orders")
+    if expected is None:
+        # ``main`` may be the default schema or the struct column, so the filter is refused.
+        with pytest.raises(ValueError, match="region"):
+            run(filtered_pipeline(pipeline, "region", "west"))
+    else:
+        assert run(filtered_pipeline(pipeline, "region", "west")) == expected
+
+
+def test_a_sql_metric_filter_refuses_a_column_it_cannot_bind(orders):
+    sql = "SELECT main.orders.id FROM main.orders UNION ALL SELECT main.orders.id FROM main.orders ORDER BY main.orders.id"
+    with pytest.raises(ValueError, match="region"):
+        run(filtered_pipeline(sql_metric(orders, sql), "region", "west"))
 
 
 @pytest.fixture

@@ -215,7 +215,7 @@ def test_a_query_renaming_its_table_columns_does_not_map():
 def test_an_aggregate_over_a_sql_node_is_saved_in_the_source_dialect(ops, duck, monkeypatch, dialect, sql):
     import sqlglot
 
-    import lumen.flowdash.save_metric as save_metric
+    from lumen.flowdash import save_metric as save_metric_module
 
     ops.add_node("Lumen/source", {"ref": ops.ref}, name="src")
     ops.add_node(SQL_ID, {"sql": "SELECT t_state, t_cap FROM turbines"}, name="picked")
@@ -224,8 +224,8 @@ def test_an_aggregate_over_a_sql_node_is_saved_in_the_source_dialect(ops, duck, 
     ops.connect("picked.pipeline", "per_state.pipeline")
     # The canvas runs its queries on DuckDB; the draft is derived as for a source of ``dialect``.
     monkeypatch.setattr(duck, "dialect", dialect)
-    statement = save_metric._statement
-    monkeypatch.setattr(save_metric, "_statement", lambda ctx, name: (statement(ctx, name)[0], sql))
+    statement = save_metric_module._statement
+    monkeypatch.setattr(save_metric_module, "_statement", lambda ctx, name: (statement(ctx, name)[0], sql))
     draft = derive_draft(ctx_of(ops, ops.instance_id("per_state")))
     assert not draft.structured
     parsed = sqlglot.parse_one(draft.definition["sql"], read=dialect)

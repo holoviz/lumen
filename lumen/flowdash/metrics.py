@@ -74,7 +74,6 @@ from sqlglot import exp
 from ..data import predicates as P
 from ..data.relations import (
     OuterRelations, filtered_relation, listed_table, outermost_selects,
-    wrap_relation,
 )
 from ..sources.base import BaseSQLSource, Source
 from ..transforms.sql import NO_BOOLEAN_LITERALS, MetricAggregate, SQLPreFilter
@@ -996,7 +995,7 @@ class MetricPreFilter(SQLPreFilter):
         expression = self.parse_sql(sql_in)
         relations = OuterRelations(expression, self.tables)
         for table, reference in relations.references([t for t, preds in self.predicates.items() if preds]):
-            wrap_relation(reference, self.prefilter_where(table))
+            relations.wrap(reference, self.prefilter_where(table))
         return self.to_sql(expression)
 
     def input_rows(self, field: str, sql_in: str) -> str | None:

@@ -167,59 +167,8 @@ def _plain_table(table: exp.Table) -> bool:
     return not any(value for key, value in table.args.items() if key not in _WRAPPABLE_ARGS)
 
 
-class OuterRelations:
-    """
-    The references to the tables of ``tables``, each listed with its
-    columns, in the FROM and JOINs of each of ``parsed``'s
-    ``outermost_selects``, with the table as listed (see ``listed_name``),
-    found once per query. A name a CTE binds in its scope and a subquery
-    are not among them, so a filter never changes a total the query reads
-    in a subquery, a CTE or the right side of an EXCEPT.
-    """
-
-    def __init__(self, parsed: exp.Expression, tables: Mapping[str, Collection[str]]):
-        by_name = {table.lower(): table for table in tables}
-        self.tables = tables
-        self.arms: list[list[tuple[str, exp.Table]]] = []
-        for select in outermost_selects(parsed):
-            sources = [select.args.get("from_", select.args.get("from")), *(select.args.get("joins") or [])]
-            arm = []
-            for source in sources:
-                node = source.this if source is not None else None
-                if (
-                    isinstance(node, exp.Table) and isinstance(node.this, exp.Identifier)
-                    and (node.db or cte_binding(node) is None)
-                    and (name := listed_name(node, by_name)) is not None
-                ):
-                    arm.append((name, node))
-            self.arms.append(arm)
-
-    def references(self, tables: Collection[str] | None = None) -> list[tuple[str, exp.Table]]:
-        """The plain references (see ``_plain_table``) to ``tables``, else to any table, which a filter can narrow."""
-        return [
-            (name, table) for arm in self.arms for name, table in arm
-            if _plain_table(table) and (tables is None or name in tables)
-        ]
-
-    def owners(self, column: str) -> list[tuple[str, exp.Table]] | None:
-        """
-        The references a filter on ``column`` narrows, one in each outermost
-        SELECT. Empty unless each of them reads exactly one table with
-        ``column`` and reads it plainly, since a SELECT left unfiltered, e.g.
-        a UNION arm reading a sample, keeps rows the filter drops. None when
-        one reads two, e.g. a table joined to itself, since which of them
-        the filter means is ambiguous.
-        """
-        owners, complete = [], True
-        for arm in self.arms:
-            found = [(name, table) for name, table in arm if column in self.tables[name]]
-            if len(found) > 1:
-                return None
-            if found and _plain_table(found[0][1]):
-                owners.append(found[0])
-            else:
-                complete = False
-        return owners if complete else []
+# A binding of a qualified column that cannot be proven, e.g. ``main.orders.id`` read where ``FROM orders`` is in scope.
+_UNKNOWN = object()
 
 
 def _sources(select: exp.Select) -> list[exp.Expression]:
@@ -229,38 +178,139 @@ def _sources(select: exp.Select) -> list[exp.Expression]:
     ]
 
 
-def _rebind_columns(table: exp.Table) -> None:
+class OuterRelations:
     """
-    Drops the schema and catalog of the columns that name ``table`` with
-    them, e.g. ``main.orders.id``, in the SELECT reading it, correlated
-    subqueries included, so they bind to the bare alias ``filtered_relation``
-    gives it. A column in a subquery reading a table under the same name
-    binds to that one and is left alone.
+    The references to the tables of ``tables``, each listed with its
+    columns, in the FROM and JOINs of each of ``parsed``'s
+    ``outermost_selects``, with the table as listed (see ``listed_name``),
+    found once per query. A name a CTE binds in its scope and a subquery
+    are not among them, so a filter never changes a total the query reads
+    in a subquery, a CTE or the right side of an EXCEPT.
+
+    A reference without an alias is wrapped under its bare name, so the
+    columns naming it with its schema, e.g. ``main.orders.id``, lose their
+    schema and catalog. A reference is only filtered when every such column
+    in the query provably names it or another table (see ``_binding``):
+    one that may name it or may be a field of a struct column, or that sits
+    where no SELECT reads the table, e.g. the ORDER BY of a UNION, leaves
+    it unfiltered rather than rewritten into a different column.
     """
-    select = table.parent.parent if table.parent is not None else None
-    if not isinstance(select, exp.Select):
-        return
-    name = table.name.lower()
-    for column in list(select.find_all(exp.Column)):
-        if not column.args.get("db") or column.table.lower() != name:
-            continue
-        if any(q and c and q != c for q, c in ((table.db.lower(), column.db.lower()),
-                                               (table.catalog.lower(), column.catalog.lower()))):
-            continue
-        node, shadowed = column.parent, False
-        while node is not None and node is not select and not shadowed:
-            shadowed = isinstance(node, exp.Select) and any(s.alias_or_name.lower() == name for s in _sources(node))
+
+    def __init__(self, parsed: exp.Expression, tables: Mapping[str, Collection[str]]):
+        self._by_name = {table.lower(): table for table in tables}
+        self.tables = tables
+        self.arms: list[list[tuple[str, exp.Table]]] = []
+        for select in outermost_selects(parsed):
+            arm = []
+            for node in _sources(select):
+                if (
+                    isinstance(node, exp.Table) and isinstance(node.this, exp.Identifier)
+                    and (node.db or cte_binding(node) is None)
+                    and (name := listed_name(node, self._by_name)) is not None
+                ):
+                    arm.append((name, node))
+            self.arms.append(arm)
+        # Resolved before any reference is wrapped, since wrapping one moves the tables the others' columns bind to.
+        names = {table.name.lower() for arm in self.arms for _, table in arm if table.args.get("alias") is None}
+        bindings = [
+            (column, self._binding(column)) for column in parsed.find_all(exp.Column)
+            if column.args.get("db") and column.table.lower() in names
+        ]
+        self._rebound: dict[int, list[exp.Column] | None] = {}
+        for arm in self.arms:
+            for _, table in arm:
+                if table.args.get("alias") is not None:
+                    self._rebound[id(table)] = []
+                    continue
+                name = table.name.lower()
+                named = [(column, bound) for column, bound in bindings if column.table.lower() == name]
+                self._rebound[id(table)] = (
+                    None if any(bound is _UNKNOWN for _, bound in named)
+                    else [column for column, bound in named if bound is table]
+                )
+
+    def _binding(self, column: exp.Column) -> exp.Table | None | object:
+        """
+        The table reference ``column``, written with a schema, reads from
+        the innermost SELECT in its scope reading a table of its name: one
+        written with the same schema, and the same catalog where both give
+        one, the default schema ``main`` and catalog ``memory`` standing in
+        for those left out (see ``listed_name``). None when it is a
+        field of a struct column of that table, as ``payload.orders.id`` is
+        when ``FROM orders`` has a column ``payload``, and ``_UNKNOWN`` when
+        that cannot be told.
+        """
+        name, schema, catalog = column.table.lower(), column.db.lower(), column.catalog.lower()
+        node = column.parent
+        while node is not None:
+            if isinstance(node, exp.CTE) or (isinstance(node, exp.Subquery) and isinstance(node.parent, (exp.From, exp.Join))):
+                return _UNKNOWN
+            if isinstance(node, exp.Select):
+                for source in _sources(node):
+                    if source.alias_or_name.lower() != name:
+                        continue
+                    if not isinstance(source, exp.Table) or not isinstance(source.this, exp.Identifier) or source.args.get("alias") is not None:
+                        return _UNKNOWN
+                    listed = listed_name(source, self._by_name)
+                    field = listed is not None and schema in {str(c).lower() for c in self.tables[listed]}
+                    if not source.db:
+                        default = schema == "main" and catalog in ("", "memory")
+                        if default != field:
+                            return source if default else None
+                        return _UNKNOWN
+                    if schema != source.db.lower():
+                        if field:
+                            return None
+                        continue
+                    if catalog and catalog != source.catalog.lower():
+                        if source.catalog:
+                            continue
+                        if catalog != "memory":
+                            return _UNKNOWN
+                    return source
             node = node.parent
-        if not shadowed:
+        return _UNKNOWN
+
+    def _wrappable(self, table: exp.Table) -> bool:
+        return _plain_table(table) and self._rebound.get(id(table)) is not None
+
+    def references(self, tables: Collection[str] | None = None) -> list[tuple[str, exp.Table]]:
+        """The references to ``tables``, else to any table, which a filter can narrow (see ``wrap``)."""
+        return [
+            (name, table) for arm in self.arms for name, table in arm
+            if self._wrappable(table) and (tables is None or name in tables)
+        ]
+
+    def owners(self, column: str) -> list[tuple[str, exp.Table]] | None:
+        """
+        The references a filter on ``column`` narrows, one in each outermost
+        SELECT. Empty unless each of them reads exactly one table with
+        ``column`` and a filter can narrow it (see ``references``), since a
+        SELECT left unfiltered, e.g. a UNION arm reading a sample, keeps
+        rows the filter drops. None when one reads two, e.g. a table joined
+        to itself, since which of them the filter means is ambiguous.
+        """
+        owners, complete = [], True
+        for arm in self.arms:
+            found = [(name, table) for name, table in arm if column in self.tables[name]]
+            if len(found) > 1:
+                return None
+            if found and self._wrappable(found[0][1]):
+                owners.append(found[0])
+            else:
+                complete = False
+        return owners if complete else []
+
+    def wrap(self, table: exp.Table, where: exp.Expression | None) -> None:
+        """
+        Replaces ``table``, one of ``references``, in its query with
+        ``filtered_relation(table, where)``, the columns naming it with its
+        schema bound to the bare name it is wrapped under.
+        """
+        for column in self._rebound[id(table)] or ():
             column.set("db", None)
             column.set("catalog", None)
-
-
-def wrap_relation(table: exp.Table, where: exp.Expression | None) -> None:
-    """Replaces ``table`` in its query with ``filtered_relation(table, where)``."""
-    if table.args.get("alias") is None:
-        _rebind_columns(table)
-    table.replace(filtered_relation(table, where))
+        table.replace(filtered_relation(table, where))
 
 
 def filtered_relation(table: exp.Table, where: exp.Expression | None) -> exp.Subquery:

@@ -1050,16 +1050,65 @@ class TestFiltersAreNeverDropped:
     @pytest.mark.parametrize("sql, column, value, expected", [
         ("SELECT main.orders.id FROM main.orders WHERE main.orders.id < 3", "region", "west", [(0,), (1,), (2,)]),
         ("SELECT west.sales.id FROM west.sales", "kind", "a", [(11,)]),
+        ("SELECT main.orders.id FROM orders WHERE main.orders.id < 3", "region", "west", [(0,), (1,), (2,)]),
+        ("SELECT memory.main.orders.id FROM main.orders WHERE main.orders.id < 3", "region", "west", [(0,), (1,), (2,)]),
         ("SELECT main.orders.id AS n, (SELECT count(*) FROM orders i WHERE i.amount = main.orders.amount) AS total "
          "FROM main.orders WHERE main.orders.id = 0", "region", "west", [(0, 143)]),
         ("SELECT count(*) AS n, (SELECT count(*) FROM main.orders WHERE main.orders.amount = 0) AS total "
          "FROM main.orders", "region", "west", [(200, 143)]),
-    ], ids=["qualified_columns", "schema_table", "correlated", "shadowed"])
+    ], ids=["qualified_columns", "schema_table", "default_schema", "default_catalog", "correlated", "shadowed"])
     def test_prefilter_rebinds_columns_qualified_with_the_schema(self, sql, column, value, expected):
         p = _prefiltered_pipeline(sql)
         p_new, unapplied = p.apply_filters([Predicate(column, "eq", value)])
         assert unapplied == []
         assert _rows(p_new) == expected
+
+    @pytest.mark.parametrize("struct, table, expected", [
+        ("payload", "orders", [(42,)]), ("payload", "main.orders", [(42,)]), ("main", "orders", None),
+    ])
+    def test_prefilter_keeps_a_struct_field_named_like_a_qualified_column(self, struct, table, expected):
+        pytest.importorskip("duckdb")
+        from lumen.flowdash.metrics import MetricPreFilter
+        from lumen.sources.duckdb import DuckDBSource
+
+        src = DuckDBSource(uri=":memory:", tables={"orders": "SELECT * FROM orders"})
+        src._connection.execute(
+            "CREATE TABLE orders AS SELECT * FROM (VALUES (1, 'west', {'orders': {'id': 42}}), "
+            f"(2, 'east', {{'orders': {{'id': 99}}}})) t(id, region, {struct})"
+        )
+        query = src.create_sql_expr_source({"q": f"SELECT SUM({struct}.orders.id) AS n FROM {table}"}, materialize=False)
+        tables = {"orders": ["id", "region", struct]}
+        p = Pipeline(source=query, table="q", sql_transforms=[MetricPreFilter(tables=tables, write="duckdb")])
+        p_new, unapplied = p.apply_filters([Predicate("region", "eq", "west")])
+        if expected is None:
+            # ``main`` may be the default schema or the struct column, so the filter is refused.
+            assert [u.column for u in unapplied] == ["region"]
+            assert "SELECT * FROM" not in p_new.compiled_sql()
+        else:
+            assert unapplied == []
+            assert _rows(p_new) == expected
+
+    @pytest.mark.parametrize("sql, expected", [
+        ("SELECT main.sales.id AS n, (SELECT count(*) FROM west.sales WHERE west.sales.kind = main.sales.kind) AS total "
+         "FROM main.sales", [(22, 1)]),
+        ("SELECT west.sales.id AS n, (SELECT count(*) FROM main.sales WHERE main.sales.kind = west.sales.kind) AS total "
+         "FROM west.sales", [(11, 1)]),
+    ], ids=["main_under_west", "west_under_main"])
+    def test_prefilter_binds_a_correlated_column_past_another_schemas_table(self, sql, expected):
+        p_new, unapplied = _prefiltered_pipeline(sql).apply_filters([Predicate("kind", "eq", "a")])
+        assert unapplied == []
+        assert _rows(p_new) == expected
+        assert p_new.compiled_sql().count("SELECT * FROM") == 1
+
+    @pytest.mark.parametrize("sql", [
+        "SELECT main.orders.id FROM main.orders UNION ALL SELECT main.orders.id FROM main.orders ORDER BY main.orders.id",
+        "WITH c AS (SELECT main.orders.id FROM range(3) AS t(id)) SELECT orders.id FROM orders",
+    ], ids=["set_order_by", "cte_without_the_table"])
+    def test_prefilter_refuses_a_column_it_cannot_bind(self, sql):
+        p = _prefiltered_pipeline(sql)
+        p_new, unapplied = p.apply_filters([Predicate("region", "eq", "west")])
+        assert [u.column for u in unapplied] == ["region"]
+        assert "SELECT * FROM" not in p_new.compiled_sql()
 
     def test_compound_predicates_coerce_each_leaf(self):
         p = _make_duckdb_pipeline()

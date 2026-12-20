@@ -28,7 +28,7 @@ from ..transforms.sql import (
     MetricAggregate, SQLGroupBy, SQLLimit, SQLPreFilter, SQLTransform,
 )
 from . import predicates as P
-from .relations import OuterRelations, wrap_relation
+from .relations import OuterRelations
 
 if TYPE_CHECKING:
     from panel_flowdash.queryable import ColumnMeta
@@ -826,5 +826,5 @@ def apply_prefilter_predicates(
             P.compile_predicates(pushed.get(id(table), ()), dialect=dialect, column_types=column_types),
         ) if where is not None]
         if wheres:
-            wrap_relation(table, exp.and_(*wheres))
+            relations.wrap(table, exp.and_(*wheres))
     return ast.sql(dialect=dialect), remaining, unapplied
