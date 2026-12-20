@@ -118,6 +118,15 @@ class Meter(WrapperModel):
                 self.responses.append(stream.get())
 
 
+def _error_text(error: BaseException) -> str:
+    """``error`` as ``Type: message``, with credentials it quotes (URL passwords, keys, tokens) masked."""
+    from panel_flowdash.value_text import redact_secrets
+
+    from ..data.utils import format_tool_error
+
+    return redact_secrets(format_tool_error(error))
+
+
 @dataclass
 class TurnResult:
     """What one turn did: its final text, the dashboard after it and the nodes it added or changed."""
@@ -298,7 +307,7 @@ class AgentSession:
             responses=self.model.responses[metered:],
             tool_results=dict(self._results),
             tool_errors=list(self._errors),
-            error=f"{type(error).__name__}: {error}" if error is not None else None,
+            error=_error_text(error) if error is not None else None,
         )
 
     def _document_steps(self, turn: DocumentTurn, result: TurnResult):

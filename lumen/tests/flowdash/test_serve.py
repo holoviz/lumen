@@ -381,6 +381,14 @@ def test_the_working_directorys_project_file_is_read_strictly(csv, admin_link_sh
         assert access._TOKEN is None
 
 
+def test_build_project_routes_refuses_a_project_file_it_cannot_read_by_default(csv):
+    from lumen.flowdash.app import build_project_routes
+
+    (csv.parent / "flowdash.yaml").write_text("general:\n  admins: [alice\n")
+    with pytest.raises(ValueError):
+        build_project_routes([str(csv)])
+
+
 def _no_token_or_server(csv, admin_link_shown, *argv):
     from panel_flowdash.admin import access
 
@@ -457,9 +465,9 @@ def test_a_project_file_written_while_sources_resolve_stops_the_server(csv, admi
         _late_project_stops_the_server(str(csv))
 
 
-def test_a_broken_working_project_file_is_served_empty_for_python_callers(csv, caplog):
+def test_a_broken_working_project_file_is_served_empty_when_not_strict(csv, caplog):
     (csv.parent / "flowdash.yaml").write_text("general:\n  admins: [alice\n")
-    _, project = build_project_routes([str(csv)])
+    _, project = build_project_routes([str(csv)], strict_project=False)
     assert project.get("general") is None
     assert "Not reading the project file" in caplog.text
 

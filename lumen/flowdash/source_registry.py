@@ -34,6 +34,7 @@ from panel_flowdash.sources import (
 
 from .connectors import (
     LOCATION, Connector, ConnectorError, connectors, get_connector, masked,
+    value_of,
 )
 from .uploads import (
     Connection, UploadError, Uploads, resolved_location,
@@ -131,7 +132,11 @@ class SourceRegistry(_SourceRegistry):
             raise SourceError(str(exc)) from None
         empty = [f for f in empty if stored.get(f.name)]
         options = connection.options or {}
-        if empty and any(values.get(name, "") != options.get(name, "") for name in connector.location_fields):
+        moved = [
+            name for name in connector.location_fields
+            if value_of(connector, values, name) != value_of(connector, options, name)
+        ]
+        if empty and moved:
             raise SourceError(
                 f"Enter the {' and '.join(f.label.lower() for f in empty)} again when you change where it connects."
             )

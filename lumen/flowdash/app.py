@@ -443,7 +443,7 @@ def build_project_routes(
     upload_handlers: Mapping[str, Any] | None = None,
     upload_dir: str | os.PathLike | None = None,
     decision_model: Any = None,
-    strict_project: bool = False,
+    strict_project: bool = True,
     static_roots: Sequence[str | os.PathLike] = (),
     url_prefix: str = "",
     **params: Any,
@@ -523,8 +523,9 @@ def build_project_routes(
         Without ``project``, whether a project file in the app's
         directory is loaded in full here, so that one that can't be read
         raises rather than the app serving without the access rules it
-        sets. By default its sections are loaded when first asked for and
-        a file that can't be read is logged and served as empty.
+        sets (the default). With False its sections are loaded when first
+        asked for and a file that can't be read is logged and served as
+        empty.
     static_roots
         All directories served as static files by an embedding server.
     url_prefix
