@@ -276,11 +276,15 @@ Set `FLOWDASH_SECRET_KEY` and list the approved HTTPS origins in the server envi
 export LUMEN_DOCUMENT_HTTPS_ORIGINS="https://files.example.org https://cdn.example.org"
 ```
 
-The default is no remote access. To allow a public file over plain HTTP, list its origin separately in `LUMEN_DOCUMENT_PUBLIC_HTTP_ORIGINS`. Never use HTTP for private files. It accepts neither credentials nor query strings. See [outbound policy](#connect-a-remote-document-worker) for the network checks.
+The default is no remote access. To allow a public file over plain HTTP, list its origin separately in `LUMEN_DOCUMENT_PUBLIC_HTTP_ORIGINS`. Plain HTTP accepts neither credentials nor query strings. Never use it for private files. See [outbound policy](#connect-a-remote-document-worker) for the network checks.
 
-As a named admin, open **Data > Documents > Connect remote**. Enter one PDF URL and, for HTTPS, an optional bearer token. Choose a size limit and a manual, hourly, daily or weekly schedule. **Test connection** sends a HEAD request and estimates transfer from `Content-Length` when available. The server must support HEAD and GET and return an uncompressed `application/pdf` response. The smaller of the chosen limit, the worker limit and 64 MiB applies even if the server doesn't report a size.
+As a named admin, open **Data > Documents > Connect remote**. Enter one PDF URL and, for HTTPS, an optional bearer token. Choose a size limit and a manual, hourly, daily or weekly schedule. The server must return an uncompressed `application/pdf` response.
 
-Choose **Save and sync** to create a private collection with assistant access off by default. Lumen stores the URL and credentials encrypted and labels the file `Remote document.pdf`. It doesn't follow links in the file. **Edit connection** lets you change the schedule or replace the token. Leave the token blank to keep it. Use a new connection for a different URL or size limit.
+For HTTPS, **Test connection** requests the first byte with GET so you can use a URL signed for GET. Lumen reads the total size from `Content-Range` or, if the server ignores the range, from `Content-Length` when available. For plain HTTP, it uses HEAD instead. In both cases Lumen closes the connection after reading the headers. The smaller of the chosen limit, the worker limit and 64 MiB applies even if the server doesn't report a size.
+
+If the [connection is blocked](../assets/images/web-pdf-blocked.png), check the approved origins, public address, credentials and server key. Once you see the [transfer estimate](../assets/images/web-pdf-estimate.png), choose **Save and sync** to create a private collection with assistant access off by default. Lumen stores the URL and credentials encrypted and lists the [synced file](../assets/images/web-pdf-sync.png) as `Remote document.pdf`. It doesn't follow links in the file.
+
+Use **Edit connection** to change the schedule or replace the token. A blank token keeps the saved one. A different URL or size limit requires a new connection.
 
 **Sync now** checks the file immediately. For direct HTTPS downloads, Lumen sends the previous ETag or last modification date when available. A `304 Not Modified` skips the download and parsing for an indexed file. For redirects, public HTTP and files without validators, Lumen compares the downloaded bytes. A failed transfer or parse leaves the last good version available. If sync receives 401, 403, 404 or 410, it hides the file until a successful sync.
 

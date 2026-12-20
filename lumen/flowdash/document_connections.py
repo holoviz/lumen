@@ -13,9 +13,11 @@ import sqlite3
 
 from collections.abc import Callable, Mapping
 from contextlib import aclosing
+from copy import copy
 from dataclasses import asdict, dataclass, replace
 from functools import wraps
 from types import MappingProxyType
+from typing import ClassVar
 from uuid import uuid4
 
 from panel_flowdash import secret_store
@@ -155,8 +157,16 @@ class DocumentConnections:
     def save(self, collection: str, values: Mapping[str, str], *, replaces=None, use_identity=False,
              seconds=None, revision=None) -> str:
         """Save from a trusted admin callback. Only return the opaque reference."""
+        _, ref = self._save(collection, values, replaces=replaces, use_identity=use_identity,
+                            seconds=seconds, revision=revision)
+        return ref
+
+    def _save(self, collection, values, *, replaces=None, use_identity=False, seconds=None, revision=None,
+              new_policy=None):
         connector = self._connector
         with self._store.transaction(write=True) as db:
+            if new_policy is not None:
+                collection = self._store._create_collection(db, new_policy)
             current = self._store._collection(db, collection)
             if revision is not None and current['policy_revision'] != revision:
                 raise ConnectionDenied()
@@ -194,10 +204,12 @@ class DocumentConnections:
             options, secret = stored_values(connector, values, signed_in=True)
             record = dict(options=options, secret=secret, identity=use_identity, revision=uuid4().hex)
             sealed = _seal(self._binding(collection, ref), record)
-            db.execute('INSERT INTO document_connections VALUES (?, ?, ?, ?, ?)',
-                       (collection, ref, connector.name, sealed, seconds))
+            db.execute('''INSERT INTO document_connections (collection_id, ref, kind, sealed, seconds)
+                          VALUES (?, ?, ?, ?, ?)''', (collection, ref, connector.name, sealed, seconds))
+        if new_policy is not None:
+            record_document(self._project, 'create', collection)
         record_document(self._project, 'connection_saved', ref)
-        return ref
+        return collection, ref
 
     @_private
     def describe(self, collection: str, ref: str) -> dict[str, str]:
@@ -220,24 +232,28 @@ class RemoteCollection:
     ref: str
     seconds: int
     revision: int
-    ocr_language = None
+    # The scheduler also accepts Folder, which can request OCR during sync.
+    ocr_language: ClassVar[None] = None
 
 
 class RemoteDocuments:
     """Only the operator can enable providers or approve destinations."""
 
     def __init__(self, store, project):
-        self._project = project
         https = os.getenv('LUMEN_DOCUMENT_HTTPS_ORIGINS', '').split()
         public = os.getenv('LUMEN_DOCUMENT_PUBLIC_HTTP_ORIGINS', '').split()
-        self._policy = OutboundPolicy(https=https, public_http=public, max_bytes=min(store._max_bytes, 64 << 20))
+        policy = OutboundPolicy(https=https, public_http=public, max_bytes=min(store._max_bytes, 64 << 20))
         self._installed = {key: spec for key, spec in PROVIDERS.items() if spec.available()}
         self.providers = self._installed if https or public else {}
-        for kind in self._installed:
-            self._connections(store, kind)
+        self._services = {
+            kind: DocumentConnections(store, project, spec, policy) for kind, spec in self._installed.items()
+        }
 
-    def _connections(self, store, kind):
-        return DocumentConnections(store, self._project, self._installed[kind], self._policy)
+    def _scoped(self, store, kind):
+        # Each session and detached job has its own live authorization checks.
+        service = copy(self._services[kind])
+        service._store = store
+        return service
 
     def collections(self, db):
         if not self._installed:
@@ -249,7 +265,7 @@ class RemoteDocuments:
                 for key, kind, ref, seconds, revision in rows if kind in self._installed}
 
     def bind(self, store, collection, remote):
-        return self._connections(store, remote.kind).bind(collection, remote.ref)
+        return self._scoped(store, remote.kind).bind(collection, remote.ref)
 
 
 class RemoteSetup:
@@ -271,7 +287,7 @@ class RemoteSetup:
         if (not session._rights.can_sync or self._kind not in registry.providers or
                 secret_store.storage_blocked(signed_in=True)):
             raise ConnectionDenied()
-        service = registry._connections(session._store, self._kind)
+        service = registry._scoped(session._store, self._kind)
         connector = service._connector
         if self._values.keys() - {f.name for f in connector.fields}:
             raise ConnectionDenied()
@@ -327,9 +343,10 @@ class RemoteSetup:
         self._tested = False
         service, values = self._prepare()
         remote = self._remote
-        collection = self._collection if remote else self._session.create_collection(policy=Policy(assistant=assistant))
-        service.save(collection, values, seconds=seconds, replaces=remote.ref if remote else None,
-                     revision=remote.revision if remote else None)
+        collection, _ = service._save(
+            self._collection, values, seconds=seconds, replaces=remote.ref if remote else None,
+            revision=remote.revision if remote else None, new_policy=None if remote else Policy(assistant=assistant),
+        )
         return collection
 
 

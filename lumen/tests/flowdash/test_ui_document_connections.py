@@ -39,7 +39,7 @@ def operator(monkeypatch):
     return wire
 
 
-def test_admin_tests_saves_and_edits_without_echoing_credentials(page, operator, reports, tmp_path):
+def test_admin_tests_saves_and_edits_without_echoing_credentials(page, operator, reports):
     routes, _, service = reports
     page.set_viewport_size({'width': 1440, 'height': 950})
     serve_component(page, routes, suffix='/data/documents', subpaths=True)
@@ -58,21 +58,18 @@ def test_admin_tests_saves_and_edits_without_echoing_credentials(page, operator,
     expect(page.locator('body')).not_to_contain_text('hidden-')
     expect(save).to_be_disabled()
     operator.connect.assert_not_called()
-    page.screenshot(path=tmp_path / 'DX40-blocked.png', animations='disabled')
-    operator.reply(headers=PDF)
+    operator.reply('206 Partial Content', f'Content-Type: application/pdf\r\nContent-Range: bytes 0-0/{len(DATA)}\r\n', b'%')
     url.fill(ORIGIN + '/report?signature=hidden-query')
     test.click()
     expect(page.get_by_text('Estimated transfer:', exact=False)).to_contain_text('123,456 bytes')
     expect(save).to_be_enabled()
-    assert operator.request().startswith(b'HEAD ')
+    assert operator.request().startswith(b'GET ') and b'Range: bytes=0-0' in operator.request()
     assert not service.session(app()).library().collections
-    page.screenshot(path=tmp_path / 'DX40-estimate.png', animations='disabled')
     operator.reply(headers=PDF, body=DATA)
     save.click()
     expect(page.get_by_text('1 ready', exact=False)).to_be_visible(timeout=15000)
     expect(page.get_by_role('button', name='Remote document.pdf')).to_be_visible()
     expect(page.locator('body')).not_to_contain_text('hidden-')
-    page.screenshot(path=tmp_path / 'DX40-sync.png', animations='disabled')
     owner = service.session(app())
     scan, = owner.library().scans
     policy = owner.access(scan.collection).collection

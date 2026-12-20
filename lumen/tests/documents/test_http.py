@@ -1,14 +1,18 @@
 import os
 
+from functools import partial
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 
 from lumen.documents import DocumentError, worker
 from lumen.documents.connectors.base import ConnectionDenied, RemoteConnection
 from lumen.documents.connectors.http import HTTPConnector
+from lumen.documents.connectors.transport import OutboundPolicy, Transport
 from lumen.documents.jobs import JobQueue, TransientError
 from lumen.documents.sync import SyncJob
+from lumen.flowdash import document_connections
 from lumen.flowdash.document_connections import (
     HTTP, DocumentConnections, RemoteSetup,
 )
@@ -33,6 +37,15 @@ DATE = 'Last-Modified: Wed, 21 Oct 2015 07:28:00 GMT\r\n'
 @pytest.fixture
 def wire():
     return Wire()
+
+
+@pytest.fixture
+def approved(wire, monkeypatch):
+    monkeypatch.setenv('LUMEN_DOCUMENT_HTTPS_ORIGINS', ORIGIN)
+    monkeypatch.setattr(document_connections, 'OutboundPolicy', partial(
+        OutboundPolicy, resolve=wire.resolve, connect=wire.connect,
+    ))
+    return wire
 
 
 def source(wire, url=URL, *, token='', **options):
@@ -107,6 +120,41 @@ async def test_public_http_has_no_credentials_or_query(wire):
     assert b'Authorization' not in wire.request(1) and b'If-None-Match' not in wire.request(1)
 
 
+async def test_same_origin_redirect_drops_validators_and_refuses_304(wire):
+    connector = source(wire)
+    wire.reply(headers=PDF + ETAG + DATE, body=b'%PDF-test')
+    await connector.list_page(None, 1)
+    wire.reply('302 Found', 'Location: /other\r\n')
+    wire.reply('304 Not Modified')
+    with pytest.raises(DocumentError, match='complete PDF'):
+        await connector.list_page(None, 1)
+    assert wire.request(2).startswith(b'GET /other ')
+    for header in (b'if-none-match:', b'if-modified-since:'):
+        assert header in wire.request(1).lower()
+        assert header not in wire.request(2).lower()
+
+
+@pytest.mark.parametrize('modified', ['invalid', 'Wed, 21 Oct 2015 07:28:00 PST', 'Wed, 21 Oct 2015 07:28:00'])
+async def test_only_utc_http_dates_are_reused(wire, modified):
+    connector = source(wire)
+    wire.reply(headers=PDF + f'Last-Modified: {modified}\r\n', body=b'%PDF-test')
+    await connector.list_page(None, 1)
+    wire.reply(headers=PDF, body=b'%PDF-test')
+    await connector.list_page(None, 1)
+    assert b'If-Modified-Since:' not in wire.request(1)
+
+
+async def test_304_checks_type_but_ignores_length(wire):
+    connector = source(wire)
+    wire.reply(headers=PDF + ETAG, body=b'%PDF-test')
+    first = await connector.list_page(None, 1)
+    wire.reply('304 Not Modified', PDF + 'Content-Length: 0\r\n')
+    assert await connector.list_page(None, 1) == first
+    wire.reply('304 Not Modified', 'Content-Type: text/html\r\n')
+    with pytest.raises(DocumentError, match='application/pdf'):
+        await connector.list_page(None, 1)
+
+
 async def test_redirect_is_guarded_and_never_adopts_another_resources_validator(wire):
     connector = source(wire, token='private')
     wire.reply('302 Found', f'Location: {CDN}/file\r\n')
@@ -139,21 +187,48 @@ async def test_refuse_incomplete_over_limit_or_unexpected_responses(wire, status
     wire.writers[0].close.assert_called_once()
 
 
-async def test_preflight_reads_only_headers_and_applies_limit(wire):
-    connector = source(wire, max_bytes=10)
+async def test_preflight_accepts_a_url_signed_only_for_get(wire, monkeypatch):
+    original = Transport.open
+
+    def signed(transport, method, url, **kwargs):
+        if method == 'GET' and kwargs['headers'].get('Range') == 'bytes=0-0':
+            wire.reply('206 Partial Content', PDF + 'Content-Range: bytes 0-0/10\r\nContent-Length: 1\r\n')
+        else:
+            wire.reply('403 Forbidden')
+        return original(transport, method, url, **kwargs)
+
+    monkeypatch.setattr(Transport, 'open', signed)
+    assert await source(wire, max_bytes=10).estimate() == (1, 10)
+    assert wire.request().startswith(b'GET /download?signature=private-canary ')
+    wire.writers[0].close.assert_called_once()
+
+
+@pytest.mark.parametrize('content_range', ['', 'bytes 1-1/9', 'bytes 0-0/*', 'bytes 0-0/0', 'bytes 0-0/11'])
+async def test_preflight_requires_a_bounded_total_for_the_requested_range(wire, content_range):
+    wire.reply('206 Partial Content', PDF + f'Content-Range: {content_range}\r\nContent-Length: 1\r\n')
+    with pytest.raises(DocumentError):
+        await source(wire, max_bytes=10).estimate()
+
+
+@pytest.mark.parametrize('url', [URL, PUBLIC])
+async def test_preflight_reads_only_headers_and_applies_limit(wire, url):
+    connector = source(wire, url, public_http=[PUBLIC], max_bytes=10)
     wire.reply(headers=PDF + 'Content-Length: 10\r\n')
     assert await connector.estimate() == (1, 10)
-    assert wire.request().startswith(b'HEAD ')
+    if url == PUBLIC:
+        assert wire.request().startswith(b'HEAD ') and b'Range:' not in wire.request()
+    else:
+        assert wire.request().startswith(b'GET ') and b'Range: bytes=0-0' in wire.request()
     wire.reply(headers=PDF + 'Content-Length: 11\r\n')
-    with pytest.raises(DocumentError, match='size'):
+    with pytest.raises(DocumentError) as error:
         await connector.estimate()
+    assert error.value.code == 'limit'
 
 
 @pytest.mark.skipif(os.name != 'posix', reason='Local storage requires POSIX')
-async def test_setup_requires_current_owner_and_fresh_estimate(project, setup, wire, monkeypatch):
-    monkeypatch.setenv('LUMEN_DOCUMENT_HTTPS_ORIGINS', ORIGIN)
+async def test_setup_requires_current_owner_and_fresh_estimate(project, setup, approved):
+    wire = approved
     service = ProjectDocuments(project)
-    service._remotes._policy = wire.policy()
     reader = service.session(app('bob', admin=False, groups=('staff',)))
     assert not reader.library().providers
     denied = RemoteSetup(reader, 'http', {'endpoint': URL})
@@ -177,10 +252,39 @@ async def test_setup_requires_current_owner_and_fresh_estimate(project, setup, w
 
 
 @pytest.mark.skipif(os.name != 'posix', reason='Local storage requires POSIX')
-async def test_saved_schedule_survives_restart_and_stale_edits_are_refused(project, setup, wire, monkeypatch):
-    monkeypatch.setenv('LUMEN_DOCUMENT_HTTPS_ORIGINS', ORIGIN)
+async def test_failed_connection_save_rolls_back_new_collection(project, setup, approved):
+    owner = ProjectDocuments(project).session(app())
+    draft = RemoteSetup(owner, 'http', {'endpoint': URL})
+    approved.reply(headers=PDF)
+    await draft.estimate()
+    with patch.object(document_connections, '_seal', side_effect=ValueError), pytest.raises(ConnectionDenied):
+        draft.save(0, False)
+    assert not owner.library().collections
+
+
+@pytest.mark.skipif(os.name != 'posix', reason='Local storage requires POSIX')
+async def test_only_save_needs_a_write_transaction_and_bind_keeps_owner_checks(project, setup, approved):
     service = ProjectDocuments(project)
-    service._remotes._policy = wire.policy()
+    admin = app()
+    owner = service.session(admin)
+    draft = RemoteSetup(owner, 'http', {'endpoint': URL})
+    approved.reply(headers=PDF)
+    with patch.object(owner._store, 'transaction', wraps=owner._store.transaction) as transaction:
+        await draft.estimate()
+        key = draft.save(0, False)
+        scan, = owner.library().scans
+        bound = service._remotes.bind(owner._store, key, scan.remote)
+        assert sum(call.kwargs.get('write', False) for call in transaction.call_args_list) == 1
+    admin.still_admin = lambda: False
+    with pytest.raises(ConnectionDenied):
+        await bound.list_page(None, 1)
+    assert len(approved.writers) == 1
+
+
+@pytest.mark.skipif(os.name != 'posix', reason='Local storage requires POSIX')
+async def test_saved_schedule_survives_restart_and_stale_edits_are_refused(project, setup, approved):
+    wire = approved
+    service = ProjectDocuments(project)
     owner = service.session(app())
     values = {'endpoint': URL, 'token': 'private-canary'}
     draft = RemoteSetup(owner, 'http', values)
@@ -190,7 +294,6 @@ async def test_saved_schedule_survives_restart_and_stale_edits_are_refused(proje
     key = draft.save(3600, False)
     restarted = ProjectDocuments(project)
     assert restarted._due()[1] == {key}
-    restarted._remotes._policy = wire.policy()
     owner = restarted.session(app())
     scan, = owner.library().scans
     edits = [RemoteSetup(owner, 'http', {}, key, scan.remote) for _ in range(2)]

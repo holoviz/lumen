@@ -6,7 +6,8 @@ import json
 import re
 
 from contextlib import asynccontextmanager
-from datetime import datetime
+from datetime import UTC
+from email.utils import format_datetime, parsedate_to_datetime
 
 from ..models import DocumentError
 from .base import (
@@ -25,16 +26,22 @@ def _validators(response):
     modified = response.headers.get('last-modified', '')
     if modified:
         try:
-            datetime.strptime(modified, '%a, %d %b %Y %H:%M:%S GMT')
-        except ValueError:
+            date = parsedate_to_datetime(modified)
+            if date.tzinfo != UTC or format_datetime(date, usegmt=True) != modified:
+                modified = ''
+        except (ValueError, OverflowError):
             modified = ''
     return tag, modified
 
 
-def _size(response, limit):
+def _check_pdf(response):
     mime = response.headers.get('content-type', '').partition(';')[0].strip().lower()
     if mime != 'application/pdf':
         raise DocumentError('format', 'Choose a PDF served as application/pdf.')
+
+
+def _size(response, limit):
+    _check_pdf(response)
     length = response.headers.get('content-length')
     if length is None:
         return None
@@ -76,8 +83,16 @@ class HTTPConnector:
             raise ConnectionDenied() from None
 
     async def estimate(self) -> tuple[int, int | None]:
-        async with self._open('HEAD', {}, self._limit) as response:
-            if response.status != 200:
+        # A URL signed for GET need not authorize HEAD. Plain HTTP forbids request headers.
+        method, headers = ('GET', {'Range': 'bytes=0-0'}) if self._secure else ('HEAD', {})
+        async with self._open(method, headers, self._limit) as response:
+            if response.status == 206 and self._secure:
+                _size(response, 1)
+                match = re.fullmatch(r'bytes 0-0/([0-9]{1,16})', response.headers.get('content-range', ''))
+                if not match or not 0 < int(match[1]) <= self._limit:
+                    raise DocumentError('limit', 'Cannot verify the document size.')
+                return 1, int(match[1])
+            if response.status != 200 or 'content-range' in response.headers:
                 raise DocumentError('unavailable', 'Check the document URL.')
             return 1, _size(response, self._limit)
 
@@ -93,7 +108,7 @@ class HTTPConnector:
         async with self._open('GET', headers, limit) as response:
             if response.status == 304 and conditional and not response.redirected and previous.size <= limit:
                 if 'content-type' in response.headers:
-                    _size(response, limit)
+                    _check_pdf(response)
                 self._snapshot, self._data = previous, None
                 return previous
             if response.status != 200 or 'content-range' in response.headers:
