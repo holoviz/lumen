@@ -245,7 +245,9 @@ class SyncJob:
             try:
                 if page.cursor is not None:
                     db.execute('INSERT INTO sync_cursors VALUES (?, ?)', (self.collection, page.cursor))
-                db.executemany('INSERT INTO sync_work(collection_id, external_id, item, size) VALUES (?,?,?,?)',
+                db.executemany('''INSERT INTO sync_work(collection_id, external_id, item, size)
+                                  SELECT ?1, ?2, ?3, ?4 WHERE NOT EXISTS (
+                                      SELECT 1 FROM sync_exclusions WHERE collection_id=?1 AND external_id=?2)''',
                                ((self.collection, i.external_id, json.dumps(asdict(i)), i.size) for i in page.items))
             except sqlite3.IntegrityError as exc:
                 raise DocumentError('incomplete', 'Repeated cursor or item.') from exc
@@ -325,7 +327,11 @@ class SyncJob:
             else:
                 candidate = Version(old.document_id if old else uuid4().hex, uuid4().hex, uuid4().hex, self.profile)
 
+            rebuilt = False
+
             def extract():
+                nonlocal rebuilt
+                rebuilt = True
                 if self.launcher is not None:
                     asyncio.run(parser.call(self.launcher.validate, data))
                     reader = self.launcher.read_page
@@ -342,7 +348,7 @@ class SyncJob:
                 if self.store._prepare(db, self.collection, item.external_id) != target:
                     raise DocumentError('changed', 'The sync target changed.')
                 result = self.store._publish(db, target, staged, item.label, self.profile, candidate=candidate)
-                self._mark(db, item, 'ready' if restored or result != old else 'unchanged', result)
+                self._mark(db, item, 'ready' if restored or rebuilt or result != old else 'unchanged', result)
                 check(db)
         if not self.store._retention:
             self.store.cleanup()

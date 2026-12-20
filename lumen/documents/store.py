@@ -79,10 +79,18 @@ _JOB_SCHEMA = (
     END""",
 )
 _CURRENT = """
-    SELECT c.*, d.restriction, d.title, d.generation, v.*
+    SELECT c.*, d.restriction, d.title, d.external_id, d.generation, v.*
     FROM collections c JOIN documents d USING (collection_id)
     JOIN versions v ON d.current_version = v.version
     WHERE c.project = ? AND d.deleted_at IS NULL
+"""
+_TRASH = """
+    SELECT c.*, d.restriction, d.title, d.external_id, d.generation, d.expires_at AS deadline, v.*,
+           e.source
+    FROM collections c JOIN documents d USING (collection_id)
+    JOIN versions v ON v.document_id=d.document_id AND v.expires_at IS NULL
+    LEFT JOIN sync_exclusions e USING (collection_id, external_id)
+    WHERE c.project=? AND d.deleted_at IS NOT NULL AND d.current_version IS NULL
 """
 
 
@@ -99,6 +107,25 @@ def _decode(value: str) -> Policy:
 
 def _version(row: sqlite3.Row) -> Version:
     return Version(row['document_id'], row['version'], row['extraction_id'], row['parser_profile'])
+
+
+@dataclass(frozen=True, slots=True)
+class Sharing:
+    collection_id: str
+    owner: str
+    principal: str
+    revision: int
+    delegated: bool
+    collection: Policy
+    restriction: Policy | None
+
+
+@dataclass(frozen=True, slots=True)
+class Deleted:
+    document_id: str
+    title: str
+    deadline: float
+    version: str
 
 
 @dataclass(frozen=True, slots=True)
@@ -132,7 +159,7 @@ class SQLiteStore:
             initialized = (
                 db.execute('PRAGMA user_version').fetchone()[0] == 1 and
                 db.execute('PRAGMA journal_mode').fetchone()[0] == 'wal' and
-                db.execute("SELECT 1 FROM sqlite_master WHERE name='jobs'").fetchone() is not None
+                db.execute("SELECT count(*) FROM sqlite_master WHERE name IN ('jobs', 'sync_exclusions')").fetchone()[0] == 2
             )
         if not initialized:
             self._initialize(directory)
@@ -156,6 +183,19 @@ class SQLiteStore:
             if not db.execute("SELECT 1 FROM sqlite_master WHERE name='jobs'").fetchone():
                 for statement in _JOB_SCHEMA:
                     db.execute(statement)
+            if not db.execute("SELECT 1 FROM sqlite_master WHERE name='sync_exclusions'").fetchone():
+                db.execute('ALTER TABLE collections ADD COLUMN delegated INTEGER NOT NULL DEFAULT 0')
+                # Exclusions outlive even a hard purge. Provider suspensions retain a pointer
+                # and must remain eligible for automatic recovery by the connector.
+                db.execute('''CREATE TABLE sync_exclusions (
+                    collection_id TEXT REFERENCES collections, external_id TEXT, source TEXT NOT NULL,
+                    PRIMARY KEY(collection_id, external_id))''')
+                if db.execute("SELECT 1 FROM sqlite_master WHERE name='sync_jobs'").fetchone():
+                    db.execute('''INSERT INTO sync_exclusions SELECT collection_id, external_id, source
+                                  FROM documents JOIN sync_jobs USING (collection_id)
+                                  WHERE deleted_at IS NOT NULL AND current_version IS NULL''')
+                    db.execute('''DELETE FROM sync_work WHERE (collection_id, external_id) IN
+                                  (SELECT collection_id, external_id FROM sync_exclusions)''')
 
     @contextmanager
     def _connection(self) -> Iterator[sqlite3.Connection]:
@@ -177,22 +217,30 @@ class SQLiteStore:
                 db.execute('BEGIN IMMEDIATE' if write else 'BEGIN')
                 yield db
 
-    def create_collection(self, policy: Policy | None = None) -> str:
+    def create_collection(self, policy: Policy | None = None, *, delegated: bool = False) -> str:
         if policy is None:
             policy = Policy()
+        if type(delegated) is not bool or (delegated and policy.readers):
+            raise unavailable()
         collection_id = uuid4().hex
         with self.transaction(write=True) as db:
             access = self._access(self.project, None, None)
             if not access or not access.identified or access.write is not True:
                 raise unavailable()
             db.execute(
-                'INSERT INTO collections(collection_id, project, owner, policy) VALUES (?, ?, ?, ?)',
-                (collection_id, self.project, access.principal, _encode(policy)),
+                'INSERT INTO collections(collection_id, project, owner, policy, delegated) VALUES (?, ?, ?, ?, ?)',
+                (collection_id, self.project, access.principal, _encode(policy), delegated),
             )
         return collection_id
 
     def _allowed(self, row, *, write=False, assistant=False) -> bool:
         access = self._access(self.project, row['collection_id'], row['document_id'])
+        return self._permits(row, access, write=write, assistant=assistant)
+
+    @staticmethod
+    def _permits(row, access, *, write=False, assistant=False):
+        if row['delegated'] and (not access or access.principal != row['owner']):
+            return False
         return _decode(row['policy']).allows(
             access, row['owner'], write=write, assistant=assistant,
             restriction=_decode(row['restriction']) if row['restriction'] else None,
@@ -229,6 +277,17 @@ class SQLiteStore:
             ((row['extraction_id'], row['document_id'], row['version']) for row in rows
              if (requested is None or row['document_id'] in requested) and self._allowed(row, assistant=True)),
         )
+
+    def _check_delivery(self, hits):
+        # Never deliver ranked text without checking the entire batch in a new snapshot.
+        expected = {(hit.document_id, hit.extraction_id) for hit in hits}
+        if not expected:
+            return
+        with self.transaction() as db:
+            rows = db.execute(_CURRENT + ' AND d.document_id IN (SELECT value FROM json_each(?))',
+                              (self.project, json.dumps([key for key, _ in expected])))
+            if {(r['document_id'], r['extraction_id']) for r in rows if self._allowed(r, assistant=True)} != expected:
+                raise unavailable()
 
     def list(self, *, assistant: bool = False) -> tuple[Document, ...]:
         with self.transaction() as db:
@@ -271,6 +330,9 @@ class SQLiteStore:
         return data
 
     def _item(self, db, collection_id, external_id):
+        if db.execute('SELECT 1 FROM sync_exclusions WHERE collection_id=? AND external_id=?',
+                      (collection_id, external_id)).fetchone():
+            raise unavailable()
         row = db.execute(
             'SELECT document_id FROM documents WHERE collection_id = ? AND external_id = ?',
             (collection_id, external_id),
@@ -390,39 +452,151 @@ class SQLiteStore:
             cleanup_index(db, time.time())
         return result
 
-    def set_policy(self, collection_id: str, policy: Policy, *, document_id: str | None = None) -> None:
-        """Document grants can only narrow collection grants. Invalidate outstanding work."""
-        with self.transaction(write=True) as db:
-            self._collection(db, collection_id)
-            if document_id is not None:
-                row = self._current(db, document_id, write=True)
-                if row['collection_id'] != collection_id:
-                    raise unavailable()
-                db.execute('UPDATE documents SET restriction = ? WHERE document_id = ?', (_encode(policy), document_id))
-            else:
-                db.execute('UPDATE collections SET policy = ? WHERE collection_id = ?', (_encode(policy), collection_id))
-            db.execute(
-                'UPDATE collections SET policy_revision = policy_revision + 1 WHERE collection_id = ?', (collection_id,),
-            )
+    def _manager(self, row, *, admin=False):
+        if not row:
+            raise unavailable()
+        access = self._access(self.project, row['collection_id'], row['document_id'])
+        if not self._permits(row, access):
+            raise unavailable()
+        if access.admin is not True and (
+            admin or access.principal != row['owner'] or not (access.write is True or access.manage_own is True)
+        ):
+            raise unavailable()
+        return access.principal
 
-    def delete(self, document_id: str) -> None:
-        """Tombstone now. Expiry never extends a superseded version's lifetime."""
+    def _sharing(self, db, collection_id, document_id=None):
+        row = db.execute('SELECT *, NULL AS document_id, NULL AS restriction FROM collections '
+                         'WHERE project=? AND collection_id=?', (self.project, collection_id)).fetchone()
+        principal = self._manager(row)
+        if document_id is not None:
+            row = self._current(db, document_id)
+            if row['collection_id'] != collection_id or self._manager(row) != principal:
+                raise unavailable()
+        return Sharing(collection_id, row['owner'], principal, row['policy_revision'], bool(row['delegated']),
+                       _decode(row['policy']), _decode(row['restriction']) if row['restriction'] else None)
+
+    def sharing(self, collection_id: str, document_id: str | None = None) -> Sharing:
+        with self.transaction() as db:
+            return self._sharing(db, collection_id, document_id)
+
+    @staticmethod
+    def _invalidate(db, collection):
+        # The revision trigger cancels queued and leased inputs. Fence a concurrent
+        # folder scan too, without waiting for a worker's next heartbeat.
+        db.execute('UPDATE collections SET policy_revision=policy_revision+1 WHERE collection_id=?', (collection,))
+        if db.execute("SELECT 1 FROM sqlite_master WHERE name='sync_jobs'").fetchone():
+            db.execute("UPDATE sync_jobs SET state='cancelled', token=NULL, expires=NULL, retry_at=NULL "
+                       "WHERE collection_id=? AND state IN ('discovering','indexing')", (collection,))
+
+    def set_policy(
+        self, collection_id: str, policy: Policy | None, *, document_id: str | None = None, revision: int | None = None,
+    ) -> None:
+        """Document rules intersect the parent. None explicitly resumes inheritance."""
         with self.transaction(write=True) as db:
-            row = self._current(db, document_id, write=True)
+            current = self._sharing(db, collection_id, document_id)
+            encoded = None if policy is None and document_id is not None else _encode(policy)
+            if revision is not None and revision != current.revision:
+                raise DocumentError('changed', 'Access has changed. Reopen the editor.')
+            if policy and current.delegated and policy.readers:
+                raise unavailable()
+            if policy and current.principal != current.owner and current.principal not in policy.readers:
+                raise DocumentError('lockout', 'This change would remove your access.')
+            if document_id is not None:
+                db.execute('UPDATE documents SET restriction=? WHERE document_id=?', (encoded, document_id))
+            else:
+                db.execute('UPDATE collections SET policy=? WHERE collection_id=?', (encoded, collection_id))
+            self._invalidate(db, collection_id)
+
+    def delete(self, document_id: str, *, version: str | None = None) -> str:
+        """Tombstone now. Expiry never extends a superseded version's lifetime."""
+        from .index import cleanup_index
+
+        with self.transaction(write=True) as db:
+            row = self._current(db, document_id, version=version)
+            collection = row['collection_id']
+            self._sharing(db, collection, document_id)
             now = time.time()
-            db.execute(
-                'UPDATE documents SET current_version = NULL, deleted_at = ?, expires_at = ? WHERE document_id = ?',
-                (now, now + self._retention, document_id),
-            )
-            db.execute(
-                'UPDATE collections SET policy_revision = policy_revision + 1 WHERE collection_id = ?',
-                (row['collection_id'],),
-            )
-            # Remove searchable text now. Retention only keeps the blob until it expires.
-            from .index import cleanup_index
+            db.execute('''UPDATE documents SET current_version=NULL, deleted_at=?, expires_at=?, generation=generation+1
+                          WHERE document_id=?''', (now, now + self._retention, document_id))
+            self._invalidate(db, collection)
+            if db.execute("SELECT 1 FROM sqlite_master WHERE name='sync_jobs'").fetchone():
+                db.execute('INSERT INTO sync_exclusions SELECT collection_id, ?, source FROM sync_jobs '
+                           'WHERE collection_id=?', (row['external_id'], collection))
+                db.execute('DELETE FROM sync_work WHERE collection_id=? AND external_id=?',
+                           (collection, row['external_id']))
+            db.execute("UPDATE jobs SET title='', digest='' WHERE collection_id=? AND external_id=?",
+                       (collection, row['external_id']))
             cleanup_index(db, now)
         if not self._retention:
             self.cleanup()
+        return collection
+
+    def _recoverable(self, row):
+        principal = self._manager(row, admin=True)
+        parent = self._access(self.project, row['collection_id'], None)
+        if not parent or parent.admin is not True or parent.principal != principal:
+            raise unavailable()
+
+    def trash(self) -> tuple[Deleted, ...]:
+        with self.transaction() as db:
+            rows = db.execute(_TRASH + ' AND d.expires_at>? ORDER BY d.deleted_at DESC, d.document_id', (self.project, time.time()))
+            items = []
+            for row in rows:
+                try:
+                    self._recoverable(row)
+                except DocumentError:
+                    continue
+                items.append(Deleted(row['document_id'], row['title'], row['deadline'], row['version']))
+            return tuple(items)
+
+    def _deleted(self, db, document_id, version):
+        row = db.execute(_TRASH + ' AND d.document_id=?', (self.project, document_id)).fetchone()
+        if not row or (version is not None and version != row['version']):
+            raise unavailable()
+        self._recoverable(row)
+        return row
+
+    def _verify_source(self, row, data):
+        # The host must verify the live connector before restoring connected bytes.
+        raise unavailable()
+
+    def restore(self, document_id: str, *, version: str | None = None) -> Version:
+        """Restore privately with new evidence IDs, never reactivating old links or indexes."""
+        with self.transaction() as db:
+            row = self._deleted(db, document_id, version)
+        if row['deadline'] <= time.time() or row['size'] > self._max_bytes:
+            raise unavailable()
+        data = self._read_blob(row)
+        if row['source'] is not None:
+            self._verify_source(row, data)
+        with self.transaction(write=True) as db:
+            if self._deleted(db, document_id, row['version']) != row or row['deadline'] <= time.time():
+                raise unavailable()
+            collection = row['collection_id']
+            result = Version(document_id, uuid4().hex, uuid4().hex, row['parser_profile'])
+            db.execute('''INSERT INTO versions(version, document_id, extraction_id, parser_profile, blob_key, digest, size)
+                          VALUES (?,?,?,?,?,?,?)''', (result.version, document_id, result.extraction_id,
+                          result.parser_profile, row['blob_key'], row['digest'], row['size']))
+            db.execute('''UPDATE documents SET current_version=?, restriction=?, generation=generation+1,
+                          deleted_at=NULL, expires_at=NULL WHERE document_id=?''',
+                       (result.version, _encode(Policy()), document_id))
+            db.execute('DELETE FROM versions WHERE version=?', (row['version'],))
+            if row['source'] is not None:
+                db.execute('DELETE FROM sync_exclusions WHERE collection_id=? AND external_id=?',
+                           (collection, row['external_id']))
+                db.execute('UPDATE sync_manifest SET publication=? WHERE document_id=?', (result.version, document_id))
+            self._invalidate(db, collection)
+            return result
+
+    def purge(self, document_id: str, *, version: str | None = None) -> None:
+        with self.transaction(write=True) as db:
+            access = self._access(self.project, None, None)
+            if not access or not access.identified or access.admin is not True:
+                raise unavailable()
+            if db.execute('SELECT 1 FROM documents WHERE document_id=?', (document_id,)).fetchone():
+                self._deleted(db, document_id, version)
+                db.execute('DELETE FROM documents WHERE document_id=?', (document_id,))
+        self.cleanup()
 
     def cleanup(self) -> None:
         """Commit expiry before unlinking, so a crash can leave only unreachable files."""
@@ -435,10 +609,14 @@ class SQLiteStore:
             db.execute('DELETE FROM versions WHERE expires_at <= ?', (now,))
             cleanup_index(db, now)
         with self._connection() as db:
+            live = {r[0] for r in db.execute(
+                'SELECT blob_key FROM versions UNION ALL SELECT blob_key FROM jobs WHERE blob_key IS NOT NULL'
+            )}
+
             def referenced(key):
                 return db.execute(
                     'SELECT 1 FROM versions WHERE blob_key = ? UNION ALL SELECT 1 FROM jobs WHERE blob_key = ? LIMIT 1',
                     (key, key),
                 ).fetchone() is not None
 
-            blobs.sweep(self._directory, referenced)
+            blobs.sweep(self._directory, live, referenced)
