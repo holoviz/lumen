@@ -204,7 +204,7 @@ jobs:
           else
             pixi run -e "${ENV}" playwright install chromium
           fi
-      - name: Test linked selections with panel-flowdash selection-within
+      - name: Test linked selections with panel-flowdash#582
         if: runner.os == 'Linux'
         run: pixi run -e test-selections test-selections
       - name: Test UI

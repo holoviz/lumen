@@ -74,15 +74,15 @@ esbuild = "==0.28.1"
 # the cassettes in the same PR (`python -m lumen.agent.scenarios --live`, see tests/evals/README.md).
 panel-flowdash = { git = "https://github.com/panel-extensions/panel-flowdash", rev = "5431af7e6b52ec6a895c66c97839a2200ee565b5", extras = ["agent", "mcp"] }
 
-# Keep the new routing and agent tools out of the replay and app suites. Switch back to
-# the main pin before merge, after panel-extensions/panel-flowdash#579 and #582 land.
+# Keep the new routing and agent tools out of the replay and app suites: pin the merge of
+# panel-extensions/panel-flowdash#582 here until the main pin above is bumped past it.
 [feature.selections.dependencies]
 fastmcp = ">=3.3.0,<4.2.6"
 esbuild = "==0.28.1"
 pytest-timeout = "*"
 
 [feature.selections.pypi-dependencies]
-panel-flowdash = { git = "https://github.com/panel-extensions/panel-flowdash", branch = "selection-within", extras = ["agent", "mcp"] }
+panel-flowdash = { git = "https://github.com/panel-extensions/panel-flowdash", rev = "52c19e133ee8eecdaf1e8f182ac0ca84a55e96b6", extras = ["agent", "mcp"] }
 
 [feature.selections.tasks]
 test-selections = 'python -m pytest --timeout=90 --browser chromium lumen/tests/test_pipeline_queryable.py lumen/tests/flowdash/test_selection.py lumen/tests/flowdash/test_ui_selection.py'
