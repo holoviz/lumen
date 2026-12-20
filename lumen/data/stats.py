@@ -376,26 +376,37 @@ class StatsAdapter:
     #: Whether min/max from `metadata_stats` are exact rather than estimates.
     exact_metadata_ranges = False
 
-    #: Per table, the definition, bare name, relation and parameters fixed by `pin`.
-    _pinned: Mapping[str, tuple[str, str | None, str | None, Any]] = MappingProxyType({})
+    #: Per table, the definition, bare name, relation (or the error reading
+    #: it raised) and parameters fixed by `pin`.
+    _pinned: Mapping[str, tuple[str, str | None, str | Exception, Any]] = MappingProxyType({})
 
     def __init__(self, source: Source):
         self.source = source
         self.dialect = getattr(source, "dialect", None)
 
-    def pin(self, table: str, params: Any) -> None:
+    def pin(self, table: str, snapshot: Callable[[Any], Any], attempts: int = 3) -> Any:
         """
-        Fix `table`'s definition and relation as they are now, and its
-        bound parameters to `params`, so rebinding the source cannot change
-        what this adapter reads.
+        Fix `table`'s definition, relation and bound parameters as they are
+        now, so rebinding the source cannot change what this adapter reads,
+        and return the parameters. `snapshot` copies the live parameters.
+        Each is read between two reads of the definition, and read again
+        when those differ, so all of them come from one definition.
         """
-        definition, bare = self.definition(table), self.bare_name(table)
-        try:
-            relation = self.relation(table)
-        except Exception:
-            # Sources without SQL have no relation; reading it raises again.
-            relation = None
-        self._pinned = {**self._pinned, table: (definition, bare, relation, params)}
+        self._pinned = {k: v for k, v in self._pinned.items() if k != table}
+        for _ in range(attempts):
+            definition = self.definition(table)
+            bare = self.bare_name(table)
+            params = snapshot(self.params(table))
+            relation: str | Exception
+            try:
+                relation = self.relation(table)
+            except Exception as e:
+                # Sources without SQL have no relation; reading it raises again.
+                relation = e
+            if self.definition(table) == definition:
+                self._pinned = {**self._pinned, table: (definition, bare, relation, params)}
+                return params
+        raise RuntimeError(f"The definition of {table!r} changed while it was read.")
 
     # Identity ---------------------------------------------------------------
 
@@ -451,7 +462,9 @@ class StatsAdapter:
 
     def relation(self, table: str) -> str:
         """A FROM-clause item for `table`."""
-        if (pinned := self._pinned.get(table)) is not None and pinned[2] is not None:
+        if (pinned := self._pinned.get(table)) is not None:
+            if isinstance(pinned[2], Exception):
+                raise pinned[2]
             return pinned[2]
         if name := self.bare_name(table):
             return _quote_qualified(name, self.dialect)
@@ -2159,17 +2172,60 @@ def _canonical(value: Any) -> Any:
     raise _Unkeyable(kind.__name__)
 
 
+class _Unshareable(Exception):
+    """Bound parameters that cannot be copied, so a result cannot be tied to them."""
+
+
+#: Immutable values outside `_canonical` whose equality is binding equality.
+_EQUAL_TYPES = (uuid.UUID, dt.timedelta)
+
+
+def _snapshot(value: Any) -> Any:
+    """
+    A copy of bound parameters that later changes to `value` cannot reach.
+    Containers and buffers are copied one level at a time, so one value
+    that cannot be deep-copied does not leave the rest shared.
+    """
+    if isinstance(value, Mapping):
+        return {k: _snapshot(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        items = [_snapshot(v) for v in value]
+        return tuple(items) if isinstance(value, tuple) else items
+    if isinstance(value, memoryview):
+        try:
+            copied = memoryview(value.tobytes())
+            return copied if (value.format, value.ndim) == ("B", 1) else copied.cast(value.format, value.shape)
+        except (TypeError, ValueError) as e:
+            raise _Unshareable("memoryview") from e
+    if isinstance(value, bytearray):
+        return bytearray(value)
+    try:
+        return copy.deepcopy(value)
+    except Exception as e:
+        raise _Unshareable(type(value).__name__) from e
+
+
 def _same(a: Any, b: Any) -> bool:
-    """Whether `a` and `b` are equal value for value with identical types."""
+    """
+    Whether `a` and `b` bind identically: same types, same values compared
+    canonically, and mappings in the same order, since a struct's field
+    order is part of its value. False when that cannot be told.
+    """
     if type(a) is not type(b):
         return False
     if isinstance(a, (list, tuple)):
         return len(a) == len(b) and all(_same(x, y) for x, y in zip(a, b, strict=True))
     if isinstance(a, dict):
-        return a.keys() == b.keys() and all(_same(a[k], b[k]) for k in a)
+        return list(a) == list(b) and all(_same(a[k], b[k]) for k in a)
+    if isinstance(a, memoryview):
+        return (a.format, a.shape) == (b.format, b.shape) and a.tobytes() == b.tobytes()
+    if isinstance(a, bytearray):
+        return a == b
+    if type(a) in _EQUAL_TYPES:
+        return a == b
     try:
-        return (a == b) is True
-    except Exception:
+        return _canonical(a) == _canonical(b)
+    except _Unkeyable:
         return False
 
 
@@ -2278,6 +2334,8 @@ class TableStatsStore(param.Parameterized):
         # Per source, the unkeyable parameters of each table and the token
         # that keys their statistics in memory only.
         self._isolated: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
+        # Files invalidation could not remove; never loaded until replaced.
+        self._retired: set[Path] = set()
         # Keyed by database identity so sources derived from one another
         # share a single budget and concurrency limit.
         self._budgets: dict[str, _Budget] = {}
@@ -2348,11 +2406,20 @@ class TableStatsStore(param.Parameterized):
                     paths.update(Path(self.cache_dir).glob(f"{prefix}*.json"))
                 except OSError:
                     pass
+            failed = []
             for path in paths:
                 try:
                     path.unlink(missing_ok=True)
                 except OSError as e:
-                    log_debug(f"[table_stats] could not remove {path}: {e}")
+                    self._retired.add(path)
+                    failed.append(f"{path} ({e})")
+                else:
+                    self._retired.discard(path)
+        if failed:
+            self.param.warning(
+                "Could not remove invalidated table statistics; they are ignored "
+                f"until recomputed: {', '.join(failed)}"
+            )
 
     # Keys ----------------------------------------------------------------------
 
@@ -2400,14 +2467,11 @@ class TableStatsStore(param.Parameterized):
             for key in [k for k in self._memory if k[3] in tokens]:
                 del self._memory[key]
 
-    def _isolated_binding(self, source: Source, table: str, snapshot: Any, detached: bool) -> str:
+    def _isolated_binding(self, source: Source, table: str, snapshot: Any) -> str:
         """
         A memory-only key for parameters with no canonical form, minted per
-        source and reused while the parameters equal the last snapshot.
+        source and reused while the parameters bind like the last snapshot.
         """
-        if not detached:
-            # Could not be copied, so a change would go unnoticed.
-            return f"isolated:{uuid.uuid4().hex}"
         with self._lock:
             try:
                 tokens = self._isolated.get(source)
@@ -2422,7 +2486,7 @@ class TableStatsStore(param.Parameterized):
                 token = f"isolated:{uuid.uuid4().hex}"
                 # A copy of its own, so nothing the driver does to the
                 # snapshot it receives can make it match.
-                tokens[table] = (copy.deepcopy(snapshot), token)
+                tokens[table] = (_snapshot(snapshot), token)
             return token
 
     def _key(self, source: Source, table: str) -> tuple[tuple, StatsAdapter]:
@@ -2431,19 +2495,15 @@ class TableStatsStore(param.Parameterized):
         database identity, table, definition and bound parameters. The
         adapter is pinned to that definition and a copy of the parameters,
         so whatever is computed through it matches the key even if the
-        source is rebound meanwhile.
+        source is rebound meanwhile. Raises `_Unshareable` when the
+        parameters cannot be copied.
         """
         adapter = self._adapter(source)
-        params = adapter.params(table)
-        try:
-            snapshot, detached = copy.deepcopy(params), True
-        except Exception:
-            snapshot, detached = params, False
-        adapter.pin(table, snapshot)
+        snapshot = adapter.pin(table, _snapshot)
         try:
             binding = _binding(snapshot)
         except _Unkeyable:
-            binding = self._isolated_binding(source, table, snapshot, detached)
+            binding = self._isolated_binding(source, table, snapshot)
         return (self._identity(source, adapter), table, adapter.definition(table), binding), adapter
 
     def _generation(self, key: tuple) -> tuple[int, int, int]:
@@ -2549,7 +2609,12 @@ class TableStatsStore(param.Parameterized):
 
     def _load(self, key: tuple, adapter: StatsAdapter, table: str, generation: tuple) -> TableStats | None:
         path = self._path(key)
-        if path is None or not path.exists():
+        if path is None:
+            return None
+        with self._lock:
+            if path in self._retired:
+                return None
+        if not path.exists():
             return None
         try:
             stats = TableStats.from_dict(json.loads(path.read_text(encoding="utf-8")))
@@ -2578,6 +2643,7 @@ class TableStatsStore(param.Parameterized):
             with self._lock:
                 if self._generation(key) == generation:
                     os.replace(tmp, path)
+                    self._retired.discard(path)
             tmp.unlink(missing_ok=True)
         except OSError as e:
             if tmp is not None:
@@ -2637,8 +2703,25 @@ class TableStatsStore(param.Parameterized):
         Compute (or load) statistics synchronously. Concurrent callers for
         the same key wait for one computation.
         """
-        key, adapter = self._key(source, table)
+        try:
+            key, adapter = self._key(source, table)
+        except _Unshareable:
+            return self._compute_private(source, table)
         return self._compute_shared(source, table, key, adapter)
+
+    def _compute_private(self, source: Source, table: str) -> TableStats:
+        """
+        Profile `table` against its live parameters, which cannot be copied,
+        and keep the result nowhere: no key could tell it from another binding.
+        """
+        adapter = self._adapter(source)
+        identity = self._identity(source, adapter)
+        with self._lock:
+            slot = self._slots.setdefault(identity, threading.BoundedSemaphore(self.concurrency))
+        with slot:
+            if hasattr(source, "execute"):
+                return self.profiler.profile(source, table, self._budget(identity), adapter)
+            return self._from_schema(source, table)
 
     def _compute_shared(self, source: Source, table: str, key: tuple, adapter: StatsAdapter) -> TableStats:
         """Compute `key` through `adapter`, pinned to it, or wait for whoever already is."""
@@ -2758,11 +2841,17 @@ class TableStatsStore(param.Parameterized):
         Compute (or load) statistics, waiting at most ``timeout`` seconds.
         Returns the statistics, or None and the future of the computation,
         which keeps running on the profiling pool and caches its result.
-        A thread-bound source is computed in the calling thread.
+        A thread-bound source is computed in the calling thread. Parameters
+        that cannot be copied are not profiled later, when they may differ.
         """
         if self._adapter(source).thread_bound:
             return self.compute(source, table), None
-        future = _PROFILE_EXECUTOR.submit(self.compute, source, table)
+        # Keyed and pinned now, so a rebinding while queued changes nothing.
+        try:
+            key, adapter = self._key(source, table)
+        except _Unshareable:
+            return None, None
+        future = _PROFILE_EXECUTOR.submit(self._compute_shared, source, table, key, adapter)
         try:
             return future.result(timeout=timeout), None
         except FutureTimeout:

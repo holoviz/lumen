@@ -6,6 +6,7 @@ import sys
 import threading
 import time
 import types
+import uuid
 import warnings
 
 from concurrent.futures import (
@@ -1075,17 +1076,17 @@ def test_change_during_profile_is_noticed(duckdb_source):
 async def test_due_recheck_does_not_delay_cached_stats(duckdb_source):
     store = TableStatsStore(cache_dir=None)
     stats = store.compute(duckdb_source, "orders")
-
-    def slow(*args, **kwargs):
-        time.sleep(1)
-        return stats
-
-    with patch.object(store, "_needs_check", return_value=True), patch.object(store, "compute", side_effect=slow):
-        start = time.monotonic()
-        result = await store.ensure(duckdb_source, ["orders"], timeout=5)
-        assert time.monotonic() - start < 0.5
-    assert result["orders"] is stats
-    await asyncio.sleep(1.2)
+    hold = _Hold(store._compute_shared, before=True)
+    with patch.object(store, "_needs_check", return_value=True), patch.object(store, "_compute_shared", side_effect=hold):
+        # Without a timeout, waiting on the held recheck would never return.
+        result = await asyncio.wait_for(store.ensure(duckdb_source, ["orders"]), 5)
+        assert result["orders"] is stats
+        assert await asyncio.to_thread(hold.entered.wait, 10)
+        [recheck] = store._tasks.values()
+        assert not recheck.done()
+        hold.release.set()
+        assert await asyncio.wait_for(recheck, 10) is stats
+    assert hold.calls == 1
 
 
 def test_geoparquet_crs_is_shown_as_its_code():
@@ -1337,6 +1338,99 @@ class TestBoundStatistics:
         assert not list(cache.glob("*.json"))
         source.close()
 
+    def test_definition_changed_while_pinning_is_read_again(self, base_source):
+        store = TableStatsStore(cache_dir=None)
+        derived = _bound(base_source, "SELECT i FROM base WHERE i < ?", [2])
+        hold = _Hold(derived.get_sql_expr, before=True, first=1)
+        with patch.object(derived, "get_sql_expr", side_effect=hold), ThreadPoolExecutor(1) as pool:
+            running = pool.submit(store.compute, derived, "q")
+            assert hold.entered.wait(10)
+            derived.tables["q"] = "SELECT i FROM base WHERE i >= ?"
+            hold.release.set()
+            assert running.result(10).rows == 8
+        assert store.compute(_bound(base_source, "SELECT i FROM base WHERE i < ?", [2]), "q").rows == 2
+
+    def test_failed_relation_capture_does_not_read_live_sql(self, base_source):
+        derived = _bound(base_source, "SELECT i FROM base WHERE i < ?", [2])
+        adapter = TableStatsStore(cache_dir=None)._adapter(derived)
+        with patch.object(derived, "get_sql_expr", side_effect=RuntimeError("unavailable")):
+            adapter.pin("q", list)
+        with pytest.raises(RuntimeError, match="unavailable"):
+            adapter.relation("q")
+
+    async def test_uncopyable_containers_are_snapshotted(self, base_source):
+        class NoCopy(dict):
+            def __deepcopy__(self, memo):
+                raise TypeError("cannot copy")
+
+        store = TableStatsStore(cache_dir=None)
+        sql = "SELECT i FROM base WHERE i < $n"
+        derived = _bound(base_source, sql, {"n": 2})
+        derived.table_params = {"q": NoCopy(n=2)}
+        [first] = store.schedule(derived, ["q"])
+        derived.table_params["q"]["n"] = 8
+        [peer] = store.schedule(_bound(base_source, sql, {"n": 2}), ["q"])
+        assert peer is first
+        assert (await asyncio.wait_for(first, 10)).rows == 2
+
+    async def test_buffers_are_snapshotted(self, base_source):
+        store = TableStatsStore(cache_dir=None)
+        derived = _bound(base_source, "SELECT i FROM base WHERE i < ? AND ? IS NOT NULL", [2, memoryview(b"x")])
+        [first] = store.schedule(derived, ["q"])
+        derived.table_params["q"][0] = 8
+        assert (await asyncio.wait_for(first, 10)).rows == 2
+        assert store.compute(derived, "q").rows == 8
+
+    def test_parameters_that_cannot_be_copied_are_never_shared(self, base_source):
+        class NoCopy(int):
+            def __deepcopy__(self, memo):
+                raise TypeError("cannot copy")
+
+        store = TableStatsStore(cache_dir=None)
+        derived = _bound(base_source, "SELECT i FROM base WHERE i < ?", [NoCopy(2)])
+        assert store.compute(derived, "q").rows == 2
+        assert store.get(derived, "q") is None
+        assert store.compute_within(derived, "q", 1) == (None, None)
+        assert not store._memory and not store._inflight
+
+    @pytest.mark.parametrize("sql, before, after", [
+        ("SELECT i FROM base WHERE i < struct_extract_at(?, 1)", [{"a": 2, "b": 8}], [{"b": 8, "a": 2}]),
+        ("SELECT i FROM base WHERE i < CASE WHEN signbit(?) THEN 8 ELSE 2 END AND ? IS NOT NULL",
+         [0.0, uuid.UUID(int=1)], [-0.0, uuid.UUID(int=1)]),
+    ], ids=["struct-order", "signed-zero"])
+    def test_isolated_bindings_are_compared_as_bound(self, base_source, sql, before, after):
+        store = TableStatsStore(cache_dir=None)
+        derived = _bound(base_source, sql, before)
+        assert store.compute(derived, "q").rows == 2
+        assert store.get(derived, "q") is not None
+        derived.table_params = {"q": after}
+        assert store.get(derived, "q") is None
+        assert store.compute(derived, "q").rows == 8
+
+    def test_failed_removal_is_not_loaded_again(self, tmp_path, caplog):
+        source, csv = _csv_source(tmp_path, 2)
+        cache = tmp_path / "cache"
+        store = TableStatsStore(cache_dir=cache)
+        assert store.compute(_bound(source, _CSV_SQL, [csv, 10]), "q").rows == 2
+        _write_csv(tmp_path / "data.csv", 4)
+        unlink = Path.unlink
+        failed = []
+
+        def flaky(path, **kwargs):
+            if path.suffix == ".json" and not failed:
+                failed.append(path)
+                raise PermissionError("locked")
+            return unlink(path, **kwargs)
+
+        with patch.object(Path, "unlink", autospec=True, side_effect=flaky):
+            store.invalidate(_bound(source, _CSV_SQL, [csv, 10]), "q")
+            assert "Could not remove invalidated table statistics" in caplog.text
+            assert failed[0].exists()
+            assert store.compute(_bound(source, _CSV_SQL, [csv, 10]), "q").rows == 4
+        with patch.object(TableProfiler, "profile", side_effect=AssertionError("recomputed")):
+            assert TableStatsStore(cache_dir=cache).compute(_bound(source, _CSV_SQL, [csv, 10]), "q").rows == 4
+        source.close()
+
     def test_invalidating_a_table_removes_evicted_variants(self, tmp_path):
         source, csv = _csv_source(tmp_path, 2)
         cache = tmp_path / "cache"
@@ -1476,9 +1570,7 @@ class TestInvalidationFence:
         store = TableStatsStore(cache_dir=cache)
         assert store.compute(_bound(source, _CSV_SQL, [csv, 10]), "q").rows == 2
         _write_csv(tmp_path / "data.csv", 4)
-        unlink = Path.unlink
-        hold = _Hold(lambda path, **kw: unlink(path, **kw), before=True, first=1,
-                     when=lambda path, **kw: path.suffix == ".json")
+        hold = _Hold(Path.unlink, before=True, first=1, when=lambda path, **kw: path.suffix == ".json")
         with patch.object(Path, "unlink", autospec=True, side_effect=hold), ThreadPoolExecutor(2) as pool:
             invalidating = pool.submit(store.invalidate, _bound(source, _CSV_SQL, [csv, 10]), "q")
             # The generation has advanced and the file is about to go.
