@@ -237,7 +237,7 @@ async def test_a_postgres_query_past_the_timeout_raises_a_query_timeout(tmp_path
     with (
         patch.object(SQLAlchemySource, 'dialect', new_callable=PropertyMock, return_value='postgresql'),
         patch.object(SQLAlchemySource, '_connection', new_callable=PropertyMock, return_value=connection),
-        pytest.raises(QueryTimeoutError, match='0.1 seconds'),
+        pytest.raises(QueryTimeoutError, match=r'0\.1 seconds'),
     ):
         await source.execute_with_timeout('SELECT 1 AS a', 0.1, fetch=fetch)
     assert connection.exec_driver_sql.call_args.args[0] == 'SET LOCAL statement_timeout = 100'

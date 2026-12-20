@@ -177,3 +177,14 @@ def test_report_headings_show_the_question_as_typed(question):
     assert shown(heading) == question
     assert shown(prose) == "Costs $5 at C:\\data"
     assert no_math(heading) and no_math(prose)
+
+
+@pytest.mark.parametrize("question", ["Price $5 or $$6$$?", r"Files in C:\data\new?", "Why <b>this</b>?", "Total value?"])
+def test_word_report_headings_are_the_question_as_typed(question):
+    docx = pytest.importorskip("docx")
+    import io
+    conversation = chat(read({"t": pd.DataFrame({"a": [1]})}))
+    conversation.answers = [Answer(question=question, value="Costs $5 at C:\\data", status="success")]
+    document = docx.Document(io.BytesIO(conversation.to_report("Chat").to_docx()))
+    headings = [p.text for p in document.paragraphs if p.style.name == "Heading 2"]
+    assert headings == [question]

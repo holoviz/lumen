@@ -1248,6 +1248,9 @@ class Report(TaskGroup):
             pending.clear()
 
         for out in self._export_views:
+            if (plain_heading := getattr(out, "_docx_heading", None)) is not None:
+                pending.append(plain_heading)
+                continue
             if isinstance(out, Typography):
                 obj = out.object or ""
                 if out.variant and out.variant.startswith('h'):

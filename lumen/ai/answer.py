@@ -1371,7 +1371,10 @@ class Chat(param.Parameterized):
         views: list = []
         for answer in self.answers:
             # The question is shown literally, the answer keeps its formatting
-            views.append(markdown_pane(f"## {escape_markdown(answer.question)}", sizing_mode="stretch_width"))
+            heading = markdown_pane(f"## {escape_markdown(answer.question)}", sizing_mode="stretch_width")
+            # Word takes the heading as plain text, not as the escaped Markdown source
+            heading._docx_heading = (2, answer.question)
+            views.append(heading)
             if prose := answer._prose(answer.value):
                 views.append(_text_markdown(prose, sizing_mode="stretch_width"))
             if answer.view is not None:
