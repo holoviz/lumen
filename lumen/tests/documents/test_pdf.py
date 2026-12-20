@@ -1,6 +1,7 @@
 import asyncio
 import hashlib
 import os
+import sys
 
 from io import BytesIO
 from unittest.mock import Mock
@@ -367,3 +368,12 @@ async def test_parser_slots_bound_helpers_across_sessions(monkeypatch):
         pass
     with pytest.raises(ValueError):
         worker.ParserSlots(0)
+
+
+@pytest.mark.skipif(sys.platform != 'linux', reason='Linux carries ru_maxrss across exec')
+def test_peak_memory_ignores_the_peak_inherited_from_the_parent():
+    # A helper spawned by a server over the memory limit inherits its ru_maxrss.
+    inherited = Mock()
+    inherited.getrusage.return_value.ru_maxrss = 4 * 1024**2
+    peak = pdf.peak_memory(inherited)
+    assert 0 < peak < 4 * 1024**3
