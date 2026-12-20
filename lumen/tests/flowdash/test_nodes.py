@@ -121,6 +121,43 @@ def test_a_primed_result_is_not_read_by_another_session(source, executed):
     assert seen[0] is not stand_in and len(seen[0])
 
 
+async def test_a_primed_result_is_not_read_by_another_task_on_the_loop(source, executed):
+    import asyncio
+
+    statement = result_sql(source, QUERY)
+    stand_in = source.execute(statement).head(0)
+    executed.clear()
+    primed, release = asyncio.Event(), asyncio.Event()
+
+    async def session():
+        with primed_result(source, statement, stand_in):
+            primed.set()
+            await release.wait()
+            return compile_sql(source, QUERY, "by_category").data
+
+    async def other():
+        await primed.wait()
+        try:
+            return compile_sql(source, QUERY, "by_category").data
+        finally:
+            release.set()
+
+    mine, theirs = await asyncio.gather(session(), other())
+    assert mine is stand_in
+    assert theirs is not stand_in and len(theirs)
+
+
+def test_a_result_taken_in_a_nested_block_is_gone_after_it(source, executed):
+    statement = result_sql(source, QUERY)
+    stand_in = source.execute(statement).head(0)
+    executed.clear()
+    with primed_result(source, statement, stand_in):
+        with primed_result(source, "SELECT 1", stand_in):
+            assert compile_sql(source, QUERY, "by_category").data is stand_in
+        assert executed == []
+        assert compile_sql(source, QUERY, "by_category").data is not stand_in
+
+
 def test_sql_node_limit_caps_rows(source):
     ops = dashboard(source, "SELECT * FROM sales")
     ops.set_config("by_category", {"limit": 2})

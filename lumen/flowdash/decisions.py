@@ -19,13 +19,15 @@ has no provider and FlowDash asks the node's chat model, uncalibrated.
 """
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 
 from collections import OrderedDict
 from collections.abc import (
-    Callable, Iterator, Mapping, MutableMapping,
+    AsyncIterator, Callable, Iterator, Mapping, MutableMapping,
 )
+from contextlib import asynccontextmanager
 from typing import TYPE_CHECKING, Any
 
 from panel_flowdash.project import (
@@ -217,9 +219,17 @@ class LumenDecisionProvider:
             self.label = self._model_id
         self._built: DecisionModel | None = model if isinstance(model, DecisionModel) else None
         self._built_with: str | None = None
+        # Swaps the model one at a time; a model replaced while runs use it is closed when the last one ends
+        self._lock = asyncio.Lock()
+        self._runs: dict[int, int] = {}
+        self._retired: dict[int, DecisionModel] = {}
 
     async def decision_model(self) -> DecisionModel:
         """Return the decision model, made from the ``ai:`` section as it is now."""
+        async with self._lock:
+            return await self._current()
+
+    async def _current(self) -> DecisionModel:
         from panel_flowdash.ai import provider_config
 
         from ..agent.decisions import decision_model
@@ -232,38 +242,53 @@ class LumenDecisionProvider:
             previous, self._built = self._built, decision_model(self.model, ai)
             self._built_with = config
             if previous is not None:
-                await previous.aclose()
+                if self._runs.get(id(previous)):
+                    self._retired[id(previous)] = previous
+                else:
+                    await previous.aclose()
         return self._built
+
+    @asynccontextmanager
+    async def _model_for_run(self) -> AsyncIterator[DecisionModel]:
+        """The decision model as it is now, kept open until the run using it ends, even if it is replaced meanwhile."""
+        async with self._lock:
+            model = await self._current()
+            self._runs[id(model)] = self._runs.get(id(model), 0) + 1
+        try:
+            yield model
+        finally:
+            async with self._lock:
+                self._runs[id(model)] -= 1
+                if not self._runs[id(model)]:
+                    del self._runs[id(model)]
+                    if (retired := self._retired.pop(id(model), None)) is not None:
+                        await retired.aclose()
 
     async def __call__(self, request: DecisionRequest, context: DecisionContext | None = None) -> list[dict[str, Any]]:
         import pandas as pd
 
         from ..agent.decisions import decide_rows
-        from ..data.sharing import mask_frame, sharing
+        from ..data.sharing import sharing
 
-        if sharing.share != "sample":
-            raise PermissionError(
-                f"Lumen's data sharing level is {sharing.share!r}, which keeps row values from models; "
-                "deciding about data needs the 'sample' level."
-            )
+        # decide_rows keeps the rows to the sharing level and masks their personal data
         if request.rows is not None:
-            frame = mask_frame(pd.DataFrame([dict(row) for row in request.rows]))
+            frame = pd.DataFrame([dict(row) for row in request.rows])
         elif sharing.mask_pii:
             # The input is text written from the data, whose personal data cannot be told apart
             raise PermissionError("Lumen masks personal data, so only rows, not a whole input, go to a decision model.")
         else:
             frame = pd.DataFrame({"input": list(request.items)})
-        model = await self.decision_model()
 
         def record(usage: Mapping[str, Any]) -> None:
             cost = usage.get("cost")
             context.record_model_call(self.label, _tokens(usage), cost if isinstance(cost, int | float) else None)
 
-        result = await decide_rows(
-            model, frame, {_QUESTION: lumen_question(request.question)},
-            cache=_PersonCache(self.cache, getattr(context, "person", None)), concurrency=self.concurrency,
-            on_call=None if context is None else record,
-        )
+        async with self._model_for_run() as model:
+            result = await decide_rows(
+                model, frame, {_QUESTION: lumen_question(request.question)},
+                cache=_PersonCache(self.cache, getattr(context, "person", None)), concurrency=self.concurrency,
+                on_call=None if context is None else record,
+            )
         # The calls were counted as they were made, so the answers report no cost of their own.
         return [flowdash_answer(request.question, answers[_QUESTION]) for answers in result.answers]
 

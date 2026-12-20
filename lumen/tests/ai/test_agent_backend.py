@@ -628,7 +628,7 @@ async def test_tables_outside_the_question_are_kept_from_every_tool(source):
     backend = AgentBackend(
         FunctionModel(respond, model_name="scripted"), scoped, {f"{scoped.name}{SOURCE_TABLE_SEPARATOR}orders"},
     )
-    answer, state = await backend.respond("Totals?", [{"role": "user", "content": "Totals?"}])
+    _answer, state = await backend.respond("Totals?", [{"role": "user", "content": "Totals?"}])
     state.conversation.close()
     assert len(returns) == 5
     assert not [result for result in returns if "hunter2" in result or "token" in result.lower()]
@@ -646,26 +646,123 @@ async def test_a_question_about_one_table_still_reads_it(source):
     assert answer.status == "success" and answer.value == "35."
 
 
-@pytest.mark.parametrize("sql", [
-    "SELECT full_name AS who, salary FROM people",
-    "SELECT UPPER(full_name) AS who, salary FROM people",
-])
-async def test_returns_masks_personal_data_the_answer_renamed(monkeypatch, sql):
-    people = DuckDBSource(uri=":memory:", tables={
-        "people": "SELECT * FROM (VALUES ('Zebulon Quarry', 7331), ('Ottilie Vane', 8642)) AS t(full_name, salary)",
-    })
+def _turned_off(backend):
+    """The tables of the backend's source its session's catalog turns off for the agent."""
+    from lumen.flowdash.catalog import hidden_tables
 
-    def leader(info):
-        (tool,) = info.output_tools
-        return [ToolCallPart(tool.name, {"result": {"region": "x", "total": 1}}, tool_call_id="out")]
+    conversation = backend._session()
+    try:
+        return set(hidden_tables(backend.source, conversation.session.editor.context))
+    finally:
+        conversation.close()
 
+
+async def test_a_node_on_a_table_outside_the_question_is_refused():
+    from lumen.config import SOURCE_TABLE_SEPARATOR
+
+    scoped = DuckDBSource(uri=":memory:", tables={**TABLES, "secrets": "SELECT 'hunter2' AS token"})
     model = Scripted(
-        [ToolCallPart("add_sql", {"source": "data", "name": "pay", "sql": sql}, tool_call_id="p")],
-        [TextPart("Two people.")],
-        leader,
+        [ToolCallPart("add_sql", {"source": "data", "name": "s", "sql": "SELECT token FROM Secrets"}, tool_call_id="a")],
+        [TextPart("Done.")],
     )
+    backend = AgentBackend(model.model, scoped, {f"{scoped.name}{SOURCE_TABLE_SEPARATOR}orders"})
+    answer, state = await backend.respond("Totals?", [{"role": "user", "content": "Totals?"}])
+    state.conversation.close()
+    assert answer.pipeline is None or "hunter2" not in answer.pipeline.data.to_csv()
+    assert [step.status for step in answer._turn_steps] == ["error"]
+    assert "hunter2" not in answer._turn_steps[0].result
+
+
+def test_visible_tables_match_whatever_case_the_source_lists_them_in(monkeypatch):
+    from lumen.config import SOURCE_TABLE_SEPARATOR
+
+    upper = DuckDBSource(uri=":memory:", tables={**TABLES, "secrets": "SELECT 1 AS x"})
+    # As Snowflake lists them
+    monkeypatch.setattr(upper, "get_tables", lambda *args, **kwargs: ["ORDERS", "SECRETS"])
+    backend = AgentBackend(Scripted().model, upper, {f"{upper.name}{SOURCE_TABLE_SEPARATOR}orders"})
+    assert _turned_off(backend) == {"SECRETS"}
+
+
+def test_no_visible_tables_keeps_every_table_from_the_agent(source):
+    assert _turned_off(AgentBackend(Scripted().model, source, set())) == {"orders"}
+    assert _turned_off(AgentBackend(Scripted().model, source, None)) == set()
+
+
+@pytest.mark.parametrize(("status", "outside"), [("success", ["secrets"]), ("error", [])])
+def test_a_query_that_ran_but_does_not_parse_counts_as_reading_every_hidden_table(status, outside):
+    from types import SimpleNamespace
+
+    from lumen.agent.headless import TurnStep
+    from lumen.config import SOURCE_TABLE_SEPARATOR
+
+    scoped = DuckDBSource(uri=":memory:", tables={**TABLES, "secrets": "SELECT 1 AS x"})
+    backend = AgentBackend(Scripted().model, scoped, {f"{scoped.name}{SOURCE_TABLE_SEPARATOR}orders"})
+    step = TurnStep("run_sql", {"sql": "SELECT ((( FROM"}, "", status)
+    assert backend._outside(SimpleNamespace(sql=None, steps=[step])) == outside
+    assert backend._outside(SimpleNamespace(sql="SELECT * FROM orders", steps=[])) == []
+
+
+PEOPLE = "SELECT * FROM (VALUES ('Zebulon Quarry', 7331), ('Ottilie Vane', 8642)) AS t(full_name, salary)"
+
+
+def _leader(info):
+    (tool,) = info.output_tools
+    return [ToolCallPart(tool.name, {"result": {"region": "x", "total": 1}}, tool_call_id="out")]
+
+
+@pytest.mark.parametrize("queries", [
+    ["SELECT full_name AS who, salary FROM people"],
+    ["SELECT UPPER(full_name) AS who, salary FROM people"],
+    ["SELECT full_name AS self, salary FROM people"],
+    ["SELECT full_name AS who, salary FROM people", "SELECT who, salary FROM step1"],
+], ids=["renamed", "computed", "self", "chained"])
+async def test_returns_masks_personal_data_the_answer_renamed(monkeypatch, queries):
+    people = DuckDBSource(uri=":memory:", tables={"people": PEOPLE})
+    nodes = [
+        [ToolCallPart("add_sql", {"source": "data" if i == 1 else f"step{i - 1}", "name": f"step{i}", "sql": sql},
+                      tool_call_id=f"s{i}")]
+        for i, sql in enumerate(queries, 1)
+    ]
+    model = Scripted(*nodes, [TextPart("Two people.")], _leader)
     monkeypatch.setattr(sharing, "mask_pii", True)
     answer = await aask(people, "Who earns what?", llm=model.model, returns=Leader)
+    assert answer.status == "success", answer.error
     assert answer.result == Leader(region="x", total=1)
     assert "7331" in model.prompts[-1]
     assert "Zebulon" not in model.prompts[-1].title() and "ZEBULON" not in model.prompts[-1]
+
+
+@pytest.mark.parametrize(("setting", "sql"), [
+    (("share", "schema"), "SELECT * FROM people"),
+    (("share", "none"), "SELECT * FROM people"),
+    # The pivot's headings are the names masking hides
+    (("mask_pii", True), "PIVOT people ON full_name USING sum(salary)"),
+])
+async def test_returns_leaves_out_rows_sharing_withholds(monkeypatch, setting, sql):
+    people = DuckDBSource(uri=":memory:", tables={"people": PEOPLE})
+    model = Scripted(
+        [ToolCallPart("add_sql", {"source": "data", "name": "pay", "sql": sql}, tool_call_id="p")],
+        [TextPart("Two people.")],
+        _leader,
+    )
+    monkeypatch.setattr(sharing, *setting)
+    answer = await aask(people, "Who earns what?", llm=model.model, returns=Leader)
+    assert answer.result == Leader(region="x", total=1)
+    assert "7331" not in model.prompts[-1] and "Zebulon" not in model.prompts[-1]
+
+
+@pytest.mark.parametrize("columns", [[0, 1], ["self", "salary"]])
+async def test_shared_rows_masks_columns_no_keyword_can_name(monkeypatch, columns):
+    from types import SimpleNamespace
+
+    import pandas as pd
+
+    from lumen.ai._legacy_backend import shared_rows
+    from lumen.data.sharing import MASK
+
+    monkeypatch.setattr(sharing, "mask_pii", True)
+    rows = pd.DataFrame([["ada@example.com", 7331]], columns=columns)
+    answer = SimpleNamespace(sql=None, source=None, _visible_slugs=None)
+    shared = await shared_rows(answer, rows)
+    assert shared[columns[0]].tolist() == [MASK]
+    assert shared[columns[1]].tolist() == [7331]

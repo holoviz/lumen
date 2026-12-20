@@ -345,8 +345,47 @@ async def test_masking_personal_data_masks_it_in_the_rows_sent(jev, monkeypatch)
     monkeypatch.setattr(sharing, "mask_pii", True)
     provider = LumenDecisionProvider(JEV, AI)
     rows = [{"email": "ada@example.com", "hr": 0.9}]
-    [answer] = await provider(fd_decisions.DecisionRequest(Question("noul", "Q?"), ["x"], rows))
+    assert len(await provider(fd_decisions.DecisionRequest(Question("noul", "Q?"), ["x"], rows))) == 1
     assert json.loads(jev.requests[0].content)["state"] == {"email": MASK, "hr": 0.9}
     with pytest.raises(PermissionError, match="masks personal data"):
         await provider(fd_decisions.DecisionRequest(Question("noul", "Q?"), ["ada@example.com"]))
     assert len(jev.requests) == 1
+
+
+async def test_a_model_replaced_during_a_run_is_closed_once_the_run_ends(monkeypatch):
+    import asyncio
+
+    import param
+
+    from lumen.agent import decisions as agent_decisions
+
+    started, release = asyncio.Event(), asyncio.Event()
+
+    class Held(ai_decisions.DecisionModel):
+        model_kwargs = param.Dict(default={"default": {"model": "held-1"}})
+
+        closed = False
+
+        async def invoke(self, state, questions, *, model_spec=None):
+            started.set()
+            await release.wait()
+            assert not self.closed
+            answers = {name: {"type": "noul", "noul": 0.5} for name in self._parse_questions(state, questions)}
+            return ai_decisions.DecisionResult(model=self._get_model(model_spec), answers=answers, usage={})
+
+        async def aclose(self):
+            self.closed = True
+
+    built = []
+    monkeypatch.setattr(agent_decisions, "decision_model", lambda model, ai: built.append(Held()) or built[-1])
+    ai = {"providers": {"openrouter": {"api_key": "one"}}}
+    provider = LumenDecisionProvider(JEV, lambda: ai)
+    request = fd_decisions.DecisionRequest(Question("noul", "Q?"), ["x"], [{"gene": "EGFR"}])
+    run = asyncio.create_task(provider(request))
+    await started.wait()
+    ai = {"providers": {"openrouter": {"api_key": "two"}}}
+    assert await provider.decision_model() is built[1]
+    assert not built[0].closed
+    release.set()
+    assert len(await run) == 1
+    assert built[0].closed and not built[1].closed

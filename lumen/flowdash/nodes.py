@@ -513,11 +513,22 @@ def primed_result(source: BaseSQLSource, sql: str, frame: Any) -> Iterator[None]
     the statement ``expand`` gives, which runs on the root source.
     """
     key = (id(root_of(source)), sql)
-    token = _PRIMED.set({**(_PRIMED.get() or {}), key: frame})
+    primed, token = _PRIMED.get(), None
+    if primed is None:
+        primed = {}
+        token = _PRIMED.set(primed)
+    # A block within another adds to its results, so a result taken inside is gone outside too
+    previous = primed.get(key)
+    primed[key] = frame
     try:
         yield
     finally:
-        _PRIMED.reset(token)
+        if previous is None:
+            primed.pop(key, None)
+        else:
+            primed[key] = previous
+        if token is not None:
+            _PRIMED.reset(token)
 
 
 def execute(source: BaseSQLSource, sql: str, timeout: float = QUERY_TIMEOUT) -> Any:

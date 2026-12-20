@@ -37,20 +37,25 @@ TABLES = {
 
 _ids = iter(range(10**6))
 
-_last_call = None
+# The id of the tool call ``ran`` last ran a tool in, which the next ``call`` takes
+_last = SimpleNamespace(call=None)
 
 
-async def ran(coro, call_id=None):
+@pytest.fixture(autouse=True)
+def _fresh_call():
+    _last.call = None
+
+
+async def ran(coro, call_id=None, run_id=None):
     """A tool's result, run inside a tool call of its own as the agent runs it; the next ``call`` takes its id."""
-    global _last_call
-    _last_call = call_id or f"c{next(_ids)}"
-    with _scope(tool_call_id=_last_call):
+    _last.call = call_id or f"c{next(_ids)}"
+    with _scope(run_id=run_id, tool_call_id=_last.call):
         return await coro
 
 
 def call(tool, args, result=None, status="success", tool_call_id=None):
     return ToolCallState(
-        tool_call_id=tool_call_id or _last_call or f"c{next(_ids)}", tool_name=tool, args=args, result=result,
+        tool_call_id=tool_call_id or _last.call or f"c{next(_ids)}", tool_name=tool, args=args, result=result,
         status=status,
     )
 
@@ -280,6 +285,15 @@ async def test_a_refusal_raises_a_notice_only_for_the_call_that_made_it(ctx, mon
     )
     # Another call, e.g. in another person's session, returning the same text raises none
     assert notice_for(call("describe_table", {}, message, tool_call_id="mine")) is None
+
+
+async def test_a_call_id_another_run_reused_raises_no_notice(ctx, monkeypatch):
+    monkeypatch.setattr(agent_data, "can_access_table", lambda *args: False)
+    # Providers that number their calls give every run a "call_1"
+    message = await ran(describe_table(ctx, "orders"), call_id="call_1", run_id="run-a")
+    theirs = call("describe_table", {}, message, tool_call_id="call_1")
+    assert notice_for(theirs, run_id="run-a").title == "You don't have access to data › orders"
+    assert notice_for(theirs, run_id="run-b") is None
 
 
 async def test_data_quoting_a_refusal_raises_no_notice(ctx, session):

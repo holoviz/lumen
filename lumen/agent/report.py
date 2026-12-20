@@ -12,6 +12,7 @@ from ..flowdash import (
     DECKGL_ID, METRIC_ID, TABLE_VIEW_ID, VIEW_ID,
 )
 from . import _graph
+from .data import config_shown
 from .edits import _cut, kind, spec_summary
 
 try:
@@ -57,8 +58,6 @@ def report_context(ops: DashboardOps) -> str | None:
     can say what a figure means. Views whose config data sharing keeps from
     the model, e.g. a chart naming a pivot's withheld headings, are left out.
     """
-    from .data import config_shown
-
     lines: list[str] = []
     for component in VIEW_COMPONENTS:
         for name in _graph.nodes(ops, component):

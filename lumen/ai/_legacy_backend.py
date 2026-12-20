@@ -17,7 +17,7 @@ from panel.ui.chat import ChatMessage
 from pydantic import TypeAdapter, ValidationError, create_model
 
 from ..config import SOURCE_TABLE_SEPARATOR
-from ..data.sharing import MASK
+from ..data.sharing import masked
 from ..data.sql import disclosure, prepare_disclosure
 from ..sources import Source
 from ..util import as_pandas, log
@@ -324,18 +324,20 @@ def _explore(answer: Answer, **params) -> ExplorerUI:
 async def shared_rows(answer: Any, rows: pd.DataFrame) -> pd.DataFrame | None:
     """
     ``rows`` of the answer's data as data sharing lets the model read them,
-    following the answer's query, so personal data it renamed or computed
-    from stays masked; None when no values may be shown.
+    so personal data it renamed or computed from stays masked; None when
+    no values may be shown. An agent answer carries what its session
+    traced of its node, else the answer's query decides.
     """
-    allowed = None
-    if visible := getattr(answer, "_visible_slugs", None):
-        allowed = {slug.split(SOURCE_TABLE_SEPARATOR, 1)[-1].lower() for slug in visible}
-    samples = await prepare_disclosure(answer.sql, answer.source, allowed=allowed)
-    shown = disclosure(rows, answer.sql, answer.source, samples)
+    shown = getattr(answer, "_shown", None)
+    if shown is None:
+        allowed = None
+        if visible := getattr(answer, "_visible_slugs", None):
+            allowed = {slug.split(SOURCE_TABLE_SEPARATOR, 1)[-1].lower() for slug in visible}
+        samples = await prepare_disclosure(answer.sql, answer.source, allowed=allowed)
+        shown = disclosure(rows, answer.sql, answer.source, samples)
     if not (shown.labels and shown.values):
         return None
-    masked = [column for column in rows.columns if column in shown.masked]
-    return rows.assign(**dict.fromkeys(masked, MASK)) if masked else rows
+    return masked(rows, also=shown.masked)[0]
 
 
 def _shapes(df: pd.DataFrame | None) -> list:
