@@ -66,6 +66,8 @@ def test_lumen_agent_does_not_import_the_legacy_lumen_ai_stack():
 
 
 def test_headless_turn_never_loads_lumen_ai():
+    pytest.importorskip("duckdb")
+    pytest.importorskip("pydantic_ai")
     code = textwrap.dedent("""
         import asyncio
         import sys

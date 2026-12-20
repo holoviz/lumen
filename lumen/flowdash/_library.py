@@ -7,6 +7,8 @@ from .save_metric import register_action
 from .transforms import TRANSFORM_COMPONENTS
 from .views import alias_former_views, register_chart_hooks
 
+__all__ = ["COMPONENTS"]
+
 COMPONENTS.update(TRANSFORM_COMPONENTS)
 COMPONENTS[ANALYSIS_ID] = AnalysisNode
 

@@ -12,7 +12,7 @@ import param
 from panel_flowdash.ai import ModelEntry
 from panel_flowdash.secret_store import SecretError
 
-from lumen.agent import decision_models
+from lumen import decision_models
 from lumen.agent.decisions import (
     Choice, DecisionModel, DecisionResult, Jev, Noul, OpenRouterDecisionModel,
     Score, decide_rows, decision_model, pending_rows, row_key,

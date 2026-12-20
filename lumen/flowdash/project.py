@@ -47,8 +47,10 @@ def __getattr__(name: str):
         from panel_flowdash import project
 
         register_sections()
-        return getattr(project, name)
-    raise AttributeError(name)
+        value = getattr(project, name)
+        globals()[name] = value
+        return value
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 @dataclass(frozen=True, repr=False)

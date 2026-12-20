@@ -15,7 +15,7 @@ from panel_flowdash.project import ProjectError
 from pydantic_ai.messages import ModelResponse, ToolCallPart
 from pydantic_ai.models.function import FunctionModel
 
-from lumen.agent import decision_models
+from lumen import decision_models
 from lumen.flowdash import COMPONENTS, SQL_ID, bind_source
 from lumen.flowdash.app import build_routes
 from lumen.flowdash.decisions import (

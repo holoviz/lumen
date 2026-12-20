@@ -36,8 +36,8 @@ __all__ = [
 
 
 class _Lumen(ModuleType):
-    # Python binds imported submodules on their parent. These two public
-    # names must stay singletons even when a submodule is imported first.
+    # Python binds submodules on their parent. Preserve the former eager
+    # ``from .config import config`` and its state equivalent in either import order.
     def __setattr__(self, name, value):
         if name in ("config", "state") and isinstance(value, ModuleType) and value.__name__ == f"lumen.{name}":
             value = getattr(value, name)

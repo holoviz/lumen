@@ -20,32 +20,32 @@ Importing ``lumen`` does not import this package or panel-flowdash.
 from importlib import import_module
 from typing import TYPE_CHECKING
 
-# ruff: noqa: F401
 # These static exports mirror the lazy ones in _EXPORTS for type checkers.
 if TYPE_CHECKING:
-    from .access import (
+    from ._library import COMPONENTS  # noqa: F401
+    from .access import (  # noqa: F401
         attach_access, authorized_analyses, authorized_metrics,
         authorized_sources, authorized_tables, can_access_analysis,
         can_access_metric, can_access_source, can_access_table,
     )
-    from .analysis import (
+    from .analysis import (  # noqa: F401
         ANALYSES_ACCESS_KEY, ANALYSES_KEY, ANALYSIS_ID, AnalysisNode,
         AnalysisResult, bind_analysis, bound_analyses, check_analysis_config,
         host_analyses, missing_analysis, run_analysis, unbind_analysis,
     )
-    from .catalog import (
+    from .catalog import (  # noqa: F401
         CATALOG_KEY, Catalog, ProjectCatalog, assistant_tables, hidden_tables,
     )
-    from .checks import (
+    from .checks import (  # noqa: F401
         PROBE_TIMEOUT, CheckDiagnostic, check_chart, check_columns,
         check_filter_config, check_query, check_source_config,
         check_sql_config, check_table_config, check_view_config,
         check_view_spec, extract_sql_error_location, forget_probes,
         pipeline_columns, probe_query, selection_warnings,
     )
-    from .metadata import DESCRIPTIONS_KEY, DescriptionStore
-    from .nodes import (
-        COMPONENTS, DATA_ID, FILTER_ID, FILTER_OPTIONS, METRIC_ID, METRICS_KEY,
+    from .metadata import DESCRIPTIONS_KEY, DescriptionStore  # noqa: F401
+    from .nodes import (  # noqa: F401
+        DATA_ID, FILTER_ID, FILTER_OPTIONS, METRIC_ID, METRICS_KEY,
         NODE_TIMEOUT, PARAMETER_ID, PIPELINE_TYPE, PREVIEW_ROWS, QUERY_TIMEOUT,
         RESULT_LIMIT, SOURCE_ALIASES_KEY, SOURCE_ID, SOURCE_TYPE, SOURCES_KEY,
         SQL_ID, TABLE_ID, DataNode, FilterMismatch, FilterNode,
@@ -58,16 +58,16 @@ if TYPE_CHECKING:
         primed_result, python_value, result_sql, row_ceiling,
         selection_conditions, set_row_ceiling, table_pipeline, unbind_source,
     )
-    from .save_metric import register_action
-    from .transforms import (
+    from .save_metric import register_action  # noqa: F401
+    from .transforms import (  # noqa: F401
         AGGREGATE_ID, DERIVE_ID, SELECT_ID, SORT_ID, TRANSFORM_COMPONENTS,
         AggregateNode, DeriveNode, SelectNode, SortNode, transformed_pipeline,
     )
-    from .uploads import (
+    from .uploads import (  # noqa: F401
         ENTRY_POINT_GROUP, UPLOADS_KEY, UploadFormat, Uploads,
         register_upload_handler, upload_formats,
     )
-    from .views import (
+    from .views import (  # noqa: F401
         DECKGL_ID, FORMER_VIEW_IDS, GRID_ID, TABLE_VIEW_ID, VIEW_ID,
         VIEW_KINDS, ViewKind, alias_former_views, current_view_id,
         register_chart_hooks, view_kind,
@@ -128,11 +128,10 @@ _MODULES.update(TRANSFORM_COMPONENTS="transforms", register_action="save_metric"
 
 
 def __getattr__(name: str):
-    if name == "__flowdash_components__":
-        name = "COMPONENTS"
-    if name not in _MODULES:
+    target = "COMPONENTS" if name == "__flowdash_components__" else name
+    if target not in _MODULES:
         raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
-    value = getattr(import_module(f".{_MODULES[name]}", __name__), name)
+    value = getattr(import_module(f".{_MODULES[target]}", __name__), target)
     globals()[name] = value
     return value
 

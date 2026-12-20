@@ -1,6 +1,6 @@
-"""Notebook exports for the agent's decision models."""
+"""Notebook exports for the shared decision models."""
 
-from ..agent.decision_models import (
+from ..decision_models import (
     Answer, Choice, ChoiceAnswer, DecisionModel, DecisionResult, Jev, Noul,
     NoulAnswer, OpenRouterDecisionModel, Question, Score, ScoreAnswer,
 )

@@ -373,7 +373,11 @@ async def shared_rows(answer: Any, rows: "pd.DataFrame") -> "pd.DataFrame | None
 
 
 def _shapes(df: "pd.DataFrame | None") -> Iterator[Any]:
-    """Try the cell or column before allocating a dictionary for each row."""
+    """
+    Yield the shapes the result has: a single cell, the values of a single
+    column, a single row, then all rows as records. Values are Python
+    objects with missing values represented by None.
+    """
     if df is None or df.empty:
         return
     if len(df.columns) == 1:
