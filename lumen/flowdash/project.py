@@ -21,16 +21,36 @@ from typing import TYPE_CHECKING, Any
 from panel_flowdash.auth import Permission
 from panel_flowdash.project import (
     KEY, PROJECT_FILE, Problem, Project, ProjectError, ProjectSection, Section,
-    SectionError, load_project, parse_project, register_section, sections,
+    SectionError, register_section,
 )
 
 if TYPE_CHECKING:
+    from panel_flowdash.project import load_project, parse_project, sections
+
     from ..documents.connectors.upload import UploadPolicy
     from ..documents.isolation import PodmanLauncher
 
 DOCUMENT_SECTIONS = frozenset({"documents", "general", "permissions", "theme", "users"})
 DOCUMENT_SERVICE = "lumen.document_service"
 DOCUMENT_SESSION = "lumen.document_session"
+
+
+def register_sections() -> None:
+    # The section modules themselves import the project types above.
+    from . import (  # noqa: F401
+        analysis, catalog, decisions, metrics, uploads,
+    )
+
+
+def __getattr__(name: str):
+    if name in ("load_project", "parse_project", "sections"):
+        from panel_flowdash import project
+
+        register_sections()
+        value = getattr(project, name)
+        globals()[name] = value
+        return value
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 @dataclass(frozen=True, repr=False)
@@ -49,6 +69,8 @@ class DocumentSettings:
 
 
 def load_document_project(project: Project) -> None:
+    from panel_flowdash.project import sections
+
     # load_all only warns for unknown sections. Older hosts without the
     # users loader must not silently ignore sign-in restrictions.
     supported = DOCUMENT_SECTIONS.intersection(sections())

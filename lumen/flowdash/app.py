@@ -25,7 +25,6 @@ from panel_flowdash.project import parse_project_data
 
 from ..config import config
 from ..sources.base import Source, source_root
-from ..sources.data import PROVIDED_SOURCE_NAME
 from .access import parse_analysis_access
 from .analysis import (
     ANALYSES_ACCESS_KEY, ANALYSES_KEY, ANALYSIS_ID,
@@ -244,7 +243,7 @@ def resolve_sources(
     dashboard reads. The names earlier releases gave the tables still
     work in queries where only one file had them, but are not listed.
     """
-    from ..sources.data import resolve_data
+    from ..sources.data import PROVIDED_SOURCE_NAME, resolve_data
     from .nodes import add_legacy_tables, set_served_files
 
     if project_dir is not None:

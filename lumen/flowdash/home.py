@@ -19,6 +19,7 @@ import typing as t
 
 from collections.abc import Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
+from functools import cache
 
 from .access import (
     authorized_sources, authorized_tables, can_access_table, session_identity,
@@ -50,9 +51,6 @@ OVERVIEW_TABLES = 5
 #: The seconds a source gets to list its tables, and again to sample them, before its suggestions are dropped.
 SOURCE_TIMEOUT = 10
 
-# Sources are read on a pool of their own, so reads of a source that hangs
-# cannot fill the loop's default executor that the rest of the server uses.
-_EXECUTOR = ThreadPoolExecutor(max_workers=4, thread_name_prefix="lumen-suggest")
 # The reads still running, by what they read, so a later call waits on the
 # same read rather than starting another one beside it.
 _IN_FLIGHT: dict[tuple[t.Any, ...], Future] = {}
@@ -444,6 +442,12 @@ def _source_columns(source: Source, tables: Sequence[str]) -> dict[str, t.Any]:
     return found
 
 
+@cache
+def _executor() -> ThreadPoolExecutor:
+    # Slow source reads must not fill the event loop's default pool.
+    return ThreadPoolExecutor(max_workers=4, thread_name_prefix="lumen-suggest")
+
+
 def _forget(key: tuple[t.Any, ...], future: Future) -> None:
     with _IN_FLIGHT_LOCK:
         if _IN_FLIGHT.get(key) is future:
@@ -464,7 +468,7 @@ async def _off_loop(
         future = _IN_FLIGHT.get(key)
         started = future is None
         if started:
-            future = _IN_FLIGHT[key] = _EXECUTOR.submit(func, *args)
+            future = _IN_FLIGHT[key] = _executor().submit(func, *args)
     if started:
         # Outside the lock: a read that has already finished runs the callback at once.
         future.add_done_callback(lambda done: _forget(key, done))
