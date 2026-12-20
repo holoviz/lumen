@@ -529,10 +529,15 @@ def _parameterize(node: Expression, kind: str, name: str) -> None:
         # One list parameter, whatever the number of values asked for later
         node.replace(func("list_contains", Placeholder(this=name), node.this.copy(), dialect="duckdb"))
     elif kind == "between":
-        _literal(node.args["low"]).replace(Placeholder(this=f"{name}_low"))
-        _literal(node.args["high"]).replace(Placeholder(this=f"{name}_high"))
+        low = _literal(node.args["low"])
+        high = _literal(node.args["high"])
+        assert low is not None and high is not None
+        low.replace(Placeholder(this=f"{name}_low"))
+        high.replace(Placeholder(this=f"{name}_high"))
     else:
-        _literal(node.expression).replace(Placeholder(this=name))
+        literal = _literal(node.expression)
+        assert literal is not None
+        literal.replace(Placeholder(this=name))
 
 
 def _binder(kind: str, name: str) -> Callable[[Any], dict[str, Any]]:
@@ -1640,7 +1645,8 @@ class Answer(param.Parameterized):
             defaults[name] = {"in": list, "between": tuple}.get(kind, lambda value: value)(default)
             # Columns can have names a parameter cannot, e.g. with spaces
             for node in nodes:
-                _parameterize(node, kind, f"p{i}")
+                if _literals(node) is not None:
+                    _parameterize(node, kind, f"p{i}")
             binders[name] = _binder(kind, f"p{i}")
         # Without parameters the query runs as written, untouched by sqlglot
         sql = tree.sql("duckdb") if params else self.sql

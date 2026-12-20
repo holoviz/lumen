@@ -1981,6 +1981,23 @@ def test_compile_refuses_a_column_compared_with_several_values():
         answer.compile(["year"])
 
 
+def test_compile_preserves_nonliteral_comparisons_on_a_parameterized_column(penguins_answer):
+    answer = Answer(
+        question="How many before the latest year?",
+        status="success",
+        source=penguins_answer.source,
+        sql=(
+            "SELECT COUNT(*) AS n FROM penguins "
+            "WHERE year = 2008 AND year < (SELECT MAX(year) FROM penguins)"
+        ),
+    )
+
+    count = answer.compile(["year"])
+
+    assert count().iloc[0, 0] == 2
+    assert count(year=2007).iloc[0, 0] == 1
+
+
 def test_compile_returns_the_input_type():
     pl = pytest.importorskip("polars")
     source = read({"t": pl.DataFrame({"year": [2007, 2008]})})
@@ -2332,6 +2349,30 @@ def test_a_tap_on_a_grid_selects_the_nearest_cell():
     stream = answer._streams[-1]
     stream.event(x=2.2, y=19.0)
     (row,) = answer.selection.to_dict("records")
+    assert (row["lon"], row["lat"]) == (2.0, 20.0)
+
+
+def test_a_generic_holoviews_grid_uses_element_dimensions_for_taps():
+    import holoviews as hv
+    import numpy as np
+
+    from lumen.ai.selection import _tap_stream
+    from lumen.views.base import HoloViews
+
+    _grid, answer = _grid_answer("SELECT lat, lon, AVG(t) AS t FROM t GROUP BY lat, lon")
+    element = hv.Image(
+        (np.arange(4), np.array([10, 20, 30]), np.arange(12).reshape(3, 4)),
+        kdims=["lon", "lat"],
+    )
+    view = HoloViews(object=element, pipeline=answer.pipeline)
+    selected = []
+    stream = _tap_stream(element, view, selected.append)
+
+    stream.event(x=2.2, y=19.0)
+
+    rows = selected[0]
+    assert rows is not None
+    (row,) = rows.to_dict("records")
     assert (row["lon"], row["lat"]) == (2.0, 20.0)
 
 

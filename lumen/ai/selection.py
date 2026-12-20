@@ -195,7 +195,7 @@ def _nearest(df: pd.DataFrame, xcol: str, ycol: str, x: Any, y: Any) -> Any:
     """The index of the row nearest a point, with each axis scaled by its range."""
     distance = 0
     for col, value in ((xcol, x), (ycol, y)):
-        column, value = _numeric(df[col], value)
+        column, value = _numeric(cast(pd.Series, df[col]), value)
         span = (column.max() - column.min()) or 1.0
         distance = distance + ((column - value) / span) ** 2
     return distance.idxmin()
@@ -218,8 +218,10 @@ def _grid_element(element: Any) -> Any:
 def _tap_stream(element: Any, view: View, on_rows: Callable[[pd.DataFrame | None], None]) -> Tap:
     stream = Tap(source=element)
     # A DynamicMap's kdims are its slider dimensions, not its axes
-    if view.x and view.y:
-        xcol, ycol = view.x, view.y
+    x = getattr(view, "x", None)
+    y = getattr(view, "y", None)
+    if x and y:
+        xcol, ycol = x, y
     else:
         xcol, ycol = (dim.name for dim in element.kdims[:2])
 

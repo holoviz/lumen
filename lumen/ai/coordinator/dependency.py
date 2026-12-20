@@ -112,7 +112,9 @@ class DependencyResolver(Coordinator):
                 step.stream(f"Found {len(unmet_dependencies)} unmet dependencies: {', '.join(unmet_dependencies)}")
                 log_debug(f"\033[91m### Unmet dependencies: {unmet_dependencies}\033[0m")
                 subagents = [agent for agent in self.agents if any(ur in agent.provides for ur in unmet_dependencies)]
-                output = await self._choose_agent(messages, subagents, unmet_dependencies)
+                output = await self._choose_agent(
+                    messages, context, subagents, unmet_dependencies=unmet_dependencies
+                )
                 if output.agent_or_tool is None:
                     continue
                 if output.agent_or_tool in tools:

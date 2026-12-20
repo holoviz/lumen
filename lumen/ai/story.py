@@ -5,6 +5,7 @@ import io
 import traceback as tb
 
 from functools import partial
+from typing import cast
 
 import panel as pn
 import param
@@ -181,11 +182,14 @@ class StoryReport(Report):
             width_option="sm",
         )
         # Only on the report tab: the story tab has nothing to untick.
-        self._export_hint.visible = param.bind(
-            lambda status, active: (
-                status in ("success", "error", "cancelled") and active == 0
+        self._export_hint.visible = cast(
+            bool,
+            param.bind(
+                lambda status, active: (
+                    status in ("success", "error", "cancelled") and active == 0
+                ),
+                self.param.status, self._tabs.param.active,
             ),
-            self.param.status, self._tabs.param.active,
         )
         # Splice the story controls into the base toolbar, dial and container.
         insert_at = self._menu.objects.index(self._export)

@@ -25,6 +25,7 @@ from panel import cache as pn_cache, state as pn_state
 from .actor import PROMPTS_DIR, LLMUser
 from .config import get_markitdown
 from .embeddings import Embeddings, NumpyEmbeddings
+from .llm import Message
 from .models import YesNo
 from .utils import log_debug
 
@@ -245,9 +246,9 @@ class VectorStore(LLMUser):
                 "LLM not provided. Cannot generate contextual descriptions."
             )
 
-        messages = [{"role": "user", "content": chunk}]
+        messages: list[Message] = [{"role": "user", "content": chunk}]
         response = await self._invoke_prompt(
-            "main", messages, document=document, previous_context=previous_context, metadata=metadata, response_model=str
+            "main", messages, {}, document=document, previous_context=previous_context, metadata=metadata, response_model=str
         )
 
         # Handle both response formats - string or response object
@@ -310,8 +311,8 @@ class VectorStore(LLMUser):
 
         try:
             # Use a user message to avoid conflicts with system instructions
-            messages = [{"role": "user", "content": chunk}]
-            result = await self._invoke_prompt("should_situate",  messages)
+            messages: list[Message] = [{"role": "user", "content": chunk}]
+            result = await self._invoke_prompt("should_situate", messages, {})
             return result.yes
         except Exception as e:
             log_debug(f"Error determining if chunk should be situated: {e}")
