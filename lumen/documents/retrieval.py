@@ -172,10 +172,10 @@ def _candidates(rows, read, sources, phrase, terms):
         elif row['semantic_only']:
             # A dense score locates a chunk, not a particular word within it.
             if group:
-                for ref in group.refs:
-                    yield row, key, ref.start, ref.end, True
-            else:
-                yield row, key, a, b, True
+                # Cite one cell so a wide group cannot consume the entire hit budget.
+                ref = group.refs[0]
+                a, b = ref.start, ref.end
+            yield row, key, a, b, True
         elif not group:
             yield row, key, a, a + 1, False
 

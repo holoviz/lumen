@@ -113,6 +113,7 @@ def _load(root, profile):
 
 
 def _worker(fd, root, tier):
+    # macOS does not enforce RLIMIT_DATA, so it relies on the peak RSS check below.
     if sys.platform == 'linux':
         inherited = resource.getrlimit(resource.RLIMIT_DATA)
         limit = min([_WORKER_MEMORY, *(n for n in inherited if n != resource.RLIM_INFINITY)])

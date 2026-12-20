@@ -192,8 +192,38 @@ def test_semantic_table_hits_stay_in_cells_and_headings_do_not_match_data(passag
 
     publish(passages, collection, 'file', extract=extract)
     assert semantic.backfill(passages.store) == 'ready'
-    assert [h.quote for h in passages.search('paraphrase').hits] == ['River', 'Gauge']
+    assert [h.quote for h in passages.search('paraphrase').hits] == ['River']
+    assert [h.quote for h in passages.search('gauge').hits] == ['Gauge']
     assert [h.quote for h in passages.search('site').hits] == ['Site']
+
+
+@pytest.mark.parametrize('width', [2, 12])
+def test_semantic_table_group_leaves_room_for_other_hits(passages, collection, semantic, width):
+    """One scored row group should cost one hit, regardless of its column count."""
+    values = [f'river{i:02}' for i in range(width)]
+
+    def extract(stream, version):
+        source = page(version, ' '.join(values))
+        cells = []
+        start = 0
+        for column, value in enumerate(values):
+            end = start + len(value)
+            cells.append(TableCell(0, column, value, ((start, end),), page=1, quad=source.quads[start]))
+            start = end + 1
+        table = TableCandidate('a', version.document_id, version.version, version.extraction_id,
+                               'ruled', '', (), (tuple(cells),), 1.0, (), header_rows=0)
+        yield replace(source, tables=(table,))
+
+    publish(passages, collection, 'table', extract=extract)
+    publish(passages, collection, '|'.join(f'alpha {i}' for i in range(6)), 'pages')
+    publish(passages, collection, 'Water meter', 'other')
+    lexical = PassageIndex(passages.store).search('alpha')
+    assert len(lexical.hits) == 6
+    assert semantic.backfill(passages.store) == 'ready'
+    hybrid = passages.search('alpha')
+    assert hybrid.strategy == 'hybrid'
+    assert [hit for hit in hybrid.hits if hit in lexical.hits] == list(lexical.hits)
+    assert [hit.quote for hit in hybrid.hits if hit not in lexical.hits] == [values[0], 'Water meter']
 
 
 def test_overlapping_windows_return_one_copy_of_a_match(passages, collection, semantic):
