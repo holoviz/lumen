@@ -2,6 +2,13 @@
 
 import re
 
+from lumen.sources.base import BaseSQLSource
+
+# A source's schema reads each column's distinct values up to one past its enum cap.
+_SCHEMA_DISTINCT = re.compile(
+    rf'SELECT DISTINCT "[^"]+" FROM \(.*\) AS subquery LIMIT {BaseSQLSource.max_enum_values + 1}'
+)
+
 # Raw HTML, a MathJax block with a styling command, and a code span.
 MARKUP = "<img src=x onerror=alert(1)> $$\\style{color:red}{x}$$ `tick`"
 
@@ -45,3 +52,12 @@ def assert_math_off(pane):
     """``pane`` keeps MathJax off in the browser, not only in Panel's own parser."""
     assert pane.disable_math is True
     assert pane._rename.get("disable_math") == "disable_math"
+
+
+def data_queries(executed):
+    """The statements that fetched rows, leaving out the schema and stats queries a pipeline makes once."""
+    return [
+        q for q in executed
+        if "__count" not in q and not (q.endswith(" LIMIT 1") and "subquery" not in q)
+        and not _SCHEMA_DISTINCT.fullmatch(q)
+    ]

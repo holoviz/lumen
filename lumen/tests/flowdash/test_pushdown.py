@@ -31,7 +31,7 @@ from lumen.flowdash.transforms import (
 from lumen.pipeline import Pipeline
 from lumen.sources.base import InMemorySource
 from lumen.sources.duckdb import DuckDBSource
-from lumen.tests.flowdash.util import read_output
+from lumen.tests.flowdash.util import data_queries, read_output
 from lumen.tests.threads import collect
 
 SPEC = {"mark": "bar", "encoding": {"x": {"field": "category", "type": "nominal"}, "y": {"field": "amount", "type": "quantitative"}}}
@@ -50,10 +50,6 @@ def failure(ops, name, port):
 def instance(ops, name):
     return ops.editor.node_component(ops.instance_id(name))
 
-
-def data_queries(executed):
-    """The statements that fetched rows, leaving out the schema and stats queries a pipeline makes once."""
-    return [q for q in executed if "__count" not in q and not (q.endswith(" LIMIT 1") and "subquery" not in q)]
 
 
 def filtered_dashboard(source, widget="Widgets/Select", widget_config=None, limit=None):
