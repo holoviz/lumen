@@ -316,3 +316,29 @@ async def test_a_flowdash_model_entry_sends_none_of_its_chat_settings(decisions_
 
     assert set(json.loads(decisions_endpoint[0].content)) == {"model", "state", "questions"}
     assert model.timeout == 30
+
+
+@pytest.mark.parametrize("share", ["schema", "none"])
+async def test_decide_rows_sends_nothing_at_a_sharing_level_without_values(monkeypatch, share):
+    from lumen.data.sharing import sharing
+
+    monkeypatch.setattr(sharing, "share", share)
+    model = ScriptedDecisions(gene_answers)
+    with pytest.raises(PermissionError, match="sharing level"):
+        await decide_rows(model, GENES, {"relevant": RELEVANT})
+    assert model.calls == []
+
+
+async def test_decide_rows_masks_personal_data_in_the_rows_it_sends(monkeypatch):
+    from lumen.data.sharing import MASK, sharing
+
+    monkeypatch.setattr(sharing, "mask_pii", True)
+    model = ScriptedDecisions(lambda state: {"relevant": {"type": "noul", "noul": 0.5}})
+    data = GENES.assign(contact=["ada@example.com", "bo@example.com", "cy@example.com"])
+    cache = {}
+    result = await decide_rows(model, data, {"relevant": RELEVANT}, cache=cache)
+    assert {state["contact"] for state, _, _ in model.calls} == {MASK}
+    assert [state["gene"] for state, _, _ in model.calls] == list(GENES["gene"])
+    # The answers stay with the rows as given, and the estimate counts the rows as sent
+    assert list(result.frame["contact"]) == list(data["contact"])
+    assert pending_rows(model, data, {"relevant": RELEVANT}, cache=cache) == 0

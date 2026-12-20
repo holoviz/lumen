@@ -9,12 +9,20 @@ from pathlib import Path
 import bokeh.command.subcommands.serve
 
 from bokeh.settings import settings
+from panel import config
 from panel.command import Serve
 from tornado.process import task_id
 
 YAML_SUFFIXES = ('.yml', '.yaml')
 
 _BUILD_SINGLE_HANDLER_APPLICATIONS = bokeh.command.subcommands.serve.build_single_handler_applications
+
+
+def _shared_document_server() -> bool:
+    return bool(
+        config.reuse_sessions or config.session_key_func is not None or config.session_history or config.admin
+        or config.nthreads is not None or config.autoreload
+    )
 
 
 class LumenServe(Serve):
@@ -25,7 +33,9 @@ class LumenServe(Serve):
     """
 
     _admin_link_prefix: str | None = None
-    _documents = False
+    _documents = None
+    _document_loop = None
+    _local_documents = False
     _ssl = False
 
     def __init__(self, parser: argparse.ArgumentParser) -> None:
@@ -97,7 +107,6 @@ class LumenServe(Serve):
         )
 
     def _document_routes(self, args):
-        from panel import config
         from panel_flowdash.agent import parse_models
 
         from ..flowdash.documents import document_routes
@@ -113,8 +122,7 @@ class LumenServe(Serve):
         if (
             extra or args.files or args.address not in (None, "localhost", "127.0.0.1")
             or config.basic_auth or config.oauth_provider or config.authorize_callback
-            or config.reuse_sessions or config.session_history or config.admin
-            or config.nthreads is not None or config.autoreload or config.session_key_func is not None
+            or _shared_document_server()
             or settings.auth_module() or settings.allowed_ws_origin()
             or settings.ssl_certfile() or settings.ssl_keyfile() or settings.sign_sessions()
         ):
@@ -133,29 +141,33 @@ class LumenServe(Serve):
     def invoke(self, args: argparse.Namespace) -> bool:
         from panel.io.application import build_applications
 
+        self._documents = self._document_loop = None
         if args.flowdash:
             warnings.warn(
                 "--flowdash is no longer needed: lumen serve serves the FlowDash app.",
                 FutureWarning, stacklevel=2,
             )
 
-        self._documents = bool(args.documents)
-        if self._documents:
+        self._local_documents = bool(args.documents)
+        if self._local_documents:
             self._flowdash_apps = build_applications(self._document_routes(args), location=False)
             self._admin_link_prefix = None
             return self._serve(args)
 
+        from panel.command.serve import parse_vars
         from panel_flowdash.admin import project_admins
 
         from ..flowdash.analysis import import_analyses
-        from ..flowdash.app import build_project_routes
+        from ..flowdash.app import build_project_routes, data_path
         from ..flowdash.project import (
-            PROJECT_FILE, existing_project_file, project_beside,
+            DOCUMENT_SERVICE, PROJECT_FILE, existing_project_file,
+            project_beside,
         )
 
         paths = [str(path) for path in args.files or []]
         yaml_paths = [path for path in paths if Path(path).suffix.lower() in YAML_SUFFIXES]
-        data = [path for path in paths if path not in yaml_paths]
+        cwd = Path.cwd()
+        data = [data_path(path, cwd) for path in paths if path not in yaml_paths]
         projects = [*(args.project or []), *yaml_paths]
         if len(projects) > 1:
             raise ValueError("Serve one project file: give it as --project or as the one YAML path.")
@@ -166,17 +178,33 @@ class LumenServe(Serve):
         logging.basicConfig(format=args.log_format, filename=args.log_file)
         logging.getLogger("lumen").setLevel(settings.py_log_level(args.log_level) or logging.INFO)
         if project is None:
-            working = Path.cwd() / PROJECT_FILE
+            working = cwd / PROJECT_FILE
             # Read like a given project file, so that one it can't read stops the server
             # rather than serving the app without the access rules it sets.
             project = project_beside(data) or existing_project_file(working)
         if project is not None:
             logging.getLogger("lumen.flowdash").info("Reading the project file %s", project)
         analyses = import_analyses(args.analysis) if args.analysis else None
+        prefix = (args.prefix or "").strip("/")
+        url_prefix = f"/{prefix}" if prefix else ""
         routes, loaded = build_project_routes(
             data, db_path=args.db_path, agent_model=args.agent_model, project=project,
             upload_dir=args.upload_dir, analyses=analyses, strict_project=True,
+            static_roots=tuple(parse_vars(args.static_dirs or []).values()),
+            url_prefix=url_prefix,
         )
+        self._documents = loaded.context.get(DOCUMENT_SERVICE)
+        if self._documents and (
+            _shared_document_server() or args.reuse_sessions or args.warm or args.num_procs != 1
+            or getattr(args, "num_threads", None) is not None or args.dev or args.autoreload or args.admin
+            or args.session_history or getattr(args, "rest_session_info", False)
+            or getattr(args, "rest_provider", None) or getattr(args, "server", "tornado") != "tornado"
+            or getattr(args, "plugins", None)
+        ):
+            raise ValueError(
+                "Hosted documents require a dedicated single-threaded Tornado process without "
+                "session reuse, warmup, reload, admin, session history, REST or plugins."
+            )
         self._flowdash_apps = build_applications(routes, location=True)
         self._admin_link_prefix = None
         if not project_admins(loaded):
@@ -186,7 +214,7 @@ class LumenServe(Serve):
             # would print only the path on the first visit. The token is made here, before
             # Bokeh forks --num-procs workers, so that every worker accepts the same link.
             admin_token()
-            self._admin_link_prefix = "/" + args.prefix.strip("/") if args.prefix else ""
+            self._admin_link_prefix = url_prefix
         return self._serve(args)
 
     def _serve(self, args):
@@ -194,10 +222,14 @@ class LumenServe(Serve):
         bokeh.command.subcommands.serve.build_single_handler_applications = _BUILD_SINGLE_HANDLER_APPLICATIONS
         args.files = []
         args.args = None
-        return super().invoke(args)
+        try:
+            return super().invoke(args)
+        finally:
+            if self._document_loop is not None:
+                self._document_loop.run_sync(self._documents.close)
 
     def customize_applications(self, args, applications):
-        if self._documents:
+        if self._local_documents:
             # The document chat is one locked-down page at the root.
             return self._flowdash_apps
         # The app reads its page from the URL (/asset/<id>, /data, /no-access...),
@@ -215,7 +247,7 @@ class LumenServe(Serve):
         kwargs = super().customize_kwargs(args, server_kwargs)
         # Resolved by Bokeh from --ssl-certfile or BOKEH_SSL_CERTFILE.
         self._ssl = bool(kwargs.get("ssl_certfile"))
-        if self._documents:
+        if self._local_documents:
             return kwargs
         # Dashboard pages live below the root, e.g. /asset/<id>, and load
         # extension resources relative to it.
@@ -229,8 +261,11 @@ class LumenServe(Serve):
         from panel_flowdash.routing import claim_components_endpoints
 
         server = super().customize_server(server)
-        if not self._documents and (tornado_app := getattr(server, "_tornado", None)) is not None:
+        if not self._local_documents and (tornado_app := getattr(server, "_tornado", None)) is not None:
             claim_components_endpoints(tornado_app)
+        if self._documents is not None:
+            self._document_loop = server.io_loop
+            self._document_loop.run_sync(self._documents.start)
         # With --num-procs every forked worker gets here; the first one prints the link.
         if self._admin_link_prefix is not None and not task_id():
             from panel_flowdash.admin import show_admin_link

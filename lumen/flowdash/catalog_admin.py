@@ -276,9 +276,9 @@ class CatalogSettings(Viewer):
         self._chips: dict[str, pn.ui.Chip] = {}
         self._chip_row = pn.ui.Row(margin=0, sx={"gap": "8px", "flexWrap": "wrap", "alignItems": "center"})
         self.uploads = (project.context or {}).get(UPLOADS_KEY)
-        self._upload_dialog = (
-            AddDataDialog(self.uploads, self._app, on_added=self._on_uploaded) if self.uploads is not None else None
-        )
+        # Created when someone who may add data opens it, so other sessions have no file input to send bytes to.
+        self._upload_dialog: AddDataDialog | None = None
+        self.upload_slot = pn.ui.Column(margin=0)
         self._upload = pn.ui.Button(
             label="Add data", icon="add", variant="contained", margin=0,
             visible=show_add and self.may_add(), css_classes=["flowdash-catalog-upload"],
@@ -329,7 +329,7 @@ class CatalogSettings(Viewer):
             self._table,
             self._drawer,
             self._confirm_dialog,
-            *([self._upload_dialog] if self._upload_dialog is not None else []),
+            self.upload_slot,
             margin=0,
             sizing_mode="stretch_width",
             css_classes=["flowdash-admin-catalog-section"],
@@ -348,10 +348,19 @@ class CatalogSettings(Viewer):
             return False
         return self.editable or self.uploads.offered(self._app)
 
+    def upload_dialog(self) -> AddDataDialog | None:
+        """The Add data dialog, created and mounted on first use, or None if this session may not add data."""
+        if not self.may_add():
+            return None
+        if self._upload_dialog is None:
+            self._upload_dialog = AddDataDialog(self.uploads, self._app, on_added=self._on_uploaded)
+            self.upload_slot.append(self._upload_dialog)
+        return self._upload_dialog
+
     def add_data(self, mode: str = "upload"):
         """Open the Add data dialog."""
-        if self._upload_dialog is not None and self.may_add():
-            self._upload_dialog.open(mode)
+        if (dialog := self.upload_dialog()) is not None:
+            dialog.open(mode)
 
     def usage(self) -> tuple[dict[tuple[str, str], list[t.Any]], dict[tuple[str, str], list[str]]]:
         """

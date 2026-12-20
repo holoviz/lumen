@@ -15,7 +15,7 @@ from functools import cache, partial
 from importlib.util import find_spec
 from pathlib import Path, PurePosixPath
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import parse_qsl, urlsplit
 
 import param
 
@@ -24,7 +24,8 @@ from panel_flowdash.agent import parse_models
 from panel_flowdash.app import FlowDashApp
 from panel_flowdash.project import parse_project_data
 
-from ..sources.base import Source
+from ..config import config
+from ..sources.base import Source, source_root
 from ..sources.data import PROVIDED_SOURCE_NAME
 from .access import parse_analysis_access
 from .analysis import (
@@ -47,7 +48,8 @@ from .metrics import (
 )
 from .nodes import SOURCE_ALIASES_KEY, SOURCES_KEY
 from .project import (
-    PROJECT_FILE, Project, ProjectError, existing_project_file, load_project,
+    DOCUMENT_SERVICE, PROJECT_FILE, Problem, Project, ProjectError,
+    existing_project_file, load_document_project, load_project,
     reject_classic_data, reject_classic_spec,
 )
 from .transforms import AGGREGATE_ID
@@ -86,7 +88,9 @@ class _DataFile:
     """A data file ``lumen serve`` reads into the one DuckDB source of all data files."""
 
     text: str
-    """The path or URL as given."""
+    """The path or URL to read."""
+    given: str
+    """The path without the app's directory prefix, for saved table names."""
     key: str
     """The resolved path, or the URL, so a file given twice is read once."""
     stem: str
@@ -95,7 +99,7 @@ class _DataFile:
     remote: bool
 
     @classmethod
-    def of(cls, text: str) -> _DataFile | None:
+    def of(cls, text: str, root: Path | None = None) -> _DataFile | None:
         remote = "://" in text
         path = PurePosixPath(urlsplit(text).path) if remote else Path(text).resolve()
         name = path.name
@@ -103,9 +107,12 @@ class _DataFile:
             return None
         stem, _, extension = name.rpartition(".")
         # A folder counts only when given, never the working directory's name.
-        given_folder = remote or Path(text).parent != Path(".")
-        return cls(text, text if remote else str(path), _slug(stem) or "data", _slug(extension),
-                   _slug(path.parent.name) if given_folder else "", remote)
+        given = text
+        if not remote and root is not None and Path(text).is_relative_to(root):
+            given = str(Path(text).relative_to(root))
+        parent = path.parent if remote else Path(given).parent
+        return cls(text, given, text if remote else str(path), _slug(stem) or "data", _slug(extension),
+                   _slug(parent.name), remote)
 
 
 def _slug(text: str) -> str:
@@ -138,7 +145,7 @@ def _numbered(names: Sequence[str]) -> list[str]:
 
 
 def _served_files(
-    data: Sequence[str | os.PathLike | Source],
+    data: Sequence[str | os.PathLike | Source], root: Path,
 ) -> tuple[list[_DataFile], str | None, list[str]]:
     """
     The data files of ``data`` in command-line order, a folder standing for
@@ -161,7 +168,7 @@ def _served_files(
         else:
             continue
         for entry in texts:
-            if (file := _DataFile.of(entry)) is not None:
+            if (file := _DataFile.of(entry, root)) is not None:
                 files.setdefault(file.key, file)
     folder = given[0] if len(given) == 1 else None
     return list(files.values()), folder, sorted({name for name in given if name})
@@ -187,7 +194,7 @@ def _legacy_tables(files: Sequence[_DataFile], tables: Sequence[str]) -> dict[st
 
     claims: dict[str, set[str]] = {}
     for file, table in zip(files, tables, strict=True):
-        names = {normalize_table_name(file.text), f"{file.stem}_{file.extension}"}
+        names = {normalize_table_name(file.given), f"{file.stem}_{file.extension}"}
         if file.parent:
             names.add(f"{file.parent}_{file.stem}_{file.extension}")
         for name in names:
@@ -198,7 +205,31 @@ def _legacy_tables(files: Sequence[_DataFile], tables: Sequence[str]) -> dict[st
     }
 
 
-def resolve_sources(data: Sequence[str | os.PathLike | Source]) -> list[Source]:
+def data_path(path: str, directory: Path) -> str:
+    """Anchor local files and file-backed database connections without rewriting remote URLs."""
+    if path == "no_data":
+        return path
+    if "://" not in path:
+        return str(directory / path)
+    if not path.startswith(("sqlite:///", "duckdb:///")):
+        return path
+    scheme, file = path.split(":///", 1)
+    file, mark, query = file.partition("?")
+    prefix = ""
+    if scheme == "sqlite":
+        if ("mode", "memory") in parse_qsl(query):
+            return path
+        # SQLite recognizes URI options only when the filename starts with file:.
+        if file.startswith("file:"):
+            prefix, file = "file:", file.removeprefix("file:")
+    if not file or file == ":memory:" or file.startswith("/") or Path(file).is_absolute():
+        return path
+    return f"{scheme}:///{prefix}{(directory / file).as_posix()}{mark}{query}"
+
+
+def resolve_sources(
+    data: Sequence[str | os.PathLike | Source], *, project_dir: str | os.PathLike | None = None,
+) -> list[Source]:
     """
     Sources for files, folders, URLs, database connection strings or
     sources, read as ``lumen serve`` reads them for Lumen AI, in
@@ -216,7 +247,12 @@ def resolve_sources(data: Sequence[str | os.PathLike | Source]) -> list[Source]:
     from ..sources.data import resolve_data
     from .nodes import add_legacy_tables, set_served_files
 
-    files, folder, folders = _served_files(data)
+    if project_dir is not None:
+        project_dir = Path(project_dir).resolve()
+        data = [
+            data_path(str(item), project_dir) if isinstance(item, (str, os.PathLike)) else item for item in data
+        ]
+    files, folder, folders = _served_files(data, project_dir or Path.cwd())
     tables = _numbered([file.stem for file in files])
     stems = [file.stem for file in files]
     if clashing := [(table, file) for file, table in zip(files, tables, strict=True) if stems.count(file.stem) > 1]:
@@ -240,7 +276,8 @@ def resolve_sources(data: Sequence[str | os.PathLike | Source]) -> list[Source]:
             continue
         items.append(text)
         positions.append(position)
-    sources = resolve_data(items)
+    with source_root(project_dir):
+        sources = resolve_data(items)
     provided = next((s for s in sources if s.name == PROVIDED_SOURCE_NAME), None) if files else None
     others = [s for s in sources if s is not provided]
     passed = {id(item) for item in data if isinstance(item, Source)}
@@ -399,6 +436,7 @@ def build_project_routes(
     db_path: str | os.PathLike | None = None,
     agent_model: str | Sequence[str] | None = None,
     project: str | os.PathLike | Project | None = None,
+    project_dir: str | os.PathLike | None = None,
     title: str | None = None,
     analyses: Mapping[str, Any] | Sequence[Any] | None = None,
     analysis_access: Mapping[str, Any] | None = None,
@@ -406,6 +444,8 @@ def build_project_routes(
     upload_dir: str | os.PathLike | None = None,
     decision_model: Any = None,
     strict_project: bool = False,
+    static_roots: Sequence[str | os.PathLike] = (),
+    url_prefix: str = "",
     **params: Any,
 ) -> tuple[dict[str, Any], Project]:
     """
@@ -420,8 +460,8 @@ def build_project_routes(
         name them by the refs ``source_refs`` gives, or by an alias from
         ``source_aliases``.
     db_path
-        The SQLite database dashboards are saved in; ``dashboards.db`` in
-        the working directory by default.
+        The SQLite database dashboards are saved in. Defaults to
+        ``dashboards.db`` in the working directory unless ``project_dir`` is given.
     agent_model
         A pydantic-ai model, e.g. ``"openai:gpt-6-luna"``, for Lumen's
         FlowDash agent, or several the person using the agent may pick
@@ -437,6 +477,12 @@ def build_project_routes(
         against ``data`` here, so a bad definition fails with its line and
         column before the app serves; a metric over a source that is not
         served is left out with a warning.
+    project_dir
+        The app's directory, used for uploads, FlowDash settings and the
+        session's Lumen root. Defaults to the project file's directory or,
+        without a file, the working directory. When given explicitly, it
+        also anchors relative paths in ``data``, ``project``, ``db_path`` and
+        ``upload_dir``, and the caches of sources built from ``data``.
     title
         The app's title, also over one saved in Admin > Theme. By default
         the project file's ``theme.title``, which follows Admin > Theme
@@ -463,8 +509,8 @@ def build_project_routes(
         after Lumen's and those of the ``lumen.upload_handlers`` entry
         points.
     upload_dir
-        Where uploaded files are kept; an ``uploads`` folder next to the
-        project file by default. The uploads there are served again when
+        Where uploaded files are kept; an ``uploads`` folder in the app's
+        directory by default. The uploads there are served again when
         the app starts.
     decision_model
         The decision model that answers the questions of FlowDash's Model
@@ -474,11 +520,15 @@ def build_project_routes(
         project file's ``decisions:`` section; without either the node's
         chat model answers, uncalibrated.
     strict_project
-        Without ``project``, whether a project file in the working
+        Without ``project``, whether a project file in the app's
         directory is loaded in full here, so that one that can't be read
         raises rather than the app serving without the access rules it
         sets. By default its sections are loaded when first asked for and
         a file that can't be read is logged and served as empty.
+    static_roots
+        All directories served as static files by an embedding server.
+    url_prefix
+        The server prefix for FlowDash's sign-in routes.
     **params
         Further ``FlowDashApp`` parameters. A Lumen component matching
         ``agent_sensitive_components`` also needs approval for the agent
@@ -488,7 +538,69 @@ def build_project_routes(
         ``component_libraries`` declares in ``__flowdash_agent_tools__``,
         so a library such as lumen-anndata needs no agent factory of its own.
     """
-    sources = source_refs(resolve_sources(data))
+    root = Path(project_dir).resolve() if project_dir is not None else None
+    base = root or Path.cwd()
+    if project is not None and not isinstance(project, Project):
+        project = (base / project).resolve()
+    path = project.path if isinstance(project, Project) else project
+    directory = root or (Path(path).resolve().parent if path else base)
+    if str(db_path) != ":memory:":
+        db_path = base / (db_path or "dashboards.db")
+    # Inspect the section names before restoring uploads, importing libraries
+    # or opening data engines. Load ordinary sections with their sources below.
+    candidate = project
+    if project is None:
+        candidate = existing_project_file(directory / PROJECT_FILE)
+    if candidate is not None and not isinstance(candidate, Project):
+        try:
+            candidate = load_project(candidate, lazy=True)
+        except ProjectError as exc:
+            # Invalid YAML never reaches the section loader. Don't log the
+            # parser's text or fall back to an ordinary app with SQL enabled.
+            try:
+                documents = any(p.section == "documents" for p in exc.problems) or b"documents" in Path(candidate).read_bytes()
+            except OSError:
+                raise exc from None
+            if documents:
+                raise ProjectError([
+                    Problem("Invalid documents project.", p.path, p.line, p.column, "documents") for p in exc.problems
+                ]) from None
+            if project is not None or strict_project:
+                raise
+            candidate = None
+    # Only FlowDash versions with the sign-in gate consume this routing option.
+    routing = {"url_prefix": url_prefix} if url_prefix and hasattr(FlowDashApp, "_access_gate") else {}
+    if candidate is not None and "documents" in candidate:
+        from .documents import ProjectDocuments
+
+        if (
+            data or analyses or analysis_access or upload_handlers or upload_dir or agent_model or decision_model
+            or params or candidate.context.get(SOURCES_KEY) or candidate.context.get(UPLOADS_KEY)
+        ):
+            raise ProjectError([candidate.problem(("documents",), "Hosted documents require a documents-only project.")])
+        load_document_project(candidate)
+        service = candidate.context.get(DOCUMENT_SERVICE)
+        if service is None:
+            service = ProjectDocuments(candidate, static_roots)
+            candidate.context[DOCUMENT_SERVICE] = service
+        else:
+            try:
+                service.check_static(static_roots)
+            except (ValueError, TypeError, OSError, RuntimeError):
+                problem = candidate.problem(("documents",), "Check private document storage and input roots.")
+                raise ProjectError([problem]) from None
+        routes = FlowDashApp.build_routes(
+            project_dir=str(directory), project=candidate, registry={},
+            store=AssetStore(str(db_path)),
+            include_builtin_components=False, agent=False, explore_agent=False,
+            **routing, **({"title": title} if title else {}),
+        )
+        return {
+            path: _lumen_session(factory, project_dir=directory, documents=service, default_title=None if title else "Lumen")
+            for path, factory in routes.items()
+        }, candidate
+    params.update(routing)
+    sources = source_refs(resolve_sources(data, project_dir=root))
     aliases = source_aliases(sources)
     name_sources(sources)
     models = parse_models(agent_model, source="agent_model")
@@ -504,12 +616,7 @@ def build_project_routes(
         params.setdefault("explore_agent_factory", partial(lumen_explore_agent, **checks))
     if "agent_report_context" not in params:
         params["agent_report_context"] = _report_context
-    db_path = Path(db_path) if db_path else Path.cwd() / "dashboards.db"
-    if isinstance(project, Project):
-        project_dir = Path(project.path).resolve().parent if project.path else Path.cwd()
-    else:
-        project_dir = Path(project).resolve().parent if project is not None else Path.cwd()
-    uploads = Uploads(upload_dir or project_dir / UPLOAD_DIR, sources, upload_formats(upload_handlers))
+    uploads = Uploads(upload_dir or directory / UPLOAD_DIR, sources, upload_formats(upload_handlers), project_dir=root)
     # Uploads take the refs they were given, after the served sources took theirs.
     uploads.restore()
     descriptions = uploads.descriptions
@@ -525,12 +632,18 @@ def build_project_routes(
         context[ANALYSES_ACCESS_KEY] = parse_analysis_access(
             analysis_access, known=host_analyses(context),
         )
-    if project is None:
-        project = _working_project(context, strict=strict_project)
-    elif not isinstance(project, Project):
-        reject_classic_spec(project)
-        project = load_project(project, {**context, "project_dir": Path(project).resolve().parent})
-    reject_classic_data(project.data, project.path)
+    if candidate is None:
+        project = _working_project(directory, context, strict=strict_project)
+        reject_classic_data(project.data, project.path)
+    else:
+        reject_classic_data(candidate.data, candidate.path)
+        if not isinstance(project, Project):
+            candidate.context.update(context, project_dir=directory)
+            if project is not None or strict_project:
+                candidate.load_all()
+        project = candidate
+    if "documents" in project:
+        raise ProjectError([project.problem(("documents",), "Document settings changed during startup. Restart the server.")])
     _resolve_ollama_models(models, project)
     if analysis_access is None and (rules := project.get(ANALYSES_SECTION)):
         context[ANALYSES_ACCESS_KEY] = rules
@@ -562,7 +675,7 @@ def build_project_routes(
     if data:
         _with_moved_admin_sections(params)
     routes = FlowDashApp.build_routes(
-        project_dir=str(Path.cwd()),
+        project_dir=str(directory),
         registry={},
         store=AssetStore(str(db_path)),
         component_libraries=[LIBRARY, *params.pop("component_libraries", [])],
@@ -572,7 +685,9 @@ def build_project_routes(
         **params,
     )
     default_title = "Lumen" if title is None else None
-    return {path: _lumen_session(factory, uploads, data, default_title) for path, factory in routes.items()}, project
+    return {
+        path: _lumen_session(factory, uploads, data, default_title, directory) for path, factory in routes.items()
+    }, project
 
 
 def _resolve_ollama_models(models: list[dict[str, Any]], project: Project) -> None:
@@ -660,6 +775,7 @@ def _has_source_registry() -> bool:
 
 def _lumen_session(
     factory: Any, uploads: Uploads | None = None, data: bool = False, default_title: str | None = None,
+    project_dir: Path | None = None, *, documents: Any = None,
 ) -> Any:
     """
     ``factory`` marking each session it serves as a Lumen app's, which shows
@@ -678,7 +794,10 @@ def _lumen_session(
         import panel as pn
 
         doc = pn.state.curdoc
-        serve_lumen(doc)
+        if doc is not None and project_dir is not None:
+            config.root = str(project_dir)
+        if documents is None:
+            serve_lumen(doc)
         if data:
             serve_data(doc)
         app = factory(*args, **kwargs)
@@ -690,6 +809,9 @@ def _lumen_session(
         from .access import attach_access
 
         attach_access(app)
+        if documents is not None:
+            documents.attach(app, doc)
+            return app
         require_tool_approval(app)
         if uploads is not None:
             uploads.attach(app)
@@ -781,16 +903,16 @@ def require_tool_approval(app: Any) -> None:
         runner.approval_policy = session.approval_policy()
 
 
-def _working_project(context: Mapping[str, Any], strict: bool = False) -> Project:
+def _working_project(directory: Path, context: Mapping[str, Any], strict: bool = False) -> Project:
     """
-    The project file in the working directory, where panel-flowdash's admin
+    The project file in the app's directory, where panel-flowdash's admin
     view writes one when none is given, with its sections loaded when first
     asked for, so one it gets wrong is reported where it is used. With
     ``strict`` an existing file is loaded in full and one that can't be
     read raises; only a missing file gives an empty project.
     """
-    path = Path.cwd() / PROJECT_FILE
-    context = {**context, "project_dir": Path.cwd()}
+    path = directory / PROJECT_FILE
+    context = {**context, "project_dir": directory}
     if strict:
         if existing_project_file(path) is not None:
             reject_classic_spec(path)

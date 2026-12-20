@@ -11,6 +11,7 @@ import importlib.util
 import inspect
 import json
 import os
+import re
 import sys
 import threading
 import time
@@ -732,11 +733,17 @@ async def _on_loop(coro):
     return await asyncio.wrap_future(asyncio.run_coroutine_threadsafe(coro, loop))
 
 
-def _write_tables(spec: Any, data_dir: Path) -> None:
-    """Swap each DataFrame serialized into a DuckDB source spec for a Parquet file."""
+def _write_tables(spec: Any, data_dir: Path, taken: set[str] | None = None) -> None:
+    """
+    Swap each DataFrame serialized into a DuckDB source spec for a Parquet
+    file in ``data_dir``, named by its table with anything but letters,
+    digits, ``_`` and ``-`` replaced, and numbered when another table,
+    in ``taken``, already has that name.
+    """
+    taken = set() if taken is None else taken
     if isinstance(spec, list):
         for item in spec:
-            _write_tables(item, data_dir)
+            _write_tables(item, data_dir, taken)
         return
     if not isinstance(spec, dict):
         return
@@ -746,12 +753,18 @@ def _write_tables(spec: Any, data_dir: Path) -> None:
         frames = {**{t: v for t, v in mirrors.items() if isinstance(v, dict) and "serializer" in v},
                   **{t: v for t, v in tables.items() if isinstance(v, dict)}}
         for table, serialized in frames.items():
-            Serializer.deserialize(serialized).to_parquet(data_dir / f"{table}.parquet")
+            base = re.sub(r"[^A-Za-z0-9_-]+", "_", str(table)).strip("_") or "table"
+            stem, n = base, 1
+            while stem.lower() in taken:
+                n += 1
+                stem = f"{base}_{n}"
+            taken.add(stem.lower())
+            Serializer.deserialize(serialized).to_parquet(data_dir / f"{stem}.parquet")
             # The script resolves $LUMEN_DATA to the data folder next to it
-            tables[table] = f"SELECT * FROM read_parquet('$LUMEN_DATA/{table}.parquet')"
+            tables[table] = f"SELECT * FROM read_parquet('$LUMEN_DATA/{stem}.parquet')"
             mirrors.pop(table, None)
     for value in spec.values():
-        _write_tables(value, data_dir)
+        _write_tables(value, data_dir, taken)
 
 
 async def aask(
@@ -1361,6 +1374,8 @@ class Answer(param.Parameterized):
         self._streams: list = []
         # The agent backend's tool calls, which trace shows in place of a plan
         self._turn_steps: list = []
+        # What data sharing lets a model read of the agent backend's answer rows, traced in its session
+        self._shown = None
 
     @property
     def citations(self) -> tuple[Citation, ...]:
@@ -1448,7 +1463,7 @@ class Answer(param.Parameterized):
             editor=editor, llm=self._llm, sql_failed=self._sql_failed,
         )
         copy.param.update(cached=True, usage=UsageCollector())
-        copy._returns, copy._turn_steps = self._returns, self._turn_steps
+        copy._returns, copy._turn_steps, copy._shown = self._returns, self._turn_steps, self._shown
         return copy
 
     def _take(self, other: Answer) -> None:

@@ -457,7 +457,7 @@ class DataPage(Viewer):
             # The Ask home's Add data links here with ?add=1.
             self.catalog.add_data()
         if not self.sources:
-            return self._content(heading, self._empty(), self.catalog._upload_dialog or pn.ui.Spacer(height=0))
+            return self._content(heading, self._empty(), self.catalog.upload_slot)
         if (source := query.get("source")) and source in {s.ref for s in self.sources}:
             self.catalog.filter = f"source:{source}"
         if (table := query.get("table")) and "." in table:
@@ -627,8 +627,7 @@ class DataPage(Viewer):
 
     def reconnect(self, summary: t.Any) -> None:
         """Open Connect a source on a source listed without its credentials, to enter them again."""
-        dialog = self.catalog._upload_dialog
-        if dialog is None or summary.connection is None:
+        if summary.connection is None or (dialog := self.catalog.upload_dialog()) is None:
             return
         connection = summary.connection
         if connection.connector:

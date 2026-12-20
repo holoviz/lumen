@@ -2203,3 +2203,20 @@ async def test_an_analysis_pivoting_one_row_withholds_its_headings(monkeypatch, 
             assert leaked(text, PERSONAL) == [], text
     finally:
         session.close()
+
+
+@pytest.mark.parametrize("setting", [("share", "schema"), ("share", "none"), ("mask_pii", True)])
+async def test_the_report_context_leaves_out_charts_over_withheld_headings(ctx, monkeypatch, setting):
+    from lumen.agent.report import report_context
+
+    await add_sql(ctx, "data", "pivoted", "PIVOT people ON full_name USING sum(salary)")
+    spec = {"mark": "bar", "encoding": {"y": {"field": "Zebulon Quarry", "type": "quantitative"}}}
+    add_chart(ctx, "pivoted", "pay_chart", spec)
+    await add_sql(ctx, "data", "by_employer", "SELECT employer, SUM(salary) AS total FROM people GROUP BY 1")
+    add_chart(ctx, "by_employer", "totals", {"mark": "bar", "encoding": {"x": {"field": "employer"}}})
+    assert "Zebulon" in report_context(ctx.deps.ops)
+    monkeypatch.setattr(sharing, *setting)
+    text = report_context(ctx.deps.ops) or ""
+    assert leaked(text, PERSONAL) == [], text
+    # Without sharing even column names are withheld, else a chart over plain columns stays
+    assert ("totals" in text) == (setting != ("share", "none"))

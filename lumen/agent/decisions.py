@@ -24,6 +24,7 @@ from ..ai.decisions import (
     Answer, Choice, ChoiceAnswer, DecisionModel, DecisionResult, Jev, Noul,
     NoulAnswer, OpenRouterDecisionModel, Question, Score, ScoreAnswer,
 )
+from ..data.sharing import mask_frame, sharing
 
 if TYPE_CHECKING:
     import pandas as pd
@@ -148,7 +149,8 @@ def _plan(
     columns: Sequence[str] | None,
     model_spec: str | None,
 ) -> tuple[list[dict[str, Any]], list[str]]:
-    states = _json_rows(data, columns)
+    # The rows as the model reads them, so the keys of the rows asked about match pending_rows'
+    states = _json_rows(mask_frame(data), columns)
     keys = [row_key(state, questions, model, model_spec) for state in states]
     return states, keys
 
@@ -240,7 +242,8 @@ async def decide_rows(
         The provider, e.g. from :func:`decision_model`.
     data: pandas.DataFrame
         The rows. Each row, as a JSON record of its *columns*, is the state
-        the questions are asked about.
+        the questions are asked about, with its personal data masked when
+        data sharing masks it.
     questions: Mapping[str, Question | dict]
         The questions by name, answered together for each row.
     cache: MutableMapping | None
@@ -263,7 +266,17 @@ async def decide_rows(
     RowDecisions
         The answers per row, the summed usage of the calls made, and how
         many calls were made and rows came from the cache.
+
+    Raises
+    ------
+    PermissionError
+        When data sharing keeps row values from models.
     """
+    if sharing.share != "sample":
+        raise PermissionError(
+            f"Lumen's data sharing level is {sharing.share!r}, which keeps row values from models; "
+            "deciding about data needs the 'sample' level."
+        )
     parsed = DecisionModel._parse_questions(data, dict(questions))
     if cache is None:
         cache = {}
