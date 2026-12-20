@@ -181,9 +181,12 @@ class DocumentSnapshot(Turn):
     references: list[Reference] = field(default_factory=list)
 
 
-def snapshot(session: AgentSession, turn: TurnResult, first: bool = False, *,
+def snapshot(session: AgentSession, turn: TurnResult, turn_usage: Usage | None = None, *,
              refs: list[Reference] | None = None, document_count: int = 0) -> Turn:
-    """Read dashboard outcomes or the verified references and redacted steps of a document turn."""
+    """
+    Read dashboard outcomes or the verified references and redacted steps of
+    a document turn; ``turn_usage`` is the turn's ``usage`` of its responses.
+    """
     answer = turn.output[:MAX_ANSWER_LENGTH] if turn.output is not None else None
     if refs is not None:
         calls = tool_calls(turn.responses, turn.tool_results)
@@ -191,7 +194,7 @@ def snapshot(session: AgentSession, turn: TurnResult, first: bool = False, *,
         return DocumentSnapshot(
             prompt=turn.prompt, status='error' if turn.error else 'success', answer=answer,
             actors=[], task_statuses=[], sql=None, columns=None, rows=None, row_count=None, view_types=[],
-            usage=usage(turn.responses, first), tool_calls=calls, references=refs,
+            usage=turn_usage, tool_calls=calls, references=refs,
             listing=f'{document_count} documents' if listed else None, document_summary=answer if refs else None,
         )
     reading = read_turn(session, turn)
@@ -204,7 +207,7 @@ def snapshot(session: AgentSession, turn: TurnResult, first: bool = False, *,
     return Turn(
         prompt=turn.prompt, status="error" if turn.error else "success", answer=answer,
         actors=[], task_statuses=[], sql=reading.sql, columns=columns, rows=rows, row_count=row_count,
-        view_types=[], usage=usage(turn.responses, first), listing=listing, chart_marks=marks,
+        view_types=[], usage=turn_usage, listing=listing, chart_marks=marks,
         chart_encodings=encodings, tool_calls=calls, task_errors=reading.errors,
     )
 
@@ -293,12 +296,30 @@ class FlowDashSubject:
         """Forget the previous case's session and usage, before anything of the next case can fail."""
         self._session = None
         self._usage = None
+        self._start_turn()
         self._accounted = 0
 
-    def _account(self, session: AgentSession, turn: Turn) -> None:
-        """Add a snapshot's usage to the case's and mark the session's responses so far as counted."""
-        self._usage = total_usage([self._usage, turn.usage])
-        self._accounted = len(session.model.responses)
+    def _start_turn(self) -> None:
+        self._pending = None
+        self._read = 0
+
+    def _turn_usage(self, session: AgentSession) -> Usage | None:
+        """
+        The usage of the session's responses after the completed turns,
+        normalizing and pricing each response once however often it is read.
+        """
+        new = session.model.responses[self._accounted + self._read:]
+        if new:
+            first = self._usage is None and self._pending is None
+            self._pending = total_usage([self._pending, usage(new, first=first)])
+            self._read += len(new)
+        return self._pending
+
+    def _account(self, turn_usage: Usage | None) -> None:
+        """Add a turn's usage to the case's and mark the session's responses so far as counted."""
+        self._usage = total_usage([self._usage, turn_usage])
+        self._accounted += self._read
+        self._start_turn()
 
     def partial_usage(self) -> Usage | None:
         """
@@ -309,8 +330,7 @@ class FlowDashSubject:
         session = self._session
         if session is None:
             return self._usage
-        pending = session.model.responses[self._accounted:]
-        return total_usage([self._usage, usage(pending, first=self._usage is None)])
+        return total_usage([self._usage, self._turn_usage(session)])
 
     @property
     def settings(self) -> dict[str, Any]:
@@ -372,13 +392,14 @@ class FlowDashSubject:
                 if session.graph() != graph or result.nodes or result.changed:
                     raise ValueError('Document agent changed the dashboard.')
                 refs = await references(library, docs, result.citations)
-                turn = snapshot(session, result, first=self._usage is None, refs=refs, document_count=len(docs))
-                self._account(session, turn)
+                turn_usage = self._turn_usage(session)
+                turn = snapshot(session, result, turn_usage, refs=refs, document_count=len(docs))
+                self._account(turn_usage)
                 turns.append(turn)
                 if result.error:
                     break
         finally:
-            self._usage = self.partial_usage()
+            self._account(self._turn_usage(session))
             self._session = None
             session.close()
         return Output(turns, self._usage)
@@ -408,8 +429,9 @@ class FlowDashSubject:
                 session.add_sql(SEEDED_QUERY, inputs.query)
             for prompt in inputs.prompts:
                 result = await session.ask(prompt)
-                turn = snapshot(session, result, first=self._usage is None)
-                self._account(session, turn)
+                turn_usage = self._turn_usage(session)
+                turn = snapshot(session, result, turn_usage)
+                self._account(turn_usage)
                 answer, _ = answer_nodes(session.ops, [*result.nodes, *result.changed])
                 turn.reads = reads(session.ops, answer, answers)
                 answers.append(answer)
@@ -422,7 +444,7 @@ class FlowDashSubject:
                     break
             final = final_rows(session.ops, answers)
         finally:
-            self._usage = self.partial_usage()
+            self._account(self._turn_usage(session))
             self._session = None
             session.close()
         return Output(turns, self._usage, artifacts, final_rows=final)

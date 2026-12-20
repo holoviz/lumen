@@ -918,12 +918,19 @@ def test_bird_runner_resolves_the_subject_in_a_spawned_worker(tmp_path):
     assert json.loads(line)["name"] == saved["cases"][0]["name"]
 
 
+CLI_HELP = "import runpy; sys.argv = ['tests.evals', '--help']; runpy.run_module('tests.evals', run_name='__main__')"
+
+
 @pytest.mark.parametrize(("hidden", "code", "expected"), [
     (["sqlalchemy"], "import tests.evals.__main__, lumen.evals.bird", ""),
+    (["sqlalchemy"], CLI_HELP, ""),
     (["sqlalchemy"], "from lumen.evals.bird import bird_source; bird_source(__import__('pathlib').Path('x'))", "pip install lumen[sql]"),
+    (["pydantic_evals"], "import lumen.evals.bird", 'pip install "lumen[evals]"'),
     (["sqlalchemy", "pydantic_evals"], "import lumen.evals.bird", 'pip install "lumen[evals]"'),
+    (["pydantic_evals"], CLI_HELP, 'pip install "lumen[evals]"'),
+    (["sqlalchemy", "pydantic_evals"], CLI_HELP, 'pip install "lumen[evals]"'),
 ])
-def test_bird_imports_sqlalchemy_only_to_build_a_source(hidden, code, expected):
+def test_optional_eval_dependencies_fail_with_install_hints(hidden, code, expected):
     blocked = "; ".join(f"sys.modules[{name!r}] = None" for name in hidden)
     result = subprocess.run([sys.executable, "-c", f"import sys; {blocked}; {code}"], capture_output=True, text=True,
                             check=False, cwd=Path(__file__).parents[2])

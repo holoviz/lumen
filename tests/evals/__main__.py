@@ -13,8 +13,6 @@ from datetime import UTC, datetime
 from multiprocessing.connection import wait
 from pathlib import Path
 
-from pydantic_evals import Dataset
-
 from lumen.evals.bird import bird_source, database_path, download_questions
 from lumen.evals.cases import DEFAULT_SCORING
 from lumen.evals.runner import (
@@ -48,7 +46,7 @@ def runnable_cases(dataset, subject, documents_factory):
         return dataset, []
     offline = [case.name for case in dataset.cases if documents_factory(case.inputs)]
     cases = [case for case in dataset.cases if case.name not in offline]
-    return Dataset(name=dataset.name, cases=cases, evaluators=dataset.evaluators), offline
+    return type(dataset)(name=dataset.name, cases=cases, evaluators=dataset.evaluators), offline
 
 
 def main():

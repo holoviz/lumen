@@ -12,14 +12,19 @@ from pydantic_ai.messages import (
 from pydantic_ai.models.function import FunctionModel
 from pydantic_evals import Dataset
 
+from lumen.agent import evals
 from lumen.agent.evals import FlowDashSubject
+from lumen.agent.headless import response_tokens
 from lumen.data.catalog import DocumentChunk
 from lumen.evals.cases import Expected, Inputs
+from lumen.evals.pricing import Pricing
 from lumen.evals.results import Output
 from lumen.evals.runner import artifacts_path, evaluate
 from lumen.evals.scoring import CheckResult
 
 from .cases import DATASET, documents, source
+
+cost = Pricing.cost
 
 
 async def test_documents_change_the_answer_without_creating_pdf_evidence(tmp_path):
@@ -77,9 +82,12 @@ async def test_text_page_request_does_not_make_search_incomplete(query, expected
     assert bool(turn.references) == bool(passages)
 
 
-async def test_text_timeout_includes_completed_requests_from_both_turns():
+async def test_text_timeout_includes_completed_requests_from_both_turns(monkeypatch):
     subject = FlowDashSubject()
     answering = asyncio.Event()
+    normalized, priced = [], []
+    monkeypatch.setattr(evals, 'response_tokens', lambda r: normalized.append(r) or response_tokens(r))
+    monkeypatch.setattr(Pricing, 'cost', lambda self, r: priced.append(r) or cost(self, r))
 
     async def reply(messages, info):
         part = messages[-1].parts[-1]
@@ -95,6 +103,7 @@ async def test_text_timeout_includes_completed_requests_from_both_turns():
     try:
         await asyncio.wait_for(answering.wait(), timeout=10)
         partial = subject.partial_usage()
+        assert subject.partial_usage() == partial
         session = subject._session
     finally:
         task.cancel()
@@ -104,6 +113,7 @@ async def test_text_timeout_includes_completed_requests_from_both_turns():
     assert subject.partial_usage() == partial
     assert subject._session is None
     assert not any(response.parts for response in session.model.responses)
+    assert len(normalized) == len(priced) == 2
 
 
 @pytest.mark.parametrize('abstain', [False, True])
