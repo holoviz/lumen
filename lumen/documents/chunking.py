@@ -59,15 +59,6 @@ class Section:
 type Source = Page | Section
 
 
-def source_windows(source: Source):
-    ranges = source.search_ranges() if isinstance(source, Page) else [(0, len(source.text))]
-    for first, last in ranges:
-        text = source.text[first:last]
-        if text.strip():
-            for start, end in windows(text):
-                yield first + start, first + end
-
-
 @dataclass(frozen=True, slots=True)
 class CellRef:
     cell: TableCell
@@ -123,17 +114,20 @@ def table_windows(page: Page):
             yield (min(r.start for r in group.refs), max(r.end for r in group.refs)), group
 
 
-def index_windows(source: Source):
-    if not isinstance(source, Page) or not source.tables:
-        headings = () if isinstance(source, Page) else source.headings
-        for start, end in source_windows(source):
-            yield start, end, source.text[start:end], headings
+def source_windows(source: Source):
+    if isinstance(source, Page):
+        ranges = source.search_ranges(include_cells=False)
+        headings = ()
+    else:
+        ranges = [(0, len(source.text))]
+        headings = source.headings
+    for first, last in ranges:
+        text = source.text[first:last]
+        if text.strip():
+            for start, end in windows(text):
+                yield first + start, first + end, text[start:end], headings
+    if not isinstance(source, Page):
         return
-    cells = {(a, b) for a, b, _, _ in source.cell_ranges()}
-    for first, last in source.search_ranges():
-        if (first, last) not in cells and source.text[first:last].strip():
-            for a, b in windows(source.text[first:last]):
-                yield first + a, first + b, source.text[first + a:first + b], ()
     for (start, end), group in table_windows(source):
         literal = ' '.join(source.text[r.start:r.end] for r in group.refs)
         yield start, end, literal, (group.heading,)

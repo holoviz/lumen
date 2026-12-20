@@ -184,7 +184,8 @@ def _continues(first, second):
         first.document_id == second.document_id and first.version == second.version and
         first.extraction_id == second.extraction_id and first.method == second.method and
         first.confidence >= .5 and second.confidence >= .5 and first.headers == second.headers and
-        first.header_rows == second.header_rows and first.columns == second.columns and
+        first.header_rows == second.header_rows and len(first.columns) == len(second.columns) and
+        all(abs(a - b) <= 1 for a, b in zip(first.columns, second.columns, strict=True)) and
         (not second.caption or first.caption == second.caption)
     )
 

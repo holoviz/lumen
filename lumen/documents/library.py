@@ -12,7 +12,7 @@ from . import worker
 from .connectors.local import LocalFolder
 from .extractors import ocr
 from .isolation import PodmanLauncher
-from .jobs import HOSTED_PROFILE
+from .jobs import HOSTED_PROFILE, PDFTables
 from .models import (
     Document, DocumentError, Page, Snapshot, Version,
 )
@@ -140,7 +140,7 @@ class DocumentLibrary:
         if current.parser_profile.startswith(HOSTED_PROFILE) and self._launcher is None:
             raise DocumentError('containment_required', 'Hosted documents require the matching sandbox launcher.')
         profile = self.parser_profile() if self._launcher is None else self._launcher.profile
-        if not ocr.matches(current.parser_profile, profile):
+        if not (ocr.matches(current.parser_profile, profile) or PDFTables.matches(current.parser_profile, profile)):
             raise DocumentError('changed', 'Reprocess this document with the installed parser before reading it.')
         return current, None
 

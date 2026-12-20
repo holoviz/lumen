@@ -30,7 +30,7 @@ from typing import TYPE_CHECKING, BinaryIO
 from uuid import uuid4
 
 from .chunking import (
-    WORD, Section, Source, fold, index_windows,
+    WORD, Section, Source, fold, source_windows,
 )
 from .coords import PageGeometry, Quad
 from .models import (
@@ -203,10 +203,9 @@ def _encode(build, source):
         g = source.geometry
         layout = [(s.start, s.end, s.kind, s.region) for s in source.layout]
         words = [(w.start, w.end, w.confidence) for w in source.ocr_words]
+        tables = [asdict(table) for table in source.tables]
         geometry = json.dumps((g.media_box, g.crop_box, g.rotation, g.user_unit, source.page_count, source.status,
-                               layout, words, source.ocr_reason))
-        if source.tables or source.table_error:
-            headings = {'tables': [asdict(table) for table in source.tables], 'error': source.table_error}
+                               layout, words, source.ocr_reason, tables, source.table_error))
         glyphs = Glyphs.pack(source.quads)
     else:
         locator = source.locator
@@ -243,9 +242,10 @@ def _read(db, row, locator) -> Source:
     if data['geometry'] is None:
         return Section(locator, text, tuple(json.loads(data['headings'])))
     media, crop, rotation, unit, count, status, *annotations = json.loads(data['geometry'])
-    # Older builds may lack OCR metadata and, before layout extraction, spans.
+    # Each extraction feature appends its annotations to the page geometry.
     spans = annotations[0] if annotations else ()
-    words, reason = annotations[1:] or ((), None)
+    words, reason = annotations[1:3] or ((), None)
+    tables, table_error = annotations[3:] or ((), None)
     layout = tuple(LayoutSpan(a, b, kind, tuple(region) if region else None) for a, b, kind, region in spans)
     geometry = PageGeometry(tuple(media), tuple(crop), rotation, unit)
     if isinstance(data['glyphs'], bytes):
@@ -255,10 +255,9 @@ def _read(db, row, locator) -> Source:
         glyphs = tuple(tuple(map(tuple, q)) if q else None for q in json.loads(data['glyphs']))
     if len(glyphs) != len(text):
         raise DocumentError('corrupt', 'Glyph data does not match the page text.')
-    metadata = json.loads(data['headings'] or '[]') or {}
     return Page(row['document_id'], row['version'], row['extraction_id'], locator, count, geometry, status, text,
                 glyphs, layout, tuple(OCRWord(*w) for w in words), reason,
-                tables=tuple(map(_table, metadata.get('tables', ()))), table_error=metadata.get('error'))
+                tables=tuple(map(_table, tables)), table_error=table_error)
 
 
 def _terms(words):
@@ -294,7 +293,7 @@ def _rows(build, version, sources, max_chars=MAX_INDEXED_CHARS):
         data = _encode(build, source)
         partial = isinstance(source, Page) and (source.status == 'needs_ocr' or source.table_error is not None)
         locator = data[1]
-        for start, end, text, headings in index_windows(source):
+        for start, end, text, headings in source_windows(source):
             heading = _terms(WORD.findall(fold(' '.join(headings)))) if headings else ''
             literal = fold(text).replace('\r\n', ' ')
             words = WORD.findall(literal)

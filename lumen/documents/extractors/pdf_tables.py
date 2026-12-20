@@ -44,33 +44,61 @@ def _horizontal(page):
 
 
 def _grids(page):
-    if len(page.edges) > 2048 or len(page.chars) > 50_000:
-        raise ValueError('Too many page elements.')
     ruled = [t.cells for t in page.find_tables() if len(t.rows) >= 2 and len(t.columns) >= 2]
     if ruled:
         return 'ruled', ruled
     return 'horizontal', list(_horizontal(page))
 
 
-def detect(data, number):
+def _detect(page):
+    if len(page.edges) > 2048 or len(page.chars) > 50_000:
+        return {'error': 'limit'}
+    method, grids = _grids(page)
+    # pdfminer applies rotation and translates the media origin to (0, 0).
+    # pdfplumber adds the media offset back, but keeps y down from the top.
+    x, y = page.mediabox[:2]
+    return {'method': method, 'grids': [
+        [(l - x, t - y, r - x, b - y) for l, t, r, b in cells] for cells in grids
+    ]}
+
+
+def detect(data, numbers):
     import pdfplumber
 
-    with pdfplumber.open(BytesIO(data), pages=[number]) as pdf:
-        page, = pdf.pages
-        method, grids = _grids(page)
-        # pdfminer applies rotation and translates the media origin to (0, 0).
-        # pdfplumber adds the media offset back, but keeps y down from the top.
-        x, y = page.mediabox[:2]
-        return {'method': method, 'grids': [
-            [(l - x, t - y, r - x, b - y) for l, t, r, b in cells] for cells in grids
-        ]}
+    with pdfplumber.open(BytesIO(data), pages=numbers) as pdf:
+        pages = {page.page_number: page for page in pdf.pages}
+        for number in numbers:
+            if number not in pages:
+                yield {'error': 'invalid_page'}
+                continue
+            page = pages[number]
+            try:
+                yield _detect(page)
+            except (ValueError, OverflowError, IndexError, KeyError, TypeError, RecursionError):
+                yield {'error': 'corrupt'}
+            finally:
+                page.close()
 
 
 if __name__ == '__main__':
     import resource
 
-    _, _, number, memory, seconds = sys.argv
+    _, _, value, memory, seconds = sys.argv
     limits = runpy.run_path(str(Path(__file__).with_name('pdf.py')))
-    limits['limit_resources'](resource, int(memory), int(seconds))
-    result = detect(sys.stdin.buffer.read(), int(number))
-    sys.stdout.write(json.dumps(result, allow_nan=False))
+    try:
+        limits['limit_resources'](resource, int(memory), int(seconds))
+        numbers = json.loads(value)
+        if isinstance(numbers, int):
+            numbers = [numbers]
+        if not 1 <= len(numbers) <= limits['MAX_BATCH']:
+            results = [{'error': 'limit'}]
+        else:
+            results = list(detect(sys.stdin.buffer.read(), numbers))
+        if limits['peak_memory'](resource) > int(memory):
+            results = [{'error': 'memory_limit'}]
+        for result in results:
+            sys.stdout.write(json.dumps(result, allow_nan=False, separators=(',', ':')) + '\n')
+    except ImportError:
+        sys.stdout.write('{"error":"missing_extra"}\n')
+    except MemoryError:
+        sys.stdout.write('{"error":"memory_limit"}\n')

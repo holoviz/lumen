@@ -13,7 +13,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from lumen.documents import DocumentError, worker
+from lumen.documents import DocumentError, DocumentLibrary, worker
 from lumen.documents.chunking import _TOKEN, row_groups
 from lumen.documents.coords import quad
 from lumen.documents.index import PassageIndex
@@ -22,6 +22,7 @@ from lumen.documents.models import Version
 from lumen.documents.policy import Access, Policy
 from lumen.documents.retrieval import IndexedLibrary
 from lumen.documents.store import SQLiteStore
+from lumen.documents.strategy import Tier
 from lumen.documents.tables import stitch
 from lumen.tests.documents.test_layout import at
 from lumen.tests.documents.test_pdf import _serialize, make_pdf, pypdf
@@ -77,6 +78,23 @@ def indexed(tmp_path):
     version = index.publish(store.prepare(collection, 'orders'), BytesIO(data), title='Orders',
                             parser_profile=extractor.profile, extract=extractor)
     return index, version
+
+
+async def test_table_profile_allows_direct_reads_and_reuses_the_index(indexed, monkeypatch):
+    index, version = indexed
+    with DocumentLibrary(index.store) as library:
+        page = await library.read(version.document_id)
+        assert 'Abstract' in page.text and not page.tables
+        tier, reader = await library.prepare_search(index, pages=2, tokens=100, remaining=10_000)
+        assert tier == Tier.DIRECT and await reader.read(version.document_id) == page
+
+        monkeypatch.setattr(index, '_write', lambda *_: pytest.fail('must not replace indexed cells'))
+        tier, reader = await library.prepare_search(index, pages=2, tokens=50_000, remaining=100_000)
+        assert tier == Tier.INDEX
+        with reader:
+            indexed_page = await reader.read(version.document_id)
+            assert indexed_page.text == page.text
+            assert indexed_page.tables[0].headers == HEADERS
 
 
 def test_cell_f1_totals_and_page_lineage(indexed):
@@ -135,6 +153,8 @@ async def test_citation_rechecks_the_specific_cell(indexed):
     hit = next(hit for hit in index.search('28.40').hits if hit.page == 2)
     citation = Citation.from_anchor(hit, 'Orders')
     assert citation.cell == hit.cell and citation.candidate_id == hit.candidate_id
+    with DocumentLibrary(index.store) as direct:
+        assert not await citation.verify(direct)
     with IndexedLibrary(index) as library:
         assert await citation.verify(library)
         other = replace(citation, cell=replace(hit.cell, row=2))
@@ -144,8 +164,14 @@ async def test_citation_rechecks_the_specific_cell(indexed):
 def test_no_stitch_across_different_extractions_signatures_or_page_gaps(indexed):
     index, version = indexed
     first, second = [index.read(version.document_id, n).tables[0] for n in (1, 2)]
-    for mismatch in [dict(extraction_id='e2'), dict(document_id='other'), dict(version='v2'), dict(pages=(3,)),
-                     dict(headers=HEADERS[::-1]), dict(caption='Table 2: Sales'), dict(columns=(12, 45, 98))]:
+    shifted = replace(second, columns=tuple(x + .75 for x in second.columns))
+    joined, = stitch([first, shifted])
+    assert joined.pages == (1, 2)
+    for mismatch in [
+        dict(columns=tuple(x + 1.01 for x in second.columns)), dict(columns=second.columns[:-1]),
+        dict(extraction_id='e2'), dict(document_id='other'), dict(version='v2'), dict(pages=(3,)),
+        dict(headers=HEADERS[::-1]), dict(caption='Table 2: Sales'),
+    ]:
         other = replace(second, **mismatch)
         assert list(stitch([first, other])) == [first, other]
 
@@ -274,6 +300,42 @@ def test_detector_failure_does_not_hide_prose(monkeypatch, bad):
     assert page.resolve('Readable prose').quote == 'Readable prose'
 
 
+def test_batching_preserves_page_numbers_across_empty_and_over_budget_pages(monkeypatch):
+    parse = AsyncMock(wraps=worker._parse)
+    monkeypatch.setattr(worker, '_parse', parse)
+    dense = at(40, 710, 'Readable prose') + b'40 500 m 41 500 l S\n' * 2049
+    pages = extract(make_pdf(sheet(ROWS[:2]), b'', dense, *[sheet([row]) for row in ROWS[2:]]))
+    assert not pages[1].tables and not pages[1].table_error
+    assert pages[2].table_error == 'limit' and 'Readable prose' in pages[2].text
+    assert [p.tables[0].data_rows[0][0].raw for p in pages[3:]] == [row[0] for row in ROWS[2:]]
+    operations = [call.args[2][0] for call in parse.await_args_list]
+    assert operations.count('page') == 3
+    assert operations.count('tables') == 2
+
+
+def test_missing_helper_dependency_aborts_publication_once(indexed, monkeypatch):
+    index, version = indexed
+    original = worker._parse
+    attempts = 0
+
+    async def parse(data, helper, args, limits):
+        nonlocal attempts
+        if args[0] == 'tables':
+            attempts += 1
+            return b'{"error":"missing_extra"}'
+        return await original(data, helper, args, limits)
+
+    monkeypatch.setattr(worker, '_parse', parse)
+    collection = index.store.create_collection(Policy(assistant=True))
+    data = make_pdf(sheet(ROWS), sheet(ROWS))
+    extractor = PDFTables()
+    with pytest.raises(DocumentError, match='docs-tables') as error:
+        index.publish(index.store.prepare(collection, 'missing'), BytesIO(data), title='Missing',
+                      parser_profile=extractor.profile, extract=extractor)
+    assert error.value.code == 'missing_extra' and attempts == 1
+    assert [doc.document_id for doc in index.store.list()] == [version.document_id]
+
+
 def test_missing_optional_extra_has_an_install_hint(monkeypatch):
     def missing(name):
         raise PackageNotFoundError(name)
@@ -283,6 +345,15 @@ def test_missing_optional_extra_has_an_install_hint(monkeypatch):
         _ = PDFTables().profile
 
 
+def test_only_the_matching_text_parser_can_read_the_table_profile():
+    local = DocumentLibrary.parser_profile()
+    hosted = 'podman-v1:image'
+    for profile, base in [(PDFTables().profile, local), (PDFTables(launcher=AsyncMock(profile=hosted)).profile, hosted)]:
+        assert PDFTables.matches(profile, base)
+        assert not PDFTables.matches(profile, base + '-other')
+        assert not PDFTables.matches(profile + ':unknown', base)
+
+
 def test_hosted_detector_never_falls_back_to_local(monkeypatch):
     data = make_pdf(at(40, 710, 'Hosted'))
     page, = extract(data)
@@ -290,8 +361,9 @@ def test_hosted_detector_never_falls_back_to_local(monkeypatch):
     monkeypatch.setattr(worker, '_parse', local)
     launcher = AsyncMock(profile='podman-v1:image', limits=worker.Limits())
     launcher.read_page.return_value = page
-    launcher._run.side_effect = DocumentError('containment_required', 'Image failed')
+    launcher.detect_tables.side_effect = DocumentError('containment_required', 'Image failed')
     with pytest.raises(DocumentError, match='Image failed'):
         extract(data, launcher=launcher)
-    assert launcher._run.await_args.args[:3] == (data, 'tables', 1)
+    launcher.check.assert_awaited_once_with(tables=True)
+    launcher.detect_tables.assert_awaited_once_with(data, [1])
     local.assert_not_called()

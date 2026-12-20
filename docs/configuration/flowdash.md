@@ -135,7 +135,9 @@ For PDFs already published to a project store, `await reader.prepare_search(inde
 
 ### Check PDF tables against the page
 
-Install `lumen[docs-tables]` to look for ruled tables and simple rows separated by horizontal rules. This is an opt-in extraction profile for `PassageIndex`. It adds a separate pdfplumber process per text page and never creates a SQL source. For a trusted local file, use the `store` from the queue example and grant assistant access only if you intend to search these documents:
+Install `lumen[docs-tables]` to look for ruled tables and simple rows separated by horizontal rules. `PDFTables` uses a separate parser profile and never creates a SQL source. Use `PassageIndex.publish` only for **trusted local files**. It bypasses queue validation and lease checks. The hosted queue does not publish tables.
+
+Use the `store` from the local queue example and grant assistant access only if you intend to search these documents:
 
 ```python
 from lumen.documents.index import PassageIndex
@@ -158,11 +160,13 @@ for table in stitch(t for page in pages for t in page.tables):
         print([(cell.raw, cell.suggested_value, cell.warnings) for cell in row])
 ```
 
-Use `IndexedLibrary(index)` for these publications. Search ranks groups of rows with their column headings, but quotes only the original text. On a table hit, `hit.cell` identifies the page, zero-based row and column, and the cell's unrotated PDF quad. `hit.quads` locates the quoted glyphs. A long row can have several search entries. `stitch` keeps each page's header cells in `rows` and leaves them out of `data_rows`.
+Use `IndexedLibrary(index)` to search tables and verify cell citations. Direct reads through `DocumentLibrary` return the page text without table metadata, so they cannot verify a cell citation. `prepare_search` reuses the saved cells when it selects the index. Search ranks groups of rows with their column headings, but quotes only the original text. On a table hit, `hit.cell` identifies the page, zero-based row and column, and the cell's unrotated PDF quad. `hit.quads` locates the quoted glyphs. A long row can have several search entries. `stitch` keeps each page's header cells in `rows` and leaves them out of `data_rows`.
 
-Check the original before using the suggestions. Confidence is a heuristic, not a probability. A sparse grid can be a diagram, a heading can span columns, and `1,234` may have more than one interpretation. The detector skips borderless prose and limits each page to 16 grids, each with at most 64 columns and 4,096 positions. A detector failure sets `page.table_error` and marks search coverage partial. The prose stays readable.
+Check the original before using the suggestions. Confidence is a heuristic, not a probability. A sparse grid can be a diagram, a heading can span columns, and `1,234` may have more than one interpretation. The detector skips borderless prose and limits each page to 16 grids, each with at most 64 columns and 4,096 positions. A page failure sets `page.table_error` and marks search coverage partial. The prose stays readable. A missing detector dependency stops publication with an installation hint.
 
-For hosted files use `PDFTables(launcher=launcher)` after checking the launcher below. Install `pdfplumber>=0.11.7,<0.12` in the same pinned image and copy `extractors/pdf_tables.py` alongside `pdf.py`. Never use the local profile for an upload.
+PDFium reads the text and a separate pdfplumber process finds the grids. Both read up to five pages per batch. In one quick run on Apple silicon with Python 3.14, extraction took 2.92 seconds for a generated 40-page PDF with one six-row table per page (73 ms per page, excluding indexing).
+
+The optional `PDFTables(launcher=...)` helper is only for reprocessing files that already passed the hosted queue. It needs `pdfplumber>=0.11.7,<0.12` and `/opt/parser/pdf_tables.py` in the pinned image. Never send an upload directly to `publish`.
 
 ### Recognize scanned PDF pages
 

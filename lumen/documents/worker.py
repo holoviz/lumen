@@ -35,6 +35,7 @@ _TIMEOUT = 60
 _MAX_OUTPUT = 8 * 1024 * 1024
 _ERRORS = {
     'missing_extra': 'Install lumen[docs] to read PDF pages.',
+    'limit': 'Too many page elements for table detection.',
     'encrypted': 'Encrypted PDFs are not supported.',
     'empty': 'PDF has no pages.',
     'corrupt': 'Cannot read this PDF. It may be damaged or incomplete.',
@@ -300,6 +301,26 @@ async def read_pages(data, document_id, version, extraction_id, numbers):
         raise DocumentError('corrupt', _ERRORS['corrupt'])
     return [await asyncio.to_thread(_decode, line, document_id, version, extraction_id, n)
             for n, line in zip(numbers, lines, strict=True)]
+
+
+def _table_args(numbers, limits):
+    if not 1 <= len(numbers) <= MAX_BATCH or any(type(n) is not int or not 1 <= n <= limits.pages for n in numbers):
+        raise DocumentError('invalid_page', _ERRORS['invalid_page'])
+    return 'tables', json.dumps(numbers), limits.rss
+
+
+async def detect_tables(data: bytes, numbers: list[int], limits: Limits) -> bytes:
+    helper = _HELPER.with_name('pdf_tables.py')
+    return await _parse(data, helper, _table_args(numbers, limits), limits)
+
+
+def table_result(payload):
+    try:
+        if len(payload) > 1024 * 1024 or payload.count(b',') > 65536:
+            raise ValueError('Too many table elements.')
+        return _result(payload, {'method', 'grids'})
+    except (ValueError, KeyError, TypeError, RecursionError, OverflowError) as exc:
+        raise DocumentError('invalid_grid', 'Invalid table result.') from exc
 
 
 def _page_count(payload, limits):

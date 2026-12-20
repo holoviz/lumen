@@ -189,7 +189,7 @@ class Page:
         return sorted((start, end, table.candidate_id, cell) for table in self.tables
                       for row in table.rows for cell in row for start, end in cell.ranges)
 
-    def search_ranges(self):
+    def search_ranges(self, *, include_cells=True):
         """Keep each table match inside its own source cell."""
         cells = iter(self.cell_ranges())
         current = next(cells, None)
@@ -198,7 +198,7 @@ class Page:
                 left, right, _, _ = current
                 if start < left:
                     yield start, left
-                if start <= left and right <= end:
+                if include_cells and start <= left and right <= end:
                     yield left, right
                 start = max(start, right)
                 current = next(cells, None)
