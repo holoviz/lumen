@@ -633,7 +633,7 @@ def test_sql_prefilter_basic():
         "SELECT n_genes FROM obs",
         conditions=[("obs", [("obs_id", ["cell1", "cell2"])])]
     )
-    expected = 'SELECT n_genes FROM (SELECT * FROM "obs" WHERE "obs_id" IN (\'cell1\', \'cell2\')) AS obs'
+    expected = 'SELECT n_genes FROM (SELECT * FROM obs WHERE "obs_id" IN (\'cell1\', \'cell2\')) AS obs'
     assert result == expected
 
 
@@ -643,7 +643,7 @@ def test_sql_prefilter_multiple_conditions():
         "SELECT n_genes FROM obs",
         conditions=[("obs", [("obs_id", ["cell1", "cell2"]), ("cell_type", "T-cell")])]
     )
-    expected = 'SELECT n_genes FROM (SELECT * FROM "obs" WHERE "obs_id" IN (\'cell1\', \'cell2\') AND "cell_type" = \'T-cell\') AS obs'
+    expected = 'SELECT n_genes FROM (SELECT * FROM obs WHERE "obs_id" IN (\'cell1\', \'cell2\') AND "cell_type" = \'T-cell\') AS obs'
     assert result == expected
 
 
@@ -659,8 +659,8 @@ def test_sql_prefilter_multiple_tables():
     # Note: The exact formatting may vary, but should contain both filtered subqueries
     assert '"obs_id" IN (\'cell1\', \'cell2\')' in result
     assert '"var_id" IN (\'gene1\', \'gene2\')' in result
-    assert 'SELECT * FROM "obs"' in result
-    assert 'SELECT * FROM "var"' in result
+    assert 'SELECT * FROM obs' in result
+    assert 'SELECT * FROM var' in result
 
 
 def test_sql_prefilter_no_conditions():
@@ -688,7 +688,7 @@ def test_sql_prefilter_numeric_conditions():
         "SELECT * FROM data",
         conditions=[("data", [("score", 85), ("count", [100, 200, 300])])]
     )
-    expected = 'SELECT * FROM (SELECT * FROM "data" WHERE "score" = 85 AND "count" IN (\'100\', \'200\', \'300\')) AS data'
+    expected = 'SELECT * FROM (SELECT * FROM data WHERE "score" = 85 AND "count" IN (\'100\', \'200\', \'300\')) AS data'
     assert result == expected
 
 
@@ -698,7 +698,7 @@ def test_sql_prefilter_none_conditions():
         "SELECT * FROM data",
         conditions=[("data", [("nullable_col", None)])]
     )
-    expected = 'SELECT * FROM (SELECT * FROM "data" WHERE "nullable_col" IS NULL) AS data'
+    expected = 'SELECT * FROM (SELECT * FROM data WHERE "nullable_col" IS NULL) AS data'
     assert result == expected
 
 
@@ -708,7 +708,7 @@ def test_sql_prefilter_mixed_none_conditions():
         "SELECT * FROM data",
         conditions=[("data", [("status", ["active", None, "pending"])])]
     )
-    expected = 'SELECT * FROM (SELECT * FROM "data" WHERE "status" IS NULL OR "status" IN (\'active\', \'pending\')) AS data'
+    expected = 'SELECT * FROM (SELECT * FROM data WHERE "status" IS NULL OR "status" IN (\'active\', \'pending\')) AS data'
     assert result == expected
 
 
@@ -718,7 +718,7 @@ def test_sql_prefilter_date_conditions():
         "SELECT * FROM events",
         conditions=[("events", [("event_date", dt.date(2023, 1, 15))])]
     )
-    expected = 'SELECT * FROM (SELECT * FROM "events" WHERE "event_date" BETWEEN \'2023-01-15 00:00:00\' AND \'2023-01-15 23:59:59\') AS events'
+    expected = 'SELECT * FROM (SELECT * FROM events WHERE "event_date" BETWEEN \'2023-01-15 00:00:00\' AND \'2023-01-15 23:59:59\') AS events'
     assert result == expected
 
 
@@ -728,7 +728,7 @@ def test_sql_prefilter_datetime_conditions():
         "SELECT * FROM events",
         conditions=[("events", [("created_at", dt.datetime(2023, 1, 15, 10, 30, 0))])]
     )
-    expected = 'SELECT * FROM (SELECT * FROM "events" WHERE "created_at" = \'2023-01-15 10:30:00\') AS events'
+    expected = 'SELECT * FROM (SELECT * FROM events WHERE "created_at" = \'2023-01-15 10:30:00\') AS events'
     assert result == expected
 
 
@@ -738,7 +738,7 @@ def test_sql_prefilter_date_range_conditions():
         "SELECT * FROM events",
         conditions=[("events", [("event_date", (dt.date(2023, 1, 1), dt.date(2023, 1, 31)))])]
     )
-    expected = 'SELECT * FROM (SELECT * FROM "events" WHERE "event_date" BETWEEN \'2023-01-01 00:00:00\' AND \'2023-01-31 23:59:59\') AS events'
+    expected = 'SELECT * FROM (SELECT * FROM events WHERE "event_date" BETWEEN \'2023-01-01 00:00:00\' AND \'2023-01-31 23:59:59\') AS events'
     assert result == expected
 
 
@@ -748,7 +748,7 @@ def test_sql_prefilter_datetime_range_conditions():
         "SELECT * FROM events",
         conditions=[("events", [("created_at", (dt.datetime(2023, 1, 1, 9, 0), dt.datetime(2023, 1, 1, 17, 0)))])]
     )
-    expected = 'SELECT * FROM (SELECT * FROM "events" WHERE "created_at" BETWEEN \'2023-01-01 09:00:00\' AND \'2023-01-01 17:00:00\') AS events'
+    expected = 'SELECT * FROM (SELECT * FROM events WHERE "created_at" BETWEEN \'2023-01-01 09:00:00\' AND \'2023-01-01 17:00:00\') AS events'
     assert result == expected
 
 
@@ -824,7 +824,7 @@ def test_sql_prefilter_all_none_list():
         "SELECT * FROM data",
         conditions=[("data", [("nullable_field", [None, None])])]
     )
-    expected = 'SELECT * FROM (SELECT * FROM "data" WHERE "nullable_field" IS NULL) AS data'
+    expected = 'SELECT * FROM (SELECT * FROM data WHERE "nullable_field" IS NULL) AS data'
     assert result == expected
 
 
@@ -1764,3 +1764,10 @@ def test_sql_filter_never_renders_a_range_as_a_value():
     result = transform.apply("SELECT * FROM TABLE")
     assert "Range" not in result
     assert result == "SELECT * FROM TABLE"
+
+
+def test_sql_prefilter_keeps_the_schema_and_alias_of_the_table():
+    result = SQLPreFilter.apply_to(
+        'SELECT "S".id FROM west.sales AS "S"', conditions=[("sales", [("kind", "a")])]
+    )
+    assert result == 'SELECT "S".id FROM (SELECT * FROM west.sales WHERE "kind" = \'a\') AS "S"'

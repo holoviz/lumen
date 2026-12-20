@@ -52,6 +52,37 @@ BASE_ROWS = {
 }
 
 
+def _orders_source():
+    """1000 orders, the first 200 in the west, and a ``sales`` table in two schemas with different ids."""
+    pytest.importorskip("duckdb")
+    from lumen.sources.duckdb import DuckDBSource
+
+    src = DuckDBSource(uri=":memory:", tables={
+        "orders": "SELECT * FROM orders", "sales": "SELECT * FROM sales", "west.sales": "SELECT * FROM west.sales",
+    })
+    src._connection.execute(
+        "CREATE TABLE orders AS SELECT i::INTEGER AS id, CASE WHEN i < 200 THEN 'west' ELSE 'east' END AS region, "
+        "(i % 7)::INTEGER AS amount FROM range(1000) t(i)"
+    )
+    src._connection.execute("CREATE SCHEMA west")
+    src._connection.execute("CREATE TABLE west.sales AS SELECT 11 AS id, 'a' AS kind")
+    src._connection.execute("CREATE TABLE sales AS SELECT 22 AS id, 'a' AS kind")
+    return src
+
+
+def _prefiltered_pipeline(sql: str) -> Pipeline:
+    from lumen.flowdash.metrics import MetricPreFilter
+
+    src = _orders_source()
+    query = src.create_sql_expr_source({"q": sql}, materialize=False)
+    tables = {"orders": ["id", "region", "amount"], "sales": ["id", "kind"], "west.sales": ["id", "kind"]}
+    return Pipeline(source=query, table="q", sql_transforms=[MetricPreFilter(tables=tables, write="duckdb")])
+
+
+def _rows(pipeline: Pipeline) -> list[tuple]:
+    return sorted(tuple(row) for row in pipeline.to_frame().to_pandas().itertuples(index=False, name=None))
+
+
 def _make_duckdb_pipeline() -> Pipeline:
     pytest.importorskip("duckdb")
     from lumen.sources.duckdb import DuckDBSource
@@ -921,6 +952,65 @@ class TestFiltersAreNeverDropped:
         assert p_new is p
         assert [u.column for u in unapplied] == ["year"]
         assert "tables the query reads" in unapplied[0].reason
+
+    @pytest.mark.parametrize("sql, expected", [
+        ("SELECT count(*) AS n, (SELECT count(*) FROM orders) AS total FROM orders", [(200, 1000)]),
+        ("SELECT o.id AS n, (SELECT count(*) FROM orders i WHERE i.amount = o.amount) AS total "
+         "FROM orders o WHERE o.id = 0", [(0, 143)]),
+        ("SELECT count(*) AS n, (SELECT count(*) FROM (WITH orders AS (SELECT 1 AS x) SELECT * FROM orders)) AS total "
+         "FROM orders", [(200, 1)]),
+        ("WITH totals AS (SELECT count(*) AS total FROM orders) SELECT count(*) AS n, max(total) AS total "
+         "FROM orders, totals", [(200, 1000)]),
+        ("SELECT count(*) AS n, 0 AS total FROM orders WHERE amount = 0 "
+         "UNION ALL SELECT count(*), 1 FROM orders WHERE amount = 1", [(29, 0), (29, 1)]),
+        ("SELECT amount AS n, 0 AS total FROM orders EXCEPT SELECT amount, 0 FROM orders WHERE id >= 990", []),
+        ("SELECT count(*) AS n, (SELECT count(*) FROM main.orders) AS total FROM memory.main.orders", [(200, 1000)]),
+    ], ids=[
+        "scalar_total", "correlated_total", "nested_cte_shadowing", "cte_total", "union_arms", "except_right",
+        "default_schema",
+    ])
+    def test_prefilter_keeps_totals_the_query_reads_elsewhere(self, sql, expected):
+        p = _prefiltered_pipeline(sql)
+        p_west, unapplied = p.apply_filters([Predicate("region", "eq", "west")])
+        assert unapplied == []
+        assert _rows(p_west) == expected
+
+    @pytest.mark.parametrize("sql", [
+        "SELECT id FROM west.sales", "SELECT s.id FROM west.sales AS s", "SELECT id FROM West.Sales",
+    ])
+    def test_prefilter_keeps_the_schema_of_the_table(self, sql):
+        p = _prefiltered_pipeline(sql)
+        p_a, unapplied = p.apply_filters([Predicate("kind", "eq", "a")])
+        assert unapplied == []
+        assert _rows(p_a) == [(11,)]
+
+    @pytest.mark.parametrize("sql, column", [
+        ("SELECT count(*) AS n FROM orders a JOIN orders b ON a.id = b.id", "region"),
+        ("SELECT w.id AS w_id, d.id AS d_id FROM west.sales w CROSS JOIN sales d", "kind"),
+    ], ids=["self_join", "schema_collision"])
+    def test_prefilter_with_two_owners_is_unapplied(self, sql, column):
+        p = _prefiltered_pipeline(sql)
+        p_new, unapplied = p.apply_filters([Predicate(column, "eq", "west")])
+        assert p_new is p
+        assert [u.column for u in unapplied] == [column]
+        assert "more than one table" in unapplied[0].reason
+
+    def test_prefilter_narrows_a_table_the_prefilter_already_filters(self):
+        from lumen.data.predicates import Eq
+
+        p = _prefiltered_pipeline("SELECT count(*) AS n, (SELECT count(*) FROM orders) AS total FROM orders")
+        prefilter = p.sql_transforms[0]
+        p.sql_transforms = [type(prefilter)(tables=prefilter.tables, predicates={"orders": [Eq("region", "west")]}, write="duckdb")]
+        p_zero, unapplied = p.apply_filters([Predicate("amount", "eq", 0)])
+        assert unapplied == []
+        assert _rows(p_zero) == [(29, 1000)]
+
+    def test_prefilter_keeps_a_quoted_alias(self):
+        p = _prefiltered_pipeline('SELECT "O".id FROM orders AS "O" WHERE "O".id < 3 ORDER BY "O".id')
+        p_west, unapplied = p.apply_filters([Predicate("region", "eq", "west")])
+        assert unapplied == []
+        assert _rows(p_west) == [(0,), (1,), (2,)]
+        assert 'AS "O"' in p_west.compiled_sql()
 
     def test_compound_predicates_coerce_each_leaf(self):
         p = _make_duckdb_pipeline()

@@ -72,6 +72,9 @@ from panel_flowdash.auth import Permission
 from sqlglot import exp
 
 from ..data import predicates as P
+from ..data.relations import (
+    filtered_relation, outer_relations, outermost_selects,
+)
 from ..sources.base import BaseSQLSource, Source
 from ..transforms.sql import NO_BOOLEAN_LITERALS, MetricAggregate, SQLPreFilter
 from .access import parse_access
@@ -958,35 +961,19 @@ class MetricPreFilter(SQLPreFilter):
     def prefilter_tables(self) -> dict[str, list[str]]:
         return self.tables
 
-    @staticmethod
-    def top_level_tables(parsed: exp.Expression) -> list[exp.Table]:
-        """The tables in the FROM and JOINs of the SELECTs whose rows are the result, see ``outermost_selects``."""
-        found = []
-        for select in outermost_selects(parsed):
-            sources = [select.args.get("from_", select.args.get("from")), *(select.args.get("joins") or [])]
-            found += [s.this for s in sources if s is not None and isinstance(s.this, exp.Table)]
-        return found
-
-    def _filtered_table(self, table: str, alias: str | None = None) -> exp.Subquery:
-        """``table`` as a subquery keeping the rows its predicates match."""
-        query = exp.select("*").from_(exp.Table(this=exp.Identifier(this=table, quoted=True)))
-        where = P.compile_predicates(
+    def _where(self, table: str) -> exp.Expression | None:
+        return P.compile_predicates(
             self.predicates.get(table) or (), dialect=P.normalize_dialect(self.write),
             column_types=self.column_types.get(table),
         )
-        if where is not None:
-            query = query.where(where)
-        return query.subquery(alias=alias or table)
 
     def apply(self, sql_in: str) -> str:
         if not any(self.predicates.values()):
             return sql_in
         expression = self.parse_sql(sql_in)
-        ctes = {cte.alias_or_name.lower() for cte in expression.find_all(exp.CTE)}
-        for table in self.top_level_tables(expression):
-            if (self.predicates.get(table.name) and table.name.lower() not in ctes
-                    and isinstance(table.this, exp.Identifier)):
-                table.replace(self._filtered_table(table.name, table.alias or None))
+        for relations in outer_relations(expression, [t for t, preds in self.predicates.items() if preds]):
+            for table, reference in relations:
+                reference.replace(filtered_relation(reference, self._where(table)))
         return self.to_sql(expression)
 
     def input_rows(self, field: str, sql_in: str) -> str | None:
@@ -998,7 +985,13 @@ class MetricPreFilter(SQLPreFilter):
         table = next((name for name, columns in self.tables.items() if field in columns), None)
         if table is None:
             return None
-        return self.to_sql(exp.select("*").from_(self._filtered_table(table)))
+        try:
+            parsed = self.parse_sql(sql_in) if sql_in else None
+        except sqlglot.errors.ParseError:
+            parsed = None
+        found = [ref for relations in outer_relations(parsed, [table]) for _, ref in relations] if parsed else []
+        reference = found[0] if found else exp.table_(*reversed(table.split(".")), quoted=True)
+        return self.to_sql(exp.select("*").from_(filtered_relation(reference, self._where(table))))
 
 
 @dataclass
@@ -1211,24 +1204,6 @@ def _dimension_condition(column: str, value: Any, dialect: str | None) -> exp.Ex
     if isinstance(value, list):
         return target.isin(*map(item, value)) if value else None
     return target.eq(item(value))
-
-
-def outermost_selects(parsed: exp.Expression) -> list[exp.Select]:
-    """
-    The SELECTs whose rows are the result of ``parsed``: the query itself,
-    each branch of a UNION, and the left side of an EXCEPT or INTERSECT,
-    where a filter narrows the result as it would on its own. A subquery,
-    a CTE and the right side of EXCEPT are never among them.
-    """
-    if isinstance(parsed, exp.Select):
-        return [parsed]
-    if isinstance(parsed, exp.Union):
-        return [*outermost_selects(parsed.this), *outermost_selects(parsed.expression)]
-    if isinstance(parsed, (exp.Except, exp.Intersect)):
-        return outermost_selects(parsed.this)
-    if isinstance(parsed, exp.Subquery):
-        return outermost_selects(parsed.this)
-    return []
 
 
 def _empty_list(node: exp.In, values: Mapping[str, Any], metric: Metric) -> str | None:

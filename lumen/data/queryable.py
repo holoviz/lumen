@@ -28,6 +28,7 @@ from ..transforms.sql import (
     MetricAggregate, SQLGroupBy, SQLLimit, SQLTransform,
 )
 from . import predicates as P
+from .relations import column_owners, filtered_relation
 
 if TYPE_CHECKING:
     from panel_flowdash.queryable import ColumnMeta
@@ -781,49 +782,41 @@ def apply_prefilter_predicates(
 ) -> tuple[str, list[SQLPredicate], list[tuple[SQLPredicate, str]]]:
     """Filter the tables a query reads on columns its result does not have.
 
-    *tables* maps each table the query reads to its columns. Returns the new
-    SQL, the predicates left for the result, and the predicates whose tables
-    the query does not read directly, each with the reason it was not applied.
+    *tables* maps each table the query reads to its columns. A filter only
+    narrows the references to them in the FROM and JOINs of the SELECTs
+    whose rows are the result (see ``outer_relations``), so a total a
+    subquery, a CTE or the right side of an EXCEPT reads keeps every row.
+    Returns the new SQL, the predicates left for the result, and the
+    predicates that could not be pushed, each with the reason.
     """
-    by_table: dict[str, list[SQLPredicate]] = {}
-    owned: list[tuple[SQLPredicate, list[str]]] = []
+    owned: list[tuple[SQLPredicate, str]] = []
     remaining: list[SQLPredicate] = []
     for pred in predicates:
         cols = pred.columns
         if len(cols) == 1 and (col := next(iter(cols))) not in output_names:
-            owners = [t for t, tcols in tables.items() if col in tcols]
-            if owners:
-                for t in owners:
-                    by_table.setdefault(t, []).append(pred)
-                owned.append((pred, owners))
+            if any(col in tcols for tcols in tables.values()):
+                owned.append((pred, col))
                 continue
         remaining.append(pred)
 
-    if not by_table:
+    if not owned:
         return sql_in, remaining, []
 
     ast = sqlglot.parse_one(sql_in, read=dialect)
-    ctes = {cte.alias_or_name.lower() for cte in ast.find_all(exp.CTE)}
-    replaced: set[str] = set()
+    targets: dict[int, tuple[exp.Table, list[SQLPredicate]]] = {}
+    unapplied: list[tuple[SQLPredicate, str]] = []
+    for pred, col in owned:
+        owners = column_owners(ast, tables, col)
+        if owners is None:
+            unapplied.append((pred, f"more than one table the query reads has {col!r}"))
+        elif not owners:
+            unapplied.append((pred, f"cannot push filter on {col!r} into the tables the query reads"))
+        for _, table in owners or ():
+            targets.setdefault(id(table), (table, []))[1].append(pred)
 
-    def _replace(node: exp.Expression) -> exp.Expression:
-        if (
-            isinstance(node, exp.Table)
-            and node.name in by_table
-            and node.name.lower() not in ctes
-            and isinstance(node.this, exp.Identifier)
-        ):
-            replaced.add(node.name)
-            where_expr = P.compile_predicates(by_table[node.name], dialect=dialect, column_types=column_types)
-            sub = exp.select("*").from_(exp.Table(this=exp.Identifier(this=node.name, quoted=True)))
-            if where_expr is not None:
-                sub = sub.where(where_expr)
-            return sub.subquery(alias=node.alias or node.name)
-        return node
-
-    sql_out = ast.transform(_replace).sql(dialect=dialect)
-    unapplied = [
-        (pred, f"cannot push filter on {next(iter(pred.columns))!r} into the tables the query reads")
-        for pred, owners in owned if not replaced.intersection(owners)
-    ]
-    return sql_out, remaining, unapplied
+    if not targets:
+        return sql_in, remaining, unapplied
+    for table, preds in targets.values():
+        where = P.compile_predicates(preds, dialect=dialect, column_types=column_types)
+        table.replace(filtered_relation(table, where))
+    return ast.sql(dialect=dialect), remaining, unapplied

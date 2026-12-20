@@ -358,6 +358,93 @@ def test_a_sql_metric_filter_coerces_values_to_the_column_type_without_schema_qu
     assert executed == []
 
 
+ORDERS_PROJECT = """\
+metrics:
+  share:
+    description: Orders and all orders.
+    source: data
+    sql: SELECT count(*) AS n, (SELECT count(*) FROM orders) AS total FROM orders
+  peers:
+    description: Orders with the amount of order 0.
+    source: data
+    sql: |
+      SELECT o.id AS n, (SELECT count(*) FROM orders i WHERE i.amount = o.amount) AS total
+      FROM orders o WHERE o.id = 0
+  arms:
+    description: Orders by amount.
+    source: data
+    sql: |
+      SELECT count(*) AS n, 0 AS total FROM orders WHERE amount = 0
+      UNION ALL SELECT count(*), 1 FROM orders WHERE amount = 1
+  pairs:
+    description: Orders joined to themselves.
+    source: data
+    sql: SELECT count(*) AS n FROM orders a JOIN orders b ON a.id = b.id
+  quoted:
+    description: Orders under a quoted alias.
+    source: data
+    sql: SELECT "O".id FROM orders AS "O" WHERE "O".id < 3 ORDER BY "O".id
+"""
+
+
+@pytest.fixture
+def orders():
+    """1000 orders, the first 200 in the west."""
+    source = DuckDBSource(uri=":memory:", tables={"orders": "SELECT * FROM orders"})
+    source._connection.execute(
+        "CREATE TABLE orders AS SELECT i::INTEGER AS id, CASE WHEN i < 200 THEN 'west' ELSE 'east' END AS region, "
+        "(i % 7)::INTEGER AS amount FROM range(1000) t(i)"
+    )
+    return source
+
+
+@pytest.fixture
+def west(tmp_path):
+    """A SQLite source listing ``west.sales`` from an attached database and ``orders`` from its own."""
+    from sqlalchemy import create_engine, event
+
+    main, attached = tmp_path / "main.db", tmp_path / "west.db"
+    with sqlite3.connect(attached) as conn:
+        conn.execute("CREATE TABLE sales AS SELECT 11 AS id, 'a' AS kind UNION ALL SELECT 12, 'b'")
+    with sqlite3.connect(main) as conn:
+        conn.execute("CREATE TABLE orders AS SELECT 22 AS id, 'a' AS kind")
+    engine = create_engine(f"sqlite:///{main}")
+    event.listen(engine, "connect", lambda conn, _: conn.execute(f"ATTACH DATABASE '{attached}' AS west"))
+    return SQLAlchemySource(url=f"sqlite:///{main}", engine=engine)
+
+
+@pytest.mark.parametrize("name, expected", [
+    ("share", [(200, 1000)]), ("peers", [(0, 143)]), ("arms", [(29, 0), (29, 1)]),
+])
+def test_a_sql_metric_filter_keeps_the_totals_its_query_reads_elsewhere(orders, name, expected):
+    pipeline = metric_pipeline(metrics_for(orders, ORDERS_PROJECT)[name], orders, Query())
+    assert sorted(run(filtered_pipeline(pipeline, "region", "west"))) == expected
+
+
+@pytest.mark.parametrize("sql", ["SELECT s.id FROM west.sales AS s", "SELECT id FROM WEST.SALES"])
+def test_a_sql_metric_filter_keeps_the_schema_of_the_table(west, sql):
+    text = f"metrics:\n  west_ids:\n    description: Sales in the west.\n    source: data\n    sql: {sql}\n"
+    pipeline = metric_pipeline(metrics_for(west, text)["west_ids"], west, Query())
+    filtered = filtered_pipeline(pipeline, "kind", "a")
+    assert list(filtered.sql_transforms[0].predicates) == ["west.sales"]
+    assert run(filtered) == [(11,)]
+    rows = filtered.sql_transforms[0].input_rows("kind", pipeline.source.get_sql_expr(pipeline.table))
+    assert pipeline.source.execute(rows)["id"].tolist() == [11]
+
+
+def test_a_sql_metric_filter_on_a_table_read_twice_is_refused(orders):
+    pipeline = metric_pipeline(metrics_for(orders, ORDERS_PROJECT)["pairs"], orders, Query())
+    with pytest.raises(ValueError, match="more than one table the query reads has 'region'"):
+        filtered_pipeline(pipeline, "region", "west")
+
+
+def test_a_sql_metric_filter_keeps_a_quoted_alias(orders):
+    pipeline = metric_pipeline(metrics_for(orders, ORDERS_PROJECT)["quoted"], orders, Query())
+    filtered = filtered_pipeline(pipeline, "region", "west")
+    assert run(filtered) == [(0,), (1,), (2,)]
+    assert 'AS "O"' in pipeline_sql(filtered)
+
+
 def test_a_metric_reads_the_rows_holding_a_column_its_result_lacks(duck):
     capacity = metrics_for(duck)["capacity"]
     by_state = metric_pipeline(capacity, duck, Query(["capacity_mw"], ["state"]))

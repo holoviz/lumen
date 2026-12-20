@@ -23,6 +23,7 @@ from sqlglot.expressions import (
 from sqlglot.optimizer import optimize
 
 from ..config import SOURCE_TABLE_SEPARATOR
+from ..data.relations import filtered_relation
 from ..util import detect_file_encoding
 from .base import (
     Range, Transform, _is_range, parse_conditions, spec_conditions,
@@ -1017,9 +1018,8 @@ class SQLPreFilter(SQLFilterBase):
                 if isinstance(node, Table):
                     name = str(node.this).strip('"\'')
                     if name in table_conditions:
-                        return self._create_filtered_subquery(
-                            name, table_conditions[name], node.alias
-                        )
+                        filters = self._build_filter_conditions(table_conditions[name])
+                        return filtered_relation(node, and_(*filters) if filters else None)
                 return node
 
             replaced_expression = expression.transform(_replace_matching_tables)
@@ -1029,38 +1029,6 @@ class SQLPreFilter(SQLFilterBase):
             # If transformation fails, return original SQL
             self.param.warning(f"SQLPreFilter failed to apply: {e}")
             return sql_in
-
-    def _create_filtered_subquery(self, table_name: str, filter_conditions: list, alias: str | None = None) -> Table:
-        """
-        Create a filtered subquery for a table.
-
-        Parameters
-        ----------
-        table_name : str
-            Name of the table to filter
-        filter_conditions : list
-            List of (column, value) tuples for filtering
-        alias : str, optional
-            Alias for the table
-
-        Returns
-        -------
-        Table
-            Subquery expression that can replace the original table
-        """
-
-        # Start with SELECT * FROM table_name
-        base_table = Table(this=Identifier(this=table_name, quoted=True))
-        subquery = select("*").from_(base_table)
-
-        # Build WHERE conditions using the shared filtering logic
-        filters = self._build_filter_conditions(filter_conditions)
-
-        if filters:
-            subquery = subquery.where(and_(*filters))
-
-        # Return as a subquery that can replace the original table
-        return subquery.subquery(alias=alias or table_name)
 
 
 class SQLOverride(SQLTransform):
