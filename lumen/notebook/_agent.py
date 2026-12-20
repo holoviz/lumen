@@ -8,7 +8,7 @@ import asyncio
 import copy
 import weakref
 
-from contextlib import closing, contextmanager, suppress
+from contextlib import closing, suppress
 from typing import TYPE_CHECKING, Any
 
 import sqlglot
@@ -39,8 +39,8 @@ if TYPE_CHECKING:
 
 def _chart_view(parts: Any) -> Any:
     """
-    The answer's chart as the Lumen ``VegaLiteView`` that ``lumen.ai``'s
-    ``Answer`` draws and exports, over the pipeline the turn answered with.
+    The answer's chart as the Lumen ``VegaLiteView`` that ``Answer`` draws
+    and exports, over the pipeline the turn answered with.
     """
     if parts.spec is None or parts.pipeline is None:
         return None
@@ -179,7 +179,6 @@ class AgentBackend:
         self.model = model
         self.source = source
         self.visible_slugs = visible_slugs
-        self._scopes: list[UsageCollector] = []
         self.document_access = None
         if documents is not None:
             from ..agent.documents import DocumentAccess
@@ -234,11 +233,6 @@ class AgentBackend:
         hidden = frozenset(self._hidden().values())
         if hidden:
             session.editor.context[CATALOG_KEY] = Catalog(hidden={session.source_node: hidden})
-
-    def _count(self, usage: UsageCollector) -> None:
-        for scope in self._scopes:
-            for record in usage.records:
-                scope.add(record)
 
     def _hidden(self) -> dict[str, str]:
         """The source's tables outside the visible ones, by their lowercased names, as engines match them."""
@@ -325,7 +319,6 @@ class AgentBackend:
             shown = await answer_shown(session, parts)
             conversation.seen = [*messages, {"role": "assistant", "content": parts.value}]
             context = AgentState(conversation, conversation.seen, scope=self.scope())
-        self._count(parts.usage)
         failed = parts.status != "success"
         if not failed and not parts.value.strip() and parts.pipeline is None:
             failed, parts.error = True, "The agent finished without querying the data or writing an answer."
@@ -415,7 +408,6 @@ class AgentBackend:
         from pydantic_ai.messages import ModelResponse
 
         usage = _turn_usage(m for m in result.all_messages() if isinstance(m, ModelResponse))
-        self._count(usage)
         if answer.usage is None:
             answer.usage = UsageCollector()
         for record in usage.records:
@@ -446,12 +438,3 @@ class AgentBackend:
         editor._lumen_conversation = conversation
         editor.param.update(explore=True, **params)
         return editor
-
-    @contextmanager
-    def usage(self):
-        collector = UsageCollector()
-        self._scopes.append(collector)
-        try:
-            yield collector
-        finally:
-            self._scopes.remove(collector)

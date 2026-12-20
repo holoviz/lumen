@@ -10,7 +10,6 @@ from typing import Any
 
 import pandas as pd
 import panel as pn
-import yaml
 
 from panel.config import panel_extension
 from panel.ui import (
@@ -24,7 +23,7 @@ from ._text import (
     code_block, escape_markdown, markdown_pane, text_alert,
 )
 from .export import (
-    _MARKDOWN, _records, inert_html, inert_markdown,
+    _MARKDOWN, _records, dump_spec, inert_html, inert_markdown,
 )
 from .selection import ask_box, watch_clicks
 
@@ -222,7 +221,7 @@ class CardMixin:
         if self.spec is not None:
             return "json", json.dumps(_without_values(self.spec), indent=2, default=str)
         spec = {key: value for key, value in self.view.to_spec().items() if key != "pipeline"}
-        return "yaml", yaml.safe_dump(spec, sort_keys=False).strip()
+        return "yaml", dump_spec(spec).strip()
 
     def _vega_lite_spec(self) -> dict | None:
         """The chart as a self-contained Vega-Lite spec, data inlined."""

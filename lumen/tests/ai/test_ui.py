@@ -2560,8 +2560,7 @@ async def test_an_exploration_table_tab_has_no_ask_box(explorer_ui):
 
 async def test_a_click_on_a_point_in_an_exploration_finds_its_row_by_number(explorer_ui):
     from lumen.ai.editors import VegaLiteEditor
-    from lumen.ai.ui import Selected
-    from lumen.notebook.selection import CLICK, watch_clicks
+    from lumen.notebook.selection import CLICK
     from lumen.pipeline import Pipeline
     from lumen.views.base import VegaLiteView
     source = read({"birds": pd.DataFrame({"bill": [58.0, 46.5], "flipper": [181.0, 207.0], "species": ["A", "B"]})})

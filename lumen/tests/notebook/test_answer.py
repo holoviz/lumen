@@ -524,6 +524,14 @@ def test_answer_spec_of_an_hvplot_chart_is_its_yaml(frame_source):
     assert language == "yaml" and "kind: bar" in text and "pipeline" not in text
 
 
+def test_answer_spec_of_an_hvplot_chart_with_a_range_redraws(frame_source):
+    pipeline = Pipeline(source=frame_source, table="tiny")
+    view = hvPlotView(pipeline=pipeline, kind="bar", x="category", y="value", ylim=(0, 25))
+    answer = Answer(question="?", status="success", pipeline=pipeline, view=view)
+    redrawn = answer.with_spec(answer._chart_spec()[1])
+    assert redrawn.view.kwargs["ylim"] == [0, 25]
+
+
 def test_answer_chart_of_an_hvplot_answer_is_its_holoviews_object(frame_source):
     import holoviews as hv
     pipeline = Pipeline(source=frame_source, table="tiny")

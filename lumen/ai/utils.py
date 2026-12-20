@@ -891,8 +891,8 @@ def stream_details(content: Any, step: Any, title: str = "Expand for details", a
     return content
 
 
-#: Set while lumen.notebook.ask answers a question: it hands errors back in the
-#: Answer, so their tracebacks are only logged at debug level
+#: Set by a caller that hands errors back in its result, so their tracebacks
+#: are only logged at debug level
 errors_in_result: ContextVar[bool] = ContextVar("errors_in_result", default=False)
 
 

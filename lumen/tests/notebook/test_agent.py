@@ -267,14 +267,6 @@ async def test_returns_runs_a_structured_agent_when_the_data_is_not_in_shape(sou
     assert "Answer: North 15, south 20." in model.prompts[-1] and "north,15" in model.prompts[-1]
 
 
-async def test_usage_collects_every_model_call_inside_the_block(source):
-    backend = AgentBackend(Scripted(*CHART_TURN).model, source)
-    with backend.usage() as usage:
-        answer, state = await backend.respond("Totals?", [{"role": "user", "content": "Totals?"}])
-    state.conversation.close()
-    assert len(usage.records) == 4 and usage.input_tokens == answer.usage.input_tokens
-
-
 async def test_confirm_fails_before_the_agent_runs(source):
     model = Scripted()
     with pytest.raises(ValueError, match="confirm=True"):
@@ -285,22 +277,39 @@ async def test_confirm_fails_before_the_agent_runs(source):
 
 
 def test_notebook_calls_load_nothing_from_lumen_ai():
+    """Asking, rendering a live card and running the exported code stay out of lumen.ai."""
     code = """
 import sys
 import pandas as pd
+from pydantic_ai.messages import ModelResponse, TextPart, ToolCallPart
+from pydantic_ai.models.function import FunctionModel
 from pydantic_ai.models.test import TestModel
 import lumen
 from lumen.notebook import Answer, configure
 from lumen.notebook.testing import cassette
+from lumen.views.base import VegaLiteView
 
-source = lumen.read({"orders": pd.DataFrame({"amount": [10, 20]})})
-configure(llm=TestModel(call_tools=[], custom_output_text="Two rows."))
-answer = source.ask("How many?")
-assert isinstance(answer, Answer) and answer.value == "Two rows."
+spec = {"mark": "bar", "encoding": {"x": {"field": "region", "type": "nominal"},
+                                    "y": {"field": "total", "type": "quantitative"}}}
+turn = [
+    [ToolCallPart("describe_table", {"table": "orders"})],
+    [ToolCallPart("add_sql", {"source": "data", "name": "by_region",
+                              "sql": "SELECT region, SUM(amount) AS total FROM orders GROUP BY region ORDER BY region"})],
+    [ToolCallPart("add_chart", {"data": "by_region", "name": "totals", "spec": spec})],
+    [TextPart("North 15, south 20.")],
+]
+source = lumen.read({"orders": pd.DataFrame({"region": ["north", "south", "north"], "amount": [10, 20, 5]})})
+configure(llm=FunctionModel(lambda messages, info: ModelResponse(parts=turn.pop(0))))
+answer = source.ask("Totals by region?")
+assert isinstance(answer, Answer) and answer.value == "North 15, south 20.", answer.error
+assert isinstance(answer.view, VegaLiteView)
+answer.__panel__()
+namespace = {}
+exec(answer.code, namespace)
+assert namespace["view"].pipeline.data.to_dict("records") == [
+    {"region": "north", "total": 15}, {"region": "south", "total": 20}]
 assert source.overview(llm=TestModel(custom_output_args={"questions": ["Total?"]})).questions == ["Total?"]
 assert source.check("positive", llm=TestModel(custom_output_args={"query": "SELECT * FROM orders WHERE amount < 0"}))
-answer._repr_mimebundle_()
-answer.code
 legacy = sorted(m for m in sys.modules if m == "lumen.ai" or m.startswith("lumen.ai."))
 assert not legacy, legacy
 """

@@ -1,18 +1,19 @@
 """
 Notebook export: cells that rebuild an Answer's chart or data from its spec
 with no LLM, the data files exported code reads, and text rendered so a
-notebook shows it as typed. YAML is dumped per call with the default dumper;
-nothing here registers representers process-wide.
+notebook shows it as typed. Specs are dumped with this module's own safe
+dumper; nothing here registers representers process-wide.
 """
 from __future__ import annotations
 
 import re
 
-from pathlib import Path
+from pathlib import Path, PurePath
 from textwrap import dedent
 from typing import Any
 
 import nbformat
+import numpy as np
 import pandas as pd
 import yaml
 
@@ -22,6 +23,7 @@ from panel.pane.vega import ds_to_records  # Not exported by panel.ui.
 from ..config import config
 from ..pipeline import Pipeline
 from ..serializers import Serializer
+from ..util import NumpyDumper
 from ..views import View
 
 # Raw HTML in the text is escaped, so in the output every ``<`` starts a tag
@@ -52,6 +54,43 @@ def inert_html(markup: str) -> str:
 def inert_markdown(text: str) -> str:
     """Markdown ``text`` rendered for a notebook: formatting kept, raw HTML and math shown as typed."""
     return inert_html(_MARKDOWN.render(text)) if text else ""
+
+
+class _SpecDumper(NumpyDumper):
+    """
+    A safe dumper for component specs, so exported cells load them with
+    ``yaml.safe_load``. Tuples become lists, paths absolute strings, NumPy
+    values plain Python ones, and text with line breaks a literal block.
+    Anything else fails to dump instead of writing a Python tag.
+    """
+
+    def represent_str(self, data):
+        if "\n" in data:
+            return self.represent_scalar("tag:yaml.org,2002:str", data, style="|")
+        return super().represent_str(data)
+
+    def represent_tuple(self, data):
+        return self.represent_list(list(data))
+
+    def represent_path(self, data):
+        return self.represent_str(str(Path(data).resolve()))
+
+    def represent_numpy(self, data):
+        if isinstance(data, np.ndarray) and data.ndim:
+            return self.represent_list(data.tolist())
+        return self.represent_data(data.item())
+
+
+_SpecDumper.add_representer(str, _SpecDumper.represent_str)
+_SpecDumper.add_representer(tuple, _SpecDumper.represent_tuple)
+_SpecDumper.add_multi_representer(PurePath, _SpecDumper.represent_path)
+_SpecDumper.add_multi_representer(np.ndarray, _SpecDumper.represent_numpy)
+_SpecDumper.add_multi_representer(np.generic, _SpecDumper.represent_numpy)
+
+
+def dump_spec(spec: Any) -> str:
+    """``spec`` as YAML that ``yaml.safe_load`` reads back; raises ``yaml.YAMLError`` for values it cannot represent."""
+    return yaml.dump(spec, Dumper=_SpecDumper, sort_keys=False)
 
 
 def make_md_cell(text: str):
@@ -98,7 +137,7 @@ def format_output(output: Any, spec: dict | None = None, load_spec: str = "yaml.
 
     with config.param.update(serializer='csv'):
         try:
-            spec = yaml.dump(component.to_spec() if spec is None else spec, sort_keys=False)
+            spec = dump_spec(component.to_spec() if spec is None else spec)
         except (TypeError, yaml.YAMLError):
             return None, None
     read_code = [
