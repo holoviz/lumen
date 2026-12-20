@@ -14,6 +14,7 @@ from .policy import unavailable
 from .progress import Failure, Progress
 from .store import SQLiteStore, Target
 
+HOSTED_PROFILE = 'podman-v1:'
 _MAX_ATTEMPTS = 4
 _NEXT = """
     SELECT j.* FROM jobs j JOIN collections c USING (collection_id)
@@ -127,7 +128,22 @@ class JobQueue:
         if not row:
             raise unavailable()
         self.store._collection(db, row['collection_id'])
+        # The document's own access too, which a host may withdraw for one document of a collection,
+        # even once it is deleted, when its jobs still read as cancelled
+        document = db.execute(
+            'SELECT c.*, d.document_id, d.restriction FROM collections c JOIN documents d USING (collection_id) '
+            'WHERE c.project = ? AND d.collection_id = ? AND d.external_id = ?',
+            (self.store.project, row['collection_id'], row['external_id']),
+        ).fetchone()
+        if document is not None and not self.store._allowed(document, write=True):
+            raise unavailable()
         return row
+
+    def _check_owner(self):
+        """Raise unless the queue's owner may still write, as when the queue was made."""
+        access = self.store._access(self.store.project, None, None)
+        if not access or not access.identified or access.write is not True or access.principal != self.owner:
+            raise unavailable()
 
     def progress(self, job_id: str) -> Progress:
         with self.store.transaction() as db:
@@ -184,6 +200,7 @@ class JobQueue:
     def claim(self, stage='validate') -> Lease | None:
         """Serialize selection with reaping and assignment, never with parsing or I/O."""
         while True:
+            self._check_owner()
             with self.store.transaction(write=True) as db:
                 now = self.clock()
                 failed = self._reap(db, now)
@@ -230,11 +247,16 @@ class JobQueue:
         return self.store._read_blob(row)
 
     def complete(self, lease: Lease) -> Version:
-        """Publish the validated, immutable input and release its lease atomically."""
+        """Publish a validated trusted input and release its lease atomically."""
+        return self._complete(lease, contained_profile=None)
+
+    def _complete(self, lease: Lease, *, contained_profile: str | None) -> Version:
         with self.store.transaction(write=True) as db:
             row = self._leased(db, lease)
             target = self._target(db, row)
-            if not row['trusted']:
+            if not row['trusted'] and (
+                row['profile'] != contained_profile or not row['profile'].startswith(HOSTED_PROFILE)
+            ):
                 raise DocumentError('containment_required', 'Untrusted input requires a supported sandbox launcher.')
             key = row['blob_key']
             staged = blobs.StagedBlob(self.store._directory / key, row['digest'], row['size'])
@@ -248,6 +270,15 @@ class JobQueue:
             self.store.cleanup()
         return version
 
+    def retry_at(self, attempt: int, error: Exception) -> float | None:
+        """Share bounded backoff and provider Retry-After with folder scans."""
+        if attempt >= _MAX_ATTEMPTS:
+            return None
+        delay = random.uniform(0.5, 1) * 2 ** (attempt - 1)
+        if isinstance(error, TransientError):
+            delay = max(delay, error.retry_after)
+        return self.clock() + delay
+
     def fail(self, lease: Lease, error: Exception) -> None:
         code = Failure.FAILED
         if isinstance(error, TransientError):
@@ -256,13 +287,11 @@ class JobQueue:
             code = Failure(error.code)
         with self.store.transaction(write=True) as db:
             row = self._leased(db, lease)
-            if code in (Failure.TRANSIENT, Failure.PARSER) and row['attempt'] < _MAX_ATTEMPTS:
-                delay = random.uniform(0.5, 1) * 2 ** (row['attempt'] - 1)
-                if isinstance(error, TransientError):
-                    delay = max(delay, error.retry_after)
+            retry = self.retry_at(row['attempt'], error) if code in (Failure.TRANSIENT, Failure.PARSER) else None
+            if retry is not None:
                 db.execute(
                     "UPDATE jobs SET state='queued', ready=?, error=?, token=NULL, expires=NULL WHERE id=?",
-                    (self.clock() + delay, code, lease.id),
+                    (retry, code, lease.id),
                 )
                 return
             _finish(db, lease.id, 'failed', code)

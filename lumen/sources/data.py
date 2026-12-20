@@ -294,8 +294,9 @@ def resolve_data(data: DataT | list[DataT] | dict[str, DataT] | None) -> list[So
 
             # Handle explicit database connection strings first (before checking file extensions)
             if src.startswith('duckdb://'):
-                db_path = src.removeprefix('duckdb:///')
-                db_path = str(Path(db_path).absolute())
+                db_path = src.removeprefix('duckdb:///') or ':memory:'
+                if db_path != ':memory:':
+                    db_path = str(Path(db_path).absolute())
                 source = DuckDBSource(uri=db_path)
                 sources.append(source)
                 continue

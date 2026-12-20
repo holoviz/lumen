@@ -37,7 +37,7 @@ from panel_flowdash.ui import (
 from panel_flowdash.value_text import error_text
 
 from ..sources.base import Source
-from .access import describe_access, effective_table_access
+from .access import can_access_table, describe_access, effective_table_access
 from .access_editor import (
     ACCESS_CSS, build_access_editor, effective_access_html, load_access_editor,
 )
@@ -276,9 +276,9 @@ class CatalogSettings(Viewer):
         self._chips: dict[str, pn.ui.Chip] = {}
         self._chip_row = pn.ui.Row(margin=0, sx={"gap": "8px", "flexWrap": "wrap", "alignItems": "center"})
         self.uploads = (project.context or {}).get(UPLOADS_KEY)
-        self._upload_dialog = (
-            AddDataDialog(self.uploads, self._app, on_added=self._on_uploaded) if self.uploads is not None else None
-        )
+        # Created when someone who may add data opens it, so other sessions have no file input to send bytes to.
+        self._upload_dialog: AddDataDialog | None = None
+        self.upload_slot = pn.ui.Column(margin=0)
         self._upload = pn.ui.Button(
             label="Add data", icon="add", variant="contained", margin=0,
             visible=show_add and self.may_add(), css_classes=["flowdash-catalog-upload"],
@@ -329,7 +329,7 @@ class CatalogSettings(Viewer):
             self._table,
             self._drawer,
             self._confirm_dialog,
-            *([self._upload_dialog] if self._upload_dialog is not None else []),
+            self.upload_slot,
             margin=0,
             sizing_mode="stretch_width",
             css_classes=["flowdash-admin-catalog-section"],
@@ -348,10 +348,19 @@ class CatalogSettings(Viewer):
             return False
         return self.editable or self.uploads.offered(self._app)
 
+    def upload_dialog(self) -> AddDataDialog | None:
+        """The Add data dialog, created and mounted on first use, or None if this session may not add data."""
+        if not self.may_add():
+            return None
+        if self._upload_dialog is None:
+            self._upload_dialog = AddDataDialog(self.uploads, self._app, on_added=self._on_uploaded)
+            self.upload_slot.append(self._upload_dialog)
+        return self._upload_dialog
+
     def add_data(self, mode: str = "upload"):
         """Open the Add data dialog."""
-        if self._upload_dialog is not None and self.may_add():
-            self._upload_dialog.open(mode)
+        if (dialog := self.upload_dialog()) is not None:
+            dialog.open(mode)
 
     def usage(self) -> tuple[dict[tuple[str, str], list[t.Any]], dict[tuple[str, str], list[str]]]:
         """
@@ -359,6 +368,7 @@ class CatalogSettings(Viewer):
         metrics computed from it, by source ref and table.
         """
         if self._usage is None:
+            from .access import can_access_metric
             from .data import metric_tables, table_usage, visible_dashboards
             from .metrics import DBT_KEY
             from .metrics_edit import raw_section as metrics_section
@@ -371,6 +381,8 @@ class CatalogSettings(Viewer):
                 section = {}
             for name, spec in section.items():
                 if name == DBT_KEY:
+                    continue
+                if not can_access_metric(spec, context, app=self._app):
                     continue
                 for key in metric_tables(spec, context):
                     metrics.setdefault(key, []).append(str(name))
@@ -394,7 +406,7 @@ class CatalogSettings(Viewer):
 
     def rows(self) -> list[dict[str, t.Any]]:
         """What the table shows for each table of each source, in the order the sources are served."""
-        from .access import can_access_source, can_access_table
+        from .access import can_access_source
 
         context = self.project.context or {}
         tables, self._listing_errors = catalog_tables(context, self.section(), known=True)
@@ -512,8 +524,13 @@ class CatalogSettings(Viewer):
         Invalidate cached schema, metadata and stats for ``ref`` and read its
         tables fresh in the background, profiling only the first few.
         """
+        from .access import can_access_source
+
         source = self.sources().get(ref)
         if source is None or not self._may_refresh():
+            return
+        # An explicit deny holds for admins too
+        if not can_access_source(source, self.project.context or {}, app=self._app):
             return
         for row in self.rows():
             if row["ref"] == ref:
@@ -553,6 +570,9 @@ class CatalogSettings(Viewer):
         """Invalidate cached schema, metadata and stats for one table and read them fresh."""
         source = self.sources().get(ref)
         if source is None or not self._may_refresh():
+            return
+        # Only a table the catalog lists, as it lists it: the browser can send any name
+        if self._row(ref, table) is None or not can_access_table(source, table, self.project.context or {}, app=self._app):
             return
         self._infos[(ref, table)] = TableInfo(loading=True)
         is_open = self.selected == (ref, table)
@@ -1113,6 +1133,10 @@ class CatalogSettings(Viewer):
         if row is None or self._detail is None or self._enrich_running:
             return False
         source = row["source"]
+        context = self.project.context or {}
+        # The rows are cached, and an explicit deny holds for admins too
+        if not can_access_table(source, table, context, app=self._app):
+            return False
         detail = self._detail
         self._enrich_running = True
         with pn.io.hold():
@@ -1128,7 +1152,9 @@ class CatalogSettings(Viewer):
 
         def work():
             try:
-                draft = enrich_table_sync(source, table, ref=ref, app=self._app, model=model, detail=detail)
+                draft = enrich_table_sync(
+                    source, table, ref=ref, app=self._app, model=model, detail=detail, context=context,
+                )
             except Exception as exc:
                 errors.append(safe_error(exc))
             else:

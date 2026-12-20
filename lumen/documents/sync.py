@@ -1,0 +1,432 @@
+"""One leased, resumable discovery and indexing job per dedicated collection.
+
+A listing cursor and its work commit together. The job consumes one file at a
+time, outside the writer transaction. Only the activation transaction marks
+it ready. Run synchronous controls on a worker thread.
+"""
+
+import asyncio
+import json
+import math
+import sqlite3
+import time
+
+from contextlib import aclosing, contextmanager
+from dataclasses import asdict
+from functools import partial
+from io import BytesIO
+from threading import Lock
+from uuid import uuid4
+
+from . import blobs, worker
+from .connectors.base import Listing, RemoteItem, StorageConnector
+from .connectors.local import LocalConnector
+from .index import PassageIndex
+from .isolation import PodmanLauncher
+from .jobs import HOSTED_PROFILE, JobQueue, TransientError
+from .library import DocumentLibrary, pdf_pages
+from .models import DocumentError, Version
+from .policy import unavailable
+from .progress import SyncProgress
+from .strategy import ReadPolicy
+
+_SCHEMA = (
+    '''CREATE TABLE IF NOT EXISTS sync_jobs (
+        collection_id TEXT PRIMARY KEY REFERENCES collections, source TEXT, revision INTEGER, profile TEXT,
+        state TEXT, cursor TEXT, confirmed INTEGER, token TEXT, expires REAL, finished REAL,
+        attempt INTEGER DEFAULT 0, retry_at REAL
+    )''',
+    '''CREATE TABLE IF NOT EXISTS sync_cursors (
+        collection_id TEXT REFERENCES sync_jobs, cursor TEXT, PRIMARY KEY(collection_id, cursor)
+    )''',
+    '''CREATE TABLE IF NOT EXISTS sync_work (
+        collection_id TEXT REFERENCES sync_jobs, external_id TEXT, item TEXT, size INTEGER,
+        state TEXT DEFAULT 'queued', priority INTEGER DEFAULT 0, extraction_id TEXT,
+        PRIMARY KEY(collection_id, external_id)
+    )''',
+    'CREATE INDEX IF NOT EXISTS sync_order ON sync_work(collection_id, state, priority DESC)',
+    '''CREATE TABLE IF NOT EXISTS sync_manifest (
+        document_id TEXT PRIMARY KEY REFERENCES documents ON DELETE CASCADE, publication TEXT,
+        validator TEXT, provider_version TEXT
+    )''',
+)
+
+
+class _Parser:
+    """Forward cancellation to the parser running in the synchronous index writer's thread."""
+
+    def __init__(self):
+        self._lock = Lock()
+        self._cancelled = False
+        self._task = None
+
+    async def call(self, operation, *args):
+        with self._lock:
+            if self._cancelled:
+                raise asyncio.CancelledError
+            self._task = asyncio.current_task()
+        try:
+            return await operation(*args)
+        finally:
+            with self._lock:
+                self._task = None
+
+    def cancel(self):
+        with self._lock:
+            self._cancelled = True
+            if self._task is not None:
+                self._task.get_loop().call_soon_threadsafe(self._task.cancel)
+
+
+class SyncJob:
+    """Use a JobQueue bound to the owner, never a browser session.
+
+    Call run() manually or run(interval=seconds) from a scheduler tick. A
+    concurrent or early tick returns None. Cancel the asyncio task to leave
+    resumable work; cancel() discards the scan on the next manual run.
+    """
+
+    def __init__(
+        self, queue: JobQueue, collection: str, connector: StorageConnector, *,
+        trusted=False, launcher: PodmanLauncher | None = None, policy: ReadPolicy | None = None, page_size=256,
+    ):
+        if not isinstance(connector.source_id, str) or not connector.source_id.strip():
+            raise ValueError('Specify a nonblank source ID.')
+        if type(page_size) is not int or not 1 <= page_size <= 1000:
+            raise ValueError('Specify a page size between 1 and 1000.')
+        hosted = launcher is not None and isinstance(launcher.profile, str) and launcher.profile.startswith(HOSTED_PROFILE)
+        if not ((trusted is True and launcher is None) or (trusted is False and hosted)):
+            raise DocumentError('containment_required', 'Use a contained launcher or explicitly trust local inputs.')
+        self.queue = queue
+        self.store = queue.store
+        self.collection = collection
+        self.connector = connector
+        self.launcher = launcher
+        self.policy = policy or ReadPolicy()
+        self.page_size = page_size
+        self.profile = launcher.profile if launcher is not None else DocumentLibrary.parser_profile()
+        limits = launcher.limits if launcher is not None else worker.Limits()
+        self.limit = min(self.store._max_bytes, limits.max_bytes)
+        self.index = PassageIndex(self.store)
+        self.index._require()
+        with self.store.transaction(write=True) as db:
+            self.store._collection(db, collection)
+            for statement in _SCHEMA:
+                db.execute(statement)
+            db.execute('INSERT OR IGNORE INTO sync_jobs(collection_id, source, state) VALUES (?, ?, ?)',
+                       (collection, connector.source_id, 'idle'))
+            self._job(db)
+
+    def _job(self, db, token=None):
+        collection = self.store._collection(db, self.collection)
+        row = db.execute('SELECT * FROM sync_jobs WHERE collection_id=?', (self.collection,)).fetchone()
+        if row['source'] != self.connector.source_id or collection['owner'] != self.queue.owner:
+            raise unavailable()
+        if token is not None:
+            if row['token'] != token or row['state'] == 'cancelled' or row['expires'] <= self.queue.clock():
+                raise DocumentError('lease_expired', 'Sync is no longer leased.')
+            if row['revision'] != collection['policy_revision']:
+                raise unavailable()
+        return row
+
+    @contextmanager
+    def _write(self, token):
+        with self.store.transaction(write=True) as db:
+            self._job(db, token)
+            yield db
+
+    def _claim(self, interval, confirm):
+        with self.store.transaction(write=True) as db:
+            row = self._job(db)
+            now = self.queue.clock()
+            if row['token'] and row['expires'] > now:
+                return None
+            if row['retry_at'] is not None and row['retry_at'] > now:
+                return None
+            if row['state'] == 'paused' and not confirm:
+                return None
+            revision = self.store._collection(db, self.collection)['policy_revision']
+            resume = (
+                row['state'] in ('discovering', 'paused', 'indexing') and
+                row['revision'] == revision and row['profile'] == self.profile
+            )
+            if not resume:
+                if interval is not None and row['finished'] is not None and now < row['finished'] + interval:
+                    return None
+                db.execute('DELETE FROM sync_work WHERE collection_id=?', (self.collection,))
+                db.execute('DELETE FROM sync_cursors WHERE collection_id=?', (self.collection,))
+            token = uuid4().hex
+            listed = row['state'] == 'indexing' or (row['state'] == 'paused' and row['cursor'] is None)
+            state = 'indexing' if resume and listed else 'discovering'
+            db.execute('''UPDATE sync_jobs SET token=?, expires=?, revision=?, state=?, cursor=?, confirmed=?,
+                          attempt=?, profile=?, retry_at=NULL WHERE collection_id=?''', (
+                token, now + self.queue.lease_seconds, revision, state, row['cursor'] if resume else None,
+                confirm or (resume and row['confirmed']), row['attempt'] if resume else 0, self.profile, self.collection,
+            ))
+            return token
+
+    def _release(self, token):
+        with self.store.transaction(write=True) as db:
+            db.execute('UPDATE sync_jobs SET token=NULL, expires=NULL WHERE collection_id=? AND token=?',
+                       (self.collection, token))
+
+    def _heartbeat(self, token):
+        with self._write(token) as db:
+            db.execute('UPDATE sync_jobs SET expires=? WHERE collection_id=?',
+                       (self.queue.clock() + self.queue.lease_seconds, self.collection))
+
+    def _progress(self, db):
+        job = self._job(db)
+        state = 'retrying' if job['retry_at'] is not None else job['state']
+        row = db.execute('''SELECT count(*), coalesce(sum(size), 0), total(state='queued'), total(state='unchanged'),
+                            total(state='ready'), total(state='failed'), max(partial)
+                            FROM sync_work LEFT JOIN passage_builds USING (extraction_id)
+                            WHERE collection_id=?''', (self.collection,)).fetchone()
+        return SyncProgress(state, *map(int, row[:6]), state != 'complete' or bool(row[6]), job['retry_at'])
+
+    def progress(self) -> SyncProgress:
+        with self.store.transaction() as db:
+            return self._progress(db)
+
+    def boost(self, external_id: str):
+        """Process a pending item next when the owner opens it."""
+        with self.store.transaction(write=True) as db:
+            self._job(db)
+            db.execute("UPDATE sync_work SET priority=1 WHERE collection_id=? AND external_id=? AND state='queued'",
+                       (self.collection, external_id))
+
+    def cancel(self):
+        with self.store.transaction(write=True) as db:
+            self._job(db)
+            db.execute("UPDATE sync_jobs SET retry_at=NULL, state='cancelled', finished=? "
+                       "WHERE collection_id=?", (self.queue.clock(), self.collection))
+
+    def _checkpoint(self, token, page: Listing):
+        if (len(page.items) > self.page_size or page.complete != (page.cursor is None) or page.cursor == ''):
+            raise DocumentError('incomplete', 'Incomplete folder listing.')
+        with self._write(token) as db:
+            try:
+                if page.cursor is not None:
+                    db.execute('INSERT INTO sync_cursors VALUES (?, ?)', (self.collection, page.cursor))
+                db.executemany('INSERT INTO sync_work(collection_id, external_id, item, size) VALUES (?,?,?,?)',
+                               ((self.collection, i.external_id, json.dumps(asdict(i)), i.size) for i in page.items))
+            except sqlite3.IntegrityError as exc:
+                raise DocumentError('incomplete', 'Repeated cursor or item.') from exc
+            state = 'indexing' if page.complete else 'discovering'
+            if not self._job(db)['confirmed']:
+                counts = self._progress(db)
+                if counts.discovered > self.policy.confirm_files or counts.size > self.policy.confirm_bytes:
+                    state = 'paused'
+            db.execute('UPDATE sync_jobs SET state=?, cursor=?, attempt=0 WHERE collection_id=?',
+                       (state, page.cursor, self.collection))
+
+    def _next(self, token):
+        with self.store.transaction() as db:
+            job = self._job(db, token)
+            if job['state'] != 'indexing':
+                return job['state'], job['cursor']
+            row = db.execute("SELECT item FROM sync_work WHERE collection_id=? AND state='queued' "
+                             'ORDER BY priority DESC, rowid LIMIT 1', (self.collection,)).fetchone()
+            return 'indexing', RemoteItem(**json.loads(row[0])) if row else None
+
+    def _mark(self, db, item, state, version=None):
+        db.execute('UPDATE sync_jobs SET attempt=0 WHERE collection_id=? AND attempt>0', (self.collection,))
+        if version:
+            db.execute('INSERT OR REPLACE INTO sync_manifest VALUES (?,?,?,?)',
+                       (version.document_id, version.version, item.validator, item.version))
+        db.execute('UPDATE sync_work SET state=?, extraction_id=? WHERE collection_id=? AND external_id=?',
+                   (state, version.extraction_id if version else None, self.collection, item.external_id))
+
+    def _restore(self, db, item):
+        # Only a provider suspension retains a current pointer. A user deletion never does.
+        return db.execute('''
+            UPDATE documents SET deleted_at=NULL, expires_at=NULL
+            WHERE collection_id=? AND external_id=? AND deleted_at IS NOT NULL AND EXISTS (
+                SELECT 1 FROM sync_manifest m WHERE m.document_id=documents.document_id
+                AND m.publication=documents.current_version)
+        ''', (self.collection, item.external_id)).rowcount
+
+    def _prepare(self, token, item):
+        with self._write(token) as db:
+            row = db.execute('''SELECT d.*, v.digest, v.size, m.*, b.build FROM documents d
+                                JOIN versions v ON v.version=d.current_version
+                                LEFT JOIN sync_manifest m ON m.document_id=d.document_id AND m.publication=v.version
+                                LEFT JOIN passage_builds b USING (extraction_id)
+                                WHERE d.collection_id=? AND d.external_id=?''',
+                             (self.collection, item.external_id)).fetchone()
+            if row and row['deleted_at'] is not None:
+                # Probe the normal write checks without making a suspended version visible.
+                db.execute('SAVEPOINT probe')
+                self._restore(db, item)
+                target = self.store._prepare(db, self.collection, item.external_id)
+                db.execute('ROLLBACK TO probe')
+                db.execute('RELEASE probe')
+                return target, row['digest']
+            target = self.store._prepare(db, self.collection, item.external_id)
+            if row and row['build'] and target.expected.parser_profile == self.profile and (
+                row['validator'], row['provider_version'], row['size']
+            ) == (item.validator, item.version, item.size):
+                if row['title'] != item.label:
+                    db.execute('UPDATE documents SET title=?, generation=generation+1 WHERE document_id=?',
+                               (item.label, row['document_id']))
+                self._mark(db, item, 'unchanged', target.expected)
+                return None
+            return target, row['digest'] if row else None
+
+    def _publish(self, parser, token, item, data, target, digest):
+        def check(db):
+            self._job(db, token)
+
+        def active():
+            with self.store.transaction() as db:
+                check(db)
+
+        with blobs.stage(self.store._directory, BytesIO(data), self.limit) as staged:
+            old = target.expected
+            if old and digest == staged.digest and old.parser_profile == self.profile:
+                candidate = old
+            else:
+                candidate = Version(old.document_id if old else uuid4().hex, uuid4().hex, uuid4().hex, self.profile)
+
+            def extract():
+                if self.launcher is not None:
+                    asyncio.run(parser.call(self.launcher.validate, data))
+                    reader = self.launcher.read_page
+                else:
+                    limits = worker.Limits()
+                    args = (limits.pages, limits.pixels, limits.rss)
+                    payload = asyncio.run(parser.call(worker._parse, data, worker._VALIDATOR, args, limits))
+                    worker._page_count(payload, limits)
+                    reader = worker.read_page
+                return pdf_pages(candidate, lambda: data, partial(parser.call, reader), {}, active)
+
+            with self.index._stage(candidate, extract, check) as db:
+                restored = self._restore(db, item)
+                if self.store._prepare(db, self.collection, item.external_id) != target:
+                    raise DocumentError('changed', 'The sync target changed.')
+                result = self.store._publish(db, target, staged, item.label, self.profile, candidate=candidate)
+                self._mark(db, item, 'ready' if restored or result != old else 'unchanged', result)
+                check(db)
+        if not self.store._retention:
+            self.store.cleanup()
+
+    def _hide(self, db, condition, args):
+        now = time.time()
+        db.execute(f'''UPDATE documents SET deleted_at=?, expires_at=?, generation=generation+1
+                       WHERE collection_id=? AND deleted_at IS NULL AND EXISTS (
+                           SELECT 1 FROM sync_manifest m WHERE m.document_id=documents.document_id
+                           AND m.publication=documents.current_version) AND ({condition})''',
+                   (now, now + self.store._retention, self.collection, *args))
+
+    def _failure(self, token, item, exc):
+        with self._write(token) as db:
+            if isinstance(exc, TransientError):
+                attempt = self._job(db)['attempt'] + 1
+                retry = self.queue.retry_at(attempt, exc)
+                if retry is not None:
+                    db.execute('UPDATE sync_jobs SET attempt=?, retry_at=? WHERE collection_id=?',
+                               (attempt, retry, self.collection))
+                    return self._progress(db)
+            if isinstance(exc, PermissionError):
+                if item:
+                    self._hide(db, 'external_id=?', (item.external_id,))
+                else:
+                    self._hide(db, '1', ())
+            if item:
+                self._mark(db, item, 'failed')
+            else:
+                db.execute("UPDATE sync_jobs SET state='failed', finished=? WHERE collection_id=?",
+                           (self.queue.clock(), self.collection))
+            result = None if item else self._progress(db)
+        if isinstance(exc, PermissionError) and not self.store._retention:
+            self.store.cleanup()
+        return result
+
+    def _finish(self, token):
+        with self._write(token) as db:
+            state = 'failed' if self._progress(db).failed else 'complete'
+            if state == 'complete':
+                self._hide(db, '''NOT EXISTS (SELECT 1 FROM sync_work w WHERE w.collection_id=documents.collection_id
+                                               AND w.external_id=documents.external_id)''', ())
+            db.execute('UPDATE sync_jobs SET state=?, finished=? WHERE collection_id=?',
+                       (state, self.queue.clock(), self.collection))
+            result = self._progress(db)
+        if not self.store._retention:
+            self.store.cleanup()
+        return result
+
+    async def _process(self, token, item):
+        if await self.connector.stat(item) != item:
+            raise DocumentError('changed', 'File changed after discovery.')
+        prepared = await asyncio.to_thread(self._prepare, token, item)
+        if not prepared:
+            return
+        if item.size > self.limit:
+            raise DocumentError('limit', 'File exceeds the configured byte limit.')
+        data = bytearray()
+        async with aclosing(self.connector.stream(item, self.limit)) as chunks:
+            async for chunk in chunks:
+                if len(data) + len(chunk) > item.size:
+                    raise DocumentError('changed', 'File grew during download.')
+                data.extend(chunk)
+        if len(data) != item.size or await self.connector.stat(item) != item:
+            raise DocumentError('changed', 'File changed during download.')
+        parser = _Parser()
+        publication = asyncio.create_task(asyncio.to_thread(self._publish, parser, token, item, bytes(data), *prepared))
+        try:
+            await asyncio.shield(publication)
+        except asyncio.CancelledError:
+            parser.cancel()
+            await asyncio.gather(publication, return_exceptions=True)
+            raise
+        except PermissionError as exc:
+            # A local staging or parser failure is not a provider revocation.
+            raise DocumentError('unavailable', 'Cannot stage or process the file.') from exc
+
+    async def _drive(self, token):
+        while True:
+            state, work = await asyncio.to_thread(self._next, token)
+            if state == 'paused':
+                return await asyncio.to_thread(self.progress)
+            item = work if state == 'indexing' else None
+            try:
+                if state == 'indexing' and item is None:
+                    if isinstance(self.connector, LocalConnector):
+                        await asyncio.to_thread(self.connector.check_mount)
+                    return await asyncio.to_thread(self._finish, token)
+                if item:
+                    await self._process(token, item)
+                else:
+                    page = await self.connector.list_page(work, self.page_size)
+                    await asyncio.to_thread(self._checkpoint, token, page)
+            except (OSError, DocumentError, TransientError) as exc:
+                result = await asyncio.to_thread(self._failure, token, item, exc)
+                if result:
+                    return result
+
+    async def run(self, *, confirm=False, interval=None) -> SyncProgress | None:
+        if type(confirm) is not bool:
+            raise ValueError('Confirmation must be explicit.')
+        if interval is not None and (type(interval) not in (int, float) or not math.isfinite(interval) or interval <= 0):
+            raise ValueError('Specify a positive schedule interval in seconds.')
+        if self.launcher is not None:
+            await self.launcher.check()
+        token = await asyncio.to_thread(self._claim, interval, confirm)
+        if not token:
+            return None
+        task = asyncio.create_task(self._drive(token))
+        try:
+            while not task.done():
+                await asyncio.wait([task], timeout=self.queue.lease_seconds / 3)
+                if not task.done():
+                    await asyncio.to_thread(self._heartbeat, token)
+            return task.result()
+        finally:
+            async def cleanup():
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+                if isinstance(self.connector, LocalConnector):
+                    await asyncio.to_thread(self.connector.close)
+                await asyncio.to_thread(self._release, token)
+
+            await worker._finish_cleanup(cleanup())

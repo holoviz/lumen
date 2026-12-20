@@ -368,6 +368,25 @@ def test_postgres_fields_cannot_add_options_to_the_url(project, postgres, values
     assert postgres == []
 
 
+def test_a_relative_file_is_checked_in_the_project_folder_it_is_read_from(tmp_path, monkeypatch):
+    allowed, app_dir = tmp_path / "allowed", tmp_path / "app"
+    for folder in (allowed, app_dir):
+        folder.mkdir()
+        (folder / "orders.csv").write_text("id\n1\n")
+    monkeypatch.chdir(allowed)
+    monkeypatch.setenv(ALLOWED_PATHS_ENV, str(allowed))
+    path = app_dir / PROJECT_FILE
+    path.write_text("uploads:\n  enabled: true\n")
+    project = load_project(path, {SOURCES_KEY: {}})
+    uploads = Uploads(app_dir / "uploads", project.context[SOURCES_KEY], project=project, project_dir=app_dir)
+    for location in ("orders.csv", "sqlite:///orders.db", "duckdb:///orders.duckdb"):
+        with pytest.raises(UploadError, match=ALLOWED_PATHS_ENV):
+            uploads.read_location(location, app=SignedIn())
+    monkeypatch.setenv(ALLOWED_PATHS_ENV, str(app_dir))
+    preview, _ = uploads.read_location("orders.csv", app=SignedIn())
+    assert preview.tables == ["orders"]
+
+
 def test_a_path_that_is_not_one_is_refused_with_a_reason(project):
     with pytest.raises(UploadError):
         project.context[UPLOADS_KEY].connect("bad\x00path.csv", app=SignedIn())

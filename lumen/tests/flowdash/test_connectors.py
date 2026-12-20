@@ -205,9 +205,10 @@ def test_connecting_keeps_the_fields_but_not_the_secret_and_a_restart_connects_a
     assert PASSWORD not in manifest and json.loads(manifest)["sources"][0]["connector"] == "warehouse"
     assert project.context[SOURCES_KEY]["sales"] is source
 
-    restored = Uploads(tmp_path / "uploads", {}, project=project)
+    restored = Uploads(tmp_path / "uploads", {}, project=project, project_dir=tmp_path)
     restored.restore()
     assert "sales" in restored.sources and restored.connection_problem("sales") is None
+    assert restored.sources["sales"].root == tmp_path
     assert warehouse.built[-1] == VALUES and restored.sources["sales"].name == "sales"
 
 

@@ -20,7 +20,9 @@ import typing as t
 from collections.abc import Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 
-from .access import authorized_sources, authorized_tables, session_identity
+from .access import (
+    authorized_sources, authorized_tables, can_access_table, session_identity,
+)
 from .catalog import hidden_tables
 
 if t.TYPE_CHECKING:
@@ -240,12 +242,15 @@ class Scope:
 
         Scope is enforced as a blocklist of the tables the source lists, so
         a query reading something it does not list (a DuckDB table function,
-        a table in another schema) is not refused here. That is enough
-        because a scope only narrows what the session may access: the
-        access checks (``sql_access_denied``) still run on every query.
+        a table in another schema) is not refused here, except the stored
+        tables an out-of-scope table is defined over; the agent refuses
+        table functions and files while a scope is set.
         """
+        from .catalog import _with_legacy_names
+
         root = self._root(source)
-        return frozenset(table for table in root.get_tables() if not self.allows_table(root, table))
+        outside = {table for table in root.get_tables() if not self.allows_table(root, table)}
+        return _with_legacy_names(root, outside) if outside else frozenset()
 
     def refuse_reads(self, sql: str, source: Source) -> str | None:
         """
@@ -381,19 +386,25 @@ def _source_tables(
 ) -> list[str]:
     """
     The tables named by a source's chips, a None standing for all the
-    session may give the assistant. A whole-source chip whose tables cannot
-    be listed is left out, keeping the tables picked by name.
+    session may give the assistant, which alone a chip may name, as the
+    source lists them: the chip ids come from the browser. A source whose
+    tables cannot be listed keeps the tables picked by name that the
+    session may give the assistant.
     """
+    try:
+        allowed: list[str] | None = chip_tables(source, context, identity)
+    except Exception as exc:
+        logger.warning("Could not list the tables of %r for suggested questions: %s", source.name, exc)
+        allowed = None
+    kwargs = {} if identity is None else {"identity": identity}
     found: list[str] = []
     for table in tables:
-        if table:
+        if allowed is not None:
+            names = allowed if not table else [table] if table in allowed else []
+        elif table and can_access_table(source, table, context, **kwargs) and table not in hidden_tables(source, context):
             names = [table]
         else:
-            try:
-                names = chip_tables(source, context, identity)
-            except Exception as exc:
-                logger.warning("Could not list the tables of %r for suggested questions: %s", source.name, exc)
-                continue
+            names = []
         found.extend(name for name in names if name not in found)
     return found
 
@@ -571,7 +582,7 @@ def overview_html(
     """
     from panel_flowdash.admin import chip
 
-    from .access import can_access_source, can_access_table
+    from .access import can_access_source
     from .catalog import catalog_tables, known_info
     from .data import source_summaries
     from .markup import esc
