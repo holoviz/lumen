@@ -249,6 +249,10 @@ class LumenServe(Serve):
         self._ssl = bool(kwargs.get("ssl_certfile"))
         if self._local_documents:
             return kwargs
+        if self._documents is not None:
+            from ..flowdash.documents_routes import document_patterns
+
+            kwargs["extra_patterns"].extend(document_patterns(self._documents))
         # Dashboard pages live below the root, e.g. /asset/<id>, and load
         # extension resources relative to it.
         kwargs["extra_patterns"].extend([

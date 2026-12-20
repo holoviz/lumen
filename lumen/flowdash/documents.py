@@ -21,6 +21,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import panel as pn
+import panel_flowdash
 
 from bokeh.embed.bundle import extension_dirs
 from bokeh.settings import settings
@@ -28,12 +29,14 @@ from panel_agents import RunState, events as ev
 from panel_agents.adapters.pydantic_ai import AgentRunner
 from panel_flowdash import FlowDash, MemoryAssetStore
 from panel_flowdash.admin import project_admins
-from panel_flowdash.admin.access import admin_names, shared_password_sign_in
+from panel_flowdash.admin.access import (
+    admin_names, is_admin, shared_password_sign_in,
+)
 from panel_flowdash.agent import DashboardOps, FlowDashDeps
 from panel_flowdash.asset_store import CHAT_KIND
 from panel_flowdash.auth import Identity
 from panel_flowdash.home import DataChip, chat_scope, set_chat_scope
-from panel_flowdash.permissions import assistant_allowed
+from panel_flowdash.permissions import assistant_allowed, effective_auth_config
 from panel_flowdash.ui.text import escape_markdown
 from pydantic_ai.exceptions import RunCancelled, UserError
 
@@ -420,6 +423,7 @@ class ProjectDocuments:
         self._scheduler: asyncio.Task | None = None
         self._parsed = None
         self._last_config = config
+        self._gate = self._resolver = None
         try:
             self.check_static(static_roots)
             self._sources = {alias: LocalConnector(path).source_id for alias, path in config.roots.items()}
@@ -473,6 +477,49 @@ class ProjectDocuments:
         except (ValueError, OSError):
             raise unavailable() from None
 
+    def capture_gate(self, url_prefix: str):
+        """Pin the gate installed by this project's page factories, not a later app's."""
+        self._gate = self._resolver = None
+        if not hasattr(panel_flowdash, "RequestIdentityResolver"):
+            return
+        from panel_flowdash.users import installed_gate
+
+        gate = installed_gate()
+        if gate is not None and gate.url_prefix == url_prefix.rstrip("/"):
+            self._gate = gate
+
+    def _auth_config(self):
+        project, _ = self._current()
+        return effective_auth_config(None, project.get("permissions"), ())
+
+    def _request_admin(self, project: Project, identity: Identity) -> bool:
+        from panel_flowdash.users import ADMIN, env_admins, signed_in_email
+
+        admins = [*project_admins(project, strict=True), *env_admins()]
+        auth = effective_auth_config(None, project.get("permissions"), ())
+        if is_admin(identity, auth.admin_groups, admins):
+            return True
+        email = signed_in_email(identity.user_info or {}, identity.user, self._gate.oauth_provider())
+        directory = self._gate.directory()
+        person = directory.person(email) if directory is not None and email else None
+        return person is not None and person.active and person.role == ADMIN
+
+    def _pdf(self, identity: Identity, document_id: str, version: str) -> tuple[Path, int]:
+        project, config = self._current()
+        if not identity or not identity.user or identity.user != identity.oauth_user:
+            raise unavailable()
+        rights = _Rights(config, identity, self._request_admin(project, identity), False)
+        store = self._store.with_access(rights.access)
+        with store.transaction() as db:
+            row = store._current(db, document_id, version=version)
+        key, size = row["blob_key"], row["size"]
+        if (
+            row["parser_profile"] != config.launcher.profile or not 0 < size <= store._max_bytes or
+            not re.fullmatch("[0-9a-f]{32}", key)
+        ):
+            raise unavailable()
+        return store._directory / key, size
+
     def session(self, app) -> DocumentSession:
         return DocumentSession(self, app)
 
@@ -488,6 +535,8 @@ class ProjectDocuments:
         context[DOCUMENT_SESSION] = session
         if doc is not None:
             doc.on_session_destroyed(lambda session_context: session.close())
+            if self._resolver and self._resolver.bind_session(doc.session_context, app.identity):
+                session._content_prefix = self._gate.url_prefix
 
     async def start(self):
         """Call on the server loop after fork, before accepting hosted inputs."""
@@ -668,6 +717,7 @@ class DocumentSession:
         self._app = app
         self._closed = False
         self._revoked = False
+        self._content_prefix: str | None = None
         self._rights = self._current()
         self._store = service._store.scoped(self._rights, self._check)
         self.on_change = self.on_close = None
@@ -912,6 +962,15 @@ class DocumentSession:
                 service._start_sync(collection, config, self, action == "confirm", prepared=job)
         record_document(service._project, action, collection)
         service._notify()
+
+    def content_url(self, document_id: str, version: str | None = None) -> str | None:
+        """Give viewers a current snapshot URL, or None to keep the text preview."""
+        if self._content_prefix is None:
+            return None
+        current = self._store.resolve(document_id, version=version)
+        if current.parser_profile != self._rights.settings.launcher.profile:
+            return None
+        return f"{self._content_prefix}/lumen/documents/{current.document_id}/versions/{current.version}/content"
 
     def for_assistant(self, model: str, *, consent: bool = False) -> tuple[Document, ...]:
         """Only metadata, and only for an explicitly selected and approved model."""
