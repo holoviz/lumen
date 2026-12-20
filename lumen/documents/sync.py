@@ -11,9 +11,11 @@ import math
 import sqlite3
 import time
 
-from contextlib import contextmanager
+from contextlib import aclosing, contextmanager
 from dataclasses import asdict
+from functools import partial
 from io import BytesIO
+from threading import Lock
 from uuid import uuid4
 
 from . import blobs, worker
@@ -21,7 +23,7 @@ from .connectors.base import Listing, RemoteItem, StorageConnector
 from .connectors.local import LocalConnector
 from .index import PassageIndex
 from .isolation import PodmanLauncher
-from .jobs import JobQueue, TransientError
+from .jobs import HOSTED_PROFILE, JobQueue, TransientError
 from .library import DocumentLibrary, pdf_pages
 from .models import DocumentError, Version
 from .policy import unavailable
@@ -50,6 +52,32 @@ _SCHEMA = (
 )
 
 
+class _Parser:
+    """Forward cancellation to the parser running in the synchronous index writer's thread."""
+
+    def __init__(self):
+        self._lock = Lock()
+        self._cancelled = False
+        self._task = None
+
+    async def call(self, operation, *args):
+        with self._lock:
+            if self._cancelled:
+                raise asyncio.CancelledError
+            self._task = asyncio.current_task()
+        try:
+            return await operation(*args)
+        finally:
+            with self._lock:
+                self._task = None
+
+    def cancel(self):
+        with self._lock:
+            self._cancelled = True
+            if self._task is not None:
+                self._task.get_loop().call_soon_threadsafe(self._task.cancel)
+
+
 class SyncJob:
     """Use a JobQueue bound to the owner, never a browser session.
 
@@ -62,9 +90,12 @@ class SyncJob:
         self, queue: JobQueue, collection: str, connector: StorageConnector, *,
         trusted=False, launcher: PodmanLauncher | None = None, policy: ReadPolicy | None = None, page_size=256,
     ):
-        if type(page_size) is not int or not 1 <= page_size <= 1000 or not connector.source_id:
-            raise ValueError('Specify a source and a page size between 1 and 1000.')
-        if (launcher is None and trusted is not True) or (launcher is not None and trusted is not False):
+        if not isinstance(connector.source_id, str) or not connector.source_id.strip():
+            raise ValueError('Specify a nonblank source ID.')
+        if type(page_size) is not int or not 1 <= page_size <= 1000:
+            raise ValueError('Specify a page size between 1 and 1000.')
+        hosted = launcher is not None and isinstance(launcher.profile, str) and launcher.profile.startswith(HOSTED_PROFILE)
+        if not ((trusted is True and launcher is None) or (trusted is False and hosted)):
             raise DocumentError('containment_required', 'Use a contained launcher or explicitly trust local inputs.')
         self.queue = queue
         self.store = queue.store
@@ -73,8 +104,11 @@ class SyncJob:
         self.launcher = launcher
         self.policy = policy or ReadPolicy()
         self.page_size = page_size
-        self.profile = launcher.profile if launcher else DocumentLibrary.parser_profile()
-        self.limit = min(self.store._max_bytes, (launcher.limits if launcher else worker.Limits()).max_bytes)
+        self.profile = launcher.profile if launcher is not None else DocumentLibrary.parser_profile()
+        limits = launcher.limits if launcher is not None else worker.Limits()
+        self.limit = min(self.store._max_bytes, limits.max_bytes)
+        self.index = PassageIndex(self.store)
+        self.index._require()
         with self.store.transaction(write=True) as db:
             self.store._collection(db, collection)
             for statement in _SCHEMA:
@@ -82,8 +116,6 @@ class SyncJob:
             db.execute('INSERT OR IGNORE INTO sync_jobs(collection_id, source, state) VALUES (?, ?, ?)',
                        (collection, connector.source_id, 'idle'))
             self._job(db)
-        self.index = PassageIndex(self.store)
-        self.index._require()
 
     def _job(self, db, token=None):
         collection = self.store._collection(db, self.collection)
@@ -91,7 +123,7 @@ class SyncJob:
         if row['source'] != self.connector.source_id or collection['owner'] != self.queue.owner:
             raise unavailable()
         if token is not None:
-            if row['token'] != token or row['expires'] <= self.queue.clock():
+            if row['token'] != token or row['state'] == 'cancelled' or row['expires'] <= self.queue.clock():
                 raise DocumentError('lease_expired', 'Sync is no longer leased.')
             if row['revision'] != collection['policy_revision']:
                 raise unavailable()
@@ -146,7 +178,7 @@ class SyncJob:
     def _progress(self, db):
         job = self._job(db)
         state = 'retrying' if job['retry_at'] is not None else job['state']
-        row = db.execute('''SELECT count(*), total(size), total(state='queued'), total(state='unchanged'),
+        row = db.execute('''SELECT count(*), coalesce(sum(size), 0), total(state='queued'), total(state='unchanged'),
                             total(state='ready'), total(state='failed'), max(partial)
                             FROM sync_work LEFT JOIN passage_builds USING (extraction_id)
                             WHERE collection_id=?''', (self.collection,)).fetchone()
@@ -166,7 +198,7 @@ class SyncJob:
     def cancel(self):
         with self.store.transaction(write=True) as db:
             self._job(db)
-            db.execute("UPDATE sync_jobs SET token=NULL, expires=NULL, retry_at=NULL, state='cancelled', finished=? "
+            db.execute("UPDATE sync_jobs SET retry_at=NULL, state='cancelled', finished=? "
                        "WHERE collection_id=?", (self.queue.clock(), self.collection))
 
     def _checkpoint(self, token, page: Listing):
@@ -207,10 +239,12 @@ class SyncJob:
 
     def _restore(self, db, item):
         # Only a provider suspension retains a current pointer. A user deletion never does.
-        db.execute('''UPDATE documents SET deleted_at=NULL, expires_at=NULL
-                      WHERE collection_id=? AND external_id=? AND deleted_at IS NOT NULL AND EXISTS (
-                          SELECT 1 FROM sync_manifest m WHERE m.document_id=documents.document_id
-                          AND m.publication=documents.current_version)''', (self.collection, item.external_id))
+        return db.execute('''
+            UPDATE documents SET deleted_at=NULL, expires_at=NULL
+            WHERE collection_id=? AND external_id=? AND deleted_at IS NOT NULL AND EXISTS (
+                SELECT 1 FROM sync_manifest m WHERE m.document_id=documents.document_id
+                AND m.publication=documents.current_version)
+        ''', (self.collection, item.external_id)).rowcount
 
     def _prepare(self, token, item):
         with self._write(token) as db:
@@ -226,6 +260,7 @@ class SyncJob:
                 self._restore(db, item)
                 target = self.store._prepare(db, self.collection, item.external_id)
                 db.execute('ROLLBACK TO probe')
+                db.execute('RELEASE probe')
                 return target, row['digest']
             target = self.store._prepare(db, self.collection, item.external_id)
             if row and row['build'] and target.expected.parser_profile == self.profile and (
@@ -238,7 +273,7 @@ class SyncJob:
                 return None
             return target, row['digest'] if row else None
 
-    def _publish(self, token, item, data, target, digest):
+    def _publish(self, parser, token, item, data, target, digest):
         def check(db):
             self._job(db, token)
 
@@ -254,20 +289,23 @@ class SyncJob:
                 candidate = Version(old.document_id if old else uuid4().hex, uuid4().hex, uuid4().hex, self.profile)
 
             def extract():
-                if self.launcher:
-                    asyncio.run(self.launcher.validate(data))
+                if self.launcher is not None:
+                    asyncio.run(parser.call(self.launcher.validate, data))
+                    reader = self.launcher.read_page
                 else:
                     limits = worker.Limits()
                     args = (limits.pages, limits.pixels, limits.rss)
-                    worker._page_count(asyncio.run(worker._parse(data, worker._VALIDATOR, args, limits)), limits)
-                return pdf_pages(candidate, lambda: data, self.launcher, {}, active)
+                    payload = asyncio.run(parser.call(worker._parse, data, worker._VALIDATOR, args, limits))
+                    worker._page_count(payload, limits)
+                    reader = worker.read_page
+                return pdf_pages(candidate, lambda: data, partial(parser.call, reader), {}, active)
 
             with self.index._stage(candidate, extract, check) as db:
-                self._restore(db, item)
+                restored = self._restore(db, item)
                 if self.store._prepare(db, self.collection, item.external_id) != target:
                     raise DocumentError('changed', 'The sync target changed.')
                 result = self.store._publish(db, target, staged, item.label, self.profile, candidate=candidate)
-                self._mark(db, item, 'ready', result)
+                self._mark(db, item, 'ready' if restored or result != old else 'unchanged', result)
                 check(db)
         if not self.store._retention:
             self.store.cleanup()
@@ -299,8 +337,10 @@ class SyncJob:
             else:
                 db.execute("UPDATE sync_jobs SET state='failed', finished=? WHERE collection_id=?",
                            (self.queue.clock(), self.collection))
-                return self._progress(db)
-            return None
+            result = None if item else self._progress(db)
+        if isinstance(exc, PermissionError) and not self.store._retention:
+            self.store.cleanup()
+        return result
 
     def _finish(self, token):
         with self._write(token) as db:
@@ -324,21 +364,26 @@ class SyncJob:
         if item.size > self.limit:
             raise DocumentError('limit', 'File exceeds the configured byte limit.')
         data = bytearray()
-        async for chunk in self.connector.stream(item, self.limit):
-            if len(data) + len(chunk) > item.size:
-                raise DocumentError('changed', 'File grew during download.')
-            data.extend(chunk)
+        async with aclosing(self.connector.stream(item, self.limit)) as chunks:
+            async for chunk in chunks:
+                if len(data) + len(chunk) > item.size:
+                    raise DocumentError('changed', 'File grew during download.')
+                data.extend(chunk)
         if len(data) != item.size or await self.connector.stat(item) != item:
             raise DocumentError('changed', 'File changed during download.')
+        parser = _Parser()
+        publication = asyncio.create_task(asyncio.to_thread(self._publish, parser, token, item, bytes(data), *prepared))
         try:
-            await asyncio.to_thread(self._publish, token, item, bytes(data), *prepared)
+            await asyncio.shield(publication)
+        except asyncio.CancelledError:
+            parser.cancel()
+            await asyncio.gather(publication, return_exceptions=True)
+            raise
         except PermissionError as exc:
             # A local staging or parser failure is not a provider revocation.
             raise DocumentError('unavailable', 'Cannot stage or process the file.') from exc
 
     async def _drive(self, token):
-        if self.launcher:
-            await self.launcher.check()
         while True:
             state, work = await asyncio.to_thread(self._next, token)
             if state == 'paused':
@@ -362,8 +407,10 @@ class SyncJob:
     async def run(self, *, confirm=False, interval=None) -> SyncProgress | None:
         if type(confirm) is not bool:
             raise ValueError('Confirmation must be explicit.')
-        if interval is not None and (not math.isfinite(interval) or interval <= 0):
+        if interval is not None and (type(interval) not in (int, float) or not math.isfinite(interval) or interval <= 0):
             raise ValueError('Specify a positive schedule interval in seconds.')
+        if self.launcher is not None:
+            await self.launcher.check()
         token = await asyncio.to_thread(self._claim, interval, confirm)
         if not token:
             return None
@@ -375,6 +422,11 @@ class SyncJob:
                     await asyncio.to_thread(self._heartbeat, token)
             return task.result()
         finally:
-            task.cancel()
-            await asyncio.to_thread(self._release, token)
-            await asyncio.gather(task, return_exceptions=True)
+            async def cleanup():
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+                if isinstance(self.connector, LocalConnector):
+                    await asyncio.to_thread(self.connector.close)
+                await asyncio.to_thread(self._release, token)
+
+            await worker._finish_cleanup(cleanup())

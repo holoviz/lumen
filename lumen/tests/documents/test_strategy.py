@@ -5,7 +5,9 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from lumen.documents import DocumentLibrary, library, worker
+from lumen.documents import (
+    DocumentError, DocumentLibrary, library, worker,
+)
 from lumen.documents.index import PassageIndex
 from lumen.documents.models import Version
 from lumen.documents.policy import Access, Policy
@@ -45,6 +47,8 @@ def test_configurable_context_and_unknown_counts():
         policy.choose(1, 10, remaining=100, tokens=-1)
     with pytest.raises(ValueError):
         ReadPolicy(context_fraction=1.1)
+    with pytest.raises(ValueError):
+        ReadPolicy(context_fraction=True)
 
 
 @pytest.mark.skipif(os.name != 'posix', reason='Local storage requires POSIX')
@@ -60,24 +64,41 @@ async def test_growth_promotes_cached_evidence_without_reparsing(tmp_path, monke
         return store.publish(store.prepare(collection, key), BytesIO(key.encode()), title=key, parser_profile='pdf')
 
     def parse(data, doc, version, extraction, number):
-        return page(Version(doc, version, extraction, 'pdf'), data.decode())
+        return page(Version(doc, version, extraction, 'pdf'), data.decode(), number, 2 if data == b'alpha' else 1)
 
     read = AsyncMock(side_effect=parse)
     monkeypatch.setattr(worker, 'read_page', read)
     first = add('alpha')
     with DocumentLibrary(store) as direct:
         policy = ReadPolicy(direct_files=1)
-        tier, reader = await direct.prepare_search(index, policy=policy, tokens=5, remaining=100, pages=1)
+        tier, reader = await direct.prepare_search(index, policy=policy, tokens=5, remaining=100, pages=2)
         assert tier == Tier.DIRECT and reader is direct
         original = await reader.read(first.document_id)
         add('beta')
-        tier, reader = await direct.prepare_search(index, policy=policy, tokens=10, remaining=100, pages=2)
+        tier, reader = await direct.prepare_search(index, policy=policy, tokens=10, remaining=100, pages=3)
         assert tier == Tier.INDEX
         with reader:
             assert await reader.read(first.document_id) == original
+            assert (await reader.read(first.document_id, 2)).page == 2
             assert (await reader.search('beta', None)).status == 'ok'
         tier, reader = await direct.prepare_search(index, origin='remote')
         assert tier == Tier.BACKGROUND
         with reader:
             assert (await reader.search('alpha', None)).hits[0].version == first.version
-    assert [call.args[0] for call in read.await_args_list] == [b'alpha', b'beta']
+    assert [(c.args[0], c.args[-1]) for c in read.await_args_list] == [(b'alpha', 1), (b'alpha', 2), (b'beta', 1)]
+
+
+@pytest.mark.skipif(os.name != 'posix', reason='Local storage requires POSIX')
+async def test_index_promotion_requires_same_owner_store(tmp_path, monkeypatch):
+    owner = SQLiteStore(tmp_path, 'reports', lambda *_: Access('Ada', write=True))
+    collection = owner.create_collection(Policy(frozenset({'Bob'}), assistant=True))
+    owner.publish(owner.prepare(collection, 'a'), BytesIO(b'alpha'), title='a', parser_profile='pdf')
+    reader = owner.with_access(lambda *_: Access('Bob'))
+    monkeypatch.setattr(library, '_profile', lambda: 'pdf')
+    with DocumentLibrary(reader) as direct:
+        with pytest.raises(DocumentError, match='unavailable'):
+            await direct.prepare_search(PassageIndex(reader), pages=1)
+        with pytest.raises(ValueError, match='same session'):
+            await direct.prepare_search(PassageIndex(owner), pages=1)
+    with DocumentLibrary.from_folder(tmp_path) as local, pytest.raises(ValueError, match='same session'):
+        await local.prepare_search(PassageIndex(owner), pages=1)

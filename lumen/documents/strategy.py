@@ -27,7 +27,10 @@ class ReadPolicy:
     def __post_init__(self):
         limits = (self.direct_files, self.direct_bytes, self.direct_tokens, self.index_files,
                   self.index_bytes, self.index_pages, self.confirm_files, self.confirm_bytes)
-        if not 0 <= self.context_fraction <= 1 or any(type(n) is not int or n < 0 for n in limits):
+        if (
+            type(self.context_fraction) not in (int, float) or not 0 <= self.context_fraction <= 1 or
+            any(type(n) is not int or n < 0 for n in limits)
+        ):
             raise ValueError('Specify nonnegative limits and a context fraction between zero and one.')
 
     def choose(self, files, size, *, pages=None, tokens=None, remaining=None, origin='local') -> Tier:

@@ -1,6 +1,6 @@
 """Provider metadata is private. Only the label is suitable for display as plain text."""
 
-from collections.abc import AsyncIterator
+from collections.abc import AsyncGenerator, AsyncIterator
 from dataclasses import dataclass, field
 from typing import Protocol
 
@@ -16,7 +16,9 @@ class RemoteItem:
     locator: str = field(default='', repr=False)
 
     def __post_init__(self):
-        if not self.external_id.strip() or not self.validator or type(self.size) is not int or self.size < 0:
+        if not all(isinstance(s, str) for s in (self.external_id, self.label, self.mime, self.validator, self.locator)):
+            raise ValueError('Provide text metadata for each item.')
+        if not self.external_id.strip() or not self.validator.strip() or type(self.size) is not int or self.size < 0:
             raise ValueError('Provide a stable ID, validator and nonnegative byte count.')
         name = self.label.replace('\\', '/').rsplit('/', 1)[-1]
         label = ''.join(c for c in name if c.isprintable()).strip()[:255]
@@ -46,7 +48,7 @@ class StorageConnector(Protocol):
 
     async def stat(self, item: RemoteItem) -> RemoteItem: ...
 
-    def stream(self, item: RemoteItem, max_bytes: int) -> AsyncIterator[bytes]: ...
+    def stream(self, item: RemoteItem, max_bytes: int) -> AsyncGenerator[bytes, None]: ...
 
 
 class RangeConnector(StorageConnector, Protocol):

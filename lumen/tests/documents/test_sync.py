@@ -11,7 +11,8 @@ from lumen.documents import (
 )
 from lumen.documents.connectors.base import Listing, RemoteItem
 from lumen.documents.connectors.local import LocalConnector
-from lumen.documents.jobs import JobQueue, TransientError
+from lumen.documents.index import PassageIndex
+from lumen.documents.jobs import HOSTED_PROFILE, JobQueue, TransientError
 from lumen.documents.models import Version
 from lumen.documents.policy import Access, Policy
 from lumen.documents.store import SQLiteStore
@@ -59,7 +60,9 @@ async def test_incremental_rename_digest_and_corrupt_replacement(job, folder):
     assert folder.downloads == ['a']
     assert job.store.list()[0].title == 'renamed.pdf'
     folder.put('a', b'glacier', 'metadata only')
-    await job.run()
+    progress = await job.run()
+    assert progress.unchanged == 1 and progress.ready == 0
+    assert worker._parse.await_count == 1
     assert worker.read_page.await_count == 1
     folder.put('a', b'broken', 'corrupt')
     result = await job.run()
@@ -108,7 +111,7 @@ async def test_denial_blocks_cached_and_indexed_reads_until_reauthorized(job, fo
             folder.put('a', b'revised', 'v2')
             folder.failures['a'] = PermissionError('403')
         assert (await job.run()).partial
-        assert not job.store.list() and not job.index.search('private').hits
+        assert not job.store.list() and job.index.search('private').status == 'partial'
         with pytest.raises(DocumentError):
             await reader.read(doc.document_id)
         folder.list_page = listing
@@ -188,6 +191,7 @@ async def test_cap_pauses_before_download_and_confirmation_resumes(job, folder, 
         folder.put(str(i), b'x')
     progress = await job.run()
     assert progress.state == 'paused' and not folder.downloads
+    assert job.index.search('x').status == 'partial'
     assert progress.queued == progress.discovered == min(4, count)
     assert await job.run(interval=10) is None
     assert (await job.run(confirm=True)).ready == count
@@ -257,6 +261,7 @@ async def test_task_control_fences_inflight_work(job, folder, action):
     await folder.started.wait()
     if action == 'cancel':
         job.cancel()
+        assert await job.run() is None
     else:
         job.store.set_policy(job.collection, Policy())
     folder.resume.set()
@@ -290,7 +295,7 @@ async def test_mounted_folder_with_real_pdf_and_replaced_mount(tmp_path, queue):
     before, = job.index.search('ocean').hits
     assert before.page == 2
     path.rename(root / 'second.pdf')
-    await job.run()
+    assert (await job.run()).unchanged == 1
     assert job.index.search('ocean').hits == (before,)
     assert queue.store.list()[0].title == 'second.pdf'
     (root / 'second.pdf').write_bytes(b'broken')
@@ -319,8 +324,192 @@ async def test_local_checkpoint_and_conditional_confined_read(tmp_path):
         await anext(resumed.stream(item, 10))
     with pytest.raises(DocumentError, match='limit'):
         await anext(resumed.stream(item, 1))
-    with pytest.raises(DocumentError, match='Invalid'):
-        await resumed.stat(replace(item, locator=b'../outside.pdf'.hex()))
+    for locator in (b'../outside.pdf'.hex(), 'not-hex', b'a\x00.pdf'.hex()):
+        with pytest.raises(DocumentError, match='Invalid'):
+            await resumed.stat(replace(item, locator=locator))
+
+
+async def test_empty_sync_coverage_is_scoped_to_authorized_collections(job, folder):
+    other = PassageIndex(job.store.with_access(lambda *_: Access('Bob')))
+    listing = folder.list_page
+
+    def check_coverage():
+        assert job.index.search('snow').status == 'partial'
+        assert job.index.search('snow', ()).status == 'not_found'
+        assert other.search('snow').status == 'not_found'
+
+    async def discover(cursor, limit):
+        check_coverage()
+        return await listing(cursor, limit)
+
+    folder.list_page = discover
+    folder.put('a', b'snow')
+    folder.block = 'a'
+    running = asyncio.create_task(job.run())
+    try:
+        await asyncio.wait_for(folder.started.wait(), 5)
+        check_coverage()
+    finally:
+        folder.resume.set()
+        await running
+    assert job.index.search('snow').status == 'ok'
+    assert other.search('snow').status == 'not_found'
+
+
+@pytest.mark.parametrize('operation', ['validate', 'read_page'])
+async def test_cancel_reaps_parser_before_releasing_lease(tmp_path, queue, folder, monkeypatch, operation):
+    helper = tmp_path / 'blocking.py'
+    helper.write_text('import time; time.sleep(10)')
+    monkeypatch.setattr(library, '_profile', lambda: 'test')
+    validator = tmp_path / 'validate.py'
+    validator.write_text("print('{\"pages\":1}')")
+    monkeypatch.setattr(worker, '_VALIDATOR', helper if operation == 'validate' else validator)
+    monkeypatch.setattr(worker, '_HELPER', helper)
+    folder.put('a', b'water')
+    job = SyncJob(queue, queue.store.create_collection(), folder, trusted=True)
+    loop = asyncio.get_running_loop()
+    spawned = loop.create_future()
+    create = asyncio.create_subprocess_exec
+
+    async def record(*args, **kwargs):
+        process = await create(*args, **kwargs)
+        if str(helper) in args:
+            loop.call_soon_threadsafe(spawned.set_result, process)
+        return process
+
+    monkeypatch.setattr(asyncio, 'create_subprocess_exec', record)
+    released = []
+    release = job._release
+
+    def record_release(token):
+        released.append(process.returncode)
+        release(token)
+
+    monkeypatch.setattr(job, '_release', record_release)
+    task = asyncio.create_task(job.run())
+    process = await asyncio.wait_for(spawned, 5)
+    task.cancel()
+    loop.call_soon(task.cancel)
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert released == [process.returncode] and process.returncode is not None
+    assert job.progress().queued == 1
+
+
+async def test_hosted_sync_and_failed_probe_preserve_publications(job, folder, queue):
+    folder.put('a', b'water')
+    launcher = AsyncMock(profile=HOSTED_PROFILE + 'example', limits=worker.Limits())
+    launcher.read_page.side_effect = worker.read_page.side_effect
+    hosted = SyncJob(queue, job.collection, folder, launcher=launcher)
+    progress = await hosted.run()
+    assert progress.ready == 1 and hosted.index.search('water').hits
+    launcher.read_page.assert_awaited_once()
+    worker.read_page.assert_not_awaited()
+    doc, = job.store.list()
+    with DocumentLibrary(job.store) as local, pytest.raises(DocumentError, match='sandbox'):
+        await local.read(doc.document_id)
+    launcher.check.side_effect = DocumentError('containment_required', 'offline')
+    with pytest.raises(DocumentError, match='offline'):
+        await hosted.run()
+    assert hosted.progress() == progress
+
+
+async def test_reject_invalid_settings(job, queue, folder):
+    with pytest.raises(ValueError):
+        await job.run(interval=True)
+    for profile in ('test', None):
+        with pytest.raises(DocumentError, match='contained'):
+            SyncJob(queue, job.collection, folder, launcher=AsyncMock(profile=profile, limits=worker.Limits()))
+    for source in ('  ', 1):
+        folder.source_id = source
+        with pytest.raises(ValueError):
+            SyncJob(queue, job.collection, folder, trusted=True)
+
+
+@pytest.mark.parametrize('metadata', [dict(external_id=1), dict(validator=1), dict(validator=' '), dict(label=1), dict(mime=1)])
+def test_invalid_provider_metadata(metadata):
+    item = RemoteItem('a', 'a', 1, 'application/pdf', 'v1')
+    with pytest.raises(ValueError):
+        replace(item, **metadata)
+
+
+async def test_transient_failure_exhausts_four_attempts(job, queue, folder):
+    now = 0
+    queue.clock = lambda: now
+    folder.put('a', b'water')
+    for _ in range(4):
+        folder.failures['a'] = TransientError(60)
+        progress = await job.run()
+        now += 60
+    assert progress.state == 'failed' and progress.failed == 1 and progress.retry_at is None
+    assert folder.downloads == ['a'] * 4
+
+
+async def test_oversized_download_closes_stream_immediately(job, folder):
+    closed = asyncio.Event()
+
+    async def stream():
+        try:
+            yield b'overflow'
+        finally:
+            closed.set()
+
+    folder.put('a', b'x')
+    chunks = stream()  # Keep a reference so garbage collection cannot close it for us.
+    folder.stream = lambda *_: chunks
+    assert (await job.run()).failed == 1
+    assert closed.is_set()
+
+
+async def test_zero_retention_removes_denied_files_even_on_listing_failure(job, folder):
+    job.store._retention = 0
+    folder.put('a', b'water')
+    await job.run()
+    folder.list_page = AsyncMock(side_effect=PermissionError())
+    assert (await job.run()).state == 'failed'
+    with job.store.transaction() as db:
+        assert not db.execute('SELECT 1 FROM versions').fetchall()
+
+
+async def test_resume_uses_sorted_pdf_prefix_not_raw_directory_offsets(tmp_path):
+    (tmp_path / 'b').mkdir()
+    for name in ('z.pdf', 'a.txt', 'b/c.pdf', 'b/b.pdf', 'b/a.txt', 'd.pdf', '0.txt'):
+        (tmp_path / name).write_bytes(b'data')
+    with LocalConnector(tmp_path) as connector:
+        first = await connector.list_page(None, 2)
+        assert [i.label for i in first.items] == ['b.pdf', 'c.pdf']
+    with LocalConnector(tmp_path) as connector:
+        second = await connector.list_page(first.cursor, 3)
+        assert second.complete and [i.label for i in second.items] == ['d.pdf', 'z.pdf']
+    (tmp_path / 'b/b.pdf').write_bytes(b'changed')
+    with LocalConnector(tmp_path) as connector, pytest.raises(DocumentError, match='changed'):
+        await connector.list_page(first.cursor, 3)
+
+
+async def test_directory_mutation_prevents_complete_scan(tmp_path):
+    for name in ('a.pdf', 'b.pdf'):
+        (tmp_path / name).touch()
+    with LocalConnector(tmp_path) as connector:
+        first = await connector.list_page(None, 1)
+        (tmp_path / 'c.pdf').touch()
+        os.utime(tmp_path, (1, 1))
+        with pytest.raises(DocumentError, match='changed'):
+            await connector.list_page(first.cursor, 1)
+
+
+@pytest.mark.skipif(hasattr(os, 'geteuid') and os.geteuid() == 0, reason='Root can read mode 000')
+async def test_local_denial_and_restoration(tmp_path, job, queue):
+    path = tmp_path / 'report.pdf'
+    path.write_bytes(b'glacier')
+    with LocalConnector(tmp_path) as connector:
+        sync = SyncJob(queue, job.store.create_collection(Policy(assistant=True)), connector, trusted=True)
+        assert (await sync.run()).ready == 1
+        path.chmod(0)
+        assert (await sync.run()).failed == 1
+        assert not sync.index.search('glacier').hits
+        path.chmod(0o600)
+        assert (await sync.run()).ready == 1
+        assert sync.index.search('glacier').hits
 
 
 class Folder:
