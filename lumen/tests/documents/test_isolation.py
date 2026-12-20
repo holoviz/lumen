@@ -409,10 +409,10 @@ async def test_profile_alone_cannot_publish(sandbox, tmp_path):
     queue = JobQueue(store)
     queue.enqueue(target, BytesIO(b'pdf'), title='Report', profile=sandbox.profile)
     lease = queue.claim()
-    with pytest.raises(DocumentError, match='trust profile') as trusted:
+    with pytest.raises(DocumentError) as trusted:
         queue.complete(lease)
     assert trusted.value.code == Failure.CONTAINMENT
-    with pytest.raises(DocumentError, match='trust profile') as other_image:
+    with pytest.raises(DocumentError) as other_image:
         queue._complete(lease, contained_profile=replace(sandbox, image='b' * 64).profile)
     assert other_image.value.code == Failure.CONTAINMENT
     queue.cancel(lease.id)

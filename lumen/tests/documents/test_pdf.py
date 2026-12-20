@@ -4,6 +4,7 @@ import os
 import sys
 
 from io import BytesIO
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
@@ -370,10 +371,32 @@ async def test_parser_slots_bound_helpers_across_sessions(monkeypatch):
         worker.ParserSlots(0)
 
 
-@pytest.mark.skipif(sys.platform != 'linux', reason='Linux carries ru_maxrss across exec')
-def test_peak_memory_ignores_the_peak_inherited_from_the_parent():
+def _linux_peak_memory(monkeypatch, status):
     # A helper spawned by a server over the memory limit inherits its ru_maxrss.
+    def fake_open(path, mode='r'):
+        assert path == '/proc/self/status'
+        if isinstance(status, Exception):
+            raise status
+        return BytesIO(status)
+
+    monkeypatch.setattr(pdf, 'sys', SimpleNamespace(platform='linux'))
+    monkeypatch.setattr(pdf, 'open', fake_open, raising=False)
     inherited = Mock()
     inherited.getrusage.return_value.ru_maxrss = 4 * 1024**2
-    peak = pdf.peak_memory(inherited)
-    assert 0 < peak < 4 * 1024**3
+    return pdf.peak_memory(inherited)
+
+
+def test_peak_memory_reads_vmhwm_on_linux(monkeypatch):
+    status = b'Name:\tpython\nVmPeak:\t 9999999 kB\nVmHWM:\t   51200 kB\nVmRSS:\t 40000 kB\n'
+    assert _linux_peak_memory(monkeypatch, status) == 51200 * 1024
+
+
+@pytest.mark.parametrize('status', [
+    FileNotFoundError('/proc/self/status'),
+    PermissionError('/proc/self/status'),
+    b'Name:\tpython\nVmRSS:\t 40000 kB\n',
+    b'VmHWM:\n',
+    b'VmHWM:\t lots kB\n',
+], ids=['missing', 'unreadable', 'no-vmhwm', 'empty-vmhwm', 'malformed-vmhwm'])
+def test_peak_memory_falls_back_to_getrusage_in_bytes(monkeypatch, status):
+    assert _linux_peak_memory(monkeypatch, status) == 4 * 1024**3
