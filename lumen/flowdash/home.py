@@ -3,7 +3,7 @@ Lumen's side of panel-flowdash's Ask home (``FlowDashApp(home="explore")``):
 the data chips it offers, the scope a chat started there keeps the agent to,
 the questions it suggests and its "Your data" card.
 
-A chip is one table the session may give the assistant, grouped by its
+A table chip names a table the session may give the assistant, grouped by its
 source. Its id is the source's ref and the table joined by
 ``CHIP_SEPARATOR``; an id that is only a ref stands for all of that source's
 tables. A chat keeps the chips picked as its scope, and Lumen's agent tools
@@ -33,6 +33,9 @@ if t.TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 CHIP_SEPARATOR = "::"
+# An empty SQL ref is reserved. Never infer the type from a browser-supplied label.
+DOCUMENT_PREFIX = "::document:"
+COLLECTION_PREFIX = "::collection:"
 
 #: The tables whose columns ``suggest_questions`` looks at when no chip is picked.
 SUGGEST_TABLES = 3
@@ -162,7 +165,16 @@ def data_chips(context: Mapping[str, t.Any], identity: Identity | None = None) -
             if description := chip_description(source, table):
                 chip["description"] = description
             chips.append(chip)
+    if chat := _document_chat(context):
+        chips.extend(chat.chips(identity))
     return chips
+
+
+def _document_chat(context):
+    from .project import DOCUMENT_SESSION
+
+    session = context.get(DOCUMENT_SESSION)
+    return session.chat if session is not None else None
 
 
 def _chip_value(chip: t.Any, key: str) -> t.Any:
@@ -173,12 +185,14 @@ class Scope:
     """
     The tables a chat's chips keep Lumen's agent to, resolved against the
     session's sources. Built with ``Scope.of``, which gives None for no
-    chips: then the agent may use everything the session may access.
+    chips: then the agent may use all authorized tables but no documents.
+    An empty document selection is distinct from a table-only scope.
     """
 
-    def __init__(self, entries: Mapping[int, tuple[str, frozenset[str] | None]], labels: Sequence[str]):
+    def __init__(self, entries: Mapping[int, tuple[str, frozenset[str] | None]], labels: Sequence[str], documents=None):
         self._entries = dict(entries)
         self.labels = list(labels)
+        self.documents = documents
 
     @classmethod
     def of(cls, chips: Sequence[t.Any] | None, context: Mapping[str, t.Any]) -> Scope | None:
@@ -189,9 +203,13 @@ class Scope:
 
         tables: dict[int, tuple[str, set[str] | None]] = {}
         labels = []
+        requested = set()
         for chip in chips:
             value = chip if isinstance(chip, str) else _chip_value(chip, "id")
             if not isinstance(value, str) or not value:
+                continue
+            if value.startswith(CHIP_SEPARATOR):
+                requested.add(value)
                 continue
             ref, table = parse_chip_id(value)
             labels.append(f"{ref}.{table}" if table else ref)
@@ -206,7 +224,12 @@ class Scope:
             else:
                 found.add(table)
         entries = {key: (ref, None if found is None else frozenset(found)) for key, (ref, found) in tables.items()}
-        return cls(entries, labels)
+        documents = None
+        if requested:
+            chat = _document_chat(context)
+            documents = chat.select(requested) if chat else ()
+            labels.append(count_text(len(documents), "document"))
+        return cls(entries, labels, documents)
 
     @staticmethod
     def _root(source: Source) -> Source:
@@ -288,10 +311,11 @@ def scope_of(ops: t.Any) -> Scope | None:
     from panel_flowdash.agent import open_model
     from panel_flowdash.home import chat_scope
 
-    chips = chat_scope(open_model(ops))
-    if not chips:
-        return None
-    return Scope.of(chips, ops.editor.context)
+    context = ops.editor.context
+    chat = _document_chat(context)
+    asset = open_model(ops)
+    chips = chat.turns.scope(asset) if chat else chat_scope(asset)
+    return Scope.of(chips, context)
 
 
 # ---------------------------------------------------------------------------
@@ -462,7 +486,10 @@ async def _picked_tables(
     wanted: dict[int, tuple[str, Source, list[str | None]]] = {}
     if chips:
         for chip in chips:
-            ref, table = parse_chip_id(_chip_value(chip, "id") or "")
+            value = _chip_value(chip, "id")
+            if not isinstance(value, str) or value.startswith(CHIP_SEPARATOR):
+                continue
+            ref, table = parse_chip_id(value)
             if (source := lookup_source(ref, context)) is not None:
                 wanted.setdefault(id(source), (ref, source, []))[2].append(table)
     else:

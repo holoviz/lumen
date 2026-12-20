@@ -21,6 +21,7 @@ class Citation(Anchor):
     def from_anchor(cls, anchor: Anchor, title: str):
         return cls(anchor.document_id, anchor.version, anchor.extraction_id, anchor.page,
                    anchor.start, anchor.end, anchor.quote, anchor.quads, title, figure=anchor.figure,
+                   cell=anchor.cell, candidate_id=anchor.candidate_id,
                    ocr_confidence=anchor.ocr_confidence)
 
     async def verify(self, library: DocumentLibrary) -> bool:
