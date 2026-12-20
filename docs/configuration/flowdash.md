@@ -111,7 +111,7 @@ By default a worker runs up to two parsers, one per collection, and four concurr
 
 Project sync and uploads accept PDFs and UTF-8 Markdown (`.md`, `.markdown`), HTML (`.html`, `.htm`) and plain text (`.txt`). **Check existing folder connections**: an empty filename filter now includes these text files. Set `*.pdf, *.PDF` to keep a folder limited to PDFs. The separate direct reader, `DocumentLibrary.from_folder`, still reads PDFs only.
 
-Text files can contain up to 4 MiB, 10,000 sections and 50,000 characters per section, subject to the worker and index limits. Split longer paragraphs with blank lines. HTML scripts, images and embedded resources aren't loaded. Use HTML rather than XML, and flatten nested tables before syncing. HTML tables and Markdown pipe tables retain their physical cells for citations, without creating SQL tables.
+Text files can contain up to 4 MiB, 10,000 sections and 50,000 characters per section, subject to the worker and index limits. Split longer paragraphs with blank lines. Lumen reads HTML 4 and XHTML exports as HTML, recovering visible text from mismatched tags. It doesn't load scripts, images or external resources. Remove XML entity declarations and flatten nested tables before syncing. HTML tables and Markdown pipe tables retain their physical cells for citations, without creating SQL tables.
 
 For a folder that changes, use a dedicated collection and keep its ID for the next run. The folder can be a POSIX network mount with stable device and inode numbers. Keep the database and blobs on local disk. This example uses the trusted local `store` and `queue` above and explicitly grants the assistant access.
 
@@ -194,7 +194,7 @@ Folder sync recognizes the first 25 pages that need OCR per PDF and leaves the r
 
 ### Run a hosted PDF queue on Linux
 
-Keep uploads and remote downloads out of trusted folders. Run a separate queue for hosted documents with `PodmanLauncher` and the default `trusted=False`. Only the operator can choose the trust setting, launcher path and image ID. `SQLiteStore.publish()` is for trusted inputs only. Rebuild the parser image with the text reader below before enabling text uploads or syncing mixed folders.
+Keep uploads and remote downloads out of trusted folders. Run a separate queue for hosted documents with `PodmanLauncher` and the default `trusted=False`. Only the operator can choose the trust setting, launcher path and image ID. `SQLiteStore.publish()` is for trusted inputs only. Rebuild the parser image with the text reader below. The startup check requires it even for PDF-only folders.
 
 Install rootless Podman 5.6 or later on the Linux host and use a dedicated unprivileged service account. Give it subordinate UID/GID ranges, a systemd user session with `/run/user/<uid>`, and cgroup v2 with CPU, memory, swap and PID controls delegated. Keep Podman local, with its default seccomp profile, no automatic host mounts, secrets, hooks or remote connections. The service doesn't need a privileged container socket. Trust the launcher, its configuration and the image as part of your deployment.
 
@@ -289,7 +289,13 @@ Each drop accepts up to 10 files and buffers at most 8 MiB in the browser. `uplo
 
 A second drop creates new files even if the names match. To update a file, choose **Replace** on its row and drop one file. A failed replacement leaves the current version readable. Files appear as **Queued** or **Indexing** until processing finishes. If you disconnect, reopen **Documents** with the same account to resume pending work after the previous worker's lease expires.
 
-For text documents, use **Next section** and **Previous section** to browse the extracted text. The inspector shows the heading path and a unique section ID even when headings repeat. Links and markup stay inactive. Choose **Open in Data** on a chat citation to see the quoted passage. Character offsets start at zero within the extracted section and exclude the end position. In Python, `section.raw_range(start, end)` maps them to the extracted block before newline normalization and removal of invisible controls. For Markdown and plain text, `section.source_range` identifies the original lines in the decoded file by character offsets. For HTML, `section.path` identifies the DOM element.
+For text documents, use **Next section** and **Previous section** to browse the extracted text. The inspector shows the heading path and a unique section ID even when headings repeat. Links and markup stay inactive. Choose **Open in Data** on a chat citation to see the quoted passage.
+
+![Chat citation showing section html:4 under Annual results](../assets/configuration/document-section.png)
+
+![The same passage in Data, with its section ID and character range](../assets/configuration/document-section-data.png)
+
+Character offsets start at zero within the extracted section and exclude the end position. In Python, `section.raw_range(start, end)` maps them to the extracted block before newline normalization and removal of invisible controls. For Markdown and plain text, `section.source_range` identifies the original lines in the decoded file by character offsets. For HTML, `section.path` identifies the DOM element.
 
 #### Ask about signed-in documents
 

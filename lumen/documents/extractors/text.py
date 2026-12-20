@@ -74,25 +74,40 @@ def _markdown(text):
             yield 'table', 1, *lines, '', rows
 
 
+def _span(value, limit):
+    digits = value.strip().lstrip('0')
+    if not digits.isascii() or not digits.isdecimal():
+        return 1
+    return limit if len(digits) > len(str(limit)) else min(int(digits), limit)
+
+
 def _html_table(table):
     rows = []
     headers = 0
-    for tr in table.xpath('./tr|./thead/tr|./tbody/tr|./tfoot/tr'):
+    elements = table.xpath('(./tr|./thead/tr|./tbody/tr|./tfoot/tr)[th or td]')
+    for i, tr in enumerate(elements):
         cells = tr.xpath('./th|./td')
-        if not cells:
-            continue
-        if headers == len(rows) and (tr.getparent().tag == 'thead' or all(c.tag == 'th' for c in cells)):
+        if headers == i and (tr.getparent().tag == 'thead' or all(c.tag == 'th' for c in cells)):
             headers += 1
-        rows.append([(''.join(c.itertext()).strip(), int(c.get('rowspan', '1')), int(c.get('colspan', '1')))
-                     for c in cells])
+        row = []
+        extra_columns = max(0, 256 - len(cells))
+        for cell in cells:
+            height = _span(cell.get('rowspan', '1'), len(elements) - i)
+            width = _span(cell.get('colspan', '1'), 1 + extra_columns)
+            row.append((''.join(cell.itertext()).strip(), height, width))
+            extra_columns -= width - 1
+        rows.append(row)
     return headers, rows
 
 
 def _html(text):
-    if re.search(r'<!\s*ENTITY|<!DOCTYPE(?!\s+html\s*>)|<\?xml', text, re.I):
-        raise ValueError('Only HTML is supported.')
-    parser = etree.HTMLParser(no_network=True, recover=False, huge_tree=False, remove_comments=True, remove_pis=True)
-    root = etree.fromstring(text, parser)
+    if re.search(r'<!\s*ENTITY', text, re.I):
+        raise ValueError('Entity declarations are unsupported.')
+    parser = etree.HTMLParser(encoding='utf-8', no_network=True, recover=True, huge_tree=False,
+                              remove_comments=True, remove_pis=True)
+    root = etree.fromstring(text.encode(), parser)
+    if parser.error_log.filter_from_level(etree.ErrorLevels.FATAL):
+        raise ValueError('Incomplete HTML tree.')
     if root is None:
         return
     tree = root.getroottree()
@@ -178,6 +193,7 @@ def extract(data, kind):
 if __name__ == '__main__':
     import resource
 
+    # pdf.py only imports the standard library until a PDF is opened.
     pdf = runpy.run_path(str(Path(__file__).with_name('pdf.py')))
     pdf['limit_resources'](resource, int(sys.argv[3]), int(sys.argv[4]))
     result = extract(sys.stdin.buffer.read(MAX_BYTES + 1), sys.argv[2])

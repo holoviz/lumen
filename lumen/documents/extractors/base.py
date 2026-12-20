@@ -35,6 +35,19 @@ def text_reader(profile):
     return profile.partition(_TEXT_PROFILE)[2]
 
 
+def parser_result(payload):
+    def unique(pairs):
+        obj = dict(pairs)
+        if len(obj) != len(pairs):
+            raise ValueError('Duplicate field.')
+        return obj
+
+    result = json.loads(payload, object_pairs_hook=unique)
+    if not isinstance(result, dict):
+        raise ValueError('Expected an object.')
+    return result
+
+
 def _normalize(raw):
     return strip_hidden(raw.replace('\r\n', '\n').replace('\r', '\n'))
 
@@ -62,7 +75,8 @@ def _table(version, method, locator, rows, header_count, caption):
                     occupied.add((r, c))
             if height > 1 or span > 1:
                 warnings.add('merged_cells')
-            if not isinstance(raw, str):
+            # A trailing CR would combine with the cell separator and shift later offsets.
+            if not isinstance(raw, str) or raw.endswith('\r'):
                 raise ValueError('Invalid cell text.')
             value = _normalize(raw)
             end = offset + len(value)
@@ -136,9 +150,7 @@ def _sections(blocks, version, reader):
 def sections(payload, version):
     """Keep parser-supplied values out of IDs and derive every cell offset on the host."""
     try:
-        result = json.loads(payload)
-        if not isinstance(result, dict):
-            raise ValueError('Invalid parser response.')
+        result = parser_result(payload)
         if result.keys() == {'error'}:
             code = result['error']
             if code in ('encoding', 'empty', 'limit', 'output_limit', 'corrupt'):

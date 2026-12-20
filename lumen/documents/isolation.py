@@ -29,6 +29,7 @@ else:
 
 _SANDBOX_ERROR = 125  # Podman's exit status for a runtime failure.
 _PROBE = b'lumen-podman-v1'
+_READY = _PROBE + b':text'  # Older images echo the probe without checking the text reader.
 _PROCESSES = 16
 _FILES = 64
 _SCRATCH = 64 * 1024**2
@@ -98,7 +99,12 @@ def _inside():
             except (ImportError, OSError):
                 sys.stdout.buffer.write(b'missing_extra')
                 return
-        sys.stdout.buffer.write(_PROBE)
+        try:
+            runpy.run_path('/opt/parser/text.py')
+        except (ImportError, OSError):
+            sys.stdout.buffer.write(b'missing_text')
+            return
+        sys.stdout.buffer.write(_READY)
         return
     if operation not in ('validate', 'page', 'ocr', 'tables', 'text'):
         sys.exit(_SANDBOX_ERROR)
@@ -246,7 +252,9 @@ class PodmanLauncher:
             raise DocumentError('containment_required', message) from exc
         if tables and result == b'missing_extra':
             raise DocumentError('missing_extra', f'{TABLES_HINT} Include pdf_tables.py in the parser image.')
-        if result != _PROBE:
+        if result in (_PROBE, b'missing_text'):
+            raise DocumentError('missing_extra', 'Rebuild the parser image with the text reader, lxml and markdown-it-py.')
+        if result != _READY:
             raise DocumentError('containment_required', message)
 
     async def validate(self, data: bytes) -> int:

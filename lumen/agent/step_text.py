@@ -229,13 +229,15 @@ def check_data(args: Mapping[str, Any], _result: Any) -> StepText:
 
 DOCUMENT_STEPS = {
     "list_documents": StepText(
-        "Listed the PDFs", running="Listing PDFs", summary="listed the PDFs", failed="Couldn't list the PDFs",
+        "Listed the documents", running="Listing documents", summary="listed the documents",
+        failed="Couldn't list the documents",
     ),
     "search_documents": StepText(
-        "Searched the PDFs", running="Searching PDFs", summary="searched the PDFs", failed="Couldn't search the PDFs",
+        "Searched the documents", running="Searching documents", summary="searched the documents",
+        failed="Couldn't search the documents",
     ),
     "read_passage": StepText(
-        "Read a page", running="Reading a page", summary="read a page", failed="Couldn't read a page",
+        "Read a passage", running="Reading a passage", summary="read a passage", failed="Couldn't read a passage",
     ),
     "quote_passage": StepText(
         "Checked a quote", running="Checking a quote", summary="checked a quote", failed="Couldn't check a quote",

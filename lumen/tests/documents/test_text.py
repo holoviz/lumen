@@ -86,16 +86,47 @@ def test_literal_structure_and_no_embedded_requests(name, source, monkeypatch):
 
 @pytest.mark.parametrize(('name', 'data', 'code'), [
     ('a.txt', b'\xff\xfe', 'encoding'), ('a.txt', b'\x00', 'corrupt'), ('a.md', b'  ', 'empty'),
-    ('a.htm', b'<!DOCTYPE html SYSTEM "https://invalid.example"><p>test</p>', 'corrupt'),
     ('a.htm', b'<!ENTITY secret SYSTEM "file:///example"><p>&secret;</p>', 'corrupt'),
-    ('a.htm', b'<table><tr><td colspan="-1">oops</td></tr></table>', 'corrupt'),
-    ('a.htm', b'<p><b>broken</p></b>', 'corrupt'),
+    ('a.htm', b'<table><tr><td><table></table></td></tr></table>', 'corrupt'),
+    ('a.htm', b'<p>Intro</p>' + b'<div>' * 300 + b'truncated', 'corrupt'),
     ('a.markdown', b'x' * (MAX_BYTES + 1), 'limit'), ('a.txt', b'x' * 50_001, 'output_limit'),
 ])
 def test_refusal_is_typed(name, data, code):
     with pytest.raises(DocumentError) as exc:
         _read(name, data)
     assert exc.value.code == code
+
+
+@pytest.mark.parametrize('markup', [
+    '<p><i><b>Revenue</i></b></p>', '<p>Revenue<div>Growth</div></p>', '</span><p>Revenue</p>',
+    '<!DOCTYPE html SYSTEM "https://invalid.example"><p>Revenue</p>',
+    '<!DOCTYPE HTML PUBLIC "-//W3C//DTD HTML 4.01//EN" "http://www.w3.org/TR/html4/strict.dtd"><p>Revenue</p>',
+])
+def test_html_recovers_visible_text(markup):
+    assert _read('report.htm', markup.encode())[0].text == 'Revenue'
+
+
+@pytest.mark.parametrize(('span', 'height', 'width'), [
+    ('bad', 1, 1), ('-1', 1, 1), ('0', 1, 1), ('9999', 2, 256), ('9' * 5000, 2, 256),
+])
+def test_html_spans_are_bounded(span, height, width):
+    html = f'<table><tr><td rowspan="{span}">A</td></tr><tr><td>B</td></tr></table>'
+    block, = _read('report.htm', html.encode())
+    assert block.tables[0].rows[0][0].rowspan == height
+    html = f'<table><tr><td colspan="{span}">A</td></tr></table>'
+    block, = _read('report.htm', html.encode())
+    assert block.tables[0].rows[0][0].colspan == width
+
+
+@pytest.mark.parametrize('payload', [
+    b'{"sections":[],"sections":[["paragraph",0,1,1,"","ok",[],[]]]}',
+    b'{"sections":[["table",0,1,1,"","",[[["A\\r",1,1],["B",1,1]]],[]]]}',
+])
+def test_host_rejects_ambiguous_parser_results(payload):
+    version = Version('document', 'version', 'extraction', profile_for('local', 'text/html'))
+    with pytest.raises(DocumentError) as exc:
+        list(sections(payload, version))
+    assert exc.value.code == 'corrupt'
 
 
 def test_merged_cells_retain_native_columns():
@@ -133,7 +164,12 @@ def test_mime_only_connector_and_extension_aliases():
 
 
 @posix
-@pytest.mark.parametrize(('name', 'source'), [('report.md', MD), ('report.html', HTML)])
+@pytest.mark.parametrize(('name', 'source'), [
+    ('report.md', MD), ('report.html', HTML),
+    ('export.htm', HTML.replace('<!doctype html>', '<?xml version="1.0" encoding="UTF-8"?>'
+                                '<!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.0 Strict//EN" '
+                                '"http://www.w3.org/TR/xhtml1/DTD/xhtml1-strict.dtd">')),
+])
 async def test_sync_search_and_verify_native_cells(tmp_path, queue, name, source):
     root = tmp_path / 'reports'
     root.mkdir()

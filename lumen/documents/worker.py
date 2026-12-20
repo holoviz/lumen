@@ -22,6 +22,7 @@ from typing import TYPE_CHECKING
 
 from .connectors.local import MAX_BYTES
 from .coords import PageGeometry, box, quad
+from .extractors.base import parser_result
 from .extractors.pdf import MAX_BATCH, MAX_CHARS, MAX_LAYOUT
 from .jobs import JobQueue, Lease
 from .models import DocumentError, LayoutSpan, Page
@@ -189,15 +190,7 @@ async def _run(data: bytes, number: int | str, *regions: str) -> bytes:
 
 
 def _result(payload, fields, optional=frozenset()):
-    def unique(pairs):
-        obj = dict(pairs)
-        if len(obj) != len(pairs):
-            raise ValueError('Duplicate field.')
-        return obj
-
-    result = json.loads(payload.decode('utf-8'), object_pairs_hook=unique)
-    if not isinstance(result, dict):
-        raise ValueError('Expected an object.')
+    result = parser_result(payload.decode('utf-8'))
     if result.keys() == {'error'}:
         code = result['error']
         raise DocumentError(code, _ERRORS[code])

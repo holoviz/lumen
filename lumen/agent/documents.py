@@ -96,7 +96,12 @@ async def read_passage(ctx: RunContext[FlowDashDeps], document_id: str, page: in
         return {'status': 'error', 'reason': 'unavailable'}
     if isinstance(turn.library, TextLibrary):
         return {'status': 'error', 'reason': 'Text sections have no pages. Cite the complete text chunk.'}
-    data = await turn.library.read(document_id, page)
+    try:
+        data = await turn.library.read(document_id, page)
+    except DocumentError as exc:
+        if exc.code != 'invalid_page':
+            raise
+        return {'status': 'error', 'reason': 'No such page. For text sections, cite passages from search_documents.'}
     if data.status == 'needs_ocr':
         turn.errors.add(data.status)
     if start < 0 or start > len(data.text):
@@ -152,9 +157,10 @@ class DocumentTurn:
         self.run_id = str(uuid4())
         self.access = access
         self.library = access.library
-        self.source_label = 'text sections' if isinstance(self.library, TextLibrary) else 'PDFs'
-        if isinstance(self.library, IndexedLibrary):
-            self.source_label = 'documents'
+        self.source_label = (
+            'text sections' if isinstance(self.library, TextLibrary) else
+            'documents' if isinstance(self.library, IndexedLibrary) else 'PDFs'
+        )
         self.evidence: dict[str, Evidence] = {}
         self.citations: list[Evidence] = []
         self.verified: str | None = None
