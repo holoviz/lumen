@@ -26,7 +26,7 @@ except ImportError as e:
 from tqdm import tqdm
 
 from ..transforms.sql import SQLFilter, SQLMinMax
-from .base import BaseSQLSource, cached, cached_schema
+from .base import BaseSQLSource, cached
 
 
 class BigQuerySource(BaseSQLSource):
@@ -506,38 +506,11 @@ class BigQuerySource(BaseSQLSource):
             schema[col]['inclusiveMaximum'] = max_data if pd.isna(max_data) else cast(max_data)
         return schema
 
-    @cached_schema
-    def get_schema(
-        self, table: str | None = None, limit: int | None = None, shuffle: bool = False
-    ) -> dict[str, dict[str, Any]] | dict[str, Any]:
-        """Determine the schema of the given `table`.
-
-        This method overrides the inherited `get_schema` from the base class `Source`. The reason
-        why we override
-
-        Parameters
-        ----------
-        table : str | None
-            The name of the table. Must be in the form: f"{project_id}.{dataset_id}.{table_id}"
-            or reference a table in the tables dictionary.
-        limit : int | None
-            The maximum number of rows to sample from the table.
-        shuffle : bool
-            Whether to shuffle the rows of the table.
-
-        Returns
-        -------
-        dict[str, dict[str, Any]] | dict[str, Any]
-        """
-        tables = [table] if table else self.get_tables()
-        schemas = {}
-        for t in tables:
-            if isinstance(self.tables, dict) or limit:
-                # BigQuery sampling is extremely slow, so we don't shuffle
-                schemas[t] = super().get_schema(t, limit, False)
-            else:
-                schemas[t] = self._get_table_schema(t)
-        return schemas[table] if table else schemas
+    def _load_schema(self, table: str, limit: int | None, shuffle: bool) -> dict[str, Any]:
+        if isinstance(self.tables, dict) or limit:
+            # BigQuery sampling is extremely slow, so we don't shuffle.
+            return super()._load_schema(table, limit, shuffle=False)
+        return self._get_table_schema(table)
 
     @cached
     def get(self, table, **query):

@@ -108,21 +108,6 @@ def _identity_name(app: t.Any) -> str:
     return getattr(getattr(app, "identity", None), "user", None) or "someone"
 
 
-def _unlink_disk_cache(source: Source, *, schema: bool = False, metadata: bool = False) -> None:
-    """Remove on-disk schema or metadata cache files when ``source.cache_dir`` is set."""
-    if not getattr(source, "cache_dir", None):
-        return
-    try:
-        sha = source._get_source_hash()
-        cache_dir = Path(source.root) / source.cache_dir
-    except Exception:
-        return
-    if schema:
-        (cache_dir / f"{source.name}_{sha}.json").unlink(missing_ok=True)
-    if metadata:
-        (cache_dir / f"{source.name}_{sha}_metadata.json").unlink(missing_ok=True)
-
-
 def _invalidate_agent_metaset(source: Source) -> None:
     from .home import forget_columns
 
@@ -154,7 +139,6 @@ def apply_descriptions(
     if clean_cols:
         entry["columns"] = clean_cols
     source._set_descriptions(table, entry)
-    _unlink_disk_cache(source, metadata=True)
     _invalidate_agent_metaset(source)
 
 
@@ -334,14 +318,7 @@ def invalidate_table(source: Source, table: str) -> None:
     from .nodes import invalidate_source_schemas
 
     forget_catalog(source, table)
-
-    schema_cache = getattr(source, "_schema_cache", None)
-    if isinstance(schema_cache, dict):
-        schema_cache.pop(table, None)
-    metadata_cache = getattr(source, "_metadata_cache", None)
-    if isinstance(metadata_cache, dict):
-        metadata_cache.pop(table, None)
-    _unlink_disk_cache(source, schema=True, metadata=True)
+    source._clear_schema_cache(table)
     invalidate_source_schemas(source, table)
     get_stats_store().invalidate(source, table)
     _invalidate_agent_metaset(source)
@@ -357,12 +334,7 @@ def invalidate_source(source: Source, tables: Sequence[str] = ()) -> None:
     from .nodes import invalidate_source_schemas
 
     forget_catalog(source)
-
-    if isinstance(getattr(source, "_schema_cache", None), dict):
-        source._schema_cache = {}
-    if isinstance(getattr(source, "_metadata_cache", None), dict):
-        source._metadata_cache = {}
-    _unlink_disk_cache(source, schema=True, metadata=True)
+    source._clear_schema_cache()
     invalidate_source_schemas(source)
     get_stats_store().invalidate(source, tables=tables)
     _invalidate_agent_metaset(source)
