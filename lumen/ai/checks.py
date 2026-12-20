@@ -11,6 +11,9 @@ from typing import TYPE_CHECKING, Any
 import sqlglot
 
 from pydantic import Field, create_model
+from sqlglot import exp
+from sqlglot.errors import OptimizeError
+from sqlglot.optimizer.scope import Scope, traverse_scope
 
 from ..data.sql import validate_read_only_sql
 from ..data.utils import format_error
@@ -101,17 +104,32 @@ async def _rule_sql(source: Source, rule: str, table: str | None, llm: Model) ->
 
 
 def _keep_to_table(sql: str, table: str, dialect: str) -> None:
-    """Refuse a generated query that reads anything but table, before it runs."""
+    """
+    Refuse a generated query that reads anything but table, before it runs.
+    Each reference is resolved in its own scope, so only a CTE visible where
+    it is named counts as one; a qualified name or a table function never
+    counts as table.
+    """
     try:
         tree = sqlglot.parse_one(sql, read=dialect)
-    except sqlglot.errors.ParseError as e:
+        scopes = traverse_scope(tree)
+    except (sqlglot.errors.ParseError, OptimizeError) as e:
         raise ValueError(f"The check's query could not be read, so it may not stay on {table!r}:\n{sql}") from e
-    ctes = {cte.alias_or_name.lower() for cte in tree.find_all(sqlglot.exp.CTE)}
-    # A table function, e.g. read_csv(...), has no name and could read anything
-    read = {t.name.lower() for t in tree.find_all(sqlglot.exp.Table)} - ctes
-    if outside := read - {table.lower()}:
-        names = ", ".join(sorted(repr(name) if name else "a table function" for name in outside))
-        raise ValueError(f"The check's query reads {names}, but the check is limited to {table!r}:\n{sql}")
+    outside, resolved = set(), set()
+    for scope in scopes:
+        for ref in scope.tables:
+            resolved.add(id(ref))
+            qualified = ref.args.get("db") or ref.args.get("catalog")
+            if not qualified and isinstance(scope.sources.get(ref.alias_or_name), Scope):
+                continue
+            if qualified or ref.name.lower() != table.lower():
+                outside.add(ref.sql(dialect=dialect))
+    # A reference no scope accounts for could read anything
+    outside |= {ref.sql(dialect=dialect) for ref in tree.find_all(exp.Table) if id(ref) not in resolved}
+    if outside:
+        raise ValueError(
+            f"The check's query reads {', '.join(sorted(outside))}, but the check is limited to {table!r}:\n{sql}"
+        )
 
 
 async def acheck(source: Source, rule: str, table: str | None = None, *, llm: Llm | Model | str | None = None, **options) -> CheckResult:

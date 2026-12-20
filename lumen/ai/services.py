@@ -238,10 +238,12 @@ class APIKeyServiceMixin(ServiceMixin):
         The API key. If not provided, falls back to the environment variable
         named by `api_key_env_var`.""")
 
+    #: The environment variable the key is read from when api_key is not
+    #: given; empty for a provider that takes no key from the environment
     api_key_env_var: str = ""
 
     def __init__(self, **params):
-        if "api_key" not in params:
+        if "api_key" not in params and self.api_key_env_var:
             # Only override when the variable is actually set. os.environ.get
             # returns None otherwise, which overwrote subclass defaults: Ollama
             # declares api_key="ollama" and does not accept None, so it could

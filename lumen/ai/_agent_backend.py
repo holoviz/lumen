@@ -78,12 +78,25 @@ class AgentState:
 
     def __init__(
         self, conversation: Conversation | None, seen: list[dict[str, str]], level: tuple[str, bool] | None = None,
+        scope: tuple | None = None,
     ):
         self.conversation = conversation
         self.seen = list(seen)
         self.previous: tuple[str, list[Citation]] | None = None
         # The sharing level the replies and rows in seen were written under
         self.level = sharing_level() if level is None else level
+        # The model client and data they were written for (see AgentBackend.scope)
+        self.scope = scope
+
+    def carries_to(self, backend: AgentBackend) -> bool:
+        """
+        Whether the replies, SQL and rows in seen may go on to backend: the
+        same model client, on the same data and tables, under the same sharing level.
+        """
+        if self.scope is None or self.level != sharing_level():
+            return False
+        model, source, slugs = self.scope
+        return model is backend.model and source is backend.source and slugs == backend.scope()[2]
 
     def live(self, binding: tuple | None = None) -> Conversation | None:
         """
@@ -97,7 +110,7 @@ class AgentState:
 
     def detached(self) -> AgentState:
         """These messages without the session, e.g. for the answer cache, which must not keep sessions open."""
-        return AgentState(None, self.seen, self.level)
+        return AgentState(None, self.seen, self.level, self.scope)
 
 
 def sharing_level() -> tuple[str, bool]:
@@ -211,6 +224,10 @@ class AgentBackend:
         slugs = None if self.visible_slugs is None else tuple(sorted(self.visible_slugs))
         return (id(self.model), id(self.source), slugs, self.max_rows, sharing_level())
 
+    def scope(self) -> tuple:
+        """The model client, data and tables a turn's replies are written for, held so their ids stay theirs."""
+        return (self.model, self.source, None if self.visible_slugs is None else frozenset(self.visible_slugs))
+
     def _keep_to_visible(self, session: AgentSession) -> None:
         """
         Turn the source's tables outside the visible ones off for the
@@ -275,8 +292,9 @@ class AgentBackend:
         from .testing import MissingRecording
 
         shown = None
-        if state is not None and state.level != sharing_level():
-            # Replies, SQL and rows were shared under another sharing level, so only the questions carry over
+        if state is not None and not state.carries_to(self):
+            # Replies, SQL and rows were shared with another model, about other data or under
+            # another sharing level, so only the questions carry over
             messages, state = questions_only(messages), None
         if self.document_access is not None:
             # The document runner clears its history after every turn. Keep only
@@ -285,7 +303,7 @@ class AgentBackend:
             with closing(self._session()) as conversation:
                 turn = await conversation.session.ask(prompt, previous=state.previous if state else None)
                 parts = answer_parts(conversation.session, turn)
-            context = AgentState(None, [])
+            context = AgentState(None, [], scope=self.scope())
             context.previous = (prompt, parts.citations)
         else:
             conversation = None if state is None else state.live(self._binding())
@@ -311,7 +329,7 @@ class AgentBackend:
             parts = answer_parts(session, turn)
             shown = await answer_shown(session, parts)
             conversation.seen = [*messages, {"role": "assistant", "content": parts.value}]
-            context = AgentState(conversation, conversation.seen)
+            context = AgentState(conversation, conversation.seen, scope=self.scope())
         self._count(parts.usage)
         failed = parts.status != "success"
         if not failed and not parts.value.strip() and parts.pipeline is None:

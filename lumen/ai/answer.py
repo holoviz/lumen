@@ -63,9 +63,7 @@ from ..util import (
 )
 from ..views import VegaLiteView, View, hvPlotView
 from ..views.base import GRIDDED_KINDS, hvPlotBaseView, hvPlotUIView
-from ._agent_backend import (
-    AgentBackend, AgentState, questions_only, sharing_level,
-)
+from ._agent_backend import AgentBackend, AgentState, questions_only
 from .export import format_output, make_md_cell, make_preamble
 from .models import _check_options, as_model
 from .selection import about, ask_box, watch_clicks
@@ -239,18 +237,40 @@ def _row_cap_hit(pipeline: Pipeline | None) -> int | None:
 def _answer_model(llm: Llm | Model | str | None = None) -> Model:
     if llm is None:
         llm = _settings["llm"]
+    # Keys, endpoints and SDK defaults read from the environment when a client is made
+    env = _client_env()
     if llm is None:
-        return _env_model(os.environ.get("LUMEN_AI_PROVIDER"), os.environ.get("LUMEN_AI_MODEL"))
+        return _env_model(os.environ.get("LUMEN_AI_PROVIDER"), os.environ.get("LUMEN_AI_MODEL"), env)
     if isinstance(llm, str):
-        return _model_from_spec(llm)
+        return _model_from_spec(llm, env)
     if isinstance(llm, param.Parameterized):
         # Settings changed in place (endpoint, key, model) need a new client
-        settings = _llm_settings(llm)
+        settings = (_llm_settings(llm), env)
         cached = _converted.get(llm)
         if cached is None or cached[0] != settings:
             _converted[llm] = cached = (settings, as_model(llm))
         return cached[1]
     return as_model(llm)
+
+
+#: Parts of the names of environment variables that configure a model client: keys,
+#: endpoints, organizations, regions and proxies, e.g. OPENAI_BASE_URL or AWS_PROFILE
+_CLIENT_ENV_PARTS = frozenset({
+    "KEY", "TOKEN", "SECRET", "URL", "ENDPOINT", "HOST", "ORG", "ORGANIZATION", "PROJECT",
+    "REGION", "PROFILE", "CREDENTIALS", "PROXY", "PROVIDER", "MODEL", "VERSION", "DEPLOYMENT",
+})
+
+
+def _client_env() -> str:
+    """
+    A token for the environment variables a client may read when it is made,
+    private to the client caches: it is a hash, so it never shows a credential.
+    """
+    settings = sorted(
+        (name, value) for name, value in os.environ.items()
+        if _CLIENT_ENV_PARTS.intersection(name.upper().split("_"))
+    )
+    return hashlib.sha256(json.dumps(settings).encode()).hexdigest()
 
 
 def _llm_settings(llm: Llm) -> str:
@@ -259,16 +279,16 @@ def _llm_settings(llm: Llm) -> str:
     return hashlib.sha256(json.dumps(values, sort_keys=True, default=repr).encode()).hexdigest()
 
 
-_converted: weakref.WeakKeyDictionary[Llm, tuple[str, Model]] = weakref.WeakKeyDictionary()
+_converted: weakref.WeakKeyDictionary[Llm, tuple[tuple[str, str], Model]] = weakref.WeakKeyDictionary()
 
 
 @cache
-def _model_from_spec(spec: str) -> Model:
+def _model_from_spec(spec: str, env: str) -> Model:
     return as_model(spec)
 
 
 @cache
-def _env_model(provider: str | None, model: str | None) -> Model:
+def _env_model(provider: str | None, model: str | None, env: str) -> Model:
     from .llm import get_available_llm
     from .models import _llm_from_string
 
@@ -667,6 +687,11 @@ async def aask(
     ))
 
 
+def _data_backend(source: Source, visible_slugs: set[str] | None, llm: Llm | Model | str | None) -> AgentBackend:
+    """The backend for a data question now: the model, data and tables given, at the current row ceiling."""
+    return AgentBackend(_answer_model(llm), source, visible_slugs, max_rows=_settings["max_rows"])
+
+
 def _notebook_inputs(
     data: DataT | Pipeline | None, llm: Llm | Model | str | None,
     documents: DocumentLibrary | None, allow_document_text: bool,
@@ -711,7 +736,7 @@ async def _aask_messages(
         # Never look up or store document answers in the process-wide data cache.
         answer, _ = await backend.respond(question, messages, data=data)
         return answer
-    backend = AgentBackend(_answer_model(llm), source, visible_slugs, max_rows=_settings["max_rows"])
+    backend = _data_backend(source, visible_slugs, llm)
     # Each question reads its own copy of a frame or dict, so no later
     # question could hit it. A cassette must see every request, even repeats.
     key = None
@@ -722,8 +747,8 @@ async def _aask_messages(
         key = _cache_key(source, question, backend, visible_slugs, returns)
         if (hit := _answer_cache.get(key)) is not None:
             _answer_cache.move_to_end(key)
-            # The hit's answer, bound to this caller's model, so retry, refine and Explore use it
-            return hit._cached_copy(backend)
+            # The hit's answer, bound to this caller's model and data, so retry, refine and Explore use them
+            return hit._cached_copy(backend, data)
     answer, _ = await backend.respond(question, messages, data=data)
     if returns is not None:
         await backend.typed(answer, returns)
@@ -971,8 +996,6 @@ class Chat(param.Parameterized):
         self._messages: list[dict[str, str]] = []
         self._context: AgentState | None = None
         self._interface: ChatInterface | None = None
-        # The sharing level the context was built under
-        self._level: tuple[str, bool] | None = None
 
     def __repr__(self) -> str:
         return f"Chat(answers={len(self.answers)})"
@@ -1085,11 +1108,6 @@ class Chat(param.Parameterized):
         content: str | None = None,
     ) -> Answer:
         """Ask question, sending content as the message if given, e.g. the question with the rows it is about."""
-        if self._context is not None and self._level != (sharing.share, sharing.mask_pii):
-            # The context's summaries and the replies were written under
-            # another sharing level, so only the questions carry over
-            self._context = None
-            self._messages = questions_only(self._messages)
         message = {"role": "user", "content": question}
         if content is not None:
             # The raw question too, which is all that carries over if the sharing level changes
@@ -1103,13 +1121,16 @@ class Chat(param.Parameterized):
         returns: Any = None, in_widget: bool = False,
     ) -> Answer:
         """Answer messages from the conversation as it stood (history and its context), and record the turn."""
-        backend = self._document_backend
-        if backend is None:
-            backend = AgentBackend(
-                _answer_model(self._llm), self._source, self._visible_slugs, max_rows=_settings["max_rows"],
-            )
-        elif returns is not None:
+        if returns is not None and self._document_backend is not None:
             raise NotImplementedError("Document answers do not support returns=.")
+        backend = self._backend()
+        if prior is not None and not prior.carries_to(backend):
+            # The replies, SQL and rows so far went to another model, were about other data or were
+            # shared under another sharing level: only the questions carry over, in this turn and the
+            # history it records alike
+            tail = messages[len(history):]
+            history, prior = questions_only(history), None
+            messages = [*history, *tail]
         answer, out_context = await backend.respond(question, messages, prior, data=self._data)
         # So answer.retry() asks again within this conversation
         answer._conversation, answer._history = self, (history, prior)
@@ -1133,7 +1154,18 @@ class Chat(param.Parameterized):
             reply = answer.value or (answer.plan.title if answer.plan is not None else "")
             self._messages = [*messages, {"role": "assistant", "content": reply}]
         self._context = out_context
-        self._level = (sharing.share, sharing.mask_pii)
+
+    def _backend(self) -> AgentBackend:
+        """
+        The backend for the next turn: the chat's model, its data's table,
+        filters and visible tables as they are now, and the current row ceiling.
+        """
+        if self._document_backend is not None:
+            return self._document_backend
+        if isinstance(self._data, Pipeline):
+            # A frame or dict was read once, into the copy every turn asks
+            self._source, self._visible_slugs = _resolve(self._data)
+        return _data_backend(self._source, self._visible_slugs, self._llm)
 
     def ask(self, question: str, *, returns: Any = None, **options) -> Answer:
         """Ask the next question and return the Answer."""
@@ -1303,18 +1335,45 @@ class Answer(param.Parameterized):
     async def _arefine(self, instruction: str) -> Answer:
         if self._backend is None:
             raise ValueError("refine needs an answer from ask or chat.")
-        return await self._backend.refine(self, instruction)
+        return await self._followup_backend().refine(self, instruction)
+
+    def _followup_backend(self) -> AgentBackend:
+        """
+        The backend a follow-up runs on: the chat's as it is now, else this
+        answer's model on its data's current table and filters at the current
+        row ceiling. A document answer keeps its own.
+        """
+        if self._document_access is not None:
+            return self._backend
+        if self._conversation is not None:
+            return self._conversation._backend()
+        llm = self._llm if self._backend is None else self._backend.model
+        return _data_backend(*_resolve(self._followup_data()), llm)
+
+    def _followup_data(self) -> Source | Pipeline:
+        """What a follow-up outside a chat asks: the Source or Pipeline as it is now, else the copy this answer read."""
+        return self._data if isinstance(self._data, Source | Pipeline) else self.source
+
+    def _carries_over(self) -> bool:
+        """
+        Whether this answer's reply and SQL may go on to the backend a
+        follow-up runs on (see AgentState.carries_to); an answer made by
+        hand records no model or data to tell.
+        """
+        context = self._context
+        return not isinstance(context, AgentState) or context.carries_to(self._followup_backend())
 
     def refine(self, instruction: str) -> Answer:
         """Follow up and return the new Answer. See arefine."""
         first = "Reading documents" if self._document_access is not None else "Revising the chart"
         return _run(self._arefine(instruction), first)
 
-    def _cached_copy(self, backend: AgentBackend | None = None) -> Answer:
+    def _cached_copy(self, backend: AgentBackend | None = None, data: DataT | Pipeline | None = None) -> Answer:
         """
         This answer again, for a cache hit, with its own card, pipeline,
         chart and plan, so a change to one hit shows up in no other, and no
-        calls counted. backend, if given, answers its follow-ups.
+        calls counted. backend and data, if given, are the caller's, which
+        its follow-ups use.
         """
         values = {key: value for key, value in self.param.values().items() if key != "name"}
         values["plan"] = deepcopy(self.plan)
@@ -1332,7 +1391,8 @@ class Answer(param.Parameterized):
         context = self._context.detached() if self._context is not None else None
         copy = Answer(
             **{**values, "pipeline": pipeline, "view": view},
-            _backend=self._backend if backend is None else backend, context=context, data=self._data,
+            _backend=self._backend if backend is None else backend, context=context,
+            data=self._data if data is None else data,
             llm=self._llm if backend is None else backend.model, sql_failed=self._sql_failed,
         )
         copy.param.update(cached=True, usage=UsageCollector())
@@ -1403,8 +1463,9 @@ class Answer(param.Parameterized):
                 retried, _ = await self._backend.respond(self.question, messages, state=prior, data=self._data)
                 retried._history = self._history
                 return retried
-        elif hint and self._shared_under_another_level():
-            # The earlier reply and its SQL were written under another sharing level
+        elif hint and not self._carries_over():
+            # The earlier reply and its SQL went to another model, were about other data or were shared
+            # under another sharing level
             messages.append({"role": "user", "content": hint})
         elif hint:
             outcome = {
@@ -1415,14 +1476,10 @@ class Answer(param.Parameterized):
             messages += [{"role": "assistant", "content": outcome}, {"role": "user", "content": hint}]
         if self._conversation is not None:
             return await self._conversation._turn(self.question, [*history, *messages], history, prior, self._returns)
-        data = self.source if self._data is None else self._data
+        data = self._followup_data()
         return await _aask_messages(
             data, self.question, messages, self._llm, use_cache=False, returns=self._returns,
         )
-
-    def _shared_under_another_level(self) -> bool:
-        """Whether this answer was made under a sharing level other than the current one."""
-        return isinstance(self._context, AgentState) and self._context.level != sharing_level()
 
     def retry(self, hint: str | None = None) -> Answer:
         """Ask the question again and return the new Answer. See aretry."""
@@ -1532,11 +1589,11 @@ class Answer(param.Parameterized):
         if self._conversation is not None:
             return await self._conversation._aask(question, content=content)
         messages = [{"role": "user", "content": self.question}]
-        if not self._shared_under_another_level():
+        if self._carries_over():
             outcome = self.value + (f"\n\nThe SQL was:\n{self.sql}" if self.sql else "")
             messages.append({"role": "assistant", "content": outcome})
         messages.append({"role": "user", "content": content, "question": question})
-        data = self.source if self._data is None else self._data
+        data = self._followup_data()
         return await _aask_messages(data, question, messages, self._llm)
 
     def ask_about(self, question: str, rows: Any = None) -> Answer:

@@ -119,6 +119,13 @@ async def test_a_plain_language_rule_sends_names_only_when_nothing_is_shared(pen
     "SELECT * FROM secrets",
     "SELECT p.* FROM penguins p JOIN secrets s ON TRUE",
     "SELECT * FROM read_csv('elsewhere.csv')",
+    # A CTE named after another table that reads that table
+    "WITH secrets AS (SELECT * FROM secrets) SELECT * FROM penguins JOIN secrets ON TRUE",
+    # A CTE is only visible inside the query that defines it
+    "SELECT * FROM (WITH secrets AS (SELECT * FROM penguins) SELECT * FROM secrets) AS q, secrets",
+    "SELECT * FROM penguins WHERE body_mass_g < (SELECT COUNT(*) FROM secrets)",
+    "SELECT * FROM main.penguins",
+    "SELECT * FROM memory.main.penguins",
 ])
 async def test_a_check_limited_to_a_table_refuses_a_query_reading_another(query, monkeypatch):
     source = read({
@@ -133,11 +140,17 @@ async def test_a_check_limited_to_a_table_refuses_a_query_reading_another(query,
     assert not [sql for sql in executed if "broken" in sql]
 
 
-async def test_a_check_limited_to_a_table_runs_a_query_on_it_alone():
+@pytest.mark.parametrize("query", [
+    "WITH light AS (SELECT * FROM Penguins WHERE body_mass_g < 2000) SELECT * FROM light",
+    "WITH penguins AS (SELECT * FROM penguins) SELECT * FROM penguins WHERE body_mass_g < 2000",
+    "SELECT * FROM (WITH p AS (SELECT * FROM penguins) SELECT * FROM p) AS q WHERE body_mass_g < 2000",
+    "SELECT * FROM penguins p WHERE body_mass_g < (SELECT MIN(body_mass_g) + 1 FROM penguins)",
+])
+async def test_a_check_limited_to_a_table_runs_a_query_on_it_alone(query):
     source = read({
         "penguins": pd.DataFrame({"body_mass_g": [1500, 3700]}), "secrets": pd.DataFrame({"token": ["hunter2"]}),
     })
     llm = RuleLLM()
-    llm.query = "WITH light AS (SELECT * FROM Penguins WHERE body_mass_g < 2000) SELECT * FROM light"
+    llm.query = query
     result = await acheck(source, "no penguin weighs under 2 kg", table="penguins", llm=llm)
     assert result.count == 1

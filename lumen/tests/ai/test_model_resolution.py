@@ -78,6 +78,54 @@ def test_other_providers_never_take_openais_credentials(openai_env_only):
     assert openai.api_key == "openai-secret" and openai.organization == "org-openai"
 
 
+@pytest.mark.parametrize("make, key", [(L.AINavigator, "not-needed"), (L.Ollama, "ollama")])
+def test_a_local_provider_never_takes_openais_key_rotated_or_removed(make, key, openai_env_only, monkeypatch):
+    _require("openai")
+    llm = make()
+    monkeypatch.setenv("OPENAI_API_KEY", "openai-rotated")
+    assert to_pydantic_ai(llm).client.api_key == key
+    monkeypatch.delenv("OPENAI_API_KEY")
+    assert to_pydantic_ai(llm).client.api_key == key
+
+
+def test_every_openai_compatible_provider_reads_its_own_key():
+    compatible = [
+        cls for cls in vars(L).values()
+        if isinstance(cls, type) and issubclass(cls, L.OpenAI) and cls is not L.OpenAI
+    ]
+    assert L.Ollama in compatible and L.AINavigator in compatible
+    assert not [cls for cls in compatible if cls.api_key_env_var == L.OpenAI.api_key_env_var]
+
+
+def test_an_organization_given_to_another_provider_keeps_openais_project_out(openai_env_only, monkeypatch):
+    _require("openai")
+    monkeypatch.setenv("OPENAI_PROJECT_ID", "proj-openai")
+    client = to_pydantic_ai(L.Groq(api_key="groq-key", organization="org-groq")).client
+    assert client.organization == "org-groq" and client.project is None
+
+
+@pytest.mark.parametrize("make, key", [
+    (lambda: None, "dummy-b"), (lambda: "openai:gpt-x", "dummy-b"), (lambda: L.OpenAI(api_key="explicit"), "explicit"),
+])
+def test_a_client_follows_the_environment_it_was_made_from(make, key, monkeypatch):
+    _require("openai")
+    for var in ("OPENAI_ORG_ID", "OPENAI_PROJECT_ID"):
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.setenv("LUMEN_AI_PROVIDER", "openai")
+    monkeypatch.setenv("OPENAI_API_KEY", "dummy-a")
+    monkeypatch.setenv("OPENAI_BASE_URL", "https://a.invalid/v1")
+    llm = make()
+    first = answer_module._answer_model(llm)
+    assert first.base_url == "https://a.invalid/v1/" and answer_module._answer_model(llm) is first
+    monkeypatch.setenv("OPENAI_API_KEY", "dummy-b")
+    monkeypatch.setenv("OPENAI_BASE_URL", "https://b.invalid/v1")
+    moved = answer_module._answer_model(llm)
+    assert moved.base_url == "https://b.invalid/v1/" and moved.client.api_key == key
+    assert "dummy" not in model_fingerprint(moved)
+    monkeypatch.delenv("OPENAI_BASE_URL")
+    assert answer_module._answer_model(llm).base_url == "https://api.openai.com/v1/"
+
+
 @pytest.mark.parametrize("make, message", [
     (L.Groq, "GROQ_API_KEY"),
     (lambda: L.AICatalyst(endpoint="https://catalyst/v1"), "AI_CATALYST_API_KEY"),

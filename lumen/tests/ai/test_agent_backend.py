@@ -26,6 +26,7 @@ from lumen.ai.answer import (
     Answer, aask, ask, chat, configure,
 )
 from lumen.ai.testing import record
+from lumen.config import SOURCE_TABLE_SEPARATOR
 from lumen.data.sharing import sharing
 from lumen.documents import DocumentLibrary, Page
 from lumen.documents.policy import Access, Policy
@@ -863,6 +864,113 @@ async def test_a_pipeline_question_never_shows_the_model_another_table():
     assert "ToolReturnPart" in requests[-1]
     assert not [request for request in requests if "hunter2" in request or "token" in request.lower()]
     assert _turned_off(answer._backend) == {"secrets"}
+
+
+async def test_a_chat_on_a_new_model_sends_it_only_the_earlier_questions(source):
+    first_model = Scripted(DESCRIBE, *total_turn("Thirty-five-A", "a"), [TextPart("Because-B")])
+    second_model = Scripted([TextPart("Later-C")])
+    answer_module._settings.update(llm=first_model.model)
+    conversation = chat(source)
+    first = await conversation.aask("Q1")
+    await first.aask_about("Why that total?", rows=[0])
+    assert "This is about 1 row" in first_model.requests[-1]
+    answer_module._settings.update(llm=second_model.model)
+    await conversation.aask("Q3")
+    request, = second_model.requests
+    assert "Q1" in request and "Why that total?" in request and "Q3" in request
+    for leak in ("Thirty-five-A", "Because-B", "This is about", "SUM(amount)"):
+        assert leak not in request, leak
+
+
+async def test_a_retry_after_tighter_sharing_keeps_earlier_replies_from_later_turns(source):
+    model = Scripted(
+        DESCRIBE, *total_turn("OLD-ANSWER", "a"), *total_turn("SECOND-ANSWER", "b"),
+        [TextPart("Retried.")], [TextPart("Third.")],
+    )
+    conversation = chat(source, llm=model.model)
+    await conversation.aask("Q1")
+    second = await conversation.aask("Q2")
+    sent = len(model.requests)
+    sharing.param.update(share="schema")
+    try:
+        await second.aretry("Count only north.")
+        await conversation.aask("Q3")
+    finally:
+        sharing.param.update(share="sample", mask_pii=False)
+    later = model.requests[sent:]
+    assert len(later) == 2 and "Count only north." in later[0] and "Q1" in later[1] and "Q3" in later[1]
+    for leak in ("OLD-ANSWER", "SECOND-ANSWER", "SUM(amount)"):
+        assert not [request for request in later if leak in request], leak
+
+
+SALES_TABLES = {**TABLES, "sales": "SELECT * FROM (VALUES ('east', 1), ('west', 2)) AS t(region, amount)"}
+
+
+@pytest.mark.parametrize("change", ["table", "filter"])
+async def test_a_chat_follows_its_pipelines_table_and_filters(change):
+    from lumen.filters.base import ConstantFilter
+
+    pipeline = Pipeline(source=DuckDBSource(uri=":memory:", tables=SALES_TABLES), table="orders")
+    model = Scripted(DESCRIBE, *total_turn("Thirty-five-A", "a"), [TextPart("Later.")])
+    conversation = chat(pipeline, llm=model.model)
+    first = await conversation.aask("Q1")
+    sent = len(model.requests)
+    if change == "table":
+        pipeline.table = "sales"
+    else:
+        pipeline.add_filter(ConstantFilter(field="region", value="north"))
+    second = await conversation.aask("Q2")
+    assert second._context.conversation is not first._context.conversation
+    request = model.requests[sent]
+    assert "Q1" in request and "Thirty-five-A" not in request and "SUM(amount)" not in request
+    if change == "table":
+        assert _turned_off(second._backend) == {"orders"}
+    else:
+        assert second._backend.source is not first._backend.source and second._backend.visible_slugs is None
+        assert len(second._backend.source.get("orders")) == 2
+
+
+def _tables(backend):
+    return {slug.split(SOURCE_TABLE_SEPARATOR, 1)[-1] for slug in backend.visible_slugs}
+
+
+async def test_a_cache_hits_follow_ups_stay_on_the_callers_pipeline():
+    source = DuckDBSource(uri=":memory:", tables=SALES_TABLES)
+    mine, theirs = Pipeline(source=source, table="orders"), Pipeline(source=source, table="orders")
+    answer_module._answer_cache.clear()
+    answer_module._settings["cache"] = True
+    model = Scripted(*CHART_TURN, *total_turn("Retried.", "r"), [TextPart("About.")])
+    try:
+        await aask(mine, "Totals by region?", llm=model.model)
+        hit = await aask(theirs, "Totals by region?", llm=model.model)
+        assert hit.cached and hit._data is theirs
+        mine.table = "sales"
+        retried = await hit.aretry()
+        about = await hit.aask_about("Why?", rows=[0])
+    finally:
+        answer_module._answer_cache.clear()
+    assert _tables(retried._backend) == _tables(about._backend) == {"orders"}
+
+
+@pytest.mark.parametrize("in_chat", [True, False])
+async def test_refining_follows_a_lower_row_ceiling(source, in_chat):
+    model = Scripted(
+        DESCRIBE,
+        [ToolCallPart("add_sql", {"source": "data", "name": "by_region", "sql": BY_REGION}, tool_call_id="a")],
+        [TextPart("Two regions.")],
+        # A new session, made for the new ceiling, describes the table again
+        DESCRIBE,
+        [ToolCallPart("add_sql", {"source": "data", "name": "again", "sql": BY_REGION}, tool_call_id="b")],
+        [TextPart("Refined.")],
+    )
+    answer_module._settings.update(max_rows=3)
+    ask_ = chat(source, llm=model.model).aask if in_chat else lambda q: aask(source, q, llm=model.model)
+    answer = await ask_("By region?")
+    assert len(answer.pipeline.data) == 2 and answer.truncated_at is None
+    answer_module._settings.update(max_rows=1)
+    refined = await answer.arefine("Again, by region")
+    assert refined._context.conversation is not answer._context.conversation
+    assert refined.truncated_at == 1 and len(refined.pipeline.data) == 1
 
 
 async def test_a_chat_follows_a_new_default_model_and_row_ceiling():

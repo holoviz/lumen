@@ -66,6 +66,8 @@ chat.ask("Only keep the species above 4000 g")  # (1)!
 
 1. The agent sees the earlier questions and can reuse the previous result or query the original data.
 
+Each question uses the model, row limit and sharing settings in effect when it is asked, and a pipeline's table and filters as they are then. When the model, the data or the sharing level changes, only the earlier questions carry over: the earlier replies, SQL and rows were shared with another model, about other data or under other sharing rules.
+
 Displaying `chat` in a notebook shows it as a chat widget, starting with the answers so far. A question typed into it is asked with `chat.ask`, so the widget and your code share one conversation.
 
 To keep a conversation:

@@ -410,18 +410,13 @@ def _openai_identity(llm: "Llm") -> dict[str, str]:
     identity = {}
     if type(llm) is not lumen_llm.OpenAI and not llm.endpoint:
         raise ValueError(f"{name} needs an endpoint: pass endpoint=.")
-    key = llm.api_key
-    openai_env = lumen_llm.OpenAI.api_key_env_var
-    if type(llm) is not lumen_llm.OpenAI and llm.api_key_env_var == openai_env and key == os.environ.get(openai_env):
-        # Inherited from OpenAI's environment variable when the Llm was made, not this provider's own
-        key = type(llm).param["api_key"].default
-    if key:
-        identity["api_key"] = key
+    # Each provider reads its own variable when made (see APIKeyServiceMixin), so the key is never OpenAI's
+    if llm.api_key:
+        identity["api_key"] = llm.api_key
     elif isinstance(llm, lumen_llm.AINavigator):
         identity["api_key"] = "not-needed"
     else:
-        env = "AI_CATALYST_API_KEY" if isinstance(llm, lumen_llm.AICatalyst) else llm.api_key_env_var
-        raise ValueError(f"{name} needs an API key: pass api_key= or set {env}.")
+        raise ValueError(f"{name} needs an API key: pass api_key= or set {llm.api_key_env_var}.")
     if llm.endpoint:
         identity["base_url"] = llm.endpoint
     return identity
@@ -489,9 +484,12 @@ def to_pydantic_ai(llm: "Llm", model_type: str = "default") -> "Model":
 
     # Lumen's own client carries the endpoint, key, organization and API version
     client = llm._instantiate_client(async_client=True, **_openai_identity(llm))
-    if type(llm) is not lumen_llm.OpenAI and not isinstance(llm, lumen_llm.AzureOpenAI) and not llm.organization:
-        # The OpenAI SDK reads OPENAI_ORG_ID and OPENAI_PROJECT_ID, which belong to OpenAI's own API
-        client.organization = client.project = None
+    if type(llm) is not lumen_llm.OpenAI and not isinstance(llm, lumen_llm.AzureOpenAI):
+        # The OpenAI SDK reads OPENAI_ORG_ID and OPENAI_PROJECT_ID, which belong to OpenAI's own API.
+        # Lumen has no project setting, so only an organization given to this provider is kept.
+        client.project = None
+        if not llm.organization:
+            client.organization = None
     if isinstance(llm, lumen_llm.AzureOpenAI):
         from pydantic_ai.providers.azure import AzureProvider
         return OpenAIChatModel(name, provider=AzureProvider(openai_client=client))
