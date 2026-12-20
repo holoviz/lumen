@@ -371,29 +371,10 @@ class _ProjectStore(SQLiteStore):
         if not _Rights(config, identity, True, False).access(config.project_id, row["collection_id"], row["document_id"]):
             raise unavailable()
 
-    def _verify_source(self, row, data):
+    def _local_source(self, collection):
         with self.transaction() as db:
-            folder = self._service._folders(db, self._rights.settings).get(row["collection_id"])
-        if not folder:
-            raise unavailable()
-        try:
-            with folder.connect(self._service) as source:
-                if source.source_id != row["source"]:
-                    raise unavailable()
-                cursor = None
-                while True:
-                    self._check()
-                    listing = source._page(cursor, 256)
-                    for item in listing.items:
-                        if item.external_id == row["external_id"]:
-                            if item.size == len(data) and source._read(item, True) == data:
-                                return
-                            raise unavailable()
-                    if listing.complete:
-                        raise unavailable()
-                    cursor = listing.cursor
-        except (OSError, DocumentError):
-            raise unavailable() from None
+            folder = self._service._folders(db, self._rights.settings).get(collection)
+        return folder.connect(self._service) if folder else None
 
     @contextmanager
     def transaction(self, **kwargs):
@@ -928,7 +909,9 @@ class DocumentSession:
             if managed and "sync_work" in tables:
                 db.execute("CREATE TEMP TABLE managed (collection_id TEXT PRIMARY KEY)")
                 db.executemany("INSERT INTO managed VALUES (?)", ((k,) for k in managed))
-                work = "SELECT * FROM sync_work JOIN managed USING (collection_id)"
+                work = """SELECT w.* FROM sync_work w JOIN managed USING (collection_id)
+                          LEFT JOIN sync_exclusions e USING (collection_id, external_id)
+                          WHERE e.external_id IS NULL"""
             builds = "passage_builds" if "passage_builds" in tables else "(SELECT NULL extraction_id, NULL build WHERE 0)"
             rows = db.execute(f"""
                 WITH work AS ({work})

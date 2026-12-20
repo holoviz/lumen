@@ -44,14 +44,25 @@ class RemoteItem:
     validator: str = field(repr=False)
     version: str | None = field(default=None, repr=False)
     locator: str = field(default='', repr=False)
-    # Unix seconds, only when the provider can establish when the item changed.
+    # Provider mtime (Unix seconds) is a fallback only for providers without a content hash.
     changed_at: float | None = field(default=None, repr=False)
+    content_hash: str | None = field(default=None, repr=False)
+
+    @property
+    def fingerprint(self) -> str | None:
+        if self.content_hash is not None:
+            return f'hash:{self.content_hash}'
+        if self.changed_at is not None:
+            return f'stat:{self.size}:{float(self.changed_at)}'
+        return None
 
     def __post_init__(self):
         if not all(isinstance(s, str) for s in (self.external_id, self.label, self.mime, self.validator, self.locator)):
             raise ValueError('Provide text metadata for each item.')
         if not self.external_id.strip() or not self.validator.strip() or type(self.size) is not int or self.size < 0:
             raise ValueError('Provide a stable ID, validator and nonnegative byte count.')
+        if self.content_hash is not None and (not isinstance(self.content_hash, str) or not self.content_hash.strip()):
+            raise ValueError('Provide a nonblank content hash.')
         if self.changed_at is not None and (
             type(self.changed_at) not in (int, float) or not math.isfinite(self.changed_at)
         ):

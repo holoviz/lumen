@@ -80,10 +80,13 @@ def test_invited_admin_can_manage_an_empty_collection(page, reports):
 
 
 def test_replaced_file_can_only_be_purged(page, reports):
-    routes, _, service = reports
+    routes, gate, service = reports
+    root = service._config.roots["Finance"]
+    budget = root / "Budget.pdf"
+    budget.unlink()
     serve_component(page, routes, suffix="/data/documents", subpaths=True)
     page.get_by_role("button", name="Connect folder").click(timeout=15000)
-    page.get_by_role("textbox", name="Filename globs").fill("Forecast.pdf")
+    page.get_by_role("textbox", name="Filename globs").fill("Forecast.pdf, Budget.pdf")
     page.get_by_role("button", name="Start sync").click()
     ready = page.get_by_text("1 ready", exact=False)
     expect(ready).to_be_visible(timeout=10000)
@@ -93,7 +96,16 @@ def test_replaced_file_can_only_be_purged(page, reports):
     expect(page.get_by_text("Document unavailable", exact=True)).to_be_visible()
     page.get_by_role("button", name="Back to documents").click()
     expect(page.get_by_text("No matching documents")).to_be_visible()
-    (service._config.roots["Finance"] / "Forecast.pdf").write_bytes(b"Replacement")
+    forecast = root / "Forecast.pdf"
+    forecast.rename(budget)
+    page.get_by_role("button", name="Sync now").click()
+    expect(page.get_by_text("1 queued", exact=False)).to_be_visible(timeout=10000)
+    expect(page.get_by_text("No matching documents")).to_be_visible()
+    gate.set()
+    expect(page.get_by_text("0 of 0 processed", exact=False)).to_be_visible(timeout=10000)
+    expect(page.get_by_text("No matching documents")).to_be_visible()
+    budget.rename(forecast)
+    forecast.write_bytes(b"Replacement")
     page.get_by_role("button", name="Sync now").click()
     expect(ready).to_be_visible(timeout=10000)
     page.get_by_role("button", name="Trash", exact=True).click()

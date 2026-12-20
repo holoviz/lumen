@@ -6,6 +6,7 @@ it ready. Run synchronous controls on a worker thread.
 """
 
 import asyncio
+import hashlib
 import json
 import math
 import sqlite3
@@ -30,7 +31,7 @@ from .library import DocumentLibrary, pdf_pages
 from .models import DocumentError, Version
 from .policy import unavailable
 from .progress import Failure, SyncProgress
-from .store import _REPLACEMENT
+from .store import Target
 from .strategy import ReadPolicy
 
 _SCHEMA = (
@@ -50,7 +51,7 @@ _SCHEMA = (
     'CREATE INDEX IF NOT EXISTS sync_order ON sync_work(collection_id, state, priority DESC)',
     '''CREATE TABLE IF NOT EXISTS sync_manifest (
         document_id TEXT PRIMARY KEY REFERENCES documents ON DELETE CASCADE, publication TEXT,
-        validator TEXT, provider_version TEXT
+        validator TEXT, provider_version TEXT, content_digest TEXT
     )''',
 )
 
@@ -126,6 +127,8 @@ class SyncJob:
             db.execute('INSERT OR IGNORE INTO sync_jobs(collection_id, source, state) VALUES (?, ?, ?)',
                        (collection, connector.source_id, 'idle'))
             self._job(db)
+        if isinstance(connector, LocalConnector):
+            self.store._local_sources[collection] = connector
 
     def _job(self, db, token=None):
         collection = self.store._collection(db, self.collection)
@@ -246,12 +249,8 @@ class SyncJob:
             try:
                 if page.cursor is not None:
                     db.execute('INSERT INTO sync_cursors VALUES (?, ?)', (self.collection, page.cursor))
-                db.executemany(f'''INSERT INTO sync_work(collection_id, external_id, item, size)
-                                   SELECT ?1, ?2, ?3, ?4 WHERE NOT EXISTS (
-                                       SELECT 1 FROM sync_exclusions WHERE collection_id=?1 AND external_id=?2
-                                       AND NOT {_REPLACEMENT})''',
-                               ((self.collection, i.external_id, json.dumps(asdict(i)), i.size, i.validator, i.changed_at)
-                                for i in page.items))
+                db.executemany('INSERT INTO sync_work(collection_id, external_id, item, size) VALUES (?,?,?,?)',
+                               ((self.collection, i.external_id, json.dumps(asdict(i)), i.size) for i in page.items))
             except sqlite3.IntegrityError as exc:
                 raise DocumentError('incomplete', 'Repeated cursor or item.') from exc
             state = 'indexing' if page.complete else 'discovering'
@@ -266,16 +265,20 @@ class SyncJob:
         with self.store.transaction() as db:
             job = self._job(db, token)
             if job['state'] != 'indexing':
-                return job['state'], job['cursor']
-            row = db.execute("SELECT item FROM sync_work WHERE collection_id=? AND state='queued' "
-                             'ORDER BY priority DESC, rowid LIMIT 1', (self.collection,)).fetchone()
-            return 'indexing', RemoteItem(**json.loads(row[0])) if row else None
+                return job['state'], job['cursor'], None
+            row = db.execute('''SELECT w.item, e.external_id, e.content_digest FROM sync_work w
+                                LEFT JOIN sync_exclusions e USING (collection_id, external_id)
+                                WHERE w.collection_id=? AND w.state='queued'
+                                ORDER BY w.priority DESC, w.rowid LIMIT 1''', (self.collection,)).fetchone()
+            if not row:
+                return 'indexing', None, None
+            return 'indexing', RemoteItem(**json.loads(row['item'])), row if row['external_id'] else None
 
     def _mark(self, db, item, state, version=None):
         db.execute('UPDATE sync_jobs SET attempt=0 WHERE collection_id=? AND attempt>0', (self.collection,))
         if version:
-            db.execute('INSERT OR REPLACE INTO sync_manifest VALUES (?,?,?,?)',
-                       (version.document_id, version.version, item.validator, item.version))
+            db.execute('INSERT OR REPLACE INTO sync_manifest VALUES (?,?,?,?,?)',
+                       (version.document_id, version.version, item.validator, item.version, item.fingerprint))
         db.execute('UPDATE sync_work SET state=?, extraction_id=? WHERE collection_id=? AND external_id=?',
                    (state, version.extraction_id if version else None, self.collection, item.external_id))
 
@@ -288,8 +291,21 @@ class SyncJob:
                 AND m.publication=documents.current_version)
         ''', (self.collection, item.external_id)).rowcount
 
-    def _prepare(self, token, item):
+    def _prepare(self, token, item, exclusion, content_digest):
         with self._write(token) as db:
+            if exclusion:
+                previous = exclusion['content_digest']
+                if previous is None:
+                    db.execute('UPDATE sync_exclusions SET content_digest=? WHERE collection_id=? AND external_id=?',
+                               (content_digest, self.collection, item.external_id))
+                # Only compare like fingerprints. Missing evidence never releases a removed item.
+                if (previous and content_digest and previous != content_digest and
+                        previous.partition(':')[0] == content_digest.partition(':')[0]):
+                    revision = self._job(db, token)['revision']
+                    return Target(self.collection, item.external_id, revision, None, 0), previous
+                db.execute('DELETE FROM sync_work WHERE collection_id=? AND external_id=?',
+                           (self.collection, item.external_id))
+                return None
             row = db.execute('''SELECT d.*, v.digest, v.size, m.*, b.build FROM documents d
                                 JOIN versions v ON v.version=d.current_version
                                 LEFT JOIN sync_manifest m ON m.document_id=d.document_id AND m.publication=v.version
@@ -304,11 +320,10 @@ class SyncJob:
                 db.execute('ROLLBACK TO probe')
                 db.execute('RELEASE probe')
                 return target, row['digest']
-            target = self.store._prepare(db, self.collection, item.external_id,
-                                         validator=item.validator, changed_at=item.changed_at)
+            target = self.store._prepare(db, self.collection, item.external_id)
             if row and row['build'] and target.expected.parser_profile == self.profile and (
-                row['validator'], row['provider_version'], row['size']
-            ) == (item.validator, item.version, item.size):
+                row['validator'], row['provider_version'], row['size'], row['content_digest']
+            ) == (item.validator, item.version, item.size, item.fingerprint):
                 if row['title'] != item.label:
                     db.execute('UPDATE documents SET title=?, generation=generation+1 WHERE document_id=?',
                                (item.label, row['document_id']))
@@ -348,9 +363,9 @@ class SyncJob:
                 return pdf_pages(candidate, lambda: data, partial(parser.call, reader), {}, active)
 
             with self.index._stage(candidate, extract, check) as db:
-                if old is None and db.execute(
-                    f'DELETE FROM sync_exclusions WHERE collection_id=? AND external_id=? AND {_REPLACEMENT}',
-                    (self.collection, item.external_id, item.validator, item.changed_at),
+                if old is None and digest and db.execute(
+                    'DELETE FROM sync_exclusions WHERE collection_id=? AND external_id=? AND content_digest=?',
+                    (self.collection, item.external_id, digest),
                 ).rowcount:
                     # Release the unique provider key, but keep the old trash item
                     # purgeable and never let restore overwrite its replacement.
@@ -417,12 +432,7 @@ class SyncJob:
             self.store.cleanup()
         return result
 
-    async def _process(self, token, item):
-        if await self.connector.stat(item) != item:
-            raise DocumentError('changed', 'File changed after discovery.')
-        prepared = await asyncio.to_thread(self._prepare, token, item)
-        if not prepared:
-            return
+    async def _download(self, item):
         if item.size > self.limit:
             raise DocumentError('limit', 'File exceeds the configured byte limit.')
         data = bytearray()
@@ -433,8 +443,24 @@ class SyncJob:
                 data.extend(chunk)
         if len(data) != item.size or await self.connector.stat(item) != item:
             raise DocumentError('changed', 'File changed during download.')
+        return bytes(data)
+
+    async def _process(self, token, item, exclusion):
+        if await self.connector.stat(item) != item:
+            raise DocumentError('changed', 'File changed after discovery.')
+        data = None
+        content_digest = item.fingerprint
+        if exclusion and isinstance(self.connector, LocalConnector):
+            # Keep discovery metadata-only and reuse these exact bytes for publication.
+            data = await self._download(item)
+            content_digest = 'sha256:' + hashlib.sha256(data).hexdigest()
+        prepared = await asyncio.to_thread(self._prepare, token, item, exclusion, content_digest)
+        if not prepared:
+            return
+        if data is None:
+            data = await self._download(item)
         parser = _Parser()
-        publication = asyncio.create_task(asyncio.to_thread(self._publish, parser, token, item, bytes(data), *prepared))
+        publication = asyncio.create_task(asyncio.to_thread(self._publish, parser, token, item, data, *prepared))
         try:
             await asyncio.shield(publication)
         except asyncio.CancelledError:
@@ -447,7 +473,7 @@ class SyncJob:
 
     async def _drive(self, token):
         while True:
-            state, work = await asyncio.to_thread(self._next, token)
+            state, work, exclusion = await asyncio.to_thread(self._next, token)
             if state == 'paused':
                 return await asyncio.to_thread(self.progress)
             item = work if state == 'indexing' else None
@@ -457,7 +483,7 @@ class SyncJob:
                         await asyncio.to_thread(self.connector.check_mount)
                     return await asyncio.to_thread(self._finish, token)
                 if item:
-                    await self._process(token, item)
+                    await self._process(token, item, exclusion)
                 else:
                     page = await self.connector.list_page(work, self.page_size)
                     await asyncio.to_thread(self._checkpoint, token, page)

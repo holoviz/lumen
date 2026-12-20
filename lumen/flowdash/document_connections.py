@@ -255,6 +255,8 @@ class _BoundConnector:
         return RemoteItem(
             _handle(self.source_id, item.external_id), item.label, item.size, mime,
             _handle(self.source_id, item.validator, item.version), locator=_handle(self.source_id, asdict(item)),
+            content_hash=_handle(self.source_id, item.content_hash) if item.content_hash else None,
+            changed_at=item.changed_at if item.content_hash is None else None,
         )
 
     @_private

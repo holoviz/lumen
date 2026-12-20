@@ -2,6 +2,8 @@
 
 import asyncio
 import os
+import subprocess
+import sys
 
 from contextlib import suppress
 from io import BytesIO
@@ -343,6 +345,44 @@ async def test_connected_exclusion_survives_rescan_and_restart(project, synced_f
         assert not restarted.list()
 
 
+@pytest.mark.parametrize('change', ['edit_before', 'rename', 'chmod', 'utime', 'xattr', 'rewrite', 'edit_after'])
+async def test_only_new_content_republishes_a_removed_file(synced_file, change):
+    session, key, doc, path = synced_file
+    if change == 'edit_before':
+        path.write_bytes(b'unsynced')
+    session.delete(doc)
+    if change == 'rename':
+        path.rename(path.with_name('Renamed.pdf'))
+    elif change == 'chmod':
+        path.chmod(0o600)
+    elif change == 'utime':
+        os.utime(path, (1, 1))
+    elif change == 'xattr':
+        if sys.platform == 'darwin':
+            subprocess.run(['xattr', '-w', 'user.test', 'tag', path], check=True)
+        elif hasattr(os, 'setxattr'):
+            try:
+                os.setxattr(path, 'user.test', b'tag')
+            except OSError as exc:
+                pytest.skip(f'Cannot set extended attributes: {exc}')
+        else:
+            pytest.skip('Extended attributes unavailable')
+    elif change == 'rewrite':
+        path.write_bytes(b'original')
+    elif change == 'edit_after':
+        path.write_bytes(b'modified')
+    job, _ = session._job(key)
+    progress = await job.run()
+    assert progress.state == 'complete'
+    if change == 'edit_after':
+        assert progress.ready == 1
+        new, = session.list()
+        assert new.document_id != doc
+    else:
+        assert progress.discovered == 0
+        assert not session.list()
+
+
 @pytest.mark.parametrize('state', ['in_trash', 'purged', 'upgraded', 'future_mtime'])
 async def test_reused_provider_id_gets_a_new_document(project, synced_file, state):
     """Only a change after removal can replace the file, even if the last sync was stale."""
@@ -356,8 +396,8 @@ async def test_reused_provider_id_gets_a_new_document(project, synced_file, stat
         session.purge(doc)
     elif state == 'upgraded':
         with session._store.transaction(write=True) as db:
-            db.execute('ALTER TABLE sync_exclusions DROP COLUMN removed_at')
-            db.execute('ALTER TABLE sync_exclusions DROP COLUMN validator')
+            db.execute('ALTER TABLE sync_exclusions DROP COLUMN content_digest')
+            db.execute('ALTER TABLE sync_manifest DROP COLUMN content_digest')
             db.execute('ALTER TABLE documents DROP COLUMN displaced')
     restarted = ProjectDocuments(project).session(app())
     job, _ = restarted._job(key)

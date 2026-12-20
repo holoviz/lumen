@@ -7,7 +7,7 @@ import stat
 import threading
 import weakref
 
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, closing, contextmanager
 from fnmatch import fnmatchcase
 from pathlib import Path
 from uuid import uuid4, uuid5
@@ -106,9 +106,8 @@ def _remote(parts, info):
     if hasattr(info, 'st_birthtime_ns'):
         key += f':{info.st_birthtime_ns}'
     validator = f'{key}:{info.st_mtime_ns}:{info.st_ctime_ns}:{info.st_size}'
-    # POSIX ctime records writes and metadata changes. A caller can set mtime in the future.
     return RemoteItem(key, parts[-1], info.st_size, 'application/pdf', validator,
-                      locator=os.fsencode('/'.join(parts)).hex(), changed_at=info.st_ctime_ns / 1_000_000_000)
+                      locator=os.fsencode('/'.join(parts)).hex())
 
 
 class LocalFolder:
@@ -277,6 +276,17 @@ class LocalConnector:
 
     async def list_page(self, cursor: str | None, limit: int) -> Listing:
         return await asyncio.to_thread(self._page, cursor, limit)
+
+    def content_digest(self, external_id, max_bytes):
+        """Find the live file by ID even if it moved since discovery."""
+        with self._open() as root, closing(self._discover(root, None, 256, self._globs)) as pages:
+            for page in pages:
+                for item in page.items:
+                    if item.external_id == external_id:
+                        if item.size > max_bytes:
+                            raise DocumentError('limit', 'PDF exceeds the transfer limit.')
+                        return hashlib.sha256(self._read(item, True)).hexdigest()
+        raise DocumentError('unavailable', 'Unknown or unavailable document.')
 
     def _read(self, item, download):
         try:

@@ -27,7 +27,7 @@ from typing import BinaryIO
 from uuid import uuid4
 
 from . import blobs
-from .connectors.local import MAX_BYTES
+from .connectors.local import MAX_BYTES, LocalConnector
 from .models import (
     Document, DocumentError, Snapshot, Version, strip_hidden,
 )
@@ -84,8 +84,6 @@ _CURRENT = """
     JOIN versions v ON d.current_version = v.version
     WHERE c.project = ? AND d.deleted_at IS NULL
 """
-# The last synced validator can predate removal. Missing evidence keeps the exclusion.
-_REPLACEMENT = 'COALESCE(validator <> ? AND removed_at < ?, 0)'
 _TRASH = """
     SELECT c.*, d.restriction, d.title, d.external_id, d.generation, d.expires_at AS deadline, v.*,
            e.source, d.displaced
@@ -155,6 +153,7 @@ class SQLiteStore:
         self._access = access
         self._max_bytes = max_bytes
         self._retention = retention_days * 86400
+        self._local_sources: dict[str, LocalConnector] = {}
         directory = blobs.project_directory(Path(root), project, static_roots)
         self._directory = directory / 'blobs'
         self._database = directory / 'documents.sqlite3'
@@ -163,8 +162,7 @@ class SQLiteStore:
                 db.execute('PRAGMA user_version').fetchone()[0] == 1 and
                 db.execute('PRAGMA journal_mode').fetchone()[0] == 'wal' and
                 db.execute("SELECT 1 FROM sqlite_master WHERE name='jobs'").fetchone() and
-                db.execute("SELECT count(*) FROM pragma_table_info('sync_exclusions') "
-                           "WHERE name IN ('validator', 'removed_at')").fetchone()[0] == 2
+                db.execute("SELECT 1 FROM pragma_table_info('sync_exclusions') WHERE name='content_digest'").fetchone()
             )
         if not initialized:
             self._initialize(directory)
@@ -201,19 +199,14 @@ class SQLiteStore:
                                   WHERE deleted_at IS NOT NULL AND current_version IS NULL''')
                     db.execute('''DELETE FROM sync_work WHERE (collection_id, external_id) IN
                                   (SELECT collection_id, external_id FROM sync_exclusions)''')
-            if not db.execute("SELECT 1 FROM pragma_table_info('sync_exclusions') WHERE name='validator'").fetchone():
+            if not db.execute("SELECT 1 FROM pragma_table_info('documents') WHERE name='displaced'").fetchone():
                 db.execute('ALTER TABLE documents ADD COLUMN displaced INTEGER NOT NULL DEFAULT 0')
-                db.execute('ALTER TABLE sync_exclusions ADD COLUMN validator TEXT')
-                if db.execute("SELECT 1 FROM sqlite_master WHERE name='sync_manifest'").fetchone():
-                    db.execute('''UPDATE sync_exclusions SET validator=(
-                        SELECT validator FROM documents JOIN sync_manifest USING (document_id)
-                        WHERE documents.collection_id=sync_exclusions.collection_id
-                        AND documents.external_id=sync_exclusions.external_id)''')
-            if not db.execute("SELECT 1 FROM pragma_table_info('sync_exclusions') WHERE name='removed_at'").fetchone():
-                db.execute('ALTER TABLE sync_exclusions ADD COLUMN removed_at REAL')
-                db.execute('''UPDATE sync_exclusions SET removed_at=(
-                    SELECT deleted_at FROM documents WHERE documents.collection_id=sync_exclusions.collection_id
-                    AND documents.external_id=sync_exclusions.external_id)''')
+            if not db.execute("SELECT 1 FROM pragma_table_info('sync_exclusions') WHERE name='content_digest'").fetchone():
+                # The indexed copy may predate removal. Use the first live scan for older exclusions.
+                db.execute('ALTER TABLE sync_exclusions ADD COLUMN content_digest TEXT')
+                columns = {r['name'] for r in db.execute('PRAGMA table_info(sync_manifest)')}
+                if columns and 'content_digest' not in columns:
+                    db.execute('ALTER TABLE sync_manifest ADD COLUMN content_digest TEXT')
 
     @contextmanager
     def _connection(self) -> Iterator[sqlite3.Connection]:
@@ -347,14 +340,9 @@ class SQLiteStore:
             raise unavailable()
         return data
 
-    def _item(self, db, collection_id, external_id, *, validator=None, changed_at=None):
-        excluded = db.execute(f'SELECT {_REPLACEMENT} FROM sync_exclusions WHERE collection_id=? AND external_id=?',
-                              (validator, changed_at, collection_id, external_id)).fetchone()
-        if excluded:
-            # A replacement is a new document. Keep the exclusion in place until
-            # the connector has verified the bytes and can commit the new item.
-            if excluded[0]:
-                return None
+    def _item(self, db, collection_id, external_id):
+        if db.execute('SELECT 1 FROM sync_exclusions WHERE collection_id=? AND external_id=?',
+                      (collection_id, external_id)).fetchone():
             raise unavailable()
         row = db.execute(
             'SELECT document_id FROM documents WHERE collection_id = ? AND external_id = ?',
@@ -368,9 +356,9 @@ class SQLiteStore:
         with self.transaction() as db:
             return self._prepare(db, collection_id, external_id)
 
-    def _prepare(self, db, collection_id, external_id, *, validator=None, changed_at=None):
+    def _prepare(self, db, collection_id, external_id):
         collection = self._collection(db, collection_id)
-        current = self._item(db, collection_id, external_id, validator=validator, changed_at=changed_at)
+        current = self._item(db, collection_id, external_id)
         return Target(
             collection_id, external_id, collection['policy_revision'],
             _version(current) if current else None, current['generation'] if current else 0,
@@ -530,23 +518,52 @@ class SQLiteStore:
                 db.execute('UPDATE collections SET policy=? WHERE collection_id=?', (encoded, collection_id))
             self._invalidate(db, collection_id)
 
+    @staticmethod
+    def _sync_source(db, row):
+        if db.execute("SELECT 1 FROM sqlite_master WHERE name='sync_jobs'").fetchone():
+            return db.execute('''SELECT source, content_digest FROM sync_jobs LEFT JOIN sync_manifest
+                                 ON document_id=? AND publication=? WHERE collection_id=?''',
+                              (row['document_id'], row['version'], row['collection_id'])).fetchone()
+        return None
+
+    def _local_source(self, collection):
+        return self._local_sources.get(collection)
+
+    def _source_digest(self, collection, source, external_id):
+        try:
+            folder = self._local_source(collection)
+            if folder and folder.source_id == source:
+                return folder.content_digest(external_id, self._max_bytes)
+        except (OSError, DocumentError):  # cleanup: ignore[silent-except] Allow removal but not recovery.
+            return None
+        return None
+
     def delete(self, document_id: str, *, version: str | None = None) -> str:
         """Tombstone now. Expiry never extends a superseded version's lifetime."""
         from .index import cleanup_index
 
-        with self.transaction(write=True) as db:
+        with self.transaction() as db:
             row = self._current(db, document_id, version=version)
             collection = row['collection_id']
             self._sharing(db, collection, document_id)
+            connected = self._sync_source(db, row)
+        if connected:
+            source, digest = connected
+            if source.startswith('local:'):
+                live = self._source_digest(collection, source, row['external_id'])
+                digest = f'sha256:{live}' if live else None
+        with self.transaction(write=True) as db:
+            current = self._current(db, document_id, version=row['version'])
+            self._sharing(db, collection, document_id)
+            if self._sync_source(db, current) != connected:
+                raise unavailable()
             now = time.time()
             db.execute('''UPDATE documents SET current_version=NULL, deleted_at=?, expires_at=?, generation=generation+1
                           WHERE document_id=?''', (now, now + self._retention, document_id))
             self._invalidate(db, collection)
-            if db.execute("SELECT 1 FROM sqlite_master WHERE name='sync_jobs'").fetchone():
-                db.execute('''INSERT INTO sync_exclusions(collection_id, external_id, source, validator, removed_at)
-                              SELECT collection_id, ?, source, validator, ? FROM sync_jobs
-                              LEFT JOIN sync_manifest ON document_id=? WHERE collection_id=?''',
-                           (row['external_id'], now, document_id, collection))
+            if connected:
+                db.execute('''INSERT INTO sync_exclusions(collection_id, external_id, source, content_digest)
+                              VALUES (?, ?, ?, ?)''', (collection, row['external_id'], source, digest))
                 db.execute('DELETE FROM sync_work WHERE collection_id=? AND external_id=?',
                            (collection, row['external_id']))
             db.execute("UPDATE jobs SET title='', digest='' WHERE collection_id=? AND external_id=?",
@@ -586,19 +603,17 @@ class SQLiteStore:
         check(row)
         return row
 
-    def _verify_source(self, row, data):
-        # The host must verify the live connector before restoring connected bytes.
-        raise unavailable()
-
     def restore(self, document_id: str, *, version: str | None = None) -> Version:
         """Restore privately with new evidence IDs, never reactivating old links or indexes."""
         with self._recovery_transaction() as (db, check):
             row = self._deleted(db, check, document_id, version)
         if row['displaced'] or row['deadline'] <= time.time() or row['size'] > self._max_bytes:
             raise unavailable()
-        data = self._read_blob(row)
-        if row['source'] is not None:
-            self._verify_source(row, data)
+        self._read_blob(row)
+        if row['source'] is not None and self._source_digest(
+            row['collection_id'], row['source'], row['external_id'],
+        ) != row['digest']:
+            raise unavailable()
         with self._recovery_transaction(write=True) as (db, check):
             if self._deleted(db, check, document_id, row['version']) != row or row['deadline'] <= time.time():
                 raise unavailable()
