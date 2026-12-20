@@ -23,7 +23,6 @@ from sqlglot.expressions import (
 from sqlglot.optimizer import optimize
 
 from ..config import SOURCE_TABLE_SEPARATOR
-from ..data.relations import filtered_relation
 from ..util import detect_file_encoding
 from .base import (
     Range, Transform, _is_range, parse_conditions, spec_conditions,
@@ -1022,6 +1021,9 @@ class SQLPreFilter(SQLFilterBase):
             # Use transform() to replace Table nodes with filtered subqueries.
             # replace_tables() cannot handle Subquery replacements, so we walk
             # the AST directly instead.
+            # Imported here: importing ``lumen.data`` loads ``lumen.sources.base``, which imports this module.
+            from ..data.relations import filtered_relation
+
             def _replace_matching_tables(node):
                 if isinstance(node, Table):
                     name = str(node.this).strip('"\'')

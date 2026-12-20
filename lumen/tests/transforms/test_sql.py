@@ -1,6 +1,9 @@
 import datetime as dt
 import json
+import subprocess
+import sys
 
+from pathlib import Path
 from textwrap import dedent
 
 import numpy as np
@@ -24,6 +27,12 @@ try:
     from lumen.sources.duckdb import DuckDBSource
 except ImportError:
     DuckDBSource = None
+
+
+@pytest.mark.parametrize("module", ["lumen.sources.base", "lumen.transforms.sql", "lumen.data"])
+def test_a_module_imports_first_in_a_fresh_interpreter(module):
+    """``lumen.transforms.sql`` and ``lumen.data`` import each other's packages; neither may need the other loaded first."""
+    subprocess.run([sys.executable, "-c", f"import {module}"], check=True, cwd=Path(__file__).resolve().parents[3])
 
 
 def test_dialect_alias_postgresql():
