@@ -322,11 +322,7 @@ class _Rights:
     identity: Identity
     admin: bool
     assistant: bool
-    sync_owners: frozenset[str] = frozenset()
-
-    @property
-    def can_sync(self):
-        return self.identity.user in self.sync_owners
+    can_sync: bool = False
 
     def access(self, project, collection, document):
         config = self.settings
@@ -341,21 +337,36 @@ class _Rights:
 class _ProjectStore(SQLiteStore):
     """Use one decision for a snapshot, but check it again before commit."""
 
-    _check: Callable[[], None] | None = None
+    _check: Callable[[], frozenset[str] | None] | None = None
     _service: ProjectDocuments
     _rights: _Rights
 
-    def _recoverable(self, row):
-        super()._recoverable(row)
+    @contextmanager
+    def _recovery_transaction(self, *, write=False):
+        # Recheck only the owners whose grants we used, without rereading the project per row.
+        required = set()
+
+        def check(row):
+            self._recoverable(row)
+            if self._rights.identity.user != row["owner"]:
+                self._check_owner(row, owners)
+                required.add(row["owner"])
+
+        with super().transaction(write=write) as db:
+            if not self._check or (owners := self._check()) is None:
+                raise unavailable()
+            yield db, check
+            if (current := self._check()) is None or not required.issubset(current):
+                raise unavailable()
+
+    def _check_owner(self, row, owners):
         owner = row["owner"]
-        if self._rights.identity.user == owner:
-            return
         # Another admin can't supply the owner's group claims. Only accept a
         # named owner with no group denies, as for detached sync.
         config = self._rights.settings
         rules = (config.collections.get(row["collection_id"]), config.documents.get(row["document_id"]))
         identity = Identity(user=owner, oauth_user=owner)
-        if owner not in self._rights.sync_owners or any(rule and rule.deny_groups for rule in rules):
+        if owner not in owners or any(rule and rule.deny_groups for rule in rules):
             raise unavailable()
         if not _Rights(config, identity, True, False).access(config.project_id, row["collection_id"], row["document_id"]):
             raise unavailable()
@@ -778,7 +789,7 @@ class DocumentSession:
         self._closed = False
         self._revoked = False
         self._content_prefix: str | None = None
-        self._rights = self._current()
+        self._rights, _ = self._current()
         self._store = service._store.scoped(self._rights, self._check)
         self.on_change = self.on_close = None
         service._sessions.add(self)
@@ -824,17 +835,20 @@ class DocumentSession:
             # Auth providers may include claim values in errors. Never fall back
             # to the editor's identity or admin status from session creation.
             raise unavailable() from None
-        rights = _Rights(config, identity, admin, assistant, _sync_owners(project, config) if admin else frozenset())
+        owners = _sync_owners(project, config) if admin else frozenset()
+        rights = _Rights(config, identity, admin, assistant, identity.user in owners)
         if not rights.access(config.project_id, None, None):
             raise unavailable()
-        return rights
+        return rights, owners
 
     def _check(self):
         if self._closed or self._revoked:
             raise unavailable()
         try:
-            if self._current() != self._rights:
+            rights, owners = self._current()
+            if rights != self._rights:
                 raise unavailable()
+            return owners
         except DocumentError:
             self._revoked = True
             raise

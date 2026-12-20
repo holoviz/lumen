@@ -246,10 +246,13 @@ class DocumentsView(pn.viewable.Viewer):
             )]
 
         date = datetime.fromtimestamp(item.deadline, UTC).strftime("%Y-%m-%d %H:%M UTC")
+        recovery = (
+            pn.ui.Typography("Replaced by a newer file", variant="body2", margin=0) if item.displaced else
+            _button("Restore privately", restore, variant="outlined")
+        )
         return pn.ui.Paper(
             plain_text(item.title),
-            _flex(pn.ui.Typography(f"Expires {date}", variant="body2", margin=0), pn.ui.HSpacer(),
-                  _button("Restore privately", restore, variant="outlined"),
+            _flex(pn.ui.Typography(f"Expires {date}", variant="body2", margin=0), pn.ui.HSpacer(), recovery,
                   _button("Purge", confirm, color="error", variant="text")), panel,
             variant="outlined", sizing_mode="stretch_width", sx={"p": 2, "gap": 1},
         )

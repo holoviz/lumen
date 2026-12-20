@@ -126,6 +126,7 @@ class Deleted:
     title: str
     deadline: float
     version: str
+    displaced: bool
 
 
 @dataclass(frozen=True, slots=True)
@@ -553,23 +554,28 @@ class SQLiteStore:
         if not parent or parent.admin is not True or parent.principal != principal:
             raise unavailable()
 
+    @contextmanager
+    def _recovery_transaction(self, *, write=False):
+        with self.transaction(write=write) as db:
+            yield db, self._recoverable
+
     def trash(self) -> tuple[Deleted, ...]:
-        with self.transaction() as db:
+        with self._recovery_transaction() as (db, check):
             rows = db.execute(_TRASH + ' AND d.expires_at>? ORDER BY d.deleted_at DESC, d.document_id', (self.project, time.time()))
             items = []
             for row in rows:
                 try:
-                    self._recoverable(row)
+                    check(row)
                 except DocumentError:
                     continue
-                items.append(Deleted(row['document_id'], row['title'], row['deadline'], row['version']))
+                items.append(Deleted(row['document_id'], row['title'], row['deadline'], row['version'], bool(row['displaced'])))
             return tuple(items)
 
-    def _deleted(self, db, document_id, version):
+    def _deleted(self, db, check, document_id, version):
         row = db.execute(_TRASH + ' AND d.document_id=?', (self.project, document_id)).fetchone()
         if not row or (version is not None and version != row['version']):
             raise unavailable()
-        self._recoverable(row)
+        check(row)
         return row
 
     def _verify_source(self, row, data):
@@ -578,15 +584,15 @@ class SQLiteStore:
 
     def restore(self, document_id: str, *, version: str | None = None) -> Version:
         """Restore privately with new evidence IDs, never reactivating old links or indexes."""
-        with self.transaction() as db:
-            row = self._deleted(db, document_id, version)
+        with self._recovery_transaction() as (db, check):
+            row = self._deleted(db, check, document_id, version)
         if row['displaced'] or row['deadline'] <= time.time() or row['size'] > self._max_bytes:
             raise unavailable()
         data = self._read_blob(row)
         if row['source'] is not None:
             self._verify_source(row, data)
-        with self.transaction(write=True) as db:
-            if self._deleted(db, document_id, row['version']) != row or row['deadline'] <= time.time():
+        with self._recovery_transaction(write=True) as (db, check):
+            if self._deleted(db, check, document_id, row['version']) != row or row['deadline'] <= time.time():
                 raise unavailable()
             collection = row['collection_id']
             result = Version(document_id, uuid4().hex, uuid4().hex, row['parser_profile'])
@@ -605,12 +611,12 @@ class SQLiteStore:
             return result
 
     def purge(self, document_id: str, *, version: str | None = None) -> None:
-        with self.transaction(write=True) as db:
+        with self._recovery_transaction(write=True) as (db, check):
             access = self._access(self.project, None, None)
             if not access or not access.identified or access.admin is not True:
                 raise unavailable()
             if db.execute('SELECT 1 FROM documents WHERE document_id=?', (document_id,)).fetchone():
-                self._deleted(db, document_id, version)
+                self._deleted(db, check, document_id, version)
                 db.execute('DELETE FROM documents WHERE document_id=?', (document_id,))
         self.cleanup()
 

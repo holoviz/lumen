@@ -79,6 +79,33 @@ def test_invited_admin_can_manage_an_empty_collection(page, reports):
     expect(page.get_by_role("textbox", name="Reader IDs")).to_have_value("alice")
 
 
+def test_replaced_file_can_only_be_purged(page, reports):
+    routes, _, service = reports
+    serve_component(page, routes, suffix="/data/documents", subpaths=True)
+    page.get_by_role("button", name="Connect folder").click(timeout=15000)
+    page.get_by_role("textbox", name="Filename globs").fill("Forecast.pdf")
+    page.get_by_role("button", name="Start sync").click()
+    ready = page.get_by_text("1 ready", exact=False)
+    expect(ready).to_be_visible(timeout=10000)
+    page.get_by_role("button", name="Forecast.pdf").click()
+    page.get_by_role("button", name="Remove", exact=True).click()
+    page.get_by_role("button", name="Confirm removal").click()
+    expect(page.get_by_text("Document unavailable", exact=True)).to_be_visible()
+    page.get_by_role("button", name="Back to documents").click()
+    expect(page.get_by_text("No matching documents")).to_be_visible()
+    (service._config.roots["Finance"] / "Forecast.pdf").write_bytes(b"Replacement")
+    page.get_by_role("button", name="Sync now").click()
+    expect(ready).to_be_visible(timeout=10000)
+    page.get_by_role("button", name="Trash", exact=True).click()
+    expect(page.get_by_text("Replaced by a newer file", exact=False)).to_be_visible()
+    expect(page.get_by_role("button", name="Restore privately")).to_be_hidden()
+    page.get_by_role("button", name="Purge").click()
+    page.get_by_role("button", name="Delete permanently").click()
+    expect(page.get_by_text("No deleted documents.")).to_be_visible()
+    page.get_by_role("button", name="Back to documents").click()
+    expect(page.get_by_role("button", name="Forecast.pdf")).to_be_visible()
+
+
 def test_delete_confirm_restore_and_purge(page, reports, tmp_path):
     routes, _, service = reports
     owner = service.session(app())

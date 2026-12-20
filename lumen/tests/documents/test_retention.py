@@ -205,6 +205,47 @@ def test_shared_admin_needs_live_owner_policy_for_recovery(service, project):
         other.restore(doc)
 
 
+@pytest.mark.parametrize('action', ['restore', 'purge'])
+def test_other_admin_changes_refresh_trash_without_revoking_session(service, project, action):
+    alice = service.session(app())
+    project.set('general', {'admins': ['auth:alice', 'auth:carol']})
+    assert alice.library().roots == ('annual',)
+    carol = service.session(app('carol'))
+    key = carol.create_collection()
+    carol.set_policy(key, Policy(frozenset({'alice'})))
+    doc = publish(PassageIndex(carol._store), key, 'forecast').document_id
+    carol.delete(doc)
+    assert alice.trash()[0].document_id == doc
+
+    project.set('general', {'admins': ['auth:alice']})
+    assert not alice.trash()
+    with pytest.raises(DocumentError):
+        getattr(alice, action)(doc)
+    assert alice.library().roots == ('annual',)
+
+
+def test_purge_rechecks_the_owner_before_commit(service, project, monkeypatch):
+    owner = service.session(app())
+    key = owner.create_collection()
+    owner.set_policy(key, Policy(frozenset({'bob'})))
+    doc = publish(PassageIndex(owner._store), key, 'forecast').document_id
+    owner.delete(doc)
+    other = service.session(app('bob'))
+    current = service._current
+
+    def demote_owner():
+        snapshot = current()
+        project.set('general', {'admins': []})
+        return snapshot
+
+    monkeypatch.setattr(service, '_current', demote_owner)
+    with pytest.raises(DocumentError):
+        other.purge(doc)
+    monkeypatch.setattr(service, '_current', current)
+    project.set('general', {'admins': ['auth:alice']})
+    assert other.trash()[0].document_id == doc
+
+
 def test_trash_checks_other_owners_once_per_snapshot(service, monkeypatch):
     owner = service.session(app())
     key = owner.create_collection()
@@ -324,7 +365,8 @@ async def test_reused_provider_id_gets_a_new_document(project, removed_file, sta
     with pytest.raises(DocumentError):
         restarted.restore(doc)
     if state != 'purged':
-        assert restarted.trash()[0].document_id == doc
+        deleted, = restarted.trash()
+        assert deleted.document_id == doc and deleted.displaced
         restarted.purge(doc)
     assert (await job.run()).unchanged == 1
 
