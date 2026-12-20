@@ -12,22 +12,23 @@ from contextlib import (
 )
 from typing import TYPE_CHECKING, Any
 
+import param
+
 from panel.io.state import state as pn_state
 from panel.ui.chat import ChatMessage
 from pydantic import TypeAdapter, ValidationError, create_model
 
 from ..config import SOURCE_TABLE_SEPARATOR
-from ..data.sharing import masked
-from ..data.sql import disclosure, prepare_disclosure
 from ..sources import Source
 from ..util import as_pandas, log
 from ..views import View
 from .agents import VegaLiteAgent
+from .answer import Answer, _density_view, _row_cap_hit
 from .config import QueryError, RetriesExceededError
 from .coordinator import Plan, Planner
 from .editors import LumenEditor
 from .llm import Llm, quiet_retries
-from .models import _fingerprint
+from .models import _fingerprint, _shapes, shared_rows
 from .report import ActorTask, TaskGroup
 from .testing import MissingRecording
 from .ui import ExplorerUI
@@ -35,16 +36,32 @@ from .usage import UsageCollector
 from .utils import errors_in_result, format_error
 
 if TYPE_CHECKING:
-    import pandas as pd
-
     from ..pipeline import Pipeline
     from ..sources.data import DataT
-    from .answer import Answer
-    from .backends import AnswerBackend
 
 # Planners answering a question right now. respond keeps per-question state
 # on the Planner, so a concurrent question gets one of its own.
 _busy: weakref.WeakSet[Planner] = weakref.WeakSet()
+
+
+class LegacyAnswer(Answer):
+    """Keep the planner's context and editors private to the classic stack."""
+
+    plan = param.ClassSelector(class_=Plan, allow_None=True)
+
+    def __init__(self, *, agents=None, editor=None, context=None, visible_slugs=None, backend=None, **params):
+        super().__init__(**params)
+        self._backend = backend
+        self._context = context or {}
+        self._agents = agents
+        self._editor = editor
+        self._visible_slugs = visible_slugs
+        self._views = None
+
+    @property
+    def trace(self):
+        """Planner tasks are not agent tool calls."""
+        return []
 
 
 class LegacyBackend:
@@ -67,8 +84,6 @@ class LegacyBackend:
         context it left. A planning or execution failure gives an Answer with status "error".
         With confirm, stop after planning and return a "planned" Answer.
         """
-        from .answer import Answer
-
         planner = self.planner
         context = _fresh_context(planner, self.source, self.visible_slugs) if state is None else dict(state)
         with _asking(planner), _counting(planner) as usage:
@@ -78,7 +93,7 @@ class LegacyBackend:
             except MissingRecording:
                 raise
             except Exception as e:
-                return Answer(
+                return LegacyAnswer(
                     agents=agents, backend=self, data=data, error=format_error(e), llm=planner.llm,
                     question=question, source=context["source"], status="error", usage=usage,
                     value=f"Lumen could not plan an answer to {question!r}.",
@@ -87,7 +102,7 @@ class LegacyBackend:
         if plan is None:
             raise RuntimeError(f"Lumen could not plan an answer to {question!r}.")
         if confirm and not plan.unanswerable:
-            return Answer(
+            return LegacyAnswer(
                 agents=agents, backend=self, data=data, llm=planner.llm, plan=plan, question=question,
                 source=context["source"], status="planned", usage=usage,
                 visible_slugs=context.get("visible_slugs"),
@@ -120,10 +135,6 @@ class LegacyBackend:
 
     def usage(self) -> AbstractContextManager[UsageCollector]:
         return _counting(self.planner)
-
-
-if TYPE_CHECKING:
-    _satisfies: type[AnswerBackend] = LegacyBackend
 
 
 def _fresh_context(planner: Planner, source: Source, visible_slugs: set[str] | None) -> dict[str, Any]:
@@ -197,10 +208,8 @@ def _build_answer(
     data: DataT | Pipeline, agents: list | None, visible_slugs: set[str] | None = None,
     backend: LegacyBackend | None = None,
 ) -> Answer:
-    from .answer import Answer, _density_view, _row_cap_hit
-
     if plan.unanswerable:
-        return Answer(
+        return LegacyAnswer(
             agents=agents, backend=backend, data=data, error=plan.unanswerable, llm=llm, plan=plan, question=question,
             source=source, status="unanswerable", value=f"Lumen cannot answer {question!r} from this data.",
         )
@@ -214,7 +223,7 @@ def _build_answer(
             # The last attempt's error says what went wrong; the wrapper does not
             error = format_error(exc.__cause__)
         sql_failed = isinstance(exc, QueryError)
-        return Answer(
+        return LegacyAnswer(
             agents=agents,
             backend=backend,
             data=data,
@@ -241,12 +250,12 @@ def _build_answer(
     if not value.strip() and view is None and context.get("sql") is None:
         # A plan can finish without a step that queries or answers, e.g. one
         # that only looks up the tables; that is no answer, so say so
-        return Answer(
+        return LegacyAnswer(
             agents=agents, backend=backend, data=data, llm=llm, plan=plan, question=question, source=source,
             error="The plan finished without querying the data or writing an answer.",
             status="error", value=f"Lumen could not answer {question!r}.",
         )
-    return Answer(
+    return LegacyAnswer(
         agents=agents,
         backend=backend,
         context=context,
@@ -269,8 +278,6 @@ def _build_answer(
 
 async def _refine(answer: Answer, instruction: str) -> Answer:
     """A new Answer with the chart revised by the Vega-Lite agent, and no query run."""
-    from .answer import Answer
-
     actor = next((
         task.actor for task in answer.plan or []
         if isinstance(task, ActorTask) and isinstance(task.actor, VegaLiteAgent)
@@ -286,7 +293,7 @@ async def _refine(answer: Answer, instruction: str) -> Answer:
     llm = actor.llm or answer._llm
     with actor.param.update(llm=llm), llm.capture_usage() as usage:
         editor.spec = await actor.revise(instruction, messages, answer._context, view=editor)
-    refined = Answer(
+    refined = LegacyAnswer(
         agents=answer._agents, backend=answer._backend, context=answer._context, data=answer._data, editor=editor,
         llm=answer._llm, pipeline=answer.pipeline, plan=answer.plan, question=answer.question,
         source=answer.source, spec=editor.component.spec, sql=answer.sql, status=answer.status,
@@ -319,46 +326,6 @@ def _explore(answer: Answer, **params) -> ExplorerUI:
     # session and the page stopped updating. In a notebook it runs now.
     pn_state.onload(seed)
     return ui
-
-
-async def shared_rows(answer: Any, rows: pd.DataFrame) -> pd.DataFrame | None:
-    """
-    ``rows`` of the answer's data as data sharing lets the model read them,
-    so personal data it renamed or computed from stays masked; None when
-    no values may be shown. An agent answer carries what its session
-    traced of its node, else the answer's query decides.
-    """
-    shown = getattr(answer, "_shown", None)
-    if shown is None:
-        allowed = None
-        if visible := getattr(answer, "_visible_slugs", None):
-            allowed = {slug.split(SOURCE_TABLE_SEPARATOR, 1)[-1].lower() for slug in visible}
-        samples = await prepare_disclosure(answer.sql, answer.source, allowed=allowed)
-        shown = disclosure(rows, answer.sql, answer.source, samples)
-    if not (shown.labels and shown.values):
-        return None
-    return masked(rows, also=shown.masked)[0]
-
-
-def _shapes(df: pd.DataFrame | None) -> list:
-    """
-    The result in each shape a type could take it in: the cell of a
-    one-cell result, the values of a one-column one, the row of a one-row
-    one, and the rows as records. Only the shapes the result has.
-    """
-    if df is None or df.empty:
-        return []
-    # object dtype hands back Python numbers rather than numpy ones
-    records = df.astype(object).where(df.notna(), None).to_dict("records")
-    shapes: list = []
-    if len(df.columns) == 1:
-        column = [row[df.columns[0]] for row in records]
-        shapes += [column[0]] if len(column) == 1 else []
-        shapes.append(column)
-    if len(records) == 1:
-        shapes.append(records[0])
-    shapes.append(records)
-    return shapes
 
 
 async def _typed(answer: Answer, returns: Any, llm: Llm) -> None:

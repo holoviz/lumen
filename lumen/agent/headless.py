@@ -11,6 +11,7 @@ import asyncio
 import copy
 import os
 import re
+import time
 
 from collections.abc import (
     Callable, Iterable, Iterator, Mapping, Sequence,
@@ -147,6 +148,7 @@ class TurnResult:
     error: str | None = None
     citations: list[Citation] = field(default_factory=list)
     """Verified passages in order of their numbered references in the text."""
+    tool_seconds: dict[str, float] = field(default_factory=dict)
 
 
 class AgentSession:
@@ -236,11 +238,18 @@ class AgentSession:
         self.approve = approve
         self._results: dict[str, str] = {}
         self._errors: list[str] = []
+        self._started: dict[str, float] = {}
+        self._seconds: dict[str, float] = {}
         self._unsubscribe = self.runner.state.subscribe(self._on_event)
         self.recorder = ModelTraceRecorder(self.runner, trace) if trace is not None else None
 
     def _on_event(self, event: ev.Event):
+        if isinstance(event, ev.ToolCallEnd):
+            # ToolCallEnd marks the end of argument streaming, before execution.
+            self._started[event.tool_call_id] = time.monotonic()
         if isinstance(event, ev.ToolCallResult):
+            if (start := self._started.pop(event.tool_call_id, None)) is not None:
+                self._seconds[event.tool_call_id] = time.monotonic() - start
             if self._documents is not None:
                 self._results[event.tool_call_id] = "[withheld]"
             else:
@@ -286,6 +295,7 @@ class AgentSession:
             raise ValueError("Only document sessions accept prior citations.")
         before = self._configs()
         self._results, self._errors = {}, []
+        self._started, self._seconds = {}, {}
         history = len(self.runner.messages)
         metered = len(self.model.responses)
         self.deps.start_request()
@@ -307,6 +317,7 @@ class AgentSession:
             responses=self.model.responses[metered:],
             tool_results=dict(self._results),
             tool_errors=list(self._errors),
+            tool_seconds=self._seconds,
             error=_error_text(error) if error is not None else None,
         )
 
@@ -323,6 +334,8 @@ class AgentSession:
                 status = turn.outcomes.get(part.tool_call_id, "[withheld]")
                 if part.tool_call_id in self._results:
                     result.tool_results[call.tool_call_id] = status
+                    if part.tool_call_id in self._seconds:
+                        result.tool_seconds[call.tool_call_id] = self._seconds[part.tool_call_id]
                 if status == "error" or part.tool_call_id in self._errors:
                     result.tool_errors.append(call.tool_call_id)
             result.responses.append(ModelResponse(calls, usage=response.usage, model_name=response.model_name))
@@ -368,6 +381,8 @@ class AgentSession:
             self.model.responses.clear()
             self._results.clear()
             self._errors.clear()
+            self._started.clear()
+            self._seconds.clear()
 
     def close(self):
         self._previous = ("", [])
@@ -454,6 +469,7 @@ class TurnStep:
     ``"success"``; ``"error"`` when the tool refused or the model was asked to
     retry it; or ``"interrupted"`` when the run failed before the call returned.
     """
+    seconds: float | None = None
 
 
 def _turn_steps(turn: TurnResult) -> list[TurnStep]:
@@ -481,7 +497,10 @@ def _turn_steps(turn: TurnResult) -> list[TurnStep]:
                 steps.append(TurnStep(part.tool_name, part.args_as_dict(), "", "interrupted"))
                 continue
             failed = part.tool_call_id in errors or isinstance(result, RetryPromptPart)
-            steps.append(TurnStep(part.tool_name, part.args_as_dict(), content, "error" if failed else "success"))
+            steps.append(TurnStep(
+                part.tool_name, part.args_as_dict(), content, "error" if failed else "success",
+                turn.tool_seconds.get(part.tool_call_id),
+            ))
     return steps
 
 

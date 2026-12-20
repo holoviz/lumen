@@ -1,5 +1,6 @@
 import json
 import os
+import subprocess
 import sys
 
 from dataclasses import replace
@@ -16,6 +17,7 @@ from pydantic_ai.messages import (
     ModelResponse, TextPart, ToolCallPart, ToolReturnPart, UserPromptPart,
 )
 from pydantic_ai.models.function import FunctionModel
+from pydantic_ai.models.wrapper import WrapperModel
 
 import lumen.ai.answer as answer_module
 
@@ -23,6 +25,8 @@ from lumen.ai._agent_backend import AgentBackend, AgentState, Conversation
 from lumen.ai.answer import (
     Answer, aask, ask, chat, configure,
 )
+from lumen.ai.testing import record
+from lumen.config import SOURCE_TABLE_SEPARATOR
 from lumen.data.sharing import sharing
 from lumen.documents import DocumentLibrary, Page
 from lumen.documents.policy import Access, Policy
@@ -53,7 +57,7 @@ CHART_TURN = [
 
 @pytest.fixture(autouse=True)
 def fresh_settings(monkeypatch):
-    monkeypatch.setattr(answer_module, "_settings", {"agents": None, "llm": None, "backend": None, "cache": False})
+    monkeypatch.setattr(answer_module, "_settings", {"max_rows": 1_000_000, "llm": None, "cache": False})
     monkeypatch.delenv("LUMEN_AI_BACKEND", raising=False)
 
 
@@ -68,9 +72,12 @@ class Scripted:
     def __init__(self, *responses):
         self.responses = list(responses)
         self.prompts: list[str] = []
+        # Every request's whole message history, as sent
+        self.requests: list[str] = []
         self.model = FunctionModel(self.respond, model_name="scripted")
 
     def respond(self, messages, info):
+        self.requests.append(repr(messages))
         last = messages[-1]
         # The agent adds the dashboard as it is now to each prompt as a part of its own
         self.prompts += [
@@ -94,7 +101,14 @@ async def test_an_agent_answer_has_the_data_chart_usage_and_steps(source):
     assert "GROUP BY region" in " ".join(answer.sql.split())
     assert answer.pipeline.data.to_dict("records") == [{"region": "north", "total": 15}, {"region": "south", "total": 20}]
     assert answer.spec["mark"] == "bar" and isinstance(answer.view, VegaLiteView)
-    assert answer.plan is None and isinstance(answer._backend, AgentBackend)
+    assert isinstance(answer._backend, AgentBackend)
+    assert answer.plan.graph() == [("add_sql", "add_chart", "by_region")]
+    assert 's1 -->|"by_region"| s2' in answer.plan.to_mermaid()
+    assert list(answer.plan) == answer.trace
+    assert all(step.seconds >= 0 and step.result for step in answer.trace)
+    assert answer.trace[1].arguments["sql"] == BY_REGION
+    assert answer.trace[1].provides == ("by_region",)
+    assert "add_chart" in answer.why and BY_REGION in answer.why
     assert len(answer.usage.records) == 4 and answer.usage.input_tokens > 0
     assert [(step.title, step.actor, step.status) for step in answer.trace] == [
         ("describe_table", "Agent", "success"), ("add_sql", "Agent", "success"), ("add_chart", "Agent", "success"),
@@ -102,6 +116,16 @@ async def test_an_agent_answer_has_the_data_chart_usage_and_steps(source):
     assert answer.trace[1].sql == BY_REGION
     assert "add_sql" in answer._steps_text and "not run" not in answer._steps_text
     assert model.prompts == ["Totals by region?"]
+
+
+async def test_describing_the_same_table_twice_does_not_create_a_dependency(source):
+    model = Scripted(DESCRIBE, [ToolCallPart("describe_table", {"table": "orders"})], [TextPart("Three orders.")])
+    answer = await aask(source, "How many orders?", llm=model.model)
+
+    assert [step.requires for step in answer.trace] == [("orders",), ("orders",)]
+    assert all(step.status == "success" and not step.provides for step in answer.trace)
+    assert answer.plan.graph() == []
+    assert "→ orders" not in answer.why
 
 
 async def test_the_answer_keeps_its_pipeline_and_chart_once_the_session_closes(source):
@@ -210,10 +234,50 @@ async def test_usage_collects_every_model_call_inside_the_block(source):
     assert len(usage.records) == 4 and usage.input_tokens == answer.usage.input_tokens
 
 
-async def test_confirm_is_not_supported_yet(source):
-    backend = AgentBackend(Scripted().model, source)
-    with pytest.raises(NotImplementedError, match="confirm=True"):
-        await backend.respond("Totals?", [{"role": "user", "content": "Totals?"}], confirm=True)
+async def test_confirm_fails_before_the_agent_runs(source):
+    model = Scripted()
+    with pytest.raises(ValueError, match="confirm=True"):
+        await source.aask("Totals?", llm=model.model, confirm=True)
+    with pytest.raises(ValueError, match="confirm=True"):
+        source.chat(llm=model.model).ask("Totals?", confirm=True)
+    assert not model.prompts
+
+
+def test_notebook_calls_do_not_load_the_classic_stack():
+    code = """
+import sys
+import pandas as pd
+from pydantic_ai.models.test import TestModel
+import lumen
+from lumen.ai import Answer, configure
+from lumen.ai.testing import cassette
+
+source = lumen.read({"orders": pd.DataFrame({"amount": [10, 20]})})
+configure(llm=TestModel(call_tools=[], custom_output_text="Two rows."))
+answer = source.ask("How many?")
+assert isinstance(answer, Answer) and answer.value == "Two rows."
+assert source.overview(llm=TestModel(custom_output_args={"questions": ["Total?"]})).questions == ["Total?"]
+assert source.check("positive", llm=TestModel(custom_output_args={"query": "SELECT * FROM orders WHERE amount < 0"}))
+legacy = {"lumen.ai." + name for name in ("_legacy_backend", "agents", "coordinator", "llm", "actor", "ui", "editors")}
+assert not legacy.intersection(sys.modules), legacy.intersection(sys.modules)
+"""
+    subprocess.run([sys.executable, "-c", code], check=True, timeout=90)
+
+
+def test_grid_questions_run_on_the_agent_and_explain_the_chart_limit():
+    xr = pytest.importorskip("xarray")
+    pytest.importorskip("xarray_sql")
+    from lumen import read
+
+    grid = read(xr.Dataset({"temp": ("x", [4., 5.])}, coords={"x": [0, 1]}))
+    model = Scripted(
+        [ToolCallPart("describe_table", {"table": "temp"})],
+        [ToolCallPart("add_sql", {"source": "data", "name": "average", "sql": "SELECT AVG(temp) AS mean FROM temp"})],
+        [TextPart("Mean 4.5.")],
+    )
+    answer = grid.ask("Mean temperature?", llm=model.model)
+    assert answer.status == "success" and "Grid charts are not available" in answer.value
+    assert answer.pipeline.data.iloc[0, 0] == 4.5
 
 
 async def test_a_retry_outside_a_chat_starts_a_session_with_the_earlier_turn(source):
@@ -422,7 +486,9 @@ def test_ask_documents_without_tables_or_viewer(library, reader, monkeypatch):
     assert (citation.title, citation.page, citation.quote) == ("Survey.pdf", 2, "Tuesday <b>South</b> 28.4")
     assert len(answer.usage.records) == 2 and answer.usage.input_tokens > 0
     assert [step.title for step in answer.trace] == ["search_documents"]
-    assert "Tuesday" not in repr((answer.trace, answer._turn_steps, answer._steps_text))
+    step, = answer.trace
+    assert step.arguments == {} and step.seconds is not None
+    assert "Tuesday" not in repr((answer.trace, answer.plan, answer._steps_text))
     monkeypatch.setitem(sys.modules, "panel_pdf", None)
     assert answer.open_citation(0).object == "Tuesday &lt;b&gt;South&lt;/b&gt; 28.4"
     for index in (-1, 1, True):
@@ -481,7 +547,7 @@ async def test_documents_bypass_data_cache_and_do_not_expand_pipeline_scope(libr
         plain = await aask(data, "Question?", llm=Scripted([TextPart("Data answer")]).model)
         for _ in range(2):
             answer = await aask(data, "Question?", documents=library, allow_document_text=True)
-            assert answer.source is source and answer._visible_slugs == plain._visible_slugs
+            assert answer.source is source and answer._backend.visible_slugs == plain._backend.visible_slugs
             assert not answer.cached and answer.citations
         assert prompts == ["Question?", "Question?"]
         entry, = answer_module._answer_cache.values()
@@ -528,15 +594,24 @@ async def test_document_consent_and_unsupported_combinations(library, reader, ll
         await aask(question="Q", llm=model, allow_document_text=True)
     with pytest.raises(TypeError, match="DocumentLibrary"):
         chat(documents="Survey.pdf", llm=model)
-    with pytest.raises(TypeError, match="agent backend"):
+    with pytest.raises(TypeError, match="no pydantic-ai equivalent"):
         await aask(None, "Q", documents=library, llm=llm, allow_document_text=True)
-    with pytest.raises(ValueError, match="custom agents"):
+    with pytest.raises(TypeError, match="Remove agents="):
         chat(documents=library, llm=model, agents=[])
     with pytest.raises(NotImplementedError, match="returns"):
         await aask("Q", documents=library, llm=model, allow_document_text=True, returns=str)
-    with pytest.raises(NotImplementedError, match="confirm"):
+    with pytest.raises(ValueError, match="confirm=True"):
         chat(documents=library, llm=model, allow_document_text=True).ask("Q", confirm=True)
     assert not prompts
+
+
+@pytest.mark.parametrize("wrap", [lambda m: m, lambda m: WrapperModel(WrapperModel(m))], ids=["recorder", "wrapped"])
+def test_document_questions_cannot_record_private_text(library, reader, tmp_path, wrap):
+    model, prompts = reader
+    path = tmp_path / "private.json"
+    with pytest.raises(ValueError, match="cassettes"), record(model, path) as recorder:
+        ask("Which basin?", documents=library, llm=wrap(recorder), allow_document_text=True)
+    assert not prompts and not path.exists()
 
 
 def test_oversize_folder_reports_the_limit_before_calling_the_model(library, report, reader):
@@ -669,8 +744,8 @@ async def test_a_node_on_a_table_outside_the_question_is_refused():
     answer, state = await backend.respond("Totals?", [{"role": "user", "content": "Totals?"}])
     state.conversation.close()
     assert answer.pipeline is None or "hunter2" not in answer.pipeline.data.to_csv()
-    assert [step.status for step in answer._turn_steps] == ["error"]
-    assert "hunter2" not in answer._turn_steps[0].result
+    assert [step.status for step in answer.plan.steps] == ["error"]
+    assert "hunter2" not in answer.plan.steps[0].result
 
 
 def test_visible_tables_match_whatever_case_the_source_lists_them_in(monkeypatch):
@@ -757,7 +832,7 @@ async def test_shared_rows_masks_columns_no_keyword_can_name(monkeypatch, column
 
     import pandas as pd
 
-    from lumen.ai._legacy_backend import shared_rows
+    from lumen.ai.models import shared_rows
     from lumen.data.sharing import MASK
 
     monkeypatch.setattr(sharing, "mask_pii", True)
@@ -766,3 +841,231 @@ async def test_shared_rows_masks_columns_no_keyword_can_name(monkeypatch, column
     shared = await shared_rows(answer, rows)
     assert shared[columns[0]].tolist() == [MASK]
     assert shared[columns[1]].tolist() == [7331]
+
+
+async def test_a_pipeline_question_never_shows_the_model_another_table():
+    scoped = DuckDBSource(uri=":memory:", tables={**TABLES, "secrets": "SELECT 'hunter2' AS token"})
+    requests = []
+
+    def respond(messages, info):
+        # What the model is sent: prompts, tool results and retries, not its own calls
+        requests.append(repr([message for message in messages if not isinstance(message, ModelResponse)]))
+        if any(isinstance(part, ToolReturnPart) for message in messages for part in message.parts):
+            return ModelResponse([TextPart("Done.")])
+        return ModelResponse([
+            ToolCallPart("list_tables", {}, tool_call_id="l"),
+            ToolCallPart("describe_table", {"table": "secrets"}, tool_call_id="d"),
+            ToolCallPart("run_sql", {"sql": "SELECT token FROM secrets"}, tool_call_id="r"),
+        ])
+
+    answer = await Pipeline(source=scoped, table="orders").aask(
+        "Totals?", llm=FunctionModel(respond, model_name="scripted"),
+    )
+    assert "ToolReturnPart" in requests[-1]
+    assert not [request for request in requests if "hunter2" in request or "token" in request.lower()]
+    assert _turned_off(answer._backend) == {"secrets"}
+
+
+async def test_a_chat_on_a_new_model_sends_it_only_the_earlier_questions(source):
+    first_model = Scripted(DESCRIBE, *total_turn("Thirty-five-A", "a"), [TextPart("Because-B")])
+    second_model = Scripted([TextPart("Later-C")])
+    answer_module._settings.update(llm=first_model.model)
+    conversation = chat(source)
+    first = await conversation.aask("Q1")
+    await first.aask_about("Why that total?", rows=[0])
+    assert "This is about 1 row" in first_model.requests[-1]
+    answer_module._settings.update(llm=second_model.model)
+    await conversation.aask("Q3")
+    request, = second_model.requests
+    assert "Q1" in request and "Why that total?" in request and "Q3" in request
+    for leak in ("Thirty-five-A", "Because-B", "This is about", "SUM(amount)"):
+        assert leak not in request, leak
+
+
+async def test_a_retry_after_tighter_sharing_keeps_earlier_replies_from_later_turns(source):
+    model = Scripted(
+        DESCRIBE, *total_turn("OLD-ANSWER", "a"), *total_turn("SECOND-ANSWER", "b"),
+        [TextPart("Retried.")], [TextPart("Third.")],
+    )
+    conversation = chat(source, llm=model.model)
+    await conversation.aask("Q1")
+    second = await conversation.aask("Q2")
+    sent = len(model.requests)
+    sharing.param.update(share="schema")
+    try:
+        await second.aretry("Count only north.")
+        await conversation.aask("Q3")
+    finally:
+        sharing.param.update(share="sample", mask_pii=False)
+    later = model.requests[sent:]
+    assert len(later) == 2 and "Count only north." in later[0] and "Q1" in later[1] and "Q3" in later[1]
+    for leak in ("OLD-ANSWER", "SECOND-ANSWER", "SUM(amount)"):
+        assert not [request for request in later if leak in request], leak
+
+
+SALES_TABLES = {**TABLES, "sales": "SELECT * FROM (VALUES ('east', 1), ('west', 2)) AS t(region, amount)"}
+
+
+@pytest.mark.parametrize("change", ["table", "filter"])
+async def test_a_chat_follows_its_pipelines_table_and_filters(change):
+    from lumen.filters.base import ConstantFilter
+
+    pipeline = Pipeline(source=DuckDBSource(uri=":memory:", tables=SALES_TABLES), table="orders")
+    model = Scripted(DESCRIBE, *total_turn("Thirty-five-A", "a"), [TextPart("Later.")])
+    conversation = chat(pipeline, llm=model.model)
+    first = await conversation.aask("Q1")
+    sent = len(model.requests)
+    if change == "table":
+        pipeline.table = "sales"
+    else:
+        pipeline.add_filter(ConstantFilter(field="region", value="north"))
+    second = await conversation.aask("Q2")
+    assert second._context.conversation is not first._context.conversation
+    request = model.requests[sent]
+    assert "Q1" in request and "Thirty-five-A" not in request and "SUM(amount)" not in request
+    if change == "table":
+        assert _turned_off(second._backend) == {"orders"}
+    else:
+        assert second._backend.source is not first._backend.source and second._backend.visible_slugs is None
+        assert len(second._backend.source.get("orders")) == 2
+
+
+def _tables(backend):
+    return {slug.split(SOURCE_TABLE_SEPARATOR, 1)[-1] for slug in backend.visible_slugs}
+
+
+async def test_a_cache_hits_follow_ups_stay_on_the_callers_pipeline():
+    source = DuckDBSource(uri=":memory:", tables=SALES_TABLES)
+    mine, theirs = Pipeline(source=source, table="orders"), Pipeline(source=source, table="orders")
+    answer_module._answer_cache.clear()
+    answer_module._settings["cache"] = True
+    model = Scripted(*CHART_TURN, *total_turn("Retried.", "r"), [TextPart("About.")])
+    try:
+        await aask(mine, "Totals by region?", llm=model.model)
+        hit = await aask(theirs, "Totals by region?", llm=model.model)
+        assert hit.cached and hit._data is theirs
+        mine.table = "sales"
+        retried = await hit.aretry()
+        about = await hit.aask_about("Why?", rows=[0])
+    finally:
+        answer_module._answer_cache.clear()
+    assert _tables(retried._backend) == _tables(about._backend) == {"orders"}
+
+
+@pytest.mark.parametrize("in_chat", [True, False])
+async def test_refining_follows_a_lower_row_ceiling(source, in_chat):
+    model = Scripted(
+        DESCRIBE,
+        [ToolCallPart("add_sql", {"source": "data", "name": "by_region", "sql": BY_REGION}, tool_call_id="a")],
+        [TextPart("Two regions.")],
+        # A new session, made for the new ceiling, describes the table again
+        DESCRIBE,
+        [ToolCallPart("add_sql", {"source": "data", "name": "again", "sql": BY_REGION}, tool_call_id="b")],
+        [TextPart("Refined.")],
+    )
+    answer_module._settings.update(max_rows=3)
+    ask_ = chat(source, llm=model.model).aask if in_chat else lambda q: aask(source, q, llm=model.model)
+    answer = await ask_("By region?")
+    assert len(answer.pipeline.data) == 2 and answer.truncated_at is None
+    answer_module._settings.update(max_rows=1)
+    refined = await answer.arefine("Again, by region")
+    assert refined._context.conversation is not answer._context.conversation
+    assert refined.truncated_at == 1 and len(refined.pipeline.data) == 1
+
+
+async def test_a_chat_follows_a_new_default_model_and_row_ceiling():
+    first_model = Scripted(DESCRIBE, *total_turn("35.", "a"))
+    second_model = Scripted(
+        DESCRIBE,
+        [ToolCallPart("add_sql", {"source": "data", "name": "by_region", "sql": BY_REGION}, tool_call_id="b")],
+        [TextPart("North first.")],
+    )
+    answer_module._settings.update(llm=first_model.model, max_rows=3)
+    conversation = chat(DuckDBSource(uri=":memory:", tables=TABLES))
+    first = await conversation.aask("Q1")
+    answer_module._settings.update(llm=second_model.model, max_rows=1)
+    second = await conversation.aask("Q2")
+
+    assert first.status == "success"
+    assert len(first_model.requests) == 3 and len(second_model.requests) == 3
+    assert second._context.conversation is not first._context.conversation
+    assert second_model.prompts[0].startswith("Earlier in this conversation:")
+    assert second.truncated_at == 1 and len(second.pipeline.data) == 1
+
+
+async def test_tighter_sharing_keeps_earlier_replies_rows_and_sql_from_every_request(source):
+    model = Scripted(DESCRIBE, *total_turn("Thirty-five-A", "a"), *total_turn("Because-B", "b"), [TextPart("Later-C")])
+    conversation = chat(source, llm=model.model)
+    first = await conversation.aask("Q1")
+    await first.aask_about("Why that total?", rows=[0])
+    assert "This is about 1 row" in model.requests[-1]
+    sent = len(model.requests)
+    sharing.param.update(share="schema")
+    try:
+        await conversation.aask("Q3")
+    finally:
+        sharing.param.update(share="sample", mask_pii=False)
+    later = model.requests[sent:]
+    assert later and "Q1" in later[0] and "Why that total?" in later[0]
+    for leak in ("Thirty-five-A", "Because-B", "This is about", "SUM(amount)"):
+        assert not [request for request in later if leak in request], leak
+
+
+async def test_a_hinted_retry_or_refine_after_tighter_sharing_sends_no_earlier_reply(source):
+    model = Scripted(DESCRIBE, *total_turn("Thirty-five-A", "a"), [TextPart("Again.")], [TextPart("Refined.")])
+    answer = await aask(source, "Q1", llm=model.model)
+    sent = len(model.requests)
+    sharing.param.update(mask_pii=True)
+    try:
+        await answer.aretry("Count only north.")
+        await answer.arefine("Make it red")
+    finally:
+        sharing.param.update(share="sample", mask_pii=False)
+    later = model.requests[sent:]
+    assert len(later) == 2 and "Count only north." in later[0] and "Make it red" in later[1]
+    assert not [request for request in later if "Thirty-five-A" in request or "SUM(amount)" in request]
+
+
+async def test_a_cache_hit_answers_follow_ups_with_the_callers_model(source):
+    answer_module._answer_cache.clear()
+    answer_module._settings["cache"] = True
+    first, second = Scripted(*CHART_TURN), Scripted(*total_turn("Retried.", "r"), *total_turn("Refined.", "f"))
+    try:
+        await aask(source, "Totals by region?", llm=first.model)
+        hit = await aask(source, "Totals by region?", llm=second.model)
+        assert hit.cached and hit._backend.model is second.model and hit._llm is second.model
+        calls = len(first.requests)
+        await hit.aretry()
+        await hit.arefine("Make it red")
+        editor = hit.explore()
+        assert len(first.requests) == calls and len(second.requests) == 4
+        assert editor._lumen_conversation.binding[0] == id(second.model)
+    finally:
+        answer_module._answer_cache.clear()
+
+
+async def test_changing_a_hits_trace_changes_no_later_hit(source):
+    answer_module._answer_cache.clear()
+    answer_module._settings["cache"] = True
+    try:
+        model = Scripted(*CHART_TURN).model
+        answer = await aask(source, "Totals by region?", llm=model)
+        hit = await aask(source, "Totals by region?", llm=model)
+        hit.trace[2].arguments["spec"]["mark"] = "line"
+        again = await aask(source, "Totals by region?", llm=model)
+        assert again.trace[2].arguments["spec"]["mark"] == "bar"
+        assert answer.trace[2].arguments["spec"]["mark"] == "bar"
+    finally:
+        answer_module._answer_cache.clear()
+
+
+async def test_updating_a_chart_depends_on_the_call_that_made_it(source):
+    model = Scripted(
+        *CHART_TURN[:3],
+        [ToolCallPart("update_chart", {"name": "totals", "changes": {"title": "Totals"}}, tool_call_id="u")],
+        [TextPart("Done.")],
+    )
+    answer = await aask(source, "Totals by region?", llm=model.model)
+    assert [step.tool for step in answer.trace] == ["describe_table", "add_sql", "add_chart", "update_chart"]
+    assert answer.plan.graph() == [("add_sql", "add_chart", "by_region"), ("add_chart", "update_chart", "totals")]
+    assert 's2 -->|"totals"| s3' in answer.plan.to_mermaid()

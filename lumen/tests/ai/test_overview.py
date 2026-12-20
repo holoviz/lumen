@@ -8,21 +8,22 @@ except ModuleNotFoundError:
 
 from panel.tests.util import async_wait_until
 from panel.ui import Button, FlexBox
+from pydantic_ai.messages import ModelResponse, ToolCallPart
+from pydantic_ai.models.function import FunctionModel
 
 from lumen.ai.answer import Answer, configure
 from lumen.ai.overview import aoverview
 from lumen.sources.data import read
-from lumen.tests.ai.conftest import MockLLM
 
 
-class QuestionsLLM(MockLLM):
-    """Writes the suggested questions, and keeps the prompt it was sent."""
+class QuestionsLLM(FunctionModel):
+    def __init__(self):
+        super().__init__(self.respond)
 
-    prompt = None
-
-    async def invoke(self, messages, system="", response_model=None, **kwargs):
-        self.prompt = messages[-1]["content"]
-        return response_model(questions=[f"Question {i}?" for i in range(1, 6)])
+    def respond(self, messages, info):
+        self.prompt = messages[-1].parts[0].content
+        questions = [f"Question {i}?" for i in range(1, 6)]
+        return ModelResponse(parts=[ToolCallPart(info.output_tools[0].name, {"questions": questions})])
 
 
 @pytest.fixture
@@ -46,11 +47,7 @@ async def test_overview_flags_what_looks_wrong(messy_source):
 
 
 async def test_overview_without_questions_makes_no_llm_call(messy_source):
-    class NoCalls(MockLLM):
-        async def invoke(self, *args, **kwargs):
-            raise AssertionError("no call expected")
-
-    overview = await aoverview(messy_source, questions=False, llm=NoCalls())
+    overview = await aoverview(messy_source, questions=False, llm=FunctionModel(lambda *_: pytest.fail("model called")))
     assert overview.questions == [] and overview.usage is None
 
 
@@ -58,6 +55,7 @@ async def test_overview_asks_the_llm_for_five_questions(messy_source):
     llm = QuestionsLLM()
     overview = await aoverview(messy_source, llm=llm)
     assert overview.questions == [f"Question {i}?" for i in range(1, 6)]
+    assert len(overview.usage.records) == 1
     assert "Table birds (40 rows)" in llm.prompt and "weight,DOUBLE,1.0,4.0" in llm.prompt
 
 
@@ -76,6 +74,7 @@ async def test_clicking_a_question_asks_it_and_shows_the_answer(messy_source, mo
     asked = []
 
     async def aask(question, **kwargs):
+        assert kwargs["llm"] is overview._llm
         asked.append(question)
         return Answer(question=question, value="Forty birds.", status="success")
 
