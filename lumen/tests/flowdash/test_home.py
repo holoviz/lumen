@@ -119,6 +119,8 @@ def test_questions_come_from_a_tables_time_measure_and_category_columns(context)
         {"text": "Show fleet", "columns": [], "icon": "table_rows"},
     ]
     assert table_columns(energy, "fleet") is columns
+    assert "3 rows · 4 columns" in overview_html(context, Identity("bob"))
+    assert "fleet" not in energy._schema_cache
 
 
 async def test_suggestions_ask_about_each_picked_table_first(context):

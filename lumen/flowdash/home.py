@@ -344,6 +344,7 @@ def table_columns(source: Source, table: str) -> dict[str, t.Any]:
             key=lambda name: (bool(_LABEL_NAME.search(name)), len(schema[name]["enum"])),
         ),
         "rows": rows if isinstance(rows, int) else None,
+        "columns": list(schema),
     }
     cache[table] = found
     return found
@@ -583,7 +584,7 @@ def overview_html(
     from panel_flowdash.admin import chip
 
     from .access import can_access_source
-    from .catalog import catalog_tables, known_info
+    from .catalog import TableInfo, catalog_tables, known_info
     from .data import source_summaries
     from .markup import esc
 
@@ -612,6 +613,11 @@ def overview_html(
         rows = []
         for entry in entries[:OVERVIEW_TABLES]:
             info = known_info(entry.source, entry.table)
+            if info is None and (sample := vars(entry.source).get(_COLUMNS, {}).get(entry.table)):
+                info = TableInfo(
+                    rows=sample["rows"], columns=sample["columns"],
+                    description=chip_description(entry.source, entry.table),
+                )
             about = info.description if info is not None and info.description else ""
             line = _table_line(info)
             status = chip("Off for the assistant", "outlined") if entry.table in hidden else ""

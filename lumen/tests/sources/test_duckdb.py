@@ -3,7 +3,9 @@ import json
 import os
 import tempfile
 
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from threading import Barrier
 from unittest.mock import patch
 
 import pandas as pd
@@ -162,7 +164,95 @@ def test_duckdb_get_schema_with_limit(duckdb_source):
     source = duckdb_source.get_schema('test_sql', limit=1)
     source["C"]["enum"].sort()
     assert source == expected_sql
-    assert list(duckdb_source._schema_cache.keys()) == ['test_sql']
+    assert not duckdb_source._schema_cache
+
+
+@pytest.mark.parametrize('sample_first', [True, False])
+@pytest.mark.parametrize('shuffle', [True, False])
+def test_sample_and_full_schema_are_independent(duckdb_file_source, sample_first, shuffle):
+    source = duckdb_file_source
+    if not sample_first:
+        full = source.get_schema('test')
+    sample = source.get_schema('test', limit=2, shuffle=shuffle)
+    if sample_first:
+        full = source.get_schema('test')
+
+    assert sample['__len__'] == full['__len__'] == 3
+    assert len(sample['name']['enum']) == 2
+    assert full['id']['inclusiveMaximum'] == 3
+    assert set(full['name']['enum']) == {'Alice', 'Bob', 'Charlie'}
+    assert source.get_schema('test') is full
+
+
+def test_shuffle_alone_bypasses_schema_cache(duckdb_file_source):
+    source = duckdb_file_source
+    source.get_schema(shuffle=True)
+    assert not source._schema_cache
+    full = source.get_schema('test')
+    assert source.get_schema(shuffle=True)['test'] is not full
+    assert source.get_schema('test') is full
+
+
+def test_only_full_schema_round_trips_on_disk(duckdb_file_source, tmp_path):
+    source = duckdb_file_source
+    source.cache_dir = str(tmp_path / 'cache')
+    source.get_schema('test', limit=1)
+    assert not list((tmp_path / 'cache').glob('*.json'))
+    full = source.get_schema('test')
+    source._schema_cache.clear()
+    assert len(source.get_schema('test', limit=2)['name']['enum']) == 2
+    assert not source._schema_cache
+    with patch.object(source, 'execute', side_effect=AssertionError('unexpected query')):
+        assert source.get_schema('test') == full
+    assert source._schema_cache['test'] == full
+
+
+def test_ignore_disk_schema_that_may_have_been_sampled(duckdb_file_source, tmp_path):
+    source = duckdb_file_source
+    source.cache_dir = str(tmp_path / 'cache')
+    path = tmp_path / 'cache' / f'{source.name}_{source._get_source_hash()}.json'
+    path.parent.mkdir()
+    path.write_text(json.dumps({'test': {'id': {'inclusiveMaximum': 1}}}))
+    assert source.get_schema('test')['id']['inclusiveMaximum'] == 3
+
+
+@pytest.mark.parametrize('disk', [False, True])
+def test_warm_schema_and_metadata_skip_source_hash(duckdb_file_source, tmp_path, disk):
+    source = duckdb_file_source
+    if disk:
+        source.cache_dir = str(tmp_path / 'cache')
+    source.get_schema('test')
+    source.get_metadata('test')
+    with patch.object(source, '_get_source_hash', wraps=source._get_source_hash) as source_hash:
+        source.get_schema('test')
+        source.get_metadata('test')
+        source_hash.assert_not_called()
+
+
+@pytest.mark.parametrize(('getter', 'loader'), [
+    ('get_schema', '_get_schema_stats'), ('get_metadata', '_get_table_metadata'),
+])
+def test_concurrent_cold_tables_preserve_both_entries(tmp_path, getter, loader):
+    tables = {'a': 'SELECT 1 AS x', 'b': 'SELECT 2 AS y'}
+    source = DuckDBSource(tables=tables, cache_dir=str(tmp_path))
+    load = getattr(source, loader)
+    get = getattr(source, getter)
+    barrier = Barrier(2, timeout=10)
+
+    def synchronized_load(*args, **kwargs):
+        barrier.wait()
+        return load(*args, **kwargs)
+
+    try:
+        with patch.object(source, loader, synchronized_load), ThreadPoolExecutor(2) as pool:
+            entries = dict(zip(tables, pool.map(get, tables), strict=True))
+        with patch.object(source, 'execute', side_effect=AssertionError('unexpected query')):
+            assert get() == entries
+            source._schema_cache.clear()
+            source._metadata_cache.clear()
+            assert get() == entries
+    finally:
+        source.close()
 
 
 def test_duckdb_get_schema_with_none(duckdb_source):

@@ -20,7 +20,7 @@ except ImportError as e:
 
 from ..transforms.base import Filter
 from ..transforms.sql import NO_BOOLEAN_LITERALS, SQLFilter
-from .base import BaseSQLSource, cached, cached_schema
+from .base import BaseSQLSource, cached
 
 if TYPE_CHECKING:
     from sqlalchemy.engine import Connection
@@ -460,37 +460,12 @@ class SQLAlchemySource(BaseSQLSource):
         params = self.table_params.get(table, None)
         return await self.execute_async(sql_expr, params)
 
-    @cached_schema
-    def get_schema(
-        self, table: str | None = None, limit: int | None = None, shuffle: bool = False
-    ) -> dict[str, dict[str, Any]] | dict[str, Any]:
-        """
-        Returns JSON schema describing the tables returned by the Source.
-
-        Parameters
-        ----------
-        table : str | None
-            The name of the table to return the schema for. If None
-            returns schema for all available tables.
-        limit : int | None
-            Limits the number of rows considered for the schema calculation
-        shuffle : bool
-            Whether to shuffle rows when sampling
-
-        Returns
-        -------
-        dict
-            JSON schema(s) for one or all the tables.
-        """
+    def _load_schema(self, table: str, limit: int | None, shuffle: bool) -> dict[str, Any]:
         try:
-            return super().get_schema(table, limit, shuffle)
+            return super()._load_schema(table, limit, shuffle)
         except Exception as e:
-            # Handle timeout or other errors gracefully
             self.param.warning(f"Schema retrieval failed: {e}")
-            if table is None:
-                return {t: {} for t in self.get_tables()}
-            else:
-                return {}
+            return {}
 
     def _get_table_metadata(self, tables: list[str]) -> dict[str, Any]:
         """

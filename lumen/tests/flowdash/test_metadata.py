@@ -33,7 +33,8 @@ from lumen.flowdash.data_section import DataPage
 from lumen.flowdash.metadata import (
     DESCRIPTIONS_FILE, NO_MODEL, NOT_ADMIN_ENRICH, NOT_ADMIN_REFRESH,
     apply_descriptions, build_enrichment_prompt, configured_model,
-    description_store, enrich_table, refresh_source, refresh_table,
+    description_store, enrich_table, invalidate_source, invalidate_table,
+    refresh_source, refresh_table,
 )
 from lumen.flowdash.nodes import _SCHEMAS_READ, _read_schemas
 from lumen.flowdash.project import PROJECT_FILE, load_project
@@ -132,6 +133,23 @@ def project(tmp_path, source):
     uploads = proj.context[UPLOADS_KEY] = Uploads(tmp_path / "uploads", sources, project=proj)
     proj.context[DESCRIPTIONS_KEY] = uploads.descriptions
     return proj
+
+
+@pytest.mark.parametrize("whole_source", [False, True])
+def test_invalidation_removes_schema_and_metadata_from_disk(source, tmp_path, whole_source):
+    source.cache_dir = str(tmp_path / "cache")
+    source.get_schema("orders")
+    source.get_metadata("orders")
+    assert len(list((tmp_path / "cache").glob("*.json"))) == 2
+
+    if whole_source:
+        invalidate_source(source)
+    else:
+        invalidate_table(source, "orders")
+
+    assert not list((tmp_path / "cache").glob("*.json"))
+    assert not source._schema_cache
+    assert not source._metadata_cache
 
 
 def test_refresh_table_invalidates_all_caches_and_reads_fresh_data(source):

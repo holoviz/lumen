@@ -13,6 +13,7 @@ import threading
 import warnings
 import weakref
 
+from collections import defaultdict
 from concurrent import futures
 from contextvars import ContextVar
 from functools import wraps
@@ -76,6 +77,9 @@ if TYPE_CHECKING:
 
 
 _SOURCE_ROOT: ContextVar[Path | None] = ContextVar('lumen_source_root', default=None)
+
+# Keep locks off Source instances so they can still be copied and pickled.
+_SCHEMA_LOCKS = weakref.WeakKeyDictionary()
 
 
 @contextlib.contextmanager
@@ -179,39 +183,37 @@ def cached(method, locks=None):
     return wrapped
 
 
-def cached_schema(method, locks=None):
+def _schema_locks(source):
+    locks = _SCHEMA_LOCKS.get(source)
     if locks is None:
-        locks = weakref.WeakKeyDictionary()
+        locks = _SCHEMA_LOCKS.setdefault(source, (threading.RLock(), defaultdict(threading.RLock)))
+    return locks
+
+
+def cached_schema(method):
     @wraps(method)
     def wrapped(self, table: str | None = None, limit: int | None = None, shuffle: bool = False):
-        if self in locks:
-            main_lock = locks[self]['main']
-        else:
-            main_lock = threading.RLock()
-            locks[self] = {'main': main_lock}
-        with main_lock:
-            schema = self._get_schema_cache() or {}
-        tables = self.get_tables() if table is None else [table]
-        if all(table in schema for table in tables) and limit is None and not shuffle:
-            return schema if table is None else schema[table]
-        for missing in tables:
-            if missing in schema:
-                continue
-            with main_lock:
-                if missing in locks[self]:
-                    lock = locks[self][missing]
-                else:
-                    locks[self][missing] = lock = threading.RLock()
+        if table is None:
+            return {name: wrapped(self, name, limit, shuffle) for name in self.get_tables()}
+        if limit is not None or shuffle or not self.cache_schema:
+            return method(self, table, limit, shuffle)
+
+        lock, table_locks = _schema_locks(self)
+        with lock:
+            schema = self._get_schema_cache()
+            if table in schema:
+                return schema[table]
+            table_lock = table_locks[table]
+
+        # Serialize loads of the same table, but let different tables query in parallel.
+        with table_lock:
             with lock:
-                with main_lock:
-                    new_schema = self._get_schema_cache() or {}
-                if missing in new_schema and limit is None and not shuffle:
-                    schema[missing] = new_schema[missing]
-                else:
-                    schema[missing] = method(self, missing, limit, shuffle)
-            with main_lock:
-                self._set_schema_cache(schema)
-        return schema if table is None else schema[table]
+                if table in self._schema_cache:
+                    return self._schema_cache[table]
+            entry = method(self, table, limit, shuffle)
+            with lock:
+                self._set_schema_cache({table: entry})
+            return entry
     return wrapped
 
 
@@ -271,36 +273,31 @@ def _merge_user_metadata(generated: dict, user: dict) -> None:
             generated[key] = value
 
 
-def cached_metadata(method, locks=None):
-    if locks is None:
-        locks = weakref.WeakKeyDictionary()
+def cached_metadata(method):
     @wraps(method)
     def wrapped(self, table: str | list[str] | None = None):
-        if self in locks:
-            main_lock = locks[self]['main']
-        else:
-            main_lock = threading.RLock()
-            locks[self] = {'main': main_lock}
-        with main_lock:
-            metadata = self._get_metadata_cache() or {}
         if table is None:
             tables = self.get_tables()
         elif isinstance(table, str):
             tables = [table]
         else:
             tables = table
-        if all(t in metadata for t in tables):
-            if isinstance(table, str):
+        lock, _ = _schema_locks(self)
+        with lock:
+            metadata = self._get_metadata_cache()
+            if isinstance(table, str) and table in metadata:
                 return metadata[table]
-            return {table: metadata[table] for table in tables}
-
-        missing_tables = [t for t in tables if t not in metadata]
-        metadata.update(method(self, missing_tables))
-        with main_lock:
-            self._set_metadata_cache(metadata)
+            missing = [t for t in tables if t not in metadata]
+            result = {t: metadata[t] for t in tables if t in metadata}
+        if not missing:
+            return result
+        entries = method(self, missing)
+        with lock:
+            self._set_metadata_cache(entries)
         if isinstance(table, str):
-            return metadata[table]
-        return {table: metadata[table] for table in tables}
+            return entries[table]
+        result.update(entries)
+        return {t: result[t] for t in tables}
     return wrapped
 
 
@@ -499,84 +496,69 @@ class Source(MultiTypeComponent):
             sha.update(_generate_hash(v))
         return sha.hexdigest()
 
+    def _schema_cache_path(self, kind: Literal['schema', 'metadata']) -> Path:
+        # The old unsuffixed files may contain sampled schemas.
+        return self.root / self.cache_dir / f'{self.name}_{self._get_source_hash()}_{kind}.json'
+
     def _get_metadata_cache(self) -> dict[str, dict[str, Any]]:
-        metadata = self._metadata_cache if self._metadata_cache else None
-        sha = self._get_source_hash()
-        if self.cache_dir:
-            path = self.root / self.cache_dir / f'{self.name}_{sha}_metadata.json'
-            if not path.is_file():
-                return metadata
-            with open(path) as f:
-                json_metadata = json.load(f)
-            if metadata is None:
-                metadata = {}
-            for table, table_metadata in json_metadata.items():
-                if table not in metadata:
-                    metadata[table] = table_metadata
-        return metadata
+        if not self._metadata_cache and self.cache_metadata and self.cache_dir:
+            path = self._schema_cache_path('metadata')
+            if path.is_file():
+                with path.open() as f:
+                    self._metadata_cache.update(json.load(f))
+        return self._metadata_cache
 
     def _get_schema_cache(self) -> dict[str, dict[str, Any]]:
-        schema = self._schema_cache if self._schema_cache else None
-        sha = self._get_source_hash()
-        if self.cache_dir:
-            path = self.root / self.cache_dir / f'{self.name}_{sha}.json'
-            if not path.is_file():
-                return schema
-            with open(path) as f:
-                json_schema = json.load(f)
-            if schema is None:
-                schema = {}
-            for table, tschema in json_schema.items():
-                if table in schema:
-                    continue
-                for cschema in tschema.values():
-                    if isinstance(cschema, int):
-                        continue
-                    if cschema.get('type') == 'string' and cschema.get('format') == 'datetime':
-                        cschema['inclusiveMinimum'] = pd.to_datetime(
-                            cschema['inclusiveMinimum']
-                        )
-                        cschema['inclusiveMaximum'] = pd.to_datetime(
-                            cschema['inclusiveMaximum']
-                        )
-                schema[table] = tschema
-        return schema
+        if self._schema_cache or not self.cache_schema or not self.cache_dir:
+            return self._schema_cache
+        path = self._schema_cache_path('schema')
+        if path.is_file():
+            with path.open() as f:
+                schema = json.load(f)
+            for tschema in schema.values():
+                for column in tschema.values():
+                    if isinstance(column, dict) and column.get('format') == 'datetime':
+                        for key in ('inclusiveMinimum', 'inclusiveMaximum'):
+                            if key in column:
+                                column[key] = pd.to_datetime(column[key])
+            self._schema_cache.update(schema)
+        return self._schema_cache
+
+    def _write_schema_cache(self, kind: Literal['schema', 'metadata'], entries: dict):
+        if not self.cache_dir:
+            return
+        path = self._schema_cache_path(kind)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            with path.open('w') as f:
+                json.dump(entries, f, default=lambda v: int(v) if isinstance(v, np.integer) else str(v))
+        except (OSError, TypeError, ValueError) as e:
+            self.param.warning(f"Could not cache {kind} to disk: {e}")
 
     def _set_metadata_cache(self, metadata):
-        if not self.cache_metadata:
-            return
-        self._metadata_cache = metadata
-        if not self.cache_dir:
-            return
-        sha = self._get_source_hash()
-        path = self.root / self.cache_dir
-        path.mkdir(parents=True, exist_ok=True)
-        try:
-            with open(path / f'{self.name}_{sha}_metadata.json', 'w') as f:
-                json.dump(metadata, f, default=str)
-        except Exception as e:
-            self.param.warning(
-                f"Could not cache metadata to disk. Error while "
-                f"serializing metadata: {e}"
-            )
+        if self.cache_metadata:
+            self._metadata_cache.update(metadata)
+            self._write_schema_cache('metadata', self._metadata_cache)
 
     def _set_schema_cache(self, schema):
-        if not self.cache_schema:
-            return
-        self._schema_cache = schema
-        if not self.cache_dir:
-            return
-        sha = self._get_source_hash()
-        path = self.root / self.cache_dir
-        path.mkdir(parents=True, exist_ok=True)
-        try:
-            with open(path / f'{self.name}_{sha}.json', 'w') as f:
-                json.dump(schema, f, default=str)
-        except Exception as e:
-            self.param.warning(
-                f"Could not cache schema to disk. Error while "
-                f"serializing schema: {e}"
-            )
+        if self.cache_schema:
+            self._schema_cache.update(schema)
+            self._write_schema_cache('schema', self._schema_cache)
+
+    def _clear_schema_cache(self, table: str | None = None, *, metadata_only: bool = False):
+        """Evict schema and metadata without discarding cached query results."""
+        lock, _ = _schema_locks(self)
+        with lock:
+            caches = {'metadata': self._metadata_cache}
+            if not metadata_only:
+                caches['schema'] = self._schema_cache
+            for kind, cache in caches.items():
+                if table is None:
+                    cache.clear()
+                else:
+                    cache.pop(table, None)
+                if self.cache_dir:
+                    self._schema_cache_path(kind).unlink(missing_ok=True)
 
     def _get_cache(self, table: str, **query) -> tuple[DataFrame | None, bool]:
         query.pop('__dask', None)
@@ -807,7 +789,7 @@ class Source(MultiTypeComponent):
         # what is only a change of words.
         with param.parameterized.discard_events(self):
             self.descriptions = descriptions
-        self._metadata_cache = {}
+        self._clear_schema_cache(metadata_only=True)
         self._metadata_revision += 1
 
     def chat(self, *, llm: Llm | None = None, agents: list | None = None) -> Chat:
@@ -866,26 +848,26 @@ class Source(MultiTypeComponent):
             The name of the table to return the schema for. If None
             returns schema for all available tables.
         limit : int | None
-            Limits the number of rows considered for the schema calculation
+            Limits the number of rows considered for the schema calculation.
+        shuffle : bool
+            Whether to shuffle rows when sampling. Limited or shuffled
+            reads neither use nor populate the full schema cache.
 
         Returns
         -------
         dict
             JSON schema(s) for one or all the tables.
         """
-        schemas = {}
-        names = list(self.get_tables())
-        for name in names:
-            if table is not None and name != table:
-                continue
-            df = self.get(name, __dask=True)
-            schemas[name] = get_dataframe_schema(df)['items']['properties']
-        try:
-            return schemas if table is None else schemas[table]
-        except KeyError as e:
+        return self._load_schema(table, limit, shuffle)
+
+    def _load_schema(self, table: str, limit: int | None, shuffle: bool) -> dict[str, Any]:
+        """Load one table's schema without consulting the schema cache."""
+        names = self.get_tables()
+        if table not in names:
             msg = f"{type(self).name} does not contain '{table}'"
-            msg = match_suggestion_message(table or '', names, msg)
-            raise ValidationError(msg) from e
+            raise ValidationError(match_suggestion_message(table, names, msg))
+        df = self.get(table, __dask=True)
+        return get_dataframe_schema(df)['items']['properties']
 
     @cached_metadata
     def get_metadata(self, table: str | list[str] | None) -> dict:
@@ -1570,65 +1552,51 @@ class BaseSQLSource(Source):
         # instead would step around it.
         return to_backend(await self.execute_async(sql_expr), self.dataframe_backend)
 
-    @cached_schema
-    def get_schema(
-        self, table: str | None = None, limit: int | None = None, shuffle: bool = False
-    ) -> dict[str, dict[str, Any]] | dict[str, Any]:
-        if table is None:
-            tables = self.get_tables()
+    def _load_schema(self, table: str, limit: int | None, shuffle: bool) -> dict[str, Any]:
+        if not self.load_schema:
+            return {}
+        sql_expr = self.get_sql_expr(table)
+        params = self.table_params.get(table, [])
+        if shuffle:
+            transform = SQLSample(size=limit or 1, read=self.dialect)
         else:
-            tables = [table]
+            transform = SQLLimit(limit=limit or 1, read=self.dialect)
+        data = self.execute(transform.apply(sql_expr), params)
+        schema = get_dataframe_schema(data)['items']['properties']
+        if limit:
+            schema['__len__'] = self._get_count(sql_expr, params)
+            return schema
 
-        schemas = {}
-        sql_transforms = [SQLSample(size=limit or 1, read=self.dialect)] if shuffle else [SQLLimit(limit=limit or 1, read=self.dialect)]
-        for entry in tables:
-            if not self.load_schema:
-                schemas[entry] = {}
-                continue
-            sql_expr = self.get_sql_expr(entry)
-            params = self.table_params.get(entry, [])
-            data_sql_expr = sql_expr
-            for sql_transform in sql_transforms:
-                data_sql_expr = sql_transform.apply(data_sql_expr)
-            data = self.execute(data_sql_expr, params)
-            schemas[entry] = schema = get_dataframe_schema(data)['items']['properties']
+        # patch the min/max and enums from the full dataset
+        enums, min_maxes = [], []
+        for name, col_schema in schema.items():
+            if 'enum' in col_schema:
+                enums.append(name)
+            elif 'inclusiveMinimum' in col_schema:
+                min_maxes.append(name)
 
-            if limit:
-                # the min/max and enums will be computed on the limited dataset
-                schema['__len__'] = self._get_count(sql_expr, params)
-                continue
+        count, enum_values, minmax_values = self._get_schema_stats(
+            sql_expr, params, enums, min_maxes
+        )
+        for col, values in enum_values.items():
+            schema[col]['enum'] = values
 
-            # patch the min/max and enums from the full dataset
-            enums, min_maxes = [], []
-            for name, col_schema in schema.items():
-                if 'enum' in col_schema:
-                    enums.append(name)
-                elif 'inclusiveMinimum' in col_schema:
-                    min_maxes.append(name)
+        schema['__len__'] = count
+        for col in min_maxes:
+            kind = data[col].dtype.kind
+            if kind in 'iu':
+                cast = int
+            elif kind == 'f':
+                cast = float
+            elif kind == 'M':
+                cast = str
+            else:
+                cast = lambda v: v
 
-            count, enum_values, minmax_values = self._get_schema_stats(
-                sql_expr, params, enums, min_maxes
-            )
-            for col, values in enum_values.items():
-                schema[col]['enum'] = values
-
-            schema['__len__'] = count
-            for col in min_maxes:
-                kind = data[col].dtype.kind
-                if kind in 'iu':
-                    cast = int
-                elif kind == 'f':
-                    cast = float
-                elif kind == 'M':
-                    cast = str
-                else:
-                    cast = lambda v: v
-
-                min_data, max_data = minmax_values[col]
-                schema[col]['inclusiveMinimum'] = min_data if pd.isna(min_data) else cast(min_data)
-                schema[col]['inclusiveMaximum'] = max_data if pd.isna(max_data) else cast(max_data)
-
-        return schemas if table is None else schemas[table]
+            min_data, max_data = minmax_values[col]
+            schema[col]['inclusiveMinimum'] = min_data if pd.isna(min_data) else cast(min_data)
+            schema[col]['inclusiveMaximum'] = max_data if pd.isna(max_data) else cast(max_data)
+        return schema
 
     def _get_count(self, sql_expr: str, params: list | dict | None = None) -> int:
         """
@@ -2007,7 +1975,7 @@ class JoinedSource(Source):
             schemas[name] = schema
             for spec in specs:
                 source, subtable = spec['source'], spec['table']
-                table_schema = self.sources[source].get_schema(subtable)
+                table_schema = self.sources[source].get_schema(subtable, limit=limit, shuffle=shuffle)
                 if not schema:
                     schema.update(table_schema)
                 else:

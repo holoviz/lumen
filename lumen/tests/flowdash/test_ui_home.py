@@ -92,6 +92,17 @@ def test_lumen_opens_on_ask_with_its_data_chips(page, tmp_path, monkeypatch):
     assert urlsplit(page.url).path == "/data"
 
 
+def test_your_data_shows_counts_after_suggestions_sample_the_tables(page, tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    _serve(page, tmp_path, agent_model="test")
+    expect(page.locator(".flowdash-home-suggestions")).to_contain_text("P cap over time in turbines", timeout=20000)
+
+    page.reload()
+    card = page.locator(".lumen-home-overview")
+    expect(card).to_contain_text("3 rows · 4 columns", timeout=20000)
+    expect(card).to_contain_text("2 rows · 2 columns")
+
+
 def test_lumen_without_a_model_opens_on_browse(page, tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     _serve(page, tmp_path)

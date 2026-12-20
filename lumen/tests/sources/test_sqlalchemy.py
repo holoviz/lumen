@@ -114,7 +114,8 @@ def test_sqlalchemy_get_schema_with_limit(sqlalchemy_source):
     assert source['C']['enum'] == ['foo1']
     assert source['__len__'] == 5  # Total count should still be 5
 
-    assert list(sqlalchemy_source._schema_cache.keys()) == ['test_sql']
+    assert not sqlalchemy_source._schema_cache
+    assert sqlalchemy_source.get_schema('test_sql')['A']['inclusiveMaximum'] == 4.0
 
 
 def test_sqlalchemy_get_schema_with_none(sqlalchemy_source):
