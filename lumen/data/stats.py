@@ -2092,6 +2092,50 @@ def render_stats_header(stats: TableStats | None) -> str:
 # Store
 # ---------------------------------------------------------------------------
 
+class _Unkeyable(Exception):
+    """A bound parameter has no stable, typed representation."""
+
+
+def _canonical(value: Any) -> Any:
+    # Tagged with the type, since 1, 1.0, True and "1" bind differently.
+    if isinstance(value, np.generic):
+        value = value.item()
+    if value is None:
+        return ["null"]
+    if isinstance(value, bool):
+        return ["bool", value]
+    if isinstance(value, int):
+        return ["int", str(value)]
+    if isinstance(value, float):
+        return ["float", repr(value)]
+    if isinstance(value, str):
+        return ["str", value]
+    if isinstance(value, bytes):
+        return ["bytes", value.hex()]
+    if isinstance(value, decimal.Decimal):
+        return ["decimal", str(value)]
+    if isinstance(value, (dt.datetime, dt.date, dt.time)):
+        return [type(value).__name__, value.isoformat()]
+    if isinstance(value, (list, tuple)):
+        return ["list", [_canonical(v) for v in value]]
+    raise _Unkeyable(type(value).__name__)
+
+
+def _binding(params: Any) -> str | None:
+    """
+    A canonical string for a table's bound parameters, None when unbound.
+    Raises `_Unkeyable` for values with no stable representation.
+    """
+    if not params:
+        return None
+    if isinstance(params, dict):
+        items = sorted((str(k), _canonical(v)) for k, v in params.items())
+        return json.dumps(["named", items], separators=(",", ":"))
+    if isinstance(params, (list, tuple)):
+        return json.dumps(["positional", [_canonical(v) for v in params]], separators=(",", ":"))
+    raise _Unkeyable(type(params).__name__)
+
+
 def _default_cache_dir() -> Path | None:
     env = os.environ.get("LUMEN_TABLE_STATS_CACHE")
     if env is not None:
@@ -2114,6 +2158,11 @@ _PROFILE_EXECUTOR = ThreadPoolExecutor(max_workers=8, thread_name_prefix="lumen-
 def _forget(store_ref: weakref.ref, identity: str) -> None:
     if (store := store_ref()) is not None:
         store._forget(identity)
+
+
+def _forget_isolated(store_ref: weakref.ref, tokens: dict) -> None:
+    if (store := store_ref()) is not None:
+        store._forget_isolated({token for _, token in tokens.values()})
 
 
 class TableStatsStore(param.Parameterized):
@@ -2164,6 +2213,16 @@ class TableStatsStore(param.Parameterized):
         self.profiler = profiler or TableProfiler()
         self._memory: OrderedDict[tuple, _Entry] = OrderedDict()
         self._tasks: dict[tuple, asyncio.Future] = {}
+        # One computation per key, shared by sync and async callers.
+        self._inflight: dict[tuple, Future] = {}
+        # Advanced by invalidate and clear; a computation started under an
+        # older generation is returned to its callers but never published.
+        self._epoch = 0
+        self._source_generations: dict[str, int] = {}
+        self._table_generations: dict[tuple[str, str], int] = {}
+        # Per source, the unkeyable parameters of each table and the token
+        # that keys their statistics in memory only.
+        self._isolated: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
         # Keyed by database identity so sources derived from one another
         # share a single budget and concurrency limit.
         self._budgets: dict[str, _Budget] = {}
@@ -2177,8 +2236,12 @@ class TableStatsStore(param.Parameterized):
 
     def clear(self):
         with self._lock:
+            self._epoch += 1
+            self._source_generations.clear()
+            self._table_generations.clear()
             self._memory.clear()
             self._tasks.clear()
+            self._inflight.clear()
             self._budgets.clear()
             self._slots.clear()
             self._joins.clear()
@@ -2198,21 +2261,26 @@ class TableStatsStore(param.Parameterized):
         except Exception:
             return
         removed: list[tuple] = []
+
+        def matches(key):
+            return key[0] == identity and (table is None or key[1] == table)
+
         with self._lock:
-            for key in [
-                k for k in self._memory
-                if k[0] == identity and (table is None or k[1] == table)
-            ]:
+            if table is None:
+                self._source_generations[identity] = self._source_generations.get(identity, 0) + 1
+            else:
+                gen_key = (identity, table)
+                self._table_generations[gen_key] = self._table_generations.get(gen_key, 0) + 1
+            for key in [k for k in self._memory if matches(k)]:
                 del self._memory[key]
                 removed.append(key)
-            for key in [
-                k for k in self._tasks
-                if k[0] == identity and (table is None or k[1] == table)
-            ]:
+            for key in [k for k in self._tasks if matches(k)]:
                 del self._tasks[key]
+            for key in [k for k in self._inflight if matches(k)]:
+                del self._inflight[key]
         for tbl in [table] if table is not None else tables:
             try:
-                exact_key = (identity, tbl, adapter.definition(tbl))
+                exact_key, _ = self._key(source, tbl)
             except Exception:
                 continue
             if exact_key not in removed:
@@ -2251,6 +2319,11 @@ class TableStatsStore(param.Parameterized):
                 del self._memory[key]
             for key in [k for k in self._tasks if k[0] == identity]:
                 del self._tasks[key]
+            for key in [k for k in self._inflight if k[0] == identity]:
+                del self._inflight[key]
+            self._source_generations.pop(identity, None)
+            for key in [k for k in self._table_generations if k[0] == identity]:
+                del self._table_generations[key]
             self._budgets.pop(identity, None)
             self._slots.pop(identity, None)
             self._joins.pop(identity, None)
@@ -2258,18 +2331,61 @@ class TableStatsStore(param.Parameterized):
             for slots in list(self._async_slots.values()):
                 slots.pop(identity, None)
 
+    def _forget_isolated(self, tokens: set[str]) -> None:
+        with self._lock:
+            for key in [k for k in self._memory if k[3] in tokens]:
+                del self._memory[key]
+
+    def _isolated_binding(self, source: Source, table: str, params: Any) -> str:
+        """A memory-only key for parameters with no canonical form, minted per source and value."""
+        with self._lock:
+            try:
+                tokens = self._isolated.get(source)
+                if tokens is None:
+                    tokens = self._isolated[source] = {}
+                    weakref.finalize(source, _forget_isolated, weakref.ref(self), tokens)
+            except TypeError:
+                # Not weakly referenceable, so nothing could share the entry.
+                return f"isolated:{uuid.uuid4().hex}"
+            held, token = tokens.get(table, (None, None))
+            if token is None or held is not params:
+                token = f"isolated:{uuid.uuid4().hex}"
+                tokens[table] = (params, token)
+            return token
+
     def _key(self, source: Source, table: str) -> tuple[tuple, StatsAdapter]:
+        """
+        The key of `table`'s statistics in memory, in flight and on disk:
+        database identity, table, definition and bound parameters.
+        """
         adapter = self._adapter(source)
-        return (self._identity(source, adapter), table, adapter.definition(table)), adapter
+        params = adapter.params(table)
+        try:
+            binding = _binding(params)
+        except _Unkeyable:
+            binding = self._isolated_binding(source, table, params)
+        return (self._identity(source, adapter), table, adapter.definition(table), binding), adapter
+
+    def _generation(self, key: tuple) -> tuple[int, int, int]:
+        return (
+            self._epoch,
+            self._source_generations.get(key[0], 0),
+            self._table_generations.get((key[0], key[1]), 0),
+        )
 
     def _path(self, key: tuple) -> Path | None:
-        if self.cache_dir is None or str(key[0]).startswith("memory:"):
+        identity, table, definition, binding = key
+        if self.cache_dir is None or identity.startswith("memory:"):
+            return None
+        if binding is not None and binding.startswith("isolated:"):
             return None
         # Settings that change what is computed are part of the key, so a
         # store configured differently never loads another store's entries.
         p = self.profiler
         settings = [p.exact_row_limit, p.sample_rows, p.group_by_row_limit, p.enum_limit, p.top_values, p.seed]
-        digest = hashlib.sha1(json.dumps([*key, settings], default=str).encode()).hexdigest()
+        # Unbound tables keep the digest they had before bindings were keyed.
+        parts = [identity, table, definition] + ([] if binding is None else [binding])
+        digest = hashlib.sha1(json.dumps([*parts, settings], default=str).encode()).hexdigest()
         return Path(self.cache_dir) / f"{digest}.json"
 
     @staticmethod
@@ -2325,16 +2441,20 @@ class TableStatsStore(param.Parameterized):
             and time.time() - entry.checked_at > self.revalidate_interval
         )
 
-    def _remember(self, key: tuple, stats: TableStats, token: str | None) -> None:
+    def _remember(self, key: tuple, stats: TableStats, token: str | None, generation: tuple) -> bool:
+        """Publish `stats` unless `key` was invalidated since `generation`."""
         with self._lock:
+            if self._generation(key) != generation:
+                return False
             self._memory[key] = _Entry(stats, token, time.time())
             self._memory.move_to_end(key)
             while len(self._memory) > self.max_entries:
                 self._memory.popitem(last=False)
+            return True
 
     # Disk ----------------------------------------------------------------------
 
-    def _load(self, key: tuple, adapter: StatsAdapter, table: str) -> TableStats | None:
+    def _load(self, key: tuple, adapter: StatsAdapter, table: str, generation: tuple) -> TableStats | None:
         path = self._path(key)
         if path is None or not path.exists():
             return None
@@ -2353,17 +2473,22 @@ class TableStatsStore(param.Parameterized):
             return None
         if stats.fingerprint != self._fingerprint(_signature(columns), token):
             return None
-        self._remember(key, stats, token)
+        self._remember(key, stats, token, generation)
         return stats
 
-    def _persist(self, path: Path, stats: TableStats) -> None:
+    def _persist(self, path: Path, key: tuple, stats: TableStats, generation: tuple) -> None:
         tmp = path.with_suffix(f".{uuid.uuid4().hex}.tmp")
         try:
             path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
             fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
             with os.fdopen(fd, "w", encoding="utf-8") as f:
                 f.write(json.dumps(stats.to_dict(), default=str))
-            os.replace(tmp, path)
+            # Invalidation advances the generation under this lock before
+            # it unlinks, so either the check fails or the file is unlinked.
+            with self._lock:
+                if self._generation(key) == generation:
+                    os.replace(tmp, path)
+            tmp.unlink(missing_ok=True)
         except OSError as e:
             tmp.unlink(missing_ok=True)
             log_debug(f"[table_stats] could not persist stats for {stats.table!r}: {e}")
@@ -2404,10 +2529,40 @@ class TableStatsStore(param.Parameterized):
         return self._lookup(key, adapter, table)
 
     def compute(self, source: Source, table: str) -> TableStats:
-        """Compute (or load) statistics synchronously."""
+        """
+        Compute (or load) statistics synchronously. Concurrent callers for
+        the same key wait for one computation.
+        """
         key, adapter = self._key(source, table)
         if (cached := self._lookup(key, adapter, table, validate="all")) is not None:
             return cached
+        with self._lock:
+            shared = self._inflight.get(key)
+            if shared is None:
+                shared = self._inflight[key] = Future()
+                # Running, so a cancelled waiter cannot cancel it for others.
+                shared.set_running_or_notify_cancel()
+                generation = self._generation(key)
+            else:
+                generation = None
+        if generation is None:
+            return shared.result()
+        try:
+            stats = self._compute(source, table, key, adapter, generation)
+        except BaseException as e:
+            shared.set_exception(e)
+            raise
+        else:
+            shared.set_result(stats)
+            return stats
+        finally:
+            with self._lock:
+                if self._inflight.get(key) is shared:
+                    del self._inflight[key]
+
+    def _compute(
+        self, source: Source, table: str, key: tuple, adapter: StatsAdapter, generation: tuple
+    ) -> TableStats:
         with self._lock:
             slot = self._slots.setdefault(key[0], threading.BoundedSemaphore(self.concurrency))
         with slot:
@@ -2415,7 +2570,7 @@ class TableStatsStore(param.Parameterized):
             # computed by another thread.
             if (cached := self._lookup(key, adapter, table, validate="none")) is not None:
                 return cached
-            if (loaded := self._load(key, adapter, table)) is not None:
+            if (loaded := self._load(key, adapter, table, generation)) is not None:
                 return loaded
             # Read before profiling: a change during the profile then leaves
             # the entry with a stale token, so the next lookup recomputes.
@@ -2429,10 +2584,11 @@ class TableStatsStore(param.Parameterized):
             # retry_after, though the cause (e.g. a transient error) may pass.
             return stats
         stats.fingerprint = self._fingerprint(stats.signature, token)
-        self._remember(key, stats, token)
+        if not self._remember(key, stats, token, generation):
+            return stats
         path = self._path(key)
         if path is not None and stats.method != TYPES_ONLY:
-            self._persist(path, stats)
+            self._persist(path, key, stats, generation)
         return stats
 
     def infer_references(
@@ -2463,11 +2619,12 @@ class TableStatsStore(param.Parameterized):
                 stats[table] = found
         with self._lock:
             peers = [(key, entry.stats) for key, entry in self._memory.items() if key[0] == identity]
-        for (_, table, definition), found in peers:
+        for key, found in peers:
+            table = key[1]
             if table in stats:
                 continue
             try:
-                if adapter.definition(table) == definition:
+                if self._key(source, table)[0] == key:
                     stats[table] = found
             except Exception:
                 continue
@@ -2544,6 +2701,10 @@ class TableStatsStore(param.Parameterized):
 
     async def _run(self, source, table, key):
         try:
+            with self._lock:
+                shared = self._inflight.get(key)
+            if shared is not None:
+                return await asyncio.wrap_future(shared)
             # Tables wait for a slot here rather than in a worker thread, so
             # a large catalog holds no threads while queued.
             async with self._async_slot(key[0]):
