@@ -45,7 +45,7 @@ def _size(data):
 
 
 def _turn(ctx: RunContext[FlowDashDeps], model=None) -> DocumentTurn:
-    turn = ctx.deps.ops.editor.context.get(DOCUMENTS_KEY)
+    turn = getattr(ctx.deps, 'document_turn', None) or ctx.deps.ops.editor.context.get(DOCUMENTS_KEY)
     if (turn is None or turn.run_id != ctx.run_id or turn.access.library is not turn.library or
             not turn.access.permits(model or ctx.model)):
         raise PermissionError(WITHHELD)
@@ -59,6 +59,7 @@ async def verify_answer(ctx: RunContext[FlowDashDeps], output: str) -> str:
     result = await turn.answer(output)
     if turn is not _turn(ctx):
         raise PermissionError(STALE)
+    turn.verified = result
     return result
 
 
@@ -85,6 +86,9 @@ async def search_documents(ctx: RunContext[FlowDashDeps], query: str) -> dict:
 async def read_passage(ctx: RunContext[FlowDashDeps], document_id: str, page: int, start: int = 0) -> dict:
     """Read a one-based PDF page from a character offset. Resume after the last quote if truncated."""
     turn = _turn(ctx)
+    if document_id not in turn.titles:
+        turn.outside.add(document_id)
+        return {'status': 'error', 'reason': 'unavailable'}
     data = await turn.library.read(document_id, page)
     if data.status == 'needs_ocr':
         turn.errors.add(data.status)
@@ -117,8 +121,9 @@ DOCUMENT_TOOLS = (list_documents, search_documents, read_passage, quote_passage)
 class DocumentAccess:
     """A session's permission is for this library and model, not a future replacement."""
 
-    def __init__(self, library: DocumentLibrary, model: Any, allowed: bool):
+    def __init__(self, library: DocumentLibrary, model: Any, allowed: bool, *, selection=None):
         self.library = library
+        self.selection = selection
         self._target = _target(model)
         self._approved = model if allowed is True and not isinstance(self._target, (FallbackModel, InstrumentedModel)) else None
         self._endpoint = model.system, model.model_name, model.base_url
@@ -126,7 +131,8 @@ class DocumentAccess:
     def permits(self, model):
         return (
             sharing.share == 'sample' and not sharing.mask_pii and model is self._approved and
-            _target(model) is self._target and (model.system, model.model_name, model.base_url) == self._endpoint
+            _target(model) is self._target and (model.system, model.model_name, model.base_url) == self._endpoint and
+            (self.selection is None or self.selection.current())
         )
 
 
@@ -139,9 +145,11 @@ class DocumentTurn:
         self.library = access.library
         self.evidence: dict[str, Citation] = {}
         self.citations: list[Citation] = []
+        self.verified: str | None = None
         self.searches: dict[str, Search] = {}
         self.titles: dict[str, str] | None = None
         self.errors: set[str] = set()
+        self.outside: set[str] = set()
         self.outcomes: dict[str, str] = {}
         self.retried = False
         # Unknown profiles get a conservative 16k window. Reserve room for tools and the reply.
@@ -150,7 +158,9 @@ class DocumentTurn:
         self.spent = 0
 
     async def listing(self):
-        titles = {doc.document_id: doc.title for doc in await self.library.list()}
+        selection = self.access.selection
+        docs = selection.documents if selection is not None else await self.library.list()
+        titles = {doc.document_id: doc.title for doc in docs}
         if self.titles is not None and titles != self.titles:
             raise DocumentError('changed', STALE)
         self.titles = titles
@@ -228,7 +238,8 @@ class DocumentTurn:
         messages = []
         if self.errors:
             reasons = {'needs_ocr': 'scanned pages need OCR', 'missing_extra': 'install lumen[docs] to read PDF pages',
-                       'truncated': 'truncated results', 'corrupt': 'corrupt PDF'}
+                       'truncated': 'truncated results', 'corrupt': 'corrupt PDF',
+                       'partial': 'partial search coverage', 'index_unavailable': 'search index unavailable'}
             details = ', '.join(reasons.get(e, e) for e in sorted(self.errors))
             messages.append(f'I could not finish reading the PDFs: {details}.')
         if any(search.more for search in self.searches.values()):
@@ -251,6 +262,8 @@ class DocumentTurn:
                     break
             else:
                 self.citations = sources
+                if limitation and self.access.selection is not None:
+                    return f'{limitation} Based only on the passages I could check:\n\n{text}'
                 return f'{text}\n\n{limitation}' if limitation else text
         if self.retried:
             return UNVERIFIED
