@@ -3,6 +3,7 @@
 import asyncio
 import ipaddress
 import math
+import re
 import socket
 import ssl
 import time
@@ -53,11 +54,17 @@ def _url(text: str) -> httpx.URL:
                 '%' in parts.netloc or '::' in parts.path or parts.port == 0):
             raise ConnectionDenied()
         url = httpx.URL(text)
-        host = url.host.rstrip('.')
+        host = url.host.removesuffix('.')
         if (url.host != parts.hostname or host.endswith(('.localhost', '.local', '.internal', '.home.arpa')) or
                 ('.' not in host and ':' not in host)):
             raise ConnectionDenied()
-        if (':' in host or host.replace('.', '').isdigit()) and not _public(host):
+        labels = host.split('.')
+        if ':' in host or re.fullmatch(r'[0-9]+|0x[0-9a-f]+', labels[-1]):
+            if not _public(host):
+                raise ConnectionDenied()
+        elif len(host) > 253 or not all(
+            re.fullmatch(r'[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?', label) for label in labels
+        ):
             raise ConnectionDenied()
         return url
     except (ValueError, httpx.InvalidURL):
@@ -176,7 +183,7 @@ class Transport:
     def sdk(self, credentials: Mapping[str, str]):
         """Delegate to an isolated SDK client. Never construct a default client."""
         factory = self._policy._egress.get(self._origin)
-        if factory is None or not credentials or not all(credentials.values()):
+        if factory is None or not credentials or not all(isinstance(v, str) and v.strip() for v in credentials.values()):
             raise ConnectionDenied()
         try:
             return factory(
@@ -221,23 +228,38 @@ class Transport:
         policy = self._policy
         policy._check(url)
         policy._charge()
-        addresses = await policy._resolve(url.host)
+        addresses = tuple(await policy._resolve(url.host))
         if not addresses or not all(_public(address) for address in addresses):
             raise ConnectionDenied()
         secure = url.scheme == 'https'
         # Dial the checked literal only. Keep the original authority for Host, SNI and verification.
-        reader, writer = await policy._connect(
-            addresses[0], _origin(url)[2], ssl=policy._tls if secure else None,
-            server_hostname=url.host if secure else None,
-        )
+        for address in addresses:
+            try:
+                reader, writer = await policy._connect(
+                    address, _origin(url)[2], ssl=policy._tls if secure else None,
+                    server_hostname=url.host if secure else None,
+                )
+                break
+            except (ssl.SSLError, PermissionError):
+                raise
+            except OSError:
+                continue
+        else:
+            raise TransientError()
         try:
             # No client pool, environment proxies, cookie jar or debug traces of response headers.
             wire = h11.Connection(h11.CLIENT)
-            request = httpx.Request(method, url, headers={'Accept-Encoding': 'identity', **headers})
+            request = httpx.Request(method, url, headers={
+                'Accept-Encoding': 'identity', 'Connection': 'close', **headers,
+            })
             writer.write(wire.send(h11.Request(method=method, target=url.raw_path, headers=request.headers.raw)))
             writer.write(wire.send(h11.EndOfMessage()))
             await writer.drain()
             reply = await _event(wire, reader)
+            for _ in range(8):
+                if not isinstance(reply, h11.InformationalResponse):
+                    break
+                reply = await _event(wire, reader)
             if not isinstance(reply, h11.Response):
                 raise DocumentError('unavailable', 'Unexpected document response.')
             yield reply.status_code, httpx.Headers(reply.headers), wire, reader

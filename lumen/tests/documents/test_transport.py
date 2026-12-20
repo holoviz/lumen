@@ -54,6 +54,25 @@ async def test_initial_request_bound_to_one_origin(wire, url):
     wire.connect.assert_not_called()
 
 
+@pytest.mark.parametrize('host', [
+    '0x7f.0.0.1', '0x7f.0x0.0x0.0x1', 'example.123', 'files..org', '-files.org', 'files-.org',
+    'a' * 64 + '.org', 'files.example.org..',
+])
+def test_invalid_origin_rejected_before_dns(host):
+    with pytest.raises(ConnectionDenied):
+        OutboundPolicy(https=['https://' + host])
+
+
+async def test_unreachable_first_address_falls_back_to_checked_answer(wire):
+    first = '2606:4700:4700::1111'
+    wire.resolve.return_value = [first, ADDRESS]
+    wire.reply(body=b'data')
+    wire.connect.side_effect = [OSError('unreachable'), await wire.open()]
+    assert await fetch(wire.policy().transport(ORIGIN)) == b'data'
+    assert [call.args[0] for call in wire.connect.await_args_list] == [first, ADDRESS]
+    assert wire.resolve.await_count == 1
+
+
 async def test_pin_address_verify_hostname_and_ignore_proxy_environment(wire, monkeypatch):
     monkeypatch.setenv('HTTPS_PROXY', 'http://localhost:9000')
     wire.reply(body=b'abc')
@@ -140,6 +159,38 @@ async def test_body_limit_and_compression(wire, headers):
     wire.writers[0].close.assert_called_once()
 
 
+@pytest.mark.parametrize('body', [
+    b'\r\ndata', b'Transfer-Encoding: chunked\r\n\r\n2\r\nda\r\n2\r\nta\r\n0\r\n\r\n',
+], ids=['close-delimited', 'chunked'])
+async def test_http_framing_over_tcp(body):
+    requests = []
+
+    async def serve(reader, writer):
+        try:
+            requests.append(await reader.readuntil(b'\r\n\r\n'))
+            writer.write(b'HTTP/1.1 103 Early Hints\r\n\r\nHTTP/1.1 200 OK\r\n' + body)
+            await writer.drain()
+        finally:
+            writer.close()
+            await writer.wait_closed()
+
+    async def connect(host, port, **kwargs):
+        assert (host, port) == (ADDRESS, 80)
+        return await asyncio.open_connection(*server.sockets[0].getsockname(), **kwargs)
+
+    async with await asyncio.start_server(serve, '127.0.0.1', 0) as server:
+        policy = OutboundPolicy(public_http=[PUBLIC], resolve=AsyncMock(return_value=[ADDRESS]), connect=connect)
+        assert await fetch(policy.transport(PUBLIC), PUBLIC) == b'data'
+    assert b'\r\nconnection: close\r\n' in requests[0].lower()
+
+
+async def test_informational_responses_are_bounded(wire):
+    wire.replies.append(b'HTTP/1.1 100 Continue\r\n\r\n' * 9 + b'HTTP/1.1 200 OK\r\n\r\n')
+    with pytest.raises(DocumentError):
+        await fetch(wire.policy().transport(ORIGIN))
+    wire.writers[0].close.assert_called_once()
+
+
 async def test_abandoned_body_and_interrupted_download_close_the_connection(wire):
     client = wire.policy().transport(ORIGIN)
     wire.reply(body=b'abc')
@@ -178,8 +229,9 @@ def test_sdk_needs_a_trusted_egress_factory_and_explicit_credentials(wire):
         wire.policy().transport(ORIGIN).sdk({'key': CANARY})
     factory = Mock()
     policy = wire.policy(sdk_egress={ORIGIN: factory}, per_minute=1)
-    with pytest.raises(ConnectionDenied):
-        policy.transport(ORIGIN).sdk({})
+    for credentials in ({}, {'key': ''}, {'key': '  '}):
+        with pytest.raises(ConnectionDenied):
+            policy.transport(ORIGIN).sdk(credentials)
     with pytest.raises(ConnectionDenied):
         policy.transport(CDN).sdk({'key': CANARY})
     factory.assert_not_called()

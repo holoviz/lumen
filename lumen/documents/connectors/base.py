@@ -49,7 +49,7 @@ class RemoteItem:
         if not self.external_id.strip() or not self.validator.strip() or type(self.size) is not int or self.size < 0:
             raise ValueError('Provide a stable ID, validator and nonnegative byte count.')
         name = self.label.replace('\\', '/').rsplit('/', 1)[-1]
-        if '://' in self.label:
+        if any(marker in self.label for marker in ('://', '?', '#')):
             name = 'Document'
         label = ''.join(c for c in name if c.isprintable()).strip()[:255]
         object.__setattr__(self, 'label', label or 'Document')

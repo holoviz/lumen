@@ -115,6 +115,12 @@ class Connector[Input, Output]:
         """The fields that apply to ``values``: those without a ``when`` and those whose ``when`` holds."""
         return [f for f in self.fields if f.when is None or value_of(self, values, f.when[0]) == f.when[1]]
 
+    def location(self, values: Mapping[str, str]) -> dict[str, str]:
+        """The active destination fields, including defaults omitted from storage."""
+        return {
+            f.name: value_of(self, values, f.name) for f in self.active(values) if f.name in self.location_fields
+        }
+
     def problems(self, values: Mapping[str, str]) -> list[str]:
         problems = [f"{f.label} is required." for f in self.active(values) if f.required and not values.get(f.name)]
         labels = {f.name: f.label for f in self.fields}
@@ -209,9 +215,7 @@ def reuse_secrets(
 ) -> None:
     """Restore empty secret fields only for the same destination."""
     empty = [f for f in connector.fields if f.secret and not values.get(f.name) and stored.get(f.name)]
-    if empty and any(
-        value_of(connector, values, name) != value_of(connector, options, name) for name in connector.location_fields
-    ):
+    if empty and connector.location(values) != connector.location(options):
         raise ConnectorError(
             f"Enter the {' and '.join(f.label.lower() for f in empty)} again when you change where it connects."
         )
@@ -563,6 +567,6 @@ __all__ = [
     "BIGQUERY", "DEFAULT_SECRET_ENV_VARS", "LOCATION", "POSTGRES", "S3", "SECRET_ENV_VARS_ENV", "SNOWFLAKE",
     "Connector",
     "ConnectorError", "Field", "allowed_env_vars", "check_references", "connectors", "expand_references",
-    "expanded_values", "get_connector", "masked", "register_connector", "resolved_values", "stored_values",
-    "value_of",
+    "expanded_values", "get_connector", "masked", "register_connector", "resolved_values", "reuse_secrets",
+    "stored_values", "value_of",
 ]

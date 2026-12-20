@@ -46,13 +46,20 @@ def _private(operation):
     return guarded
 
 
-def _provider_error(exc):
+def _provider_error(exc, *, item=False):
     if isinstance(exc, TransientError):
         return TransientError(exc.retry_after)
     if isinstance(exc, PermissionError):
+        if item and not isinstance(exc, ConnectionDenied):
+            return PermissionError('Document access denied.')
         return ConnectionDenied()
-    if isinstance(exc, DocumentError) and exc.code == 'changed':
-        return DocumentError('changed', 'Document changed during download.')
+    if isinstance(exc, DocumentError):
+        if exc.code == 'changed':
+            return DocumentError('changed', 'Document changed during download.')
+        if exc.code == 'limit':
+            return DocumentError('limit', 'Document provider limit exceeded.')
+        if exc.code == 'redirect':
+            return DocumentError('redirect', 'Document redirect refused.')
     return DocumentError('unavailable', 'Document provider unavailable.')
 
 
@@ -99,7 +106,8 @@ class DocumentConnections:
         self._connector = replace(connector, location_fields=locations)
         with store.transaction(write=True) as db:
             db.execute('''CREATE TABLE IF NOT EXISTS document_connections (
-                collection_id TEXT PRIMARY KEY REFERENCES collections, ref TEXT UNIQUE, sealed TEXT NOT NULL
+                collection_id TEXT PRIMARY KEY REFERENCES collections, ref TEXT UNIQUE,
+                kind TEXT NOT NULL, sealed TEXT NOT NULL
             )''')
             db.execute('''CREATE TABLE IF NOT EXISTS document_checkpoints (
                 ref TEXT REFERENCES document_connections(ref) ON DELETE CASCADE,
@@ -111,8 +119,8 @@ class DocumentConnections:
 
     def _lookup(self, db, collection, ref):
         self._store._collection(db, collection)
-        row = db.execute('SELECT sealed FROM document_connections WHERE collection_id=? AND ref=?',
-                         (collection, ref)).fetchone()
+        row = db.execute('SELECT sealed FROM document_connections WHERE collection_id=? AND ref=? AND kind=?',
+                         (collection, ref, self._connector.name)).fetchone()
         if not row:
             raise ConnectionDenied()
         return row[0]
@@ -127,9 +135,6 @@ class DocumentConnections:
             raise ConnectionDenied()
         return record
 
-    def _location(self, options):
-        return {key: options[key] for key in self._connector.location_fields if key in options}
-
     @_private
     def save(self, collection: str, values: Mapping[str, str], *, replaces=None, use_identity=False) -> str:
         """Save from a trusted admin callback. Only return the opaque reference."""
@@ -141,16 +146,17 @@ class DocumentConnections:
             if set(values) - {f.name for f in connector.fields} or (use_identity and self._identity is None):
                 raise ConnectionDenied()
             values = {key: value.strip() for key, value in values.items() if value.strip()}
-            location = self._location(values)
+            location = connector.location(values)
             self._policy.transport(location['endpoint'])
             ref = uuid4().hex
             if replaces is not None:
                 old = self._read(db, collection, replaces)
                 options = old['options']
-                # Preserve references, not a snapshot of the server environment.
-                stored = masked(connector, options) | resolved_values(connector, {}, old['secret'])
-                reuse_secrets(connector, values, stored, options)
-                if location == self._location(options):
+                if not use_identity:
+                    # Preserve references, not a snapshot of the server environment.
+                    stored = masked(connector, options) | resolved_values(connector, {}, old['secret'])
+                    reuse_secrets(connector, values, stored, options)
+                if location == connector.location(options):
                     ref = replaces
                 elif db.execute("SELECT 1 FROM sqlite_master WHERE name='sync_jobs'").fetchone() and db.execute(
                     'SELECT 1 FROM sync_jobs WHERE collection_id=?', (collection,),
@@ -167,7 +173,7 @@ class DocumentConnections:
             options, secret = stored_values(connector, values, signed_in=True)
             record = dict(options=options, secret=secret, identity=use_identity, revision=uuid4().hex)
             sealed = _seal(self._binding(collection, ref), record)
-            db.execute('INSERT INTO document_connections VALUES (?, ?, ?)', (collection, ref, sealed))
+            db.execute('INSERT INTO document_connections VALUES (?, ?, ?, ?)', (collection, ref, connector.name, sealed))
         record_document(self._project, 'connection_saved', ref)
         return ref
 
@@ -205,7 +211,7 @@ class _BoundConnector:
         service = self._service
         record = self._current()
         if record['identity']:
-            credentials = service._identity(service._location(record['options']))
+            credentials = service._identity(service._connector.location(record['options']))
             if not credentials:
                 raise ConnectionDenied()
         else:
@@ -216,16 +222,24 @@ class _BoundConnector:
         return credentials
 
     def _transport(self):
-        return self._service._policy.transport(self._current()['options']['endpoint'])
+        location = self._service._connector.location(self._current()['options'])
+        return self._service._policy.transport(location['endpoint'])
 
     def _provider(self):
         record = self._current()
         if self._source is None:
-            self._revision = record['revision']
-            location = self._service._location(record['options'])
+            connector = self._service._connector
+            location = connector.location(record['options'])
             self._service._policy.transport(location['endpoint'])
             connection = RemoteConnection(self.source_id, MappingProxyType(location), self._credentials, self._transport)
-            self._source = self._service._connector.build(connection)
+            self._revision = record['revision']
+            try:
+                self._source = connector.build(connection)
+            except PermissionError:
+                raise ConnectionDenied() from None
+            finally:
+                if self._source is None:
+                    self._revision = None
         return self._source
 
     @_private
@@ -237,10 +251,9 @@ class _BoundConnector:
             return _open([self.source_id, self._revision, kind, handle], row[0])
 
     def _item(self, item):
-        label = 'Document' if '?' in item.label else item.label
         mime = 'application/pdf' if item.mime == 'application/pdf' else 'application/octet-stream'
         return RemoteItem(
-            _handle(self.source_id, item.external_id), label, item.size, mime,
+            _handle(self.source_id, item.external_id), item.label, item.size, mime,
             _handle(self.source_id, item.validator, item.version), locator=_handle(self.source_id, asdict(item)),
         )
 
@@ -280,7 +293,7 @@ class _BoundConnector:
             raw = await asyncio.to_thread(self._restore, item.locator, 'item')
             return self._item(await provider.stat(RemoteItem(**raw)))
         except Exception as exc:  # cleanup: ignore[blind-except] Never chain a provider exception.
-            error = _provider_error(exc)
+            error = _provider_error(exc, item=True)
         raise error
 
     async def stream(self, item: RemoteItem, max_bytes: int):
@@ -295,5 +308,5 @@ class _BoundConnector:
                     yield chunk
             return
         except Exception as exc:  # cleanup: ignore[blind-except] Never chain a provider exception.
-            error = _provider_error(exc)
+            error = _provider_error(exc, item=True)
         raise error

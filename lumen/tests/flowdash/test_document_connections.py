@@ -3,20 +3,21 @@ import logging
 import os
 import traceback
 
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
 from panel_flowdash import secret_store
 
+from lumen.documents import library, worker
 from lumen.documents.connectors.base import (
     ConnectionDenied, Listing, RemoteItem,
 )
 from lumen.documents.connectors.transport import OutboundPolicy
 from lumen.documents.jobs import JobQueue, TransientError
-from lumen.documents.models import DocumentError
+from lumen.documents.models import DocumentError, Version
 from lumen.documents.policy import Access
 from lumen.documents.store import SQLiteStore
 from lumen.documents.sync import SyncJob
@@ -24,6 +25,8 @@ from lumen.flowdash import audit
 from lumen.flowdash.connectors import SECRET_ENV_VARS_ENV, Connector, Field
 from lumen.flowdash.document_connections import DocumentConnections
 from lumen.flowdash.redact import redact_spec
+from lumen.tests.documents.test_index import page
+from lumen.tests.documents.test_sync import Folder
 
 pytestmark = pytest.mark.skipif(os.name != 'posix', reason='Local storage requires POSIX')
 ORIGIN = 'https://files.example.org'
@@ -51,13 +54,27 @@ def setup(tmp_path, monkeypatch):
     project = SimpleNamespace(directory=tmp_path)
     policy = OutboundPolicy(https=[ORIGIN, OTHER], public_http=['http://public.example.org'])
 
-    def connections(repository=store, **kwargs):
-        return DocumentConnections(repository, project, connector, policy, **kwargs)
+    def connections(repository=store, spec=connector, **kwargs):
+        return DocumentConnections(repository, project, spec, policy, **kwargs)
 
     return SimpleNamespace(
-        store=store, collection=store.create_collection(), connections=connections,
+        store=store, collection=store.create_collection(), connections=connections, spec=connector,
         provider=provider, trail=trail, path=tmp_path,
     )
+
+
+@pytest.fixture
+def indexing(setup, monkeypatch):
+    with setup.store.transaction() as db:
+        if not db.execute("SELECT 1 FROM pragma_module_list WHERE name='fts5'").fetchone():
+            pytest.skip('SQLite lacks FTS5')
+
+    async def read(data, doc, version, extraction, number):
+        return page(Version(doc, version, extraction, 'test'), data.decode(), number)
+
+    monkeypatch.setattr(library, '_profile', lambda: 'test')
+    monkeypatch.setattr(worker, '_parse', AsyncMock(return_value=b'{"pages":1}'))
+    monkeypatch.setattr(worker, 'read_page', read)
 
 
 def test_save_requires_operator_key_and_allowed_references(setup, monkeypatch):
@@ -84,6 +101,36 @@ def test_location_edit_cannot_reuse_credentials(setup, name):
     assert service.describe(setup.collection, replacement) == {'source_id': replacement, 'kind': 'remote'}
 
 
+def test_wrong_connector_kind_is_refused_before_decryption(setup, monkeypatch):
+    ref = setup.connections().save(setup.collection, VALUES)
+    other = setup.connections(spec=replace(setup.spec, name='other'))
+    decrypt = Mock()
+    monkeypatch.setattr(secret_store, 'resolve_secret', decrypt)
+    for lookup in (other.describe, other.bind):
+        with pytest.raises(ConnectionDenied):
+            lookup(setup.collection, ref)
+    decrypt.assert_not_called()
+
+
+async def test_location_uses_active_fields_and_choice_defaults(setup, indexing):
+    fields = (
+        *setup.spec.fields,
+        Field('mode', 'Mode', options={'Default': 'default', 'Custom': 'custom'}),
+        Field('region', 'Region', when=('mode', 'custom')),
+    )
+    service = setup.connections(spec=replace(setup.spec, fields=fields))
+    ref = service.save(setup.collection, VALUES)
+    SyncJob(JobQueue(setup.store), setup.collection, service.bind(setup.collection, ref), trusted=True)
+    edit = dict(LOCATION, mode='default', region='inactive')
+    assert service.save(setup.collection, edit, replaces=ref) == ref
+    await service.bind(setup.collection, ref).list_page(None, 1)
+    connection, = setup.provider.call_args.args
+    assert connection.location == dict(LOCATION, mode='default')
+    assert connection.credentials() == {'token': CANARY}
+    with pytest.raises(ConnectionDenied):
+        service.save(setup.collection, dict(edit, mode='custom'), replaces=ref)
+
+
 async def test_environment_reference_survives_masked_edit_but_not_revocation(setup, monkeypatch):
     service = setup.connections()
     monkeypatch.setenv(ENV, 'first')
@@ -103,7 +150,7 @@ async def test_environment_reference_survives_masked_edit_but_not_revocation(set
         connection.credentials()
 
 
-async def test_restart_round_trip_only_opaque_handles_leave_the_worker(setup, caplog):
+async def test_restart_round_trip_only_opaque_handles_leave_the_worker(setup, indexing, caplog):
     caplog.set_level(logging.DEBUG)
     service = setup.connections()
     ref = service.save(setup.collection, VALUES)
@@ -125,7 +172,10 @@ async def test_restart_round_trip_only_opaque_handles_leave_the_worker(setup, ca
     assert card == {'kind': 'remote', 'source_id': ref}
     diagnostics = redact_spec({'nested': {'document_connections': {'url': LOCATION['endpoint'], 'token': CANARY}}})
     job = SyncJob(JobQueue(store), setup.collection, bound, trusted=True)
+    assert (await job.run()).ready == 1
     with store.transaction() as db:
+        for table in ('sync_work', 'sync_cursors', 'sync_manifest', 'documents'):
+            assert db.execute(f'SELECT count(*) FROM {table}').fetchone()[0] == 1
         saved = list(db.iterdump())
     for sink in (json.dumps(card), repr(diagnostics), repr(job.progress()), repr(connection),
                  repr(bound), repr(asdict(page)), repr(saved), repr(setup.trail.mock_calls), caplog.text):
@@ -168,13 +218,16 @@ async def test_repeated_cursor_survives_restart_but_not_credential_rotation(setu
         await service.bind(setup.collection, ref).list_page(page.cursor, 1)
 
 
-async def test_provider_link_is_never_an_assistant_title(setup):
+@pytest.mark.parametrize('label', [
+    LOCATION['endpoint'], 'report.pdf?token=' + CANARY, 'report.pdf#token=' + CANARY, 'report.pdf#path/' + CANARY,
+])
+async def test_provider_link_is_never_an_assistant_title(setup, label):
     service = setup.connections()
     ref = service.save(setup.collection, VALUES)
 
     class Links(Provider):
         async def list_page(self, cursor, limit):
-            return Listing((RemoteItem('id', LOCATION['endpoint'], 4, 'application/pdf', 'v1'),), complete=True)
+            return Listing((RemoteItem('id', label, 4, 'application/pdf', 'v1'),), complete=True)
 
     setup.provider.side_effect = Links
     page = await service.bind(setup.collection, ref).list_page(None, 1)
@@ -221,9 +274,82 @@ async def test_no_default_identity_or_credentials_on_public_http(setup, monkeypa
         await service.bind(setup.collection, ref).list_page(None, 1)
 
 
+async def test_switch_from_stored_credentials_to_operator_identity(setup, indexing):
+    service = setup.connections(identity=lambda _: {'token': 'scoped'})
+    ref = service.save(setup.collection, VALUES)
+    SyncJob(JobQueue(setup.store), setup.collection, service.bind(setup.collection, ref), trusted=True)
+    with pytest.raises(ConnectionDenied):
+        service.save(setup.collection, dict(LOCATION, bucket='other'), replaces=ref, use_identity=True)
+    with pytest.raises(ConnectionDenied):
+        service.save(setup.collection, VALUES, replaces=ref, use_identity=True)
+    assert service.save(setup.collection, LOCATION, replaces=ref, use_identity=True) == ref
+    await service.bind(setup.collection, ref).list_page(None, 1)
+    assert setup.provider.call_args.args[0].credentials() == {'token': 'scoped'}
+
+
+@pytest.mark.parametrize('where', ['stat', 'stream'])
+@pytest.mark.parametrize('denial', [PermissionError, ConnectionDenied])
+async def test_sync_hides_only_the_denied_scope(setup, indexing, where, denial):
+    folder = Folder()
+    folder.put('first', b'first')
+    folder.put('second', b'second')
+    setup.provider.side_effect = lambda _: folder
+    service = setup.connections()
+    ref = service.save(setup.collection, VALUES)
+    bound = service.bind(setup.collection, ref)
+    job = SyncJob(JobQueue(setup.store), setup.collection, bound, trusted=True)
+    assert (await job.run()).ready == 2
+    folder.put('first', b'changed', 'v2')
+    error = PermissionError(CANARY) if denial is PermissionError else ConnectionDenied()
+    if where == 'stat':
+        folder.stat = AsyncMock(side_effect=[error, folder.items['second']])
+    else:
+        folder.failures['first'] = error
+    result = await job.run()
+    assert result.state == 'failed'
+    if denial is PermissionError:
+        assert result.unchanged == result.failed == 1
+        assert [doc.title for doc in setup.store.list()] == ['second.pdf']
+    else:
+        assert not setup.store.list()
+
+
+async def test_failed_build_does_not_pin_revision_or_look_like_item_denial(setup):
+    service = setup.connections()
+    ref = service.save(setup.collection, VALUES)
+    item, = (await service.bind(setup.collection, ref).list_page(None, 1)).items
+    bound = service.bind(setup.collection, ref)
+    setup.provider.side_effect = PermissionError(CANARY)
+    with pytest.raises(ConnectionDenied) as err:
+        await bound.stat(item)
+    assert err.value.__context__ is None
+    service.save(setup.collection, dict(VALUES, token='new'), replaces=ref)
+    setup.provider.side_effect = Provider
+    await bound.list_page(None, 1)
+    assert setup.provider.call_args.args[0].credentials() == {'token': 'new'}
+
+
+async def test_item_errors_preserve_scope_and_limits_without_provider_details(setup, monkeypatch):
+    service = setup.connections()
+    bound = service.bind(setup.collection, service.save(setup.collection, VALUES))
+    item, = (await bound.list_page(None, 1)).items
+    monkeypatch.setattr(Provider, 'stat', AsyncMock(side_effect=PermissionError(CANARY)))
+    with pytest.raises(PermissionError, match=r'^Document access denied.$') as err:
+        await bound.stat(item)
+    assert err.value.__context__ is None
+    with pytest.raises(DocumentError) as limit:
+        await anext(bound.stream(item, 3))
+    assert limit.value.code == 'limit'
+    monkeypatch.setattr(Provider, 'list_page', AsyncMock(side_effect=PermissionError(CANARY)))
+    with pytest.raises(ConnectionDenied) as listing:
+        await bound.list_page(None, 1)
+    assert listing.value.__context__ is None
+
+
 @pytest.mark.parametrize(('error', 'expected'), [
     (PermissionError(CANARY), ConnectionDenied), (RuntimeError(CANARY), DocumentError),
     (DocumentError(CANARY, CANARY), DocumentError), (TransientError(5), TransientError),
+    (DocumentError('redirect', CANARY), DocumentError), (DocumentError('limit', CANARY), DocumentError),
 ])
 async def test_untrusted_provider_exception_never_reaches_diagnostics(setup, error, expected, caplog):
     service = setup.connections()
@@ -235,6 +361,8 @@ async def test_untrusted_provider_exception_never_reaches_diagnostics(setup, err
     assert CANARY not in ''.join(traceback.format_exception(info.value)) + caplog.text + repr(setup.trail.mock_calls)
     if isinstance(error, TransientError):
         assert info.value.retry_after == 5
+    if isinstance(error, DocumentError):
+        assert info.value.code == ('unavailable' if error.code == CANARY else error.code)
 
 
 class Provider:
