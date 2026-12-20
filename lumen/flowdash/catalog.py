@@ -49,7 +49,6 @@ from panel_flowdash.auth import Permission
 
 from ..data.relations import listed_reads, physical_tables, written_parts
 from ..sources.base import BaseSQLSource, Source
-from ..transforms.sql import SQLLimit
 from .access import (
     TableNames, access_to_dict, authorized_tables, is_admin, lockout_reason,
     normalize_access, parse_access, session_identity,
@@ -705,6 +704,8 @@ def _type(spec: Mapping[str, Any], metadata: Mapping[str, Any]) -> str:
 
 def sample_sql(source: BaseSQLSource, table: str, rows: int = SAMPLE_ROWS) -> str:
     """The statement reading the first ``rows`` rows of ``table``."""
+    from ..transforms.sql import SQLLimit
+
     return SQLLimit(limit=rows, write=source.dialect).apply(source.get_sql_expr(source.normalize_table(table)))
 
 

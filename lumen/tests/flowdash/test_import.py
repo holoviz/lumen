@@ -77,6 +77,52 @@ def test_lumen_does_not_import_flowdash_or_agent():
     assert result.stdout.strip() == "[]"
 
 
+def test_lightweight_imports_start_no_threads_or_data_stack():
+    code = textwrap.dedent("""
+        import sys
+        import threading
+        from unittest.mock import patch
+
+        with patch.object(threading.Thread, 'start') as start:
+            import lumen.documents
+            import lumen.flowdash as fd
+            start.assert_not_called()
+        assert not {'lumen.pipeline', 'lumen.data', 'panel_flowdash', 'duckdb'} & sys.modules.keys()
+        assert set(fd.__all__) <= set(dir(fd))
+
+        from lumen.flowdash import home
+        assert home._executor.cache_info().currsize == 0
+        from lumen.flowdash.project import sections
+        assert {'decisions', 'metrics', 'catalog', 'uploads', 'analyses'} <= sections().keys()
+        from lumen.config import config
+        from lumen.state import state
+        import lumen
+        assert lumen.config is config and lumen.state is state
+        from lumen.pipeline import Pipeline
+        assert lumen.Pipeline is Pipeline
+    """)
+    subprocess.run([sys.executable, "-c", code], check=True, timeout=60)
+
+
+def test_component_discovery_registers_sections_and_former_views():
+    code = textwrap.dedent("""
+        from panel_flowdash.component_library import library_components
+        from panel_flowdash.project import sections
+
+        entries = library_components('lumen.flowdash')
+        assert {'decisions', 'metrics', 'catalog', 'uploads', 'analyses'} <= sections().keys()
+        import lumen.flowdash as fd
+        assert fd.__flowdash_components__ is fd.COMPONENTS
+        assert set(entries) == set(fd.COMPONENTS)
+        assert {fd.ANALYSIS_ID, fd.DERIVE_ID, fd.SOURCE_ID} <= entries.keys()
+        for former, current in fd.FORMER_VIEW_IDS.items():
+            assert former in fd.VIEW_KINDS[current].cls.__panel_app_metadata__.aliases
+        for name in fd.__all__:
+            getattr(fd, name)
+    """)
+    subprocess.run([sys.executable, "-c", code], check=True, timeout=60)
+
+
 def test_lumen_flowdash_imports_nothing_from_lumen_ai():
     from lumen.tests.data.test_boundary import legacy_ai_imports
 
