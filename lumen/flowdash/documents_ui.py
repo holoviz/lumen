@@ -17,6 +17,7 @@ from .doc_viewer_pane import DocumentDetail
 from .documents import PAGE_SIZE, Folder
 
 _ERRORS = (DocumentError, OSError, sqlite3.Error, ValueError)
+_UNAVAILABLE = "Documents unavailable. Reopen the session to check your access."
 _REMEDY = {
     "encrypted": "Remove password protection and sync again.",
     "empty": "Replace empty PDFs and sync again.",
@@ -172,6 +173,7 @@ class DocumentsView(pn.viewable.Viewer):
     async def _start(self, event):
         if self.start.disabled:
             return
+        self.message.object = ""
         self.start.disabled = True
         try:
             collection = await asyncio.to_thread(self.session.add_folder, self._folder())
@@ -204,6 +206,8 @@ class DocumentsView(pn.viewable.Viewer):
         self._refresh()
 
     def show(self, selected=""):
+        if not self._active or selected != self._selected:
+            self.message.object = ""
         self._selected, self._number, self._boost = selected, 1, bool(selected)
         if not self._active:
             self._doc = pn.state.curdoc
@@ -275,12 +279,13 @@ class DocumentsView(pn.viewable.Viewer):
             self._refresh()
             return
         if snapshot is None:
-            self.message.object = "Documents unavailable. Reopen the session to check your access."
+            self.message.object = _UNAVAILABLE
             self._layout[:] = [self.message]
             return
         self._boost = False
         with pn.io.hold():
-            self.message.object = ""
+            if self.message.object == _UNAVAILABLE:
+                self.message.object = ""
             if self._selected:
                 self._number = snapshot.page.page if snapshot.page else 1
                 self.detail.update(snapshot.selected, snapshot.page)

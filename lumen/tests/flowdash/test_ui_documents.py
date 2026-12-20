@@ -128,6 +128,28 @@ def test_read_while_indexing_and_recover(page, reports):
     expect(page.get_by_role("button", name="Budget.pdf")).to_be_visible()
 
 
+def test_folder_error_survives_refresh_until_navigation(page, reports):
+    routes, _, service = reports
+    owner = service.session(app())
+    publish(service, owner.create_collection(), "Report.pdf")
+    serve_component(page, routes, suffix="/data/documents", subpaths=True)
+    page.get_by_role("button", name="Connect folder").click(timeout=15000)
+    page.get_by_role("textbox", name="Relative subfolder").fill("../")
+    page.get_by_role("button", name="Start sync").click()
+    error = page.get_by_text("Cannot connect.", exact=False)
+    expect(error).to_be_visible()
+    search = page.get_by_role("textbox", name="Find by name")
+    search.fill("missing")
+    search.press("Enter")
+    expect(page.get_by_text("No matching documents")).to_be_visible()
+    expect(error).to_be_visible()
+    search.clear()
+    search.press("Enter")
+    page.get_by_role("button", name="Report.pdf").click()
+    expect(page.get_by_role("button", name="Back to documents")).to_be_visible()
+    expect(error).to_be_hidden()
+
+
 def test_page_turns_after_a_shorter_replacement(page, reports):
     routes, _, service = reports
     owner = service.session(app())

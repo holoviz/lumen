@@ -715,6 +715,32 @@ async def test_double_click_connects_one_folder(service, monkeypatch):
 
 
 @posix
+async def test_refresh_preserves_sync_errors_but_clears_unavailable_on_recovery(service, monkeypatch):
+    owner = service.session(app())
+    key = owner.add_folder(Folder("annual"))
+    monkeypatch.setattr(owner, "control", AsyncMock(side_effect=OSError(CANARY)))
+    doc = Document()
+    ticks = asyncio.Queue()
+    monkeypatch.setattr(doc, "add_next_tick_callback", ticks.put_nowait)
+    view = DocumentsView(owner, None)
+    with set_curdoc(doc):
+        view.show()
+        try:
+            initial = await asyncio.wait_for(ticks.get(), 5)
+            initial()
+            await view._control(key, "sync", None)
+            refresh = await asyncio.wait_for(ticks.get(), 5)
+            refresh()
+            assert view.message.object == "Cannot change this sync. Check the mount and your access."
+            view._apply(view._generation, None)
+            assert "Documents unavailable" in view.message.object
+            view._apply(view._generation, owner.library())
+            assert not view.message.object
+        finally:
+            view.stop()
+
+
+@posix
 async def test_library_page_follows_the_published_version(service):
     owner = service.session(app())
     key = owner.create_collection()
@@ -732,10 +758,8 @@ async def test_library_page_follows_the_published_version(service):
     view.show(doc)
     try:
         view._turn(1)
-        view._apply(view._generation, None)
-        assert view.message.object
         view._apply(view._generation, snapshot)
-        assert not view.message.object and view._number == 1
+        assert view._number == 1
         assert view.detail.text.object == "Replacement"
     finally:
         view.stop()
