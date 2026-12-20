@@ -6,7 +6,6 @@ from html import escape
 import pytest
 
 pytest.importorskip("duckdb")
-pytest.importorskip("panel_flowdash.home")
 
 from panel_flowdash.auth import Identity, Permission
 from panel_flowdash.home import DataAction, read_chips, read_questions

@@ -9,7 +9,6 @@ from types import SimpleNamespace
 import pytest
 
 pytest.importorskip("duckdb")
-pytest.importorskip("panel_flowdash")
 
 from panel_flowdash import AssetModel
 from panel_flowdash.auth import Identity

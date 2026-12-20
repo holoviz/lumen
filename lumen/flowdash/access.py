@@ -313,16 +313,6 @@ def parse_access(
     return Permission.from_spec(**parsed), []
 
 
-def _raw_access_permission(value: t.Any) -> Permission:
-    """Parse a raw ``access:`` dict outside a section loader, failing closed if malformed."""
-    if value is None:
-        return Permission()
-    if isinstance(value, Permission):
-        return value
-    parsed, errors = _access_names(value)
-    return _ADMINS_ONLY if errors else Permission.from_spec(**parsed)
-
-
 _ACCESS_ORDER = ("allow_users", "allow_groups", "deny_users", "deny_groups")
 
 

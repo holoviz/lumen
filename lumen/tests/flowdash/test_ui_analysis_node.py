@@ -21,15 +21,10 @@ from lumen.analysis import Analysis
 from lumen.flowdash import (
     ANALYSES_KEY, ANALYSIS_ID, COMPONENTS, SOURCES_KEY, TABLE_ID,
 )
-from lumen.flowdash.analysis import AnalysisNode, analysis_presets
-from lumen.flowdash.choices import palette_presets
+from lumen.flowdash.analysis import AnalysisNode
 from lumen.pipeline import Pipeline
 from lumen.sources.duckdb import DuckDBSource
 from lumen.tests.flowdash.test_analysis import Cells, LoadCells
-
-pytestmark = pytest.mark.skipif(
-    not palette_presets(analysis_presets), reason="panel-flowdash without palette_presets"
-)
 
 
 class TotalCard(Analysis):

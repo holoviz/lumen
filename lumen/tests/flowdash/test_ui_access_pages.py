@@ -11,16 +11,12 @@ pytest.importorskip("pytest_playwright")
 import panel as pn
 
 from panel.tests.util import serve_and_wait
+from panel_flowdash import users
+from panel_flowdash.project import load_project
 from playwright.sync_api import expect
 
 from lumen.flowdash.app import build_routes
 from lumen.flowdash.project import PROJECT_FILE
-
-users = pytest.importorskip("panel_flowdash.users")
-if not hasattr(users, "NO_ACCESS_ROUTE"):
-    pytest.skip("panel-flowdash has no sign-in pages", allow_module_level=True)
-
-from panel_flowdash.project import load_project
 
 pytestmark = pytest.mark.filterwarnings("ignore:reference already known")
 

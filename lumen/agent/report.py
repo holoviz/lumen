@@ -15,15 +15,7 @@ from . import _graph
 from .data import config_shown
 from .edits import _cut, kind, spec_summary
 
-try:
-    import panel_flowdash.report as _report
-except ImportError:
-    _report = None
-
 logger = logging.getLogger(__name__)
-
-# panel-flowdash releases with report placeholder hints also take Lumen's catalogue additions.
-HAS_REPORT_HOOKS = _report is not None and hasattr(_report, "PlaceholderHint")
 
 VIEW_COMPONENTS = (VIEW_ID, TABLE_VIEW_ID, DECKGL_ID)
 # The most characters Lumen adds after FlowDash's own catalogue, and per entry.

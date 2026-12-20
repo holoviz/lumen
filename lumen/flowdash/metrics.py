@@ -1721,11 +1721,7 @@ class _LumenSection(ProjectSection):
 
 
 class _DataSection(_LumenSection):
-    """
-    A Lumen section whose page is in the Data section where the app has
-    one (``shows_data``), so the admin view leaves it out; on a
-    panel-flowdash without sidebar sections it stays in the admin view.
-    """
+    """Hide a section from the admin view when the Data section already shows it."""
 
     def __getattribute__(self, name: str) -> Any:
         value = super().__getattribute__(name)
@@ -1734,16 +1730,9 @@ class _DataSection(_LumenSection):
         return value
 
 
-# The admin view and the setup wizard, on a panel-flowdash whose sections have them.
-_ADMIN = {
-    key: value for key, value in {
-        "settings_view": _settings_view, "wizard_view": _wizard_view, "group": "Data",
-    }.items() if key in getattr(ProjectSection, "__dataclass_fields__", {})
-}
-
-register_section((_DataSection if _ADMIN else ProjectSection)(
+register_section(_DataSection(
     SECTION, load_section, title="Metrics", icon="functions",
     description="Numbers defined here are the agreed definitions; the assistant uses them instead of "
     "writing its own SQL.",
-    **_ADMIN,
+    settings_view=_settings_view, wizard_view=_wizard_view, group="Data",
 ))

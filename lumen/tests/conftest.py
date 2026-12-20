@@ -2,6 +2,7 @@ import asyncio
 import os
 import tempfile
 
+from importlib.util import find_spec
 from unittest.mock import Mock
 
 import pandas as pd
@@ -29,6 +30,12 @@ def pytest_configure():
         duckdb.execute("INSTALL sqlite")
         duckdb.execute("INSTALL httpfs")
         duckdb.execute("INSTALL spatial")
+
+
+@pytest.fixture
+def require_document_chat():
+    if find_spec("panel_flowdash.agent.chat_policy") is None:
+        pytest.skip("Private document chat requires a FlowDash build newer than rc38")
 
 
 @pytest.fixture
