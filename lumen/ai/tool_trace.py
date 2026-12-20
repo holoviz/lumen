@@ -5,14 +5,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import Any
 
-from .usage import Usage
-
-
-@dataclass
-class ToolCall:
-    name: str
-    arguments: dict[str, Any]
-    result: str
+from ..usage import ToolCall, Usage
 
 
 @dataclass

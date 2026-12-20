@@ -33,8 +33,6 @@ from pydantic_ai.messages import (
 from pydantic_ai.models.function import DeltaToolCall, FunctionModel
 from pydantic_ai.models.wrapper import WrapperModel
 
-from ..ai.tool_trace import ToolCall
-from ..ai.usage import Usage, UsageCollector
 from ..data.sql import Disclosure
 from ..documents import DocumentError, DocumentLibrary
 from ..flowdash import (
@@ -44,6 +42,7 @@ from ..flowdash import (
 from ..flowdash.access import parse_analysis_access
 from ..pipeline import Pipeline
 from ..sources.base import Source
+from ..usage import ToolCall, Usage, UsageCollector
 from . import _graph
 from ._graph import node_sql
 from .assistant import create_agent, create_document_agent

@@ -2,7 +2,7 @@
 Typed decisions for Lumen's agent and FlowDash nodes.
 
 The question and answer types and the Jev and OpenRouter providers are
-``lumen.ai.decisions``; this module resolves a decision model from a
+in ``lumen.agent.decision_models``; this module resolves a decision model from a
 configured model id and the project file's ``ai:`` providers, and decides
 questions over the rows of a DataFrame with a cache keyed on each row.
 """
@@ -21,12 +21,12 @@ from urllib.parse import urlsplit
 
 from pydantic import TypeAdapter
 
-from ..ai.decisions import (
+from ..data.sharing import mask_frame, sharing
+from .decision_models import (
     Answer, Choice, ChoiceAnswer, DecisionModel, DecisionResult, Jev, Noul,
     NoulAnswer, OpenRouterDecisionModel, Question, Score, ScoreAnswer,
     _PreparedQuestions,
 )
-from ..data.sharing import mask_frame, sharing
 
 if TYPE_CHECKING:
     import pandas as pd

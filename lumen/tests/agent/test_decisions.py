@@ -12,11 +12,11 @@ import param
 from panel_flowdash.ai import ModelEntry
 from panel_flowdash.secret_store import SecretError
 
+from lumen.agent import decision_models
 from lumen.agent.decisions import (
     Choice, DecisionModel, DecisionResult, Jev, Noul, OpenRouterDecisionModel,
     Score, decide_rows, decision_model, pending_rows, row_key,
 )
-from lumen.ai import decisions as ai_decisions
 
 
 class ScriptedDecisions(DecisionModel):
@@ -324,7 +324,7 @@ def decisions_endpoint(monkeypatch):
         })
 
     client_class = httpx.AsyncClient
-    monkeypatch.setattr(ai_decisions.httpx, "AsyncClient", lambda **kwargs: client_class(
+    monkeypatch.setattr(decision_models.httpx, "AsyncClient", lambda **kwargs: client_class(
         transport=httpx.MockTransport(handler), **kwargs
     ))
     monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)

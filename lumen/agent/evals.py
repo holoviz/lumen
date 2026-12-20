@@ -23,8 +23,8 @@ from ..ai.evals.harness import (
     Inputs, Output, Turn, TurnArtifacts, Usage, cold_surcharge,
     register_subject, request_cost, total_usage,
 )
-from ..ai.tool_trace import ToolCall
 from ..sources.duckdb import DuckDBSource
+from ..usage import ToolCall
 from ..util import as_pandas
 from . import _graph
 from .assistant import (
