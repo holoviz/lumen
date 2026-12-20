@@ -308,6 +308,11 @@ class DataMixin:
             component, spec=spec,
             load_spec='yaml.safe_load(yaml_spec.replace("$LUMEN_DATA", str(Path(__file__).parent / "data")))',
         )
+        if cell is None:
+            raise ValueError(
+                "This answer's spec holds values that cannot be written as plain YAML, "
+                "so it cannot be exported as a script."
+            )
         (preamble,) = make_preamble("from pathlib import Path\n", extensions=[extension] if extension else [])
         script = directory / "answer.py"
         script.write_text(f"{preamble.source}\n\n{cell.source}\n")

@@ -2,6 +2,7 @@ import os
 import subprocess
 import sys
 
+import numpy as np
 import pandas as pd
 import pytest
 import yaml
@@ -72,9 +73,53 @@ for view in views:
 @pytest.mark.parametrize("imports", ["notebook", "legacy"])
 def test_exported_code_rebuilds_tuple_and_numpy_settings(imports):
     """Spec values YAML cannot load safely as is, before and after a legacy import registers global representers."""
-    run = subprocess.run([sys.executable, "-c", _ROUND_TRIP, imports], capture_output=True, text=True)
+    run = subprocess.run([sys.executable, "-c", _ROUND_TRIP, imports], capture_output=True, text=True, check=False, timeout=90)
     assert run.returncode == 0, run.stderr
     assert run.stdout.split("\n")[:2] == ["hvPlotView [0, 5] 2", "VegaLiteView 200 2"]
+
+
+_DATE_LIMITS = """
+import sys
+
+import holoviews as hv
+import numpy as np
+import pandas as pd
+
+if sys.argv[1] == "legacy":
+    import lumen.ai.llm  # noqa: F401, registers representers on yaml.Dumper
+
+from lumen.notebook.answer import Answer
+from lumen.pipeline import Pipeline
+from lumen.sources.data import read
+from lumen.views.base import hvPlotView
+
+start, end = (np.datetime64(value) for value in sys.argv[2:4])
+frame = pd.DataFrame({"x": pd.to_datetime([str(start), str(end)]), "y": [3.0, 4.0]})
+pipeline = Pipeline(source=read({"tiny": frame}), table="tiny")
+view = hvPlotView(pipeline=pipeline, kind="line", x="x", y="y", xlim=(start, end))
+namespace = {}
+exec(Answer(question="?", status="success", pipeline=pipeline, view=view).code, namespace)
+x_range = hv.render(namespace["view"].get_panel().object).x_range
+print(pd.Timestamp(x_range.start, unit="ms"), pd.Timestamp(x_range.end, unit="ms"))
+"""
+
+
+@pytest.mark.parametrize("imports", ["notebook", "legacy"])
+@pytest.mark.parametrize("limits", [
+    ("2026-01-01", "2026-01-05"),
+    ("2026-01-01T06:30:00", "2026-01-01T18:45:00"),
+    ("2026-01-01T06:30:00.000000000", "2026-01-01T18:45:00.000000000"),
+], ids=["day", "second", "nanosecond"])
+def test_exported_code_keeps_date_limits(limits, imports):
+    run = subprocess.run([sys.executable, "-c", _DATE_LIMITS, imports, *limits], capture_output=True, text=True, check=False, timeout=90)
+    assert run.returncode == 0, run.stderr
+    assert run.stdout.strip() == " ".join(str(pd.Timestamp(limit)) for limit in limits)
+
+
+@pytest.mark.parametrize("value", [np.timedelta64(1, "D"), np.complex128(1j), np.bytes_(b"a"), pd.Timestamp("2026-01-01")])
+def test_spec_dump_refuses_values_safe_load_cannot_rebuild(value):
+    with pytest.raises(yaml.YAMLError):
+        dump_spec({"value": value})
 
 
 def test_spec_dump_refuses_python_objects():

@@ -6,6 +6,7 @@ dumper; nothing here registers representers process-wide.
 """
 from __future__ import annotations
 
+import datetime as dt
 import re
 
 from pathlib import Path, PurePath
@@ -23,7 +24,6 @@ from panel.pane.vega import ds_to_records  # Not exported by panel.ui.
 from ..config import config
 from ..pipeline import Pipeline
 from ..serializers import Serializer
-from ..util import NumpyDumper
 from ..views import View
 
 # Raw HTML in the text is escaped, so in the output every ``<`` starts a tag
@@ -56,12 +56,16 @@ def inert_markdown(text: str) -> str:
     return inert_html(_MARKDOWN.render(text)) if text else ""
 
 
-class _SpecDumper(NumpyDumper):
+_SPEC_SCALARS = (bool, int, float, str, dt.date, type(None))
+
+
+class _SpecDumper(yaml.SafeDumper):
     """
     A safe dumper for component specs, so exported cells load them with
     ``yaml.safe_load``. Tuples become lists, paths absolute strings, NumPy
-    values plain Python ones, and text with line breaks a literal block.
-    Anything else fails to dump instead of writing a Python tag.
+    values plain Python ones (datetimes as YAML timestamps), and text with
+    line breaks a literal block. Anything else fails to dump instead of
+    writing a Python tag.
     """
 
     def represent_str(self, data):
@@ -77,8 +81,14 @@ class _SpecDumper(NumpyDumper):
 
     def represent_numpy(self, data):
         if isinstance(data, np.ndarray) and data.ndim:
-            return self.represent_list(data.tolist())
-        return self.represent_data(data.item())
+            return self.represent_list(list(data))
+        if isinstance(data, np.datetime64) and np.datetime_data(data.dtype)[0] in ("h", "m", "s", "ms", "ns", "ps", "fs", "as"):
+            # Units finer than microseconds have no Python datetime, so .item() gives an int
+            data = data.astype("datetime64[us]")
+        value = data.item()
+        if not isinstance(value, _SPEC_SCALARS):
+            raise yaml.representer.RepresenterError(f"cannot represent {data!r} in a spec")
+        return self.represent_data(value)
 
 
 _SpecDumper.add_representer(str, _SpecDumper.represent_str)

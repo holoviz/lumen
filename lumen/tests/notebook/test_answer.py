@@ -358,6 +358,17 @@ def test_answer_export_needs_data():
         Answer(question="q", value="Hi", status="success").export("unused")
 
 
+def test_answer_export_refuses_a_spec_it_cannot_write(tmp_path):
+    from lumen.pipeline import Pipeline
+    from lumen.views.base import hvPlotView
+
+    pipeline = Pipeline(source=read({"tiny": pd.DataFrame({"x": [1, 2], "y": [3, 4]})}), table="tiny")
+    view = hvPlotView(pipeline=pipeline, kind="line", x="x", y="y", xlim=(pd.Timestamp("2026-01-01"), pd.Timestamp("2026-01-05")))
+    answer = Answer(question="q", status="success", pipeline=pipeline, view=view)
+    with pytest.raises(ValueError, match="cannot be exported"):
+        answer.export(tmp_path)
+
+
 def test_answer_code_is_empty_without_data():
     assert Answer(question="q", value="Hi", status="success").code == ""
 
