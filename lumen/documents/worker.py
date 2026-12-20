@@ -1,4 +1,4 @@
-"""Spawn one isolated interpreter per trusted PDF validation or page read."""
+"""Run document jobs and validate parser output before importing it."""
 
 from __future__ import annotations
 
@@ -17,11 +17,15 @@ from contextlib import suppress
 from dataclasses import dataclass
 from io import BytesIO
 from pathlib import Path
-from typing import Protocol
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from .isolation import PodmanLauncher
 
 if __name__ != '__main__':
     from .connectors.local import MAX_BYTES
     from .coords import PageGeometry, box, quad
+    from .extractors.pdf import MAX_CHARS
     from .jobs import JobQueue, Lease
     from .models import DocumentError, Page
 
@@ -129,18 +133,18 @@ class Limits:
             raise ValueError('The page reader supports at most 500 pages.')
 
 
-class ContainedLauncher(Protocol):
-    """Required for untrusted input. No implementation is enabled yet.
-
-    Check capabilities at startup and fail closed. Expose only the read-only
-    parser runtime, one staged input and private scratch, without network,
-    credentials or inherited descriptors. Enforce OS process, CPU, RSS, file,
-    output and scratch quotas. Kill descendants on cancellation and check the
-    result schema before returning a page count.
-    """
-
-    def check(self) -> None: ...
-    async def validate(self, data: bytes, limits: Limits) -> int: ...
+async def _finish_cleanup(cleanup):
+    # A second cancellation must not release a slot before its parser exits.
+    task = asyncio.create_task(cleanup)
+    cancelled = False
+    while not task.done():
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError:
+            cancelled = True
+    task.result()
+    if cancelled:
+        raise asyncio.CancelledError
 
 
 def _rss(pid):
@@ -203,17 +207,7 @@ async def _execute(data, helper, args, limits, scratch):
                     os.killpg(process.pid, signal.SIGKILL)
                 await _reap(process)
 
-        # A second cancellation must not release the slot before the group exits.
-        task = asyncio.create_task(cleanup())
-        cancelled = False
-        while not task.done():
-            try:
-                await asyncio.shield(task)
-            except asyncio.CancelledError:
-                cancelled = True
-        task.result()
-        if cancelled:
-            raise asyncio.CancelledError
+        await _finish_cleanup(cleanup())
 
 
 async def _parse(data, helper, args, limits):
@@ -232,23 +226,61 @@ async def _run(data: bytes, number: int) -> bytes:
     return await _parse(data, _HELPER, (number,), Limits(output=_MAX_OUTPUT, seconds=_TIMEOUT))
 
 
-def _decode(payload, document_id, version, extraction_id, number):
+def _result(payload, fields):
+    def unique(pairs):
+        obj = dict(pairs)
+        if len(obj) != len(pairs):
+            raise ValueError('Duplicate field.')
+        return obj
+
+    result = json.loads(payload.decode('utf-8'), object_pairs_hook=unique)
+    if not isinstance(result, dict):
+        raise ValueError('Expected an object.')
+    if result.keys() == {'error'}:
+        code = result['error']
+        raise DocumentError(code, _ERRORS[code])
+    if result.keys() != fields:
+        raise ValueError('Unexpected fields.')
+    return result
+
+
+def _bounds(values):
+    if not isinstance(values, list) or not all(type(v) in (float, int) for v in values):
+        raise ValueError('Invalid rectangle.')
+    return box(values)
+
+
+def _decode(payload, document_id, version, extraction_id, number, limits=None):
+    if limits is None:
+        limits = Limits()
     try:
-        result = json.loads(payload)
-        if 'error' in result:
-            code = result['error']
-            raise DocumentError(code, _ERRORS[code])
-        geometry = PageGeometry(
-            box(result['media_box']), box(result['crop_box']), result['rotation'], result['user_unit'],
-        )
-        text, boxes = result['text'], result['boxes']
-        if len(text) != len(boxes) or result['status'] not in ('ok', 'empty', 'needs_ocr'):
+        # Bound JSON object allocation too. Each glyph has at most four coordinates and a text character.
+        if payload.count(b',') > 5 * MAX_CHARS + 32:
+            raise ValueError('Too many page elements.')
+        result = _result(payload, {
+            'media_box', 'crop_box', 'rotation', 'user_unit', 'text', 'boxes', 'status', 'page_count',
+        })
+        rotation, unit, count = result['rotation'], result['user_unit'], result['page_count']
+        if (
+            type(count) is not int or not number <= count <= limits.pages or
+            type(rotation) is not int or type(unit) not in (int, float)
+        ):
+            raise ValueError('Invalid page metadata.')
+        geometry = PageGeometry(_bounds(result['media_box']), _bounds(result['crop_box']), rotation, unit)
+        text, boxes, status = result['text'], result['boxes'], result['status']
+        if (
+            not isinstance(text, str) or not isinstance(boxes, list) or
+            len(text) != len(boxes) or len(text) > MAX_CHARS or
+            status not in ('ok', 'empty', 'needs_ocr') or
+            (not text.strip() if status == 'ok' else bool(text))
+        ):
             raise ValueError('Invalid glyph data.')
+        text.encode('utf-8')  # Reject unpaired surrogates before caching or indexing.
         return Page(
-            document_id, version, extraction_id, number, result['page_count'], geometry,
-            result['status'], text, tuple(None if b is None else quad(b) for b in boxes),
+            document_id, version, extraction_id, number, count, geometry,
+            status, text, tuple(None if b is None else quad(_bounds(b)) for b in boxes),
         )
-    except (ValueError, KeyError, TypeError, OverflowError) as exc:
+    except (ValueError, KeyError, TypeError, OverflowError, RecursionError) as exc:
         raise DocumentError('corrupt', _ERRORS['corrupt']) from exc
 
 
@@ -259,27 +291,31 @@ async def read_page(data: bytes, document_id: str, version: str, extraction_id: 
 
 def _page_count(payload, limits):
     try:
-        result = json.loads(payload)
-        if 'error' in result:
-            code = result['error']
-            raise DocumentError(code, _ERRORS[code])
-        count = result['pages']
+        count = _result(payload, {'pages'})['pages']
         if type(count) is int and 0 < count <= limits.pages:
             return count
         raise ValueError('Invalid page count.')
-    except (TypeError, ValueError, KeyError) as exc:
+    except (TypeError, ValueError, KeyError, RecursionError) as exc:
         raise DocumentError('corrupt', _ERRORS['corrupt']) from exc
 
 
 class DocumentWorker:
     """Start once per owner after fork. No browser, UI document or session owns this loop."""
 
-    def __init__(self, queue: JobQueue, *, parsers=2, io=4, limits: Limits | None = None, poll=0.5):
+    def __init__(
+        self, queue: JobQueue, *, parsers=2, io=4, limits: Limits | None = None, poll=0.5,
+        launcher: PodmanLauncher | None = None,
+    ):
         if (
             any(type(n) is not int or n < 1 for n in (parsers, io)) or
             isinstance(poll, bool) or not math.isfinite(poll) or poll <= 0
         ):
             raise ValueError('Specify positive worker limits.')
+        if launcher is not None:
+            if limits is not None and limits != launcher.limits:
+                raise ValueError('Set hosted parser limits on the launcher.')
+            limits = launcher.limits
+        self.launcher = launcher
         self.queue = queue
         self.limits = limits if limits is not None else Limits()
         self.poll = poll
@@ -300,22 +336,31 @@ class DocumentWorker:
                 raise
 
     async def enqueue(self, target, source, *, title, profile, trusted=False, priority=0) -> str:
-        """Stage a local stream off the event loop, sharing the worker's transfer limit."""
+        """Refuse a mismatched trust profile before staging any bytes."""
+        self._check_profile(trusted, profile)
         return await self._transfer(
             self.queue.enqueue, target, source, title=title, profile=profile, trusted=trusted,
             priority=priority, max_bytes=self.limits.max_bytes,
         )
 
+    def _check_profile(self, trusted, profile):
+        if self.launcher is None:
+            if not trusted:
+                raise DocumentError('containment_required', 'Untrusted PDFs require a supported sandbox launcher.')
+        elif trusted or profile != self.launcher.profile:
+            raise DocumentError('containment_required', 'Use the hosted parser profile without trusted=True.')
+
     async def _validate(self, lease: Lease):
-        if not lease.trusted:
-            raise DocumentError('containment_required', 'Untrusted PDFs require a supported sandbox launcher.')
         from .library import \
             DocumentLibrary  # library uses this module for on-demand reads
 
-        if await asyncio.to_thread(DocumentLibrary.parser_profile) != lease.profile:
+        self._check_profile(lease.trusted, lease.profile)
+        if self.launcher is None and await asyncio.to_thread(DocumentLibrary.parser_profile) != lease.profile:
             raise DocumentError('changed', 'The installed parser profile changed.')
         limits = self.limits
         data = await self._transfer(self.queue.read, lease, limits.max_bytes)
+        if self.launcher is not None:
+            return await self.launcher.validate(data)
         payload = await _parse(data, _VALIDATOR, (limits.pages, limits.pixels, limits.rss), limits)
         return await asyncio.to_thread(_page_count, payload, limits)
 
@@ -332,7 +377,10 @@ class DocumentWorker:
                     await asyncio.to_thread(queue.heartbeat, lease)
             pages = parser.result()
             await asyncio.to_thread(queue.heartbeat, lease, counts=(pages, pages))
-            await asyncio.to_thread(queue.complete, lease)
+            if lease.trusted:
+                await asyncio.to_thread(queue.complete, lease)
+            else:
+                await asyncio.to_thread(queue._complete, lease, contained_profile=self.launcher.profile)
         except Exception as exc:
             # Keep failures local to the job and never persist arbitrary exception text.
             try:
@@ -357,6 +405,8 @@ class DocumentWorker:
                     await asyncio.wait_for(self._stop.wait(), self.poll)
 
     async def _serve(self, drain):
+        if self.launcher is not None:
+            await self.launcher.check()
         async with asyncio.TaskGroup() as group:
             for _ in range(self.parsers):
                 group.create_task(self._slot(drain))

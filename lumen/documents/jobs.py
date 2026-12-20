@@ -14,6 +14,7 @@ from .policy import unavailable
 from .progress import Failure, Progress
 from .store import SQLiteStore, Target
 
+HOSTED_PROFILE = 'podman-v1:'
 _MAX_ATTEMPTS = 4
 _NEXT = """
     SELECT j.* FROM jobs j JOIN collections c USING (collection_id)
@@ -230,11 +231,16 @@ class JobQueue:
         return self.store._read_blob(row)
 
     def complete(self, lease: Lease) -> Version:
-        """Publish the validated, immutable input and release its lease atomically."""
+        """Publish a validated trusted input and release its lease atomically."""
+        return self._complete(lease, contained_profile=None)
+
+    def _complete(self, lease: Lease, *, contained_profile: str | None) -> Version:
         with self.store.transaction(write=True) as db:
             row = self._leased(db, lease)
             target = self._target(db, row)
-            if not row['trusted']:
+            if not row['trusted'] and (
+                row['profile'] != contained_profile or not row['profile'].startswith(HOSTED_PROFILE)
+            ):
                 raise DocumentError('containment_required', 'Untrusted input requires a supported sandbox launcher.')
             key = row['blob_key']
             staged = blobs.StagedBlob(self.store._directory / key, row['digest'], row['size'])
