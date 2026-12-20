@@ -334,6 +334,7 @@ def _logged(widget, caplog, value):
     caplog.set_level(logging.DEBUG, logger=widget._logger.name)
     widget._logger.addHandler(caplog.handler)
     try:
+        widget._process_events({"value_input": value})
         widget._process_events({"value": value})
     finally:
         widget._logger.removeHandler(caplog.handler)
@@ -787,6 +788,7 @@ def test_a_source_put_in_the_place_of_another_without_a_name_keeps_its_name(proj
     assert before.ref == "analytics"
     after = uploads.connect(app=Admin(), connector="warehouse", values={**VALUES, "user": "LUMEN2"}, replaces="analytics")
     assert (after.ref, after.id) == ("analytics", before.id)
+    assert uploads.sources["analytics"].name == "analytics"
     assert [c.ref for c in uploads.connections()] == ["analytics"] and "analytics_2" not in uploads.sources
     # A new connection under the same name still gets a name of its own.
     assert uploads.connect(app=Admin(), connector="warehouse", values=VALUES).ref == "analytics_2"

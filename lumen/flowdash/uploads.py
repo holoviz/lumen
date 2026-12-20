@@ -939,7 +939,8 @@ class Uploads:
         base = _slug(name) or "upload"
         if base[0].isdigit():
             base = f"t_{base}"
-        taken = {*self.sources, *self._uploads, *self._connections, *self._reserved} - set(free)
+        with self._lock:
+            taken = {*self.sources, *self._uploads, *self._connections, *self._reserved} - set(free)
         ref, n = base, 1
         while ref in taken:
             n += 1
@@ -1030,11 +1031,11 @@ class Uploads:
             (directory / stored_name(upload)).write_bytes(content)
             source = self._read(upload, content)
             upload.tables = self._check(source)
-        except Exception as exc:
+        except BaseException as exc:
             with self._lock:
                 self._reserved.discard(ref)
             shutil.rmtree(directory, ignore_errors=True)
-            if isinstance(exc, UploadError):
+            if isinstance(exc, UploadError) or not isinstance(exc, Exception):
                 raise
             from panel_flowdash.value_text import error_text, redact_secrets
 

@@ -209,15 +209,34 @@ def test_uploads_of_the_same_name_at_once_each_get_a_name_of_their_own(tmp_path,
     assert sorted(entry["ref"] for entry in manifest["uploads"]) == ["sales", "sales_2"]
 
 
-def test_a_failed_upload_frees_its_name(uploads, monkeypatch):
+@pytest.mark.parametrize(
+    ("error", "raised"),
+    [(ValueError("unreadable"), UploadError), (KeyboardInterrupt(), KeyboardInterrupt),
+     (asyncio.CancelledError(), asyncio.CancelledError)],
+    ids=["error", "interrupt", "cancelled"],
+)
+def test_a_failed_upload_frees_its_name(tmp_path, uploads, monkeypatch, error, raised):
     def broken(self, upload, content=None, directory=None):
-        raise ValueError("unreadable")
+        raise error
 
     with monkeypatch.context() as patch:
         patch.setattr(Uploads, "_read", broken)
-        with pytest.raises(UploadError, match="could not be read"):
+        with pytest.raises(raised):
             uploads.add(CSV, "sales.csv", app=App())
+    assert not uploads._reserved and not [p for p in (tmp_path / "uploads").iterdir() if p.is_dir()]
     assert uploads.add(CSV, "sales.csv", app=App()).ref == "sales"
+
+
+def test_picking_a_name_waits_for_an_upload_being_added(uploads):
+    picked = []
+    with uploads._lock:
+        picking = threading.Thread(target=lambda: picked.append(uploads._ref("sales")))
+        picking.start()
+        picking.join(0.2)
+        assert picking.is_alive()
+        uploads._reserved.add("sales")
+    picking.join(10)
+    assert picked == ["sales_2"]
 
 
 def test_excel_gives_a_table_per_sheet_or_the_sheet_picked(uploads):
