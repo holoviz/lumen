@@ -17,7 +17,6 @@ test-312 = ["py312", "flowdash", "dbt", "test-core", "test", "ai", "sql", "xarra
 test-313 = ["py313", "flowdash", "dbt", "test-core", "test", "ai", "sql", "xarray", "geo", "docx", "evals"]
 test-314 = ["py314", "flowdash", "test-core", "test", "ai", "sql", "xarray", "geo", "docx", "evals"]
 test-ui = ["py314", "flowdash", "test-core", "test", "ai", "sql", "test-ui"]
-test-selections = ["py314", "selections", "test-core", "test", "ai", "sql", "test-ui"]
 evals = ["py314", "flowdash", "test-core", "ai", "sql", "evals"]
 test-core = ["py313", "flowdash", "test-core"]
 docs = ["py312", "flowdash", "doc", "ai", "sql"]
@@ -66,26 +65,12 @@ fastmcp = ">=3.3.0,<4.2.6"
 esbuild = "==0.28.1"
 
 [feature.flowdash.pypi-dependencies]
-# The one-output nodes need panel-flowdash's converters (panel-extensions/panel-flowdash#493) and the
-# view hooks of panel-extensions/panel-flowdash#550 (exact-target conversion, filterable columns of
-# aggregates, column labels), merged on main but not released yet. Pinned to a commit, not a branch:
-# FlowDash's tools are part of the dashboard agent, so the scenario cassettes in
-# tests/evals/scenarios replay against this exact revision. Bump the rev on purpose and re-record
+# lumen serve needs FlowDash's subpath routing (panel-extensions/panel-flowdash#537) and the
+# linked selections need #579 and #582, merged on main after 0.1.0rc38 but not released yet.
+# Pinned to a commit, not a branch: FlowDash's tools are part of the dashboard agent, so the
+# scenario cassettes in tests/evals/scenarios replay against this exact revision. Bump the rev on purpose and re-record
 # the cassettes in the same PR (`python -m lumen.agent.scenarios --live`, see tests/evals/README.md).
-panel-flowdash = { git = "https://github.com/panel-extensions/panel-flowdash", rev = "5431af7e6b52ec6a895c66c97839a2200ee565b5", extras = ["agent", "mcp"] }
-
-# Keep the new routing and agent tools out of the replay and app suites. Switch back to
-# the main pin before merge, after panel-extensions/panel-flowdash#579 and #582 land.
-[feature.selections.dependencies]
-fastmcp = ">=3.3.0,<4.2.6"
-esbuild = "==0.28.1"
-pytest-timeout = "*"
-
-[feature.selections.pypi-dependencies]
-panel-flowdash = { git = "https://github.com/panel-extensions/panel-flowdash", branch = "selection-within", extras = ["agent", "mcp"] }
-
-[feature.selections.tasks]
-test-selections = 'python -m pytest --timeout=90 --browser chromium lumen/tests/test_pipeline_queryable.py lumen/tests/flowdash/test_selection.py lumen/tests/flowdash/test_ui_selection.py'
+panel-flowdash = { git = "https://github.com/panel-extensions/panel-flowdash", rev = "54d5f0e77dea7fd768354ea8749b5ca5ab9f5620", extras = ["agent", "mcp"] }
 
 # dbt-sl-sdk requires Python <3.14, so test-314 runs without it.
 [feature.dbt.pypi-dependencies]

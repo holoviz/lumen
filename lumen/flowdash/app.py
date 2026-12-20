@@ -806,7 +806,7 @@ def _lumen_session(
             unserve(doc)
             return app
         if default_title:
-            _serve_titled(app, default_title)
+            app.default_title = default_title
         from .access import attach_access
 
         attach_access(app)
@@ -825,33 +825,6 @@ def _lumen_session(
         return app
 
     return lumen_factory
-
-
-def _serve_titled(app: Any, name: str) -> None:
-    """
-    Serve ``app`` titled ``name`` where the server gives no title of its own.
-
-    FlowDash names an app after the title it is served with when neither
-    code nor the project file names it. Passing ``name`` as its title instead
-    would count as a title given in code, which a title saved in
-    Admin > Theme could no longer replace.
-
-    This relies on a panel-flowdash detail that isn't public API: since
-    fd#465, ``FlowDashApp.__init__`` replaces the page's bound ``server_doc``
-    with a wrapper that picks the served title, so wrapping it again here
-    runs first. If panel-flowdash moves that wrapping, embedded apps fall back
-    to "FlowDash". Replace this with the public fallback title planned for
-    panel-flowdash (a ``default_title`` parameter) once it ships.
-    """
-    from panel.io.resources import DEFAULT_TITLE
-
-    page = app.__panel__()
-    server_doc = page.server_doc
-
-    def titled(doc=None, title=None, location=True):
-        return server_doc(doc, title if title and title != DEFAULT_TITLE else name, location)
-
-    page.server_doc = titled
 
 
 def _add_data_action(app: Any, uploads: Uploads | None) -> Any:

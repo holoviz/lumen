@@ -39,7 +39,7 @@ def data_page(page, tmp_path, monkeypatch):
     (tmp_path / PROJECT_FILE).write_text(f"general:\n  admins: [{getpass.getuser()}]\nuploads:\n  enabled: true\n")
     routes = build_routes(["turbines.csv"], db_path=tmp_path / "dash.db", project=tmp_path / PROJECT_FILE)
     page.set_viewport_size({"width": 1440, "height": 900})
-    serve_component(page, routes, suffix="/data")
+    serve_component(page, routes, suffix="/data", subpaths=True)
     expect(page.locator(".lumen-data-title")).to_have_text("Tables", timeout=20000)
     expect(page.locator(".flowdash-admin-row-turbines--turbines")).to_be_visible(timeout=15000)
     return page

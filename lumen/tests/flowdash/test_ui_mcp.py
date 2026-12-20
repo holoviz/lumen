@@ -46,7 +46,7 @@ def test_admin_manages_mcp_servers_in_data_integrations(page, tmp_path, monkeypa
         ["turbines.csv"], db_path=tmp_path / "dash.db", project=project_path,
     )
     page.set_viewport_size({"width": 1440, "height": 900})
-    serve_component(page, routes, suffix="/admin/mcp")
+    serve_component(page, routes, suffix="/admin/mcp", subpaths=True)
     base = "{0.scheme}://{0.netloc}".format(urlsplit(page.url))
 
     # /admin/mcp moved to Data -> Integrations.
@@ -137,7 +137,7 @@ def test_viewer_sees_read_only_integrations_with_access_filtering(page, tmp_path
             ["turbines.csv"], db_path=tmp_path / "dash.db", project=project_path,
         )
         page.set_viewport_size({"width": 1440, "height": 900})
-        serve_component(page, routes, suffix="/data/integrations")
+        serve_component(page, routes, suffix="/data/integrations", subpaths=True)
 
         expect(page.locator(".lumen-data-title")).to_have_text("Integrations", timeout=20000)
         expect(page.locator(".lumen-data-add-mcp")).to_be_hidden()

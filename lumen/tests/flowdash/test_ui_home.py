@@ -41,7 +41,7 @@ def _serve(page, tmp_path, **params):
         ["turbines.csv", "readings.csv"], db_path=tmp_path / "dash.db", project=tmp_path / PROJECT_FILE, **params
     )
     page.set_viewport_size({"width": 1400, "height": 900})
-    serve_component(page, routes)
+    serve_component(page, routes, subpaths=True)
 
 
 def test_lumen_opens_on_ask_with_its_data_chips(page, tmp_path, monkeypatch):
@@ -124,7 +124,7 @@ def test_your_data_fits_its_card(page, tmp_path, monkeypatch, width, theme):
         lambda source, table: catalog.TableInfo(rows=1_234_567, columns=["gene", "tpm"], description=about),
     )
     page.set_viewport_size({"width": width, "height": 900})
-    serve_component(page, routes, suffix=f"/?theme={theme}")
+    serve_component(page, routes, suffix=f"/?theme={theme}", subpaths=True)
 
     data = page.locator(".flowdash-home-data")
     expect(data).to_contain_text("11 Parquet files", timeout=20000)

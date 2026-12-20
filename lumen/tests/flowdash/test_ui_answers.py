@@ -124,7 +124,7 @@ def _serve(page, tmp_path):
         agent_model="test",
     )
     page.set_viewport_size({"width": 1400, "height": 900})
-    serve_component(page, routes)
+    serve_component(page, routes, subpaths=True)
 
 
 def test_a_project_chat_shows_a_kpi(page, tmp_path, monkeypatch, scripted):

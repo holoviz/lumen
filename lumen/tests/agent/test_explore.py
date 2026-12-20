@@ -316,14 +316,18 @@ def exploring(tmp_path, **routes):
         explorations = session.explorations
         runner = session.explore_runner
         requests: list = []
+        model = None
 
         def script(self, *steps, before=None):
-            model, self.requests = scripted(*steps, before=before)
-            self.runner.agent = create_explore_agent(model)
+            self.model, self.requests = scripted(*steps, before=before)
             self.runner.messages = []
 
         async def ask(self, question):
-            await self.runner.run(question)
+            # Runs only go to an offered model, so the agent Lumen's factory builds
+            # on the app's model answers with the script.
+            agent = session.factory_agent("explore", "test", None)
+            with agent.override(model=self.model):
+                await self.runner.run(question)
             return self.runner.run_id
 
         def close(self):
