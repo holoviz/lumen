@@ -896,10 +896,8 @@ def restricted_tables(
     )
     root = _root(source)
     if not can_access_source(root, context, identity=resolved_identity, admin=resolved_admin):
-        try:
-            return TableNames(root.get_tables())
-        except Exception:
-            return TableNames()
+        # Every table, so a source that cannot list them raises rather than restricting none
+        return TableNames(root.get_tables())
     catalog = _catalog_of(context)
     table_access = getattr(catalog, "table_access", None)
     if not table_access:
@@ -1055,6 +1053,8 @@ def sql_access_denial(
         context = dashboard_context()
     if not has_access_rules(source, context):
         return None
+    if not can_access_source(source, context, app=app, identity=identity, admin=admin):
+        return access_denied_source(getattr(source, "name", None) or "this source"), []
     if reads := file_reads(sql, source):
         return access_denied_file_reads(reads), []
     if denied := unauthorized_reads(sql, source, context, app=app, identity=identity, admin=admin):

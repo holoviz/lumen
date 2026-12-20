@@ -21,7 +21,7 @@ from collections.abc import Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 
 from .access import (
-    authorized_sources, authorized_tables, session_identity, table_key,
+    authorized_sources, authorized_tables, can_access_table, session_identity,
 )
 from .catalog import hidden_tables
 
@@ -387,17 +387,22 @@ def _source_tables(
     """
     The tables named by a source's chips, a None standing for all the
     session may give the assistant, which alone a chip may name: the chip
-    ids come from the browser. Nothing when the tables cannot be listed.
+    ids come from the browser. A whole-source chip whose tables cannot be
+    listed is left out, keeping the tables picked by name.
     """
-    try:
-        allowed = chip_tables(source, context, identity)
-    except Exception as exc:
-        logger.warning("Could not list the tables of %r for suggested questions: %s", source.name, exc)
-        return []
-    by_key = {table_key(name): name for name in allowed}
+    kwargs = {} if identity is None else {"identity": identity}
+    hidden = hidden_tables(source, context)
     found: list[str] = []
     for table in tables:
-        names = allowed if not table else [by_key[key]] if (key := table_key(table)) in by_key else []
+        if table:
+            may = can_access_table(source, table, context, **kwargs) and table not in hidden
+            names = [table] if may else []
+        else:
+            try:
+                names = chip_tables(source, context, identity)
+            except Exception as exc:
+                logger.warning("Could not list the tables of %r for suggested questions: %s", source.name, exc)
+                continue
         found.extend(name for name in names if name not in found)
     return found
 

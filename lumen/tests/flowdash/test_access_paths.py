@@ -10,7 +10,7 @@ pytest.importorskip("panel_flowdash")
 from panel_flowdash.auth import Identity
 
 from lumen.flowdash import CATALOG_KEY, SOURCES_KEY, ProjectCatalog
-from lumen.flowdash.access import sql_access_denied
+from lumen.flowdash.access import restricted_tables, sql_access_denied
 from lumen.flowdash.metrics_admin import MetricsSettings
 from lumen.flowdash.project import PROJECT_FILE, parse_project
 from lumen.sources.duckdb import DuckDBSource
@@ -74,3 +74,21 @@ def test_a_restricted_table_cannot_be_read_through_its_definition():
     assert sql_access_denied("SELECT * FROM raw_salaries", hr, context, identity=finance)
     assert sql_access_denied("SELECT * FROM employees", hr, context, identity=finance) is None
     assert sql_access_denied("SELECT * FROM raw_salaries", hr, context, identity=hr_user) is None
+
+
+def test_sql_on_a_source_the_session_may_not_access_is_refused():
+    _, context, hr, _ = _make_context()
+    sales_user = Identity("sam", groups=frozenset({"sales"}))
+    assert "permission to access source" in sql_access_denied("SELECT 1 AS one", hr, context, identity=sales_user)
+
+
+def test_restricted_tables_of_a_denied_source_that_cannot_list_them_raise(monkeypatch):
+    _, context, hr, _ = _make_context()
+    sales_user = Identity("sam", groups=frozenset({"sales"}))
+
+    def broken():
+        raise RuntimeError("connection lost")
+
+    monkeypatch.setattr(hr, "get_tables", broken)
+    with pytest.raises(RuntimeError):
+        restricted_tables(hr, context, identity=sales_user)

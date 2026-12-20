@@ -221,6 +221,8 @@ async def test_a_failing_or_slow_source_drops_only_its_own_suggestions(context, 
     from lumen.flowdash import home
 
     shop = context[SOURCES_KEY]["shop"]
+    # Only alice may read shop's sales
+    context[IDENTITY_KEY] = Identity("alice")
     def down(*args, **kwargs):
         raise RuntimeError("warehouse down")
 
