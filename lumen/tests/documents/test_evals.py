@@ -7,7 +7,8 @@ from lumen.documents.evals import (
     Ranking, Reference, Target, rank, references, retrieval_metrics,
 )
 from lumen.documents.models import Anchor, Document
-from lumen.documents.retrieval import Search, TextLibrary
+from lumen.documents.retrieval import Search
+from lumen.documents.text import TextLibrary
 
 
 @pytest.mark.parametrize('title,page,start,quote', [
@@ -39,6 +40,16 @@ async def test_even_an_unranked_forbidden_hit_fails(monkeypatch):
     monkeypatch.setattr(Search, 'scan', AsyncMock(return_value=[hit] * 11 + [replace(hit, document_id='denied')]))
     with pytest.raises(ValueError, match='Forbidden'):
         await rank(library, 'x', Target('report', 1, 0, 'x'), {'report'})
+
+
+async def test_text_search_respects_scope_and_reports_truncation():
+    library = TextLibrary([('other', 'return')] + [('report', 'Return')] * 25)
+    _, report = await library.list()
+    search = Search('return', (report.document_id,))
+    hits = await search.scan(library)
+    assert len(hits) == 24 and {hit.title for hit in hits} == {'report'}
+    assert search.errors == {'truncated'} and search.matched and not search.more
+    assert not await search.scan(library)
 
 
 async def test_text_references_do_not_cross_case_boundaries_or_invent_pages():

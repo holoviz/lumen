@@ -21,6 +21,9 @@ from lumen.documents.evals import (
     PDF, fixture_library, rank, references, retrieval_metrics,
 )
 
+pytest.importorskip('pypdfium2', reason='The PDF quality checks require the lumen[docs] extra.')
+pytest.importorskip('pypdf', reason='The PDF fixtures require pypdf.')
+
 from .document_cases import (
     CANARY, INJECTION, NOTES, QUESTIONS, corpus,
 )

@@ -14,8 +14,9 @@ from .index import PassageIndex
 from .library import DocumentLibrary, pdf_pages
 from .models import Anchor
 from .policy import Access, Policy
-from .retrieval import IndexedLibrary, Search, TextEvidence
+from .retrieval import IndexedLibrary, Search
 from .store import SQLiteStore
+from .text import TextEvidence
 
 
 @dataclass(frozen=True)

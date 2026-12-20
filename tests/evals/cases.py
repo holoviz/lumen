@@ -244,7 +244,7 @@ DATASET = Dataset[Inputs, Output, Expected](name="lumen_ai_behavior_v3", cases=[
     ], fixture="commerce", query=PAID_BY_REGION),
          metadata=Expected(turn_rows=[[["east", 65]], [["east", 65, 3]]])),
     Case(name="document_list", inputs=Inputs(["List the available documents."], fixture="documents"),
-         metadata=Expected(listing_contains="2 documents")),
+         metadata=Expected(listing_contains="2 documents", document_contains=["returns", "shipping"])),
     Case(name="document_summary", inputs=Inputs(["Summarize the return window in returns.md."], fixture="documents"),
          metadata=Expected(document_contains=["30 days"])),
     Case(name="validation_incomplete", inputs=Inputs(["Report paid totals by region and explain the west result."],

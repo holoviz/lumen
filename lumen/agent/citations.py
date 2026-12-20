@@ -5,7 +5,8 @@ import re
 from dataclasses import dataclass
 
 from ..documents import Anchor, DocumentError, DocumentLibrary
-from ..documents.retrieval import NUMBER, TextEvidence, cuts_number
+from ..documents.retrieval import NUMBER, cuts_number
+from ..documents.text import TextEvidence
 
 _CLAIM = re.compile(r'([^\[\]]+?)\s*(\[\[[a-f0-9]{24}\]\])[.!?]?')
 _QUOTE = re.compile(r'''"([^"]+)"|“([^”]+)”|(?<!\w)'(.+?)'(?!\w)|\u2018(.+?)\u2019|`([^`]+)`''')

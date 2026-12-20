@@ -37,7 +37,7 @@ from ..ai.tool_trace import ToolCall
 from ..ai.usage import Usage, UsageCollector
 from ..data.sql import Disclosure
 from ..documents import DocumentError, DocumentLibrary
-from ..documents.retrieval import TextLibrary
+from ..documents.text import TextLibrary
 from ..flowdash import (
     ANALYSES_ACCESS_KEY, ANALYSES_KEY, COMPONENTS, METRIC_ID, METRICS_KEY,
     SOURCE_ID, SQL_ID, VIEW_ID, bind_source, host_analyses, unbind_source,
@@ -344,6 +344,7 @@ class AgentSession:
     async def _ask_documents(self, prompt: str, prior: tuple[str, list[Evidence]] | None) -> TurnResult:
         if DOCUMENTS_KEY in self.editor.context:
             raise RuntimeError("Wait for the current document question to finish.")
+        self.model.responses.clear()
         previous, sources = prior or self._previous
         self._previous = ("", [])
         result = TurnResult(prompt, None, self.graph(), [])
@@ -379,7 +380,10 @@ class AgentSession:
             self.editor.context.pop(DOCUMENTS_KEY, None)
             self.runner.clear()
             self.runner.state.reset()
-            self.model.responses.clear()
+            # A cancelled turn has no TurnResult. Keep only its metering data for the caller.
+            self.model.responses[:] = [
+                ModelResponse([], usage=r.usage, model_name=r.model_name) for r in self.model.responses
+            ]
             self._results.clear()
             self._errors.clear()
             self._started.clear()

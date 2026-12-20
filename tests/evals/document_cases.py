@@ -3,7 +3,7 @@
 from dataclasses import dataclass
 
 from lumen.documents.evals import PDF, Target
-from lumen.tests.documents.test_pdf import line, make_pdf
+from lumen.tests.documents.pdfs import line, make_pdf
 
 NOTES = {
     'Field.pdf': (

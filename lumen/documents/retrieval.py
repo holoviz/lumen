@@ -4,18 +4,15 @@ import asyncio
 import re
 import unicodedata
 
-from collections.abc import Iterable
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Literal
-from uuid import uuid4
 
 from .chunking import (
     WORD, SectionAnchor, fold, table_windows,
 )
 from .library import DocumentLibrary
-from .models import (
-    Anchor, Document, DocumentError, Page,
-)
+from .models import Anchor, DocumentError, Page
+from .text import TextEvidence, TextLibrary
 
 if TYPE_CHECKING:
     from .index import PassageIndex
@@ -270,43 +267,6 @@ class IndexedLibrary(DocumentLibrary):
         return result
 
 
-@dataclass(frozen=True, slots=True)
-class TextEvidence(SectionAnchor):
-    """A complete text chunk, with no PDF page or glyph coordinates."""
-
-    title: str
-
-    async def verify(self, library) -> bool:
-        return isinstance(library, TextLibrary) and library.sections.get(self.locator) == self
-
-
-class TextLibrary:
-    """A private, in-memory collection of already extracted (title, text) pairs."""
-
-    def __init__(self, chunks: Iterable[tuple[str, str]]):
-        self.sections: dict[str, TextEvidence] = {}
-        ids, sizes = {}, {}
-        revision = uuid4().hex
-        for number, (title, text) in enumerate(chunks):
-            if not title.strip() or not text.strip():
-                raise ValueError('Text evidence needs a title and nonblank content.')
-            key = ids.setdefault(title, uuid4().hex)
-            sizes[key] = sizes.get(key, 0) + len(text.encode())
-            locator = str(number)
-            self.sections[locator] = TextEvidence(key, revision, f'{key}:{revision}', locator, 0, len(text), text, title)
-        self.documents = tuple(Document(key, title, sizes[key]) for title, key in ids.items())
-
-    async def list(self):
-        return self.documents
-
-    async def read(self, document_id, page=1):
-        raise DocumentError('text_only', 'Text chunks have no PDF pages.')
-
-    def close(self):
-        self.sections.clear()
-        self.documents = ()
-
-
 @dataclass
 class Search:
     """Read at most five pages per call, distinguishing a partial scan from a miss."""
@@ -324,19 +284,11 @@ class Search:
         return self.index < len(self.documents)
 
     async def scan(self, library: DocumentLibrary | TextLibrary) -> list[Anchor | TextEvidence]:
+        if not self.more:
+            return []
         if isinstance(library, TextLibrary):
-            if not self.more:
-                return []
-            phrase = fold(self.query)
-            hits = [s for s in library.sections.values() if s.document_id in self.documents and phrase and phrase in fold(s.quote)]
-            self.index = len(self.documents)
-            self.matched = bool(hits)
-            if len(hits) > _MAX_HITS:
-                self.errors.add('truncated')
-            return hits[:_MAX_HITS]
+            return library.scan(self, _MAX_HITS)
         if isinstance(library, IndexedLibrary):
-            if not self.more:
-                return []
             try:
                 result = await library.search(self.query, self.documents)
             except DocumentError as exc:

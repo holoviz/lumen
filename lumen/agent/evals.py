@@ -31,7 +31,7 @@ from ..documents import DocumentLibrary
 from ..documents.evals import (
     PDF, Reference, fixture_library, references,
 )
-from ..documents.retrieval import TextLibrary
+from ..documents.text import TextLibrary
 from ..sources.duckdb import DuckDBSource
 from ..util import as_pandas
 from . import _graph
@@ -302,7 +302,7 @@ class FlowDashSubject:
         """The usage of the case running now, or of the one that just ended, e.g. by a timeout or an error."""
         session = getattr(self, "_session", None)
         if session is not None:
-            return usage(session.model.responses, first=True)
+            return total_usage([self._last_usage, usage(session.model.responses, first=self._last_usage is None)])
         return getattr(self, "_last_usage", None)
 
     @property
@@ -347,23 +347,24 @@ class FlowDashSubject:
         if inputs.query:
             raise ValueError('Document cases cannot seed SQL nodes.')
         docs = await library.list()
-        instructions = self.instructions
-        if isinstance(library, TextLibrary):
-            instructions += ('\nThese fixtures contain text sections instead of PDFs. Use list_documents and '
-                             'search_documents. Cite whole text_only passages. There are no pages to read.')
         turns = []
-        with closing(AgentSession(None, model, documents=library, allow_document_text=True,
-                                  instructions=instructions, model_settings=self.model_settings)) as session:
+        session = self._session = AgentSession(None, model, documents=library, allow_document_text=True,
+                                               instructions=self.instructions, model_settings=self.model_settings)
+        try:
             graph = session.graph()
             for prompt in inputs.prompts:
+                self._last_usage = _total(turns)
                 result = await session.ask(prompt)
                 if session.graph() != graph or result.nodes or result.changed:
                     raise ValueError('Document agent changed the dashboard.')
                 refs = await references(library, docs, result.citations)
                 turns.append(snapshot(session, result, first=not turns, refs=refs, document_count=len(docs)))
-                self._last_usage = _total(turns)
                 if result.error:
                     break
+        finally:
+            self._last_usage = self.partial_usage()
+            self._session = None
+            session.close()
         return Output(turns, self._last_usage)
 
     async def run(self, inputs: Inputs, model: Any, source: Any, documents: list[Any] | None = None) -> Output:
