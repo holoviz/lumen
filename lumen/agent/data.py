@@ -21,7 +21,9 @@ from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.messages import ModelRequest, ToolReturnPart, UserPromptPart
 
 from ..config import SOURCE_TABLE_SEPARATOR
-from ..data.catalog import DEGRADED_NOTE, Metaset, get_metaset
+from ..data.catalog import (
+    DEGRADED_NOTE, Metaset, get_metaset, resolve_table_slug,
+)
 from ..data.quality import lint_data
 from ..data.sharing import looks_like_pii, sharing
 from ..data.sql import (
@@ -1289,6 +1291,21 @@ def _scoped_tables(ops, source: Source, scope=None) -> list[str]:
     return tables if scope is None else scope.filter(source, tables)
 
 
+def _canonical_table(source: Source, table: str) -> str:
+    """
+    The listed table of ``source`` that ``table``, as the model wrote it,
+    names (quoted, prefixed by a source or in another case), so access,
+    catalog and scope checks see the table a query would read; ``table``
+    itself when it names none or several.
+    """
+    try:
+        listed = listed_tables(source)
+        slug = resolve_table_slug(table, [f"{source.name}{SOURCE_TABLE_SEPARATOR}{t}" for t in listed])
+    except Exception:
+        return table.strip()
+    return slug_to_table_name(slug)
+
+
 def _out_of_scope(scope, source: Source, table: str, name: str, context=None) -> str | None:
     """The refusal for ``table`` of ``source``, named ``name``, when it is outside the chat's data, ``scope``, else None."""
     if scope is None or scope.allows_table(source, table):
@@ -1372,6 +1389,7 @@ async def describe_table(
         columns: Only these columns.
     """
     name, src = resolve_source(ctx.deps, source, table)
+    table = _canonical_table(src, table)
     context = ctx.deps.ops.editor.context
     if not can_access_table(src, table, context):
         return refused(access_denied_tables([table], name), "access", name, [table], source=src, context=context)
@@ -1404,6 +1422,7 @@ async def distinct_values(
         source: Source name; defaults to the one with the table.
     """
     name, src = resolve_source(ctx.deps, source, table)
+    table = _canonical_table(src, table)
     context = ctx.deps.ops.editor.context
     if not can_access_table(src, table, context):
         return refused(access_denied_tables([table], name), "access", name, [table], source=src, context=context)
@@ -1412,9 +1431,11 @@ async def distinct_values(
     scope = scope_of(ctx.deps.ops)
     if (refusal := _out_of_scope(scope, src, table, name, context)) is not None:
         return refusal
+    tables = _scoped_tables(ctx.deps.ops, src, scope)
+    # Only the tables the session may read, so neither resolution nor its errors reach the others
     return await execute_distinct_values(
-        table, column, like, sources=_sources(src),
-        metaset=await metaset(src, _scoped_tables(ctx.deps.ops, src, scope)),
+        table, column, like, sources={(src.name, t): src for t in tables},
+        metaset=await metaset(src, tables),
         timeout=QUERY_TIMEOUT,
         on_query=lambda: record_query(src, tables=[table.strip()], context=context, tool="distinct_values"),
     )
