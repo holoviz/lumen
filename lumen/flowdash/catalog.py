@@ -55,6 +55,7 @@ from .access import (
     normalize_access, parse_access, session_identity,
 )
 from .audit import record_query
+from .documents_tables import document_read, require_access
 from .project import (
     Problem, Project, ProjectError, ProjectSection, Section, register_section,
 )
@@ -304,6 +305,8 @@ def hidden_tables(source: Source, context: Mapping[str, Any] | None = None) -> T
         from panel_flowdash import dashboard_context
 
         context = dashboard_context()
+    if document_read(source):
+        return TableNames(source.tables)
     catalog = context.get(CATALOG_KEY)
     hidden_by_ref = getattr(catalog, "hidden", None)
     if not hidden_by_ref:
@@ -324,6 +327,8 @@ def assistant_tables(
     without those turned off, of ``listed`` when given instead of listing
     them again.
     """
+    if document_read(source):
+        return []
     hidden = hidden_tables(source, context)
     return [table for table in authorized_tables(source, context, listed=listed) if table not in hidden]
 
@@ -427,6 +432,7 @@ def known_tables(source: Source) -> list[str] | None:
     """The tables ``source`` listed last, however long ago, or None when it has not listed them or failed to."""
     with _CACHE_LOCK:
         entry = _LISTINGS.get(source)
+    require_access(source)
     return None if entry is None or entry[1] is None else list(entry[1])
 
 
@@ -481,6 +487,7 @@ def remember_tables(source: Source, tables: Collection[str] | None, error: str |
 
 def cached_info(source: Source, table: str) -> TableInfo | None:
     """The rows, columns and description of ``table`` read within ``INFO_TTL``, without reading it."""
+    require_access(source)
     with _CACHE_LOCK:
         entry = _INFOS.get(source, {}).get(table)
     if entry is None or time.monotonic() - entry[0] > INFO_TTL:
@@ -490,7 +497,7 @@ def cached_info(source: Source, table: str) -> TableInfo | None:
 
 def remember_info(source: Source, table: str, info: TableInfo) -> None:
     """Keep what was read of ``table`` for ``cached_info``; an error or a placeholder is not kept."""
-    if info.error is not None or info.loading:
+    if document_read(source) or info.error is not None or info.loading:
         return
     with _CACHE_LOCK:
         _INFOS.setdefault(source, {})[table] = (time.monotonic(), dataclasses.replace(info))
@@ -544,7 +551,8 @@ def catalog_tables(
                 continue
         off = hidden.get(id(source), set())
         upload = uploads.get(ref) if uploads is not None else None
-        tables.extend(CatalogTable(ref, table, source, table not in off, upload) for table in names)
+        assistant = document_read(source) is None
+        tables.extend(CatalogTable(ref, table, source, assistant and table not in off, upload) for table in names)
     return tables, errors
 
 
@@ -627,6 +635,7 @@ def _text(value: Any) -> str:
 
 def table_description(source: Source, table: str) -> str:
     """The table's own description, without querying the source."""
+    require_access(source)
     described = (source.descriptions or {}).get(table) or (source.metadata or {}).get(table)
     return _text(described.get("description")) if isinstance(described, Mapping) else ""
 
@@ -671,6 +680,11 @@ def table_info(source: Source, table: str) -> TableInfo:
         remember_info(source, table, info)
         return info
 
+    if document_read(source):
+        require_access(source)
+        info = read()
+        require_access(source)
+        return info
     return dataclasses.replace(shared_read(("info", id(source), table), read))
 
 
@@ -825,6 +839,7 @@ def table_detail(
     from ..data.stats import compact_geometry_type, get_stats_store
     from .nodes import execute
 
+    require_access(source)
     detail = TableDetail()
     try:
         metadata = source.get_metadata(table)
@@ -837,14 +852,15 @@ def table_detail(
         schema = {}
         detail.error = detail.error or safe_error(exc)
     stats = None
-    try:
-        store = get_stats_store()
-        if compute_stats:
-            stats = store.compute(source, table)
-        elif (stats := store.get(source, table)) is None:
-            stats, detail.stats_pending = store.compute_within(source, table, stats_timeout)
-    except Exception as exc:
-        logger.debug("Could not compute TableStatsStore stats for %r: %s", table, type(exc).__name__)
+    if not document_read(source):
+        try:
+            store = get_stats_store()
+            if compute_stats:
+                stats = store.compute(source, table)
+            elif (stats := store.get(source, table)) is None:
+                stats, detail.stats_pending = store.compute_within(source, table, stats_timeout)
+        except Exception as exc:
+            logger.debug("Could not compute TableStatsStore stats for %r: %s", table, type(exc).__name__)
     if stats is not None and stats.columns:
         try:
             # Joins to the other profiled tables, which the drawer marks as inferred.
@@ -903,6 +919,7 @@ def table_detail(
             record_query(source, tables=[table], ref=ref)
         except Exception as exc:
             detail.sample_error = safe_error(exc)
+    require_access(source)
     return detail
 
 

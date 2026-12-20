@@ -64,6 +64,9 @@ from .access import (
 )
 from .checks import CheckDiagnostic, pipeline_columns
 from .choices import palette_presets
+from .documents_tables import (
+    DENIED, _DocumentSource, document_read, make_pipeline, require_access,
+)
 from .nodes import (
     NODE_TIMEOUT, PIPELINE_TYPE, PREVIEW_ROWS, RESULT_LIMIT,
     GlobalFilterTarget, LumenNode, _clone, _pipeline_preview, _preview_frame,
@@ -629,6 +632,15 @@ def run_analysis(
     if is_failure(pipeline):
         raise ValueError(f"The input failed: {failure_text(pipeline)}")
     label = name or _entry_name(entry)
+    read = document_read(pipeline)
+    if read:
+        session = read.context
+
+        def permitted():
+            return can_access_analysis(label, session) and host_analyses(session).get(label) is entry
+
+        read = read.narrow(permitted)
+        read.require()
     data, context, columns = _analysis_input(entry, pipeline, label, limit, timeout)
     if columns is not None and (missing := missing_columns(entry, columns)):
         raise ValueError(f"Analysis {label!r} requires column(s) {', '.join(missing)}, not in the input columns ({', '.join(columns) or 'none'}).")
@@ -636,14 +648,40 @@ def run_analysis(
     if isinstance(context.get("pipeline"), Pipeline):
         if not _check_applies_sync(entry, context["pipeline"], timeout=max(timeout, ANALYSIS_TIMEOUT)):
             raise ValueError(f"Analysis {label!r} does not apply to this pipeline.")
+    if read:
+        read.require()
     raw = instance(data, context)
     if inspect.isawaitable(raw):
         raw = _run_coroutine_sync(raw, timeout=max(timeout, ANALYSIS_TIMEOUT))
+    if read:
+        read.require()
     result = classify_result(raw, label)
-    cut = result.kind == "pipeline" and _rows_past(result.pipeline, limit, timeout) > limit
+    if read and result.kind in ("view", "object"):
+        # The graph would retain an unguarded object after its parent is revoked.
+        raise PermissionError("Document analyses must return tabular results.")
+    if read and result.pipeline is not None:
+        # An analysis can return a fresh in-memory pipeline, unrelated to the
+        # input source. Keep its bounded rows behind the same live policy.
+        output = result.pipeline
+        if parent := document_read(output):
+            if parent.revoked is not read.revoked:
+                raise PermissionError(DENIED)
+            read = read.narrow(*parent.checks)
+        elif not isinstance(output.source, InMemorySource):
+            raise PermissionError(DENIED)
+        frame = as_pandas(nw.from_native(fetch(output, limit + 1, timeout)))
+        table = _slug_table(label)
+        source = _DocumentSource.from_frame(read, table, frame.head(limit))
+        guarded = make_pipeline(source=source, table=table, name=table, data=frame.head(limit))
+        result = AnalysisResult("pipeline", pipeline=guarded)
+        cut = len(frame) > limit
+    else:
+        cut = result.kind == "pipeline" and _rows_past(result.pipeline, limit, timeout) > limit
     if not isinstance(pipeline, Pipeline):
         return replace(result, output_capped_at=limit if cut else None)
     rows = _rows_past(pipeline, limit, timeout)
+    if read:
+        read.require()
     return replace(result, capped_at=limit if rows >= limit else None, input_has_more=rows > limit,
                    output_capped_at=limit if cut else None)
 
@@ -671,6 +709,10 @@ def check_analysis_config(config: dict[str, Any], inputs: dict[str, Any]) -> Any
     pipeline = inputs.get("pipeline")
     columns: list[str] | None = None
     if pipeline is not None and not is_failure(pipeline):
+        try:
+            require_access(pipeline, context)
+        except PermissionError:
+            return CheckDiagnostic(DENIED, field="pipeline")
         if refusal := _refusal(*input_kind(entry), pipeline, name):
             return CheckDiagnostic(refusal, field="analysis")
         if isinstance(pipeline, Pipeline):
@@ -762,6 +804,16 @@ class AnalysisNode(GlobalFilterTarget, LumenNode):
 
     def _filter_pipeline(self) -> Any:
         return self.pipeline
+
+    def _denied(self) -> bool:
+        if super()._denied():
+            return True
+        if self._object is not None and document_read(self.pipeline):
+            try:
+                require_access(self._object.pipeline, self._context)
+            except PermissionError:
+                return True
+        return False
 
     @param.depends("pipeline", "analysis", "params", watch=True, on_init=True)
     def _refresh(self, *events):
@@ -882,6 +934,9 @@ class AnalysisNode(GlobalFilterTarget, LumenNode):
         query the filters can be pushed into, so they apply to its input and
         it runs again; the result is kept until the node or the filters change.
         """
+        if self._denied():
+            self._filtered = None
+            raise PermissionError(DENIED)
         cached = self._filtered
         if cached is not None and cached[0] is self._object and cached[1] is self._global_filters:
             return cached[2]
@@ -900,7 +955,7 @@ class AnalysisNode(GlobalFilterTarget, LumenNode):
         return result
 
     def __flowdash_preview__(self, output: str | None = None) -> Any:
-        if self._error is not None or self._object is None:
+        if self._error is not None or self._object is None or self._denied():
             return None
         result: AnalysisResult = self._object
         if result.kind == "object" and output in (None, "object"):

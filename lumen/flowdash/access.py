@@ -38,6 +38,9 @@ from dataclasses import dataclass, field
 from panel_flowdash.auth import Identity, Permission
 
 from ..sources.base import Source
+from .documents_tables import (
+    DENIED, confined, document_project, document_read,
+)
 from .project import Problem, Section
 
 logger = logging.getLogger(__name__)
@@ -516,13 +519,13 @@ def effective_table_access(
     section: Mapping[str, t.Any] | None = None,
 ) -> EffectiveAccess:
     """The own and inherited access rules applying to ``table`` of source ``ref``."""
-    from .nodes import lookup_source
+    from .nodes import _raw_source
 
     if context is None:
         from panel_flowdash import dashboard_context
 
         context = dashboard_context()
-    resolved = source if source is not None else lookup_source(ref, context)
+    resolved = source if source is not None else _raw_source(ref, context)
     target_norm = table.strip().strip('"').lower()
     table_rules = _labelled_table_permissions(resolved, table, context, ref=ref, section=section)
 
@@ -556,7 +559,7 @@ def effective_metric_access(
 ) -> EffectiveAccess:
     """The own and inherited access rules applying to ``metric`` (a ``Metric``, ``MetricStatus`` or spec dict)."""
     from .data import metric_tables
-    from .nodes import lookup_source
+    from .nodes import _raw_source
 
     if context is None:
         from panel_flowdash import dashboard_context
@@ -581,7 +584,7 @@ def effective_metric_access(
             add(InheritedRule(label, perm))
 
     for t_ref, t_name in metric_tables(target, context):
-        src = lookup_source(t_ref, context)
+        src = _raw_source(t_ref, context)
         if src is None:
             continue
         for other, perm in _labelled_source_permissions(src, context, ref=t_ref, section=section):
@@ -761,7 +764,7 @@ def _labelled_source_permissions(
     section: Mapping[str, t.Any] | None = None,
 ) -> list[tuple[str, Permission]]:
     """Every ``(ref, Permission)`` pair configured for ``source_or_ref`` in the catalog or ``section``."""
-    from .nodes import lookup_source
+    from .nodes import _raw_source
 
     if context is None:
         from panel_flowdash import dashboard_context
@@ -772,7 +775,7 @@ def _labelled_source_permissions(
         return []
     if isinstance(source_or_ref, str):
         target_ref = source_or_ref
-        resolved = lookup_source(source_or_ref, context)
+        resolved = _raw_source(source_or_ref, context)
     else:
         target_ref = ref
         resolved = source_or_ref
@@ -786,7 +789,7 @@ def _labelled_source_permissions(
         (other, perm)
         for other, perm in source_access.items()
         if not perm.is_empty
-        and ((target_ref is not None and other == target_ref) or lookup_source(other, context) is root)
+        and ((target_ref is not None and other == target_ref) or _raw_source(other, context) is root)
     ]
 
 
@@ -799,7 +802,7 @@ def _labelled_table_permissions(
     section: Mapping[str, t.Any] | None = None,
 ) -> list[tuple[str, str, Permission]]:
     """Every ``(ref, configured_table, Permission)`` tuple for ``table`` (or its legacy target) on ``source``."""
-    from .nodes import lookup_source
+    from .nodes import _raw_source
 
     if context is None:
         from panel_flowdash import dashboard_context
@@ -808,7 +811,7 @@ def _labelled_table_permissions(
     _, table_access = _section_access_maps(context, section)
     if not table_access:
         return []
-    resolved = source if source is not None else (lookup_source(ref, context) if ref is not None else None)
+    resolved = source if source is not None else (_raw_source(ref, context) if ref is not None else None)
     target_norm = table_key(table)
     if resolved is None:
         if ref is None:
@@ -819,13 +822,18 @@ def _labelled_table_permissions(
             if not perm.is_empty and table_key(configured) == target_norm
         ]
     root = _root(resolved)
-    names = _table_spellings(root, table)
-    # A name the source does not declare may be a stored table a configured table's definition reads
-    declared = getattr(root, "tables", None)
-    stored = isinstance(declared, Mapping) and table not in TableNames(declared)
+    if read := document_read(root):
+        # Every spelling and result on this private engine reads its one publication.
+        names = {target_norm, table_key(read.table)}
+        stored = False
+    else:
+        names = _table_spellings(root, table)
+        # A name the source does not declare may be a stored table a configured table's definition reads
+        declared = getattr(root, "tables", None)
+        stored = isinstance(declared, Mapping) and table not in TableNames(declared)
     perms: list[tuple[str, str, Permission]] = []
     for other, tables_map in table_access.items():
-        if not ((ref is not None and other == ref) or lookup_source(other, context) is root):
+        if not ((ref is not None and other == ref) or _raw_source(other, context) is root):
             continue
         for configured, perm in tables_map.items():
             if perm.is_empty:
@@ -892,6 +900,16 @@ def can_access_source(
         identity=identity,
         admin=admin,
     )
+    from .nodes import _raw_source
+
+    source = _raw_source(source_or_ref, context) if isinstance(source_or_ref, str) else source_or_ref
+    if document_read(source) or document_project(context):
+        if source is None:
+            return False
+        if not confined(source):
+            return False
+        if (read := document_read(source)) and not read.allows(context, resolved_identity):
+            return False
     return all(can_access(perm, resolved_identity, admin=resolved_admin) for perm in source_permissions(source_or_ref, context))
 
 
@@ -929,7 +947,7 @@ def restricted_tables(
     not permitted to read, matching listed names in any case.
     """
     from .catalog import _with_legacy_names
-    from .nodes import lookup_source
+    from .nodes import _raw_source
 
     context, resolved_identity, resolved_admin = _resolve_session(
         context,
@@ -938,7 +956,9 @@ def restricted_tables(
         admin=admin,
     )
     root = _root(source)
-    if not can_access_source(root, context, identity=resolved_identity, admin=resolved_admin):
+    if not can_access_source(source, context, identity=resolved_identity, admin=resolved_admin):
+        if read := document_read(source):
+            return TableNames([read.table])
         # Every table, so a source that cannot list them raises rather than restricting none
         return TableNames(root.get_tables())
     catalog = _catalog_of(context)
@@ -947,7 +967,7 @@ def restricted_tables(
         return TableNames()
     denied: set[str] = set()
     for ref, tables_map in table_access.items():
-        if lookup_source(ref, context) is not root:
+        if _raw_source(ref, context) is not root:
             continue
         for table, perm in tables_map.items():
             if not can_access(perm, resolved_identity, admin=resolved_admin):
@@ -979,8 +999,10 @@ def _has_access_rules(
     *,
     section: Mapping[str, t.Any] | None = None,
 ) -> bool:
-    from .nodes import lookup_source
+    from .nodes import _raw_source
 
+    if document_read(source) or document_project(context):
+        return True
     if _labelled_source_permissions(source, context, section=section):
         return True
     _, table_access = _section_access_maps(context, section)
@@ -988,13 +1010,13 @@ def _has_access_rules(
         return False
     root = _root(source)
     return any(
-        any(not perm.is_empty for perm in tables_map.values()) and lookup_source(ref, context) is root
+        any(not perm.is_empty for perm in tables_map.values()) and _raw_source(ref, context) is root
         for ref, tables_map in table_access.items()
     )
 
 
 def has_access_rules(source: Source, context: Mapping[str, t.Any] | None = None) -> bool:
-    """Whether any ``access:`` rule in the catalog applies to ``source`` (its root) or one of its tables."""
+    """Whether the catalog or document policy restricts SQL on this source."""
     if context is None:
         from panel_flowdash import dashboard_context
 
@@ -1097,6 +1119,8 @@ def sql_access_denial(
     if not has_access_rules(source, context):
         return None
     if not can_access_source(source, context, app=app, identity=identity, admin=admin):
+        if document_read(source):
+            return DENIED, []
         return access_denied_source(getattr(source, "name", None) or "this source"), []
     if reads := file_reads(sql, source):
         return access_denied_file_reads(reads), []
@@ -1134,11 +1158,11 @@ def _metric_file_read_reason(
     section: Mapping[str, t.Any] | None = None,
 ) -> str | None:
     """Why a SQL metric is denied on a restricted source due to direct file reads or unparseable SQL."""
-    from .nodes import lookup_source
+    from .nodes import _raw_source
 
     if not ((sql := _metric_sql(target)) and source_ref):
         return None
-    source = lookup_source(source_ref, context)
+    source = _raw_source(source_ref, context)
     if source is None or not _has_access_rules(source, context, section=section):
         return None
     try:
@@ -1164,7 +1188,7 @@ def can_access_metric(
     to the metric itself and to its backing source and tables.
     """
     from .data import metric_tables
-    from .nodes import lookup_source
+    from .nodes import _raw_source
 
     context, resolved_identity, resolved_admin = _resolve_session(
         context,
@@ -1185,7 +1209,7 @@ def can_access_metric(
     ):
         return False
     for ref, table in metric_tables(target, context):
-        src = lookup_source(ref, context)
+        src = _raw_source(ref, context)
         if src is not None and not can_access_table(
             src,
             table,
