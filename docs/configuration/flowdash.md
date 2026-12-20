@@ -164,9 +164,11 @@ Use `IndexedLibrary(index)` to search tables and verify cell citations. Direct r
 
 Check the original before using the suggestions. Confidence is a heuristic, not a probability. A sparse grid can be a diagram, a heading can span columns, and `1,234` may have more than one interpretation. The detector skips borderless prose and limits each page to 16 grids, each with at most 64 columns and 4,096 positions. A page failure sets `page.table_error` and marks search coverage partial. The prose stays readable. A missing detector dependency stops publication with an installation hint.
 
-PDFium reads the text and a separate pdfplumber process finds the grids. Both read up to five pages per batch. In one quick run on Apple silicon with Python 3.14, extraction took 2.92 seconds for a generated 40-page PDF with one six-row table per page (73 ms per page, excluding indexing).
+PDFium reads the text and a separate pdfplumber process finds the grids. Locally, both read up to five pages per batch. In one quick run on Apple silicon with Python 3.14, extraction took 2.92 seconds for a generated 40-page PDF with one six-row table per page (73 ms per page, excluding indexing).
 
 The optional `PDFTables(launcher=...)` helper is only for reprocessing files that already passed the hosted queue. It needs `pdfplumber>=0.11.7,<0.12` and `/opt/parser/pdf_tables.py` in the pinned image. Never send an upload directly to `publish`.
+
+Folder sync preserves the indexed cells when the PDF and text parser are unchanged. In FlowDash, **Needs OCR** can also mean that table detection failed on a page. Check `page.table_error` before deciding whether the scan needs OCR.
 
 ### Recognize scanned PDF pages
 

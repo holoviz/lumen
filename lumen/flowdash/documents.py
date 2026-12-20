@@ -45,6 +45,7 @@ from ..documents.connectors.local import LocalConnector
 from ..documents.extractors import ocr
 from ..documents.index import PassageIndex, _read, ocr_count
 from ..documents.jobs import JobQueue
+from ..documents.library import compatible_profile
 from ..documents.models import Page
 from ..documents.policy import Access, Policy, unavailable
 from ..documents.progress import SyncProgress
@@ -524,8 +525,8 @@ class ProjectDocuments:
             row = store._current(db, document_id, version=version)
         key, size = row["blob_key"], row["size"]
         if (
-            not ocr.matches(row["parser_profile"], config.launcher.profile) or not 0 < size <= store._max_bytes or
-            not re.fullmatch("[0-9a-f]{32}", key)
+            not compatible_profile(row["parser_profile"], config.launcher.profile) or
+            not 0 < size <= store._max_bytes or not re.fullmatch("[0-9a-f]{32}", key)
         ):
             raise unavailable()
         return store._directory / key, size
@@ -1005,7 +1006,7 @@ class DocumentSession:
         if self._content_prefix is None:
             return None
         current = self._store.resolve(document_id, version=version)
-        if not ocr.matches(current.parser_profile, self._rights.settings.launcher.profile):
+        if not compatible_profile(current.parser_profile, self._rights.settings.launcher.profile):
             return None
         return f"{self._content_prefix}/lumen/documents/{current.document_id}/versions/{current.version}/content"
 

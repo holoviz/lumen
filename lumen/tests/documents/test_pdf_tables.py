@@ -1,5 +1,6 @@
 """Generated PDF tables with drawing coordinates independent of the reader."""
 
+import asyncio
 import json
 import os
 import sys
@@ -16,16 +17,20 @@ import pytest
 from lumen.documents import DocumentError, DocumentLibrary, worker
 from lumen.documents.chunking import _TOKEN, row_groups
 from lumen.documents.coords import quad
+from lumen.documents.extractors import ocr
 from lumen.documents.index import PassageIndex
 from lumen.documents.jobs import PDFTables
+from lumen.documents.library import compatible_profile
 from lumen.documents.models import Version
 from lumen.documents.policy import Access, Policy
 from lumen.documents.retrieval import IndexedLibrary
 from lumen.documents.store import SQLiteStore
 from lumen.documents.strategy import Tier
+from lumen.documents.sync import SyncJob
 from lumen.documents.tables import stitch
 from lumen.tests.documents.test_layout import at
 from lumen.tests.documents.test_pdf import _serialize, make_pdf, pypdf
+from lumen.tests.documents.test_sync import Folder
 
 pytestmark = pytest.mark.skipif(os.name != 'posix' or not find_spec('pdfplumber'), reason='Requires docs-tables on POSIX')
 
@@ -345,13 +350,37 @@ def test_missing_optional_extra_has_an_install_hint(monkeypatch):
         _ = PDFTables().profile
 
 
-def test_only_the_matching_text_parser_can_read_the_table_profile():
-    local = DocumentLibrary.parser_profile()
-    hosted = 'podman-v1:image'
-    for profile, base in [(PDFTables().profile, local), (PDFTables(launcher=AsyncMock(profile=hosted)).profile, hosted)]:
-        assert PDFTables.matches(profile, base)
-        assert not PDFTables.matches(profile, base + '-other')
-        assert not PDFTables.matches(profile + ':unknown', base)
+@pytest.mark.parametrize('hosted', [False, True], ids=['local', 'hosted'])
+@pytest.mark.parametrize('kind', ['plain', 'ocr', 'tables', 'unknown'])
+def test_compatible_profile(hosted, kind):
+    base = 'podman-v1:image' if hosted else DocumentLibrary.parser_profile()
+    launcher = AsyncMock(profile=base) if hosted else None
+    profile = {
+        'plain': base, 'ocr': ocr.profile(base, 'eng'),
+        'tables': PDFTables(launcher=launcher).profile, 'unknown': base + ':unknown',
+    }[kind]
+    assert compatible_profile(profile, base) == (kind != 'unknown')
+    assert not compatible_profile(profile, base + '-other')
+    assert not compatible_profile(profile + ':unknown', base)
+
+
+async def test_sync_preserves_indexed_tables_on_digest_and_validator_matches(queue):
+    folder = Folder()
+    data = make_pdf(sheet(ROWS))
+    folder.put('orders', data)
+    job = SyncJob(queue, queue.store.create_collection(Policy(assistant=True)), folder, trusted=True)
+    extractor = PDFTables()
+    version = await asyncio.to_thread(
+        job.index.publish, job.store.prepare(job.collection, 'orders'), BytesIO(data), title='orders.pdf',
+        parser_profile=extractor.profile, extract=extractor,
+    )
+
+    assert (await job.run()).unchanged == 1
+    assert folder.downloads == ['orders']
+    assert (await job.run()).unchanged == 1
+    assert folder.downloads == ['orders']
+    assert job.store.resolve(version.document_id) == version
+    assert job.index.read(version.document_id).tables[0].headers == HEADERS
 
 
 def test_hosted_detector_never_falls_back_to_local(monkeypatch):

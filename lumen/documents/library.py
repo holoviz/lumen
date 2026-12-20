@@ -26,6 +26,11 @@ def _profile():
         raise DocumentError('missing_extra', 'Install lumen[docs] to read PDF pages.') from exc
 
 
+def compatible_profile(current: str, base: str) -> bool:
+    """An OCR or table publication still matches its underlying text parser."""
+    return ocr.matches(current, base) or PDFTables.matches(current, base)
+
+
 def _check_encoding(page):
     if getattr(page, 'ocr_reason', None) == 'encoding':
         raise DocumentError('unmappable', 'Page needs OCR. Sync with local OCR enabled.')
@@ -140,7 +145,7 @@ class DocumentLibrary:
         if current.parser_profile.startswith(HOSTED_PROFILE) and self._launcher is None:
             raise DocumentError('containment_required', 'Hosted documents require the matching sandbox launcher.')
         profile = self.parser_profile() if self._launcher is None else self._launcher.profile
-        if not (ocr.matches(current.parser_profile, profile) or PDFTables.matches(current.parser_profile, profile)):
+        if not compatible_profile(current.parser_profile, profile):
             raise DocumentError('changed', 'Reprocess this document with the installed parser before reading it.')
         return current, None
 
