@@ -571,9 +571,14 @@ def build_project_routes(
     # Only FlowDash versions with the sign-in gate consume this routing option.
     routing = {"url_prefix": url_prefix} if url_prefix and hasattr(FlowDashApp, "_access_gate") else {}
     if candidate is not None and "documents" in candidate:
+        from panel_flowdash.editor import component_registry
+
         # Register the drop zone model before Bokeh sends the initial document.
         from . import add_documents  # noqa: F401
+        from .analysis import AnalysisNode
+        from .contracts import TABLE_ID
         from .documents import ProjectDocuments, document_app
+        from .nodes import SourceNode, SQLNode, TableNode
 
         if (
             data or analyses or analysis_access or upload_handlers or upload_dir or decision_model
@@ -596,8 +601,11 @@ def build_project_routes(
                 problem = candidate.problem(("documents",), "Check private document storage and input roots.")
                 raise ProjectError([problem]) from None
         _with_data_section(routing)
+        registry = component_registry({
+            SOURCE_ID: SourceNode, TABLE_ID: TableNode, SQL_ID: SQLNode, ANALYSIS_ID: AnalysisNode,
+        }, builtins=False)
         routes = app_class.build_routes(
-            project_dir=str(directory), project=candidate, registry={},
+            project_dir=str(directory), project=candidate, registry=registry,
             store=AssetStore(str(db_path)),
             include_builtin_components=False, **chat_options,
             **routing, **({"title": title} if title else {}),
