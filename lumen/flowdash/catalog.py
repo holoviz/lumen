@@ -428,12 +428,22 @@ def shared_read(key: tuple[Any, ...], read: Callable[[], Any]) -> Any:
             _READING.pop(key, None)
 
 
+def _catalog_readable(source: Source) -> bool:
+    # Access can change between listing the sources and drawing their metadata.
+    try:
+        require_access(source)
+    except PermissionError:
+        return False
+    return True
+
+
 def known_tables(source: Source) -> list[str] | None:
     """The tables ``source`` listed last, however long ago, or None when it has not listed them or failed to."""
     with _CACHE_LOCK:
         entry = _LISTINGS.get(source)
-    require_access(source)
-    return None if entry is None or entry[1] is None else list(entry[1])
+    if entry is None or entry[1] is None or not _catalog_readable(source):
+        return None
+    return list(entry[1])
 
 
 def listing_error(source: Source) -> str | None:
@@ -487,10 +497,9 @@ def remember_tables(source: Source, tables: Collection[str] | None, error: str |
 
 def cached_info(source: Source, table: str) -> TableInfo | None:
     """The rows, columns and description of ``table`` read within ``INFO_TTL``, without reading it."""
-    require_access(source)
     with _CACHE_LOCK:
         entry = _INFOS.get(source, {}).get(table)
-    if entry is None or time.monotonic() - entry[0] > INFO_TTL:
+    if entry is None or time.monotonic() - entry[0] > INFO_TTL or not _catalog_readable(source):
         return None
     return dataclasses.replace(entry[1])
 
@@ -635,7 +644,8 @@ def _text(value: Any) -> str:
 
 def table_description(source: Source, table: str) -> str:
     """The table's own description, without querying the source."""
-    require_access(source)
+    if not _catalog_readable(source):
+        return ""
     described = (source.descriptions or {}).get(table) or (source.metadata or {}).get(table)
     return _text(described.get("description")) if isinstance(described, Mapping) else ""
 
@@ -654,7 +664,7 @@ def known_info(source: Source, table: str) -> TableInfo | None:
         rows, columns = _table_metadata(source, table, source._get_schema_cache() or {})
     except Exception:
         return None
-    if columns is None:
+    if columns is None or not _catalog_readable(source):
         return None
     return TableInfo(rows=rows, columns=columns, description=table_description(source, table))
 

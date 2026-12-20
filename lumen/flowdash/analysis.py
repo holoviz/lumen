@@ -65,7 +65,8 @@ from .access import (
 from .checks import CheckDiagnostic, pipeline_columns
 from .choices import palette_presets
 from .documents_tables import (
-    DENIED, _DocumentSource, document_read, make_pipeline, require_access,
+    DENIED, _DocumentSource, checked_read, document_read, make_pipeline,
+    require_access,
 )
 from .nodes import (
     NODE_TIMEOUT, PIPELINE_TYPE, PREVIEW_ROWS, RESULT_LIMIT,
@@ -632,6 +633,12 @@ def run_analysis(
     if is_failure(pipeline):
         raise ValueError(f"The input failed: {failure_text(pipeline)}")
     label = name or _entry_name(entry)
+    with checked_read(pipeline):
+        return _run_analysis(entry, pipeline, params, label, limit, timeout)
+
+
+def _run_analysis(entry: Any, pipeline: Any, params: Mapping[str, Any] | None, label: str,
+                  limit: int, timeout: float) -> AnalysisResult:
     read = document_read(pipeline)
     if read:
         session = read.context
@@ -648,28 +655,24 @@ def run_analysis(
     if isinstance(context.get("pipeline"), Pipeline):
         if not _check_applies_sync(entry, context["pipeline"], timeout=max(timeout, ANALYSIS_TIMEOUT)):
             raise ValueError(f"Analysis {label!r} does not apply to this pipeline.")
-    if read:
-        read.require()
     raw = instance(data, context)
     if inspect.isawaitable(raw):
         raw = _run_coroutine_sync(raw, timeout=max(timeout, ANALYSIS_TIMEOUT))
-    if read:
-        read.require()
     result = classify_result(raw, label)
     if read and result.kind in ("view", "object"):
         # The graph would retain an unguarded object after its parent is revoked.
         raise PermissionError("Document analyses must return tabular results.")
     if read and result.pipeline is not None:
-        # An analysis can return a fresh in-memory pipeline, unrelated to the
-        # input source. Keep its bounded rows behind the same live policy.
-        output = result.pipeline
-        if parent := document_read(output):
-            if parent.revoked is not read.revoked:
+        # A returned frame is already materialized. Don't query the unconfined
+        # InMemorySource that classify_result creates for ordinary projects.
+        if result.data is not None:
+            frame = result.data
+        else:
+            parent = document_read(result.pipeline)
+            if not parent or parent.revoked is not read.revoked:
                 raise PermissionError(DENIED)
             read = read.narrow(*parent.checks)
-        elif not isinstance(output.source, InMemorySource):
-            raise PermissionError(DENIED)
-        frame = as_pandas(nw.from_native(fetch(output, limit + 1, timeout)))
+            frame = as_pandas(nw.from_native(fetch(result.pipeline, limit + 1, timeout)))
         table = _slug_table(label)
         source = _DocumentSource.from_frame(read, table, frame.head(limit))
         guarded = make_pipeline(source=source, table=table, name=table, data=frame.head(limit))

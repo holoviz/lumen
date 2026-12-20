@@ -137,9 +137,11 @@ For PDFs already published to a project store, `await reader.prepare_search(inde
 
 Install `lumen[docs-tables]` to look for ruled tables and simple rows separated by horizontal rules. `PDFTables` uses a separate parser profile and never creates a SQL source. Use `PassageIndex.publish` only for **trusted local files**. It bypasses queue validation and lease checks. The hosted queue does not publish tables.
 
-FlowDash keeps SQL access separate from document search. In a document session, every SQL source must use a private in-memory DuckDB connection locked down with `source.lock_down([])`. This includes sources unrelated to the documents, since an open connection could read the same files. Projects without documents are unaffected.
+FlowDash keeps SQL access separate from document search. In a document session, every SQL source must use a private in-memory DuckDB connection locked down with `source.lock_down([])`. This includes sources unrelated to the documents, since an open connection could read the same files. Projects without documents don't require locked connections.
 
-Document tables are not available in the catalog or to the SQL assistant. The internal execution path checks the parent version and permissions again before returning cached rows. Only pipeline outputs can carry those checks downstream, so raw DataFrame ports and analyses returning arbitrary objects or views are unavailable for these tables.
+FlowDash doesn't publish document tables in the catalog. In a document session the assistant cannot read these tables or inspect the dashboard, even if you can.
+
+Each pipeline read checks the parent document version and permissions, including when it returns cached rows. Revoking access blocks new reads, but cannot recall DataFrames or numbers already delivered to other nodes. An analysis on a document table must return a frame or a pipeline over the same document rather than a view or an arbitrary object.
 
 Use the `store` from the local queue example and grant assistant access only if you intend to search these documents:
 

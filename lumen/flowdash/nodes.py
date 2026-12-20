@@ -46,7 +46,7 @@ from concurrent.futures import (
     Future, ThreadPoolExecutor, TimeoutError as FutureTimeout,
 )
 from contextlib import contextmanager
-from contextvars import ContextVar
+from contextvars import ContextVar, copy_context
 from decimal import Decimal
 from typing import Any, ClassVar
 
@@ -108,8 +108,8 @@ from .contracts import (
 )
 from .data import sql_tables
 from .documents_tables import (
-    DENIED, DOCUMENT_ENGINES, confined, document_project, document_read,
-    make_pipeline, require_access,
+    DENIED, DOCUMENT_ENGINES, checked_read, confined, document_project,
+    document_read, make_pipeline, require_access,
 )
 from .metrics import (
     METRICS_KEY, Metric, MetricError, MetricPreFilter, Query, aggregate,
@@ -566,13 +566,14 @@ def primed_result(source: BaseSQLSource, sql: str, frame: Any) -> Iterator[None]
 
 def execute(source: BaseSQLSource, sql: str, timeout: float = QUERY_TIMEOUT) -> Any:
     """Run ``sql`` on ``source`` in a worker thread, stopping it after ``timeout`` seconds."""
-    require_access(source)
-    if not document_read(source) and (primed := (_PRIMED.get() or {}).pop((id(source), sql), None)) is not None:
-        return primed
-    with ThreadPoolExecutor(1) as pool:
-        result = pool.submit(asyncio.run, source.execute_with_timeout(sql, timeout)).result()
-    require_access(source)
-    return result
+    with checked_read(source):
+        if not document_read(source) and (primed := (_PRIMED.get() or {}).pop((id(source), sql), None)) is not None:
+            return primed
+        with ThreadPoolExecutor(1) as pool:
+            query = source.execute_with_timeout(sql, timeout)
+            if document_read(source):
+                return pool.submit(copy_context().run, asyncio.run, query).result()
+            return pool.submit(asyncio.run, query).result()
 
 
 def compile_sql(source: Source, sql: str, table: str, limit: int = RESULT_LIMIT,
@@ -602,7 +603,15 @@ def compile_sql(source: Source, sql: str, table: str, limit: int = RESULT_LIMIT,
         raise ValueError(f"The source failed: {failure_text(source)}")
     if not isinstance(source, BaseSQLSource):
         raise ValueError(f"{type(source).__name__} does not run SQL.")
-    context = dashboard_context() if context is None else context
+    if context is None:
+        editor = current_dashboard()
+        context = editor.context if editor is not None else {}
+    with checked_read(source, context):
+        return _compile_sql(source, sql, table, limit, timeout, context, node)
+
+
+def _compile_sql(source: BaseSQLSource, sql: str, table: str, limit: int, timeout: float,
+                 context: Mapping[str, Any], node: str | None) -> Pipeline:
     if document_read(source) or document_project(context):
         if denied := sql_access_denied(sql, source, context):
             raise PermissionError(denied)
@@ -617,7 +626,6 @@ def compile_sql(source: Source, sql: str, table: str, limit: int = RESULT_LIMIT,
     # The full statement with the cap as the pipeline's last step, so a filter or an aggregate
     # downstream goes into the query ahead of the cap and reads every row of the result.
     if read := document_read(source):
-        read.require(context)
         kwargs["read"] = read
     query_source = root.create_sql_expr_source({table: _derived_table(statement, root.dialect)}, **kwargs)
     reads_from(query_source, root)
@@ -1240,7 +1248,11 @@ def fetch(pipeline: Pipeline, limit: int = RESULT_LIMIT, timeout: float = NODE_T
 
 
 def _fetch(pipeline: Pipeline, limit: int, timeout: float, *, probe: bool) -> Any:
-    require_access(pipeline)
+    with checked_read(pipeline):
+        return _fetch_rows(pipeline, limit, timeout, probe=probe)
+
+
+def _fetch_rows(pipeline: Pipeline, limit: int, timeout: float, *, probe: bool) -> Any:
     transforms = pipeline.sql_transforms
     at = _limit_start(transforms)
     cap = min((t.limit for t in transforms[at:] if t.limit is not None), default=None)
@@ -1253,16 +1265,13 @@ def _fetch(pipeline: Pipeline, limit: int, timeout: float, *, probe: bool) -> An
         cached = fetched.data
         covered = cached is not None and (fetched.requested >= rows or len(cached) < fetched.requested)
     if covered:
-        result = _isolated(cached if len(cached) <= rows else cached.head(rows))
-        require_access(pipeline)
-        return result
+        return _isolated(cached if len(cached) <= rows else cached.head(rows))
 
     query = pipeline
     if probe and cap == limit:
         wider = SQLLimit(limit=rows, write=pipeline.source.dialect)
         query = _clone(pipeline, sql_transforms=[*transforms[:at], wider])
     data, cached = _read_rows(pipeline, query, rows, timeout)
-    require_access(pipeline)
     with _SOURCE_CACHE_LOCK:
         if fetched.data is None or rows > fetched.requested:
             fetched.requested, fetched.limit, fetched.data = rows, limit, cached
@@ -3333,8 +3342,6 @@ class DataNode(GlobalFilterTarget, LumenNode):
             return None
         if is_failure(self.pipeline):
             raise ValueError(f"The input failed: {failure_text(self.pipeline)}")
-        if document_read(self.pipeline):
-            raise PermissionError("Keep document results on a pipeline instead of a stored DataFrame port.")
         return fetch(self.pipeline, row_ceiling(self.editor))
 
     @param.output(param.DataFrame)

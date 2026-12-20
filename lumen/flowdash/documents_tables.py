@@ -4,34 +4,38 @@ A host binds one immutable table per session and private DuckDB connection.
 The host's policy must return the current, non-repeating revision only while
 both the publication and its exact parent version are ready and readable by
 this session. Returning None, changing revision or removing the binding
-invalidates even previously compiled results. A new revision needs a fresh
-source. Already delivered copies cannot be recalled.
+invalidates even previously compiled results. Bind a fresh source after a
+revision change or any None from the session policy, even if the table was
+only temporarily unavailable.
 
 Document projects only accept confined engines, including for unrelated
 queries. Human permission does not grant model access: these sources are
-not available to the assistant or metadata enrichment. Keep results on
-pipeline ports: the graph stores a raw DataFrame, arbitrary object or view
-without a way to recheck access when another node reads it.
+not available to the assistant or metadata enrichment. Pipeline reads
+recheck access. Like rendered views, DataFrames and numbers already
+delivered to other nodes cannot be recalled.
 """
 from __future__ import annotations
 
 import logging
 import threading
 
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from functools import wraps
 from typing import Any
+from weakref import WeakSet
 
 import duckdb
 import pandas as pd
 import param
 
-from panel_flowdash import dashboard_context
+from panel_flowdash import current_dashboard, dashboard_context
 from panel_flowdash.auth import Identity
 
 from ..pipeline import DataFrame, Pipeline, _SchemaParam
-from ..sources.base import InMemorySource, Source
+from ..sources.base import Source
 from ..sources.duckdb import DuckDBSource
 from .project import DOCUMENT_SERVICE, DOCUMENT_SESSION
 
@@ -39,6 +43,8 @@ logger = logging.getLogger(__name__)
 
 DENIED = "You do not have permission to read this document table."
 DOCUMENT_ENGINES = "lumen.document_engines"
+_CONFINED: WeakSet[duckdb.DuckDBPyConnection] = WeakSet()
+_ACTIVE: ContextVar[dict[threading.Event, Mapping[str, Any] | None] | None] = ContextVar("document_reads", default=None)
 
 
 def document_project(context: Mapping[str, Any]) -> bool:
@@ -51,7 +57,10 @@ def document_project(context: Mapping[str, Any]) -> bool:
 
 def confined(source: Source) -> bool:
     """Check the running engine, not its requested configuration or a path blocklist."""
-    if not isinstance(source, DuckDBSource) or source.connection is None or source.uri not in ("", ":memory:"):
+    if not isinstance(source, DuckDBSource) or source.uri not in ("", ":memory:"):
+        return False
+    connection = source.connection
+    if connection is None:
         return False
     if not source._owns_connection and not document_read(source):
         # Only a tracked result can borrow its root's connection. A second
@@ -62,10 +71,14 @@ def confined(source: Source) -> bool:
         root = root_of(query_source_of(source))
         if not isinstance(root, DuckDBSource) or not root._owns_connection or document_read(root):
             return False
-        if source.connection is not root.connection:
+        if connection is not root.connection:
             return False
+    # DuckDB cannot unlock a locked configuration. Ownership and the
+    # connection itself can change, so only reuse the settings check.
+    if connection in _CONFINED:
+        return True
     try:
-        with source.connection.cursor() as cursor:
+        with connection.cursor() as cursor:
             settings = cursor.execute("""
                 SELECT current_setting('lock_configuration'), current_setting('enable_external_access'),
                        current_setting('allowed_directories'), current_setting('allowed_paths'),
@@ -73,7 +86,10 @@ def confined(source: Source) -> bool:
             """).fetchone()
     except duckdb.Error:
         return False
-    return settings == (True, False, [], [], '')
+    if settings != (True, False, [], [], ''):
+        return False
+    _CONFINED.add(connection)
+    return True
 
 
 def document_read(value: Any) -> _Read | None:
@@ -96,7 +112,8 @@ def require_access(value: Any, context: Mapping[str, Any] | None = None) -> None
         context = dashboard_context() if context is None else context
         if document_project(context):
             source = value.source if isinstance(value, Pipeline) else value
-            if not isinstance(source, InMemorySource) and not confined(source):
+            # In-memory rows alone give no assurance about the engine that reads them.
+            if not confined(source):
                 raise PermissionError("Document projects require a confined query engine.")
 
 
@@ -105,13 +122,30 @@ def make_pipeline(*, source: Source, **params) -> Pipeline:
     return cls(source=source, **params)
 
 
+@contextmanager
+def checked_read(value: Any, context: Mapping[str, Any] | None = None) -> Iterator[None]:
+    """Share the parent policy check only within one read, including its SQL worker."""
+    require_access(value, context)
+    read = document_read(value)
+    if not read or read.revoked in (_ACTIVE.get() or {}):
+        yield
+    else:
+        active = {read.revoked: context}
+        token = _ACTIVE.set(active)
+        try:
+            yield
+        finally:
+            # A task with a copy of this context must not keep the grant.
+            active.clear()
+            _ACTIVE.reset(token)
+    require_access(value, context)
+
+
 def _checked(method):
     @wraps(method)
     def checked(self, *args, **kwargs):
-        self._read.require()
-        result = method(self, *args, **kwargs)
-        self._read.require()
-        return result
+        with checked_read(self):
+            return method(self, *args, **kwargs)
 
     return checked
 
@@ -147,18 +181,20 @@ class _Read:
         if _raw_source(self.ref, context) is not root:
             return False
         try:
-            current = self.policy(self.context, self.publication, self.parent_version)
-            if not self.revision or current != self.revision:
-                self.revoked.set()
-                return False
-            if context is not self.context and self.policy(context, self.publication, self.parent_version) != current:
-                return False
+            active = _ACTIVE.get() or {}
+            if self.revoked not in active:
+                current = self.policy(self.context, self.publication, self.parent_version)
+                if not self.revision or current != self.revision:
+                    self.revoked.set()
+                    return False
+            if context is not self.context and context is not active.get(self.revoked):
+                if self.policy(context, self.publication, self.parent_version) != self.revision:
+                    return False
             rules = [*source_permissions(root, self.context), *table_permissions(root, self.table, self.context)]
             return all(can_access(p, identity, admin=lambda: session_is_admin(self.context)) for p in rules) and all(
                 check() for check in self.checks
             )
         except Exception as exc:  # cleanup: ignore[blind-except] Fail closed for arbitrary host callbacks.
-            # Host policy errors can contain private names and storage details.
             logger.warning("Document table access check failed (%s).", type(exc).__name__)
             return False
 
@@ -166,7 +202,8 @@ class _Read:
         from .access import session_identity
 
         if context is None:
-            context = dashboard_context() or self.context
+            editor = current_dashboard()
+            context = editor.context if editor is not None else self.context
         if not self.allows(context, session_identity(context)):
             raise PermissionError(DENIED)
 
@@ -243,10 +280,8 @@ class _DocumentSource(DuckDBSource):
 
 class _Rows(DataFrame):
     def __get__(self, obj, objtype):
-        require_access(obj)
-        rows = super().__get__(obj, objtype)
-        require_access(obj)
-        return rows
+        with checked_read(obj):
+            return super().__get__(obj, objtype)
 
 
 class _Schema(_SchemaParam):

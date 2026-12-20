@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import weakref
 
+from contextvars import copy_context
 from dataclasses import replace
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pandas as pd
 import pytest
@@ -32,19 +34,23 @@ from lumen.flowdash.access import (
 )
 from lumen.flowdash.analysis import ANALYSES_ACCESS_KEY, run_analysis
 from lumen.flowdash.catalog import (
-    assistant_tables, cached_info, catalog_tables, known_tables, list_tables,
-    table_detail,
+    assistant_tables, cached_info, catalog_tables, known_info, known_tables,
+    list_tables, table_description, table_detail,
 )
 from lumen.flowdash.choices import filter_choices
-from lumen.flowdash.documents_tables import _DocumentSource, _Read
+from lumen.flowdash.documents_tables import (
+    _DocumentSource, _Read, confined, require_access,
+)
 from lumen.flowdash.metadata import DescriptionStore, enrich_table
 from lumen.flowdash.metrics import Measure, Metric, Query
 from lumen.flowdash.nodes import (
     column_values, compile_sql, fetch, filtered_pipeline, metric_pipeline,
-    pipeline_frame, pipeline_queryable, primed_result, result_source,
-    sql_completions, sql_node_statement, table_pipeline,
+    pipeline_frame, pipeline_number, pipeline_queryable, primed_result,
+    result_source, sql_completions, sql_node_statement, table_pipeline,
 )
 from lumen.flowdash.results import merge
+from lumen.pipeline import Pipeline
+from lumen.sources.base import InMemorySource
 from lumen.sources.duckdb import DuckDBSource
 
 PUBLICATION = "e2e8c60cf3854d97a2724e793219ad8d"
@@ -63,9 +69,10 @@ def session():
         identity = Identity(user)
         bind_identity(editor, identity, admin=True)
         context = editor.context
-        state = SimpleNamespace(ready=True, revision="r1", readers={"ana"}, version=VERSION)
+        state = SimpleNamespace(ready=True, revision="r1", readers={"ana"}, version=VERSION, calls=0)
 
         def policy(context, publication, version):
+            state.calls += 1
             if publication not in context.get("scope", {PUBLICATION}) or version != state.version or not state.ready:
                 return None
             return state.revision if session_identity(context).user in state.readers else None
@@ -113,6 +120,36 @@ def test_identical_sql_in_two_sessions_and_an_alias(session):
         assert "private_orders" not in str(sql_completions({}, {"source": owner.source}))
 
 
+def test_compile_and_fetch_check_policy_at_operation_boundaries(session):
+    s = session()
+    with _current(weakref.ref(s.editor)):
+        s.state.calls = 0
+        result = compile_sql(s.source, SQL, "totals")
+        compiled = s.state.calls
+        assert fetch(result).total.tolist() == [25]
+        assert compiled >= 2
+        assert s.state.calls - compiled >= 2
+        assert s.state.calls <= 6
+
+
+def test_analysis_does_not_grant_access_to_a_narrower_scope_or_later_task(session):
+    s = session()
+    pipeline = compile_sql(s.source, SQL, "totals", context=s.context)
+    contexts = []
+
+    class Capture(Analysis):
+        def __call__(self, pipeline, context):
+            contexts.append(copy_context())
+            assert lookup_source("book", dict(s.context, scope=set())) is None
+            return pipeline.data
+
+    s.context[ANALYSES_KEY]["capture"] = Capture
+    run_analysis(Capture, pipeline, name="capture")
+    s.state.ready = False
+    with pytest.raises(PermissionError):
+        contexts[0].run(fetch, pipeline)
+
+
 def test_narrower_scope_rechecks_previously_read_results(session):
     s = session()
     result = compile_sql(s.source, SQL, "totals", context=s.context)
@@ -156,6 +193,7 @@ def test_materialized_results_follow_the_parent(session, change):
     again = compile_sql(derived, "SELECT * FROM totals", "again", context=s.context)
     assert again.data.total.tolist() == [25]
     assert list_tables(s.source) == ["private_orders"]
+    assert known_info(derived, "totals").columns == ["total"]
     if change == "unbind":
         s.context[SOURCES_KEY].clear()
     else:
@@ -163,14 +201,17 @@ def test_materialized_results_follow_the_parent(session, change):
     for read in (
         lambda: result.data, lambda: again.schema, lambda: fetch(again), lambda: fetch(filtered),
         lambda: result_source(result), lambda: pipeline_queryable(table).to_frame(),
-        lambda: column_values(table, "amount"), lambda: known_tables(s.source),
-        lambda: cached_info(s.source, "private_orders"), lambda: table_detail(s.source, "private_orders"),
+        lambda: column_values(table, "amount"), lambda: table_detail(s.source, "private_orders"),
         lambda: run_analysis(Double, result, name="double"),
         lambda: compile_sql(derived, "SELECT * FROM totals", "more", context=s.context),
     ):
         with pytest.raises(PermissionError):
             read()
     assert not derived.tables
+    assert known_tables(s.source) is None
+    assert known_info(derived, "totals") is None
+    assert cached_info(s.source, "private_orders") is None
+    assert table_description(s.source, "private_orders") == ""
 
 
 async def test_filter_options_and_cached_rows_stay_revoked_until_a_new_binding(session):
@@ -281,14 +322,63 @@ def test_analysis_and_dashboard_reuse(session, deny):
     assert "private_orders" not in str(report)
 
 
-def test_a_stored_dataframe_port_cannot_retain_document_rows(session):
+@pytest.mark.parametrize("convert", [pipeline_frame, pipeline_number, None], ids=["DataFrame", "Number", "Lumen/data"])
+def test_revocation_blocks_new_port_reads_but_not_delivered_values(session, convert):
     s = session()
     _dashboard(s)
-    s.ops.add_node("Lumen/data", {}, name="stored")
-    s.ops.connect("totals.result", "stored.pipeline")
-    node = s.editor.node_component(s.ops.instance_id("stored"))
-    assert is_failure(node.data())
-    assert "DataFrame port" in node._error
+    pipeline = s.ops.node_output("totals.result")
+    if convert is None:
+        s.ops.add_node("Lumen/data", {}, name="stored")
+        s.ops.connect("totals.result", "stored.pipeline")
+        node = s.editor.node_component(s.ops.instance_id("stored"))
+        delivered = node.data()
+    else:
+        delivered = convert(pipeline, s)
+    s.state.ready = False
+    if convert is None:
+        assert is_failure(node.data())
+    else:
+        with pytest.raises(PermissionError):
+            convert(pipeline, s)
+    assert (delivered if convert is pipeline_number else delivered.total.item()) == 25
+
+
+def test_document_analysis_cannot_query_an_unbound_pipeline(session):
+    s = session()
+    pipeline = compile_sql(s.source, SQL, "totals", context=s.context)
+
+    class Other(Analysis):
+        def __call__(self, pipeline, context):
+            source = InMemorySource(tables={"rows": pd.DataFrame({"value": [1]})})
+            return Pipeline(source=source, table="rows")
+
+    s.context[ANALYSES_KEY]["other"] = Other
+    with pytest.raises(PermissionError):
+        run_analysis(Other, pipeline, name="other")
+
+
+def test_document_session_rejects_unbound_in_memory_sources(session):
+    s = session()
+    source = InMemorySource(tables={"rows": pd.DataFrame({"value": [1]})})
+    assert not can_access_source(source, s.context)
+    with pytest.raises(PermissionError, match="confined"):
+        require_access(source, s.context)
+
+
+def test_confinement_is_cached_only_for_the_locked_connection(monkeypatch):
+    source = DuckDBSource()
+    try:
+        assert not confined(source)
+        source.lock_down([])
+        with monkeypatch.context() as patch:
+            connection = Mock(wraps=source.connection)
+            patch.setattr(source, "_connection", connection)
+            assert confined(source)
+            assert confined(source)
+            assert connection.cursor.call_count == 1
+    finally:
+        source.close()
+    assert not confined(source)
 
 
 def test_all_engines_in_a_document_project_must_be_confined(session, tmp_path):
