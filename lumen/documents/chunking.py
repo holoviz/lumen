@@ -6,7 +6,9 @@ import unicodedata
 from collections.abc import Iterator
 from dataclasses import dataclass, field
 
-from .models import Block, Page, line_blocks
+from .models import (
+    Block, Page, TableCandidate, TableCell, line_blocks,
+)
 
 # Offline estimate: up to three ASCII letters or two digits per token. Count
 # punctuation, whitespace and non-ASCII characters individually, keeping CRLF together.
@@ -64,6 +66,77 @@ def source_windows(source: Source):
         if text.strip():
             for start, end in windows(text):
                 yield first + start, first + end
+
+
+@dataclass(frozen=True, slots=True)
+class CellRef:
+    cell: TableCell
+    start: int
+    end: int
+
+
+@dataclass(frozen=True, slots=True)
+class RowGroup:
+    """The heading is ranking context only. Each reference addresses original page text."""
+
+    heading: str
+    refs: tuple[CellRef, ...]
+    oversized: bool = False
+
+
+def row_groups(page: Page, table: TableCandidate, *, cap: int = 600) -> Iterator[RowGroup]:
+    if type(cap) is not int or cap < 1:
+        raise ValueError('Specify a positive token budget.')
+    if (page.document_id, page.version, page.extraction_id) != (table.document_id, table.version, table.extraction_id):
+        raise ValueError('Table does not belong to this extraction.')
+    heading = ' '.join(table.headers)
+    cost = len(_TOKEN.findall(heading)) + 1
+    if cost > cap // 2:
+        # Long headers have their own evidence windows, like other oversized rows.
+        heading, cost = '', 0
+    group = []
+    remaining = limit = cap - cost
+    for row in table.rows:
+        refs = [CellRef(cell, a, b) for cell in row if cell.page == page.page for a, b in cell.ranges]
+        if not refs:
+            continue
+        size = sum(len(_TOKEN.findall(page.text[r.start:r.end])) + 1 for r in refs) - 1
+        if group and (size + 1 > remaining or row[0].row == table.header_rows):
+            yield RowGroup(heading, tuple(group))
+            group = []
+            remaining = limit
+        if size > limit:
+            for ref in refs:
+                for a, b in windows(page.text[ref.start:ref.end], target=limit, cap=limit, overlap=0):
+                    yield RowGroup(heading, (CellRef(ref.cell, ref.start + a, ref.start + b),), oversized=True)
+            continue
+        remaining -= size + bool(group)
+        group.extend(refs)
+    if group:
+        yield RowGroup(heading, tuple(group))
+
+
+def table_windows(page: Page):
+    """A group's bounding offsets identify it even on a column-major page."""
+    for table in page.tables:
+        for group in row_groups(page, table):
+            yield (min(r.start for r in group.refs), max(r.end for r in group.refs)), group
+
+
+def index_windows(source: Source):
+    if not isinstance(source, Page) or not source.tables:
+        headings = () if isinstance(source, Page) else source.headings
+        for start, end in source_windows(source):
+            yield start, end, source.text[start:end], headings
+        return
+    cells = {(a, b) for a, b, _, _ in source.cell_ranges()}
+    for first, last in source.search_ranges():
+        if (first, last) not in cells and source.text[first:last].strip():
+            for a, b in windows(source.text[first:last]):
+                yield first + a, first + b, source.text[first + a:first + b], ()
+    for (start, end), group in table_windows(source):
+        literal = ' '.join(source.text[r.start:r.end] for r in group.refs)
+        yield start, end, literal, (group.heading,)
 
 
 @dataclass(frozen=True, slots=True)

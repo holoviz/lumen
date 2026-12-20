@@ -24,16 +24,17 @@ from collections.abc import (
     Callable, Iterable, Iterator, Sequence,
 )
 from contextlib import contextmanager
+from dataclasses import asdict
 from itertools import batched
 from typing import TYPE_CHECKING, BinaryIO
 from uuid import uuid4
 
 from .chunking import (
-    WORD, Section, Source, fold, source_windows,
+    WORD, Section, Source, fold, index_windows,
 )
 from .coords import PageGeometry, Quad
 from .models import (
-    DocumentError, LayoutSpan, Page, Version,
+    DocumentError, LayoutSpan, Page, TableCandidate, TableCell, Version,
 )
 from .policy import unavailable
 from .retrieval import SearchResult, ranked_passages
@@ -201,12 +202,27 @@ def _encode(build, source):
         g = source.geometry
         layout = [(s.start, s.end, s.kind, s.region) for s in source.layout]
         geometry = json.dumps((g.media_box, g.crop_box, g.rotation, g.user_unit, source.page_count, source.status, layout))
+        if source.tables or source.table_error:
+            headings = {'tables': [asdict(table) for table in source.tables], 'error': source.table_error}
         glyphs = Glyphs.pack(source.quads)
     else:
         locator = source.locator
         headings = source.headings
     blocks = json.dumps([(b.start, b.text) for b in source.blocks], ensure_ascii=False)
     return build, locator, blocks, json.dumps(headings), geometry, glyphs
+
+
+def _table(record):
+    def cell(data):
+        data['quad'] = tuple(map(tuple, data['quad']))
+        data['ranges'] = tuple(map(tuple, data['ranges']))
+        data['warnings'] = tuple(data['warnings'])
+        return TableCell(**data)
+
+    for field in ('headers', 'pages', 'columns', 'warnings'):
+        record[field] = tuple(record[field])
+    record['rows'] = tuple(tuple(map(cell, row)) for row in record['rows'])
+    return TableCandidate(**record)
 
 
 def _read(db, row, locator) -> Source:
@@ -229,7 +245,9 @@ def _read(db, row, locator) -> Source:
         glyphs = tuple(tuple(map(tuple, q)) if q else None for q in json.loads(data['glyphs']))
     if len(glyphs) != len(text):
         raise DocumentError('corrupt', 'Glyph data does not match the page text.')
-    return Page(row['document_id'], row['version'], row['extraction_id'], locator, count, geometry, status, text, glyphs, layout)
+    metadata = json.loads(data['headings'] or '[]') or {}
+    return Page(row['document_id'], row['version'], row['extraction_id'], locator, count, geometry, status, text,
+                glyphs, layout, tuple(map(_table, metadata.get('tables', ()))), metadata.get('error'))
 
 
 def _terms(words):
@@ -255,19 +273,19 @@ def _rows(build, version, sources, max_chars=MAX_INDEXED_CHARS):
                 ) or len(source.quads) != len(source.text)
             ):
                 raise DocumentError('invalid_page', 'Inconsistent page sequence or glyphs.')
-            heading = ''
         else:
             if pages or not isinstance(source.locator, str) or not source.locator.strip():
                 raise ValueError('Provide only pages or only named sections.')
             if source.locator in locators:
                 raise ValueError('Section locators must be unique.')
             locators.add(source.locator)
-            heading = _terms(WORD.findall(fold(' '.join(source.headings))))
+
         data = _encode(build, source)
-        partial = isinstance(source, Page) and source.status == 'needs_ocr'
+        partial = isinstance(source, Page) and (source.status == 'needs_ocr' or source.table_error is not None)
         locator = data[1]
-        for start, end in source_windows(source):
-            literal = fold(source.text[start:end]).replace('\r\n', ' ')
+        for start, end, text, headings in index_windows(source):
+            heading = _terms(WORD.findall(fold(' '.join(headings)))) if headings else ''
+            literal = fold(text).replace('\r\n', ' ')
             words = WORD.findall(literal)
             chunk = build, locator, start, end, literal, _terms(words), heading, max(1, len(words))
             yield data, chunk, partial
