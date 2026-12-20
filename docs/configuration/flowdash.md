@@ -252,7 +252,7 @@ documents:
   assistant_models: []
 ```
 
-Run `lumen serve flowdash.yaml` with your Panel sign-in options and a single Tornado process. The server checks Podman at startup and refuses session reuse, warmup, reload, extra threads, Panel's admin dashboard, session history, REST endpoints and plugins. Only `general`, `permissions`, `theme` and `users` can accompany `documents`, so serve data sources, table uploads, SQL components and agents separately. The upload flag and model list set policy for integrations without adding an upload form or sending anything to a model.
+Run `lumen serve flowdash.yaml` with your Panel sign-in options and a single Tornado process. The server checks Podman at startup and refuses session reuse, warmup, reload, extra threads, Panel's admin dashboard, session history, REST endpoints and plugins. Only `general`, `permissions`, `theme` and `users` can accompany `documents`, so serve data sources, table uploads and SQL components separately. The upload flag sets policy for integrations without adding an upload form.
 
 When `app.editor.context["lumen.document_session"]` is present, server-side integrations can call `list()` on it to get the file metadata visible to that session. An admin can call `create_collection()` to get a private collection ID, but cannot read another person's private files. Use `create_collection(delegated=True)` for delegated credentials. These collections always stay owner-only. Use `set_policy(collection_id, Policy(readers=frozenset({"bob"})))` with `lumen.documents.policy.Policy` to invite a reader to an ordinary collection. `for_assistant(model, consent=True)` also requires a listed model, assistant permission and `assistant=True` on every applicable stored policy.
 
@@ -261,6 +261,16 @@ Open **Data > Documents** (`/data/documents`) to browse the files you can read. 
 As a named admin, choose **Connect folder**, an approved root alias and optionally a relative subfolder. Enter comma-separated filename patterns such as `Report*.pdf, Summary*.PDF` to narrow the recursive scan. **Estimate** counts matching PDFs and bytes without downloading files. Choose a manual, hourly, daily or weekly schedule and select **Start sync**. Each connection creates a private collection. Discovery pauses for confirmation above 10,000 files or 25 GiB. You can cancel instead and connect a smaller folder.
 
 Only the collection's admin owner sees the queue and can pause, resume, cancel or retry it. Opening a queued file prioritizes it. **Retry failed** retries only the failed files from that scan. Use **Sync now** instead if files have changed. Pausing keeps the checkpoint across restarts. Closing the page stops progress updates, not the sync.
+
+#### Ask about signed-in documents
+
+To enable private chat, list each approved model under `documents.assistant_models` and pass its ID to `--agent-model` at startup. For example, set `assistant_models: ["ollama:gemma3"]` and run `lumen serve flowdash.yaml --agent-model ollama:gemma3` with your sign-in options. If a model can't load, check its ID and provider credentials. Without compatible FlowDash private chat hooks, the library remains available but chat stays off.
+
+Turn on **Allow assistant access** for the collection. Ask lists only documents you and the assistant can read. Pick a collection or individual PDF before asking. Match each PDF to its collection by the first eight characters of the collection ID. Admins who manage a connected folder also see its root alias.
+
+Check the model and coverage, then choose **Allow this question** to send your question, filenames and excerpts. The prompt tells you when it will also send your last question and verified passages. Lumen can reuse them only if the model, selection and permissions still match. You can change the selection in Explore or use **Documents for this chat** in the dashboard drawer. Document questions can't run SQL or edit a dashboard. Schema-only sharing and personal data masking disable document chat.
+
+Small unindexed selections use direct page reads. For an indexed selection, search covers the published index and marks partial coverage if some files or pages are missing. As indexing finishes, the coverage count updates without rerunning your question. Check the numbered passages under **Sources**. A change to the selected files or their permissions clears the answer and selection. Changes to other collections leave the chat open. Private answers aren't saved. Revocation can't recall text already sent to a model or browser.
 
 #### Share and remove files
 

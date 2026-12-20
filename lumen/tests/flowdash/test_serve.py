@@ -708,7 +708,9 @@ def test_document_setup_failure_closes_folder(monkeypatch):
 
 
 def test_document_source_key_keeps_each_title_and_quote_on_one_line():
-    citation = SimpleNamespace(title="Results\n    [final].pdf", page=8, quote="  Net growth\r\n\r\n    was *28* percent.")
+    citation = SimpleNamespace(
+        title="Results\n    [final].pdf", page=8, quote="  Net growth\r\n\r\n    was *28* percent.", ocr_confidence=None,
+    )
     answer = documents._answer("Growth [1]", SimpleNamespace(citations=[citation]))
     assert answer.split("\n\n") == [
         r"Growth \[1\]", "**Sources**", r"\[1\] Results \[final\]\.pdf, page 8", r"“Net growth was \*28\* percent\.”",

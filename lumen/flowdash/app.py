@@ -572,14 +572,18 @@ def build_project_routes(
     # Only FlowDash versions with the sign-in gate consume this routing option.
     routing = {"url_prefix": url_prefix} if url_prefix and hasattr(FlowDashApp, "_access_gate") else {}
     if candidate is not None and "documents" in candidate:
-        from .documents import ProjectDocuments
+        from .documents import ProjectDocuments, document_app
 
         if (
-            data or analyses or analysis_access or upload_handlers or upload_dir or agent_model or decision_model
+            data or analyses or analysis_access or upload_handlers or upload_dir or decision_model
             or params or candidate.context.get(SOURCES_KEY) or candidate.context.get(UPLOADS_KEY)
         ):
             raise ProjectError([candidate.problem(("documents",), "Hosted documents require a documents-only project.")])
         load_document_project(candidate)
+        models = parse_models(agent_model, source="agent_model")
+        if any(m["id"] not in candidate.get("documents").models for m in models):
+            raise ProjectError([candidate.problem(("documents",), "List each agent model in documents.assistant_models.")])
+        app_class, chat_options = document_app(candidate, models)
         service = candidate.context.get(DOCUMENT_SERVICE)
         if service is None:
             service = ProjectDocuments(candidate, static_roots)
@@ -591,10 +595,10 @@ def build_project_routes(
                 problem = candidate.problem(("documents",), "Check private document storage and input roots.")
                 raise ProjectError([problem]) from None
         _with_data_section(routing)
-        routes = FlowDashApp.build_routes(
+        routes = app_class.build_routes(
             project_dir=str(directory), project=candidate, registry={},
             store=AssetStore(str(db_path)),
-            include_builtin_components=False, agent=False, explore_agent=False,
+            include_builtin_components=False, **chat_options,
             **routing, **({"title": title} if title else {}),
         )
         service.capture_gate(url_prefix)
