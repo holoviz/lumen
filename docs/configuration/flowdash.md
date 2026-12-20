@@ -256,7 +256,7 @@ Run `lumen serve flowdash.yaml` with your Panel sign-in options and a single Tor
 
 When `app.editor.context["lumen.document_session"]` is present, server-side integrations can call `list()` on it to get the file metadata visible to that session. An admin can call `create_collection()` to get a private collection ID, but cannot read another person's private files. Use `create_collection(delegated=True)` for delegated credentials. These collections always stay owner-only. Use `set_policy(collection_id, Policy(readers=frozenset({"bob"})))` with `lumen.documents.policy.Policy` to invite a reader to an ordinary collection. `for_assistant(model, consent=True)` also requires a listed model, assistant permission and `assistant=True` on every applicable stored policy.
 
-Open **Data > Documents** (`/data/documents`) to browse the files you can read. Filter by name, collection, type or status. **Direct** means the file has no saved index. Open a **Ready** PDF to read the indexed text by page, with its version and character offsets. The browser never opens a file path or a PDF URL. While a replacement is indexing or if it fails, you can still read the last good version unless access was withdrawn.
+Open **Data > Documents** (`/data/documents`) to browse the files you can read. Filter by name, collection, type or status. **Direct** means the file has no saved index. Open a **Ready** PDF to read the indexed text by page, with its version and character offsets. With the optional viewer and [PDF range endpoint](#serve-pdf-ranges-to-a-viewer), Data also shows the original PDF. While a replacement is indexing or if it fails, you can still read the last good version unless access was withdrawn.
 
 As a named admin, choose **Connect folder**, an approved root alias and optionally a relative subfolder. Enter comma-separated filename patterns such as `Report*.pdf, Summary*.PDF` to narrow the recursive scan. **Estimate** counts matching PDFs and bytes without downloading files. Choose a manual, hourly, daily or weekly schedule and select **Start sync**. Each connection creates a private collection. Discovery pauses for confirmation above 10,000 files or 25 GiB. You can cancel instead and connect a smaller folder.
 
@@ -319,6 +319,12 @@ The project, collection and document rules all apply. Explicit denials take prec
 The server checks schedules every 30 seconds and continues folder sync after the tab closes. The owner must be named as `auth:` in `general.admins`. A detached job cannot verify that its owner is outside a denied group, so both scheduled and manual syncs require rules without group denials. Call `sync(collection_id)` on the server event loop and use `progress(collection_id)` or `cancel(collection_id)` on the owner's handle. Cancellation stops the current scan without disabling future scheduled scans.
 
 If you embed the app, pass all static directories as `static_roots` to `build_project_routes`. After forking, call `await service.start()` on the server loop and `await service.close()` on shutdown, where `service = project.context["lumen.document_service"]`. Don't share sessions or mount an unrestricted query engine alongside this app.
+
+#### Check a citation
+
+In a signed-in chat, hover over a source number or focus it with Tab to read the exact passage and see how Lumen extracted it. Click, tap or press Enter to inspect it. Use **Previous source** and **Next source** to compare passages across files, or expand **Sources** under the answer to pick one. Closing the inspector takes you back to the answer. **Open in Data** opens that version in the document library. If the file changes or you lose access, ask again rather than following an old citation to a new version.
+
+To highlight the cited occurrence on its original page, install a wheel from [panel-pdf](https://github.com/panel-extensions/panel-pdf) alongside Lumen, for example `python -m pip install 'lumen[docs]' /path/to/panel_pdf-*.whl`, and enable the range endpoint below. If the viewer is missing or the PDF fails to load, you can still read the passage as plain text while you have access.
 
 #### Serve PDF ranges to a viewer
 

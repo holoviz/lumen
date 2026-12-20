@@ -14,6 +14,8 @@ import panel as pn
 from panel_flowdash.ui.text import escape_markdown
 
 from ..documents import DocumentError
+from ..documents.chunking import Section
+from ..documents.models import Page
 from .access_editor import document_access_editor
 from .add_documents import AddDocuments
 from .doc_viewer_pane import DocumentDetail, ocr_language, plain_text
@@ -131,12 +133,15 @@ class _Management:
         self.layout = pn.ui.Column(sizing_mode="stretch_width", sx={"gap": 1})
         self._target = None
 
+    def clear(self):
+        self._target = None
+        self.layout.clear()
+
     def update(self, snapshot):
         item, sharing = snapshot.selected, snapshot.sharing
         upload = item and item.version and item.collection in snapshot.destinations
         if not sharing and not upload:
-            self._target = None
-            self.layout.objects = []
+            self.clear()
             return
         key = sharing.collection_id if sharing else item.collection
         target = (key, item.key if item else None, item.version if item else None, sharing)
@@ -207,6 +212,7 @@ class DocumentsView(pn.viewable.Viewer):
         self._items = {}
         self._admin = False
         self._selected = ""
+        self._target = self._version = None
         self._trash = False
         self._deleted = None
         self._trash_offset = 0
@@ -238,7 +244,8 @@ class DocumentsView(pn.viewable.Viewer):
             self._collection_access.layout, self.rows, _flex(self.previous, self.range, self.next),
             margin=0, sizing_mode="stretch_width", min_width=0, sx={"gap": 2}, visible=False,
         )
-        self.detail = DocumentDetail(lambda: self._navigate(_BASE), self._turn, self._recognize, self._cancel_ocr)
+        self.detail = DocumentDetail(lambda: self._navigate(_BASE), self._turn, self._recognize, self._cancel_ocr,
+                                     self._pdf_failed, self._go_to_page)
         self._file = pn.ui.Column(self._document_access.layout, self.detail, sizing_mode="stretch_width", sx={"gap": 2})
         self._layout = pn.ui.Column(self.message, margin=0, sizing_mode="stretch_width", min_width=0)
 
@@ -416,14 +423,51 @@ class DocumentsView(pn.viewable.Viewer):
         self._refresh()
 
     def _turn(self, delta):
-        self._number = max(1, self._number + delta)
-        self._refresh()
+        self._go_to_page(max(1, self._number + delta))
+
+    def _go_to_page(self, number):
+        if self._number != number:
+            self._number = number
+            self._refresh()
+
+    def _pdf_failed(self, _number, denied):
+        item = self.detail.item
+        store = self.session._store
+        try:
+            with store.transaction() as db:
+                row = store._current(db, item.key, version=item.version,
+                                     extraction_id=self._target[0].extraction_id if self._target else None)
+        except _ERRORS:
+            return self._unavailable()
+        if denied or row["policy_revision"] != item.revision:
+            self._unavailable()
+        else:
+            self.detail.preview.fallback()
+
+    def _clear_detail(self):
+        self.detail.update(None, None)
+        self._document_access.clear()
+        self._target = None
+
+    def _unavailable(self):
+        self._generation += 1
+        self._clear_detail()
+        self._collection_access.clear()
+        self.upload.dialog.open = False
+        self.message.object = _UNAVAILABLE
+        self._layout[:] = [self.message]
 
     def show(self, selected=""):
-        if not self._active or selected != self._selected:
+        selected, _, version = selected.partition("/")
+        if not self._active or (selected, version) != (self._selected, self._version):
+            self._clear_detail()
             self.message.object = ""
         self._trash = False
-        self._selected, self._number, self._boost = selected, 1, bool(selected)
+        self._selected, self._version, self._boost = selected, version, bool(selected)
+        if version:
+            if target := self.session.take_source_target(selected, version):
+                self._target = target
+        self._number = self._target[0].page if self._target else 1
         if not self._active:
             self._doc = pn.state.curdoc
             self._loop = asyncio.get_running_loop()
@@ -443,6 +487,8 @@ class DocumentsView(pn.viewable.Viewer):
         if not self._active:
             return
         self._active = False
+        self._clear_detail()
+        self._collection_access.clear()
         self.upload.dialog.open = False
         self._cancel_ocr()
         self._generation += 1
@@ -499,9 +545,7 @@ class DocumentsView(pn.viewable.Viewer):
             self._refresh()
             return
         if snapshot is None:
-            self.upload.dialog.open = False
-            self.message.object = _UNAVAILABLE
-            self._layout[:] = [self.message]
+            self._unavailable()
             return
         self._boost = False
         with pn.io.hold():
@@ -511,9 +555,27 @@ class DocumentsView(pn.viewable.Viewer):
                 self._update_trash(snapshot)
                 content = self.bin
             elif self._selected:
+                item = snapshot.selected
+                if self._version and (not item or item.version != self._version):
+                    self._unavailable()
+                    return
+                target = None
+                try:
+                    pdf = None
+                    if item and item.version and not isinstance(snapshot.page, Section):
+                        pdf = self.session.viewer_source(item.key, item.version)
+                    if self._target:
+                        citation, number, revision = self._target
+                        if revision != item.revision:
+                            self._unavailable()
+                            return
+                        self.session._store.resolve(item.key, version=item.version, extraction_id=citation.extraction_id)
+                        target = citation, number
+                except _ERRORS:
+                    return self._unavailable()
                 self._document_access.update(snapshot)
-                self._number = snapshot.page.page if snapshot.page else 1
-                self.detail.update(snapshot.selected, snapshot.page)
+                self._number = snapshot.page.page if isinstance(snapshot.page, Page) else 1
+                self.detail.update(item, snapshot.page, pdf, target)
                 content = self._file
             else:
                 self._update(snapshot)

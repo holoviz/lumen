@@ -12,6 +12,7 @@ import panel as pn
 
 from ..agent.documents import STALE
 from ..documents import DocumentError
+from ..documents._pdf_viewer import citation_highlight, pdf_components
 from .answer import _on_loop
 
 if TYPE_CHECKING:
@@ -28,16 +29,6 @@ def _text(value: str):
     return pn.ui.HTML(
         html.escape(value), styles={"white-space": "pre-wrap", "overflow-wrap": "anywhere"}, sizing_mode="stretch_width",
     )
-
-
-def _viewer_types():
-    try:
-        from panel_pdf import Highlight, PDFViewer
-    except ImportError:
-        return None  # cleanup: ignore[silent-except] The optional viewer has a text fallback.
-    if not {"active_highlight", "highlights"}.issubset(getattr(PDFViewer, "param", ())):
-        return None
-    return PDFViewer, Highlight
 
 
 async def _snapshot(library: DocumentLibrary, citation: Citation) -> bytes:
@@ -74,17 +65,14 @@ async def _evidence(answer: Answer, index: int, viewer_types):
         return None
 
     _, Highlight = viewer_types
-    quads = [tuple(n for point in quad for n in point) for quad in citation.quads]
-    try:
-        highlight = Highlight(f"citation-{index + 1}", citation.page, quads=quads, label=f"Citation {index + 1}")
-    except ValueError:
-        # A zero-width glyph cannot form a convex highlight. Do not guess its location.
-        return None  # cleanup: ignore[silent-except] Show the verified text instead.
+    highlight = citation_highlight(Highlight, citation, index + 1)
+    if highlight is None:
+        return None
     return dict(object=data, highlights=[highlight], active_highlight=highlight.id)
 
 
 async def citation_view(answer: Answer, index: int):
-    types = _viewer_types()
+    types = pdf_components()
     params = await _evidence(answer, index, types)
     if params is None:
         return _text(answer.citations[index].quote)
@@ -98,7 +86,7 @@ def document_parts(answer: Answer) -> list:
         return parts
     # Jupyter comm patches cannot introduce new Bokeh model types. Register
     # the viewer in the initial output, but send no PDF until the click.
-    types = _viewer_types()
+    types = pdf_components()
     viewer = types[0](visible=False, height=440) if types else None
     preview = _text("")
     preview.visible = False

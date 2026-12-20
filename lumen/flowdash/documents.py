@@ -44,13 +44,14 @@ from panel_flowdash.ui.text import escape_markdown, text_typography
 from pydantic_ai.exceptions import RunCancelled, UserError
 
 from ..documents import Document, DocumentError, DocumentLibrary
+from ..documents._pdf_viewer import pdf_components
+from ..documents.chunking import Source
 from ..documents.connectors.local import LocalConnector
 from ..documents.connectors.upload import Destination, UploadQueue
 from ..documents.extractors import ocr
 from ..documents.index import PassageIndex, _read, ocr_count
 from ..documents.jobs import JobQueue
 from ..documents.library import compatible_profile
-from ..documents.models import Page
 from ..documents.policy import Access, Policy, unavailable
 from ..documents.progress import SyncProgress
 from ..documents.retrieval import IndexedLibrary
@@ -103,8 +104,13 @@ def _library_page(db, row, number):
             if exc.code != "invalid_page":
                 raise
         else:
-            return source if isinstance(source, Page) else None
-    return None
+            return source
+    # Structural documents have string locators, not numbered PDF pages.
+    first = db.execute(
+        "SELECT locator FROM passage_sources WHERE build=? AND geometry IS NULL ORDER BY rowid LIMIT 1",
+        (row["build"],),
+    ).fetchone()
+    return _read(db, row, first[0]) if first else None
 
 
 def _fingerprint(files):
@@ -538,6 +544,7 @@ class LibraryFile:
     version: str | None
     ocr_pages: int = 0
     ocr_limited: bool = False
+    revision: int = 0
 
 
 @dataclass(frozen=True)
@@ -562,7 +569,7 @@ class LibraryPage:
     scans: list[Scan]
     roots: tuple[str, ...]
     selected: LibraryFile | None
-    page: Page | None
+    page: Source | None
     sharing: Sharing | None
     rules: dict
     admin: bool
@@ -717,6 +724,7 @@ class ProjectDocuments:
             doc.on_session_destroyed(lambda session_context: session.close())
             if self._resolver and self._resolver.bind_session(doc.session_context, app.identity):
                 session._content_prefix = self._gate.url_prefix
+                session._viewer = pdf_components()
 
     async def start(self):
         """Call on the server loop after fork, before accepting hosted inputs."""
@@ -931,6 +939,8 @@ class DocumentSession:
         self._closed = False
         self._revoked = False
         self._content_prefix: str | None = None
+        self._viewer = None
+        self._source_target = None
         self._rights, _ = self._current()
         self._store = service._store.scoped(self._rights, self._check)
         self.chat = None
@@ -998,6 +1008,7 @@ class DocumentSession:
 
     def close(self):
         self._closed = True
+        self._source_target = None
         if self.chat:
             self.chat.close()
             self.chat = None
@@ -1161,7 +1172,8 @@ class DocumentSession:
                             estimate = ocr_count(db, row["build"])
                             # A partial OCR build already used its allowance during folder sync.
                             limited = estimate > ocr.MAX_PAGES or row["parser_profile"] != base
-                    item = LibraryFile(doc or pending, title, key, row["size"], stage, row["version"], estimate, limited)
+                    item = LibraryFile(doc or pending, title, key, row["size"], stage, row["version"], estimate, limited,
+                                       row["policy_revision"])
                     if selected and (selected == doc or ((key in managed or key in destinations) and selected == pending)):
                         selection = item
                         if boost and key in managed and state == "queued":
@@ -1295,6 +1307,21 @@ class DocumentSession:
         if not compatible_profile(current.parser_profile, self._rights.settings.launcher.profile):
             return None
         return f"{self._content_prefix}/lumen/documents/{current.document_id}/versions/{current.version}/content"
+
+    def set_source_target(self, citation, number, revision):
+        self._source_target = citation, number, revision
+
+    def take_source_target(self, document_id, version):
+        """Consume a citation only on the matching Data navigation, never as an access grant."""
+        target, self._source_target = self._source_target, None
+        if target and (target[0].document_id, target[0].version) == (document_id, version):
+            return target
+        return None
+
+    def viewer_source(self, document_id, version):
+        if self._viewer and (url := self.content_url(document_id, version)):
+            return url, *self._viewer
+        return None
 
     def chat_files(self, requested=None):
         """One snapshot of current assistant grants, policy revisions and index coverage."""
@@ -1452,14 +1479,23 @@ class _Selection:
     generation: int
     caption: Any = field(init=False)
     buttons: dict = field(default_factory=dict)
+    answer: Any = None
+
+    def dispose(self, *, clear_draft=True):
+        if self.answer is not None:
+            self.answer.dispose(clear_draft=clear_draft)
+            self.answer = None
+
+    def current_files(self):
+        chat, run = self.chat, self.run
+        if (chat.generation != self.generation or chat.session is None or chat.session.chat is not chat or
+                chat.app.identity != run.identity or run.scope is not chat.turns.scopes.get(run.chat_id)):
+            return ()
+        files = chat.selection(run) or ()
+        return files if _fingerprint(self.documents) == _fingerprint(files) else ()
 
     def current(self):
-        chat, run = self.chat, self.run
-        return (
-            chat.generation == self.generation and chat.session is not None and chat.session.chat is chat and
-            chat.app.identity == run.identity and run.scope is chat.turns.scopes.get(run.chat_id) and
-            _fingerprint(self.documents) == _fingerprint(chat.selection(run) or ())
-        )
+        return bool(self.current_files())
 
     def refresh(self, selected, files):
         # The request keeps its original search strategy and limitations.
@@ -1500,6 +1536,7 @@ class _DocumentChat:
     def __init__(self, app, models):
         self.app = app
         self.models = models
+        self.interactive = False
         self.session = None
         self.previous = None
         self.pending = {}
@@ -1527,6 +1564,12 @@ class _DocumentChat:
         ):
             raise AttributeError("Missing private chat hooks")
         self.session = session
+        self.interactive = (
+            doc is not None and hasattr(feed, "chat_configured") and callable(getattr(feed, "configure_chat", None)) and
+            callable(getattr(feed, "open_inspector", None)) and callable(getattr(feed, "close_inspector", None))
+        )
+        if self.interactive and not feed.chat_configured:
+            feed.configure_chat(inspector=True, on_close=self._inspector_closed)
         # data_version is comparable only on the same connection. Never use it to authorize a request.
         self._monitor = sqlite3.connect(session._store._database, check_same_thread=False)
         self._cleanup.callback(self._monitor.close)
@@ -1561,8 +1604,15 @@ class _DocumentChat:
             "Pick a PDF or collection above. Confirm the model before sending titles and passages.", variant="body2",
         )
 
+    def _inspector_closed(self):
+        selection = self._views.get("explore")
+        if selection and selection.answer:
+            selection.answer.close()
+
     def forget(self, *_):
         self.previous = None
+        for selection in self._views.values():
+            selection.dispose()
         self._views.clear()
 
     def _scope_changed(self, event):
@@ -1632,6 +1682,7 @@ class _DocumentChat:
             del turns.scopes[key]
             for selection in views:
                 surface = selection.run.surface
+                selection.dispose()
                 turns.cancel(surface)
                 turns.slots[surface].param.update(objects=[], visible=False)
                 del self._views[surface]
@@ -1711,7 +1762,8 @@ class _DocumentChat:
         previous, self.previous = self.previous, None
         if self.session is None:
             return None
-        self._views.pop(run.surface, None)
+        if prior := self._views.pop(run.surface, None):
+            prior.dispose(clear_draft=False)
         if not (files := self.selection(run)):
             self.app._notify("info", "Pick an available document or collection to ask about.")
             return None
@@ -1741,6 +1793,13 @@ class _DocumentChat:
             button.on_click(partial(self.add, request.selection, chip["id"]))
             request.selection.buttons[chip["id"]] = button
             view.append(button)
+        if turn.citations and self.interactive:
+            from .answers import CitationAnswer
+
+            answer = request.selection.answer = CitationAnswer(request.selection, turn.citations)
+            answer.render(output, _chat_text)
+            view.insert(0, answer.view)
+            return chat_policy.PrivateAnswer("", view=view)
         return chat_policy.PrivateAnswer(_answer(output, turn), view=view)
 
     def add(self, selection, key, event):
@@ -1756,6 +1815,7 @@ class _DocumentChat:
         if request and request.turn:
             request.turn.library.close()
         if request and self._views.get(run.surface) is request.selection and not self.turns.slots[run.surface].visible:
+            request.selection.dispose()
             del self._views[run.surface]
 
 
