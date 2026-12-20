@@ -644,3 +644,28 @@ async def test_a_question_about_one_table_still_reads_it(source):
     answer, state = await backend.respond("Total?", [{"role": "user", "content": "Total?"}])
     state.conversation.close()
     assert answer.status == "success" and answer.value == "35."
+
+
+@pytest.mark.parametrize("sql", [
+    "SELECT full_name AS who, salary FROM people",
+    "SELECT UPPER(full_name) AS who, salary FROM people",
+])
+async def test_returns_masks_personal_data_the_answer_renamed(monkeypatch, sql):
+    people = DuckDBSource(uri=":memory:", tables={
+        "people": "SELECT * FROM (VALUES ('Zebulon Quarry', 7331), ('Ottilie Vane', 8642)) AS t(full_name, salary)",
+    })
+
+    def leader(info):
+        (tool,) = info.output_tools
+        return [ToolCallPart(tool.name, {"result": {"region": "x", "total": 1}}, tool_call_id="out")]
+
+    model = Scripted(
+        [ToolCallPart("add_sql", {"source": "data", "name": "pay", "sql": sql}, tool_call_id="p")],
+        [TextPart("Two people.")],
+        leader,
+    )
+    monkeypatch.setattr(sharing, "mask_pii", True)
+    answer = await aask(people, "Who earns what?", llm=model.model, returns=Leader)
+    assert answer.result == Leader(region="x", total=1)
+    assert "7331" in model.prompts[-1]
+    assert "Zebulon" not in model.prompts[-1].title() and "ZEBULON" not in model.prompts[-1]

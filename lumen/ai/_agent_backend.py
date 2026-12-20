@@ -18,9 +18,8 @@ from sqlglot import exp
 
 from ..config import SOURCE_TABLE_SEPARATOR
 from ..util import as_pandas, log
-from ._legacy_backend import _shapes
+from ._legacy_backend import _shapes, shared_rows
 from .models import model_fingerprint
-from .sharing import mask_frame, sharing
 from .usage import UsageCollector
 from .utils import format_error
 
@@ -315,8 +314,8 @@ class AgentBackend:
                 return
         name = getattr(returns, "__name__", repr(returns))
         content = f"Question: {answer.question}\n\nAnswer: {answer.value}"
-        if df is not None and sharing.share == "sample":
-            csv = mask_frame(df.head(20)).to_csv(index=False, lineterminator="\n")
+        if df is not None and (rows := await shared_rows(answer, df.head(20))) is not None:
+            csv = rows.to_csv(index=False, lineterminator="\n")
             content += f"\n\nThe data the answer was written from:\n{csv}"
         agent = Agent(
             self.model, output_type=create_model("Result", result=(returns, ...)),

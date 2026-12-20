@@ -105,6 +105,22 @@ def test_primed_result_is_not_executed_again(source, executed):
     assert executed == []
 
 
+def test_a_primed_result_is_not_read_by_another_session(source, executed):
+    import threading
+
+    statement = result_sql(source, QUERY)
+    stand_in = source.execute(statement).head(0)
+    executed.clear()
+    seen = []
+    with primed_result(source, statement, stand_in):
+        # Another session's thread running the same query runs it on the source
+        other = threading.Thread(target=lambda: seen.append(compile_sql(source, QUERY, "by_category").data))
+        other.start()
+        other.join()
+        assert compile_sql(source, QUERY, "by_category").data is stand_in
+    assert seen[0] is not stand_in and len(seen[0])
+
+
 def test_sql_node_limit_caps_rows(source):
     ops = dashboard(source, "SELECT * FROM sales")
     ops.set_config("by_category", {"limit": 2})

@@ -46,6 +46,7 @@ from concurrent.futures import (
     Future, ThreadPoolExecutor, TimeoutError as FutureTimeout,
 )
 from contextlib import contextmanager
+from contextvars import ContextVar
 from decimal import Decimal
 from typing import Any, ClassVar
 
@@ -162,7 +163,9 @@ NODE_TIMEOUT = 5
 
 _CEILINGS: weakref.WeakKeyDictionary[Any, int] = weakref.WeakKeyDictionary()
 _SOURCE_NODES: weakref.WeakKeyDictionary[Any, weakref.WeakSet] = weakref.WeakKeyDictionary()
-_RESULTS: dict[tuple[int, str], Any] = {}
+# Results the caller already ran, by source and statement, seen only by the code it runs
+# within, so another session running the same query neither takes nor reads them.
+_PRIMED: ContextVar[dict[tuple[int, str], Any] | None] = ContextVar("lumen_primed_results", default=None)
 # Rows fetched per pipeline, by the limit they were fetched under, so the nodes that
 # read one pipeline (a data node and a chart, say) run its query once.
 _FETCHED: weakref.WeakKeyDictionary[Pipeline, dict[float, Any]] = weakref.WeakKeyDictionary()
@@ -510,16 +513,16 @@ def primed_result(source: BaseSQLSource, sql: str, frame: Any) -> Iterator[None]
     the statement ``expand`` gives, which runs on the root source.
     """
     key = (id(root_of(source)), sql)
-    _RESULTS[key] = frame
+    token = _PRIMED.set({**(_PRIMED.get() or {}), key: frame})
     try:
         yield
     finally:
-        _RESULTS.pop(key, None)
+        _PRIMED.reset(token)
 
 
 def execute(source: BaseSQLSource, sql: str, timeout: float = QUERY_TIMEOUT) -> Any:
     """Run ``sql`` on ``source`` in a worker thread, stopping it after ``timeout`` seconds."""
-    if (primed := _RESULTS.pop((id(source), sql), None)) is not None:
+    if (primed := (_PRIMED.get() or {}).pop((id(source), sql), None)) is not None:
         return primed
     with ThreadPoolExecutor(1) as pool:
         return pool.submit(asyncio.run, source.execute_with_timeout(sql, timeout)).result()
@@ -1174,7 +1177,7 @@ def fetch(pipeline: Pipeline, limit: int = RESULT_LIMIT, timeout: float = NODE_T
         sql, executed_sql, effective_limit, sql_key = parts
         # A table the source defines by an expression, e.g. a file it reads, is named for itself.
         tables = sql_tables(sql, source.dialect) or [pipeline.table]
-        primed = (id(source), executed_sql) in _RESULTS
+        primed = (id(source), executed_sql) in (_PRIMED.get() or {})
         with _SOURCE_CACHE_LOCK:
             # Taken before the query runs, so rows read across a refresh are not shared after it.
             state = _cache_state(source)
@@ -2503,7 +2506,7 @@ class SQLNode(GlobalFilterTarget, LumenNode):
         limit = effective_limit(self.editor, self.limit)
         try:
             root, statement = expand(self.sql, self._input)
-            return (id(root), result_sql(root, statement, limit)) in _RESULTS
+            return (id(root), result_sql(root, statement, limit)) in (_PRIMED.get() or {})
         except Exception:
             return True
 
