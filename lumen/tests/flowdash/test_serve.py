@@ -1075,6 +1075,48 @@ def test_a_sensitive_lumen_component_holds_back_the_tool_placing_it(csv, sensiti
         assert needs == held
 
 
+@pytest.mark.parametrize("sensitive, tool, args", [
+    (["Lumen/sql"], "add_sql", {}),
+    (["Lumen/source"], "add_sql", {}),
+    (["Views/VegaLite"], "add_chart", {}),
+    (["Views/Table"], "add_table", {}),
+    (["Views/DeckGL"], "add_map", {}),
+    (["Text/Markdown"], "add_text", {"kind": "markdown"}),
+    (["Text/Markdown"], "add_text", {}),
+    (["Widgets/KPI"], "add_kpi", {}),
+    (["Lumen/filter"], "add_filter_control", {}),
+    (["Widgets/*"], "add_filter_control", {}),
+])
+def test_every_lumen_tool_placing_a_sensitive_component_is_held_back(csv, sensitive, tool, args):
+    pytest.importorskip("pydantic_ai")
+    app = build_routes(
+        [str(csv)], db_path=csv.parent / "dash.db", agent_model="test", agent_sensitive_components=sensitive,
+    )["/"]()
+    assert app.agent_session.approval_policy().requires_approval(tool, args)
+
+
+def test_a_text_tool_is_held_back_only_for_the_kind_it_places(csv):
+    pytest.importorskip("pydantic_ai")
+    app = build_routes(
+        [str(csv)], db_path=csv.parent / "dash.db", agent_model="test", agent_sensitive_components=["Text/Markdown"],
+    )["/"]()
+    policy = app.agent_session.approval_policy()
+    assert not policy.requires_approval("add_text", {"kind": "heading"})
+    assert not policy.requires_approval("add_chart", {})
+
+
+def test_the_component_ids_held_back_are_those_the_agent_places():
+    pytest.importorskip("pydantic_ai")
+    from lumen.agent import _graph, controls
+    from lumen.flowdash.app import (
+        CONTROL_IDS, DATA_ID, KPI_ID, TEXT_IDS,
+    )
+
+    assert (KPI_ID, DATA_ID) == (controls.KPI_ID, controls.DATA_ID)
+    assert set(CONTROL_IDS) == set(controls.CONTROLS.values())
+    assert set(TEXT_IDS.values()) == {_graph.HEADING_ID, _graph.MARKDOWN_ID, _graph.DIVIDER_ID}
+
+
 def test_a_component_made_sensitive_later_holds_back_its_tool_from_the_next_call(csv):
     pytest.importorskip("pydantic_ai")
     app = build_routes([str(csv)], db_path=csv.parent / "dash.db", agent_model="test")["/"]()

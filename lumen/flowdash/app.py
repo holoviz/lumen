@@ -33,7 +33,9 @@ from .analysis import (
 )
 from .answers import attach_answers
 from .catalog import CATALOG_KEY, ProjectCatalog
-from .contracts import METRIC_ID
+from .contracts import (
+    FILTER_ID, METRIC_ID, SOURCE_ID, SQL_ID,
+)
 from .data_section import (
     MOVED, ROUTE as DATA_ROUTE, SECTION_ID as DATA_SECTION_ID, data_section,
 )
@@ -48,9 +50,11 @@ from .project import (
     PROJECT_FILE, Project, ProjectError, existing_project_file, load_project,
     reject_classic_data, reject_classic_spec,
 )
+from .transforms import AGGREGATE_ID
 from .uploads import (
     UPLOAD_DIR, UPLOADS_KEY, Uploads, upload_formats,
 )
+from .views import DECKGL_ID, TABLE_VIEW_ID, VIEW_ID
 
 LIBRARY = "lumen.flowdash"
 
@@ -741,9 +745,35 @@ def _add_data_action(app: Any, uploads: Uploads | None) -> Any:
     return DataAction(label="Add data", action=f"/{DATA_ROUTE}?add=1", icon="add")
 
 
-# Lumen's agent tools that place a component without FlowDash's add_node, which the
-# sensitive-component rules hold back.
-COMPONENT_TOOLS: dict[str, str] = {"add_analysis": ANALYSIS_ID, "add_metric": METRIC_ID}
+# What add_text places for each kind; a call naming none is held back for any of them.
+TEXT_IDS = {"heading": "Text/Heading", "markdown": "Text/Markdown", "divider": "Text/Divider"}
+# What add_kpi and add_filter_control place besides Lumen's own nodes; lumen.agent,
+# which needs pydantic-ai, names them too.
+KPI_ID, DATA_ID = "Widgets/KPI", "Lumen/data"
+CONTROL_IDS = ("Widgets/Select", "Widgets/MultiChoice", "Widgets/RangeSlider", "Widgets/DateRange")
+
+# Lumen's agent tools that place components without FlowDash's add_node, with every
+# component each may place, which the sensitive-component rules hold back.
+COMPONENT_TOOLS: dict[str, tuple[str, ...]] = {
+    "add_analysis": (ANALYSIS_ID,),
+    "add_metric": (METRIC_ID,),
+    # The source node too, which it places for a source the dashboard has none of yet
+    "add_sql": (SQL_ID, SOURCE_ID),
+    "add_chart": (VIEW_ID,),
+    "add_table": (TABLE_VIEW_ID,),
+    "add_map": (DECKGL_ID,),
+    "add_text": tuple(TEXT_IDS.values()),
+    "add_kpi": (KPI_ID, DATA_ID, AGGREGATE_ID),
+    "add_filter_control": (FILTER_ID, *CONTROL_IDS),
+}
+
+
+
+def tool_components(tool: str, args: Mapping[str, Any] | None) -> tuple[str, ...]:
+    """The components a call of ``tool`` with ``args`` may place."""
+    if tool == "add_text" and isinstance(args, Mapping) and args.get("kind") in TEXT_IDS:
+        return (TEXT_IDS[args["kind"]],)
+    return COMPONENT_TOOLS.get(tool, ())
 
 
 def tool_approval_rules(app: Any) -> list[Any]:
@@ -756,12 +786,16 @@ def tool_approval_rules(app: Any) -> list[Any]:
     """
     from panel_agents import ApprovalRule
 
-    def placing_needs_approval(component: str) -> bool:
-        return app.agent_session.approval_policy().requires_approval("add_node", {"component": component})
+    def placing_needs_approval(tool: str, args: Mapping[str, Any] | None) -> bool:
+        policy = app.agent_session.approval_policy()
+        return any(
+            policy.requires_approval("add_node", {"component": component})
+            for component in tool_components(tool, args)
+        )
 
     return [
-        ApprovalRule(tool, when=lambda args, component=component: placing_needs_approval(component))
-        for tool, component in COMPONENT_TOOLS.items()
+        ApprovalRule(tool, when=lambda args, tool=tool: placing_needs_approval(tool, args))
+        for tool in COMPONENT_TOOLS
     ]
 
 
