@@ -50,7 +50,7 @@ from concurrent.futures import (
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, NamedTuple
 from urllib.parse import unquote
 
 import numpy as np
@@ -353,6 +353,20 @@ def _stat_token(paths: list[str], journals: tuple[str, ...] = ()) -> str | None:
 # Engine adapters
 # ---------------------------------------------------------------------------
 
+class _Pin(NamedTuple):
+    """What `StatsAdapter.pin` fixed for a table."""
+
+    definition: str
+    bare: str | None
+    #: The FROM-clause item, or the error reading it raised.
+    relation: str | Exception
+    params: Any
+    #: The definition the cache key uses, naming the SQL that runs.
+    key_definition: str
+    #: The SQL the source runs, None when it has none.
+    sql: str | None
+
+
 class StatsAdapter:
     """
     Engine-specific access used by the profiler. The base class only relies
@@ -377,10 +391,8 @@ class StatsAdapter:
     #: Whether min/max from `metadata_stats` are exact rather than estimates.
     exact_metadata_ranges = False
 
-    #: Per table, the definition, bare name, relation (or the error reading
-    #: it raised), parameters and the definition the cache key uses, fixed
-    #: by `pin`.
-    _pinned: Mapping[str, tuple[str, str | None, str | Exception, Any, str]] = MappingProxyType({})
+    #: Per table, what `pin` fixed.
+    _pinned: Mapping[str, _Pin] = MappingProxyType({})
 
     def __init__(self, source: Source):
         self.source = source
@@ -388,16 +400,16 @@ class StatsAdapter:
 
     def pin(self, table: str, snapshot: Callable[[Any], Any]) -> Any:
         """
-        Fix `table`'s definition, relation and bound parameters as they are
-        now, so rebinding the source cannot change what this adapter reads,
-        and return the parameters. `snapshot` copies the live parameters.
+        Fix `table`'s definition, the SQL the source runs for it, its
+        relation and bound parameters as they are now, so rebinding the
+        source cannot change what this adapter reads, and return the
+        parameters. `snapshot` copies the live parameters.
 
-        The definition is read once and the bare name and relation are
-        derived from that read. A source whose SQL cannot be derived from
-        its definition alone has the relation read separately, which a
-        concurrent change could make differ from the definition, so its
-        `key_definition` names the relation too. The bare name is kept only
-        when the SQL the source reads scans that table whole.
+        The definition is read once and the SQL is rendered from that read
+        by the source's own template, so the cache key names exactly what
+        runs. A source whose SQL cannot be rendered from the definition
+        alone has it read separately, and the key names both. The bare name
+        is kept only when that SQL scans the table whole.
         """
         self._pinned = {k: v for k, v in self._pinned.items() if k != table}
         tables = getattr(self.source, "tables", None)
@@ -415,8 +427,6 @@ class StatsAdapter:
                 definition, expression = table, e
         bare = _bare_name(named)
         params = snapshot(self.params(table))
-        # Read once, so what is rendered and what decides the key agree.
-        template = getattr(self.source, "sql_expr", None)
         key_definition = definition
         # The SQL the source reads for `table`, or why it cannot be known.
         read: str | Exception
@@ -425,16 +435,13 @@ class StatsAdapter:
         elif not hasattr(self.source, "get_sql_expr"):
             # Schema-only sources, e.g. a FileSource reading a CSV path.
             read = NotImplementedError(f"{type(self.source).__name__} has no SQL expressions")
-        elif (rendered := self._render(table, entry, template)) is not None:
-            read = rendered
-            if isinstance(read, str) and read != entry and self._templated(template):
-                # A custom template changes what is read for the same definition.
-                key_definition = json.dumps([definition, read])
         else:
-            try:
-                read = self.source.get_sql_expr(table)
-            except Exception as e:
-                read = e
+            # The template is read once, by the same rendering the source uses.
+            if (read := self._render(table, entry, getattr(self.source, "sql_expr", None))) is None:
+                try:
+                    read = self.source.get_sql_expr(table)
+                except Exception as e:
+                    read = e
             key_definition = json.dumps([definition, read if isinstance(read, str) else None])
         # A bare name is only read directly, and used for metadata shortcuts,
         # when the source reads the whole table under that name.
@@ -447,20 +454,25 @@ class StatsAdapter:
             relation = read
         else:
             relation = f"({read}) {self.alias('lumen_t')}"
-        self._pinned = {**self._pinned, table: (definition, bare, relation, params, key_definition)}
+        sql = read if isinstance(read, str) else None
+        self._pinned = {**self._pinned, table: _Pin(definition, bare, relation, params, key_definition, sql)}
         return params
 
     def key_definition(self, table: str) -> str:
         """The definition `table`'s statistics are keyed by."""
         if (pinned := self._pinned.get(table)) is not None:
-            return pinned[4]
+            return pinned.key_definition
         return self.definition(table)
 
-    def _templated(self, template: str | None) -> bool:
-        """Whether `template` is not the source's default `sql_expr`."""
-        if "sql_expr" not in self.source.param:
-            return True
-        return template != self.source.param["sql_expr"].default
+    def sql(self, table: str) -> str | None:
+        """The SQL the source runs for `table`, or None when it has none."""
+        if (pinned := self._pinned.get(table)) is not None:
+            return pinned.sql
+        try:
+            sql = self.source.get_sql_expr(table)
+        except Exception:
+            return None
+        return sql if isinstance(sql, str) else None
 
     def _scans(self, sql: str, bare: str) -> bool:
         """Whether `sql` reads every row and column of the table named `bare`."""
@@ -491,7 +503,7 @@ class StatsAdapter:
 
     def definition(self, table: str) -> str:
         if (pinned := self._pinned.get(table)) is not None:
-            return pinned[0]
+            return pinned.definition
         tables = getattr(self.source, "tables", None)
         # Non-SQL sources may map names to DataFrames, whose repr is no definition.
         if isinstance(tables, dict) and isinstance(tables.get(table), str):
@@ -509,7 +521,7 @@ class StatsAdapter:
     def _file_paths(self, table: str) -> list[str]:
         file_tables = getattr(self.source, "_file_based_tables", {}) or {}
         candidates = [str(file_tables[table])] if table in file_tables else []
-        candidates += _FILE_ARG_RE.findall(self.definition(table))
+        candidates += _FILE_ARG_RE.findall(self.sql(table) or self.definition(table))
         paths = []
         for candidate in candidates:
             if "://" in candidate or any(ch in candidate for ch in "*?["):
@@ -524,23 +536,23 @@ class StatsAdapter:
     def bare_name(self, table: str) -> str | None:
         """The physical table name if `table` is not defined by an expression."""
         if (pinned := self._pinned.get(table)) is not None:
-            return pinned[1]
+            return pinned.bare
         tables = getattr(self.source, "tables", None)
         return _bare_name(tables[table] if isinstance(tables, dict) and table in tables else table)
 
     def relation(self, table: str) -> str:
         """A FROM-clause item for `table`."""
         if (pinned := self._pinned.get(table)) is not None:
-            if isinstance(pinned[2], Exception):
-                raise pinned[2]
-            return pinned[2]
+            if isinstance(pinned.relation, Exception):
+                raise pinned.relation
+            return pinned.relation
         if name := self.bare_name(table):
             return _quote_qualified(name, self.dialect)
         return f"({self.source.get_sql_expr(table)}) {self.alias('lumen_t')}"
 
     def params(self, table: str):
         if (pinned := self._pinned.get(table)) is not None:
-            return pinned[3]
+            return pinned.params
         return (getattr(self.source, "table_params", None) or {}).get(table) or None
 
     # Dialect -------------------------------------------------------------------
@@ -635,7 +647,10 @@ class DuckDBStatsAdapter(StatsAdapter):
             if (db := _stat_token([identity.removeprefix("duckdb:")], (".wal",))) is None:
                 return None
             tokens.append(db)
-        if names := self._referenced_tables(table):
+        if (names := self._referenced_tables(table)) is None:
+            # What the table depends on is unknown, so it is never reused.
+            return f"unknown:{uuid.uuid4().hex}"
+        if names:
             placeholders = ", ".join("?" for _ in names)
             try:
                 df = self.execute(
@@ -650,13 +665,20 @@ class DuckDBStatsAdapter(StatsAdapter):
             tokens.append(";".join(f"{name}:{oid}:{size}" for name, oid, size in df.itertuples(index=False)))
         return "|".join(tokens) or None
 
-    def _referenced_tables(self, table: str) -> list[str]:
-        if name := self.bare_name(table):
-            return [name.split(".")[-1].strip('"`').lower()]
+    def _referenced_tables(self, table: str) -> list[str] | None:
+        """
+        The tables the SQL run for `table` reads, from that SQL rather than
+        the definition, so a templated or filtered read of a table depends
+        on it; None when they cannot be determined.
+        """
+        if (sql := self.sql(table)) is None:
+            if name := self.bare_name(table):
+                return [name.split(".")[-1].strip('"`').lower()]
+            return None
         try:
-            tree = sqlglot.parse_one(self.definition(table), read="duckdb")
+            tree = sqlglot.parse_one(sql, read="duckdb")
         except Exception:
-            return []
+            return None
         ctes = {cte.alias_or_name.lower() for cte in tree.find_all(exp.CTE)}
         names = {t.name.lower() for t in tree.find_all(exp.Table) if t.name and t.name.lower() not in ctes}
         return sorted(names)
@@ -2486,24 +2508,19 @@ class TableStatsStore(param.Parameterized):
         self, source: Source, table: str | None = None, *, tables: Sequence[str] = ()
     ) -> None:
         """
-        Drop cached statistics (in memory and on disk) for ``table`` of
-        ``source``, or for every table of ``source`` when ``table`` is None:
-        those in memory and those named in ``tables``, whose entries may be
-        on disk only. The source is not queried.
+        Drop cached statistics for ``table`` of ``source``, or for every
+        table of its database in memory when ``table`` is None, whatever SQL
+        or parameters they were computed for. On disk the same tables are
+        dropped, plus those named in ``tables``, whose entries may be on
+        disk only; without ``tables`` every file of the database is. Files
+        are found by their name prefix, so evicted variants go too. The
+        source is not queried.
         """
         try:
             adapter = self._adapter(source)
             identity = self._identity(source, adapter)
         except Exception:
             return
-        # Prepared first, since reading definitions may call the source.
-        exact = []
-        for tbl in [table] if table is not None else tables:
-            try:
-                # Isolated bindings have no file, so no token is minted.
-                exact.append(self._key(source, tbl, isolate=False)[0])
-            except Exception:
-                continue
 
         def matches(key):
             return key[0] == identity and (table is None or key[1] == table)
@@ -2524,13 +2541,19 @@ class TableStatsStore(param.Parameterized):
                 del self._tasks[key]
             for key in [k for k in self._inflight if matches(k)]:
                 del self._inflight[key]
-            paths = {path for key in removed + exact if (path := self._path(key)) is not None}
+            paths = {path for key in removed if (path := self._path(key)) is not None}
             if self.cache_dir is not None and not identity.startswith("memory:"):
-                prefix = self._bound_prefix(identity, table)
-                try:
-                    paths.update(Path(self.cache_dir).glob(f"{prefix}*.json"))
-                except OSError:
-                    pass
+                if table is not None:
+                    prefixes = {self._prefix(identity, table)}
+                elif tables:
+                    prefixes = {self._prefix(identity, tbl) for tbl in {*tables, *(k[1] for k in removed)}}
+                else:
+                    prefixes = {self._prefix(identity)}
+                for prefix in prefixes:
+                    try:
+                        paths.update(Path(self.cache_dir).glob(f"{prefix}*.json"))
+                    except OSError:
+                        pass
             retired, failed = [], []
             for path in paths:
                 try:
@@ -2656,15 +2679,14 @@ class TableStatsStore(param.Parameterized):
                 tokens[table] = (_snapshot(snapshot), token, identity)
             return token
 
-    def _key(self, source: Source, table: str, isolate: bool = True) -> tuple[tuple, StatsAdapter]:
+    def _key(self, source: Source, table: str) -> tuple[tuple, StatsAdapter]:
         """
         The key of `table`'s statistics in memory, in flight and on disk:
-        database identity, table, definition and bound parameters. The
-        adapter is pinned to that definition and a copy of the parameters,
-        so whatever is computed through it matches the key even if the
-        source is rebound meanwhile. Raises `_Unshareable` when the
-        parameters cannot be copied, and `_Unkeyable` when they have no
-        canonical form and `isolate` is False.
+        database identity, table, the definition and the SQL rendered from
+        it, and bound parameters. The adapter is pinned to that SQL and a
+        copy of the parameters, so whatever is computed through it matches
+        the key even if the source is rebound meanwhile. Raises
+        `_Unshareable` when the parameters cannot be copied.
         """
         adapter = self._adapter(source)
         snapshot = adapter.pin(table, _snapshot)
@@ -2672,8 +2694,6 @@ class TableStatsStore(param.Parameterized):
         try:
             binding = _binding(snapshot)
         except _Unkeyable:
-            if not isolate:
-                raise
             binding = self._isolated_binding(source, identity, table, snapshot)
         return (identity, table, adapter.key_definition(table), binding), adapter
 
@@ -2694,22 +2714,18 @@ class TableStatsStore(param.Parameterized):
         # store configured differently never loads another store's entries.
         p = self.profiler
         settings = [p.exact_row_limit, p.sample_rows, p.group_by_row_limit, p.enum_limit, p.top_values, p.seed]
-        # Unbound tables keep the name they had before bindings were keyed.
-        if binding is None:
-            digest = hashlib.sha1(json.dumps([identity, table, definition, settings], default=str).encode()).hexdigest()
-            return Path(self.cache_dir) / f"{digest}.json"
         digest = hashlib.sha1(json.dumps([identity, table, definition, binding, settings], default=str).encode()).hexdigest()
-        return Path(self.cache_dir) / f"{self._bound_prefix(identity, table)}{digest}.json"
+        return Path(self.cache_dir) / f"{self._prefix(identity, table)}{digest}.json"
 
     @staticmethod
-    def _bound_prefix(identity: str, table: str | None = None) -> str:
+    def _prefix(identity: str, table: str | None = None) -> str:
         """
-        The file name prefix of every bound entry of a database, or of one
-        of its tables, so invalidation finds variants no longer in memory.
+        The file name prefix of every entry of a database, or of one of its
+        tables, so invalidation finds variants no longer in memory.
         """
         def short(value):
             return hashlib.sha1(json.dumps(value).encode()).hexdigest()[:16]
-        prefix = f"b-{short(identity)}-"
+        prefix = f"{short(identity)}-"
         return prefix if table is None else f"{prefix}{short([identity, table])}-"
 
     @staticmethod
@@ -2886,8 +2902,11 @@ class TableStatsStore(param.Parameterized):
         """
         Profile `table` against its live parameters, which cannot be copied,
         and keep the result nowhere: no key could tell it from another binding.
+        The adapter is pinned to the live parameters for this call only, so
+        the template renders and binds them as `source.get` would.
         """
         adapter = self._adapter(source)
+        adapter.pin(table, lambda params: params)
         identity = self._identity(source, adapter)
         with self._lock:
             slot = self._slots.setdefault(identity, threading.BoundedSemaphore(self.concurrency))

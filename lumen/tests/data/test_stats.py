@@ -1,5 +1,6 @@
 """Tests for lumen.data.stats: tiered statistics, caching and rendering."""
 import asyncio
+import contextlib
 import hashlib
 import json
 import math
@@ -23,6 +24,7 @@ from unittest.mock import MagicMock, patch
 
 import numpy as np
 import pandas as pd
+import param
 import pytest
 
 pytest.importorskip("duckdb")
@@ -1320,19 +1322,6 @@ class TestBoundStatistics:
             assert fresh.compute(_bound(source, sql, [2]), "q").rows == 2
         source.close()
 
-    def test_unbound_entries_keep_their_disk_names(self, sqlite_path, tmp_path):
-        pytest.importorskip("sqlalchemy")
-        cache = tmp_path / "cache"
-        store = TableStatsStore(cache_dir=cache)
-        source = _sqlite_source(sqlite_path)
-        store.compute(source, "account")
-        adapter = store._adapter(source)
-        p = store.profiler
-        settings = [p.exact_row_limit, p.sample_rows, p.group_by_row_limit, p.enum_limit, p.top_values, p.seed]
-        old = [adapter.identity(), "account", adapter.definition("account"), settings]
-        digest = hashlib.sha1(json.dumps(old, default=str).encode()).hexdigest()
-        assert [f.name for f in cache.glob("*.json")] == [f"{digest}.json"]
-
     def test_unkeyable_bindings_are_isolated_and_not_persisted(self, tmp_path):
         source = DuckDBSource(uri=str(tmp_path / "data.duckdb"), read_only=False)
         source._connection.execute("CREATE TABLE base AS SELECT range::INTEGER AS i FROM range(10)")
@@ -1507,13 +1496,13 @@ class TestBoundStatistics:
                 return super().__getitem__(key)
 
         derived = _bound(base_source, "SELECT i FROM base WHERE i < ?", [2])
-        expected = f"({derived.get_sql_expr('q')}) AS lumen_t"
+        rendered = derived.get_sql_expr("q")
         derived.tables = Reads(derived.tables)
         adapter = TableStatsStore(cache_dir=None)._adapter(derived)
         adapter.pin("q", list)
         assert Reads.count == 1
-        assert adapter.relation("q") == expected
-        assert adapter.key_definition("q") == "SELECT i FROM base WHERE i < ?"
+        assert adapter.relation("q") == f"({rendered}) AS lumen_t"
+        assert json.loads(adapter.key_definition("q")) == ["SELECT i FROM base WHERE i < ?", rendered]
 
     @pytest.mark.parametrize("reopen", [False, True], ids=["memory", "disk"])
     def test_nans_of_either_sign_are_keyed_apart(self, file_base_source, tmp_path, reopen):
@@ -1763,6 +1752,127 @@ class TestBoundStatistics:
             assert not [key for key in store._memory if key[1] == "q"]
         assert store._isolated[first] == {}
         assert store.compute(first, "q").rows == 2
+
+
+_LIMIT_2 = "SELECT * FROM {table} LIMIT 2"
+
+
+class _Limited(DuckDBSource):
+    """A DuckDB source whose class default template reads two rows."""
+
+    sql_expr = param.String(default=_LIMIT_2)
+
+
+def _rendered_template_case(tmp_path, how):
+    """
+    Two sources on one database file whose only difference is the template
+    applied to `range($1)`: set on the instance, as the class default (in
+    effect inside the returned scope) or in a subclass. Returns the plain
+    source, the scope and a factory for each of the two.
+    """
+    tables, params = {"q": "range($1)"}, {"q": [10]}
+    uri = str(tmp_path / "templates.duckdb")
+    plain = DuckDBSource(uri=uri, read_only=False)
+    scope = contextlib.nullcontext
+
+    def unrestricted():
+        return plain.create_sql_expr_source(tables, materialize=False, params=params)
+
+    if how == "instance":
+        def limited():
+            return plain.create_sql_expr_source(tables, materialize=False, params=params, sql_expr=_LIMIT_2)
+    elif how == "class-default":
+        def scope():
+            return DuckDBSource.param.update(sql_expr=_LIMIT_2)
+
+        def limited():
+            return DuckDBSource(uri=uri, read_only=False, tables=dict(tables), table_params=dict(params))
+    else:
+        def limited():
+            return _Limited(uri=uri, read_only=False, tables=dict(tables), table_params=dict(params))
+    return plain, scope, limited, unrestricted
+
+
+class TestRenderedSQLKey:
+    """
+    Statistics are keyed by the SQL the source runs, rendered once by the
+    source's own template, and stay fresh by the tables that SQL reads.
+    """
+
+    @pytest.mark.parametrize("reopen", [False, True], ids=["memory", "disk"])
+    @pytest.mark.parametrize("how", ["instance", "class-default", "subclass"])
+    def test_templates_key_apart(self, tmp_path, how, reopen):
+        cache = tmp_path / "cache"
+        plain, scope, limited, unrestricted = _rendered_template_case(tmp_path, how)
+        store = TableStatsStore(cache_dir=cache)
+        with scope():
+            assert len(limited().get("q")) == 2
+            assert store.compute(limited(), "q").rows == 2
+        assert len(unrestricted().get("q")) == 10
+        assert store.compute(unrestricted(), "q").rows == 10
+        if reopen:
+            store = TableStatsStore(cache_dir=cache)
+            with patch.object(TableProfiler, "profile", side_effect=AssertionError("recomputed")):
+                assert store.compute(unrestricted(), "q").rows == 10
+                with scope():
+                    assert store.compute(limited(), "q").rows == 2
+        assert store.get(unrestricted(), "q").rows == 10
+        plain.close()
+
+    @pytest.mark.parametrize("bound", [False, True], ids=["literal", "bound"])
+    @pytest.mark.parametrize("persisted", [False, True], ids=["memory", "file"])
+    def test_filtered_bare_tables_see_inserts(self, tmp_path, bound, persisted):
+        uri = str(tmp_path / "base.duckdb") if persisted else ":memory:"
+        base = DuckDBSource(uri=uri, read_only=False)
+        base._connection.execute("CREATE TABLE base AS SELECT range::INTEGER AS i FROM range(2)")
+        cutoff, params = ("$1", {"params": {"q": [0]}}) if bound else ("0", {})
+        source = base.create_sql_expr_source(
+            {"q": "base"}, materialize=False, sql_expr=f"SELECT * FROM {{table}} WHERE i >= {cutoff}", **params,
+        )
+        store = TableStatsStore(cache_dir=tmp_path / "cache")
+        assert store.compute(source, "q").rows == 2
+        base._connection.execute("INSERT INTO base VALUES (2)")
+        assert len(source.get("q")) == 3
+        assert store.compute(source, "q").rows == 3
+        base.close()
+
+    def test_invalidation_removes_evicted_template_variants(self, tmp_path):
+        data = tmp_path / "data"
+        data.mkdir()
+        _write_csv(data / "a.csv", 2)
+        base = DuckDBSource(uri=str(tmp_path / "data.duckdb"), read_only=False)
+
+        def variant(limit):
+            return base.create_sql_expr_source(
+                {"q": f"read_csv_auto('{data}/*.csv')"}, materialize=False,
+                sql_expr=f"SELECT * FROM {{table}} WHERE i < {limit}",
+            )
+
+        cache = tmp_path / "cache"
+        store = TableStatsStore(cache_dir=cache, max_entries=1)
+        assert (store.compute(variant(10), "q").rows, store.compute(variant(20), "q").rows) == (2, 2)
+        assert len(list(cache.glob("*.json"))) == 2
+        _write_csv(data / "a.csv", 4)
+        store.invalidate(variant(20), "q")
+        assert not list(cache.glob("*.json"))
+        reopened = TableStatsStore(cache_dir=cache)
+        assert reopened.compute(variant(10), "q").rows == 4
+        base.close()
+
+    def test_uncopyable_parameters_render_the_template(self, base_source):
+        class NoCopy(int):
+            def __deepcopy__(self, memo):
+                raise TypeError("cannot copy")
+
+        source = base_source.create_sql_expr_source(
+            {"q": "base"}, materialize=False, params={"q": [NoCopy(2)]},
+            sql_expr="SELECT * FROM {table} WHERE i < $1",
+        )
+        assert len(source.get("q")) == 2
+        store = TableStatsStore(cache_dir=None)
+        stats = store.compute(source, "q")
+        assert (stats.rows, [c.name for c in stats.columns]) == (2, ["i"])
+        assert not store._memory and not store._inflight
 
 
 class TestInFlightProfiles:
