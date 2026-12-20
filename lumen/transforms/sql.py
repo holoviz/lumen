@@ -979,6 +979,14 @@ class SQLPreFilter(SQLFilterBase):
         """
         return {}
 
+    def prefilter_where(self, table: str) -> Expression | None:
+        """
+        The condition this transform's own filters put on the rows of
+        ``table``, one of ``prefilter_tables``, which a filter pushed into
+        the same table is combined with.
+        """
+        return None
+
     @staticmethod
     def _parse_conditions(conditions: list) -> list:
         return [

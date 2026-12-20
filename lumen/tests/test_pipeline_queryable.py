@@ -1012,6 +1012,55 @@ class TestFiltersAreNeverDropped:
         assert _rows(p_west) == [(0,), (1,), (2,)]
         assert 'AS "O"' in p_west.compiled_sql()
 
+    @pytest.mark.parametrize("sql", [
+        "SELECT count(*) AS n FROM orders UNION ALL SELECT count(*) AS n FROM orders TABLESAMPLE SYSTEM (100 PERCENT)",
+        "SELECT count(*) AS n FROM orders UNION ALL SELECT count(*) AS n FROM (SELECT * FROM orders) AS o",
+        "SELECT count(*) AS n FROM orders UNION ALL SELECT 1000 AS n",
+    ], ids=["sampled_arm", "derived_arm", "constant_arm"])
+    def test_prefilter_leaving_a_union_arm_unfiltered_is_unapplied(self, sql):
+        p = _prefiltered_pipeline(sql)
+        p_new, unapplied = p.apply_filters([Predicate("region", "eq", "west")])
+        assert p_new is p
+        assert [u.column for u in unapplied] == ["region"]
+        assert "cannot push filter on 'region'" in unapplied[0].reason
+
+    @pytest.mark.parametrize("sql", [
+        "SELECT count(*) AS n FROM (SELECT * REPLACE ('west' AS region) FROM orders) AS o",
+        "SELECT count(*) AS n FROM (SELECT * EXCLUDE (amount) FROM orders) AS o",
+        "SELECT count(*) AS n FROM (SELECT * FROM orders WHERE amount = 0) AS o",
+    ], ids=["replace_star", "exclude_star", "user_where"])
+    def test_prefilter_never_reaches_into_a_user_subquery(self, sql):
+        p = _prefiltered_pipeline(sql)
+        p_new, unapplied = p.apply_filters([Predicate("region", "eq", "west")])
+        assert p_new is p
+        assert [u.column for u in unapplied] == ["region"]
+
+    def test_prefilter_combines_its_own_and_repeated_filters_in_one_subquery(self):
+        from lumen.data.predicates import Eq
+
+        p = _prefiltered_pipeline("SELECT count(*) AS n, (SELECT count(*) FROM orders) AS total FROM orders")
+        prefilter = p.sql_transforms[0]
+        p.sql_transforms = [type(prefilter)(tables=prefilter.tables, predicates={"orders": [Eq("region", "west")]}, write="duckdb")]
+        p_zero, unapplied = p.apply_filters([Predicate("amount", "eq", 0)])
+        p_both, unapplied_again = p_zero.apply_filters([Predicate("id", "lt", 100)])
+        assert unapplied == unapplied_again == []
+        assert _rows(p_both) == [(15, 1000)]
+        assert p_both.compiled_sql().count("SELECT * FROM") == 1
+
+    @pytest.mark.parametrize("sql, column, value, expected", [
+        ("SELECT main.orders.id FROM main.orders WHERE main.orders.id < 3", "region", "west", [(0,), (1,), (2,)]),
+        ("SELECT west.sales.id FROM west.sales", "kind", "a", [(11,)]),
+        ("SELECT main.orders.id AS n, (SELECT count(*) FROM orders i WHERE i.amount = main.orders.amount) AS total "
+         "FROM main.orders WHERE main.orders.id = 0", "region", "west", [(0, 143)]),
+        ("SELECT count(*) AS n, (SELECT count(*) FROM main.orders WHERE main.orders.amount = 0) AS total "
+         "FROM main.orders", "region", "west", [(200, 143)]),
+    ], ids=["qualified_columns", "schema_table", "correlated", "shadowed"])
+    def test_prefilter_rebinds_columns_qualified_with_the_schema(self, sql, column, value, expected):
+        p = _prefiltered_pipeline(sql)
+        p_new, unapplied = p.apply_filters([Predicate(column, "eq", value)])
+        assert unapplied == []
+        assert _rows(p_new) == expected
+
     def test_compound_predicates_coerce_each_leaf(self):
         p = _make_duckdb_pipeline()
         p_new, unapplied = p.apply_filters([And((Eq("state", "TX"), Compare("year", ">=", "2005")))])

@@ -184,6 +184,55 @@ def test_a_structured_form_keeps_the_schema_of_its_table(dialect):
     assert why is None and shape["table"] == "analytics.turbines"
 
 
+def test_a_structured_form_reads_the_physical_table_its_query_reads():
+    """``"west.sales"``, one name, and ``west.sales``, table ``sales`` of schema ``west``, stay apart."""
+    from lumen.flowdash.metrics import table_sql
+
+    duck = DuckDBSource(uri=":memory:")
+    duck._connection.execute("CREATE SCHEMA west")
+    duck._connection.execute("CREATE TABLE west.sales AS SELECT 11 AS id, 'a' AS kind")
+    duck._connection.execute('CREATE TABLE "west.sales" AS SELECT 22 AS id, \'a\' AS kind')
+    for sql, expected in [("SELECT kind, SUM(id) AS ids FROM west.sales GROUP BY kind", 11),
+                          ('SELECT kind, SUM(id) AS ids FROM "west.sales" GROUP BY kind', 22)]:
+        assert duck._connection.execute(sql).fetchall() == [("a", expected)]
+        shape, why = structured_form(sql, "duckdb", ["west.sales"])
+        if shape is None:
+            assert "dot" in why
+            continue
+        assert duck._connection.execute(f"SELECT SUM(id) FROM ({table_sql(shape['table'], 'duckdb')})").fetchall() == [
+            (expected,)]
+
+
+def test_a_query_renaming_its_table_columns_does_not_map():
+    shape, why = structured_form("SELECT SUM(amount) AS total FROM orders AS o(amount, region, id)", "duckdb")
+    assert shape is None and "renames the columns" in why
+
+
+@pytest.mark.parametrize("dialect, sql", [
+    *((dialect, "SELECT t_state, t_cap FROM turbines") for dialect in DIALECTS),
+    ("mysql", "SELECT `t_state`, `t_cap` FROM `turbines`"), ("bigquery", "SELECT `t_state`, `t_cap` FROM `turbines`"),
+])
+def test_an_aggregate_over_a_sql_node_is_saved_in_the_source_dialect(ops, duck, monkeypatch, dialect, sql):
+    import sqlglot
+
+    import lumen.flowdash.save_metric as save_metric
+
+    ops.add_node("Lumen/source", {"ref": ops.ref}, name="src")
+    ops.add_node(SQL_ID, {"sql": "SELECT t_state, t_cap FROM turbines"}, name="picked")
+    ops.connect("src.source", "picked.source")
+    ops.add_node(AGGREGATE_ID, {"columns": ["t_cap"], "method": "sum", "by": ["t_state"]}, name="per_state")
+    ops.connect("picked.pipeline", "per_state.pipeline")
+    # The canvas runs its queries on DuckDB; the draft is derived as for a source of ``dialect``.
+    monkeypatch.setattr(duck, "dialect", dialect)
+    statement = save_metric._statement
+    monkeypatch.setattr(save_metric, "_statement", lambda ctx, name: (statement(ctx, name)[0], sql))
+    draft = derive_draft(ctx_of(ops, ops.instance_id("per_state")))
+    assert not draft.structured
+    parsed = sqlglot.parse_one(draft.definition["sql"], read=dialect)
+    assert isinstance(parsed.find(sqlglot.exp.Sum).this, sqlglot.exp.Column)
+    assert [type(e) for e in parsed.find(sqlglot.exp.Group).expressions] == [sqlglot.exp.Column]
+
+
 def test_a_kpi_over_an_aggregate_derives_a_structured_metric(ops):
     draft = derive_draft(ctx_of(ops, ad_hoc_kpi(ops)))
     assert draft.name == "total_capacity"

@@ -42,7 +42,7 @@ import yaml
 from panel.viewable import Viewer
 from sqlglot import exp
 
-from ..data.relations import listed_name
+from ..data.relations import listed_name, written_name
 from ..sources.base import BaseSQLSource
 from .contracts import DATA_ID, METRIC_ID, SQL_ID
 from .metrics import (
@@ -445,6 +445,10 @@ def structured_form(
         return None, "it reads a subquery rather than a table"
     if any(value for key, value in source.this.args.items() if key not in ("this", "db", "catalog", "alias")):
         return None, f"it reads {source.this.sql(dialect=dialect)} rather than a plain table"
+    if (alias := source.this.args.get("alias")) is not None and alias.columns:
+        return None, "it renames the columns of its table"
+    if written_name(source.this) is None:
+        return None, "its table's name has a dot in it, which a metric's table cannot tell from a schema"
     group = parsed.args.get("group")
     if group is not None and any(value for key, value in group.args.items() if key != "expressions"):
         return None, "it groups by ROLLUP, CUBE or GROUPING SETS"
@@ -560,9 +564,9 @@ def derive_draft(ctx: Any) -> MetricDraft:
             raise ValueError(f"Its aggregate node cannot be saved as a metric: {exc}.") from None
         method, by, columns = config.get("method") or "sum", list(config.get("by") or []), list(config.get("columns") or [])
         dimensions = by
+        # Written in the source's dialect, which the metric is read in.
+        dialect = _dialect(lookup_source(ref, ctx.context))
         if table is not None:
-            # Written in the source's dialect, which the metric's measures are read in.
-            dialect = _dialect(lookup_source(ref, ctx.context))
             measures = {
                 c: "COUNT(*)" if not columns else exp.func(METHODS[method], exp.column(c, quoted=True)).sql(dialect)
                 for c in columns or [COUNT_COLUMN]
@@ -572,7 +576,8 @@ def derive_draft(ctx: Any) -> MetricDraft:
                 definition["dimensions"] = {d: d for d in by}
             structured = True
         else:
-            definition = {"source": ref, "sql": SQLAggregate(by=by, columns=columns, method=method).apply(sql)}
+            aggregate = SQLAggregate(by=by, columns=columns, method=method, read=dialect, write=dialect)
+            definition = {"source": ref, "sql": aggregate.apply(sql)}
             notes.append("It aggregates the result of a SQL node, so it is kept as a SQL metric over that query.")
     filtered = [node, *([upstream] if upstream else [])]
     notes += _filter_note(_filtered_by(ctx, filtered))

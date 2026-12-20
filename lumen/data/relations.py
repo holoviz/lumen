@@ -131,9 +131,17 @@ def listed_table(name: str) -> exp.Table:
     return exp.table_(*reversed(parts), quoted=True)
 
 
-def written_name(table: exp.Table) -> str:
-    """The name ``table`` is written with, qualifiers included and lowercased, e.g. ``west.sales``."""
-    return ".".join(part.name for part in table.parts).lower()
+def written_name(table: exp.Table) -> str | None:
+    """
+    The name ``table`` is written with, qualifiers included and lowercased,
+    e.g. ``west.sales``; None when a part has a dot in it, as the quoted
+    ``"west.sales"`` does, which a dotted name cannot tell from table
+    ``sales`` of schema ``west``.
+    """
+    parts = [part.name for part in table.parts]
+    if any("." in part for part in parts):
+        return None
+    return ".".join(parts).lower()
 
 
 def listed_name(table: exp.Table, by_name: Mapping[str, str]) -> str | None:
@@ -142,76 +150,117 @@ def listed_name(table: exp.Table, by_name: Mapping[str, str]) -> str | None:
     their lowercased names: the one listed by the whole name it is written
     with, or by its bare name when it is qualified at most with the default
     ``main`` schema and ``memory`` catalog, as ``check_query`` accepts it.
-    ``west.sales`` never reads a table listed as ``sales``.
+    ``west.sales`` never reads a table listed as ``sales``, and a name with
+    a dot in one of its parts reads none (see ``written_name``).
     """
-    if (name := by_name.get(written_name(table))) is not None:
+    if (written := written_name(table)) is None:
+        return None
+    if (name := by_name.get(written)) is not None:
         return name
     if table.db.lower() in ("", "main") and table.catalog.lower() in ("", "memory"):
         return by_name.get(table.name.lower())
     return None
 
 
-def _stored_table(node: exp.Expression | None) -> exp.Table | None:
-    """
-    The stored table ``node`` reads all the columns of: a reference to it,
-    or a subquery of its rows like ``filtered_relation`` makes, which a
-    further filter on its columns narrows just the same.
-    """
-    if isinstance(node, exp.Subquery) and isinstance(select := node.this, exp.Select):
-        source = select.args.get("from_", select.args.get("from"))
-        if (
-            source is not None and [type(e) for e in select.expressions] == [exp.Star]
-            and not any(value for key, value in select.args.items() if key not in ("expressions", "from_", "from", "where"))
-        ):
-            node = source.this
-    if (
-        not isinstance(node, exp.Table) or not isinstance(node.this, exp.Identifier)
-        or any(value for key, value in node.args.items() if key not in _WRAPPABLE_ARGS)
-        or (not node.db and cte_binding(node) is not None)
-    ):
-        return None
-    return node
+def _plain_table(table: exp.Table) -> bool:
+    """Whether ``table`` is a plain name, with an alias at most, which a filtered subquery of it can stand in for."""
+    return not any(value for key, value in table.args.items() if key not in _WRAPPABLE_ARGS)
 
 
-def outer_relations(parsed: exp.Expression, listed: Iterable[str]) -> list[list[tuple[str, exp.Table]]]:
+class OuterRelations:
     """
-    For each of ``parsed``'s ``outermost_selects``, the references in its
-    FROM and JOINs to a table of ``listed``, each with the table as listed
-    (see ``listed_name`` and ``_stored_table``). A name a CTE binds in
-    its scope, any other subquery and a reference with more than a name and
-    an alias, e.g. a sample, are left out, so a filter never changes a
-    total the query reads elsewhere.
+    The references to the tables of ``tables``, each listed with its
+    columns, in the FROM and JOINs of each of ``parsed``'s
+    ``outermost_selects``, with the table as listed (see ``listed_name``),
+    found once per query. A name a CTE binds in its scope and a subquery
+    are not among them, so a filter never changes a total the query reads
+    in a subquery, a CTE or the right side of an EXCEPT.
     """
-    by_name = {table.lower(): table for table in listed}
-    found = []
-    for select in outermost_selects(parsed):
-        sources = [select.args.get("from_", select.args.get("from")), *(select.args.get("joins") or [])]
-        relations = []
-        for source in sources:
-            table = _stored_table(source.this if source is not None else None)
-            if table is not None and (name := listed_name(table, by_name)) is not None:
-                relations.append((name, table))
-        found.append(relations)
-    return found
+
+    def __init__(self, parsed: exp.Expression, tables: Mapping[str, Collection[str]]):
+        by_name = {table.lower(): table for table in tables}
+        self.tables = tables
+        self.arms: list[list[tuple[str, exp.Table]]] = []
+        for select in outermost_selects(parsed):
+            sources = [select.args.get("from_", select.args.get("from")), *(select.args.get("joins") or [])]
+            arm = []
+            for source in sources:
+                node = source.this if source is not None else None
+                if (
+                    isinstance(node, exp.Table) and isinstance(node.this, exp.Identifier)
+                    and (node.db or cte_binding(node) is None)
+                    and (name := listed_name(node, by_name)) is not None
+                ):
+                    arm.append((name, node))
+            self.arms.append(arm)
+
+    def references(self, tables: Collection[str] | None = None) -> list[tuple[str, exp.Table]]:
+        """The plain references (see ``_plain_table``) to ``tables``, else to any table, which a filter can narrow."""
+        return [
+            (name, table) for arm in self.arms for name, table in arm
+            if _plain_table(table) and (tables is None or name in tables)
+        ]
+
+    def owners(self, column: str) -> list[tuple[str, exp.Table]] | None:
+        """
+        The references a filter on ``column`` narrows, one in each outermost
+        SELECT. Empty unless each of them reads exactly one table with
+        ``column`` and reads it plainly, since a SELECT left unfiltered, e.g.
+        a UNION arm reading a sample, keeps rows the filter drops. None when
+        one reads two, e.g. a table joined to itself, since which of them
+        the filter means is ambiguous.
+        """
+        owners, complete = [], True
+        for arm in self.arms:
+            found = [(name, table) for name, table in arm if column in self.tables[name]]
+            if len(found) > 1:
+                return None
+            if found and _plain_table(found[0][1]):
+                owners.append(found[0])
+            else:
+                complete = False
+        return owners if complete else []
 
 
-def column_owners(
-    parsed: exp.Expression, tables: Mapping[str, Collection[str]], column: str,
-) -> list[tuple[str, exp.Table]] | None:
+def _sources(select: exp.Select) -> list[exp.Expression]:
+    return [
+        source.this for source in [select.args.get("from_", select.args.get("from")), *(select.args.get("joins") or [])]
+        if source is not None
+    ]
+
+
+def _rebind_columns(table: exp.Table) -> None:
     """
-    The references, see ``outer_relations``, to the tables of ``tables``
-    (each listed with its columns) that have ``column``, where a filter on
-    it narrows the result: at most one in each outermost SELECT. None when
-    one SELECT reads two, e.g. a table joined to itself, since which of
-    them the filter means is ambiguous.
+    Drops the schema and catalog of the columns that name ``table`` with
+    them, e.g. ``main.orders.id``, in the SELECT reading it, correlated
+    subqueries included, so they bind to the bare alias ``filtered_relation``
+    gives it. A column in a subquery reading a table under the same name
+    binds to that one and is left alone.
     """
-    owners = []
-    for relations in outer_relations(parsed, tables):
-        found = [(name, table) for name, table in relations if column in tables[name]]
-        if len(found) > 1:
-            return None
-        owners += found
-    return owners
+    select = table.parent.parent if table.parent is not None else None
+    if not isinstance(select, exp.Select):
+        return
+    name = table.name.lower()
+    for column in list(select.find_all(exp.Column)):
+        if not column.args.get("db") or column.table.lower() != name:
+            continue
+        if any(q and c and q != c for q, c in ((table.db.lower(), column.db.lower()),
+                                               (table.catalog.lower(), column.catalog.lower()))):
+            continue
+        node, shadowed = column.parent, False
+        while node is not None and node is not select and not shadowed:
+            shadowed = isinstance(node, exp.Select) and any(s.alias_or_name.lower() == name for s in _sources(node))
+            node = node.parent
+        if not shadowed:
+            column.set("db", None)
+            column.set("catalog", None)
+
+
+def wrap_relation(table: exp.Table, where: exp.Expression | None) -> None:
+    """Replaces ``table`` in its query with ``filtered_relation(table, where)``."""
+    if table.args.get("alias") is None:
+        _rebind_columns(table)
+    table.replace(filtered_relation(table, where))
 
 
 def filtered_relation(table: exp.Table, where: exp.Expression | None) -> exp.Subquery:

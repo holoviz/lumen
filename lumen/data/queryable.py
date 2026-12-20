@@ -25,10 +25,10 @@ import sqlglot
 from sqlglot import exp
 
 from ..transforms.sql import (
-    MetricAggregate, SQLGroupBy, SQLLimit, SQLTransform,
+    MetricAggregate, SQLGroupBy, SQLLimit, SQLPreFilter, SQLTransform,
 )
 from . import predicates as P
-from .relations import column_owners, filtered_relation
+from .relations import OuterRelations, wrap_relation
 
 if TYPE_CHECKING:
     from panel_flowdash.queryable import ColumnMeta
@@ -774,21 +774,24 @@ def split_groupby_predicates(
 
 def apply_prefilter_predicates(
     sql_in: str,
-    tables: Mapping[str, Sequence[str]],
+    transform: SQLPreFilter,
     predicates: Sequence[SQLPredicate],
     dialect: str | None,
     column_types: Mapping[str, ColumnType],
     output_names: set[str],
 ) -> tuple[str, list[SQLPredicate], list[tuple[SQLPredicate, str]]]:
-    """Filter the tables a query reads on columns its result does not have.
+    """Apply *transform* and filter the tables its query reads on columns its result does not have.
 
-    *tables* maps each table the query reads to its columns. A filter only
-    narrows the references to them in the FROM and JOINs of the SELECTs
-    whose rows are the result (see ``outer_relations``), so a total a
-    subquery, a CTE or the right side of an EXCEPT reads keeps every row.
+    The transform's ``prefilter_tables`` maps each table the query reads to
+    its columns. A filter only narrows the plain references to them in the
+    FROM and JOINs of the SELECTs whose rows are the result, one in each
+    of them (see ``OuterRelations``), so a total a subquery, a CTE or the
+    right side of an EXCEPT reads keeps every row. It is combined with the
+    transform's own filter of the same reference into one subquery.
     Returns the new SQL, the predicates left for the result, and the
     predicates that could not be pushed, each with the reason.
     """
+    tables = transform.prefilter_tables
     owned: list[tuple[SQLPredicate, str]] = []
     remaining: list[SQLPredicate] = []
     for pred in predicates:
@@ -800,23 +803,28 @@ def apply_prefilter_predicates(
         remaining.append(pred)
 
     if not owned:
-        return sql_in, remaining, []
+        return transform.apply(sql_in), remaining, []
 
     ast = sqlglot.parse_one(sql_in, read=dialect)
-    targets: dict[int, tuple[exp.Table, list[SQLPredicate]]] = {}
+    relations = OuterRelations(ast, tables)
+    pushed: dict[int, list[SQLPredicate]] = {}
     unapplied: list[tuple[SQLPredicate, str]] = []
     for pred, col in owned:
-        owners = column_owners(ast, tables, col)
+        owners = relations.owners(col)
         if owners is None:
             unapplied.append((pred, f"more than one table the query reads has {col!r}"))
         elif not owners:
             unapplied.append((pred, f"cannot push filter on {col!r} into the tables the query reads"))
         for _, table in owners or ():
-            targets.setdefault(id(table), (table, []))[1].append(pred)
+            pushed.setdefault(id(table), []).append(pred)
 
-    if not targets:
-        return sql_in, remaining, unapplied
-    for table, preds in targets.values():
-        where = P.compile_predicates(preds, dialect=dialect, column_types=column_types)
-        table.replace(filtered_relation(table, where))
+    if not pushed:
+        return transform.apply(sql_in), remaining, unapplied
+    for name, table in relations.references():
+        wheres = [where for where in (
+            transform.prefilter_where(name),
+            P.compile_predicates(pushed.get(id(table), ()), dialect=dialect, column_types=column_types),
+        ) if where is not None]
+        if wheres:
+            wrap_relation(table, exp.and_(*wheres))
     return ast.sql(dialect=dialect), remaining, unapplied

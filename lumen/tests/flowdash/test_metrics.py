@@ -447,6 +447,81 @@ def test_a_sql_metric_filter_keeps_a_quoted_alias(orders):
     assert 'AS "O"' in pipeline_sql(filtered)
 
 
+def sql_metric(source, sql):
+    text = f"metrics:\n  m:\n    description: A query.\n    source: data\n    sql: \"{sql}\"\n"
+    return metric_pipeline(metrics_for(source, text)["m"], source, Query())
+
+
+@pytest.mark.parametrize("sql", [
+    "SELECT count(*) AS n FROM orders UNION ALL SELECT count(*) AS n FROM orders TABLESAMPLE SYSTEM (100 PERCENT)",
+    "SELECT count(*) AS n FROM orders UNION ALL SELECT count(*) AS n FROM (SELECT * FROM orders) AS o",
+    "SELECT count(*) AS n FROM (SELECT * REPLACE ('west' AS region) FROM orders) AS o",
+    "SELECT count(*) AS n FROM (SELECT * FROM orders WHERE amount = 0) AS o",
+], ids=["sampled_arm", "derived_arm", "replace_star", "user_where"])
+def test_a_sql_metric_filter_it_cannot_apply_to_every_row_is_refused(orders, sql):
+    pipeline = sql_metric(orders, sql)
+    with pytest.raises(ValueError, match="region"):
+        run(filtered_pipeline(pipeline, "region", "west"))
+
+
+def test_repeated_sql_metric_filters_narrow_one_subquery_of_the_table(orders):
+    pipeline = sql_metric(orders, "SELECT count(*) AS n, (SELECT count(*) FROM orders) AS total FROM orders")
+    filtered = filtered_pipeline(filtered_pipeline(pipeline, "region", "west"), "amount", 0)
+    assert run(filtered) == [(29, 1000)]
+    assert pipeline_sql(filtered).count("SELECT * FROM") == 1
+
+
+@pytest.mark.parametrize("sql, expected", [
+    ("SELECT main.orders.id FROM main.orders WHERE main.orders.id < 3 ORDER BY 1", [(0,), (1,), (2,)]),
+    ("SELECT main.orders.id AS n, (SELECT count(*) FROM orders i WHERE i.amount = main.orders.amount) AS total "
+     "FROM main.orders WHERE main.orders.id = 0", [(0, 143)]),
+])
+def test_a_sql_metric_filter_rebinds_columns_qualified_with_the_schema(orders, sql, expected):
+    assert run(filtered_pipeline(sql_metric(orders, sql), "region", "west")) == expected
+
+
+@pytest.fixture
+def sales(tmp_path):
+    """A SQLite source listing ``sales`` (ids 22, 23) and ``west.sales`` (ids 11, 12) of an attached database."""
+    from sqlalchemy import create_engine, event
+
+    main, attached = tmp_path / "main.db", tmp_path / "west.db"
+    with sqlite3.connect(attached) as conn:
+        conn.execute("CREATE TABLE sales AS SELECT 11 AS id, 'a' AS kind UNION ALL SELECT 12, 'b'")
+    with sqlite3.connect(main) as conn:
+        conn.execute("CREATE TABLE sales AS SELECT 22 AS id, 'a' AS kind UNION ALL SELECT 23, 'b'")
+    engine = create_engine(f"sqlite:///{main}")
+    event.listen(engine, "connect", lambda conn, _: conn.execute(f"ATTACH DATABASE '{attached}' AS west"))
+    source = SQLAlchemySource(url=f"sqlite:///{main}", engine=engine)
+    assert sorted(source.get_tables()) == ["sales", "west.sales"]
+    return source
+
+
+def test_a_metric_on_a_schema_table_named_like_a_listed_table_is_refused(sales):
+    """``check_query`` refuses ``west.sales`` next to a listed ``sales``; the transform below keeps them apart."""
+    text = "metrics:\n  m:\n    description: West.\n    source: data\n    sql: SELECT id FROM west.sales\n"
+    assert parse_project(text, PROJECT_FILE, {SOURCES_KEY: {"data": sales}}).warnings
+
+
+@pytest.mark.parametrize("sql, expected", [
+    ("SELECT id FROM west.sales", [11]), ("SELECT s.id FROM West.Sales AS s", [11]),
+    ("SELECT id FROM sales", [22]), ("SELECT id FROM main.sales", [22]),
+    ("SELECT w.id FROM west.sales AS w WHERE w.id + (SELECT count(*) FROM sales) = 13", [11]),
+])
+def test_the_metric_prefilter_keeps_a_schema_table_apart_from_a_listed_table_of_its_name(sales, sql, expected):
+    from lumen.flowdash.metrics import MetricPreFilter
+    from lumen.flowdash.nodes import _read_tables
+    from lumen.pipeline import Pipeline
+
+    tables = _read_tables(sql, sales)
+    assert len(tables) == 1
+    query = sales.create_sql_expr_source({"q": sql})
+    pipeline = Pipeline(source=query, table="q", sql_transforms=[MetricPreFilter(tables=tables, write="sqlite")])
+    filtered = filtered_pipeline(pipeline, "kind", "a")
+    assert list(filtered.sql_transforms[0].predicates) == list(tables)
+    assert run(filtered) == [(id_,) for id_ in expected]
+
+
 DIALECTS = ["duckdb", "postgres", "mysql", "bigquery", "snowflake"]
 
 

@@ -73,7 +73,8 @@ from sqlglot import exp
 
 from ..data import predicates as P
 from ..data.relations import (
-    filtered_relation, listed_table, outer_relations, outermost_selects,
+    OuterRelations, filtered_relation, listed_table, outermost_selects,
+    wrap_relation,
 )
 from ..sources.base import BaseSQLSource, Source
 from ..transforms.sql import NO_BOOLEAN_LITERALS, MetricAggregate, SQLPreFilter
@@ -983,7 +984,7 @@ class MetricPreFilter(SQLPreFilter):
     def prefilter_tables(self) -> dict[str, list[str]]:
         return self.tables
 
-    def _where(self, table: str) -> exp.Expression | None:
+    def prefilter_where(self, table: str) -> exp.Expression | None:
         return P.compile_predicates(
             self.predicates.get(table) or (), dialect=P.normalize_dialect(self.write),
             column_types=self.column_types.get(table),
@@ -993,9 +994,9 @@ class MetricPreFilter(SQLPreFilter):
         if not any(self.predicates.values()):
             return sql_in
         expression = self.parse_sql(sql_in)
-        for relations in outer_relations(expression, [t for t, preds in self.predicates.items() if preds]):
-            for table, reference in relations:
-                reference.replace(filtered_relation(reference, self._where(table)))
+        relations = OuterRelations(expression, self.tables)
+        for table, reference in relations.references([t for t, preds in self.predicates.items() if preds]):
+            wrap_relation(reference, self.prefilter_where(table))
         return self.to_sql(expression)
 
     def input_rows(self, field: str, sql_in: str) -> str | None:
@@ -1011,9 +1012,9 @@ class MetricPreFilter(SQLPreFilter):
             parsed = self.parse_sql(sql_in) if sql_in else None
         except sqlglot.errors.ParseError:
             parsed = None
-        found = [ref for relations in outer_relations(parsed, [table]) for _, ref in relations] if parsed else []
-        reference = found[0] if found else listed_table(table)
-        return self.to_sql(exp.select("*").from_(filtered_relation(reference, self._where(table))))
+        found = OuterRelations(parsed, self.tables).references([table]) if parsed is not None else []
+        reference = found[0][1] if found else listed_table(table)
+        return self.to_sql(exp.select("*").from_(filtered_relation(reference, self.prefilter_where(table))))
 
 
 @dataclass

@@ -73,7 +73,7 @@ from panel_flowdash.util import is_failure
 
 from ..data import predicates as P
 from ..data.predicates import Range
-from ..data.relations import column_owners, outer_relations
+from ..data.relations import OuterRelations
 from ..data.sql import _legal_order
 from ..data.utils import ANSI_ESCAPE
 from ..pipeline import Pipeline
@@ -881,15 +881,15 @@ def _metric_prefiltered(
     outputs = pipeline_columns(pipeline)
     tables: dict[str, list] = {}
     after = []
-    parsed = None
+    relations = None
     for field, value in condition:
         predicate = P.from_lumen_condition(str(field), value)
         if field in outputs or predicate is None or not any(field in cols for cols in transform.tables.values()):
             after.append((field, value))
             continue
-        if parsed is None:
-            parsed = transform.parse_sql(pipeline.source.get_sql_expr(pipeline.table))
-        owners = column_owners(parsed, transform.tables, str(field))
+        if relations is None:
+            relations = OuterRelations(transform.parse_sql(pipeline.source.get_sql_expr(pipeline.table)), transform.tables)
+        owners = relations.owners(str(field))
         if owners is None:
             raise ValueError(f"Cannot filter on {field!r}: more than one table the query reads has {field!r}.")
         if not owners:
@@ -2831,14 +2831,14 @@ def _read_tables(sql: str, source: BaseSQLSource) -> dict[str, list[str]]:
     """
     The columns of each of ``source``'s tables in the FROM and JOINs of
     ``sql``'s outermost query, which a filter on a SQL metric may filter
-    inside it (see ``outer_relations``); a table a subquery or a CTE reads,
+    inside it (see ``OuterRelations``); a table a subquery or a CTE reads,
     or a CTE of the table's name, is left alone, so a filter never changes,
     say, a total a share is taken of.
     """
     parsed = sqlglot.parse_one(sql, read=None if source.dialect == "any" else source.dialect)
     read: dict[str, list[str]] = {}
-    for relations in outer_relations(parsed, source.get_tables()):
-        for table, _ in relations:
+    for arm in OuterRelations(parsed, dict.fromkeys(source.get_tables(), ())).arms:
+        for table, _ in arm:
             if table not in read:
                 read[table] = [str(c) for c in source.get_schema(table) if c != "__len__"]
     return read
