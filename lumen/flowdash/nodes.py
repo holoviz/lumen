@@ -57,6 +57,7 @@ import param
 import sqlglot
 import yaml
 
+from narwhals.dependencies import is_polars_dataframe
 from panel.viewable import Viewer
 from panel_flowdash import (
     Choices, current_dashboard, current_node_id, dashboard_context,
@@ -284,13 +285,15 @@ def _bounded_set(cache: OrderedDict, key: Any, value: Any, max_size: int) -> Non
 
 def _isolated(frame: Any) -> Any:
     """
-    ``frame`` as a pandas DataFrame of its own, so changing it changes no
-    other reader's rows. The copy is deep even where pandas copies on write:
+    Copy pandas and Polars frames, leaving other results untouched.
+    The pandas copy is deep even where pandas copies on write:
     ``Series.array`` and ``to_numpy`` hand out the shared storage itself,
     and writing to it bypasses copy-on-write.
     """
+    if is_polars_dataframe(frame):
+        return frame.clone()
     if not isinstance(frame, pd.DataFrame):
-        return copy.deepcopy(frame)
+        return frame
     result = frame.copy(deep=True)
     # pandas copies the object array, but not the lists, dicts or arrays in its cells.
     for i, dtype in enumerate(frame.dtypes):
@@ -483,8 +486,13 @@ def effective_limit(editor: Any, limit: int | None) -> int:
 
 
 def result_sql(source: BaseSQLSource, sql: str, limit: int = RESULT_LIMIT) -> str:
-    """The statement a SQL node runs for ``sql``, with its row cap."""
+    """The statement for ``sql`` capped at ``limit`` rows."""
     return SQLLimit(limit=limit, write=source.dialect, pretty=True, identify=False).apply(sql)
+
+
+def sql_node_statement(source: BaseSQLSource, sql: str, limit: int) -> str:
+    """Include the view's probe row in both the executed statement and its priming key."""
+    return result_sql(source, sql, limit + 1)
 
 
 def python_value(value: Any) -> Any:
@@ -507,10 +515,10 @@ def python_value(value: Any) -> Any:
 @contextmanager
 def primed_result(source: BaseSQLSource, sql: str, frame: Any) -> Iterator[None]:
     """
-    Within the block, hand the result of ``sql`` (a ``result_sql``
-    statement), already executed by the caller, to the next SQL node that
-    would run it, so it runs once. On a SQL node's result source, ``sql`` is
-    the statement ``expand`` gives, which runs on the root source.
+    Hand the next SQL node in the block the result the caller already
+    fetched with ``sql_node_statement(root, statement, limit)``, including the
+    truncation probe. On a result source, use ``expand`` to get the root
+    source and statement.
     """
     key = (id(root_of(source)), sql)
     primed, token = _PRIMED.get(), None
@@ -544,7 +552,8 @@ def compile_sql(source: Source, sql: str, table: str, limit: int = RESULT_LIMIT,
                 node: str | None = None) -> Pipeline:
     """
     A pipeline whose table is ``sql`` evaluated by ``source``'s engine, with
-    its result fetched once under ``limit`` rows and ``timeout`` seconds.
+    at most ``limit`` rows and one extra row cached for truncation checks.
+    The query runs once with a timeout of ``timeout`` seconds.
 
     The table is the full statement and the cap the pipeline's last SQL
     transform, as on ``table_pipeline``: a filter or an aggregate downstream
@@ -567,7 +576,8 @@ def compile_sql(source: Source, sql: str, table: str, limit: int = RESULT_LIMIT,
         raise ValueError(f"{type(source).__name__} does not run SQL.")
     check_query(sql, source)
     root, statement = expand(sql, source)
-    frame = execute(root, result_sql(root, statement, limit), timeout)
+    rows = execute(root, sql_node_statement(root, statement, limit), timeout)
+    frame = rows.head(limit) if len(rows) > limit else rows
     record_query(root, statement, context=context, node=node)
     # The result table joins the source's own tables, so it must not shadow one the query reads.
     table = _free_table(source, table)
@@ -581,9 +591,9 @@ def compile_sql(source: Source, sql: str, table: str, limit: int = RESULT_LIMIT,
         source=query_source, table=table, schema=schema, data=frame, name=table,
         sql_transforms=[SQLLimit(limit=limit, write=root.dialect)],
     )
-    cached = _isolated(frame)
+    cached = _isolated(rows)
     with _SOURCE_CACHE_LOCK:
-        _FETCHED[pipeline] = _Fetched(requested=limit, limit=limit, data=cached)
+        _FETCHED[pipeline] = _Fetched(requested=limit + 1, limit=limit, data=cached)
     _RESULT_SOURCES[pipeline] = [(source, table, sql, schema), None]
     return pipeline
 
@@ -1142,7 +1152,7 @@ def _share_rows(
     pipeline: Pipeline, source: Source, state: tuple | None, token: int, key: Any, limit: int, data: Any
 ) -> None:
     """
-    Keep a copy of ``data``, fetched under ``limit`` by a query that began
+    Share the private cache frame ``data`` fetched by a query that began
     in ``state`` while ``pipeline``'s publication token was ``token``, for
     the session's other pipelines that run ``key``: one result per key,
     the one holding the most rows, within the session's count and byte
@@ -1164,7 +1174,7 @@ def _share_rows(
         if entry is not None and _covers(entry, math.inf if len(data) < limit else limit):
             sql_cache.move_to_end(key)
             return
-        _bounded_set(sql_cache, key, (limit, _isolated(data), size), _FETCHED_SQL_CACHE_SIZE)
+        _bounded_set(sql_cache, key, (limit, data, size), _FETCHED_SQL_CACHE_SIZE)
         while len(sql_cache) > 1 and sum(e[2] for e in sql_cache.values()) > _FETCHED_SQL_CACHE_BYTES:
             sql_cache.popitem(last=False)
 
@@ -1176,8 +1186,9 @@ def fetch(pipeline: Pipeline, limit: int = RESULT_LIMIT, timeout: float = NODE_T
     into a notification and no data. On a SQL source the limit is part of
     the query, which is stopped after ``timeout`` seconds; otherwise
     fetching is abandoned after ``timeout`` seconds and runs on in its
-    thread. Each pipeline's rows are fetched once per limit; a node that
-    changes builds a new pipeline, and ``forget`` drops what was fetched.
+    thread. A pipeline reuses its largest fetch until a larger request
+    needs more rows. A node that changes builds a new pipeline, and
+    ``forget`` drops what was fetched.
 
     A filter node's conditions are part of the pipeline's SQL transforms,
     so they are applied in SQL even on a source with ``filter_in_sql``
@@ -1205,15 +1216,15 @@ def _fetch(pipeline: Pipeline, limit: int, timeout: float, *, probe: bool) -> An
     if probe and cap == limit:
         wider = SQLLimit(limit=rows, write=pipeline.source.dialect)
         query = _clone(pipeline, sql_transforms=[*transforms[:at], wider])
-    data = _read_rows(pipeline, query, rows, timeout)
-    cached = _isolated(data)
+    data, cached = _read_rows(pipeline, query, rows, timeout)
     with _SOURCE_CACHE_LOCK:
         if fetched.data is None or rows > fetched.requested:
             fetched.requested, fetched.limit, fetched.data = rows, limit, cached
     return data
 
 
-def _read_rows(pipeline: Pipeline, query: Pipeline, limit: int, timeout: float) -> Any:
+def _read_rows(pipeline: Pipeline, query: Pipeline, limit: int, timeout: float) -> tuple[Any, Any]:
+    """Return the caller's rows and a private copy for both caches."""
     source = pipeline.source
     parts = _pipeline_sql_parts(query, limit)
     if parts is not None:
@@ -1231,21 +1242,24 @@ def _read_rows(pipeline: Pipeline, query: Pipeline, limit: int, timeout: float) 
                 sql_cache.move_to_end(sql_key)
                 _remember_shared(pipeline, sql_cache, sql_key)
                 cached = entry[1]
-                result = _isolated(cached if len(cached) <= effective_limit else cached.head(effective_limit))
             else:
-                result = None
-        if result is not None:
+                cached = None
+        if cached is not None:
             # Rows shared with another pipeline are still a read of its tables.
             record_query(source, tables=tables)
-            return result
+            if len(cached) > effective_limit:
+                cached = cached.head(effective_limit)
+            return _isolated(cached), cached
         data = execute(source, executed_sql, timeout)
         record_query(source, tables=tables)
         data = _parse_temporal(pipeline, data if len(data) <= limit else data.head(limit))
-        _share_rows(pipeline, source, state, token, sql_key, effective_limit, data)
-        return data
+        cached = _isolated(data)
+        _share_rows(pipeline, source, state, token, sql_key, effective_limit, cached)
+        return data, cached
     data = _compute(query, timeout)
     record_query(source, tables=[pipeline.table])
-    return _parse_temporal(pipeline, data if len(data) <= limit else data.head(limit))
+    data = _parse_temporal(pipeline, data if len(data) <= limit else data.head(limit))
+    return data, _isolated(data)
 
 
 # FlowDash's global filters (panel-flowdash releases after 0.1.0rc7) hand a view the
@@ -2493,7 +2507,7 @@ class SQLNode(GlobalFilterTarget, LumenNode):
     table = param.String(default="", doc="Name of the result table; derived from the SQL if empty.")
 
     limit = param.Integer(default=None, bounds=(1, None), allow_None=True, doc="""
-        Rows of the result kept in memory, at most the host's row ceiling,
+        Rows of the result to show, at most the host's row ceiling,
         which is also the default.""")
 
     # Bumped per run, so the result of a query superseded while it ran is dropped.
@@ -2551,7 +2565,7 @@ class SQLNode(GlobalFilterTarget, LumenNode):
         limit = effective_limit(self.editor, self.limit)
         try:
             root, statement = expand(self.sql, self._input)
-            return (id(root), result_sql(root, statement, limit)) in (_PRIMED.get() or {})
+            return (id(root), sql_node_statement(root, statement, limit)) in (_PRIMED.get() or {})
         except Exception:
             return True
 
@@ -2589,7 +2603,7 @@ class SQLNode(GlobalFilterTarget, LumenNode):
             except Exception:
                 root, statement = self._input, self.sql
             diagnostic = _engine_error(
-                exc, result_sql(root, statement, limit), self.sql, dialect=_read(self._input.dialect)
+                exc, sql_node_statement(root, statement, limit), self.sql, dialect=_read(self._input.dialect)
             )
         text = ANSI_ESCAPE.sub("", str(diagnostic if diagnostic is not None else exc)).strip()
         line, column = getattr(diagnostic, "line", None), getattr(diagnostic, "column", None)

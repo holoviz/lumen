@@ -93,7 +93,7 @@ def dashboard(source, sql=QUERY):
 
 @pytest.mark.parametrize("sql", [False, True], ids=["table", "sql"])
 @pytest.mark.parametrize("rows", [3, 4])
-def test_view_warns_only_when_the_pipeline_has_more_rows_than_the_ceiling(sql, rows):
+def test_view_warns_only_when_the_pipeline_has_more_rows_than_the_ceiling(sql, rows, executed):
     source = DuckDBSource(uri=":memory:", tables={"nums": f"SELECT * FROM range({rows}) AS t(i)"})
     ops = editor_with(source)
     set_row_ceiling(ops.editor, 3)
@@ -107,7 +107,11 @@ def test_view_warns_only_when_the_pipeline_has_more_rows_than_the_ceiling(sql, r
     view = _instance(ops, "view")
     assert len(view._last_frame) == 3
     assert (view.truncation_note is not None) == (rows > 3)
-    assert len(fetch(output(ops, "numbers", "pipeline"))) == 3
+    pipeline = output(ops, "numbers", "pipeline")
+    assert len(fetch(pipeline)) == 3
+    if sql:
+        assert len(pipeline.data) == 3
+        assert [q for q in executed if not q.endswith("LIMIT 0")] == ["SELECT * FROM nums LIMIT 4"]
     ops.set_config("numbers", {"limit": 2})
     assert len(view._last_frame) == 2
     assert view.truncation_note is None
@@ -135,11 +139,12 @@ def test_sql_node_runs_query_once_in_source_engine(source, executed):
     assert isinstance(pipeline, Pipeline)
     assert sorted(_instance(ops, "chart")._last_frame.rows()) == [("A", 15), ("B", 20)]
     assert sorted(map(tuple, data.values.tolist())) == [("A", 15), ("B", 20)]
-    assert [q for q in executed if not q.endswith("LIMIT 0")] == [" ".join(result_sql(source, QUERY).split())]
+    expected = " ".join(result_sql(source, QUERY, RESULT_LIMIT + 1).split())
+    assert [q for q in executed if not q.endswith("LIMIT 0")] == [expected]
 
 
 def test_primed_result_is_not_executed_again(source, executed):
-    statement = result_sql(source, QUERY)
+    statement = result_sql(source, QUERY, RESULT_LIMIT + 1)
     frame = source.execute(statement)
     executed.clear()
     with primed_result(source, statement, frame):
@@ -148,10 +153,24 @@ def test_primed_result_is_not_executed_again(source, executed):
     assert executed == []
 
 
+def test_served_sql_node_reuses_a_primed_probe(source, executed, monkeypatch):
+    monkeypatch.setattr(flowdash_nodes, "_in_served_session", lambda: True)
+    sql = "SELECT * FROM sales"
+    statement = result_sql(source, sql, 3)
+    rows = source.execute(statement)
+    executed.clear()
+    with primed_result(source, statement, rows):
+        node = SQLNode(source=source, sql=sql, limit=2)
+    assert len(node._object.data) == 2
+    query = flowdash_nodes.QueryablePipeline(node._object, ceiling=2)
+    assert len(query.to_frame(limit=3)) == 3
+    assert not executed
+
+
 def test_a_primed_result_is_not_read_by_another_session(source, executed):
     import threading
 
-    statement = result_sql(source, QUERY)
+    statement = result_sql(source, QUERY, RESULT_LIMIT + 1)
     stand_in = source.execute(statement).head(0)
     executed.clear()
     seen = []
@@ -167,7 +186,7 @@ def test_a_primed_result_is_not_read_by_another_session(source, executed):
 async def test_a_primed_result_is_not_read_by_another_task_on_the_loop(source, executed):
     import asyncio
 
-    statement = result_sql(source, QUERY)
+    statement = result_sql(source, QUERY, RESULT_LIMIT + 1)
     stand_in = source.execute(statement).head(0)
     executed.clear()
     primed, release = asyncio.Event(), asyncio.Event()
@@ -191,7 +210,7 @@ async def test_a_primed_result_is_not_read_by_another_task_on_the_loop(source, e
 
 
 def test_a_result_taken_in_a_nested_block_is_gone_after_it(source, executed):
-    statement = result_sql(source, QUERY)
+    statement = result_sql(source, QUERY, RESULT_LIMIT + 1)
     stand_in = source.execute(statement).head(0)
     executed.clear()
     with primed_result(source, statement, stand_in):
@@ -417,7 +436,7 @@ def test_yaml_round_trip_reruns_pushed_down_query(source, executed):
     data_node = before_nodes["data"]
     assert (data_node["component"], data_node["config"]) == (SOURCE_ID, {"ref": "data"})
     assert len(_instance(ops, "chart")._last_frame) == len(output(ops, "by_category", "data")) == 2
-    assert executed == [" ".join(result_sql(source, QUERY).split())]
+    assert executed == [" ".join(result_sql(source, QUERY, RESULT_LIMIT + 1).split())]
 
 
 @pytest.mark.parametrize("spec, error", [
@@ -626,6 +645,19 @@ def test_fetch_isolates_each_reader_of_one_pipeline(source, compiled):
         pd.testing.assert_frame_equal(pipeline.data, expected)
 
 
+def test_isolation_leaves_opaque_results_alone():
+    result = threading.Lock()
+    assert flowdash_nodes._isolated(result) is result
+
+
+def test_isolation_clones_polars_frames():
+    pl = pytest.importorskip("polars")
+    frame = pl.DataFrame({"value": [1]})
+    other = flowdash_nodes._isolated(frame)
+    other[0, "value"] = 2
+    assert frame[0, "value"] == 1
+
+
 def test_fetch_isolates_nested_values_on_the_same_pipeline():
     source = DuckDBSource(uri=":memory:", tables={"items": "SELECT [1, 2] AS ids"})
     pipeline = table_pipeline(source, "items")
@@ -827,8 +859,10 @@ async def test_rejected_document_callback_is_not_run_elsewhere():
             raise RuntimeError("closed")
 
     called = []
-    for loop in (None, asyncio.get_running_loop()):
-        await asyncio.to_thread(flowdash_nodes._schedule, lambda: called.append(True), ClosedDocument(), loop)
+    closed = asyncio.new_event_loop()
+    closed.close()
+    for doc, loop in ((ClosedDocument(), None), (ClosedDocument(), asyncio.get_running_loop()), (None, closed)):
+        await asyncio.to_thread(flowdash_nodes._schedule, lambda: called.append(True), doc, loop)
     assert not called
 
 

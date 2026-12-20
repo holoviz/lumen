@@ -187,12 +187,10 @@ def frame_pipeline(pipeline: Pipeline) -> Pipeline:
 
 def settled_pipeline(pipeline: Pipeline) -> Pipeline | None:
     """
-    ``pipeline``, read straight from a SQL source, with its predicates part
-    of its table: its query, without its trailing row limit, as the table
-    of a source of its own, so a step after it reads the filtered rows. A
-    pipeline's predicates filter its output, wherever they are pushed down,
-    so a step added to the pipeline itself would run before them. None
-    when its query does not compile, e.g. on a table that takes parameters.
+    Make the filtered query a table so the next step reads the filtered
+    rows. Keep trailing SQL limits on the new pipeline, outside the table,
+    so they cap the step's output rather than its input. Return None if
+    the query does not compile, e.g. on a table that takes parameters.
     """
     if not pipeline.predicates:
         return pipeline

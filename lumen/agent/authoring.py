@@ -25,8 +25,8 @@ from ..data.utils import clean_sql, format_error, model_error
 from ..flowdash import (
     ANALYSIS_ID, DECKGL_ID, METRIC_ID, QUERY_TIMEOUT, SQL_ID, TABLE_ID,
     TABLE_VIEW_ID, VIEW_ID, CheckDiagnostic, check_query, check_sql_config,
-    effective_limit, fetch, pipeline_columns, primed_result, result_sql,
-    row_ceiling, selection_warnings,
+    effective_limit, fetch, pipeline_columns, primed_result, row_ceiling,
+    selection_warnings,
 )
 from ..flowdash.access import access_denied_source, can_access_source
 from ..flowdash.analysis import (
@@ -35,7 +35,9 @@ from ..flowdash.analysis import (
 from ..flowdash.chart_design import chart_notes
 from ..flowdash.home import Scope, scope_of
 from ..flowdash.metrics import MetricError, default_limit, prepare
-from ..flowdash.nodes import default_table, metric_query, result_table
+from ..flowdash.nodes import (
+    default_table, metric_query, result_table, sql_node_statement,
+)
 from ..flowdash.results import expand, merge
 from ..pipeline import Pipeline
 from ..sources.base import Source
@@ -147,7 +149,7 @@ async def _test_run(
     if ops is not None and (review := await review_once(ops, root, statement)):
         raise ModelRetry(review)
     try:
-        statement = result_sql(root, statement, limit)
+        statement = sql_node_statement(root, statement, limit)
     except (ValueError, sqlglot.errors.SqlglotError) as exc:
         raise ModelRetry(format_error(exc)) from exc
     try:
@@ -225,6 +227,7 @@ async def _add_follower(ops, upstreams: list[str], src: Any, name: str, sql: str
     try:
         await _graph.settled(ops, name)
         frame = _graph.output(ops, name, "data")
+        pipeline = _graph.output(ops, name, "pipeline")
         notes = "".join([await _capped_note(ops, src, upstream) for upstream in upstreams])
     except OperationError as exc:
         ops.remove_node(name)
@@ -232,7 +235,7 @@ async def _add_follower(ops, upstreams: list[str], src: Any, name: str, sql: str
     capped = f" (capped at {limit} rows)" if len(frame) >= limit else ""
     read = " and ".join(repr(upstream) for upstream in upstreams)
     samples = await prepare_shown(ops, src, sql)
-    shown = shown_of(src, sql, frame, samples)
+    shown = shown_of(src, sql, frame, samples, pipeline=pipeline)
     return (
         f"Placed SQL node {name!r} on the result{'s' * (len(upstreams) > 1)} of {read}{capped}.{notes} "
         f"{preview(frame, shown)}"
@@ -330,6 +333,7 @@ async def add_sql(ctx: RunContext[FlowDashDeps], source: str | list[str], name: 
         try:
             await _graph.settled(ops, name)
             frame = _graph.output(ops, name, "data")
+            pipeline = _graph.output(ops, name, "pipeline")
         except OperationError as exc:
             ops.remove_node(name)
             raise ModelRetry(str(exc)) from exc
@@ -339,7 +343,7 @@ async def add_sql(ctx: RunContext[FlowDashDeps], source: str | list[str], name: 
         raise
     capped = f" (capped at {limit} rows)" if len(frame) >= limit else ""
     samples = await prepare_shown(ops, src, sql)
-    shown = shown_of(src, sql, frame, samples)
+    shown = shown_of(src, sql, frame, samples, pipeline=pipeline)
     return (f"Placed SQL node {name!r}{capped}: {preview(frame, shown)}"
             + _notes(await result_notes(src, sql, frame, shown)) + _sql_notes(ops, name, shown))
 
@@ -412,6 +416,7 @@ async def _change_sql(ctx: RunContext[FlowDashDeps], source: str | list[str], na
             target = _graph.edited(ops, name, existing)
         await _graph.settled(ops, target)
         frame = _graph.output(ops, target, "data")
+        pipeline = _graph.output(ops, target, "pipeline")
     except (OperationError, ValueError) as exc:
         if target in _graph.nodes(ops):
             ops.set_config(target, {"sql": before.get("sql", "")})
@@ -421,7 +426,7 @@ async def _change_sql(ctx: RunContext[FlowDashDeps], source: str | list[str], na
         raise ModelRetry(str(exc)) from exc
     capped = f" (capped at {limit} rows)" if len(frame) >= limit else ""
     samples = await prepare_shown(ops, src, sql)
-    shown = shown_of(src, sql, frame, samples)
+    shown = shown_of(src, sql, frame, samples, pipeline=pipeline)
     problems = "".join(f"\n\n{problem}" for problem in await _follower_problems(ops, target, shown))
     return (f"Changed SQL node {target!r}{capped}: {preview(frame, shown)}"
             f"{problems}{_copy_note(ops, name, target)}" + _notes(await result_notes(src, sql, frame, shown))
@@ -1250,13 +1255,14 @@ class CheckedConfig(AbstractCapability[FlowDashDeps]):
         target = _graph.edited(ops, name, placed)
         try:
             frame = _graph.output(ops, target, "data")
+            pipeline = _graph.output(ops, target, "pipeline")
         except OperationError as exc:
             ops.set_config(target, {key: before[key] for key in config if key in before})
             copied = f" The change went to {target!r}, a copy of {name!r}, which is back as it was." if target != name else ""
             raise ModelRetry(f"{exc}{copied}") from exc
         capped = f" (capped at {limit} rows)" if len(frame) >= limit else ""
         samples = await prepare_shown(ops, src, sql)
-        shown = shown_of(src, sql, frame, samples)
+        shown = shown_of(src, sql, frame, samples, pipeline=pipeline)
         text = f"\n\nResult{capped}: {preview(frame, shown)}"
         text += _notes(await result_notes(src, sql, frame, shown))
         text += "".join(f"\n\n{problem}" for problem in await _follower_problems(ops, target, shown))

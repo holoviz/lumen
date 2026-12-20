@@ -459,6 +459,14 @@ class TestSharedRows:
             forget(pipeline)
         assert pipeline not in nodes._SHARED_KEYS
 
+    def test_session_and_pipeline_cache_one_private_copy(self, duckdb_source, session):
+        pipeline = table_pipeline(duckdb_source, "sales")
+        frame = fetch(pipeline)
+        entries = nodes._SESSION_CACHES[session][nodes._FETCHED_SQL][duckdb_source][1]
+        (_, cached, _), = entries.values()
+        assert cached is not frame
+        assert cached is nodes._FETCHED[pipeline].data
+
     def test_pipelines_sharing_rows_get_frames_of_their_own(self, duckdb_source, executed, session):
         first = fetch(table_pipeline(duckdb_source, "sales"))
         second = fetch(table_pipeline(duckdb_source, "sales"))
