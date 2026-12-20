@@ -25,9 +25,9 @@ def _profile():
         raise DocumentError('missing_extra', 'Install lumen[docs] to read PDF pages.') from exc
 
 
-def pdf_pages(version, load, reader, cached, check, batch_reader=None):
+def pdf_pages(version, load, reader, cached, check, batch_reader=None, *, count=None):
     """Feed the synchronous index one page at a time on a worker thread."""
-    data = count = None
+    data = None
     batch = {}
     with asyncio.Runner() as runner:
         number = 1

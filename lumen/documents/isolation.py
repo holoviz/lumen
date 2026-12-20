@@ -92,7 +92,7 @@ def _inside():
     if operation not in ('validate', 'page'):
         sys.exit(_SANDBOX_ERROR)
     helper = '/opt/parser/pdf.py'
-    sys.argv = [helper, *sys.argv[5:]]
+    sys.argv = [helper, *sys.argv[4:]]
     runpy.run_path(helper, run_name='__main__')
 
 

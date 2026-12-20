@@ -154,8 +154,8 @@ async def _parse(data, helper, args, limits):
         await asyncio.to_thread(scratch.cleanup)
 
 
-async def _run(data: bytes, number: int | str) -> bytes:
-    return await _parse(data, _HELPER, (number,), Limits(output=_MAX_OUTPUT, seconds=_TIMEOUT))
+async def _run(data: bytes, number: int | str, *regions: str) -> bytes:
+    return await _parse(data, _HELPER, ('page', number, *regions), Limits(output=_MAX_OUTPUT, seconds=_TIMEOUT))
 
 
 def _result(payload, fields, optional=frozenset()):
@@ -191,7 +191,8 @@ def _layout(spans, text):
             type(start) is not int or type(end) is not int or not last <= start < end <= len(text) or
             kind not in ('header', 'footer', 'table', 'caption') or
             (kind in ('header', 'footer') and region is not None) or (kind == 'table' and region is None) or
-            (start and text[start - 1] != '\n') or (end < len(text) and text[end] != '\r')
+            (start and not text.endswith('\r\n', 0, start)) or (end < len(text) and not text.startswith('\r\n', end)) or
+            '\r' in text[start:end] or '\n' in text[start:end]
         ):
             raise ValueError('Invalid page layout span.')
         yield LayoutSpan(start, end, kind, None if region is None else _bounds(region))
@@ -237,11 +238,13 @@ async def read_page(
     data: bytes, document_id: str, version: str, extraction_id: str, number: int, *, table_regions=(),
 ) -> Page:
     """Use unrotated PDF boxes for table boundaries supplied by a trusted extractor."""
+    if type(number) is not int or number < 1:
+        raise ValueError('Provide a positive page number.')
     if table_regions:
         if len(table_regions) > MAX_LAYOUT:
             raise ValueError('Too many table regions.')
-        tables = json.dumps([box(region) for region in table_regions], allow_nan=False)
-        payload = await _parse(data, _HELPER, (number, tables), Limits())
+        tables = json.dumps([_bounds(list(region)) for region in table_regions], allow_nan=False)
+        payload = await _run(data, number, tables)
     else:
         payload = await _run(data, number)
     return await asyncio.to_thread(_decode, payload, document_id, version, extraction_id, number)
@@ -339,7 +342,7 @@ class DocumentWorker:
         data = await self._transfer(self.queue.read, lease, limits.max_bytes)
         if self.launcher is not None:
             return await self.launcher.validate(data)
-        payload = await _parse(data, _VALIDATOR, (limits.pages, limits.pixels, limits.rss), limits)
+        payload = await _parse(data, _VALIDATOR, ('validate', limits.pages, limits.pixels, limits.rss), limits)
         return await asyncio.to_thread(_page_count, payload, limits)
 
     async def _process(self, lease):

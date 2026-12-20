@@ -4,20 +4,22 @@ import asyncio
 import json
 import os
 
+from dataclasses import replace
 from difflib import SequenceMatcher
 from io import BytesIO
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
 from lumen.documents import DocumentError, DocumentLibrary, worker
+from lumen.documents.extractors import pdf
 from lumen.documents.index import PassageIndex
 from lumen.documents.library import pdf_pages
 from lumen.documents.policy import Access, Policy
-from lumen.documents.retrieval import IndexedLibrary, Search
+from lumen.documents.retrieval import IndexedLibrary, Search, ranked_passages
 from lumen.documents.store import SQLiteStore
-from lumen.tests.documents.test_pdf import make_pdf
+from lumen.tests.documents.test_pdf import _serialize, make_pdf, pypdf
 
 pytestmark = pytest.mark.skipif(os.name != 'posix', reason='Requires POSIX PDF workers')
 
@@ -34,7 +36,7 @@ def iou(actual, reference):
 
 
 def bounds(anchor):
-    xs, ys = zip(*(point for quad in anchor.quads for point in quad))
+    xs, ys = zip(*(point for quad in anchor.quads for point in quad), strict=True)
     return min(xs), min(ys), max(xs), max(ys)
 
 
@@ -57,6 +59,20 @@ def publish(index, data, collection=None):
     )
 
 
+def test_leading_generated_text_prevents_partial_reordering():
+    textpage, raw = Mock(), Mock()
+    textpage.count_chars.return_value = 2
+    raw.FPDFText_GetUnicode.side_effect = map(ord, 'AB')
+    raw.FPDFText_HasUnicodeMapError.return_value = False
+    raw.FPDFText_IsGenerated.side_effect = [True, False]
+    raw.FPDFText_GetTextObject.return_value = 1
+    textpage.count_rects.return_value = 1
+    textpage.get_rect.return_value = (1, 1, 2, 2)
+    result = pdf._glyphs(textpage, raw)
+    assert result['text'] == 'AB'
+    assert not pdf._lines(textpage, result['runs'], result['text'], {}, 0)
+
+
 @pytest.mark.parametrize('right', [325, 360])
 async def test_two_columns_restart_after_a_spanning_heading(right):
     content, expected = [], []
@@ -76,9 +92,33 @@ async def test_two_columns_restart_after_a_spanning_heading(right):
     assert page.resolve('East15').quads[0][0][0] == pytest.approx(right, abs=1.5)
 
 
+@pytest.mark.parametrize(('angle', 'matrix', 'metric', 'figure', 'table'), [
+    (90, '0 1 -1 0 600 0', (291.4, 45, 300, 68.35), (375, 45, 465, 245), (310, 40, 340, 545)),
+    (180, '-1 0 0 -1 600 800', (531.65, 491.4, 555, 500), (355, 575, 555, 665), (55, 510, 560, 540)),
+    (270, '0 -1 1 0 0 800', (300, 731.65, 308.6, 755), (135, 555, 225, 755), (260, 255, 290, 760)),
+], ids=['90', '180', '270'])
+async def test_rotated_columns_and_margins_keep_original_locators(angle, matrix, metric, figure, table):
+    content = f'q {matrix} cm\n'.encode()
+    for i, word in enumerate(('West', 'Rainfall', '28.4')):
+        content += at(45, 360 - 30 * i, word) + at(480, 360 - 30 * i, f'East{i}')
+    content += at(45, 270, 'Row') + at(480, 270, 'Value')
+    content += b'45 135 200 90 re S\n' + at(45, 115, 'Figure 1 - Rainfall') + at(255, 20, 'Internal - 1') + b'Q'
+    writer = pypdf.PdfWriter(clone_from=BytesIO(make_pdf(content, content.replace(b'Internal - 1', b'Internal - 2'))))
+    for sheet in writer.pages:
+        sheet.rotate(angle)
+    page = await worker.read_page(_serialize(writer), 'doc', 'v', 'e', 1, table_regions=[table])
+    assert page.text.splitlines() == [
+        'West', 'Rainfall', '28.4', 'East0', 'East1', 'East2', 'Row', 'Value', 'Figure 1 - Rainfall', 'Internal - 1',
+    ]
+    assert [span.region for span in page.layout if span.kind == 'table'] == [table, table]
+    assert iou(bounds(page.resolve('28.4')), metric) >= .85
+    assert iou(page.resolve('Figure 1').figure.region, figure) >= .85
+    assert page.blocks[-1].layout.kind == 'footer'
+
+
 def test_rotated_shifted_page_indexes_each_occurrence_in_original_space(index):
-    content = b''.join(at(x, y, word) for x, y, word in [
-        (50, 580, 'West'), (300, 580, 'East'), (50, 550, '28.4'), (300, 550, '28.4'),
+    content = b''.join(f'BT /F 12 Tf 0 1 -1 0 {x} {y} Tm ({word}) Tj ET\n'.encode() for x, y, word in [
+        (50, 80, 'West'), (50, 490, 'East'), (80, 80, '28.4'), (80, 490, '28.4'),
     ])
     version = publish(index, make_pdf(*([b''] * 7), content))
     page = index.read(version.document_id, 8)
@@ -88,12 +128,20 @@ def test_rotated_shifted_page_indexes_each_occurrence_in_original_space(index):
     assert result.hits[0].page == 8
     matches, = result.offsets
     assert len(matches) == 2
-    for (start, end), x in zip(matches, (50, 300)):
+    for (start, end), y in zip(matches, (80, 490), strict=True):
         assert page.text[start:end] == '28.4'
         anchor = page.resolve('28.4', start=start)
         # Helvetica at 12 pt: 3 digits at .556 em plus the .278 em decimal point.
-        assert iou(bounds(anchor), (x, 550, x + 23.35, 558.6)) >= .85
+        assert iou(bounds(anchor), (71.4, y, 80, y + 23.35)) >= .85
     assert version.parser_profile.startswith('layout-v2:')
+
+
+@pytest.mark.parametrize('title', ['Figure 1 - Sales', 'Figure 2 (left): Rainfall', 'Figure 2, Rainfall'])
+async def test_adjacent_captions_are_separate_from_each_other_and_prose(title):
+    data = make_pdf(at(40, 510, title) + at(40, 496, 'Figure 3. Forecast') + at(40, 456, 'Prose'))
+    page = await worker.read_page(data, 'doc', 'v', 'e', 1)
+    assert page.resolve(title).figure.kind == 'caption'
+    assert [page.text[a:b] for a, b in page.search_ranges()] == [title, 'Figure 3. Forecast', 'Prose']
 
 
 def test_running_bands_do_not_enter_matches_or_context(index, monkeypatch):
@@ -115,6 +163,28 @@ def test_running_bands_do_not_enter_matches_or_context(index, monkeypatch):
     assert hit.start == page.text.index('Sales')
 
 
+async def test_split_alternating_headers_and_numbered_footers_after_blank_cover():
+    data = make_pdf(b'', *[
+        at(40, 765, title) + at(500, 765, f'Page {n}') + at(40, 450, f'Body {n}') + at(40, 20, f'Internal | {n} of 5')
+        for n, title in enumerate(['Profit', 'Loss'] * 2, 2)
+    ])
+    for page in await worker.read_pages(data, 'doc', 'v', 'e', [2, 3, 4, 5]):
+        assert [page.text[a:b] for a, b in page.search_ranges()] == [f'Body {page.page}']
+        assert [span.kind for span in page.layout] == ['header', 'header', 'footer']
+
+
+async def test_stale_chunk_cannot_reintroduce_a_footer():
+    page = await worker.read_page(make_pdf(at(40, 20, 'Page 1')), 'doc', 'v', 'e', 1)
+    row = dict(build='old', locator=1, start=0, end=len(page.text))
+    result = ranked_passages([row], 'page', {'page'}, 1024, False, lambda row: page)
+    assert not result.hits and result.status == 'partial'
+
+
+async def test_standalone_year_is_searchable():
+    page = await worker.read_page(make_pdf(at(40, 765, '2024')), 'doc', 'v', 'e', 1)
+    assert list(page.search_ranges()) == [(0, 4)]
+
+
 async def test_direct_search_folds_ligatures_but_returns_verbatim_offsets(tmp_path):
     # The PDF has both a page number and a body number. The glyph A maps to the ffi ligature.
     data = make_pdf(at(30, 500, 'oAce 83') + at(270, 20, 'Page 7'), unicode_a=b'FB03')
@@ -130,29 +200,43 @@ async def test_direct_search_folds_ligatures_but_returns_verbatim_offsets(tmp_pa
 
 
 @pytest.mark.parametrize('drawing', [
-    b'q 200 0 0 130 45 510 cm BI /W 1 /H 1 /BPC 8 /CS /RGB ID \xff\x00\x00 EI Q\n',
-    b'45 510 200 130 re S\n',
-])
+    b'10 30 1 5 re S\n' * 260 + b'q 200 0 0 130 45 510 cm BI /W 1 /H 1 /BPC 8 /CS /RGB ID \xff\x00\x00 EI Q\n',
+    b'45 510 200 130 re S 65 520 30 70 re f 110 520 30 60 re f\n',
+], ids=['raster-with-ticks', 'framed-bars'])
 async def test_caption_locator_survives_indexing_and_citation(index, drawing):
-    from lumen.agent.documents import DocumentTurn
+    from lumen.agent.documents import (
+        DOCUMENTS_KEY, DocumentTurn, quote_passage,
+    )
 
-    caption = 'Figure 2. Seasonal rainfall'
+    title, detail = 'Figure 2. Seasonal rainfall', 'in the northern basin: 81 mm'
     data = make_pdf(at(50, 600, 'Abstract'), drawing + b'330 510 160 110 re S\n' +
-                    at(45, 490, caption) + at(45, 440, 'Other evidence 81'))
+                    at(45, 490, title) + at(45, 476, detail) + at(45, 440, 'Other evidence 92'))
     version = await asyncio.to_thread(publish, index, data)
     with IndexedLibrary(index) as library:
-        hit, = await Search('rainfall', (version.document_id,)).scan(library)
-        assert (hit.page, hit.quote) == (2, caption)
+        hit, = await Search('rainfall in', (version.document_id,)).scan(library)
+        assert (hit.page, hit.quote) == (2, f'{title}\r\n{detail}')
+        with DocumentLibrary(index.store) as unindexed:
+            direct, = await Search('rainfall in', (version.document_id,), page=2).scan(unindexed)
+        assert direct == hit
         assert iou(hit.figure.region, (45, 510, 245, 640)) >= .85
         assert hit.figure.kind == 'caption'
         assert bounds(hit)[3] < 510  # Quote quads still point at the caption.
-        turn = DocumentTurn(SimpleNamespace(library=library), SimpleNamespace(context_window=16384), 'rainfall')
+        access = SimpleNamespace(library=library, permits=lambda model: True)
+        model = SimpleNamespace(context_window=16384)
+        turn = DocumentTurn(access, model, 'rainfall')
         await turn.listing()
         row, = turn.deliver([hit])['passages']
         assert row['evidence'] == 'caption_only' and row['figure_region'] == hit.figure.region
         citation = turn.evidence[row['marker']]
         assert citation.figure == hit.figure and await citation.verify(library)
-        body, = await Search('81', (version.document_id,)).scan(library)
+        followup = DocumentTurn(access, model, 'how much?')
+        reissued, = (await followup.reissue([citation], 'rainfall'))['passages']
+        ctx = Mock(run_id=followup.run_id, model=model)
+        ctx.deps.ops.editor.context = {DOCUMENTS_KEY: followup}
+        narrowed, = (await quote_passage(ctx, reissued['marker'], '81 mm'))['passages']
+        for item in (reissued, narrowed):
+            assert item['evidence'] == 'caption_only' and item['figure_region'] == hit.figure.region
+        body, = await Search('92', (version.document_id,)).scan(library)
         assert body.figure is None and 'rainfall' not in body.quote
 
 
@@ -171,7 +255,7 @@ async def test_diagram_without_caption_does_not_promote_prose(prose):
     assert not page.layout and page.resolve('sales').figure is None
 
 
-async def test_supplied_table_boundary_keeps_rows_between_column_groups():
+async def test_supplied_table_boundary_keeps_rows_between_column_groups(index):
     words = 'a b c d first second third fourth e f g h'.split()
     data = make_pdf(b''.join(at(45 if i % 2 == 0 else 340, 650 - i // 2 * 30, word)
                              for i, word in enumerate(words)))
@@ -179,6 +263,34 @@ async def test_supplied_table_boundary_keeps_rows_between_column_groups():
     page = await worker.read_page(data, 'doc', 'v', 'e', 1, table_regions=[table])
     assert page.text.split() == 'a c b d first second third fourth e g f h'.split()
     assert [b.text.strip() for b in page.blocks if b.layout and b.layout.region == table] == words[4:8]
+    direct, = await Search('first second', ('doc',)).scan(SimpleNamespace(read=AsyncMock(return_value=page)))
+    assert direct.quote.split() == words[4:8]
+    index.publish(
+        index.store.prepare(index.store.create_collection(Policy(assistant=True)), 'report'), BytesIO(data),
+        title='Report', parser_profile=DocumentLibrary.parser_profile(),
+        extract=lambda stream, v: [replace(page, document_id=v.document_id, version=v.version, extraction_id=v.extraction_id)],
+    )
+    result = index.search('first second')
+    indexed, = result.hits
+    assert indexed.quote == direct.quote
+    ((start, end),), = result.offsets
+    assert page.text[start:end] == 'first\r\nsecond'
+
+
+@pytest.mark.parametrize(('number', 'tables'), [(True, ()), (0, ()), (1, [(False, 0, 100, 100)])])
+async def test_invalid_page_arguments_do_not_start_parser(monkeypatch, number, tables):
+    parse = AsyncMock()
+    monkeypatch.setattr(worker, '_parse', parse)
+    with pytest.raises(ValueError):
+        await worker.read_page(b'', 'doc', 'v', 'e', number, table_regions=tables)
+    parse.assert_not_awaited()
+
+
+async def test_table_reads_respect_output_limit(monkeypatch):
+    monkeypatch.setattr(worker, '_MAX_OUTPUT', 10)
+    with pytest.raises(DocumentError) as error:
+        await worker.read_page(make_pdf(at(50, 500, 'First')), 'doc', 'v', 'e', 1, table_regions=[(0, 0, 100, 600)])
+    assert error.value.code == 'output_limit'
 
 
 async def test_batch_keeps_the_single_worker_output_limit(monkeypatch):
@@ -207,6 +319,7 @@ def test_bad_unicode_in_a_batch_never_replaces_active_evidence(index):
 @pytest.mark.parametrize('layout', [
     [[True, 1, 'caption', None]], [[0, 3, 'header', None]], [[0, 1, 'unknown', None]],
     [[0, 1, 'caption', [5, 0, 2, 4]]], [[0, 1, 'header', None], [0, 1, 'footer', None]],
+    [[0, 1, 'table', None]], [[0, 1, 'header', [0, 0, 1, 1]]], [[0, 1, 'footer', [0, 0, 1, 1]]],
 ])
 def test_untrusted_layout_requires_ordered_offsets_and_valid_boxes(layout):
     def decode(spans):

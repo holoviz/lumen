@@ -290,16 +290,16 @@ class SyncJob:
 
             def extract():
                 if self.launcher is not None:
-                    asyncio.run(parser.call(self.launcher.validate, data))
+                    count = asyncio.run(parser.call(self.launcher.validate, data))
                     reader = self.launcher.read_page
                 else:
                     limits = worker.Limits()
-                    args = (limits.pages, limits.pixels, limits.rss)
+                    args = ('validate', limits.pages, limits.pixels, limits.rss)
                     payload = asyncio.run(parser.call(worker._parse, data, worker._VALIDATOR, args, limits))
-                    worker._page_count(payload, limits)
+                    count = worker._page_count(payload, limits)
                     reader = worker.read_page
                 batch_reader = None if self.launcher is not None else partial(parser.call, worker.read_pages)
-                return pdf_pages(candidate, lambda: data, partial(parser.call, reader), {}, active, batch_reader)
+                return pdf_pages(candidate, lambda: data, partial(parser.call, reader), {}, active, batch_reader, count=count)
 
             with self.index._stage(candidate, extract, check) as db:
                 restored = self._restore(db, item)

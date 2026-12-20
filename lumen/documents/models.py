@@ -4,6 +4,7 @@ from dataclasses import dataclass, field
 from typing import Literal
 
 from .coords import Box, PageGeometry, Quad
+from .extractors.pdf import CAPTION
 
 
 def line_blocks(text, layout=()) -> tuple['Block', ...]:
@@ -101,10 +102,25 @@ class Page:
     def blocks(self) -> tuple[Block, ...]:
         return line_blocks(self.text, self.layout)
 
+    def _groups(self):
+        """Group related lines without joining adjacent, independently labelled captions."""
+        group = None
+        for span in self.layout:
+            continuation = span.kind == 'caption' and not CAPTION.match(self.text[span.start:span.end].strip())
+            if ((span.kind == 'table' or continuation) and group and span.kind == group.kind and
+                    span.region == group.region and self.text[group.end:span.start] == '\r\n'):
+                group = LayoutSpan(group.start, span.end, group.kind, group.region)
+                continue
+            if group:
+                yield group
+            group = span
+        if group:
+            yield group
+
     def search_ranges(self):
         """Keep running bands readable but out of search, and captions separate."""
         start = 0
-        for span in self.layout:
+        for span in self._groups():
             end = span.start
             if self.text.endswith('\r\n', start, end):
                 end -= 2
@@ -134,5 +150,7 @@ class Page:
         quads = tuple(q for q in self.quads[start:end] if q is not None)
         if not quads:
             raise ValueError('Quote has no glyphs.')
-        figure = next((span for span in self.layout if span.kind == 'caption' and span.start <= start and end <= span.end), None)
+        figure = next((
+            span for span in self._groups() if span.kind == 'caption' and span.start <= start and end <= span.end
+        ), None)
         return Anchor(self.document_id, self.version, self.extraction_id, self.page, start, end, quote, quads, figure=figure)

@@ -65,16 +65,22 @@ def passages(page: Page, start: int = 0):
             offset = right
 
 
+def _phrase_pattern(phrase):
+    # Match a cell or line break without shortening the offsets into the source.
+    return r'(?: |\r\n)'.join(map(re.escape, phrase.split(' ')))
+
+
 def _matches(page: Page, query: str):
     cuts = _number_cuts(page.text)
     phrase = fold(query)
     if not phrase:
         return
+    pattern = re.compile(_phrase_pattern(phrase))
     for a, b in page.search_ranges():
         end = a
         text = page.text[a:b]
         literal = fold(text)
-        matches = (m.span() for m in re.finditer(re.escape(phrase), literal))
+        matches = (m.span() for m in pattern.finditer(literal))
         for left, right in _original_ranges(text, a, matches, cuts):
             if right <= end:
                 continue
@@ -105,7 +111,7 @@ def _ranges(text, start, phrase, terms, cuts):
     literal = fold(text)
     prefix = r'(?<![^\W_])' if phrase[0].isalnum() else ''
     suffix = r'(?![^\W_])' if phrase[-1].isalnum() else ''
-    matches = [m.span() for m in re.finditer(prefix + re.escape(phrase) + suffix, literal)]
+    matches = [m.span() for m in re.finditer(prefix + _phrase_pattern(phrase) + suffix, literal)]
     if not matches:
         matches = [m.span() for m in WORD.finditer(literal) if m[0] in terms]
     return _original_ranges(text, start, matches, cuts)
@@ -172,7 +178,11 @@ def ranked_passages(rows, phrase, terms, budget, partial, read) -> SearchResult:
         size = min(budget, 1024, right - left + 512)
         lo, hi = 0, len(text)
         if isinstance(source, Page) and source.layout:
-            lo, hi = next((a, b) for a, b in source.search_ranges() if a <= left < b)
+            bounds = next(((a, b) for a, b in source.search_ranges() if a <= left < b), None)
+            if bounds is None:
+                partial = True
+                continue
+            lo, hi = bounds
         start = max(lo, left - (size - (right - left)) // 2)
         end = min(hi, start + size)
         start, end = _trim(cuts, start, end)

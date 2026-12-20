@@ -52,6 +52,28 @@ def test_refuse_invalid_page_result(fields):
     assert error.value.code == 'corrupt'
 
 
+@pytest.mark.parametrize(('text', 'start', 'end'), [
+    ('a\nb\rc', 2, 3), ('a\nb', 2, 3), ('a\rb', 0, 1), ('a\r\nb', 0, 4), ('\nb', 1, 2),
+])
+def test_layout_span_must_cover_one_complete_line(text, start, end):
+    payload = _PAGE | dict(text=text, boxes=[[0, 0, 1, 1]] * len(text), layout=[[start, end, 'header', None]])
+    with pytest.raises(DocumentError) as error:
+        worker._decode(json.dumps(payload).encode(), 'doc', 'version', 'extraction', 1)
+    assert error.value.code == 'corrupt'
+
+
+@pytest.mark.parametrize('args', [['validate', '500', '40000000', '536870912'], ['page', '1']])
+def test_inside_dispatches_to_pdf_helper(monkeypatch, args):
+    monkeypatch.setattr(isolation, '_check_profile', Mock())
+    monkeypatch.setattr(isolation, 'os', Mock())
+    monkeypatch.setattr(isolation, 'open', mock_open(), raising=False)
+    monkeypatch.setattr(isolation, 'sys', SimpleNamespace(argv=['parser', '1024', '60', '42', *args]))
+    monkeypatch.setattr(isolation, 'runpy', Mock())
+    isolation._inside()
+    assert isolation.sys.argv == ['/opt/parser/pdf.py', *args]
+    isolation.runpy.run_path.assert_called_once_with('/opt/parser/pdf.py', run_name='__main__')
+
+
 def test_refuse_excess_page_elements_before_decoding(monkeypatch):
     monkeypatch.setattr(json, 'loads', lambda *_args, **_kwargs: pytest.fail('must not decode oversized array'))
     payload = b'[' + b'0,' * 250_033 + b'0]'

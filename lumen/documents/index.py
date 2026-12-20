@@ -178,7 +178,7 @@ def _rows(build, version, sources):
         partial = isinstance(source, Page) and source.status == 'needs_ocr'
         locator = data[1]
         for start, end in source_windows(source):
-            literal = fold(source.text[start:end])
+            literal = fold(source.text[start:end]).replace('\r\n', ' ')
             words = WORD.findall(literal)
             chunk = build, locator, start, end, literal, _terms(words), heading, max(1, len(words))
             yield data, chunk, partial
@@ -333,7 +333,7 @@ class PassageIndex:
             raise ValueError('Use a nonblank query of at most 512 characters.')
         if type(budget) is not int or budget < 1:
             raise ValueError('Use a positive integer budget.')
-        phrase = fold(query.strip())
+        phrase = fold(query.strip()).replace('\r\n', ' ')
         words = list(dict.fromkeys(WORD.findall(phrase)))
         terms = words[:32]
         with self.store.transaction() as db:

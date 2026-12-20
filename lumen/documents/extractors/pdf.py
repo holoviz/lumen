@@ -3,6 +3,7 @@
 import ctypes
 import json
 import math
+import os
 import re
 import sys
 
@@ -15,9 +16,11 @@ from statistics import median
 MAX_CHARS = 50_000
 MAX_LAYOUT = 256
 MAX_BATCH = 5
+_MAX_DRAWING_OBJECTS = 8192
 _PAGE_NUMBER = re.compile(r'(?:page\s*)?\d{1,4}(?:\s*(?:of|/)\s*\d{1,4})?', re.I)
-_CAPTION = re.compile(
-    r'^(?i:(?:fig(?:ure)?\.?|chart|diagram)\s+[A-Z]?\d+(?:[.-]\d+)*[a-z]?)(?:[.:)-]|\s+[A-Z]|$)'
+CAPTION = re.compile(
+    r'^(?i:(?:fig(?:ure)?\.?|chart|diagram)\s+[A-Z]?\d+(?:[.-]\d+)*[a-z]?)'
+    r'(?:[.,:)-]|\s+(?:[A-Z-]|\([^)]+\):)|$)'
 )
 
 
@@ -33,6 +36,18 @@ def _rectangle(rect):
     # PDF rectangles can specify either diagonal in either direction.
     x0, y0, x1, y1 = map(float, rect)
     return [min(x0, x1), min(y0, y1), max(x0, x1), max(y0, y1)]
+
+
+def _rotate(bounds, degrees):
+    """Rotate clockwise around the PDF origin. Layout needs no translation."""
+    l, b, r, t = bounds
+    if degrees == 90:
+        return b, -r, t, -l
+    if degrees == 180:
+        return -r, -t, -l, -b
+    if degrees == 270:
+        return -t, l, -b, r
+    return bounds
 
 
 @dataclass
@@ -56,7 +71,7 @@ def _glyphs(textpage, raw):
         return {'error': 'output_limit'}
     chars, boxes, runs = [], [], []
     i = 0
-    previous = None
+    previous = object()
     while i < count:
         code = raw.FPDFText_GetUnicode(textpage, i)
         if not code or raw.FPDFText_HasUnicodeMapError(textpage, i):
@@ -83,7 +98,7 @@ def _glyphs(textpage, raw):
     return {'text': ''.join(chars), 'boxes': boxes, 'runs': runs}
 
 
-def _lines(textpage, runs, text, tables):
+def _lines(textpage, runs, text, tables, rotation):
     """Use PDFium text rectangles for layout, never individual glyph positions."""
     fragments = []
     for (i, start, obj), (j, end, _) in pairwise(runs):
@@ -91,11 +106,11 @@ def _lines(textpage, runs, text, tables):
             continue
         if not obj or textpage.count_rects(i, j - i) != 1:
             return []  # Keep PDFium order if we cannot account for every fragment.
-        bounds = textpage.get_rect(0)
+        bounds = _rotate(textpage.get_rect(0), rotation)
         line = _Line(bounds, start, end)
-        for left, bottom, right, top in tables:
+        for region, (left, bottom, right, top) in tables.items():
             if left <= (bounds[0] + bounds[2]) / 2 <= right and bottom <= line.y <= top:
-                line.kind, line.region = 'table', (left, bottom, right, top)
+                line.kind, line.region = 'table', region
                 break
         fragments.append(line)
     if not fragments:
@@ -117,7 +132,7 @@ def _lines(textpage, runs, text, tables):
     return lines
 
 
-def _order(lines, crop):
+def _order(lines, crop, tables):
     """Find a persistent vertical gutter. A crossing line starts a new band."""
     # Baseline-aligned runs can have slightly different ascenders and descenders.
     lines.sort(key=lambda line: -line.y)
@@ -141,7 +156,7 @@ def _order(lines, crop):
             if line.kind in ('header', 'footer'):
                 sides.append(0)
                 continue
-            x, _, x1, _ = line.region if line.kind == 'table' else line.bounds
+            x, _, x1, _ = tables.get(line.region, line.bounds)
             sides.append(-1 if x1 < cut - width * .01 else 1 if x > cut + width * .01 else 0)
         support = min(sides.count(-1), sides.count(1))
         if support < 2:
@@ -161,61 +176,87 @@ def _order(lines, crop):
 
 
 def _band_key(value):
-    return re.sub(r'\bpage\s*\d+\b', 'page #', value.strip(), flags=re.I)
+    return re.sub(r'(?:\bpage\s*|\b)\d{1,4}\b', '#', value.strip(), flags=re.I)
 
 
 def _margins(document, number, crop, lines, text):
-    """Compare only the outer bands of an adjacent page, even on a direct read."""
-    left, bottom, right, top = crop
+    """Compare each header or footer fragment with up to two nearby pages."""
+    left, bottom, _, top = crop
     margin = (top - bottom) * .09
-    bands = [('header', top - margin, top), ('footer', bottom, bottom + margin)]
-    neighbor = None
-    try:
-        for kind, low, high in bands:
-            candidates = [line for line in lines if line.kind == 'body' and low <= line.y <= high]
-            if not candidates:
+    candidates = []
+    for kind, low, high in [('header', top - margin, top), ('footer', bottom, bottom + margin)]:
+        for line in lines:
+            if line.kind != 'body' or not low <= line.y <= high:
                 continue
-            repeated = set()
-            if len(document) > 1:
-                if neighbor is None:
-                    neighbor = document[number if number < len(document) else number - 2]
-                    other = neighbor.get_textpage()
-                if 0 <= other.count_chars() <= MAX_CHARS:
-                    band = other.get_text_bounded(left, low, right, high)
-                    repeated = {_band_key(s) for s in band.splitlines()}
-            for line in candidates:
-                value = text[line.start:line.end].strip()
-                if _band_key(value) in repeated or _PAGE_NUMBER.fullmatch(value):
+            value = text[line.start:line.end].strip()
+            if _PAGE_NUMBER.fullmatch(value) and (not value.isdecimal() or int(value) <= len(document)):
+                line.kind = kind
+            else:
+                candidates.append((line, kind, _band_key(value)))
+    if not candidates or len(candidates) > MAX_LAYOUT:
+        return
+    # The second page away can share a running title on alternating spreads.
+    for distance in (1, 2):
+        n = number + distance if number + distance <= len(document) else number - distance
+        if n < 1 or not any(line.kind == 'body' for line, _, _ in candidates):
+            break
+        neighbor = document[n - 1]
+        try:
+            other = neighbor.get_textpage()
+            if not 0 <= other.count_chars() <= MAX_CHARS:
+                continue
+            rotation = neighbor.get_rotation()
+            x, y, _, y1 = _rotate(neighbor.get_bbox(), rotation)
+            for line, kind, key in candidates:
+                if line.kind != 'body':
+                    continue
+                l, _, r, _ = line.bounds
+                low, high = (y1 - margin, y1) if kind == 'header' else (y, y + margin)
+                band = (x + l - left - 4, low, x + r - left + 4, high)
+                value = other.get_text_bounded(*_rotate(band, -rotation % 360))
+                if any(_band_key(s) == key for s in value.splitlines()):
                     line.kind = kind
-    finally:
-        if neighbor is not None:
+        finally:
             neighbor.close()
 
 
-def _figures(page, raw, lines, text, tables):
-    captions = [line for line in lines if line.kind == 'body' and _CAPTION.match(text[line.start:line.end].strip())]
+def _regions(page, raw, tables, rotation):
+    # Bounds inside nested forms are not necessarily in page space.
+    images, paths = {}, {}
+    max_area = .85 * page.get_width() * page.get_height()
+    objects = page.get_objects(filter=[raw.FPDF_PAGEOBJ_IMAGE, raw.FPDF_PAGEOBJ_PATH], max_depth=1)
+    for i, obj in enumerate(objects):
+        if i == _MAX_DRAWING_OBJECTS:
+            return {}  # Unexamined objects could be equally good candidates.
+        region = obj.get_bounds()
+        l, b, r, t = bounds = _rotate(region, rotation)
+        if min(r - l, t - b) < 18 or (r - l) * (t - b) > max_area:
+            continue
+        if any(x < r and l < x1 and y < t and b < y1 for x, y, x1, y1 in tables.values()):
+            continue
+        candidates = images if obj.type == raw.FPDF_PAGEOBJ_IMAGE else paths
+        candidates[region] = bounds
+        if len(images) + len(paths) > MAX_LAYOUT:
+            return {}
+    # Bars inside a plot frame do not compete with the frame for its caption.
+    for region, (l, b, r, t) in paths.items():
+        if not any(key != region and x <= l and y <= b and r <= x1 and t <= y1
+                   for key, (x, y, x1, y1) in paths.items()):
+            images[region] = (l, b, r, t)
+    return images
+
+
+def _figures(page, raw, lines, text, tables, rotation):
+    captions = [line for line in lines if line.kind == 'body' and CAPTION.match(text[line.start:line.end].strip())]
     if not captions:
         return
-    # Bounds inside nested forms are not necessarily in page space. A path
-    # must cover an area (not a rule), and a page background is not a chart.
-    objects = page.get_objects(filter=[raw.FPDF_PAGEOBJ_IMAGE, raw.FPDF_PAGEOBJ_PATH], max_depth=1)
-    regions = []
-    for i, obj in enumerate(objects):
-        if i == MAX_LAYOUT:
-            # Unexamined objects could be equally good candidates.
-            regions.clear()
-            break
-        l, b, r, t = obj.get_bounds()
-        if min(r - l, t - b) < 18 or (r - l) * (t - b) > .85 * page.get_width() * page.get_height():
-            continue
-        if not any(x < r and l < x1 and y < t and b < y1 for x, y, x1, y1 in tables):
-            regions.append((l, b, r, t))
+    regions = _regions(page, raw, tables, rotation)
     assignments = Counter()
     for line in captions:
         line.kind = 'caption'
         x, y, x1, y1 = line.bounds
         nearby = [
-            (l, b, r, t) for l, b, r, t in regions
+            region for region, (l, b, r, t) in regions.items()
             if 0 <= max(y - t, b - y1) <= 36 and min(x1, r) - max(x, l) >= .5 * min(r - l, x1 - x)
         ]
         assignments.update(nearby)
@@ -224,6 +265,15 @@ def _figures(page, raw, lines, text, tables):
     for line in captions:
         if assignments[line.region] > 1:
             line.region = None
+    for previous, line in pairwise(lines):
+        if previous.kind != 'caption' or line.kind != 'body':
+            continue
+        l, b, _, t = previous.bounds
+        x, y, _, y1 = line.bounds
+        height = t - b
+        if (abs(l - x) <= height and 0 < previous.y - line.y <= 1.6 * height and
+                .7 * height <= y1 - y <= 1.25 * height and not text[line.start:line.end].isupper()):
+            line.kind, line.region = 'caption', previous.region
 
 
 def _layout(document, page, number, crop, raw, tables):
@@ -232,13 +282,17 @@ def _layout(document, page, number, crop, raw, tables):
     if 'error' in result:
         return result
     text, boxes = result['text'], result['boxes']
-    lines = _lines(textpage, result.pop('runs'), text, tables)
+    rotation = page.get_rotation()
+    crop = _rotate(crop, rotation)
+    tables = {tuple(region): _rotate(region, rotation) for region in tables}
+    lines = _lines(textpage, result.pop('runs'), text, tables, rotation)
     if not lines:
         return result
     _margins(document, number, crop, lines, text)
-    _figures(page, raw, lines, text, tables)
+    lines = _order(lines, crop, tables)
+    _figures(page, raw, lines, text, tables, rotation)
     output, glyphs, layout = [], [], []
-    for line in _order(lines, crop):
+    for line in lines:
         if output:
             output.append('\r\n')
             glyphs.extend((None, None))
@@ -338,19 +392,27 @@ def _extract(data, number, *, max_pages=500, max_pixels=40_000_000, tables=()):
 
 
 if __name__ == '__main__':
-    import resource
+    if os.name == 'posix':
+        import resource
 
-    validate = len(sys.argv) == 4
-    pages, pixels, memory = map(int, sys.argv[1:]) if validate else (500, 40_000_000, 512 * 1024**2)
+    match sys.argv[1:]:
+        case ['validate', pages, pixels, memory]:
+            pages, pixels, memory = int(pages), int(pixels), int(memory)
+            number, tables = None, ()
+        case ['page', value, *regions] if len(regions) <= 1:
+            pages, pixels, memory = 500, 40_000_000, 512 * 1024**2
+            number = json.loads(value)
+            tables = json.loads(regions[0]) if regions else ()
+        case _:
+            sys.exit(2)
     try:
         if sys.platform == 'linux':
             _limit_memory(resource, memory)
-        number = None if validate else json.loads(sys.argv[1])
-        tables = json.loads(sys.argv[2]) if len(sys.argv) == 3 else ()
         result = _extract(sys.stdin.buffer.read(), number, max_pages=pages, max_pixels=pixels, tables=tables)
-        peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
-        if peak * (1 if sys.platform == 'darwin' else 1024) > memory:
-            result = {'error': 'memory_limit'}
+        if os.name == 'posix':
+            peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+            if peak * (1 if sys.platform == 'darwin' else 1024) > memory:
+                result = {'error': 'memory_limit'}
         for item in result if isinstance(result, list) else [result]:
             sys.stdout.write(json.dumps(item, allow_nan=False, separators=(',', ':')) + '\n')
     except MemoryError:
