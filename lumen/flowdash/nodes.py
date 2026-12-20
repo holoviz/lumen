@@ -46,7 +46,7 @@ from concurrent.futures import (
     Future, ThreadPoolExecutor, TimeoutError as FutureTimeout,
 )
 from contextlib import contextmanager
-from contextvars import ContextVar
+from contextvars import ContextVar, copy_context
 from decimal import Decimal
 from typing import Any, ClassVar
 
@@ -85,8 +85,9 @@ from ..transforms.sql import (
 from ..util import geometry_columns, get_dataframe_schema
 from .access import (
     access_denied_metric, access_denied_source, access_denied_tables,
-    authorized_metrics, authorized_tables, can_access_metric,
-    can_access_source, can_access_table, restricted_tables, sql_access_denied,
+    authorized_metrics, authorized_sources, authorized_tables,
+    can_access_metric, can_access_source, can_access_table, restricted_tables,
+    sql_access_denied,
 )
 from .audit import (
     in_session, query_source_of, reads_from, record_query, session_document,
@@ -106,6 +107,10 @@ from .contracts import (
     SourceContract,
 )
 from .data import sql_tables
+from .documents_tables import (
+    DENIED, DOCUMENT_ENGINES, checked_read, confined, document_project,
+    document_read, make_pipeline, require_access,
+)
 from .metrics import (
     METRICS_KEY, Metric, MetricError, MetricPreFilter, Query, aggregate,
     bind_sql, coerce_dimension_values, column_kind, default_limit,
@@ -391,6 +396,12 @@ def bind_source(editor: Any, source: Source, ref: str = "data") -> str:
     including nodes already placed, by adding it to the editor's context.
     Returns the ref.
     """
+    if document_read(source) or document_project(editor.context):
+        sources = {**(editor.context.get(SOURCES_KEY) or {}), ref: source}
+        if not all(confined(s) for s in sources.values()):
+            raise PermissionError("Document projects require confined, independent query engines.")
+        # Removing the last publication must not relax the rest of the session.
+        editor.context[DOCUMENT_ENGINES] = True
     editor.context.setdefault(SOURCES_KEY, {})[ref] = source
     aliases = editor.context.get(SOURCE_ALIASES_KEY) or {}
     for node in list(_SOURCE_NODES.get(editor, ())):
@@ -413,7 +424,7 @@ def _context_changed(editor: Any) -> None:
 
 
 def bound_sources(editor: Any) -> dict[str, Source]:
-    return dict(editor.context.get(SOURCES_KEY) or {})
+    return host_sources(editor.context)
 
 
 def host_sources(context: Mapping[str, Any] | None = None) -> dict[str, Source]:
@@ -423,16 +434,27 @@ def host_sources(context: Mapping[str, Any] | None = None) -> dict[str, Source]:
     ``lookup_source``.
     """
     context = dashboard_context() if context is None else context
-    return dict(context.get(SOURCES_KEY) or {})
+    sources = dict(context.get(SOURCES_KEY) or {})
+    if document_project(context):
+        return {ref: source for ref, source in sources.items() if can_access_source(source, context)}
+    return sources
 
 
 def lookup_source(ref: str, context: Mapping[str, Any] | None = None) -> Source | None:
+    context = dashboard_context() if context is None else context
+    source = _raw_source(ref, context)
+    if source is not None and document_project(context) and not can_access_source(source, context):
+        return None
+    return source
+
+
+def _raw_source(ref: str, context: Mapping[str, Any] | None = None) -> Source | None:
     """
     The host source ``ref`` names in ``context`` (or ``dashboard_context()``):
     the source of that ref, or else of the ref it is an alias of.
     """
     context = dashboard_context() if context is None else context
-    sources = host_sources(context)
+    sources = context.get(SOURCES_KEY) or {}
     if ref in sources:
         return sources[ref]
     alias = (context.get(SOURCE_ALIASES_KEY) or {}).get(ref)
@@ -520,6 +542,9 @@ def primed_result(source: BaseSQLSource, sql: str, frame: Any) -> Iterator[None]
     truncation probe. On a result source, use ``expand`` to get the root
     source and statement.
     """
+    if document_read(source):
+        yield
+        return
     key = (id(root_of(source)), sql)
     primed, token = _PRIMED.get(), None
     if primed is None:
@@ -541,10 +566,14 @@ def primed_result(source: BaseSQLSource, sql: str, frame: Any) -> Iterator[None]
 
 def execute(source: BaseSQLSource, sql: str, timeout: float = QUERY_TIMEOUT) -> Any:
     """Run ``sql`` on ``source`` in a worker thread, stopping it after ``timeout`` seconds."""
-    if (primed := (_PRIMED.get() or {}).pop((id(source), sql), None)) is not None:
-        return primed
-    with ThreadPoolExecutor(1) as pool:
-        return pool.submit(asyncio.run, source.execute_with_timeout(sql, timeout)).result()
+    with checked_read(source):
+        if not document_read(source) and (primed := (_PRIMED.get() or {}).pop((id(source), sql), None)) is not None:
+            return primed
+        with ThreadPoolExecutor(1) as pool:
+            query = source.execute_with_timeout(sql, timeout)
+            if document_read(source):
+                return pool.submit(copy_context().run, asyncio.run, query).result()
+            return pool.submit(asyncio.run, query).result()
 
 
 def compile_sql(source: Source, sql: str, table: str, limit: int = RESULT_LIMIT,
@@ -574,7 +603,19 @@ def compile_sql(source: Source, sql: str, table: str, limit: int = RESULT_LIMIT,
         raise ValueError(f"The source failed: {failure_text(source)}")
     if not isinstance(source, BaseSQLSource):
         raise ValueError(f"{type(source).__name__} does not run SQL.")
-    check_query(sql, source)
+    if context is None:
+        editor = current_dashboard()
+        context = editor.context if editor is not None else {}
+    with checked_read(source, context):
+        return _compile_sql(source, sql, table, limit, timeout, context, node)
+
+
+def _compile_sql(source: BaseSQLSource, sql: str, table: str, limit: int, timeout: float,
+                 context: Mapping[str, Any], node: str | None) -> Pipeline:
+    if document_read(source) or document_project(context):
+        if denied := sql_access_denied(sql, source, context):
+            raise PermissionError(denied)
+    check_query(sql, source, context)
     root, statement = expand(sql, source)
     rows = execute(root, sql_node_statement(root, statement, limit), timeout)
     frame = rows.head(limit) if len(rows) > limit else rows
@@ -584,10 +625,12 @@ def compile_sql(source: Source, sql: str, table: str, limit: int = RESULT_LIMIT,
     kwargs = {"materialize": False} if isinstance(root, DuckDBSource) else {}
     # The full statement with the cap as the pipeline's last step, so a filter or an aggregate
     # downstream goes into the query ahead of the cap and reads every row of the result.
+    if read := document_read(source):
+        kwargs["read"] = read
     query_source = root.create_sql_expr_source({table: _derived_table(statement, root.dialect)}, **kwargs)
     reads_from(query_source, root)
     schema = get_dataframe_schema(frame)["items"]["properties"]
-    pipeline = Pipeline(
+    pipeline = make_pipeline(
         source=query_source, table=table, schema=schema, data=frame, name=table,
         sql_transforms=[SQLLimit(limit=limit, write=root.dialect)],
     )
@@ -620,11 +663,12 @@ def result_source(pipeline: Pipeline) -> BaseSQLSource | None:
     its result as a table: the full query, not the capped statement, so a
     query on it counts every row. Its table is ``result_table``.
     """
+    require_access(pipeline)
     entry = _RESULT_SOURCES.get(pipeline)
     if entry is None:
         return None
     if entry[1] is None:
-        entry[1] = derive(*entry[0])
+        entry[1] = derive(*entry[0], read=document_read(pipeline))
     return entry[1]
 
 
@@ -634,6 +678,7 @@ def result_query(pipeline: Any) -> tuple[BaseSQLSource, str] | None:
     and the full query that defines its result, as registered: no source
     is derived and nothing is read, so it is safe on the event loop.
     """
+    require_access(pipeline)
     try:
         entry = _RESULT_SOURCES.get(pipeline)
     except TypeError:
@@ -646,6 +691,7 @@ def result_query(pipeline: Any) -> tuple[BaseSQLSource, str] | None:
 
 def result_table(pipeline: Any) -> str | None:
     """The name a query on ``result_source(pipeline)`` reads the result by, None for no such result."""
+    require_access(pipeline)
     try:
         entry = _RESULT_SOURCES.get(pipeline)
     except TypeError:
@@ -665,7 +711,8 @@ def _free_table(source: Source, table: str) -> str:
     return table
 
 
-def table_pipeline(source: Source, table: str, limit: int = RESULT_LIMIT) -> Pipeline:
+def table_pipeline(source: Source, table: str, limit: int = RESULT_LIMIT, *,
+                   context: Mapping[str, Any] | None = None) -> Pipeline:
     """
     A pipeline over ``table`` of ``source`` that fetches nothing until its
     data is read. On a SQL source the row limit is part of the query the
@@ -677,12 +724,15 @@ def table_pipeline(source: Source, table: str, limit: int = RESULT_LIMIT) -> Pip
         raise ValueError(f"The source failed: {failure_text(source)}")
     if not isinstance(source, Source):
         raise ValueError(f"Expected a Lumen source, got {type(source).__name__}.")
+    context = dashboard_context() if context is None else context
+    if (document_read(source) or document_project(context)) and not can_access_table(source, table, context):
+        raise PermissionError(DENIED)
     if table not in source.get_tables():
         raise ValueError(
             f"The source has no table {table!r}. Its tables are: {', '.join(sorted(listed_tables(source)))}."
         )
     if source._supports_sql:
-        return Pipeline(
+        return make_pipeline(
             source=source, table=table, sql_transforms=[SQLLimit(limit=limit, write=source.dialect)], name=table,
         )
     return Pipeline(source=source, table=table, name=table)
@@ -1198,6 +1248,11 @@ def fetch(pipeline: Pipeline, limit: int = RESULT_LIMIT, timeout: float = NODE_T
 
 
 def _fetch(pipeline: Pipeline, limit: int, timeout: float, *, probe: bool) -> Any:
+    with checked_read(pipeline):
+        return _fetch_rows(pipeline, limit, timeout, probe=probe)
+
+
+def _fetch_rows(pipeline: Pipeline, limit: int, timeout: float, *, probe: bool) -> Any:
     transforms = pipeline.sql_transforms
     at = _limit_start(transforms)
     cap = min((t.limit for t in transforms[at:] if t.limit is not None), default=None)
@@ -1487,6 +1542,7 @@ def column_values(pipeline: Any, column: str, limit: int = FILTER_OPTIONS, span:
     """
     if not isinstance(pipeline, Pipeline):
         return None
+    require_access(pipeline)
     dimension = metric_dimensions(pipeline).get(column)
     field = column if dimension is None else SourceColumn(dimension[0])
     if dimension is None and column not in pipeline_columns(pipeline):
@@ -1846,6 +1902,7 @@ def _preview_frame(frame: pd.DataFrame, count: int) -> pd.DataFrame:
 
 
 def _largest_fetch(pipeline: Pipeline) -> tuple[int, Any] | None:
+    require_access(pipeline)
     with _SOURCE_CACHE_LOCK:
         fetched = _FETCHED.get(pipeline)
         if fetched is None or fetched.data is None:
@@ -2107,7 +2164,12 @@ class LumenNode(Viewer):
 
     def _resolve_result(self) -> tuple[Any, str | None]:
         try:
-            return self._resolve(), None
+            pipeline = getattr(self, "pipeline", None)
+            require_access(pipeline, self._context)
+            result = self._resolve()
+            require_access(pipeline, self._context)
+            require_access(result, self._context)
+            return result, None
         except Exception as exc:
             return None, self._error_text(exc)
 
@@ -2118,13 +2180,25 @@ class LumenNode(Viewer):
     def _error_text(self, exc: Exception) -> str:
         return str(exc)
 
+    def _denied(self) -> bool:
+        try:
+            require_access(self._object, self._context)
+            require_access(getattr(self, "pipeline", None), self._context)
+        except PermissionError:
+            return True
+        return False
+
     def _value(self):
+        if self._denied():
+            return param.ReactiveError(PermissionError(DENIED))
         if self._error is not None:
             return param.ReactiveError(ValueError(self._error))
         return self._object
 
     @param.depends("_object", "_error", "_global_filters")
     def _render(self):
+        if self._denied():
+            return text_alert(DENIED, severity="error")
         if self._error:
             return text_alert(self._error, severity="error")
         return self._body()
@@ -2133,7 +2207,7 @@ class LumenNode(Viewer):
         return pn.ui.Str(str(self._object))
 
     def __flowdash_preview__(self, output: str | None = None) -> Any:
-        if self._error is not None or self._object is None:
+        if self._error is not None or self._object is None or self._denied():
             return None
         if isinstance(self._object, Pipeline):
             return _pipeline_preview(self, self._object)
@@ -2219,11 +2293,11 @@ def _ref_source(ref: str, context: Mapping[str, Any]) -> Source | None:
     """The host source ``ref`` names, None for no ref; an unknown ref raises with the refs there are."""
     if not ref:
         return None
-    source = lookup_source(ref, context)
+    source = _raw_source(ref, context)
     if source is None:
-        raise ValueError(missing_source(ref, host_sources(context)))
+        raise ValueError(missing_source(ref, authorized_sources(context)))
     if not can_access_source(source, context):
-        raise PermissionError(access_denied_source(ref))
+        raise PermissionError(DENIED if document_read(source) else access_denied_source(ref))
     return source
 
 
@@ -2270,11 +2344,15 @@ class SourceNode(LumenNode):
     def __flowdash_preview__(self, output: str | None = None) -> pd.DataFrame | str | None:
         if self._error is not None or self._object is None:
             return None
+        if document_read(self._object):
+            return None if self._denied() else ", ".join(authorized_tables(self._object, self._context))
         return _source_summary(self, self._object, authorized_tables(self._object, self._context))
 
     def __flowdash_definition__(self) -> tuple[str, str] | None:
         """The source's spec as YAML, read only in FlowDash's code panel, with its credentials hidden."""
         if self._error is not None or self._object is None:
+            return None
+        if document_read(self._object):
             return None
         spec = self._object.to_spec()
         restricted = restricted_tables(self._object, self._context)
@@ -2320,7 +2398,9 @@ def _editor_of(node: Any) -> Any:
 
 def pipeline_frame(pipeline: Pipeline, node: Any = None) -> Any:
     """A pipeline's rows, at most the row ceiling of the source node's editor, for an input taking a DataFrame."""
-    return fetch(pipeline, row_ceiling(_editor_of(node)))
+    editor = _editor_of(node)
+    require_access(pipeline, getattr(editor, "context", None))
+    return fetch(pipeline, row_ceiling(editor))
 
 
 class QueryablePipeline:
@@ -2333,6 +2413,7 @@ class QueryablePipeline:
     """
 
     def __init__(self, pipeline: Pipeline, ceiling: int = RESULT_LIMIT, editor: Any = None):
+        require_access(pipeline, getattr(editor, "context", None))
         self._pipeline = pipeline
         self._ceiling = ceiling
         self._editor = editor
@@ -2400,6 +2481,7 @@ class QueryablePipeline:
     def to_frame(self, *, limit: int | None = None) -> Any:
         import narwhals as nw
 
+        require_access(self._pipeline, getattr(self._editor, "context", None))
         # SpecView requests one extra row to decide whether to show the truncation warning.
         probe = limit == self._ceiling + 1
         rows = self._ceiling if limit is None else min(limit, self._ceiling)
@@ -2626,6 +2708,8 @@ class SQLNode(GlobalFilterTarget, LumenNode):
     def __flowdash_preview__(self, output: str | None = None) -> Any:
         if self._error is not None or self._object is None:
             return None
+        if self._denied():
+            return None
         data = self._object.data
         return _pipeline_preview(self, self._object) if data is None else data
 
@@ -2746,7 +2830,7 @@ class TableNode(PipelineNode):
             return None
         if not can_access_table(source, self.table, self._context):
             raise PermissionError(access_denied_tables([self.table], self.ref or None))
-        return table_pipeline(source, self.table, effective_limit(self.editor, self.limit))
+        return table_pipeline(source, self.table, effective_limit(self.editor, self.limit), context=self._context)
 
     @param.output(param.Parameter)
     @param.depends("_object", "_error")
@@ -2861,7 +2945,8 @@ def _metric_schema(metric: Metric, query: Query, pipeline: Pipeline, timeout: fl
 
 
 def metric_pipeline(metric: Metric, source: Source, query: Query, limit: int = RESULT_LIMIT,
-                    timeout: float = NODE_TIMEOUT, table: str | None = None) -> Pipeline:
+                    timeout: float = NODE_TIMEOUT, table: str | None = None, *,
+                    context: Mapping[str, Any] | None = None) -> Pipeline:
     """
     A pipeline of ``metric`` for ``query`` on ``source``, capped at
     ``limit`` rows, that fetches nothing until its data is read; only the
@@ -2877,6 +2962,16 @@ def metric_pipeline(metric: Metric, source: Source, query: Query, limit: int = R
         raise ValueError(f"The source failed: {failure_text(source)}")
     if not isinstance(source, BaseSQLSource):
         raise MetricError(f"Metric {metric.name!r} needs a SQL source; {type(source).__name__} does not run SQL.")
+    context = dashboard_context() if context is None else context
+    if document_read(source) or document_project(context):
+        if not can_access_source(source, context) or not can_access_metric(metric, context):
+            raise PermissionError(access_denied_metric(metric.name))
+    original = source
+    if policy := document_read(source):
+        def permitted():
+            return host_metrics(context).get(metric.name) == metric and can_access_metric(metric, context)
+
+        source = source.create_sql_expr_source({}, read=policy.narrow(permitted))
     query, values = prepare(metric, query)
     dialect = source.dialect
     read = None if dialect == "any" else dialect
@@ -2893,7 +2988,7 @@ def metric_pipeline(metric: Metric, source: Source, query: Query, limit: int = R
             transform = aggregate(metric, query, values, dialect)
             transform.columns = list(columns)
         check_query(transform.apply(table_sql(metric.table, read)), source)
-        pipeline = Pipeline(
+        pipeline = make_pipeline(
             source=source, table=metric.table, schema={}, name=metric.name,
             sql_transforms=[transform, SQLLimit(limit=limit, write=dialect)],
         )
@@ -2913,14 +3008,14 @@ def metric_pipeline(metric: Metric, source: Source, query: Query, limit: int = R
             boolean_literals=dialect not in NO_BOOLEAN_LITERALS,
         )
         cap = limit if query.limit is None else min(query.limit, limit)
-        pipeline = Pipeline(
+        pipeline = make_pipeline(
             source=query_source, table=name, schema={}, name=metric.name,
             sql_transforms=[prefilter, SQLLimit(limit=cap, write=dialect)],
         )
         result = sql if query.limit is None else SQLLimit(limit=query.limit, write=dialect).apply(sql)
     pipeline.schema = _metric_schema(metric, query, pipeline, timeout)
     # The metric's whole result, not capped at ``limit``, for a SQL node to read.
-    _RESULT_SOURCES[pipeline] = [(source, _free_table(source, table or metric.name), result, pipeline.schema), None]
+    _RESULT_SOURCES[pipeline] = [(original, _free_table(source, table or metric.name), result, pipeline.schema), None]
     return pipeline
 
 
@@ -3072,7 +3167,8 @@ class MetricNode(PipelineNode):
             raise ValueError(missing_source(metric.source, host_sources(self._context)))
         self._source = source
         query = metric_query(self._config(), self.parameters)
-        return metric_pipeline(metric, source, query, row_ceiling(self.editor), table=self._result_name())
+        return metric_pipeline(metric, source, query, row_ceiling(self.editor), table=self._result_name(),
+                               context=self._context)
 
     def _result_name(self) -> str | None:
         """

@@ -99,6 +99,7 @@ def test_ask_confirms_model_and_clears_the_answer_when_access_ends(page, reports
     page.get_by_role('button', name='Allow this question').click()
     answer = page.locator('.fd-private-answer:visible')
     expect(answer).to_contain_text('Sources', timeout=15000)
+    answer.get_by_role('button', name='Sources').click()
     expect(answer).to_contain_text('Annual report.pdf, page 1')
     expect(answer).to_contain_text('1 of 2 PDFs indexed')
     expect(answer).to_contain_text('Partial coverage')
@@ -128,6 +129,7 @@ def test_index_completion_updates_coverage_without_removing_the_answer(page, rep
     version = owner._store.resolve(forecast.document_id)
     PassageIndex(owner._store).add(version, [indexed_page(version, 'Forecast')])
     expect(answer).to_contain_text('2 of 2 PDFs indexed', timeout=10000)
+    answer.get_by_role('button', name='Sources').click()
     expect(answer).to_contain_text('Annual report.pdf, page 1')
 
 
@@ -163,5 +165,10 @@ def test_choose_a_document_in_the_dashboard_drawer(page, reports_chat, tmp_path)
     assert not calls
     approve.click()
     answer = page.locator('.fd-private-answer:visible')
-    expect(answer).to_contain_text('Annual report.pdf, page 1', timeout=15000)
+    answer.get_by_role('button', name='Inspect source 1').click(timeout=15000)
+    dialog = page.get_by_role('dialog').filter(has_text='Source 1 of 1')
+    expect(dialog).to_contain_text('Annual report.pdf')
+    expect(dialog).to_contain_text('Annual revenue increased by 8%.')
+    page.keyboard.press('Escape')
+    expect(dialog).to_be_hidden()
     expect(answer).to_contain_text('1 of 1 PDF indexed')

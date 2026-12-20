@@ -239,6 +239,22 @@ def test_invalid_access_yaml_raises_project_error(bad_yaml, match):
 # Resource evaluators and inheritance
 
 
+def test_document_projects_require_confined_engines_even_without_catalog_rules():
+    from lumen.flowdash.project import DOCUMENT_SERVICE
+
+    source = DuckDBSource(tables=HR_TABLES)
+    context = {DOCUMENT_SERVICE: object(), SOURCES_KEY: {"hr": source}}
+    query = "SELECT * FROM employees"
+    files = "SELECT * FROM read_parquet('example.parquet')"
+    assert sql_access_denied(files, source, {}) is None
+    assert sql_access_denied(files, source, context)
+    assert not can_access_source(source, context)
+    source.lock_down([])
+    assert sql_access_denied(query, source, context) is None
+    assert sql_access_denied(files, source, context)
+    source.close()
+
+
 def test_resource_access_inheritance_and_aliases():
     _, context, hr, sales = _make_context()
     add_legacy_tables(hr, {"salaries_csv": "salaries"})

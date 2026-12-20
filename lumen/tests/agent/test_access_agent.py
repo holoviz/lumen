@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from types import SimpleNamespace
 
+import pandas as pd
 import pytest
 
 pytest.importorskip("duckdb")
@@ -11,19 +12,25 @@ pytest.importorskip("duckdb")
 from panel_flowdash import AssetModel, FlowDash
 from panel_flowdash.agent import DashboardOps, FlowDashDeps
 from panel_flowdash.auth import Identity
+from panel_flowdash.home import DataChip, set_chat_scope
 from pydantic_ai import ModelRetry
 
 from lumen.agent import _graph
 from lumen.agent.authoring import _copy_note, add_metric, add_sql
 from lumen.agent.data import (
-    describe_table, distinct_values, list_tables, run_sql,
+    describe_table, distinct_values, earlier_results, list_tables, metaset,
+    placed_nodes, run_sql, withhold_dashboard_text,
 )
+from lumen.agent.edits import dashboard_state
 from lumen.flowdash import (
     CATALOG_KEY, COMPONENTS, METRICS_KEY, SOURCES_KEY, ProjectCatalog,
 )
 from lumen.flowdash.access import bind_identity
 from lumen.flowdash.checks import check_query
-from lumen.flowdash.metrics import ProjectMetrics
+from lumen.flowdash.documents_tables import _DocumentSource, _Read
+from lumen.flowdash.home import chip_id, data_chips
+from lumen.flowdash.metrics import Metric, ProjectMetrics
+from lumen.flowdash.nodes import bind_source
 from lumen.flowdash.project import PROJECT_FILE, parse_project
 from lumen.sources.duckdb import DuckDBSource
 
@@ -82,6 +89,45 @@ def _session(identity: Identity | None, *, admin: bool = False, hr_tables=None):
     deps = FlowDashDeps(ops)
     session = SimpleNamespace(editor=editor, ops=ops, deps=deps, close=editor.dispose)
     return session, SimpleNamespace(deps=deps)
+
+
+async def test_document_access_does_not_grant_the_assistant_access():
+    user = Identity("ana")
+    session, ctx = _session(user)
+    editor, ops = session.editor, session.ops
+    context = editor.context
+    read = _Read(context, user, "ledger", "private_orders", "pub", "version", "r1", lambda *_: "r1")
+    source = _DocumentSource.from_frame(read, read.table, pd.DataFrame({"private_amount": [81234]}))
+    try:
+        for public in context[SOURCES_KEY].values():
+            public.lock_down([])
+        context[METRICS_KEY] = {"private_metric": Metric("private_metric", "ledger", sql="SELECT * FROM private_orders")}
+        bind_source(editor, source, "ledger")
+        editor.dashboard = AssetModel(asset_id="chat", user_id="ana", title="Sales", kind="chat")
+        ops.add_node("Lumen/source", {"ref": "ledger"}, name="src")
+        ops.add_node("Lumen/sql", {"sql": "SELECT * FROM private_orders"}, name="totals")
+        ops.connect("src.source", "totals.source")
+        assert ops.node_output("totals.data").private_amount.tolist() == [81234]
+        assert not _graph.metrics(ops)
+        assert not placed_nodes(ops) and not earlier_results(ops)
+        assert not hasattr(source, "_agent_metaset")
+        with pytest.raises(PermissionError):
+            await metaset(source)
+        with pytest.raises(ModelRetry):
+            await run_sql(ctx, "SELECT * FROM totals", source="totals")
+        with pytest.raises(ModelRetry):
+            await describe_table(ctx, "private_orders", source="ledger")
+        for chips in ([], [DataChip(id=chip_id("sales", "orders"), label="orders")]):
+            set_chat_scope(editor.dashboard, chips)
+            listing = await list_tables(ctx, "sales")
+            assert "orders" in listing
+            for prompt in (listing, dashboard_state(ops), data_chips(context), withhold_dashboard_text(ops, ops.get_dashboard())):
+                assert "private_" not in str(prompt)
+                assert "ledger" not in str(prompt)
+                assert "81234" not in str(prompt)
+    finally:
+        session.close()
+        source.close()
 
 
 async def test_agent_list_tables_filters_sources_tables_and_metrics():
