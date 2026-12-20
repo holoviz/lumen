@@ -28,9 +28,8 @@ from .config import QueryError, RetriesExceededError
 from .coordinator import Plan, Planner
 from .editors import LumenEditor
 from .llm import Llm, quiet_retries
-from .models import _fingerprint, _shapes
+from .models import _fingerprint, _shapes, shared_rows
 from .report import ActorTask, TaskGroup
-from .sharing import mask_frame, sharing
 from .testing import MissingRecording
 from .ui import ExplorerUI
 from .usage import UsageCollector
@@ -347,9 +346,9 @@ async def _typed(answer: Answer, returns: Any, llm: Llm) -> None:
             return
     name = returns.__name__ if isinstance(returns, type) else str(returns)
     content = f"Question: {answer.question}\n\nAnswer: {answer.value}"
-    if df is not None and sharing.share == "sample":
+    if df is not None and (rows := await shared_rows(answer, df.head(20))) is not None:
         # Same text on every platform, so a recorded prompt replays everywhere
-        csv = mask_frame(df.head(20)).to_csv(index=False, lineterminator="\n")
+        csv = rows.to_csv(index=False, lineterminator="\n")
         content += f"\n\nThe data the answer was written from:\n{csv}"
     try:
         with llm.capture_usage() as usage:

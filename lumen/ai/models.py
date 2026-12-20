@@ -342,6 +342,29 @@ def resolve_model(model: "Llm | Model | str", **options) -> ResolvedModel:
     return ResolvedModel(model, model_fingerprint(model), model_label(model))
 
 
+async def shared_rows(answer: Any, rows: "pd.DataFrame") -> "pd.DataFrame | None":
+    """
+    ``rows`` of the answer's data as data sharing lets the model read them,
+    so personal data it renamed or computed from stays masked; None when
+    no values may be shown. An agent answer carries what its session
+    traced of its node, else the answer's query decides.
+    """
+    from ..config import SOURCE_TABLE_SEPARATOR
+    from ..data.sharing import masked
+    from ..data.sql import disclosure, prepare_disclosure
+
+    shown = getattr(answer, "_shown", None)
+    if shown is None:
+        allowed = None
+        if visible := getattr(answer, "_visible_slugs", None):
+            allowed = {slug.split(SOURCE_TABLE_SEPARATOR, 1)[-1].lower() for slug in visible}
+        samples = await prepare_disclosure(answer.sql, answer.source, allowed=allowed)
+        shown = disclosure(rows, answer.sql, answer.source, samples)
+    if not (shown.labels and shown.values):
+        return None
+    return masked(rows, also=shown.masked)[0]
+
+
 def _shapes(df: "pd.DataFrame | None") -> list:
     """
     The result in each shape a type could take it in: the cell of a

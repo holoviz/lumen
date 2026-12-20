@@ -109,6 +109,8 @@ class AddDataDialog(Viewer):
         self._read_inputs: tuple | None = None
         # Bumped per preview, so the result of one superseded while it was read is dropped.
         self._run = 0
+        # Counts the files picked, so a sheet listing finished after a newer pick is dropped.
+        self._picked = 0
         self._limits = pn.ui.Typography("", variant="body2", margin=(0, 0, 4, 0), sx={"color": "text.secondary"})
         self._mode = pn.ui.RadioButtonGroup(
             options={"Upload a file": "upload", "Connect a source": "connect"}, value="upload",
@@ -329,9 +331,14 @@ class AddDataDialog(Viewer):
         to enter a source's credentials again.
         """
         admin = is_admin(self._app)
+        # Whatever was still being listed or read belongs to the file chosen before.
+        self._picked += 1
+        self._run += 1
         with pn.io.hold():
             self._content, self._filename, self._preview, self._source = None, "", None, None
+            self._previewing.visible = False
             self._chosen.object = "No file chosen"
+            self._file.label = "Choose a file"
             self._name.value = ""
             self._sheet.param.update(options={ALL_SHEETS: ""}, value="", visible=False)
             self._location.value = location
@@ -360,6 +367,9 @@ class AddDataDialog(Viewer):
 
     def _forget(self):
         """Drop the file, the source read and every secret typed, including a location's password."""
+        self._picked += 1
+        self._run += 1
+        self._previewing.visible = False
         self._content = None
         self._source = None
         self._read_inputs = None
@@ -386,10 +396,30 @@ class AddDataDialog(Viewer):
     # ------------------------------------------------------------------
     # Choosing and previewing
 
-    def choose(self, content: bytes, filename: str):
-        """Take ``content`` as the file ``filename`` to upload, filling in its table name and, for Excel, its sheets."""
-        self._content, self._filename = content, Path(filename).name
-        sheets = excel_sheets(content) if extension_of(self._filename) == "xlsx" else []
+    def choose(self, content: bytes, filename: str, sheets: list[str] | None = None):
+        """
+        Take ``content`` as the file ``filename`` to upload, filling in its
+        table name and, for Excel, its ``sheets``, listed here unless given.
+        A file the session may not upload is refused before anything reads it.
+        """
+        self._picked += 1
+        filename = Path(filename).name
+        refusal = self.uploads.refusal(filename, len(content), self._app)
+        if refusal is not None:
+            self._run += 1
+            with pn.io.hold():
+                self._content, self._filename, self._preview, self._source = None, "", None, None
+                self._preview_pane.object = ""
+                self._previewing.visible = False
+                self._chosen.object = "No file chosen"
+                self._file.label = "Choose a file"
+                self._sheet.param.update(options={ALL_SHEETS: ""}, value="", visible=False)
+                self._sync_submit()
+                self._fail(refusal)
+            return
+        self._content, self._filename = content, filename
+        if sheets is None:
+            sheets = excel_sheets(content) if extension_of(filename) == "xlsx" else []
         with pn.io.hold():
             more = f", {len(sheets)} sheets" if len(sheets) > 1 else ""
             self._chosen.object = f"{self._filename}, {file_size(len(content))}{more}"
@@ -403,11 +433,19 @@ class AddDataDialog(Viewer):
             else:
                 self._name.value = name
 
-    def _on_file(self, event):
+    async def _on_file(self, event):
         if event.new is None:
             return
-        self.choose(event.new, self._file.filename or "upload")
+        content, filename = event.new, Path(self._file.filename or "upload").name
         self._file.clear()
+        self._picked += 1
+        picked = self._picked
+        sheets = None
+        if extension_of(filename) == "xlsx" and self.uploads.refusal(filename, len(content), self._app) is None:
+            sheets = await asyncio.to_thread(excel_sheets, content)
+            if picked != self._picked:
+                return
+        self.choose(content, filename, sheets)
 
     def _refresh_preview(self):
         """Read what adding would add, off the event loop, and show it."""
@@ -564,13 +602,14 @@ class UploadButton(Viewer):
         super().__init__(**params)
         self.uploads = uploads
         self._app = app
-        self.dialog = AddDataDialog(uploads, app)
+        # Created on first open, so a session that may not upload has no file input to send bytes to.
+        self.dialog: AddDataDialog | None = None
         self.button = pn.ui.Button(
             label="Add data", icon="upload_file", variant="text", size="small", margin=(4, 2),
             description="Add data: upload a file as a table for everyone", css_classes=["flowdash-add-data"],
         )
         self.button.on_click(lambda _event: self.open())
-        self._layout = pn.ui.Row(self.button, self.dialog, margin=0, visible=False, sizing_mode="fixed")
+        self._layout = pn.ui.Row(self.button, margin=0, visible=False, sizing_mode="fixed")
         editor = getattr(app, "editor", None)
         if editor is not None:
             editor.param.watch(lambda _event: self.sync(), "editable")
@@ -587,6 +626,9 @@ class UploadButton(Viewer):
         if not self.uploads.offered(self._app):
             self.sync()
             return
+        if self.dialog is None:
+            self.dialog = AddDataDialog(self.uploads, self._app)
+            self._layout.append(self.dialog)
         self.dialog.open()
 
     def __panel__(self):

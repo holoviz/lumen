@@ -991,13 +991,13 @@ def test_sql_metric_filters_only_the_tables_its_outer_query_reads(duck):
         filtered_pipeline(shadowed, "t_state", "TX")
 
 
-@pytest.mark.parametrize("function", ["fts3_tokenizer", "current_query", "txid_current"])
+@pytest.mark.parametrize("function", ["fts3_tokenizer", "current_query", "txid_current", "query_to_xml", "pg_read_file", "dblink"])
 def test_more_functions_are_denied(function):
     from lumen.flowdash.checks import DENIED_FUNCTIONS
 
     assert "current_role" in DENIED_FUNCTIONS
     text = f"metrics:\n  m:\n    source: data\n    table: t\n    measures:\n      x: \"COUNT({function}('a'))\"\n"
-    assert problems(text)[0].endswith(f"Measure 'x' calls {function}(), which reads the engine's settings or environment.")
+    assert problems(text)[0].endswith(f"Measure 'x' calls {function}(), which reads the engine's settings, environment, files or other tables.")
 
 
 def test_parameter_nodes_drive_a_metric_from_widgets(dashboard):

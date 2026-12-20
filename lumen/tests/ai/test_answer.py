@@ -1,6 +1,7 @@
 import asyncio
 import base64
 import json
+import re
 import subprocess
 import sys
 import threading
@@ -33,8 +34,8 @@ import lumen.ai.answer as answer_module
 
 from lumen.ai.answer import (
     _LOOP_LOCK, Answer, _after_fork, _env_model, _loop, _records, _resolve,
-    _row_cap_hit, _run, _StatusLine, _type_key, aask, ask, chat, clear_cache,
-    configure,
+    _row_cap_hit, _run, _StatusLine, _type_key, _write_tables, aask, ask, chat,
+    clear_cache, configure,
 )
 from lumen.ai.sharing import sharing
 from lumen.ai.testing import MissingRecording, ReplayModel, record
@@ -2073,3 +2074,25 @@ async def test_source_and_pipeline_ask_many_delegate(frame_source):
     assert sync_many.call_args.args == (frame_source, ["q"])
     assert sync_many.call_args.kwargs == {"llm": "x", "returns": None, "concurrency": 2}
     assert async_many.call_args.args == (pipeline, ["q"])
+
+
+def test_answer_export_keeps_table_files_in_the_data_folder(tmp_path):
+    from lumen.serializers import CSVSerializer
+
+    frame = pd.DataFrame({"x": [1, 2]})
+    names = ["../../outside", "it's", "sales", "Sales!"]
+    spec = [
+        {"type": "duckdb", "tables": {name: CSVSerializer().serialize(frame) for name in names}},
+        {"type": "duckdb", "tables": {"sales": CSVSerializer().serialize(frame)}},
+    ]
+    data_dir = tmp_path / "out" / "data"
+    data_dir.mkdir(parents=True)
+    _write_tables(spec, data_dir)
+
+    assert {p.parent for p in tmp_path.rglob("*.parquet")} == {data_dir}
+    expressions = [sql for source in spec for sql in source["tables"].values()]
+    assert len(set(expressions)) == len(expressions) == 5
+    for source in spec:
+        for sql in source["tables"].values():
+            (file,) = re.findall(r"read_parquet\('\$LUMEN_DATA/([A-Za-z0-9_-]+\.parquet)'\)", sql)
+            assert pd.read_parquet(data_dir / file)["x"].tolist() == [1, 2]
