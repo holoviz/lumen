@@ -62,6 +62,7 @@ from platformdirs import user_cache_dir
 from sqlglot import exp
 from sqlglot.dialects import Dialect
 
+from .relations import physical_tables
 from .sharing import shares_values, sharing
 from .utils import log_debug
 
@@ -365,6 +366,11 @@ class _Pin(NamedTuple):
     key_definition: str
     #: The SQL the source runs, None when it has none.
     sql: str | None
+    #: The lowercased names of the tables and views the SQL reads, views
+    #: expanded; None when they cannot all be resolved, so nothing is cached.
+    dependencies: frozenset[str] | None
+    #: The local files the SQL reads through table functions.
+    files: tuple[str, ...]
 
 
 class StatsAdapter:
@@ -447,6 +453,15 @@ class StatsAdapter:
         # when the source reads the whole table under that name.
         if bare and isinstance(read, str) and not self._scans(read, bare):
             bare = None
+        resolved: tuple[frozenset[str], tuple[str, ...]] | None
+        if not hasattr(self.source, "execute"):
+            # Described by its schema alone, which depends on nothing else.
+            resolved = frozenset({table.lower()}), ()
+        elif isinstance(read, Exception):
+            # The SQL could not be rendered: never read the bare table instead.
+            bare, resolved = None, None
+        else:
+            resolved = self._dependencies(f"SELECT * FROM {_quote_qualified(bare, self.dialect)}" if bare else read)
         relation: str | Exception
         if bare:
             relation = _quote_qualified(bare, self.dialect)
@@ -455,8 +470,40 @@ class StatsAdapter:
         else:
             relation = f"({read}) {self.alias('lumen_t')}"
         sql = read if isinstance(read, str) else None
-        self._pinned = {**self._pinned, table: _Pin(definition, bare, relation, params, key_definition, sql)}
+        dependencies, files = resolved if resolved is not None else (None, ())
+        self._pinned = {
+            **self._pinned,
+            table: _Pin(definition, bare, relation, params, key_definition, sql, dependencies, files),
+        }
         return params
+
+    def dependencies(self, table: str) -> frozenset[str] | None:
+        """
+        The lowercased names of the tables and views `table` reads, or None
+        when they are not all known, in which case its statistics are never
+        cached: a change to an unknown dependency could not be seen.
+        """
+        if table not in self._pinned:
+            self.pin(table, lambda params: params)
+        return self._pinned[table].dependencies
+
+    def _dependencies(self, sql: str) -> tuple[frozenset[str], tuple[str, ...]] | None:
+        """
+        The tables and local files `sql` reads, or None unless it parses as
+        a query whose every relation is a named table or a table function
+        reading one literal local file (see `_reads`).
+        """
+        try:
+            tree = sqlglot.parse_one(sql, read=self.dialect or None)
+        except Exception:
+            return None
+        if (reads := _reads(tree)) is None:
+            return None
+        return self._resolve(*reads)
+
+    def _resolve(self, names: set[str], files: set[str]) -> tuple[frozenset[str], tuple[str, ...]] | None:
+        """`names` and `files` as dependencies, views among `names` expanded where the engine allows."""
+        return frozenset(names), tuple(sorted(files))
 
     def key_definition(self, table: str) -> str:
         """The definition `table`'s statistics are keyed by."""
@@ -618,6 +665,58 @@ def _bare_name(definition: Any) -> str | None:
     return None
 
 
+#: DuckDB table functions reading the file named by their first argument.
+_FILE_READERS = frozenset({
+    "read_csv", "read_csv_auto", "read_parquet", "parquet_scan",
+    "read_json", "read_json_auto", "read_ndjson", "read_ndjson_auto",
+})
+
+
+def _reads(tree: exp.Expression) -> tuple[set[str], set[str]] | None:
+    """
+    The lowercased names of the stored tables (or views) a query reads and
+    the local files it reads through table functions, CTE references
+    excluded by SQL's scoping; series generators read nothing. None for
+    anything else, e.g. a statement
+    that is no query or a table function reading a glob, a bound or a
+    remote path: what such a query depends on is unknown.
+    """
+    if not isinstance(tree, exp.Query):
+        return None
+    physical = {id(t) for t in physical_tables(tree)}
+    names: set[str] = set()
+    files: set[str] = set()
+    for table in tree.find_all(exp.Table):
+        if isinstance(table.this, exp.Identifier):
+            if id(table) in physical:
+                names.add(table.name.lower())
+        elif isinstance(table.this, exp.GenerateSeries):
+            # range() and generate_series() read nothing: the SQL and its
+            # bound values, both keyed, fix what they produce. A subquery in
+            # their arguments is a table of the query of its own.
+            continue
+        elif (path := _file_read(table.this)) is not None:
+            files.add(path)
+        else:
+            return None
+    return names, files
+
+
+def _file_read(call: exp.Expression) -> str | None:
+    """The resolved local file a `_FILE_READERS` call reads, if it reads one existing file named literally."""
+    if not isinstance(call, exp.Func):
+        return None
+    name = call.sql(dialect="duckdb").split("(", 1)[0].strip().lower()
+    first = next(call.iter_expressions(), None)
+    if name not in _FILE_READERS or not isinstance(first, exp.Literal) or not first.is_string:
+        return None
+    candidate = first.this
+    if "://" in candidate or any(ch in candidate for ch in "*?[{"):
+        return None
+    path = Path(candidate).expanduser()
+    return str(path.resolve()) if path.is_file() else None
+
+
 def _percent(rows: int, total: int | None) -> float:
     if not total:
         return 100.0
@@ -642,15 +741,19 @@ class DuckDBStatsAdapter(StatsAdapter):
         # estimated size on inserts; neither changes on UPDATE, which only
         # the database file and its WAL reveal. In-memory databases have no
         # file, so an UPDATE there is not seen while the connection lives.
-        tokens = [token] if (token := super().modified(table)) else []
+        if (names := self.dependencies(table)) is None:
+            # What the table depends on is unknown, so it is never reused.
+            return f"unknown:{uuid.uuid4().hex}"
+        tokens = []
+        if files := self._pinned[table].files:
+            if (token := _stat_token(list(files))) is None:
+                return None
+            tokens.append(token)
         if identity := self.identity():
             if (db := _stat_token([identity.removeprefix("duckdb:")], (".wal",))) is None:
                 return None
             tokens.append(db)
-        if (names := self._referenced_tables(table)) is None:
-            # What the table depends on is unknown, so it is never reused.
-            return f"unknown:{uuid.uuid4().hex}"
-        if names:
+        if names := sorted(names):
             placeholders = ", ".join("?" for _ in names)
             try:
                 df = self.execute(
@@ -665,23 +768,44 @@ class DuckDBStatsAdapter(StatsAdapter):
             tokens.append(";".join(f"{name}:{oid}:{size}" for name, oid, size in df.itertuples(index=False)))
         return "|".join(tokens) or None
 
-    def _referenced_tables(self, table: str) -> list[str] | None:
+    def _resolve(self, names, files):
         """
-        The tables the SQL run for `table` reads, from that SQL rather than
-        the definition, so a templated or filtered read of a table depends
-        on it; None when they cannot be determined.
+        Every view among `names` is expanded to what its definition reads,
+        so a dependency of a view is one of the table's; a name the catalog
+        lists neither as table nor view leaves the dependencies unknown.
+        The catalog is only read where that costs no remote round trip.
         """
-        if (sql := self.sql(table)) is None:
-            if name := self.bare_name(table):
-                return [name.split(".")[-1].strip('"`').lower()]
-            return None
-        try:
-            tree = sqlglot.parse_one(sql, read="duckdb")
-        except Exception:
-            return None
-        ctes = {cte.alias_or_name.lower() for cte in tree.find_all(exp.CTE)}
-        names = {t.name.lower() for t in tree.find_all(exp.Table) if t.name and t.name.lower() not in ctes}
-        return sorted(names)
+        if not self.local:
+            return super()._resolve(names, files)
+        names, files = set(names), set(files)
+        pending, seen = sorted(names), set()
+        while pending:
+            if (name := pending.pop()) in seen:
+                continue
+            seen.add(name)
+            try:
+                found = self.execute(
+                    "SELECT NULL AS sql FROM duckdb_tables() WHERE lower(table_name) = ? "
+                    "UNION ALL SELECT sql FROM duckdb_views() WHERE NOT internal AND lower(view_name) = ?",
+                    [name, name], 5,
+                )
+            except Exception:
+                return None
+            if found.empty:
+                return None
+            # A registered DataFrame is listed as a view without SQL; like a
+            # table, replacing it changes its oid.
+            for view in (sql for sql in found["sql"] if isinstance(sql, str) and sql.strip()):
+                try:
+                    tree = sqlglot.parse_one(view, read="duckdb")
+                except Exception:
+                    return None
+                if (reads := _reads(tree.expression if isinstance(tree, exp.Create) else tree)) is None:
+                    return None
+                names |= reads[0]
+                files |= reads[1]
+                pending.extend(reads[0] - seen)
+        return frozenset(names), tuple(sorted(files))
 
     def execute(self, sql: str, params=None, timeout: float | None = None) -> pd.DataFrame:
         # A cursor per statement so interrupt() only stops this one.
@@ -2290,6 +2414,14 @@ class _Unshareable(Exception):
     """Bound parameters that cannot be copied, so a result cannot be tied to them."""
 
 
+class _Uncacheable(Exception):
+    """What a table reads is not all known, so its statistics are profiled but never kept."""
+
+    def __init__(self, adapter: StatsAdapter):
+        super().__init__("unresolved dependencies")
+        self.adapter = adapter
+
+
 #: Immutable values outside `_canonical` whose equality is binding equality.
 _EQUAL_TYPES = (uuid.UUID, dt.timedelta)
 
@@ -2387,6 +2519,14 @@ def _binding(params: Any) -> str | None:
     if isinstance(params, (list, tuple)):
         return json.dumps(["positional", [_canonical(v) for v in params]], separators=(",", ":"))
     raise _Unkeyable(type(params).__name__)
+
+
+#: Statistics reading more tables than this are kept in memory only.
+_MAX_NAMED_DEPENDENCIES = 8
+
+
+def _short(value: Any, length: int = 16) -> str:
+    return hashlib.sha1(json.dumps(value).encode()).hexdigest()[:length]
 
 
 def _default_cache_dir() -> Path | None:
@@ -2508,13 +2648,14 @@ class TableStatsStore(param.Parameterized):
         self, source: Source, table: str | None = None, *, tables: Sequence[str] = ()
     ) -> None:
         """
-        Drop cached statistics for ``table`` of ``source``, or for every
-        table of its database in memory when ``table`` is None, whatever SQL
-        or parameters they were computed for. On disk the same tables are
-        dropped, plus those named in ``tables``, whose entries may be on
-        disk only; without ``tables`` every file of the database is. Files
-        are found by their name prefix, so evicted variants go too. The
-        source is not queried.
+        Drop cached statistics for ``table`` of ``source`` and for every
+        table whose SQL reads it, directly or through views (names compared
+        case-insensitively), or for every table of its database in memory
+        when ``table`` is None, whatever SQL or parameters they were
+        computed for. On disk the same tables are dropped, plus those named
+        in ``tables``, whose entries may be on disk only; without ``tables``
+        every file of the database is. File names list the table and what it
+        reads, so evicted variants go too. The source is not queried.
         """
         try:
             adapter = self._adapter(source)
@@ -2523,7 +2664,7 @@ class TableStatsStore(param.Parameterized):
             return
 
         def matches(key):
-            return key[0] == identity and (table is None or key[1] == table)
+            return key[0] == identity and (table is None or key[1] == table or table.lower() in key[4])
 
         # One step for new readers: a computation that starts after the
         # generation advances finds neither the old entry nor its file.
@@ -2531,7 +2672,7 @@ class TableStatsStore(param.Parameterized):
             if table is None:
                 self._source_generations[identity] = self._source_generations.get(identity, 0) + 1
             else:
-                gen_key = (identity, table)
+                gen_key = (identity, table.lower())
                 self._table_generations[gen_key] = self._table_generations.get(gen_key, 0) + 1
             removed = [k for k in self._memory if matches(k)]
             for key in removed:
@@ -2543,17 +2684,14 @@ class TableStatsStore(param.Parameterized):
                 del self._inflight[key]
             paths = {path for key in removed if (path := self._path(key)) is not None}
             if self.cache_dir is not None and not identity.startswith("memory:"):
-                if table is not None:
-                    prefixes = {self._prefix(identity, table)}
-                elif tables:
-                    prefixes = {self._prefix(identity, tbl) for tbl in {*tables, *(k[1] for k in removed)}}
-                else:
-                    prefixes = {self._prefix(identity)}
-                for prefix in prefixes:
-                    try:
-                        paths.update(Path(self.cache_dir).glob(f"{prefix}*.json"))
-                    except OSError:
-                        pass
+                names = None if table is None and not tables else (
+                    {table} if table is not None else {*tables, *(k[1] for k in removed)}
+                )
+                try:
+                    found = Path(self.cache_dir).glob(f"{_short(identity)}-*.json")
+                    paths.update(path for path in found if self._names_any(path, identity, names))
+                except OSError:
+                    pass
             retired, failed = [], []
             for path in paths:
                 try:
@@ -2695,38 +2833,53 @@ class TableStatsStore(param.Parameterized):
             binding = _binding(snapshot)
         except _Unkeyable:
             binding = self._isolated_binding(source, identity, table, snapshot)
-        return (identity, table, adapter.key_definition(table), binding), adapter
+        if (dependencies := adapter.dependencies(table)) is None:
+            raise _Uncacheable(adapter)
+        return (identity, table, adapter.key_definition(table), binding, tuple(sorted(dependencies))), adapter
 
-    def _generation(self, key: tuple) -> tuple[int, int, int]:
+    def _generation(self, key: tuple) -> tuple:
+        """
+        What invalidation has advanced for `key`: everything, its database,
+        and the table and each table or view it reads, by lowercased name.
+        """
+        names = sorted({key[1].lower(), *key[4]})
         return (
             self._epoch,
             self._source_generations.get(key[0], 0),
-            self._table_generations.get((key[0], key[1]), 0),
+            tuple(self._table_generations.get((key[0], name), 0) for name in names),
         )
 
     def _path(self, key: tuple) -> Path | None:
-        identity, table, definition, binding = key
+        identity, table, _, binding, dependencies = key
         if self.cache_dir is None or identity.startswith("memory:"):
             return None
         if binding is not None and binding.startswith("isolated:"):
+            return None
+        if len(dependencies) > _MAX_NAMED_DEPENDENCIES:
+            # The file name could not list them for invalidation to find.
             return None
         # Settings that change what is computed are part of the key, so a
         # store configured differently never loads another store's entries.
         p = self.profiler
         settings = [p.exact_row_limit, p.sample_rows, p.group_by_row_limit, p.enum_limit, p.top_values, p.seed]
-        digest = hashlib.sha1(json.dumps([identity, table, definition, binding, settings], default=str).encode()).hexdigest()
-        return Path(self.cache_dir) / f"{self._prefix(identity, table)}{digest}.json"
+        digest = hashlib.sha1(json.dumps([*key, settings], default=str).encode()).hexdigest()
+        read = "_".join(_short(name, 12) for name in dependencies) or "none"
+        return Path(self.cache_dir) / f"{_short(identity)}-{_short([identity, table])}-{read}-{digest}.json"
 
     @staticmethod
-    def _prefix(identity: str, table: str | None = None) -> str:
+    def _names_any(path: Path, identity: str, names: set[str] | None) -> bool:
         """
-        The file name prefix of every entry of a database, or of one of its
-        tables, so invalidation finds variants no longer in memory.
+        Whether the file `path` holds statistics of a table in `names` (any
+        when None), or of one reading a table or view in `names`, which its
+        name lists, so invalidation finds variants no longer in memory.
         """
-        def short(value):
-            return hashlib.sha1(json.dumps(value).encode()).hexdigest()[:16]
-        prefix = f"{short(identity)}-"
-        return prefix if table is None else f"{prefix}{short([identity, table])}-"
+        if names is None:
+            return True
+        parts = path.stem.split("-")
+        if len(parts) != 4:
+            return False
+        reads = set(parts[2].split("_"))
+        return any(parts[1] == _short([identity, name]) or _short(name.lower(), 12) in reads for name in names)
 
     @staticmethod
     def _fingerprint(signature: str | None, token: str | None) -> str:
@@ -2896,6 +3049,8 @@ class TableStatsStore(param.Parameterized):
             key, adapter = self._key(source, table)
         except _Unshareable:
             return self._compute_private(source, table)
+        except _Uncacheable as e:
+            return self._profile_uncached(source, table, e.adapter)
         return self._compute_shared(source, table, key, adapter)
 
     def _compute_private(self, source: Source, table: str) -> TableStats:
@@ -2907,6 +3062,10 @@ class TableStatsStore(param.Parameterized):
         """
         adapter = self._adapter(source)
         adapter.pin(table, lambda params: params)
+        return self._profile_uncached(source, table, adapter)
+
+    def _profile_uncached(self, source: Source, table: str, adapter: StatsAdapter) -> TableStats:
+        """Profile `table` through the pinned `adapter` and keep the result nowhere."""
         identity = self._identity(source, adapter)
         with self._lock:
             slot = self._slots.setdefault(identity, threading.BoundedSemaphore(self.concurrency))
@@ -3043,7 +3202,10 @@ class TableStatsStore(param.Parameterized):
             key, adapter = self._key(source, table)
         except _Unshareable:
             return None, None
-        future = _PROFILE_EXECUTOR.submit(self._compute_shared, source, table, key, adapter)
+        except _Uncacheable as e:
+            future = _PROFILE_EXECUTOR.submit(self._profile_uncached, source, table, e.adapter)
+        else:
+            future = _PROFILE_EXECUTOR.submit(self._compute_shared, source, table, key, adapter)
         try:
             return future.result(timeout=timeout), None
         except FutureTimeout:
@@ -3077,6 +3239,9 @@ class TableStatsStore(param.Parameterized):
         for table in tables:
             try:
                 key, adapter = self._key(source, table)
+            except _Uncacheable as e:
+                futures[table] = loop.create_task(self._run_uncached(source, table, e.adapter))
+                continue
             except Exception:
                 continue
             cached = self._lookup(key, adapter, table)
@@ -3091,6 +3256,17 @@ class TableStatsStore(param.Parameterized):
                     self._tasks[key] = task
             futures[table] = asyncio.shield(task)
         return ready, futures
+
+    async def _run_uncached(self, source, table, adapter):
+        try:
+            async with self._async_slot(self._identity(source, adapter)):
+                if adapter.thread_bound:
+                    return self._profile_uncached(source, table, adapter)
+                loop = asyncio.get_running_loop()
+                return await loop.run_in_executor(_PROFILE_EXECUTOR, self._profile_uncached, source, table, adapter)
+        except Exception as e:
+            log_debug(f"[table_stats] failed for {table!r}: {e}")
+            return None
 
     async def _run(self, source, table, key, adapter):
         try:

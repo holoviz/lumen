@@ -1,7 +1,6 @@
 """Tests for lumen.data.stats: tiered statistics, caching and rendering."""
 import asyncio
 import contextlib
-import hashlib
 import json
 import math
 import operator
@@ -30,6 +29,7 @@ import pytest
 pytest.importorskip("duckdb")
 
 from lumen.config import SOURCE_TABLE_SEPARATOR
+from lumen.data import stats as stats_module
 from lumen.data.catalog import Metaset, TableCatalogEntry, get_metaset
 from lumen.data.stats import (
     ESTIMATED, EXACT, SAMPLED, SCHEMA, TYPES_ONLY, BigQueryStatsAdapter,
@@ -1183,10 +1183,15 @@ def joined():
 
 
 def _csv_source(tmp_path, rows):
-    """A file-backed DuckDB source whose bound CSV the modification token cannot see."""
+    """
+    A file-backed DuckDB source with a view `data` over a CSV, whose changes
+    the modification token is made blind to (see `blind_csv`), so only
+    invalidation reveals them.
+    """
     csv = tmp_path / "data.csv"
     _write_csv(csv, rows)
     source = DuckDBSource(uri=str(tmp_path / "data.duckdb"), read_only=False)
+    source._connection.execute(f"CREATE VIEW data AS SELECT * FROM read_csv_auto('{csv}')")
     return source, str(csv)
 
 
@@ -1194,7 +1199,22 @@ def _write_csv(path, rows):
     path.write_text("i\n" + "".join(f"{i}\n" for i in range(rows)))
 
 
-_CSV_SQL = "SELECT * FROM read_csv_auto(?) WHERE i < ?"
+@pytest.fixture
+def blind_csv():
+    """Modification tokens that do not see CSV files change, e.g. on a coarse-grained file system."""
+    original = stats_module._stat_token
+
+    def blind(paths, journals=()):
+        if paths and all(path.endswith(".csv") for path in paths):
+            return "blind"
+        return original(paths, journals)
+
+    with patch.object(stats_module, "_stat_token", side_effect=blind):
+        yield
+
+
+# The first parameter only tells bindings apart.
+_CSV_SQL = "SELECT * FROM data WHERE ? IS NOT NULL AND i < ?"
 
 
 class TestBoundStatistics:
@@ -1419,7 +1439,7 @@ class TestBoundStatistics:
         assert store.compute(derived, "q").rows == 8
 
     @pytest.mark.parametrize("fails", ["unlink", "rename", "marker"])
-    def test_failed_removal_is_not_loaded_on_reopen(self, tmp_path, caplog, fails):
+    def test_failed_removal_is_not_loaded_on_reopen(self, tmp_path, caplog, fails, blind_csv):
         source, csv = _csv_source(tmp_path, 2)
         cache = tmp_path / "cache"
         store = TableStatsStore(cache_dir=cache)
@@ -1542,7 +1562,7 @@ class TestBoundStatistics:
         finally:
             sqlite3.adapters.pop((Limit, sqlite3.PrepareProtocol), None)
 
-    def test_invalidating_a_table_removes_evicted_variants(self, tmp_path):
+    def test_invalidating_a_table_removes_evicted_variants(self, tmp_path, blind_csv):
         source, csv = _csv_source(tmp_path, 2)
         cache = tmp_path / "cache"
         store = TableStatsStore(cache_dir=cache, max_entries=1)
@@ -1836,7 +1856,7 @@ class TestRenderedSQLKey:
         assert store.compute(source, "q").rows == 3
         base.close()
 
-    def test_invalidation_removes_evicted_template_variants(self, tmp_path):
+    def test_invalidation_removes_evicted_template_variants(self, tmp_path, blind_csv):
         data = tmp_path / "data"
         data.mkdir()
         _write_csv(data / "a.csv", 2)
@@ -1844,7 +1864,7 @@ class TestRenderedSQLKey:
 
         def variant(limit):
             return base.create_sql_expr_source(
-                {"q": f"read_csv_auto('{data}/*.csv')"}, materialize=False,
+                {"q": f"read_csv_auto('{data / 'a.csv'}')"}, materialize=False,
                 sql_expr=f"SELECT * FROM {{table}} WHERE i < {limit}",
             )
 
@@ -1998,7 +2018,7 @@ class TestInvalidationFence:
         assert store.get(duckdb_source, "orders") is fresh
         assert hold.calls == 2
 
-    def test_reload_during_invalidation_sees_the_new_data(self, tmp_path):
+    def test_reload_during_invalidation_sees_the_new_data(self, tmp_path, blind_csv):
         source, csv = _csv_source(tmp_path, 2)
         cache = tmp_path / "cache"
         store = TableStatsStore(cache_dir=cache)
@@ -2024,3 +2044,100 @@ def _orders_file_source(tmp_path):
     source._connection.execute("CREATE TABLE orders AS SELECT 0.001234::DOUBLE AS amount UNION ALL SELECT 5.0")
     source.tables = {"orders": "SELECT * FROM orders"}
     return source
+
+
+class TestCacheableShapes:
+    """
+    Statistics are cached only when the SQL renders, parses and reads
+    nothing but tables, views expanding to them, literal local files and
+    series generators; anything else is profiled afresh and kept nowhere.
+    """
+
+    @pytest.mark.parametrize("definition, sql_expr, params, cached", [
+        ("base", "WITH base AS (SELECT * FROM main.{table} WHERE i >= 0) SELECT * FROM base", None, True),
+        ("base", "SELECT * FROM {table} WHERE i >= 0", None, True),
+        ("base", "SELECT * FROM {table} WHERE i >= $1", [0], True),
+        ("over_base", None, None, True),
+        ("over_csv", None, None, True),
+        ("read_csv_auto('<csv>')", None, None, True),
+        ("over_glob", None, None, False),
+        ("read_csv_auto('<dir>/*.csv')", None, None, False),
+        ("read_csv_auto($1)", None, ["<csv>"], False),
+        ("query_table($1)", None, ["base"], False),
+    ], ids=[
+        "cte-shadowing-its-table", "filtered", "bound", "view", "view-over-file", "file",
+        "view-over-glob", "glob", "bound-file", "bound-table-function",
+    ])
+    def test_statistics_are_fresh_or_not_cached(self, tmp_path, definition, sql_expr, params, cached):
+        csv = tmp_path / "data" / "a.csv"
+        csv.parent.mkdir()
+        _write_csv(csv, 2)
+
+        def fill(value):
+            return value.replace("<csv>", str(csv)).replace("<dir>", str(csv.parent)) if isinstance(value, str) else value
+
+        base = DuckDBSource(uri=":memory:")
+        connection = base._connection
+        connection.execute("CREATE TABLE base AS SELECT range::INTEGER AS i FROM range(2)")
+        connection.execute("CREATE VIEW over_base AS SELECT * FROM base")
+        connection.execute(f"CREATE VIEW over_csv AS SELECT * FROM read_csv_auto('{csv}')")
+        connection.execute(f"CREATE VIEW over_glob AS SELECT * FROM read_csv_auto('{csv.parent}/*.csv')")
+        kwargs = {"sql_expr": sql_expr} if sql_expr else {}
+        if params:
+            kwargs["params"] = {"q": [fill(p) for p in params]}
+        source = base.create_sql_expr_source({"q": fill(definition)}, materialize=False, **kwargs)
+        store = TableStatsStore(cache_dir=None)
+        assert store.compute(source, "q").rows == 2
+        assert (store.get(source, "q") is not None) == cached
+        connection.execute("INSERT INTO base VALUES (2)")
+        _write_csv(csv, 3)
+        assert len(source.get("q")) == 3
+        assert store.compute(source, "q").rows == 3
+        base.close()
+
+    def test_render_failures_cache_nothing(self, tmp_path):
+        base = DuckDBSource(uri=str(tmp_path / "base.duckdb"), read_only=False)
+        base._connection.execute("CREATE TABLE base AS SELECT range::INTEGER AS i FROM range(2)")
+        source = base.create_sql_expr_source({"q": "base"}, materialize=False, sql_expr="SELECT * FROM {table} WHERE (")
+        with pytest.raises(Exception):
+            source.get("q")
+        cache = tmp_path / "cache"
+        store = TableStatsStore(cache_dir=cache)
+        with pytest.raises(Exception):
+            store.compute(source, "q")
+        assert asyncio.run(store.ensure(source, ["q"])) == {}
+        assert store.get(source, "q") is None
+        assert not store._memory
+        assert not list(cache.glob("*.json"))
+        base.close()
+
+    @pytest.mark.parametrize("name", ["data", "DATA"])
+    def test_invalidating_a_read_table_drops_its_readers(self, tmp_path, blind_csv, name):
+        source, csv = _csv_source(tmp_path, 2)
+        cache = tmp_path / "cache"
+        store = TableStatsStore(cache_dir=cache, max_entries=1)
+
+        def below(limit):
+            return source.create_sql_expr_source({"q": f"SELECT * FROM data WHERE i < {limit}"}, materialize=False)
+
+        assert (store.compute(below(10), "q").rows, store.compute(below(20), "q").rows) == (2, 2)
+        assert len(list(cache.glob("*.json"))) == 2
+        _write_csv(Path(csv), 4)
+        store.invalidate(source, name)
+        assert not store._memory
+        assert not list(cache.glob("*.json"))
+        assert TableStatsStore(cache_dir=cache).compute(below(10), "q").rows == 4
+        assert store.compute(below(20), "q").rows == 4
+        source.close()
+
+    def test_invalidating_a_read_table_during_a_profile_is_not_published(self, base_source):
+        store = TableStatsStore(cache_dir=None)
+        derived = _bound(base_source, "SELECT i FROM base WHERE i < ?", [2])
+        hold = _Hold(store.profiler.profile, first=1)
+        with patch.object(store.profiler, "profile", side_effect=hold), ThreadPoolExecutor(1) as pool:
+            running = pool.submit(store.compute, derived, "q")
+            assert hold.entered.wait(10)
+            store.invalidate(base_source, "base")
+            hold.release.set()
+            assert running.result(10).rows == 2
+        assert store.get(derived, "q") is None
