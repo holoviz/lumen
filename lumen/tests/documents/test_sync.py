@@ -471,7 +471,25 @@ async def test_reject_invalid_settings(job, queue, folder):
             SyncJob(queue, job.collection, folder, trusted=True)
 
 
-@pytest.mark.parametrize('metadata', [dict(external_id=1), dict(validator=1), dict(validator=' '), dict(label=1), dict(mime=1)])
+@pytest.mark.parametrize(('validator', 'offset'), [('v2', None), ('v2', 0), ('v1', 1)])
+async def test_sync_requires_a_new_validator_and_a_later_change(job, folder, validator, offset):
+    folder.put('a', b'original')
+    assert (await job.run()).ready == 1
+    job.store.delete(job.store.list()[0].document_id)
+    with job.store.transaction() as db:
+        removed = db.execute('SELECT deleted_at FROM documents').fetchone()[0]
+    folder.put('a', b'replacement', validator)
+    changed_at = None if offset is None else removed + offset
+    folder.items['a'] = replace(folder.items['a'], changed_at=changed_at)
+    assert (await job.run()).discovered == 0
+    assert not job.store.list()
+    assert folder.downloads == ['a']
+
+
+@pytest.mark.parametrize('metadata', [
+    dict(external_id=1), dict(validator=1), dict(validator=' '), dict(label=1), dict(mime=1),
+    dict(changed_at='unknown'), dict(changed_at=float('inf')), dict(changed_at=float('nan')),
+])
 def test_invalid_provider_metadata(metadata):
     item = RemoteItem('a', 'a', 1, 'application/pdf', 'v1')
     with pytest.raises(ValueError):

@@ -210,7 +210,7 @@ Only current admins with read access can change sharing, manage assistant access
 
 **Allow assistant access** starts off. A document can turn it off even if the collection allows it. Readers can still preview the file. Saving a change stops outstanding work under the previous permissions and refreshes other open tabs. The scheduler restarts interrupted folder scans under the new permissions, including manual scans. If the new scan exceeds the file or size limit, choose **Confirm large sync** again. A change cannot recall content a reader already received.
 
-Choose **Remove** and confirm to withdraw a file, including its indexed text. The original in a connected folder stays in place. Sync skips the unchanged file even after the trash expires. If the file changes or another file takes its place, sync imports it as a new document under the collection settings. You can purge the old copy but can’t restore it over the replacement.
+Choose **Remove** and confirm to withdraw a file, including its indexed text. The original in a connected folder stays in place. Sync skips the removed file even if you edited it since the last sync or the trash has expired. If the file changes after removal or you replace it, sync imports it as a new document under the collection settings. You can purge the old copy but can’t restore it over the replacement.
 
 Only an admin with access can use **Trash** to **Restore privately** or **Purge** a file. If the owner is a different user, they must still be a named admin whose access can be verified without group claims. Restoration requires the same readable upstream file and bytes. It creates a private version with assistant access off. Old citations stay unavailable. Sync the folder again to rebuild its index.
 

@@ -84,6 +84,8 @@ _CURRENT = """
     JOIN versions v ON d.current_version = v.version
     WHERE c.project = ? AND d.deleted_at IS NULL
 """
+# The last synced validator can predate removal. Missing evidence keeps the exclusion.
+_REPLACEMENT = 'COALESCE(validator <> ? AND removed_at < ?, 0)'
 _TRASH = """
     SELECT c.*, d.restriction, d.title, d.external_id, d.generation, d.expires_at AS deadline, v.*,
            e.source, d.displaced
@@ -161,7 +163,8 @@ class SQLiteStore:
                 db.execute('PRAGMA user_version').fetchone()[0] == 1 and
                 db.execute('PRAGMA journal_mode').fetchone()[0] == 'wal' and
                 db.execute("SELECT 1 FROM sqlite_master WHERE name='jobs'").fetchone() and
-                db.execute("SELECT 1 FROM pragma_table_info('sync_exclusions') WHERE name='validator'").fetchone()
+                db.execute("SELECT count(*) FROM pragma_table_info('sync_exclusions') "
+                           "WHERE name IN ('validator', 'removed_at')").fetchone()[0] == 2
             )
         if not initialized:
             self._initialize(directory)
@@ -206,6 +209,11 @@ class SQLiteStore:
                         SELECT validator FROM documents JOIN sync_manifest USING (document_id)
                         WHERE documents.collection_id=sync_exclusions.collection_id
                         AND documents.external_id=sync_exclusions.external_id)''')
+            if not db.execute("SELECT 1 FROM pragma_table_info('sync_exclusions') WHERE name='removed_at'").fetchone():
+                db.execute('ALTER TABLE sync_exclusions ADD COLUMN removed_at REAL')
+                db.execute('''UPDATE sync_exclusions SET removed_at=(
+                    SELECT deleted_at FROM documents WHERE documents.collection_id=sync_exclusions.collection_id
+                    AND documents.external_id=sync_exclusions.external_id)''')
 
     @contextmanager
     def _connection(self) -> Iterator[sqlite3.Connection]:
@@ -339,13 +347,13 @@ class SQLiteStore:
             raise unavailable()
         return data
 
-    def _item(self, db, collection_id, external_id, *, validator=None):
-        excluded = db.execute('SELECT validator FROM sync_exclusions WHERE collection_id=? AND external_id=?',
-                              (collection_id, external_id)).fetchone()
+    def _item(self, db, collection_id, external_id, *, validator=None, changed_at=None):
+        excluded = db.execute(f'SELECT {_REPLACEMENT} FROM sync_exclusions WHERE collection_id=? AND external_id=?',
+                              (validator, changed_at, collection_id, external_id)).fetchone()
         if excluded:
             # A replacement is a new document. Keep the exclusion in place until
             # the connector has verified the bytes and can commit the new item.
-            if validator and excluded[0] and validator != excluded[0]:
+            if excluded[0]:
                 return None
             raise unavailable()
         row = db.execute(
@@ -360,9 +368,9 @@ class SQLiteStore:
         with self.transaction() as db:
             return self._prepare(db, collection_id, external_id)
 
-    def _prepare(self, db, collection_id, external_id, *, validator=None):
+    def _prepare(self, db, collection_id, external_id, *, validator=None, changed_at=None):
         collection = self._collection(db, collection_id)
-        current = self._item(db, collection_id, external_id, validator=validator)
+        current = self._item(db, collection_id, external_id, validator=validator, changed_at=changed_at)
         return Target(
             collection_id, external_id, collection['policy_revision'],
             _version(current) if current else None, current['generation'] if current else 0,
@@ -535,10 +543,10 @@ class SQLiteStore:
                           WHERE document_id=?''', (now, now + self._retention, document_id))
             self._invalidate(db, collection)
             if db.execute("SELECT 1 FROM sqlite_master WHERE name='sync_jobs'").fetchone():
-                db.execute('''INSERT INTO sync_exclusions(collection_id, external_id, source, validator)
-                              SELECT collection_id, ?, source, validator FROM sync_jobs
+                db.execute('''INSERT INTO sync_exclusions(collection_id, external_id, source, validator, removed_at)
+                              SELECT collection_id, ?, source, validator, ? FROM sync_jobs
                               LEFT JOIN sync_manifest ON document_id=? WHERE collection_id=?''',
-                           (row['external_id'], document_id, collection))
+                           (row['external_id'], now, document_id, collection))
                 db.execute('DELETE FROM sync_work WHERE collection_id=? AND external_id=?',
                            (collection, row['external_id']))
             db.execute("UPDATE jobs SET title='', digest='' WHERE collection_id=? AND external_id=?",

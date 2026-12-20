@@ -106,8 +106,9 @@ def _remote(parts, info):
     if hasattr(info, 'st_birthtime_ns'):
         key += f':{info.st_birthtime_ns}'
     validator = f'{key}:{info.st_mtime_ns}:{info.st_ctime_ns}:{info.st_size}'
+    # POSIX ctime records writes and metadata changes. A caller can set mtime in the future.
     return RemoteItem(key, parts[-1], info.st_size, 'application/pdf', validator,
-                      locator=os.fsencode('/'.join(parts)).hex())
+                      locator=os.fsencode('/'.join(parts)).hex(), changed_at=info.st_ctime_ns / 1_000_000_000)
 
 
 class LocalFolder:

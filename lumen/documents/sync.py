@@ -30,6 +30,7 @@ from .library import DocumentLibrary, pdf_pages
 from .models import DocumentError, Version
 from .policy import unavailable
 from .progress import Failure, SyncProgress
+from .store import _REPLACEMENT
 from .strategy import ReadPolicy
 
 _SCHEMA = (
@@ -245,11 +246,11 @@ class SyncJob:
             try:
                 if page.cursor is not None:
                     db.execute('INSERT INTO sync_cursors VALUES (?, ?)', (self.collection, page.cursor))
-                db.executemany('''INSERT INTO sync_work(collection_id, external_id, item, size)
-                                  SELECT ?1, ?2, ?3, ?4 WHERE NOT EXISTS (
-                                      SELECT 1 FROM sync_exclusions WHERE collection_id=?1 AND external_id=?2
-                                      AND (validator IS NULL OR validator=?5))''',
-                               ((self.collection, i.external_id, json.dumps(asdict(i)), i.size, i.validator)
+                db.executemany(f'''INSERT INTO sync_work(collection_id, external_id, item, size)
+                                   SELECT ?1, ?2, ?3, ?4 WHERE NOT EXISTS (
+                                       SELECT 1 FROM sync_exclusions WHERE collection_id=?1 AND external_id=?2
+                                       AND NOT {_REPLACEMENT})''',
+                               ((self.collection, i.external_id, json.dumps(asdict(i)), i.size, i.validator, i.changed_at)
                                 for i in page.items))
             except sqlite3.IntegrityError as exc:
                 raise DocumentError('incomplete', 'Repeated cursor or item.') from exc
@@ -303,7 +304,8 @@ class SyncJob:
                 db.execute('ROLLBACK TO probe')
                 db.execute('RELEASE probe')
                 return target, row['digest']
-            target = self.store._prepare(db, self.collection, item.external_id, validator=item.validator)
+            target = self.store._prepare(db, self.collection, item.external_id,
+                                         validator=item.validator, changed_at=item.changed_at)
             if row and row['build'] and target.expected.parser_profile == self.profile and (
                 row['validator'], row['provider_version'], row['size']
             ) == (item.validator, item.version, item.size):
@@ -347,8 +349,8 @@ class SyncJob:
 
             with self.index._stage(candidate, extract, check) as db:
                 if old is None and db.execute(
-                    'DELETE FROM sync_exclusions WHERE collection_id=? AND external_id=? AND validator<>?',
-                    (self.collection, item.external_id, item.validator),
+                    f'DELETE FROM sync_exclusions WHERE collection_id=? AND external_id=? AND {_REPLACEMENT}',
+                    (self.collection, item.external_id, item.validator, item.changed_at),
                 ).rowcount:
                     # Release the unique provider key, but keep the old trash item
                     # purgeable and never let restore overwrite its replacement.

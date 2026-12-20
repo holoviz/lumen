@@ -307,21 +307,20 @@ def parser(monkeypatch):
 
 
 @pytest.fixture
-async def removed_file(service, parser):
+async def synced_file(service, parser):
     path = service._config.roots['annual'] / 'File.pdf'
     path.write_bytes(b'original')
     session = service.session(app())
     key = session.add_folder(Folder('annual'))
     job, _ = session._job(key)
     assert (await job.run()).ready == 1
-    doc = session.list()[0].document_id
-    session.delete(doc)
-    return session, key, doc, path
+    return session, key, session.list()[0].document_id, path
 
 
 @pytest.mark.parametrize('change', ['missing', 'changed', 'restore', 'purge'])
-async def test_connected_exclusion_survives_rescan_and_restart(project, removed_file, change):
-    session, key, doc, path = removed_file
+async def test_connected_exclusion_survives_rescan_and_restart(project, synced_file, change):
+    session, key, doc, path = synced_file
+    session.delete(doc)
     if change == 'purge':
         session.purge(doc)
     restarted = ProjectDocuments(project).session(app())
@@ -344,19 +343,27 @@ async def test_connected_exclusion_survives_rescan_and_restart(project, removed_
         assert not restarted.list()
 
 
-@pytest.mark.parametrize('state', ['in_trash', 'purged', 'upgraded'])
-async def test_reused_provider_id_gets_a_new_document(project, removed_file, state):
-    session, key, doc, path = removed_file
+@pytest.mark.parametrize('state', ['in_trash', 'purged', 'upgraded', 'future_mtime'])
+async def test_reused_provider_id_gets_a_new_document(project, synced_file, state):
+    """Only a change after removal can replace the file, even if the last sync was stale."""
+    session, key, doc, path = synced_file
+    path.write_bytes(b'edited before removal')
+    if state == 'future_mtime':
+        future = path.stat().st_mtime + 86400
+        os.utime(path, (future, future))
+    session.delete(doc)
     if state == 'purged':
         session.purge(doc)
     elif state == 'upgraded':
         with session._store.transaction(write=True) as db:
+            db.execute('ALTER TABLE sync_exclusions DROP COLUMN removed_at')
             db.execute('ALTER TABLE sync_exclusions DROP COLUMN validator')
             db.execute('ALTER TABLE documents DROP COLUMN displaced')
     restarted = ProjectDocuments(project).session(app())
     job, _ = restarted._job(key)
     assert (await job.run()).discovered == 0
-    # Writing in place gives a new validator with the same provider ID.
+    assert not restarted.list()
+    # Writing in place simulates inode reuse: a new validator with the same provider ID.
     path.write_bytes(b'replacement')
     assert (await job.run()).ready == 1
     new, = restarted.list()
