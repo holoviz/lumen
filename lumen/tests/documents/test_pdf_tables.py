@@ -379,6 +379,11 @@ async def test_sync_preserves_indexed_tables_on_digest_and_validator_matches(que
     assert folder.downloads == ['orders']
     assert (await job.run()).unchanged == 1
     assert folder.downloads == ['orders']
+
+    # A new provider timestamp requires checking the bytes even with the same validator.
+    folder.items['orders'] = replace(folder.items['orders'], changed_at=1)
+    assert (await job.run()).unchanged == 1
+    assert folder.downloads == ['orders', 'orders']
     assert job.store.resolve(version.document_id) == version
     assert job.index.read(version.document_id).tables[0].headers == HEADERS
 

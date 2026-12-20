@@ -485,6 +485,5 @@ class PassageIndex:
             result = ranked_passages(
                 _rank(db, phrase, terms), phrase, set(terms), budget, partial, lambda r: _read(db, r, r['locator']),
             )
-        for key, extraction in {(hit.document_id, hit.extraction_id) for hit in result.hits}:
-            self.store.resolve(key, extraction_id=extraction, assistant=True)
+        self.store.check_delivery(result.hits)
         return result

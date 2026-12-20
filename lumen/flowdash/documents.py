@@ -49,9 +49,11 @@ from ..documents.library import compatible_profile
 from ..documents.models import Page
 from ..documents.policy import Access, Policy, unavailable
 from ..documents.progress import SyncProgress
-from ..documents.store import SQLiteStore
+from ..documents.store import Sharing, SQLiteStore
 from ..documents.strategy import ReadPolicy
-from ..documents.sync import SyncJob, prioritize, run_ocr
+from ..documents.sync import (
+    VISIBLE_WORK, SyncJob, prioritize, run_ocr,
+)
 from .access import can_access
 from .app import lumen_explore_agent
 from .audit import record_document
@@ -70,8 +72,10 @@ PAGE_SIZE = 12
 _FOLDER = DataChip(id="documents", label="Local PDFs")
 
 
-def _can_sync(project, config, owner):
-    return not config.access.deny_groups and owner in admin_names(project_admins(project), signed_in=True)
+def _sync_owners(project, config):
+    if config.access.deny_groups:
+        return frozenset()
+    return frozenset(admin_names(project_admins(project), signed_in=True))
 
 
 def _library_page(db, row, number):
@@ -333,14 +337,51 @@ class _Rights:
             return None
         rules = (config.access, config.collections.get(collection), config.documents.get(document))
         if all(can_access(rule, self.identity, admin=self.admin) for rule in rules):
-            return Access(self.identity.user, write=self.admin)
+            return Access(self.identity.user, write=self.admin, admin=self.admin)
         return None
 
 
 class _ProjectStore(SQLiteStore):
     """Use one decision for a snapshot, but check it again before commit."""
 
-    _check: Callable[[], None] | None = None
+    _check: Callable[[], frozenset[str] | None] | None = None
+    _service: ProjectDocuments
+    _rights: _Rights
+
+    @contextmanager
+    def _recovery_transaction(self, *, write=False):
+        # Recheck only the owners whose grants we used, without rereading the project per row.
+        required = set()
+
+        def check(row):
+            self._recoverable(row)
+            if self._rights.identity.user != row["owner"]:
+                self._check_owner(row, owners)
+                required.add(row["owner"])
+
+        with super().transaction(write=write) as db:
+            if not self._check or (owners := self._check()) is None:
+                raise unavailable()
+            yield db, check
+            if (current := self._check()) is None or not required.issubset(current):
+                raise unavailable()
+
+    def _check_owner(self, row, owners):
+        owner = row["owner"]
+        # Another admin can't supply the owner's group claims. Only accept a
+        # named owner with no group denies, as for detached sync.
+        config = self._rights.settings
+        rules = (config.collections.get(row["collection_id"]), config.documents.get(row["document_id"]))
+        identity = Identity(user=owner, oauth_user=owner)
+        if owner not in owners or any(rule and rule.deny_groups for rule in rules):
+            raise unavailable()
+        if not _Rights(config, identity, True, False).access(config.project_id, row["collection_id"], row["document_id"]):
+            raise unavailable()
+
+    def _local_source(self, collection):
+        with self.transaction() as db:
+            folder = self._service._folders(db, self._rights.settings).get(collection)
+        return folder.connect(self._service) if folder else None
 
     @contextmanager
     def transaction(self, **kwargs):
@@ -353,6 +394,8 @@ class _ProjectStore(SQLiteStore):
 
     def scoped(self, rights, check):
         store = self.with_access(rights.access)
+        store._rights = rights
+        store._retention = rights.settings.retention_days * 86400
         store._check = check
         return store
 
@@ -414,6 +457,9 @@ class LibraryPage:
     roots: tuple[str, ...]
     selected: LibraryFile | None
     page: Page | None
+    sharing: Sharing | None
+    rules: dict
+    admin: bool
 
 
 class ProjectDocuments:
@@ -438,7 +484,9 @@ class ProjectDocuments:
             self._sources = {alias: LocalConnector(path).source_id for alias, path in config.roots.items()}
             self._store = _ProjectStore(
                 config.storage, config.project_id, lambda *_: None, max_bytes=config.launcher.limits.max_bytes,
+                retention_days=config.retention_days,
             )
+            self._store._service = self
             with self._store.transaction(write=True) as db:
                 db.execute("""CREATE TABLE IF NOT EXISTS folder_syncs (
                     collection_id TEXT PRIMARY KEY REFERENCES collections, alias TEXT, subfolder TEXT,
@@ -633,7 +681,7 @@ class ProjectDocuments:
             project, current = self._current()
             if current != config or self._owner(collection) != (owner, revision):
                 raise unavailable()
-            if not _can_sync(project, current, owner):
+            if owner not in _sync_owners(project, current):
                 raise unavailable()
             session = origin() if origin else None
             if session and (session._revoked or not session._closed):
@@ -704,15 +752,21 @@ class ProjectDocuments:
         return config, due
 
     async def _tick(self):
+        sweep = time.monotonic() + 300
         while not self._closed:
             try:
+                if time.monotonic() >= sweep:
+                    expired = await asyncio.to_thread(self._store.cleanup)
+                    sweep = time.monotonic() + 300
+                    if expired:
+                        self._notify()
                 config, due = await asyncio.to_thread(self._due)
                 if config != self._last_config:
                     self._last_config = config
                     self._notify()
                 for collection in due:
                     self._start_sync(collection, config)
-            except (DocumentError, sqlite3.Error):
+            except (DocumentError, OSError, sqlite3.Error):
                 if self._last_config is not None:
                     self._last_config = None
                     self._notify()
@@ -729,7 +783,7 @@ class DocumentSession:
         self._closed = False
         self._revoked = False
         self._content_prefix: str | None = None
-        self._rights = self._current()
+        self._rights, _ = self._current()
         self._store = service._store.scoped(self._rights, self._check)
         self.on_change = self.on_close = None
         service._sessions.add(self)
@@ -775,17 +829,20 @@ class DocumentSession:
             # Auth providers may include claim values in errors. Never fall back
             # to the editor's identity or admin status from session creation.
             raise unavailable() from None
-        rights = _Rights(config, identity, admin, assistant, admin and _can_sync(project, config, identity.user))
+        owners = _sync_owners(project, config) if admin else frozenset()
+        rights = _Rights(config, identity, admin, assistant, identity.user in owners)
         if not rights.access(config.project_id, None, None):
             raise unavailable()
-        return rights
+        return rights, owners
 
     def _check(self):
         if self._closed or self._revoked:
             raise unavailable()
         try:
-            if self._current() != self._rights:
+            rights, owners = self._current()
+            if rights != self._rights:
                 raise unavailable()
+            return owners
         except DocumentError:
             self._revoked = True
             raise
@@ -806,16 +863,20 @@ class DocumentSession:
         record_document(self._service._project, "list")
         return documents
 
-    def _scans(self, db, tables):
+    def _managed_collections(self, db, tables):
+        collections, scans = set(), []
         if not self._rights.admin:
-            return []
+            return collections, scans
         config = self._rights.settings
         folders = self._service._folders(db, config)
         running = self._service._tasks.copy()
-        scans = []
         for row in db.execute("SELECT *, NULL AS document_id, NULL AS restriction FROM collections WHERE project=?",
                               (config.project_id,)):
             key = row["collection_id"]
+            if not self._store._allowed(row):
+                continue
+            # Admin readers can still manage a collection after its last file is removed.
+            collections.add(key)
             if key not in folders or not self._store._allowed(row, write=True):
                 continue
             if config.documents and any(
@@ -834,28 +895,28 @@ class DocumentSession:
             if job:
                 files, queued, size = db.execute(
                     "SELECT count(*), coalesce(sum(state='queued'),0), coalesce(sum(size),0) "
-                    "FROM sync_work WHERE collection_id=?", (key,),
+                    f"FROM ({VISIBLE_WORK}) WHERE collection_id=?", (key,),
                 ).fetchone()
                 # Older scans didn't store failure codes.
                 field = "failure" if any(r[1] == "failure" for r in db.execute("PRAGMA table_info(sync_work)")) else "NULL"
                 errors = dict(db.execute(
-                    f"SELECT {field}, count(*) FROM sync_work WHERE collection_id=? AND state='failed' GROUP BY 1", (key,),
+                    f"SELECT {field}, count(*) FROM ({VISIBLE_WORK}) WHERE collection_id=? AND state='failed' GROUP BY 1",
+                    (key,),
                 ))
             scans.append(Scan(key, folders[key].alias, state, files, queued, size, errors, key in running,
                               folders[key].ocr_language))
-        return scans
+        return collections, scans
 
     def library(self, *, name="", collection="", kind="", status="", offset=0, selected="", number=1, boost=False):
         """Filter within the live grant before counting, paging or resolving a selection."""
         if type(number) is not int or number < 1:
             raise DocumentError("invalid_page", "Provide a positive page number.")
-        files, counts, collections = [], Counter(), set()
+        files, counts = [], Counter()
         matches = 0
         selection = page = priority = None
         with self._store.transaction() as db:
             tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-            scans = self._scans(db, tables)
-            collections.update(s.collection for s in scans)
+            collections, scans = self._managed_collections(db, tables)
             managed = {s.collection for s in scans if s.state != "cancelled"}
             # Current versions are readable under the file grant. Only an authorized
             # owner may see unpublished work or the outcome of an attempted update.
@@ -863,7 +924,7 @@ class DocumentSession:
             if managed and "sync_work" in tables:
                 db.execute("CREATE TEMP TABLE managed (collection_id TEXT PRIMARY KEY)")
                 db.executemany("INSERT INTO managed VALUES (?)", ((k,) for k in managed))
-                work = "SELECT * FROM sync_work JOIN managed USING (collection_id)"
+                work = f"SELECT w.* FROM ({VISIBLE_WORK}) w JOIN managed USING (collection_id)"
             builds = "passage_builds" if "passage_builds" in tables else "(SELECT NULL extraction_id, NULL build, NULL partial WHERE 0)"
             rows = db.execute(f"""
                 WITH work AS ({work})
@@ -915,12 +976,28 @@ class DocumentSession:
                 if matches >= offset and len(files) < PAGE_SIZE:
                     files.append(item)
                 matches += 1
+            sharing = None
+            rules = {}
+            if selection and selection.version:
+                manage = selection.collection, selection.key
+            elif not selected and collection in collections:
+                manage = collection, None
+            else:
+                manage = None
+            if manage:
+                try:
+                    sharing = self._store._sharing(db, *manage)
+                    config = self._rights.settings
+                    rules = {"Project": config.access, "Collection": config.collections.get(manage[0]),
+                             "Document": config.documents.get(manage[1])}
+                except DocumentError:  # cleanup: ignore[silent-except] Render a read-only preview.
+                    sharing = None
         if priority:
             with self._store.transaction(write=True) as db:
                 self._store._collection(db, priority[0])
                 prioritize(db, *priority)
         roots = tuple(self._rights.settings.roots) if self._rights.can_sync else ()
-        return LibraryPage(files, matches, counts, collections, scans, roots, selection, page)
+        return LibraryPage(files, matches, counts, collections, scans, roots, selection, page, sharing, rules, self._rights.admin)
 
     def estimate(self, folder: Folder) -> tuple[int, int, bool]:
         """Stop counting at the discovery cap. Never open a file to estimate."""
@@ -1019,15 +1096,46 @@ class DocumentSession:
         record_document(self._service._project, "assistant_list")
         return documents
 
-    def create_collection(self) -> str:
-        collection = self._store.create_collection()
+    def create_collection(self, *, delegated=False) -> str:
+        collection = self._store.create_collection(delegated=delegated)
         record_document(self._service._project, "create", collection)
         return collection
 
-    def set_policy(self, collection: str, policy: Policy, *, document_id: str | None = None):
-        self._store.set_policy(collection, policy, document_id=document_id)
+    @property
+    def retention_days(self):
+        return self._rights.settings.retention_days
+
+    def access(self, collection: str, document_id: str | None = None):
+        return self._store.sharing(collection, document_id)
+
+    def _changed(self, action, collection, resource):
+        service = self._service
+        if (task := service._tasks.get(collection)) and service._loop and service._loop.is_running():
+            service._loop.call_soon_threadsafe(task.cancel)
+        service._notify()
+        record_document(service._project, action, resource)
+
+    def set_policy(self, collection: str, policy: Policy | None, *, document_id: str | None = None, revision=None):
+        self._store.set_policy(collection, policy, document_id=document_id, revision=revision)
+        self._changed("policy", collection, document_id or collection)
+
+    def delete(self, document_id: str, *, version=None):
+        collection = self._store.delete(document_id, version=version)
+        self._changed("delete", collection, document_id)
+
+    def trash(self):
+        return self._store.trash()
+
+    def restore(self, document_id: str, *, version=None):
+        result = self._store.restore(document_id, version=version)
         self._service._notify()
-        record_document(self._service._project, "policy", document_id or collection)
+        record_document(self._service._project, "restore", document_id)
+        return result
+
+    def purge(self, document_id: str, *, version=None):
+        self._store.purge(document_id, version=version)
+        self._service._notify()
+        record_document(self._service._project, "purge", document_id)
 
     def _job(self, collection):
         self._check()
