@@ -32,6 +32,7 @@ from tornado.testing import AsyncHTTPTestCase, gen_test
 from tornado.web import create_signed_value
 
 from lumen.command.serve import LumenServe
+from lumen.documents.jobs import PDFTables
 from lumen.documents.policy import Access, Policy
 from lumen.flowdash import documents_routes
 from lumen.flowdash.app import build_project_routes
@@ -231,6 +232,13 @@ class TestDocumentRoutes(AsyncHTTPTestCase):
         assert self.request_pdf("bytes=0-4", Origin=self.get_url("")).body == b"%PDF-"
         assert self.fetch(self.url.removeprefix(_PREFIX)).code == 404
         assert self.fetch(self.url, method="POST", body="").code == 405
+
+    def test_table_publication_serves_the_original_pdf(self):
+        profile = PDFTables(launcher=self.service._config.launcher).profile
+        publication = self.publish(_PDF, profile)
+        url = self.handle.content_url(publication.document_id, publication.version)
+        assert url == self.url.replace(self.current.version, publication.version)
+        assert self.request_pdf(url=url).body == _PDF
 
     def test_refuse_non_pdf_and_other_parser_profiles(self):
         for data, profile in [(b"not a PDF", None), (_PDF, "other")]:

@@ -133,6 +133,43 @@ Call `await job.run(interval=3600)` from a scheduler tick to sync at most hourly
 
 For PDFs already published to a project store, `await reader.prepare_search(index, pages=pages, tokens=tokens, remaining=remaining)` returns a tier and a library. Use a `DocumentLibrary` and `PassageIndex` bound to the same owner store. Pass upper bounds for the whole selection and repeat after additions. `ReadPolicy` defaults to direct reads for local files and uploads through ten files, 10 MiB and the smaller of 32,000 tokens or a quarter of remaining context. Larger selections through 200 files, 500 MiB and 5,000 pages reuse cached pages to index on add. If neither bound is known to fit, or for synced remote collections, run the sync job in the background. The returned indexed reader searches committed files while it runs.
 
+### Check PDF tables against the page
+
+Install `lumen[docs-tables]` to look for ruled tables and simple rows separated by horizontal rules. `PDFTables` uses a separate parser profile and never creates a SQL source. Use `PassageIndex.publish` only for **trusted local files**. It bypasses queue validation and lease checks. The hosted queue does not publish tables.
+
+Use the `store` from the local queue example and grant assistant access only if you intend to search these documents:
+
+```python
+from lumen.documents.index import PassageIndex
+from lumen.documents.jobs import PDFTables
+from lumen.documents.policy import Policy
+from lumen.documents.tables import stitch
+
+index = PassageIndex(store)
+extract = PDFTables()
+collection = store.create_collection(Policy(assistant=True))
+with open("reports/annual.pdf", "rb") as source:
+    version = index.publish(store.prepare(collection, "annual"), source, title="Annual report",
+                            parser_profile=extract.profile, extract=extract)
+
+first = index.read(version.document_id, 1)
+pages = (index.read(version.document_id, n) for n in range(1, first.page_count + 1))
+for table in stitch(t for page in pages for t in page.tables):
+    print(table.caption, table.pages, table.headers, table.confidence, table.warnings)
+    for row in table.data_rows:
+        print([(cell.raw, cell.suggested_value, cell.warnings) for cell in row])
+```
+
+Use `IndexedLibrary(index)` to search tables and verify cell citations. Direct reads through `DocumentLibrary` return the page text without table metadata, so they cannot verify a cell citation. `prepare_search` reuses the saved cells when it selects the index. Search ranks groups of rows with their column headings, but quotes only the original text. On a table hit, `hit.cell` identifies the page, zero-based row and column, and the cell's unrotated PDF quad. `hit.quads` locates the quoted glyphs. A long row can have several search entries. `stitch` keeps each page's header cells in `rows` and leaves them out of `data_rows`.
+
+Check the original before using the suggestions. Confidence is a heuristic, not a probability. A sparse grid can be a diagram, a heading can span columns, and `1,234` may have more than one interpretation. The detector skips borderless prose and limits each page to 16 grids, each with at most 64 columns and 4,096 positions. A page failure sets `page.table_error` and marks search coverage partial. The prose stays readable. A missing detector dependency stops publication with an installation hint.
+
+PDFium reads the text and a separate pdfplumber process finds the grids. Locally, both read up to five pages per batch. In one quick run on Apple silicon with Python 3.14, extraction took 2.92 seconds for a generated 40-page PDF with one six-row table per page (73 ms per page, excluding indexing).
+
+The optional `PDFTables(launcher=...)` helper is only for reprocessing files that already passed the hosted queue. It needs `pdfplumber>=0.11.7,<0.12` and `/opt/parser/pdf_tables.py` in the pinned image. Never send an upload directly to `publish`.
+
+Folder sync preserves the indexed cells when the PDF and text parser are unchanged. In FlowDash, **Needs OCR** can also mean that table detection failed on a page. Check `page.table_error` before deciding whether the scan needs OCR.
+
 ### Recognize scanned PDF pages
 
 OCR is off by default. In **Data > Documents**, open a PDF marked **Needs OCR**. If you have write access, check the page estimate, select the language and choose **Run OCR**. To recognize new and changed PDFs in a folder, select **Run local OCR on scans during sync** when connecting it. In Python, pass `ocr_language="eng"` to `SyncJob` for each sync, or call `await run_ocr(job.index, document_id, version, "eng", trusted=True)` from `lumen.documents.sync` for one trusted local publication. Use `launcher=launcher` instead of `trusted=True` for hosted files.

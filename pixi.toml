@@ -170,6 +170,7 @@ toolz = "*"
 [feature.test.pypi-dependencies]
 pypdfium2 = ">=5"
 pypdf = ">=6.8"
+pdfplumber = ">=0.11.7,<0.12"
 
 [feature.test-ui.dependencies]
 playwright = "*"

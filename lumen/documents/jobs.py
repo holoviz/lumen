@@ -1,11 +1,14 @@
 """Durable staged jobs for one project owner. Call from worker threads, not Tornado."""
 
+import asyncio
 import math
 import random
 import time
 
-from dataclasses import dataclass
-from typing import BinaryIO
+from dataclasses import dataclass, replace
+from importlib.metadata import PackageNotFoundError, version as package_version
+from itertools import batched
+from typing import TYPE_CHECKING, BinaryIO
 from uuid import uuid4
 
 from . import blobs
@@ -13,8 +16,14 @@ from .models import DocumentError, Version
 from .policy import unavailable
 from .progress import Failure, Progress
 from .store import SQLiteStore, Target
+from .tables import annotate
+
+if TYPE_CHECKING:
+    from .isolation import PodmanLauncher
 
 HOSTED_PROFILE = 'podman-v1:'
+TABLES_SUFFIX = ':tables-v1'
+TABLES_HINT = 'Install lumen[docs-tables] to detect PDF tables.'
 _MAX_ATTEMPTS = 4
 _NEXT = """
     SELECT j.* FROM jobs j JOIN collections c USING (collection_id)
@@ -31,6 +40,93 @@ def _finish(db, job_id, state, error=None):
         'UPDATE jobs SET state=?, error=?, blob_key=NULL, token=NULL, expires=NULL WHERE id=?',
         (state, error, job_id),
     )
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class PDFTables:
+    """Extract tables from trusted PDFs. A launcher requires prior validation by the hosted queue."""
+
+    launcher: 'PodmanLauncher | None' = None
+
+    @property
+    def profile(self) -> str:
+        # The library and worker depend on the queue defined in this module.
+        from .library import DocumentLibrary
+
+        if self.launcher is not None:
+            return self.launcher.profile + TABLES_SUFFIX
+        try:
+            detector = package_version('pdfplumber')
+        except PackageNotFoundError as exc:
+            raise DocumentError('missing_extra', TABLES_HINT) from exc
+        return f'{DocumentLibrary.parser_profile()}{TABLES_SUFFIX}:pdfplumber-{detector}'
+
+    @staticmethod
+    def matches(current: str, base: str) -> bool:
+        """Direct reads need the same text parser, not the optional table detector."""
+        profile = base + TABLES_SUFFIX
+        if base.startswith(HOSTED_PROFILE):
+            return current == profile
+        prefix, _, detector = current.partition(':pdfplumber-')
+        return prefix == profile and bool(detector) and ':' not in detector
+
+    @staticmethod
+    def _annotate(page, payload):
+        from . import worker  # The worker imports JobQueue from this module.
+
+        try:
+            return annotate(page, worker.table_result(payload))
+        except DocumentError as exc:
+            if exc.code == 'missing_extra':
+                raise
+            return replace(page, table_error=exc.code)
+        except (ValueError, KeyError, TypeError, RecursionError, OverflowError):
+            return replace(page, table_error='invalid_grid')
+
+    async def _detect(self, pages, data, limits):
+        from . import worker
+
+        numbers = [page.page for page in pages if page.status == 'ok']
+        if not numbers:
+            return pages
+        try:
+            if self.launcher is None:
+                payload = await worker.detect_tables(data, numbers, limits)
+            else:
+                payload = await self.launcher.detect_tables(data, numbers)
+            lines = payload.splitlines()
+            if len(lines) != len(numbers):
+                if len(lines) == 1:
+                    # A document-level refusal precedes the individual page responses.
+                    worker.table_result(lines[0])
+                raise DocumentError('invalid_grid', 'Expected one table result per page.')
+            results = dict(zip(numbers, lines, strict=True))
+            return [self._annotate(page, results[page.page]) if page.page in results else page for page in pages]
+        except DocumentError as exc:
+            if exc.code == 'missing_extra':
+                raise DocumentError(exc.code, TABLES_HINT) from exc
+            if exc.code == 'containment_required':
+                raise
+            return [replace(page, table_error=exc.code) if page.page in numbers else page for page in pages]
+
+    def __call__(self, stream: BinaryIO, version: Version):
+        from . import worker
+        from .library import pdf_pages
+
+        if version.parser_profile != self.profile:
+            raise DocumentError('changed', 'Use the matching table extraction profile.')
+        limits = self.launcher.limits if self.launcher is not None else worker.Limits()
+        data = stream.read(limits.max_bytes + 1)
+        if len(data) > limits.max_bytes:
+            raise DocumentError('limit', 'Input exceeds the worker byte limit.')
+        reader = self.launcher.read_page if self.launcher is not None else worker.read_page
+        batch_reader = None if self.launcher is not None else worker.read_pages
+        pages = pdf_pages(version, lambda: data, reader, {}, lambda: None, batch_reader)
+        with asyncio.Runner() as runner:
+            if self.launcher is not None:
+                runner.run(self.launcher.check(tables=True))
+            for batch in batched(pages, worker.MAX_BATCH):
+                yield from runner.run(self._detect(batch, data, limits))
 
 
 @dataclass(frozen=True, slots=True)
