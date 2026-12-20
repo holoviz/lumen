@@ -268,7 +268,8 @@ def read_file_to_dataframes(
         return FileReadResult(tables={alias: df})
 
     if extension in ("parq", "parquet"):
-        return FileReadResult(tables={alias: pd.read_parquet(file_obj, **read_kwargs)})
+        # Parquet is a binary format; a text stream cannot be a valid input.
+        return FileReadResult(tables={alias: pd.read_parquet(cast(io.BytesIO, file_obj), **read_kwargs)})
 
     if extension == "json":
         content = file_obj.read()
@@ -296,7 +297,8 @@ def read_file_to_dataframes(
 
     # ── Geospatial (GeoJSON / WKT / zipped shapefile) ─────────────────────
     if extension in ("geojson", "wkt", "zip"):
-        return read_geo_file(file_obj, extension, alias)
+        # These file formats are read from the uploaded bytes stream.
+        return read_geo_file(cast(io.BytesIO, file_obj), extension, alias)
 
     return None
 

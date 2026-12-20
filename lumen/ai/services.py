@@ -2,6 +2,7 @@ import json
 import os
 
 from abc import abstractmethod
+from typing import Any
 
 import openai
 import param
@@ -104,6 +105,9 @@ class LlamaCppMixin(ServiceMixin):
     Mixin class for llama-cpp-python functionality that can be shared
     between LLM implementations and embedding classes.
     """
+
+    # Supplied by each concrete LlamaCpp host (Llm or Embeddings).
+    model_kwargs: dict[str, Any]
 
     n_ctx = param.Integer(default=2048, doc="""
         Context length for the model.""")
@@ -283,7 +287,7 @@ class GenAIMixin(APIKeyServiceMixin):
     api_key_env_var: str = PROVIDER_ENV_VARS['google']
 
     def _instantiate_client(self, **extra_kwargs):
-        from google import genai
+        import google.genai as genai
         kwargs = self._instantiate_client_kwargs(**extra_kwargs)
         return genai.Client(**kwargs)
 

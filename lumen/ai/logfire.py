@@ -4,6 +4,7 @@ import os
 
 from collections import defaultdict
 from io import StringIO
+from typing import cast
 
 import pandas as pd
 
@@ -63,19 +64,31 @@ async def read_trace(trace_id: str | None = None, read_token: str | None = None,
     for _, row in df.iterrows():
         span_id = row["span_id"]
         parent_id = row["parent_span_id"]
-        model = row.get("_lf_attributes/gen_ai.request.model") or row.get("_lf_attributes/gen_ai.response.model")
+        request_model = cast(object, row.get("_lf_attributes/gen_ai.request.model"))
+        response_model = cast(object, row.get("_lf_attributes/gen_ai.response.model"))
+        model = request_model or response_model
 
-        input_tokens = row["_lf_attributes/gen_ai.usage.input_tokens"] if pd.notna(row["_lf_attributes/gen_ai.usage.input_tokens"]) else 0
-        output_tokens = row["_lf_attributes/gen_ai.usage.output_tokens"] if pd.notna(row["_lf_attributes/gen_ai.usage.output_tokens"]) else 0
+        input_token_value = cast(int | float | None, row["_lf_attributes/gen_ai.usage.input_tokens"])
+        output_token_value = cast(int | float | None, row["_lf_attributes/gen_ai.usage.output_tokens"])
+        input_tokens = (
+            input_token_value
+            if input_token_value is not None and cast(bool, pd.notna(input_token_value))
+            else 0
+        )
+        output_tokens = (
+            output_token_value
+            if output_token_value is not None and cast(bool, pd.notna(output_token_value))
+            else 0
+        )
 
-        if model is not None and model in PRICING:
+        if isinstance(model, str) and model in PRICING:
             input_cost = PRICING[model]["input"] * input_tokens / 1e6
             output_cost = PRICING[model]["output"] * output_tokens / 1e6
             total_cost = input_cost + output_cost
         else:
             input_cost = output_cost = total_cost = 0
 
-        attributes = json.loads(row["attributes_reduced"])
+        attributes = json.loads(cast(str, row["attributes_reduced"]))
         request_data = attributes.get("request_data", {})
         response_data = attributes.get("response_data", {})
         messages = attributes.get("messages", attributes.get("contents", request_data.get("messages", [])))
@@ -98,7 +111,7 @@ async def read_trace(trace_id: str | None = None, read_token: str | None = None,
             "response_data": response_data,
         }
 
-        if pd.notna(parent_id):
+        if cast(bool, pd.notna(parent_id)):
             parent_to_children[parent_id].append(span_id)
 
     # Calculate hierarchy depth
@@ -156,11 +169,14 @@ async def read_trace(trace_id: str | None = None, read_token: str | None = None,
             }
         )
 
-    result_df = pd.DataFrame(result_data).sort_values("start_timestamp")
+    result_df = cast(
+        pd.DataFrame,
+        pd.DataFrame(result_data).sort_values("start_timestamp", inplace=False),
+    )
     result_df.index = range(len(result_df))
     return result_df
 
 
 if __name__ == "__main__":
-    df = asyncio.run(read_trace("0199117540d7bb42d334dfb4e9ba4848"))
+    df = cast(pd.DataFrame, asyncio.run(read_trace("0199117540d7bb42d334dfb4e9ba4848")))
     df.to_csv("logfire_output.csv", index=False)

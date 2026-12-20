@@ -250,7 +250,9 @@ class FileSourceControls(BaseSourceControls):
     # Metadata handling
     # ──────────────────────────────────────────────────────────────────────────
 
-    def _extract_metadata_content(self, file_obj: io.BytesIO, extension: str) -> str:
+    def _extract_metadata_content(
+        self, file_obj: io.BytesIO | io.StringIO, extension: str
+    ) -> str:
         file_obj.seek(0)
         if extension in ("md", "txt", "yaml", "yml"):
             content = file_obj.read()
@@ -288,7 +290,7 @@ class FileSourceControls(BaseSourceControls):
                 }
                 if card.extension == "pdf":
                     card.file_obj.seek(0)
-                    metadata_entry["raw_bytes"] = card.file_obj.read()
+                    metadata_entry["raw_bytes"] = cast(bytes, card.file_obj.read())
                 self.source_catalog._available_metadata.append(metadata_entry)
                 asyncio.create_task(self._sync_metadata(filename))  # noqa: RUF006
 

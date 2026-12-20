@@ -1,7 +1,8 @@
-from typing import Any, NotRequired
+from typing import Any, NotRequired, cast
 
 import param
 
+from panel.chat import ChatFeed
 from panel_material_ui import Button
 from pydantic import BaseModel, Field, PrivateAttr, computed_field
 
@@ -182,7 +183,9 @@ class ValidationAgent(Agent):
                 return
             text_content = content_to_text(user_messages[0].get("content", ""))
             suggestions_list = '\n- '.join(result.suggestions)
-            interface.send(f"Follow these suggestions to fulfill the original intent:\n\n> {text_content}\n\n{suggestions_list}")
+            cast(ChatFeed, interface).send(
+                f"Follow these suggestions to fulfill the original intent:\n\n> {text_content}\n\n{suggestions_list}"
+            )
 
         try:
             result = await self._invoke_prompt("main", self._without_roadmap(messages), context)

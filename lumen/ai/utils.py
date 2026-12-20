@@ -19,7 +19,7 @@ from functools import reduce, wraps
 from operator import getitem
 from pathlib import Path
 from textwrap import dedent
-from typing import TYPE_CHECKING, Any, Literal, cast
+from typing import TYPE_CHECKING, Any, Literal, Protocol, cast
 from urllib.parse import parse_qs
 
 import numpy as np
@@ -84,6 +84,12 @@ if TYPE_CHECKING:
     from .models import (
         DeleteLine, InsertLine, LineEdit, ReplaceLine,
     )
+
+
+class _RecordsToDict(Protocol):
+    """The pandas ``records`` orientation omitted by the installed overloads."""
+
+    def __call__(self, *, orient: Literal["records"]) -> list[dict[object, object]]: ...
 
 
 IMAGE_MIME_TYPES = {
@@ -769,8 +775,9 @@ def describe_data_sync(
     n_rows, n_cols = shape
 
     # Add head and tail samples (2 rows each); deduplicate if identical
-    head_sample = summary_df.head(2).to_dict(orient='records')
-    tail_sample = summary_df.tail(2).to_dict(orient='records')
+    to_records = cast(_RecordsToDict, summary_df.to_dict)
+    head_sample = to_records(orient='records')
+    tail_sample = cast(_RecordsToDict, summary_df.tail(2).to_dict)(orient='records')
 
     summary = {
         "n_cells": size,

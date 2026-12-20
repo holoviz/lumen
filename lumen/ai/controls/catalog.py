@@ -2,8 +2,12 @@ from __future__ import annotations
 
 import asyncio
 
+from collections.abc import Callable
+from typing import cast
+
 import param
 
+from panel.models.reactive_html import DOMEvent
 from panel.viewable import Viewer
 from panel_material_ui import Column, Markdown, Tree
 
@@ -46,7 +50,11 @@ class SourceCatalog(Viewer):
             margin=(0, 10),
         )
         self._sources_tree.param.watch(self._on_sources_active_change, "active")
-        self._sources_tree.on_action("Delete", self._on_delete_source)
+        # TreeLikeBase's implementation invokes this callback with the item dict,
+        # though its public callback annotation says DOMEvent.
+        self._sources_tree.on_action(
+            "Delete", cast(Callable[[DOMEvent], None], self._on_delete_source)
+        )
 
         # === Global Documents Tree ===
         self._docs_title = Markdown("**Apply to All Tables**", margin=(10, 10, 0, 10), visible=False)

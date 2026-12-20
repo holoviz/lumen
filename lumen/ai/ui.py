@@ -12,7 +12,7 @@ from functools import partial
 from io import StringIO
 from pathlib import Path
 from types import SimpleNamespace
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, Protocol, cast
 
 import param
 
@@ -33,6 +33,7 @@ from panel_material_ui import (
     Column as MuiColumn, Dialog, Divider, Drawer, FileDownload, IconButton,
     MenuList, Page, Paper, Popup, Row, Select, Switch, Tabs, Typography,
 )
+from panel_material_ui.layout import Feed
 from panel_splitjs import HSplit, MultiSplit, VSplit
 
 from lumen.ai.agents.deck_gl import DeckGLAgent
@@ -79,6 +80,12 @@ from .vector_store import VectorStore
 if TYPE_CHECKING:
     from ..sources.data import DataT
     from panel.io.location import Location
+
+
+class _ChatLog(Protocol):
+    """Panel's ChatFeed log exposes this Param property at runtime."""
+
+    visible_range: tuple[float | None, float | None] | None
 
 PAGE_SX = {
     ".sidebar": {"transition": "width 0.2s ease-in-out"},
@@ -1376,7 +1383,13 @@ class UI(Viewer):
             agent_types=[type(agent) for agent in self._coordinator.agents],
         )
 
-        return [self._main, self._sources_dialog_content, self._llm_dialog, self._info_dialog, self._exploration_download]
+        return [
+            self._main,
+            self._sources_dialog_content,
+            cast(Viewable, self._llm_dialog),
+            self._info_dialog,
+            self._exploration_download,
+        ]
 
     def _render_contextbar(self) -> list[Viewable]:
         return []
@@ -2378,13 +2391,14 @@ class ExplorerUI(UI):
         with hold():
             self._set_conversation(exploration.conversation)
             self._update_main_view()
-            self._chat_feed._chat_log.scroll_to_latest()
+            chat_log = cast(Feed, self._chat_feed._chat_log)
+            chat_log.scroll_to_latest()
         self._last_synced = exploration
 
     def _set_conversation(self, conversation: list[Any]):
-        feed = self._chat_feed._chat_log
+        feed = cast(Feed, self._chat_feed._chat_log)
         with edit_readonly(feed):
-            feed.visible_range = None
+            cast(_ChatLog, feed).visible_range = None
         self._chat_feed.objects = conversation
 
     async def _cleanup_explorations(self, event):

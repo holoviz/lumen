@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 
 from collections.abc import Callable
+from typing import cast
 
 import panel as pn
 import param
@@ -163,7 +164,11 @@ class CodeSourceControls(ParametricSourceControls):
         self.progress("Fetching data\u2026")
 
         try:
-            if param.parameterized.iscoroutinefunction(func):
+            iscoroutinefunction = cast(
+                Callable[[object], bool],
+                getattr(param.parameterized, "iscoroutinefunction"),
+            )
+            if iscoroutinefunction(func):
                 result = await func(**params)
             else:
                 result = await asyncio.to_thread(func, **params)

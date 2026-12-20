@@ -24,7 +24,7 @@ from contextlib import suppress
 from dataclasses import dataclass
 from functools import cache
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal, cast
+from typing import TYPE_CHECKING, Any, Literal, Protocol, cast
 
 import hvplot.pandas  # noqa: F401  registers .hvplot, used by answer.map
 import nbformat
@@ -96,6 +96,18 @@ if TYPE_CHECKING:
 
     from ..sources.data import DataT
     from .backends import AnswerBackend
+
+
+class _MimeBundleViewable(Protocol):
+    """Panel viewables expose this notebook hook at runtime."""
+
+    def _repr_mimebundle_(self, include: object = None, exclude: object = None) -> object: ...
+
+
+class _VegaExporter(Protocol):
+    """Panel's Vega pane forwards format-specific options to vl-convert."""
+
+    def export(self, fmt: str, **kwargs: int) -> bytes | str: ...
 
 
 # HTML off: the answer is LLM output and goes into the notebook's text/html
@@ -1000,7 +1012,7 @@ class Chat(param.Parameterized):
             return {"text/plain": repr(self), "text/html": self._html()}
         _load_extensions()
         try:
-            bundle = self.__panel__()._repr_mimebundle_(include, exclude)
+            bundle = cast(_MimeBundleViewable, self.__panel__())._repr_mimebundle_(include, exclude)
         except ImportError:
             # VS Code renders Panel through jupyter_bokeh, which may be missing
             bundle = None
@@ -1173,7 +1185,7 @@ class Answers(list):
             return {"text/plain": repr(self), "text/html": self._html()}
         _load_extensions()
         try:
-            bundle = self.__panel__()._repr_mimebundle_(include, exclude)
+            bundle = cast(_MimeBundleViewable, self.__panel__())._repr_mimebundle_(include, exclude)
         except ImportError:
             # VS Code renders Panel through jupyter_bokeh, which may be missing
             bundle = None
@@ -1438,7 +1450,7 @@ class Answer(param.Parameterized):
         coordinates look like longitude and latitude.
         """
         data = None if self.pipeline is None else self.pipeline.data
-        if not is_geodataframe(data):
+        if data is None or not is_geodataframe(data):
             return None
         if data.crs is None and not self._crs_warned and len(data):
             west, south, east, north = data.total_bounds
@@ -2099,7 +2111,9 @@ class Answer(param.Parameterized):
             title = title.get("text", "")
         return {
             "application/vnd.vegalite.v5+json": spec,
-            "image/png": base64.b64encode(Vega(spec).export("png", scale=2)).decode(),
+            "image/png": base64.b64encode(
+                cast(bytes, cast(_VegaExporter, Vega(spec)).export("png", scale=2))
+            ).decode(),
             "text/plain": f"<Vega-Lite chart: {title}>",
         }
 
@@ -2185,7 +2199,7 @@ class Answer(param.Parameterized):
             return self._static_bundle(self._chart_bundle())
         _load_extensions()
         try:
-            bundle = self.__panel__()._repr_mimebundle_(include, exclude)
+            bundle = cast(_MimeBundleViewable, self.__panel__())._repr_mimebundle_(include, exclude)
         except ImportError:
             # VS Code renders Panel through jupyter_bokeh, which may be missing
             bundle = None

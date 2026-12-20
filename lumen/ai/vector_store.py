@@ -654,7 +654,7 @@ class VectorStore(LLMUser):
                     mdit.convert_local, filename, file_extension=ext
                 )
             except FileConversionException:  # for ascii issues
-                with open(filename, encoding="utf-8") as f:
+                with open(cast(str | os.PathLike[str], filename), encoding="utf-8") as f:
                     text_content = f.read()
                 doc = await asyncio.to_thread(
                     mdit.convert_stream,

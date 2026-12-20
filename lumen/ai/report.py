@@ -6,6 +6,7 @@ import io
 from abc import abstractmethod
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from functools import partial
+from pathlib import Path
 from types import FunctionType
 from typing import TYPE_CHECKING, Any, cast, final, overload
 
@@ -1545,9 +1546,8 @@ class ActorTask(ExecutableTask):
                 o = LumenEditor(
                     component=o, title=self.title
                 )
-                message_kwargs = dict(value=o, user=actor.name)
                 if self.interface:
-                    self.interface.stream(**message_kwargs)
+                    self.interface.stream(value=cast(Viewable, o), user=actor.name)
                 rendered.append(o)
             views = rendered
 
@@ -1618,7 +1618,7 @@ class ActorTask(ExecutableTask):
             actor.template_overrides[prompt][block] = event.new
 
         def edit_prompt(event):
-            source = extract_block_source(template.rx.value, block.value)
+            source = extract_block_source(cast(Path | str, template.rx.value), block.value)
             editor = TextAreaInput(
                 label=f"Edit {prompt.value} prompt's {block.value} block",
                 value=source, sizing_mode='stretch_width', margin=(10, 0), height=300
@@ -1659,7 +1659,8 @@ class ActorTask(ExecutableTask):
         actor = cast(Actor, self.actor)
         task_type = type(actor).__name__
         if isinstance(actor, FunctionTool):
-            title, prompt = f"{task_type}: {actor.function.__name__}", ''
+            function = cast(Callable[..., object], actor.function)
+            title, prompt = f"{task_type}: {function.__name__}", ''
         else:
             title, prompt = task_type, self._actor_prompt(actor)
         return Column(

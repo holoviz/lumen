@@ -6,7 +6,7 @@ run in pytest.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Protocol, cast
 
 import sqlglot
 from sqlglot.errors import ParseError
@@ -29,6 +29,10 @@ from .utils import format_error
 
 #: Offending rows kept on a result; count has them all
 MAX_ROWS = 1_000
+
+
+class _SQLRuleResponse(Protocol):
+    query: str
 
 
 @dataclass(frozen=True)
@@ -76,7 +80,7 @@ def _is_sql(rule: str, dialect: str | None) -> bool:
     )) for statement in statements)
 
 
-async def _rule_sql(source: Source, rule: str, table: str | None, llm: Llm) -> str:
+async def _rule_sql(source: BaseSQLSource, rule: str, table: str | None, llm: Llm) -> str:
     """One LLM call writing the query that returns the rows breaking a rule."""
     tables = [table] if table else source.get_tables()
     # share="none" allows names only
@@ -95,7 +99,7 @@ async def _rule_sql(source: Source, rule: str, table: str | None, llm: Llm) -> s
         [{"role": "user", "content": f"Rule: {rule}\n\nTables and columns:\n{schemas}"}],
         system="Write the SQL query that finds the rows breaking the rule.", response_model=model,
     )
-    return out.query
+    return cast(_SQLRuleResponse, out).query
 
 
 async def acheck(source: Source, rule: str, table: str | None = None, *, llm: Llm | None = None) -> CheckResult:

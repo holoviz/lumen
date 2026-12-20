@@ -113,13 +113,13 @@ class BaseLumenAgent(Agent):
             if view is not None:
                 view.validate_spec(new_spec_raw)
             return new_spec_raw
-        spec = load_yaml(new_spec_raw)
+        parsed_spec = load_yaml(new_spec_raw)
         if view is not None:
-            view.validate_spec(spec)
-        if isinstance(spec, str):
-            yaml_spec = spec
+            view.validate_spec(parsed_spec)
+        if isinstance(parsed_spec, str):
+            yaml_spec = parsed_spec
         else:
-            yaml_spec = dump_yaml(spec)
+            yaml_spec = dump_yaml(parsed_spec)
         return yaml_spec
 
     async def explain(

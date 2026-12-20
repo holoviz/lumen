@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import io
+from typing import cast
 
 import param
 
@@ -38,7 +39,7 @@ class UploadedFileRow(Viewer):
 
     _load_sheets = param.Event(doc="Load sheets")
 
-    def __init__(self, file_obj: io.BytesIO, **params):
+    def __init__(self, file_obj: io.BytesIO | io.StringIO, **params):
         filename = params.get("filename", "")
         extension = params.get("extension", "")
 
@@ -113,7 +114,9 @@ class UploadedFileRow(Viewer):
         if self.extension != "xlsx":
             return
         import openpyxl
-        wb = openpyxl.load_workbook(self.file_obj, read_only=True)
+        # An xlsx upload is binary; the shared file-card contract also admits
+        # text streams for formats such as CSV and JSON.
+        wb = openpyxl.load_workbook(cast(io.BytesIO, self.file_obj), read_only=True)
         self.param.sheet.objects = wb.sheetnames
         self.sheet = wb.sheetnames[0]
         self._sheet_select.visible = True

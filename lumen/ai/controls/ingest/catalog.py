@@ -92,7 +92,9 @@ class CatalogSourceControls(BaseSourceControls):
         else:
             empty_df = pd.DataFrame()
 
-        tabulator_kwargs = dict(
+        # Tabulator's Param.Dict/Callable parameters accept these runtime values,
+        # but their Pyright stubs model them as a narrower heterogeneous union.
+        tabulator_kwargs: dict[str, object] = dict(
             value=empty_df,
             page_size=5,
             pagination="local",

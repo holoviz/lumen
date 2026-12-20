@@ -3670,7 +3670,7 @@ class Google(Llm, GenAIMixin):
 
     def models(self) -> set[str]:
         """Return the set of available model identifiers from Google AI."""
-        from google import genai
+        import google.genai as genai
         available = set()
         for m in genai.Client(api_key=self.api_key).models.list():
             available.add(m.name)
