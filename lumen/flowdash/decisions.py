@@ -23,7 +23,9 @@ import json
 import logging
 
 from collections import OrderedDict
-from collections.abc import Callable, Mapping
+from collections.abc import (
+    Callable, Iterator, Mapping, MutableMapping,
+)
 from typing import TYPE_CHECKING, Any
 
 from panel_flowdash.project import (
@@ -145,6 +147,32 @@ class _AnswerCache(OrderedDict):
             self.popitem(last=False)
 
 
+class _PersonCache(MutableMapping):
+    """The answers of one person in the provider's cache, so no one is answered from another's calls."""
+
+    def __init__(self, cache: _AnswerCache, person: str | None):
+        self._cache = cache
+        self._person = person
+
+    def __getitem__(self, key: str) -> Any:
+        return self._cache[(self._person, key)]
+
+    def __setitem__(self, key: str, value: Any) -> None:
+        self._cache[(self._person, key)] = value
+
+    def __delitem__(self, key: str) -> None:
+        del self._cache[(self._person, key)]
+
+    def __contains__(self, key: object) -> bool:
+        return (self._person, key) in self._cache
+
+    def __iter__(self) -> Iterator[str]:
+        return (key for person, key in list(self._cache) if person == self._person)
+
+    def __len__(self) -> int:
+        return sum(1 for person, _ in list(self._cache) if person == self._person)
+
+
 class LumenDecisionProvider:
     """
     FlowDash's ``decision_provider`` answering with a Lumen decision model.
@@ -160,7 +188,7 @@ class LumenDecisionProvider:
         it is now, for the provider's key and URL. The model is made again
         when they change.
     cache_size: int
-        How many answers are kept, by row, question and model.
+        How many answers are kept, by person, row, question and model.
     concurrency: int
         At most this many calls run at once.
     """
@@ -211,12 +239,21 @@ class LumenDecisionProvider:
         import pandas as pd
 
         from ..agent.decisions import decide_rows
+        from ..data.sharing import mask_frame, sharing
 
-        model = await self.decision_model()
+        if sharing.share != "sample":
+            raise PermissionError(
+                f"Lumen's data sharing level is {sharing.share!r}, which keeps row values from models; "
+                "deciding about data needs the 'sample' level."
+            )
         if request.rows is not None:
-            frame = pd.DataFrame([dict(row) for row in request.rows])
+            frame = mask_frame(pd.DataFrame([dict(row) for row in request.rows]))
+        elif sharing.mask_pii:
+            # The input is text written from the data, whose personal data cannot be told apart
+            raise PermissionError("Lumen masks personal data, so only rows, not a whole input, go to a decision model.")
         else:
             frame = pd.DataFrame({"input": list(request.items)})
+        model = await self.decision_model()
 
         def record(usage: Mapping[str, Any]) -> None:
             cost = usage.get("cost")
@@ -224,7 +261,8 @@ class LumenDecisionProvider:
 
         result = await decide_rows(
             model, frame, {_QUESTION: lumen_question(request.question)},
-            cache=self.cache, concurrency=self.concurrency, on_call=None if context is None else record,
+            cache=_PersonCache(self.cache, getattr(context, "person", None)), concurrency=self.concurrency,
+            on_call=None if context is None else record,
         )
         # The calls were counted as they were made, so the answers report no cost of their own.
         return [flowdash_answer(request.question, answers[_QUESTION]) for answers in result.answers]

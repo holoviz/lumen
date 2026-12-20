@@ -54,11 +54,16 @@ def report_context(ops: DashboardOps) -> str | None:
     Lumen's additions to the data catalogue FlowDash's get_report gives the
     agent, for ``FlowDashApp(agent_report_context=...)``: what each chart,
     table or map shows, and the definition behind each metric node, so prose
-    can say what a figure means. Nodes the user may not read are left out.
+    can say what a figure means. Views whose config data sharing keeps from
+    the model, e.g. a chart naming a pivot's withheld headings, are left out.
     """
+    from .data import config_shown
+
     lines: list[str] = []
     for component in VIEW_COMPONENTS:
         for name in _graph.nodes(ops, component):
+            if not config_shown(ops, name):
+                continue
             try:
                 spec = ops.node_config(name).get("spec")
             except Exception:
