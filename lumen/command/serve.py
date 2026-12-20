@@ -25,6 +25,7 @@ class LumenServe(Serve):
     """
 
     _admin_link_prefix: str | None = None
+    _documents = False
     _ssl = False
 
     def __init__(self, parser: argparse.ArgumentParser) -> None:
@@ -37,8 +38,9 @@ class LumenServe(Serve):
                 project file (flowdash.yaml). Without data the app serves the project's
                 catalog, saved dashboards and uploads.
                 """
-            elif action.dest == "args":
-                # Arguments for Bokeh's script handlers, which lumen serve does not use.
+            elif action.dest in ("args", "subpaths"):
+                # Bokeh's script handler arguments are unused, and the app is always
+                # served on every path below the root (see customize_applications).
                 action.help = argparse.SUPPRESS
         group = parser.add_argument_group("Lumen")
         # FlowDash is what lumen serve serves; the flag is accepted so existing scripts keep working.
@@ -137,7 +139,8 @@ class LumenServe(Serve):
                 FutureWarning, stacklevel=2,
             )
 
-        if args.documents:
+        self._documents = bool(args.documents)
+        if self._documents:
             self._flowdash_apps = build_applications(self._document_routes(args), location=False)
             self._admin_link_prefix = None
             return self._serve(args)
@@ -194,6 +197,9 @@ class LumenServe(Serve):
         return super().invoke(args)
 
     def customize_applications(self, args, applications):
+        if self._documents:
+            # The document chat is one locked-down page at the root.
+            return self._flowdash_apps
         # The app reads its page from the URL (/asset/<id>, /data, /no-access...),
         # so it is served on every path below the root, as flowdash serve does.
         args.subpaths = []
@@ -209,6 +215,8 @@ class LumenServe(Serve):
         kwargs = super().customize_kwargs(args, server_kwargs)
         # Resolved by Bokeh from --ssl-certfile or BOKEH_SSL_CERTFILE.
         self._ssl = bool(kwargs.get("ssl_certfile"))
+        if self._documents:
+            return kwargs
         # Dashboard pages live below the root, e.g. /asset/<id>, and load
         # extension resources relative to it.
         kwargs["extra_patterns"].extend([
@@ -221,7 +229,7 @@ class LumenServe(Serve):
         from panel_flowdash.routing import claim_components_endpoints
 
         server = super().customize_server(server)
-        if (tornado_app := getattr(server, "_tornado", None)) is not None:
+        if not self._documents and (tornado_app := getattr(server, "_tornado", None)) is not None:
             claim_components_endpoints(tornado_app)
         # With --num-procs every forked worker gets here; the first one prints the link.
         if self._admin_link_prefix is not None and not task_id():

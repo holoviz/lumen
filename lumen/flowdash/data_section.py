@@ -29,14 +29,10 @@ import panel as pn
 
 from panel.viewable import Viewer
 from panel_flowdash.admin import cell
+from panel_flowdash.sidebar import SECTION_NAV_CLASS
 from panel_flowdash.ui import BREAKPOINTS, page_column
 
 from .markup import esc
-
-try:
-    from panel_flowdash.sidebar import SECTION_NAV_CLASS
-except ImportError:  # panel-flowdash before the section navigation stayed in view while a page loads
-    SECTION_NAV_CLASS = "flowdash-section-nav"
 
 logger = logging.getLogger(__name__)
 

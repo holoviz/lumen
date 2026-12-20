@@ -13,11 +13,7 @@ import pytest
 
 pytest.importorskip("duckdb")
 pytest.importorskip("pytest_playwright")
-pytest.importorskip("panel_flowdash.sidebar")
 
-import panel_flowdash
-
-from packaging.version import Version
 from panel.tests.util import serve_component, wait_until
 from panel_flowdash import AssetItem, AssetStore
 from playwright.sync_api import expect
@@ -466,10 +462,6 @@ def test_the_table_drawer_spaces_its_contents_on_the_scale(page, tmp_path, monke
     assert columns.bounding_box()["x"] - paper.bounding_box()["x"] == pytest.approx(24, abs=0.5)
 
 
-@pytest.mark.skipif(
-    Version(panel_flowdash.__version__) < Version("0.1.0rc36"),
-    reason="panel-flowdash keeps a section's page mounted across its paths from 0.1.0rc36 on",
-)
 def test_the_data_nav_stays_mounted_while_moving_between_its_pages(page, tmp_path, monkeypatch):
     routes = _wide(tmp_path, monkeypatch, getpass.getuser())
     page.set_viewport_size({"width": 1440, "height": 900})
@@ -504,10 +496,6 @@ def test_the_data_nav_stays_mounted_while_moving_between_its_pages(page, tmp_pat
     assert nav.evaluate("el => el === window.dataNav")
 
 
-@pytest.mark.skipif(
-    not hasattr(panel_flowdash.sidebar, "SECTION_NAV_CLASS"),
-    reason="panel-flowdash keeps a section's navigation in view while a page loads from #558 on",
-)
 def test_the_data_nav_stays_in_view_while_the_next_page_loads(page, tmp_path, monkeypatch):
     routes = _wide(tmp_path, monkeypatch, getpass.getuser())
     release = threading.Event()

@@ -96,6 +96,10 @@ def test_serve_serves_the_app_on_every_path_below_the_root(csv):
     assert all(re.fullmatch(route, path) for path in ("", "/asset/abc", "/data/metrics", "/no-access"))
     patterns = [pattern[0] for pattern in command.customize_kwargs(args, {})["extra_patterns"]]
     assert trailing_slash_redirect()[0] in patterns
+    tornado_app = object()
+    with patch("panel_flowdash.routing.claim_components_endpoints") as claim:
+        command.customize_server(SimpleNamespace(_tornado=tornado_app, address=None, port=None, show=None))
+    claim.assert_called_once_with(tornado_app)
 
 
 def test_the_flowdash_flag_is_still_accepted(csv):
@@ -354,6 +358,7 @@ def test_serve_help_describes_data_and_project_files(capsys):
     assert "DATA-OR-PROJECT" in out
     assert "DIRECTORY-OR-SCRIPT" not in out
     assert "--flowdash" not in out
+    assert "--subpaths" not in out
     assert "--documents DIR" in out
 
 
@@ -441,6 +446,24 @@ def test_documents_does_not_open_a_project_or_print_a_link(document_dir, capsys,
     with pytest.raises(ValueError, match="readable local directory") as error:
         invoke_serve("--documents", missing, "--agent-model", "test")
     assert missing not in "".join(traceback.format_exception(error.value))
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Local PDF folders require POSIX")
+def test_documents_serves_only_the_root(document_dir):
+    pytest.importorskip("pypdfium2")
+    pytest.importorskip("pypdf")
+    command = LumenServe(argparse.ArgumentParser())
+    args = parse("--documents", ".", "--agent-model", "test")
+    with patch.object(Serve, "invoke", return_value=True):
+        command.invoke(args)
+
+    assert list(command.customize_applications(args, {})) == ["/"]
+    assert args.subpaths is None
+    with patch.object(Serve, "customize_kwargs", lambda self, args, kwargs: {**kwargs, "extra_patterns": []}):
+        assert command.customize_kwargs(args, {})["extra_patterns"] == []
+    with patch("panel_flowdash.routing.claim_components_endpoints") as claim:
+        command.customize_server(SimpleNamespace(_tornado=object(), address=args.address, port=args.port, show=None))
+    claim.assert_not_called()
 
 
 @pytest.mark.parametrize("headers", [
@@ -1504,7 +1527,6 @@ import sys
 from bokeh.document import Document
 from panel.io.state import set_curdoc
 from panel_flowdash.agent import DashboardOps
-from panel_flowdash.routing import trailing_slash_redirect
 from lumen.flowdash import SOURCE_ID, TABLE_ID, VIEW_ID
 from lumen.flowdash.app import build_routes
 
