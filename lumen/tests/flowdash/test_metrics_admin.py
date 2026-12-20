@@ -620,7 +620,24 @@ def test_the_section_shows_problems_as_text(project):
         view = MetricsSettings(project)
     view._show_problems([Problem(f"The data has no table {MARKUP!r}.")])
     assert_shown_as_text(markdown_html(view._alert))
-    view.open_metric(None)
-    view._editor.load("capacity", {**CAPACITY, "table": MARKUP})
+
+
+def test_the_drawer_and_dialog_show_names_and_problems_as_text(project, monkeypatch):
+    import lumen.flowdash.metrics_admin as metrics_admin
+
+    problems = [Problem(f"Could not write {MARKUP}.")]
+    monkeypatch.setattr(metrics_admin, "save_metric", lambda *args, **kwargs: problems)
+    monkeypatch.setattr(metrics_admin, "delete_metric", lambda *args, **kwargs: problems)
+    app = Admin(store=MemoryAssetStore())
+    with using_app(app):
+        view = MetricsSettings(project)
+    view.open_metric(None, title=MARKUP)
+    assert_shown_as_text(markdown_html(view._drawer_title))
+    view._editor.load("capacity", CAPACITY)
     assert not view.save()
-    assert_shown_as_text(markdown_html(view.__panel__()))
+    assert view._drawer_alert.visible
+    assert_shown_as_text(markdown_html(view._drawer_alert))
+    view.ask_delete("fleet")
+    assert not view.confirm_delete()
+    assert view._dialog_alert.visible
+    assert_shown_as_text(markdown_html(view._dialog_alert))

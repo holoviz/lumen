@@ -13,6 +13,7 @@ escaping helpers and f-strings built from those, in the call and in later
 from __future__ import annotations
 
 import ast
+import re
 
 from pathlib import Path
 
@@ -20,13 +21,15 @@ import lumen.flowdash
 
 ROOT = Path(lumen.flowdash.__file__).parent
 
-# Calls whose text argument is rendered as Markdown with HTML and math.
-MARKDOWN_SINKS = {
-    "pn.ui.Typography", "pn.ui.Alert", "pn.ui.Markdown", "pn.pane.Markdown", "pn.pane.Alert",
-    "caption", "markdown_pane", "alert_pane",
-}
+# Classes whose text argument is rendered as Markdown with HTML and math, however
+# they are imported (``pn.ui.Markdown``, ``from panel.ui import Markdown``).
+MARKDOWN_CLASSES = {"Typography", "Alert", "Markdown"}
+# Functions whose text argument is rendered the same way.
+MARKDOWN_SINKS = {"caption", "markdown_pane", "alert_pane"}
 # Calls that escape their own argument but make a pane whose later updates are not.
 ESCAPING_SINKS = {"text_typography", "text_alert"}
+# A format spec that only a number accepts, so the value cannot be a string.
+NUMERIC_SPEC = re.compile(r"(.?[<>=^])?[-+ ]?z?#?0?\d*[,_]?(\.\d+)?[bcdeEfFgGnoxX%]")
 # Calls that return text safe to render as Markdown.
 ESCAPES = {"escape_markdown", "_literal", "code_span", "code_block", "len"}
 
@@ -37,6 +40,18 @@ def _name(node: ast.AST) -> str:
     if isinstance(node, ast.Attribute):
         return f"{_name(node.value)}.{node.attr}"
     return ""
+
+
+def _is_sink(call: ast.Call, functions=MARKDOWN_SINKS) -> bool:
+    name = _name(call.func)
+    return name in functions or name.rsplit(".", 1)[-1] in MARKDOWN_CLASSES
+
+
+def _numeric_spec(spec: ast.JoinedStr) -> bool:
+    return (
+        all(isinstance(v, ast.Constant) for v in spec.values)
+        and NUMERIC_SPEC.fullmatch("".join(v.value for v in spec.values)) is not None
+    )
 
 
 def _safe(node: ast.AST | None) -> bool:
@@ -53,8 +68,7 @@ def _safe(node: ast.AST | None) -> bool:
     if isinstance(node, ast.JoinedStr):
         return all(_safe(v) for v in node.values)
     if isinstance(node, ast.FormattedValue):
-        # A format spec such as ``:.1f`` only formats numbers.
-        return node.format_spec is not None or _safe(node.value)
+        return (node.format_spec is not None and _numeric_spec(node.format_spec)) or _safe(node.value)
     if isinstance(node, ast.IfExp):
         return _safe(node.body) and _safe(node.orelse)
     if isinstance(node, ast.BoolOp):
@@ -96,37 +110,58 @@ def _self_attr(node: ast.AST) -> str | None:
     return None
 
 
+def _local(node: ast.AST) -> str | None:
+    return node.id if isinstance(node, ast.Name) else None
+
+
+def _assignments(scope: ast.AST):
+    for node in ast.walk(scope):
+        if isinstance(node, ast.Assign):
+            for target in node.targets:
+                yield node, target, node.value
+        elif isinstance(node, ast.AnnAssign) and node.value is not None:
+            yield node, node.target, node.value
+
+
+def _updates(scope: ast.AST, key):
+    """Each later ``.object`` update, as (node, text), of a pane ``scope`` makes and names by ``key``."""
+    panes = {
+        name for _, target, value in _assignments(scope)
+        if isinstance(value, ast.Call) and _is_sink(value, MARKDOWN_SINKS | ESCAPING_SINKS)
+        and (name := key(target))
+    }
+    for node, target, value in _assignments(scope):
+        if isinstance(target, ast.Attribute) and target.attr == "object" and key(target.value) in panes:
+            yield node, value
+    for node in ast.walk(scope):
+        if (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+                and node.func.attr == "update" and isinstance(node.func.value, ast.Attribute)
+                and node.func.value.attr == "param" and key(node.func.value.value) in panes):
+            for keyword in node.keywords:
+                if keyword.arg == "object":
+                    yield node, keyword.value
+
+
 def _findings(source: str, label: str) -> list[str]:
     tree = ast.parse(source, label)
-    found = []
+    found = {}
 
     def report(node, what):
-        found.append(f"{label}:{node.lineno}: {what}: {ast.unparse(node)[:100]}")
+        found.setdefault(f"{label}:{node.lineno}: {what}: {ast.unparse(node)[:100]}")
 
     for node in ast.walk(tree):
-        if isinstance(node, ast.Call) and _name(node.func) in MARKDOWN_SINKS and not _safe(_text_arg(node)):
+        if isinstance(node, ast.Call) and _is_sink(node) and not _safe(_text_arg(node)):
             report(node, "unescaped text in a Markdown pane")
 
-    for cls in [n for n in ast.walk(tree) if isinstance(n, ast.ClassDef)]:
-        panes = {
-            attr
-            for node in ast.walk(cls) if isinstance(node, ast.Assign) and isinstance(node.value, ast.Call)
-            and _name(node.value.func) in MARKDOWN_SINKS | ESCAPING_SINKS
-            for target in node.targets if (attr := _self_attr(target))
-        }
-        for node in ast.walk(cls):
-            if isinstance(node, ast.Assign):
-                for target in node.targets:
-                    if (isinstance(target, ast.Attribute) and target.attr == "object"
-                            and _self_attr(target.value) in panes and not _safe(node.value)):
-                        report(node, "unescaped text assigned to a Markdown pane")
-            elif (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
-                    and node.func.attr == "update" and isinstance(node.func.value, ast.Attribute)
-                    and node.func.value.attr == "param" and _self_attr(node.func.value.value) in panes):
-                for keyword in node.keywords:
-                    if keyword.arg == "object" and not _safe(keyword.value):
-                        report(node, "unescaped text assigned to a Markdown pane")
-    return found
+    # Panes kept on ``self`` in a class, and in local variables of a function and the
+    # functions nested in it.
+    scopes = [(n, _self_attr) for n in ast.walk(tree) if isinstance(n, ast.ClassDef)]
+    scopes += [(n, _local) for n in ast.walk(tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))]
+    for scope, key in scopes:
+        for node, text in _updates(scope, key):
+            if not _safe(text):
+                report(node, "unescaped text assigned to a Markdown pane")
+    return list(found)
 
 
 def test_lumen_flowdash_escapes_text_it_renders_as_markdown():
@@ -148,13 +183,30 @@ class Probe:
         self._alert = text_alert("")
         pn.ui.Markdown(f"{name}: no output")
         pn.ui.Typography(name)
-        caption(f"{len(name)} rows in {SECONDS} seconds, {1.5:.1f} s")
+        caption(f"{len(name)} rows in {SECONDS} seconds, {1.5:.1f} s, {name:,d} rows, {name:>8.2%}")
         pn.ui.Markdown(escape_markdown(name))
         self._title.object = name
         self._title.object = f"Table {escape_markdown(name)}" if name else HELP
         self._alert.param.update(object="\\n\\n".join(name), visible=True)
         self._alert.param.update(object="\\n\\n".join(escape_markdown(p) for p in name))
         pn.ui.Markdown(", ".join(f"{code_span(k)} = {v}" for k, v in name))
+        self._note: pn.ui.Alert = pn.ui.Alert("")
+        self._note.object = name
+
+def view(name):
+    Typography(name)
+    Markdown(f"{name:>10}")
+    caption(f"{name:20} {name:.40} {name:s} {name:{SPEC}}")
+    error = pn.ui.Alert(severity="error")
+    other = Other()
+    other.object = name
+
+    def show(message):
+        error.object = message
+        error.param.update(object=message, visible=True)
+        error.object = escape_markdown(message)
+
+    return show
 '''
     findings = _findings(source, "probe.py")
-    assert sorted(int(f.split(":")[1]) for f in findings) == [6, 7, 10, 12, 14]
+    assert sorted(int(f.split(":")[1]) for f in findings) == [6, 7, 10, 12, 14, 16, 19, 20, 21, 27, 28]

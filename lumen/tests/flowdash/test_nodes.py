@@ -30,7 +30,7 @@ from lumen.pipeline import Pipeline
 from lumen.sources.base import InMemorySource
 from lumen.sources.duckdb import DuckDBSource
 from lumen.tests.flowdash.util import (
-    MARKUP, assert_shown_as_text, markdown_html, read_output,
+    MARKUP, assert_math_off, assert_shown_as_text, markdown_html, read_output,
 )
 
 QUERY = "SELECT category, SUM(amount) AS total FROM sales GROUP BY category"
@@ -929,16 +929,29 @@ def test_a_copied_chain_reads_the_rows_its_original_reads():
 
 def test_a_parameter_node_shows_its_name_and_value_as_text():
     assert_shown_as_text(markdown_html(ParameterNode(parameter="since", value=MARKUP)._body()))
-    # The parameter's name stays a code span, whatever backticks it holds.
-    body = markdown_html(ParameterNode(parameter=MARKUP, value=2)._body())
+    # The parameter's name stays a code span, whatever backticks it holds, and the
+    # pane keeps MathJax off so the math inside the span stays as typed.
+    pane = ParameterNode(parameter=MARKUP, value=2)._body()
+    assert_math_off(pane)
+    body = markdown_html(pane)
     assert "<code>&lt;img src=x onerror=alert(1)&gt; $$\\style{color:red}{x}$$ `tick`</code> = 2" in body
     assert "<code>since</code> = 2" in markdown_html(ParameterNode(parameter="since", value=2)._body())
 
 
-def test_a_source_node_shows_its_ref_as_text():
+def test_a_source_node_shows_its_ref_and_tables_as_text():
     source = DuckDBSource(uri=":memory:", tables={"orders": "SELECT 1 AS x"}, name="shop")
     node = SourceNode()
     node._context = {SOURCES_KEY: {MARKUP: source}}
     node.ref = MARKUP
     assert node._error is None
-    assert_shown_as_text(markdown_html(node._body()))
+    pane = node._body()
+    assert_math_off(pane)
+    assert_shown_as_text(markdown_html(pane))
+    data = InMemorySource(tables={MARKUP: pd.DataFrame({"x": [1]})}, name="mem")
+    node = SourceNode()
+    node._context = {SOURCES_KEY: {"mem": data}}
+    node.ref = "mem"
+    assert node._error is None
+    pane = node._body()
+    assert_math_off(pane)
+    assert_shown_as_text(markdown_html(pane))

@@ -1,4 +1,5 @@
 """The project file's ``catalog:`` section and the admin view's Catalog section, without a browser."""
+import pandas as pd
 import pytest
 
 pytest.importorskip("duckdb")
@@ -18,6 +19,7 @@ from lumen.flowdash.catalog_admin import (
 )
 from lumen.flowdash.project import PROJECT_FILE, ProjectError, load_project
 from lumen.flowdash.results import derive
+from lumen.sources.base import InMemorySource
 from lumen.sources.duckdb import DuckDBSource
 from lumen.tests.flowdash.util import (
     MARKUP, assert_shown_as_text, markdown_html,
@@ -409,5 +411,10 @@ def test_the_drawer_and_alerts_show_table_names_and_errors_as_text(tmp_path):
     view.open_table(MARKUP, "orders")
     assert view._drawer.open and view._drawer_title.object == "orders"
     assert_shown_as_text(markdown_html(view._drawer_subtitle))
+    data = InMemorySource(tables={MARKUP: pd.DataFrame({"x": [1]})}, name="mem")
+    view = _settings(load_project(path, {SOURCES_KEY: {"mem": data}}))
+    view.open_table("mem", MARKUP)
+    assert view._drawer.open
+    assert_shown_as_text(markdown_html(view._drawer_title))
     view._show_problems([Problem(f"Could not refresh {MARKUP}")])
     assert_shown_as_text(markdown_html(view._alert))
