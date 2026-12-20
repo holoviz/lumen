@@ -1373,7 +1373,13 @@ SELECTIONS = {
     # A filter given for another table, then pointed at this one
     "retargeted filter": (lambda source, region: Pipeline(source=source, table="orders", filters=[region]),
                           35, "retarget", 20),
+    "chained retargeted filter": (lambda source, region: Pipeline(
+        source=source, table="orders", filters=[region]).chain(), 35, "retarget", 20),
     "source tables": (lambda source, region: Pipeline(source=source, table="orders"), 35, "tables", 900),
+    "source tables as a CTE": (lambda source, region: Pipeline(source=source, table="orders"), 35, "cte", 900),
+    "source tables as an alias": (lambda source, region: Pipeline(source=source, table="orders"), 35, "alias", 900),
+    "source tables edited in place": (
+        lambda source, region: Pipeline(source=source, table="orders"), 35, "in place", 900),
     "transformed source tables": (lambda source, region: Pipeline(
         source=source, table="orders", transforms=[__import__("lumen.transforms.base", fromlist=["Iloc"]).Iloc(end=10)],
     ), 35, "tables", 900),
@@ -1403,6 +1409,15 @@ async def test_what_a_pipeline_selects_now_is_what_is_asked(kind, mode):
         region.table = "orders"
     elif change == "tables":
         source.tables = {"orders": "SELECT * FROM (VALUES ('east', 900)) AS t(region, amount)"}
+    elif change == "cte":
+        source.tables = {"orders": "WITH r AS (SELECT * FROM (VALUES ('east', 900)) AS t(region, amount)) SELECT * FROM r"}
+    elif change == "alias":
+        source.connection.execute("CREATE TABLE new_data AS SELECT 'east' AS region, 900 AS amount")
+        source.tables = {"orders": "new_data"}
+    elif change == "in place":
+        source.tables["orders"] = "SELECT * FROM (VALUES ('east', 900)) AS t(region, amount)"
+    if change in ("tables", "cte", "alias", "in place"):
+        assert source.get("orders")["amount"].sum() == second_total
     second = await (conversation.aask("Q2") if conversation else first.aretry())
     assert first.pipeline.data["total"].tolist() == [first_total]
     assert second.status == "success"
@@ -1414,6 +1429,48 @@ async def test_what_a_pipeline_selects_now_is_what_is_asked(kind, mode):
         assert not [r for r in model.requests[sent:] if "First-A" in r or "north" in r]
         if conversation is not None:
             assert "Q1" not in model.requests[sent]
+
+
+@pytest.mark.parametrize("switch", [False, True])
+async def test_a_refinement_on_a_new_session_is_the_question_later_turns_repeat(source, switch):
+    before = Scripted(*total_turn("Reply-A", "a"), [TextPart("Refined.")], [TextPart("East.")], [TextPart("Again.")])
+    after = Scripted([TextPart("Refined.")], [TextPart("East.")], [TextPart("Again.")])
+    answer_module._settings.update(llm=before.model)
+    first = await aask(source, "ORIGINAL-QUESTION-private")
+    sent = len(before.requests)
+    if switch:
+        answer_module._settings.update(llm=after.model)
+    refined = await first.arefine("Explain the current table")
+    about = await refined.aask_about("Which area?", rows={"region": "east"})
+    retried = await refined.aretry()
+    assert [a.status for a in (refined, about, retried)] == ["success"] * 3
+    if not switch:
+        # The control: the same session goes on, so the original question goes with it
+        assert refined.question == "ORIGINAL-QUESTION-private"
+        assert all("ORIGINAL-QUESTION-private" in r for r in before.requests[sent:])
+        return
+    assert before.requests[sent:] == [] and len(after.requests) == 3
+    assert refined.question == retried.question == "Explain the current table"
+    assert not [r for r in after.requests if "ORIGINAL-QUESTION-private" in r or "Reply-A" in r]
+    # The next turn on the refined answer goes on from the instruction and its own reply
+    assert "Explain the current table" in after.requests[1] and "Refined." in after.requests[1]
+
+
+@pytest.mark.parametrize("chained", [False, True])
+async def test_the_first_question_reads_what_a_materialized_pipeline_selects_now(chained):
+    from lumen.filters.base import ConstantFilter
+
+    source = DuckDBSource(uri=":memory:", tables=dict(TABLES))
+    region = ConstantFilter(field="region", value="south", table="sales")
+    parent = Pipeline(source=source, table="orders", filters=[region])
+    data = parent.chain() if chained else parent
+    assert data.data["amount"].sum() == 35
+    # Nothing reports this change, so the frames held above still hold every region
+    region.table = "orders"
+    model = Scripted(DESCRIBE, *total_turn("South.", "a"))
+    answer = await aask(data, "Total?", llm=model.model)
+    assert answer.pipeline.data["total"].tolist() == [20]
+    assert not [r for r in model.requests if "north" in r]
 
 
 def _openai(**settings):

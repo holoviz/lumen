@@ -2319,3 +2319,33 @@ def test_adding_a_table_keeps_file_tables(tmp_path):
     assert source._file_based_tables == {'data': str(path)}
     assert source.execute('SELECT SUM(x) AS s FROM data')['s'].tolist() == [3]
     assert source.execute('SELECT SUM(x) AS s FROM other')['s'].tolist() == [3]
+
+
+@pytest.mark.parametrize('definition', [
+    'SELECT * FROM new_data',
+    'WITH replacement AS (SELECT * FROM new_data) SELECT * FROM replacement',
+    'new_data',
+    "read_csv('{csv}')",
+])
+@pytest.mark.parametrize('assign', ['replace', 'in_place'])
+def test_a_redefined_table_reads_the_new_definition(tmp_path, definition, assign):
+    csv = tmp_path / 'new.csv'
+    csv.write_text('amount\n900\n')
+    source = DuckDBSource(uri=':memory:', tables={'orders': 'SELECT * FROM (VALUES (35)) AS v(amount)'})
+    source.connection.execute('CREATE TABLE new_data AS SELECT 900 AS amount')
+    assert source.execute('SELECT SUM(amount) AS s FROM orders')['s'].tolist() == [35]
+    assert source.get('orders')['amount'].sum() == 35
+    definition = definition.format(csv=csv)
+    if assign == 'replace':
+        source.tables = {**source.tables, 'orders': definition}
+    else:
+        source.tables['orders'] = definition
+    assert source.get('orders')['amount'].sum() == 900
+    assert source.execute('SELECT SUM(amount) AS s FROM orders')['s'].tolist() == [900]
+
+
+def test_a_table_redefined_as_itself_drops_the_old_view():
+    source = DuckDBSource(uri=':memory:', tables={'orders': 'SELECT * FROM (VALUES (35)) AS v(amount)'})
+    source.tables['orders'] = 'orders'
+    with pytest.raises(duckdb.CatalogException):
+        source.execute('SELECT SUM(amount) AS s FROM orders')

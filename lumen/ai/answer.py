@@ -70,7 +70,9 @@ from ._agent_backend import (
 )
 from .export import format_output, make_md_cell, make_preamble
 from .models import _check_options, as_model
-from .selection import about, ask_box, watch_clicks
+from .selection import (
+    about, ask_box, require_row_sharing, watch_clicks,
+)
 from .sharing import sharing
 from .usage import UsageCollector
 
@@ -457,10 +459,17 @@ def _resolve(data: DataT | Pipeline) -> tuple[Source, set[str] | None]:
     # enough, and it is freed with the pipeline.
     table, source, synced = data.__dict__.get("_ask_source", (None, None, None))
     state = _data_state(data)
-    if data._stale or (synced is not None and synced != state):
-        # add_filter and add_transform only mark the data stale, and a changed source or parent
-        # pipeline may not update it at all: the copy must hold what the pipeline selects now
-        data._update_data(force=True)
+    # Each question recomputes the rows from the root pipeline down. A frame held from before, by
+    # this pipeline or one it chains from, may predate a change no event reported (a filter
+    # pointed at another table, a redefined source table), so none is reused. The copy's
+    # revision only moves when the rows it receives differ.
+    chain = []
+    pipeline = data
+    while pipeline is not None:
+        chain.append(pipeline)
+        pipeline = pipeline.pipeline
+    for pipeline in reversed(chain):
+        pipeline._update_data(force=True)
     if source is None or table != data.table:
         if source is not None:
             # The old table's copy keeps what it holds for earlier answers but stops following
@@ -1801,6 +1810,8 @@ class Answer(param.Parameterized):
         # One sharing level from before the backend is resolved and any row is read until the request is
         # sent: a change in between, even while the rows are formatted, stops the turn before it sends
         with held_policy(sharing_level()) as policy:
+            # Refused before the model or data is resolved, which an answer made by hand has none of
+            require_row_sharing()
             backend = self._followup_backend()
             identity = backend.identity()
             if identity[-1] != policy.level:

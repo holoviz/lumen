@@ -62,13 +62,18 @@ def with_click(spec: dict) -> dict:
     return {**spec, "layer": [target, *spec["layer"][1:]]} if "layer" in spec else target
 
 
-def about(question: str, rows: pd.DataFrame) -> str:
-    """The follow-up message: the question, the rows it is about, and how to use them."""
+def require_row_sharing() -> None:
+    """Raise unless the sharing level lets rows go to the LLM."""
     if sharing.share != "sample":
         raise ValueError(
             f"Asking about rows sends them to the LLM, which share={sharing.share!r} does not allow. "
             "Use lumen.ai.configure(share='sample') to ask about them."
         )
+
+
+def about(question: str, rows: pd.DataFrame) -> str:
+    """The follow-up message: the question, the rows it is about, and how to use them."""
+    require_row_sharing()
     # A shape's coordinates say little to the LLM and can run to megabytes
     geometry = set(geometry_columns(rows))
     columns = [

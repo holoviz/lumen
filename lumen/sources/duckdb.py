@@ -160,6 +160,12 @@ class DuckDBSource(BaseSQLSource):
                     # from_df and select_dtypes are pandas only, and a mirrored
                     # Pipeline hands over whichever library its source produced.
                     df = as_pandas(e.new)
+                    try:
+                        # A recomputed frame holding the same rows leaves the table as it is
+                        if e.old is not None and as_pandas(e.old).equals(df):
+                            return
+                    except Exception:
+                        pass
                     for col in df.select_dtypes(include=['string']).columns:
                         df[col] = df[col].astype(object)
                     self.mirror_revision += 1
@@ -218,16 +224,13 @@ class DuckDBSource(BaseSQLSource):
                     processed_tables[table_alias] = sql_expr
                     continue
 
-                # Expose complete queries and table functions such as
-                # read_csv(...) as views so SQL can reference the table by name.
-                stripped = sql_expr.strip()
-                if stripped.upper().startswith('SELECT'):
-                    self._create_view(table_alias, sql_expr)
-                elif TABLE_FUNCTION.match(stripped):
-                    self._create_view(table_alias, f"SELECT * FROM {stripped}")
+                # Every other definition (a query, CTE, table function or another table's name) becomes
+                # a view, so SQL naming the table reads what the definition selects now.
+                self._sync_view(table_alias, sql_expr)
                 processed_tables[table_alias] = sql_expr
 
             self.tables = processed_tables
+        self._processed_tables = dict(self.tables) if isinstance(self.tables, dict) else None
 
         if (
             self._owns_connection and self.uri and not self.uri.startswith(':memory:')
@@ -246,6 +249,43 @@ class DuckDBSource(BaseSQLSource):
             self._process_tables()
         finally:
             self._processing_tables = False
+
+    def _sync_view(self, name: str, sql_expr: str) -> None:
+        """
+        Point the view `name` at what `sql_expr` selects, normalized as get_sql_expr does. A
+        definition that names the table itself, or that cannot become a view, drops the view this
+        source created for an earlier definition, so a query inlines the current one instead.
+        """
+        stripped = sql_expr.strip()
+        try:
+            body = (
+                f"SELECT * FROM {stripped}" if TABLE_FUNCTION.match(stripped)
+                else SQLSelectFrom(sql_expr=self.sql_expr, read=self.dialect).apply(stripped)
+            )
+            parsed = sqlglot.parse_one(body, read=self.dialect)
+            ctes = {cte.alias_or_name.lower() for cte in parsed.find_all(sqlglot.exp.CTE)}
+            names = {t.name.lower() for t in parsed.find_all(sqlglot.exp.Table)} - ctes
+        except Exception:
+            body, names = None, set()
+        if body is not None and name.strip('"').lower() not in names and self._create_view(name, body):
+            return
+        quoted = name if name.startswith('"') and name.endswith('"') else f'"{name}"'
+        lock, created = self._views
+        with lock:
+            if created.pop(quoted, None) is not None:
+                self._drop_relation('VIEW', name)
+
+    def _sync_tables(self) -> None:
+        """Bring the views in line with a tables mapping edited in place since it was processed."""
+        if not isinstance(self.tables, dict) or self.tables == self._processed_tables or self._processing_tables:
+            return
+        self._processing_tables = True
+        try:
+            self._process_tables()
+        finally:
+            self._processing_tables = False
+        # The mapping object may be the one processed before, so nothing else clears what it cached
+        self.clear_cache()
 
     def stop_mirroring(self) -> None:
         """Stop re-ingesting mirrored Pipelines when their data changes; the tables keep what they hold."""
@@ -323,6 +363,7 @@ class DuckDBSource(BaseSQLSource):
         return next((table for table in self.get_tables() if table.lower() == name.lower()), name)
 
     async def execute_with_timeout(self, sql_query: str, timeout: float | None, fetch: bool = False):
+        self._sync_tables()
         cursor = self._connection.cursor()
         timed_out = threading.Event()
 
@@ -843,6 +884,7 @@ class DuckDBSource(BaseSQLSource):
         return crs.pop() if len(crs) == 1 else None
 
     def execute(self, sql_query: str, params: list | dict | None = None, *args, **kwargs):
+        self._sync_tables()
         with self._connection.cursor() as cursor:
             return self._fetch_df(cursor, sql_query, params)
 
@@ -857,6 +899,7 @@ class DuckDBSource(BaseSQLSource):
         5M row table fetching arrow rather than pandas is an order of
         magnitude quicker and allocates less than half the memory.
         """
+        self._sync_tables()
         with self._connection.cursor() as cursor:
             return self._fetch_df(
                 cursor, sql_query, params, date_as_object=True,

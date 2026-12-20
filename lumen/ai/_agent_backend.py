@@ -530,10 +530,18 @@ class AgentBackend:
         if not isinstance(state, AgentState):
             raise ValueError("refine needs the conversation this answer was made in.")
         messages = [*state.seen, {"role": "user", "content": instruction}]
-        question = instruction if self.document_access is not None else answer.question
-        refined = await self._turn(state, question, messages, answer._data)
+        identity = self.identity()
+        if not state.carries_to(identity):
+            # A new session that hears only the instruction: it is the question later turns on this
+            # answer repeat, and nothing asked or replied before it goes with them
+            question, history = instruction, ([], None)
+        elif self.document_access is not None:
+            question, history = instruction, ([], state)
+        else:
+            question, history = answer.question, answer._history
+        refined = await self._turn(state, question, messages, answer._data, identity)
         refined._conversation = answer._conversation
-        refined._history = ([], state) if self.document_access is not None else answer._history
+        refined._history = history
         return refined
 
     async def typed(self, answer: Answer, returns: Any) -> None:
