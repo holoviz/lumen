@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import weakref
 
 from types import SimpleNamespace
@@ -332,15 +333,20 @@ async def test_nodes_and_checks_enforce_per_resource_access():
         saved = author.export_dashboard()
     finally:
         author.dispose()
+    absent = next(dict(item, instance_id="nope_tbl") for item in saved["items"] if item["instance_id"] == "sal_tbl")
+    absent["config"] = dict(absent["config"], table="nope")
+    absent.pop("uid", None)
+    saved["items"].append(absent)
 
     editor = FlowDash(components=COMPONENTS, notifications=False, history=False, context=dict(context))
     bind_identity(editor, sales_user)
     try:
         ops = DashboardOps(editor)
         # Sales user is refused at placement time for hr SourceNode and TableNode.
-        with pytest.raises(OperationError, match="permission"):
+        # A source the user may not read is reported like one that does not exist
+        with pytest.raises(OperationError, match="no source `hr`"):
             ops.add_node("Lumen/source", {"ref": "hr"}, name="hr_src")
-        with pytest.raises(OperationError, match="permission"):
+        with pytest.raises(OperationError, match="no source `hr`"):
             ops.add_node("Lumen/table", {"ref": "hr", "table": "employees"}, name="emp_tbl")
 
         # Opening the admin-saved dashboard referencing hr fails closed at runtime.
@@ -348,10 +354,11 @@ async def test_nodes_and_checks_enforce_per_resource_access():
         nodes = ops.preview()["nodes"]
         for blocked in ("hr_src", "emp_tbl", "pay_m"):
             assert nodes[blocked]["status"] in ("invalid", "failed")
-            assert "permission" in nodes[blocked]["message"].lower()
+        assert "permission" in nodes["hr_src"]["message"].lower()
+        assert "no metric `payroll`" in nodes["pay_m"]["message"]
 
         # Sales user cannot resolve headcount metric (inherits hr source) but can resolve orders_total.
-        with pytest.raises(OperationError, match="permission"):
+        with pytest.raises(OperationError, match="no metric `headcount`"):
             ops.add_node("Lumen/metric", {"metric": "headcount", "measures": ["total"]}, name="hc")
         ops.add_node("Lumen/metric", {"metric": "orders_total", "measures": ["revenue"]}, name="rev")
         nodes = ops.preview()["nodes"]
@@ -360,9 +367,10 @@ async def test_nodes_and_checks_enforce_per_resource_access():
 
         # Config checks refuse unauthorized sources and tables.
         with _current(weakref.ref(editor)):
-            assert "permission" in (check_source_config({"ref": "hr"}, {}) or "").lower()
+            missing = check_source_config({"ref": "nope"}, {})
+            assert check_source_config({"ref": "hr"}, {}) == missing.replace("nope", "hr")
             assert check_source_config({"ref": "sales"}, {}) is None
-            assert "permission" in (check_table_config({"ref": "hr", "table": "employees"}, {}) or "").lower()
+            assert check_table_config({"ref": "hr", "table": "employees"}, {}) == missing.replace("nope", "hr")
     finally:
         editor.dispose()
 
@@ -371,7 +379,7 @@ async def test_nodes_and_checks_enforce_per_resource_access():
     bind_identity(editor2, finance)
     try:
         ops = DashboardOps(editor2)
-        with pytest.raises(OperationError, match="permission"):
+        with pytest.raises(OperationError, match="no table 'salaries'"):
             ops.add_node("Lumen/table", {"ref": "hr", "table": "salaries"}, name="sal")
 
         editor2.import_dashboard(saved)
@@ -380,7 +388,12 @@ async def test_nodes_and_checks_enforce_per_resource_access():
         assert nodes["emp_tbl"]["status"] == "ok"
         for blocked in ("sal_tbl", "bad_sql", "pay_m"):
             assert nodes[blocked]["status"] in ("invalid", "failed")
-            assert "permission" in nodes[blocked]["message"].lower()
+        assert "no table 'salaries'" in nodes["sal_tbl"]["message"]
+        # A table the session may not read is reported exactly like one the source lacks
+        assert "salaries" not in json.dumps(nodes["nope_tbl"])
+        assert json.dumps(nodes["sal_tbl"]).replace("salaries", "nope") == json.dumps(nodes["nope_tbl"])
+        assert "permission" in nodes["bad_sql"]["message"].lower()
+        assert "no metric `payroll`" in nodes["pay_m"]["message"]
         assert nodes["ok_sql"]["status"] == "ok"
         assert ops.node_output("ok_sql.value") == 2
 
@@ -646,13 +659,14 @@ def test_alias_refs_and_derived_sources_are_checked_against_their_root():
     try:
         bind_identity(editor, Identity("sam", groups=frozenset({"sales"})))
         with _current(weakref.ref(editor)):
-            assert "permission" in check_source_config({"ref": "people"}, {}).lower()
-            assert "permission" in check_table_config({"ref": "people", "table": "employees"}, {}).lower()
+            assert "no source `people`" in check_source_config({"ref": "people"}, {})
+            assert "no source `people`" in check_table_config({"ref": "people", "table": "employees"}, {})
 
         bind_identity(editor, FINANCE)
         with _current(weakref.ref(editor)):
             assert check_source_config({"ref": "people"}, {}) is None
-            assert "permission" in check_table_config({"ref": "people", "table": "salaries"}, {}).lower()
+            denied = check_table_config({"ref": "people", "table": "salaries"}, {})
+            assert denied == check_table_config({"ref": "people", "table": "nope"}, {}).replace("nope", "salaries")
 
         ops = DashboardOps(editor)
         ops.add_node("Lumen/source", {"ref": "people"}, name="src")
@@ -746,6 +760,6 @@ def test_a_saved_sql_node_reading_a_metric_node_s_result_opens_again():
         assert nodes["scaled"]["status"] == "ok"
         for blocked in ("pay", "pay_sql"):
             assert nodes[blocked]["status"] in ("invalid", "failed")
-            assert "permission to access metric 'payroll'" in nodes[blocked]["message"]
+            assert "no metric `payroll`" in nodes[blocked]["message"]
     finally:
         editor.dispose()

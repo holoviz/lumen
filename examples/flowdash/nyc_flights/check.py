@@ -33,8 +33,17 @@ from lumen.flowdash.project import load_project
 
 HERE = Path(__file__).parent
 ANALYST = "ana"
-# The start of the messages lumen/flowdash/access.py gives a refused node; keep it in step with them.
-REFUSED = "You do not have permission to access"
+# The messages a refused node gives; keep them in step with lumen/flowdash. A source, table,
+# metric or analysis the person may not use is reported like a missing one, so those count too:
+# the analyst's run, which expects no refusals, still catches a name that really is missing.
+REFUSED = (
+    "You do not have permission to access", "The app provides no source", "The app defines no metric",
+    "The app defines no analysis", "The source has no table",
+)
+
+
+def is_refusal(text: str) -> bool:
+    return any(message in text for message in REFUSED)
 
 
 def personas() -> dict[str, Identity]:
@@ -58,7 +67,7 @@ def context(user: str = ANALYST) -> dict:
 def refused(node: dict) -> bool:
     """Whether every failed output of a node was refused by an access rule, its own or upstream."""
     errors = [o.get("error", "") for o in node.get("outputs", {}).values() if o.get("type") == "failure"]
-    return all(REFUSED in error for error in errors or [node.get("message", "")])
+    return all(is_refusal(error) for error in errors or [node.get("message", "")])
 
 
 def run(path: Path, ctx: dict) -> tuple[list, dict]:
@@ -89,7 +98,7 @@ def check(path: Path, ctx: dict, expect_refusals: bool = False) -> bool:
     failed = {name: node for name, node in report["nodes"].items() if node.get("status") != "ok"}
     errors = [str(i) for i in issues if getattr(i, "severity", "error") == "error"]
     if expect_refusals:
-        problems = [e for e in errors if REFUSED not in e] + [n for n, node in failed.items() if not refused(node)]
+        problems = [e for e in errors if not is_refusal(e)] + [n for n, node in failed.items() if not refused(node)]
     else:
         problems = errors + list(failed)
     status = report["status"]

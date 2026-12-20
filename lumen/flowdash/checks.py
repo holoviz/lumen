@@ -594,19 +594,18 @@ def check_table_config(config: dict[str, Any], inputs: dict[str, Any]) -> str | 
     source's.
     """
     from .access import (
-        access_denied_source, access_denied_tables, authorized_tables,
-        can_access_source, can_access_table,
+        access_denied_source, authorized_sources, can_access_source,
+        can_access_table,
     )
-    from .nodes import host_sources, lookup_source, missing_source
+    from .nodes import lookup_source, missing_source, missing_table
 
     source, table, ref = inputs.get("source"), config.get("table"), config.get("ref")
     ignored = None
     if source is None and ref:
         source = lookup_source(ref)
-        if source is None:
-            return missing_source(ref, host_sources())
-        if not can_access_source(source):
-            return access_denied_source(ref)
+        # A source or table the session may not use is reported like one that does not exist
+        if source is None or not can_access_source(source):
+            return missing_source(ref, authorized_sources())
     elif ref:
         ignored = CheckWarning(
             f"The ref {ref!r} is ignored while a source is connected; clear it or disconnect the source."
@@ -614,10 +613,8 @@ def check_table_config(config: dict[str, Any], inputs: dict[str, Any]) -> str | 
     if source is not None and not can_access_source(source):
         return access_denied_source(ref or source.name)
     if source is not None and table:
-        if not can_access_table(source, table):
-            return access_denied_tables([table], ref or None)
-        if table not in source.get_tables():
-            return f"The source has no table {table!r}. Its tables are: {', '.join(sorted(authorized_tables(source)))}."
+        if not can_access_table(source, table) or table not in source.get_tables():
+            return missing_table(source, table)
     return ignored
 
 
@@ -868,17 +865,16 @@ async def check_sql_config(config: dict[str, Any], inputs: dict[str, Any]) -> An
 
 def check_source_config(config: dict[str, Any], inputs: dict[str, Any]) -> str | None:
     """Check a ``Lumen/source`` config: the ref must name a source the host provides."""
-    from .access import access_denied_source, can_access_source
-    from .nodes import host_sources, lookup_source, missing_source
+    from .access import authorized_sources, can_access_source
+    from .nodes import lookup_source, missing_source
 
     ref = config.get("ref")
     if not ref:
         return None
     source = lookup_source(ref)
-    if source is None:
-        return missing_source(ref, host_sources())
-    if not can_access_source(source):
-        return access_denied_source(ref)
+    # A source the session may not use is reported like one that does not exist
+    if source is None or not can_access_source(source):
+        return missing_source(ref, authorized_sources())
     return None
 
 
