@@ -1,9 +1,20 @@
 """Immutable document records. Offsets count Python Unicode code points."""
 
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Literal
 
 from .coords import PageGeometry, Quad
+
+# Characters a reader never sees: bidirectional embeddings, overrides and isolates, and Unicode tags.
+# The PDF helper keeps its own copy because it runs without the package.
+HIDDEN = frozenset([*range(0x202A, 0x202F), *range(0x2066, 0x206A), *range(0xE0000, 0xE0080)])
+_STRIP = dict.fromkeys(HIDDEN)
+
+
+def strip_hidden(text: str) -> str:
+    """Remove characters that can reorder or hide text from a reader but not from a model."""
+    return text.translate(_STRIP)
 
 
 class DocumentError(Exception):
@@ -70,7 +81,7 @@ class Page:
     geometry: PageGeometry
     status: Literal['ok', 'empty', 'needs_ocr']
     text: str = field(repr=False)
-    quads: tuple[Quad | None, ...] = field(repr=False)
+    quads: Sequence[Quad | None] = field(repr=False)
 
     @property
     def blocks(self) -> tuple[Block, ...]:

@@ -29,7 +29,7 @@ from uuid import uuid4
 from . import blobs
 from .connectors.local import MAX_BYTES
 from .models import (
-    Document, DocumentError, Snapshot, Version,
+    Document, DocumentError, Snapshot, Version, strip_hidden,
 )
 from .policy import Authorize, Policy, unavailable
 
@@ -162,6 +162,8 @@ class SQLiteStore:
         with closing(sqlite3.connect(self._database, isolation_level=None)) as db:
             db.row_factory = sqlite3.Row
             db.execute('PRAGMA foreign_keys = ON')
+            # Overwrite deleted text and evidence rather than leaving it in free pages.
+            db.execute('PRAGMA secure_delete = ON')
             db.execute('PRAGMA synchronous = FULL')
             yield db
 
@@ -303,6 +305,8 @@ class SQLiteStore:
 
     @contextmanager
     def _staging(self, target, source, title, parser_profile):
+        if isinstance(title, str):
+            title = strip_hidden(title)
         if not isinstance(title, str) or not title.strip():
             raise ValueError('A document title is required.')
         if not isinstance(parser_profile, str) or not parser_profile.strip():
@@ -326,6 +330,9 @@ class SQLiteStore:
     def _publish(
         self, db, target, staged, title, profile, *, installed_key=None, candidate: Version | None = None,
     ):
+        title = strip_hidden(title)
+        if not title.strip():
+            raise ValueError('A document title is required.')
         collection = self._collection(db, target.collection_id)
         if target.policy_revision != collection['policy_revision']:
             raise unavailable()
@@ -377,6 +384,10 @@ class SQLiteStore:
             'UPDATE documents SET current_version = ?, title = ?, generation = generation + 1 WHERE document_id = ?',
             (result.version, title, document_id),
         )
+        if current:
+            # The replaced version's text stops being searchable now, as on delete().
+            from .index import cleanup_index
+            cleanup_index(db, time.time())
         return result
 
     def set_policy(self, collection_id: str, policy: Policy, *, document_id: str | None = None) -> None:
@@ -407,6 +418,9 @@ class SQLiteStore:
                 'UPDATE collections SET policy_revision = policy_revision + 1 WHERE collection_id = ?',
                 (row['collection_id'],),
             )
+            # Remove searchable text now. Retention only keeps the blob until it expires.
+            from .index import cleanup_index
+            cleanup_index(db, now)
         if not self._retention:
             self.cleanup()
 

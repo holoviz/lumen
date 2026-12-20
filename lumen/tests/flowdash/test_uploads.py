@@ -1,4 +1,5 @@
 """Uploading data files: the handler registry, the uploads: section, the store, the dialog and the catalog."""
+import asyncio
 import hashlib
 import io
 import json
@@ -409,6 +410,98 @@ def test_the_dialog_uploads_the_file_chosen(uploads):
     assert dialog._submit.disabled and "not a file type" in dialog._alert.object
 
 
+def test_the_dialog_refuses_a_file_before_reading_it(project, uploads, monkeypatch):
+    from lumen.flowdash import add_data
+
+    read = []
+    monkeypatch.setattr(add_data, "excel_sheets", lambda content: read.append(content) or ["Q1"])
+    project.set("uploads", {})
+    dialog = UploadDialog(uploads, App())
+    dialog.choose(b"PK\x03\x04 not read", "Book 1.xlsx")
+    assert read == [] and dialog._content is None and dialog._submit.disabled
+    assert "turned off" in dialog._alert.object and dialog._alert.visible
+    assert not dialog._sheet.visible
+
+
+async def test_the_dialog_lists_sheets_off_the_event_loop_only_for_an_uploader(project, uploads, monkeypatch):
+    import threading
+
+    from lumen.flowdash import add_data
+
+    pytest.importorskip("openpyxl")
+    threads = []
+
+    def sheets(content):
+        threads.append(threading.current_thread())
+        return ["Q1", "Q2"]
+
+    monkeypatch.setattr(add_data, "excel_sheets", sheets)
+    dialog = UploadDialog(uploads, App())
+    dialog.open()
+    dialog._file.filename = "Book 1.xlsx"
+    await dialog._on_file(SimpleNamespace(new=_excel(Q1={"x": [1]}, Q2={"x": [2]})))
+    assert threads and threads[0] is not threading.main_thread()
+    assert list(dialog._sheet.options.values()) == ["", "Q1", "Q2"] and dialog._name.value == "book_1"
+
+    project.set("uploads", {})
+    dialog._file.filename = "Book 2.xlsx"
+    await dialog._on_file(SimpleNamespace(new=b"PK\x03\x04"))
+    assert len(threads) == 1 and dialog._content is None and "turned off" in dialog._alert.object
+
+
+async def test_closing_the_dialog_drops_a_sheet_listing_still_in_flight(uploads, monkeypatch):
+    import threading
+
+    from lumen.flowdash import add_data
+
+    started, release = threading.Event(), threading.Event()
+
+    def sheets(content):
+        started.set()
+        release.wait(5)
+        return ["Q1", "Q2"]
+
+    monkeypatch.setattr(add_data, "excel_sheets", sheets)
+    dialog = UploadDialog(uploads, App())
+    dialog.open()
+    dialog._file.filename = "Book 1.xlsx"
+    picking = asyncio.create_task(dialog._on_file(SimpleNamespace(new=b"PK\x03\x04")))
+    await asyncio.to_thread(started.wait, 5)
+    dialog.close()
+    dialog.open()
+    release.set()
+    await picking
+    assert dialog._content is None and dialog._filename == "" and not dialog._sheet.visible
+    assert dialog._chosen.object == "No file chosen" and not dialog._previewing.visible
+
+
+def test_a_refused_file_clears_the_file_chosen_before(project, uploads):
+    pytest.importorskip("openpyxl")
+    dialog = UploadDialog(uploads, App())
+    dialog.open()
+    dialog.choose(_excel(Q1={"x": [1]}, Q2={"x": [2]}), "Book 1.xlsx")
+    assert dialog._sheet.visible and dialog._filename == "Book 1.xlsx"
+    dialog._previewing.visible = True
+    dialog.choose(CSV, "notes.txt")
+    assert dialog._content is None and dialog._filename == "" and dialog._submit.disabled
+    assert dialog._chosen.object == "No file chosen" and dialog._file.label == "Choose a file"
+    assert not dialog._sheet.visible and list(dialog._sheet.options.values()) == [""]
+    assert not dialog._previewing.visible and "not a file type" in dialog._alert.object
+
+
+def test_the_add_data_button_has_no_file_input_until_someone_who_may_upload_opens_it(project, uploads):
+    project.set("uploads", {})
+    app = App(editor=FlowDash(components=COMPONENTS, context={SOURCES_KEY: {}}))
+    button = uploads.attach(app)
+    button.open()
+    assert button.dialog is None and list(button._layout) == [button.button]
+    project.set("uploads", {"enabled": True})
+    button.sync()
+    button.open()
+    assert button.dialog is not None and button.dialog._dialog.open
+    assert len(button._layout) == 2
+
+
 def test_a_custom_handler_goes_through_the_whole_path(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     (tmp_path / "turbines.csv").write_text("p_name,p_cap\nAlta,6.0\n")
@@ -466,7 +559,7 @@ def test_the_catalog_upload_button_is_for_admins(project, uploads):
     with using_app(App(admin=True)):
         view = CatalogSettings(project)
     assert view._upload.visible
-    view._upload_dialog.open()
+    view.add_data()
     view._upload_dialog.choose(CSV, "sales.csv")
     assert view._upload_dialog.submit() is not None
     assert [r["table"] for r in view.rows()] == ["sales"]

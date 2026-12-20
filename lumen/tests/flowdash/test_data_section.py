@@ -16,6 +16,7 @@ from panel_flowdash.auth import Identity
 from panel_flowdash.ui import column_label, page_column
 
 from lumen.flowdash import METRICS_KEY, SOURCES_KEY
+from lumen.flowdash.add_data import AddDataDialog
 from lumen.flowdash.app import build_routes
 from lumen.flowdash.catalog import TableInfo, raw_section
 from lumen.flowdash.contracts import METRIC_ID
@@ -294,6 +295,9 @@ def test_a_viewer_sees_status_and_no_add_data_where_uploads_are_off(project):
     assert not catalog.set_assistant("shop", "orders", False) and raw_section(project) == {}
     assert not catalog.may_add()
     assert "Adding files is off in this app." in _text(view)
+    catalog.add_data()
+    assert catalog.upload_dialog() is None and not catalog.upload_slot.objects
+    assert not [o for o in view.__panel__().select(AddDataDialog)]
 
 
 def test_a_viewer_allowed_to_upload_adds_a_file_without_the_connect_tab(project):
@@ -301,8 +305,9 @@ def test_a_viewer_allowed_to_upload_adds_a_file_without_the_connect_tab(project)
     view = page(project)
     catalog = view.catalog
     assert catalog.may_add() and "You can add files" in _text(view)
-    dialog = catalog._upload_dialog
+    assert not catalog.upload_slot.objects
     catalog.add_data("connect")
+    dialog = catalog._upload_dialog
     assert not dialog._mode.visible and not dialog.connecting
     dialog.choose(b"region,revenue\nNorth,1\n", "sales.csv")
     assert dialog._preview.tables == ["sales"] and "Added as the source sales" in dialog._note.object
@@ -636,10 +641,10 @@ def test_an_error_shown_with_a_table_never_shows_a_server_folder():
 
 
 def test_the_ask_homes_add_data_link_opens_the_dialog_only_for_someone_who_may_add(project):
-    assert not page(project, search="?add=1").catalog._upload_dialog._dialog.open
+    assert page(project, search="?add=1").catalog._upload_dialog is None
     project.set("uploads", {"enabled": True})
     assert page(project, search="?add=1").catalog._upload_dialog._dialog.open
-    assert not page(project, search="?add=0").catalog._upload_dialog._dialog.open
+    assert page(project, search="?add=0").catalog._upload_dialog is None
 
 
 # ---------------------------------------------------------------------------
