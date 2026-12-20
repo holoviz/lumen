@@ -634,10 +634,10 @@ def check_table_config(config: dict[str, Any], inputs: dict[str, Any]) -> str | 
     source's.
     """
     from .access import (
-        access_denied_source, authorized_sources, authorized_tables,
-        can_access_source, can_access_table,
+        access_denied_source, authorized_sources, can_access_source,
+        can_access_table,
     )
-    from .nodes import lookup_source, missing_source
+    from .nodes import lookup_source, missing_source, missing_table
 
     source, table, ref = inputs.get("source"), config.get("table"), config.get("ref")
     ignored = None
@@ -654,7 +654,7 @@ def check_table_config(config: dict[str, Any], inputs: dict[str, Any]) -> str | 
         return access_denied_source(ref or source.name)
     if source is not None and table:
         if not can_access_table(source, table) or table not in source.get_tables():
-            return f"The source has no table {table!r}. Its tables are: {', '.join(sorted(authorized_tables(source)))}."
+            return missing_table(source, table)
     return ignored
 
 

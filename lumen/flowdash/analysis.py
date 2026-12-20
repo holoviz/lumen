@@ -770,11 +770,8 @@ class AnalysisNode(GlobalFilterTarget, LumenNode):
             return None
         analyses = host_analyses(self._context)
         entry = analyses.get(self.analysis)
-        if entry is not None and not can_access_analysis(self.analysis, self._context):
-            raise PermissionError(
-                missing_analysis(self.analysis, authorized_analyses(self._context), restricted=bool(analyses))
-            )
-        if entry is None:
+        # An analysis the session may not use is reported like one that does not exist
+        if entry is None or not can_access_analysis(self.analysis, self._context):
             raise ValueError(
                 missing_analysis(self.analysis, authorized_analyses(self._context), restricted=bool(analyses))
             )
@@ -887,11 +884,8 @@ class AnalysisNode(GlobalFilterTarget, LumenNode):
             return cached[2]
         analyses = host_analyses(self._context)
         entry = analyses.get(self.analysis)
-        if entry is not None and not can_access_analysis(self.analysis, self._context):
-            raise PermissionError(
-                missing_analysis(self.analysis, authorized_analyses(self._context), restricted=bool(analyses))
-            )
-        if entry is None:
+        # An analysis the session may not use is reported like one that does not exist
+        if entry is None or not can_access_analysis(self.analysis, self._context):
             raise ValueError(
                 missing_analysis(self.analysis, authorized_analyses(self._context), restricted=bool(analyses))
             )

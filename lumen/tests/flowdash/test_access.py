@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import weakref
 
 from types import SimpleNamespace
@@ -317,6 +318,10 @@ async def test_nodes_and_checks_enforce_per_resource_access():
         saved = author.export_dashboard()
     finally:
         author.dispose()
+    absent = next(dict(item, instance_id="nope_tbl") for item in saved["items"] if item["instance_id"] == "sal_tbl")
+    absent["config"] = dict(absent["config"], table="nope")
+    absent.pop("uid", None)
+    saved["items"].append(absent)
 
     editor = FlowDash(components=COMPONENTS, notifications=False, history=False, context=dict(context))
     bind_identity(editor, sales_user)
@@ -369,6 +374,9 @@ async def test_nodes_and_checks_enforce_per_resource_access():
         for blocked in ("sal_tbl", "bad_sql", "pay_m"):
             assert nodes[blocked]["status"] in ("invalid", "failed")
         assert "no table 'salaries'" in nodes["sal_tbl"]["message"]
+        # A table the session may not read is reported exactly like one the source lacks
+        assert "salaries" not in json.dumps(nodes["nope_tbl"])
+        assert json.dumps(nodes["sal_tbl"]).replace("salaries", "nope") == json.dumps(nodes["nope_tbl"])
         assert "permission" in nodes["bad_sql"]["message"].lower()
         assert "no metric `payroll`" in nodes["pay_m"]["message"]
         assert nodes["ok_sql"]["status"] == "ok"

@@ -471,6 +471,16 @@ def missing_source(ref: str, sources: Mapping[str, Source]) -> str:
     )
 
 
+def missing_table(source: Source, table: str, context: Mapping[str, Any] | None = None) -> str:
+    """
+    What a node naming ``table`` of ``source`` reports when the source has no
+    such table or the session may not read it: the same message either way,
+    listing only the tables the session may read.
+    """
+    tables = authorized_tables(source, context)
+    return f"The source has no table {table!r}. Its tables are: {', '.join(sorted(tables))}."
+
+
 def set_row_ceiling(editor: Any, rows: int) -> None:
     """Let the SQL nodes of ``editor`` keep up to ``rows`` rows instead of ``RESULT_LIMIT``."""
     _CEILINGS[editor] = rows
@@ -665,22 +675,23 @@ def _free_table(source: Source, table: str) -> str:
     return table
 
 
-def table_pipeline(source: Source, table: str, limit: int = RESULT_LIMIT) -> Pipeline:
+def table_pipeline(
+    source: Source, table: str, limit: int = RESULT_LIMIT, context: Mapping[str, Any] | None = None,
+) -> Pipeline:
     """
     A pipeline over ``table`` of ``source`` that fetches nothing until its
     data is read. On a SQL source the row limit is part of the query the
     source runs, as are the predicates a filter node adds later; on other
     sources ``fetch`` and the views reading it cut the rows after fetching,
-    and the predicates filter them first.
+    and the predicates filter them first. A missing table is reported with
+    the tables the session of ``context`` may read.
     """
     if is_failure(source):
         raise ValueError(f"The source failed: {failure_text(source)}")
     if not isinstance(source, Source):
         raise ValueError(f"Expected a Lumen source, got {type(source).__name__}.")
     if table not in source.get_tables():
-        raise ValueError(
-            f"The source has no table {table!r}. Its tables are: {', '.join(sorted(listed_tables(source)))}."
-        )
+        raise ValueError(missing_table(source, table, context))
     if source._supports_sql:
         return Pipeline(
             source=source, table=table, sql_transforms=[SQLLimit(limit=limit, write=source.dialect)], name=table,
@@ -2745,12 +2756,9 @@ class TableNode(PipelineNode):
         if source is None or not self.table:
             return None
         if not can_access_table(source, self.table, self._context):
-            # Reported like a table the source does not have
-            raise PermissionError(
-                f"The source has no table {self.table!r}. "
-                f"Its tables are: {', '.join(sorted(authorized_tables(source, self._context)))}."
-            )
-        return table_pipeline(source, self.table, effective_limit(self.editor, self.limit))
+            # A table the session may not read is reported like one the source lacks
+            raise ValueError(missing_table(source, self.table, self._context))
+        return table_pipeline(source, self.table, effective_limit(self.editor, self.limit), self._context)
 
     @param.output(param.Parameter)
     @param.depends("_object", "_error")
@@ -3065,8 +3073,9 @@ class MetricNode(PipelineNode):
             return None
         metrics = host_metrics(self._context)
         metric = metrics.get(self.metric)
+        # A metric the session may not use is reported like one that does not exist
         if metric is not None and not can_access_metric(metric, self._context):
-            raise PermissionError(missing_metric(self.metric, authorized_metrics(self._context)))
+            raise ValueError(missing_metric(self.metric, authorized_metrics(self._context)))
         if metric is None:
             failure = getattr(metrics, "failures", {}).get(self.metric)
             if failure is not None:
