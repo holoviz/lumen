@@ -1747,3 +1747,129 @@ async def test_the_row_budget_counts_the_pipelines_an_answer_is_chained_to(sourc
     model = Scripted(*CHART_TURN).model
     answer = await aask(source, "Totals by region?", llm=model)
     assert answer.status == "success" and not answer_module._answer_cache
+
+
+@pytest.mark.parametrize("value", [
+    pytest.param(lambda: __import__("collections").OrderedDict(mode="alpha"), id="OrderedDict"),
+    pytest.param(lambda: __import__("collections").defaultdict(str, mode="alpha"), id="defaultdict"),
+    pytest.param(lambda: {"alpha"}, id="set"),
+    pytest.param(lambda: bytearray(b"alpha"), id="bytearray"),
+    pytest.param(lambda: __import__("types").SimpleNamespace(mode="alpha"), id="object"),
+])
+def test_model_settings_are_keyed_only_by_plain_values(source, value):
+    model = Scripted().model
+    settings = {"extra_body": {"mode": "alpha"}}
+    model._settings = settings
+
+    def key():
+        return answer_module._cache_key(source, "Total?", AgentBackend(model, source, None), None)
+
+    cold = key()
+    settings["extra_body"]["mode"] = "beta"
+    assert cold is not None and key() not in (None, cold)
+    model._settings = {"extra_body": value()}
+    assert key() is None
+
+
+async def test_changing_an_unkeyable_setting_in_place_asks_again(source, cached):
+    from collections import OrderedDict
+
+    async def mode(messages, info):
+        yield info.model_settings["extra_body"]["mode"]
+
+    model = FunctionModel(stream_function=mode, model_name="modes")
+    model._settings = {"extra_body": OrderedDict(mode="alpha")}
+    first = await aask(source, "Mode?", llm=model)
+    model._settings["extra_body"]["mode"] = "beta"
+    second = await aask(source, "Mode?", llm=model)
+    assert (first.value, second.value) == ("alpha", "beta") and not second.cached
+
+
+@pytest.mark.parametrize("spellings", [("ORDERS", "orders"), ("orders", "ORDERS"), ("orders", "orders")])
+@pytest.mark.parametrize("stops", ["parent", "child", None])
+def test_every_reader_of_a_mirror_gets_its_new_rows_under_its_own_name(spellings, stops):
+    import pandas as pd
+
+    upstream = Pipeline(source=DuckDBSource(uri=":memory:", tables=TABLES), table="orders")
+    parent = DuckDBSource(uri=":memory:", mirrors={spellings[0]: upstream})
+    child = DuckDBSource(_connection=parent._connection, _views=parent._views, mirrors={spellings[1]: upstream})
+    readers = [(parent, spellings[0]), (child, spellings[1])]
+    for reader, table in readers:
+        assert reader.get(table)["amount"].sum() == 35
+        assert list(reader.get(table, amount=10)["amount"]) == [10]
+    stopped = {"parent": parent, "child": child}.get(stops)
+    if stopped is not None:
+        stopped.stop_mirroring()
+    upstream.data = pd.DataFrame({"region": ["north"], "amount": [8]})
+    for reader, table in readers:
+        if reader is stopped:
+            continue
+        assert list(reader.get(table)["amount"]) == [8]
+        assert reader.get(table, amount=10).empty and list(reader.get(table, amount=8)["amount"]) == [8]
+        assert reader.execute(f'SELECT SUM(amount) AS total FROM "{table}"')["total"][0] == 8
+
+
+@pytest.mark.parametrize("other", ["frame", "same pipeline"])
+def test_mirrors_differing_beyond_ascii_case_are_two_tables(other):
+    import pandas as pd
+
+    summer = Pipeline(source=DuckDBSource(uri=":memory:", tables=TABLES), table="orders")
+    first = pd.DataFrame({"region": ["south"], "amount": [1]}) if other == "frame" else summer
+    source = DuckDBSource(uri=":memory:", mirrors={"ÉTÉ": first, "été": summer})
+
+    def total(table):
+        return source.execute(f'SELECT SUM(amount) AS total FROM "{table}"')["total"][0]
+
+    assert (total("ÉTÉ"), total("été")) == (1 if other == "frame" else 35, 35)
+    summer.data = pd.DataFrame({"region": ["north"], "amount": [8]})
+    assert (total("ÉTÉ"), total("été")) == (1 if other == "frame" else 8, 8)
+    source.close()
+
+
+@pytest.mark.parametrize("param", [
+    pytest.param(lambda: bytearray(b"abc"), id="BLOB"),
+    pytest.param(lambda: [["a", "b"]], id="nested list"),
+    pytest.param(lambda: {"k": ["v"]}, id="dict"),
+])
+def test_cached_sql_parameters_are_copied_on_detach_and_attach(source, param):
+    import copy
+
+    value = param()
+    derived = source.create_sql_expr_source({"one": "SELECT ? AS x"}, params={"one": [value]}, materialize=False)
+    pipeline = Pipeline(source=derived, table="one")
+    detached = answer_module._DetachedPipeline.detach(pipeline, source)
+    original = copy.deepcopy(value)
+    first, second = detached.attach(source), detached.attach(source)
+    for changed in (derived.table_params["one"][0], first.source.table_params["one"][0]):
+        if isinstance(changed, bytearray):
+            changed[0] = ord("*")
+        elif isinstance(changed, list):
+            changed[0].append("z")
+        else:
+            changed["k"].append("z")
+    assert detached.tables[1]["one"][0] == original
+    assert second.source.table_params["one"][0] == original
+
+
+@pytest.mark.parametrize("value", [threading.Lock(), object(), {1, 2}])
+def test_sql_parameters_the_cache_cannot_copy_keep_the_answer_out(value):
+    with pytest.raises(TypeError):
+        answer_module._copy_sql_value({"one": [value]})
+
+
+@pytest.mark.parametrize("strict", [False, True])
+def test_a_frame_whose_attrs_cannot_be_copied_is_kept_live_and_refused_by_the_cache(strict):
+    import pandas as pd
+
+    from lumen.agent.headless import copy_frame, snapshot_pipeline
+
+    frame = pd.DataFrame({"x": [1, 2]})
+    frame.attrs["lock"] = threading.Lock()
+    if strict:
+        with pytest.raises(TypeError):
+            copy_frame(frame, strict=True)
+    else:
+        assert copy_frame(frame) is frame
+        pipeline = Pipeline(source=DuckDBSource(uri=":memory:", tables=TABLES), table="orders")
+        pipeline.param.update(data=frame)
+        assert snapshot_pipeline(pipeline).data is frame

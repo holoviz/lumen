@@ -3,6 +3,8 @@ from __future__ import annotations
 import asyncio
 import os
 import re
+import shutil
+import string
 import sys
 import threading
 import weakref
@@ -51,6 +53,17 @@ TABLE_FUNCTION = re.compile(r"^[A-Za-z_]\w*\s*\(.*\)$", re.DOTALL)
 MISSING_TABLE = re.compile(r"Table with name\s+\"?([^\s\"!]+)\"?\s+does not exist", re.IGNORECASE)
 
 
+_ASCII_LOWER = str.maketrans(string.ascii_uppercase, string.ascii_lowercase)
+
+
+def _fold_ident(name: str) -> str:
+    """
+    An identifier as DuckDB compares it: ASCII letters case-insensitively,
+    every other character as written, so "ÉTÉ" and "été" are two tables.
+    """
+    return name.translate(_ASCII_LOWER)
+
+
 # The writes made through Lumen to each database, counted for every source
 # reading it: a file by its path, which every connection to it in this
 # process shares, a private in-memory database by its connection
@@ -84,7 +97,7 @@ class _MirrorRegistration:
     def __init__(self, mirror: Any, table: str, views: tuple[threading.Lock, dict], reader: DuckDBSource):
         self.mirror, self.table = mirror, table
         self._lock, self._exposed = views
-        self._key = ('mirror', table.lower())
+        self._key = ('mirror', _fold_ident(table))
         self._readers: weakref.WeakSet[DuckDBSource] = weakref.WeakSet([reader])
         self._watcher = None if isinstance(mirror, pd.DataFrame | tuple) else mirror.param.watch(self._update, 'data')
 
@@ -129,8 +142,7 @@ class _MirrorRegistration:
             df[col] = df[col].astype(object)
         readers[0]._ingest_table(self.table, df)
         for reader in readers:
-            reader._cache_generation += 1
-            reader._set_cache(df, self.table)
+            reader._refresh_mirror(self._key[1], df)
 
 
 def _quote_ident(ident: str) -> str:
@@ -217,6 +229,8 @@ class DuckDBSource(BaseSQLSource):
         self._owns_connection = not connection
         # The registrations of the mirrors this source reads, shared with the other sources on its connection
         self._mirrors: list[_MirrorRegistration] = []
+        # The keys of the results cached for each table, by its folded name
+        self._table_cache_keys: dict[str, set[str]] = {}
         # The body of each view created on the connection and, under ('mirror', table), each
         # mirror exposed on it, and the lock creating them, shared by the sources reusing it,
         # so their tables are not created again, concurrently or at all.
@@ -287,7 +301,7 @@ class DuckDBSource(BaseSQLSource):
 
         lock, exposed = self._views
         for table, mirror in self.mirrors.items():
-            key = ('mirror', table.lower())
+            key = ('mirror', _fold_ident(table))
             with lock:
                 current = exposed.get(key)
                 if current is not None and current.mirror is mirror and current.add(self):
@@ -355,6 +369,30 @@ class DuckDBSource(BaseSQLSource):
         writes, key = counts
         return (*revision, writes.get(key, 0))
 
+    def _set_cache(self, data, table: str, write_to_file: bool = True, **query):
+        if self.cache_data:
+            self._table_cache_keys.setdefault(_fold_ident(table), set()).add(self._get_key(table, **query))
+        super()._set_cache(data, table, write_to_file, **query)
+
+    def _refresh_mirror(self, table: str, df: pd.DataFrame) -> None:
+        """
+        Drop every result cached for the mirrored table, filtered or not, and
+        cache its new data under the name this source gives it.
+        """
+        self._cache_generation += 1
+        for key in self._table_cache_keys.pop(table, ()):
+            self._cache.pop(key, None)
+            if self._disk_cache_enabled:
+                path = self.root / self.cache_dir / f'{key}.parq'
+                if path.is_dir():
+                    shutil.rmtree(path, ignore_errors=True)
+                else:
+                    path.unlink(missing_ok=True)
+                path.with_suffix('.backend').unlink(missing_ok=True)
+        name = next((name for name in self.mirrors if _fold_ident(name) == table), None)
+        if name is not None:
+            self._set_cache(df, name)
+
     def stop_mirroring(self) -> None:
         """
         Stop re-ingesting mirrored Pipelines for this source when their data
@@ -415,7 +453,7 @@ class DuckDBSource(BaseSQLSource):
         lock, created = self._views
         unquoted = quoted[1:-1].replace('""', '"')
         # DuckDB matches identifiers case-insensitively, quoted or not
-        key = unquoted.lower()
+        key = _fold_ident(unquoted)
         try:
             with lock:
                 if (previous := created.get(key)) == body:
@@ -424,10 +462,11 @@ class DuckDBSource(BaseSQLSource):
                     # Counted as a write unless the view is provably new: another source,
                     # connection or library may have made the one this replaces
                     try:
-                        new = previous is None and cursor.execute(
-                            "SELECT count(*) FROM duckdb_views() WHERE lower(view_name) = lower(?) AND NOT internal",
-                            [unquoted],
-                        ).fetchone()[0] == 0
+                        new = previous is None and not any(
+                            _fold_ident(view) == key for (view,) in cursor.execute(
+                                "SELECT view_name FROM duckdb_views() WHERE NOT internal"
+                            ).fetchall()
+                        )
                     except duckdb.Error:
                         new = False
                     with nullcontext() if new else self._writing():
@@ -445,7 +484,7 @@ class DuckDBSource(BaseSQLSource):
             return None
         name = match.group(1)
         # DuckDB resolves identifiers case-insensitively.
-        return next((table for table in self.get_tables() if table.lower() == name.lower()), name)
+        return next((table for table in self.get_tables() if _fold_ident(table) == _fold_ident(name)), name)
 
     async def execute_with_timeout(self, sql_query: str, timeout: float | None, fetch: bool = False):
         cursor = self._connection.cursor()
@@ -493,7 +532,7 @@ class DuckDBSource(BaseSQLSource):
         lock, created = self._views
         with lock:
             # A view this replaces is made again when asked for, even with the same body
-            created.pop(name.lower(), None)
+            created.pop(_fold_ident(name), None)
         with self._writing():
             self._expose_frame(name, df)
 

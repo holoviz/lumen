@@ -7,6 +7,8 @@ import asyncio
 import base64
 import collections.abc
 import dataclasses
+import datetime
+import decimal
 import enum
 import hashlib
 import html
@@ -21,6 +23,7 @@ import threading
 import time
 import types
 import typing
+import uuid
 import warnings
 import weakref
 
@@ -40,6 +43,7 @@ from typing import (
 
 import hvplot.pandas  # noqa: F401  registers .hvplot, used by answer.map
 import nbformat
+import numpy as np
 import pandas as pd
 import panel as pn
 import param
@@ -265,21 +269,33 @@ class _Unknown(Exception):
     pass
 
 
-def _value_key(value: Any) -> str:
+# Containers other than plain lists, tuples and dicts, whose contents can
+# change in place under one identity, so neither identity nor repr keys them
+_MUTABLE_CONTAINERS = (
+    collections.abc.Mapping, collections.abc.MutableSequence, collections.abc.Set, bytearray,
+)
+
+
+def _value_key(value: Any, settings: bool = False) -> str:
     """
     A value a model is made with: built-in values, and lists, tuples and
     dicts with string keys made of them, by their contents, anything else,
     e.g. a client, by identity. Raises _Unknown for a dict with other keys,
-    whose order no sort can settle, and for an object whose identity cannot
-    be told.
+    whose order no sort can settle, any other container, e.g. an
+    OrderedDict or a set, which can change in place unseen, and an object
+    whose identity cannot be told. With ``settings``, what the model sends
+    with each request, only built-in values and enum members are accepted,
+    since a setting is read on every request, not when the model is made.
     """
     kind = type(value)
     if kind is dict:
         if not all(type(key) is str for key in value):
             raise _Unknown
-        return "{" + ", ".join(f"{key!r}: {_value_key(value[key])}" for key in sorted(value)) + "}"
+        return "{" + ", ".join(f"{key!r}: {_value_key(value[key], settings)}" for key in sorted(value)) + "}"
     if kind in (list, tuple):
-        return f"{kind.__name__}[" + ", ".join(_value_key(item) for item in value) + "]"
+        return f"{kind.__name__}[" + ", ".join(_value_key(item, settings) for item in value) + "]"
+    if isinstance(value, _MUTABLE_CONTAINERS) or (settings and not (kind in _PLAIN or isinstance(value, enum.Enum))):
+        raise _Unknown
     if (key := _object_key(value)) is None:
         raise _Unknown
     return key
@@ -302,7 +318,8 @@ def _model_identity(model: Model) -> str | None:
         return None
     try:
         parts = [
-            _object_key(model), model.system, model.model_name, str(model.base_url), _value_key(model.settings),
+            _object_key(model), model.system, model.model_name, str(model.base_url),
+            _value_key(model.settings, settings=True),
         ]
         for field in dataclasses.fields(model):
             if not field.init:
@@ -314,7 +331,7 @@ def _model_identity(model: Model) -> str | None:
                 items = [_model_identity(item) for item in value]
                 part = None if None in items else "\0".join(items)
             else:
-                part = _value_key(value)
+                part = _value_key(value, settings=field.name == "settings")
             parts.append(part and f"{field.name}={part}")
     except (_Unknown, RecursionError):
         return None
@@ -382,6 +399,31 @@ class _DetachedComponent:
         return self.kind(**settings, **overrides)
 
 
+# SQL parameter values that cannot be changed in place, kept as they are
+_IMMUTABLE_SQL_VALUES = (
+    str, bytes, int, float, bool, type(None), decimal.Decimal, datetime.date, datetime.time,
+    datetime.timedelta, uuid.UUID, enum.Enum, np.number, np.bool_, np.datetime64, np.timedelta64,
+)
+
+
+def _copy_sql_value(value: Any) -> Any:
+    """
+    A table's SQL or query parameters, with their own copy of every list,
+    tuple, dict and bytearray at any depth. Raises TypeError for any other
+    value, whose changes no copy can be sure to keep out.
+    """
+    kind = type(value)
+    if kind is dict:
+        return {_copy_sql_value(key): _copy_sql_value(item) for key, item in value.items()}
+    if kind in (list, tuple):
+        return kind(_copy_sql_value(item) for item in value)
+    if kind is bytearray:
+        return bytearray(value)
+    if isinstance(value, _IMMUTABLE_SQL_VALUES):
+        return value
+    raise TypeError(f"Cannot copy a {kind.__qualname__} SQL parameter.")
+
+
 @dataclass(frozen=True)
 class _DetachedPipeline:
     """
@@ -406,7 +448,7 @@ class _DetachedPipeline:
     @classmethod
     def detach(cls, pipeline: Pipeline, source: Source) -> _DetachedPipeline | None:
         """pipeline without its source, or None for one not made from source, which the cache cannot rebuild."""
-        from ..agent.headless import own_pipeline_params, plain_copy
+        from ..agent.headless import own_pipeline_params
 
         if pipeline.source is source:
             tables = None
@@ -414,7 +456,7 @@ class _DetachedPipeline:
             type(pipeline.source) is type(source) is DuckDBSource and pipeline.source._connection is source._connection
             and isinstance(pipeline.source.tables, dict)
         ):
-            tables = (plain_copy(pipeline.source.tables), plain_copy(pipeline.source.table_params))
+            tables = (_copy_sql_value(pipeline.source.tables), _copy_sql_value(pipeline.source.table_params))
         else:
             return None
         upstream = None
@@ -424,10 +466,10 @@ class _DetachedPipeline:
 
     def attach(self, source: Source) -> Pipeline:
         """A new pipeline with its own copy of these rows, steps and schema, querying source or one made from it."""
-        from ..agent.headless import own_pipeline_params, plain_copy
+        from ..agent.headless import own_pipeline_params
 
         if self.tables is not None:
-            tables, params = (plain_copy(value) for value in self.tables)
+            tables, params = (_copy_sql_value(value) for value in self.tables)
             source = source.create_sql_expr_source(tables, materialize=False, params=params or None)
         upstream = None if self.upstream is None else self.upstream.attach(source)
         return Pipeline(source=source, pipeline=upstream, **own_pipeline_params(self.params))

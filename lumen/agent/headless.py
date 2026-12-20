@@ -600,11 +600,18 @@ class AnswerParts:
 
 
 def plain_copy(value: Any) -> Any:
-    """``value`` with its lists and dicts copied at every depth, and anything else, e.g. a Source, shared."""
+    """
+    ``value`` with its lists, dicts, sets and bytearrays copied at every
+    depth, and anything else, e.g. a Source, shared.
+    """
     if isinstance(value, dict):
         return {key: plain_copy(item) for key, item in value.items()}
     if isinstance(value, list):
         return [plain_copy(item) for item in value]
+    if isinstance(value, set):
+        return {plain_copy(item) for item in value}
+    if isinstance(value, bytearray):
+        return bytearray(value)
     return value
 
 
@@ -635,8 +642,9 @@ def copy_frame(data: Any, strict: bool = False) -> Any:
     dicts and arrays in its cells, e.g. a DuckDB LIST or STRUCT column,
     which ``DataFrame.copy`` shares, a polars frame cloned, and an arrow
     table, which cannot be changed in place, as is. Any other kind of
-    data is returned as is, and a cell that cannot be copied, e.g. one
-    holding a lock, is shared; with ``strict`` either raises TypeError.
+    data, and a frame whose attrs cannot be copied, is returned as is, and
+    a cell that cannot be copied, e.g. one holding a lock, is shared; with
+    ``strict`` each of these raises TypeError.
     """
     if not isinstance(data, pd.DataFrame | pd.Series):
         if type(data).__module__.split(".")[0] == "polars" and type(data).__name__ in ("DataFrame", "Series"):
@@ -644,21 +652,27 @@ def copy_frame(data: Any, strict: bool = False) -> Any:
         if strict and not _immutable_frame(data):
             raise TypeError(f"Cannot copy the rows of a {type(data).__qualname__}.")
         return data
-    data = data.copy()
-    is_series = isinstance(data, pd.Series)
+    try:
+        copied = data.copy()
+    except Exception as e:
+        # pandas copies attrs deeply, so one holding e.g. a lock cannot be copied
+        if strict:
+            raise TypeError(f"Cannot copy the {type(data).__qualname__}: {e}") from e
+        return data
+    is_series = isinstance(copied, pd.Series)
     # By position: a frame may have two columns with one label
-    for position in range(1 if is_series else data.shape[1]):
-        column = data if is_series else data.iloc[:, position]
+    for position in range(1 if is_series else copied.shape[1]):
+        column = copied if is_series else copied.iloc[:, position]
         if column.dtype != object:
             continue
         cells = pd.Series(
             [_copy_cell(cell, strict) for cell in column], index=column.index, dtype=object,
         )
         if is_series:
-            data = cells.rename(data.name)
+            copied = cells.rename(copied.name)
         else:
-            data.isetitem(position, cells)
-    return data
+            copied.isetitem(position, cells)
+    return copied
 
 
 def _copy_cell(cell: Any, strict: bool) -> Any:
