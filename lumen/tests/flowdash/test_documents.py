@@ -33,9 +33,12 @@ from lumen.documents.isolation import PodmanLauncher
 from lumen.documents.models import Version
 from lumen.documents.policy import Access, Policy
 from lumen.documents.sync import SyncJob
+from lumen.documents.text import TextEvidence
 from lumen.flowdash.access import IDENTITY_KEY
 from lumen.flowdash.app import build_project_routes
-from lumen.flowdash.documents import PAGE_SIZE, Folder, ProjectDocuments
+from lumen.flowdash.documents import (
+    PAGE_SIZE, Folder, ProjectDocuments, _answer,
+)
 from lumen.flowdash.documents_ui import DocumentsView, _bytes
 from lumen.flowdash.project import (
     DOCUMENT_SERVICE, DOCUMENT_SESSION, ProjectError, load_project,
@@ -657,6 +660,12 @@ async def test_failed_probe_never_starts_workers(service, monkeypatch):
         await service.start()
     assert not service._tasks and service._scheduler is None
     await service.close()
+
+
+def test_text_source_key_without_interactive_controls():
+    source = TextEvidence('doc', 'version', 'extraction', 'text:2', 0, 9, 'Total: 42', 'Survey.txt')
+    key = _answer('Summary [1]', Mock(citations=[source]))
+    assert 'Sources' in key and r'section text\:2' in key and 'page' not in key
 
 
 @posix

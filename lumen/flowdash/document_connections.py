@@ -23,6 +23,7 @@ from ..documents.connectors.base import (
     ConnectionDenied, Listing, RemoteConnection, RemoteItem, StorageConnector,
 )
 from ..documents.connectors.transport import OutboundPolicy
+from ..documents.extractors.base import mime_type
 from ..documents.jobs import TransientError
 from ..documents.models import DocumentError
 from ..documents.store import SQLiteStore
@@ -251,7 +252,7 @@ class _BoundConnector:
             return _open([self.source_id, self._revision, kind, handle], row[0])
 
     def _item(self, item):
-        mime = 'application/pdf' if item.mime == 'application/pdf' else 'application/octet-stream'
+        mime = mime_type(item.label, item.mime) or 'application/octet-stream'
         return RemoteItem(
             _handle(self.source_id, item.external_id), item.label, item.size, mime,
             _handle(self.source_id, item.validator, item.version), locator=_handle(self.source_id, asdict(item)),

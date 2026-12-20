@@ -17,7 +17,10 @@ from pydantic_ai.models.wrapper import WrapperModel
 
 from ..data.sharing import sharing
 from ..documents import DocumentError, DocumentLibrary
-from ..documents.retrieval import Search, cuts_number, passages
+from ..documents.chunking import SectionAnchor
+from ..documents.retrieval import (
+    IndexedLibrary, Search, cuts_number, passages,
+)
 from ..documents.text import TextEvidence, TextLibrary
 from .citations import Citation, Evidence, cited_answer
 
@@ -150,6 +153,8 @@ class DocumentTurn:
         self.access = access
         self.library = access.library
         self.source_label = 'text sections' if isinstance(self.library, TextLibrary) else 'PDFs'
+        if isinstance(self.library, IndexedLibrary):
+            self.source_label = 'documents'
         self.evidence: dict[str, Evidence] = {}
         self.citations: list[Evidence] = []
         self.verified: str | None = None
@@ -213,9 +218,13 @@ class DocumentTurn:
                 marker = f'[[{secrets.token_hex(12)}]]'
                 row = {'document_id': item.document_id, 'title': self.titles[item.document_id],
                        'start': item.start, 'quote': item.quote, 'marker': marker}
-                if isinstance(item, TextEvidence):
-                    citation = item
+                if isinstance(item, SectionAnchor):
+                    citation = TextEvidence.from_anchor(item, row['title'])
                     row.update(evidence='text_only', section=item.locator)
+                    if item.headings:
+                        row['headings'] = item.headings
+                    if item.cell:
+                        row.update(row=item.cell.row + 1, column=item.cell.column + 1)
                 else:
                     citation = Citation.from_anchor(item, row['title'])
                     row.update(page=item.page)

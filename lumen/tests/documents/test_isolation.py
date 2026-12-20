@@ -87,6 +87,7 @@ def test_table_probe_checks_both_helper_and_dependency(monkeypatch, missing):
     ('pdf.py', ['validate', '500', '40000000', '536870912']), ('pdf.py', ['page', '1']),
     ('ocr.py', ['ocr', '1', 'eng', '/usr/bin/tesseract', '1', '12000000', '536870912', '60']),
     ('pdf_tables.py', ['tables', '1', '536870912', '60']),
+    ('text.py', ['text', 'markdown', '536870912', '60']),
 ])
 def test_inside_dispatches_to_parser_helper(monkeypatch, helper, args):
     monkeypatch.setattr(isolation, '_check_profile', Mock())

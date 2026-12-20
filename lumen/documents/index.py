@@ -210,13 +210,18 @@ def _encode(build, source):
     else:
         locator = source.locator
         headings = source.headings
+        # Sections use the auxiliary column for source positions rather than PDF glyphs.
+        glyphs = json.dumps(dict(kind=source.kind, lines=source.lines, source_range=source.source_range,
+                                 path=source.path, raw_text=source.raw_text, position=source.position,
+                                 count=source.count, tables=[asdict(t) for t in source.tables]))
     blocks = json.dumps([(b.start, b.text) for b in source.blocks], ensure_ascii=False)
     return build, locator, blocks, json.dumps(headings), geometry, glyphs
 
 
 def _table(record):
     def cell(data):
-        data['quad'] = tuple(map(tuple, data['quad']))
+        if data['quad'] is not None:
+            data['quad'] = tuple(map(tuple, data['quad']))
         data['ranges'] = tuple(map(tuple, data['ranges']))
         data['warnings'] = tuple(data['warnings'])
         return TableCell(**data)
@@ -240,7 +245,11 @@ def _read(db, row, locator) -> Source:
         raise DocumentError('invalid_page', 'No such page or section.')
     text = ''.join(line for _, line in json.loads(data['blocks']))
     if data['geometry'] is None:
-        return Section(locator, text, tuple(json.loads(data['headings'])))
+        metadata = json.loads(data['glyphs'] or '{}')
+        for key in ('lines', 'source_range'):
+            metadata[key] = tuple(metadata.get(key, ()))
+        metadata['tables'] = tuple(map(_table, metadata.get('tables', ())))
+        return Section(locator, text, tuple(json.loads(data['headings'])), **metadata)
     media, crop, rotation, unit, count, status, *annotations = json.loads(data['geometry'])
     # Each extraction feature appends its annotations to the page geometry.
     spans = annotations[0] if annotations else ()
@@ -289,6 +298,11 @@ def _rows(build, version, sources, max_chars=MAX_INDEXED_CHARS):
             if source.locator in locators:
                 raise ValueError('Section locators must be unique.')
             locators.add(source.locator)
+            for table in source.tables:
+                if ((table.document_id, table.version, table.extraction_id) != (
+                    version.document_id, version.version, version.extraction_id
+                ) or any(cell.locator != source.locator or cell.page is not None for row in table.rows for cell in row)):
+                    raise ValueError('Table does not belong to this section.')
 
         data = _encode(build, source)
         partial = isinstance(source, Page) and (source.status == 'needs_ocr' or source.table_error is not None)

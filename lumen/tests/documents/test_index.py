@@ -402,13 +402,12 @@ def test_read_rejects_boolean_page(passages, collection):
     assert exc.value.code == 'invalid_page'
 
 
-async def test_indexed_pdf_search_rejects_section_hits(passages, collection):
+async def test_indexed_search_preserves_section_hits(passages, collection):
     version = publish(passages, collection, 'slides', extract=lambda *_: [Section('slide:1', 'alpha')])
     with IndexedLibrary(passages) as library:
         search = Search('alpha', (version.document_id,))
-        with pytest.raises(DocumentError) as exc:
-            await search.scan(library)
-        assert exc.value.code == 'unsupported'
+        hit, = await search.scan(library)
+        assert hit.locator == 'slide:1' and hit.quote == 'alpha'
         assert not search.more
 
 

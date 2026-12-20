@@ -309,6 +309,11 @@ def _table_args(numbers, limits):
     return 'tables', json.dumps(numbers), limits.rss
 
 
+async def read_text(data: bytes, reader: str) -> bytes:
+    limits = Limits()
+    return await _parse(data, _HELPER.with_name('text.py'), ('text', reader, limits.rss), limits)
+
+
 async def detect_tables(data: bytes, numbers: list[int], limits: Limits) -> bytes:
     helper = _HELPER.with_name('pdf_tables.py')
     return await _parse(data, helper, _table_args(numbers, limits), limits)

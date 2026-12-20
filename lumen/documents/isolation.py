@@ -100,9 +100,10 @@ def _inside():
                 return
         sys.stdout.buffer.write(_PROBE)
         return
-    if operation not in ('validate', 'page', 'ocr', 'tables'):
+    if operation not in ('validate', 'page', 'ocr', 'tables', 'text'):
         sys.exit(_SANDBOX_ERROR)
-    helper = {'tables': '/opt/parser/pdf_tables.py', 'ocr': '/opt/parser/ocr.py'}.get(operation, '/opt/parser/pdf.py')
+    script = {'tables': 'pdf_tables', 'ocr': 'ocr', 'text': 'text'}.get(operation, 'pdf')
+    helper = f'/opt/parser/{script}.py'
     sys.argv = [helper, *sys.argv[4:]]
     runpy.run_path(helper, run_name='__main__')
 
@@ -220,7 +221,7 @@ class PodmanLauncher:
                         *command, 'start', '--attach', name, **options, stdout=PIPE,
                     ))
                     process = await asyncio.shield(spawn)
-                    bound = limits.output if operation in ('page', 'ocr', 'tables') else min(limits.output, 1024)
+                    bound = limits.output if operation in ('page', 'ocr', 'tables', 'text') else min(limits.output, 1024)
                     try:
                         return await _collect(process, bound)
                     except DocumentError as exc:
@@ -252,6 +253,10 @@ class PodmanLauncher:
         limits = self.limits
         payload = await self._run(data, 'validate', limits.pages, limits.pixels, limits.rss)
         return _page_count(payload, limits)
+
+    async def read_text(self, data: bytes, reader: str) -> bytes:
+        async with PARSER_SLOTS.acquire(self.limits.seconds):
+            return await self._run(data, 'text', reader, self.limits.rss, math.ceil(self.limits.seconds))
 
     async def detect_tables(self, data: bytes, numbers: list[int]) -> bytes:
         args = _table_args(numbers, self.limits)
