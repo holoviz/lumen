@@ -33,7 +33,7 @@ from .chunking import (
 )
 from .coords import PageGeometry, Quad
 from .models import (
-    DocumentError, LayoutSpan, Page, Version,
+    DocumentError, LayoutSpan, OCRWord, Page, Version,
 )
 from .policy import unavailable
 from .retrieval import SearchResult, ranked_passages
@@ -200,7 +200,9 @@ def _encode(build, source):
         locator = source.page
         g = source.geometry
         layout = [(s.start, s.end, s.kind, s.region) for s in source.layout]
-        geometry = json.dumps((g.media_box, g.crop_box, g.rotation, g.user_unit, source.page_count, source.status, layout))
+        words = [(w.start, w.end, w.confidence) for w in source.ocr_words]
+        geometry = json.dumps((g.media_box, g.crop_box, g.rotation, g.user_unit, source.page_count, source.status,
+                               layout, words, source.ocr_reason))
         glyphs = Glyphs.pack(source.quads)
     else:
         locator = source.locator
@@ -219,8 +221,10 @@ def _read(db, row, locator) -> Source:
     if data['geometry'] is None:
         return Section(locator, text, tuple(json.loads(data['headings'])))
     media, crop, rotation, unit, count, status, *annotations = json.loads(data['geometry'])
-    layout = tuple(LayoutSpan(a, b, kind, tuple(region) if region else None)
-                   for spans in annotations for a, b, kind, region in spans)
+    # Older builds may lack OCR metadata and, before layout extraction, spans.
+    spans = annotations[0] if annotations else ()
+    words, reason = annotations[1:] or ((), None)
+    layout = tuple(LayoutSpan(a, b, kind, tuple(region) if region else None) for a, b, kind, region in spans)
     geometry = PageGeometry(tuple(media), tuple(crop), rotation, unit)
     if isinstance(data['glyphs'], bytes):
         glyphs = Glyphs(data['glyphs'])
@@ -229,7 +233,8 @@ def _read(db, row, locator) -> Source:
         glyphs = tuple(tuple(map(tuple, q)) if q else None for q in json.loads(data['glyphs']))
     if len(glyphs) != len(text):
         raise DocumentError('corrupt', 'Glyph data does not match the page text.')
-    return Page(row['document_id'], row['version'], row['extraction_id'], locator, count, geometry, status, text, glyphs, layout)
+    return Page(row['document_id'], row['version'], row['extraction_id'], locator, count, geometry, status, text,
+                glyphs, layout, tuple(OCRWord(*w) for w in words), reason)
 
 
 def _terms(words):

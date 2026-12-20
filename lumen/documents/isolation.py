@@ -89,9 +89,9 @@ def _inside():
             sys.exit(_SANDBOX_ERROR)
         sys.stdout.buffer.write(_PROBE)
         return
-    if operation not in ('validate', 'page'):
+    if operation not in ('validate', 'page', 'ocr'):
         sys.exit(_SANDBOX_ERROR)
-    helper = '/opt/parser/pdf.py'
+    helper = '/opt/parser/ocr.py' if operation == 'ocr' else '/opt/parser/pdf.py'
     sys.argv = [helper, *sys.argv[4:]]
     runpy.run_path(helper, run_name='__main__')
 
@@ -209,7 +209,7 @@ class PodmanLauncher:
                         *command, 'start', '--attach', name, **options, stdout=PIPE,
                     ))
                     process = await asyncio.shield(spawn)
-                    bound = limits.output if operation == 'page' else min(limits.output, 1024)
+                    bound = limits.output if operation in ('page', 'ocr') else min(limits.output, 1024)
                     try:
                         return await _collect(process, bound)
                     except DocumentError as exc:

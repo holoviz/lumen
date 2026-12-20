@@ -13,12 +13,20 @@ import panel as pn
 from panel_flowdash.ui.text import escape_markdown
 
 from ..documents import DocumentError
-from .doc_viewer_pane import DocumentDetail
+from .doc_viewer_pane import DocumentDetail, ocr_language
 from .documents import PAGE_SIZE, Folder
 
 _ERRORS = (DocumentError, OSError, sqlite3.Error, ValueError)
 _UNAVAILABLE = "Documents unavailable. Reopen the session to check your access."
 _REMEDY = {
+    "ocr_missing": "Install Tesseract and the selected language pack in the local parser image, then retry.",
+    "ocr_failed": "Check the local Tesseract installation and language pack, then retry.",
+    "ocr_empty": "No new text recognized. Check the language or use a clearer scan.",
+    "timeout": "Processing timed out. Split the PDF and retry.",
+    "page_limit": "Split the PDF into smaller files. OCR can process up to 25 scanned pages per file.",
+    "pixel_limit": "Reduce the page dimensions and retry.",
+    "memory_limit": "Reduce the size of the scan and retry.",
+    "output_limit": "Reduce the amount of text per page and retry.",
     "encrypted": "Remove password protection and sync again.",
     "empty": "Replace empty PDFs and sync again.",
     "corrupt": "Repair damaged PDFs and sync again.",
@@ -72,6 +80,8 @@ class _ScanCard:
         stage = "Paused" if held else "Awaiting confirmation" if state == "paused" else state.capitalize()
         done = scan.files - scan.queued
         self.summary.object = f"{done:,} of {scan.files:,} processed · {scan.queued:,} queued · {_bytes(scan.size)}"
+        if scan.ocr_language:
+            self.summary.object += f" · Local OCR ({scan.ocr_language})"
         self.progress.visible = bool(scan.files)
         self.progress.value = round(100 * done / max(scan.files, 1))
         problems = [f"{count} failed: {_REMEDY.get(code, 'Check the PDF and retry.')}" for code, count in scan.errors.items()]
@@ -111,6 +121,7 @@ class DocumentsView(pn.viewable.Viewer):
         self._cards = {}
         self._rows = {}
         self._selected = ""
+        self._ocr_task = None
         self.message = pn.ui.Typography("", variant="body2", color="warning", margin=0)
         self.summary = pn.ui.Typography("", variant="body2", margin=0)
         self.jobs = pn.ui.Column(margin=0, sizing_mode="stretch_width", sx={"gap": 1})
@@ -120,7 +131,7 @@ class DocumentsView(pn.viewable.Viewer):
         self.search = pn.ui.TextInput(label="Find by name", size="small", width=190)
         self.collection = pn.ui.Select(label="Collection", options={"All": ""}, size="small", width=165)
         self.kind = pn.ui.Select(label="Type", options={"All": "", "PDF": "pdf"}, size="small", width=100)
-        self.status = pn.ui.Select(label="Status", options={"All": "", **{k: k for k in ("Direct", "Indexing", "Ready", "Failed")}},
+        self.status = pn.ui.Select(label="Status", options={"All": "", **{k: k for k in ("Direct", "Indexing", "Ready", "Needs OCR", "Failed")}},
                                    size="small", width=135)
         for widget in (self.search, self.collection, self.kind, self.status):
             widget.param.watch(self._filter, "value")
@@ -133,7 +144,7 @@ class DocumentsView(pn.viewable.Viewer):
             self.rows, _flex(self.previous, self.range, self.next),
             margin=0, sizing_mode="stretch_width", min_width=0, sx={"gap": 2}, visible=False,
         )
-        self.detail = DocumentDetail(lambda: self._navigate(_BASE), self._turn)
+        self.detail = DocumentDetail(lambda: self._navigate(_BASE), self._turn, self._recognize, self._cancel_ocr)
         self._layout = pn.ui.Column(self.message, margin=0, sizing_mode="stretch_width", min_width=0)
 
     def _build_form(self):
@@ -143,10 +154,15 @@ class DocumentsView(pn.viewable.Viewer):
         self.schedule = pn.ui.Select(label="Schedule", width=160, size="small", options={
             "Manual": 0, "Hourly": 3600, "Daily": 86400, "Weekly": 604800,
         })
+        self.auto_ocr = pn.ui.Checkbox(label="Run local OCR on scans during sync")
+        self.language = ocr_language()
+        self.auto_ocr.link(self.language, value="visible")
+        self.language.visible = self.auto_ocr.value
         self.estimate = pn.ui.Typography("", variant="body2")
         self.start = _button("Start sync", self._start)
         self.form = pn.ui.Paper(
             _flex(self.root, self.folder, self.patterns, self.schedule),
+            _flex(self.auto_ocr, self.language),
             _flex(_button("Estimate", self._estimate, variant="outlined"), self.start, self.estimate),
             margin=0, sizing_mode="stretch_width", variant="outlined", visible=False, sx={"p": 2, "gap": 1},
         )
@@ -156,7 +172,8 @@ class DocumentsView(pn.viewable.Viewer):
         self.form.visible = not self.form.visible
 
     def _folder(self):
-        return Folder(self.root.value, self.folder.value, self.patterns.value, self.schedule.value)
+        return Folder(self.root.value, self.folder.value, self.patterns.value, self.schedule.value,
+                      self.language.value if self.auto_ocr.value else None)
 
     async def _estimate(self, event):
         choice = self._folder()
@@ -181,6 +198,7 @@ class DocumentsView(pn.viewable.Viewer):
             self.message.object = "Cannot connect. Check the approved folder and your access."
         else:
             self.form.visible = False
+            self.auto_ocr.value = False
             await self._control(collection, "sync", event)
         finally:
             self.start.disabled = False
@@ -192,6 +210,42 @@ class DocumentsView(pn.viewable.Viewer):
         except _ERRORS:
             self.message.object = "Cannot change this sync. Check the mount and your access."
         self._refresh()
+
+    def _cancel_ocr(self, event=None):
+        if self._ocr_task:
+            self._ocr_task.cancel()
+
+    async def _recognize(self, event):
+        detail = self.detail
+        item = detail.item
+        if self._ocr_task or not self._active or not item or not item.ocr_pages:
+            return
+        self._ocr_task = task = asyncio.current_task()
+
+        def update(done):
+            if self._ocr_task is task and self._active:
+                detail.progress.object = f"Running OCR · {done} of {item.ocr_pages} pages"
+
+        def progress(done):
+            self._doc.add_next_tick_callback(partial(update, done))
+
+        with pn.io.hold():
+            self.message.object = ""
+            detail.run.disabled = detail.language.disabled = detail.cancel.visible = True
+            update(0)
+        try:
+            await self.session.recognize(item, detail.language.value, progress)
+        except asyncio.CancelledError:
+            if self._active:
+                self.message.object = "OCR cancelled. Run OCR again to retry."
+        except _ERRORS as exc:
+            code = exc.code if isinstance(exc, DocumentError) else "unavailable"
+            self.message.object = _REMEDY.get(code, "Check the local parser image and your access, then retry OCR.")
+        finally:
+            self._ocr_task = None
+            with pn.io.hold():
+                detail.run.disabled = detail.language.disabled = detail.cancel.visible = False
+            self._refresh()
 
     def _filter(self, event):
         self._offset = 0
@@ -228,6 +282,7 @@ class DocumentsView(pn.viewable.Viewer):
         if not self._active:
             return
         self._active = False
+        self._cancel_ocr()
         self._generation += 1
         self.session.on_change = self.session.on_close = None
         if self._watcher:
@@ -306,7 +361,10 @@ class DocumentsView(pn.viewable.Viewer):
         options = {"All": "", **{key[:8]: key for key in sorted(snapshot.collections)}}
         if options != self.collection.options:
             self.collection.options = options
-        self.summary.object = " · ".join(f"{snapshot.counts[k]:,} {k.lower()}" for k in ("Direct", "Indexing", "Ready", "Failed"))
+        summary = [f"{snapshot.counts[k]:,} {k.lower()}" for k in ("Direct", "Indexing", "Ready", "Failed")]
+        if snapshot.counts["Needs OCR"]:
+            summary.append(f"{snapshot.counts['Needs OCR']:,} need OCR")
+        self.summary.object = " · ".join(summary)
         cards = {}
         for scan in snapshot.scans:
             card = cards[scan.collection] = self._cards.get(scan.collection) or _ScanCard(scan, self._control)

@@ -42,14 +42,17 @@ from pydantic_ai.exceptions import RunCancelled, UserError
 
 from ..documents import Document, DocumentError, DocumentLibrary
 from ..documents.connectors.local import LocalConnector
-from ..documents.index import _read
+from ..documents.extractors import ocr
+from ..documents.index import PassageIndex, _read
 from ..documents.jobs import JobQueue
 from ..documents.models import Page
 from ..documents.policy import Access, Policy, unavailable
 from ..documents.progress import SyncProgress
 from ..documents.store import SQLiteStore
 from ..documents.strategy import ReadPolicy
-from ..documents.sync import SyncJob, prioritize
+from ..documents.sync import (
+    SyncJob, ocr_count, prioritize, run_ocr,
+)
 from .access import can_access
 from .app import lumen_explore_agent
 from .audit import record_document
@@ -100,8 +103,11 @@ def _answer(output: str, turn: DocumentTurn) -> str:
             title = " ".join(citation.title.split())
             quote = " ".join(citation.quote.split())
             suffix = "…" if len(quote) > 240 else ""
+            source = f'[{number}] {title}, page {citation.page}'
+            if citation.ocr_confidence is not None:
+                source += f' · OCR, lowest word confidence {citation.ocr_confidence:.0f}/100. Check the original.'
             parts.append(_chat_text(
-                f'[{number}] {title}, page {citation.page}\n\n“{quote[:240]}”{suffix}'
+                f'{source}\n\n“{quote[:240]}”{suffix}'
             ))
     elif turn.searches:
         terms = ", ".join(f'“{query}”' for query in turn.searches)
@@ -358,6 +364,7 @@ class Folder:
     subfolder: str = ""
     patterns: str = ""
     seconds: int = 0
+    ocr_language: str | None = None
 
     def connect(self, service):
         globs = tuple(p.strip() for p in self.patterns.split(",") if p.strip())
@@ -381,6 +388,7 @@ class LibraryFile:
     size: int
     status: str
     version: str | None
+    ocr_pages: int = 0
 
 
 @dataclass(frozen=True)
@@ -393,6 +401,7 @@ class Scan:
     size: int
     errors: dict[str, int]
     running: bool
+    ocr_language: str | None = None
 
 
 @dataclass(frozen=True)
@@ -434,6 +443,8 @@ class ProjectDocuments:
                 db.execute("""CREATE TABLE IF NOT EXISTS folder_syncs (
                     collection_id TEXT PRIMARY KEY REFERENCES collections, alias TEXT, subfolder TEXT,
                     patterns TEXT, seconds INTEGER)""")
+                if not any(r[1] == "ocr_language" for r in db.execute("PRAGMA table_info(folder_syncs)")):
+                    db.execute("ALTER TABLE folder_syncs ADD COLUMN ocr_language TEXT")
         except (ValueError, TypeError, RuntimeError, DocumentError, OSError, sqlite3.Error):
             raise ProjectError([project.problem(("documents",), "Check private document storage and input roots.")]) from None
 
@@ -514,7 +525,7 @@ class ProjectDocuments:
             row = store._current(db, document_id, version=version)
         key, size = row["blob_key"], row["size"]
         if (
-            row["parser_profile"] != config.launcher.profile or not 0 < size <= store._max_bytes or
+            not ocr.matches(row["parser_profile"], config.launcher.profile) or not 0 < size <= store._max_bytes or
             not re.fullmatch("[0-9a-f]{32}", key)
         ):
             raise unavailable()
@@ -566,9 +577,9 @@ class ProjectDocuments:
 
     def _folders(self, db, config):
         folders = {key: Folder(alias, seconds=seconds) for key, (alias, seconds) in config.schedule.items()}
-        for key, alias, subfolder, patterns, seconds in db.execute("SELECT * FROM folder_syncs"):
+        for key, alias, subfolder, patterns, seconds, language in db.execute("SELECT * FROM folder_syncs"):
             if alias in config.roots:
-                folders[key] = Folder(alias, subfolder, patterns, seconds)
+                folders[key] = Folder(alias, subfolder, patterns, seconds, language)
         return folders
 
     def _notify(self):
@@ -605,7 +616,7 @@ class ProjectDocuments:
             if any(rule and rule.deny_groups for rule in rules):
                 raise unavailable()
         source = folder.connect(self)
-        job = SyncJob(JobQueue(store), collection, source, launcher=config.launcher)
+        job = SyncJob(JobQueue(store), collection, source, launcher=config.launcher, ocr_language=folder.ocr_language)
         job.interval = folder.seconds or None
         return job
 
@@ -830,7 +841,8 @@ class DocumentSession:
                 errors = dict(db.execute(
                     f"SELECT {field}, count(*) FROM sync_work WHERE collection_id=? AND state='failed' GROUP BY 1", (key,),
                 ))
-            scans.append(Scan(key, folders[key].alias, state, files, queued, size, errors, key in running))
+            scans.append(Scan(key, folders[key].alias, state, files, queued, size, errors, key in running,
+                              folders[key].ocr_language))
         return scans
 
     def library(self, *, name="", collection="", kind="", status="", offset=0, selected="", number=1, boost=False):
@@ -852,18 +864,18 @@ class DocumentSession:
                 db.execute("CREATE TEMP TABLE managed (collection_id TEXT PRIMARY KEY)")
                 db.executemany("INSERT INTO managed VALUES (?)", ((k,) for k in managed))
                 work = "SELECT * FROM sync_work JOIN managed USING (collection_id)"
-            builds = "passage_builds" if "passage_builds" in tables else "(SELECT NULL extraction_id, NULL build WHERE 0)"
+            builds = "passage_builds" if "passage_builds" in tables else "(SELECT NULL extraction_id, NULL build, NULL partial WHERE 0)"
             rows = db.execute(f"""
                 WITH work AS ({work})
                 SELECT c.*, d.document_id, d.restriction, d.external_id, d.title, v.size, v.version,
-                       v.extraction_id, b.build, w.state
+                       v.extraction_id, b.build, b.partial, v.parser_profile, w.state
                 FROM collections c JOIN documents d USING (collection_id)
                 JOIN versions v ON v.version=d.current_version
                 LEFT JOIN {builds} b USING (extraction_id)
                 LEFT JOIN work w USING (collection_id, external_id)
                 WHERE c.project=? AND d.deleted_at IS NULL
                 UNION ALL
-                SELECT c.*, NULL, NULL, w.external_id, json_extract(w.item, '$.label'), w.size, NULL, NULL, NULL, w.state
+                SELECT c.*, NULL, NULL, w.external_id, json_extract(w.item, '$.label'), w.size, NULL, NULL, NULL, NULL, NULL, w.state
                 FROM collections c JOIN work w USING (collection_id)
                 LEFT JOIN documents d ON d.collection_id=w.collection_id AND d.external_id=w.external_id
                                      AND d.deleted_at IS NULL
@@ -876,12 +888,17 @@ class DocumentSession:
                     continue
                 collections.add(key)
                 state = row["state"]
-                stage = {"queued": "Indexing", "failed": "Failed"}.get(state, "Ready" if row["build"] else "Direct")
+                published = "Needs OCR" if row["partial"] else "Ready" if row["build"] else "Direct"
+                stage = {"queued": "Indexing", "failed": "Failed"}.get(state, published)
                 counts[stage] += 1
                 title = row["title"]
                 if selected or (len(files) < PAGE_SIZE and matches >= offset):
                     pending = blake2s((key + row["external_id"]).encode(), digest_size=16).hexdigest()
-                    item = LibraryFile(doc or pending, title, key, row["size"], stage, row["version"])
+                    estimate = 0
+                    if (selected == doc and row["partial"] and self._store._allowed(row, write=True) and
+                            row["parser_profile"] == self._rights.settings.launcher.profile):
+                        estimate = ocr_count(db, row["build"])
+                    item = LibraryFile(doc or pending, title, key, row["size"], stage, row["version"], estimate)
                     if selected and (selected == doc or (key in managed and selected == pending)):
                         selection = item
                         if boost and state == "queued":
@@ -928,12 +945,20 @@ class DocumentSession:
         if not self._rights.can_sync or folder.seconds not in (0, 3600, 86400, 604800):
             raise unavailable()
         folder.connect(self._service)
+        if folder.ocr_language is not None:
+            ocr.profile(self._rights.settings.launcher.profile, folder.ocr_language)
         key = self.create_collection()
         with self._store.transaction(write=True) as db:
             self._store._collection(db, key)
-            db.execute("INSERT INTO folder_syncs VALUES (?,?,?,?,?)",
-                       (key, folder.alias, folder.subfolder, folder.patterns, folder.seconds))
+            db.execute("INSERT INTO folder_syncs VALUES (?,?,?,?,?,?)",
+                       (key, folder.alias, folder.subfolder, folder.patterns, folder.seconds, folder.ocr_language))
         return key
+
+    async def recognize(self, item, language, progress):
+        index = await asyncio.to_thread(PassageIndex, self._store)
+        await run_ocr(index, item.key, item.version, language, launcher=self._rights.settings.launcher,
+                      progress=progress)
+        self._service._notify()
 
     async def control(self, collection, action):
         """Keep store, mount and policy checks off the document loop."""
@@ -968,7 +993,7 @@ class DocumentSession:
         if self._content_prefix is None:
             return None
         current = self._store.resolve(document_id, version=version)
-        if current.parser_profile != self._rights.settings.launcher.profile:
+        if not ocr.matches(current.parser_profile, self._rights.settings.launcher.profile):
             return None
         return f"{self._content_prefix}/lumen/documents/{current.document_id}/versions/{current.version}/content"
 
