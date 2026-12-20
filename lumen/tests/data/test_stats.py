@@ -1,6 +1,9 @@
 """Tests for lumen.data.stats: tiered statistics, caching and rendering."""
 import asyncio
 import json
+import math
+import operator
+import os
 import sqlite3
 import sys
 import threading
@@ -14,6 +17,7 @@ from concurrent.futures import (
 )
 from contextlib import closing
 from pathlib import Path
+from typing import NamedTuple
 from unittest.mock import MagicMock, patch
 
 import numpy as np
@@ -1114,6 +1118,16 @@ def base_source():
     source.close()
 
 
+@pytest.fixture
+def file_base_source(tmp_path):
+    """`base_source` in a database file, so its statistics are persisted."""
+    source = DuckDBSource(uri=str(tmp_path / "base.duckdb"), read_only=False)
+    source._connection.execute("CREATE TABLE base AS SELECT range::INTEGER AS i FROM range(10)")
+    source.tables = {"base": "SELECT * FROM base"}
+    yield source
+    source.close()
+
+
 class _Hold:
     """
     Wraps `original`, holding its first `first` calls (all when None) until
@@ -1397,7 +1411,9 @@ class TestBoundStatistics:
         ("SELECT i FROM base WHERE i < struct_extract_at(?, 1)", [{"a": 2, "b": 8}], [{"b": 8, "a": 2}]),
         ("SELECT i FROM base WHERE i < CASE WHEN signbit(?) THEN 8 ELSE 2 END AND ? IS NOT NULL",
          [0.0, uuid.UUID(int=1)], [-0.0, uuid.UUID(int=1)]),
-    ], ids=["struct-order", "signed-zero"])
+        ("SELECT i FROM base WHERE i < CASE WHEN typeof(?) LIKE '%True%' THEN 8 ELSE 2 END",
+         [{1: 2}], [{True: 2}]),
+    ], ids=["struct-order", "signed-zero", "struct-key-type"])
     def test_isolated_bindings_are_compared_as_bound(self, base_source, sql, before, after):
         store = TableStatsStore(cache_dir=None)
         derived = _bound(base_source, sql, before)
@@ -1407,29 +1423,129 @@ class TestBoundStatistics:
         assert store.get(derived, "q") is None
         assert store.compute(derived, "q").rows == 8
 
-    def test_failed_removal_is_not_loaded_again(self, tmp_path, caplog):
+    @pytest.mark.parametrize("fails", ["unlink", "rename", "marker"])
+    def test_failed_removal_is_not_loaded_on_reopen(self, tmp_path, caplog, fails):
         source, csv = _csv_source(tmp_path, 2)
         cache = tmp_path / "cache"
         store = TableStatsStore(cache_dir=cache)
         assert store.compute(_bound(source, _CSV_SQL, [csv, 10]), "q").rows == 2
+        [entry] = cache.glob("*.json")
         _write_csv(tmp_path / "data.csv", 4)
-        unlink = Path.unlink
-        failed = []
+        unlink, rename, os_open = Path.unlink, Path.rename, os.open
 
-        def flaky(path, **kwargs):
-            if path.suffix == ".json" and not failed:
-                failed.append(path)
+        def locked_unlink(path, **kwargs):
+            if path == entry:
                 raise PermissionError("locked")
             return unlink(path, **kwargs)
 
-        with patch.object(Path, "unlink", autospec=True, side_effect=flaky):
+        def locked_rename(path, target):
+            if fails in ("rename", "marker") and path == entry:
+                raise PermissionError("locked")
+            return rename(path, target)
+
+        def locked_open(path, *args, **kwargs):
+            if fails == "marker" and str(path).endswith(".invalid"):
+                raise PermissionError("read-only")
+            return os_open(path, *args, **kwargs)
+
+        with patch.object(Path, "unlink", autospec=True, side_effect=locked_unlink), \
+             patch.object(Path, "rename", autospec=True, side_effect=locked_rename), \
+             patch("os.open", side_effect=locked_open):
             store.invalidate(_bound(source, _CSV_SQL, [csv, 10]), "q")
-            assert "Could not remove invalidated table statistics" in caplog.text
-            assert failed[0].exists()
-            assert store.compute(_bound(source, _CSV_SQL, [csv, 10]), "q").rows == 4
+            # Reopened before anything is recomputed.
+            reopened = TableStatsStore(cache_dir=cache).compute(_bound(source, _CSV_SQL, [csv, 10]), "q").rows
+        if fails == "marker":
+            # Neither renamed nor marked, so the warning says so.
+            assert "other processes may still load them" in caplog.text
+            assert reopened == 2
+            source.close()
+            return
+        assert "ignored until recomputed" in caplog.text
+        assert reopened == 4
+        assert store.compute(_bound(source, _CSV_SQL, [csv, 10]), "q").rows == 4
+        assert not list(cache.glob("*.invalid"))
         with patch.object(TableProfiler, "profile", side_effect=AssertionError("recomputed")):
             assert TableStatsStore(cache_dir=cache).compute(_bound(source, _CSV_SQL, [csv, 10]), "q").rows == 4
         source.close()
+
+    @pytest.mark.parametrize("reopen", [False, True], ids=["memory", "disk"])
+    def test_definition_changed_and_restored_while_its_sql_is_read(self, file_base_source, tmp_path, reopen):
+        cache = tmp_path / "cache"
+        below, above = "SELECT i FROM base WHERE i < ?", "SELECT i FROM base WHERE i >= ?"
+        derived = _bound(file_base_source, below, [2])
+        original = derived.get_sql_expr
+
+        def changed_meanwhile(table):
+            derived.tables["q"] = above
+            try:
+                return original(table)
+            finally:
+                derived.tables["q"] = below
+
+        store = TableStatsStore(cache_dir=cache)
+        with patch.object(derived, "get_sql_expr", side_effect=changed_meanwhile):
+            store.compute(derived, "q")
+        peer = _bound(file_base_source, below, [2])
+        assert (TableStatsStore(cache_dir=cache) if reopen else store).compute(peer, "q").rows == 2
+
+    def test_definition_is_read_once_when_pinned(self, base_source):
+        class Reads(dict):
+            count = 0
+
+            def get(self, *args):
+                Reads.count += 1
+                return super().get(*args)
+
+            def __getitem__(self, key):
+                Reads.count += 1
+                return super().__getitem__(key)
+
+        derived = _bound(base_source, "SELECT i FROM base WHERE i < ?", [2])
+        expected = f"({derived.get_sql_expr('q')}) AS lumen_t"
+        derived.tables = Reads(derived.tables)
+        adapter = TableStatsStore(cache_dir=None)._adapter(derived)
+        adapter.pin("q", list)
+        assert Reads.count == 1
+        assert adapter.relation("q") == expected
+        assert adapter.key_definition("q") == "SELECT i FROM base WHERE i < ?"
+
+    @pytest.mark.parametrize("reopen", [False, True], ids=["memory", "disk"])
+    def test_nans_of_either_sign_are_keyed_apart(self, file_base_source, tmp_path, reopen):
+        cache = tmp_path / "cache"
+        sql = "SELECT i FROM base WHERE i < CASE WHEN signbit(?) THEN 8 ELSE 2 END"
+        positive, negative = math.copysign(math.nan, 1), math.copysign(math.nan, -1)
+        store = TableStatsStore(cache_dir=cache)
+        assert store.compute(_bound(file_base_source, sql, [positive]), "q").rows == 2
+        if reopen:
+            store = TableStatsStore(cache_dir=cache)
+        assert store.compute(_bound(file_base_source, sql, [negative]), "q").rows == 8
+
+    @pytest.mark.parametrize("kind", ["bytearray", "namedtuple"])
+    def test_parameter_subclasses_keep_their_driver_adapters(self, tmp_path, kind):
+        pytest.importorskip("sqlalchemy")
+        path = tmp_path / "nums.sqlite"
+        with closing(sqlite3.connect(path)) as conn, conn:
+            conn.execute("CREATE TABLE nums (i INTEGER)")
+            conn.executemany("INSERT INTO nums VALUES (?)", [(i,) for i in range(10)])
+        if kind == "bytearray":
+            class Limit(bytearray):
+                pass
+            value, adapt = Limit(b"2"), int
+        else:
+            class Limit(NamedTuple):
+                value: int
+            value, adapt = Limit(2), operator.attrgetter("value")
+        sqlite3.register_adapter(Limit, adapt)
+        try:
+            source = SQLAlchemySource(url=f"sqlite:///{path}", tables=["nums"]).create_sql_expr_source(
+                {"q": "SELECT i FROM nums WHERE i < ?"}, params={"q": [value]}
+            )
+            assert len(source.get("q")) == 2
+            store = TableStatsStore(cache_dir=tmp_path / "cache")
+            assert store.compute(source, "q").rows == 2
+            assert store.compute(source, "q").rows == 2
+        finally:
+            sqlite3.adapters.pop((Limit, sqlite3.PrepareProtocol), None)
 
     def test_invalidating_a_table_removes_evicted_variants(self, tmp_path):
         source, csv = _csv_source(tmp_path, 2)

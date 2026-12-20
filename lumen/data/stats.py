@@ -36,6 +36,7 @@ import json
 import math
 import os
 import re
+import struct
 import threading
 import time
 import uuid
@@ -377,36 +378,80 @@ class StatsAdapter:
     exact_metadata_ranges = False
 
     #: Per table, the definition, bare name, relation (or the error reading
-    #: it raised) and parameters fixed by `pin`.
-    _pinned: Mapping[str, tuple[str, str | None, str | Exception, Any]] = MappingProxyType({})
+    #: it raised), parameters and the definition the cache key uses, fixed
+    #: by `pin`.
+    _pinned: Mapping[str, tuple[str, str | None, str | Exception, Any, str]] = MappingProxyType({})
 
     def __init__(self, source: Source):
         self.source = source
         self.dialect = getattr(source, "dialect", None)
 
-    def pin(self, table: str, snapshot: Callable[[Any], Any], attempts: int = 3) -> Any:
+    def pin(self, table: str, snapshot: Callable[[Any], Any]) -> Any:
         """
         Fix `table`'s definition, relation and bound parameters as they are
         now, so rebinding the source cannot change what this adapter reads,
         and return the parameters. `snapshot` copies the live parameters.
-        Each is read between two reads of the definition, and read again
-        when those differ, so all of them come from one definition.
+
+        The definition is read once and the bare name and relation are
+        derived from that read. A source whose SQL cannot be derived from
+        its definition alone has the relation read separately, which a
+        concurrent change could make differ from the definition, so its
+        `key_definition` names the relation too.
         """
         self._pinned = {k: v for k, v in self._pinned.items() if k != table}
-        for _ in range(attempts):
-            definition = self.definition(table)
-            bare = self.bare_name(table)
-            params = snapshot(self.params(table))
-            relation: str | Exception
+        tables = getattr(self.source, "tables", None)
+        entry = tables.get(table) if isinstance(tables, dict) else None
+        if isinstance(entry, str):
+            definition, named = entry, entry
+        else:
+            # Non-SQL sources may map names to DataFrames, whose repr is no definition.
+            named = None if isinstance(tables, dict) and table in tables else table
+            expression: str | Exception
+            try:
+                definition = expression = self.source.get_sql_expr(table)
+            except Exception as e:
+                # Sources without SQL have no relation; reading it raises again.
+                definition, expression = table, e
+        bare = _bare_name(named)
+        params = snapshot(self.params(table))
+        relation: str | Exception
+        key_definition = definition
+        if bare:
+            relation = _quote_qualified(bare, self.dialect)
+        elif not isinstance(entry, str):
+            relation = expression if isinstance(expression, Exception) else f"({expression}) {self.alias('lumen_t')}"
+        elif (rendered := self._render(table, entry)) is not None:
+            relation = rendered if isinstance(rendered, Exception) else f"({rendered}) {self.alias('lumen_t')}"
+        else:
             try:
                 relation = self.relation(table)
             except Exception as e:
-                # Sources without SQL have no relation; reading it raises again.
                 relation = e
-            if self.definition(table) == definition:
-                self._pinned = {**self._pinned, table: (definition, bare, relation, params)}
-                return params
-        raise RuntimeError(f"The definition of {table!r} changed while it was read.")
+            captured = relation if isinstance(relation, str) else None
+            key_definition = json.dumps([definition, captured])
+        self._pinned = {**self._pinned, table: (definition, bare, relation, params, key_definition)}
+        return params
+
+    def key_definition(self, table: str) -> str:
+        """The definition `table`'s statistics are keyed by."""
+        if (pinned := self._pinned.get(table)) is not None:
+            return pinned[4]
+        return self.definition(table)
+
+    def _render(self, table: str, definition: str) -> str | Exception | None:
+        """
+        What `get_sql_expr(table)` returns (or raises) for `definition`,
+        computed without reading the source again, or None when it cannot be.
+        """
+        from ..sources.base import BaseSQLSource
+        from ..transforms.sql import SQLSelectFrom
+        getter = getattr(self.source.get_sql_expr, "__func__", None)
+        try:
+            if getter is not BaseSQLSource.get_sql_expr or self.source.normalize_table(table) != table:
+                return None
+            return SQLSelectFrom(sql_expr=self.source.sql_expr, read=self.dialect).apply(definition)
+        except Exception as e:
+            return e
 
     # Identity ---------------------------------------------------------------
 
@@ -451,14 +496,7 @@ class StatsAdapter:
         if (pinned := self._pinned.get(table)) is not None:
             return pinned[1]
         tables = getattr(self.source, "tables", None)
-        definition = tables[table] if isinstance(tables, dict) and table in tables else table
-        if not isinstance(definition, str):
-            return None
-        if match := _SELECT_STAR_RE.match(definition):
-            definition = match.group(1)
-        if _BARE_NAME_RE.match(definition):
-            return definition.strip()
-        return None
+        return _bare_name(tables[table] if isinstance(tables, dict) and table in tables else table)
 
     def relation(self, table: str) -> str:
         """A FROM-clause item for `table`."""
@@ -525,6 +563,17 @@ class StatsAdapter:
         """
         return self.limit(f"SELECT * FROM {relation}", rows), False
 
+
+
+def _bare_name(definition: Any) -> str | None:
+    """The physical table name `definition` selects from, if it is no expression."""
+    if not isinstance(definition, str):
+        return None
+    if match := _SELECT_STAR_RE.match(definition):
+        definition = match.group(1)
+    if _BARE_NAME_RE.match(definition):
+        return definition.strip()
+    return None
 
 
 def _percent(rows: int, total: int | None) -> float:
@@ -1069,6 +1118,11 @@ class BigQueryStatsAdapter(StatsAdapter):
             return None
         principal = getattr(getattr(self.source, "_credentials", None), "service_account_email", None)
         return f"bigquery:{project}" + (f"/{principal}" if principal else "")
+
+    def _render(self, table: str, definition: str) -> str | Exception | None:
+        from ..sources.bigquery import BigQuerySource
+        getter = getattr(self.source.get_sql_expr, "__func__", None)
+        return definition if getter is BigQuerySource.get_sql_expr else None
 
     def _table(self, table: str):
         """
@@ -2158,15 +2212,21 @@ def _canonical(value: Any) -> Any:
     if kind is int:
         return ["int", str(value)]
     if kind is float:
-        return ["float", repr(value)]
+        # The bits, since repr gives every NaN the same "nan" whatever its sign.
+        return ["float", struct.pack(">d", value).hex()]
     if kind is str:
         return ["str", value]
     if kind is bytes:
         return ["bytes", value.hex()]
     if kind is decimal.Decimal:
         return ["decimal", str(value)]
-    if kind in (dt.datetime, dt.date, dt.time, pd.Timestamp):
-        return [kind.__name__, value.isoformat()]
+    if kind is dt.date:
+        return ["date", value.isoformat()]
+    if kind in (dt.datetime, dt.time, pd.Timestamp):
+        # The offset alone does not tell time zones or repeated hours apart.
+        zone = None if value.tzinfo is None else repr(value.tzinfo)
+        unit = value.unit if kind is pd.Timestamp else None
+        return [kind.__name__, value.isoformat(), value.fold, zone, unit]
     if kind in (list, tuple):
         return [kind.__name__, [_canonical(v) for v in value]]
     raise _Unkeyable(kind.__name__)
@@ -2180,48 +2240,71 @@ class _Unshareable(Exception):
 _EQUAL_TYPES = (uuid.UUID, dt.timedelta)
 
 
-def _snapshot(value: Any) -> Any:
+def _snapshot(params: Any) -> Any:
     """
-    A copy of bound parameters that later changes to `value` cannot reach.
-    Containers and buffers are copied one level at a time, so one value
-    that cannot be deep-copied does not leave the rest shared.
+    A copy of bound parameters that later changes to `params` cannot reach.
+    The outer collection becomes a plain dict, list or tuple, since drivers
+    only iterate it; the values keep their exact types (see `_copy`).
     """
-    if isinstance(value, Mapping):
-        return {k: _snapshot(v) for k, v in value.items()}
-    if isinstance(value, (list, tuple)):
-        items = [_snapshot(v) for v in value]
-        return tuple(items) if isinstance(value, tuple) else items
-    if isinstance(value, memoryview):
+    if isinstance(params, Mapping):
+        return {k: _copy(v) for k, v in params.items()}
+    if isinstance(params, (list, tuple)):
+        values = [_copy(v) for v in params]
+        return tuple(values) if isinstance(params, tuple) else values
+    return _copy(params)
+
+
+def _copy(value: Any) -> Any:
+    """
+    A copy of a bound value of exactly the same type, since a driver may
+    adapt a subclass differently from its base. Built-in containers and
+    buffers are copied one level at a time, so one value that cannot be
+    copied does not leave the rest shared; anything else is deep-copied.
+    """
+    kind = type(value)
+    if kind is dict:
+        return {_copy(k): _copy(v) for k, v in value.items()}
+    if kind in (list, tuple):
+        return kind(_copy(v) for v in value)
+    if kind is memoryview:
         try:
             copied = memoryview(value.tobytes())
             return copied if (value.format, value.ndim) == ("B", 1) else copied.cast(value.format, value.shape)
         except (TypeError, ValueError) as e:
             raise _Unshareable("memoryview") from e
-    if isinstance(value, bytearray):
+    if kind is bytearray:
         return bytearray(value)
     try:
-        return copy.deepcopy(value)
+        copied = copy.deepcopy(value)
     except Exception as e:
-        raise _Unshareable(type(value).__name__) from e
+        raise _Unshareable(kind.__name__) from e
+    if type(copied) is not kind:
+        raise _Unshareable(kind.__name__)
+    return copied
 
 
 def _same(a: Any, b: Any) -> bool:
     """
-    Whether `a` and `b` bind identically: same types, same values compared
-    canonically, and mappings in the same order, since a struct's field
-    order is part of its value. False when that cannot be told.
+    Whether bound values `a` and `b` bind identically: the same exact types
+    throughout, mappings with the same keys in the same order, since a
+    struct's field names and order are part of its value, and scalars
+    compared canonically. False when that cannot be told, e.g. for types
+    outside the built-ins, which may compare equal yet bind differently.
     """
-    if type(a) is not type(b):
+    kind = type(a)
+    if kind is not type(b):
         return False
-    if isinstance(a, (list, tuple)):
+    if kind in (list, tuple):
         return len(a) == len(b) and all(_same(x, y) for x, y in zip(a, b, strict=True))
-    if isinstance(a, dict):
-        return list(a) == list(b) and all(_same(a[k], b[k]) for k in a)
-    if isinstance(a, memoryview):
+    if kind is dict:
+        return len(a) == len(b) and all(
+            _same(ka, kb) and _same(va, vb) for (ka, va), (kb, vb) in zip(a.items(), b.items(), strict=True)
+        )
+    if kind is memoryview:
         return (a.format, a.shape) == (b.format, b.shape) and a.tobytes() == b.tobytes()
-    if isinstance(a, bytearray):
+    if kind is bytearray:
         return a == b
-    if type(a) in _EQUAL_TYPES:
+    if kind in _EQUAL_TYPES:
         return a == b
     try:
         return _canonical(a) == _canonical(b)
@@ -2406,20 +2489,50 @@ class TableStatsStore(param.Parameterized):
                     paths.update(Path(self.cache_dir).glob(f"{prefix}*.json"))
                 except OSError:
                     pass
-            failed = []
+            retired, failed = [], []
             for path in paths:
                 try:
                     path.unlink(missing_ok=True)
                 except OSError as e:
                     self._retired.add(path)
-                    failed.append(f"{path} ({e})")
+                    (retired if self._retire(path) else failed).append(f"{path} ({e})")
                 else:
                     self._retired.discard(path)
-        if failed:
+        if retired:
             self.param.warning(
                 "Could not remove invalidated table statistics; they are ignored "
-                f"until recomputed: {', '.join(failed)}"
+                f"until recomputed: {', '.join(retired)}"
             )
+        if failed:
+            self.param.warning(
+                "Could not invalidate table statistics on disk; this store ignores "
+                f"them, but other processes may still load them: {', '.join(failed)}"
+            )
+
+    @staticmethod
+    def _marker(path: Path) -> Path:
+        """A file whose presence tells every reader `path` was invalidated."""
+        return path.with_name(f"{path.name}.invalid")
+
+    def _retire(self, path: Path) -> bool:
+        """
+        Take a file that could not be removed out of every reader's way:
+        rename it, or failing that, mark it invalid until it is replaced.
+        """
+        try:
+            path.rename(path.with_name(f"{path.name}.{uuid.uuid4().hex}.retired"))
+        except FileNotFoundError:
+            return True
+        except OSError:
+            pass
+        else:
+            return True
+        try:
+            fd = os.open(self._marker(path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            os.close(fd)
+        except OSError:
+            return False
+        return True
 
     # Keys ----------------------------------------------------------------------
 
@@ -2504,7 +2617,7 @@ class TableStatsStore(param.Parameterized):
             binding = _binding(snapshot)
         except _Unkeyable:
             binding = self._isolated_binding(source, table, snapshot)
-        return (self._identity(source, adapter), table, adapter.definition(table), binding), adapter
+        return (self._identity(source, adapter), table, adapter.key_definition(table), binding), adapter
 
     def _generation(self, key: tuple) -> tuple[int, int, int]:
         return (
@@ -2614,7 +2727,7 @@ class TableStatsStore(param.Parameterized):
         with self._lock:
             if path in self._retired:
                 return None
-        if not path.exists():
+        if not path.exists() or self._marker(path).exists():
             return None
         try:
             stats = TableStats.from_dict(json.loads(path.read_text(encoding="utf-8")))
@@ -2643,6 +2756,8 @@ class TableStatsStore(param.Parameterized):
             with self._lock:
                 if self._generation(key) == generation:
                     os.replace(tmp, path)
+                    # Until the marker is gone the new file is ignored too.
+                    self._marker(path).unlink(missing_ok=True)
                     self._retired.discard(path)
             tmp.unlink(missing_ok=True)
         except OSError as e:
