@@ -38,7 +38,6 @@ import param
 import sqlglot
 import yaml
 
-from markdown_it import MarkdownIt
 from panel.config import panel_extension
 from panel.pane.vega import ds_to_records  # Not exported by panel.ui.
 from panel.ui import (
@@ -65,8 +64,13 @@ from ..util import (
 from ..views import VegaLiteView, View, hvPlotView
 from ..views.base import GRIDDED_KINDS, hvPlotBaseView, hvPlotUIView
 from ._agent_backend import AgentBackend, AgentState, questions_only
-from ._text import escape_markdown, markdown_pane, text_alert
-from .export import format_output, make_md_cell, make_preamble
+from ._text import (
+    code_block, escape_markdown, markdown_pane, text_alert,
+)
+from .export import (
+    _MARKDOWN, format_output, inert_html, inert_markdown, make_md_cell,
+    make_preamble,
+)
 from .models import _check_options, as_model
 from .selection import about, ask_box, watch_clicks
 from .sharing import sharing
@@ -84,27 +88,12 @@ if TYPE_CHECKING:
 
 
 # HTML off: the answer is LLM output and goes into the notebook's text/html
-_MARKDOWN = MarkdownIt("gfm-like", {"html": False})
-
-
 def _text_markdown(text: str = "", **params):
     """
     A Markdown pane for LLM or data text: formatting is kept, raw HTML shows
     as typed and MathJax is off in the browser too.
     """
     return markdown_pane(text, renderer_options={"html": False}, **params)
-
-
-def _fenced(language: str, text: str) -> str:
-    """``text`` as a fenced code block that no backtick run in it can close."""
-    longest = max((len(run) for run in re.findall(r"`+", text)), default=0)
-    fence = "`" * max(3, longest + 1)
-    return f"{fence}{language}\n{text}\n{fence}"
-
-
-def _no_math(card: str) -> str:
-    """HTML for a notebook output, which Jupyter's MathJax leaves untypeset."""
-    return f'<div class="tex2jax_ignore mathjax_ignore">\n{card}\n</div>'
 
 
 def _image_width(width: Any) -> str:
@@ -1089,7 +1078,7 @@ class Chat(param.Parameterized):
         cells, extensions = [], []
         for answer in self.answers:
             text = answer.value if not answer.error else f"{answer.value}\n\n{answer.error}"
-            cells.append(make_md_cell(f"## {answer.question}\n\n{answer._prose(text)}"))
+            cells.append(make_md_cell(f"## {escape_markdown(answer.question)}\n\n{inert_markdown(answer._prose(text))}"))
             component = answer.view if answer.view is not None else answer.pipeline
             if answer.status != "success" or component is None:
                 continue
@@ -1115,16 +1104,17 @@ class Chat(param.Parameterized):
 
         views: list = []
         for answer in self.answers:
-            views.append(_text_markdown(
-                f"## {escape_markdown(answer.question)}\n\n{answer._prose(answer.value)}", sizing_mode="stretch_width",
-            ))
+            # The question is shown literally, the answer keeps its formatting
+            views.append(markdown_pane(f"## {escape_markdown(answer.question)}", sizing_mode="stretch_width"))
+            if prose := answer._prose(answer.value):
+                views.append(_text_markdown(prose, sizing_mode="stretch_width"))
             if answer.view is not None:
                 views.append(LumenEditor(component=answer.view))
         return Report.from_views(views, title=title)
 
     def _html(self) -> str:
         """Each question as a heading over its answer's static card."""
-        return _no_math("\n".join(
+        return inert_html("\n".join(
             f"<h3>{html.escape(answer.question)}</h3>\n{answer._static_bundle(answer._chart_bundle())['text/html']}"
             for answer in self.answers
         ))
@@ -1243,7 +1233,7 @@ class Answers(list):
         ), sizing_mode="stretch_width")
 
     def _html(self) -> str:
-        return _no_math("\n".join(
+        return inert_html("\n".join(
             f"<h3>{html.escape(self._heading(i))}</h3>\n{answer._static_bundle(answer._chart_bundle())['text/html']}"
             for i, answer in enumerate(self)
         ))
@@ -1930,7 +1920,7 @@ class Answer(param.Parameterized):
             parts = [text_alert(self.error, severity=severity, title=self.value, sizing_mode="stretch_width")]
             if self.sql:
                 parts.append(Card(
-                    markdown_pane(_fenced("sql", self.sql)), title="Failed SQL" if self._sql_failed else "SQL",
+                    markdown_pane(code_block(self.sql, "sql")), title="Failed SQL" if self._sql_failed else "SQL",
                     collapsed=not self._sql_failed, sizing_mode="stretch_width",
                 ))
         else:
@@ -1947,7 +1937,7 @@ class Answer(param.Parameterized):
                 parts.append(text_alert(self._cap_note, severity="info", sizing_mode="stretch_width"))
             if self.sql:
                 parts.append(Card(
-                    markdown_pane(_fenced("sql", self.sql)), title="SQL", collapsed=True,
+                    markdown_pane(code_block(self.sql, "sql")), title="SQL", collapsed=True,
                     sizing_mode="stretch_width",
                 ))
             if (chart_spec := self._chart_spec()) is not None:
@@ -2013,7 +2003,7 @@ class Answer(param.Parameterized):
         Unlike with_spec, which returns a new Answer, a redraw here changes
         this answer, since the card shows it.
         """
-        code = markdown_pane(_fenced(language, text), sizing_mode="stretch_width")
+        code = markdown_pane(code_block(text, language), sizing_mode="stretch_width")
         edit = Button(label="Edit", icon="edit", variant="outlined")
         editor = CodeEditor(
             value=text, language=language, sizing_mode="stretch_width", visible=False,
@@ -2044,7 +2034,8 @@ class Answer(param.Parameterized):
             # The card shows this answer, so it takes the redrawn chart
             self.param.update(spec=redrawn.spec, view=redrawn.view)
             self._card[chart_index] = self._chart_part(redrawn.view)
-            code.object = _fenced(*self._chart_spec())
+            spec_language, spec_text = self._chart_spec()
+            code.object = code_block(spec_text, spec_language)
             editing(False)
 
         edit.on_click(start)
@@ -2174,11 +2165,11 @@ class Answer(param.Parameterized):
     def _static_bundle(self, chart: dict | None) -> dict:
         # A viewer shows one mime type per output, so the HTML carries the
         # whole card (answer, chart, SQL) and is what notebook viewers prefer
-        sql = f"\n\n{_fenced('sql', self.sql)}" if self.sql else ""
+        sql = f"\n\n{code_block(self.sql, 'sql')}" if self.sql else ""
         chart_spec = self._chart_spec()
         if chart_spec is not None:
-            sql += f"\n\n{_fenced(*chart_spec)}"
-        bundle = {"text/plain": repr(self), "text/markdown": f"{self._prose(self._text)}{sql}"}
+            sql += f"\n\n{code_block(chart_spec[1], chart_spec[0])}"
+        bundle = {"text/plain": repr(self), "text/markdown": f"{inert_markdown(self._prose(self._text))}{sql}"}
         prose = self._prose(self.value)
         card = [_MARKDOWN.render(prose)] if prose else []
         if self.error:
@@ -2200,7 +2191,7 @@ class Answer(param.Parameterized):
         if self._usage_note:
             card.append(f"<p><small>{html.escape(self._usage_note)}</small></p>")
             bundle["text/markdown"] += f"\n\n*{self._usage_note}*"
-        bundle["text/html"] = _no_math("\n".join(card))
+        bundle["text/html"] = inert_html("\n".join(card))
         return bundle
 
     def _repr_mimebundle_(self, include=None, exclude=None):
@@ -2221,15 +2212,15 @@ class Answer(param.Parameterized):
         # tooltips. IPython is present, since this runs in a kernel.
         from IPython.display import display
         if self._text:
-            # Front-ends prefer the HTML, which shows raw HTML and math in the text as typed
-            text_html = _no_math(_MARKDOWN.render(self._text))
-            display({"text/html": text_html, "text/markdown": self._text, "text/plain": self._text}, raw=True)
+            # Front-ends render raw HTML and math in either rich type, so both are inert
+            text_html = inert_markdown(self._text)
+            display({"text/html": text_html, "text/markdown": text_html, "text/plain": self._text}, raw=True)
         if (chart := self._chart_bundle()) is not None:
             display(chart, raw=True)
         if not self.sql:
             return {"text/plain": ""}
         return {
-            "text/markdown": _fenced("sql", self.sql),
+            "text/markdown": code_block(self.sql, "sql"),
             "text/html": self._sql_html(),
             "text/plain": self.sql,
         }

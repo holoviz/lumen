@@ -9,10 +9,12 @@ import pytest
 
 from panel.config import panel_extension
 
+from lumen.ai._text import code_block
 from lumen.ai.answer import (
-    Answer, Answers, _fenced, _image_width,
+    Answer, Answers, _image_width, chat,
 )
 from lumen.ai.selection import Selected, ask_box
+from lumen.sources.data import read
 
 IMG = '<img src=x onerror="alert(1)">'
 MATH = r"$$\href{javascript:alert(1)}{x}$$"
@@ -48,8 +50,8 @@ def test_an_error_answer_escapes_the_error_and_its_sql():
 
 
 def test_sql_and_spec_blocks_take_a_fence_longer_than_any_backtick_run():
-    assert _fenced("sql", "SELECT 1") == "```sql\nSELECT 1\n```"
-    assert _fenced("sql", "a ```` b").startswith("`````sql\n")
+    assert code_block("SELECT 1", "sql") == "```sql\nSELECT 1\n```"
+    assert code_block("a ```` b", "sql").startswith("`````sql\n")
     answer = Answer(question="q", value="v", sql=f"SELECT 1\n```\n{IMG}", status="success")
     markdown = answer._static_bundle(None)["text/markdown"]
     assert "\n````sql\nSELECT 1\n```\n" in markdown and markdown.endswith("\n````")
@@ -103,3 +105,75 @@ def test_kernel_fallback_sends_the_text_as_inert_html():
     (text,), = (c.args for c in display.call_args_list)
     assert text["text/html"].startswith('<div class="tex2jax_ignore mathjax_ignore">')
     assert "<strong>B</strong>" in text["text/html"] and "<img" not in text["text/html"]
+
+
+MARKUP = "**Bold** <b>example</b> $$x$$ \\(y\\)"
+
+
+def inert(markup: str) -> bool:
+    """Whether notebook HTML or Markdown shows ``MARKUP``'s raw HTML and math as typed."""
+    return (
+        markup.startswith('<div class="tex2jax_ignore mathjax_ignore">')
+        and "<strong>Bold</strong>" in markup
+        and "&lt;b&gt;example&lt;/b&gt;" in markup and "<b>" not in markup
+        and "$" not in markup and "\\" not in markup
+        and "\n\n" not in markup
+    )
+
+
+def shown(pane) -> str:
+    """The text a Markdown pane shows in the browser."""
+    markup = re.sub(r'<a class="header-anchor".*?</a>', "", rendered(pane))
+    return html.unescape(re.sub(r"<[^>]+>", "", markup)).strip()
+
+
+def test_every_notebook_mime_alternative_of_the_text_is_inert():
+    pytest.importorskip("IPython")
+    answer = Answer(question="q", value=MARKUP, error=f"{IMG} {MATH}", sql="SELECT '$$'", status="error")
+    bundle = answer._static_bundle(None)
+    prose, sql = bundle["text/markdown"].split("\n\n", 1)
+    assert inert(prose) and "<img" not in prose
+    # The SQL keeps its own fence and is shown as code
+    assert sql == "```sql\nSELECT '$$'\n```"
+    assert inert(bundle["text/html"]) and "<img" not in bundle["text/html"]
+
+    answer = Answer(question="q", value=MARKUP, status="success")
+    with (
+        patch("lumen.ai.answer._in_kernel", return_value=True),
+        patch.object(panel_extension, "_loaded_extensions", ["vega", "codeeditor"]),
+        patch.object(type(answer.__panel__()), "_repr_mimebundle_", side_effect=ImportError("jupyter_bokeh")),
+        patch("IPython.display.display") as display,
+    ):
+        answer._repr_mimebundle_()
+    (text,), = (c.args for c in display.call_args_list)
+    assert inert(text["text/html"]) and inert(text["text/markdown"])
+    assert text["text/plain"] == MARKUP
+
+
+def test_exported_notebook_cells_are_inert():
+    import nbformat
+    conversation = chat(read({"t": pd.DataFrame({"a": [1]})}))
+    conversation.answers = [
+        Answer(question=f"{IMG} $5", value=MARKUP, status="success"),
+        Answer(question="Why?", value=MARKUP, error=MATH, status="error"),
+    ]
+    notebook = nbformat.reads(conversation.to_notebook(), as_version=4)
+    cells = [cell.source for cell in notebook.cells if cell.cell_type == "markdown"]
+    for cell in cells:
+        heading, prose = cell.split("\n\n", 1)
+        assert inert(prose) and "<img" not in cell and "$" not in heading
+
+    report = nbformat.reads(conversation.to_report("Chat").to_notebook(), as_version=4)
+    sources = "\n".join(cell.source for cell in report.cells if cell.cell_type == "markdown")
+    assert sources.count("<strong>Bold</strong>") == 2
+    assert "<b>" not in sources and "<img" not in sources and "$" not in sources
+
+
+@pytest.mark.parametrize("question", ["Price $5 or $$6$$?", r"Files in C:\data\new?", "Why <b>this</b>?", "Total value?"])
+def test_report_headings_show_the_question_as_typed(question):
+    conversation = chat(read({"t": pd.DataFrame({"a": [1]})}))
+    conversation.answers = [Answer(question=question, value="Costs $5 at C:\\data", status="success")]
+    heading, prose = conversation.to_report("Chat").views[:2]
+    assert shown(heading) == question
+    assert shown(prose) == "Costs $5 at C:\\data"
+    assert no_math(heading) and no_math(prose)

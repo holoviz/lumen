@@ -39,7 +39,7 @@ from .context import (
 from .editors import LumenEditor
 from .export import (
     docx_add_chart, docx_add_markdown, docx_add_table, format_output,
-    make_md_cell, make_preamble, write_notebook,
+    make_md_cell, make_preamble, markdown_source, write_notebook,
 )
 from .llm import Llm, Message
 from .tools import FunctionTool, Tool
@@ -1188,7 +1188,7 @@ class Report(TaskGroup):
                 pending_headers.append(make_md_cell(f"{prefix}{out.object}"))
                 continue
             elif isinstance(out, Markdown):
-                cell = make_md_cell(out.object)
+                cell = make_md_cell(markdown_source(out))
             elif isinstance(out, LumenEditor):
                 cell, ext = format_output(out)
             elif isinstance(out, str):
@@ -1198,7 +1198,7 @@ class Report(TaskGroup):
                 if isinstance(obj, str):
                     cell = make_md_cell(obj)
                 elif isinstance(obj, Markdown):
-                    cell = make_md_cell(obj.object)
+                    cell = make_md_cell(markdown_source(obj))
             # Skip non-LumenEditor Viewables (not meaningfully exportable)
 
             if cell is None:
