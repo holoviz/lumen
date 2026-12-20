@@ -61,7 +61,7 @@ class DocumentDetail(pn.viewable.Viewer):
                 self.progress.object += f" · Split the PDF into files with at most {ocr.MAX_PAGES} scanned pages each."
         self.title.object = item.title if item else "Document unavailable"
         self.note.object = ""
-        if item and item.status in ("Indexing", "Failed"):
+        if item and item.status in ("Queued", "Indexing", "Failed"):
             self.note.object = item.status + (". Showing the last good version." if item.version else "")
         self.version.object = f"Version {item.version}" if item and item.version else ""
         self.pager.visible = isinstance(page, Page) and page.page_count > 1

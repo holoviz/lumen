@@ -215,7 +215,7 @@ documents:
   assistant_models: []
 ```
 
-Run `lumen serve flowdash.yaml` with your Panel sign-in options and a single Tornado process. The server checks Podman at startup and refuses session reuse, warmup, reload, extra threads, Panel's admin dashboard, session history, REST endpoints and plugins. Only `general`, `permissions`, `theme` and `users` can accompany `documents`, so serve data sources, table uploads, SQL components and agents separately. The upload flag and model list set policy for integrations without adding an upload form or sending anything to a model.
+Run `lumen serve flowdash.yaml` with your Panel sign-in options and a single Tornado process. The server checks Podman at startup and refuses session reuse, warmup, reload, extra threads, Panel's admin dashboard, session history, REST endpoints and plugins. Only `general`, `permissions`, `theme` and `users` can accompany `documents`, so serve data sources, table uploads, SQL components and agents separately. Document uploads are off by default and separate from table uploads.
 
 When `app.editor.context["lumen.document_session"]` is present, server-side integrations can call `list()` on it to get the file metadata visible to that session. An admin can call `create_collection()` to get a private collection ID, but cannot read another person's private files. Use `create_collection(delegated=True)` for delegated credentials. These collections always stay owner-only. Use `set_policy(collection_id, Policy(readers=frozenset({"bob"})))` with `lumen.documents.policy.Policy` to invite a reader to an ordinary collection. `for_assistant(model, consent=True)` also requires a listed model, assistant permission and `assistant=True` on every applicable stored policy.
 
@@ -224,6 +224,23 @@ Open **Data > Documents** (`/data/documents`) to browse the files you can read. 
 As a named admin, choose **Connect folder**, an approved root alias and optionally a relative subfolder. Enter comma-separated filename patterns such as `Report*.pdf, Summary*.PDF` to narrow the recursive scan. **Estimate** counts matching PDFs and bytes without downloading files. Choose a manual, hourly, daily or weekly schedule and select **Start sync**. Each connection creates a private collection. Discovery pauses for confirmation above 10,000 files or 25 GiB. You can cancel instead and connect a smaller folder.
 
 Only the collection's admin owner sees the queue and can pause, resume, cancel or retry it. Opening a queued file prioritizes it. **Retry failed** retries only the failed files from that scan. Use **Sync now** instead if files have changed. Pausing keeps the checkpoint across restarts. Closing the page stops progress updates, not the sync.
+
+#### Upload private PDFs
+
+Set `documents.uploads: true` for admins only. To allow members of specific groups instead, use a mapping under `documents`. The group check also applies to admins. The project access rules still apply.
+
+```yaml
+  uploads:
+    groups: [finance]
+    max_bytes: 4194304
+    quota_bytes: 104857600
+```
+
+In **Data > Documents**, choose **Upload PDFs**. Check the destination before dropping files or opening the file picker. A drop starts the upload immediately. The default creates one private collection with assistant access off. You can also choose a collection you own, except for delegated collections and connected sources. New files inherit that collection's readers and assistant settings. Uploading never sends text to a model or grants model consent.
+
+Each drop accepts up to 10 files and buffers at most 8 MiB in the browser. Each PDF must fit the smallest of 4 MiB, `uploads.max_bytes` and `limits.max_bytes`. The default 100 MiB per-user quota counts staged inputs and retained document versions, including trash. A file that exceeds a limit or fails validation does not prevent other files from finishing.
+
+A second drop creates new files even if the names match. To update a file, choose **Replace** on its row and drop one PDF. A failed replacement leaves the current version readable. Files appear as **Queued** or **Indexing** until processing finishes. If you disconnect, reopen **Documents** with the same account to resume pending work after the previous worker's lease expires.
 
 #### Share and remove files
 

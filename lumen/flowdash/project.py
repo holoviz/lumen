@@ -33,6 +33,13 @@ DOCUMENT_SESSION = "lumen.document_session"
 
 
 @dataclass(frozen=True, repr=False)
+class UploadPolicy:
+    groups: frozenset[str] = frozenset()
+    max_bytes: int = 4 * 1024**2
+    quota_bytes: int = 100 * 1024**2
+
+
+@dataclass(frozen=True, repr=False)
 class DocumentSettings:
     project_id: str
     storage: Path
@@ -42,7 +49,7 @@ class DocumentSettings:
     access: Permission
     collections: dict[str, Permission]
     documents: dict[str, Permission]
-    uploads: bool
+    uploads: UploadPolicy | None
     models: frozenset[str]
     retention_days: int = 30
 
@@ -135,9 +142,19 @@ def load_documents(section: Section) -> DocumentSettings:
     access = permission(data.get("access"), ("access",))
     if not (access.allow_users or access.allow_groups):
         raise SectionError("Documents require an explicit allowlist.", ("access",))
-    uploads = data.get("uploads", False)
-    if type(uploads) is not bool:
-        invalid(("uploads",))
+    uploads = None
+    setting = data.get("uploads", False)
+    if setting is True:
+        uploads = UploadPolicy()
+    elif setting is not False:
+        options = mapping(setting, ("uploads",), UploadPolicy.__dataclass_fields__)
+        groups = options.get("groups")
+        if not isinstance(groups, list) or not groups or not all(name(g) for g in groups):
+            invalid(("uploads", "groups"))
+        for key in ("max_bytes", "quota_bytes"):
+            if key in options and (type(options[key]) is not int or options[key] <= 0):
+                invalid(("uploads", key))
+        uploads = UploadPolicy(**{**options, "groups": frozenset(groups)})
     retention = data.get("retention_days", 30)
     if type(retention) is not int or not 0 <= retention <= 36500:
         invalid(("retention_days",))

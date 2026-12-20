@@ -15,6 +15,7 @@ from panel_flowdash.ui.text import escape_markdown
 
 from ..documents import DocumentError
 from .access_editor import document_access_editor
+from .add_documents import AddDocuments
 from .doc_viewer_pane import DocumentDetail, ocr_language, plain_text
 from .documents import PAGE_SIZE, Folder
 
@@ -206,21 +207,22 @@ class DocumentsView(pn.viewable.Viewer):
         self.summary = pn.ui.Typography("", variant="body2", margin=0)
         self.jobs = pn.ui.Column(margin=0, sizing_mode="stretch_width", sx={"gap": 1})
         self.rows = pn.ui.Column(margin=0, sizing_mode="stretch_width", sx={"gap": 1})
+        self.upload = AddDocuments(self)
         self.add = _button("Connect folder", self._toggle, icon="create_new_folder", visible=False)
         self._build_form()
         self.search = pn.ui.TextInput(label="Find by name", size="small", width=190)
         self.collection = pn.ui.Select(label="Collection", options={"All": ""}, size="small", width=165)
         self.kind = pn.ui.Select(label="Type", options={"All": "", "PDF": "pdf"}, size="small", width=100)
-        self.status = pn.ui.Select(label="Status", options={"All": "", **{k: k for k in ("Direct", "Indexing", "Ready", "Needs OCR", "Failed")}},
-                                   size="small", width=135)
+        stages = ("Direct", "Queued", "Indexing", "Ready", "Needs OCR", "Failed")
+        self.status = pn.ui.Select(label="Status", options={"All": "", **{k: k for k in stages}}, size="small", width=135)
         for widget in (self.search, self.collection, self.kind, self.status):
             widget.param.watch(self._filter, "value")
         self.previous = _button("Previous", partial(self._move, -PAGE_SIZE), variant="text")
         self.next = _button("Next", partial(self._move, PAGE_SIZE), variant="text")
         self.range = pn.ui.Typography("", variant="caption")
         self.library = pn.ui.Column(
-            _flex(pn.ui.Typography("Documents", variant="h5", margin=0), pn.ui.HSpacer(), self.trash, self.add),
-            self.form, self.summary, self.jobs, _flex(self.search, self.collection, self.kind, self.status),
+            _flex(pn.ui.Typography("Documents", variant="h5", margin=0), pn.ui.HSpacer(), self.trash, self.add, self.upload.button),
+            self.upload.dialog, self.form, self.summary, self.jobs, _flex(self.search, self.collection, self.kind, self.status),
             self._collection_access.layout, self.rows, _flex(self.previous, self.range, self.next),
             margin=0, sizing_mode="stretch_width", min_width=0, sx={"gap": 2}, visible=False,
         )
@@ -428,6 +430,7 @@ class DocumentsView(pn.viewable.Viewer):
         if not self._active:
             return
         self._active = False
+        self.upload.dialog.open = False
         self._cancel_ocr()
         self._generation += 1
         self.session.on_change = self.session.on_close = None
@@ -458,7 +461,7 @@ class DocumentsView(pn.viewable.Viewer):
         self._next_read = self._loop.time() + 0.5
         query = dict(name=self.search.value or "", collection=self.collection.value, kind=self.kind.value,
                      status=self.status.value, offset=self._offset, selected=self._selected, number=self._number,
-                     boost=self._boost)
+                     boost=self._boost, upload_ids=self.upload.jobs)
         self._task = self._loop.create_task(self._read(self._generation, query))
 
     async def _read(self, generation, query):
@@ -483,6 +486,7 @@ class DocumentsView(pn.viewable.Viewer):
             self._refresh()
             return
         if snapshot is None:
+            self.upload.dialog.open = False
             self.message.object = _UNAVAILABLE
             self._layout[:] = [self.message]
             return
@@ -503,13 +507,18 @@ class DocumentsView(pn.viewable.Viewer):
                 content = self.library
             if len(self._layout) != 2 or self._layout[1] is not content:
                 self._layout[:] = [self.message, content]
-        if not self._trash and any(s.running for s in snapshot.scans):
+        if not self._trash and (snapshot.uploads_pending or any(s.running for s in snapshot.scans)):
             self._refresh()
+
+    def _replace(self, key, event):
+        if item := self._items.get(key):
+            self.upload.open(item)
 
     def _update(self, snapshot):
         self.library.visible = True
         self.trash.visible = snapshot.admin
         self._collection_access.update(snapshot)
+        self.upload.update(snapshot)
         self.add.visible = bool(snapshot.roots)
         if self.root.options != list(snapshot.roots):
             self.root.options = list(snapshot.roots)
@@ -517,6 +526,8 @@ class DocumentsView(pn.viewable.Viewer):
         if options != self.collection.options:
             self.collection.options = options
         summary = [f"{snapshot.counts[k]:,} {k.lower()}" for k in ("Direct", "Indexing", "Ready", "Failed")]
+        if snapshot.counts["Queued"]:
+            summary.insert(0, f"{snapshot.counts['Queued']:,} queued")
         if snapshot.counts["Needs OCR"]:
             summary.append(f"{snapshot.counts['Needs OCR']:,} need OCR")
         self.summary.object = " · ".join(summary)
@@ -533,14 +544,18 @@ class DocumentsView(pn.viewable.Viewer):
             if row is None:
                 open_file = _button(item.title, lambda _, key=item.key: self._navigate(f"{_BASE}/{key}"),
                                     icon="description", variant="text", sx={"textTransform": "none", "overflowWrap": "anywhere"})
-                row = _flex(open_file, pn.ui.HSpacer(), pn.ui.Typography("", variant="body2", margin=0))
+                replace = _button("Replace", partial(self._replace, item.key), variant="text")
+                row = _flex(open_file, pn.ui.HSpacer(), replace, pn.ui.Typography("", variant="body2", margin=0))
             rows[item.key] = row
             row[0].label = item.title
-            warning = " · Last good version" if item.version and item.status in ("Failed", "Indexing") else ""
+            row[2].visible = bool(item.version and item.collection in snapshot.destinations)
+            row[2].disabled = item.status in ("Queued", "Indexing")
+            warning = " · Last good version" if item.version and item.status in ("Failed", "Queued", "Indexing") else ""
             row[-1].object = f"{item.collection[:8]} · {_bytes(item.size)} · **{item.status}**{warning}"
         if list(rows) != list(self._rows):
             self.rows[:] = list(rows.values())
         self._rows = rows
+        self._items = {item.key: item for item in snapshot.files}
         total = snapshot.matches
         self.previous.disabled = self._offset == 0
         self.next.disabled = self._offset + len(rows) >= total

@@ -42,6 +42,7 @@ from pydantic_ai.exceptions import RunCancelled, UserError
 
 from ..documents import Document, DocumentError, DocumentLibrary
 from ..documents.connectors.local import LocalConnector
+from ..documents.connectors.upload import Destination, UploadQueue
 from ..documents.extractors import ocr
 from ..documents.index import PassageIndex, _read, ocr_count
 from ..documents.jobs import JobQueue
@@ -53,6 +54,8 @@ from ..documents.strategy import ReadPolicy
 from ..documents.sync import (
     VISIBLE_WORK, SyncJob, prioritize, run_ocr,
 )
+# Register the drop zone's Bokeh model before the server sends its initial document.
+from . import add_documents  # noqa: F401
 from .access import can_access
 from .app import lumen_explore_agent
 from .audit import record_document
@@ -330,6 +333,19 @@ class _Rights:
     assistant: bool
     can_sync: bool = False
 
+    @property
+    def can_upload(self):
+        policy = self.settings.uploads
+        if not policy:
+            return False
+        return self.identity.in_groups(policy.groups) if policy.groups else self.admin
+
+    def upload_access(self, project, collection, document):
+        # A group grant is for intake only, not sharing, trash or folder sync.
+        if self.can_upload and self.access(project, collection, document):
+            return Access(self.identity.user, write=True)
+        return None
+
     def access(self, project, collection, document):
         config = self.settings
         if project != config.project_id:
@@ -459,6 +475,10 @@ class LibraryPage:
     sharing: Sharing | None
     rules: dict
     admin: bool
+    destinations: dict[str, Destination]
+    upload_limit: int
+    upload_progress: dict[str, str]
+    uploads_pending: bool
 
 
 class ProjectDocuments:
@@ -471,6 +491,7 @@ class ProjectDocuments:
         self._closed = False
         self._loop: asyncio.AbstractEventLoop | None = None
         self._tasks: dict[str, asyncio.Task] = {}
+        self._uploads: dict[str, asyncio.Task] = {}
         self._controls: weakref.WeakValueDictionary[str, asyncio.Lock] = weakref.WeakValueDictionary()
         self._closing = False
         self._sessions = weakref.WeakSet()
@@ -487,6 +508,7 @@ class ProjectDocuments:
             )
             self._store._service = self
             with self._store.transaction(write=True) as db:
+                UploadQueue.initialize(db)
                 db.execute("""CREATE TABLE IF NOT EXISTS folder_syncs (
                     collection_id TEXT PRIMARY KEY REFERENCES collections, alias TEXT, subfolder TEXT,
                     patterns TEXT, seconds INTEGER)""")
@@ -615,12 +637,30 @@ class ProjectDocuments:
         self._closed = True
         for session in list(self._sessions):
             session.close()
-        tasks = [*self._tasks.values()]
+        tasks = [*self._tasks.values(), *self._uploads.values()]
         if self._scheduler:
             tasks.append(self._scheduler)
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
+
+    def _resume_uploads(self, session, queue):
+        if self._closing or session._closed or queue.owner in self._uploads:
+            return
+        self._uploads[queue.owner] = self._loop.create_task(self._ingest(session, queue), context=Context())
+
+    async def _ingest(self, session, queue):
+        # Never reconstruct group membership from a job. A fresh owner session
+        # can resume a dropped connection's durable work after lease expiry.
+        try:
+            while not self._closing and not session._closed:
+                async with self._slots:
+                    if not await queue.process():
+                        break
+        except (DocumentError, OSError, sqlite3.Error):
+            logger.warning("Document upload processing interrupted.")
+        finally:
+            self._uploads.pop(queue.owner, None)
 
     def _folders(self, db, config):
         folders = {key: Folder(alias, seconds=seconds) for key, (alias, seconds) in config.schedule.items()}
@@ -855,7 +895,27 @@ class DocumentSession:
     @property
     def uploads_enabled(self) -> bool:
         self._check()
-        return self._rights.settings.uploads and self._rights.admin
+        return self._rights.can_upload
+
+    def _upload_queue(self):
+        config = self._rights.settings
+        store = self._store.with_access(self._rights.upload_access)
+        return UploadQueue(store, config.launcher, config.uploads, config.schedule)
+
+    async def upload(self, request, files, destination=None, *, replace=None):
+        """Use a new random request ID per drop; repeat it only to retry that batch."""
+        service = self._active_service()
+
+        def submit():
+            if not self.uploads_enabled:
+                raise unavailable()
+            queue = self._upload_queue()
+            return queue, queue.submit(request, files, destination, replace)
+
+        queue, receipts = await asyncio.to_thread(submit)
+        if any(item.job for item in receipts):
+            service._resume_uploads(self, queue)
+        return receipts
 
     def list(self) -> tuple[Document, ...]:
         documents = self._store.list()
@@ -906,13 +966,17 @@ class DocumentSession:
                               folders[key].ocr_language))
         return collections, scans
 
-    def library(self, *, name="", collection="", kind="", status="", offset=0, selected="", number=1, boost=False):
+    def library(self, *, name="", collection="", kind="", status="", offset=0, selected="", number=1, boost=False,
+                upload_ids=()):
         """Filter within the live grant before counting, paging or resolving a selection."""
         if type(number) is not int or number < 1:
             raise DocumentError("invalid_page", "Provide a positive page number.")
         files, counts = [], Counter()
         matches = 0
         selection = page = priority = None
+        queue = self._upload_queue() if self._rights.can_upload else None
+        progress, published_jobs = {}, {}
+        uploads_pending = False
         with self._store.transaction() as db:
             tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
             collections, scans = self._managed_collections(db, tables)
@@ -923,7 +987,30 @@ class DocumentSession:
             if managed and "sync_work" in tables:
                 db.execute("CREATE TEMP TABLE managed (collection_id TEXT PRIMARY KEY)")
                 db.executemany("INSERT INTO managed VALUES (?)", ((k,) for k in managed))
-                work = f"SELECT w.* FROM ({VISIBLE_WORK}) w JOIN managed USING (collection_id)"
+                work = (f"SELECT collection_id, external_id, item, size, state FROM ({VISIBLE_WORK}) "
+                        "JOIN managed USING (collection_id)")
+            destinations = queue.destinations(db) if queue else {}
+            if destinations:
+                db.execute("CREATE TEMP TABLE writable (collection_id TEXT PRIMARY KEY)")
+                db.executemany("INSERT INTO writable VALUES (?)", ((k,) for k in destinations))
+                work += """ UNION ALL
+                    SELECT collection_id, external_id, json_object('label', title), size,
+                           CASE state WHEN 'queued' THEN 'waiting' ELSE state END
+                    FROM jobs WHERE rowid IN (
+                        SELECT max(j.rowid) FROM jobs j JOIN writable USING(collection_id)
+                        WHERE j.stage='upload' GROUP BY collection_id, external_id
+                    ) AND state IN ('queued','running','failed') AND title!=''"""
+                for job_id in upload_ids:
+                    try:
+                        job = queue._job(db, job_id)
+                    except DocumentError:
+                        continue
+                    if job['stage'] != 'upload' or job['collection_id'] not in destinations:
+                        continue
+                    if job['state'] == 'succeeded':
+                        published_jobs[job['collection_id'], job['external_id']] = job_id
+                    else:
+                        progress[job_id] = job['error'] if job['state'] == 'failed' else job['state']
             builds = "passage_builds" if "passage_builds" in tables else "(SELECT NULL extraction_id, NULL build, NULL partial WHERE 0)"
             rows = db.execute(f"""
                 WITH work AS ({work})
@@ -939,7 +1026,7 @@ class DocumentSession:
                 FROM collections c JOIN work w USING (collection_id)
                 LEFT JOIN documents d ON d.collection_id=w.collection_id AND d.external_id=w.external_id
                                      AND d.deleted_at IS NULL
-                WHERE c.project=? AND d.document_id IS NULL AND w.state IN ('queued','failed')
+                WHERE c.project=? AND d.document_id IS NULL AND w.state IN ('waiting','queued','running','failed')
                 ORDER BY title COLLATE NOCASE, external_id
             """, (self._store.project, self._store.project))
             for row in rows:
@@ -949,7 +1036,11 @@ class DocumentSession:
                 collections.add(key)
                 state = row["state"]
                 published = "Needs OCR" if row["partial"] else "Ready" if row["build"] else "Direct"
-                stage = {"queued": "Indexing", "failed": "Failed"}.get(state, published)
+                if job_id := published_jobs.get((key, row['external_id'])):
+                    progress[job_id] = published
+                if state in ('waiting', 'running'):
+                    uploads_pending = True
+                stage = {"waiting": "Queued", "queued": "Indexing", "running": "Indexing", "failed": "Failed"}.get(state, published)
                 counts[stage] += 1
                 title = row["title"]
                 if selected or (len(files) < PAGE_SIZE and matches >= offset):
@@ -963,9 +1054,9 @@ class DocumentSession:
                             # A partial OCR build already used its allowance during folder sync.
                             limited = estimate > ocr.MAX_PAGES or row["parser_profile"] != base
                     item = LibraryFile(doc or pending, title, key, row["size"], stage, row["version"], estimate, limited)
-                    if selected and (selected == doc or (key in managed and selected == pending)):
+                    if selected and (selected == doc or ((key in managed or key in destinations) and selected == pending)):
                         selection = item
-                        if boost and state == "queued":
+                        if boost and key in managed and state == "queued":
                             priority = key, row["external_id"]
                         if row["build"]:
                             page = _library_page(db, row, number)
@@ -996,7 +1087,10 @@ class DocumentSession:
                 self._store._collection(db, priority[0])
                 prioritize(db, *priority)
         roots = tuple(self._rights.settings.roots) if self._rights.can_sync else ()
-        return LibraryPage(files, matches, counts, collections, scans, roots, selection, page, sharing, rules, self._rights.admin)
+        if uploads_pending and self._service._loop:
+            self._service._loop.call_soon_threadsafe(self._service._resume_uploads, self, queue)
+        return LibraryPage(files, matches, counts, collections, scans, roots, selection, page, sharing, rules,
+                           self._rights.admin, destinations, queue.limit if queue else 0, progress, uploads_pending)
 
     def estimate(self, folder: Folder) -> tuple[int, int, bool]:
         """Stop counting at the discovery cap. Never open a file to estimate."""

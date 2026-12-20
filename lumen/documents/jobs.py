@@ -99,16 +99,21 @@ class JobQueue:
                     db.execute('UPDATE jobs SET priority=max(priority, ?) WHERE id=?', (priority, old['id']))
                     return old['id']
                 _finish(db, old['id'], 'cancelled', Failure.CHANGED)
-            job_id = uuid4().hex
-            db.execute(
-                'INSERT INTO jobs(collection_id,external_id,stage,profile,id,expected,generation,policy_revision,'
-                'title,trusted,blob_key,digest,size,priority,state,ready) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
-                (*key, job_id, target.expected.version if target.expected else None, target.generation,
-                 target.policy_revision, title, trusted, staged.install(), staged.digest, staged.size,
-                 priority, 'queued', self.clock()),
-            )
+            job_id = self._insert(db, target, staged, title, stage, profile, trusted, priority)
         if old:
             self._discard(old)
+        return job_id
+
+    def _insert(self, db, target, staged, title, stage, profile, trusted, priority):
+        job_id = uuid4().hex
+        db.execute(
+            'INSERT INTO jobs(collection_id,external_id,stage,profile,id,expected,generation,policy_revision,'
+            'title,trusted,blob_key,digest,size,priority,state,ready) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+            (target.collection_id, target.external_id, stage, profile, job_id,
+             target.expected.version if target.expected else None, target.generation,
+             target.policy_revision, title, trusted, staged.install(), staged.digest, staged.size,
+             priority, 'queued', self.clock()),
+        )
         return job_id
 
     def _discard(self, row):
