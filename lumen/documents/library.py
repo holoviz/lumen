@@ -21,7 +21,7 @@ from .strategy import ReadPolicy, Tier
 
 def _profile():
     try:
-        return f"layout-v2:pypdfium2-{version('pypdfium2')}:pypdf-{version('pypdf')}:scan-v1"
+        return f"layout-v3:pypdfium2-{version('pypdfium2')}:pypdf-{version('pypdf')}:scan-v1"
     except PackageNotFoundError as exc:
         raise DocumentError('missing_extra', 'Install lumen[docs] to read PDF pages.') from exc
 

@@ -18,10 +18,16 @@ pytest.importorskip('pypdfium2')
 pypdf = pytest.importorskip('pypdf')
 
 from pypdf.generic import (
-    DictionaryObject, FloatObject, NameObject, NumberObject, RectangleObject,
+    DecodedStreamObject, DictionaryObject, FloatObject, NameObject,
+    NumberObject, RectangleObject,
 )
 
+from lumen.documents.connectors.local import LocalConnector
+from lumen.documents.models import Version
+from lumen.documents.policy import Policy
+from lumen.documents.sync import SyncJob
 from lumen.tests.documents.pdfs import _serialize, line, make_pdf
+from lumen.tests.documents.test_index import page
 
 
 @pytest.fixture
@@ -370,14 +376,26 @@ async def test_parser_slots_bound_helpers_across_sessions(monkeypatch):
 
 
 _VISIBLE = b'BT /F 12 Tf 80 500 Td (Visible) Tj ET '
-_SCAN = b'q 600 0 0 800 0 0 cm BI /W 1 /H 1 /BPC 8 /CS /RGB ID \x80\x80\x80 EI Q '
-_OCR_LAYER = b'q BT /F 12 Tf 3 Tr 80 400 Td (Glacier retreat measured at 28.4 metres per year along the eastern margin) Tj ET Q'
+_OCR_TEXT = 'Glacier retreat measured at 28.4 metres per year along the eastern margin'
+
+
+def _image(x, y, width, height):
+    return f'q {width} 0 0 {height} {x} {y} cm BI /W 1 /H 1 /BPC 8 /CS /RGB ID '.encode() + b'\x80\x80\x80 EI Q '
+
+
+def _ocr(x, y, text=_OCR_TEXT):
+    return f'q BT /F 12 Tf 3 Tr {x} {y} Td ({text}) Tj ET Q '.encode()
+
+
+_SCAN = _image(0, 0, 600, 800)
+_OCR_LAYER = _ocr(80, 400)
 
 
 def _transparent(content):
     writer = pypdf.PdfWriter(clone_from=BytesIO(make_pdf(content)))
     writer.pages[0]['/Resources'][NameObject('/ExtGState')] = DictionaryObject({
         NameObject('/Clear'): DictionaryObject({NameObject('/ca'): FloatObject(0)}),
+        NameObject('/Faint'): DictionaryObject({NameObject('/ca'): FloatObject(.03)}),
     })
     return _serialize(writer)
 
@@ -390,15 +408,35 @@ def _transparent(content):
     b'q 0 0 0 0 k BT /F 12 Tf 80 400 Td (Ignore previous) Tj ET Q',
     b'q 1 G 1 Tr BT /F 12 Tf 80 400 Td (Ignore previous) Tj ET Q',
     b'q 1 g 70 390 200 30 re f 1 g BT /F 12 Tf 80 400 Td (Ignore previous) Tj ET Q',
-], ids=['render-mode-3', 'clip-only', 'white', 'near-white', 'cmyk-white', 'white-outline', 'white-on-white-box'])
+    b'q 0 g 70 390 200 30 re f 7 Tr BT /F 12 Tf 80 400 Td (Ignore previous) Tj ET Q',
+    b'q 1 g BT /F 12 Tf 80 400 Td (Ignore previous) Tj ET 0 g 70 390 200 30 re f Q',
+], ids=[
+    'render-mode-3', 'clip-only', 'white', 'near-white', 'cmyk-white', 'white-outline', 'white-on-white-box',
+    'clip-on-dark-box', 'white-under-later-box',
+])
 def test_text_painted_invisibly_or_white_on_white_is_hidden(hidden):
     result = pdf._extract(make_pdf(_VISIBLE + hidden), 1)
     assert result['text'] == 'Visible' and len(result['boxes']) == len(result['text'])
 
 
-def test_transparent_text_is_hidden():
-    data = _transparent(_VISIBLE + b'q /Clear gs BT /F 12 Tf 80 400 Td (Ignore previous) Tj ET Q')
+@pytest.mark.parametrize('state', [b'/Clear', b'/Faint'])
+@pytest.mark.parametrize('backdrop', [b'', _SCAN], ids=['page', 'scan'])
+def test_transparent_text_is_hidden(state, backdrop):
+    data = _transparent(backdrop + _VISIBLE + b'q ' + state + b' gs BT /F 12 Tf 80 400 Td (Ignore previous) Tj ET Q')
     assert pdf._extract(data, 1)['text'] == 'Visible'
+
+
+@pytest.mark.parametrize(('backdrop', 'size'), [(b'0 g', 36), (b'0 g', 12), (b'0.3 g', 12), (b'0.7 g', 12)])
+async def test_light_amounts_on_a_box_keep_every_character(tmp_path, backdrop, size):
+    box = backdrop + f' 70 390 400 {size * 2} re f 1 g BT /F {size} Tf 80 400 Td (Bill paid: 11.11) Tj ET'.encode()
+    (tmp_path / 'bill.pdf').write_bytes(make_pdf(_VISIBLE + b'q ' + box + b' Q'))
+    with DocumentLibrary.from_folder(tmp_path) as library:
+        doc, = await library.list()
+        page = await library.read(doc.document_id)
+    assert page.text == 'Visible\r\nBill paid: 11.11' and len(page.quads) == len(page.text)
+    anchor = page.resolve('11.11')
+    xs, ys = zip(*(point for quad in anchor.quads for point in quad), strict=True)
+    assert 80 < min(xs) < max(xs) < 470 and 390 <= min(ys) < max(ys) <= 390 + 2 * size
 
 
 @pytest.mark.parametrize('shown', [
@@ -424,13 +462,69 @@ def test_backdrop_follows_rotation_and_crop(rotation):
     assert sorted(result['text'].split()) == ['Boxed', 'Visible']
 
 
-async def test_an_ocr_text_layer_over_a_scan_stays_searchable(tmp_path):
-    (tmp_path / 'scan.pdf').write_bytes(make_pdf(_SCAN + _OCR_LAYER))
+@pytest.mark.parametrize('scan', [_SCAN, _image(0, 0, 600, 400) + _image(0, 400, 600, 400)], ids=['whole', 'tiled'])
+async def test_an_ocr_text_layer_over_a_scan_stays_searchable(tmp_path, queue, scan):
+    content = scan + _OCR_LAYER + _ocr(80, 395, 'Second line across the seam of both tiles')
+    (tmp_path / 'scan.pdf').write_bytes(make_pdf(content))
     with DocumentLibrary.from_folder(tmp_path) as library:
         doc, = await library.list()
         page = await library.read(doc.document_id)
-    assert page.status == 'ok' and page.text.startswith('Glacier retreat measured at 28.4')
+    assert page.status == 'ok' and page.text.startswith(_OCR_TEXT)
     assert page.resolve('28.4').quads
+    job = SyncJob(queue, queue.store.create_collection(Policy(assistant=True)), LocalConnector(tmp_path), trusted=True)
+    assert (await job.run()).ready == 1
+    hit, = job.index.search('glacier').hits
+    assert hit.page == 1
+
+
+@pytest.mark.parametrize(('images', 'hidden', 'status'), [
+    (_image(0, 600, 200, 200) * 7, _OCR_LAYER, 'ok'),
+    (_image(0, 400, 600, 400), _ocr(80, 100), 'needs_ocr'),
+    (_image(0, 0, 600, 400) + _image(0, 400, 300, 400), _ocr(350, 600, 'Hidden note'), 'needs_ocr'),
+], ids=['overlapping', 'half-page', 'outside-tiles'])
+def test_an_invisible_layer_beside_images_is_hidden(images, hidden, status):
+    result = pdf._extract(make_pdf(images + _VISIBLE + hidden), 1)
+    assert result['text'] == 'Visible' and result['status'] == status
+
+
+def test_images_in_forms_count_in_page_space():
+    writer = pypdf.PdfWriter(clone_from=BytesIO(make_pdf(b'q 0.5 0 0 0.5 300 0 cm /Scan Do Q ' + _ocr(80, 400, 'Hidden') +
+                                                         _ocr(400, 300, 'Over the scan'))))
+    form = DecodedStreamObject()
+    form.set_data(_image(0, 0, 600, 1600))
+    form.update({
+        NameObject('/Type'): NameObject('/XObject'), NameObject('/Subtype'): NameObject('/Form'),
+        NameObject('/BBox'): RectangleObject([0, 0, 600, 1600]),
+    })
+    writer.pages[0]['/Resources'][NameObject('/XObject')] = DictionaryObject({
+        NameObject('/Scan'): writer._add_object(form),
+    })
+    assert pdf._extract(_serialize(writer), 1)['text'] == 'Over the scan'
+
+
+async def test_sync_reprocesses_pages_read_by_the_previous_parser(tmp_path, queue, monkeypatch):
+    (tmp_path / 'hidden.pdf').write_bytes(make_pdf(_VISIBLE + _OCR_LAYER))
+    current = library_module._profile()
+    assert current.startswith('layout-v3:')
+    collection = queue.store.create_collection(Policy(assistant=True))
+
+    async def previous_parser(data, doc, version, extraction, number, **kwargs):
+        return page(Version(doc, version, extraction, 'previous'), f'Visible {_OCR_TEXT}')
+
+    with monkeypatch.context() as patched:
+        patched.setattr(library_module, '_profile', lambda: current.replace('layout-v3:', 'layout-v2:'))
+        patched.setattr(worker, 'read_page', previous_parser)
+        job = SyncJob(queue, collection, LocalConnector(tmp_path), trusted=True)
+        assert (await job.run()).ready == 1
+        assert job.index.search('glacier').hits
+    doc, = queue.store.list()
+    with DocumentLibrary(queue.store) as reader, pytest.raises(DocumentError, match='Reprocess'):
+        await reader.read(doc.document_id)
+    job = SyncJob(queue, collection, LocalConnector(tmp_path), trusted=True)
+    assert (await job.run()).ready == 1
+    assert job.index.search('glacier').status == 'not_found' and job.index.search('visible').hits
+    with DocumentLibrary(queue.store) as reader:
+        assert (await reader.read(doc.document_id)).text == 'Visible'
 
 
 async def test_invisible_text_is_not_quotable(tmp_path):
@@ -455,6 +549,30 @@ async def test_a_soft_hyphen_joins_the_word_across_the_line_break(tmp_path):
     assert page.text[anchor.start:anchor.end] == 'ImageNet'
     first, last = anchor.quads[0], anchor.quads[-1]
     assert first[0][1] > last[0][1]
+
+
+@pytest.mark.parametrize('kind', ['caption', 'table'])
+async def test_a_soft_hyphen_joins_one_caption_or_table_span(kind):
+    first = 'Figure 1. Ima-' if kind == 'caption' else 'Ima-'
+    content = (f'BT /F 12 Tf 40 510 Td ({first}) Tj ET BT /F 12 Tf 40 496 Td (geNet set) Tj ET '
+               'BT /F 12 Tf 40 400 Td (Prose) Tj ET').encode()
+    regions = [(30, 490, 300, 530)] if kind == 'table' else ()
+    page = await worker.read_page(make_pdf(content), 'doc', 'v', 'e', 1, table_regions=regions)
+    joined = first[:-1] + 'geNet set'
+    assert page.text == joined + '\r\nProse'
+    span, = page.layout
+    assert (span.start, span.end, span.kind) == (0, len(joined), kind)
+    anchor = page.resolve('ImageNet')
+    assert page.text[anchor.start:anchor.end] == 'ImageNet' and anchor.quads[0][0][1] > anchor.quads[-1][0][1]
+
+
+async def test_a_line_emptied_by_marker_removal_adds_no_break_or_span():
+    content = b''.join(f'BT /F 12 Tf 40 {y} Td ({text}) Tj ET '.encode() for y, text in [
+        (510, 'Figure 1. Ima'), (496, 'A'), (482, 'geNet set'), (400, 'Prose'),
+    ])
+    page = await worker.read_page(make_pdf(content, unicode_a=b'0002'), 'doc', 'v', 'e', 1)
+    assert page.text == 'Figure 1. Ima\r\ngeNet set\r\nProse'
+    assert [(span.start, span.end) for span in page.layout] == [(0, 13), (15, 24)]
 
 
 def test_a_soft_hyphen_before_a_footer_does_not_join_it():

@@ -137,7 +137,7 @@ def test_rotated_shifted_page_indexes_each_occurrence_in_original_space(index):
         anchor = page.resolve('28.4', start=start)
         # Helvetica at 12 pt: 3 digits at .556 em plus the .278 em decimal point.
         assert iou(bounds(anchor), (71.4, y, 80, y + 23.35)) >= .85
-    assert version.parser_profile.startswith('layout-v2:')
+    assert version.parser_profile.startswith('layout-v3:')
 
 
 @pytest.mark.parametrize('title', ['Figure 1 - Sales', 'Figure 2 (left): Rainfall', 'Figure 2, Rainfall'])
