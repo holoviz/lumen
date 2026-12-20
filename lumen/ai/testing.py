@@ -95,6 +95,25 @@ class _CassetteModel(WrapperModel):
     """Bypass the answer cache so playback and recording see the same calls."""
 
 
+def uses_cassette(model: Model) -> bool:
+    """
+    Whether a cassette records or plays back model's calls anywhere in its
+    chain: wrapped by any WrapperModel, or one of a FallbackModel's models.
+    """
+    pending, seen = [model], set()
+    while pending:
+        current = pending.pop()
+        if id(current) in seen:
+            continue
+        seen.add(id(current))
+        if isinstance(current, _CassetteModel):
+            return True
+        if isinstance(current, WrapperModel):
+            pending.append(current.wrapped)
+        pending.extend(getattr(current, "models", None) or ())
+    return False
+
+
 class _RecordingModel(_CassetteModel):
     def __init__(self, model: Model, calls: dict, preview: bool):
         from ..agent.headless import streamable

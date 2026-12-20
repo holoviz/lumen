@@ -58,6 +58,8 @@ class Conversation:
     def __init__(self, session: AgentSession):
         self.session = session
         self.seen: list[dict[str, str]] = []
+        # What the session was made for (see AgentBackend._binding); a turn for anything else starts a new one
+        self.binding: tuple | None = None
         self._close = weakref.finalize(self, _close_later, session)
         # Nothing outside the process to release at exit
         self._close.atexit = False
@@ -74,20 +76,42 @@ class AgentState:
     others start a new session from their messages.
     """
 
-    def __init__(self, conversation: Conversation | None, seen: list[dict[str, str]]):
+    def __init__(
+        self, conversation: Conversation | None, seen: list[dict[str, str]], level: tuple[str, bool] | None = None,
+    ):
         self.conversation = conversation
         self.seen = list(seen)
         self.previous: tuple[str, list[Citation]] | None = None
+        # The sharing level the replies and rows in seen were written under
+        self.level = sharing_level() if level is None else level
 
-    def live(self) -> Conversation | None:
-        """The conversation, if its session has seen exactly these messages since."""
-        if self.conversation is not None and self.conversation.seen == self.seen:
-            return self.conversation
+    def live(self, binding: tuple | None = None) -> Conversation | None:
+        """
+        The conversation, if its session has seen exactly these messages
+        since and was made for the same model, data, row ceiling and sharing level.
+        """
+        conversation = self.conversation
+        if conversation is not None and conversation.seen == self.seen and conversation.binding == binding:
+            return conversation
         return None
 
     def detached(self) -> AgentState:
         """These messages without the session, e.g. for the answer cache, which must not keep sessions open."""
-        return AgentState(None, self.seen)
+        return AgentState(None, self.seen, self.level)
+
+
+def sharing_level() -> tuple[str, bool]:
+    from .sharing import sharing
+
+    return (sharing.share, sharing.mask_pii)
+
+
+def questions_only(messages: list[dict[str, str]]) -> list[dict[str, str]]:
+    """
+    The user's own questions in messages, without the replies, SQL or rows
+    sent with them, for a conversation that goes on under another sharing level.
+    """
+    return [{"role": "user", "content": m.get("question", m["content"])} for m in messages if m["role"] == "user"]
 
 
 def _close_later(session: AgentSession) -> None:
@@ -174,7 +198,18 @@ class AgentBackend:
         set_row_ceiling(session.editor, self.max_rows if self.max_rows is not None else 2**63 - 1)
         if self.visible_slugs is not None:
             self._keep_to_visible(session)
-        return Conversation(session)
+        conversation = Conversation(session)
+        conversation.binding = self._binding()
+        return conversation
+
+    def _binding(self) -> tuple:
+        """
+        What a session is made for: the model client (the session holds it,
+        so its id is not reused while the session lives), the data and the
+        tables it may read, the row ceiling and the sharing level.
+        """
+        slugs = None if self.visible_slugs is None else tuple(sorted(self.visible_slugs))
+        return (id(self.model), id(self.source), slugs, self.max_rows, sharing_level())
 
     def _keep_to_visible(self, session: AgentSession) -> None:
         """
@@ -240,6 +275,9 @@ class AgentBackend:
         from .testing import MissingRecording
 
         shown = None
+        if state is not None and state.level != sharing_level():
+            # Replies, SQL and rows were shared under another sharing level, so only the questions carry over
+            messages, state = questions_only(messages), None
         if self.document_access is not None:
             # The document runner clears its history after every turn. Keep only
             # what it can reissue, so branches never replay assistant text.
@@ -250,7 +288,7 @@ class AgentBackend:
             context = AgentState(None, [])
             context.previous = (prompt, parts.citations)
         else:
-            conversation = None if state is None else state.live()
+            conversation = None if state is None else state.live(self._binding())
             if conversation is None:
                 conversation = self._session()
             session = conversation.session

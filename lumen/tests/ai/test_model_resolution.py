@@ -46,14 +46,47 @@ OPENAI_FAMILY = [
 @pytest.mark.parametrize("make, cls, system, model_name, url", OPENAI_FAMILY)
 def test_to_pydantic_ai_converts_the_openai_family(make, cls, system, model_name, url, monkeypatch):
     _require("openai")
-    # A local server like AI Navigator takes no key, so the OpenAI client falls back to the environment.
-    monkeypatch.setenv("OPENAI_API_KEY", "dummy")
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
     model = to_pydantic_ai(make())
     assert type(model).__name__ == cls
     assert model.system == system
     assert model.model_name == model_name
     if url is not None:
         assert model.base_url == url
+
+
+@pytest.fixture
+def openai_env_only(monkeypatch):
+    """An environment whose only credentials are OpenAI's own."""
+    for var in ("GROQ_API_KEY", "AINAVIGATOR_BASE_URL", "AI_CATALYST_API_KEY", "AI_CATALYST_BASE_URL",
+                "OPENAI_BASE_URL", "OPENAI_PROJECT_ID"):
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.setenv("OPENAI_API_KEY", "openai-secret")
+    monkeypatch.setenv("OPENAI_ORG_ID", "org-openai")
+
+
+def test_other_providers_never_take_openais_credentials(openai_env_only):
+    _require("openai")
+    navigator = to_pydantic_ai(L.AINavigator()).client
+    assert navigator.api_key == "not-needed" and navigator.organization is None
+    assert str(navigator.base_url) == "http://localhost:8080/v1/"
+    groq = to_pydantic_ai(L.Groq(api_key="groq-key")).client
+    assert groq.api_key == "groq-key" and groq.organization is None
+    assert str(groq.base_url) == "https://api.groq.com/openai/v1/"
+    assert to_pydantic_ai(L.Ollama()).client.api_key == "ollama"
+    openai = to_pydantic_ai(L.OpenAI()).client
+    assert openai.api_key == "openai-secret" and openai.organization == "org-openai"
+
+
+@pytest.mark.parametrize("make, message", [
+    (L.Groq, "GROQ_API_KEY"),
+    (lambda: L.AICatalyst(endpoint="https://catalyst/v1"), "AI_CATALYST_API_KEY"),
+    (lambda: L.AICatalyst(api_key="k"), "endpoint"),
+])
+def test_a_provider_missing_its_own_key_or_endpoint_is_refused(make, message, openai_env_only):
+    _require("openai")
+    with pytest.raises(ValueError, match=message):
+        to_pydantic_ai(make())
 
 
 def test_to_pydantic_ai_keeps_the_client_settings():
@@ -218,3 +251,69 @@ async def test_backend_settings_warn_and_do_not_route_to_legacy(monkeypatch):
     with pytest.warns(FutureWarning, match="LUMEN_AI_BACKEND") as caught:
         assert (await aask(source, "Q?")).value == "OK"
     assert len(caught) == 1
+
+
+def test_a_converted_llm_gets_a_new_client_when_its_settings_change():
+    _require("openai")
+    llm = L.OpenAI(api_key="k", endpoint="https://a/v1")
+    first = answer_module._answer_model(llm)
+    assert answer_module._answer_model(llm) is first
+    llm.endpoint = "https://b/v1"
+    moved = answer_module._answer_model(llm)
+    assert moved is not first and moved.base_url == "https://b/v1/"
+    llm.model_kwargs = {"default": {"model": "gpt-y"}}
+    assert answer_module._answer_model(llm).model_name == "gpt-y"
+    llm.api_key = "rotated"
+    rotated = answer_module._answer_model(llm)
+    assert rotated.client.api_key == "rotated"
+    assert "rotated" not in model_fingerprint(rotated)
+
+
+async def test_keyless_kilo_asks_for_structured_results_as_plain_json(monkeypatch):
+    _require("openai")
+    import json
+
+    from types import SimpleNamespace
+
+    import httpx
+
+    from lumen.ai._agent_backend import AgentBackend
+    from lumen.ai.checks import acheck
+    from lumen.ai.overview import aoverview
+    from lumen.sources.data import read
+
+    monkeypatch.delenv("KILO_API_KEY", raising=False)
+    requests = []
+
+    def reply(request):
+        body = json.loads(request.content)
+        requests.append(body)
+        text = json.dumps(body["messages"])
+        if "Suggest five" in text:
+            content = {"questions": ["Which region sells most?"]}
+        elif "Write the SQL" in text:
+            content = {"query": "SELECT * FROM sales WHERE amount < 0"}
+        else:
+            content = {"result": {"region": "north", "total": 15}}
+        return httpx.Response(200, json={
+            "id": "r", "object": "chat.completion", "created": 0, "model": body["model"],
+            "choices": [{"index": 0, "finish_reason": "stop",
+                         "message": {"role": "assistant", "content": json.dumps(content)}}],
+            "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+        })
+
+    model = to_pydantic_ai(L.Kilo())
+    model.client._client = httpx.AsyncClient(transport=httpx.MockTransport(reply))
+    source = read({"sales": pd.DataFrame({"region": ["north", "south"], "amount": [15, 20]})})
+
+    overview = await aoverview(source, llm=model)
+    result = await acheck(source, "no sale is negative", llm=model)
+    answer = SimpleNamespace(status="success", pipeline=None, question="Top region?", value="North, 15.", usage=None)
+    await AgentBackend(model, source).typed(answer, dict[str, str | int])
+
+    assert overview.questions == ["Which region sells most?"]
+    assert result.passed and result.sql == "SELECT * FROM sales WHERE amount < 0"
+    assert answer.result == {"region": "north", "total": 15}
+    assert len(requests) == 3
+    for body in requests:
+        assert not {"tools", "tool_choice", "response_format"} & body.keys()

@@ -23,6 +23,7 @@ from collections.abc import Callable
 from concurrent.futures import TimeoutError as FutureTimeoutError
 from contextlib import suppress
 from contextvars import ContextVar
+from copy import deepcopy
 from dataclasses import dataclass
 from functools import cache
 from pathlib import Path
@@ -62,9 +63,11 @@ from ..util import (
 )
 from ..views import VegaLiteView, View, hvPlotView
 from ..views.base import GRIDDED_KINDS, hvPlotBaseView, hvPlotUIView
-from ._agent_backend import AgentBackend, AgentState
+from ._agent_backend import (
+    AgentBackend, AgentState, questions_only, sharing_level,
+)
 from .export import format_output, make_md_cell, make_preamble
-from .models import _check_options, resolve_model
+from .models import _check_options, as_model
 from .selection import about, ask_box, watch_clicks
 from .sharing import sharing
 from .usage import UsageCollector
@@ -241,18 +244,27 @@ def _answer_model(llm: Llm | Model | str | None = None) -> Model:
     if isinstance(llm, str):
         return _model_from_spec(llm)
     if isinstance(llm, param.Parameterized):
-        if llm not in _converted:
-            _converted[llm] = resolve_model(llm).model
-        return _converted[llm]
-    return resolve_model(llm).model
+        # Settings changed in place (endpoint, key, model) need a new client
+        settings = _llm_settings(llm)
+        cached = _converted.get(llm)
+        if cached is None or cached[0] != settings:
+            _converted[llm] = cached = (settings, as_model(llm))
+        return cached[1]
+    return as_model(llm)
 
 
-_converted: weakref.WeakKeyDictionary[Llm, Model] = weakref.WeakKeyDictionary()
+def _llm_settings(llm: Llm) -> str:
+    """Every setting of llm, credentials included; private to the client cache, never in the answer cache's key."""
+    values = {key: value for key, value in llm.param.values().items() if key != "name"}
+    return hashlib.sha256(json.dumps(values, sort_keys=True, default=repr).encode()).hexdigest()
+
+
+_converted: weakref.WeakKeyDictionary[Llm, tuple[str, Model]] = weakref.WeakKeyDictionary()
 
 
 @cache
 def _model_from_spec(spec: str) -> Model:
-    return resolve_model(spec).model
+    return as_model(spec)
 
 
 @cache
@@ -261,7 +273,7 @@ def _env_model(provider: str | None, model: str | None) -> Model:
     from .models import _llm_from_string
 
     if provider is not None:
-        return resolve_model(_llm_from_string(provider, model)).model
+        return as_model(_llm_from_string(provider, model))
     cls = get_available_llm()
     if cls is None:
         raise RuntimeError(
@@ -269,7 +281,7 @@ def _env_model(provider: str | None, model: str | None) -> Model:
             "account, or set an API key such as OPENAI_API_KEY or GROQ_API_KEY and restart the kernel."
         )
     llm = cls(model_kwargs={"default": {"model": model}}) if model else cls()
-    return resolve_model(llm).model
+    return as_model(llm)
 
 
 _LOOP_LOCK = threading.Lock()
@@ -667,12 +679,12 @@ def _notebook_inputs(
         return (*_resolve(data), None)
 
     from ..documents import DocumentLibrary
-    from .testing import _CassetteModel
+    from .testing import uses_cassette
 
     if not isinstance(documents, DocumentLibrary):
         raise TypeError("Pass an open DocumentLibrary as documents, e.g. DocumentLibrary.from_folder(root).")
     model = _answer_model(llm)
-    if isinstance(model, _CassetteModel):
+    if uses_cassette(model):
         raise ValueError("Document questions cannot use cassettes: prompts and responses can contain private text.")
     source, slugs = (None, None) if data is None else _resolve(data)
     backend = AgentBackend(
@@ -703,14 +715,15 @@ async def _aask_messages(
     # Each question reads its own copy of a frame or dict, so no later
     # question could hit it. A cassette must see every request, even repeats.
     key = None
-    from .testing import _CassetteModel
+    from .testing import uses_cassette
 
-    reusable = isinstance(data, Source | Pipeline) and not isinstance(backend.model, _CassetteModel)
+    reusable = isinstance(data, Source | Pipeline) and not uses_cassette(backend.model)
     if _settings["cache"] and use_cache and reusable and len(messages) == 1:
         key = _cache_key(source, question, backend, visible_slugs, returns)
         if (hit := _answer_cache.get(key)) is not None:
             _answer_cache.move_to_end(key)
-            return hit._cached_copy()
+            # The hit's answer, bound to this caller's model, so retry, refine and Explore use it
+            return hit._cached_copy(backend)
     answer, _ = await backend.respond(question, messages, data=data)
     if returns is not None:
         await backend.typed(answer, returns)
@@ -879,9 +892,10 @@ class Plan:
 
     @classmethod
     def from_calls(cls, title: str, calls: list[TurnStep]) -> Plan:
-        steps = []
+        steps, made = [], set()
         for call in calls:
-            args = call.arguments
+            # A copy, so changing the session's record of the call cannot change the plan
+            args = deepcopy(call.arguments)
             sql = args.get("sql")
             inputs = []
             for key in ("source", "data", "node", "table"):
@@ -895,7 +909,11 @@ class Plan:
                     query = sqlglot.parse_one(sql, read="duckdb")
                     inputs.extend(table.name for table in query.find_all(exp.Table))
             name = args.get("name")
+            if isinstance(name, str) and name in made:
+                # A call naming a node an earlier one made, e.g. update_chart, changes that node
+                inputs.append(name)
             provides = (name,) if call.status == "success" and isinstance(name, str) and name else ()
+            made.update(provides)
             steps.append(Step(
                 call.tool, args, call.result, call.status, call.seconds, tuple(dict.fromkeys(inputs)), provides, sql,
             ))
@@ -1071,8 +1089,12 @@ class Chat(param.Parameterized):
             # The context's summaries and the replies were written under
             # another sharing level, so only the questions carry over
             self._context = None
-            self._messages = [m for m in self._messages if m["role"] == "user"]
-        messages = [*self._messages, {"role": "user", "content": content or question}]
+            self._messages = questions_only(self._messages)
+        message = {"role": "user", "content": question}
+        if content is not None:
+            # The raw question too, which is all that carries over if the sharing level changes
+            message.update(content=content, question=question)
+        messages = [*self._messages, message]
         return await self._turn(question, messages, self._messages, self._context, returns, in_widget)
 
     async def _turn(
@@ -1288,13 +1310,14 @@ class Answer(param.Parameterized):
         first = "Reading documents" if self._document_access is not None else "Revising the chart"
         return _run(self._arefine(instruction), first)
 
-    def _cached_copy(self) -> Answer:
+    def _cached_copy(self, backend: AgentBackend | None = None) -> Answer:
         """
-        This answer again, for a cache hit, with its own card, pipeline and
-        chart, so a filter added to one hit shows up in no other, and no calls
-        counted. The plan is shared: it only records what ran.
+        This answer again, for a cache hit, with its own card, pipeline,
+        chart and plan, so a change to one hit shows up in no other, and no
+        calls counted. backend, if given, answers its follow-ups.
         """
         values = {key: value for key, value in self.param.values().items() if key != "name"}
+        values["plan"] = deepcopy(self.plan)
         pipeline, view = self.pipeline, self.view
         if pipeline is not None:
             pipeline = _clone(
@@ -1309,7 +1332,8 @@ class Answer(param.Parameterized):
         context = self._context.detached() if self._context is not None else None
         copy = Answer(
             **{**values, "pipeline": pipeline, "view": view},
-            _backend=self._backend, context=context, data=self._data, llm=self._llm, sql_failed=self._sql_failed,
+            _backend=self._backend if backend is None else backend, context=context, data=self._data,
+            llm=self._llm if backend is None else backend.model, sql_failed=self._sql_failed,
         )
         copy.param.update(cached=True, usage=UsageCollector())
         copy._returns, copy._shown = self._returns, self._shown
@@ -1379,6 +1403,9 @@ class Answer(param.Parameterized):
                 retried, _ = await self._backend.respond(self.question, messages, state=prior, data=self._data)
                 retried._history = self._history
                 return retried
+        elif hint and self._shared_under_another_level():
+            # The earlier reply and its SQL were written under another sharing level
+            messages.append({"role": "user", "content": hint})
         elif hint:
             outcome = {
                 "error": f"That failed: {self.error}", "unanswerable": f"{self.value} {self.error}",
@@ -1392,6 +1419,10 @@ class Answer(param.Parameterized):
         return await _aask_messages(
             data, self.question, messages, self._llm, use_cache=False, returns=self._returns,
         )
+
+    def _shared_under_another_level(self) -> bool:
+        """Whether this answer was made under a sharing level other than the current one."""
+        return isinstance(self._context, AgentState) and self._context.level != sharing_level()
 
     def retry(self, hint: str | None = None) -> Answer:
         """Ask the question again and return the new Answer. See aretry."""
@@ -1500,11 +1531,11 @@ class Answer(param.Parameterized):
         content = about(question, self._selected(rows))
         if self._conversation is not None:
             return await self._conversation._aask(question, content=content)
-        outcome = self.value + (f"\n\nThe SQL was:\n{self.sql}" if self.sql else "")
-        messages = [
-            {"role": "user", "content": self.question}, {"role": "assistant", "content": outcome},
-            {"role": "user", "content": content},
-        ]
+        messages = [{"role": "user", "content": self.question}]
+        if not self._shared_under_another_level():
+            outcome = self.value + (f"\n\nThe SQL was:\n{self.sql}" if self.sql else "")
+            messages.append({"role": "assistant", "content": outcome})
+        messages.append({"role": "user", "content": content, "question": question})
         data = self.source if self._data is None else self._data
         return await _aask_messages(data, question, messages, self._llm)
 

@@ -1089,14 +1089,17 @@ async def test_editing_a_frame_after_reading_it_cannot_make_a_cached_answer_stal
     assert source.execute("SELECT SUM(value) AS total FROM tiny").iloc[0, 0] == 3.0
 
 
-async def test_the_cache_bounds_the_rows_it_holds(model, frame_source, monkeypatch):
+async def test_the_cache_bounds_the_rows_it_holds(frame_source, monkeypatch):
     monkeypatch.setattr(answer_module, "_ANSWER_CACHE_ROWS", 4)
     configure(cache=True)
-    for question in ("One?", "Two?", "Three?"):
-        answer = await _cached_ask(model, frame_source, question)
-        answer.pipeline = Pipeline(source=frame_source, table="tiny")  # three rows each
-        answer_module._answer_cache[next(reversed(answer_module._answer_cache))] = answer
-    assert len(answer_module._answer_cache) <= 2
+    questions = ("One?", "Two?", "Three?")
+    model = Scripted(*(turn for q in questions for turn in [*_sql("SELECT * FROM tiny", name=q[:-1]), [TextPart(q)]]))
+    for question in questions:
+        answer = await aask(frame_source, question, llm=model.model)
+        assert len(answer.pipeline.data) == 3
+    # Three rows each: a second answer would take the cache past four rows
+    (kept,) = answer_module._answer_cache.values()
+    assert kept.question == "Three?"
 
 
 class _TypedModel(FunctionModel):

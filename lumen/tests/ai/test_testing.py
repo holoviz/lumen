@@ -123,3 +123,34 @@ def test_overview_and_plain_language_checks_replay_structured_output(tmp_path):
         assert source.overview(llm=model).questions == ["Total?"]
         result = source.check("Amounts are positive", llm=model)
     assert result.sql == sql and result.count == 1
+
+
+def test_a_cassette_is_found_through_any_wrapper_or_fallback(tmp_path):
+    from pydantic_ai.models.fallback import FallbackModel
+    from pydantic_ai.models.wrapper import WrapperModel
+
+    from lumen.ai.testing import record, uses_cassette
+
+    model = OfflineModel()
+    assert not uses_cassette(WrapperModel(model)) and not uses_cassette(FallbackModel(model, OfflineModel()))
+    with record(model, tmp_path / "calls.json") as recorder:
+        assert uses_cassette(WrapperModel(WrapperModel(recorder)))
+        assert uses_cassette(FallbackModel(OfflineModel(), WrapperModel(recorder)))
+
+
+async def test_a_wrapped_cassette_still_bypasses_the_answer_cache(tmp_path, monkeypatch):
+    from pydantic_ai.models.wrapper import WrapperModel
+
+    import lumen.ai.answer as answer_module
+
+    from lumen.ai.answer import aask
+
+    monkeypatch.setattr(answer_module, "_settings", {"max_rows": 1_000_000, "llm": None, "cache": True})
+    answer_module._answer_cache.clear()
+    model = Scripted([TextPart("One.")], [TextPart("Two.")])
+    source = DuckDBSource(uri=":memory:", tables=TABLES)
+    with record(model.model, tmp_path / "calls.json") as recorder:
+        wrapped = WrapperModel(recorder)
+        await aask(source, "How many?", llm=wrapped)
+        await aask(source, "How many?", llm=wrapped)
+    assert len(model.requests) == 2 and not answer_module._answer_cache

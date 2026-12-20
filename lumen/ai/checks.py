@@ -100,6 +100,20 @@ async def _rule_sql(source: Source, rule: str, table: str | None, llm: Model) ->
     return result.output.query
 
 
+def _keep_to_table(sql: str, table: str, dialect: str) -> None:
+    """Refuse a generated query that reads anything but table, before it runs."""
+    try:
+        tree = sqlglot.parse_one(sql, read=dialect)
+    except sqlglot.errors.ParseError as e:
+        raise ValueError(f"The check's query could not be read, so it may not stay on {table!r}:\n{sql}") from e
+    ctes = {cte.alias_or_name.lower() for cte in tree.find_all(sqlglot.exp.CTE)}
+    # A table function, e.g. read_csv(...), has no name and could read anything
+    read = {t.name.lower() for t in tree.find_all(sqlglot.exp.Table)} - ctes
+    if outside := read - {table.lower()}:
+        names = ", ".join(sorted(repr(name) if name else "a table function" for name in outside))
+        raise ValueError(f"The check's query reads {names}, but the check is limited to {table!r}:\n{sql}")
+
+
 async def acheck(source: Source, rule: str, table: str | None = None, *, llm: Llm | Model | str | None = None, **options) -> CheckResult:
     """
     Check a rule against the data and return the rows that break it.
@@ -107,16 +121,20 @@ async def acheck(source: Source, rule: str, table: str | None = None, *, llm: Ll
     rule is a SELECT returning the offending rows, run as written, or a rule
     in plain language, e.g. "no penguin weighs under 2 kg", which one LLM
     call turns into that SELECT; result.sql holds it, so a test can pin it.
-    table limits a plain-language rule to one table.
+    table limits a plain-language rule to one table: its query may read
+    no other. A rule written as SQL runs as written, whatever table is.
     """
     _check_options(options)
     if not isinstance(source, BaseSQLSource):
         raise ValueError("check runs SQL, so it needs a SQL source, such as one from lumen.read.")
     dialect = source.dialect
-    sql = rule if _is_sql(rule, dialect) else await _rule_sql(source, rule, table, _answer_model(llm))
+    written = _is_sql(rule, dialect)
+    sql = rule if written else await _rule_sql(source, rule, table, _answer_model(llm))
     # A trailing semicolon would end the query inside the wrappers below
     sql = sql.strip().rstrip(";").strip()
     validate_read_only_sql(sql, dialect)
+    if table is not None and not written:
+        _keep_to_table(sql, table, dialect)
     limited = SQLLimit(limit=MAX_ROWS, write=dialect).apply(f"SELECT * FROM ({sql}) AS broken")
     try:
         count = int(source.execute(f"SELECT COUNT(*) FROM ({sql}) AS broken").iloc[0, 0])

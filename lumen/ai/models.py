@@ -321,10 +321,16 @@ def _check_options(options: dict) -> None:
 
 def resolve_model(model: "Llm | Model | str", **options) -> ResolvedModel:
     """Resolve a pydantic-ai model, provider:model name or convertible Lumen Llm."""
-    from pydantic_ai.models import Model, infer_model
-
     if options:
         _check_options(options)
+    model = as_model(model)
+    return ResolvedModel(model, model_fingerprint(model), model_label(model))
+
+
+def as_model(model: "Llm | Model | str") -> "Model":
+    """The pydantic-ai model for a model, provider:model name or Lumen Llm, without its fingerprint or label."""
+    from pydantic_ai.models import Model, infer_model
+
     if isinstance(model, str):
         provider, _, name = model.partition(":")
         if provider not in PYDANTIC_AI_PROVIDERS:
@@ -339,7 +345,7 @@ def resolve_model(model: "Llm | Model | str", **options) -> ResolvedModel:
         raise TypeError(
             f"Expected a Lumen Llm, a pydantic-ai Model or a 'provider:model' string, not {type(model).__name__}."
         )
-    return ResolvedModel(model, model_fingerprint(model), model_label(model))
+    return model
 
 
 async def shared_rows(answer: Any, rows: "pd.DataFrame") -> "pd.DataFrame | None":
@@ -384,6 +390,41 @@ def _shapes(df: "pd.DataFrame | None") -> list:
         shapes.append(records[0])
     shapes.append(records)
     return shapes
+
+
+def _openai_identity(llm: "Llm") -> dict[str, str]:
+    """
+    The key and endpoint an OpenAI-compatible Llm's client must use, so the
+    OpenAI SDK never falls back to OPENAI_API_KEY or OPENAI_BASE_URL for
+    another provider's API. A keyless local server gets a placeholder.
+    """
+    from . import llm as lumen_llm
+
+    name = type(llm).__name__
+    if isinstance(llm, lumen_llm.AzureOpenAI):
+        if not llm.endpoint:
+            raise ValueError(f"{name} needs an endpoint: pass endpoint= or set AZUREAI_ENDPOINT_URL.")
+        if not llm.api_key:
+            raise ValueError(f"{name} needs an API key: pass api_key= or set {llm.api_key_env_var}.")
+        return {}
+    identity = {}
+    if type(llm) is not lumen_llm.OpenAI and not llm.endpoint:
+        raise ValueError(f"{name} needs an endpoint: pass endpoint=.")
+    key = llm.api_key
+    openai_env = lumen_llm.OpenAI.api_key_env_var
+    if type(llm) is not lumen_llm.OpenAI and llm.api_key_env_var == openai_env and key == os.environ.get(openai_env):
+        # Inherited from OpenAI's environment variable when the Llm was made, not this provider's own
+        key = type(llm).param["api_key"].default
+    if key:
+        identity["api_key"] = key
+    elif isinstance(llm, lumen_llm.AINavigator):
+        identity["api_key"] = "not-needed"
+    else:
+        env = "AI_CATALYST_API_KEY" if isinstance(llm, lumen_llm.AICatalyst) else llm.api_key_env_var
+        raise ValueError(f"{name} needs an API key: pass api_key= or set {env}.")
+    if llm.endpoint:
+        identity["base_url"] = llm.endpoint
+    return identity
 
 
 def to_pydantic_ai(llm: "Llm", model_type: str = "default") -> "Model":
@@ -447,7 +488,10 @@ def to_pydantic_ai(llm: "Llm", model_type: str = "default") -> "Model":
     from pydantic_ai.models.openai import OpenAIChatModel, OpenAIResponsesModel
 
     # Lumen's own client carries the endpoint, key, organization and API version
-    client = llm._instantiate_client(async_client=True)
+    client = llm._instantiate_client(async_client=True, **_openai_identity(llm))
+    if type(llm) is not lumen_llm.OpenAI and not isinstance(llm, lumen_llm.AzureOpenAI) and not llm.organization:
+        # The OpenAI SDK reads OPENAI_ORG_ID and OPENAI_PROJECT_ID, which belong to OpenAI's own API
+        client.organization = client.project = None
     if isinstance(llm, lumen_llm.AzureOpenAI):
         from pydantic_ai.providers.azure import AzureProvider
         return OpenAIChatModel(name, provider=AzureProvider(openai_client=client))
@@ -462,4 +506,13 @@ def to_pydantic_ai(llm: "Llm", model_type: str = "default") -> "Model":
         from pydantic_ai.providers.openai import OpenAIProvider
         provider = OpenAIProvider(openai_client=client)
     model_cls = OpenAIResponsesModel if llm.api == "responses" else OpenAIChatModel
-    return model_cls(name, provider=provider)
+    model = model_cls(name, provider=provider)
+    if llm.mode is lumen_llm.Mode.MD_JSON:
+        # Some routes, e.g. Kilo's keyless free tier, reject a forced tool call or a
+        # response_format, so structured results are asked for as JSON in plain text
+        profile = {
+            **model.profile, "default_structured_output_mode": "prompted",
+            "supports_json_object_output": False, "supports_json_schema_output": False,
+        }
+        model = model_cls(name, provider=provider, profile=profile)
+    return model
