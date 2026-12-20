@@ -5,7 +5,7 @@ import os
 import threading
 
 from concurrent.futures import ThreadPoolExecutor
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 from uuid import uuid4
 
 import pytest
@@ -80,11 +80,26 @@ async def service(project, parser):
 
 @pytest.mark.parametrize('bad', [
     {}, {'groups': []}, {'groups': 'staff'}, {'groups': ['']}, {'groups': ['staff'], 'max_bytes': False},
+    {'groups': ['staff'], 'max_bytes': MAX_FILE + 1}, {'groups': None},
     {'groups': ['staff'], 'quota_bytes': -1}, {'groups': ['staff'], 'enabled': True},
 ])
 def test_invalid_upload_policy(project, bad):
     with pytest.raises(ProjectError):
         project(bad)
+
+
+def test_custom_admin_limits(project):
+    service = project({'max_bytes': len(PDF), 'quota_bytes': len(PDF)})
+    assert service.session(app()).library().upload_limit == len(PDF)
+    assert not service.session(app('bob', admin=False, groups=['staff'])).uploads_enabled
+
+
+@pytest.mark.parametrize('name', ['Invoice #12.pdf', 'Q&A?.pdf', 'Profit & loss.pdf', '10%.pdf', '[draft].PDF'])
+def test_punctuation_in_pdf_names(project, name):
+    queue = project().session(app())._store.upload_queue()
+    receipt, = queue.submit(uuid4().hex, [(name, PDF)])
+    assert receipt.job and receipt.title.endswith('.pdf')
+    assert not set('#?&%[]').intersection(receipt.title)
 
 
 async def test_uploads_off_and_group_gate(project, parser):
@@ -125,6 +140,32 @@ async def test_group_upload_does_not_grant_admin_and_rechecks_at_publication(pro
         await service.close()
 
 
+async def test_folder_sync_is_outside_upload_quota_and_owner_removal(project, parser, tmp_path):
+    service = project({'groups': ['staff'], 'quota_bytes': len(PDF)})
+    for name in ('one.pdf', 'two.pdf'):
+        (tmp_path / 'reports' / name).write_bytes(PDF)
+    await service.start()
+    try:
+        admin = service.session(app(groups=['staff']))
+        folder = admin.add_folder(Folder('reports'))
+        admin.sync(folder)
+        await service._tasks[folder]
+        first, second = admin.list()
+        assert (await admin.upload(uuid4().hex, FILES))[0].job
+        await service._uploads['alice']
+        owner = service.session(app(admin=False, groups=['staff']))
+        with pytest.raises(DocumentError):
+            owner.delete(first.document_id)
+        admin.delete(second.document_id)
+        assert not owner.trash()
+        with pytest.raises(DocumentError):
+            owner.purge(second.document_id)
+        with pytest.raises(DocumentError):
+            owner.sync(folder)
+    finally:
+        await service.close()
+
+
 async def test_group_upload_only_reserves_the_owners_quota(project, parser):
     service = project({'groups': ['finance'], 'quota_bytes': len(PDF)})
     bob = service.session(app('bob', admin=False, groups=['finance']))
@@ -135,9 +176,56 @@ async def test_group_upload_only_reserves_the_owners_quota(project, parser):
         assert bob.library().counts == {'Ready': 1}
         assert not service.session(app()).list()
         assert (await bob.upload(uuid4().hex, FILES))[0].error == 'quota'
-        assert len(bob.library().destinations) == 1
+        item, = bob.library().files
+        assert bob.library(selected=item.key).sharing is None
+        with pytest.raises(DocumentError):
+            bob.set_policy(item.collection, Policy(assistant=True))
+        with pytest.raises(DocumentError):
+            bob.add_folder(Folder('reports'))
+        bob.delete(item.key, version=item.version)
+        assert bob.trash()[0].document_id == item.key
+        with pytest.raises(DocumentError):
+            bob.restore(item.key)
+        assert (await bob.upload(uuid4().hex, FILES))[0].error == 'quota'
+        bob.purge(item.key, version=item.version)
+        assert not bob.trash()
+        assert (await bob.upload(uuid4().hex, FILES))[0].job
+        await service._uploads['bob']
     finally:
         await service.close()
+
+
+async def test_group_upload_does_not_grant_removal_of_shared_files(project, parser):
+    service = project({'groups': ['staff']})
+    await service.start()
+    try:
+        alice = service.session(app(groups=['staff']))
+        bob = service.session(app('bob', admin=False, groups=['staff']))
+        await alice.upload(uuid4().hex, FILES)
+        await service._uploads['alice']
+        item, = alice.library().files
+        alice.set_policy(item.collection, Policy(readers=frozenset({'bob'})))
+        assert bob.list()
+        with pytest.raises(DocumentError):
+            bob.delete(item.key)
+        alice.delete(item.key)
+        assert not bob.trash()
+        with pytest.raises(DocumentError):
+            bob.purge(item.key)
+        assert alice.trash()
+    finally:
+        await service.close()
+
+
+@pytest.mark.parametrize('field', ['trusted', 'profile'])
+async def test_upload_requires_current_sandbox_profile(project, parser, field):
+    queue = project().session(app())._store.upload_queue()
+    receipt, = queue.submit(uuid4().hex, FILES)
+    with queue.store.transaction(write=True) as db:
+        db.execute(f'UPDATE jobs SET {field}=?', (1 if field == 'trusted' else 'old-profile',))
+    assert await queue.process()
+    assert queue.progress(receipt.job).error == 'containment_required'
+    assert not queue.store.list()
 
 
 async def test_duplicate_names_retry_and_two_users(service):
@@ -180,7 +268,11 @@ async def test_mixed_batch_rejects_bad_items_and_redacts_errors(service, caplog)
     assert [r.error for r in results] == ['', 'format', 'format', 'limit', '', 'format', '', 'format']
     assert results[0].title == 'bad report.pdf'
     await service._uploads['alice']
-    assert owner.library().counts == {'Failed': 2, 'Ready': 1}
+    snapshot = owner.library(upload_ids=[r.job for r in results if r.job])
+    assert snapshot.counts == {'Ready': 1}
+    assert snapshot.upload_progress[results[4].job] == 'encrypted'
+    assert snapshot.upload_progress[results[6].job] == 'failed'
+    assert results[5].title == 'Document'
     with owner._store.transaction() as db:
         jobs = [tuple(row) for row in db.execute('SELECT title, error FROM jobs')]
     assert jobs == [('bad report.pdf', None), ('Locked.pdf', 'encrypted'), ('crash.pdf', 'failed')]
@@ -192,7 +284,7 @@ async def test_mixed_batch_rejects_bad_items_and_redacts_errors(service, caplog)
 
 def test_service_enforces_aggregate_byte_cap(project):
     owner = project().session(app())
-    queue = owner._upload_queue()
+    queue = owner._store.upload_queue()
     full = PDF.ljust(MAX_FILE)
     files = [('full.pdf', full)] * (MAX_BATCH // MAX_FILE) + FILES
     *accepted, rejected = queue.submit(uuid4().hex, files)
@@ -232,7 +324,7 @@ async def test_replace_is_explicit_atomic_and_retryable(service):
 
 def test_per_user_quota_serializes_concurrent_requests(project):
     service = project({'groups': ['staff'], 'quota_bytes': len(PDF), 'max_bytes': len(PDF)})
-    queue = service.session(app(groups=['staff']))._upload_queue()
+    queue = service.session(app(groups=['staff']))._store.upload_queue()
     barrier = threading.Barrier(2)
 
     def submit(_):
@@ -241,16 +333,37 @@ def test_per_user_quota_serializes_concurrent_requests(project):
 
     with ThreadPoolExecutor(max_workers=2) as pool:
         assert sorted(pool.map(submit, range(2))) == ['', 'quota']
-    bob = service.session(app('bob', admin=False, groups=['staff']))._upload_queue()
+    bob = service.session(app('bob', admin=False, groups=['staff']))._store.upload_queue()
     assert bob.submit(uuid4().hex, FILES)[0].job
     assert bob.submit(uuid4().hex, [('x.pdf', PDF + b' ')])[0].error == 'limit'
+
+
+@pytest.mark.parametrize('running', [False, True])
+def test_library_refresh_resumes_only_due_uploads(project, running, monkeypatch):
+    service = project()
+    session = service.session(app())
+    queue = session._store.upload_queue()
+    queue.submit(uuid4().hex, FILES)
+    if running:
+        assert queue.claim('upload')
+    column = 'expires' if running else 'ready'
+    loop = Mock()
+    monkeypatch.setattr(service, '_loop', loop)
+    with queue.store.transaction(write=True) as db:
+        db.execute(f'UPDATE jobs SET {column}=?', (queue.clock() + 60,))
+    assert session.library().uploads_pending
+    loop.call_soon_threadsafe.assert_not_called()
+    with queue.store.transaction(write=True) as db:
+        db.execute(f'UPDATE jobs SET {column}=0')
+    assert session.library().uploads_pending
+    loop.call_soon_threadsafe.assert_called_once()
 
 
 async def test_resume_after_lost_connection_and_restart(project, parser):
     first = project()
     session = first.session(app())
     request = uuid4().hex
-    queue = session._upload_queue()
+    queue = session._store.upload_queue()
     receipts = queue.submit(request, FILES)
     session.close()
     await first.close()

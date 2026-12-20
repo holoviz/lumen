@@ -1,6 +1,7 @@
 """Private browser uploads. The caller supplies live owner access, never a path."""
 
 import asyncio
+import json
 import re
 import sqlite3
 
@@ -11,7 +12,7 @@ from uuid import uuid4
 
 from .. import blobs
 from ..index import PassageIndex
-from ..jobs import HOSTED_PROFILE, JobQueue, _finish
+from ..jobs import JobQueue
 from ..library import pdf_pages
 from ..models import DocumentError
 from ..policy import Policy, unavailable
@@ -23,6 +24,13 @@ MAX_BATCH = 8 * 1024**2
 MAX_FILE = 4 * 1024**2
 # The hosted parser image currently supplies only the PDF reader.
 FORMATS = {'.pdf': ('application/pdf', b'%PDF-')}
+
+
+@dataclass(frozen=True, repr=False)
+class UploadPolicy:
+    groups: frozenset[str] = frozenset()
+    max_bytes: int = MAX_FILE
+    quota_bytes: int = 100 * 1024**2
 
 
 @dataclass(frozen=True)
@@ -41,7 +49,7 @@ class Receipt:
 
 
 def display_name(name):
-    if not isinstance(name, str) or len(name) > 1024 or any(c in name for c in ('://', '?', '#')):
+    if not isinstance(name, str) or len(name) > 1024 or '://' in name:
         return 'Document'
     basename = name.replace('\\', '/').rsplit('/', 1)[-1]
     stem, dot, suffix = basename.rpartition('.')
@@ -75,22 +83,27 @@ class UploadQueue(JobQueue):
             owner TEXT, request TEXT, slot INTEGER, destination TEXT, job TEXT REFERENCES jobs,
             PRIMARY KEY(owner, request, slot))''')
 
-    def destinations(self, db, collection=None):
+    def _collections(self, db):
         # A mirror sync removes items absent upstream. Never mix uploads into one.
-        sql = '''SELECT *, NULL AS document_id, NULL AS restriction FROM collections
-                 WHERE project=? AND owner=? AND NOT delegated'''
-        args = [self.store.project, self.owner]
-        if collection is not None:
-            sql += ' AND collection_id=?'
-            args.append(collection)
+        sql = '''SELECT * FROM collections
+                 WHERE project=? AND owner=? AND NOT delegated
+                 AND collection_id NOT IN (SELECT value FROM json_each(?))'''
+        args = [self.store.project, self.owner, json.dumps(list(self.scheduled))]
         tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         for table in ('folder_syncs', 'sync_jobs', 'document_connections'):
             if table in tables:
                 sql += f' AND NOT EXISTS (SELECT 1 FROM {table} s WHERE s.collection_id=collections.collection_id)'
+        return sql, args
+
+    def destinations(self, db, collection=None):
+        sql, args = self._collections(db)
+        if collection is not None:
+            sql += ' AND collection_id=?'
+            args.append(collection)
         result = {}
-        for row in db.execute(sql, args):
+        for row in db.execute(f'SELECT *, NULL AS document_id, NULL AS restriction FROM ({sql})', args):
             key = row['collection_id']
-            if key not in self.scheduled and self.store._allowed(row, write=True):
+            if self.store._allowed(row, write=True):
                 policy = _decode(row['policy'])
                 result[key] = Destination(key, row['policy_revision'], bool(policy.readers), policy.assistant)
         return result
@@ -135,11 +148,12 @@ class UploadQueue(JobQueue):
                       (key, external)).fetchone():
             raise DocumentError('busy', 'A replacement is already queued.')
         # Count retained originals too. The writer lock covers both the reservation and enqueue.
-        used = db.execute('''SELECT coalesce(sum(size),0) FROM (
-            SELECT size FROM versions JOIN documents USING(document_id) JOIN collections USING(collection_id)
-            WHERE owner=? UNION ALL
-            SELECT size FROM jobs JOIN collections USING(collection_id) WHERE owner=? AND blob_key IS NOT NULL
-        )''', (self.owner, self.owner)).fetchone()[0]
+        sql, args = self._collections(db)
+        used = db.execute(f'''WITH eligible AS ({sql}) SELECT coalesce(sum(size),0) FROM (
+            SELECT size FROM versions JOIN documents USING(document_id) JOIN eligible USING(collection_id)
+            UNION ALL
+            SELECT size FROM jobs JOIN eligible USING(collection_id) WHERE stage='upload' AND blob_key IS NOT NULL
+        )''', args).fetchone()[0]
         if used + staged.size > self.quota:
             raise DocumentError('quota', 'Storage quota exceeded.')
         job = self._insert(db, target, staged, title, 'upload', self.launcher.profile, False, 0)
@@ -155,6 +169,9 @@ class UploadQueue(JobQueue):
         results = []
         for slot, (name, data) in enumerate(files):
             title = display_name(name)
+            if data is False:
+                results.append(Receipt(title, error='read'))
+                continue
             if not isinstance(data, bytes) or len(data) > self.limit or total + len(data) > MAX_BATCH:
                 results.append(Receipt(title, error='limit'))
                 continue
@@ -179,35 +196,21 @@ class UploadQueue(JobQueue):
         return super()._target(db, row)
 
     def _publish(self, parser, lease):
-        if lease.trusted or lease.profile != self.launcher.profile or not lease.profile.startswith(HOSTED_PROFILE):
-            raise unavailable()
-        data = self.read(lease, self.limit)
-        with self.store.transaction() as db:
-            row = self._leased(db, lease)
-            target = self._target(db, row)
-        key = row['blob_key']
-        staged = blobs.StagedBlob(self.store._directory / key, row['digest'], row['size'])
-        candidate = self.store._candidate(target, staged, lease.profile)
-
         def check(db):
             parser.check()
             self._target(db, self._leased(db, lease))
 
-        def extract():
-            count = asyncio.run(parser.call(self.launcher.validate, data))
-            return pdf_pages(candidate, lambda: data, partial(parser.call, self.launcher.read_page), {},
-                             partial(self.heartbeat, lease), count=count)
+        def stage_index(candidate):
+            data = self.read(lease, self.limit)
 
-        with PassageIndex(self.store)._stage(candidate, extract, check) as db:
-            result = self.store._publish(db, target, staged, row['title'], lease.profile,
-                                         installed_key=key, candidate=candidate)
-            self._leased(db, lease)
-            _finish(db, lease.id, 'succeeded')
-            reused = db.execute('SELECT blob_key FROM versions WHERE version=?', (result.version,)).fetchone()[0] != key
-        if reused:
-            self._discard(row)
-        if not self.store._retention:
-            self.store.cleanup()
+            def extract():
+                count = asyncio.run(parser.call(self.launcher.validate, data))
+                return pdf_pages(candidate, lambda: data, partial(parser.call, self.launcher.read_page), {},
+                                 partial(self.heartbeat, lease), count=count)
+
+            return PassageIndex(self.store)._stage(candidate, extract, check)
+
+        self._complete(lease, contained_profile=self.launcher.profile, stage_index=stage_index)
 
     async def process(self):
         lease = await asyncio.to_thread(self.claim, 'upload')

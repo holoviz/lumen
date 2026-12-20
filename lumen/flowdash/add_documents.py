@@ -9,6 +9,7 @@ import param
 
 # FileDropper keys by filename and FileInput rejects entire mixed-size batches.
 from panel.custom import JSComponent
+from panel_flowdash.ui.text import escape_markdown
 
 from ..documents import DocumentError
 from ..documents.connectors.upload import (
@@ -20,6 +21,7 @@ _ERRORS = {
     'format': 'Choose a PDF with a .pdf extension.',
     'limit': 'File or batch too large. Try a smaller upload.',
     'quota': 'Storage quota exceeded.',
+    'read': 'Could not read the file. Choose it again.',
     'busy': 'Another replacement is in progress.',
     'encrypted': 'Remove password protection and try again.',
     'corrupt': 'Repair the PDF and try again.',
@@ -72,7 +74,7 @@ class DocumentDrop(JSComponent):
           let data = null
           if (file.size <= Math.min(model.limit, remaining)) {
             remaining -= file.size
-            try { data = await file.arrayBuffer() } catch { data = new ArrayBuffer(0) }
+            try { data = await file.arrayBuffer() } catch { data = false }
           }
           items.push([file.name.length <= 1024 ? file.name : '', data])
         }
@@ -104,7 +106,7 @@ class DocumentDrop(JSComponent):
             if isinstance(content, (bytes, memoryview)) and len(content) <= min(MAX_FILE, self.limit, MAX_BATCH - total):
                 total += len(content)
                 content = bytes(content)
-            else:
+            elif content is not False:  # false means a browser read failed; null means too large.
                 content = None
             files.append((name, content))
         await self._submit(self, files)
@@ -114,6 +116,7 @@ class AddDocuments:
     def __init__(self, view):
         self.view = view
         self._destinations = {}
+        self._limit = 0
         self._receipts = []
         self._replace = self._chosen = self._input = None
         self.button = pn.ui.Button(label='Upload PDFs', icon='upload_file', size='small', margin=0, visible=False)
@@ -125,7 +128,7 @@ class AddDocuments:
         self.body = pn.ui.Column(sizing_mode='stretch_width', margin=0, sx={'gap': 1})
         self.dialog = pn.ui.Dialog(
             pn.ui.Column(self.destination, self.notice, self.target, self.hint, self.body,
-                         sizing_mode='stretch_width', sx={'gap': 2, 'pt': 1, 'px': 1.25}),
+                         sizing_mode='stretch_width', sx={'gap': 2, 'pt': 1, 'px': 1}),
             width_option='sm', title='Upload PDFs', show_close_button=True,
         )
         self.destination.param.watch(self._choose, 'value')
@@ -149,7 +152,10 @@ class AddDocuments:
             self.target.visible = bool(item)
             self.target.object = f'Replace {item.title}' if item else ''
             options = {'New private collection': ''}
-            options.update({f'Collection {key}': key for key in sorted(self._destinations)})
+            keys = sorted(self._destinations)
+            # Keep both destinations selectable if two IDs share a prefix.
+            width = 8 if len({key[:8] for key in keys}) == len(keys) else 32
+            options.update({f'Collection {key[:width]}': key for key in keys})
             self.destination.param.update(options=options, value=item.collection if item else '', disabled=bool(item))
             self.dialog.open = True
             self._choose()
@@ -171,8 +177,8 @@ class AddDocuments:
         self._input = DocumentDrop(self._submit, count=1 if self._replace else MAX_FILES, limit=self._limit,
                                    height=92, sizing_mode='stretch_width')
         with pn.io.hold():
-            self.notice.object = f'{access} {assistant} Sending text to a model requires separate consent.'
-            self.hint.object = hint
+            self.notice.object = escape_markdown(f'{access} {assistant} Sending text to a model requires separate consent.')
+            self.hint.object = escape_markdown(hint)
             self.body.objects = [self._input]
 
     async def _submit(self, source, files):

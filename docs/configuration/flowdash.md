@@ -227,7 +227,7 @@ Only the collection's admin owner sees the queue and can pause, resume, cancel o
 
 #### Upload private PDFs
 
-Set `documents.uploads: true` for admins only. To allow members of specific groups instead, use a mapping under `documents`. The group check also applies to admins. The project access rules still apply.
+Set `documents.uploads: true` for admins only. To set byte limits or allow specific groups, use a mapping under `documents`. Omit `groups` to keep uploads admin-only. If you list groups, even admins must belong to one. The project access rules still apply.
 
 ```yaml
   uploads:
@@ -238,19 +238,19 @@ Set `documents.uploads: true` for admins only. To allow members of specific grou
 
 In **Data > Documents**, choose **Upload PDFs**. Check the destination before dropping files or opening the file picker. A drop starts the upload immediately. The default creates one private collection with assistant access off. You can also choose a collection you own, except for delegated collections and connected sources. New files inherit that collection's readers and assistant settings. Uploading never sends text to a model or grants model consent.
 
-Each drop accepts up to 10 files and buffers at most 8 MiB in the browser. Each PDF must fit the smallest of 4 MiB, `uploads.max_bytes` and `limits.max_bytes`. The default 100 MiB per-user quota counts staged inputs and retained document versions, including trash. A file that exceeds a limit or fails validation does not prevent other files from finishing.
+Each drop accepts up to 10 files and buffers at most 8 MiB in the browser. `uploads.max_bytes` defaults to 4 MiB and cannot exceed it. A lower `limits.max_bytes` still applies. The default 100 MiB per-user quota counts pending uploads and retained versions in upload collections, including trash. Synced folders and connected sources do not count. The dialog reports failures per file so you can retry just those files.
 
 A second drop creates new files even if the names match. To update a file, choose **Replace** on its row and drop one PDF. A failed replacement leaves the current version readable. Files appear as **Queued** or **Indexing** until processing finishes. If you disconnect, reopen **Documents** with the same account to resume pending work after the previous worker's lease expires.
 
 #### Share and remove files
 
-Only current admins with read access can change sharing, manage assistant access or remove files. An owner who loses the admin role keeps their stored read grant but can no longer manage the collection. Select a collection or open a file, then choose **Collection access**. Enter one exact sign-in ID per line. An admin can't remove their own grant while editing. To restrict one file, open **Document access**, clear **Use collection settings** and choose a subset of the collection readers. Leaving the list empty makes the file private. The project rules below still apply.
+Only current admins with read access can change sharing or manage assistant access. An owner who loses the admin role keeps their stored read grant but can no longer change these settings. Select a collection or open a file, then choose **Collection access**. Enter one exact sign-in ID per line. An admin can't remove their own grant while editing. To restrict one file, open **Document access**, clear **Use collection settings** and choose a subset of the collection readers. Leaving the list empty makes the file private. The project rules below still apply.
 
 **Allow assistant access** starts off. A document can turn it off even if the collection allows it. Readers can still preview the file. Saving a change stops outstanding work under the previous permissions and refreshes other open tabs. The scheduler restarts interrupted folder scans under the new permissions, including manual scans. If the new scan exceeds the file or size limit, choose **Confirm large sync** again. A change cannot recall content a reader already received.
 
-Choose **Remove** and confirm to withdraw a file, including its indexed text. The original in a connected folder stays in place. Sync compares the file's contents with the bytes on disk at removal, even after trash expires. Renaming the file, changing its permissions or touching its timestamps won't bring it back. If you edit the contents after removal, sync imports a new document under the collection settings. You can purge the old copy but can't restore it over the replacement. If the file was unreadable at removal or an older database has no digest, the first successful scan records the contents without importing the file.
+Admins with read access can remove files. Group uploaders can also remove files from their own upload destinations and use **Trash > Purge** to free space. Choose **Remove** and confirm to withdraw a file, including its indexed text. The original in a connected folder stays in place. Sync compares the file's contents with the bytes on disk at removal, even after trash expires. Renaming the file, changing its permissions or touching its timestamps won't bring it back. If you edit the contents after removal, sync imports a new document under the collection settings. You can purge the old copy but can't restore it over the replacement. If the file was unreadable at removal or an older database has no digest, the first successful scan records the contents without importing the file.
 
-Only an admin with access can use **Trash** to **Restore privately** or **Purge** a file. If the owner is a different user, they must still be a named admin whose access can be verified without group claims. Restoration requires the same readable upstream file and bytes. It creates a private version with assistant access off. Old citations stay unavailable. Sync the folder again to rebuild its index.
+Admins with access can use **Trash** to **Restore privately** or **Purge** a file. Only admins can restore files. If the owner is a different user, they must still be a named admin whose access can be verified without group claims. Restoring a synced file requires the same readable upstream file and bytes. It creates a private version with assistant access off. Old citations stay unavailable. Sync the folder again to rebuild its index.
 
 Set `documents.retention_days` to change the 30-day recovery period for future removals and replacements. Zero disables recovery. Reopen the session after changing this setting. Existing recovery deadlines stay the same. The server cleans up unreferenced files on startup and every five minutes.
 

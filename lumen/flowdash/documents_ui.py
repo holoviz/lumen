@@ -133,11 +133,12 @@ class _Management:
 
     def update(self, snapshot):
         item, sharing = snapshot.selected, snapshot.sharing
-        if not sharing:
+        upload = item and item.version and item.collection in snapshot.destinations
+        if not sharing and not upload:
             self._target = None
             self.layout.objects = []
             return
-        key = sharing.collection_id
+        key = sharing.collection_id if sharing else item.collection
         target = (key, item.key if item else None, item.version if item else None, sharing)
         if target == self._target:
             return
@@ -160,20 +161,29 @@ class _Management:
 
         def confirm(_):
             days = session.retention_days
-            note = (f"An administrator can restore it privately for {days} days." if days else
-                    "Retention is off. This cannot be undone.")
+            if not days:
+                note = "Retention is off. This cannot be undone."
+            elif snapshot.admin:
+                note = f"An administrator can restore it privately for {days} days."
+            else:
+                note = f"The file counts toward your quota for {days} days unless you purge it from Trash."
+            effect = ("This removes the file from search." if upload else
+                      "This stops processing and removes the file from search and sync. The source file stays in place.")
             panel[:] = [_confirmation(
-                item.title, "Remove document?", "Confirm removal",
-                f"This stops processing and removes the file from search and sync. {note} The source file stays in place.",
+                item.title, "Remove document?", "Confirm removal", f"{effect} {note}",
                 partial(self.view._change, session.delete, item.key, version=item.version), cancel,
             )]
 
-        buttons = [_button("Collection access", partial(edit, None), variant="outlined", icon="folder_shared")]
+        buttons = []
+        if sharing:
+            buttons.append(_button("Collection access", partial(edit, None), variant="outlined", icon="folder_shared"))
+            if item:
+                buttons.append(_button("Document access", partial(edit, item.key), variant="outlined", icon="lock"))
         if item:
-            buttons.extend([
-                _button("Document access", partial(edit, item.key), variant="outlined", icon="lock"),
-                _button("Remove", confirm, variant="text", color="error", icon="delete_outline"),
-            ])
+            buttons.append(_button("Remove", confirm, variant="text", color="error", icon="delete_outline"))
+        if not sharing:
+            self.layout.objects = [_flex(pn.ui.HSpacer(), *buttons), panel]
+            return
         policy = sharing.restriction or sharing.collection
         readers = sharing.collection.readers & policy.readers
         audience = f"{len(readers)} invited" if readers else "Private"
@@ -194,6 +204,8 @@ class DocumentsView(pn.viewable.Viewer):
         self._generation = self._offset = self._next_read = 0
         self._cards = {}
         self._rows = {}
+        self._items = {}
+        self._admin = False
         self._selected = ""
         self._trash = False
         self._deleted = None
@@ -261,7 +273,7 @@ class DocumentsView(pn.viewable.Viewer):
         date = datetime.fromtimestamp(item.deadline, UTC).strftime("%Y-%m-%d %H:%M UTC")
         recovery = (
             pn.ui.Typography("Replaced by a newer file", variant="body2", margin=0) if item.displaced else
-            _button("Restore privately", restore, variant="outlined")
+            _button("Restore privately", restore, variant="outlined", visible=self._admin)
         )
         return pn.ui.Paper(
             plain_text(item.title),
@@ -281,11 +293,12 @@ class DocumentsView(pn.viewable.Viewer):
         if self._deleted == (offset, items):
             return
         self._deleted = (offset, items)
+        note = ("Restored files are private with assistant access off. Old links stay unavailable." if self._admin else
+                "Purge a file to free space in your upload quota. This cannot be undone.")
         self.bin.objects = [
             _flex(pn.ui.Typography("Document trash", variant="h5", margin=0), pn.ui.HSpacer(),
                   _button("Back to documents", self._toggle_trash, icon="arrow_back", variant="text")),
-            pn.ui.Typography("Restored files are private with assistant access off. Old links stay unavailable."
-                             if items else "No deleted documents.", variant="body2", margin=0),
+            pn.ui.Typography(escape_markdown(note) if items else "No deleted documents.", variant="body2", margin=0),
             *(self._trash_row(item) for item in items[offset:offset + PAGE_SIZE]),
         ]
         if last:
@@ -516,7 +529,8 @@ class DocumentsView(pn.viewable.Viewer):
 
     def _update(self, snapshot):
         self.library.visible = True
-        self.trash.visible = snapshot.admin
+        self._admin = snapshot.admin
+        self.trash.visible = snapshot.admin or bool(snapshot.destinations)
         self._collection_access.update(snapshot)
         self.upload.update(snapshot)
         self.add.visible = bool(snapshot.roots)

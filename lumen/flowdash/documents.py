@@ -54,8 +54,6 @@ from ..documents.strategy import ReadPolicy
 from ..documents.sync import (
     VISIBLE_WORK, SyncJob, prioritize, run_ocr,
 )
-# Register the drop zone's Bokeh model before the server sends its initial document.
-from . import add_documents  # noqa: F401
 from .access import can_access
 from .app import lumen_explore_agent
 from .audit import record_document
@@ -341,7 +339,7 @@ class _Rights:
         return self.identity.in_groups(policy.groups) if policy.groups else self.admin
 
     def upload_access(self, project, collection, document):
-        # A group grant is for intake only, not sharing, trash or folder sync.
+        # Bind this grant only to the upload queue, never to sharing or folder sync.
         if self.can_upload and self.access(project, collection, document):
             return Access(self.identity.user, write=True)
         return None
@@ -363,12 +361,35 @@ class _ProjectStore(SQLiteStore):
     _service: ProjectDocuments
     _rights: _Rights
 
+    def upload_queue(self):
+        config = self._rights.settings
+        store = self.with_access(self._rights.upload_access)
+        return UploadQueue(store, config.launcher, config.uploads, config.schedule)
+
+    def _check_removal(self, db, row):
+        if self._check is None or self._rights.admin or not self._rights.can_upload:
+            return super()._check_removal(db, row)
+        if not self.upload_queue().destinations(db, row['collection_id']):
+            raise unavailable()
+
+    def _can_purge(self):
+        return self._rights.can_upload or super()._can_purge()
+
+    def restore(self, document_id, *, version=None):
+        if self._check is None or not self._rights.admin:
+            raise unavailable()
+        return super().restore(document_id, version=version)
+
     @contextmanager
     def _recovery_transaction(self, *, write=False):
         # Recheck only the owners whose grants we used, without rereading the project per row.
         required = set()
 
         def check(row):
+            if not self._rights.admin:
+                if row['collection_id'] not in destinations or not self._allowed(row):
+                    raise unavailable()
+                return
             self._recoverable(row)
             if self._rights.identity.user != row["owner"]:
                 self._check_owner(row, owners)
@@ -377,6 +398,9 @@ class _ProjectStore(SQLiteStore):
         with super().transaction(write=write) as db:
             if not self._check or (owners := self._check()) is None:
                 raise unavailable()
+            destinations = {}
+            if not self._rights.admin and self._rights.can_upload:
+                destinations = self.upload_queue().destinations(db)
             yield db, check
             if (current := self._check()) is None or not required.issubset(current):
                 raise unavailable()
@@ -897,11 +921,6 @@ class DocumentSession:
         self._check()
         return self._rights.can_upload
 
-    def _upload_queue(self):
-        config = self._rights.settings
-        store = self._store.with_access(self._rights.upload_access)
-        return UploadQueue(store, config.launcher, config.uploads, config.schedule)
-
     async def upload(self, request, files, destination=None, *, replace=None):
         """Use a new random request ID per drop; repeat it only to retry that batch."""
         service = self._active_service()
@@ -909,7 +928,7 @@ class DocumentSession:
         def submit():
             if not self.uploads_enabled:
                 raise unavailable()
-            queue = self._upload_queue()
+            queue = self._store.upload_queue()
             return queue, queue.submit(request, files, destination, replace)
 
         queue, receipts = await asyncio.to_thread(submit)
@@ -974,7 +993,7 @@ class DocumentSession:
         files, counts = [], Counter()
         matches = 0
         selection = page = priority = None
-        queue = self._upload_queue() if self._rights.can_upload else None
+        queue = self._store.upload_queue() if self._rights.can_upload else None
         progress, published_jobs = {}, {}
         uploads_pending = False
         with self._store.transaction() as db:
@@ -999,7 +1018,7 @@ class DocumentSession:
                     FROM jobs WHERE rowid IN (
                         SELECT max(j.rowid) FROM jobs j JOIN writable USING(collection_id)
                         WHERE j.stage='upload' GROUP BY collection_id, external_id
-                    ) AND state IN ('queued','running','failed') AND title!=''"""
+                    ) AND (state IN ('queued','running') OR (state='failed' AND expected IS NOT NULL)) AND title!=''"""
                 for job_id in upload_ids:
                     try:
                         job = queue._job(db, job_id)
@@ -1066,6 +1085,14 @@ class DocumentSession:
                 if matches >= offset and len(files) < PAGE_SIZE:
                     files.append(item)
                 matches += 1
+            # Keep polling during backoff or a live lease, but don't start a writer until work is due.
+            resume = False
+            if uploads_pending and destinations:
+                resume = db.execute("""
+                    SELECT 1 FROM jobs JOIN writable USING(collection_id)
+                    WHERE stage='upload' AND ((state='queued' AND ready<=?1) OR (state='running' AND expires<=?1))
+                    LIMIT 1
+                """, (queue.clock(),)).fetchone() is not None
             sharing = None
             rules = {}
             if selection and selection.version:
@@ -1087,7 +1114,7 @@ class DocumentSession:
                 self._store._collection(db, priority[0])
                 prioritize(db, *priority)
         roots = tuple(self._rights.settings.roots) if self._rights.can_sync else ()
-        if uploads_pending and self._service._loop:
+        if resume and self._service._loop:
             self._service._loop.call_soon_threadsafe(self._service._resume_uploads, self, queue)
         return LibraryPage(files, matches, counts, collections, scans, roots, selection, page, sharing, rules,
                            self._rights.admin, destinations, queue.limit if queue else 0, progress, uploads_pending)

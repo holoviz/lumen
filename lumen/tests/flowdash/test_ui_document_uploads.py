@@ -77,6 +77,7 @@ def test_drop_pdfs_and_replace(page, uploads, tmp_path, monkeypatch):
     page.screenshot(path=tmp_path / 'DX13-progress.png', animations='disabled')
     page.keyboard.press('Escape')
     expect(page.get_by_role('button', name='Quarterly report.pdf')).to_have_count(2)
+    expect(page.get_by_role('button', name='Locked.pdf')).to_have_count(0)
     page.get_by_role('button', name='Replace', exact=True).first.click()
     expect(dialog.get_by_text('Replace Quarterly report.pdf')).to_be_visible()
     dialog.locator('input[type=file]').set_input_files({'name': 'Update.pdf', 'mimeType': 'application/pdf', 'buffer': locked})
@@ -96,15 +97,54 @@ def test_choose_shared_destination_and_skip_oversized_input(page, uploads, caplo
     page.get_by_role('button', name='Upload PDFs').click(timeout=15000)
     dialog = page.get_by_role('dialog')
     dialog.get_by_role('combobox', name='Destination').click()
-    page.get_by_role('option', name=f'Collection {key}').click()
+    page.get_by_role('option', name=f'Collection {key[:8]}', exact=True).click()
     expect(dialog.get_by_text('Shared with collection readers.', exact=False)).to_contain_text('Assistant access is on')
+    page.evaluate('''() => {
+      const read = File.prototype.arrayBuffer
+      File.prototype.arrayBuffer = function () {
+        return this.name === 'Unreadable.pdf' ? Promise.reject(new Error('Read failed')) : read.call(this)
+      }
+    }''')
     dialog.locator('input[type=file]').set_input_files([
+        {'name': 'Unreadable.pdf', 'mimeType': 'application/pdf', 'buffer': b'cannot read'},
         {'name': 'large.pdf', 'mimeType': 'application/pdf', 'buffer': b'X' * (4 * 1024**2 + 1)},
         {'name': 'Fake.pdf', 'mimeType': 'application/pdf', 'buffer': b'not actually a PDF'},
         {'name': 'Valid.pdf', 'mimeType': 'application/octet-stream', 'buffer': make_pdf(line('Private revenue'))},
     ])
+    expect(dialog.get_by_text('Could not read the file.', exact=False)).to_be_visible()
     expect(dialog.get_by_text('File or batch too large.', exact=False)).to_be_visible()
     expect(dialog.get_by_text('Choose a PDF', exact=False)).to_be_visible()
     expect(dialog.get_by_text('Ready', exact=True)).to_be_visible(timeout=10000)
     assert [doc.title for doc in service.session(app('bob', admin=False)).list()] == ['Valid.pdf']
     assert all(value not in caplog.text for value in ('large.pdf', 'Fake.pdf', 'Valid.pdf', 'Private revenue'))
+
+
+def test_group_uploader_can_remove_and_purge_but_not_share(page, reports, tmp_path, monkeypatch):
+    routes, _, _ = reports
+    path = tmp_path / 'flowdash.yaml'
+    spec = yaml.safe_load(path.read_text())
+    spec['documents']['uploads'] = {'groups': ['finance']}
+    path.write_text(yaml.safe_dump(spec))
+    bob = app('bob', admin=False, groups=['finance'])
+    monkeypatch.setattr('panel_flowdash.app.resolve_identity', lambda *a, **kw: bob.identity)
+    serve_component(page, routes, suffix='/data/documents', subpaths=True)
+    page.get_by_role('button', name='Upload PDFs').click(timeout=15000)
+    dialog = page.get_by_role('dialog')
+    dialog.locator('input[type=file]').set_input_files({
+        'name': 'Invoice #12.pdf', 'mimeType': 'application/pdf', 'buffer': make_pdf(line('Report')),
+    })
+    expect(dialog.get_by_text('Ready', exact=True)).to_be_visible(timeout=10000)
+    page.keyboard.press('Escape')
+    page.get_by_role('button', name='Invoice 12.pdf').click()
+    page.get_by_role('button', name='Remove', exact=True).click()
+    expect(page.get_by_role('button', name='Document access')).to_be_hidden()
+    expect(page.get_by_role('button', name='Collection access')).to_be_hidden()
+    page.get_by_role('button', name='Confirm removal').click()
+    expect(page.get_by_text('Document unavailable', exact=True)).to_be_visible()
+    page.get_by_role('button', name='Back to documents').click()
+    page.get_by_role('button', name='Trash', exact=True).click()
+    expect(page.get_by_text('Purge a file to free space', exact=False)).to_be_visible()
+    expect(page.get_by_role('button', name='Restore privately')).to_be_hidden()
+    page.get_by_role('button', name='Purge').click()
+    page.get_by_role('button', name='Delete permanently').click()
+    expect(page.get_by_text('No deleted documents.')).to_be_visible()
