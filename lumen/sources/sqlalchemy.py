@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import os
 import re
 
 from typing import TYPE_CHECKING, Any
@@ -157,6 +158,13 @@ class SQLAlchemySource(BaseSQLSource):
             raise ValueError(
                 "Either 'url' or 'drivername' must be provided to create a connection."
             )
+
+        if engine is None:
+            database = self._url.database
+            if self._url.get_backend_name() not in ('sqlite', 'duckdb'):
+                self._cache_by_params = True
+            elif database and not database.startswith((':memory:', 'file:')):
+                self._cache_scope = os.path.abspath(database)
 
         # Detect if driver is async
         self._driver_is_async = self._is_async_driver(self._url.drivername)

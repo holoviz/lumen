@@ -136,9 +136,18 @@ def project(tmp_path, source):
     return proj
 
 
+@pytest.fixture
+def disk_source(tmp_path):
+    source = DuckDBSource(
+        uri=str(tmp_path / "shop.db"), read_only=False, tables=dict(TABLES), cache_dir=str(tmp_path / "cache"),
+    )
+    yield source
+    source.close()
+
+
 @pytest.mark.parametrize("whole_source", [False, True])
-def test_invalidation_removes_schema_and_metadata_from_disk(source, tmp_path, whole_source):
-    source.cache_dir = str(tmp_path / "cache")
+def test_invalidation_removes_schema_and_metadata_from_disk(disk_source, tmp_path, whole_source):
+    source = disk_source
     source.get_schema("orders")
     source.get_metadata("orders")
     assert len(list((tmp_path / "cache").glob("*.json"))) == 2
@@ -153,8 +162,8 @@ def test_invalidation_removes_schema_and_metadata_from_disk(source, tmp_path, wh
     assert not source._metadata_cache
 
 
-def test_disk_eviction_failure_does_not_stop_invalidation(source, tmp_path, monkeypatch):
-    source.cache_dir = str(tmp_path / "cache")
+def test_disk_eviction_failure_does_not_stop_invalidation(disk_source, monkeypatch):
+    source = disk_source
     _read_schemas(source, ["orders"])
     source.get_metadata("orders")
     metadata_path = source._schema_cache_path("metadata")
@@ -176,8 +185,8 @@ def test_disk_eviction_failure_does_not_stop_invalidation(source, tmp_path, monk
 
 
 @pytest.mark.parametrize("error", [TypeError, ValueError])
-def test_description_change_survives_cache_key_failure(source, tmp_path, monkeypatch, error):
-    source.cache_dir = str(tmp_path / "cache")
+def test_description_change_survives_cache_key_failure(disk_source, monkeypatch, error):
+    source = disk_source
     source.get_metadata("orders")
     revision = source._metadata_revision
 
@@ -190,8 +199,8 @@ def test_description_change_survives_cache_key_failure(source, tmp_path, monkeyp
     assert source.get_metadata("orders")["description"] == "Orders by customer"
 
 
-def test_apply_descriptions_removes_previous_metadata_file(source, tmp_path):
-    source.cache_dir = str(tmp_path / "cache")
+def test_apply_descriptions_removes_previous_metadata_file(disk_source):
+    source = disk_source
     source.get_metadata("orders")
     old_path = source._schema_cache_path("metadata")
     assert old_path.is_file()
