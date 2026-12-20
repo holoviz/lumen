@@ -214,6 +214,28 @@ The server checks schedules every 30 seconds and continues folder sync after the
 
 If you embed the app, pass all static directories as `static_roots` to `build_project_routes`. After forking, call `await service.start()` on the server loop and `await service.close()` on shutdown, where `service = project.context["lumen.document_service"]`. Don't share sessions or mount an unrestricted query engine alongside this app.
 
+#### Serve PDF ranges to a viewer
+
+`lumen serve` registers a same-origin PDF endpoint for hosted document projects. It requires a version of panel-flowdash with `RequestIdentityResolver`, Panel OAuth with a cookie secret unique to the deployment, and a live app session for that browser login. Use signed Bokeh sessions. Basic auth, admin links and custom authorization callbacks cannot grant access to this endpoint.
+
+If you embed the app, register the handler separately from the page routes, before opening any sessions:
+
+```python
+from lumen.flowdash.app import build_project_routes
+from lumen.flowdash.documents_routes import document_patterns
+
+prefix = "/team"
+routes, project = build_project_routes(project="flowdash.yaml", url_prefix=prefix)
+service = project.context["lumen.document_service"]
+patterns = document_patterns(service)
+```
+
+Pass `routes`, `subpaths=True`, `prefix=prefix` and `extra_patterns=patterns` to your Panel server, keeping the startup and shutdown hooks above. Bokeh adds the prefix once. Have the reverse proxy forward the prefix, original host and scheme, cookies and `Range` header. Disable proxy caching and buffering for this endpoint.
+
+Call `content_url(document_id, version)` on the document session and give the viewer the returned URL, which looks like `/team/lumen/documents/<id>/versions/<version>/content`. If you omit `version`, Lumen selects the current publication. Keep the text preview if the method returns `None` or the viewer cannot load the PDF. Never mount the blob directory as static files.
+
+`HEAD` returns the full length. `GET` accepts one byte range (`206`), including suffix and open-ended ranges. Invalid, multiple or unsatisfiable ranges return `416`. The URL grants no access: missing, replaced, deleted and unauthorized versions all return `404`. The server rechecks access between 256 KiB chunks and closes an interrupted stream. Revocation cannot recall bytes already delivered.
+
 ## Metrics
 
 A metric is a named, described query over one of the app's sources, defined once in the `metrics:` section of the project file, `flowdash.yaml`, and shared by every dashboard and the agent. The file is panel-flowdash's project file: Lumen registers its `metrics:` section, and sections nothing registered are ignored with a warning, so the app's other settings live in the same file.

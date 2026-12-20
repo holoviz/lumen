@@ -529,7 +529,7 @@ def build_project_routes(
     static_roots
         All directories served as static files by an embedding server.
     url_prefix
-        The server prefix for FlowDash's sign-in routes.
+        The server prefix for FlowDash's sign-in routes and hosted PDF URLs.
     **params
         Further ``FlowDashApp`` parameters. A Lumen component matching
         ``agent_sensitive_components`` also needs approval for the agent
@@ -596,6 +596,7 @@ def build_project_routes(
             include_builtin_components=False, agent=False, explore_agent=False,
             **routing, **({"title": title} if title else {}),
         )
+        service.capture_gate(url_prefix)
         return {
             path: _lumen_session(factory, project_dir=directory, documents=service, default_title=None if title else "Lumen")
             for path, factory in routes.items()
