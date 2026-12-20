@@ -24,8 +24,8 @@ from lumen.tests.documents.test_pdf import _serialize, make_pdf, pypdf
 pytestmark = pytest.mark.skipif(os.name != 'posix', reason='Requires POSIX PDF workers')
 
 
-def at(x, y, value):
-    return f'BT /F 12 Tf {x} {y} Td ({value}) Tj ET\n'.encode('cp1252')
+def at(x, y, value, size=12):
+    return f'BT /F {size} Tf {x} {y} Td ({value}) Tj ET\n'.encode('cp1252')
 
 
 def iou(actual, reference):
@@ -103,17 +103,20 @@ async def test_rotated_columns_and_margins_keep_original_locators(angle, matrix,
     for i, word in enumerate(('West', 'Rainfall', '28.4')):
         content += at(45, 360 - 30 * i, word) + at(480, 360 - 30 * i, f'East{i}')
     content += at(45, 270, 'Row') + at(480, 270, 'Value')
-    content += b'45 135 200 90 re S\n' + at(45, 115, 'Figure 1 - Rainfall') + at(255, 20, 'Internal - 1') + b'Q'
+    content += b'45 135 200 90 re S\n' + at(45, 115, 'Figure 1 - Rainfall')
+    content += at(45, 100, 'across our core areas.') + at(255, 20, 'Internal - 1') + b'Q'
     writer = pypdf.PdfWriter(clone_from=BytesIO(make_pdf(content, content.replace(b'Internal - 1', b'Internal - 2'))))
     for sheet in writer.pages:
         sheet.rotate(angle)
     page = await worker.read_page(_serialize(writer), 'doc', 'v', 'e', 1, table_regions=[table])
     assert page.text.splitlines() == [
-        'West', 'Rainfall', '28.4', 'East0', 'East1', 'East2', 'Row', 'Value', 'Figure 1 - Rainfall', 'Internal - 1',
+        'West', 'Rainfall', '28.4', 'East0', 'East1', 'East2', 'Row', 'Value',
+        'Figure 1 - Rainfall', 'across our core areas.', 'Internal - 1',
     ]
     assert [span.region for span in page.layout if span.kind == 'table'] == [table, table]
     assert iou(bounds(page.resolve('28.4')), metric) >= .85
     assert iou(page.resolve('Figure 1').figure.region, figure) >= .85
+    assert page.resolve('core areas').figure == page.resolve('Figure 1').figure
     assert page.blocks[-1].layout.kind == 'footer'
 
 
@@ -172,6 +175,14 @@ async def test_split_alternating_headers_and_numbered_footers_after_blank_cover(
     for page in await worker.read_pages(data, 'doc', 'v', 'e', [2, 3, 4, 5]):
         assert [page.text[a:b] for a, b in page.search_ranges()] == [f'Body {page.page}']
         assert [span.kind for span in page.layout] == ['header', 'header', 'footer']
+
+
+async def test_running_bands_before_a_blank_last_page():
+    content = at(40, 765, 'Quarterly Report') + at(40, 500, 'Sales') + at(40, 30, 'Internal')
+    data = make_pdf(content, content, b'')
+    for page in await worker.read_pages(data, 'doc', 'v', 'e', [1, 2]):
+        assert [span.kind for span in page.layout] == ['header', 'footer']
+        assert [page.text[a:b] for a, b in page.search_ranges()] == ['Sales']
 
 
 async def test_stale_chunk_cannot_reintroduce_a_footer():
@@ -239,6 +250,28 @@ async def test_caption_locator_survives_indexing_and_citation(index, drawing):
             assert item['evidence'] == 'caption_only' and item['figure_region'] == hit.figure.region
         body, = await Search('92', (version.document_id,)).scan(library)
         assert body.figure is None and 'rainfall' not in body.quote
+
+
+@pytest.mark.parametrize(('lines', 'leading', 'size'), [
+    (['Chart 2. Annual revenue', 'by region and quarter: 81 mm'], 14, 12),
+    (['Figure 2. Seasonal rainfall', 'across our core areas.'], 14, 12),
+    (['Figure 2. Seasonal rainfall', 'in the northern basin: 81 mm', 'recorded across stations'], 15, 12),
+    (['Figure 2. Seasonal rainfall'], 12, 9),
+], ids=['descenders', 'x-height', 'three-lines', 'larger-body-font'])
+async def test_wrapped_caption_uses_font_size_not_ink_height(lines, leading, size):
+    content = b'45 510 200 130 re S\n'
+    y = 490
+    for line in lines:
+        content += at(45, y, line, size)
+        y -= leading
+    body = 'Sales rose in the east.'
+    content += at(45, y if size == 9 else y - leading, body)
+    page = await worker.read_page(make_pdf(content), 'doc', 'v', 'e', 1)
+    caption = page.resolve(lines[0]).figure
+    assert caption.kind == 'caption' and caption.region is not None
+    assert page.resolve(lines[-1]).figure == caption
+    assert page.resolve(body).figure is None
+    assert [page.text[a:b] for a, b in page.search_ranges()] == ['\r\n'.join(lines), body]
 
 
 @pytest.mark.parametrize('drawing', [b'', b'55 680 180 80 re S\n', b'55 510 180 90 re S 55 370 180 100 re S\n'])

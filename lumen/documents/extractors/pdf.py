@@ -5,6 +5,7 @@ import json
 import math
 import os
 import re
+import signal
 import sys
 import unicodedata
 
@@ -42,8 +43,6 @@ def _lower(resource, kind, value):
 
 def limit_resources(resource, memory=MAX_MEMORY, seconds=MAX_SECONDS):
     """Bound CPU time and file writes everywhere, and memory and new processes on Linux."""
-    import signal
-
     _lower(resource, resource.RLIMIT_CPU, math.ceil(seconds))
     # Fail writes with EFBIG rather than killing the helper, e.g. when caching bytecode.
     signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
@@ -78,11 +77,21 @@ def _rotate(bounds, degrees):
     return bounds
 
 
+@dataclass(slots=True)
+class _Run:
+    index: int
+    start: int
+    obj: int | None
+    font_box: tuple | None = None
+
+
 @dataclass
 class _Line:
     bounds: tuple
     start: int
     end: int
+    font_y: float
+    font_height: float
     kind: str = 'body'
     region: tuple | None = None
 
@@ -96,14 +105,16 @@ def _visible(media, crop):
     return [max(media[0], crop[0]), max(media[1], crop[1]), min(media[2], crop[2]), min(media[3], crop[3])]
 
 
-def _hidden(textpage, index, char, bounds, visible):
-    """Whether a placed glyph lies outside the visible area or is too small to read."""
+def _visible_font_box(textpage, index, char, bounds, visible):
+    """Return the font box only for visible, readable glyphs."""
     left, bottom, right, top = bounds
     if right <= visible[0] or left >= visible[2] or top <= visible[1] or bottom >= visible[3]:
-        return True
-    l_left, low, l_right, high = textpage.get_charbox(index, loose=True)
+        return None
+    l_left, low, l_right, high = font_box = textpage.get_charbox(index, loose=True)
     # Combining marks can legitimately have no advance width of their own.
-    return high - low < MIN_HEIGHT or (l_right - l_left < MIN_WIDTH and not unicodedata.combining(char))
+    if high - low < MIN_HEIGHT or (l_right - l_left < MIN_WIDTH and not unicodedata.combining(char)):
+        return None
+    return font_box
 
 
 def _glyphs(textpage, raw, visible):
@@ -115,7 +126,6 @@ def _glyphs(textpage, raw, visible):
         return {'error': 'output_limit'}
     chars, boxes, runs = [], [], []
     i = 0
-    previous = object()
     while i < count:
         index = i
         code = raw.FPDFText_GetUnicode(textpage, i)
@@ -126,9 +136,8 @@ def _glyphs(textpage, raw, visible):
         # One text object can contain many words. Keep both PDFium and Python
         # offsets: a surrogate pair advances only the former by two.
         obj = None if generated else ctypes.cast(raw.FPDFText_GetTextObject(textpage, i), ctypes.c_void_p).value
-        if obj != previous:
-            runs.append((i, len(chars), obj))
-            previous = obj
+        if not runs or obj != runs[-1].obj:
+            runs.append(_Run(i, len(chars), obj))
         i += 1
         if 0xD800 <= code <= 0xDBFF and i < count:
             low = raw.FPDFText_GetUnicode(textpage, i)
@@ -138,24 +147,32 @@ def _glyphs(textpage, raw, visible):
         if 0xD800 <= code <= 0xDFFF or code > 0x10FFFF:
             return {'error': 'unmappable'}
         char = chr(code)
-        if code in HIDDEN or (bounds is not None and not char.isspace() and _hidden(textpage, index, char, bounds, visible)):
+        if code in HIDDEN:
             continue
+        if bounds is not None and not char.isspace():
+            font_box = _visible_font_box(textpage, index, char, bounds, visible)
+            if font_box is None:
+                continue
+            if runs[-1].font_box is None:
+                runs[-1].font_box = font_box
         chars.append(char)
         boxes.append(bounds)
-    runs.append((count, len(chars), None))
+    runs.append(_Run(count, len(chars), None))
     return {'text': ''.join(chars), 'boxes': boxes, 'runs': runs}
 
 
 def _lines(textpage, runs, text, tables, rotation):
-    """Use PDFium text rectangles for layout, never individual glyph positions."""
+    """Group PDFium text rectangles, keeping font metrics for caption spacing."""
     fragments = []
-    for (i, start, obj), (j, end, _) in pairwise(runs):
-        if not text[start:end].strip():
+    for run, following in pairwise(runs):
+        if not text[run.start:following.start].strip():
             continue
-        if not obj or textpage.count_rects(i, j - i) != 1:
+        if not run.obj or textpage.count_rects(run.index, following.index - run.index) != 1:
             return []  # Keep PDFium order if we cannot account for every fragment.
         bounds = _rotate(textpage.get_rect(0), rotation)
-        line = _Line(bounds, start, end)
+        # Ink height depends on the letters, even when the font and leading are constant.
+        _, low, _, high = _rotate(run.font_box, rotation) if run.font_box else bounds
+        line = _Line(bounds, run.start, following.start, (low + high) / 2, high - low)
         for region, (left, bottom, right, top) in tables.items():
             if left <= (bounds[0] + bounds[2]) / 2 <= right and bottom <= line.y <= top:
                 line.kind, line.region = 'table', region
@@ -244,9 +261,9 @@ def _margins(document, number, crop, lines, text):
     if not candidates or len(candidates) > MAX_LAYOUT:
         return
     # The second page away can share a running title on alternating spreads.
-    for distance in (1, 2):
-        n = number + distance if number + distance <= len(document) else number - distance
-        if n < 1 or not any(line.kind == 'body' for line, _, _ in candidates):
+    neighbors = [n for n in (number + 1, number + 2, number - 2, number - 1) if 1 <= n <= len(document)]
+    for n in neighbors[:2]:
+        if not any(line.kind == 'body' for line, _, _ in candidates):
             break
         neighbor = document[n - 1]
         try:
@@ -316,11 +333,9 @@ def _figures(page, raw, lines, text, tables, rotation):
     for previous, line in pairwise(lines):
         if previous.kind != 'caption' or line.kind != 'body':
             continue
-        l, b, _, t = previous.bounds
-        x, y, _, y1 = line.bounds
-        height = t - b
-        if (abs(l - x) <= height and 0 < previous.y - line.y <= 1.6 * height and
-                .7 * height <= y1 - y <= 1.25 * height and not text[line.start:line.end].isupper()):
+        height = previous.font_height
+        if (abs(previous.bounds[0] - line.bounds[0]) <= height and 0 < previous.font_y - line.font_y <= 1.5 * height and
+                .85 * height <= line.font_height <= 1.15 * height and not text[line.start:line.end].isupper()):
             line.kind, line.region = 'caption', previous.region
 
 
@@ -440,7 +455,7 @@ def _extract(data, number, pixels=MAX_PIXELS, *, max_pages=500, tables=()):
 
 
 def _arguments(argv):
-    """Page number, then optional pixel, memory and CPU-second limits, each defaulting on its own."""
+    """Read a page count, number or batch followed by optional pixel, memory and CPU limits."""
     number = json.loads(argv[0])
     rest = list(map(int, argv[1:]))
     defaults = (MAX_PIXELS, MAX_MEMORY, MAX_SECONDS)
