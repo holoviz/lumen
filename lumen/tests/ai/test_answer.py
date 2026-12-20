@@ -206,7 +206,7 @@ def test_table_change_rebuilds_the_filtered_source():
     first, _ = _resolve(pipeline)
     pipeline.table = "other"
     second, _ = _resolve(pipeline)
-    assert second is not first and first._mirror_watchers == []
+    assert second is not first and first._mirrors == []
     assert second.get_tables() == ["other"]
     assert sorted(second.get("other")["value"]) == [3, 4]
 

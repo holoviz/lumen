@@ -635,7 +635,8 @@ def copy_frame(data: Any, strict: bool = False) -> Any:
     dicts and arrays in its cells, e.g. a DuckDB LIST or STRUCT column,
     which ``DataFrame.copy`` shares, a polars frame cloned, and an arrow
     table, which cannot be changed in place, as is. Any other kind of
-    data is returned as is, or with ``strict`` raises TypeError.
+    data is returned as is, and a cell that cannot be copied, e.g. one
+    holding a lock, is shared; with ``strict`` either raises TypeError.
     """
     if not isinstance(data, pd.DataFrame | pd.Series):
         if type(data).__module__.split(".")[0] == "polars" and type(data).__name__ in ("DataFrame", "Series"):
@@ -644,34 +645,61 @@ def copy_frame(data: Any, strict: bool = False) -> Any:
             raise TypeError(f"Cannot copy the rows of a {type(data).__qualname__}.")
         return data
     data = data.copy()
-    columns = [data] if isinstance(data, pd.Series) else [data[column] for column in data.columns]
-    for position, column in enumerate(columns):
+    is_series = isinstance(data, pd.Series)
+    # By position: a frame may have two columns with one label
+    for position in range(1 if is_series else data.shape[1]):
+        column = data if is_series else data.iloc[:, position]
         if column.dtype != object:
             continue
         cells = pd.Series(
-            [cell if isinstance(cell, _IMMUTABLE_CELLS) else copy.deepcopy(cell) for cell in column],
-            index=column.index, dtype=object,
+            [_copy_cell(cell, strict) for cell in column], index=column.index, dtype=object,
         )
-        if isinstance(data, pd.Series):
+        if is_series:
             data = cells.rename(data.name)
         else:
             data.isetitem(position, cells)
     return data
 
 
+def _copy_cell(cell: Any, strict: bool) -> Any:
+    if isinstance(cell, _IMMUTABLE_CELLS):
+        return cell
+    try:
+        return copy.deepcopy(cell)
+    except Exception as e:
+        if strict:
+            raise TypeError(f"Cannot copy a {type(cell).__qualname__} in the rows: {e}") from e
+        return cell
+
+
+_PIPELINE_STEPS = ("filters", "transforms", "sql_transforms")
+
+
+def own_pipeline_params(params: dict[str, Any], strict: bool = False) -> dict[str, Any]:
+    """
+    A pipeline's parameters, but its name, source and upstream pipeline,
+    with their own copy of its rows, steps and of every list and dict, e.g.
+    its schema, at every depth. With ``strict``, rows that cannot be
+    copied raise TypeError, see ``copy_frame``.
+    """
+    return {
+        name: copy_frame(value, strict=strict) if name == "data"
+        else [copy_component(step) for step in value] if name in _PIPELINE_STEPS
+        else plain_copy(value)
+        for name, value in params.items() if name not in ("name", "source", "pipeline")
+    }
+
+
 def snapshot_pipeline(pipeline: Pipeline) -> Pipeline:
     """
     A clone of ``pipeline`` with its own copies of its rows, down to the
-    values in them, its filters and transforms and any pipeline it is
-    chained to, so a change to either reaches no other.
+    values in them where they can be copied, its schema, filters and
+    transforms and any pipeline it is chained to, so a change to either
+    reaches no other.
     """
     return pipeline.clone(
-        data=copy_frame(pipeline.data),
         pipeline=None if pipeline.pipeline is None else snapshot_pipeline(pipeline.pipeline),
-        **{
-            steps: [copy_component(step) for step in getattr(pipeline, steps)]
-            for steps in ("filters", "transforms", "sql_transforms")
-        },
+        **own_pipeline_params(pipeline.param.values()),
     )
 
 

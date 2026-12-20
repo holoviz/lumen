@@ -1151,11 +1151,14 @@ async def test_changing_a_hits_spec_and_result_changes_no_other_answer(source, c
     hit.result[0]["total"] = -1
     hit.pipeline.data.iloc[0, 1] = -99
     hit._context.seen[-1]["content"] = "Changed."
+    schema = answer.pipeline.schema["region"]
+    hit.pipeline.schema["region"].setdefault("enum", []).append("west")
     again = await aask(source, "Totals by region?", llm=model, returns=list[dict])
     for other in (answer, again):
         assert other.spec["mark"] == "bar" and other.view.spec["mark"] == "bar"
         assert other.result[0]["total"] == 15 and other.pipeline.data.iloc[0, 1] == 15
         assert other._context.seen[-1]["content"] == "North 15, south 20."
+        assert other.pipeline.schema["region"] == schema and "west" not in other.pipeline.schema["region"].get("enum", [])
 
 
 async def test_refreshing_the_source_misses_the_cache(source, cached):
@@ -1455,7 +1458,7 @@ async def test_a_source_that_does_not_cache_its_data_is_asked_again(cached):
 def test_only_statements_that_read_leave_the_source_revision(writable, sql, reads):
     from lumen.sources.duckdb import _only_reads
 
-    assert _only_reads(sql) is reads
+    assert _only_reads(writable._connection, sql) is reads
     before = writable._revision()
     with suppress(Exception):
         writable.execute(sql)
@@ -1607,3 +1610,140 @@ async def test_a_chat_switched_to_another_model_runs_every_call_on_it(source):
     assert second.prompts[0].endswith("Q2") and second.prompts[1].startswith("Question: Q2\n\nAnswer: Thirty-five.")
     assert answer._llm is second.model and answer._backend.model is second.model and answer.result == 35
     assert answer._context.conversation.binding[0] == id(second.model)
+
+
+SECRET = "dummy-secret-0123456789"
+
+
+@pytest.mark.parametrize("path", ["initializer", "execute", "polars", "resolving tables"])
+def test_sql_creating_a_secret_is_never_logged(caplog, path):
+    import logging
+
+    name = f"probe_{path.replace(' ', '_')}"
+    statement = f"CREATE SECRET {name} (TYPE s3, KEY_ID 'id', SECRET '{SECRET}')"
+    caplog.set_level(logging.DEBUG)
+    if path == "initializer":
+        source = DuckDBSource(uri=":memory:", tables=TABLES, initializers=[statement])
+    else:
+        source = DuckDBSource(uri=":memory:", tables=TABLES, dataframe_backend="polars" if path == "polars" else "pandas")
+        before = source._revision()
+        if path == "resolving tables":
+            with source._connection.cursor() as cursor:
+                source._execute_resolving_tables(cursor, statement)
+        else:
+            source.execute(statement)
+        assert source._revision() != before
+    assert source._connection.execute("SELECT count(*) FROM duckdb_secrets() WHERE name = ?", [name]).fetchone()[0] == 1
+    assert SECRET not in caplog.text
+
+
+@pytest.mark.parametrize("first, second", [("ORDERS", "orders"), ("orders", "ORDERS"), ("Orders", "oRDERS")])
+@pytest.mark.parametrize("made", ["initializer", "lumen"])
+async def test_replacing_a_view_in_any_spelling_misses_the_cache(cached, made, first, second):
+    if made == "initializer":
+        source = DuckDBSource(uri=":memory:", tables=["orders"], initializers=[f"CREATE VIEW {first} AS {TABLES['orders']}"])
+    else:
+        source = DuckDBSource(uri=":memory:", tables=["orders"])
+        source.create_sql_expr_source({first: TABLES["orders"]}, materialize=False)
+    model = Scripted(DESCRIBE, *total_turn("35.", "a"), DESCRIBE, *total_turn("6.", "b"))
+    before = await aask(source, "Total?", llm=model.model)
+    twos = "SELECT region, 2 AS amount FROM (VALUES ('north'), ('south'), ('north')) AS t(region)"
+    source.create_sql_expr_source({second: twos}, materialize=False)
+    answer = await aask(source, "Total?", llm=model.model)
+    assert before.pipeline.data["total"][0] == 35
+    assert not answer.cached and answer.pipeline.data["total"][0] == 6
+
+
+@pytest.mark.parametrize("stops", ["parent", "child"])
+def test_stopping_one_reader_of_a_mirror_keeps_the_others_current(stops):
+    import pandas as pd
+
+    def frame(amount):
+        return pd.DataFrame({"region": ["north", "south", "north"], "amount": [amount] * 3})
+
+    def total(source):
+        return source.execute("SELECT SUM(amount) AS total FROM orders")["total"][0]
+
+    upstream = Pipeline(source=DuckDBSource(uri=":memory:", tables=TABLES), table="orders")
+
+    def watchers():
+        return len(upstream.param.watchers.get("data", {}).get("value", []))
+    before = watchers()
+    parent = DuckDBSource(uri=":memory:", mirrors={"orders": upstream})
+    child = parent.create_sql_expr_source({"big": "SELECT * FROM orders WHERE amount > 1"}, materialize=False)
+    assert watchers() == before + 1
+    stopped, kept = (parent, child) if stops == "parent" else (child, parent)
+    stopped.stop_mirroring()
+    generation = kept._cache_generation
+    upstream.data = frame(2)
+    assert total(kept) == 6 and kept._cache_generation > generation
+    # A reader made now follows the mirror too, through the same watcher
+    again = kept.create_sql_expr_source({"small": "SELECT * FROM orders WHERE amount < 5"}, materialize=False)
+    assert watchers() == before + 1
+    kept.stop_mirroring()
+    upstream.data = frame(3)
+    assert total(again) == 9
+    again.stop_mirroring()
+    assert watchers() == before
+    # With every reader gone, a new one registers the mirror afresh
+    fresh = DuckDBSource(uri=":memory:", mirrors={"orders": upstream})
+    upstream.data = frame(4)
+    assert total(fresh) == 12 and watchers() == before + 1
+
+
+@pytest.mark.parametrize("cells", ["duplicate labels", "lock"])
+def test_live_snapshots_keep_rows_the_cache_cannot_copy(cells):
+    import pandas as pd
+
+    from lumen.agent.headless import snapshot_pipeline
+    from lumen.sources.base import InMemorySource
+
+    lock = threading.Lock()
+    frame = pd.DataFrame({"x": [1, 2], "held": [lock, lock]})
+    source = InMemorySource(tables={"rows": frame})
+    pipeline = Pipeline(source=source, table="rows")
+    if cells == "duplicate labels":
+        pipeline.param.update(data=pd.DataFrame([[1, ["a"]], [2, ["b"]]], columns=["x", "x"]))
+    snapshot = snapshot_pipeline(pipeline)
+    snapshot.data.iloc[0, 0] = -1
+    assert pipeline.data.iloc[0, 0] == 1
+    if cells == "lock":
+        assert snapshot.data["held"].iloc[0] is lock
+        with pytest.raises(TypeError):
+            answer_module._DetachedPipeline.detach(pipeline, source)
+    else:
+        snapshot.data.iloc[0, 1].append("changed")
+        assert pipeline.data.iloc[0, 1] == ["a"] and list(snapshot.data.columns) == ["x", "x"]
+        detached = answer_module._DetachedPipeline.detach(pipeline, source)
+        assert detached.params["data"].iloc[0, 1] == ["a"]
+
+
+async def test_model_settings_the_cache_cannot_key_are_asked_again(source, cached):
+    model = Scripted(DESCRIBE, *total_turn("35.", "a"), DESCRIBE, *total_turn("Again 35.", "b")).model
+
+    def key():
+        return answer_module._cache_key(source, "Total?", AgentBackend(model, source, None), None)
+
+    model._settings = {"temperature": 0.0}
+    cold = key()
+    model._settings = {"temperature": 1.0}
+    assert cold is not None and key() not in (None, cold)
+    model._settings = {"extra_body": {"labels": {0: "foo", "a": "bar"}}}
+    assert key() is None
+    first = await aask(source, "Total?", llm=model)
+    second = await aask(source, "Total?", llm=model)
+    assert first.value == "35." and not second.cached and second.value == "Again 35."
+    assert not answer_module._answer_cache
+
+
+async def test_the_row_budget_counts_the_pipelines_an_answer_is_chained_to(source, cached, monkeypatch):
+    from lumen.filters.base import ConstantFilter
+
+    upstream = Pipeline(source=source, table="orders")
+    south = upstream.chain(filters=[ConstantFilter(field="region", value="south")])
+    assert len(south.data) == 1 and len(upstream.data) == 3
+    assert answer_module._DetachedPipeline.detach(south, source).rows == 4
+    monkeypatch.setattr(answer_module, "_ANSWER_CACHE_ROWS", 1)
+    model = Scripted(*CHART_TURN).model
+    answer = await aask(source, "Totals by region?", llm=model)
+    assert answer.status == "success" and not answer_module._answer_cache

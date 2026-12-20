@@ -266,12 +266,23 @@ class _Unknown(Exception):
 
 
 def _value_key(value: Any) -> str:
-    """A value a model is made with: plain data by its contents, anything else, e.g. a client, by identity."""
-    def default(obj):
-        if (key := _object_key(obj)) is None:
+    """
+    A value a model is made with: built-in values, and lists, tuples and
+    dicts with string keys made of them, by their contents, anything else,
+    e.g. a client, by identity. Raises _Unknown for a dict with other keys,
+    whose order no sort can settle, and for an object whose identity cannot
+    be told.
+    """
+    kind = type(value)
+    if kind is dict:
+        if not all(type(key) is str for key in value):
             raise _Unknown
-        return key
-    return json.dumps(value, sort_keys=True, default=default)
+        return "{" + ", ".join(f"{key!r}: {_value_key(value[key])}" for key in sorted(value)) + "}"
+    if kind in (list, tuple):
+        return f"{kind.__name__}[" + ", ".join(_value_key(item) for item in value) + "]"
+    if (key := _object_key(value)) is None:
+        raise _Unknown
+    return key
 
 
 def _model_identity(model: Model) -> str | None:
@@ -305,7 +316,7 @@ def _model_identity(model: Model) -> str | None:
             else:
                 part = _value_key(value)
             parts.append(part and f"{field.name}={part}")
-    except _Unknown:
+    except (_Unknown, RecursionError):
         return None
     return None if None in parts else "\0".join(parts)
 
@@ -319,16 +330,21 @@ def _cache_key(
     and the type. None when one of them cannot be told apart reliably, so
     the answer is neither looked up nor kept.
     """
-    model, data, revision = _model_identity(backend.model), _identity(source), source._revision()
-    type_key = "" if returns is None else _type_identity(returns)
-    if None in (model, data, revision, type_key):
+    try:
+        model, data, revision = _model_identity(backend.model), _identity(source), source._revision()
+        type_key = "" if returns is None else _type_identity(returns)
+        if None in (model, data, revision, type_key):
+            return None
+        parts = (
+            question, model, str(data), repr(revision), source._get_source_hash(), backend._instructions(),
+            str(backend.max_rows), sharing.share, str(sharing.mask_pii), str(sorted(visible_slugs or [])),
+            __version__, type_key, "" if returns is None else json.dumps(TypeAdapter(returns).json_schema(), sort_keys=True),
+        )
+        return hashlib.sha256("\0".join(parts).encode()).hexdigest()
+    except Exception as e:
+        # Whatever cannot be keyed is asked again rather than failing the question
+        log.debug(f"Not caching the answer: it could not be keyed: {e}")
         return None
-    parts = (
-        question, model, str(data), repr(revision), source._get_source_hash(), backend._instructions(), str(backend.max_rows),
-        sharing.share, str(sharing.mask_pii), str(sorted(visible_slugs or [])), __version__, type_key,
-        "" if returns is None else json.dumps(TypeAdapter(returns).json_schema(), sort_keys=True),
-    )
-    return hashlib.sha256("\0".join(parts).encode()).hexdigest()
 
 
 @dataclass(frozen=True)
@@ -383,13 +399,14 @@ class _DetachedPipeline:
 
     @property
     def rows(self) -> int:
+        """The rows this holds, with those of the pipelines it is chained to."""
         data = self.params.get("data")
-        return 0 if data is None else len(data)
+        return (0 if data is None else len(data)) + (0 if self.upstream is None else self.upstream.rows)
 
     @classmethod
     def detach(cls, pipeline: Pipeline, source: Source) -> _DetachedPipeline | None:
         """pipeline without its source, or None for one not made from source, which the cache cannot rebuild."""
-        from ..agent.headless import copy_component, copy_frame, plain_copy
+        from ..agent.headless import own_pipeline_params, plain_copy
 
         if pipeline.source is source:
             tables = None
@@ -403,28 +420,17 @@ class _DetachedPipeline:
         upstream = None
         if pipeline.pipeline is not None and (upstream := cls.detach(pipeline.pipeline, source)) is None:
             return None
-        params = {
-            name: value for name, value in pipeline.param.values().items() if name not in ("name", "source", "pipeline")
-        }
-        params.update(data=copy_frame(pipeline.data, strict=True), schema=plain_copy(pipeline.schema), **{
-            steps: [copy_component(step) for step in getattr(pipeline, steps)]
-            for steps in ("filters", "transforms", "sql_transforms")
-        })
-        return cls(params, tables, upstream)
+        return cls(own_pipeline_params(pipeline.param.values(), strict=True), tables, upstream)
 
     def attach(self, source: Source) -> Pipeline:
-        """A new pipeline with its own copy of these rows and steps, querying source or one made from it."""
-        from ..agent.headless import copy_component, copy_frame
+        """A new pipeline with its own copy of these rows, steps and schema, querying source or one made from it."""
+        from ..agent.headless import own_pipeline_params, plain_copy
 
         if self.tables is not None:
-            tables, params = self.tables
+            tables, params = (plain_copy(value) for value in self.tables)
             source = source.create_sql_expr_source(tables, materialize=False, params=params or None)
-        params = dict(self.params, data=copy_frame(self.params["data"]), **{
-            steps: [copy_component(step) for step in self.params[steps]]
-            for steps in ("filters", "transforms", "sql_transforms")
-        })
         upstream = None if self.upstream is None else self.upstream.attach(source)
-        return Pipeline(source=source, pipeline=upstream, **params)
+        return Pipeline(source=source, pipeline=upstream, **own_pipeline_params(self.params))
 
 
 _FRAME_LIBRARIES = frozenset({"pandas", "geopandas", "polars", "pyarrow", "narwhals"})
