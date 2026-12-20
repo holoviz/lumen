@@ -4,28 +4,20 @@ Ask a Lumen Source or Pipeline a question from Python and get an Answer.
 from __future__ import annotations
 
 import asyncio
-import base64
 import collections.abc
 import dataclasses
 import enum
 import hashlib
 import html
-import importlib.util
-import inspect
 import itertools
 import json
-import math
 import os
-import re
-import sys
 import time
 import types
 import typing
-import warnings
 import weakref
 
 from collections import OrderedDict
-from collections.abc import Callable
 from contextlib import suppress
 from copy import deepcopy
 from dataclasses import dataclass
@@ -36,54 +28,41 @@ from typing import (
     get_origin,
 )
 
-import hvplot.pandas  # noqa: F401  registers .hvplot, used by answer.map
 import nbformat
 import pandas as pd
-import panel as pn
 import param
 import sqlglot
 import yaml
 
-from panel.config import panel_extension
-from panel.pane.vega import ds_to_records  # Not exported by panel.ui.
-from panel.ui import (
-    Alert, Button, Card, ChatInterface, CodeEditor, Column, Markdown, Row,
-    Vega,
-)
+from panel.ui import ChatInterface, Column
 from pydantic import TypeAdapter
 from sqlglot import exp
 
 from .. import __version__
-from ..ai._text import (
-    code_block, escape_markdown, markdown_pane, text_alert,
-)
-from ..ai.export import (
-    _MARKDOWN, format_output, inert_html, inert_markdown, make_md_cell,
-    make_preamble,
-)
-from ..ai.selection import about, ask_box, watch_clicks
-from ..config import SOURCE_TABLE_SEPARATOR, config
+from ..config import SOURCE_TABLE_SEPARATOR
 from ..data.sharing import sharing
 from ..data.utils import format_error
 from ..pipeline import Pipeline
-from ..serializers import Serializer
 from ..sources import Source
-from ..sources.data import input_kinds, joins_grids, read
+from ..sources.data import read
 from ..sources.duckdb import DuckDBSource
-from ..sources.xarray_sql import XArraySQLSource
 from ..transforms.sql import SQLLimit
 from ..usage import UsageCollector
-from ..util import (
-    as_pandas, geometry_to_geojson, in_kernel as _in_kernel, is_geodataframe,
-    log,
-)
-from ..views import VegaLiteView, View, hvPlotView
-from ..views.base import GRIDDED_KINDS, hvPlotBaseView, hvPlotUIView
+from ..util import as_pandas, in_kernel as _in_kernel, log
+from ..views import VegaLiteView, View
 from ._agent import AgentBackend, AgentState, questions_only
 from ._bridge import (
     _on_loop, _run, reset_after_fork, step_title_callback,
 )
+from ._card import CardMixin, _load_extensions
+from ._charts import ChartMixin, _density_view
+from ._data import DataMixin
+from ._text import escape_markdown, markdown_pane, text_alert
+from .export import (
+    format_output, inert_html, inert_markdown, make_md_cell, make_preamble,
+)
 from .models import _check_options, as_model
+from .selection import about
 
 if TYPE_CHECKING:
     from pydantic_ai.models import Model
@@ -93,34 +72,6 @@ if TYPE_CHECKING:
     from ..ai.llm import Llm
     from ..documents import DocumentLibrary
     from ..sources.data import DataT
-
-
-# HTML off: the answer is LLM output and goes into the notebook's text/html
-def _text_markdown(text: str = "", **params):
-    """
-    A Markdown pane for LLM or data text: formatting is kept, raw HTML shows
-    as typed and MathJax is off in the browser too.
-    """
-    return markdown_pane(text, renderer_options={"html": False}, **params)
-
-
-def _image_width(width: Any) -> str:
-    """The ``width`` attribute for a chart image: only a positive finite number, else none."""
-    if isinstance(width, bool) or not isinstance(width, (int, float)) or not math.isfinite(width) or width <= 0:
-        return ""
-    return f' width="{width:g}"'
-
-
-def _load_extensions() -> None:
-    """
-    Load what answer cards need, on first display rather than on import, so
-    lumen.ai stays quiet in scripts and in front-ends that never show one.
-    Checked per extension: a plain pn.extension() leaves Vega out, and the
-    Spec section's editor needs codeeditor.
-    """
-    missing = [ext for ext in ("vega", "codeeditor") if ext not in panel_extension._loaded_extensions]
-    if missing:
-        pn.extension(*missing)
 
 
 # Set through configure, and used by every question that does not pass its own
@@ -468,19 +419,6 @@ def _plain_result(result: Any) -> bool:
     return type(result).__module__.split(".")[0] not in _FRAME_LIBRARIES
 
 
-def _without_values(spec: Any) -> Any:
-    """A Vega-Lite spec without its inline data, at any depth (layers, concats)."""
-    if isinstance(spec, list):
-        return [_without_values(item) for item in spec]
-    if not isinstance(spec, dict):
-        return spec
-    return {
-        key: {k: v for k, v in value.items() if k != "values"} if key == "data" and isinstance(value, dict)
-        else _without_values(value)
-        for key, value in spec.items() if key != "datasets"
-    }
-
-
 def _row_cap_hit(pipeline: Pipeline | None) -> int | None:
     """The row cap the pipeline's data stopped at, if the cap cut it short."""
     limits = [] if pipeline is None else [
@@ -595,218 +533,6 @@ def _resolve(data: DataT | Pipeline) -> tuple[Source, set[str] | None]:
             data._ask_source = (data.table, source)
         return source, None
     return data.source, {f"{data.source.name}{SOURCE_TABLE_SEPARATOR}{data.table}"}
-
-
-def _read_kinds(source: Source | None, sql: str | None) -> set[str]:
-    """The libraries of the tables a query read, as lumen.read recorded them."""
-    kinds = input_kinds(source) if source is not None else {}
-    if None in kinds or not kinds:
-        return {kinds.get(None, "pandas")}
-    read = set(kinds)
-    if sql:
-        with suppress(sqlglot.errors.ParseError):
-            read &= {table.name for table in sqlglot.parse_one(sql, read="duckdb").find_all(sqlglot.exp.Table)}
-    return {kinds[table] for table in (read or kinds)}
-
-
-def _as_input_type(df: pd.DataFrame, kinds: set[str]) -> Any:
-    """A result in the library its input came in: polars, pyarrow or pandas."""
-    # Input of that type means its library is already imported
-    if kinds == {"polars"}:
-        return sys.modules["polars"].from_pandas(df)
-    if kinds == {"pyarrow"}:
-        return sys.modules["pyarrow"].Table.from_pandas(df, preserve_index=False)
-    return df
-
-
-def _literal(node: exp.Expression | None) -> exp.Expression | None:
-    """The literal a value is, inside a cast such as DATE '2024-01-01' too, or None."""
-    inner = node.this if isinstance(node, exp.Cast) else node
-    if isinstance(inner, exp.Literal) or (isinstance(inner, exp.Neg) and isinstance(inner.this, exp.Literal)):
-        return inner
-    return None
-
-
-def _literals(node: exp.Expression) -> tuple[str, Any] | None:
-    """
-    What a comparison compares its column with, as (kind, values): one
-    value, a BETWEEN pair or an IN list. None when that is not literals.
-    """
-    if isinstance(node, exp.In):
-        literals = [_literal(e) for e in node.expressions]
-        return None if not literals or None in literals else ("in", tuple(e.to_py() for e in literals))
-    if isinstance(node, exp.Between):
-        low, high = _literal(node.args["low"]), _literal(node.args["high"])
-        return None if low is None or high is None else ("between", (low.to_py(), high.to_py()))
-    literal = _literal(node.expression)
-    return None if literal is None else ("value", literal.to_py())
-
-
-def _parameterize(node: exp.Expression, kind: str, name: str) -> None:
-    """Put the named parameter where the comparison had its literals."""
-    if kind == "in":
-        # One list parameter, whatever the number of values asked for later
-        node.replace(exp.func("list_contains", exp.Placeholder(this=name), node.this.copy(), dialect="duckdb"))
-    elif kind == "between":
-        _literal(node.args["low"]).replace(exp.Placeholder(this=f"{name}_low"))
-        _literal(node.args["high"]).replace(exp.Placeholder(this=f"{name}_high"))
-    else:
-        _literal(node.expression).replace(exp.Placeholder(this=name))
-
-
-def _binder(kind: str, name: str) -> Callable[[Any], dict[str, Any]]:
-    """How an argument's value becomes the query's parameters."""
-    if kind == "between":
-        return lambda value: {f"{name}_low": value[0], f"{name}_high": value[1]}
-    if kind == "in":
-        return lambda value: {name: list(value)}
-    return lambda value: {name: value}
-
-
-#: Rows a Vega-Lite scatter or line chart draws before the answer draws a
-#: density image instead; Vega-Lite inlines every row and slows above this
-LARGE_POINTS = 5_000
-
-_POINT_KINDS = {"point": "scatter", "circle": "scatter", "square": "scatter", "tick": "scatter", "line": "line"}
-
-_EXPLORER_KINDS = {**_POINT_KINDS, "bar": "bar", "area": "area", "rect": "heatmap", "boxplot": "box"}
-
-
-def _point_chart(view: View) -> tuple[str, dict] | None:
-    """For a single Vega-Lite scatter or line chart of raw rows, its hvPlot kind and encoding."""
-    if not isinstance(view, VegaLiteView):
-        return None
-    spec = view.spec
-    # A transform filters or computes fields, which the raw rows do not have
-    if any(key in spec for key in ("layer", "facet", "repeat", "concat", "hconcat", "vconcat", "transform")):
-        return None
-    mark = spec.get("mark")
-    kind = _POINT_KINDS.get(mark.get("type") if isinstance(mark, dict) else mark)
-    encoding = spec.get("encoding", {})
-    axes = [encoding.get(axis) for axis in ("x", "y")]
-    if kind is None or not all(isinstance(a, dict) and a.get("field") for a in axes):
-        return None
-    if any(key in a for a in axes for key in ("aggregate", "bin")):
-        return None
-    return kind, encoding
-
-
-def _density_view(view: View, pipeline: Pipeline | None) -> View:
-    """
-    A Vega-Lite scatter or line chart of more than LARGE_POINTS rows, drawn
-    instead with hvPlot and datashader as a density image, which stays fast
-    however many rows there are. Coloured by a category, the categories are
-    blended; otherwise each pixel counts its points. Anything else, or
-    without datashader, is returned as it is.
-    """
-    chart = _point_chart(view)
-    if chart is None or pipeline is None or len(pipeline.data) <= LARGE_POINTS:
-        return view
-    if importlib.util.find_spec("datashader") is None:
-        return view
-    kind, encoding = chart
-    params: dict[str, Any] = dict(
-        pipeline=view.pipeline, kind=kind, x=encoding["x"]["field"], y=encoding["y"]["field"],
-        responsive=True, height=400, title=view.spec.get("title", ""),
-    )
-    color = encoding.get("color", {})
-    if color.get("field") and color.get("type") == "nominal":
-        # rasterize keeps one number per pixel and loses the category
-        params.update(by=color["field"], datashade=True)
-    else:
-        params.update(rasterize=True, cnorm="log")
-    return hvPlotView(**params)
-
-
-def _vega_explorer_settings(spec: dict) -> dict[str, Any]:
-    """hvPlot equivalents of a Vega-Lite chart's mark and encoding."""
-    spec = spec["layer"][0] if spec.get("layer") else spec
-    mark = spec.get("mark")
-    kind = _EXPLORER_KINDS.get(mark.get("type") if isinstance(mark, dict) else mark)
-    if kind is None:
-        raise ValueError("hvPlot has no kind for this chart's Vega-Lite mark, so it cannot be tweaked.")
-    encoding = spec.get("encoding", {})
-    x, y, color = (encoding.get(channel, {}) for channel in ("x", "y", "color"))
-    if "transform" in spec or any(key in c for c in (x, y, color) for key in ("aggregate", "bin", "timeUnit")):
-        # The explorer plots the rows as they are; it would draw a different chart
-        raise ValueError(
-            "This chart aggregates or transforms its rows in Vega-Lite, which the explorer "
-            "cannot redo; ask for the aggregation in the query, then tweak that answer."
-        )
-    if kind == "bar" and y.get("type") in ("nominal", "ordinal") and x.get("type") == "quantitative":
-        # Vega-Lite draws horizontal bars by swapping the axes; hvPlot keeps the category on x
-        kind, x, y = "barh", y, x
-    settings = {"kind": kind, "x": x.get("field"), "y": y.get("field")}
-    if color.get("field"):
-        settings["by" if color.get("type") in ("nominal", "ordinal") else "color"] = color["field"]
-    return {k: v for k, v in settings.items() if v is not None}
-
-
-def _explorer_settings(view: View) -> dict[str, Any]:
-    """The hvPlotUIView params that redraw an answer's chart."""
-    if isinstance(view, VegaLiteView):
-        return _vega_explorer_settings(view.spec)
-    names = set(hvPlotBaseView.param) - set(View.param)
-    settings = {k: v for k, v in view.param.values().items() if k in names and v not in (None, [], False)}
-    if "z" in settings and view.kind not in GRIDDED_KINDS:
-        # The explorer colours points and shapes by `color`; a grid takes its variable from the data
-        settings["color"] = settings.pop("z")
-    if settings.get("geo"):
-        # The explorer zooms a map out to the whole globe in Web Mercator unless
-        # told otherwise; the chart is framed on its data, and only tiles need Mercator
-        settings["global_extent"] = False
-        if not settings.get("tiles"):
-            settings["projection"] = "PlateCarree"
-    return dict(settings, **view.kwargs)
-
-
-def _records(data: Any) -> Any:
-    """
-    A frame as JSON records, with missing values as null. JSON has no
-    NaN, and in a stacked chart one NaN blanks every series at that x.
-    Data that is not a frame, e.g. GeoJSON features, is returned as is.
-    """
-    records = ds_to_records(data)
-    if records is None:
-        return data
-    return [
-        {key: None if pd.api.types.is_scalar(value) and pd.isna(value) else value for key, value in row.items()}
-        for row in records
-    ]
-
-
-def _write_tables(spec: Any, data_dir: Path, taken: set[str] | None = None) -> None:
-    """
-    Swap each DataFrame serialized into a DuckDB source spec for a Parquet
-    file in ``data_dir``, named by its table with anything but letters,
-    digits, ``_`` and ``-`` replaced, and numbered when another table,
-    in ``taken``, already has that name.
-    """
-    taken = set() if taken is None else taken
-    if isinstance(spec, list):
-        for item in spec:
-            _write_tables(item, data_dir, taken)
-        return
-    if not isinstance(spec, dict):
-        return
-    if spec.get("type") == "duckdb":
-        tables = spec.setdefault("tables", {})
-        mirrors = spec.get("mirrors", {})
-        frames = {**{t: v for t, v in mirrors.items() if isinstance(v, dict) and "serializer" in v},
-                  **{t: v for t, v in tables.items() if isinstance(v, dict)}}
-        for table, serialized in frames.items():
-            base = re.sub(r"[^A-Za-z0-9_-]+", "_", str(table)).strip("_") or "table"
-            stem, n = base, 1
-            while stem.lower() in taken:
-                n += 1
-                stem = f"{base}_{n}"
-            taken.add(stem.lower())
-            Serializer.deserialize(serialized).to_parquet(data_dir / f"{stem}.parquet")
-            # The script resolves $LUMEN_DATA to the data folder next to it
-            tables[table] = f"SELECT * FROM read_parquet('$LUMEN_DATA/{stem}.parquet')"
-            mirrors.pop(table, None)
-    for value in spec.values():
-        _write_tables(value, data_dir, taken)
 
 
 async def aask(
@@ -1398,7 +1124,7 @@ class Answers(list):
         return bundle or {"text/plain": repr(self), "text/html": self._html()}
 
 
-class Answer(param.Parameterized):
+class Answer(CardMixin, ChartMixin, DataMixin, param.Parameterized):
     """
     The result of asking a Source, Pipeline or document library a question.
     """
@@ -1425,8 +1151,7 @@ class Answer(param.Parameterized):
         The SQL query that produced the data, if one was run.""")
 
     status = param.String(doc="""
-        "success" or "error". On failure, error says why. Only LegacyAnswer
-        can also be "planned" or "unanswerable".""")
+        "success" or "error". On failure, error says why.""")
 
     truncated_at = param.Integer(default=None, allow_None=True, doc="""
         The row cap the data stopped at, when the result had more rows.
@@ -1492,7 +1217,7 @@ class Answer(param.Parameterized):
         """Recheck access and open a zero-based citation as a PDF viewer or exact text."""
         if type(index) is not int or not 0 <= index < len(self.citations):
             raise IndexError("Citation index out of range.")
-        from ..ai._citation_viewer import citation_view
+        from ._citations import citation_view
 
         return _run(citation_view(self, index), "Opening citation")
 
@@ -1637,17 +1362,6 @@ class Answer(param.Parameterized):
             value=self.value, view=view,
         )
 
-    def to_cell(self) -> None:
-        """Put answer.code into a new cell below this one, in Jupyter."""
-        code = self.code
-        if not code:
-            raise ValueError("This answer has no chart or data to turn into code.")
-        if not _in_kernel():
-            raise RuntimeError("to_cell needs a Jupyter kernel. answer.code holds the code as a string.")
-        # IPython is present, since this runs in a kernel
-        from IPython import get_ipython
-        get_ipython().set_next_input(code, replace=False)
-
     async def aretry(self, hint: str | None = None) -> Answer:
         """
         Ask the question again, optionally with a hint on what to change,
@@ -1690,76 +1404,6 @@ class Answer(param.Parameterized):
     def retry(self, hint: str | None = None) -> Answer:
         """Ask the question again and return the new Answer. See aretry."""
         return _run(self._aretry(hint))
-
-    @property
-    def gdf(self) -> Any:
-        """
-        The answer's data as a GeoDataFrame with its CRS, or None when it has
-        no geometry. Warns once when the geometry has no CRS but its
-        coordinates look like longitude and latitude.
-        """
-        data = None if self.pipeline is None else self.pipeline.data
-        if not is_geodataframe(data):
-            return None
-        if data.crs is None and not self._crs_warned and len(data):
-            west, south, east, north = data.total_bounds
-            if -180 <= west <= east <= 360 and -90 <= south <= north <= 90:
-                warnings.warn(
-                    "This geometry has no CRS but looks like longitude and latitude. "
-                    "Set it with answer.gdf.set_crs('EPSG:4326') if so.", stacklevel=2,
-                )
-                self._crs_warned = True
-        return data
-
-    @property
-    def ds(self) -> Any:
-        """
-        The answer's data as an xarray Dataset, for an answer about a grid,
-        or None otherwise. xarray-sql builds it from the answer's query,
-        so it keeps the grid's dimensions instead of a long table.
-        """
-        if self.pipeline is None or not isinstance(self.pipeline.source, XArraySQLSource):
-            return None
-        return self.pipeline.get_dataset()
-
-    @property
-    def data(self) -> Any:
-        """
-        The answer's data in the type it was asked with: polars or pyarrow
-        for polars or pyarrow input, the GeoDataFrame of gdf for GeoPandas
-        input and the Dataset of ds for xarray input, pandas otherwise.
-        When the query read tables of different types, pandas.
-        """
-        if self.pipeline is None:
-            return None
-        kinds = self._input_kinds()
-        if kinds == {"xarray"} and (ds := self.ds) is not None:
-            return ds
-        if kinds == {"geopandas"} and (gdf := self.gdf) is not None:
-            return gdf
-        if kinds in ({"polars"}, {"pyarrow"}):
-            return self._fetch_as(*kinds)
-        return as_pandas(self.pipeline.data)
-
-
-    def _fetch_as(self, backend: str) -> Any:
-        """
-        The pipeline's data read in polars or pyarrow by DuckDB itself, with
-        no pandas stop on the way. The query runs on its own, so the shared
-        source is never changed and nothing watches it afterwards.
-        """
-        pipeline = self.pipeline
-        source = pipeline.source
-        if not isinstance(source, DuckDBSource) or pipeline.filters or pipeline.transforms:
-            # Filters and Python transforms only run through the Pipeline, so convert its pandas data
-            df = as_pandas(pipeline.data)
-            if backend == "polars":
-                return sys.modules["polars"].from_pandas(df)
-            return sys.modules["pyarrow"].Table.from_pandas(df, preserve_index=False)
-        sql = source.get_sql_expr(pipeline.table)
-        for transform in pipeline.sql_transforms:
-            sql = transform.apply(sql)
-        return source.fetch(sql, source.table_params.get(pipeline.table), backend=backend)
 
     @property
     def why(self) -> str:
@@ -1832,580 +1476,6 @@ class Answer(param.Parameterized):
             return None
         return answer.__panel__()
 
-    def compile(self, params: list[str] | None = None) -> Callable[..., Any]:
-        """
-        The answer's query as a function that runs without an LLM.
-
-        Each name in params is a column the query compares with values,
-        e.g. ``year = 2008``, ``year BETWEEN 2008 AND 2009`` or
-        ``island IN ('Biscoe', 'Dream')``; it becomes a keyword argument
-        that defaults to those values, a pair for BETWEEN and a list for
-        IN. ``f()`` gives this answer's data and ``f(year=2009)`` the same
-        query for 2009, in the type the question was asked with. Values
-        are bound as query parameters, never written into the SQL.
-        """
-        if not self.sql or self._sql_failed or self.source is None:
-            raise ValueError("This answer has no query that worked to compile.")
-        # The query can read tables an earlier step made, which only the
-        # pipeline's source holds
-        source = self.source if self.pipeline is None else self.pipeline.source
-        if not isinstance(source, DuckDBSource):
-            # DuckDB named parameters only; other engines bind differently
-            raise ValueError("compile needs a DuckDB source, such as one from lumen.read.")
-        try:
-            tree = sqlglot.parse_one(self.sql, read="duckdb")
-        except sqlglot.errors.ParseError as e:
-            raise ValueError(f"The answer's query could not be parsed for compile: {e}") from e
-        defaults: dict[str, Any] = {}
-        binders: dict[str, Callable[[Any], dict[str, Any]]] = {}
-        for i, name in enumerate(params or []):
-            nodes = [
-                node for node in tree.find_all(exp.EQ, exp.NEQ, exp.GT, exp.GTE, exp.LT, exp.LTE, exp.In, exp.Between)
-                if isinstance(node.this, exp.Column) and node.this.name == name
-            ]
-            values = {_literals(node) for node in nodes} - {None}
-            if not values:
-                compared = sorted({
-                    node.this.name for node in tree.find_all(exp.EQ, exp.NEQ, exp.GT, exp.GTE, exp.LT, exp.LTE, exp.In, exp.Between)
-                    if isinstance(node.this, exp.Column) and _literals(node) is not None
-                })
-                raise ValueError(f"The query compares no column {name!r} with a value. It compares: {', '.join(compared) or 'none'}.")
-            if len(values) > 1:
-                raise ValueError(f"The query compares {name!r} with different values in different places, so one argument cannot stand for them.")
-            (kind, default), = values
-            defaults[name] = {"in": list, "between": tuple}.get(kind, lambda value: value)(default)
-            # Columns can have names a parameter cannot, e.g. with spaces
-            for node in nodes:
-                _parameterize(node, kind, f"p{i}")
-            binders[name] = _binder(kind, f"p{i}")
-        # Without parameters the query runs as written, untouched by sqlglot
-        sql = tree.sql("duckdb") if params else self.sql
-        if _settings["max_rows"] is not None:
-            # The same row cap as the answer's own data
-            sql = SQLLimit(limit=_settings["max_rows"], write="duckdb").apply(sql)
-        kinds = self._input_kinds()
-
-        def run(**kwargs: Any) -> Any:
-            unknown = set(kwargs) - set(defaults)
-            if unknown:
-                raise TypeError(f"Unknown arguments {sorted(unknown)}; this query takes {sorted(defaults)}.")
-            bound: dict[str, Any] = {}
-            for name, value in {**defaults, **kwargs}.items():
-                bound.update(binders[name](value))
-            return _as_input_type(source.execute(sql, bound), kinds)
-
-        if all(name.isidentifier() for name in defaults):
-            # A column such as "body mass" can still be passed with **{...}
-            run.__signature__ = inspect.Signature([
-                inspect.Parameter(name, inspect.Parameter.KEYWORD_ONLY, default=value) for name, value in defaults.items()
-            ])
-        run.__doc__ = f"{self.question}\n\n{sql}"
-        run.sql = sql
-        return run
-
-    def _input_kinds(self) -> set[str]:
-        """The libraries of the tables this answer's query read."""
-        return _read_kinds(self.source, self.sql)
-
-    def to_file(self, path: str | Path, *, overwrite: bool = False) -> Path:
-        """
-        Write the answer's data to a file, in the format its extension names:
-        ``.parquet`` (GeoParquet when the data has geometry), ``.geojson``,
-        ``.gpkg`` and ``.csv`` for tables, ``.zarr`` and ``.nc`` for grids.
-        Raises FileExistsError for a path that exists unless ``overwrite``
-        is set, and warns when the data was cut at ``max_rows``. Returns
-        the path.
-        """
-        path = Path(path)
-        suffix = path.suffix.lower()
-        if path.exists() and not overwrite:
-            raise FileExistsError(f"{path} exists. Pass overwrite=True to replace it.")
-        if self.truncated_at is not None:
-            warnings.warn(
-                f"The answer's data stops at the first {self.truncated_at:,} rows, so the file holds only those. "
-                "Raise it with lumen.notebook.configure(max_rows=...).",
-                stacklevel=2,
-            )
-        if suffix in (".zarr", ".nc"):
-            ds = self.ds
-            if ds is None:
-                raise ValueError(f"{suffix} files hold grids, and this answer is a table. Use .parquet or .csv.")
-            if suffix == ".zarr":
-                # Consolidated metadata is not part of the Zarr 3 format
-                ds.to_zarr(path, mode="w", consolidated=False)
-            else:
-                ds.to_netcdf(path)
-            return path
-        if self.pipeline is None:
-            raise ValueError("This answer has no data to write.")
-        gdf = self.gdf
-        data = gdf if gdf is not None else as_pandas(self.pipeline.data)
-        if suffix == ".parquet":
-            data.to_parquet(path)
-        elif suffix in (".geojson", ".gpkg"):
-            if gdf is None:
-                raise ValueError(f"{suffix} files hold geometry, and this answer has none. Use .parquet or .csv.")
-            gdf.to_file(path, driver="GeoJSON" if suffix == ".geojson" else "GPKG")
-        elif suffix == ".csv":
-            data.to_csv(path, index=False)
-        else:
-            raise ValueError(f"Cannot write {suffix!r} files. Use .parquet, .geojson, .gpkg, .csv, .zarr or .nc.")
-        return path
-
-    def map(self) -> Any:
-        """
-        An interactive map of the answer's geometry: lonboard's when it is
-        installed, otherwise hvPlot's, on a basemap when geoviews is installed.
-        """
-        gdf = self.gdf
-        if gdf is None:
-            raise ValueError("This answer has no geometry to map.")
-        if importlib.util.find_spec("lonboard") is not None:
-            # Deferred: lonboard is optional, and heavy to import
-            from lonboard import viz
-            m = viz(gdf)
-            for layer in m.layers:
-                layer.observe(lambda change: setattr(
-                    self, "selection", None if change.new is None else gdf.iloc[[change.new]]
-                ), names="selected_index")
-            return m
-        if importlib.util.find_spec("geoviews") is not None:
-            return gdf.hvplot(geo=True, tiles="OSM")
-        return gdf.hvplot()
-
-    @property
-    def chart(self) -> Any:
-        """
-        The chart as an object to keep working with: an Altair Chart for a
-        Vega-Lite answer, the HoloViews object for an hvPlot one, so it can
-        be composed with ``+`` and ``*`` or restyled with ``.opts``. None
-        when the answer has no chart.
-        """
-        if self.view is None:
-            return None
-        if self.spec is None:
-            return self.view.get_plot(self.view.get_data())
-        try:
-            # Deferred: altair is optional
-            import altair as alt
-        except ImportError as e:
-            raise ImportError(
-                "answer.chart needs altair for a Vega-Lite chart: pip install altair. "
-                "answer.to_vega() gives the spec without it."
-            ) from e
-        spec = self.to_vega()
-        # Chart.from_dict only takes single-view specs
-        kinds = {"layer": "LayerChart", "facet": "FacetChart", "repeat": "RepeatChart",
-                 "hconcat": "HConcatChart", "vconcat": "VConcatChart", "concat": "ConcatChart"}
-        kind = next((name for key, name in kinds.items() if key in spec), "Chart")
-        return getattr(alt, kind).from_dict(spec)
-
-    def to_vega(self) -> dict:
-        """
-        The chart as a self-contained Vega-Lite spec, data inlined. An
-        hvPlot map is given as a Vega-Lite map of its geometry.
-        """
-        if (spec := self._vega_lite_spec() or self._geoshape_spec()) is None:
-            raise ValueError("This answer has no Vega-Lite chart; answer.chart gives an hvPlot one.")
-        return spec
-
-    def tweak(self) -> Any:
-        """
-        Open the chart in hvPlot's explorer, preloaded with its kind, axes,
-        colours and map settings, to adjust by hand. A Vega-Lite chart opens
-        as the matching hvPlot kind. ``.settings()`` on the
-        result gives the hvPlot keywords, ``.hvplot()`` the plot.
-        """
-        if not isinstance(self.view, hvPlotView | VegaLiteView):
-            raise ValueError("This answer has no chart to tweak.")
-        settings = _explorer_settings(self.view)
-        if self.view.pipeline.data.empty:
-            raise ValueError("This answer's query returned no rows, so there is nothing to tweak.")
-        return hvPlotUIView(pipeline=self.view.pipeline, **settings).get_panel()
-
-    def explore(self, **params) -> Any:
-        """Open the conversation's dashboard in FlowDash's Explore view."""
-        if self._backend is None:
-            raise ValueError("explore needs an answer from ask or chat.")
-        return self._backend.explore(self, **params)
-
-    def export(self, directory: str | Path) -> Path:
-        """
-        Write this answer as a script that reruns it without an LLM.
-
-        Writes ``answer.py`` and, for data held in memory, one Parquet file
-        per table under ``data/``, so the script stays small however large
-        the data is. Returns the path of the script.
-        """
-        component = self._rebuilt()
-        if component is None:
-            raise ValueError("This answer has no chart or data to export.")
-        directory = Path(directory)
-        data_dir = directory / "data"
-        data_dir.mkdir(parents=True, exist_ok=True)
-        with config.param.update(serializer="csv"):
-            spec = component.to_spec()
-        _write_tables(spec, data_dir)
-        cell, extension = format_output(
-            component, spec=spec,
-            load_spec='yaml.safe_load(yaml_spec.replace("$LUMEN_DATA", str(Path(__file__).parent / "data")))',
-        )
-        (preamble,) = make_preamble("from pathlib import Path\n", extensions=[extension] if extension else [])
-        script = directory / "answer.py"
-        script.write_text(f"{preamble.source}\n\n{cell.source}\n")
-        return script
-
-    def _rebuilt(self) -> View | Pipeline | None:
-        """The chart, or else the data, that code and export rebuild."""
-        if joins_grids(self.source) or joins_grids(self.pipeline and self.pipeline.source):
-            raise ValueError(
-                "This answer's data joins xarray data into DuckDB, and those tables live only "
-                "in memory, so they cannot be rebuilt from a spec. Read the xarray data on its "
-                "own for answer.code and answer.export."
-            )
-        return self.view if self.view is not None else self.pipeline
-
-    @property
-    def code(self) -> str:
-        """
-        Python that rebuilds the chart, or else the data, with Lumen alone.
-
-        No LLM is called. In-memory data is embedded in the spec, so the
-        code runs anywhere Lumen is installed; for a large table use
-        ``export``, which keeps the data in Parquet files beside a small
-        script. File-based sources keep their absolute paths. Source specs
-        go in as they are, so a database URI or initializer holding a
-        password ends up in the code.
-        """
-        component = self._rebuilt()
-        if component is None:
-            return ""
-        cell, extension = format_output(component)
-        if cell is None:
-            return ""
-        (preamble,) = make_preamble("", extensions=[extension] if extension else [])
-        return f"{preamble.source}\n\n{cell.source}"
-
     def __repr__(self) -> str:
         first_line = self.value.strip().splitlines()[0] if self.value.strip() else ""
         return f"Answer(status={self.status!r}, value={first_line!r})"
-
-    def __panel__(self):
-        if self._document_access is not None:
-            # A prior display may contain an opened PDF. Never reuse that viewer.
-            return Column(*self._card_parts(), sizing_mode="stretch_width")
-        if self._card is None:
-            self._card = Column(*self._card_parts())
-        return self._card
-
-    def _card_parts(self) -> list:
-        if self.status in ("error", "unanswerable"):
-            # The data lacking what was asked is not a failure, so it is not red
-            severity = "info" if self.status == "unanswerable" else "error"
-            parts = [text_alert(self.error, severity=severity, title=self.value, sizing_mode="stretch_width")]
-            if self.sql:
-                parts.append(Card(
-                    markdown_pane(code_block(self.sql, "sql")), title="Failed SQL" if self._sql_failed else "SQL",
-                    collapsed=not self._sql_failed, sizing_mode="stretch_width",
-                ))
-        else:
-            if self._document_access is not None:
-                from ..ai._citation_viewer import document_parts
-
-                parts = document_parts(self)
-            else:
-                parts = [_text_markdown(self.value, sizing_mode="stretch_width")] if self.value else []
-            if self.view is not None:
-                parts.append(self._chart_part(self.view))
-                parts.append(ask_box(self, self._ask_from_box))
-            if self._cap_note:
-                parts.append(text_alert(self._cap_note, severity="info", sizing_mode="stretch_width"))
-            if self.sql:
-                parts.append(Card(
-                    markdown_pane(code_block(self.sql, "sql")), title="SQL", collapsed=True,
-                    sizing_mode="stretch_width",
-                ))
-            if (chart_spec := self._chart_spec()) is not None:
-                parts.append(self._spec_card(*chart_spec, chart_index=1 if self.value else 0))
-        if self._steps_text:
-            parts.append(Card(
-                _text_markdown(self._steps_text, sizing_mode="stretch_width"), title="Steps", collapsed=True,
-                sizing_mode="stretch_width",
-            ))
-        if self._usage_note:
-            parts.append(self._usage_pane())
-        return parts
-
-    @property
-    def _steps_text(self) -> str:
-        lines = []
-        for i, step in enumerate(self.trace, 1):
-            timing = f" · {step.seconds:.2f} s" if step.seconds is not None else ""
-            provided = f" → {', '.join(step.provides)}" if step.provides else ""
-            lines.append(f"{i}. **{step.tool}**{provided} · {step.status}{timing}")
-        return "\n".join(lines)
-
-    @property
-    def _usage_note(self) -> str:
-        """One line on what the answer cost, or nothing when no call was counted."""
-        if self.cached:
-            return "From the answer cache, no LLM calls"
-        if self.usage is None or not self.usage.records:
-            return ""
-        note = f"{self.usage.input_tokens:,} in / {self.usage.output_tokens:,} out tokens"
-        if self.usage.cost_usd is not None:
-            note += f" · ${self.usage.cost_usd:.4f}"
-        return note
-
-    def _usage_pane(self) -> Markdown:
-        return Markdown(
-            self._usage_note, sizing_mode="stretch_width", margin=(0, 10),
-            styles={"font-size": "0.8em", "opacity": "0.7"},
-        )
-
-    def _chart_part(self, view: View):
-        try:
-            # Drawn here, because inside the card a failure only becomes a
-            # notification once the chat UI has turned those on, and a
-            # notebook shows none, so the chart would just be missing
-            view.get_panel()
-        except Exception as e:
-            return text_alert(
-                f"{type(e).__name__}: {e}", title="The chart could not be drawn",
-                severity="error", sizing_mode="stretch_width",
-            )
-        self._streams += watch_clicks(view, lambda rows: setattr(self, "selection", rows))
-        if isinstance(view, hvPlotView) and view.kwargs.get("responsive"):
-            # A responsive plot stretches to its container, and a notebook
-            # output has no height to give it, so it would collapse
-            return Column(view, min_height=400, sizing_mode="stretch_both")
-        return view
-
-    def _spec_card(self, language: str, text: str, chart_index: int) -> Card:
-        """
-        The chart's spec as a code block, which has a copy button, and an
-        Edit button that swaps in an editor to change the spec and redraw.
-        Unlike with_spec, which returns a new Answer, a redraw here changes
-        this answer, since the card shows it.
-        """
-        code = markdown_pane(code_block(text, language), sizing_mode="stretch_width")
-        edit = Button(label="Edit", icon="edit", variant="outlined")
-        editor = CodeEditor(
-            value=text, language=language, sizing_mode="stretch_width", visible=False,
-            theme="github_dark" if pn.config.theme == "dark" else "github_light_default",
-            height=min(400, 16 * (text.count("\n") + 1) + 24),
-        )
-        error = Alert(severity="error", visible=False, sizing_mode="stretch_width")
-        redraw = Button(label="Redraw", icon="refresh", variant="contained")
-        cancel = Button(label="Cancel", variant="text")
-        actions = Row(redraw, cancel, visible=False)
-
-        def editing(on: bool):
-            code.visible = edit.visible = not on
-            editor.visible = actions.visible = on
-            if not on:
-                error.visible = False
-
-        def start(event):
-            editor.value = self._chart_spec()[1]
-            editing(True)
-
-        def apply(event):
-            try:
-                redrawn = self.with_spec(editor.value)
-            except Exception as e:
-                error.param.update(object=escape_markdown(f"{type(e).__name__}: {e}"), visible=True)
-                return
-            # The card shows this answer, so it takes the redrawn chart
-            self.param.update(spec=redrawn.spec, view=redrawn.view)
-            self._card[chart_index] = self._chart_part(redrawn.view)
-            spec_language, spec_text = self._chart_spec()
-            code.object = code_block(spec_text, spec_language)
-            editing(False)
-
-        edit.on_click(start)
-        redraw.on_click(apply)
-        cancel.on_click(lambda event: editing(False))
-        return Card(code, edit, editor, error, actions, title="Spec", collapsed=True, sizing_mode="stretch_width")
-
-    def _chart_spec(self) -> tuple[str, str] | None:
-        """
-        The spec the chart was drawn from, as (language, text): JSON for
-        Vega-Lite, the view's YAML for hvPlot. Data values are left out,
-        so a large result does not flood it.
-        """
-        if self.view is None:
-            return None
-        if self.spec is not None:
-            return "json", json.dumps(_without_values(self.spec), indent=2, default=str)
-        spec = {key: value for key, value in self.view.to_spec().items() if key != "pipeline"}
-        return "yaml", yaml.safe_dump(spec, sort_keys=False).strip()
-
-    def _vega_lite_spec(self) -> dict | None:
-        """The chart as a self-contained Vega-Lite spec, data inlined."""
-        if self.spec is None:
-            return None
-        spec = dict(self.view.get_panel().object)
-        data = spec.get("data")
-        # A spec can bring its own data, e.g. a topojson url for a map
-        if isinstance(data, dict) and "values" in data:
-            spec["data"] = dict(data, values=_records(data["values"]))
-        if isinstance(spec.get("datasets"), dict):
-            spec["datasets"] = {name: _records(values) for name, values in spec["datasets"].items()}
-        if any(key in spec for key in ("facet", "repeat", "concat", "hconcat", "vconcat")):
-            # Vega-Lite allows no top-level size on these; their views size themselves
-            spec.pop("width", None)
-            spec.pop("height", None)
-            return spec
-        for dim, size in (("width", 600), ("height", 400)):
-            if spec.get(dim, "container") == "container":
-                spec[dim] = size
-        return spec
-
-    def _geoshape_spec(self) -> dict | None:
-        """
-        The answer's geometry as a Vega-Lite map, for answers drawn with
-        hvPlot, which have no static form of their own.
-        """
-        gdf = self.gdf
-        if gdf is None or not len(gdf):
-            return None
-        if gdf.crs is not None and not gdf.crs.is_geographic:
-            # Vega's projections expect longitude and latitude
-            gdf = gdf.to_crs("EPSG:4326")
-        fields = [c for c in gdf.columns if c != gdf.geometry.name]
-        numeric = [c for c in fields if pd.api.types.is_numeric_dtype(gdf[c])]
-        encoding: dict[str, Any] = {"tooltip": [{"field": f"properties.{c}", "title": c} for c in fields]}
-        if numeric:
-            encoding["color"] = {"field": f"properties.{numeric[0]}", "type": "quantitative", "title": numeric[0]}
-        return {
-            "$schema": "https://vega.github.io/schema/vega-lite/v5.json",
-            "data": {"values": geometry_to_geojson(gdf, clockwise=True)["features"]},
-            "mark": {"type": "geoshape", "stroke": "white", "strokeWidth": 0.5},
-            "projection": {"type": "mercator"},
-            "encoding": encoding,
-            "title": self.question,
-            "width": 600,
-            "height": 400,
-        }
-
-    def _chart_bundle(self) -> dict | None:
-        """The chart as interactive Vega-Lite, with a PNG for viewers that cannot run it."""
-        if (spec := self._vega_lite_spec() or self._geoshape_spec()) is None:
-            return None
-        title = spec.get("title", "")
-        if isinstance(title, dict):
-            title = title.get("text", "")
-        return {
-            "application/vnd.vegalite.v5+json": spec,
-            "image/png": base64.b64encode(Vega(spec).export("png", scale=2)).decode(),
-            "text/plain": f"<Vega-Lite chart: {title}>",
-        }
-
-    @property
-    def _text(self) -> str:
-        """The written answer, followed by the error or the row cap note."""
-        return "\n\n".join(part for part in (self.value, self.error, self._cap_note) if part)
-
-    @property
-    def _cap_note(self) -> str:
-        """Notes on how much of the data the answer holds and draws."""
-        notes = []
-        if self.truncated_at is not None:
-            notes.append(
-                f"The data stops at the first {self.truncated_at:,} rows. "
-                "Use lumen.notebook.configure(max_rows=...) for more, or None for every row."
-            )
-        rows = 0 if self.pipeline is None or self.view is None else len(self.pipeline.data)
-        dense = isinstance(self.view, hvPlotView) and (self.view.datashade or self.view.kwargs.get("rasterize"))
-        if dense and self.view.kind in ("scatter", "points", "line"):
-            # A rasterized grid is cells drawn at screen resolution, not points
-            shown = "blending the categories where they overlap" if self.view.by else "so each pixel shows how many fall there"
-            notes.append(f"The chart draws {rows:,} points as a density image, {shown}.")
-        if isinstance(self.view, hvPlotView) and self.view.groupby and self.pipeline is not None:
-            # A static output shows no slider, so say there is one
-            steps = ", ".join(f"{self.pipeline.data[col].nunique()} {col} steps" for col in self.view.groupby if col in self.pipeline.data)
-            if steps:
-                notes.append(f"The chart has a slider over {steps}.")
-        if rows > LARGE_POINTS and _point_chart(self.view) is not None:
-            notes.append(
-                f"The chart draws all {rows:,} points, which can be slow. "
-                "Install datashader to draw them as a density image instead."
-            )
-        return " ".join(notes)
-
-    def _sql_html(self) -> str:
-        # A failed query is what the reader needs to see, so it starts open
-        if self._sql_failed:
-            return f"<details open><summary>Failed SQL</summary><pre><code>{html.escape(self.sql)}</code></pre></details>"
-        return f"<details><summary>SQL</summary><pre><code>{html.escape(self.sql)}</code></pre></details>"
-
-    def _prose(self, text: str) -> str:
-        # Document text is untrusted. Keep even model-quoted markup inert in Markdown exports.
-        if self._document_access is not None and text:
-            text = text.replace("\r\n", "\n").replace("\r", "\n")
-            return "    " + text.replace("\n", "\n    ")
-        return text
-
-    def _static_bundle(self, chart: dict | None) -> dict:
-        # A viewer shows one mime type per output, so the HTML carries the
-        # whole card (answer, chart, SQL) and is what notebook viewers prefer
-        sql = f"\n\n{code_block(self.sql, 'sql')}" if self.sql else ""
-        chart_spec = self._chart_spec()
-        if chart_spec is not None:
-            sql += f"\n\n{code_block(chart_spec[1], chart_spec[0])}"
-        bundle = {"text/plain": repr(self), "text/markdown": f"{inert_markdown(self._prose(self._text))}{sql}"}
-        prose = self._prose(self.value)
-        card = [_MARKDOWN.render(prose)] if prose else []
-        if self.error:
-            card.append(f"<pre>{html.escape(self.error)}</pre>")
-        if chart is not None:
-            bundle.update({k: v for k, v in chart.items() if k != "text/plain"})
-            # Rendered at twice the size for sharpness, shown at the spec
-            # width; a faceted or concatenated chart has none of its own
-            size = _image_width(chart["application/vnd.vegalite.v5+json"].get("width"))
-            card.append(f'<img src="data:image/png;base64,{chart["image/png"]}"{size} style="max-width: 100%">')
-        if self._cap_note:
-            card.append(f"<p><em>{html.escape(self._cap_note)}</em></p>")
-        if self.sql:
-            card.append(self._sql_html())
-        if chart_spec is not None:
-            card.append(f"<details><summary>Spec</summary><pre><code>{html.escape(chart_spec[1])}</code></pre></details>")
-        if self._steps_text:
-            card.append(f"<details><summary>Steps</summary>{_MARKDOWN.render(self._steps_text)}</details>")
-        if self._usage_note:
-            card.append(f"<p><small>{html.escape(self._usage_note)}</small></p>")
-            bundle["text/markdown"] += f"\n\n*{self._usage_note}*"
-        bundle["text/html"] = inert_html("\n".join(card))
-        return bundle
-
-    def _repr_mimebundle_(self, include=None, exclude=None):
-        if not _in_kernel():
-            return self._static_bundle(self._chart_bundle())
-        _load_extensions()
-        try:
-            bundle = self.__panel__()._repr_mimebundle_(include, exclude)
-        except ImportError:
-            # VS Code renders Panel through jupyter_bokeh, which may be missing
-            bundle = None
-        if bundle is not None:
-            return bundle
-        if self._document_access is not None:
-            return self._static_bundle(None)
-        # Panel cannot render here, but notebook front-ends draw Vega-Lite
-        # themselves, so the chart goes out as its own output and keeps its
-        # tooltips. IPython is present, since this runs in a kernel.
-        from IPython.display import display
-        if self._text:
-            # Front-ends render raw HTML and math in either rich type, so both are inert
-            text_html = inert_markdown(self._text)
-            display({"text/html": text_html, "text/markdown": text_html, "text/plain": self._text}, raw=True)
-        if (chart := self._chart_bundle()) is not None:
-            display(chart, raw=True)
-        if not self.sql:
-            return {"text/plain": ""}
-        return {
-            "text/markdown": code_block(self.sql, "sql"),
-            "text/html": self._sql_html(),
-            "text/plain": self.sql,
-        }

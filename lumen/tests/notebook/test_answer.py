@@ -30,6 +30,7 @@ from pydantic_ai.messages import (
 from pydantic_ai.models.function import FunctionModel
 from pydantic_ai.models.test import TestModel as OfflineModel
 
+import lumen.notebook._charts as charts_module
 import lumen.notebook.answer as answer_module
 
 from lumen.config import SOURCE_TABLE_SEPARATOR
@@ -39,9 +40,10 @@ from lumen.notebook._bridge import (
     _LOOP_LOCK, _after_fork, _loop, _run, _StatusLine,
 )
 from lumen.notebook.answer import (
-    Answer, _env_model, _records, _resolve, _row_cap_hit, _type_identity,
-    _write_tables, aask, ask, chat, clear_cache, configure,
+    Answer, _env_model, _resolve, _row_cap_hit, _type_identity, aask, ask,
+    chat, clear_cache, configure,
 )
+from lumen.notebook.export import _records, _write_tables
 from lumen.notebook.testing import MissingRecording, ReplayModel, record
 from lumen.pipeline import Pipeline
 from lumen.sources.data import read
@@ -160,7 +162,7 @@ def test_a_failing_cap_check_does_not_break_the_answer(ten_rows):
 
 
 def test_chart_spec_leaves_out_inline_data_at_any_depth():
-    from lumen.notebook.answer import _without_values
+    from lumen.notebook._card import _without_values
 
     spec = {"data": {"values": [1]}, "layer": [{"data": {"values": [2], "name": "x"}, "mark": "bar"}], "datasets": {"d": [3]}}
     assert _without_values(spec) == {"data": {}, "layer": [{"data": {"name": "x"}, "mark": "bar"}]}
@@ -420,10 +422,10 @@ def test_answer_in_a_kernel_loads_the_extension_once(chart_answer):
         panel_extension._loaded_extensions.extend(args)
 
     with (
-        patch("lumen.notebook.answer._in_kernel", return_value=True),
+        patch("lumen.notebook._card._in_kernel", return_value=True),
         patch.object(panel_extension, "_loaded", True),
         patch.object(panel_extension, "_loaded_extensions", []),
-        patch("lumen.notebook.answer.pn.extension", side_effect=load) as extension,
+        patch("lumen.notebook._card.pn.extension", side_effect=load) as extension,
         patch.object(type(chart_answer.__panel__()), "_repr_mimebundle_", return_value=({"text/html": "card"}, {})),
     ):
         assert chart_answer._repr_mimebundle_() == ({"text/html": "card"}, {})
@@ -434,7 +436,7 @@ def test_answer_in_a_kernel_loads_the_extension_once(chart_answer):
 def test_answer_falls_back_to_separate_outputs_when_panel_cannot_render(chart_answer):
     pytest.importorskip("IPython")
     with (
-        patch("lumen.notebook.answer._in_kernel", return_value=True),
+        patch("lumen.notebook._card._in_kernel", return_value=True),
         patch.object(panel_extension, "_loaded_extensions", ["vega", "codeeditor"]),
         patch.object(type(chart_answer.__panel__()), "_repr_mimebundle_", side_effect=ImportError("jupyter_bokeh")),
         patch("IPython.display.display") as display,
@@ -718,7 +720,7 @@ class FakeShell:
 
 def test_to_cell_puts_the_code_in_the_next_cell(chart_answer):
     shell = FakeShell()
-    with patch("lumen.notebook.answer._in_kernel", return_value=True), patch("IPython.get_ipython", return_value=shell):
+    with patch("lumen.notebook._data._in_kernel", return_value=True), patch("IPython.get_ipython", return_value=shell):
         chart_answer.to_cell()
     assert shell.next_inputs == [(chart_answer.code, False)]
 
@@ -1436,7 +1438,7 @@ def test_chat_to_notebook_runs_without_an_llm(two_answer_chat, tmp_path):
 
 
 def test_a_vega_lite_chart_reports_clicks_on_its_dimension_fields():
-    from lumen.ai.selection import CLICK, with_click as _with_click
+    from lumen.notebook.selection import CLICK, with_click as _with_click
     spec = {"mark": "bar", "encoding": {
         "x": {"field": "category", "type": "nominal"},
         "y": {"field": "value", "aggregate": "mean", "type": "quantitative"},
@@ -1455,7 +1457,7 @@ def test_a_vega_lite_chart_reports_clicks_on_its_dimension_fields():
 
 
 def test_a_click_on_a_vega_lite_chart_selects_its_rows_and_shows_the_ask_box(chart_answer):
-    from lumen.ai.selection import CLICK
+    from lumen.notebook.selection import CLICK
     chart_answer.pipeline = chart_answer.view.pipeline
     card = chart_answer.__panel__()
     box = card[2]
@@ -1522,7 +1524,7 @@ def test_a_tap_on_an_hvplot_chart_selects_the_tapped_rows(frame_source):
 def test_clicks_work_when_the_plot_arrives_after_the_pane():
     import holoviews as hv
 
-    from lumen.ai.selection import watch_clicks
+    from lumen.notebook.selection import watch_clicks
 
     pane = pn.ui.HoloViews()
     selected = []
@@ -1536,7 +1538,7 @@ def test_clicks_work_when_the_plot_arrives_after_the_pane():
 def test_a_plot_inside_an_unrelated_object_is_not_a_holoviews_pane():
     import holoviews as hv
 
-    from lumen.ai.selection import watch_clicks
+    from lumen.notebook.selection import watch_clicks
 
     pane = MagicMock(object=hv.Scatter([(1, 2)]))
     assert watch_clicks(MagicMock(_panel=pane), lambda rows: None) == []
@@ -1545,7 +1547,7 @@ def test_a_plot_inside_an_unrelated_object_is_not_a_holoviews_pane():
 def test_a_density_image_with_a_legend_reads_taps_not_the_legends_points():
     import holoviews as hv
 
-    from lumen.ai.selection import _hv_streams
+    from lumen.notebook.selection import _hv_streams
     image = hv.QuadMesh(([0, 1], [0, 1], [[1, 2], [3, 4]]))
     legend = hv.NdOverlay({"a": hv.Points([(0, 0)]), "b": hv.Points([(1, 1)])}, kdims="kind")
     view = MagicMock(x="x", y="y")
@@ -1568,7 +1570,7 @@ def test_a_box_over_a_by_chart_selects_across_its_categories():
 
 
 def test_the_nearest_point_works_on_dates_and_scales_each_axis():
-    from lumen.ai.selection import _nearest
+    from lumen.notebook.selection import _nearest
     df = pd.DataFrame({
         "when": pd.to_datetime(["2024-01-01", "2024-06-01", "2024-12-01"]), "value": [0.0, 1000.0, 2000.0],
     })
@@ -1644,7 +1646,7 @@ def test_ask_about_needs_rows_and_shared_values(chart_answer):
 
 
 def test_ask_about_withholds_personal_columns():
-    from lumen.ai.selection import about as _about
+    from lumen.notebook.selection import about as _about
     configure(mask_pii=True)
     try:
         text = _about("Who?", pd.DataFrame({"email": ["a@b.com"], "value": [1]}))
@@ -1654,7 +1656,7 @@ def test_ask_about_withholds_personal_columns():
 
 
 def test_ask_about_leaves_out_geometry_and_cuts_long_cells():
-    from lumen.ai.selection import about as _about
+    from lumen.notebook.selection import about as _about
     gpd = pytest.importorskip("geopandas")
     from shapely.geometry import Point
     rows = gpd.GeoDataFrame({"name": ["x" * 500], "geometry": [Point(1, 2)]})
@@ -1701,7 +1703,7 @@ def test_a_pick_on_a_lonboard_map_selects_the_row():
 
 
 def test_the_click_selection_stays_out_of_the_spec_and_survives_a_redraw(chart_answer):
-    from lumen.ai.selection import CLICK
+    from lumen.notebook.selection import CLICK
     chart_answer.pipeline = chart_answer.view.pipeline
     chart_answer.__panel__()
     pane = chart_answer.view._panel
@@ -1731,7 +1733,7 @@ def _point_spec(mark="point", color=True, **x):
 @pytest.mark.parametrize("mark, color, kind", [("point", True, "scatter"), ({"type": "circle"}, False, "scatter"), ("line", True, "line")])
 def test_a_large_scatter_or_line_chart_is_drawn_as_a_density_image(many_points, mark, color, kind):
     pytest.importorskip("datashader")
-    from lumen.notebook.answer import _density_view
+    from lumen.notebook._charts import _density_view
     view = _density_view(VegaLiteView(pipeline=many_points, spec=_point_spec(mark, color)), many_points)
     assert isinstance(view, hvPlotView) and view.kind == kind and (view.x, view.y) == ("x", "y")
     if color:
@@ -1749,13 +1751,13 @@ def test_a_large_scatter_or_line_chart_is_drawn_as_a_density_image(many_points, 
     {**_point_spec(), "transform": [{"filter": "datum.y > 0.5"}]},
 ])
 def test_other_large_charts_stay_vega_lite(many_points, spec):
-    from lumen.notebook.answer import _density_view
+    from lumen.notebook._charts import _density_view
     view = VegaLiteView(pipeline=many_points, spec=spec)
     assert _density_view(view, many_points) is view
 
 
 def test_a_small_scatter_chart_stays_vega_lite(frame_source):
-    from lumen.notebook.answer import _density_view
+    from lumen.notebook._charts import _density_view
     pipeline = Pipeline(source=frame_source, table="tiny")
     view = VegaLiteView(pipeline=pipeline, spec={"mark": "point", "encoding": {
         "x": {"field": "category", "type": "nominal"}, "y": {"field": "value", "type": "quantitative"}}})
@@ -1763,9 +1765,9 @@ def test_a_small_scatter_chart_stays_vega_lite(frame_source):
 
 
 def test_without_datashader_a_large_chart_stays_and_says_how_to_draw_it(many_points, monkeypatch):
-    from lumen.notebook.answer import _density_view
-    real = answer_module.importlib.util.find_spec
-    monkeypatch.setattr(answer_module.importlib.util, "find_spec", lambda name: None if name == "datashader" else real(name))
+    from lumen.notebook._charts import _density_view
+    real = charts_module.importlib.util.find_spec
+    monkeypatch.setattr(charts_module.importlib.util, "find_spec", lambda name: None if name == "datashader" else real(name))
     view = VegaLiteView(pipeline=many_points, spec=_point_spec())
     assert _density_view(view, many_points) is view
     answer = Answer(question="?", status="success", pipeline=many_points, view=view, spec=view.spec)
@@ -1787,7 +1789,7 @@ def test_an_answer_with_a_large_scatter_chart_gets_the_density_chart_and_a_note(
 
 def test_a_tap_on_a_density_image_selects_the_nearest_point(many_points):
     pytest.importorskip("datashader")
-    from lumen.notebook.answer import _density_view
+    from lumen.notebook._charts import _density_view
     view = _density_view(VegaLiteView(pipeline=many_points, spec=_point_spec(color=False)), many_points)
     answer = Answer(question="?", status="success", pipeline=many_points, view=view)
     answer.__panel__()
@@ -1807,7 +1809,7 @@ def test_an_edit_to_a_large_scatter_chart_is_drawn_as_a_density_image(many_point
 
 
 def test_a_click_on_a_point_matches_its_numbers_as_numbers():
-    from lumen.ai.selection import _matching
+    from lumen.notebook.selection import _matching
     df = pd.DataFrame({"bill": [58.0, 46.5], "species": ["Chinstrap", "Gentoo"], "year": [2007, 2008]})
     # Vega-Lite sends JSON numbers: a whole float arrives as 58, not 58.0
     assert _matching(df, {"bill": 58, "species": "Chinstrap"}).index.tolist() == [0]
@@ -1822,7 +1824,7 @@ def test_the_drawn_hvplot_chart_reports_clicks(frame_source, many_points, kind, 
     """The view draws its plot again on render; the stream has to follow the plot that is shown."""
     if kind == "density":
         pytest.importorskip("datashader")
-        from lumen.notebook.answer import _density_view
+        from lumen.notebook._charts import _density_view
         pipeline = many_points
         view = _density_view(VegaLiteView(pipeline=pipeline, spec=_point_spec()), pipeline)
     else:

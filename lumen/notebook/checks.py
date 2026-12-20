@@ -22,7 +22,8 @@ from ..sources import Source
 from ..sources.base import BaseSQLSource
 from ..transforms.sql import SQLLimit
 from ._bridge import _run
-from .answer import _answer_model, _as_input_type, _read_kinds
+from ._data import _as_input_type, _read_kinds
+from .answer import _answer_model
 from .models import _check_options
 
 if TYPE_CHECKING:

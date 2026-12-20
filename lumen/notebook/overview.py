@@ -25,7 +25,8 @@ from ..sources.base import BaseSQLSource
 from ..usage import UsageCollector
 from ..util import in_kernel as _in_kernel
 from ._bridge import _run
-from .answer import _answer_model, _load_extensions
+from ._card import _load_extensions
+from .answer import _answer_model
 from .models import _check_options
 
 if TYPE_CHECKING:

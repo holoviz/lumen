@@ -1,6 +1,6 @@
 """
 FlowDash's helpers for showing untrusted text in Markdown panes, imported
-on first use: importing lumen.ai must not import panel_flowdash.
+on first use: importing lumen.notebook must not import panel_flowdash.
 """
 from __future__ import annotations
 

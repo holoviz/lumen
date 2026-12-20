@@ -9,11 +9,10 @@ import pytest
 
 from panel.config import panel_extension
 
-from lumen.ai._text import code_block
-from lumen.notebook.answer import (
-    Answer, Answers, _image_width, chat,
-)
-from lumen.ai.selection import Selected, ask_box
+from lumen.notebook._card import _image_width
+from lumen.notebook._text import code_block
+from lumen.notebook.answer import Answer, Answers, chat
+from lumen.notebook.selection import ask_box
 from lumen.sources.data import read
 
 IMG = '<img src=x onerror="alert(1)">'
@@ -65,7 +64,7 @@ def test_steps_and_selection_text_are_escaped():
         steps = answer.__panel__()[-1][0]
     assert "<img" not in rendered(steps) and no_math(steps)
 
-    owner = Selected()
+    owner = Answer(question="q", value="v", status="success")
     box = ask_box(owner, ask=None)
     owner.selection = pd.DataFrame({"name": [f"{IMG} {MATH}"]})
     selected = box[0]
@@ -96,7 +95,7 @@ def test_kernel_fallback_sends_the_text_as_inert_html():
     pytest.importorskip("IPython")
     answer = Answer(question="q", value=f"**B** {IMG}", status="success")
     with (
-        patch("lumen.notebook.answer._in_kernel", return_value=True),
+        patch("lumen.notebook._card._in_kernel", return_value=True),
         patch.object(panel_extension, "_loaded_extensions", ["vega", "codeeditor"]),
         patch.object(type(answer.__panel__()), "_repr_mimebundle_", side_effect=ImportError("jupyter_bokeh")),
         patch("IPython.display.display") as display,
@@ -139,7 +138,7 @@ def test_every_notebook_mime_alternative_of_the_text_is_inert():
 
     answer = Answer(question="q", value=MARKUP, status="success")
     with (
-        patch("lumen.notebook.answer._in_kernel", return_value=True),
+        patch("lumen.notebook._card._in_kernel", return_value=True),
         patch.object(panel_extension, "_loaded_extensions", ["vega", "codeeditor"]),
         patch.object(type(answer.__panel__()), "_repr_mimebundle_", side_effect=ImportError("jupyter_bokeh")),
         patch("IPython.display.display") as display,

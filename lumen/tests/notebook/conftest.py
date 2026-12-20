@@ -15,9 +15,13 @@ def table_stats_store():
 @pytest.fixture
 def llm():
     """A Lumen Llm that has no pydantic-ai equivalent."""
+    import param
+
     from lumen.ai.llm import Llm
 
     class MockLLM(Llm):
+
+        model_kwargs = param.Dict({"default": {"model": "foo"}})
 
         async def initialize(self, log_level: str):
             self._ready = True

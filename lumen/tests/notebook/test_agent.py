@@ -284,7 +284,7 @@ async def test_confirm_fails_before_the_agent_runs(source):
     assert not model.prompts
 
 
-def test_notebook_calls_do_not_load_the_classic_stack():
+def test_notebook_calls_load_nothing_from_lumen_ai():
     code = """
 import sys
 import pandas as pd
@@ -299,20 +299,20 @@ answer = source.ask("How many?")
 assert isinstance(answer, Answer) and answer.value == "Two rows."
 assert source.overview(llm=TestModel(custom_output_args={"questions": ["Total?"]})).questions == ["Total?"]
 assert source.check("positive", llm=TestModel(custom_output_args={"query": "SELECT * FROM orders WHERE amount < 0"}))
-legacy = {"lumen.ai." + name for name in ("agents", "coordinator", "llm", "actor", "ui", "editors", "report")}
-assert not legacy.intersection(sys.modules), legacy.intersection(sys.modules)
+answer._repr_mimebundle_()
+answer.code
+legacy = sorted(m for m in sys.modules if m == "lumen.ai" or m.startswith("lumen.ai."))
+assert not legacy, legacy
 """
     subprocess.run([sys.executable, "-c", code], check=True, timeout=90)
 
 
-def test_importing_lumen_notebook_loads_no_legacy_agents_or_ui():
+def test_importing_lumen_notebook_loads_nothing_from_lumen_ai():
     code = """
 import sys
 import lumen.notebook
-legacy = {"lumen.ai." + name for name in (
-    "agents", "coordinator", "llm", "actor", "ui", "editors", "report", "vector_store", "embeddings",
-)}
-assert not legacy.intersection(sys.modules), legacy.intersection(sys.modules)
+legacy = sorted(m for m in sys.modules if m == "lumen.ai" or m.startswith("lumen.ai."))
+assert not legacy, legacy
 assert "lumen.notebook.magic" not in sys.modules
 """
     subprocess.run([sys.executable, "-c", code], check=True, timeout=90)
@@ -714,7 +714,7 @@ def test_unusable_highlight_shows_verified_text(library, reader, monkeypatch, qu
 
 
 def test_oversize_document_uses_text_without_loading_a_viewer_snapshot(library, reader, monkeypatch):
-    from lumen.ai import _citation_viewer
+    from lumen.notebook import _citations as _citation_viewer
 
     answer = ask("Which basin?", documents=library, llm=reader[0], allow_document_text=True)
     monkeypatch.setattr(_citation_viewer, "_MAX_BYTES", 1)
