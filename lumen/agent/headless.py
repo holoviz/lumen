@@ -624,14 +624,24 @@ def copy_component(component: Any, **overrides) -> Any:
 _IMMUTABLE_CELLS = (str, bytes, int, float, bool, type(None))
 
 
-def copy_frame(data: Any) -> Any:
+def _immutable_frame(data: Any) -> bool:
+    module = type(data).__module__.split(".")[0]
+    return data is None or (module == "pyarrow" and type(data).__name__ in ("Table", "RecordBatch", "ChunkedArray"))
+
+
+def copy_frame(data: Any, strict: bool = False) -> Any:
     """
     ``data`` with its own rows: a pandas frame copied down to the lists,
     dicts and arrays in its cells, e.g. a DuckDB LIST or STRUCT column,
-    which ``DataFrame.copy`` shares. Anything else, e.g. polars or arrow
-    data, which cannot be changed in place, is returned as is.
+    which ``DataFrame.copy`` shares, a polars frame cloned, and an arrow
+    table, which cannot be changed in place, as is. Any other kind of
+    data is returned as is, or with ``strict`` raises TypeError.
     """
     if not isinstance(data, pd.DataFrame | pd.Series):
+        if type(data).__module__.split(".")[0] == "polars" and type(data).__name__ in ("DataFrame", "Series"):
+            return data.clone()
+        if strict and not _immutable_frame(data):
+            raise TypeError(f"Cannot copy the rows of a {type(data).__qualname__}.")
         return data
     data = data.copy()
     columns = [data] if isinstance(data, pd.Series) else [data[column] for column in data.columns]

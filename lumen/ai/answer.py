@@ -6,6 +6,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import collections.abc
+import dataclasses
 import enum
 import hashlib
 import html
@@ -115,9 +116,9 @@ _settings: dict[str, Any] = {
 }
 
 # Finished answers by question, data, model and settings, kept for
-# configure(cache=True). An entry holds no backend, model, session or the
-# caller's data, only its own copy of the answer's pipeline, which refers to
-# the source it queries; a hit is bound to the caller's backend and data.
+# configure(cache=True). An entry holds no backend, model, session, source
+# or the caller's data: its pipeline and chart are a detached description,
+# with its own copy of the rows, which a hit rebuilds on the caller's source.
 _answer_cache: OrderedDict[str, Answer] = OrderedDict()
 _ANSWER_CACHE_SIZE = 128
 # Each cached answer holds its result, so the rows across them are bounded too
@@ -150,11 +151,13 @@ def configure(
     cache keeps answers in memory, so asking the same question of the same
     data with the same model again returns the answer without LLM calls.
     The question must match character for character, and refreshing the
-    source (source.clear_cache()), describe() or a write through Lumen asks
-    again. A change made to the data outside Lumen goes unnoticed until then.
-    Answers from sources whose changes Lumen cannot track, e.g. one with
-    cache_data=False, a remote JSON or a database other than DuckDB, are not
-    reused. LUMEN_AI_CACHE=1 turns it on too; clear_cache() empties it.
+    source (source.clear_cache()), describe() or a write through a Lumen
+    source in this process asks again. A change made to the data any other
+    way goes unnoticed until then. Answers from sources whose changes Lumen
+    cannot track, e.g. one with cache_data=False, a remote JSON or a database
+    other than DuckDB, from a model class other than pydantic-ai's own, or
+    whose result cannot be copied, are not reused. LUMEN_AI_CACHE=1 turns it
+    on too; clear_cache() empties it.
 
     Returns the settings now in effect.
     """
@@ -258,53 +261,52 @@ def _type_identity(returns: Any, aliases: frozenset[int] = frozenset()) -> str |
     return None if None in (tag, *parts) else f"{tag}[{', '.join(parts)}]"
 
 
-def _instance_state(obj: Any) -> dict[str, Any]:
-    """What obj holds: its __dict__ and the slots each class it derives from declares."""
-    state = dict(vars(obj)) if hasattr(obj, "__dict__") else {}
-    for cls in type(obj).__mro__:
-        slots = cls.__dict__.get("__slots__", ())
-        for slot in (slots,) if isinstance(slots, str) else slots:
-            if slot in ("__dict__", "__weakref__"):
-                continue
-            # A private slot is stored under its mangled name
-            name = f"_{cls.__name__.lstrip('_')}{slot}" if slot.startswith("__") else slot
-            with suppress(AttributeError):
-                state[name] = getattr(obj, name)
-    return state
+class _Unknown(Exception):
+    pass
+
+
+def _value_key(value: Any) -> str:
+    """A value a model is made with: plain data by its contents, anything else, e.g. a client, by identity."""
+    def default(obj):
+        if (key := _object_key(obj)) is None:
+            raise _Unknown
+        return key
+    return json.dumps(value, sort_keys=True, default=default)
 
 
 def _model_identity(model: Model) -> str | None:
     """
     The model clients that answer, down any wrapper or fallback chain: each
-    one's identity and what it is called with, its name, endpoint and
-    settings, and the identity of what it calls, e.g. a provider or a
-    FunctionModel's function. None when one cannot be told apart reliably.
+    one's identity, name, endpoint and settings, and what it was made with,
+    e.g. its provider, a FunctionModel's function or a wrapper's model, but
+    not what it records while it runs, e.g. TestModel's last request. Only
+    pydantic-ai's own model classes are told apart: what decides which
+    client a subclass calls, e.g. a routing table and its selector, can
+    live in any attribute. None for any other model, and when one cannot be
+    told apart reliably, so the answer is neither looked up nor kept.
     """
     from pydantic_ai.models import Model
-    from pydantic_ai.models.fallback import FallbackModel
-    from pydantic_ai.models.wrapper import WrapperModel
 
-    parts = [
-        _object_key(model), model.system, model.model_name, str(model.base_url),
-        json.dumps(model.settings, sort_keys=True, default=repr),
-    ]
-    state = _instance_state(model)
-    # Through their public interface too, whatever attribute a subclass stores them in
-    if isinstance(model, WrapperModel):
-        state[" wrapped"] = model.wrapped
-    if isinstance(model, FallbackModel):
-        state[" models"] = list(model.models)
-    for name, value in sorted(state.items()):
-        if isinstance(value, Model):
-            parts.append(_model_identity(value))
-        elif isinstance(value, list | tuple) and value and all(isinstance(item, Model) for item in value):
-            parts.extend(_model_identity(item) for item in value)
-        elif not isinstance(value, (*_PLAIN, dict, list, tuple)):
-            # A provider, client or function the model calls
-            parts.append(_object_key(value))
-        else:
-            continue
-        parts[-1] = parts[-1] and f"{name}={parts[-1]}"
+    if not (type(model).__module__.startswith("pydantic_ai.models.") and dataclasses.is_dataclass(model)):
+        return None
+    try:
+        parts = [
+            _object_key(model), model.system, model.model_name, str(model.base_url), _value_key(model.settings),
+        ]
+        for field in dataclasses.fields(model):
+            if not field.init:
+                continue
+            value = getattr(model, field.name, None)
+            if isinstance(value, Model):
+                part = _model_identity(value)
+            elif isinstance(value, list | tuple) and value and all(isinstance(item, Model) for item in value):
+                items = [_model_identity(item) for item in value]
+                part = None if None in items else "\0".join(items)
+            else:
+                part = _value_key(value)
+            parts.append(part and f"{field.name}={part}")
+    except _Unknown:
+        return None
     return None if None in parts else "\0".join(parts)
 
 
@@ -404,7 +406,7 @@ class _DetachedPipeline:
         params = {
             name: value for name, value in pipeline.param.values().items() if name not in ("name", "source", "pipeline")
         }
-        params.update(data=copy_frame(pipeline.data), schema=plain_copy(pipeline.schema), **{
+        params.update(data=copy_frame(pipeline.data, strict=True), schema=plain_copy(pipeline.schema), **{
             steps: [copy_component(step) for step in getattr(pipeline, steps)]
             for steps in ("filters", "transforms", "sql_transforms")
         })
@@ -423,6 +425,14 @@ class _DetachedPipeline:
         })
         upstream = None if self.upstream is None else self.upstream.attach(source)
         return Pipeline(source=source, pipeline=upstream, **params)
+
+
+_FRAME_LIBRARIES = frozenset({"pandas", "geopandas", "polars", "pyarrow", "narwhals"})
+
+
+def _plain_result(result: Any) -> bool:
+    """Whether result is a value deepcopy copies, e.g. a dict or a Pydantic model, not rows of a dataframe library."""
+    return type(result).__module__.split(".")[0] not in _FRAME_LIBRARIES
 
 
 def _without_values(spec: Any) -> Any:
@@ -970,16 +980,30 @@ async def _aask_messages(
         key = _cache_key(source, question, backend, visible_slugs, returns)
         if key is not None and (hit := _answer_cache.get(key)) is not None:
             _answer_cache.move_to_end(key)
-            # The hit's answer, bound to this caller's backend and data, so retry, refine and Explore use them
-            return hit._cached_copy(backend, data)
+            try:
+                # The hit's answer, bound to this caller's backend and data, so retry, refine and Explore use them
+                return hit._cached_copy(backend, data)
+            except Exception as e:
+                log.debug(f"Asking again: the cached answer could not be copied: {e}")
+                _answer_cache.pop(key, None)
     answer, _ = await backend.respond(question, messages, data=data)
     if returns is not None:
         await backend.typed(answer, returns)
-    if key is not None and answer.status == "success" and (entry := answer._cache_entry()) is not None:
-        # A detached copy, so changes to the answer handed back reach no later hit
-        _answer_cache[key] = entry
-        while len(_answer_cache) > _ANSWER_CACHE_SIZE or _cached_rows() > _ANSWER_CACHE_ROWS:
-            _answer_cache.popitem(last=False)
+    # Kept only if nothing it depends on, e.g. a write to the data, changed while it ran
+    if key is not None and answer.status == "success" and key == _cache_key(
+        source, question, backend, visible_slugs, returns
+    ):
+        try:
+            # A detached copy, so changes to the answer handed back reach no later hit
+            entry = answer._cache_entry()
+        except Exception as e:
+            # A result or rows that cannot be copied, e.g. a model holding a lock, are not kept
+            log.debug(f"Not caching the answer: it could not be copied: {e}")
+            entry = None
+        if entry is not None:
+            _answer_cache[key] = entry
+            while len(_answer_cache) > _ANSWER_CACHE_SIZE or _cached_rows() > _ANSWER_CACHE_ROWS:
+                _answer_cache.popitem(last=False)
     return answer
 
 
@@ -1608,8 +1632,8 @@ class Answer(param.Parameterized):
         values = {
             **{key: value for key, value in self.param.values().items() if key != "name"},
             "plan": deepcopy(self.plan), "spec": deepcopy(self.spec),
-            "result": copy_frame(result) if isinstance(result, pd.DataFrame | pd.Series) else deepcopy(result),
-            "selection": copy_frame(self.selection),
+            "result": deepcopy(result) if _plain_result(result) else copy_frame(result, strict=True),
+            "selection": copy_frame(self.selection, strict=True),
             "source": None if backend is None else backend.source, **values,
         }
         # The cache must not keep a session open or share one; the hit's messages

@@ -1,7 +1,9 @@
+import asyncio
 import json
 import os
 import subprocess
 import sys
+import threading
 
 from contextlib import suppress
 from dataclasses import replace
@@ -1176,26 +1178,72 @@ async def test_a_mirror_update_with_as_many_rows_misses_the_cache(cached):
     assert not answer.cached and answer.value == "After."
 
 
-class SlottedWrapper(WrapperModel):
-    __slots__ = ("wrapped",)
-
-
-@pytest.mark.parametrize("change", ["wrapped", "slotted", "settings"])
+@pytest.mark.parametrize("change", ["wrapped", "settings"])
 async def test_changing_the_model_behind_a_wrapper_misses_the_cache(source, cached, change):
     from lumen.agent.headless import streamable
 
     one = Scripted(*count_turn("One.", "a"), *count_turn("Two.", "b"))
     two = Scripted(*count_turn("Two.", "b"))
     assert one.model.model_name == two.model.model_name
-    wrapper = (SlottedWrapper if change == "slotted" else WrapperModel)(streamable(one.model))
+    wrapper = WrapperModel(streamable(one.model))
     await aask(source, "Total?", llm=wrapper)
-    if change in ("wrapped", "slotted"):
+    if change == "wrapped":
         wrapper.wrapped = streamable(two.model)
     else:
         wrapper.wrapped._settings = {"temperature": 0.0}
     answer = await aask(source, "Total?", llm=wrapper)
     assert not answer.cached and answer.value == "Two."
     assert (one if change == "settings" else two).prompts[-1] == "Total?"
+
+
+class SlottedWrapper(WrapperModel):
+    __slots__ = ("wrapped",)
+
+
+class RoutingWrapper(WrapperModel):
+    """Sends each request to the model routes[active] names, keeping wrapped as it is."""
+
+    def __init__(self, routes, active):
+        super().__init__(next(iter(routes.values())))
+        self.routes, self.active = routes, active
+
+    def request_stream(self, *args, **kwargs):
+        return self.routes[self.active].request_stream(*args, **kwargs)
+
+
+class Answering(FunctionModel):
+    """A FunctionModel subclass whose reply is an attribute, not its function."""
+
+    def __init__(self, reply):
+        async def stream(messages, info):
+            yield self.reply
+
+        super().__init__(stream_function=stream, model_name="answering")
+        self.reply = reply
+
+
+@pytest.mark.parametrize("kind", ["slotted", "routing", "stateful"])
+async def test_a_model_class_outside_pydantic_ai_is_asked_every_time(source, cached, kind):
+    from lumen.agent.headless import streamable
+
+    one, two = Scripted([TextPart("One.")], [TextPart("One.")]), Scripted([TextPart("Two.")])
+    if kind == "slotted":
+        model = SlottedWrapper(streamable(one.model))
+    elif kind == "routing":
+        model = RoutingWrapper({"a": streamable(one.model), "b": streamable(two.model)}, "a")
+    else:
+        model = Answering("One.")
+    assert answer_module._model_identity(model) is None
+    first = await aask(source, "Hi?", llm=model)
+    if kind == "slotted":
+        model.wrapped = streamable(two.model)
+    elif kind == "routing":
+        model.active = "b"
+    else:
+        model.reply = "Two."
+    answer = await aask(source, "Hi?", llm=model)
+    assert first.value == "One." and not answer.cached and answer.value == "Two."
+    assert not answer_module._answer_cache
 
 
 def _orders_file(path):
@@ -1270,6 +1318,122 @@ async def test_a_write_through_lumen_misses_the_cache(writable, cached, via):
     answer = await aask(writable, "Total?", llm=model.model)
     assert first.pipeline.data["total"][0] == 35
     assert not answer.cached and answer.pipeline.data["total"][0] == 6
+
+
+@pytest.mark.parametrize("kind", ["table", "view", "mirror"])
+async def test_replacing_a_table_with_a_mirror_misses_the_cache(writable, cached, kind):
+    import pandas as pd
+
+    if kind == "table":
+        source = writable
+    elif kind == "view":
+        source = DuckDBSource(uri=":memory:", tables=TABLES)
+    else:
+        upstream = Pipeline(source=DuckDBSource(uri=":memory:", tables=TABLES), table="orders")
+        source = DuckDBSource(uri=":memory:", mirrors={"orders": upstream})
+    model = Scripted(DESCRIBE, *total_turn("35.", "a"), DESCRIBE, *total_turn("6.", "b"))
+    first = await aask(source, "Total?", llm=model.model)
+    twos = pd.DataFrame({"region": ["north", "south", "north"], "amount": [2, 2, 2]})
+    source.create_sql_expr_source({}, materialize=False, mirrors={"orders": twos})
+    answer = await aask(source, "Total?", llm=model.model)
+    assert first.pipeline.data["total"][0] == 35
+    assert not answer.cached and answer.pipeline.data["total"][0] == 6
+
+
+async def test_a_read_made_while_a_write_runs_is_not_reused_after_it(writable, cached):
+    import threading
+
+    started, release = threading.Event(), threading.Event()
+
+    def pause_for_read(amount):
+        started.set()
+        release.wait(10)
+        return 2
+
+    writable._connection.create_function("pause_for_read", pause_for_read, ["BIGINT"], "BIGINT")
+    writer = threading.Thread(target=writable.execute, args=("UPDATE orders SET amount = pause_for_read(amount)",))
+    model = Scripted(DESCRIBE, *total_turn("35.", "a"), DESCRIBE, *total_turn("6.", "b"))
+    writer.start()
+    try:
+        assert started.wait(10)
+        during = await aask(writable, "Total?", llm=model.model)
+    finally:
+        release.set()
+        writer.join(10)
+    answer = await aask(writable, "Total?", llm=model.model)
+    assert during.pipeline.data["total"][0] == 35
+    assert not answer.cached and answer.pipeline.data["total"][0] == 6
+
+
+class Locked(pydantic.BaseModel):
+    total: int
+    _lock: object = pydantic.PrivateAttr(default_factory=threading.Lock)
+
+
+async def test_a_result_the_cache_cannot_copy_is_returned_and_not_kept(source, cached):
+    model = Scripted(DESCRIBE, *total_turn("35.", "a"), DESCRIBE, *total_turn("35.", "b"))
+    first = await aask(source, "Total?", llm=model.model, returns=Locked)
+    assert first.status == "success" and first.result.total == 35
+    assert not answer_module._answer_cache
+    second = await aask(source, "Total?", llm=model.model, returns=Locked)
+    assert not second.cached and second.result.total == 35
+
+
+@pytest.mark.parametrize("backend", ["pandas", "polars"])
+def test_cached_and_snapshot_rows_are_copies_in_every_dataframe_library(backend):
+    from lumen.agent.headless import snapshot_pipeline
+
+    if backend == "polars":
+        pytest.importorskip("polars")
+    source = DuckDBSource(uri=":memory:", tables=TABLES, dataframe_backend=backend)
+    pipeline = Pipeline(source=source, table="orders")
+    assert type(pipeline.data).__module__.split(".")[0] == backend
+    detached = answer_module._DetachedPipeline.detach(pipeline, source)
+    for copy in (detached.attach(source), snapshot_pipeline(pipeline)):
+        if backend == "pandas":
+            copy.data.iloc[0, 1] = -99
+        else:
+            copy.data[0, "amount"] = -99
+    for other in (pipeline, detached.attach(source)):
+        assert other.data["amount"][0] == 10
+
+
+def test_a_cache_entry_refuses_rows_it_cannot_copy():
+    from lumen.agent.headless import copy_frame
+
+    class Rows:
+        pass
+    with pytest.raises(TypeError):
+        copy_frame(Rows(), strict=True)
+    rows = Rows()
+    assert copy_frame(rows) is rows
+
+
+async def test_cache_hits_on_a_mirror_add_no_watchers_and_follow_its_updates(cached):
+    import gc
+    import weakref
+
+    import pandas as pd
+
+    upstream = Pipeline(source=DuckDBSource(uri=":memory:", tables=TABLES), table="orders")
+    source = DuckDBSource(uri=":memory:", mirrors={"orders": upstream})
+
+    def watchers():
+        return len(upstream.param.watchers.get("data", {}).get("value", []))
+    before = watchers()
+    model = Scripted(*CHART_TURN).model
+    await aask(source, "Totals by region?", llm=model)
+    hits = [await aask(source, "Totals by region?", llm=model) for _ in range(5)]
+    assert all(hit.cached for hit in hits) and watchers() == before
+    hit_sources = [weakref.ref(hit.pipeline.source) for hit in hits]
+    hits[0].pipeline.source.close()
+    del hits
+    # The future of the last ask holds its answer until the next await
+    await asyncio.sleep(0)
+    gc.collect()
+    assert all(ref() is None for ref in hit_sources)
+    upstream.data = pd.DataFrame({"region": ["north", "south", "north"], "amount": [2, 2, 2]})
+    assert source.execute("SELECT SUM(amount) AS total FROM orders")["total"][0] == 6
 
 
 async def test_a_source_that_does_not_cache_its_data_is_asked_again(cached):

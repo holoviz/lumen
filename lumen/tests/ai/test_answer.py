@@ -1205,11 +1205,13 @@ async def test_returns_is_part_of_the_cache_key(frame_source):
     configure(cache=True)
     try:
         llm = _TypedModel()
+        # The cache tells pydantic-ai's own model classes apart, not a subclass keeping state
+        model = FunctionModel(llm.function)
         _sql_answer(llm, "SELECT SUM(value) AS total FROM tiny")
-        await aask(frame_source, "Total?", llm=llm, returns=int)
+        await aask(frame_source, "Total?", llm=model, returns=int)
         _sql_answer(llm, "SELECT SUM(value) AS total FROM tiny")
-        other = await aask(frame_source, "Total?", llm=llm, returns=float)
-        again = await aask(frame_source, "Total?", llm=llm, returns=int)
+        other = await aask(frame_source, "Total?", llm=model, returns=float)
+        again = await aask(frame_source, "Total?", llm=model, returns=int)
     finally:
         configure(cache=False)
         clear_cache()
@@ -2156,7 +2158,8 @@ async def test_answers_table_tells_a_cache_hit_from_an_unpriced_call_and_a_failu
     answer_module._settings["cache"] = True
     answer_module._answer_cache.clear()
     try:
-        llm = KeyedModel(QUESTIONS)
+        # The cache tells pydantic-ai's own model classes apart, not a subclass keeping state
+        llm = FunctionModel(KeyedModel(QUESTIONS).function)
         await aask(frame_source, QUESTIONS[0], llm=llm)
         answers = await answer_module.aask_many(frame_source, QUESTIONS, llm=llm)
     finally:

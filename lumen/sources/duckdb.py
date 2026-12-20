@@ -7,6 +7,7 @@ import sys
 import threading
 import weakref
 
+from contextlib import contextmanager, nullcontext
 from functools import lru_cache
 from typing import TYPE_CHECKING, Any, ClassVar
 
@@ -226,22 +227,34 @@ class DuckDBSource(BaseSQLSource):
 
         lock, exposed = self._views
         for table, mirror in self.mirrors.items():
+            with lock:
+                current = exposed.get(('mirror', table))
+            if current is not None and current[0] is mirror:
+                # A source made from another on its connection, e.g. by
+                # create_sql_expr_source, finds the other's mirror there
+                # already, which the other's watcher keeps current for both
+                current[1].add(self)
+                continue
+            readers = weakref.WeakSet([self])
             if not isinstance(mirror, pd.DataFrame | tuple):
-                def update(e, table=table):
+                def update(e, table=table, mirror=mirror, readers=readers):
+                    with lock:
+                        current = exposed.get(('mirror', table))
+                    if self._connection is None or (current is not None and current[0] is not mirror):
+                        # Closed, or another mirror has replaced this one on the connection
+                        return
                     # from_df and select_dtypes are pandas only, and a mirrored
                     # Pipeline hands over whichever library its source produced.
                     df = as_pandas(e.new)
                     for col in df.select_dtypes(include=['string']).columns:
                         df[col] = df[col].astype(object)
                     self._ingest_table(table, df)
-                    self._record_write()
-                    self._cache_generation += 1
-                    self._set_cache(df, table)
+                    with lock:
+                        exposed[('mirror', table)] = (mirror, readers)
+                    for reader in list(readers):
+                        reader._cache_generation += 1
+                        reader._set_cache(df, table)
                 self._mirror_watchers.append((mirror, mirror.param.watch(update, 'data')))
-            # A source made from another on its connection, e.g. by
-            # create_sql_expr_source, finds the other's mirrors there already
-            if exposed.get(('mirror', table)) is mirror:
-                continue
             if isinstance(mirror, pd.DataFrame):
                 df = mirror
             elif isinstance(mirror, tuple):
@@ -257,10 +270,7 @@ class DuckDBSource(BaseSQLSource):
             except (duckdb.CatalogException, duckdb.ParserException):
                 continue
             with lock:
-                replaced = ('mirror', table) in exposed
-                exposed[('mirror', table)] = mirror
-            if replaced:
-                self._record_write()
+                exposed[('mirror', table)] = (mirror, readers)
 
     def _write_counts(self) -> tuple[Any, Any] | None:
         """
@@ -279,6 +289,22 @@ class DuckDBSource(BaseSQLSource):
         if (counts := self._write_counts()) is not None:
             writes, key = counts
             writes[key] = writes.get(key, 0) + 1
+
+    @contextmanager
+    def _writing(self, sql: str | None = None):
+        """
+        Count a write to this source's database, unless sql only reads, both
+        before and after it runs, failed or not, so neither a read made
+        before nor one made while it runs matches the revision after it.
+        """
+        if sql is not None and _only_reads(sql):
+            yield
+            return
+        self._record_write()
+        try:
+            yield
+        finally:
+            self._record_write()
 
     def _revision(self) -> tuple | None:
         revision = super()._revision()
@@ -351,10 +377,9 @@ class DuckDBSource(BaseSQLSource):
                         "SELECT count(*) FROM duckdb_views() WHERE view_name = ? AND NOT internal",
                         [quoted[1:-1].replace('""', '"')],
                     ).fetchone()[0] > 0
-                    cursor.execute(f"CREATE OR REPLACE VIEW {quoted} AS {body}")
+                    with self._writing() if replaces else nullcontext():
+                        cursor.execute(f"CREATE OR REPLACE VIEW {quoted} AS {body}")
                 created[quoted] = body
-            if replaces:
-                self._record_write()
         except Exception as e:
             # Queries naming the table then fail with a catalog error that
             # hides this cause, so surface it here.
@@ -412,6 +437,10 @@ class DuckDBSource(BaseSQLSource):
         recorded on its GEOMETRY('<crs>') column type for `_fetch_df` to
         reapply after fetching.
         """
+        with self._writing():
+            self._expose_frame(name, df)
+
+    def _expose_frame(self, name: str, df: pd.DataFrame):
         geom_cols = geometry_columns(df)
         if not geom_cols:
             self._drop_relation('TABLE', name)
@@ -476,10 +505,8 @@ class DuckDBSource(BaseSQLSource):
             pass
 
     def _run_initializer(self, init: str) -> None:
-        if not _only_reads(init):
-            self._record_write()
         try:
-            with self._connection.cursor() as cursor:
+            with self._connection.cursor() as cursor, self._writing(init):
                 cursor.execute(init)
             if re.search(r'\bLOAD\s+spatial\b', init, re.IGNORECASE):
                 self._set_axis_order()
@@ -787,13 +814,12 @@ class DuckDBSource(BaseSQLSource):
         connection cannot resolve by name, one per CatalogException, so a
         join across several such tables resolves all of them.
         """
-        if not _only_reads(sql_expr):
-            self._record_write()
         original = None
         resolved: set[str] = set()
         while True:
             try:
-                return cursor.execute(sql_expr, params) if params else cursor.execute(sql_expr)
+                with self._writing(sql_expr):
+                    return cursor.execute(sql_expr, params) if params else cursor.execute(sql_expr)
             except duckdb.CatalogException as e:
                 original = original or e
                 name = self.missing_table(e)
@@ -820,15 +846,14 @@ class DuckDBSource(BaseSQLSource):
         other library would hold the column as opaque bytes, drop it from the
         schema, and render a blank map with nothing raising.
         """
-        if not _only_reads(sql_expr):
-            self._record_write()
-        if backend in ('polars', 'pyarrow'):
-            # Through a relation on every version: what execute() returns
-            # has no pl() or arrow() on duckdb 2. pandas stays on execute()
-            # since relations lack fetch_df on duckdb 1.2.
-            rel = cursor.sql(sql_expr, params=params)
-        else:
-            rel = cursor.execute(sql_expr, params) if params else cursor.execute(sql_expr)
+        with self._writing(sql_expr):
+            if backend in ('polars', 'pyarrow'):
+                # Through a relation on every version: what execute() returns
+                # has no pl() or arrow() on duckdb 2. pandas stays on execute()
+                # since relations lack fetch_df on duckdb 1.2.
+                rel = cursor.sql(sql_expr, params=params)
+            else:
+                rel = cursor.execute(sql_expr, params) if params else cursor.execute(sql_expr)
         geom_crs = {
             d[0]: (m.group(1) if (m := GEOMETRY_CRS.search(str(d[1]))) else self._missing_crs(sql_expr, d[0]))
             for d in rel.description if str(d[1]).startswith('GEOMETRY')
@@ -990,6 +1015,7 @@ class DuckDBSource(BaseSQLSource):
         This method should be called when the source is no longer needed to prevent
         connection leaks and properly clean up server-side resources.
         """
+        self.stop_mirroring()
         if self._connection is not None:
             if self._owns_connection:
                 self._connection.close()
