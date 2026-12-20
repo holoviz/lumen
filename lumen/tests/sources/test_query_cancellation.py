@@ -12,6 +12,8 @@ from unittest.mock import (
 import pandas as pd
 import pytest
 
+pytest.importorskip("sqlalchemy")
+
 from lumen.sources.base import QueryTimeoutError
 from lumen.sources.sqlalchemy import _STATEMENT_TIMEOUT, SQLAlchemySource
 
