@@ -409,6 +409,12 @@ class TestDescribeData:
         assert "col1: 1" in result
         assert "col2: 3" in result
 
+    async def test_describe_small_data_with_datetimes(self):
+        df = pd.DataFrame({"day": pd.to_datetime(["2025-01-01", None]), "sales": [10, 20]})
+        result = yaml.load(await describe_data(df), yaml.SafeLoader)
+        assert len(result["records"]) == 2
+        assert result["records"][0]["day"] == "2025-01-01"
+
     async def test_describe_selects_relevant_columns(self):
         # Wide frame: many numerics, one low-cardinality categorical placed
         # last, and one near-unique id column. Relevance selection should

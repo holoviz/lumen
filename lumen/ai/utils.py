@@ -629,7 +629,9 @@ def describe_data_sync(
     size = shape[0] * shape[1]
     shape_header = {"data_shape": [int(shape[0]), int(shape[1])], "is_sampled": False}
     if shape[0] == 1 or size < 10 or (shape[1] > 8 and size < 100):
-        records = df.to_dict(orient='records')
+        # yaml.dump writes pandas Timestamps as python/object tags a model cannot read
+        datetime_cols = [col for col in df.columns if pd.api.types.is_datetime64_any_dtype(df[col])]
+        records = df.astype({col: str for col in datetime_cols}).to_dict(orient='records')
         result = {**shape_header, "records": records}
         return yaml.dump(result, default_flow_style=False, allow_unicode=True, sort_keys=False)
     if size < 100:
