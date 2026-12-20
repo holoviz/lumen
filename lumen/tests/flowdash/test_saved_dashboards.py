@@ -83,11 +83,30 @@ def _without_minted_uids(saved, exported):
     return result
 
 
+def _without_default_breakpoints(saved, exported):
+    """
+    ``exported`` with the grid's default breakpoints dropped where ``saved``
+    has none, which means the defaults: FlowDash writes them out once the
+    grid has applied them, depending on whether it was shown.
+    """
+    if "layout" in exported:
+        saved_layout, layout = saved.get("layout") or {}, dict(exported["layout"])
+    else:
+        saved_layout, layout = saved, dict(exported)
+    if not saved_layout.get("breakpoints") and layout.get("breakpoints") == FlowDash.param.breakpoints.default:
+        if "breakpoints" in saved_layout:
+            layout["breakpoints"] = saved_layout["breakpoints"]
+        else:
+            del layout["breakpoints"]
+    return {**exported, "layout": layout} if "layout" in exported else layout
+
+
 def _as_saved(saved, exported):
     """
     ``exported`` without the turn loading ``saved`` adds after the turns it
     kept, without settings newer FlowDash releases added at their defaults,
-    and without per-node ``uid``s minted on load for pre-uid fixtures.
+    without per-node ``uid``s minted on load for pre-uid fixtures, and with
+    the default breakpoints only where ``saved`` has them.
     """
     turns = exported["turns"]
     assert turns[:-1] == saved["turns"]
@@ -95,6 +114,7 @@ def _as_saved(saved, exported):
     settings = dict(exported["settings"])
     for name in set(settings) - set(saved["settings"]):
         assert settings.pop(name) == DashboardSettings.param[name].default
+    exported = _without_default_breakpoints(saved, exported)
     return _without_minted_uids(saved, {**exported, "turns": turns[:-1], "settings": settings})
 
 

@@ -69,6 +69,8 @@ def _serve(page, tmp_path, admin: bool):
 
 
 def _open_node_menu(page):
+    # A dashboard opens in Layout view at this width; the node menu is on the Dataflow canvas.
+    page.get_by_role("button", name="Dataflow", exact=True).click()
     node = page.locator(".react-flow__node", has_text="total_capacity").filter(has_text="KPI").first
     expect(node).to_be_visible(timeout=20000)
     node.click()

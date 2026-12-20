@@ -3,6 +3,7 @@
 import argparse
 import asyncio
 import os
+import re
 import threading
 import time
 
@@ -575,6 +576,9 @@ def test_cli_starts_after_server_setup_and_stops_on_shutdown(tmp_path, project, 
 
     def serve(_args):
         probe.assert_not_awaited()
+        # Hosted libraries are part of the full app, unlike the local --documents chat.
+        route, = command.customize_applications(_args, {})
+        assert re.fullmatch(route, "/data/metrics")
         command.customize_server(SimpleNamespace(io_loop=loop))
         probe.assert_awaited_once()
         assert not command._documents._scheduler.done()

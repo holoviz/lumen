@@ -30,7 +30,7 @@ def test_the_tab_reads_lumen_until_an_admin_saves_a_title(page, tmp_path, monkey
     project.write_text(f"general:\n  admins: [{getpass.getuser()}]\n")
     routes = build_routes(["turbines.csv"], db_path=tmp_path / "dash.db", project=project)
     page.set_viewport_size({"width": 1440, "height": 900})
-    serve_component(page, routes, suffix="/admin/theme")
+    serve_component(page, routes, suffix="/admin/theme", subpaths=True)
     expect(page).to_have_title("Theme · Admin · Lumen", timeout=20000)
 
     title = page.locator(".flowdash-setting-title input")

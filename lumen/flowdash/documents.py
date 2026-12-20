@@ -16,7 +16,7 @@ from contextvars import Context
 from dataclasses import dataclass
 from importlib.util import find_spec
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import panel as pn
 
@@ -35,11 +35,6 @@ from panel_flowdash.permissions import assistant_allowed
 from panel_flowdash.ui.text import escape_markdown
 from pydantic_ai.exceptions import RunCancelled, UserError
 
-from ..agent.documents import (
-    DOCUMENTS_KEY, STALE, WITHHELD, DocumentAccess, DocumentTurn,
-)
-from ..agent.history import document_prompt
-from ..agent.step_text import DOCUMENT_STEPS
 from ..documents import Document, DocumentError, DocumentLibrary
 from ..documents.connectors.local import LocalConnector
 from ..documents.jobs import JobQueue
@@ -55,8 +50,11 @@ from .project import (
     ProjectError, load_document_project, parse_project,
 )
 
-logger = logging.getLogger(__name__)
+# Importing lumen.flowdash must not load lumen.ai through lumen.agent.
+if TYPE_CHECKING:
+    from ..agent.documents import DocumentTurn
 
+logger = logging.getLogger(__name__)
 
 _FOLDER = DataChip(id="documents", label="Local PDFs")
 
@@ -123,6 +121,8 @@ def _document_page(root: str, model: str):
         main.objects = [consent]
 
     def start(_event):
+        from ..agent.documents import WITHHELD, DocumentAccess
+
         nonlocal runner
         if runner is not None:
             return
@@ -204,6 +204,8 @@ class _DocumentState(RunState):
         self._steps.clear()
 
     def apply(self, event, notify=True):
+        from ..agent.step_text import DOCUMENT_STEPS
+
         if self.turn is None or event.run_id != self.turn.run_id:
             return
         # Even the call IDs can be model-supplied. Keep them out of the chat.
@@ -228,6 +230,11 @@ class _DocumentRunner(AgentRunner):
         self._previous = ("", [])
 
     async def run(self, prompt):
+        from ..agent.documents import (
+            DOCUMENTS_KEY, STALE, WITHHELD, DocumentTurn,
+        )
+        from ..agent.history import document_prompt
+
         editor = self.deps.ops.editor
         if self.access is None or DOCUMENTS_KEY in editor.context:
             return
@@ -266,6 +273,8 @@ class _DocumentRunner(AgentRunner):
             self.state.finish(message)
 
     def close(self):
+        from ..agent.documents import DOCUMENTS_KEY
+
         super().close()
         self._previous = ("", [])
         if self.access is None:

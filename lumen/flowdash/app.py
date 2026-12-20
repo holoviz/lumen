@@ -443,7 +443,7 @@ def build_project_routes(
     upload_handlers: Mapping[str, Any] | None = None,
     upload_dir: str | os.PathLike | None = None,
     decision_model: Any = None,
-    strict_project: bool = False,
+    strict_project: bool = True,
     static_roots: Sequence[str | os.PathLike] = (),
     url_prefix: str = "",
     **params: Any,
@@ -523,8 +523,9 @@ def build_project_routes(
         Without ``project``, whether a project file in the app's
         directory is loaded in full here, so that one that can't be read
         raises rather than the app serving without the access rules it
-        sets. By default its sections are loaded when first asked for and
-        a file that can't be read is logged and served as empty.
+        sets (the default). With False its sections are loaded when first
+        asked for and a file that can't be read is logged and served as
+        empty.
     static_roots
         All directories served as static files by an embedding server.
     url_prefix
@@ -805,7 +806,7 @@ def _lumen_session(
             unserve(doc)
             return app
         if default_title:
-            _serve_titled(app, default_title)
+            app.default_title = default_title
         from .access import attach_access
 
         attach_access(app)
@@ -824,33 +825,6 @@ def _lumen_session(
         return app
 
     return lumen_factory
-
-
-def _serve_titled(app: Any, name: str) -> None:
-    """
-    Serve ``app`` titled ``name`` where the server gives no title of its own.
-
-    FlowDash names an app after the title it is served with when neither
-    code nor the project file names it. Passing ``name`` as its title instead
-    would count as a title given in code, which a title saved in
-    Admin > Theme could no longer replace.
-
-    This relies on a panel-flowdash detail that isn't public API: since
-    fd#465, ``FlowDashApp.__init__`` replaces the page's bound ``server_doc``
-    with a wrapper that picks the served title, so wrapping it again here
-    runs first. If panel-flowdash moves that wrapping, embedded apps fall back
-    to "FlowDash". Replace this with the public fallback title planned for
-    panel-flowdash (a ``default_title`` parameter) once it ships.
-    """
-    from panel.io.resources import DEFAULT_TITLE
-
-    page = app.__panel__()
-    server_doc = page.server_doc
-
-    def titled(doc=None, title=None, location=True):
-        return server_doc(doc, title if title and title != DEFAULT_TITLE else name, location)
-
-    page.server_doc = titled
 
 
 def _add_data_action(app: Any, uploads: Uploads | None) -> Any:

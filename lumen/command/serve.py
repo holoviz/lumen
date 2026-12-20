@@ -33,9 +33,10 @@ class LumenServe(Serve):
     """
 
     _admin_link_prefix: str | None = None
-    _ssl = False
     _documents = None
     _document_loop = None
+    _local_documents = False
+    _ssl = False
 
     def __init__(self, parser: argparse.ArgumentParser) -> None:
         super().__init__(parser=parser)
@@ -47,8 +48,9 @@ class LumenServe(Serve):
                 project file (flowdash.yaml). Without data the app serves the project's
                 catalog, saved dashboards and uploads.
                 """
-            elif action.dest == "args":
-                # Arguments for Bokeh's script handlers, which lumen serve does not use.
+            elif action.dest in ("args", "subpaths"):
+                # Bokeh's script handler arguments are unused, and the app is always
+                # served on every path below the root (see customize_applications).
                 action.help = argparse.SUPPRESS
         group = parser.add_argument_group("Lumen")
         # FlowDash is what lumen serve serves; the flag is accepted so existing scripts keep working.
@@ -146,7 +148,8 @@ class LumenServe(Serve):
                 FutureWarning, stacklevel=2,
             )
 
-        if args.documents:
+        self._local_documents = bool(args.documents)
+        if self._local_documents:
             self._flowdash_apps = build_applications(self._document_routes(args), location=False)
             self._admin_link_prefix = None
             return self._serve(args)
@@ -226,26 +229,40 @@ class LumenServe(Serve):
                 self._document_loop.run_sync(self._documents.close)
 
     def customize_applications(self, args, applications):
-        return self._flowdash_apps
+        if self._local_documents:
+            # The document chat is one locked-down page at the root.
+            return self._flowdash_apps
+        # The app reads its page from the URL (/asset/<id>, /data, /no-access...),
+        # so it is served on every path below the root, as flowdash serve does.
+        args.subpaths = []
+        return super().customize_applications(args, self._flowdash_apps)
 
     def customize_kwargs(self, args, server_kwargs):
         from bokeh.embed.bundle import extension_dirs
         from bokeh.server.views.multi_root_static_handler import (
             MultiRootStaticHandler,
         )
+        from panel_flowdash.routing import trailing_slash_redirect
 
         kwargs = super().customize_kwargs(args, server_kwargs)
         # Resolved by Bokeh from --ssl-certfile or BOKEH_SSL_CERTFILE.
         self._ssl = bool(kwargs.get("ssl_certfile"))
+        if self._local_documents:
+            return kwargs
         # Dashboard pages live below the root, e.g. /asset/<id>, and load
         # extension resources relative to it.
-        kwargs["extra_patterns"].append(
-            (r"/.+/static/extensions/(.*)", MultiRootStaticHandler, dict(root=extension_dirs))
-        )
+        kwargs["extra_patterns"].extend([
+            (r"/.+/static/extensions/(.*)", MultiRootStaticHandler, dict(root=extension_dirs)),
+            trailing_slash_redirect(),
+        ])
         return kwargs
 
     def customize_server(self, server):
+        from panel_flowdash.routing import claim_components_endpoints
+
         server = super().customize_server(server)
+        if not self._local_documents and (tornado_app := getattr(server, "_tornado", None)) is not None:
+            claim_components_endpoints(tornado_app)
         if self._documents is not None:
             self._document_loop = server.io_loop
             self._document_loop.run_sync(self._documents.start)

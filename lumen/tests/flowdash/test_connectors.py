@@ -726,7 +726,8 @@ def test_s3_wants_the_access_key_id_and_its_secret_together():
 def test_postgres_and_s3_name_their_secret_and_location_fields():
     assert [f.name for f in POSTGRES.fields if f.secret] == ["password"]
     assert [f.name for f in S3.fields if f.secret] == ["secret_access_key"]
-    assert POSTGRES.location_fields == ("host", "port", "database")
+    assert POSTGRES.location_fields == ("host", "port", "database", "sslmode")
+    assert (POSTGRES.hosts, S3.hosts) == (("host",), ("endpoint",))
     assert (S3.location_fields, SNOWFLAKE.location_fields, BIGQUERY.location_fields) == (
         ("endpoint",), ("account",), ("project_id",)
     )

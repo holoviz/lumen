@@ -68,6 +68,46 @@ DBT_CLIENT_KEY = "lumen.dbt_client"
 
 DEFAULT_HOST = "semantic-layer.cloud.getdbt.com"
 
+# The hosts of dbt Cloud's Semantic Layer; another, e.g. a single-tenant
+# deployment's, is one the server's operator allows in FLOWDASH_CONNECTOR_ALLOWED_HOSTS.
+DBT_HOSTS: tuple[str, ...] = ("getdbt.com", "*.getdbt.com", "dbt.com", "*.dbt.com")
+
+# The environment variables an auth_token may reference besides those connections may.
+DBT_TOKEN_ENV_VARS: tuple[str, ...] = ("DBT_*",)
+
+
+def host_problem(host: str) -> str | None:
+    """Why the dbt Semantic Layer may not be reached at ``host``, or None."""
+    import fnmatch
+
+    from .outbound import (
+        ALLOWED_HOSTS_ENV, OutboundError, host_name, operator_allows,
+    )
+
+    try:
+        name = host_name(host)
+        if any(fnmatch.fnmatchcase(name, pattern) for pattern in DBT_HOSTS) or operator_allows(name):
+            return None
+    except OutboundError as exc:
+        return f"dbt `host`: {exc}"
+    return (
+        f"dbt `host` {host!r} is not a dbt Cloud host (*.getdbt.com or *.dbt.com); the server's operator "
+        f"allows others in {ALLOWED_HOSTS_ENV}."
+    )
+
+
+def token_problem(auth_token: Any) -> str | None:
+    """Why ``auth_token`` names an environment variable it may not read, or None."""
+    from .connectors import ConnectorError, check_references
+
+    if not isinstance(auth_token, str):
+        return None
+    try:
+        check_references(auth_token, also=DBT_TOKEN_ENV_VARS)
+    except ConnectorError as exc:
+        return f"dbt `auth_token`: {exc}"
+    return None
+
 # Seconds a fetch (listing and compiling every metric) may take, and a successful one is reused.
 TIMEOUT = 30.0
 CACHE_TTL = 300.0
@@ -134,10 +174,14 @@ def read_dbt_config(reader: _Reader, spec: Any) -> DbtConfig | None:
     if "host" in spec and not host:
         reader.fail((*path, "host"), "dbt `host` must be a non-empty hostname.")
     host = host or DEFAULT_HOST
+    if (problem := host_problem(host)) is not None:
+        reader.fail((*path, "host"), problem)
 
     auth_token = spec.get("auth_token")
     if (secret_problem := check_secret(auth_token, "auth_token")) is not None:
         reader.fail((*path, "auth_token"), secret_problem)
+    elif (problem := token_problem(auth_token)) is not None:
+        reader.fail((*path, "auth_token"), problem)
 
     tables: dict[str, str] = {}
     if "tables" in spec and spec["tables"] is not None:
@@ -178,6 +222,8 @@ def _make_client(config: DbtConfig) -> Any:
     """
     from panel_flowdash.secret_store import SecretError, resolve_secret
 
+    if (problem := host_problem(config.host) or token_problem(config.auth_token)) is not None:
+        raise ValueError(problem)
     token: str | None = None
     if config.auth_token is not None:
         try:

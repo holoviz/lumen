@@ -34,7 +34,7 @@ import os
 import re
 import typing as t
 
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from importlib.util import find_spec
 
@@ -97,6 +97,8 @@ class Connector:
     """The fields that say where it connects, e.g. the host; a stored secret is only reused while they stay the same."""
     together: tuple[tuple[str, ...], ...] = ()
     """Groups of fields given all or none, e.g. an access key ID and its secret."""
+    hosts: tuple[str, ...] = ()
+    """The fields naming a host or URL it connects to, which ``outbound.check_host`` checks where people sign in."""
 
     def available(self) -> bool:
         return all(_importable(*group.split("|")) for group in self.requires)
@@ -122,6 +124,14 @@ class Connector:
                 problems.append(f"{' and '.join(labels[name] for name in group)} go together: give both or neither.")
         return problems
 
+    def check_hosts(self, values: Mapping[str, str], environ: Mapping[str, str] | None = None) -> None:
+        """Raise ``outbound.OutboundError`` if a host ``values`` connect to is one connections may not reach."""
+        from .outbound import check_host, endpoint_host
+
+        for name in self.hosts:
+            if value := (values.get(name) or "").strip():
+                check_host(endpoint_host(value), environ)
+
 
 def _importable(*modules: str) -> bool:
     """Whether any of ``modules`` can be imported."""
@@ -142,9 +152,12 @@ def allowed_env_vars(environ: Mapping[str, str] | None = None) -> tuple[str, ...
     return DEFAULT_SECRET_ENV_VARS
 
 
-def check_references(text: str, environ: Mapping[str, str] | None = None) -> None:
-    """Raise ``ConnectorError`` if ``text`` references an environment variable that is not allowed."""
-    patterns = allowed_env_vars(environ)
+def check_references(text: str, environ: Mapping[str, str] | None = None, also: Sequence[str] = ()) -> None:
+    """
+    Raise ``ConnectorError`` if ``text`` references an environment variable
+    that is not allowed; ``also`` names more that are, e.g. a service's own.
+    """
+    patterns = (*allowed_env_vars(environ), *also)
     for name in _REFERENCES.findall(text or ""):
         if any(fnmatch.fnmatchcase(name, pattern) for pattern in patterns):
             continue
@@ -191,12 +204,16 @@ def value_of(connector: Connector, values: Mapping[str, str], name: str) -> str:
     return next((f.default for f in connector.fields if f.name == name), "")
 
 
-def stored_values(connector: Connector, values: Mapping[str, str]) -> tuple[dict[str, str], dict[str, str] | None]:
+def stored_values(
+    connector: Connector, values: Mapping[str, str], *, signed_in: bool = False,
+) -> tuple[dict[str, str], dict[str, str] | None]:
     """
     What the manifest keeps of ``values``: the fields that apply, with each
     secret written out left out, and those secrets encrypted together.
     Raises ``ConnectorError`` when there are secrets to keep and nothing
-    here can encrypt them.
+    here can encrypt them; with ``signed_in`` (people sign in to the app)
+    that includes a server without ``FLOWDASH_SECRET_KEY``, as
+    ``panel_flowdash.secret_store.encrypt_secret`` asks.
     """
     from panel_flowdash.secret_store import (
         INSTALL_HINT, SecretError, encrypt_secret, encryption_available,
@@ -222,7 +239,7 @@ def stored_values(connector: Connector, values: Mapping[str, str]) -> tuple[dict
             "e.g. ${FLOWDASH_CONNECTOR_SNOWFLAKE_PASSWORD}."
         )
     try:
-        return kept, encrypt_secret(json.dumps(secrets))
+        return kept, encrypt_secret(json.dumps(secrets), signed_in=signed_in)
     except SecretError as exc:
         raise ConnectorError(f"Could not store its credentials: {exc}") from None
 
@@ -415,6 +432,11 @@ def _postgres(values: dict[str, str]) -> Source:
         port = int(values.get("port") or 5432)
     except ValueError:
         raise ConnectorError("The port is not a number.") from None
+    # SQLAlchemy renders the host and database unquoted, so these characters would start URL options.
+    if any(char in values["host"] for char in "/?#@\\%&"):
+        raise ConnectorError("The host is a host name or address, without a path or options.")
+    if any(char in values["database"] for char in "/?#&"):
+        raise ConnectorError("The database is a name, without a path or options.")
     driver = "postgresql+psycopg2" if _importable("psycopg2") else "postgresql+psycopg"
     query = {"sslmode": values["sslmode"]} if values.get("sslmode") else {}
     url = URL.create(
@@ -449,7 +471,7 @@ POSTGRES = register_connector(Connector(
         Field("tables", "Tables", placeholder="All tables of the schema; or e.g. orders, customers"),
     ),
     build=_postgres, describe=_postgres_location, requires=("sqlalchemy", "psycopg2|psycopg"),
-    location_fields=("host", "port", "database"),
+    location_fields=("host", "port", "database", "sslmode"), hosts=("host",),
     hint="The password is stored encrypted, or write it as ${FLOWDASH_CONNECTOR_...} to read it from the "
          "server's environment.",
 ))
@@ -516,7 +538,7 @@ S3 = register_connector(Connector(
         Field("endpoint", "Endpoint", placeholder="For S3-compatible storage, e.g. https://minio.example.com"),
     ),
     build=_s3, describe=_s3_location, requires=("duckdb",),
-    location_fields=("endpoint",), together=(("access_key_id", "secret_access_key"),),
+    location_fields=("endpoint",), hosts=("endpoint",), together=(("access_key_id", "secret_access_key"),),
     hint="Each file is a table, read by DuckDB. The secret key is stored encrypted, or write it as "
          "${FLOWDASH_CONNECTOR_...} to read it from the server's environment.",
 ))

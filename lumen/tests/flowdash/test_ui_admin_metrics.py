@@ -64,7 +64,7 @@ def _serve(page, tmp_path, monkeypatch, suffix="/data/metrics", metrics=FLEET, d
         store.save_asset(model)
     routes = build_routes(["turbines.csv"], db_path=tmp_path / "dash.db", project=tmp_path / PROJECT_FILE)
     page.set_viewport_size({"width": 1400, "height": 900})
-    serve_component(page, routes, suffix=suffix)
+    serve_component(page, routes, suffix=suffix, subpaths=True)
 
 
 def _metrics(tmp_path):

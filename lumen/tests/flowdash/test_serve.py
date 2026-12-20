@@ -23,6 +23,7 @@ from panel.io.state import set_curdoc
 from panel_agents import events as ev
 from panel_flowdash import FlowDash
 from panel_flowdash.agent import DashboardOps
+from panel_flowdash.routing import trailing_slash_redirect
 
 from lumen.command.serve import LumenServe
 from lumen.config import config
@@ -85,7 +86,24 @@ def test_serve_gives_flowdash_routes_without_an_llm(csv):
     assert args.files == []
     assert bokeh_serve.build_single_handler_applications is original
     assert "/" in command._flowdash_apps
-    assert command.customize_applications(args, {}) is command._flowdash_apps
+
+
+def test_serve_serves_the_app_on_every_path_below_the_root(csv):
+    # FlowDash reads the page from the URL: /asset/<id>, /data, /no-access, /invite/<id>.
+    args = parse(str(csv), "--db-path", str(csv.parent / "dash.db"))
+    command = LumenServe(argparse.ArgumentParser())
+    with patch.object(Serve, "invoke", return_value=True):
+        command.invoke(args)
+
+    (route, app), = command.customize_applications(args, {}).items()
+    assert app is command._flowdash_apps["/"]
+    assert all(re.fullmatch(route, path) for path in ("", "/asset/abc", "/data/metrics", "/no-access"))
+    patterns = [pattern[0] for pattern in command.customize_kwargs(args, {})["extra_patterns"]]
+    assert trailing_slash_redirect()[0] in patterns
+    tornado_app = object()
+    with patch("panel_flowdash.routing.claim_components_endpoints") as claim:
+        command.customize_server(SimpleNamespace(_tornado=tornado_app, address=None, port=None, show=None))
+    claim.assert_called_once_with(tornado_app)
 
 
 def test_project_directories_keep_data_and_state_separate(tmp_path, monkeypatch):
@@ -381,6 +399,14 @@ def test_the_working_directorys_project_file_is_read_strictly(csv, admin_link_sh
         assert access._TOKEN is None
 
 
+def test_build_project_routes_refuses_a_project_file_it_cannot_read_by_default(csv):
+    from lumen.flowdash.app import build_project_routes
+
+    (csv.parent / "flowdash.yaml").write_text("general:\n  admins: [alice\n")
+    with pytest.raises(ValueError):
+        build_project_routes([str(csv)])
+
+
 def _no_token_or_server(csv, admin_link_shown, *argv):
     from panel_flowdash.admin import access
 
@@ -457,9 +483,9 @@ def test_a_project_file_written_while_sources_resolve_stops_the_server(csv, admi
         _late_project_stops_the_server(str(csv))
 
 
-def test_a_broken_working_project_file_is_served_empty_for_python_callers(csv, caplog):
+def test_a_broken_working_project_file_is_served_empty_when_not_strict(csv, caplog):
     (csv.parent / "flowdash.yaml").write_text("general:\n  admins: [alice\n")
-    _, project = build_project_routes([str(csv)])
+    _, project = build_project_routes([str(csv)], strict_project=False)
     assert project.get("general") is None
     assert "Not reading the project file" in caplog.text
 
@@ -541,6 +567,7 @@ def test_serve_help_describes_data_and_project_files(capsys):
     assert "DATA-OR-PROJECT" in out
     assert "DIRECTORY-OR-SCRIPT" not in out
     assert "--flowdash" not in out
+    assert "--subpaths" not in out
     assert "--documents DIR" in out
 
 
@@ -630,6 +657,24 @@ def test_documents_does_not_open_a_project_or_print_a_link(document_dir, capsys,
     assert missing not in "".join(traceback.format_exception(error.value))
 
 
+@pytest.mark.skipif(os.name != "posix", reason="Local PDF folders require POSIX")
+def test_documents_serves_only_the_root(document_dir):
+    pytest.importorskip("pypdfium2")
+    pytest.importorskip("pypdf")
+    command = LumenServe(argparse.ArgumentParser())
+    args = parse("--documents", ".", "--agent-model", "test")
+    with patch.object(Serve, "invoke", return_value=True):
+        command.invoke(args)
+
+    assert list(command.customize_applications(args, {})) == ["/"]
+    assert args.subpaths is None
+    with patch.object(Serve, "customize_kwargs", lambda self, args, kwargs: {**kwargs, "extra_patterns": []}):
+        assert command.customize_kwargs(args, {})["extra_patterns"] == []
+    with patch("panel_flowdash.routing.claim_components_endpoints") as claim:
+        command.customize_server(SimpleNamespace(_tornado=object(), address=args.address, port=args.port, show=None))
+    claim.assert_not_called()
+
+
 @pytest.mark.parametrize("headers", [
     {}, {"Host": "example.org"}, {"Host": "localhost:evil"}, {"Host": "127.0.0.1:65536"},
     {"Host": "localhost:5006", "Via": "1.1 proxy"},
@@ -647,7 +692,7 @@ def test_document_setup_failure_closes_folder(monkeypatch):
     with (
         patch.object(documents, "lumen_explore_agent"),
         patch.object(documents.DocumentLibrary, "from_folder") as open_folder,
-        patch.object(documents, "DocumentAccess", side_effect=RuntimeError("setup failed")),
+        patch("lumen.agent.documents.DocumentAccess", side_effect=RuntimeError("setup failed")),
     ):
         page = documents._document_page(".", "test")
         enable, = page.main[0].select(pn.ui.Button)
@@ -817,7 +862,7 @@ def configure_models(path, *models, default=None):
         for m in models
     )
     path.write_text(
-        "ai:\n  providers:\n    openai:\n      api_key: ${LUMEN_TEST_OPENAI_KEY}\n"
+        "ai:\n  providers:\n    openai:\n      api_key: ${FLOWDASH_AI_TEST_OPENAI_KEY}\n"
         f"  models:\n{entries}" + (f"  default: {default}\n" if default else "")
     )
     return path
@@ -830,7 +875,7 @@ def project_models(csv, monkeypatch):
     monkeypatch.delenv("OPENAI_API_KEY", raising=False)
     for name in ("FLOWDASH_AGENT_MODEL", "FLOWDASH_AGENT_MODELS"):
         monkeypatch.delenv(name, raising=False)
-    monkeypatch.setenv("LUMEN_TEST_OPENAI_KEY", "sk-from-the-project")
+    monkeypatch.setenv("FLOWDASH_AI_TEST_OPENAI_KEY", "sk-from-the-project")
     return configure_models(
         csv.parent / "flowdash.yaml",
         {"id": "openai:gpt-6-luna", "label": "Luna"},
@@ -928,7 +973,7 @@ def test_models_changed_in_the_project_file_apply_from_the_next_session(csv, pro
 
     # As Admin > AI saves it.
     first.project.set("ai", {
-        "providers": {"openai": {"api_key": "${LUMEN_TEST_OPENAI_KEY}"}},
+        "providers": {"openai": {"api_key": "${FLOWDASH_AI_TEST_OPENAI_KEY}"}},
         "models": [{"id": "openai:gpt-6-terra", "label": "Terra"}],
     })
     app = routes["/"]()
