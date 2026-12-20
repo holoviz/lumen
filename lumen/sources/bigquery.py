@@ -280,7 +280,8 @@ class BigQuerySource(BaseSQLSource):
         Runs a query job and downloads its result. Every client call runs
         in a worker thread, so a slow request does not hold up the event
         loop, and gets the time left until the loop time `deadline`. A job
-        given up on is cancelled, also when its submission completes later.
+        given up on, or whose polling fails, is cancelled, also when its
+        submission completes later.
         """
         loop = asyncio.get_running_loop()
 
@@ -312,7 +313,8 @@ class BigQuerySource(BaseSQLSource):
             while not await asyncio.to_thread(lambda: job.done(**remaining())):
                 await asyncio.sleep(0.1)
             return await asyncio.to_thread(job.to_dataframe)
-        except asyncio.CancelledError:
+        except BaseException:
+            # Also a poll that times out or fails leaves the job running otherwise
             cancel(job)
             raise
 

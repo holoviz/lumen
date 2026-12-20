@@ -13,7 +13,7 @@ import pandas as pd
 import pytest
 
 from lumen.sources.base import QueryTimeoutError
-from lumen.sources.sqlalchemy import SQLAlchemySource
+from lumen.sources.sqlalchemy import _STATEMENT_TIMEOUT, SQLAlchemySource
 
 
 @pytest.fixture
@@ -40,9 +40,11 @@ def bigquery_source_type(monkeypatch):
     sys.modules.pop('lumen.sources.bigquery', None)
 
 
-def bigquery_job(finishes: bool, done_delay: float = 0, download_delay: float = 0):
+def bigquery_job(finishes: bool, done_delay: float = 0, download_delay: float = 0, done_error: Exception | None = None):
     def done(**kwargs):
         time.sleep(done_delay)
+        if done_error is not None:
+            raise done_error
         return finishes
 
     def to_dataframe():
@@ -151,6 +153,17 @@ async def test_a_slow_bigquery_client_neither_blocks_the_loop_nor_outlasts_the_t
     assert await cancelled(job)
 
 
+@pytest.mark.parametrize('fetch', [False, True])
+@pytest.mark.parametrize('error', [TimeoutError('poll timed out'), ConnectionError('poll failed')], ids=['timeout', 'rpc'])
+async def test_bigquery_cancels_a_job_whose_poll_raises(bigquery_source_type, fetch, error):
+    source = bigquery_source_type(project_id='p')
+    job = bigquery_job(finishes=False, done_error=error)
+    with patch.object(bigquery_source_type, '_sql_client', new_callable=PropertyMock, return_value=bigquery_client(job)):
+        with pytest.raises(QueryTimeoutError if isinstance(error, TimeoutError) else type(error)):
+            await source.execute_with_timeout('SELECT 1', 5, fetch=fetch)
+    assert await cancelled(job)
+
+
 async def test_the_event_loop_runs_while_a_bigquery_job_is_submitted(bigquery_source_type):
     source = bigquery_source_type(project_id='p')
     job = bigquery_job(finishes=True)
@@ -216,14 +229,36 @@ async def test_async_drivers_get_the_statement_timeout_on_their_connection(tmp_p
     ]
 
 
+@pytest.mark.parametrize('fetch', [False, True])
+async def test_a_postgres_query_past_the_timeout_raises_a_query_timeout(tmp_path, fetch):
+    source = SQLAlchemySource(url=f"sqlite:///{tmp_path / 'db.sqlite'}")
+    connection = recording_connection()
+    connection.execute.side_effect = lambda *args, **kwargs: time.sleep(1)
+    with (
+        patch.object(SQLAlchemySource, 'dialect', new_callable=PropertyMock, return_value='postgresql'),
+        patch.object(SQLAlchemySource, '_connection', new_callable=PropertyMock, return_value=connection),
+        pytest.raises(QueryTimeoutError, match='0.1 seconds'),
+    ):
+        await source.execute_with_timeout('SELECT 1 AS a', 0.1, fetch=fetch)
+    assert connection.exec_driver_sql.call_args.args[0] == 'SET LOCAL statement_timeout = 100'
+
+
 @pytest.mark.skipif(not os.environ.get('LUMEN_TEST_POSTGRES_URL'), reason='Set LUMEN_TEST_POSTGRES_URL to a PostgreSQL database')
 async def test_postgres_applies_the_statement_timeout_only_to_the_query_it_limits():
-    source = SQLAlchemySource(url=os.environ['LUMEN_TEST_POSTGRES_URL'])
-    default = source.execute('SHOW statement_timeout')['statement_timeout'].iloc[0]
-    during = await source.execute_with_timeout('SHOW statement_timeout', 2.5)
-    assert during['statement_timeout'].iloc[0] == '2500ms'
-    with pytest.raises(Exception, match='statement timeout'):
-        await source.execute_with_timeout('SELECT pg_sleep(5)', 0.5)
-    # The pooled connection the queries ran on keeps its own setting
-    for _ in range(3):
-        assert source.execute('SHOW statement_timeout')['statement_timeout'].iloc[0] == default
+    # A single pooled connection, so every query below runs on the same backend
+    source = SQLAlchemySource(
+        url=os.environ['LUMEN_TEST_POSTGRES_URL'], engine_kwargs={'pool_size': 1, 'max_overflow': 0},
+    )
+    probe = "SELECT pg_backend_pid() AS pid, current_setting('statement_timeout') AS timeout"
+    before = source.execute(probe).iloc[0]
+    during = (await source.execute_with_timeout(probe, 2.5)).iloc[0]
+    assert during['pid'] == before['pid'] and during['timeout'] == '2500ms'
+    # The server timeout is shorter than the wait around it, so only PostgreSQL can stop the statement
+    token = _STATEMENT_TIMEOUT.set(0.2)
+    try:
+        with pytest.raises(Exception, match='statement timeout'):
+            await asyncio.wait_for(asyncio.to_thread(source.execute, 'SELECT pg_sleep(5)'), 3)
+    finally:
+        _STATEMENT_TIMEOUT.reset(token)
+    after = source.execute(probe).iloc[0]
+    assert after['pid'] == before['pid'] and after['timeout'] == before['timeout']

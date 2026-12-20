@@ -69,6 +69,15 @@ def test_query_cache_drops_the_least_recently_used_result():
     assert list(source.get('t', a=1)['a']) == [1]
 
 
+def test_mirror_cache_tracking_forgets_evicted_results():
+    source = DuckDBSource(uri=':memory:', mirrors={'m': pd.DataFrame({'a': range(20)})}, tables={'m': 'SELECT * FROM m'})
+    source.max_cached_queries = 3
+    for value in range(16):
+        source.get('m', a=value)
+    assert len(source._cache) == 3
+    assert set().union(*source._table_cache_keys.values()) == set(source._cache)
+
+
 @pytest.mark.parametrize('batch', [True, False])
 def test_schema_stats_fetch_at_most_one_value_past_the_cap(wide_source, batch):
     executed = []

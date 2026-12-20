@@ -640,7 +640,7 @@ class Source(MultiTypeComponent):
         with contextlib.suppress(KeyError):
             self._cache.move_to_end(key)
             while len(self._cache) > self.max_cached_queries:
-                self._cache.popitem(last=False)
+                self._evicted(self._cache.popitem(last=False)[0])
         self._cached(key, table)
         if self._disk_cache_enabled and write_to_file:
             filepath = self.root / self.cache_dir / f'{key}.parq'
@@ -677,6 +677,9 @@ class Source(MultiTypeComponent):
 
     def _cached(self, key: str, table: str) -> None:
         """Called with the key of each result _set_cache keeps for table."""
+
+    def _evicted(self, key: str) -> None:
+        """Called with the key of each result _set_cache drops to stay within max_cached_queries."""
 
     def _get_table_metadata(self, tables: list[str]) -> dict:
         return {}
