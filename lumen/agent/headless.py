@@ -20,6 +20,8 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from typing import Any
 
+import pandas as pd
+
 from panel_agents import events as ev
 from panel_agents.adapters.pydantic_ai import AgentRunner, ModelTraceRecorder
 from panel_flowdash import FlowDash
@@ -620,11 +622,20 @@ def copy_component(component: Any, **overrides) -> Any:
 
 
 def snapshot_pipeline(pipeline: Pipeline) -> Pipeline:
-    """A clone of ``pipeline`` with its rows and its own copies of its filters and transforms."""
-    return pipeline.clone(**{
-        steps: [copy_component(step) for step in getattr(pipeline, steps)]
-        for steps in ("filters", "transforms", "sql_transforms")
-    })
+    """
+    A clone of ``pipeline`` with its own copies of its rows, its filters and
+    transforms and any pipeline it is chained to, so a change to either
+    reaches no other.
+    """
+    data = pipeline.data
+    return pipeline.clone(
+        data=data.copy() if isinstance(data, pd.DataFrame) else data,
+        pipeline=None if pipeline.pipeline is None else snapshot_pipeline(pipeline.pipeline),
+        **{
+            steps: [copy_component(step) for step in getattr(pipeline, steps)]
+            for steps in ("filters", "transforms", "sql_transforms")
+        },
+    )
 
 
 def answer_parts(session: AgentSession, turn: TurnResult) -> AnswerParts:

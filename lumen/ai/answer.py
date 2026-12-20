@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import collections.abc
 import hashlib
 import html
 import importlib.util
@@ -16,6 +17,8 @@ import re
 import sys
 import threading
 import time
+import types
+import typing
 import warnings
 import weakref
 
@@ -29,7 +32,8 @@ from dataclasses import dataclass
 from functools import cache
 from pathlib import Path
 from typing import (
-    TYPE_CHECKING, Any, Literal, get_args, get_origin,
+    TYPE_CHECKING, Annotated, Any, Literal, TypeAliasType, get_args,
+    get_origin,
 )
 
 import hvplot.pandas  # noqa: F401  registers .hvplot, used by answer.map
@@ -110,8 +114,9 @@ _settings: dict[str, Any] = {
 }
 
 # Finished answers by question, data, model and settings, kept for
-# configure(cache=True). An entry holds no backend, model or caller's data:
-# a hit is bound to the caller's.
+# configure(cache=True). An entry holds no backend, model, session or the
+# caller's data, only its own copy of the answer's pipeline, which refers to
+# the source it queries; a hit is bound to the caller's backend and data.
 _answer_cache: OrderedDict[str, Answer] = OrderedDict()
 _ANSWER_CACHE_SIZE = 128
 # Each cached answer holds its result, so the rows across them are bounded too
@@ -144,9 +149,11 @@ def configure(
     cache keeps answers in memory, so asking the same question of the same
     data with the same model again returns the answer without LLM calls.
     The question must match character for character, and refreshing the
-    source (source.clear_cache()) or describe() asks again. A change made to
-    the data outside Lumen goes unnoticed until then. LUMEN_AI_CACHE=1 turns
-    it on too; clear_cache() empties it.
+    source (source.clear_cache()), describe() or a write through Lumen asks
+    again. A change made to the data outside Lumen goes unnoticed until then.
+    Answers from sources whose changes Lumen cannot track, e.g. one with
+    cache_data=False, a remote JSON or a database other than DuckDB, are not
+    reused. LUMEN_AI_CACHE=1 turns it on too; clear_cache() empties it.
 
     Returns the settings now in effect.
     """
@@ -193,18 +200,78 @@ def _identity(obj: Any) -> int | None:
     return _identities[key]
 
 
-def _type_identity(returns: Any) -> str | None:
+# Generics whose meaning is their arguments, so list[int] written twice is one type
+_STRUCTURAL_GENERICS = frozenset({
+    list, dict, tuple, set, frozenset, typing.Union, types.UnionType,
+    collections.abc.Sequence, collections.abc.Mapping, collections.abc.Set,
+})
+_PLAIN = (str, int, float, bool, bytes, type(None))
+
+
+def _object_key(obj: Any) -> str | None:
+    """A plain value by its repr, anything else by its identity; None when that cannot be told."""
+    if isinstance(obj, _PLAIN):
+        return repr(obj)
+    return None if (token := _identity(obj)) is None else f"{type(obj).__qualname__}#{token}"
+
+
+def _type_identity(returns: Any, aliases: frozenset[int] = frozenset()) -> str | None:
     """
-    The type returns= asks for, with the identity of every class in it: a
-    pydantic class redefined in a notebook keeps its repr but is another class,
-    while list[int] written twice is the same type.
+    The type returns= asks for, with everything that decides how it
+    validates. Known structural generics, e.g. list[int] or int | None, and
+    type aliases are compared by what they contain, so one written twice is
+    the same type. Classes and Annotated metadata such as validators are
+    compared by identity: one redefined in a notebook keeps its repr and
+    schema but is another type. None when an identity cannot be told, e.g.
+    for a validator no weak reference can follow, so the answer is not reused.
     """
-    if isinstance(returns, type):
-        return None if (token := _identity(returns)) is None else f"{returns.__qualname__}#{token}"
-    if not (args := get_args(returns)):
-        return repr(returns)
-    parts = [_type_identity(arg) for arg in args]
-    return None if None in parts else f"{get_origin(returns)!r}[{', '.join(parts)}]"
+    origin, args = get_origin(returns), get_args(returns)
+    if isinstance(alias := returns if origin is None else origin, TypeAliasType):
+        if id(alias) in aliases:
+            # A recursive alias
+            return None
+        value = _type_identity(alias.__value__, aliases | {id(alias)})
+        if origin is None:
+            return value
+        parts = [value, *(_type_identity(arg, aliases) for arg in args)]
+    elif origin is None:
+        return _object_key(returns)
+    elif origin is Annotated:
+        parts = [_type_identity(args[0], aliases), *(_object_key(item) for item in args[1:])]
+    elif origin is Literal:
+        parts = [_object_key(arg) for arg in args]
+    elif origin in _STRUCTURAL_GENERICS or isinstance(origin, type):
+        parts = [_object_key(origin), *(_type_identity(arg, aliases) for arg in args)]
+    else:
+        return None
+    return None if None in parts else f"{origin!r}[{', '.join(parts)}]"
+
+
+def _model_identity(model: Model) -> str | None:
+    """
+    The model clients that answer, down any wrapper or fallback chain: each
+    one's identity and what it is called with, its name, endpoint and
+    settings, and the identity of what it calls, e.g. a provider or a
+    FunctionModel's function. None when one cannot be told apart reliably.
+    """
+    from pydantic_ai.models import Model
+
+    parts = [
+        _object_key(model), model.system, model.model_name, str(model.base_url),
+        json.dumps(model.settings, sort_keys=True, default=repr),
+    ]
+    for name, value in sorted(vars(model).items()):
+        if isinstance(value, Model):
+            parts.append(_model_identity(value))
+        elif isinstance(value, list | tuple) and value and all(isinstance(item, Model) for item in value):
+            parts.extend(_model_identity(item) for item in value)
+        elif not isinstance(value, (*_PLAIN, dict, list, tuple)):
+            # A provider, client or function the model calls
+            parts.append(_object_key(value))
+        else:
+            continue
+        parts[-1] = parts[-1] and f"{name}={parts[-1]}"
+    return None if None in parts else "\0".join(parts)
 
 
 def _cache_key(
@@ -216,13 +283,12 @@ def _cache_key(
     and the type. None when one of them cannot be told apart reliably, so
     the answer is neither looked up nor kept.
     """
-    model, data, revision = _identity(backend.model), _identity(source), source._revision()
+    model, data, revision = _model_identity(backend.model), _identity(source), source._revision()
     type_key = "" if returns is None else _type_identity(returns)
     if None in (model, data, revision, type_key):
         return None
     parts = (
-        question, str(model), json.dumps(backend.model.settings, sort_keys=True, default=repr),
-        str(data), repr(revision), source._get_source_hash(), backend._instructions(), str(backend.max_rows),
+        question, model, str(data), repr(revision), source._get_source_hash(), backend._instructions(), str(backend.max_rows),
         sharing.share, str(sharing.mask_pii), str(sorted(visible_slugs or [])), __version__, type_key,
         "" if returns is None else json.dumps(TypeAdapter(returns).json_schema(), sort_keys=True),
     )
@@ -1225,10 +1291,10 @@ class Answers(list):
                 "question": answer.question, "status": answer.status, "value": answer.value,
                 "sql": answer.sql, "seconds": round(seconds, 2),
                 # A question that failed before its answer was made has no usage to report,
-                # which is not the zero of a cache hit
+                # and a call without a price has no cost, while a cache hit cost nothing
                 **({"input_tokens": None, "output_tokens": None, "cost_usd": None} if answer.usage is None else {
                     "input_tokens": answer.usage.input_tokens, "output_tokens": answer.usage.output_tokens,
-                    "cost_usd": answer.usage.cost_usd,
+                    "cost_usd": 0.0 if answer.cached else answer.usage.cost_usd,
                 }),
                 **({"result": answer.result} if answer._returns is not None else {}),
             }
@@ -1413,7 +1479,11 @@ class Answer(param.Parameterized):
         from ..agent.headless import copy_component, snapshot_pipeline
 
         values = {key: value for key, value in self.param.values().items() if key != "name"}
-        values.update(plan=deepcopy(self.plan), spec=deepcopy(self.spec), result=deepcopy(self.result))
+        values.update(
+            plan=deepcopy(self.plan), spec=deepcopy(self.spec), result=deepcopy(self.result),
+            selection=None if self.selection is None else self.selection.copy(),
+            source=None if backend is None else backend.source,
+        )
         pipeline, view = self.pipeline, self.view
         if pipeline is not None:
             pipeline = snapshot_pipeline(pipeline)
@@ -1424,7 +1494,8 @@ class Answer(param.Parameterized):
         # were written for the caller's model and data, which the cache key matched
         context = self._context
         if context is not None:
-            context = AgentState(None, context.seen, context.level, None if backend is None else backend.scope())
+            scope = None if backend is None else backend.scope()
+            context = AgentState(None, deepcopy(context.seen), context.level, scope)
         copy = Answer(
             **{**values, "pipeline": pipeline, "view": view},
             _backend=backend, context=context, data=data,

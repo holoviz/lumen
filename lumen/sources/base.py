@@ -395,6 +395,10 @@ class Source(MultiTypeComponent):
     # Bumped on each instance when its data may have changed, so caches of query results refresh
     _cache_generation: int = 0
 
+    # Whether every change made through Lumen to this source's data shows in
+    # _revision(); answers from other sources are never reused
+    _tracks_changes: ClassVar[bool] = False
+
     @property
     def _reload_params(self) -> list[str]:
         "List of parameters that trigger a data reload."
@@ -518,9 +522,12 @@ class Source(MultiTypeComponent):
     def _revision(self) -> tuple | None:
         """
         What changes whenever this source's data or metadata may have changed
-        through Lumen: a refresh, a parameter change, a mirror update or
-        describe(). None when that cannot be told.
+        through Lumen: a refresh, a parameter change, a mirror update, a write
+        or describe(). None when that cannot be told, e.g. for a source that
+        does not cache its data or whose writes Lumen does not track.
         """
+        if not (self._tracks_changes and self.cache_data):
+            return None
         return (self._cache_generation, self._metadata_revision)
 
     def _schema_cache_path(self, kind: Literal['schema', 'metadata']) -> Path:
@@ -709,15 +716,6 @@ class Source(MultiTypeComponent):
         """
         Clears any cached data.
         """
-        self._cache = {}
-        self._schema_cache = {}
-        self._metadata_cache = {}
-        self._cache_generation += 1
-        if self.cache_dir:
-            path = self.root / self.cache_dir
-            if path.is_dir():
-                shutil.rmtree(path)
-
         lock, _ = _schema_locks(self)
         with lock:
             self._cache = {}
@@ -1089,6 +1087,8 @@ class InMemorySource(Source):
 
     tables = param.Dict(default={})
 
+    _tracks_changes = True
+
     def get_tables(self) -> list[str]:
         return list(self.tables)
 
@@ -1110,6 +1110,7 @@ class InMemorySource(Source):
 
     def add_table(self, name, table):
         self.tables[name] = table
+        self._cache_generation += 1
 
 
 class FileSource(Source):
@@ -1167,6 +1168,8 @@ class FileSource(Source):
     _template_re = re.compile(r'(\$\{[\w.]+\})')
 
     source_type: ClassVar[str] = 'file'
+
+    _tracks_changes: ClassVar[bool] = True
 
     def __init__(self, **params):
         if 'files' in params:
@@ -1781,6 +1784,9 @@ class JSONSource(FileSource):
 
     source_type: ClassVar[str] = 'json'
 
+    # Often a remote API, whose data changes without Lumen knowing
+    _tracks_changes: ClassVar[bool] = False
+
     def _resolve_template_vars(self, template: str) -> list[str]:
         template_vars = self._template_re.findall(template)
         template_values = []
@@ -2013,6 +2019,8 @@ class JoinedSource(Source):
 
     source_type: ClassVar[str] = 'join'
 
+    _tracks_changes: ClassVar[bool] = True
+
     def get_tables(self) -> list[str]:
         return list(self.tables)
 
@@ -2145,6 +2153,8 @@ class DerivedSource(Source):
         A list of transforms to apply to all tables of this source.""")
 
     source_type: ClassVar[str] = 'derived'
+
+    _tracks_changes: ClassVar[bool] = True
 
     @classmethod
     def _validate_filters(cls, *args, **kwargs) -> list[dict[str, Any] | str]:  # type: ignore

@@ -2137,3 +2137,28 @@ async def test_answers_table_keeps_failed_questions_with_unknown_usage(frame_sou
     assert table["input_tokens"].isna().tolist() == [False, True, False]
     assert table["output_tokens"].isna().tolist() == [False, True, False]
     assert (table["input_tokens"].dropna() > 0).all()
+
+
+async def test_answers_table_tells_a_cache_hit_from_an_unpriced_call_and_a_failure(frame_source, monkeypatch):
+    real = answer_module._aask_messages
+
+    async def fail_one(data, question, *args, **kwargs):
+        if question == QUESTIONS[1]:
+            raise TimeoutError("The metadata query timed out.")
+        return await real(data, question, *args, **kwargs)
+
+    monkeypatch.setattr(answer_module, "_aask_messages", fail_one)
+    answer_module._settings["cache"] = True
+    answer_module._answer_cache.clear()
+    try:
+        llm = KeyedModel(QUESTIONS)
+        await aask(frame_source, QUESTIONS[0], llm=llm)
+        answers = await answer_module.aask_many(frame_source, QUESTIONS, llm=llm)
+    finally:
+        answer_module._answer_cache.clear()
+    table = answers.to_frame()
+    assert [answer.cached for answer in answers] == [True, False, False]
+    assert table["status"].tolist() == ["success", "error", "success"]
+    # The hit cost nothing; the failure and the call without a price have no cost to report
+    assert table["cost_usd"][0] == 0.0 and table["input_tokens"][0] == 0
+    assert table["cost_usd"].isna().tolist() == [False, True, True]

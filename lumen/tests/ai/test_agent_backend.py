@@ -3,6 +3,7 @@ import os
 import subprocess
 import sys
 
+from contextlib import suppress
 from dataclasses import replace
 from io import BytesIO
 
@@ -316,12 +317,22 @@ def test_the_cache_key_follows_the_model_its_settings_and_the_tables(source):
     assert AgentBackend(a, source, slugs)._instructions() == "Answer from the table orders only."
 
 
-def test_a_model_fingerprint_keeps_output_settings_and_leaves_out_credentials():
-    from lumen.ai.models import model_fingerprint
+@pytest.mark.parametrize("name, value, kept", [
+    ("max_tokens", 5, True), ("max_output_tokens", 5, True), ("max_completion_tokens", None, True),
+    ("max_tokens", "dummy", False), ("access_token", "dummy", False), ("access_tokens", ["dummy"], False),
+    ("tokens", "dummy", False), ("refresh_tokens", "dummy", False), ("api_key", "dummy", False),
+    ("client_secret", "dummy", False), ("max_tokens_secret", 5, False),
+])
+def test_a_model_fingerprint_keeps_token_limits_and_leaves_out_credentials(name, value, kept):
+    import param
 
-    model = FunctionModel(lambda m, i: None, settings={"max_tokens": 5, "extra_headers": {"Authorization": "x"}})
-    fingerprint = model_fingerprint(model)
-    assert '"max_tokens": 5' in fingerprint and "Authorization" not in fingerprint
+    from lumen.ai.models import _fingerprint, model_fingerprint
+
+    model = FunctionModel(lambda m, i: None, settings={name: value, "extra_headers": {"Authorization": "x"}})
+    component = type("Custom", (param.Parameterized,), {name: param.Parameter(default=value)})()
+    for fingerprint in (model_fingerprint(model), _fingerprint(component)):
+        assert (f'"{name}"' in fingerprint) is kept
+        assert "dummy" not in fingerprint and "Authorization" not in fingerprint
 
 
 def total_turn(text, call_id):
@@ -1136,10 +1147,13 @@ async def test_changing_a_hits_spec_and_result_changes_no_other_answer(source, c
     hit.spec["mark"] = "line"
     hit.view.spec["mark"] = "line"
     hit.result[0]["total"] = -1
+    hit.pipeline.data.iloc[0, 1] = -99
+    hit._context.seen[-1]["content"] = "Changed."
     again = await aask(source, "Totals by region?", llm=model, returns=list[dict])
     for other in (answer, again):
         assert other.spec["mark"] == "bar" and other.view.spec["mark"] == "bar"
-        assert other.result[0]["total"] != -1
+        assert other.result[0]["total"] == 15 and other.pipeline.data.iloc[0, 1] == 15
+        assert other._context.seen[-1]["content"] == "North 15, south 20."
 
 
 async def test_refreshing_the_source_misses_the_cache(source, cached):
@@ -1162,6 +1176,133 @@ async def test_a_mirror_update_with_as_many_rows_misses_the_cache(cached):
     assert not answer.cached and answer.value == "After."
 
 
+@pytest.mark.parametrize("change", ["wrapped", "settings"])
+async def test_changing_the_model_behind_a_wrapper_misses_the_cache(source, cached, change):
+    from lumen.agent.headless import streamable
+
+    one = Scripted(*count_turn("One.", "a"), *count_turn("Two.", "b"))
+    two = Scripted(*count_turn("Two.", "b"))
+    assert one.model.model_name == two.model.model_name
+    wrapper = WrapperModel(streamable(one.model))
+    await aask(source, "Total?", llm=wrapper)
+    if change == "wrapped":
+        wrapper.wrapped = streamable(two.model)
+    else:
+        wrapper.wrapped._settings = {"temperature": 0.0}
+    answer = await aask(source, "Total?", llm=wrapper)
+    assert not answer.cached and answer.value == "Two."
+    assert (one if change == "settings" else two).prompts[-1] == "Total?"
+
+
+@pytest.fixture
+def writable():
+    return DuckDBSource(uri=":memory:", tables=["orders"], initializers=[
+        "CREATE TABLE orders AS SELECT * FROM (VALUES ('north', 10), ('south', 20), ('north', 5)) AS t(region, amount)",
+    ])
+
+
+@pytest.mark.parametrize("via", ["source", "shared connection"])
+async def test_a_write_through_lumen_misses_the_cache(writable, cached, via):
+    model = Scripted(DESCRIBE, *total_turn("35.", "a"), DESCRIBE, *total_turn("6.", "b"))
+    first = await aask(writable, "Total?", llm=model.model)
+    writer = writable if via == "source" else writable.create_sql_expr_source({"big": "SELECT * FROM orders"})
+    writer.execute("UPDATE orders SET amount = 2")
+    answer = await aask(writable, "Total?", llm=model.model)
+    assert first.pipeline.data["total"][0] == 35
+    assert not answer.cached and answer.pipeline.data["total"][0] == 6
+
+
+async def test_a_source_that_does_not_cache_its_data_is_asked_again(cached):
+    source = DuckDBSource(uri=":memory:", tables=TABLES, cache_data=False)
+    model = Scripted(*total_turn("35.", "a"), *total_turn("Still 35.", "b"))
+    await aask(source, "Total?", llm=model.model)
+    answer = await aask(source, "Total?", llm=model.model)
+    assert not answer.cached and answer.value == "Still 35." and not answer_module._answer_cache
+
+
+@pytest.mark.parametrize("sql, reads", [
+    ("SELECT 1", True), ("WITH a AS (SELECT 1) SELECT * FROM a", True), ("SELECT 1 UNION SELECT 2", True),
+    ("DESCRIBE orders", True), ("SHOW TABLES", True), ("SUMMARIZE orders", True),
+    ("UPDATE orders SET amount = 1", False), ("INSERT INTO orders VALUES ('x', 1)", False),
+    ("WITH a AS (SELECT 1) INSERT INTO orders SELECT 'x', 1 FROM a", False), ("DELETE FROM orders", False),
+    ("SELECT 1; DELETE FROM orders", False), ("CREATE TABLE t AS SELECT 1", False),
+    ("PRAGMA enable_profiling", False), ("ATTACH ':memory:' AS other", False), ("not sql at all (", False),
+])
+def test_only_statements_that_read_leave_the_source_revision(writable, sql, reads):
+    from lumen.sources.duckdb import _only_reads
+
+    assert _only_reads(sql) is reads
+    before = writable._revision()
+    with suppress(Exception):
+        writable.execute(sql)
+    assert (writable._revision() == before) is reads
+
+
+async def test_a_redefined_return_type_is_validated_again(source, cached):
+    from typing import Annotated
+
+    from pydantic import AfterValidator
+
+    model = Scripted(DESCRIBE, *total_turn("35.", "a"), DESCRIBE, *total_turn("35.", "b"))
+    type Amount = Annotated[int, AfterValidator(lambda x: x + 1)]
+    first = await aask(source, "Total?", llm=model.model, returns=Amount)
+    type Amount = Annotated[int, AfterValidator(lambda x: x + 5)]  # noqa: F811
+    second = await aask(source, "Total?", llm=model.model, returns=Amount)
+    assert (first.result, second.result) == (36, 40) and not second.cached
+
+
+def test_return_types_match_by_structure_and_by_the_identity_of_what_validates_them():
+    from typing import Annotated, Literal, Optional
+
+    from pydantic import AfterValidator
+
+    key = answer_module._type_identity
+    assert key(list[int]) == key(list[int]) and key(int | None) == key(Optional[int])  # noqa: UP045
+    assert key(dict[str, Literal["a", 1]]) == key(dict[str, Literal["a", 1]])
+
+    class Total(pydantic.BaseModel):
+        value: int
+    first = Total
+
+    class Total(pydantic.BaseModel):  # noqa: F811
+        value: int
+    type Amount = int
+    alias = Amount
+    type Amount = list[Total]  # noqa: F811
+    assert key(list[first]) != key(list[Total]) and key(alias) == key(int) and key(Amount) == key(list[Total])
+    type Tree = list[Tree]
+    # Neither a validator no weak reference can follow nor a recursive alias is told apart,
+    # so the answer is not reused
+    assert key(Annotated[int, AfterValidator(lambda x: x)]) is None and key(Tree) is None
+
+
+def _reaches(root, target) -> bool:
+    """Whether target can be reached from root through instances, skipping classes, modules and functions."""
+    import gc
+    import types
+
+    seen, stack = set(), [root]
+    while stack:
+        obj = stack.pop()
+        if obj is target:
+            return True
+        if id(obj) in seen or isinstance(obj, type | types.ModuleType | types.FunctionType):
+            continue
+        seen.add(id(obj))
+        stack.extend(gc.get_referents(obj))
+    return False
+
+
+async def test_a_text_only_cache_entry_holds_no_source(source, cached):
+    model = Scripted([TextPart("Hello.")]).model
+    await aask(source, "Hi?", llm=model)
+    (entry,) = answer_module._answer_cache.values()
+    assert entry.source is None and entry.pipeline is None and entry._data is None
+    assert not _reaches(answer_module._answer_cache, source)
+    hit = await aask(source, "Hi?", llm=model)
+    assert hit.cached and hit.source is source and _reaches(hit, source)
+
+
 def test_the_cache_key_runs_no_query(monkeypatch):
     source = DuckDBSource(uri=":memory:", tables={f"t{i}": "SELECT 1 AS x" for i in range(10)})
     executed = []
@@ -1171,13 +1312,19 @@ def test_the_cache_key_runs_no_query(monkeypatch):
 
 
 async def test_a_chat_switched_to_another_model_runs_every_call_on_it(source):
-    first, second = Scripted(DESCRIBE, *total_turn("35.", "a")), Scripted(DESCRIBE, *total_turn("Still 35.", "b"))
-    answer_module._settings.update(llm=first.model)
+    def output(info):
+        return [ToolCallPart(info.output_tools[0].name, {"result": 35}, tool_call_id="out")]
+
+    first = Scripted(DESCRIBE, *total_turn("35.", "a"))
+    # A text-only answer, so the typed pass asks the model for the number
+    second = Scripted([TextPart("Thirty-five.")], output)
+    configure(llm=first.model)
     conversation = chat(source)
     await conversation.aask("Q1")
     sent = len(first.requests)
-    answer_module._settings.update(llm=second.model)
+    configure(llm=second.model)
     answer = await conversation.aask("Q2", returns=int)
     assert len(first.requests) == sent
+    assert second.prompts[0].endswith("Q2") and second.prompts[1].startswith("Question: Q2\n\nAnswer: Thirty-five.")
     assert answer._llm is second.model and answer._backend.model is second.model and answer.result == 35
     assert answer._context.conversation.binding[0] == id(second.model)

@@ -5,7 +5,9 @@ import os
 import re
 import sys
 import threading
+import weakref
 
+from functools import lru_cache
 from typing import TYPE_CHECKING, Any, ClassVar
 
 import duckdb
@@ -14,6 +16,8 @@ import numpy.core.multiarray  # noqa: F401
 import pandas as pd
 import param
 import sqlglot
+
+from sqlglot import exp
 
 from ..config import config
 from ..pipeline import Pipeline
@@ -47,6 +51,23 @@ _READ_CALL = re.compile(r"\bread_\w+\s*\(")
 TABLE_FUNCTION = re.compile(r"^[A-Za-z_]\w*\s*\(.*\)$", re.DOTALL)
 
 MISSING_TABLE = re.compile(r"Table with name\s+\"?([^\s\"!]+)\"?\s+does not exist", re.IGNORECASE)
+
+
+# The statements run through each connection that may have changed its data,
+# counted for every source sharing the connection
+_connection_writes: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
+
+_READ_STATEMENTS = (exp.Query, exp.Describe, exp.Show, exp.Summarize)
+
+
+@lru_cache(maxsize=1024)
+def _only_reads(sql: str) -> bool:
+    """Whether every statement in sql only reads; one that cannot be parsed may write."""
+    try:
+        statements = sqlglot.parse(sql, dialect='duckdb')
+    except Exception:
+        return False
+    return bool(statements) and all(isinstance(statement, _READ_STATEMENTS) for statement in statements)
 
 
 def _quote_ident(ident: str) -> str:
@@ -115,6 +136,8 @@ class DuckDBSource(BaseSQLSource):
     uri = param.String(doc="The URI of the DuckDB database")
 
     source_type = 'duckdb'
+
+    _tracks_changes = True
 
     dialect = 'duckdb'
 
@@ -215,6 +238,12 @@ class DuckDBSource(BaseSQLSource):
                 self._ingest_table(table, df)
             except (duckdb.CatalogException, duckdb.ParserException):
                 continue
+
+    def _revision(self) -> tuple | None:
+        revision = super()._revision()
+        if revision is None or self._connection is None:
+            return None
+        return (*revision, _connection_writes.get(self._connection, 0))
 
     def stop_mirroring(self) -> None:
         """Stop re-ingesting mirrored Pipelines when their data changes; the tables keep what they hold."""
@@ -738,6 +767,8 @@ class DuckDBSource(BaseSQLSource):
         other library would hold the column as opaque bytes, drop it from the
         schema, and render a blank map with nothing raising.
         """
+        if not _only_reads(sql_expr):
+            _connection_writes[self._connection] = _connection_writes.get(self._connection, 0) + 1
         if backend in ('polars', 'pyarrow'):
             # Through a relation on every version: what execute() returns
             # has no pl() or arrow() on duckdb 2. pandas stays on execute()
