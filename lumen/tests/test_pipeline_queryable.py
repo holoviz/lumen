@@ -71,9 +71,10 @@ def _orders_source():
 
 
 def _prefiltered_pipeline(sql: str) -> Pipeline:
+    # Created first: it skips without DuckDB, which importing the metrics module needs.
+    src = _orders_source()
     from lumen.flowdash.metrics import MetricPreFilter
 
-    src = _orders_source()
     query = src.create_sql_expr_source({"q": sql}, materialize=False)
     tables = {"orders": ["id", "region", "amount"], "sales": ["id", "kind"], "west.sales": ["id", "kind"]}
     return Pipeline(source=query, table="q", sql_transforms=[MetricPreFilter(tables=tables, write="duckdb")])
@@ -1047,28 +1048,45 @@ class TestFiltersAreNeverDropped:
         assert _rows(p_both) == [(15, 1000)]
         assert p_both.compiled_sql().count("SELECT * FROM") == 1
 
-    @pytest.mark.parametrize("sql, column, value, expected", [
-        ("SELECT main.orders.id FROM main.orders WHERE main.orders.id < 3", "region", "west", [(0,), (1,), (2,)]),
-        ("SELECT west.sales.id FROM west.sales", "kind", "a", [(11,)]),
-        ("SELECT main.orders.id FROM orders WHERE main.orders.id < 3", "region", "west", [(0,), (1,), (2,)]),
-        ("SELECT memory.main.orders.id FROM main.orders WHERE main.orders.id < 3", "region", "west", [(0,), (1,), (2,)]),
+    @pytest.mark.parametrize("sql, column", [
+        ("SELECT main.orders.id FROM main.orders WHERE main.orders.id < 3", "region"),
+        ("SELECT west.sales.id FROM west.sales", "kind"),
+        ("SELECT main.orders.id FROM orders WHERE main.orders.id < 3", "region"),
+        ("SELECT memory.main.orders.id FROM main.orders WHERE main.orders.id < 3", "region"),
         ("SELECT main.orders.id AS n, (SELECT count(*) FROM orders i WHERE i.amount = main.orders.amount) AS total "
-         "FROM main.orders WHERE main.orders.id = 0", "region", "west", [(0, 143)]),
+         "FROM main.orders WHERE main.orders.id = 0", "region"),
         ("SELECT count(*) AS n, (SELECT count(*) FROM main.orders WHERE main.orders.amount = 0) AS total "
-         "FROM main.orders", "region", "west", [(200, 143)]),
-    ], ids=["qualified_columns", "schema_table", "default_schema", "default_catalog", "correlated", "shadowed"])
-    def test_prefilter_rebinds_columns_qualified_with_the_schema(self, sql, column, value, expected):
-        p = _prefiltered_pipeline(sql)
-        p_new, unapplied = p.apply_filters([Predicate(column, "eq", value)])
-        assert unapplied == []
-        assert _rows(p_new) == expected
-
-    @pytest.mark.parametrize("struct, table, expected", [
-        ("payload", "orders", [(42,)]), ("payload", "main.orders", [(42,)]), ("main", "orders", None),
+         "FROM main.orders", "region"),
+        ("SELECT main.sales.id AS n, (SELECT count(*) FROM west.sales WHERE west.sales.id = main.sales.id) AS total "
+         "FROM main.sales", "kind"),
+        ("SELECT west.sales.id AS n, (SELECT count(*) FROM main.sales WHERE main.sales.id = west.sales.id) AS total "
+         "FROM west.sales", "kind"),
+        ("SELECT main.sales.id AS n, (SELECT count(*) FROM main.sales JOIN west.sales ON main.sales.id = west.sales.id) "
+         "AS total FROM main.sales", "kind"),
+        ("SELECT main.sales.id AS n, (SELECT count(*) FROM west.sales AS w WHERE w.id = main.sales.id) AS total "
+         "FROM main.sales", "kind"),
+        ("SELECT main.sales.id AS n, (SELECT count(*) FROM (SELECT 11 AS id, {'id': 11} AS sales) AS d "
+         "WHERE d.id = main.sales.id) AS total FROM main.sales", "kind"),
+        ("SELECT main.orders.id FROM main.orders UNION ALL SELECT main.orders.id FROM main.orders "
+         "ORDER BY main.orders.id", "region"),
+    ], ids=[
+        "qualified_columns", "schema_table", "default_schema", "default_catalog", "correlated", "shadowed",
+        "main_under_west", "west_under_main", "join_of_both", "main_over_aliased_west", "struct_in_derived_table",
+        "set_order_by",
     ])
-    def test_prefilter_keeps_a_struct_field_named_like_a_qualified_column(self, struct, table, expected):
+    def test_prefilter_refuses_a_table_a_column_names_with_its_schema(self, sql, column):
+        """
+        Wrapped under its bare name, the table no longer binds such a column,
+        and stripped to ``sales.id`` it may bind to a nearer table or struct.
+        """
+        p = _prefiltered_pipeline(sql)
+        p_new, unapplied = p.apply_filters([Predicate(column, "eq", "a" if column == "kind" else "west")])
+        assert p_new is p
+        assert [u.column for u in unapplied] == [column]
+
+    @pytest.mark.parametrize("struct, table", [("payload", "orders"), ("payload", "main.orders"), ("main", "orders")])
+    def test_prefilter_refuses_a_table_a_struct_path_names(self, struct, table):
         pytest.importorskip("duckdb")
-        from lumen.flowdash.metrics import MetricPreFilter
         from lumen.sources.duckdb import DuckDBSource
 
         src = DuckDBSource(uri=":memory:", tables={"orders": "SELECT * FROM orders"})
@@ -1076,55 +1094,26 @@ class TestFiltersAreNeverDropped:
             "CREATE TABLE orders AS SELECT * FROM (VALUES (1, 'west', {'orders': {'id': 42}}), "
             f"(2, 'east', {{'orders': {{'id': 99}}}})) t(id, region, {struct})"
         )
+        from lumen.flowdash.metrics import MetricPreFilter
+
         query = src.create_sql_expr_source({"q": f"SELECT SUM({struct}.orders.id) AS n FROM {table}"}, materialize=False)
         tables = {"orders": ["id", "region", struct]}
         p = Pipeline(source=query, table="q", sql_transforms=[MetricPreFilter(tables=tables, write="duckdb")])
         p_new, unapplied = p.apply_filters([Predicate("region", "eq", "west")])
-        if expected is None:
-            # ``main`` may be the default schema or the struct column, so the filter is refused.
-            assert [u.column for u in unapplied] == ["region"]
-            assert "SELECT * FROM" not in p_new.compiled_sql()
-        else:
-            assert unapplied == []
-            assert _rows(p_new) == expected
-
-    @pytest.mark.parametrize("sql", [
-        "SELECT main.sales.id AS n, (SELECT count(*) FROM west.sales WHERE west.sales.id = main.sales.id) AS total "
-        "FROM main.sales",
-        "SELECT west.sales.id AS n, (SELECT count(*) FROM main.sales WHERE main.sales.id = west.sales.id) AS total "
-        "FROM west.sales",
-        "SELECT main.sales.id AS n, (SELECT count(*) FROM main.sales JOIN west.sales ON main.sales.id = west.sales.id) "
-        "AS total FROM main.sales",
-    ], ids=["main_under_west", "west_under_main", "join_of_both"])
-    def test_prefilter_refuses_a_correlated_column_a_nearer_table_would_capture(self, sql):
-        """Stripped to ``sales.id``, the outer column would bind to the inner table of the same bare name."""
-        p = _prefiltered_pipeline(sql)
-        assert _rows(p) == [(22 if sql.startswith("SELECT main") else 11, 0)]
-        p_new, unapplied = p.apply_filters([Predicate("kind", "eq", "a")])
-        assert [u.column for u in unapplied] == ["kind"]
-        assert "SELECT * FROM" not in p_new.compiled_sql()
-
-    @pytest.mark.parametrize("sql, expected", [
-        ("SELECT main.sales.id AS n, (SELECT count(*) FROM west.sales AS w WHERE w.id = main.sales.id) AS total "
-         "FROM main.sales", [(22, 0)]),
-        ("SELECT west.sales.id AS n, (SELECT count(*) FROM main.sales AS m WHERE m.id = west.sales.id) AS total "
-         "FROM west.sales", [(11, 0)]),
-    ], ids=["main_over_aliased_west", "west_over_aliased_main"])
-    def test_prefilter_binds_a_correlated_column_past_an_aliased_table(self, sql, expected):
-        p_new, unapplied = _prefiltered_pipeline(sql).apply_filters([Predicate("kind", "eq", "a")])
-        assert unapplied == []
-        assert _rows(p_new) == expected
-        assert p_new.compiled_sql().count("SELECT * FROM") == 1
-
-    @pytest.mark.parametrize("sql", [
-        "SELECT main.orders.id FROM main.orders UNION ALL SELECT main.orders.id FROM main.orders ORDER BY main.orders.id",
-        "WITH c AS (SELECT main.orders.id FROM range(3) AS t(id)) SELECT orders.id FROM orders",
-    ], ids=["set_order_by", "cte_without_the_table"])
-    def test_prefilter_refuses_a_column_it_cannot_bind(self, sql):
-        p = _prefiltered_pipeline(sql)
-        p_new, unapplied = p.apply_filters([Predicate("region", "eq", "west")])
+        assert p_new is p
         assert [u.column for u in unapplied] == ["region"]
-        assert "SELECT * FROM" not in p_new.compiled_sql()
+
+    def test_prefilter_keeps_a_correlated_total_over_a_struct_of_the_table_name(self):
+        """The reference ``sales.id`` is left as written, so it binds as in the original query."""
+        sql = ("SELECT sales.id AS n, (SELECT count(*) FROM (SELECT 11 AS id, {'id': 11} AS sales) AS d "
+               "WHERE d.id = sales.id) AS total FROM sales")
+        p = _prefiltered_pipeline(sql)
+        original = _rows(p)
+        p_new, unapplied = p.apply_filters([Predicate("kind", "eq", "a")])
+        assert unapplied == []
+        assert _rows(p_new) == original
+        p_none, _ = p.apply_filters([Predicate("kind", "eq", "b")])
+        assert _rows(p_none) == []
 
     def test_compound_predicates_coerce_each_leaf(self):
         p = _make_duckdb_pipeline()

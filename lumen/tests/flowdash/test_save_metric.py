@@ -215,6 +215,34 @@ def test_a_structured_form_keeps_each_qualifier_in_its_place(sql, tables, table)
         assert why is None and shape["table"] == table
 
 
+def test_a_structured_form_keeps_the_qualifiers_a_temporary_table_shadows():
+    """A temporary ``sales`` shadows ``main.sales`` for the bare name, so the listed ``sales`` reads other rows."""
+    from lumen.flowdash.metrics import table_sql
+
+    duck = DuckDBSource(uri=":memory:")
+    duck._connection.execute("CREATE TABLE sales AS SELECT 11 AS id")
+    duck._connection.execute("CREATE TEMPORARY TABLE sales AS SELECT 22 AS id")
+    sql = "SELECT SUM(id) AS total FROM memory.main.sales"
+    shape, why = structured_form(sql, "duckdb", ["sales"])
+    assert why is None and shape["table"] == "memory.main.sales"
+    saved = duck._connection.execute(f"SELECT SUM(id) FROM ({table_sql(shape['table'], 'duckdb')})").fetchall()
+    assert saved == duck._connection.execute(sql).fetchall() == [(11,)]
+
+
+def test_a_structured_form_keeps_a_snowflake_catalog_without_a_schema_as_sql():
+    shape, why = structured_form("SELECT SUM(id) AS total FROM MEMORY..ORDERS", "snowflake", ["ORDERS"])
+    assert shape is None and "same table" in why
+
+
+@pytest.mark.parametrize("sql, table", [
+    ("SELECT SUM(id) AS total FROM Sales", "Sales"), ("SELECT SUM(id) AS total FROM sales", "sales"),
+    ("SELECT SUM(id) AS total FROM ds.Sales", "ds.Sales"),
+])
+def test_a_structured_form_keeps_the_case_of_a_bigquery_table(sql, table):
+    shape, why = structured_form(sql, "bigquery", ["sales"])
+    assert why is None and shape["table"] == table
+
+
 def test_a_structured_form_with_two_matching_listed_tables_does_not_map():
     shape, why = structured_form("SELECT SUM(id) AS total FROM sales", "duckdb", ["Sales", "sales"])
     assert shape is None and "same table" in why

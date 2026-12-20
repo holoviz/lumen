@@ -42,6 +42,8 @@ import yaml
 
 from panel.viewable import Viewer
 from sqlglot import exp
+from sqlglot.dialects.bigquery import BigQuery
+from sqlglot.dialects.dialect import Dialect
 from sqlglot.optimizer.normalize_identifiers import normalize_identifiers
 
 from ..data.relations import listed_table, written_name
@@ -488,26 +490,31 @@ def structured_form(
 
 
 def _read_as(table: exp.Table, dialect: str | None) -> tuple[str, str, str]:
-    """The catalog, schema and name ``table`` reads in ``dialect``, each slot in its place and empty where left out."""
-    table = normalize_identifiers(exp.Table(**{k: table.args[k].copy() for k in ("this", "db", "catalog") if table.args.get(k)}),
-                                  dialect=dialect)
+    """
+    The catalog, schema and name ``table`` reads in ``dialect``, each slot
+    in its place and empty where left out. BigQuery's table names are case
+    sensitive, though SQLGlot folds an unqualified one as it would a CTE's,
+    so they are kept as written there.
+    """
+    table = exp.Table(**{k: table.args[k].copy() for k in ("this", "db", "catalog") if table.args.get(k)})
+    if not isinstance(Dialect.get_or_raise(dialect), BigQuery):
+        table = normalize_identifiers(table, dialect=dialect)
     return table.catalog, table.db, table.name
 
 
 def _metric_table(table: exp.Table, dialect: str | None, tables: Sequence[str]) -> str | None:
     """
     The name a structured metric gives the table ``table`` reads, which
-    ``table_sql`` reads it by: the one of ``tables`` that reads the same
-    catalog, schema and name in ``dialect``, or the bare listed name for
-    ``main.<name>`` as ``listed_name`` reads it; else the name as written
-    when it reads the same table. None when that cannot be told, e.g. two
-    listed tables match or the schema is left out between a catalog and a
-    name, as in Snowflake's ``ANALYTICS..ORDERS``.
+    ``table_sql`` reads it by: the one of ``tables`` with the same catalog,
+    schema and name in ``dialect``, slot for slot, else the name as written
+    when ``table_sql`` reads it back the same. None when that cannot be
+    told, e.g. two listed tables match or the schema is left out between a
+    catalog and a name, as in Snowflake's ``ANALYTICS..ORDERS``. A listed
+    ``sales`` never stands in for ``main.sales``, which a temporary table of
+    that name may shadow.
     """
     key = _read_as(table, dialect)
     listed = [t for t in tables if _read_as(listed_table(t), dialect) == key]
-    if not listed and table.db.lower() in ("", "main") and table.catalog.lower() in ("", "memory"):
-        listed = [t for t in tables if _read_as(listed_table(t), dialect) == ("", "", key[2])]
     if listed:
         return listed[0] if len(listed) == 1 else None
     written = [table.catalog, table.db, table.name]
