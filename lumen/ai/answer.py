@@ -6,6 +6,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import collections.abc
+import enum
 import hashlib
 import html
 import importlib.util
@@ -171,8 +172,7 @@ def configure(
 
 
 def _cached_rows() -> int:
-    # The data is already loaded, so its length costs no query
-    return sum(len(answer.pipeline.data) for answer in _answer_cache.values() if answer.pipeline is not None)
+    return sum(answer._detached[0].rows for answer in _answer_cache.values() if answer._detached is not None)
 
 
 def clear_cache() -> None:
@@ -202,16 +202,25 @@ def _identity(obj: Any) -> int | None:
 
 # Generics whose meaning is their arguments, so list[int] written twice is one type
 _STRUCTURAL_GENERICS = frozenset({
-    list, dict, tuple, set, frozenset, typing.Union, types.UnionType,
-    collections.abc.Sequence, collections.abc.Mapping, collections.abc.Set,
+    list, dict, tuple, set, frozenset, collections.abc.Sequence, collections.abc.Mapping, collections.abc.Set,
 })
+# int | None and Optional[int] are one type, whose origin differs before Python 3.14
+_UNIONS = frozenset({typing.Union, types.UnionType})
 _PLAIN = (str, int, float, bool, bytes, type(None))
 
 
 def _object_key(obj: Any) -> str | None:
-    """A plain value by its repr, anything else by its identity; None when that cannot be told."""
-    if isinstance(obj, _PLAIN):
-        return repr(obj)
+    """
+    A value of a built-in type by its repr, an enum member by its class's
+    identity and its name, anything else by its identity; None when that
+    cannot be told. A subclass of a built-in type, e.g. an IntEnum, shares
+    its repr with one redefined in a notebook, so it is not keyed by value.
+    """
+    if type(obj) in _PLAIN:
+        return f"{type(obj).__name__}:{obj!r}"
+    if isinstance(obj, enum.Enum):
+        cls = _object_key(type(obj))
+        return None if cls is None else f"{cls}.{obj.name}"
     return None if (token := _identity(obj)) is None else f"{type(obj).__qualname__}#{token}"
 
 
@@ -233,18 +242,35 @@ def _type_identity(returns: Any, aliases: frozenset[int] = frozenset()) -> str |
         value = _type_identity(alias.__value__, aliases | {id(alias)})
         if origin is None:
             return value
-        parts = [value, *(_type_identity(arg, aliases) for arg in args)]
+        tag, parts = _object_key(alias), [value, *(_type_identity(arg, aliases) for arg in args)]
     elif origin is None:
         return _object_key(returns)
     elif origin is Annotated:
-        parts = [_type_identity(args[0], aliases), *(_object_key(item) for item in args[1:])]
+        tag, parts = "Annotated", [_type_identity(args[0], aliases), *(_object_key(item) for item in args[1:])]
     elif origin is Literal:
-        parts = [_object_key(arg) for arg in args]
+        tag, parts = "Literal", [_object_key(arg) for arg in args]
+    elif origin in _UNIONS:
+        tag, parts = "Union", [_type_identity(arg, aliases) for arg in args]
     elif origin in _STRUCTURAL_GENERICS or isinstance(origin, type):
-        parts = [_object_key(origin), *(_type_identity(arg, aliases) for arg in args)]
+        tag, parts = _object_key(origin), [_type_identity(arg, aliases) for arg in args]
     else:
         return None
-    return None if None in parts else f"{origin!r}[{', '.join(parts)}]"
+    return None if None in (tag, *parts) else f"{tag}[{', '.join(parts)}]"
+
+
+def _instance_state(obj: Any) -> dict[str, Any]:
+    """What obj holds: its __dict__ and the slots each class it derives from declares."""
+    state = dict(vars(obj)) if hasattr(obj, "__dict__") else {}
+    for cls in type(obj).__mro__:
+        slots = cls.__dict__.get("__slots__", ())
+        for slot in (slots,) if isinstance(slots, str) else slots:
+            if slot in ("__dict__", "__weakref__"):
+                continue
+            # A private slot is stored under its mangled name
+            name = f"_{cls.__name__.lstrip('_')}{slot}" if slot.startswith("__") else slot
+            with suppress(AttributeError):
+                state[name] = getattr(obj, name)
+    return state
 
 
 def _model_identity(model: Model) -> str | None:
@@ -255,12 +281,20 @@ def _model_identity(model: Model) -> str | None:
     FunctionModel's function. None when one cannot be told apart reliably.
     """
     from pydantic_ai.models import Model
+    from pydantic_ai.models.fallback import FallbackModel
+    from pydantic_ai.models.wrapper import WrapperModel
 
     parts = [
         _object_key(model), model.system, model.model_name, str(model.base_url),
         json.dumps(model.settings, sort_keys=True, default=repr),
     ]
-    for name, value in sorted(vars(model).items()):
+    state = _instance_state(model)
+    # Through their public interface too, whatever attribute a subclass stores them in
+    if isinstance(model, WrapperModel):
+        state[" wrapped"] = model.wrapped
+    if isinstance(model, FallbackModel):
+        state[" models"] = list(model.models)
+    for name, value in sorted(state.items()):
         if isinstance(value, Model):
             parts.append(_model_identity(value))
         elif isinstance(value, list | tuple) and value and all(isinstance(item, Model) for item in value):
@@ -293,6 +327,102 @@ def _cache_key(
         "" if returns is None else json.dumps(TypeAdapter(returns).json_schema(), sort_keys=True),
     )
     return hashlib.sha256("\0".join(parts).encode()).hexdigest()
+
+
+@dataclass(frozen=True)
+class _DetachedComponent:
+    """
+    A Lumen component by its type and settings, nested ones such as a
+    view's Download described the same way. The pipeline, source or view
+    a setting refers to is left out: the component made again gets its
+    own from whatever builds it, so it keeps none of the caller's alive.
+    """
+
+    kind: type
+    settings: dict[str, Any]
+
+    @classmethod
+    def detach(cls, component: param.Parameterized) -> _DetachedComponent:
+        from ..agent.headless import plain_copy
+
+        settings = {}
+        for name, value in component.param.values().items():
+            if name == "name" or isinstance(value, Pipeline | Source | View):
+                continue
+            if value is None and not component.param[name].allow_None:
+                continue
+            settings[name] = cls.detach(value) if isinstance(value, param.Parameterized) else plain_copy(value)
+        return cls(type(component), settings)
+
+    def attach(self, **overrides) -> param.Parameterized:
+        from ..agent.headless import plain_copy
+
+        settings = {
+            name: value.attach() if isinstance(value, _DetachedComponent) else plain_copy(value)
+            for name, value in self.settings.items()
+        }
+        return self.kind(**settings, **overrides)
+
+
+@dataclass(frozen=True)
+class _DetachedPipeline:
+    """
+    A cached answer's pipeline without the source it queries, which keeps
+    the caller's data, connection and mirrored pipelines alive: its own copy
+    of the rows and steps, and how a hit makes the source again from the
+    caller's, which the cache key matched.
+    """
+
+    params: dict[str, Any]
+    # None for the caller's source itself, else the tables and their query
+    # parameters of a source the answer made from it on its connection
+    tables: tuple[dict, dict] | None
+    upstream: _DetachedPipeline | None
+
+    @property
+    def rows(self) -> int:
+        data = self.params.get("data")
+        return 0 if data is None else len(data)
+
+    @classmethod
+    def detach(cls, pipeline: Pipeline, source: Source) -> _DetachedPipeline | None:
+        """pipeline without its source, or None for one not made from source, which the cache cannot rebuild."""
+        from ..agent.headless import copy_component, copy_frame, plain_copy
+
+        if pipeline.source is source:
+            tables = None
+        elif (
+            type(pipeline.source) is type(source) is DuckDBSource and pipeline.source._connection is source._connection
+            and isinstance(pipeline.source.tables, dict)
+        ):
+            tables = (plain_copy(pipeline.source.tables), plain_copy(pipeline.source.table_params))
+        else:
+            return None
+        upstream = None
+        if pipeline.pipeline is not None and (upstream := cls.detach(pipeline.pipeline, source)) is None:
+            return None
+        params = {
+            name: value for name, value in pipeline.param.values().items() if name not in ("name", "source", "pipeline")
+        }
+        params.update(data=copy_frame(pipeline.data), schema=plain_copy(pipeline.schema), **{
+            steps: [copy_component(step) for step in getattr(pipeline, steps)]
+            for steps in ("filters", "transforms", "sql_transforms")
+        })
+        return cls(params, tables, upstream)
+
+    def attach(self, source: Source) -> Pipeline:
+        """A new pipeline with its own copy of these rows and steps, querying source or one made from it."""
+        from ..agent.headless import copy_component, copy_frame
+
+        if self.tables is not None:
+            tables, params = self.tables
+            source = source.create_sql_expr_source(tables, materialize=False, params=params or None)
+        params = dict(self.params, data=copy_frame(self.params["data"]), **{
+            steps: [copy_component(step) for step in self.params[steps]]
+            for steps in ("filters", "transforms", "sql_transforms")
+        })
+        upstream = None if self.upstream is None else self.upstream.attach(source)
+        return Pipeline(source=source, pipeline=upstream, **params)
 
 
 def _without_values(spec: Any) -> Any:
@@ -845,9 +975,9 @@ async def _aask_messages(
     answer, _ = await backend.respond(question, messages, data=data)
     if returns is not None:
         await backend.typed(answer, returns)
-    if key is not None and answer.status == "success":
+    if key is not None and answer.status == "success" and (entry := answer._cache_entry()) is not None:
         # A detached copy, so changes to the answer handed back reach no later hit
-        _answer_cache[key] = answer._cached_copy()
+        _answer_cache[key] = entry
         while len(_answer_cache) > _ANSWER_CACHE_SIZE or _cached_rows() > _ANSWER_CACHE_ROWS:
             _answer_cache.popitem(last=False)
     return answer
@@ -1411,6 +1541,8 @@ class Answer(param.Parameterized):
         self._streams: list = []
         # What data sharing lets a model read of the agent backend's answer rows, traced in its session
         self._shown = None
+        # A cache entry's pipeline and chart, without the source they query
+        self._detached: tuple[_DetachedPipeline, _DetachedComponent | None] | None = None
 
     @property
     def citations(self) -> tuple[Citation, ...]:
@@ -1468,28 +1600,18 @@ class Answer(param.Parameterized):
         first = "Reading documents" if self._document_access is not None else "Revising the chart"
         return _run(self._arefine(instruction), first)
 
-    def _cached_copy(self, backend: AgentBackend | None = None, data: DataT | Pipeline | None = None) -> Answer:
-        """
-        This answer again, with its own pipeline, chart, spec, result and plan,
-        so a change to one copy shows up in no other, and no calls counted.
-        Without backend it is the cache's entry, holding no backend, model,
-        session or caller's data; a hit binds the caller's backend and data,
-        which its follow-ups use.
-        """
-        from ..agent.headless import copy_component, snapshot_pipeline
+    def _copy(self, backend: AgentBackend | None, data: DataT | Pipeline | None, **values) -> Answer:
+        """This answer with its own spec, result, plan and messages, bound to backend and data, no calls counted."""
+        from ..agent.headless import copy_frame
 
-        values = {key: value for key, value in self.param.values().items() if key != "name"}
-        values.update(
-            plan=deepcopy(self.plan), spec=deepcopy(self.spec), result=deepcopy(self.result),
-            selection=None if self.selection is None else self.selection.copy(),
-            source=None if backend is None else backend.source,
-        )
-        pipeline, view = self.pipeline, self.view
-        if pipeline is not None:
-            pipeline = snapshot_pipeline(pipeline)
-        if view is not None:
-            # Keywords that are not params, e.g. hvPlot's responsive or grid
-            view = copy_component(view, pipeline=pipeline, **view.kwargs)
+        result = self.result
+        values = {
+            **{key: value for key, value in self.param.values().items() if key != "name"},
+            "plan": deepcopy(self.plan), "spec": deepcopy(self.spec),
+            "result": copy_frame(result) if isinstance(result, pd.DataFrame | pd.Series) else deepcopy(result),
+            "selection": copy_frame(self.selection),
+            "source": None if backend is None else backend.source, **values,
+        }
         # The cache must not keep a session open or share one; the hit's messages
         # were written for the caller's model and data, which the cache key matched
         context = self._context
@@ -1497,13 +1619,52 @@ class Answer(param.Parameterized):
             scope = None if backend is None else backend.scope()
             context = AgentState(None, deepcopy(context.seen), context.level, scope)
         copy = Answer(
-            **{**values, "pipeline": pipeline, "view": view},
-            _backend=backend, context=context, data=data,
+            **values, _backend=backend, context=context, data=data,
             llm=None if backend is None else backend.model, sql_failed=self._sql_failed,
         )
         copy.param.update(cached=True, usage=UsageCollector())
         copy._returns, copy._shown = self._returns, self._shown
         return copy
+
+    def _cache_entry(self) -> Answer | None:
+        """
+        This answer for the cache: no backend, model, session, caller's data
+        or source, and its pipeline and chart only as a description a hit
+        rebuilds on the caller's source. None for one whose pipeline the
+        cache could not rebuild, which is not kept.
+        """
+        from ..agent.headless import plain_copy
+
+        detached = None
+        if self.pipeline is not None:
+            if self._backend is None or (pipeline := _DetachedPipeline.detach(self.pipeline, self._backend.source)) is None:
+                return None
+            chart = None
+            if self.view is not None:
+                chart = _DetachedComponent.detach(self.view)
+                if "kwargs" not in self.view.param:
+                    # Keywords that are not params, e.g. hvPlot's responsive or grid
+                    chart.settings.update(plain_copy(self.view.kwargs))
+            detached = (pipeline, chart)
+        elif self.view is not None:
+            return None
+        entry = self._copy(None, None, pipeline=None, view=None)
+        entry._detached = detached
+        return entry
+
+    def _cached_copy(self, backend: AgentBackend, data: DataT | Pipeline) -> Answer:
+        """
+        This cache entry as a hit for the caller: bound to its backend and data,
+        which its follow-ups use, with its own pipeline on the caller's source
+        and chart, so a change to one hit shows up in no other.
+        """
+        pipeline = view = None
+        if self._detached is not None:
+            detached, chart = self._detached
+            pipeline = detached.attach(backend.source)
+            if chart is not None:
+                view = chart.attach(pipeline=pipeline)
+        return self._copy(backend, data, pipeline=pipeline, view=view)
 
     def with_spec(self, spec: dict | str) -> Answer:
         """

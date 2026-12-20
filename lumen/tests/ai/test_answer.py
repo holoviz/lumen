@@ -1887,15 +1887,20 @@ async def test_retry_without_a_hint_is_not_served_from_the_cache(frame_source):
     assert not retried.cached and retried.value == "Three again."
 
 
-async def test_a_cache_hit_has_its_own_pipeline_and_chart():
+async def test_a_cache_hit_has_its_own_pipeline_and_chart(model):
+    from lumen.ai._agent_backend import AgentBackend
+
     configure(cache=True)
     source = read({"tiny": pd.DataFrame({"category": ["A", "B", "A"], "value": [10.5, 20.0, 7.5]})})
     pipeline = Pipeline(source=source, table="tiny")
-    answer = Answer(question="Q?", status="success", source=source, pipeline=pipeline,
+    backend = AgentBackend(model, source)
+    answer = Answer(question="Q?", status="success", source=source, pipeline=pipeline, _backend=backend,
                     view=hvPlotView(pipeline=pipeline, kind="bar", x="category", y="value", responsive=True, grid=True))
-    copy = answer._cached_copy()
+    entry = answer._cache_entry()
+    assert entry.pipeline is None and entry.view is None and entry.source is None
+    copy = entry._cached_copy(backend, source)
     assert copy.pipeline is not answer.pipeline and copy.view is not answer.view
-    assert copy.view.pipeline is copy.pipeline
+    assert copy.view.pipeline is copy.pipeline and copy.pipeline.source is source
     assert copy.view.kwargs == {"responsive": True, "grid": True}
     copy.pipeline.filters.append(ConstantFilter(field="category", value="A"))
     assert answer.pipeline.filters == []

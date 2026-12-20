@@ -599,12 +599,12 @@ class AnswerParts:
     """The name of the node that answers the turn, see ``answer_shown``."""
 
 
-def _plain_copy(value: Any) -> Any:
+def plain_copy(value: Any) -> Any:
     """``value`` with its lists and dicts copied at every depth, and anything else, e.g. a Source, shared."""
     if isinstance(value, dict):
-        return {key: _plain_copy(item) for key, item in value.items()}
+        return {key: plain_copy(item) for key, item in value.items()}
     if isinstance(value, list):
-        return [_plain_copy(item) for item in value]
+        return [plain_copy(item) for item in value]
     return value
 
 
@@ -615,21 +615,48 @@ def copy_component(component: Any, **overrides) -> Any:
     A None the parameter cannot take is left out, so it gets its default.
     """
     values = {
-        name: _plain_copy(value) for name, value in component.param.values().items()
+        name: plain_copy(value) for name, value in component.param.values().items()
         if name != "name" and (value is not None or component.param[name].allow_None)
     }
     return type(component)(**{**values, **overrides})
 
 
+_IMMUTABLE_CELLS = (str, bytes, int, float, bool, type(None))
+
+
+def copy_frame(data: Any) -> Any:
+    """
+    ``data`` with its own rows: a pandas frame copied down to the lists,
+    dicts and arrays in its cells, e.g. a DuckDB LIST or STRUCT column,
+    which ``DataFrame.copy`` shares. Anything else, e.g. polars or arrow
+    data, which cannot be changed in place, is returned as is.
+    """
+    if not isinstance(data, pd.DataFrame | pd.Series):
+        return data
+    data = data.copy()
+    columns = [data] if isinstance(data, pd.Series) else [data[column] for column in data.columns]
+    for position, column in enumerate(columns):
+        if column.dtype != object:
+            continue
+        cells = pd.Series(
+            [cell if isinstance(cell, _IMMUTABLE_CELLS) else copy.deepcopy(cell) for cell in column],
+            index=column.index, dtype=object,
+        )
+        if isinstance(data, pd.Series):
+            data = cells.rename(data.name)
+        else:
+            data.isetitem(position, cells)
+    return data
+
+
 def snapshot_pipeline(pipeline: Pipeline) -> Pipeline:
     """
-    A clone of ``pipeline`` with its own copies of its rows, its filters and
-    transforms and any pipeline it is chained to, so a change to either
-    reaches no other.
+    A clone of ``pipeline`` with its own copies of its rows, down to the
+    values in them, its filters and transforms and any pipeline it is
+    chained to, so a change to either reaches no other.
     """
-    data = pipeline.data
     return pipeline.clone(
-        data=data.copy() if isinstance(data, pd.DataFrame) else data,
+        data=copy_frame(pipeline.data),
         pipeline=None if pipeline.pipeline is None else snapshot_pipeline(pipeline.pipeline),
         **{
             steps: [copy_component(step) for step in getattr(pipeline, steps)]

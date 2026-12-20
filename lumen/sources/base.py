@@ -1987,6 +1987,14 @@ class PanelSessionSource(Source):
         return pd.DataFrame(data, columns=list(self.get_schema(table)))
 
 
+def _combined_revision(own: tuple | None, sources) -> tuple | None:
+    """The revision of a source built from sources, None unless it and every one of them is tracked."""
+    if own is None:
+        return None
+    revisions = [source._revision() for source in sources]
+    return None if None in revisions else (*own, *revisions)
+
+
 class JoinedSource(Source):
     """
     `JoinedSource` performs a join on tables from one or more sources.
@@ -2103,8 +2111,7 @@ class JoinedSource(Source):
             source.clear_cache()
 
     def _revision(self) -> tuple | None:
-        revisions = [source._revision() for source in self.sources.values()]
-        return None if None in revisions else (*super()._revision(), *revisions)
+        return _combined_revision(super()._revision(), self.sources.values())
 
 
 
@@ -2225,7 +2232,6 @@ class DerivedSource(Source):
 
     def _revision(self) -> tuple | None:
         sources = [spec['source'] for spec in self.tables.values()] if self.tables else [self.source]
-        revisions = [source._revision() for source in sources]
-        return None if None in revisions else (*super()._revision(), *revisions)
+        return _combined_revision(super()._revision(), sources)
 
 __all__ = [name for name, obj in locals().items() if isinstance(obj, type) and issubclass(obj, Source)]

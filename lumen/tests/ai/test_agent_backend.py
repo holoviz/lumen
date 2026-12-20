@@ -1176,22 +1176,82 @@ async def test_a_mirror_update_with_as_many_rows_misses_the_cache(cached):
     assert not answer.cached and answer.value == "After."
 
 
-@pytest.mark.parametrize("change", ["wrapped", "settings"])
+class SlottedWrapper(WrapperModel):
+    __slots__ = ("wrapped",)
+
+
+@pytest.mark.parametrize("change", ["wrapped", "slotted", "settings"])
 async def test_changing_the_model_behind_a_wrapper_misses_the_cache(source, cached, change):
     from lumen.agent.headless import streamable
 
     one = Scripted(*count_turn("One.", "a"), *count_turn("Two.", "b"))
     two = Scripted(*count_turn("Two.", "b"))
     assert one.model.model_name == two.model.model_name
-    wrapper = WrapperModel(streamable(one.model))
+    wrapper = (SlottedWrapper if change == "slotted" else WrapperModel)(streamable(one.model))
     await aask(source, "Total?", llm=wrapper)
-    if change == "wrapped":
+    if change in ("wrapped", "slotted"):
         wrapper.wrapped = streamable(two.model)
     else:
         wrapper.wrapped._settings = {"temperature": 0.0}
     answer = await aask(source, "Total?", llm=wrapper)
     assert not answer.cached and answer.value == "Two."
     assert (one if change == "settings" else two).prompts[-1] == "Total?"
+
+
+def _orders_file(path):
+    import duckdb
+
+    with duckdb.connect(str(path)) as connection:
+        connection.execute(f"CREATE TABLE orders AS {TABLES['orders']}")
+    return DuckDBSource(uri=str(path), read_only=False, tables=["orders"])
+
+
+@pytest.mark.parametrize("via", ["replaced view", "another source on the file", "an initializer on the file"])
+async def test_a_change_through_another_lumen_source_misses_the_cache(tmp_path, cached, via):
+    if via == "replaced view":
+        source = DuckDBSource(uri=":memory:", tables=TABLES)
+    else:
+        source = _orders_file(tmp_path / "orders.duckdb")
+    model = Scripted(DESCRIBE, *total_turn("35.", "a"), DESCRIBE, *total_turn("6.", "b"))
+    first = await aask(source, "Total?", llm=model.model)
+    if via == "replaced view":
+        twos = "SELECT region, 2 AS amount FROM (VALUES ('north'), ('south'), ('north')) AS t(region)"
+        source.create_sql_expr_source({"orders": twos}, materialize=False)
+    elif via == "another source on the file":
+        DuckDBSource(uri=source.uri, read_only=False, tables=["orders"]).execute("UPDATE orders SET amount = 2")
+    else:
+        DuckDBSource(uri=source.uri, read_only=False, initializers=["UPDATE orders SET amount = 2"])
+    answer = await aask(source, "Total?", llm=model.model)
+    assert first.pipeline.data["total"][0] == 35
+    assert not answer.cached and answer.pipeline.data["total"][0] == 6
+
+
+async def test_making_a_new_view_on_the_connection_keeps_the_cache(source, cached):
+    model = Scripted(DESCRIBE, *total_turn("35.", "a"))
+    await aask(source, "Total?", llm=model.model)
+    source.create_sql_expr_source({"big": "SELECT * FROM orders WHERE amount > 5"}, materialize=False)
+    assert (await aask(source, "Total?", llm=model.model)).cached
+
+
+@pytest.mark.parametrize("kind", ["joined", "derived"])
+@pytest.mark.parametrize("opt_out", [None, "parent", "child"])
+async def test_a_composite_source_is_reused_only_while_it_and_its_sources_cache(cached, kind, opt_out):
+    from lumen.sources.base import DerivedSource, JoinedSource
+
+    child = DuckDBSource(uri=":memory:", tables=TABLES, cache_data=opt_out != "child")
+    if kind == "joined":
+        composite = JoinedSource(
+            sources={"data": child}, tables={"orders": [{"source": "data", "table": "orders"}]},
+            cache_data=opt_out != "parent",
+        )
+    else:
+        composite = DerivedSource(source=child, cache_data=opt_out != "parent")
+    assert (composite._revision() is None) is (opt_out is not None)
+    model = Scripted([TextPart("Hi.")], [TextPart("Hi again.")])
+    await aask(composite, "Hi?", llm=model.model)
+    answer = await aask(composite, "Hi?", llm=model.model)
+    assert answer.cached is (opt_out is None)
+    assert answer.value == ("Hi." if opt_out is None else "Hi again.")
 
 
 @pytest.fixture
@@ -1246,9 +1306,26 @@ async def test_a_redefined_return_type_is_validated_again(source, cached):
     model = Scripted(DESCRIBE, *total_turn("35.", "a"), DESCRIBE, *total_turn("35.", "b"))
     type Amount = Annotated[int, AfterValidator(lambda x: x + 1)]
     first = await aask(source, "Total?", llm=model.model, returns=Amount)
-    type Amount = Annotated[int, AfterValidator(lambda x: x + 5)]  # noqa: F811
+    type Amount = Annotated[int, AfterValidator(lambda x: x + 5)]
     second = await aask(source, "Total?", llm=model.model, returns=Amount)
     assert (first.result, second.result) == (36, 40) and not second.cached
+
+
+async def test_a_redefined_enum_in_a_literal_is_validated_again(source, cached):
+    from enum import IntEnum
+    from typing import Literal
+
+    model = Scripted(DESCRIBE, *total_turn("35.", "a"), DESCRIBE, *total_turn("35.", "b"))
+
+    class Amount(IntEnum):
+        total = 35
+    old = Amount
+    first = await aask(source, "Total?", llm=model.model, returns=Literal[Amount.total])
+
+    class Amount(IntEnum):
+        total = 35
+    second = await aask(source, "Total?", llm=model.model, returns=Literal[Amount.total])
+    assert type(first.result) is old and type(second.result) is Amount and not second.cached
 
 
 def test_return_types_match_by_structure_and_by_the_identity_of_what_validates_them():
@@ -1259,16 +1336,17 @@ def test_return_types_match_by_structure_and_by_the_identity_of_what_validates_t
     key = answer_module._type_identity
     assert key(list[int]) == key(list[int]) and key(int | None) == key(Optional[int])  # noqa: UP045
     assert key(dict[str, Literal["a", 1]]) == key(dict[str, Literal["a", 1]])
+    assert key(Literal[1]) != key(Literal[True]) and key(int | str) != key(str | int)
 
     class Total(pydantic.BaseModel):
         value: int
     first = Total
 
-    class Total(pydantic.BaseModel):  # noqa: F811
+    class Total(pydantic.BaseModel):
         value: int
     type Amount = int
     alias = Amount
-    type Amount = list[Total]  # noqa: F811
+    type Amount = list[Total]
     assert key(list[first]) != key(list[Total]) and key(alias) == key(int) and key(Amount) == key(list[Total])
     type Tree = list[Tree]
     # Neither a validator no weak reference can follow nor a recursive alias is told apart,
@@ -1291,6 +1369,43 @@ def _reaches(root, target) -> bool:
         seen.add(id(obj))
         stack.extend(gc.get_referents(obj))
     return False
+
+
+async def test_a_chart_cache_entry_holds_no_mirrored_pipeline_or_connection(cached):
+    upstream = Pipeline(source=DuckDBSource(uri=":memory:", tables=TABLES), table="orders")
+    source = DuckDBSource(uri=":memory:", mirrors={"orders": upstream})
+    model = Scripted(*CHART_TURN).model
+    answer = await aask(source, "Totals by region?", llm=model)
+    hit = await aask(source, "Totals by region?", llm=model)
+    (entry,) = answer_module._answer_cache.values()
+    assert entry.pipeline is None and entry.view is None
+    for live in (source, upstream, upstream.source, answer.pipeline.source, source._connection):
+        assert not _reaches(answer_module._answer_cache, live)
+    assert hit.cached and hit.pipeline.source is not answer.pipeline.source
+    assert hit.pipeline.source._connection is source._connection and hit.view.pipeline is hit.pipeline
+    assert hit.pipeline.data.to_dict("records") == answer.pipeline.data.to_dict("records")
+    assert hit.view.spec["mark"] == "bar"
+
+
+@pytest.mark.parametrize("sql, key", [
+    ("SELECT list(amount ORDER BY amount) AS cell FROM orders", 0),
+    ("SELECT {'total': SUM(amount)::INTEGER, 'regions': list(region)} AS cell FROM orders", "total"),
+    ("SELECT {'total': SUM(amount)::INTEGER, 'regions': list(region)} AS cell FROM orders", "regions"),
+], ids=["list", "struct", "list in struct"])
+async def test_changing_a_value_in_a_hits_row_changes_no_other_answer(source, cached, sql, key):
+    turn = [[ToolCallPart("add_sql", {"source": "data", "name": "cells", "sql": sql}, tool_call_id="c")],
+            [TextPart("Done.")]]
+    model = Scripted(DESCRIBE, *turn).model
+    answer = await aask(source, "Cells?", llm=model)
+    original = repr(answer.pipeline.data["cell"][0])
+    hit = await aask(source, "Cells?", llm=model)
+    if key == "regions":
+        hit.pipeline.data["cell"][0][key][0] = "changed"
+    else:
+        hit.pipeline.data["cell"][0][key] = -99
+    again = await aask(source, "Cells?", llm=model)
+    assert hit.cached and again.cached
+    assert repr(answer.pipeline.data["cell"][0]) == repr(again.pipeline.data["cell"][0]) == original
 
 
 async def test_a_text_only_cache_entry_holds_no_source(source, cached):

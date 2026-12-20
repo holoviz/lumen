@@ -53,8 +53,10 @@ TABLE_FUNCTION = re.compile(r"^[A-Za-z_]\w*\s*\(.*\)$", re.DOTALL)
 MISSING_TABLE = re.compile(r"Table with name\s+\"?([^\s\"!]+)\"?\s+does not exist", re.IGNORECASE)
 
 
-# The statements run through each connection that may have changed its data,
-# counted for every source sharing the connection
+# The writes made through Lumen to each database, counted for every source
+# reading it: a file by its path, which every connection to it in this
+# process shares, a private in-memory database by its connection
+_database_writes: dict[str, int] = {}
 _connection_writes: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
 
 _READ_STATEMENTS = (exp.Query, exp.Describe, exp.Show, exp.Summarize)
@@ -154,9 +156,10 @@ class DuckDBSource(BaseSQLSource):
         self._owns_connection = not connection
         # The Pipelines mirrored in, and the watchers re-ingesting their data
         self._mirror_watchers: list = []
-        # The body of each view created on the connection, and the lock creating them, shared
-        # by the sources reusing it, so their tables' views are not created again concurrently.
-        self._views: tuple[threading.Lock, dict[str, str]] = views if connection and views else (threading.Lock(), {})
+        # The body of each view created on the connection and, under ('mirror', table), each
+        # mirror exposed on it, and the lock creating them, shared by the sources reusing it,
+        # so their tables are not created again, concurrently or at all.
+        self._views: tuple[threading.Lock, dict[Any, Any]] = views if connection and views else (threading.Lock(), {})
         if connection:
             self._connection = connection
         else:
@@ -221,14 +224,9 @@ class DuckDBSource(BaseSQLSource):
             uri = self.uri if '://' in self.uri or self.uri.startswith('md:') else os.path.abspath(self.uri)
             self._cache_scope = (uri, self._file_based_tables)
 
+        lock, exposed = self._views
         for table, mirror in self.mirrors.items():
-            if isinstance(mirror, pd.DataFrame):
-                df = mirror
-            elif isinstance(mirror, tuple):
-                source, src_table = mirror
-                df = source.get(src_table)
-            else:
-                df = mirror.data
+            if not isinstance(mirror, pd.DataFrame | tuple):
                 def update(e, table=table):
                     # from_df and select_dtypes are pandas only, and a mirrored
                     # Pipeline hands over whichever library its source produced.
@@ -236,9 +234,21 @@ class DuckDBSource(BaseSQLSource):
                     for col in df.select_dtypes(include=['string']).columns:
                         df[col] = df[col].astype(object)
                     self._ingest_table(table, df)
+                    self._record_write()
                     self._cache_generation += 1
                     self._set_cache(df, table)
                 self._mirror_watchers.append((mirror, mirror.param.watch(update, 'data')))
+            # A source made from another on its connection, e.g. by
+            # create_sql_expr_source, finds the other's mirrors there already
+            if exposed.get(('mirror', table)) is mirror:
+                continue
+            if isinstance(mirror, pd.DataFrame):
+                df = mirror
+            elif isinstance(mirror, tuple):
+                source, src_table = mirror
+                df = source.get(src_table)
+            else:
+                df = mirror.data
             df = as_pandas(df)
             try:
                 for col in df.select_dtypes(include=['string']).columns:
@@ -246,12 +256,36 @@ class DuckDBSource(BaseSQLSource):
                 self._ingest_table(table, df)
             except (duckdb.CatalogException, duckdb.ParserException):
                 continue
+            with lock:
+                replaced = ('mirror', table) in exposed
+                exposed[('mirror', table)] = mirror
+            if replaced:
+                self._record_write()
+
+    def _write_counts(self) -> tuple[Any, Any] | None:
+        """
+        Where the writes to this source's database are counted, and its key
+        there; None for a remote database, e.g. MotherDuck, which others write.
+        """
+        uri = self.uri or ':memory:'
+        if '://' in uri or uri.startswith('md:') or self._connection is None:
+            return None
+        if uri == ':memory:':
+            return _connection_writes, self._connection
+        # A named in-memory database is shared by name
+        return _database_writes, uri if uri.startswith(':memory:') else os.path.realpath(uri)
+
+    def _record_write(self) -> None:
+        if (counts := self._write_counts()) is not None:
+            writes, key = counts
+            writes[key] = writes.get(key, 0) + 1
 
     def _revision(self) -> tuple | None:
         revision = super()._revision()
-        if revision is None or self._connection is None:
+        if revision is None or (counts := self._write_counts()) is None:
             return None
-        return (*revision, _connection_writes.get(self._connection, 0))
+        writes, key = counts
+        return (*revision, writes.get(key, 0))
 
     def stop_mirroring(self) -> None:
         """Stop re-ingesting mirrored Pipelines when their data changes; the tables keep what they hold."""
@@ -309,11 +343,18 @@ class DuckDBSource(BaseSQLSource):
         lock, created = self._views
         try:
             with lock:
-                if created.get(quoted) == body:
+                if (previous := created.get(quoted)) == body:
                     return quoted
                 with self._connection.cursor() as cursor:
+                    # Another source, connection or library may have made the view this one replaces
+                    replaces = previous is not None or cursor.execute(
+                        "SELECT count(*) FROM duckdb_views() WHERE view_name = ? AND NOT internal",
+                        [quoted[1:-1].replace('""', '"')],
+                    ).fetchone()[0] > 0
                     cursor.execute(f"CREATE OR REPLACE VIEW {quoted} AS {body}")
                 created[quoted] = body
+            if replaces:
+                self._record_write()
         except Exception as e:
             # Queries naming the table then fail with a catalog error that
             # hides this cause, so surface it here.
@@ -435,6 +476,8 @@ class DuckDBSource(BaseSQLSource):
             pass
 
     def _run_initializer(self, init: str) -> None:
+        if not _only_reads(init):
+            self._record_write()
         try:
             with self._connection.cursor() as cursor:
                 cursor.execute(init)
@@ -744,6 +787,8 @@ class DuckDBSource(BaseSQLSource):
         connection cannot resolve by name, one per CatalogException, so a
         join across several such tables resolves all of them.
         """
+        if not _only_reads(sql_expr):
+            self._record_write()
         original = None
         resolved: set[str] = set()
         while True:
@@ -776,7 +821,7 @@ class DuckDBSource(BaseSQLSource):
         schema, and render a blank map with nothing raising.
         """
         if not _only_reads(sql_expr):
-            _connection_writes[self._connection] = _connection_writes.get(self._connection, 0) + 1
+            self._record_write()
         if backend in ('polars', 'pyarrow'):
             # Through a relation on every version: what execute() returns
             # has no pl() or arrow() on duckdb 2. pandas stays on execute()
