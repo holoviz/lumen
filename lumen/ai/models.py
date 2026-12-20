@@ -3,6 +3,7 @@ import os
 import re
 import warnings
 
+from collections.abc import Iterator
 from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import (
@@ -371,25 +372,24 @@ async def shared_rows(answer: Any, rows: "pd.DataFrame") -> "pd.DataFrame | None
     return masked(rows, also=shown.masked)[0]
 
 
-def _shapes(df: "pd.DataFrame | None") -> list:
-    """
-    The result in each shape a type could take it in: the cell of a
-    one-cell result, the values of a one-column one, the row of a one-row
-    one, and the rows as records. Only the shapes the result has.
-    """
+def _shapes(df: "pd.DataFrame | None") -> Iterator[Any]:
+    """Try the cell or column before allocating a dictionary for each row."""
     if df is None or df.empty:
-        return []
-    # object dtype hands back Python numbers rather than numpy ones
-    records = df.astype(object).where(df.notna(), None).to_dict("records")
-    shapes: list = []
+        return
     if len(df.columns) == 1:
-        column = [row[df.columns[0]] for row in records]
-        shapes += [column[0]] if len(column) == 1 else []
-        shapes.append(column)
+        column = df.iloc[:, 0]
+        if column.hasnans:
+            column = column.astype(object).where(column.notna(), None)
+        values = column.tolist()
+        if len(values) == 1:
+            yield values[0]
+        yield values
+        records = [{column.name: value} for value in values]
+    else:
+        records = df.astype(object).where(df.notna(), None).to_dict("records")
     if len(records) == 1:
-        shapes.append(records[0])
-    shapes.append(records)
-    return shapes
+        yield records[0]
+    yield records
 
 
 def _openai_identity(llm: "Llm") -> dict[str, str]:

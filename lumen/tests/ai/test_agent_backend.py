@@ -6,6 +6,7 @@ import sys
 from dataclasses import replace
 from io import BytesIO
 
+import pandas as pd
 import pytest
 
 pytest.importorskip("duckdb")
@@ -25,6 +26,7 @@ from lumen.ai._agent_backend import AgentBackend, AgentState, Conversation
 from lumen.ai.answer import (
     Answer, aask, ask, chat, configure,
 )
+from lumen.ai.models import _shapes
 from lumen.ai.testing import record
 from lumen.config import SOURCE_TABLE_SEPARATOR
 from lumen.data.sharing import sharing
@@ -205,6 +207,41 @@ async def test_returns_reads_a_one_cell_result_without_a_model_call(source):
     configure(llm=model.model)
     answer = await aask(source, "What is the total?", returns=int)
     assert answer.result == 35 and len(answer.usage.records) == 3
+
+
+@pytest.mark.parametrize(("values", "expected"), [
+    (pd.Series([1, None], dtype="Int64"), [1, None]),
+    (pd.Series([1.5, float("nan")]), [1.5, None]),
+    (pd.Series([pd.Timestamp("2026-01-02"), pd.NaT]), [pd.Timestamp("2026-01-02"), None]),
+    (pd.Series([[1, 2], {"a": 3}, pd.NA], dtype=object), [[1, 2], {"a": 3}, None]),
+])
+def test_typed_column_precedes_records_and_preserves_cells(values, expected, monkeypatch):
+    frame = pd.DataFrame({"value": values})
+    with monkeypatch.context() as patch:
+        patch.setattr(pd.DataFrame, "to_dict", lambda *a, **kw: pytest.fail("Built records for a column"))
+        shapes = _shapes(frame)
+        assert next(shapes) == expected
+    assert list(shapes) == [[{"value": value} for value in expected]]
+
+
+def test_typed_shapes_try_the_cell_then_column_then_row_then_records():
+    frame = pd.DataFrame({"x": [float("nan")]})
+    assert list(_shapes(frame)) == [None, [None], {"x": None}, [{"x": None}]]
+    frame["y"] = 1
+    assert list(_shapes(frame)) == [{"x": None, "y": 1}, [{"x": None, "y": 1}]]
+    assert list(_shapes(frame.iloc[:0])) == []
+    assert list(_shapes(None)) == []
+
+
+async def test_returns_can_fall_back_from_a_column_to_records_without_another_call(source):
+    model = Scripted(
+        DESCRIBE,
+        [ToolCallPart("add_sql", {"source": "data", "name": "total", "sql": TOTAL}, tool_call_id="t")],
+        [TextPart("35.")],
+    )
+    answer = await aask(source, "What is the total?", returns=list[dict[str, int]], llm=model.model)
+    assert answer.result == [{"total": 35}]
+    assert len(model.requests) == len(answer.usage.records) == 3
 
 
 class Leader(pydantic.BaseModel):
