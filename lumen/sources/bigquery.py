@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import datetime
 import json
 import threading
@@ -26,7 +27,8 @@ except ImportError as e:
 from tqdm import tqdm
 
 from ..transforms.sql import SQLFilter, SQLMinMax
-from .base import BaseSQLSource, cached
+from ..util import to_backend
+from .base import BaseSQLSource, QueryTimeoutError, cached
 
 
 class BigQuerySource(BaseSQLSource):
@@ -268,11 +270,28 @@ class BigQuerySource(BaseSQLSource):
             kwargs['job_config'] = self._build_query_config(params)
         job = self._sql_client.query(sql_query, *args, **kwargs)
 
-        while not job.done():
-            await asyncio.sleep(0.1)
-            job.reload()
+        try:
+            while not job.done():
+                await asyncio.sleep(0.1)
+                job.reload()
+        except asyncio.CancelledError:
+            # A job left running keeps using, and billing, warehouse slots after the caller gave up
+            with contextlib.suppress(Exception):
+                job.cancel()
+            raise
 
         return job.to_dataframe()
+
+    async def execute_with_timeout(self, sql_query: str, timeout: float | None, fetch: bool = False):
+        """
+        Executes a SQL query as a BigQuery job, cancelling the job if it
+        does not finish within `timeout` seconds.
+        """
+        try:
+            df = await asyncio.wait_for(self.execute_async(sql_query), timeout)
+        except TimeoutError as e:
+            raise QueryTimeoutError(f"The query did not finish within {timeout} seconds.") from e
+        return to_backend(df, self.dataframe_backend) if fetch else df
 
     def get_tables(self) -> list[str]:
         """Get a list of available tables for the project.
