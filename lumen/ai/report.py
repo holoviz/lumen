@@ -1250,6 +1250,7 @@ class Report(TaskGroup):
         for out in self._export_views:
             if (plain_heading := getattr(out, "_docx_heading", None)) is not None:
                 pending.append(plain_heading)
+                flush_headers()
                 continue
             if isinstance(out, Typography):
                 obj = out.object or ""

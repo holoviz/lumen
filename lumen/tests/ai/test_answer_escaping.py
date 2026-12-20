@@ -188,3 +188,24 @@ def test_word_report_headings_are_the_question_as_typed(question):
     document = docx.Document(io.BytesIO(conversation.to_report("Chat").to_docx()))
     headings = [p.text for p in document.paragraphs if p.style.name == "Heading 2"]
     assert headings == [question]
+
+
+def test_word_report_keeps_the_last_question_when_the_answer_is_a_table():
+    docx = pytest.importorskip("docx")
+    import io
+
+    from lumen.pipeline import Pipeline
+    from lumen.views import Table
+    source = read({"t": pd.DataFrame({"a": [1]})})
+    questions = ["Price $5?", "List rows under $5?"]
+    conversation = chat(source)
+    conversation.answers = [
+        Answer(question=questions[0], value="Costs $5", status="success"),
+        Answer(
+            question=questions[1], value="", status="success",
+            view=Table(pipeline=Pipeline(source=source, table="t")),
+        ),
+    ]
+    document = docx.Document(io.BytesIO(conversation.to_report("Chat").to_docx()))
+    headings = [p.text for p in document.paragraphs if p.style.name == "Heading 2"]
+    assert headings == questions
