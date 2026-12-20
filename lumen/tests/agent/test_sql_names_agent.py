@@ -22,9 +22,9 @@ from .test_agent import BY_REGION, TABLES
 
 
 @pytest.fixture
-def session():
+def session(source):
     session = AgentSession(
-        DuckDBSource(uri=":memory:", tables=TABLES), FunctionModel(lambda m, i: ModelResponse([TextPart("")]))
+        source, FunctionModel(lambda m, i: ModelResponse([TextPart("")]))
     )
     yield session
     session.close()

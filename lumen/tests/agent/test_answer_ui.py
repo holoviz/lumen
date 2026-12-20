@@ -65,11 +65,6 @@ async def retried(coro):
 
 
 @pytest.fixture
-def source():
-    return DuckDBSource(uri=":memory:", tables=TABLES)
-
-
-@pytest.fixture
 def session(source):
     session = AgentSession(source, FunctionModel(lambda m, i: ModelResponse([TextPart("")])))
     session.editor.dashboard = AssetModel(asset_id="chat", user_id="me", title="Orders", kind="chat")

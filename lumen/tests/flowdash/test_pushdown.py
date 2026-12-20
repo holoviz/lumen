@@ -37,6 +37,12 @@ from lumen.tests.threads import collect
 SPEC = {"mark": "bar", "encoding": {"x": {"field": "category", "type": "nominal"}, "y": {"field": "amount", "type": "quantitative"}}}
 
 
+@pytest.fixture
+def source(sales):
+    sales.clear_cache()
+    return sales
+
+
 def output(ops, name, port):
     return read_output(ops, name, port)
 

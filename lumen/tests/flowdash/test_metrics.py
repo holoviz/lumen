@@ -76,9 +76,11 @@ def values_sql():
     return f"SELECT * FROM (VALUES {rows}) AS t(p_name, t_state, p_year, online, t_cap)"
 
 
-@pytest.fixture
+@pytest.fixture(scope="module")
 def duck():
-    return DuckDBSource(uri=":memory:", tables={"turbines": values_sql()})
+    source = DuckDBSource(uri=":memory:", tables={"turbines": values_sql()})
+    yield source
+    source.close()
 
 
 @pytest.fixture

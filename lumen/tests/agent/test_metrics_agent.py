@@ -50,9 +50,9 @@ metrics:
 
 
 @pytest.fixture
-def session():
+def session(source):
     metrics = read_metrics(parse_project(PROJECT, "flowdash.yaml"))
-    session = AgentSession(DuckDBSource(uri=":memory:", tables=TABLES),
+    session = AgentSession(source,
                            FunctionModel(lambda m, i: ModelResponse([TextPart("")])), metrics=metrics)
     yield session
     session.close()

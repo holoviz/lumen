@@ -10,6 +10,21 @@ import yaml
 TABLES = {"sales": "SELECT * FROM (VALUES ('A', 10), ('B', 20), ('A', 5)) AS t(category, amount)"}
 
 
+def pytest_ignore_collect(collection_path, config):
+    if collection_path.match("test_ui_*.py") and not config.getoption("--ui"):
+        return True
+
+
+@pytest.hookimpl(tryfirst=True)
+def pytest_collection_modifyitems(config, items):
+    for item in items:
+        if item.path.match("flowdash/test_ui_*.py"):
+            item.add_marker(pytest.mark.ui)
+            # Explicit file arguments bypass pytest_ignore_collect.
+            if not config.getoption("--ui"):
+                item.add_marker(pytest.mark.skip(reason="Pass --ui to run browser tests"))
+
+
 @pytest.fixture
 def executed(monkeypatch):
     """The statements DuckDB sources fetch results for, whitespace collapsed."""
@@ -25,10 +40,23 @@ def executed(monkeypatch):
     return queries
 
 
+def _sales():
+    duckdb_source = pytest.importorskip("lumen.sources.duckdb")
+    return duckdb_source.DuckDBSource(uri=":memory:", tables=TABLES.copy())
+
+
+@pytest.fixture(scope="module")
+def sales():
+    source = _sales()
+    yield source
+    source.close()
+
+
 @pytest.fixture
 def source():
-    duckdb_source = pytest.importorskip("lumen.sources.duckdb")
-    return duckdb_source.DuckDBSource(uri=":memory:", tables=TABLES)
+    source = _sales()
+    yield source
+    source.close()
 
 
 @pytest.fixture

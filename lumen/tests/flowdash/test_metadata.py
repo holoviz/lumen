@@ -121,7 +121,9 @@ def isolated_stats_store(tmp_path):
 
 @pytest.fixture
 def source():
-    return DuckDBSource(uri=":memory:", tables=dict(TABLES), name="shop")
+    source = DuckDBSource(uri=":memory:", tables=dict(TABLES), name="shop")
+    yield source
+    source.close()
 
 
 @pytest.fixture

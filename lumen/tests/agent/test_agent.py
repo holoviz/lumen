@@ -56,8 +56,8 @@ BAR = {"mark": "bar", "title": "Total by region", "encoding": {"x": {"field": "r
 
 
 @pytest.fixture
-def session():
-    session = AgentSession(DuckDBSource(uri=":memory:", tables=TABLES), FunctionModel(lambda m, i: ModelResponse([TextPart("")])))
+def session(source):
+    session = AgentSession(source, FunctionModel(lambda m, i: ModelResponse([TextPart("")])))
     yield session
     session.close()
 
@@ -1001,8 +1001,10 @@ ROW_COUNTS = "SELECT 'customers' AS \"table\", COUNT(*) AS n FROM customers UNIO
 def empty(session):
     """A dashboard without source nodes whose app provides ``data`` and ``energy``, as ``lumen serve`` does."""
     session.ops.remove_node("data")
-    bind_source(session.editor, DuckDBSource(uri=":memory:", tables=PLANTS), "energy")
-    return session
+    energy = DuckDBSource(uri=":memory:", tables=PLANTS)
+    bind_source(session.editor, energy, "energy")
+    yield session
+    energy.close()
 
 
 async def test_tools_read_the_apps_sources_without_source_nodes(ctx, empty):
@@ -1400,9 +1402,11 @@ POINTS = {
 
 @pytest.fixture
 def turbines():
-    session = AgentSession(DuckDBSource(uri=":memory:", tables=TURBINES), FunctionModel(lambda m, i: ModelResponse([TextPart("")])))
+    source = DuckDBSource(uri=":memory:", tables=TURBINES)
+    session = AgentSession(source, FunctionModel(lambda m, i: ModelResponse([TextPart("")])))
     yield session
     session.close()
+    source.close()
 
 
 async def test_add_map_places_a_checked_map_and_previews_it(turbines):

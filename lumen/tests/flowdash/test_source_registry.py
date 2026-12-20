@@ -68,7 +68,7 @@ def csv_file(tmp_path):
 
 
 @pytest.fixture
-def postgres(monkeypatch):
+def postgres(monkeypatch, request):
     """PostgreSQL with a driver, whose SQLAlchemySource is a DuckDB database that checks the password."""
     built = []
 
@@ -76,7 +76,9 @@ def postgres(monkeypatch):
         built.append({"url": url, **params})
         if PASSWORD not in url:
             raise RuntimeError(f"password authentication failed for {url}")
-        return DuckDBSource(uri=":memory:", tables={"orders": "SELECT 1 AS id, 30 AS amount"})
+        db = DuckDBSource(uri=":memory:", tables={"orders": "SELECT 1 AS id, 30 AS amount"})
+        request.addfinalizer(db.close)
+        return db
 
     real = connectors_module._importable
     monkeypatch.setattr(connectors_module, "_importable", lambda *m: "psycopg2" in m or real(*m))

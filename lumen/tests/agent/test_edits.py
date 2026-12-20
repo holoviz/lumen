@@ -60,8 +60,8 @@ def script(*responses):
 
 
 @pytest.fixture
-def session():
-    session = AgentSession(DuckDBSource(uri=":memory:", tables=TABLES), FunctionModel(lambda m, i: ModelResponse([TextPart("")])))
+def session(source):
+    session = AgentSession(source, FunctionModel(lambda m, i: ModelResponse([TextPart("")])))
     yield session
     session.close()
 

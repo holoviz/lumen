@@ -1767,7 +1767,7 @@ assert not loaded, f"Unexpectedly imported: {{loaded}}"
 assert callable(app.agent_report_context)
 app.editor.dispose()
 """
-    subprocess.run([sys.executable, "-c", code], check=True)
+    subprocess.run([sys.executable, "-c", code], check=True, timeout=60)
 
 
 def test_lazy_report_context_loads_on_first_call(csv):

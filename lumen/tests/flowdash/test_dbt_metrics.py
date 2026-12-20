@@ -62,7 +62,9 @@ def fresh_cache():
 
 @pytest.fixture
 def warehouse():
-    return DuckDBSource(uri=":memory:", tables={"orders": ORDERS_SQL}, name="warehouse")
+    source = DuckDBSource(uri=":memory:", tables={"orders": ORDERS_SQL}, name="warehouse")
+    yield source
+    source.close()
 
 
 def _dims():

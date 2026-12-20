@@ -105,9 +105,11 @@ class GridSource(DuckDBSource):
         return {"air": "K"} if table == "air" else {}
 
 
-@pytest.fixture
-def source():
-    return GridSource(uri=":memory:", tables=TABLES)
+@pytest.fixture(scope="module")
+def read_only_source():
+    source = GridSource(uri=":memory:", tables=TABLES.copy())
+    yield source
+    source.close()
 
 
 @pytest.fixture
@@ -487,6 +489,7 @@ def places(request):
     session = AgentSession(source, FunctionModel(lambda m, i: ModelResponse([TextPart("")])))
     yield SimpleNamespace(deps=session.deps)
     session.close()
+    source.close()
 
 
 async def test_a_spatial_self_join_without_a_predicate_is_reviewed_once(places):
@@ -750,7 +753,7 @@ async def test_none_leaves_out_the_metric_advice(ctx, monkeypatch):
 
 
 @pytest.fixture
-def analysis_session():
+def analysis_session(source):
     pytest.importorskip("instructor")
     from lumen.ai.analysis import Analysis
 
@@ -787,7 +790,7 @@ def analysis_session():
             return pipeline.data
 
     session = AgentSession(
-        DuckDBSource(uri=":memory:", tables=TABLES), FunctionModel(lambda m, i: ModelResponse([TextPart("")])),
+        source, FunctionModel(lambda m, i: ModelResponse([TextPart("")])),
         analyses=[Passthrough, Renamed, Disguised, Spread, Amounts],
     )
     yield session

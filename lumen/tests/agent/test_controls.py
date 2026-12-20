@@ -79,8 +79,8 @@ def _model():
 
 
 @pytest.fixture
-def session():
-    session = AgentSession(DuckDBSource(uri=":memory:", tables=TABLES), _model())
+def session(source):
+    session = AgentSession(source, _model())
     yield session
     session.close()
 

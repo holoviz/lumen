@@ -43,10 +43,10 @@ metrics:
 
 
 @pytest.fixture
-def session():
+def session(source):
     model = FunctionModel(lambda m, i: ModelResponse([TextPart("")]))
     sess = AgentSession(
-        DuckDBSource(uri=":memory:", tables=TABLES), model, metrics=read_metrics(parse_project(METRICS_YAML, {})),
+        source, model, metrics=read_metrics(parse_project(METRICS_YAML, {})),
     )
     yield sess
     sess.close()

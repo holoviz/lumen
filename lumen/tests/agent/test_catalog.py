@@ -17,7 +17,6 @@ from lumen.agent.data import (
 from lumen.flowdash import CATALOG_KEY, Catalog, ProjectCatalog
 from lumen.flowdash.catalog_admin import set_assistant
 from lumen.flowdash.project import PROJECT_FILE, load_project
-from lumen.sources.duckdb import DuckDBSource
 
 TABLES = {
     "orders": "SELECT * FROM (VALUES (101, 1, 30, 'paid'), (102, 2, 40, 'open')) AS t(order_id, customer_id, amount, status)",
@@ -32,8 +31,8 @@ class Admin:
 
 
 @pytest.fixture
-def session():
-    session = AgentSession(DuckDBSource(uri=":memory:", tables=TABLES), FunctionModel(lambda m, i: ModelResponse([TextPart("")])))
+def session(source):
+    session = AgentSession(source, FunctionModel(lambda m, i: ModelResponse([TextPart("")])))
     session.editor.context[CATALOG_KEY] = Catalog({"data": frozenset({"salaries"})})
     yield session
     session.close()

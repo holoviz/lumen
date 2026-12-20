@@ -13,7 +13,6 @@ from lumen.agent.data import list_tables
 from lumen.flowdash import (
     AGGREGATE_ID, DERIVE_ID, SORT_ID, TABLE_ID,
 )
-from lumen.sources.duckdb import DuckDBSource
 
 TABLES = {
     "orders": "SELECT * FROM (VALUES (101, 'east', 30), (102, 'east', 20), (103, 'west', 40)) AS t(order_id, region, amount)",
@@ -22,8 +21,8 @@ BAR = {"mark": "bar", "title": "Amount by region", "encoding": {"x": {"field": "
 
 
 @pytest.fixture
-def session():
-    session = AgentSession(DuckDBSource(uri=":memory:", tables=TABLES), FunctionModel(lambda m, i: ModelResponse([TextPart("")])))
+def session(source):
+    session = AgentSession(source, FunctionModel(lambda m, i: ModelResponse([TextPart("")])))
     ops = session.ops
     ops.add_node(TABLE_ID, {"table": "orders"}, name="orders")
     ops.connect("data.source", "orders.source")

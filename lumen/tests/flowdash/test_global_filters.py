@@ -42,7 +42,9 @@ INJECTION = "x') OR 1=1; DROP TABLE sales; --"
 
 @pytest.fixture
 def duckdb_source():
-    return DuckDBSource(uri=":memory:", tables={"sales": SALES})
+    source = DuckDBSource(uri=":memory:", tables={"sales": SALES})
+    yield source
+    source.close()
 
 
 @pytest.fixture

@@ -95,7 +95,8 @@ def project(tmp_path):
     project = load_project(path, {SOURCES_KEY: sources})
     project.context[UPLOADS_KEY] = Uploads(tmp_path / "uploads", sources, project=project)
     project.context[METRICS_KEY] = ProjectMetrics(project)
-    return project
+    yield project
+    source.close()
 
 
 def page(project, path="", search="", admin=False, **params):

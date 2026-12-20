@@ -13,7 +13,6 @@ from lumen.agent import AgentSession, _graph
 from lumen.agent.assistant import INSTRUCTIONS
 from lumen.agent.authoring import add_chart, add_sql, update_chart
 from lumen.flowdash.chart_design import OTHER
-from lumen.sources.duckdb import DuckDBSource
 
 STATES = ", ".join(f"('S{i:02d}', {i}.5, DATE '2024-01-{i + 1:02d}', {2000 + i})" for i in range(22))
 TABLES = {"capacity": f"SELECT * FROM (VALUES {STATES}) AS t(state, capacity_mw, day, p_year)"}
@@ -22,8 +21,8 @@ BY_STATE = {"mark": "bar", "encoding": {"x": {"field": "state", "type": "nominal
 
 
 @pytest.fixture
-def session():
-    session = AgentSession(DuckDBSource(uri=":memory:", tables=TABLES), FunctionModel(lambda m, i: ModelResponse([TextPart("")])))
+def session(source):
+    session = AgentSession(source, FunctionModel(lambda m, i: ModelResponse([TextPart("")])))
     yield session
     session.close()
 

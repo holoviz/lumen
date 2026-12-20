@@ -106,13 +106,15 @@ def _component(ops, name):
 
 @pytest.fixture
 def duck():
-    return DuckDBSource(
+    source = DuckDBSource(
         uri=":memory:",
         tables={
             "sales": ("SELECT * FROM (VALUES ('A', 10), ('A', 5), ('B', 20)) AS t(category, amount)"),
             "names": "SELECT * FROM (VALUES ('alice'), ('bob')) AS t(label)",
         },
     )
+    yield source
+    source.close()
 
 
 def _setup(duck, analyses=None):

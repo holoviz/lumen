@@ -89,9 +89,9 @@ class HighVolumeOnly(Analysis):
 
 
 @pytest.fixture
-def session():
+def session(source):
     sess = AgentSession(
-        DuckDBSource(uri=":memory:", tables=TABLES),
+        source,
         FunctionModel(lambda m, i: ModelResponse([TextPart("")])),
         analyses=[NormalizeAmount, TopCategories, ExecutiveCard, InternalOnly, HighVolumeOnly],
     )

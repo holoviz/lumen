@@ -44,7 +44,9 @@ def turbines_sql():
 
 @pytest.fixture
 def duck():
-    return DuckDBSource(uri=":memory:", tables={"turbines": turbines_sql()})
+    source = DuckDBSource(uri=":memory:", tables={"turbines": turbines_sql()})
+    yield source
+    source.close()
 
 
 @pytest.fixture

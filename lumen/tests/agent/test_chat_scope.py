@@ -30,8 +30,8 @@ TABLES = {
 
 
 @pytest.fixture
-def session():
-    session = AgentSession(DuckDBSource(uri=":memory:", tables=TABLES), FunctionModel(lambda m, i: ModelResponse([TextPart("")])))
+def session(source):
+    session = AgentSession(source, FunctionModel(lambda m, i: ModelResponse([TextPart("")])))
     session.editor.dashboard = AssetModel(asset_id="chat", user_id="me", title="Orders", kind="chat")
     yield session
     session.close()

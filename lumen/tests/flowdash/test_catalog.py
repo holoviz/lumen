@@ -51,7 +51,9 @@ class Admin:
 
 @pytest.fixture
 def source():
-    return DuckDBSource(uri=":memory:", tables=TABLES, name="shop")
+    source = DuckDBSource(uri=":memory:", tables=TABLES, name="shop")
+    yield source
+    source.close()
 
 
 @pytest.fixture

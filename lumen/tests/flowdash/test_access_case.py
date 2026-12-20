@@ -59,6 +59,7 @@ def editor():
     bind_identity(editor, FINANCE)
     yield editor, hr
     editor.dispose()
+    hr.close()
 
 
 def test_restricted_and_hidden_tables_match_listed_names_in_any_case(editor):

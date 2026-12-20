@@ -55,7 +55,7 @@ def secret_key(monkeypatch):
 
 
 @pytest.fixture
-def warehouse(monkeypatch):
+def warehouse(monkeypatch, request):
     """A connector, like Snowflake's, whose source is a small DuckDB database, recording the values it is built with."""
     built = []
 
@@ -63,7 +63,9 @@ def warehouse(monkeypatch):
         built.append(dict(values))
         if values.get("password") != PASSWORD:
             raise RuntimeError(f"Login failed for {values.get('user')} with password {values.get('password')}")
-        return DuckDBSource(uri=":memory:", tables={"orders": "SELECT 1 AS id, 30 AS amount"})
+        db = DuckDBSource(uri=":memory:", tables={"orders": "SELECT 1 AS id, 30 AS amount"})
+        request.addfinalizer(db.close)
+        return db
 
     connector = Connector(
         name="warehouse", label="Warehouse",
@@ -692,13 +694,15 @@ def test_closing_the_dialog_from_the_browser_forgets_the_secrets_typed(project):
 
 
 @pytest.fixture
-def sqlalchemy_source(monkeypatch):
+def sqlalchemy_source(monkeypatch, request):
     """The URLs and parameters PostgreSQL builds its SQLAlchemySource with, given a psycopg2 driver."""
     built = []
 
     def source(url, **params):
         built.append({"url": url, **params})
-        return DuckDBSource(uri=":memory:", tables={"orders": "SELECT 1 AS id"})
+        db = DuckDBSource(uri=":memory:", tables={"orders": "SELECT 1 AS id"})
+        request.addfinalizer(db.close)
+        return db
 
     real = connectors_module._importable
     monkeypatch.setattr(connectors_module, "_importable", lambda *m: "psycopg2" in m or real(*m))

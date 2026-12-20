@@ -30,7 +30,9 @@ TABLES = {
 def context():
     shop = DuckDBSource(uri=":memory:", tables=TABLES, name="shop")
     fleet = DuckDBSource(uri=":memory:", tables={"turbines": "SELECT 1 AS t_cap"}, name="fleet")
-    return {SOURCES_KEY: {"shop": shop, "fleet": fleet}, SOURCE_ALIASES_KEY: {"data": "shop"}}
+    yield {SOURCES_KEY: {"shop": shop, "fleet": fleet}, SOURCE_ALIASES_KEY: {"data": "shop"}}
+    shop.close()
+    fleet.close()
 
 
 def _dashboard(store, title, items, edges=(), owner="ana", permission=None):
@@ -335,13 +337,15 @@ def secret_key(monkeypatch):
 
 
 @pytest.fixture
-def opened(monkeypatch):
+def opened(monkeypatch, request):
     """Connecting reads any location into a small DuckDB source, keeping the locations it was given."""
     seen = []
 
     def fake_open(self, location, ref):
         seen.append(location)
-        return DuckDBSource(uri=":memory:", tables={"readings": "SELECT 1 AS kw"}, name=ref)
+        db = DuckDBSource(uri=":memory:", tables={"readings": "SELECT 1 AS kw"}, name=ref)
+        request.addfinalizer(db.close)
+        return db
 
     monkeypatch.setattr(Uploads, "_open", fake_open)
     return seen
