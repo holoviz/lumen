@@ -12,7 +12,7 @@ from . import blobs
 from .models import DocumentError, Version
 from .policy import unavailable
 from .progress import Failure, Progress
-from .store import SQLiteStore, Target
+from .store import _CURRENT, SQLiteStore, Target
 
 HOSTED_PROFILE = 'podman-v1:'
 _MAX_ATTEMPTS = 4
@@ -128,6 +128,13 @@ class JobQueue:
         if not row:
             raise unavailable()
         self.store._collection(db, row['collection_id'])
+        # The document's own access too, which a host may withdraw for one document of a collection
+        current = db.execute(
+            _CURRENT + ' AND d.collection_id = ? AND d.external_id = ?',
+            (self.store.project, row['collection_id'], row['external_id']),
+        ).fetchone()
+        if current is not None and not self.store._allowed(current, write=True):
+            raise unavailable()
         return row
 
     def progress(self, job_id: str) -> Progress:

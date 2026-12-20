@@ -44,11 +44,13 @@ def visible_dashboards(app: t.Any) -> list[t.Any]:
     """
     from panel_flowdash.value_text import error_text
 
+    from .access import is_admin
+
     store = getattr(app, "store", None)
     if store is None:
         return []
     try:
-        if getattr(app, "is_admin", False):
+        if is_admin(app):
             return list(store.all_assets())
         identity = getattr(app, "identity", None)
         if identity is None:

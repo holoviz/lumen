@@ -591,7 +591,8 @@ class MetricPage(Viewer):
 
     def run(self) -> t.Any:
         """Run the metric with the inputs, off the event loop, and show the result."""
-        from .metrics_edit import try_metric
+        from .access import can_access_metric
+        from .metrics_edit import PreviewResult, try_metric
         from .nodes import in_background
 
         query = self.query()
@@ -599,6 +600,10 @@ class MetricPage(Viewer):
         self._run_button.loading = True
 
         def work():
+            # Access may have been revoked since the page opened
+            if not can_access_metric(self.status, self.context, app=self.app):
+                result.append(PreviewResult("Try it", error="You no longer have access to this metric."))
+                return
             result.append(try_metric(self.metric, self.context, query))
 
         def done():

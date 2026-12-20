@@ -519,7 +519,9 @@ class MetricEditor(Viewer):
         if problems:
             self.show_problems(problems)
             return []
-        problems, results = preview_metric(self.project, self.metric_name or "preview", spec, self._dimension.value)
+        problems, results = preview_metric(
+            self.project, self.metric_name or "preview", spec, self._dimension.value, app=self._app,
+        )
         general = self.show_problems(problems)
         _, dimensions = _fields(spec)
         declared = spec.get("dimensions")

@@ -26,7 +26,9 @@ access so a metric cannot silently bypass restrictions on its underlying data.
 from __future__ import annotations
 
 import logging
+import time
 import typing as t
+import weakref
 
 from collections.abc import (
     Callable, Collection, Mapping, Sequence,
@@ -43,6 +45,11 @@ logger = logging.getLogger(__name__)
 # Editor context keys attached per session by ``attach_access`` / ``bind_identity``.
 IDENTITY_KEY = "lumen.identity"
 ADMIN_KEY = "lumen.is_admin"
+
+# Seconds a session's admin status is trusted before the project file is read again.
+ADMIN_RECHECK = 30.0
+# When each session's admin status was last checked, and what it was.
+_ADMIN_CHECKED: weakref.WeakKeyDictionary[t.Any, tuple[float, bool]] = weakref.WeakKeyDictionary()
 
 ACCESS_KEYS = frozenset({"allow_users", "allow_groups", "deny_users", "deny_groups"})
 
@@ -146,9 +153,10 @@ def session_is_admin(context: Mapping[str, t.Any] | None = None, *, app: t.Any =
     """
     Whether the current session has admin privileges, from ``app`` or
     ``context`` (or ``dashboard_context()``), as found when the session
-    started: reading access is checked on every edit, so it does not read the
-    project file again. Saves and admin actions use ``is_admin``, which does.
-    Fails closed on errors.
+    started and checked again at most every ``ADMIN_RECHECK`` seconds:
+    reading access is checked on every edit, so it does not read the
+    project file each time. Saves and admin actions use ``is_admin``, which
+    does. Fails closed on errors.
     """
     if app is not None:
         return _session_admin(app)
@@ -169,14 +177,34 @@ def session_is_admin(context: Mapping[str, t.Any] | None = None, *, app: t.Any =
 
 
 def _session_admin(app: t.Any) -> bool:
-    """``app``'s admin status as found when its session started, False when it has none or the check fails."""
+    """
+    ``app``'s admin status as found when its session started, checked again
+    with the project file read at most every ``ADMIN_RECHECK`` seconds, so
+    an admin removed from the project stops reading what only admins may
+    within that time. False when it has none or a check fails.
+    """
     try:
-        return bool(getattr(app, "is_admin", False))
+        started = bool(getattr(app, "is_admin", False))
     except Exception as exc:
         from panel_flowdash.value_text import error_text
 
         logger.warning("Could not check session admin status: %s", error_text(exc))
         return False
+    if not started or not callable(getattr(app, "still_admin", None)):
+        return started
+    now = time.monotonic()
+    try:
+        checked = _ADMIN_CHECKED.get(app)
+    except TypeError:
+        checked = None
+    if checked is not None and now - checked[0] < ADMIN_RECHECK:
+        return checked[1]
+    value = is_admin(app)
+    try:
+        _ADMIN_CHECKED[app] = (now, value)
+    except TypeError:
+        pass
+    return value
 
 
 class _LazyAdmin:

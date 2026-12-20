@@ -359,6 +359,7 @@ class CatalogSettings(Viewer):
         metrics computed from it, by source ref and table.
         """
         if self._usage is None:
+            from .access import can_access_metric
             from .data import metric_tables, table_usage, visible_dashboards
             from .metrics import DBT_KEY
             from .metrics_edit import raw_section as metrics_section
@@ -371,6 +372,8 @@ class CatalogSettings(Viewer):
                 section = {}
             for name, spec in section.items():
                 if name == DBT_KEY:
+                    continue
+                if not can_access_metric(spec, context, app=self._app):
                     continue
                 for key in metric_tables(spec, context):
                     metrics.setdefault(key, []).append(str(name))
@@ -512,8 +515,13 @@ class CatalogSettings(Viewer):
         Invalidate cached schema, metadata and stats for ``ref`` and read its
         tables fresh in the background, profiling only the first few.
         """
+        from .access import can_access_source
+
         source = self.sources().get(ref)
         if source is None or not self._may_refresh():
+            return
+        # An explicit deny holds for admins too
+        if not can_access_source(source, self.project.context or {}, app=self._app):
             return
         for row in self.rows():
             if row["ref"] == ref:
@@ -551,8 +559,12 @@ class CatalogSettings(Viewer):
 
     def refresh_table(self, ref: str, table: str) -> None:
         """Invalidate cached schema, metadata and stats for one table and read them fresh."""
+        from .access import can_access_table
+
         source = self.sources().get(ref)
         if source is None or not self._may_refresh():
+            return
+        if not can_access_table(source, table, self.project.context or {}, app=self._app):
             return
         self._infos[(ref, table)] = TableInfo(loading=True)
         is_open = self.selected == (ref, table)
