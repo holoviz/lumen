@@ -27,7 +27,7 @@ from .jobs import HOSTED_PROFILE, JobQueue, TransientError
 from .library import DocumentLibrary, pdf_pages
 from .models import DocumentError, Version
 from .policy import unavailable
-from .progress import SyncProgress
+from .progress import Failure, SyncProgress
 from .strategy import ReadPolicy
 
 _SCHEMA = (
@@ -113,6 +113,8 @@ class SyncJob:
             self.store._collection(db, collection)
             for statement in _SCHEMA:
                 db.execute(statement)
+            if not any(r['name'] == 'failure' for r in db.execute('PRAGMA table_info(sync_work)')):
+                db.execute('ALTER TABLE sync_work ADD COLUMN failure TEXT')
             db.execute('INSERT OR IGNORE INTO sync_jobs(collection_id, source, state) VALUES (?, ?, ?)',
                        (collection, connector.source_id, 'idle'))
             self._job(db)
@@ -143,7 +145,7 @@ class SyncJob:
                 return None
             if row['retry_at'] is not None and row['retry_at'] > now:
                 return None
-            if row['state'] == 'paused' and not confirm:
+            if row['state'].startswith('held_') or (row['state'] == 'paused' and not confirm):
                 return None
             revision = self.store._collection(db, self.collection)['policy_revision']
             resume = (
@@ -194,6 +196,35 @@ class SyncJob:
             self._job(db)
             db.execute("UPDATE sync_work SET priority=1 WHERE collection_id=? AND external_id=? AND state='queued'",
                        (self.collection, external_id))
+
+    def pause(self):
+        """Fence the current lease without approving an over-cap discovery."""
+        with self.store.transaction(write=True) as db:
+            row = self._job(db)
+            if row['state'] not in ('discovering', 'indexing'):
+                raise unavailable()
+            db.execute("UPDATE sync_jobs SET state='held_' || state, token=NULL, expires=NULL WHERE collection_id=?",
+                       (self.collection,))
+
+    def resume(self):
+        with self.store.transaction(write=True) as db:
+            row = self._job(db)
+            if not row['state'].startswith('held_'):
+                raise unavailable()
+            db.execute('UPDATE sync_jobs SET state=? WHERE collection_id=?',
+                       (row['state'].removeprefix('held_'), self.collection))
+
+    def retry_failed(self):
+        """Retry this scan's failed files, never a partial listing or a stale grant."""
+        with self.store.transaction(write=True) as db:
+            row = self._job(db)
+            if (row['state'] != 'failed' or row['cursor'] or row['token'] or row['profile'] != self.profile or
+                    row['revision'] != self.store._collection(db, self.collection)['policy_revision']):
+                raise unavailable()
+            if not db.execute("UPDATE sync_work SET state='queued', failure=NULL "
+                              "WHERE collection_id=? AND state='failed'", (self.collection,)).rowcount:
+                raise unavailable()
+            db.execute("UPDATE sync_jobs SET state='indexing' WHERE collection_id=?", (self.collection,))
 
     def cancel(self):
         with self.store.transaction(write=True) as db:
@@ -333,7 +364,11 @@ class SyncJob:
                 else:
                     self._hide(db, '1', ())
             if item:
+                code = exc.code if isinstance(exc, DocumentError) else Failure.UNAVAILABLE
+                failure = Failure(code) if isinstance(code, str) and code in Failure else Failure.FAILED
                 self._mark(db, item, 'failed')
+                db.execute("UPDATE sync_work SET failure=? WHERE collection_id=? AND external_id=?",
+                           (failure, self.collection, item.external_id))
             else:
                 db.execute("UPDATE sync_jobs SET state='failed', finished=? WHERE collection_id=?",
                            (self.queue.clock(), self.collection))

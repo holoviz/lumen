@@ -590,6 +590,7 @@ def build_project_routes(
             except (ValueError, TypeError, OSError, RuntimeError):
                 problem = candidate.problem(("documents",), "Check private document storage and input roots.")
                 raise ProjectError([problem]) from None
+        _with_data_section(routing)
         routes = FlowDashApp.build_routes(
             project_dir=str(directory), project=candidate, registry={},
             store=AssetStore(str(db_path)),

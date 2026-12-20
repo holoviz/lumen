@@ -197,6 +197,12 @@ Run `lumen serve flowdash.yaml` with your Panel sign-in options and a single Tor
 
 When `app.editor.context["lumen.document_session"]` is present, server-side integrations can call `list()` on it to get the file metadata visible to that session. An admin can call `create_collection()` to get a private collection ID, but cannot read another person's private files. Only the owner, while still an admin, can change sharing with `set_policy(collection_id, Policy(readers=frozenset({"bob"})))` using `lumen.documents.policy.Policy`. A document policy can narrow that grant. `for_assistant(model, consent=True)` also requires a listed model, assistant permission and `assistant=True` on every applicable stored policy.
 
+Open **Data > Documents** (`/data/documents`) to browse the files you can read. Filter by name, collection, type or status. **Direct** means the file has no saved index. Open a **Ready** PDF to read the indexed text by page, with its version and character offsets. The browser never opens a file path or a PDF URL. While a replacement is indexing or if it fails, you can still read the last good version unless access was withdrawn.
+
+As a named admin, choose **Connect folder**, an approved root alias and optionally a relative subfolder. Enter comma-separated filename patterns such as `Report*.pdf, Summary*.PDF` to narrow the recursive scan. **Estimate** counts matching PDFs and bytes without downloading files. Choose a manual, hourly, daily or weekly schedule and select **Start sync**. Each connection creates a private collection. Discovery pauses for confirmation above 10,000 files or 25 GiB. You can cancel instead and connect a smaller folder.
+
+Only the collection's admin owner sees the queue and can pause, resume, cancel or retry it. Opening a queued file prioritizes it. **Retry failed** retries only the failed files from that scan. Use **Sync now** instead if files have changed. Pausing keeps the checkpoint across restarts. Closing the page stops progress updates, not the sync.
+
 For an existing collection, add entries like these under `documents` using the actual IDs:
 
 ```yaml

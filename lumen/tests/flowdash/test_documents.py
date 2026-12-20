@@ -11,7 +11,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from io import BytesIO
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 import panel as pn
 import pytest
@@ -26,12 +26,14 @@ from tornado.ioloop import IOLoop
 
 from lumen.command.serve import LumenServe
 from lumen.documents import DocumentError
+from lumen.documents.connectors.local import LocalConnector
 from lumen.documents.isolation import PodmanLauncher
 from lumen.documents.models import Version
 from lumen.documents.policy import Access, Policy
 from lumen.flowdash.access import IDENTITY_KEY
 from lumen.flowdash.app import build_project_routes
-from lumen.flowdash.documents import ProjectDocuments
+from lumen.flowdash.documents import PAGE_SIZE, Folder, ProjectDocuments
+from lumen.flowdash.documents_ui import DocumentsView
 from lumen.flowdash.project import (
     DOCUMENT_SERVICE, DOCUMENT_SESSION, ProjectError, load_project,
     parse_project,
@@ -632,3 +634,219 @@ async def test_failed_probe_never_starts_workers(service, monkeypatch):
         await service.start()
     assert not service._tasks and service._scheduler is None
     await service.close()
+
+
+@posix
+def test_library_filters_page_only_permitted_files(service):
+    owner = service.session(app())
+    key = owner.create_collection()
+    private = publish(service, key, "private.pdf")
+    for i in range(PAGE_SIZE + 1):
+        publish(service, key, f"report-{i:02}.pdf")
+    publish(service, key, "notes.txt")
+    owner.set_policy(key, Policy(readers=frozenset({"bob"})))
+    owner.set_policy(key, Policy(), document_id=private)
+    reader = service.session(app("bob", False, ("staff",)))
+    first = reader.library(selected=private)
+    assert len(first.files) == PAGE_SIZE and first.matches == PAGE_SIZE + 2
+    assert first.counts == {"Direct": PAGE_SIZE + 2}
+    assert not first.roots and not first.scans and first.selected is None
+    last = reader.library(collection=key, kind="pdf", name="REPORT", status="Direct", offset=PAGE_SIZE)
+    assert [f.title for f in last.files] == [f"report-{PAGE_SIZE}.pdf"]
+    assert not reader.library(status="Ready").matches
+    assert not reader.library(name="private").matches
+    owner.set_policy(key, Policy())
+    assert not reader.library().collections
+
+
+@posix
+def test_folder_estimate_stays_within_the_root(service, tmp_path):
+    root = tmp_path / CANARY
+    (root / "results").mkdir()
+    (root / "results/report.pdf").write_bytes(b"abc")
+    (root / "results/other.pdf").write_bytes(b"other")
+    (root / "report.pdf").write_bytes(b"not in results")
+    (root / "outside").symlink_to(tmp_path)
+    owner = service.session(app())
+    assert owner.estimate(Folder("annual", "results", "r*.pdf, *.PDF")) == (1, 3, False)
+    for choice in (Folder("unknown"), Folder("annual", "outside"), Folder("annual", "../"),
+                   Folder("annual", str(tmp_path)), Folder("annual", patterns="../*")):
+        with pytest.raises(DocumentError):
+            owner.add_folder(choice)
+
+
+@posix
+async def test_manual_sync_controls_and_restart(service, project, tmp_path, monkeypatch):
+    from lumen.documents.strategy import ReadPolicy
+
+    monkeypatch.setattr(PodmanLauncher, "check", AsyncMock())
+    monkeypatch.setattr("lumen.documents.sync.ReadPolicy", lambda: ReadPolicy(confirm_files=1))
+    monkeypatch.setattr("lumen.flowdash.documents.ReadPolicy", lambda: ReadPolicy(confirm_files=1))
+    started = asyncio.Event()
+    order = []
+    stream = LocalConnector.stream
+
+    async def slow(self, item, limit):
+        order.append(item.label)
+        if len(order) == 1:
+            started.set()
+            await asyncio.Future()
+        async for part in stream(self, item, limit):
+            yield part
+
+    async def validate(self, data):
+        if data == b"B" and order.count("B.pdf") == 1:
+            raise DocumentError("corrupt", CANARY)
+        return 1
+
+    async def read_page(self, data, doc, version, extraction, number):
+        return page(Version(doc, version, extraction, self.profile), data.decode())
+
+    monkeypatch.setattr(LocalConnector, "stream", slow)
+    monkeypatch.setattr(PodmanLauncher, "validate", validate)
+    monkeypatch.setattr(PodmanLauncher, "read_page", read_page)
+    for label in "ABC":
+        (tmp_path / CANARY / f"{label}.pdf").write_bytes(label.encode())
+    owner = service.session(app())
+    await service.start()
+    try:
+        folder = Folder("annual")
+        assert owner.estimate(folder) == (3, 3, True)
+        key = owner.add_folder(folder)
+        await owner.control(key, "sync")
+        await service._tasks[key]
+        assert owner.library().scans[0].state == "paused" and not order
+        reader = service.session(app("bob", False, ("staff",)))
+        assert not reader.library().counts and not reader.library().scans
+        for action in ("sync", "confirm", "pause", "resume", "cancel", "retry"):
+            with pytest.raises(DocumentError):
+                await reader.control(key, action)
+        with pytest.raises(DocumentError):
+            reader.estimate(folder)
+        await owner.control(key, "confirm")
+        await asyncio.wait_for(started.wait(), 5)
+        selected = owner.library().files[2].key
+        owner.library(selected=selected, boost=True)
+        await owner.control(key, "pause")
+        assert not service._due()[1]
+        await owner.control(key, "resume")
+        await service._tasks[key]
+        assert order == ["A.pdf", "C.pdf", "A.pdf", "B.pdf"]
+        snapshot = owner.library(selected=selected)
+        assert snapshot.page.text == "C"
+        assert snapshot.scans[0].errors == {"corrupt": 1}
+        assert snapshot.counts == {"Ready": 2, "Failed": 1}
+        assert CANARY not in repr(snapshot)
+    finally:
+        await service.close()
+    restarted = ProjectDocuments(project)
+    await restarted.start()
+    try:
+        owner = restarted.session(app())
+        await owner.control(key, "retry")
+        await restarted._tasks[key]
+        assert order[4:] == ["B.pdf"]
+        assert owner.library().counts == {"Ready": 3}
+    finally:
+        await restarted.close()
+
+
+@posix
+async def test_scheduled_folder_cancel_keeps_the_next_run(service, monkeypatch):
+    monkeypatch.setattr(PodmanLauncher, "check", AsyncMock())
+    monkeypatch.setattr(service, "_tick", asyncio.Event().wait)
+    owner = service.session(app())
+    await service.start()
+    try:
+        key = owner.add_folder(Folder("annual", seconds=3600))
+        assert key in service._due()[1]
+        await owner.control(key, "cancel")
+        assert key not in service._due()[1]
+        later = time.time() + 3601
+        with patch("lumen.flowdash.documents.time", time=Mock(return_value=later)):
+            assert key in service._due()[1]
+        assert owner.library().scans[0].state == "cancelled"
+    finally:
+        await service.close()
+
+
+@posix
+async def test_progress_clock_only_runs_while_visible_and_busy(service, scheduled, monkeypatch):
+    owner = service.session(app())
+    doc = Document()
+    view = DocumentsView(owner, lambda url: None)
+    thread = threading.get_ident()
+    observed = []
+    library = owner.library
+
+    def read(**query):
+        assert threading.get_ident() != thread
+        observed.append(query)
+        return library(**query)
+
+    monkeypatch.setattr(owner, "library", read)
+    clock = Mock(wraps=asyncio.get_running_loop())
+    clock.time.return_value = 10
+    clock.call_at.side_effect = lambda when, callback: Mock(when=when, run=callback)
+    ticks = []
+    monkeypatch.setattr(doc, "add_next_tick_callback", ticks.append)
+
+    async def advance(when):
+        assert view._timer.when == when
+        clock.time.return_value = when
+        view._timer.run()
+        await view._task
+        ticks.pop()()
+
+    with set_curdoc(doc), patch("lumen.flowdash.documents_ui.asyncio", wraps=asyncio) as api:
+        api.get_running_loop.return_value = clock
+        view.show()
+        await advance(10)
+        assert view._timer is None and len(observed) == 1
+        service._tasks[scheduled] = asyncio.current_task()
+        service._notify()
+        await asyncio.sleep(0)
+        await advance(10.5)
+        card = view._cards[scheduled]
+        service._tasks.clear()
+        await advance(11)
+        assert view._timer is None and view._cards[scheduled] is card
+        view.stop()
+        assert not owner.on_change and not view._watcher
+        view.show()
+        await advance(11.5)
+        assert len(observed) == 4
+        owner.close()
+        assert not owner.on_change and not view._active and not view._watcher
+
+
+@posix
+async def test_failed_update_keeps_text_but_lost_access_hides_it(service, scheduled, tmp_path, monkeypatch):
+    async def read_page(self, data, doc, version, extraction, number):
+        return page(Version(doc, version, extraction, self.profile), "Previous report")
+
+    monkeypatch.setattr(PodmanLauncher, "validate", AsyncMock(return_value=1))
+    monkeypatch.setattr(PodmanLauncher, "read_page", read_page)
+    monkeypatch.setattr(service, "_due", lambda: (None, ()))
+    actor = app()
+    owner = service.session(actor)
+    await service.start()
+    try:
+        await owner.control(scheduled, "sync")
+        await service._tasks[scheduled]
+        original = owner.library().files[0]
+        (tmp_path / CANARY / "report.pdf").write_bytes(b"not a PDF")
+        monkeypatch.setattr(PodmanLauncher, "validate", AsyncMock(side_effect=DocumentError("bad", CANARY)))
+        await owner.control(scheduled, "sync")
+        await service._tasks[scheduled]
+        snapshot = owner.library(selected=original.key)
+        assert snapshot.selected.status == "Failed" and snapshot.selected.version == original.version
+        assert snapshot.page.text == "Previous report"
+        assert snapshot.scans[0].errors == {"failed": 1}
+        actor.still_admin = lambda: False
+        with pytest.raises(DocumentError):
+            await owner.control(scheduled, "retry")
+        with pytest.raises(DocumentError):
+            owner.library(selected=original.key)
+    finally:
+        await service.close()
