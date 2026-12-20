@@ -3260,7 +3260,7 @@ class DataNode(GlobalFilterTarget, LumenNode):
         return data_table(data)
 
 
-
+# Use lumen.flowdash.COMPONENTS for the full library, including transforms and analyses.
 COMPONENTS = {
     SOURCE_ID: SourceNode, TABLE_ID: TableNode, FILTER_ID: FilterNode, SQL_ID: SQLNode,
     DATA_ID: DataNode, METRIC_ID: MetricNode, PARAMETER_ID: ParameterNode,
