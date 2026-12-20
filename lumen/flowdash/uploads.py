@@ -489,14 +489,28 @@ def check_reference_places(location: str) -> None:
 
 
 def location_secrets(location: str) -> list[str]:
-    """The secrets written out in the resolved ``location``: its password, to mask in what it shows."""
+    """
+    The secrets in ``location``, to mask in what it shows: its password,
+    written out or read from the ``${VARIABLE}`` standing for it.
+    """
     from urllib.parse import unquote, urlsplit
 
-    try:
-        password = urlsplit(location.strip()).password if "://" in location else None
-    except ValueError:
-        return []
-    return [part for part in dict.fromkeys([password, unquote(password)] if password else []) if part]
+    location = location.strip()
+    found: list[str] = []
+    if (match := _PASSWORD_REFERENCE.match(location)) is not None:
+        from .connectors import expand_references
+
+        # Expanded on its own: a password with @, # or ? would cut the expanded location short.
+        try:
+            found.append(expand_references(location[match.end(1):match.end() - 1]))
+        except ValueError:
+            pass
+    else:
+        try:
+            found.append(urlsplit(location).password if "://" in location else None)
+        except ValueError:
+            pass
+    return [part for part in dict.fromkeys(p for value in found if value for p in (value, unquote(value))) if part]
 
 
 def signed_in(app: t.Any) -> bool:
@@ -507,6 +521,13 @@ def signed_in(app: t.Any) -> bool:
     if identity is None:
         identity = getattr(app, "_identity", None)
     return has_sign_in(identity)
+
+
+def _exists(path: str) -> bool:
+    try:
+        return Path(path).exists()
+    except (OSError, ValueError):
+        return False
 
 
 def _without(text: str, secrets: Sequence[str]) -> str:
@@ -529,8 +550,12 @@ def resolved_location(connection: Connection) -> str:
 
     try:
         location = resolve_secret(connection.secret) if connection.secret else connection.location
-        return expand_references(location)
     except (SecretError, ValueError) as exc:
+        raise UploadError(f"Its credentials can't be read, so it is not connected. {exc}") from None
+    check_reference_places(location)
+    try:
+        return expand_references(location)
+    except ValueError as exc:
         raise UploadError(f"Its credentials can't be read, so it is not connected. {exc}") from None
 
 
@@ -1134,13 +1159,6 @@ class Uploads:
         ref = self._ref(name or stem or "source", free=self._broken)
         self._check_location(location, app)
         secrets = location_secrets(location)
-        if _REFERENCE.search(location):
-            from .connectors import ConnectorError, expand_references
-
-            try:
-                secrets += location_secrets(expand_references(location.strip()))
-            except (ConnectorError, UploadError):
-                pass
         try:
             source = self._open(location, ref)
             return self._preview(source, ref), source
@@ -1220,16 +1238,10 @@ class Uploads:
                 _, source = self.read_connector(connector, values, name, app=app)
         else:
             location = location.strip()
-            if "://" not in location and Path(location).exists():
+            self._check_location(location, app)
+            if "://" not in location and _exists(location):
                 # A path the app was given is kept whole, so a restart elsewhere still finds it.
                 location = str(Path(location).resolve())
-            from .connectors import ConnectorError, check_references
-
-            try:
-                check_references(location)
-            except ConnectorError as exc:
-                raise UploadError(str(exc)) from None
-            self._check_location(location, app)
             kept, secret = stored_location(location, signed_in=signed_in(app))
             if source is None:
                 _, source = self.read_location(location, name, app=app)

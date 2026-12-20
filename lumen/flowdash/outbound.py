@@ -24,11 +24,12 @@ from __future__ import annotations
 import fnmatch
 import ipaddress
 import os
+import re
 import socket
 
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import parse_qsl, urlsplit
 
 ALLOWED_HOSTS_ENV = "FLOWDASH_CONNECTOR_ALLOWED_HOSTS"
 
@@ -39,7 +40,22 @@ _CLOUD_SCHEMES = ("s3", "gs", "gcs")
 
 _HOST_SCHEMES = ("http", "https", "postgresql", "mysql", "mssql", "oracle")
 
-_FILE_SCHEMES = ("duckdb", "sqlite")
+_DATABASE_SCHEMES = ("postgresql", "mysql", "mssql", "oracle")
+
+# A host name of DNS labels, with no room for a port, path, user or another URL part.
+_HOSTNAME = re.compile(r"^[\w-]+(\.[\w-]+)*$")
+
+# A bucket name as S3 and Google Cloud Storage give them; read as a host by an HTTPS address.
+_BUCKET = re.compile(r"^[a-z0-9][a-z0-9._-]{1,220}[a-z0-9]$")
+
+# Query parameters of a database URL naming another host to connect to.
+_HOST_QUERY = ("host", "hostaddr")
+
+# Query parameters of a database URL reading a file or socket on the server, or a whole other connection.
+_LOCAL_QUERY = frozenset({
+    "unix_socket", "passfile", "pgpassfile", "service", "servicefile", "sslcert", "sslkey", "sslrootcert",
+    "sslcrl", "sslcrldir", "local_infile", "read_default_file", "read_default_group", "odbc_connect",
+})
 
 Resolver = Callable[[str], Sequence[str]]
 
@@ -55,7 +71,7 @@ def _environ(environ: Mapping[str, str] | None) -> Mapping[str, str]:
 def allowed_hosts(environ: Mapping[str, str] | None = None) -> tuple[str, ...]:
     """The host names, patterns and networks the operator allows besides public hosts."""
     value = _environ(environ).get(ALLOWED_HOSTS_ENV, "")
-    return tuple(item.strip().lower() for item in value.split(",") if item.strip())
+    return tuple(item.strip().lower().rstrip(".") for item in value.split(",") if item.strip())
 
 
 def allowed_paths(environ: Mapping[str, str] | None = None) -> tuple[Path, ...]:
@@ -92,11 +108,50 @@ def _listed(host: str, addresses: Sequence[str], patterns: Sequence[str]) -> boo
     return False
 
 
+def host_name(host: str) -> str:
+    """
+    ``host`` as a bare, lower-case host name or address; raises
+    ``OutboundError`` if it is none or carries another part of a URL.
+    """
+    name = (host or "").strip().strip("[]").lower().rstrip(".")
+    if not name:
+        raise OutboundError("The connection names no host.")
+    if _address(name) is None and not _HOSTNAME.match(name):
+        raise OutboundError(f"{host!r} is not a host name.")
+    return name
+
+
+def operator_allows(host: str, environ: Mapping[str, str] | None = None, resolve: Resolver | None = None) -> bool:
+    """
+    Whether the operator lists ``host`` in ``FLOWDASH_CONNECTOR_ALLOWED_HOSTS``,
+    by name, pattern or a network its addresses are all in. Raises
+    ``OutboundError`` if it is not a host name.
+    """
+    host = host_name(host)
+    patterns = allowed_hosts(environ)
+    if _listed(host, [host] if _address(host) else [], patterns):
+        return True
+    networks = any(_network(pattern) for pattern in patterns)
+    if not networks or _address(host) is not None:
+        return False
+    try:
+        addresses = list((resolve or _resolve)(host))
+    except (OSError, UnicodeError):
+        return False
+    return _listed(host, addresses, patterns)
+
+
+def _network(pattern: str) -> bool:
+    try:
+        ipaddress.ip_network(pattern, strict=False)
+    except ValueError:
+        return False
+    return True
+
+
 def check_host(host: str, environ: Mapping[str, str] | None = None, resolve: Resolver | None = None) -> None:
     """Raise ``OutboundError`` unless ``host`` is public or the operator allows it."""
-    host = (host or "").strip().strip("[]").lower().rstrip(".")
-    if not host:
-        raise OutboundError("The connection names no host.")
+    host = host_name(host)
     patterns = allowed_hosts(environ)
     if _listed(host, [host] if _address(host) else [], patterns):
         return
@@ -122,7 +177,10 @@ def check_host(host: str, environ: Mapping[str, str] | None = None, resolve: Res
 
 def check_path(path: str | os.PathLike, environ: Mapping[str, str] | None = None) -> None:
     """Raise ``OutboundError`` unless ``path`` is inside a folder the operator allows."""
-    resolved = Path(path).expanduser().resolve()
+    try:
+        resolved = Path(path).expanduser().resolve()
+    except (OSError, ValueError, RuntimeError):
+        raise OutboundError("That is not a path a file can be read from.") from None
     roots = allowed_paths(environ)
     if any(resolved.is_relative_to(root) for root in roots):
         return
@@ -157,19 +215,64 @@ def check_location(location: str, environ: Mapping[str, str] | None = None, reso
     scheme, rest = location.split("://", 1)
     scheme = scheme.lower()
     if scheme in _CLOUD_SCHEMES:
+        if not _BUCKET.match(rest.split("/", 1)[0]):
+            raise OutboundError(f"{scheme}:// locations name a bucket, e.g. {scheme}://bucket/data.parquet.")
         return
-    if scheme in _FILE_SCHEMES:
-        path = rest[1:] if rest.startswith("/") else rest
-        if path and path != ":memory:":
-            check_path(path.split("?", 1)[0], environ)
+    if scheme == "duckdb":
+        _check_duckdb(location, environ)
+        return
+    if scheme == "sqlite":
+        _check_sqlite(location, environ)
         return
     if scheme.split("+", 1)[0] in _HOST_SCHEMES:
         check_url(location, environ, resolve)
+        if scheme.split("+", 1)[0] in _DATABASE_SCHEMES:
+            _check_database_query(location, environ, resolve)
         return
     raise OutboundError(f"{scheme}:// locations can't be connected here.")
 
 
+def _check_duckdb(location: str, environ: Mapping[str, str] | None) -> None:
+    # ``resolve_data`` opens the rest of a duckdb:/// location as a file, in memory never.
+    path = location.removeprefix("duckdb:///")
+    if path == location or "://" in path:
+        raise OutboundError("A DuckDB location names its file, e.g. duckdb:///data/warehouse.duckdb.")
+    check_path(path, environ)
+
+
+def _check_sqlite(location: str, environ: Mapping[str, str] | None) -> None:
+    # Parsed as SQLAlchemy parses it to connect, so the file checked is the one opened.
+    try:
+        from sqlalchemy.engine import make_url
+    except ImportError:
+        raise OutboundError("SQLite locations need SQLAlchemy.") from None
+    try:
+        url = make_url(location)
+    except Exception:
+        raise OutboundError("That is not a SQLite location, e.g. sqlite:///data/app.db.") from None
+    if any(key.lower() == "uri" for key in url.query) or (url.database or "").lower().startswith("file:"):
+        raise OutboundError("A SQLite location names its file, not a file: URI.")
+    if url.database and url.database != ":memory:":
+        check_path(url.database, environ)
+
+
+def _check_database_query(location: str, environ: Mapping[str, str] | None, resolve: Resolver | None) -> None:
+    try:
+        query = parse_qsl(urlsplit(location).query, keep_blank_values=True)
+    except ValueError:
+        raise OutboundError("That is not a URL.") from None
+    for key, value in query:
+        key = key.lower()
+        if key in _LOCAL_QUERY:
+            raise OutboundError(f"The {key} option reads from this server, which connections may not.")
+        if key in _HOST_QUERY:
+            for host in value.split(","):
+                if host.strip().startswith("/"):
+                    raise OutboundError("Connections may not reach a socket on this server.")
+                check_host(host, environ, resolve)
+
+
 __all__ = [
     "ALLOWED_HOSTS_ENV", "ALLOWED_PATHS_ENV", "OutboundError", "allowed_hosts", "allowed_paths", "check_host",
-    "check_location", "check_path", "check_url",
+    "check_location", "check_path", "check_url", "host_name", "operator_allows",
 ]

@@ -128,16 +128,21 @@ class Connector:
         """Raise ``outbound.OutboundError`` if a host ``values`` connect to is one connections may not reach."""
         from urllib.parse import urlsplit
 
-        from .outbound import check_host
+        from .outbound import OutboundError, _address, check_host
 
         for name in self.hosts:
             if not (value := (values.get(name) or "").strip()):
+                continue
+            if _address(value.strip("[]")) is not None:
+                check_host(value, environ)
                 continue
             try:
                 host = urlsplit(value if "://" in value else f"//{value}").hostname
             except ValueError:
                 host = None
-            check_host(host or value, environ)
+            if not host:
+                raise OutboundError(f"{value!r} is not a host or URL.")
+            check_host(host, environ)
 
 
 def _importable(*modules: str) -> bool:

@@ -1,3 +1,5 @@
+import re
+
 import pytest
 
 pytest.importorskip("duckdb")
@@ -757,6 +759,22 @@ def test_saving_is_attributed_to_the_admin_whose_session_saves(ops, project_file
     with caplog.at_level(logging.INFO, logger="lumen.flowdash.metrics_edit"):
         save_metric(ctx_of(ops), "capacity", {"source": ops.ref, "sql": CAPACITY_SQL})
     assert "Admin: ana saved metric 'capacity'" in caplog.text
+
+
+@pytest.mark.parametrize(("access", "denied"), [
+    ({"deny_users": ["ana"]}, "denies your user ('ana')"),
+    ({"deny_groups": ["analysts"]}, "denies your group ('analysts')"),
+])
+def test_an_admin_cannot_save_a_metric_that_locks_them_out(ops, project_file, access, denied):
+    from panel_flowdash.auth import Identity
+
+    from lumen.flowdash.access import bind_identity
+
+    bind_identity(ops.editor, Identity("ana", groups=frozenset({"analysts"})), admin=True)
+    before = project_file.read_text()
+    with pytest.raises(ProjectError, match=re.escape(denied)):
+        save_metric(ctx_of(ops), "capacity", {"source": ops.ref, "sql": CAPACITY_SQL, "access": access})
+    assert project_file.read_text() == before
 
 
 @pytest.mark.parametrize(("definition", "refusal"), [

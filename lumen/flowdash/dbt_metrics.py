@@ -80,11 +80,16 @@ def host_problem(host: str) -> str | None:
     """Why the dbt Semantic Layer may not be reached at ``host``, or None."""
     import fnmatch
 
-    from .outbound import ALLOWED_HOSTS_ENV, allowed_hosts
+    from .outbound import (
+        ALLOWED_HOSTS_ENV, OutboundError, host_name, operator_allows,
+    )
 
-    name = host.strip().lower().rstrip(".")
-    if any(fnmatch.fnmatchcase(name, pattern) for pattern in (*DBT_HOSTS, *allowed_hosts())):
-        return None
+    try:
+        name = host_name(host)
+        if any(fnmatch.fnmatchcase(name, pattern) for pattern in DBT_HOSTS) or operator_allows(name):
+            return None
+    except OutboundError as exc:
+        return f"dbt `host`: {exc}"
     return (
         f"dbt `host` {host!r} is not a dbt Cloud host (*.getdbt.com or *.dbt.com); the server's operator "
         f"allows others in {ALLOWED_HOSTS_ENV}."

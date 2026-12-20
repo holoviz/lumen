@@ -1,8 +1,9 @@
+import sqlite3
 import threading
 
 import pytest
 
-pytest.importorskip("duckdb")
+duckdb = pytest.importorskip("duckdb")
 
 from panel_flowdash.auth import Identity
 
@@ -14,11 +15,12 @@ from lumen.flowdash.connectors import (
 from lumen.flowdash.dbt_metrics import DbtConfig, _make_client
 from lumen.flowdash.outbound import (
     ALLOWED_HOSTS_ENV, ALLOWED_PATHS_ENV, OutboundError, check_host,
-    check_location, check_path,
+    check_location, check_path, operator_allows,
 )
 from lumen.flowdash.project import PROJECT_FILE, load_project
 from lumen.flowdash.uploads import (
-    UPLOADS_KEY, UploadError, Uploads, check_reference_places,
+    UPLOADS_KEY, Connection, UploadError, Uploads, check_reference_places,
+    resolved_location,
 )
 from lumen.sources.duckdb import DuckDBSource
 
@@ -119,6 +121,93 @@ def test_the_operator_allows_hosts_by_name_pattern_or_network():
         check_host("other.lan", environ, resolve=lambda name: ["10.9.9.9", "192.168.1.1"])
 
 
+@pytest.mark.parametrize("host", [
+    "169.254.169.254/x.example.com", "attacker.example.com#.example.com", "attacker.example.com?.example.com",
+    "127.0.0.1:8080/a.example.com", "user@169.254.169.254", "db example.com", "a\\b.example.com", "h1,h2",
+])
+def test_a_host_carrying_another_part_of_a_url_is_refused_before_any_pattern(host):
+    environ = {ALLOWED_HOSTS_ENV: "*.example.com, *"}
+    with pytest.raises(OutboundError, match="not a host name"):
+        check_host(host, environ, resolve=public)
+    with pytest.raises(OutboundError):
+        operator_allows(host, environ, resolve=public)
+
+
+def test_an_allowed_host_written_with_a_trailing_dot_matches():
+    check_host("db.internal", {ALLOWED_HOSTS_ENV: "db.internal."}, resolve=lambda name: ["10.0.0.1"])
+
+
+def test_the_operator_allows_a_host_by_the_network_its_addresses_are_in():
+    environ = {ALLOWED_HOSTS_ENV: "10.0.0.0/8"}
+    assert operator_allows("dbt.lan", environ, resolve=lambda name: ["10.1.1.1"])
+    assert not operator_allows("dbt.lan", environ, resolve=lambda name: ["10.1.1.1", "192.168.0.1"])
+    assert not operator_allows("gone.lan", environ, resolve=lambda name: (_ for _ in ()).throw(OSError("no")))
+    assert not operator_allows("dbt.lan", {}, resolve=lambda name: ["10.1.1.1"])
+
+
+@pytest.mark.parametrize("location", [
+    "postgresql://u:p@db.example.com/db?hostaddr=127.0.0.1",
+    "postgresql://u:p@db.example.com/db?host=127.0.0.1",
+    "postgresql://u:p@db.example.com/db?host=db.example.com,10.0.0.1",
+    "postgresql://u:p@db.example.com/db?host=/var/run/postgresql",
+    "postgresql://u:p@db.example.com/db?host=",
+    "postgresql://u:p@db.example.com/db?passfile=/home/app/.pgpass",
+    "postgresql://u:p@db.example.com/db?sslkey=/etc/ssl/private/app.key",
+    "postgresql://u:p@db.example.com/db?service=internal",
+    "mysql://u:p@db.example.com/db?unix_socket=/var/run/mysqld/mysqld.sock",
+    "mysql+pymysql://u:p@db.example.com/db?read_default_file=/etc/mysql/my.cnf",
+    "mssql+pyodbc://u:p@db.example.com/db?odbc_connect=Server%3D127.0.0.1",
+])
+def test_a_database_url_cannot_reach_another_host_or_a_server_file_through_its_options(location):
+    with pytest.raises(OutboundError):
+        check_location(location, {}, resolve=lambda name: ["127.0.0.1"] if name != "db.example.com" else public(name))
+
+
+def test_a_database_url_keeps_its_ordinary_options():
+    check_location("postgresql://u:p@db.example.com/db?sslmode=verify-full&connect_timeout=5", {}, resolve=public)
+    check_location("postgresql://u:p@db.example.com/db?host=replica.example.com", {}, resolve=public)
+
+
+@pytest.mark.parametrize("location", [
+    "s3://169.254.169.254?/.zarr", "s3://127.0.0.1:8080#/.zarr", "s3://user@169.254.169.254/x.zarr",
+    "gs:///data.parquet", "gcs://a/b.parquet",
+])
+def test_a_cloud_location_names_a_bucket(location):
+    with pytest.raises(OutboundError, match="bucket"):
+        check_location(location, {})
+
+
+def test_a_duckdb_location_opens_only_the_file_that_was_checked(tmp_path):
+    allowed = tmp_path / "a" / "b"
+    allowed.mkdir(parents=True)
+    environ = {ALLOWED_PATHS_ENV: str(allowed)}
+    check_location(f"duckdb:///{allowed / 'wind.duckdb'}", environ)
+    for location in (
+        f"duckdb:///{allowed}/duckdb:///../secret.duckdb", f"duckdb://{allowed / 'wind.duckdb'}", "duckdb:///:memory:",
+    ):
+        with pytest.raises(OutboundError):
+            check_location(location, environ)
+
+
+def test_a_sqlite_file_uri_is_refused_even_from_an_allowed_folder(tmp_path, monkeypatch):
+    allowed = tmp_path / "allowed"
+    allowed.mkdir()
+    monkeypatch.chdir(allowed)
+    environ = {ALLOWED_PATHS_ENV: str(allowed)}
+    check_location("sqlite:///plant.db", environ)
+    for location in (
+        f"sqlite:///file:{tmp_path / 'secret.db'}?uri=true", f"sqlite:///file:{tmp_path / 'secret.db'}",
+        "sqlite:///plant.db?uri=true",
+    ):
+        with pytest.raises(OutboundError, match="file: URI"):
+            check_location(location, environ)
+
+
+def test_a_malformed_path_is_refused_not_raised(tmp_path):
+    with pytest.raises(OutboundError):
+        check_path("bad\x00path.csv", {ALLOWED_PATHS_ENV: str(tmp_path)})
+
+
 def test_files_are_only_read_from_folders_the_operator_allows(tmp_path, csv_file):
     with pytest.raises(OutboundError, match=ALLOWED_PATHS_ENV):
         check_path(csv_file, {})
@@ -179,6 +268,66 @@ def test_the_operators_folders_and_hosts_can_be_connected_when_signed_in(project
     assert preview.tables == ["turbines"]
     preview, _ = uploads.read_location(f"postgresql://user:{SECRET}@127.0.0.1/db", app=SignedIn())
     assert preview.tables == ["orders"]
+
+
+def _sqlite(path):
+    with sqlite3.connect(path) as db:
+        db.execute("CREATE TABLE plants (name TEXT)")
+    return path
+
+
+@pytest.mark.parametrize("kind", ["sqlite", "duckdb"])
+def test_a_real_database_file_is_read_only_from_an_allowed_folder(project, tmp_path, monkeypatch, kind):
+    pytest.importorskip("sqlalchemy")
+    from panel_flowdash.sources import SourceError, SourceRequest
+
+    from lumen.flowdash.source_registry import SourceRegistry
+
+    allowed, outside = tmp_path / "allowed", tmp_path / "outside"
+    allowed.mkdir()
+    outside.mkdir()
+    for folder in (allowed, outside):
+        if kind == "sqlite":
+            _sqlite(folder / "plant.db")
+        else:
+            with duckdb.connect(str(folder / "plant.db")) as db:
+                db.execute("CREATE TABLE plants AS SELECT 'Alta' AS name")
+    monkeypatch.setenv(ALLOWED_PATHS_ENV, str(allowed))
+    registry = SourceRegistry(project.context[UPLOADS_KEY], SignedIn())
+
+    def request(folder):
+        return SourceRequest("location", "plant", {"location": f"{kind}:///{folder / 'plant.db'}"}, person="ana")
+
+    assert registry.test(request(allowed)).tables == ("plants",)
+    check = registry.test(request(outside))
+    assert not check.ok and ALLOWED_PATHS_ENV in check.message
+    with pytest.raises(SourceError, match=ALLOWED_PATHS_ENV):
+        registry.connect(request(outside))
+    assert registry.connect(request(allowed)).tables == ("plants",)
+
+
+def test_a_sqlite_file_uri_cannot_read_a_database_outside_the_allowed_folder(project, tmp_path, monkeypatch):
+    pytest.importorskip("sqlalchemy")
+    secret = _sqlite(tmp_path / "secret.db")
+    allowed = tmp_path / "allowed"
+    allowed.mkdir()
+    monkeypatch.chdir(allowed)
+    monkeypatch.setenv(ALLOWED_PATHS_ENV, str(allowed))
+    with pytest.raises(UploadError, match="file: URI"):
+        project.context[UPLOADS_KEY].read_location(f"sqlite:///file:{secret}?uri=true", app=SignedIn())
+
+
+@pytest.mark.parametrize("value", ["http://[x.corp/a", "http:///x.corp", "a b.corp"])
+def test_a_connector_host_that_is_not_one_is_refused(project, postgres, monkeypatch, value):
+    monkeypatch.setenv(ALLOWED_HOSTS_ENV, "*.corp")
+    values = {"paths": "s3://bucket/a.parquet", "endpoint": value}
+    with pytest.raises(UploadError, match="not a host"):
+        project.context[UPLOADS_KEY].read_connector(S3.name, values, app=SignedIn())
+
+
+def test_a_path_that_is_not_one_is_refused_with_a_reason(project):
+    with pytest.raises(UploadError):
+        project.context[UPLOADS_KEY].connect("bad\x00path.csv", app=SignedIn())
 
 
 def test_without_sign_in_the_admin_runs_the_server_and_connects_local_data(project, csv_file):
@@ -254,6 +403,29 @@ def test_a_location_error_never_shows_the_password_it_read(project, monkeypatch)
         with pytest.raises(UploadError, match="was rejected") as info:
             uploads.read_location(location, app=Local())
         assert secret not in str(info.value)
+
+
+@pytest.mark.parametrize("password", ["p@ss#word:123", "abc#def", "a?b=c"])
+def test_a_location_error_never_shows_a_password_with_url_delimiters(project, monkeypatch, password):
+    monkeypatch.setenv("FLOWDASH_CONNECTOR_PG", password)
+
+    def source(url, **params):
+        raise RuntimeError(f"FATAL: the credential {password} was rejected")
+
+    monkeypatch.setattr("lumen.sources.sqlalchemy.SQLAlchemySource", source)
+    with pytest.raises(UploadError, match="was rejected") as info:
+        project.context[UPLOADS_KEY].read_location(
+            "postgresql://user:${FLOWDASH_CONNECTOR_PG}@db.example.com/db", app=Local(),
+        )
+    assert password not in str(info.value)
+
+
+def test_a_restored_location_with_a_reference_outside_its_password_is_not_read(monkeypatch):
+    monkeypatch.setenv("FLOWDASH_CONNECTOR_PG", SECRET)
+    connection = Connection("fleet", "https://example.com/data.parquet?key=${FLOWDASH_CONNECTOR_PG}", "ana", "")
+    with pytest.raises(UploadError, match="only stand for the password") as info:
+        resolved_location(connection)
+    assert SECRET not in str(info.value)
 
 
 # ---------------------------------------------------------------------------
@@ -349,6 +521,12 @@ def _read_dbt(lines):
 @pytest.mark.parametrize(("line", "problem"), [
     ("host: attacker.example.com", "not a dbt Cloud host"),
     ("host: 169.254.169.254", "not a dbt Cloud host"),
+    ("host: 169.254.169.254/x.getdbt.com", "not a host name"),
+    ("host: 'attacker.example.com#.getdbt.com'", "not a host name"),
+    ("host: attacker.example.com?.getdbt.com", "not a host name"),
+    ("host: 127.0.0.1:8080/a.dbt.com", "not a host name"),
+    ("host: http://169.254.169.254/a.getdbt.com", "not a host name"),
+    ("host: user@169.254.169.254/a.getdbt.com", "not a host name"),
     ("auth_token: ${FLOWDASH_SECRET_KEY}", "FLOWDASH_SECRET_KEY"),
     ("auth_token: ${AWS_SECRET_ACCESS_KEY}", "AWS_SECRET_ACCESS_KEY"),
 ])
@@ -376,3 +554,13 @@ def test_a_dbt_client_is_never_made_for_another_host_or_variable(monkeypatch):
     with pytest.raises(ValueError, match="AWS_SECRET_ACCESS_KEY") as info:
         _make_client(DbtConfig(source="w", environment_id=1, auth_token="${AWS_SECRET_ACCESS_KEY}"))
     assert SECRET not in str(info.value)
+
+
+def test_dbt_reaches_a_host_in_a_network_the_operator_allows(monkeypatch):
+    from lumen.flowdash.dbt_metrics import host_problem
+
+    monkeypatch.setenv(ALLOWED_HOSTS_ENV, "10.0.0.0/8")
+    monkeypatch.setattr("lumen.flowdash.outbound._resolve", lambda host: ["10.2.3.4"])
+    assert host_problem("dbt.lan") is None
+    monkeypatch.setattr("lumen.flowdash.outbound._resolve", lambda host: ["93.184.215.14"])
+    assert "not a dbt Cloud host" in host_problem("attacker.example.com")
