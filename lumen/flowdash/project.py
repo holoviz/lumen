@@ -44,6 +44,7 @@ class DocumentSettings:
     documents: dict[str, Permission]
     uploads: bool
     models: frozenset[str]
+    retention_days: int = 30
 
 
 def load_document_project(project: Project) -> None:
@@ -104,7 +105,7 @@ def load_documents(section: Section) -> DocumentSettings:
 
     data = mapping(section.value, (), {
         "project_id", "storage", "image", "limits", "roots", "schedule", "access",
-        "collections", "documents", "uploads", "assistant_models",
+        "collections", "documents", "uploads", "assistant_models", "retention_days",
     })
     if not name(data.get("project_id")):
         invalid(("project_id",))
@@ -137,6 +138,9 @@ def load_documents(section: Section) -> DocumentSettings:
     uploads = data.get("uploads", False)
     if type(uploads) is not bool:
         invalid(("uploads",))
+    retention = data.get("retention_days", 30)
+    if type(retention) is not int or not 0 <= retention <= 36500:
+        invalid(("retention_days",))
     models = data.get("assistant_models", [])
     if not isinstance(models, list) or not all(isinstance(m, str) and m.strip() and m.strip() == m for m in models):
         invalid(("assistant_models",))
@@ -144,7 +148,7 @@ def load_documents(section: Section) -> DocumentSettings:
         data["project_id"], storage, launcher, roots, schedule, access,
         {k: permission(v, ("collections", k)) for k, v in by_id("collections").items()},
         {k: permission(v, ("documents", k)) for k, v in by_id("documents").items()},
-        uploads, frozenset(models),
+        uploads, frozenset(models), retention,
     )
 
 

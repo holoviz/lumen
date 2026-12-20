@@ -94,10 +94,10 @@ def stage(directory: Path, source: BinaryIO, limit: int) -> Iterator[StagedBlob]
             path.unlink(missing_ok=True)
 
 
-def sweep(directory: Path, referenced: Callable[[str], bool]) -> None:
+def sweep(directory: Path, live: set[str], referenced: Callable[[str], bool]) -> None:
     """Recheck references after locking: another writer may just have committed."""
     for path in directory.iterdir():
-        if not re.fullmatch(r'[0-9a-f]{32}(?:\.part)?', path.name):
+        if path.name in live or not re.fullmatch(r'[0-9a-f]{32}(?:\.part)?', path.name):
             continue
         try:
             with path.open('rb') as stream:

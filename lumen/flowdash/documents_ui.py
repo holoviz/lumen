@@ -6,6 +6,7 @@ import asyncio
 import sqlite3
 
 from contextlib import suppress
+from datetime import UTC, datetime
 from functools import partial
 
 import panel as pn
@@ -13,7 +14,8 @@ import panel as pn
 from panel_flowdash.ui.text import escape_markdown
 
 from ..documents import DocumentError
-from .doc_viewer_pane import DocumentDetail, ocr_language
+from .access_editor import document_access_editor
+from .doc_viewer_pane import DocumentDetail, ocr_language, plain_text
 from .documents import PAGE_SIZE, Folder
 
 _ERRORS = (DocumentError, OSError, sqlite3.Error, ValueError)
@@ -59,6 +61,18 @@ def _button(label, callback, **kwargs):
     button = pn.ui.Button(label=label, margin=0, size="small", **kwargs)
     button.on_click(callback)
     return button
+
+
+def _confirmation(title, question, button, note, action, cancel):
+    async def submit(_):
+        await action()
+
+    return pn.ui.Paper(
+        pn.ui.Typography(question, variant="h6", margin=0), plain_text(title),
+        pn.ui.Typography(note, variant="body2", margin=0),
+        _flex(_button(button, submit, color="error", variant="contained"), _button("Cancel", cancel, variant="text")),
+        variant="outlined", sizing_mode="stretch_width", sx={"p": 2, "gap": 1.5},
+    )
 
 
 class _ScanCard:
@@ -108,6 +122,65 @@ class _ScanCard:
             button.disabled = scan.running and key not in ("pause", "cancel")
 
 
+class _Management:
+    """Keep a draft while paging, but never carry it across a grant or version change."""
+
+    def __init__(self, view):
+        self.view = view
+        self.layout = pn.ui.Column(sizing_mode="stretch_width", sx={"gap": 1})
+        self._target = None
+
+    def update(self, snapshot):
+        item, sharing = snapshot.selected, snapshot.sharing
+        if not sharing:
+            self._target = None
+            self.layout.objects = []
+            return
+        key = sharing.collection_id
+        target = (key, item.key if item else None, item.version if item else None, sharing)
+        if target == self._target:
+            return
+        self._target = target
+        session = self.view.session
+        panel = pn.ui.Column(sizing_mode="stretch_width")
+
+        def cancel(_):
+            panel.clear()
+
+        def edit(document_id, _):
+            async def submit(policy):
+                await self.view._change(session.set_policy, key, policy, document_id=document_id,
+                                        revision=sharing.revision)
+
+            panel[:] = [document_access_editor(
+                sharing, snapshot.rules, document=document_id is not None,
+                on_save=submit, on_cancel=cancel,
+            )]
+
+        def confirm(_):
+            days = session.retention_days
+            note = (f"An administrator can restore it privately for {days} days." if days else
+                    "Retention is off. This cannot be undone.")
+            panel[:] = [_confirmation(
+                item.title, "Remove document?", "Confirm removal",
+                f"This stops processing and removes the file from search and sync. {note} The source file stays in place.",
+                partial(self.view._change, session.delete, item.key, version=item.version), cancel,
+            )]
+
+        buttons = [_button("Collection access", partial(edit, None), variant="outlined", icon="folder_shared")]
+        if item:
+            buttons.extend([
+                _button("Document access", partial(edit, item.key), variant="outlined", icon="lock"),
+                _button("Remove", confirm, variant="text", color="error", icon="delete_outline"),
+            ])
+        policy = sharing.restriction or sharing.collection
+        readers = sharing.collection.readers & policy.readers
+        audience = f"{len(readers)} invited" if readers else "Private"
+        assistant = "On" if policy.assistant and sharing.collection.assistant else "Off"
+        heading = pn.ui.Typography(f"Overview · {audience} · Assistant: {assistant}", variant="subtitle2", margin=0)
+        self.layout.objects = [_flex(heading, pn.ui.HSpacer(), *buttons), panel]
+
+
 class DocumentsView(pn.viewable.Viewer):
     """Keep the controls mounted. Only the server loop reads or updates widgets."""
 
@@ -121,6 +194,13 @@ class DocumentsView(pn.viewable.Viewer):
         self._cards = {}
         self._rows = {}
         self._selected = ""
+        self._trash = False
+        self._deleted = None
+        self._trash_offset = 0
+        self.trash = _button("Trash", self._toggle_trash, icon="delete_outline", variant="text", visible=False)
+        self.bin = pn.ui.Column(sizing_mode="stretch_width", sx={"gap": 2})
+        self._collection_access = _Management(self)
+        self._document_access = _Management(self)
         self._ocr_task = None
         self.message = pn.ui.Typography("", variant="body2", color="warning", margin=0)
         self.summary = pn.ui.Typography("", variant="body2", margin=0)
@@ -139,13 +219,78 @@ class DocumentsView(pn.viewable.Viewer):
         self.next = _button("Next", partial(self._move, PAGE_SIZE), variant="text")
         self.range = pn.ui.Typography("", variant="caption")
         self.library = pn.ui.Column(
-            _flex(pn.ui.Typography("Documents", variant="h5", margin=0), pn.ui.HSpacer(), self.add),
+            _flex(pn.ui.Typography("Documents", variant="h5", margin=0), pn.ui.HSpacer(), self.trash, self.add),
             self.form, self.summary, self.jobs, _flex(self.search, self.collection, self.kind, self.status),
-            self.rows, _flex(self.previous, self.range, self.next),
+            self._collection_access.layout, self.rows, _flex(self.previous, self.range, self.next),
             margin=0, sizing_mode="stretch_width", min_width=0, sx={"gap": 2}, visible=False,
         )
         self.detail = DocumentDetail(lambda: self._navigate(_BASE), self._turn, self._recognize, self._cancel_ocr)
+        self._file = pn.ui.Column(self._document_access.layout, self.detail, sizing_mode="stretch_width", sx={"gap": 2})
         self._layout = pn.ui.Column(self.message, margin=0, sizing_mode="stretch_width", min_width=0)
+
+    async def _change(self, operation, *args, **kwargs):
+        self.message.object = ""
+        try:
+            await asyncio.to_thread(operation, *args, **kwargs)
+        except _ERRORS:
+            self.message.object = "Change unavailable. Check your access and the original file."
+        self._refresh()
+
+    def _toggle_trash(self, _):
+        self._trash = not self._trash
+        self._trash_offset = 0
+        self._deleted = None
+        self.message.object = ""
+        self._refresh()
+
+    def _trash_row(self, item):
+        session = self.session
+        panel = pn.ui.Column(sizing_mode="stretch_width")
+
+        async def restore(_):
+            await self._change(session.restore, item.document_id, version=item.version)
+
+        def confirm(_):
+            panel[:] = [_confirmation(
+                item.title, "Permanently delete?", "Delete permanently", "This cannot be undone.",
+                partial(self._change, session.purge, item.document_id, version=item.version), lambda _: panel.clear(),
+            )]
+
+        date = datetime.fromtimestamp(item.deadline, UTC).strftime("%Y-%m-%d %H:%M UTC")
+        recovery = (
+            pn.ui.Typography("Replaced by a newer file", variant="body2", margin=0) if item.displaced else
+            _button("Restore privately", restore, variant="outlined")
+        )
+        return pn.ui.Paper(
+            plain_text(item.title),
+            _flex(pn.ui.Typography(f"Expires {date}", variant="body2", margin=0), pn.ui.HSpacer(), recovery,
+                  _button("Purge", confirm, color="error", variant="text")), panel,
+            variant="outlined", sizing_mode="stretch_width", sx={"p": 2, "gap": 1},
+        )
+
+    def _trash_page(self, delta, _):
+        if self._trash and self._deleted is not None:
+            self._trash_offset += delta
+            self._update_trash(self._deleted[1])
+
+    def _update_trash(self, items):
+        last = max(0, (len(items) - 1) // PAGE_SIZE * PAGE_SIZE)
+        offset = self._trash_offset = min(last, max(0, self._trash_offset))
+        if self._deleted == (offset, items):
+            return
+        self._deleted = (offset, items)
+        self.bin.objects = [
+            _flex(pn.ui.Typography("Document trash", variant="h5", margin=0), pn.ui.HSpacer(),
+                  _button("Back to documents", self._toggle_trash, icon="arrow_back", variant="text")),
+            pn.ui.Typography("Restored files are private with assistant access off. Old links stay unavailable."
+                             if items else "No deleted documents.", variant="body2", margin=0),
+            *(self._trash_row(item) for item in items[offset:offset + PAGE_SIZE]),
+        ]
+        if last:
+            self.bin.append(_flex(
+                _button("Previous", partial(self._trash_page, -PAGE_SIZE), disabled=not offset),
+                _button("Next", partial(self._trash_page, PAGE_SIZE), disabled=offset == last),
+            ))
 
     def _build_form(self):
         self.root = pn.ui.Select(label="Approved root", options=[], width=180, size="small")
@@ -262,6 +407,7 @@ class DocumentsView(pn.viewable.Viewer):
     def show(self, selected=""):
         if not self._active or selected != self._selected:
             self.message.object = ""
+        self._trash = False
         self._selected, self._number, self._boost = selected, 1, bool(selected)
         if not self._active:
             self._doc = pn.state.curdoc
@@ -317,7 +463,10 @@ class DocumentsView(pn.viewable.Viewer):
 
     async def _read(self, generation, query):
         try:
-            snapshot = await asyncio.to_thread(self.session.library, **query)
+            if self._trash:
+                snapshot = await asyncio.to_thread(self.session.trash)
+            else:
+                snapshot = await asyncio.to_thread(self.session.library, **query)
         except _ERRORS:
             snapshot = None
         finally:
@@ -341,20 +490,26 @@ class DocumentsView(pn.viewable.Viewer):
         with pn.io.hold():
             if self.message.object == _UNAVAILABLE:
                 self.message.object = ""
-            if self._selected:
+            if self._trash:
+                self._update_trash(snapshot)
+                content = self.bin
+            elif self._selected:
+                self._document_access.update(snapshot)
                 self._number = snapshot.page.page if snapshot.page else 1
                 self.detail.update(snapshot.selected, snapshot.page)
-                content = self.detail.__panel__()
+                content = self._file
             else:
                 self._update(snapshot)
                 content = self.library
             if len(self._layout) != 2 or self._layout[1] is not content:
                 self._layout[:] = [self.message, content]
-        if any(s.running for s in snapshot.scans):
+        if not self._trash and any(s.running for s in snapshot.scans):
             self._refresh()
 
     def _update(self, snapshot):
         self.library.visible = True
+        self.trash.visible = snapshot.admin
+        self._collection_access.update(snapshot)
         self.add.visible = bool(snapshot.roots)
         if self.root.options != list(snapshot.roots):
             self.root.options = list(snapshot.roots)

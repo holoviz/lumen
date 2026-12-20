@@ -11,11 +11,14 @@ class Access:
     """The host returns None on denial, even for an authenticated principal.
 
     Check project membership and any applicable collection/document restrictions
-    on every call. ``write`` is a host permission, not an ownership override.
+    on every call. Write permits publication and management by the owner.
+    Admins may manage readable resources and recover trash. Neither grant
+    bypasses a read rule.
     """
 
     principal: str
     write: bool = False
+    admin: bool = False
 
     @property
     def identified(self) -> bool:
@@ -32,7 +35,7 @@ def unavailable() -> DocumentError:
 
 @dataclass(frozen=True, slots=True)
 class Policy:
-    """Private and assistant-off by default. Only the owner can change a grant."""
+    """Private and assistant-off by default. Management rights do not grant read access."""
 
     readers: frozenset[str] = frozenset()
     assistant: bool = False

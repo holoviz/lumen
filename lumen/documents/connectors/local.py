@@ -7,7 +7,7 @@ import stat
 import threading
 import weakref
 
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, closing, contextmanager
 from fnmatch import fnmatchcase
 from pathlib import Path
 from uuid import uuid4, uuid5
@@ -276,6 +276,17 @@ class LocalConnector:
 
     async def list_page(self, cursor: str | None, limit: int) -> Listing:
         return await asyncio.to_thread(self._page, cursor, limit)
+
+    def content_fingerprint(self, external_id, max_bytes) -> tuple[str, str]:
+        """Find the live file by ID even if it moved since discovery."""
+        with self._open() as root, closing(self._discover(root, None, 256, self._globs)) as pages:
+            for page in pages:
+                for item in page.items:
+                    if item.external_id == external_id:
+                        if item.size > max_bytes:
+                            raise DocumentError('limit', 'PDF exceeds the transfer limit.')
+                        return hashlib.sha256(self._read(item, True)).hexdigest(), item.validator
+        raise DocumentError('unavailable', 'Unknown or unavailable document.')
 
     def _read(self, item, download):
         try:
