@@ -694,6 +694,8 @@ class Uploads:
         self._descriptions: DescriptionStore | None = None
         # The tables each connected source listed when it was connected or last checked, by ref.
         self._listings: dict[str, Listing] = {}
+        # The refs of uploads being read, taken until they are added or fail.
+        self._reserved: set[str] = set()
         self._lock = threading.RLock()
         self._editors: weakref.WeakKeyDictionary[t.Any, _Session] = weakref.WeakKeyDictionary()
 
@@ -937,7 +939,8 @@ class Uploads:
         base = _slug(name) or "upload"
         if base[0].isdigit():
             base = f"t_{base}"
-        taken = {*self.sources, *self._uploads, *self._connections} - set(free)
+        with self._lock:
+            taken = {*self.sources, *self._uploads, *self._connections, *self._reserved} - set(free)
         ref, n = base, 1
         while ref in taken:
             n += 1
@@ -1023,13 +1026,16 @@ class Uploads:
             )
             directory = self.folder(upload)
             directory.mkdir(parents=True)
+            self._reserved.add(ref)
         try:
             (directory / stored_name(upload)).write_bytes(content)
             source = self._read(upload, content)
             upload.tables = self._check(source)
-        except Exception as exc:
+        except BaseException as exc:
+            with self._lock:
+                self._reserved.discard(ref)
             shutil.rmtree(directory, ignore_errors=True)
-            if isinstance(exc, UploadError):
+            if isinstance(exc, UploadError) or not isinstance(exc, Exception):
                 raise
             from panel_flowdash.value_text import error_text, redact_secrets
 
@@ -1037,6 +1043,7 @@ class Uploads:
             logger.info("Upload: %s's %s could not be read (%s).", user, filename, type(exc).__name__)
             raise UploadError(f"{filename} could not be read: {redact_secrets(error_text(exc))}") from None
         with self._lock:
+            self._reserved.discard(ref)
             self._uploads[ref] = upload
             self._write_manifest()
             self.sources[ref] = source
@@ -1310,7 +1317,8 @@ class Uploads:
                 self._broken.pop(replaces, None)
                 self.sources.pop(replaces, None)
                 self._listings.pop(replaces, None)
-            ref = self._ref(name or source.name if previous else source.name, free=self._broken)
+            # Without a new name the source keeps the one of the source it replaces.
+            ref = self._ref((name or replaces) if previous else source.name, free=self._broken)
             with param.edit_constant(source):
                 source.name = ref
             connection = Connection(
