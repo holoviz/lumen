@@ -2,16 +2,19 @@
 
 import re
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from markdown_it import MarkdownIt
+from pydantic import (
+    BaseModel, ConfigDict, Field, TypeAdapter, ValidationError,
+)
 
 from ..documents import Anchor, DocumentError, DocumentLibrary
-from ..documents.retrieval import NUMBER, cuts_number
+from ..documents.retrieval import NUMBER, cuts_number, exact_extract
 from ..documents.text import TextEvidence
 
 _CLAIM = re.compile(r'([^\[\]]+?)\s*(\[\[[a-f0-9]{24}\]\])[.!?]?')
-_QUOTE = re.compile(r'''"([^"]+)"|“([^”]+)”|(?<!\w)'(.+?)'(?!\w)|\u2018(.+?)\u2019|`([^`]+)`''')
+QUOTED = re.compile(r'''"([^"]+)"|“([^”]+)”|(?<!\w)'(.+?)'(?!\w)|\u2018(.+?)\u2019|`([^`]+)`''')
 
 
 @dataclass(frozen=True, slots=True)
@@ -39,6 +42,76 @@ class Citation(Anchor):
 type Evidence = Citation | TextEvidence
 
 
+class _Extract(BaseModel):
+    model_config = ConfigDict(strict=True, extra='forbid')
+    cell: int
+    marker: str
+    value: str = Field(min_length=1, max_length=512)
+
+
+_EXTRACTS = TypeAdapter(list[_Extract])
+_STATUS = {
+    'absent': 'Not found', 'not_indexed': 'Not indexed yet', 'failed': 'Read failed',
+    'budget': 'Context limit', 'incomplete': 'Incomplete search', 'ok': 'No verified value',
+}
+
+
+@dataclass(frozen=True, slots=True)
+class ComparisonCell:
+    text: str
+    number: int | None = None
+
+
+@dataclass
+class Comparison:
+    """The server owns the grid and the mapping from each cell to its issued markers."""
+
+    documents: dict[str, str]
+    topics: list[str]
+    statuses: dict[int, str] = field(default_factory=dict)
+    issued: dict[str, int] = field(default_factory=dict)
+    rows: list[list[ComparisonCell]] = field(default_factory=list)
+
+    def validate(self, output, evidence):
+        try:
+            extracts = _EXTRACTS.validate_json(output) if output.strip() != 'NO_ANSWER' else []
+        except ValidationError:
+            return None
+        values = {}
+        for item in extracts:
+            if item.cell in values or self.issued.get(item.marker) != item.cell:
+                return None
+            source = evidence[item.marker]
+            if not exact_extract(source.quote, item.value):
+                return None
+            values[item.cell] = item.value, source
+        return values
+
+    def render(self, values):
+        lines, citations = [], []
+        self.rows.clear()
+        index = 0
+        for title in self.documents.values():
+            row = []
+            self.rows.append(row)
+            for topic in self.topics:
+                index += 1
+                if index in values:
+                    value, source = values[index]
+                    citations.append(source)
+                    cell = ComparisonCell(value, len(citations))
+                else:
+                    cell = ComparisonCell(_STATUS[self.statuses[index]])
+                row.append(cell)
+                marker = f' [{cell.number}]' if cell.number else ''
+                lines.append(f'{title} · {topic}: {cell.text}{marker}')
+        return '\n'.join(lines), citations
+
+
+def quoted_literals(prompt: str) -> set[str]:
+    return {next(filter(None, match.groups())) for match in QUOTED.finditer(prompt)}
+
+
 def cited_answer(output: str, evidence: dict[str, Evidence]) -> tuple[str, list[Evidence]] | None:
     """One marked statement per line keeps each number and quotation tied to its source."""
     # Stripping indentation first would turn a code sample into a claim. Links
@@ -57,12 +130,12 @@ def cited_answer(output: str, evidence: dict[str, Evidence]) -> tuple[str, list[
         image = claim.endswith('!') and match.end(1) == match.start(2)
         if not claim or image or claim.endswith('\\') or not numbers.issuperset(NUMBER.findall(claim)):
             return None
-        for quote in _QUOTE.finditer(claim):
+        for quote in QUOTED.finditer(claim):
             phrase = next(filter(None, quote.groups()))
             start = source.quote.find(phrase)
             if start < 0 or source.quote.find(phrase, start + 1) >= 0:
                 return None
-        if re.search(r'''["“”\u2018`]|(?<!\w)'|'(?!\w)''', _QUOTE.sub('', claim)):
+        if re.search(r'''["“”\u2018`]|(?<!\w)'|'(?!\w)''', QUOTED.sub('', claim)):
             return None
         if source not in citations:
             citations.append(source)

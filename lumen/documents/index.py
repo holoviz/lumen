@@ -463,10 +463,13 @@ class PassageIndex:
             if not db.execute('SELECT 1 FROM scope LIMIT 1').fetchone():
                 # Never touch the shared postings without a readable document: their cost reveals other text.
                 return SearchResult('not_found')
-            partial = len(words) > len(terms) or bool(db.execute('''
-                SELECT 1 FROM scope LEFT JOIN passage_builds USING (extraction_id)
+            missing = db.execute('''
+                SELECT build FROM scope LEFT JOIN passage_builds USING (extraction_id)
                 WHERE build IS NULL OR partial LIMIT 1
-            ''').fetchone())
+            ''').fetchone()
+            if documents and len(documents) == 1 and missing and missing['build'] is None:
+                return SearchResult('partial', not_indexed=True)
+            partial = len(words) > len(terms) or bool(missing)
             # Only a collection in this reader's authorized scope can affect coverage.
             if not partial and db.execute("SELECT 1 FROM sqlite_master WHERE name='sync_jobs'").fetchone():
                 if documents is None:

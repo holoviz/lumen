@@ -154,7 +154,7 @@ async def test_hosted_private_answer_and_follow_up(hosted, kind, surface, caplog
     assert len(confirmations) == 1 and 'last question' not in confirmations[0]
     assert len(hosted.calls) == 3
     assert slot.visible and 'Sources' in slot[2].object and 'CANARY' in slot[2].object
-    assert all(tools == {'list_documents', 'search_documents', 'read_passage', 'quote_passage'} for _, tools in hosted.calls)
+    assert all(tools == {'list_documents', 'search_documents', 'read_passage', 'quote_passage', 'compare_documents'} for _, tools in hosted.calls)
     assert 'OTHER' not in repr(hosted.calls) and 'FORGED' not in repr(hosted.calls)
     session = host.agent_session
     for runner in session.runners:
@@ -568,7 +568,7 @@ async def test_verified_answer_and_private_diagnostics(reports, tmp_path):
     assert [step.tool for step in parts.steps] == ['list_documents', 'read_passage']
     for messages, info in requests:
         assert {t.name for t in info.function_tools} == {
-            'list_documents', 'search_documents', 'read_passage', 'quote_passage',
+            'list_documents', 'search_documents', 'read_passage', 'quote_passage', 'compare_documents',
         }
         assert str(tmp_path) not in repr(messages)
         for forbidden in ('quads', 'geometry', '%PDF', page.version):

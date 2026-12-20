@@ -61,7 +61,7 @@ from .documents import (
     DOCUMENT_TOOLS, DOCUMENTS_KEY, STALE, WITHHELD, DocumentAccess,
     DocumentTurn,
 )
-from .history import document_prompt
+from .history import ComparisonHistory, document_prompt
 from .local import resolve_model
 
 _GENERATED_NAME = re.compile(r"^[A-Za-z]*Source\d+$")
@@ -215,7 +215,7 @@ class AgentSession:
         self.source = source
         self.model = Meter(streamable(resolve_model(model) if documents is not None else model))
         self._documents = None
-        self._previous: tuple[str, list[Evidence]] = ("", [])
+        self._previous: tuple[str, list[Evidence] | ComparisonHistory] = ("", [])
         if documents is not None:
             self._documents = DocumentAccess(documents, self.model, allow_document_text)
             agent = create_document_agent(self.model, instructions=instructions, model_settings=model_settings)
@@ -379,7 +379,7 @@ class AgentSession:
             else:
                 result.output = output
                 result.citations = turn.citations
-                self._previous = (prompt, turn.citations.copy())
+                self._previous = (prompt, turn.history())
             self._document_steps(turn, result)
             return result
         finally:
