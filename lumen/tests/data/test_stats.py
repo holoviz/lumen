@@ -1,5 +1,6 @@
 """Tests for lumen.data.stats: tiered statistics, caching and rendering."""
 import asyncio
+import hashlib
 import json
 import math
 import operator
@@ -32,8 +33,8 @@ from lumen.data.stats import (
     ESTIMATED, EXACT, SAMPLED, SCHEMA, TYPES_ONLY, BigQueryStatsAdapter,
     ColumnStats, DuckDBStatsAdapter, SnowflakeStatsAdapter,
     SQLAlchemyStatsAdapter, StatementTimeout, StatsAdapter, TableProfiler,
-    TableStats, TableStatsStore, _format_count, _parse_pg_array,
-    _quote_qualified, _run_abandonable, column_kind, format_number,
+    TableStats, TableStatsStore, _binding, _format_count, _parse_pg_array,
+    _quote_qualified, _run_abandonable, _Unkeyable, column_kind, format_number,
     format_value, render_column, render_stats_header,
 )
 from lumen.sources.duckdb import DuckDBSource
@@ -1280,13 +1281,16 @@ class TestBoundStatistics:
         store = TableStatsStore(cache_dir=None)
         sql = "SELECT i FROM base WHERE i < ?"
         derived = _bound(base_source, sql, [2])
-        [first] = store.schedule(derived, ["q"])
-        derived.table_params = {"q": [8]}
-        [same] = store.schedule(_bound(base_source, sql, [2]), ["q"])
-        [rebound] = store.schedule(derived, ["q"])
-        assert same is first and rebound is not first
-        assert (await asyncio.wait_for(first, 10)).rows == 2
-        assert (await asyncio.wait_for(rebound, 10)).rows == 8
+        count = _Hold(store.profiler.profile, first=0)
+        with patch.object(store.profiler, "profile", side_effect=count):
+            [first] = store.schedule(derived, ["q"])
+            derived.table_params = {"q": [8]}
+            [same] = store.schedule(_bound(base_source, sql, [2]), ["q"])
+            [rebound] = store.schedule(derived, ["q"])
+            assert (await asyncio.wait_for(first, 10)).rows == 2
+            assert (await asyncio.wait_for(same, 10)).rows == 2
+            assert (await asyncio.wait_for(rebound, 10)).rows == 8
+        assert count.calls == 2
 
     def test_unchanged_parent_tables_are_shared(self, duckdb_source):
         store = TableStatsStore(cache_dir=None)
@@ -1317,7 +1321,6 @@ class TestBoundStatistics:
 
     def test_unbound_entries_keep_their_disk_names(self, sqlite_path, tmp_path):
         pytest.importorskip("sqlalchemy")
-        import hashlib
         cache = tmp_path / "cache"
         store = TableStatsStore(cache_dir=cache)
         source = _sqlite_source(sqlite_path)
@@ -1330,7 +1333,6 @@ class TestBoundStatistics:
         assert [f.name for f in cache.glob("*.json")] == [f"{digest}.json"]
 
     def test_unkeyable_bindings_are_isolated_and_not_persisted(self, tmp_path):
-        import uuid
         source = DuckDBSource(uri=str(tmp_path / "data.duckdb"), read_only=False)
         source._connection.execute("CREATE TABLE base AS SELECT range::INTEGER AS i FROM range(10)")
         source.tables = {"base": "SELECT * FROM base"}
@@ -1381,11 +1383,14 @@ class TestBoundStatistics:
         sql = "SELECT i FROM base WHERE i < $n"
         derived = _bound(base_source, sql, {"n": 2})
         derived.table_params = {"q": NoCopy(n=2)}
-        [first] = store.schedule(derived, ["q"])
-        derived.table_params["q"]["n"] = 8
-        [peer] = store.schedule(_bound(base_source, sql, {"n": 2}), ["q"])
-        assert peer is first
-        assert (await asyncio.wait_for(first, 10)).rows == 2
+        count = _Hold(store.profiler.profile, first=0)
+        with patch.object(store.profiler, "profile", side_effect=count):
+            [first] = store.schedule(derived, ["q"])
+            derived.table_params["q"]["n"] = 8
+            [peer] = store.schedule(_bound(base_source, sql, {"n": 2}), ["q"])
+            assert (await asyncio.wait_for(first, 10)).rows == 2
+            assert (await asyncio.wait_for(peer, 10)).rows == 2
+        assert count.calls == 1
 
     async def test_buffers_are_snapshotted(self, base_source):
         store = TableStatsStore(cache_dir=None)
@@ -1562,6 +1567,118 @@ class TestBoundStatistics:
         source.close()
 
 
+    def test_csv_file_sources_keep_their_schema_stats(self, tmp_path):
+        from lumen.sources.base import FileSource
+        path = tmp_path / "q.csv"
+        _write_csv(path, 5)
+        source = FileSource(tables={"q": str(path)}, use_dask=False)
+        store = TableStatsStore(cache_dir=None)
+        stats = store.compute(source, "q")
+        assert (stats.table, [c.name for c in stats.columns]) == ("q", ["i"])
+        assert store._key(source, "q")[0][2] == str(path)
+        ensured = asyncio.run(TableStatsStore(cache_dir=None).ensure(source, ["q"]))
+        assert [c.name for c in ensured["q"].columns] == ["i"]
+
+    @pytest.mark.parametrize("reopen", [False, True], ids=["memory", "disk"])
+    def test_case_colliding_names_are_keyed_in_order(self, file_base_source, tmp_path, reopen):
+        cache = tmp_path / "cache"
+        sql = "SELECT i FROM base WHERE i < $n"
+        later_wins = _bound(file_base_source, sql, {"n": 2, "N": 8})
+        earlier_wins = _bound(file_base_source, sql, {"N": 8, "n": 2})
+        expected = len(later_wins.get("q")), len(earlier_wins.get("q"))
+        assert expected[0] != expected[1]
+        store = TableStatsStore(cache_dir=cache)
+        assert (store.compute(later_wins, "q").rows, store.compute(earlier_wins, "q").rows) == expected
+        assert store.compute(_bound(file_base_source, sql, {"n": 2}), "q").rows == 2
+        if reopen:
+            store = TableStatsStore(cache_dir=cache)
+            with patch.object(TableProfiler, "profile", side_effect=AssertionError("recomputed")):
+                assert (store.compute(earlier_wins, "q").rows, store.compute(later_wins, "q").rows) == expected[::-1]
+        assert store.get(later_wins, "q").rows == expected[0]
+
+    @pytest.mark.parametrize("reopen", [False, True], ids=["memory", "disk"])
+    def test_sql_templates_are_part_of_the_key(self, file_base_source, tmp_path, reopen):
+        cache = tmp_path / "cache"
+
+        def templated(offset):
+            return file_base_source.create_sql_expr_source(
+                {"q": "range(10)"}, materialize=False, params={"q": [1]},
+                sql_expr=f"SELECT * FROM {{table}} WHERE range <= $1 + {offset}",
+            )
+
+        low, high = templated(0), templated(6)
+        assert (len(low.get("q")), len(high.get("q"))) == (2, 8)
+        store = TableStatsStore(cache_dir=cache)
+        assert (store.compute(low, "q").rows, store.compute(high, "q").rows) == (2, 8)
+        if reopen:
+            store = TableStatsStore(cache_dir=cache)
+            with patch.object(TableProfiler, "profile", side_effect=AssertionError("recomputed")):
+                assert (store.compute(high, "q").rows, store.compute(low, "q").rows) == (8, 2)
+        assert store.get(low, "q").rows == 2
+
+    def test_numpy_scalar_types_sharing_a_dtype_are_keyed_apart(self, tmp_path):
+        pytest.importorskip("sqlalchemy")
+        if np.longlong is np.int64:
+            pytest.skip("np.longlong is np.int64 on this platform")
+        path = tmp_path / "nums.sqlite"
+        with closing(sqlite3.connect(path)) as conn, conn:
+            conn.execute("CREATE TABLE nums (i INTEGER)")
+            conn.executemany("INSERT INTO nums VALUES (?)", [(i,) for i in range(10)])
+        cache = tmp_path / "cache"
+
+        def bound(value):
+            source = SQLAlchemySource(url=f"sqlite:///{path}", tables=["nums"])
+            return source.create_sql_expr_source(
+                {"q": "SELECT i FROM nums WHERE i < ?"}, params={"q": [value]}
+            )
+
+        adapters = sqlite3.adapters
+        registered = (np.int64, sqlite3.PrepareProtocol)
+        previous = adapters.get(registered)
+        sqlite3.register_adapter(np.int64, int)
+        try:
+            # Only np.int64 is adapted; np.longlong still binds as a blob.
+            int64, longlong = bound(np.int64(2)), bound(np.longlong(2))
+            assert len(int64.get("q")) == 2 and len(longlong.get("q")) == 10
+            store = TableStatsStore(cache_dir=cache)
+            assert store.compute(int64, "q").rows == 2
+            assert store.compute(longlong, "q").rows == 10
+            fresh = TableStatsStore(cache_dir=cache)
+            with patch.object(TableProfiler, "profile", side_effect=AssertionError("recomputed")):
+                assert fresh.compute(longlong, "q").rows == 10
+                assert fresh.compute(int64, "q").rows == 2
+        finally:
+            if previous is None:
+                adapters.pop(registered, None)
+            else:
+                adapters[registered] = previous
+
+    def test_numpy_subclasses_are_not_keyed(self):
+        class Tagged(np.int64):
+            pass
+
+        with pytest.raises(_Unkeyable):
+            _binding([Tagged(1)])
+
+    def test_invalidation_and_clear_release_isolated_snapshots(self, base_source):
+        store = TableStatsStore(cache_dir=None)
+        sql = "SELECT i FROM base WHERE i < ? AND ? IS NOT NULL"
+        first = _bound(base_source, sql, [2, uuid.uuid4()])
+        untouched = _bound(base_source, sql, [3, uuid.uuid4()])
+        store.invalidate(untouched, "q")
+        assert untouched not in store._isolated
+        assert store.compute(first, "q").rows == 2
+        assert store.compute(untouched, "q").rows == 3
+        store.invalidate(first, "q")
+        assert store._isolated[first] == {}
+        assert store.get(first, "q") is None
+        assert store.compute(first, "q").rows == 2
+        tokens = store._isolated[first]
+        store.clear()
+        assert tokens == {} and store._isolated[untouched] == {}
+        assert store.compute(first, "q").rows == 2
+
+
 class TestInFlightProfiles:
 
     def test_concurrent_misses_profile_once(self, duckdb_source, joined):
@@ -1588,20 +1705,25 @@ class TestInFlightProfiles:
             assert await asyncio.wait_for(task, 10) is owner.result(10)
         assert hold.calls == 1
 
-    async def test_cancelled_waiter_leaves_the_profile_running(self, duckdb_source, joined):
+    async def test_cancelled_waiter_leaves_the_profile_running(self, duckdb_source):
         store = TableStatsStore(cache_dir=None)
         hold = _Hold(store.profiler.profile)
         with patch.object(store.profiler, "profile", side_effect=hold):
-            [task] = store.schedule(duckdb_source, ["orders"])
+            [first] = store.schedule(duckdb_source, ["orders"])
             assert await asyncio.to_thread(hold.entered.wait, 10)
-            task.cancel()
+            [second] = store.schedule(duckdb_source, ["orders"])
+            ensured = asyncio.ensure_future(store.ensure(duckdb_source, ["orders"]))
             await asyncio.sleep(0)
+            first.cancel()
+            await asyncio.sleep(0)
+            assert not second.done()
             # A new caller joins the running profile rather than starting another.
             [again] = store.schedule(duckdb_source, ["orders"])
-            assert again is not task
-            assert await asyncio.to_thread(joined.wait, 10)
             hold.release.set()
-            stats = await asyncio.wait_for(again, 10)
+            stats = await asyncio.wait_for(second, 10)
+            assert await asyncio.wait_for(again, 10) is stats
+            assert (await asyncio.wait_for(ensured, 10))["orders"] is stats
+        assert first.cancelled()
         assert stats.rows == 4
         assert store.get(duckdb_source, "orders") is stats
         assert hold.calls == 1

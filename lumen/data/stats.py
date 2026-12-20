@@ -420,8 +420,14 @@ class StatsAdapter:
             relation = _quote_qualified(bare, self.dialect)
         elif not isinstance(entry, str):
             relation = expression if isinstance(expression, Exception) else f"({expression}) {self.alias('lumen_t')}"
+        elif not hasattr(self.source, "get_sql_expr"):
+            # Schema-only sources, e.g. a FileSource reading a CSV path.
+            relation = NotImplementedError(f"{type(self.source).__name__} has no SQL expressions")
         elif (rendered := self._render(table, entry)) is not None:
             relation = rendered if isinstance(rendered, Exception) else f"({rendered}) {self.alias('lumen_t')}"
+            if isinstance(rendered, str) and rendered != entry and self._templated():
+                # A custom template changes what is read for the same definition.
+                key_definition = json.dumps([definition, rendered])
         else:
             try:
                 relation = self.relation(table)
@@ -437,6 +443,12 @@ class StatsAdapter:
         if (pinned := self._pinned.get(table)) is not None:
             return pinned[4]
         return self.definition(table)
+
+    def _templated(self) -> bool:
+        """Whether the source renders definitions through a non-default `sql_expr`."""
+        if "sql_expr" not in self.source.param:
+            return True
+        return self.source.sql_expr != self.source.param["sql_expr"].default
 
     def _render(self, table: str, definition: str) -> str | Exception | None:
         """
@@ -2201,10 +2213,12 @@ def _canonical(value: Any) -> Any:
     # may bind differently; subclasses may bind differently again.
     kind = type(value)
     if isinstance(value, np.generic):
-        # Drivers receive the NumPy scalar itself, so dtype and raw bytes.
-        if value.dtype.kind not in "biufcmMSU":
+        # Drivers receive the NumPy scalar itself and may adapt types sharing
+        # a dtype differently (np.int64 and np.longlong on some platforms),
+        # so the exact type, dtype and raw bytes; subclasses are not keyed.
+        if kind.__module__ != "numpy" or value.dtype.kind not in "biufcmMSU":
             raise _Unkeyable(kind.__name__)
-        return ["numpy", value.dtype.str, value.tobytes().hex()]
+        return ["numpy", kind.__name__, value.dtype.str, value.tobytes().hex()]
     if value is None:
         return ["null"]
     if kind is bool:
@@ -2323,6 +2337,11 @@ def _binding(params: Any) -> str | None:
     if isinstance(params, Mapping):
         if any(type(k) is not str for k in params):
             raise _Unkeyable("named parameters")
+        if len({k.casefold() for k in params}) < len(params):
+            # Drivers such as DuckDB match names case-insensitively, so when
+            # names collide their order decides which value binds.
+            items = [[k, _canonical(v)] for k, v in params.items()]
+            return json.dumps(["named-ordered", items], separators=(",", ":"))
         items = sorted((k, _canonical(v)) for k, v in params.items())
         return json.dumps(["named", items], separators=(",", ":"))
     if isinstance(params, (list, tuple)):
@@ -2435,6 +2454,9 @@ class TableStatsStore(param.Parameterized):
             self._epoch += 1
             self._source_generations.clear()
             self._table_generations.clear()
+            # Emptied in place, since each source's finalizer holds its dict.
+            for tokens in self._isolated.values():
+                tokens.clear()
             self._memory.clear()
             self._tasks.clear()
             self._inflight.clear()
@@ -2460,7 +2482,8 @@ class TableStatsStore(param.Parameterized):
         exact = []
         for tbl in [table] if table is not None else tables:
             try:
-                exact.append(self._key(source, tbl)[0])
+                # Isolated bindings have no file, so no token is minted.
+                exact.append(self._key(source, tbl, isolate=False)[0])
             except Exception:
                 continue
 
@@ -2478,6 +2501,7 @@ class TableStatsStore(param.Parameterized):
             removed = [k for k in self._memory if matches(k)]
             for key in removed:
                 del self._memory[key]
+            self._drop_isolated(source, table, {k[3] for k in removed})
             for key in [k for k in self._tasks if matches(k)]:
                 del self._tasks[key]
             for key in [k for k in self._inflight if matches(k)]:
@@ -2580,6 +2604,20 @@ class TableStatsStore(param.Parameterized):
             for key in [k for k in self._memory if k[3] in tokens]:
                 del self._memory[key]
 
+    def _drop_isolated(self, source: Source, table: str | None, keys: set) -> None:
+        """
+        Release the parameter snapshots of `source`'s `table` (every table
+        when None), and those of any source whose token is among `keys`.
+        """
+        try:
+            own = self._isolated.get(source)
+        except TypeError:
+            own = None
+        for tokens in list(self._isolated.values()):
+            for tbl, (_, token) in list(tokens.items()):
+                if token in keys or (tokens is own and (table is None or tbl == table)):
+                    del tokens[tbl]
+
     def _isolated_binding(self, source: Source, table: str, snapshot: Any) -> str:
         """
         A memory-only key for parameters with no canonical form, minted per
@@ -2602,20 +2640,23 @@ class TableStatsStore(param.Parameterized):
                 tokens[table] = (_snapshot(snapshot), token)
             return token
 
-    def _key(self, source: Source, table: str) -> tuple[tuple, StatsAdapter]:
+    def _key(self, source: Source, table: str, isolate: bool = True) -> tuple[tuple, StatsAdapter]:
         """
         The key of `table`'s statistics in memory, in flight and on disk:
         database identity, table, definition and bound parameters. The
         adapter is pinned to that definition and a copy of the parameters,
         so whatever is computed through it matches the key even if the
         source is rebound meanwhile. Raises `_Unshareable` when the
-        parameters cannot be copied.
+        parameters cannot be copied, and `_Unkeyable` when they have no
+        canonical form and `isolate` is False.
         """
         adapter = self._adapter(source)
         snapshot = adapter.pin(table, _snapshot)
         try:
             binding = _binding(snapshot)
         except _Unkeyable:
+            if not isolate:
+                raise
             binding = self._isolated_binding(source, table, snapshot)
         return (self._identity(source, adapter), table, adapter.key_definition(table), binding), adapter
 
@@ -2987,7 +3028,11 @@ class TableStatsStore(param.Parameterized):
     def _schedule(
         self, source: Source, tables: list[str]
     ) -> tuple[dict[str, TableStats], dict[str, asyncio.Future]]:
-        """Validated cached statistics, and tasks for the tables that need computing."""
+        """
+        Validated cached statistics, and for the tables that need computing
+        a handle per caller on the shared task, so cancelling one handle
+        leaves the task running for every other caller.
+        """
         try:
             loop = asyncio.get_running_loop()
         except RuntimeError:
@@ -3008,7 +3053,7 @@ class TableStatsStore(param.Parameterized):
                 if task is None or task.done() or task.get_loop() is not loop:
                     task = loop.create_task(self._run(source, table, key, adapter))
                     self._tasks[key] = task
-            futures[table] = task
+            futures[table] = asyncio.shield(task)
         return ready, futures
 
     async def _run(self, source, table, key, adapter):
