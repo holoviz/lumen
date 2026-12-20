@@ -1210,8 +1210,12 @@ class Uploads:
         Raise ``UploadError`` if ``location`` references a variable it may
         not, or where it may not, or reaches where it may not.
         """
-        from .connectors import ConnectorError, check_references
+        from .connectors import (
+            ConnectorError, check_references, expand_references,
+        )
 
+        # Stripped as ``_open`` strips it, so the location checked is the one opened.
+        location = location.strip()
         try:
             check_references(location)
         except ConnectorError as exc:
@@ -1222,13 +1226,28 @@ class Uploads:
         from .app import data_path
         from .outbound import OutboundError, check_location
 
-        if self.project_dir is not None:
+        def anchored(text: str) -> str:
             # Checked where ``resolve_sources`` opens it: relative files are read from the project folder.
-            location = data_path(location, self.project_dir)
+            return text if self.project_dir is None else data_path(text, self.project_dir)
+
         try:
-            check_location(location)
+            check_location(anchored(location))
         except OutboundError as exc:
             raise UploadError(str(exc)) from None
+        if not _REFERENCE.search(location):
+            return
+        try:
+            opened = expand_references(location)
+        except ConnectorError as exc:
+            raise UploadError(str(exc)) from None
+        try:
+            check_location(anchored(opened))
+        except OutboundError:
+            # Its error could quote part of the password, so it is not shown.
+            raise UploadError(
+                "The password the ${VARIABLE} stands for changes where the location connects; the server's "
+                "operator writes its @, / or ? as %40, %2F or %3F."
+            ) from None
 
     def connect(
         self, location: str = "", name: str | None = None, *, app: t.Any, assistant: bool = True,

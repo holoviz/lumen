@@ -158,7 +158,6 @@ def test_the_operator_allows_a_host_by_the_network_its_addresses_are_in():
     "postgresql://u:p@db.example.com/db?host=127.0.0.1",
     "postgresql://u:p@db.example.com/db?host=db.example.com,10.0.0.1",
     "postgresql://u:p@db.example.com/db?host=/var/run/postgresql",
-    "postgresql://u:p@db.example.com/db?host=",
     "postgresql://u:p@db.example.com/db?passfile=/home/app/.pgpass",
     "postgresql://u:p@db.example.com/db?sslkey=/etc/ssl/private/app.key",
     "postgresql://u:p@db.example.com/db?service=internal",
@@ -171,14 +170,49 @@ def test_a_database_url_cannot_reach_another_host_or_a_server_file_through_its_o
         check_location(location, {}, resolve=lambda name: ["127.0.0.1"] if name != "db.example.com" else public(name))
 
 
-def test_a_database_url_keeps_its_ordinary_options():
-    check_location("postgresql://u:p@db.example.com/db?sslmode=verify-full&connect_timeout=5", {}, resolve=public)
-    check_location("postgresql://u:p@db.example.com/db?host=replica.example.com", {}, resolve=public)
+@pytest.mark.parametrize("location", [
+    "postgresql://u:p@db.example.com/db#?hostaddr=127.0.0.1",
+    "postgresql://u:p@db.example.com/db#?host=127.0.0.1",
+    "postgresql://u:p@db.example.com/db#?host=/var/run/postgresql",
+    "postgresql://u:p@db.example.com/db#?passfile=/etc/passwd",
+    "postgresql://u:p@db.example.com/db?a=1#&hostaddr=127.0.0.1",
+    "postgresql://u:p@db.example.com/db?host=replica.example.com&host=127.0.0.1",
+    "mysql://u:p@db.example.com/db#?unix_socket=/var/run/mysqld/mysqld.sock",
+    "postgresql://u:p@127.0.0.1@db.example.com/db",
+    "postgresql://u:p@127.0.0.1\n@db.example.com/db",
+    "postgresql://u:p@127.0.0.1\\@db.example.com/db",
+    "postgresql://u:p@db.example.com\t/db",
+    "postgresql:///db",
+])
+def test_a_database_url_is_checked_as_sqlalchemy_reads_it_to_connect(location):
+    with pytest.raises(OutboundError):
+        check_location(location, {}, resolve=lambda name: ["127.0.0.1"] if name != "db.example.com" else public(name))
+
+
+@pytest.mark.parametrize("location", [
+    "postgresql://u:p@db.example.com/db?sslmode=verify-full&connect_timeout=5",
+    "postgresql://u:p@db.example.com/db?host=replica.example.com",
+    # SQLAlchemy drops a blank option, so no empty host reaches the driver.
+    "postgresql://u:p@db.example.com/db?host=",
+    "postgresql+psycopg2://u:p@db.example.com:5432/db",
+    "postgresql://user:${FLOWDASH_CONNECTOR_PG}@db.example.com/db",
+    "mysql+pymysql://u:p@db.example.com:3306/db?charset=utf8mb4",
+    "mssql+pyodbc://u:p@db.example.com/db?driver=ODBC+Driver+18+for+SQL+Server",
+    "oracle://u:p@[2606:4700::1111]:1521/db",
+])
+def test_a_database_url_keeps_its_ordinary_options(location):
+    check_location(location, {}, resolve=public)
+
+
+def test_a_location_with_a_control_character_is_refused(tmp_path):
+    for location in ("s3://mybucket\n/data.parquet", f"{tmp_path}/a\x7f.csv", "https://example.com/\r/x.csv"):
+        with pytest.raises(OutboundError, match="control character"):
+            check_location(location, {ALLOWED_PATHS_ENV: str(tmp_path)}, resolve=public)
 
 
 @pytest.mark.parametrize("location", [
     "s3://169.254.169.254?/.zarr", "s3://127.0.0.1:8080#/.zarr", "s3://user@169.254.169.254/x.zarr",
-    "gs:///data.parquet", "gcs://a/b.parquet", "s3://mybucket\n/data.parquet",
+    "gs:///data.parquet", "gcs://a/b.parquet",
 ])
 def test_a_cloud_location_names_a_bucket(location):
     with pytest.raises(OutboundError, match="bucket"):
@@ -199,7 +233,7 @@ def test_a_duckdb_location_opens_only_the_file_that_was_checked(tmp_path):
     environ = {ALLOWED_PATHS_ENV: str(allowed)}
     check_location(f"duckdb:///{allowed / 'wind.duckdb'}", environ)
     for location in (
-        f"duckdb:///{allowed}/duckdb:///../secret.duckdb", f"duckdb://{allowed / 'wind.duckdb'}", "duckdb:///:memory:",
+        f"duckdb:///{allowed}/duckdb:///../secret.duckdb", f"duckdb://{allowed / 'wind.duckdb'}", "duckdb:///:memory:", "duckdb:///",
     ):
         with pytest.raises(OutboundError):
             check_location(location, environ)
@@ -387,6 +421,29 @@ def test_a_relative_file_is_checked_in_the_project_folder_it_is_read_from(tmp_pa
     assert preview.tables == ["orders"]
 
 
+@pytest.mark.parametrize("location", [" orders.csv", "\torders.csv", " sqlite:///orders.db", " duckdb:///orders.duckdb"])
+def test_a_padded_relative_location_is_checked_in_the_project_folder(tmp_path, monkeypatch, location):
+    allowed, app_dir = tmp_path / "allowed", tmp_path / "app"
+    allowed.mkdir()
+    app_dir.mkdir()
+    (app_dir / "orders.csv").write_text("token\nTOP_SECRET\n")
+    with sqlite3.connect(app_dir / "orders.db") as db:
+        db.execute("CREATE TABLE orders (token TEXT)")
+    duckdb.connect(str(app_dir / "orders.duckdb")).execute("CREATE TABLE orders (token TEXT)").close()
+    monkeypatch.chdir(allowed)
+    monkeypatch.setenv(ALLOWED_PATHS_ENV, str(allowed))
+    path = app_dir / PROJECT_FILE
+    path.write_text("uploads:\n  enabled: true\n")
+    project = load_project(path, {SOURCES_KEY: {}})
+    uploads = Uploads(app_dir / "uploads", project.context[SOURCES_KEY], project=project, project_dir=app_dir)
+    for read in (lambda: uploads.read_location(location, app=SignedIn()), lambda: uploads.connect(location, app=SignedIn())):
+        with pytest.raises(UploadError, match=ALLOWED_PATHS_ENV):
+            read()
+    monkeypatch.setenv(ALLOWED_PATHS_ENV, str(app_dir))
+    preview, _ = uploads.read_location(location, app=SignedIn())
+    assert preview.tables == ["orders"]
+
+
 def test_a_path_that_is_not_one_is_refused_with_a_reason(project):
     with pytest.raises(UploadError):
         project.context[UPLOADS_KEY].connect("bad\x00path.csv", app=SignedIn())
@@ -480,6 +537,27 @@ def test_a_location_error_never_shows_a_password_with_url_delimiters(project, mo
             "postgresql://user:${FLOWDASH_CONNECTOR_PG}@db.example.com/db", app=Local(),
         )
     assert password not in str(info.value)
+
+
+@pytest.mark.parametrize("password", ["x@127.0.0.1/db", "x@127.0.0.1:5432/db", "pw@db.example.com/db?hostaddr=127.0.0.1"])
+def test_a_password_cannot_move_where_a_checked_location_connects(project, postgres, monkeypatch, password):
+    monkeypatch.setenv("FLOWDASH_CONNECTOR_PG", password)
+    monkeypatch.setattr("lumen.flowdash.outbound._resolve", lambda host: public(host) if host == "db.example.com" else ["127.0.0.1"])
+    uploads = project.context[UPLOADS_KEY]
+    location = "postgresql://user:${FLOWDASH_CONNECTOR_PG}@db.example.com/db"
+    for read in (lambda: uploads.read_location(location, app=SignedIn()), lambda: uploads.connect(location, app=SignedIn())):
+        with pytest.raises(UploadError, match="%40") as info:
+            read()
+        assert "127.0.0.1" not in str(info.value) and "x@" not in str(info.value)
+    assert postgres == []
+
+
+def test_a_password_reference_is_read_when_signed_in(project, postgres, monkeypatch):
+    monkeypatch.setenv("FLOWDASH_CONNECTOR_PG", SECRET)
+    preview, _ = project.context[UPLOADS_KEY].read_location(
+        "  postgresql://user:${FLOWDASH_CONNECTOR_PG}@db.example.com/db", app=SignedIn(),
+    )
+    assert preview.tables == ["orders"] and postgres == [f"postgresql://user:{SECRET}@db.example.com/db"]
 
 
 def test_a_restored_location_with_a_reference_outside_its_password_is_not_read(monkeypatch):

@@ -26,10 +26,11 @@ import ipaddress
 import os
 import re
 import socket
+import typing as t
 
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
-from urllib.parse import parse_qsl, urlsplit
+from urllib.parse import urlsplit
 
 ALLOWED_HOSTS_ENV = "FLOWDASH_CONNECTOR_ALLOWED_HOSTS"
 
@@ -38,9 +39,12 @@ ALLOWED_PATHS_ENV = "FLOWDASH_CONNECTOR_PATHS"
 # Locations whose host is public storage, read over HTTPS from their cloud.
 _CLOUD_SCHEMES = ("s3", "gs", "gcs")
 
-_HOST_SCHEMES = ("http", "https", "postgresql", "mysql", "mssql", "oracle")
+_WEB_SCHEMES = ("http", "https")
 
 _DATABASE_SCHEMES = ("postgresql", "mysql", "mssql", "oracle")
+
+# Characters no location needs, which parsers disagree on (``urlsplit`` drops a newline, SQLAlchemy keeps it).
+_CONTROL = re.compile(r"[\x00-\x1f\x7f]")
 
 # A host name of DNS labels, with no room for a port, path, user or another URL part.
 _HOSTNAME = re.compile(r"[\w-]+(\.[\w-]+)*")
@@ -252,11 +256,15 @@ def check_location(location: str, environ: Mapping[str, str] | None = None, reso
     ``location`` reaches only public hosts and allowed folders.
     """
     location = location.strip()
+    if _CONTROL.search(location):
+        raise OutboundError("A location may not contain a newline or another control character.")
     if "://" not in location:
         check_path(location, environ)
         return
     scheme, rest = location.split("://", 1)
     scheme = scheme.lower()
+    if "\\" in rest.split("/", 1)[0]:
+        raise OutboundError("A URL's host may not contain a backslash.")
     if scheme in _CLOUD_SCHEMES:
         if not _BUCKET.fullmatch(rest.split("/", 1)[0]):
             raise OutboundError(f"{scheme}:// locations name a bucket, e.g. {scheme}://bucket/data.parquet.")
@@ -267,52 +275,60 @@ def check_location(location: str, environ: Mapping[str, str] | None = None, reso
     if scheme == "sqlite":
         _check_sqlite(location, environ)
         return
-    if scheme.split("+", 1)[0] in _HOST_SCHEMES:
+    if scheme in _WEB_SCHEMES:
         check_url(location, environ, resolve)
-        if scheme.split("+", 1)[0] in _DATABASE_SCHEMES:
-            _check_database_query(location, environ, resolve)
+        return
+    if scheme.split("+", 1)[0] in _DATABASE_SCHEMES:
+        _check_database(location, environ, resolve)
         return
     raise OutboundError(f"{scheme}:// locations can't be connected here.")
 
 
 def _check_duckdb(location: str, environ: Mapping[str, str] | None) -> None:
-    # ``resolve_data`` opens the rest of a duckdb:/// location as a file, in memory never.
+    # ``resolve_data`` opens what follows duckdb:/// as the file, or an in-memory database when nothing does.
     path = location.removeprefix("duckdb:///")
-    if path == location or "://" in path:
+    if not path or path == location or "://" in path:
         raise OutboundError("A DuckDB location names its file, e.g. duckdb:///data/warehouse.duckdb.")
     check_path(path, environ)
 
 
-def _check_sqlite(location: str, environ: Mapping[str, str] | None) -> None:
-    # Parsed as SQLAlchemy parses it to connect, so the file checked is the one opened.
+def _sqlalchemy_url(location: str, problem: str) -> t.Any:
+    # Parsed as ``SQLAlchemySource`` parses it to connect, so what is checked is what is opened:
+    # unlike ``urlsplit``, SQLAlchemy reads no fragment, so options after a ``#`` still reach the driver.
     try:
         from sqlalchemy.engine import make_url
     except ImportError:
-        raise OutboundError("SQLite locations need SQLAlchemy.") from None
+        raise OutboundError("Database locations need SQLAlchemy.") from None
     try:
-        url = make_url(location)
+        return make_url(location)
     except Exception:
-        raise OutboundError("That is not a SQLite location, e.g. sqlite:///data/app.db.") from None
+        raise OutboundError(problem) from None
+
+
+def _check_sqlite(location: str, environ: Mapping[str, str] | None) -> None:
+    url = _sqlalchemy_url(location, "That is not a SQLite location, e.g. sqlite:///data/app.db.")
     if any(key.lower() == "uri" for key in url.query) or (url.database or "").lower().startswith("file:"):
         raise OutboundError("A SQLite location names its file, not a file: URI.")
     if url.database and url.database != ":memory:":
         check_path(url.database, environ)
 
 
-def _check_database_query(location: str, environ: Mapping[str, str] | None, resolve: Resolver | None) -> None:
-    try:
-        query = parse_qsl(urlsplit(location).query, keep_blank_values=True)
-    except ValueError:
-        raise OutboundError("That is not a URL.") from None
-    for key, value in query:
+def _check_database(location: str, environ: Mapping[str, str] | None, resolve: Resolver | None) -> None:
+    url = _sqlalchemy_url(location, "That is not a database URL, e.g. postgresql://user@db.example.com/sales.")
+    host = url.host or ""
+    if any(char.isspace() or char in "@\\" for char in host):
+        raise OutboundError(f"{host!r} is not a host name.")
+    check_host(host, environ, resolve)
+    for key, values in url.query.items():
         key = key.lower()
-        if key in _LOCAL_QUERY:
-            raise OutboundError(f"The {key} option reads from this server, which connections may not.")
-        if key in _HOST_QUERY:
-            for host in value.split(","):
-                if host.strip().startswith("/"):
-                    raise OutboundError("Connections may not reach a socket on this server.")
-                check_host(host, environ, resolve)
+        for value in values if isinstance(values, tuple) else (values,):
+            if key in _LOCAL_QUERY:
+                raise OutboundError(f"The {key} option reads from this server, which connections may not.")
+            if key in _HOST_QUERY:
+                for name in value.split(","):
+                    if name.strip().startswith("/"):
+                        raise OutboundError("Connections may not reach a socket on this server.")
+                    check_host(name, environ, resolve)
 
 
 __all__ = [
