@@ -38,10 +38,10 @@ MISSING_TABLE_PATTERNS = {
 }
 
 
-# What ``text()`` reads as a bind parameter, e.g. ``:name``, but not ``::cast``.
 # Seconds a statement may run, set while execute_with_timeout runs one
 _STATEMENT_TIMEOUT: ContextVar[float | None] = ContextVar('_STATEMENT_TIMEOUT', default=None)
 
+# What ``text()`` reads as a bind parameter, e.g. ``:name``, but not ``::cast``.
 _BIND_PARAM = re.compile(r"(?<![:\w\\]):(\w+)(?!:)")
 
 

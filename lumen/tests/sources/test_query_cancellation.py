@@ -1,9 +1,13 @@
 import asyncio
 import importlib
+import os
 import sys
+import time
 import types
 
-from unittest.mock import MagicMock, PropertyMock, patch
+from unittest.mock import (
+    AsyncMock, MagicMock, PropertyMock, patch,
+)
 
 import pandas as pd
 import pytest
@@ -36,48 +40,124 @@ def bigquery_source_type(monkeypatch):
     sys.modules.pop('lumen.sources.bigquery', None)
 
 
-def bigquery_job(finishes: bool):
+def bigquery_job(finishes: bool, done_delay: float = 0, download_delay: float = 0):
+    def done(**kwargs):
+        time.sleep(done_delay)
+        return finishes
+
+    def to_dataframe():
+        time.sleep(download_delay)
+        return pd.DataFrame({'a': [1]})
+
     job = MagicMock()
-    job.done.return_value = finishes
-    job.to_dataframe.return_value = pd.DataFrame({'a': [1]})
+    job.done.side_effect = done
+    job.to_dataframe.side_effect = to_dataframe
     return job
+
+
+def bigquery_client(job, submit_delay: float = 0):
+    def query(*args, **kwargs):
+        time.sleep(submit_delay)
+        return job
+
+    client = MagicMock()
+    client.query.side_effect = query
+    return client
+
+
+async def cancelled(job) -> bool:
+    """Whether the job is cancelled, which happens in a worker thread, within a second."""
+    for _ in range(100):
+        if job.cancel.called:
+            return True
+        await asyncio.sleep(0.01)
+    return False
+
+
+async def timed(query) -> tuple[float, int, BaseException | None]:
+    """
+    Seconds until ``query`` returns or raises, how often the event loop
+    ran another callback meanwhile, and what it raised.
+    """
+    ticks = 0
+
+    async def tick():
+        nonlocal ticks
+        while True:
+            await asyncio.sleep(0.005)
+            ticks += 1
+
+    ticker = asyncio.ensure_future(tick())
+    start = time.monotonic()
+    error = None
+    try:
+        await query
+    except Exception as e:
+        error = e
+    elapsed = time.monotonic() - start
+    ticker.cancel()
+    return elapsed, ticks, error
 
 
 async def test_bigquery_cancels_a_job_that_times_out(bigquery_source_type):
     source = bigquery_source_type(project_id='p')
     job = bigquery_job(finishes=False)
-    client = MagicMock()
-    client.query.return_value = job
-    with patch.object(bigquery_source_type, '_sql_client', new_callable=PropertyMock, return_value=client):
+    with patch.object(bigquery_source_type, '_sql_client', new_callable=PropertyMock, return_value=bigquery_client(job)):
         with pytest.raises(QueryTimeoutError):
             await source.execute_with_timeout('SELECT 1', 0.2)
+    assert await cancelled(job)
     job.cancel.assert_called_once_with()
 
 
 async def test_bigquery_cancels_the_job_of_a_cancelled_query(bigquery_source_type):
     source = bigquery_source_type(project_id='p')
     job = bigquery_job(finishes=False)
-    client = MagicMock()
-    client.query.return_value = job
-    with patch.object(bigquery_source_type, '_sql_client', new_callable=PropertyMock, return_value=client):
+    with patch.object(bigquery_source_type, '_sql_client', new_callable=PropertyMock, return_value=bigquery_client(job)):
         task = asyncio.ensure_future(source.execute_async('SELECT 1'))
         await asyncio.sleep(0.15)
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await task
-    job.cancel.assert_called_once_with()
+    assert await cancelled(job)
 
 
 @pytest.mark.parametrize('fetch', [False, True])
 async def test_bigquery_returns_a_job_that_finishes_in_time(bigquery_source_type, fetch):
     source = bigquery_source_type(project_id='p')
     job = bigquery_job(finishes=True)
-    client = MagicMock()
-    client.query.return_value = job
+    client = bigquery_client(job)
     with patch.object(bigquery_source_type, '_sql_client', new_callable=PropertyMock, return_value=client):
         df = await source.execute_with_timeout('SELECT 1', 5, fetch=fetch)
     assert list(df['a']) == [1]
-    job.cancel.assert_not_called()
+    # Each request gets the time left, never more than the whole timeout
+    assert 0 < client.query.call_args.kwargs['timeout'] <= 5
+    assert 0 < job.done.call_args.kwargs['timeout'] <= 5
+    assert not await cancelled(job)
+
+
+@pytest.mark.parametrize('fetch', [False, True])
+@pytest.mark.parametrize('delay', ['submit', 'done', 'download'])
+async def test_a_slow_bigquery_client_neither_blocks_the_loop_nor_outlasts_the_timeout(bigquery_source_type, fetch, delay):
+    source = bigquery_source_type(project_id='p')
+    job = bigquery_job(
+        finishes=True, done_delay=0.3 if delay == 'done' else 0, download_delay=0.3 if delay == 'download' else 0,
+    )
+    client = bigquery_client(job, submit_delay=0.3 if delay == 'submit' else 0)
+    with patch.object(bigquery_source_type, '_sql_client', new_callable=PropertyMock, return_value=client):
+        elapsed, ticks, error = await timed(source.execute_with_timeout('SELECT 1', 0.05, fetch=fetch))
+    assert isinstance(error, QueryTimeoutError)
+    assert elapsed < 0.2 and ticks >= 3
+    # Also a job whose submission returns after the timeout is cancelled
+    assert await cancelled(job)
+
+
+async def test_the_event_loop_runs_while_a_bigquery_job_is_submitted(bigquery_source_type):
+    source = bigquery_source_type(project_id='p')
+    job = bigquery_job(finishes=True)
+    client = bigquery_client(job, submit_delay=0.1)
+    with patch.object(bigquery_source_type, '_sql_client', new_callable=PropertyMock, return_value=client):
+        elapsed, ticks, error = await timed(source.execute_with_timeout('SELECT 1', 5))
+    assert error is None and elapsed >= 0.1 and ticks >= 5
 
 
 def recording_connection():
@@ -110,3 +190,40 @@ async def test_other_dialects_run_with_the_timeout_unchanged(tmp_path):
     assert source._statement_timeout_sql() is None
     df = await source.execute_with_timeout('SELECT 1 AS a', 2.5)
     assert list(df['a']) == [1]
+
+
+async def test_async_drivers_get_the_statement_timeout_on_their_connection(tmp_path):
+    source = SQLAlchemySource(url=f"sqlite:///{tmp_path / 'db.sqlite'}")
+    connection = MagicMock()
+    connection.exec_driver_sql = AsyncMock()
+    result = MagicMock()
+    result.fetchall.return_value = [(1,)]
+    result.keys.return_value = ['a']
+    connection.execute = AsyncMock(return_value=result)
+    engine = MagicMock()
+    engine.connect.return_value.__aenter__ = AsyncMock(return_value=connection)
+    engine.connect.return_value.__aexit__ = AsyncMock(return_value=False)
+    source._driver_is_async = True
+    with (
+        patch.object(SQLAlchemySource, 'dialect', new_callable=PropertyMock, return_value='postgresql'),
+        patch.object(source, '_engine', engine),
+    ):
+        df = await source.execute_with_timeout('SELECT 1 AS a', 0.5)
+        await source.execute_async('SELECT 1 AS a')
+    assert list(df['a']) == [1]
+    assert [call.args[0] for call in connection.exec_driver_sql.await_args_list] == [
+        'SET LOCAL statement_timeout = 500'
+    ]
+
+
+@pytest.mark.skipif(not os.environ.get('LUMEN_TEST_POSTGRES_URL'), reason='Set LUMEN_TEST_POSTGRES_URL to a PostgreSQL database')
+async def test_postgres_applies_the_statement_timeout_only_to_the_query_it_limits():
+    source = SQLAlchemySource(url=os.environ['LUMEN_TEST_POSTGRES_URL'])
+    default = source.execute('SHOW statement_timeout')['statement_timeout'].iloc[0]
+    during = await source.execute_with_timeout('SHOW statement_timeout', 2.5)
+    assert during['statement_timeout'].iloc[0] == '2500ms'
+    with pytest.raises(Exception, match='statement timeout'):
+        await source.execute_with_timeout('SELECT pg_sleep(5)', 0.5)
+    # The pooled connection the queries ran on keeps its own setting
+    for _ in range(3):
+        assert source.execute('SHOW statement_timeout')['statement_timeout'].iloc[0] == default

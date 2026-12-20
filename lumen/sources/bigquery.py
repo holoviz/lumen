@@ -31,6 +31,11 @@ from ..util import to_backend
 from .base import BaseSQLSource, QueryTimeoutError, cached
 
 
+def _cancel_job(job) -> None:
+    with contextlib.suppress(Exception):
+        job.cancel()
+
+
 class BigQuerySource(BaseSQLSource):
     """
     BigQuerySource provides access to a Google BigQuery project.
@@ -268,30 +273,66 @@ class BigQuerySource(BaseSQLSource):
         """
         if params:
             kwargs['job_config'] = self._build_query_config(params)
-        job = self._sql_client.query(sql_query, *args, **kwargs)
+        return await self._run_job(sql_query, None, *args, **kwargs)
 
-        try:
-            while not job.done():
-                await asyncio.sleep(0.1)
-                job.reload()
-        except asyncio.CancelledError:
+    async def _run_job(self, sql_query: str, deadline: float | None, *args, **kwargs) -> pd.DataFrame:
+        """
+        Runs a query job and downloads its result. Every client call runs
+        in a worker thread, so a slow request does not hold up the event
+        loop, and gets the time left until the loop time `deadline`. A job
+        given up on is cancelled, also when its submission completes later.
+        """
+        loop = asyncio.get_running_loop()
+
+        def remaining() -> dict[str, float]:
+            return {} if deadline is None else {'timeout': max(deadline - loop.time(), 0.001)}
+
+        def cancel(job) -> None:
             # A job left running keeps using, and billing, warehouse slots after the caller gave up
-            with contextlib.suppress(Exception):
-                job.cancel()
-            raise
+            try:
+                loop.run_in_executor(None, _cancel_job, job)
+            except RuntimeError:
+                # The loop is closing, so its executor takes no more work
+                _cancel_job(job)
 
-        return job.to_dataframe()
+        def cancel_submitted(submitted: asyncio.Future) -> None:
+            if not submitted.cancelled() and submitted.exception() is None:
+                cancel(submitted.result())
+
+        def submit_job():
+            return self._sql_client.query(sql_query, *args, **kwargs, **remaining())
+
+        submit = loop.run_in_executor(None, submit_job)
+        try:
+            job = await asyncio.shield(submit)
+        except asyncio.CancelledError:
+            submit.add_done_callback(cancel_submitted)
+            raise
+        try:
+            while not await asyncio.to_thread(lambda: job.done(**remaining())):
+                await asyncio.sleep(0.1)
+            return await asyncio.to_thread(job.to_dataframe)
+        except asyncio.CancelledError:
+            cancel(job)
+            raise
 
     async def execute_with_timeout(self, sql_query: str, timeout: float | None, fetch: bool = False):
         """
         Executes a SQL query as a BigQuery job, cancelling the job if it
-        does not finish within `timeout` seconds.
+        does not finish, including downloading and converting its result,
+        within `timeout` seconds.
         """
+        loop = asyncio.get_running_loop()
+        deadline = None if timeout is None else loop.time() + timeout
+
+        async def run():
+            df = await self._run_job(sql_query, deadline)
+            return await asyncio.to_thread(to_backend, df, self.dataframe_backend) if fetch else df
+
         try:
-            df = await asyncio.wait_for(self.execute_async(sql_query), timeout)
+            return await asyncio.wait_for(run(), timeout)
         except TimeoutError as e:
             raise QueryTimeoutError(f"The query did not finish within {timeout} seconds.") from e
-        return to_backend(df, self.dataframe_backend) if fetch else df
 
     def get_tables(self) -> list[str]:
         """Get a list of available tables for the project.
