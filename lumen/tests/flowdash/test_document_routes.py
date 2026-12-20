@@ -31,6 +31,9 @@ from tornado.simple_httpclient import HTTPStreamClosedError
 from tornado.testing import AsyncHTTPTestCase, gen_test
 from tornado.web import create_signed_value
 
+# lumen.flowdash.access imports duckdb, which the minimal test-core environment omits.
+pytest.importorskip("duckdb")
+
 from lumen.command.serve import LumenServe
 from lumen.documents.jobs import PDFTables
 from lumen.documents.policy import Access, Policy

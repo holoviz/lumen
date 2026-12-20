@@ -25,6 +25,9 @@ from panel_flowdash.audit import AUDIT_FILE
 from panel_flowdash.auth import Identity
 from tornado.ioloop import IOLoop
 
+# lumen.flowdash.access imports duckdb, which the minimal test-core environment omits.
+pytest.importorskip("duckdb")
+
 from lumen.command.serve import LumenServe
 from lumen.documents import DocumentError
 from lumen.documents.connectors.local import LocalConnector
