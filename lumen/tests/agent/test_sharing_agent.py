@@ -378,6 +378,19 @@ async def test_a_pivot_over_withheld_values_sends_only_the_row_count(ctx, monkey
     assert leaked(check_data(ctx, "pivoted"), PERSONAL) == []
 
 
+async def test_fresh_reads_of_one_sql_result_keep_the_same_mask(ctx, monkeypatch):
+    monkeypatch.setattr(sharing, "share", "sample")
+    monkeypatch.setattr(sharing, "mask_pii", True)
+    await list_tables(ctx)
+    await add_sql(ctx, "data", "ssns", "SELECT ssn, employer FROM contacts")
+    ops = ctx.deps.ops
+    first = _graph.output(ops, "ssns", "data")
+    second = _graph.output(ops, "ssns", "data")
+    assert first is not second
+    for frame in (first, second):
+        assert data_module.node_shown(ops, "ssns", frame).masked == {"ssn"}
+
+
 async def test_checks_and_notes_name_no_masked_values(ctx, monkeypatch):
     monkeypatch.setattr(sharing, "mask_pii", True)
     await list_tables(ctx)
