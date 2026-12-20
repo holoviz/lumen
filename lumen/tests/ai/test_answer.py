@@ -404,7 +404,7 @@ def test_answer_static_bundle_without_a_chart():
     answer = Answer(question="q", value="Three rows.", status="success")
     bundle = answer._repr_mimebundle_()
     assert set(bundle) == {"text/plain", "text/markdown", "text/html"}
-    assert bundle["text/html"] == "<p>Three rows.</p>\n"
+    assert bundle["text/html"] == '<div class="tex2jax_ignore mathjax_ignore">\n<p>Three rows.</p>\n\n</div>'
 
 
 def test_answer_in_a_kernel_loads_the_extension_once(chart_answer):
