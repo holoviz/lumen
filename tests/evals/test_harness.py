@@ -613,6 +613,10 @@ async def test_numeric_answer_contains_in_sales_cases(name, answer, matches):
     (35, "35k", False),
     (-1234.5, "Balance: -1,234.50", True),
     (1234.5, "Balance: -1,234.50", False),
+    (3, "As of 2024-03-15.", False),
+    (15, "As of 2024-03-15.", False),
+    (35, "Updated at 10:35.", False),
+    (35, "Updated 2024-03-15T10:35:00, total 35.", True),
 ])
 @pytest.mark.asyncio
 async def test_answer_contains(expected, answer, matches):
