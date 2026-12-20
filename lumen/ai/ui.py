@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING, Any, Protocol, cast
 
 import param
 
+from panel.layout.base import ListLike
 from panel.chat.feed import PLACEHOLDER_SVG
 from panel.config import panel_extension
 from panel.io.document import hold
@@ -621,7 +622,8 @@ class UI(Viewer):
         if self._error_alert is not None:
             self._error_alert.visible = False
         try:
-            await self.llm.initialize(log_level=self.log_level)
+            llm = cast(Llm, self.llm)
+            await llm.initialize(log_level=self.log_level)
             self._llm_status = 'connected'
             self._chat_input.disabled = False
             self._chat_feed.disabled = False
@@ -1120,7 +1122,8 @@ class UI(Viewer):
         out to keep the splash approachable for non-technical users; those
         details live in the LLM settings dialog.
         """
-        name = self.llm.display_name or type(self.llm).__name__
+        llm = cast(Llm, self.llm)
+        name = llm.display_name or type(llm).__name__
         # Only the base OpenAI wrapper is generic enough that a non-default
         # endpoint changes what it actually connects to; subclasses set their
         # own endpoint (sometimes in __init__), so comparing against the param
@@ -1129,7 +1132,7 @@ class UI(Viewer):
         # (AINavigator, AICatalyst, Ollama, Groq, OpenRouter) are exactly the
         # dedicated providers we want named directly, and all carry a truthy
         # endpoint, so isinstance would reintroduce the false "custom" label.
-        if type(self.llm) is OpenAI and self.llm.endpoint:
+        if type(llm) is OpenAI and llm.endpoint:
             return f"a **custom {name}-compatible endpoint**"
         return f"**{name}**"
 
@@ -1959,7 +1962,7 @@ class ExplorerUI(UI):
         switches = [llm_config_button, Divider(sizing_mode="stretch_width"), cot]
 
         validation = Switch(label='Validation Step', description='Check if the response fully answered your question', value=True)
-        self._coordinator.validation_enabled = validation
+        validation.link(self._coordinator, value="validation_enabled", bidirectional=True)
         switches.append(validation)
 
         # Add code execution selector if not hidden
@@ -2233,6 +2236,8 @@ class ExplorerUI(UI):
 
         sql_agent = next(agent for agent in self._coordinator.agents if isinstance(agent, SQLAgent))
         sql_out = self._explorer.create_sql_output()
+        if sql_out is None:
+            return
         out_context = dict(self.context, **(await sql_out.render_context()))
         sql_task = ActorTask(sql_agent, title=f"Load {table}", views=[sql_out], out_context=out_context, status="success")
         plan = Plan(sql_task, title=f"Explore {table}", context=self.context, out_context=out_context, status="success")
@@ -2574,7 +2579,9 @@ class ExplorerUI(UI):
         if len(title) > 25:
             title = f"{title[:25]}..."
 
-        task = next(task for task in exploration.plan if view in task.views)
+        plan = exploration.plan
+        assert plan is not None
+        task = next(task for task in plan if view in task.views)
         controls = view.render_controls(task, self._chat_feed)
         editor = view.editor
         # Last in the tab, so the pop-out lookups still find the body at index 1
@@ -2626,7 +2633,10 @@ class ExplorerUI(UI):
         view._click_streams = watch_clicks(component, lambda rows: setattr(selected, "selection", rows))
 
         async def ask(question: str):
-            self._chat_feed.send(about(question, selected.selection), respond=True)
+            rows = selected.selection
+            if rows is None or rows.empty:
+                return
+            self._chat_feed.send(about(question, rows), respond=True)
 
         return ask_box(selected, ask)
 
@@ -2643,15 +2653,24 @@ class ExplorerUI(UI):
     def _find_view_in_tabs(self, exploration: Exploration, out: LumenEditor):
         tabs = exploration.view[0]
         for i, tab in enumerate(tabs[1:], start=1):
-            content = tab[1][1] if isinstance(tab, tuple) and len(tab) > 1 else tab[1]
+            if isinstance(tab, tuple) and len(tab) > 1:
+                tab_content = tab[1]
+                if not isinstance(tab_content, ListLike) or len(tab_content) < 2:
+                    continue
+                content = tab_content[1]
+            elif isinstance(tab, ListLike) and len(tab) > 1:
+                content = tab[1]
+            else:
+                continue
             if self._vsplit_has_view(content, out.view):
                 return i
         return None
 
     def _find_view_in_popped_out(self, exploration: Exploration, out: LumenEditor):
         for i, standalone in enumerate(exploration.view[1:], start=1):
-            if isinstance(standalone, Column) and len(standalone) > 1:
-                if self._vsplit_has_view(standalone[1][1], out.view):
+            if isinstance(standalone, ListLike) and len(standalone) > 1:
+                split = standalone[1]
+                if isinstance(split, ListLike) and len(split) > 1 and self._vsplit_has_view(split[1], out.view):
                     return i
         return None
 
@@ -2659,6 +2678,8 @@ class ExplorerUI(UI):
         tabs = exploration.view[0]
         content = []
         new_items = items if event is None else event.new
+        if new_items is None:
+            return
         for view in new_items:
             if not isinstance(view, LumenEditor) or (event and view in event.old):
                 continue
@@ -2861,7 +2882,9 @@ class ExplorerUI(UI):
                 user_msg = content_to_text(msg.get("content", ""))
                 break
 
-        response = await self.llm.invoke(
+        llm = self.llm
+        assert llm is not None
+        response = await llm.invoke(
             [{"content": (
                 f"User prompt:\n\n> {user_msg}\n"
                 f"Planner checklist:\n\n{todos}"
@@ -2869,7 +2892,8 @@ class ExplorerUI(UI):
             ), "role": "user"}],
             response_model=ErrorDescription
         )
-        explanation = f"❌ **Unable to complete your request**\n\n{response.explanation}"
+        explanation_text = response.explanation if isinstance(response, ErrorDescription) else response
+        explanation = f"❌ **Unable to complete your request**\n\n{explanation_text}"
         if not exploration.view:
             exploration.conversation[-1].stream(f"\n\n{explanation}")
         else:

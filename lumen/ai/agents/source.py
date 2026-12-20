@@ -362,6 +362,9 @@ class SourceAgent(Agent):
                     step.param.update(status="success", success_title="Indexed document")
                 return [], {}
 
+            assert source is not None and table_name is not None and summary is not None
+            assert pipeline is not None and metaset is not None
+
             step.stream(f"\n\n\u2705 Loaded **{len(df):,}** rows into `{table_name}`")
             if isinstance(step, ChatStep):
                 step.param.update(
@@ -397,7 +400,10 @@ class SourceAgent(Agent):
         catalog_summary: str,
         step: t.Any,
         errors: list[str] | None = None,
-    ) -> tuple[DuckDBSource, str, t.Any, str, Pipeline, Metaset]:
+    ) -> (
+        tuple[DuckDBSource, str, t.Any, str, Pipeline, Metaset]
+        | tuple[None, None, None, None, None, None]
+    ):
         """Call the LLM, execute the tool, and process the result.
 
         Decorated with ``@retry_llm_output`` so that recoverable

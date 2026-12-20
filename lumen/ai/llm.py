@@ -14,7 +14,7 @@ import tempfile
 import time
 import traceback
 
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from functools import lru_cache, partial
@@ -37,7 +37,7 @@ from openai import OpenAI as OpenAIClient
 from pydantic import BaseModel, ValidationError, create_model
 
 from .config import UNRECOVERABLE_ERRORS
-from .interceptor import Interceptor
+from .interceptor import Interceptor, OpenAIInterceptor
 from .services import (
     PROVIDER_ENV_VARS, AnthropicMixin, AzureMistralAIMixin, AzureOpenAIMixin,
     BedrockMixin, GenAIMixin, LlamaCppMixin, MistralAIMixin, OpenAIMixin,
@@ -248,7 +248,7 @@ def build_route_spec_model(spec_keys: tuple[str, ...]) -> type[BaseModel]:
     return create_model("RouteSpec", model_spec=(Literal[*spec_keys], ...))
 
 
-def strip_images(messages: list[Message]) -> list[Message]:
+def strip_images(messages: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
     """Copy of messages with every image shape removed, keeping all text."""
     stripped = []
     for message in messages:
@@ -794,7 +794,7 @@ class Llm(param.Parameterized):
         be dropped here, not just the OpenAI-native content-part dicts.
         """
         user_msgs = [m for m in messages if m.get("role") == "user"]
-        return strip_images(user_msgs[-1:])
+        return cast(list[Message], strip_images(user_msgs[-1:]))
 
     def _routing_config(self, model_spec: str) -> dict | None:
         """The ``routing`` config governing *model_spec*, or None if it is not routed.
@@ -856,8 +856,16 @@ class Llm(param.Parameterized):
                 show_sep="above",
             )
             return self._get_model_kwargs(model_spec)
-        log_debug(f"Routing {model_spec!r} -> {route.model_spec!r}", prefix="[LLM routing]")
-        return self._get_model_kwargs(route.model_spec)
+        routed_spec = getattr(route, "model_spec", None)
+        if not isinstance(routed_spec, str):
+            log_debug(
+                f"Routing for {model_spec!r} returned no model specification; "
+                f"falling back to {model_spec!r}",
+                prefix="[LLM routing]",
+            )
+            return self._get_model_kwargs(model_spec)
+        log_debug(f"Routing {model_spec!r} -> {routed_spec!r}", prefix="[LLM routing]")
+        return self._get_model_kwargs(routed_spec)
 
     async def invoke(
         self,
@@ -1718,14 +1726,22 @@ class Llm(param.Parameterized):
                 )
             else:
                 kwargs["_tool_state"] = tool_state
+                tool_messages_to_response_inputs = cast(
+                    Callable[[list[Message]], list[dict[str, Any]]] | None,
+                    getattr(self, "_tool_messages_to_response_inputs", None),
+                )
+                tool_calls_to_response_inputs = cast(
+                    Callable[[list[dict[str, Any]]], list[dict[str, Any]]],
+                    getattr(self, "_tool_calls_to_response_inputs", None),
+                )
                 if (
                     getattr(self, "api", None) == "responses"
-                    and hasattr(self, "_tool_messages_to_response_inputs")
+                    and tool_messages_to_response_inputs is not None
                 ):
-                    next_messages = self._tool_messages_to_response_inputs(tool_messages)
+                    next_messages = tool_messages_to_response_inputs(tool_messages)
                     next_kwargs = dict(kwargs)
                     if getattr(self, "stateless_responses", False):
-                        next_messages = messages + self._tool_calls_to_response_inputs(tool_calls) + next_messages
+                        next_messages = messages + tool_calls_to_response_inputs(tool_calls) + next_messages
                     elif response_id:
                         next_kwargs["previous_response_id"] = response_id
                     async for chunk in self.stream(
@@ -1751,7 +1767,7 @@ class Llm(param.Parameterized):
                     ):
                         yield chunk
 
-    def _log_messages(self, messages: list[Message]):
+    def _log_messages(self, messages: Sequence[Mapping[str, Any]]):
         log_debug(f"Input messages: \033[95m{len(messages)} messages\033[0m including system")
         previous_role = None
         for i, message in enumerate(messages):
@@ -2631,7 +2647,7 @@ class OpenAI(Llm, OpenAIMixin):
         if self.interceptor:
             self.interceptor.patch_client(base_client, mode="store_inputs")
         wrapped = instructor.from_openai(base_client, mode=mode)
-        if self.interceptor:
+        if isinstance(self.interceptor, OpenAIInterceptor):
             self.interceptor.patch_client_response(wrapped)
         return wrapped
 
@@ -2957,8 +2973,6 @@ class AzureOpenAI(Llm, AzureOpenAIMixin):
         if self.interceptor:
             self.interceptor.patch_client(base_client, mode="store_inputs")
         wrapped = super()._create_instructor_client(base_client, mode)
-        if self.interceptor:
-            self.interceptor.patch_client_response(wrapped)
         return wrapped
 
     async def get_client(self, model_spec: str | dict, response_model: type[BaseModel] | None = None, **kwargs):
@@ -3116,7 +3130,7 @@ class Anthropic(Llm, AnthropicMixin):
     def _create_base_client(self, **kwargs) -> Any:
         client = self._instantiate_client(**kwargs)
         meter_method(self, client.messages, "create", "anthropic")
-        if self.logfire_tags:
+        if self.logfire_tags and self._logfire is not None:
             self._logfire.instrument_anthropic(client)
         return client
 
@@ -3683,7 +3697,7 @@ class Google(Llm, GenAIMixin):
         return {}
 
     def _create_base_client(self, **kwargs) -> Any:
-        if self.logfire_tags:
+        if self.logfire_tags and self._logfire is not None:
             self._logfire.instrument_google_genai()
         client = self._instantiate_client()
         meter_method(self, client.aio.models, "generate_content", "google")
@@ -4473,7 +4487,7 @@ class LiteLLM(Llm):
 
             from litellm import Cache
             litellm.cache = Cache()
-        if self.logfire_tags:
+        if self.logfire_tags and self._logfire is not None:
             self._logfire.instrument_litellm()
 
     def _get_router(self):

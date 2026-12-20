@@ -1436,7 +1436,7 @@ class ExecutableTask(Task, ContextProvider):
         """
         if propagate and self.parent is not None and self in self.parent:
             parent_idx = self.parent._tasks.index(self)
-            if start >= len(self):
+            if start >= 1:
                 # If the last task is being invalidated,
                 # only subsequent tasks on the parent
                 # have to be invalidated

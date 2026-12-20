@@ -295,6 +295,16 @@ async def test_taskgroup_invalidate():
     assert isinstance(outs[0], Markdown)
     assert outs[0].object == "B"
 
+
+async def test_executable_task_invalidate_after_self():
+    tg = TaskGroup(ASchema(), BSchema())
+    await tg.execute()
+
+    tg[0].invalidate(["a"], start=1)
+
+    assert tg[0].status == "success"
+    assert tg[1].status == "idle"
+
 async def test_taskgroup_invalidate_partial():
 
     class BInputs(ContextModel):

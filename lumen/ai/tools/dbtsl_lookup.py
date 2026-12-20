@@ -1,6 +1,6 @@
 import asyncio
 
-from typing import Any
+from typing import Any, cast
 
 import param
 
@@ -152,7 +152,10 @@ class DbtslLookup(VectorLookupTool, DbtslMixin):
                     async with asyncio.Semaphore(self.max_concurrent):
                         dimension_tasks = [
                             with_timeout(
-                                self._fetch_dimension_values(client, metric_name, dim, num_cols, step),
+                                type(self)._fetch_dimension_values(
+                                    self, client=client, metric_name=metric_name, dim=dim,
+                                    num_cols=num_cols, step=step,
+                                ),
                                 timeout_seconds=self.dimension_fetch_timeout,
                                 default_value=(
                                     dim.name.upper(), {"type": dim.type.value}),
@@ -168,7 +171,8 @@ class DbtslLookup(VectorLookupTool, DbtslMixin):
                         if metric_name not in dimension_results:
                             dimension_results[metric_name] = {}
 
-                        dim_name, dim_info = all_results[i]
+                        # The timeout fallback and the helper both return this pair shape.
+                        dim_name, dim_info = cast(tuple[str, dict[str, Any]], all_results[i])
                         dimension_results[metric_name][dim_name] = dim_info
                 else:
                     dimension_results = {}
@@ -195,7 +199,7 @@ class DbtslLookup(VectorLookupTool, DbtslMixin):
                 if metrics:
                     step.stream("\n\nEvaluating if found metrics can answer the query...")
                     try:
-                        result = await self._invoke_prompt("main", messages, dbtsl_metaset=metaset)
+                        result = await self._invoke_prompt("main", messages, context, dbtsl_metaset=metaset)
                         can_answer_query = result.yes
                         step.stream(f"\n\n{result.chain_of_thought}")
                     except Exception as e:
@@ -210,7 +214,9 @@ class DbtslLookup(VectorLookupTool, DbtslMixin):
         return [str(metaset)], context
 
     @pn_cache
-    async def _fetch_dimension_values(self, client, metric_name, dim, num_cols, step):
+    async def _fetch_dimension_values(
+        self, client, metric_name, dim, num_cols, step
+    ) -> tuple[str, dict[str, Any]]:
         dim_name = dim.name.upper()
         dim_info = {"type": dim.type.value}
 

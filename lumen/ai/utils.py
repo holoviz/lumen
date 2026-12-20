@@ -1504,6 +1504,8 @@ def get_gridded_metadata(pipeline: Pipeline) -> dict[str, Any] | None:
         return None
 
     ds = pipeline.source.dataset
+    if ds is None:
+        return None
 
     def _is_regular(values) -> bool:
         arr = np.asarray(values)

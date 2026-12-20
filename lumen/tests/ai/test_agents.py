@@ -959,6 +959,11 @@ class TestDocumentListAgentIntegration:
         # Should return unique, sorted filenames
         assert items == {"Documents": ["readme.md", "schema.md"]}
 
+        row_content = agent._create_row_content(context, "Documents")
+        assert row_content is not None
+        preview = row_content({"Documents": "readme.md"})
+        assert preview.objects[0].object == "chunk 1\n\nchunk 2"
+
     async def test_document_list_agent_no_docs(self):
         """Test that DocumentListAgent doesn't apply when no docs."""
         # Metaset without docs

@@ -41,6 +41,7 @@ class DocumentListAgent(BaseListAgent):
         """Create row content function that displays document preview."""
         metaset = context.get('metaset')
         source_catalog = context.get('source_catalog')
+        available_metadata = getattr(source_catalog, "_available_metadata", []) if source_catalog else []
 
         def row_content(row):
             # Fall back to metaset chunks
@@ -50,16 +51,23 @@ class DocumentListAgent(BaseListAgent):
             filename = row[self._column_name]
 
             # Check if we have raw PDF bytes in the source catalog
-            if source_catalog:
-                for meta in source_catalog._available_metadata:
-                    if meta["filename"] == filename and "raw_bytes" in meta:
-                        return PDF(meta["raw_bytes"], height=500, max_width=1200, sizing_mode="stretch_width")
+            for meta in available_metadata:
+                if meta["filename"] == filename and "raw_bytes" in meta:
+                    return PDF(meta["raw_bytes"], height=500, max_width=1200, sizing_mode="stretch_width")
 
             # Fall back to markdown preview from extracted content
-            for meta in source_catalog._available_metadata:
-                if meta["filename"] == filename:
-                    full_content = meta.get("content")
-                    break
+            full_content = next(
+                (
+                    meta.get("content") for meta in available_metadata
+                    if meta["filename"] == filename and meta.get("content")
+                ),
+                None,
+            )
+            if full_content is None:
+                full_content = "\n\n".join(
+                    chunk.text for chunk in metaset.get_docs()
+                    if chunk.filename == filename and chunk.text
+                ) or "*No preview available*"
 
             return Column(
                 Markdown(full_content, sizing_mode='stretch_width'),

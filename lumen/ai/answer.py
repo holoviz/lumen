@@ -249,7 +249,11 @@ def _clone(obj: Any, **overrides) -> Any:
 
 def _cached_rows() -> int:
     # The data is already loaded, so its length costs no query
-    return sum(len(answer.pipeline.data) for answer in _answer_cache.values() if answer.pipeline is not None)
+    return sum(
+        len(answer.pipeline.data)
+        for answer in _answer_cache.values()
+        if answer.pipeline is not None and answer.pipeline.data is not None
+    )
 
 
 def clear_cache() -> None:
@@ -305,7 +309,7 @@ def _without_values(spec: Any) -> Any:
 
 def _row_cap_hit(pipeline: Pipeline | None) -> int | None:
     """The row cap the pipeline's data stopped at, if the cap cut it short."""
-    if pipeline is None:
+    if pipeline is None or pipeline.data is None:
         return None
     limits = [
         t.limit for t in pipeline.sql_transforms if isinstance(t, SQLLimit) and t.limit is not None
@@ -315,9 +319,11 @@ def _row_cap_hit(pipeline: Pipeline | None) -> int | None:
         return None
     # Exactly at the cap: one row more tells a cut-off result from one that
     # fits. Only this case queries again; SQLLimit writes the source's dialect.
-    over = SQLLimit(limit=limits[0] + 1, write=pipeline.source.dialect)
+    # A SQLLimit can only be evaluated by a SQL-capable pipeline source.
+    source = cast(BaseSQLSource, pipeline.source)
+    over = SQLLimit(limit=limits[0] + 1, write=source.dialect)
     try:
-        rows = pipeline.source.get(pipeline.table, sql_transforms=[over])
+        rows = source.get(pipeline.table, sql_transforms=[over])
     except Exception as e:
         log.debug(f"Could not check whether the answer was cut at {limits[0]} rows: {e}")
         return None
@@ -588,7 +594,7 @@ def _density_view(view: View, pipeline: Pipeline | None) -> View:
     if not isinstance(view, VegaLiteView):
         return view
     chart = _point_chart(view)
-    if chart is None or pipeline is None or len(pipeline.data) <= LARGE_POINTS:
+    if chart is None or pipeline is None or pipeline.data is None or len(pipeline.data) <= LARGE_POINTS:
         return view
     if importlib.util.find_spec("datashader") is None:
         return view
@@ -1132,7 +1138,12 @@ class Chat(param.Parameterized):
         if answer.status == "error":
             # The next question starts from the last answer that worked
             return
-        self._messages = [*messages, {"role": "assistant", "content": answer.value or answer.plan.title}]
+        if answer.value:
+            content = answer.value
+        else:
+            assert answer.plan is not None
+            content = answer.plan.title
+        self._messages = [*messages, {"role": "assistant", "content": content}]
         self._context = out_context
         self._level = (sharing.share, sharing.mask_pii)
 
@@ -1319,6 +1330,7 @@ class Answer(param.Parameterized):
     async def _arun(self) -> Answer:
         if self._pending is None:
             raise ValueError("Only an answer asked with confirm=True can be run, and only once.")
+        assert self._backend is not None
         # Cleared only once it ran, so a cancelled run can be run again
         done, out_context = await self._backend.run(self, self._pending)
         self._pending = None
@@ -1589,7 +1601,10 @@ class Answer(param.Parameterized):
             return pd.DataFrame(rows)
         if self.pipeline is None:
             raise ValueError("This answer has no data to pick rows from.")
-        return as_pandas(self.pipeline.data).iloc[list(rows)]
+        data = self.pipeline.data
+        if data is None:
+            raise ValueError("This answer has no data to pick rows from.")
+        return as_pandas(data).iloc[list(rows)]
 
     async def _ask_from_box(self, question: str) -> Any:
         """Ask from the card's box; in the chat widget the answer joins the conversation."""
@@ -1709,7 +1724,15 @@ class Answer(param.Parameterized):
         if self.pipeline is None:
             raise ValueError("This answer has no data to write.")
         gdf = self.gdf
-        data = gdf if gdf is not None else as_pandas(self.pipeline.data)
+        pipeline_data = self.pipeline.data
+        if gdf is None and pipeline_data is None:
+            raise ValueError("This answer has no data to write.")
+        if gdf is not None:
+            data = gdf
+        elif pipeline_data is not None:
+            data = as_pandas(pipeline_data)
+        else:
+            raise ValueError("This answer has no data to write.")
         if suffix == ".parquet":
             data.to_parquet(path)
         elif suffix in (".geojson", ".gpkg"):
@@ -1754,7 +1777,8 @@ class Answer(param.Parameterized):
         if self.view is None:
             return None
         if self.spec is None:
-            return self.view.get_plot(self.view.get_data())
+            view = cast(hvPlotView, self.view)
+            return view.get_plot(view.get_data())
         try:
             # Deferred: altair is optional
             import altair as alt
@@ -1789,9 +1813,10 @@ class Answer(param.Parameterized):
         if not isinstance(self.view, hvPlotView | VegaLiteView):
             raise ValueError("This answer has no chart to tweak.")
         settings = _explorer_settings(self.view)
-        if self.view.pipeline.data.empty:
+        pipeline = self.view.pipeline
+        if pipeline is None or pipeline.data is None or pipeline.data.empty:
             raise ValueError("This answer's query returned no rows, so there is nothing to tweak.")
-        return hvPlotUIView(pipeline=self.view.pipeline, **settings).get_panel()
+        return hvPlotUIView(pipeline=pipeline, **settings).get_panel()
 
     def explore(self, **params) -> Any:
         """
@@ -1825,6 +1850,8 @@ class Answer(param.Parameterized):
             component, spec=spec,
             load_spec='yaml.safe_load(yaml_spec.replace("$LUMEN_DATA", str(Path(__file__).parent / "data")))',
         )
+        if cell is None:
+            raise ValueError("This answer could not be serialized for export.")
         (preamble,) = make_preamble("from pathlib import Path\n", extensions=[extension] if extension else [])
         script = directory / "answer.py"
         script.write_text(f"{preamble.source}\n\n{cell.source}\n")
@@ -1832,7 +1859,11 @@ class Answer(param.Parameterized):
 
     def _rebuilt(self) -> View | Pipeline | None:
         """The chart, or else the data, that code and export rebuild."""
-        if joins_grids(self.source) or joins_grids(self.pipeline and self.pipeline.source):
+        pipeline = self.pipeline
+        pipeline_source = None
+        if pipeline is not None:
+            pipeline_source = pipeline.source
+        if joins_grids(self.source) or joins_grids(pipeline_source):
             raise ValueError(
                 "This answer's data joins xarray data into DuckDB, and those tables live only "
                 "in memory, so they cannot be rebuilt from a spec. Read the xarray data on its "
@@ -2141,7 +2172,7 @@ class Answer(param.Parameterized):
                 f"The data stops at the first {self.truncated_at:,} rows. "
                 "Use lumen.ai.configure(max_rows=...) for more, or None for every row."
             )
-        rows = 0 if pipeline is None or view is None else len(pipeline.data)
+        rows = 0 if pipeline is None or pipeline.data is None or view is None else len(pipeline.data)
         if (
             isinstance(view, hvPlotView) and (view.datashade or view.kwargs.get("rasterize"))
             and view.kind in ("scatter", "points", "line")
@@ -2149,7 +2180,7 @@ class Answer(param.Parameterized):
             # A rasterized grid is cells drawn at screen resolution, not points
             shown = "blending the categories where they overlap" if view.by else "so each pixel shows how many fall there"
             notes.append(f"The chart draws {rows:,} points as a density image, {shown}.")
-        if isinstance(view, hvPlotView) and view.groupby and pipeline is not None:
+        if isinstance(view, hvPlotView) and view.groupby and pipeline is not None and pipeline.data is not None:
             # A static output shows no slider, so say there is one
             steps = ", ".join(f"{pipeline.data[col].nunique()} {col} steps" for col in view.groupby if col in pipeline.data)
             if steps:

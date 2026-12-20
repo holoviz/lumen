@@ -723,9 +723,9 @@ class Coordinator(Viewer, VectorLookupToolUser):
             return "[Empty table]"
 
         if hasattr(obj, "object"):
-            obj = obj.object
+            obj = getattr(obj, "object")
         elif hasattr(obj, "value"):
-            obj = obj.value
+            obj = getattr(obj, "value")
 
         if exclude_passwords:
             if isinstance(obj, str):
