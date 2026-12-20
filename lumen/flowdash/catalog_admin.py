@@ -579,6 +579,8 @@ class CatalogSettings(Viewer):
         self._infos[(ref, table)] = TableInfo(loading=True)
         is_open = self.selected == (ref, table)
         if is_open:
+            # Supersedes the opening, whose detail and statistics predate the refresh.
+            self._opened += 1
             self._loading.visible = True
         self.refresh()
         visible = self._visible_tables(source)
@@ -1396,19 +1398,23 @@ class CatalogSettings(Viewer):
 
     def _await_stats(self, ref: str, table: str, source: Source, pending: t.Any) -> None:
         """Show the drawer's table again once statistics that took longer than the drawer waited arrive."""
+        from ..data.stats import get_stats_store
+
         visible = self._visible_tables(source)
         result: list[TableDetail] = []
 
         def current() -> bool:
             # Only the opening that started `pending`, not a refresh or a
-            # later opening of the same table, and only while the table is
-            # still listed, from the same source and readable.
+            # later opening of the same table, only while the table is still
+            # listed, from the same source and readable, and only while the
+            # statistics are of the table as it is now defined and bound.
             row = self._row(ref, table)
             return (
                 self.selected == (ref, table) and self._detail is not None
                 and self._detail.stats_pending is pending
                 and row is not None and row["source"] is source
                 and can_access_table(source, table, self.project.context or {}, app=self._app)
+                and get_stats_store().is_current(source, table, pending)
             )
 
         def work():

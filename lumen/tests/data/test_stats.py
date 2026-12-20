@@ -19,6 +19,7 @@ import pytest
 pytest.importorskip("duckdb")
 
 from lumen.config import SOURCE_TABLE_SEPARATOR
+from lumen.data import stats as stats_module
 from lumen.data.catalog import Metaset, TableCatalogEntry, get_metaset
 from lumen.data.stats import (
     ESTIMATED, EXACT, SAMPLED, SCHEMA, TYPES_ONLY, BigQueryStatsAdapter,
@@ -1458,3 +1459,93 @@ async def test_overlapping_callers_share_one_uncached_result(described):
             assert len(calls) == 2
     finally:
         source.close()
+
+
+@pytest.fixture
+def busy_pool(monkeypatch):
+    """A one-worker profiling pool, held busy until `release` is set."""
+    pool = ThreadPoolExecutor(1)
+    release = threading.Event()
+    monkeypatch.setattr(stats_module, "_PROFILE_EXECUTOR", pool)
+    pool.submit(release.wait, 10)
+    yield release
+    release.set()
+    pool.shutdown(wait=False)
+
+
+@pytest.mark.parametrize("claimed", [False, True], ids=["reserved", "claimed"])
+async def test_misses_queued_on_a_busy_pool_share_one_profile(busy_pool, claimed):
+    source = DuckDBSource(uri=":memory:", tables={"t": "SELECT 42 AS i"})
+    store = TableStatsStore(cache_dir=None, max_age=0)
+    calls = []
+    original = store.profiler.profile
+
+    def profile(*args, **kwargs):
+        calls.append(1)
+        return original(*args, **kwargs)
+
+    try:
+        with patch.object(store.profiler, "profile", side_effect=profile):
+            scheduled = store.schedule(source, ["t"])
+            if claimed:
+                # The scheduled task claims the flight and queues its job first.
+                await asyncio.sleep(0)
+                assert all(flight.claimed for flight in store._flights.values())
+            results = [store.compute_within(source, "t", 0) for _ in range(3)]
+            assert all(stats is None for stats, _ in results)
+            busy_pool.set()
+            profiled = [pending.result(10) for _, pending in results]
+            assert all(stats is profiled[0] for stats in profiled)
+            assert profiled[0].rows == 1
+            assert [stats.rows for stats in await asyncio.gather(*scheduled)] == [1]
+        assert len(calls) == 1
+    finally:
+        source.close()
+
+
+async def test_cancelling_a_queued_profile_leaves_the_table_computable(busy_pool):
+    source = DuckDBSource(uri=":memory:", tables={"t": "SELECT 42 AS i"})
+    store = TableStatsStore(cache_dir=None)
+    try:
+        scheduled = store.schedule(source, ["t"])
+        await asyncio.sleep(0)
+        # Claimed and queued behind the busy worker, but not started.
+        assert [flight.claimed for flight in store._flights.values()] == [True]
+        for task in scheduled:
+            task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.gather(*scheduled)
+        busy_pool.set()
+        assert (await store.ensure(source, ["t"], timeout=10))["t"].rows == 1
+        stats = await asyncio.wait_for(asyncio.to_thread(store.compute, source, "t"), 10)
+        assert stats.rows == 1
+    finally:
+        source.close()
+
+
+def test_pending_stats_cannot_be_cancelled_for_other_callers(busy_pool):
+    source = DuckDBSource(uri=":memory:", tables={"t": "SELECT 42 AS i"})
+    store = TableStatsStore(cache_dir=None)
+    try:
+        _, first = store.compute_within(source, "t", 0)
+        _, second = store.compute_within(source, "t", 0)
+        assert first is not second
+        assert not first.cancel()
+        busy_pool.set()
+        assert second.result(10) is first.result(10)
+    finally:
+        source.close()
+
+
+@pytest.mark.parametrize("change", ["rebind", "invalidate", "none"])
+def test_pending_stats_know_whether_they_are_current(numbers_source, busy_pool, change):
+    store = TableStatsStore(cache_dir=None)
+    derived = numbers_source.create_sql_expr_source({"v": "SELECT i FROM base WHERE i < ?"}, params={"v": [8]})
+    _, pending = store.compute_within(derived, "v", 0)
+    if change == "rebind":
+        derived.table_params = {"v": [2]}
+    elif change == "invalidate":
+        store.invalidate(derived, "v")
+    busy_pool.set()
+    assert pending.result(10).rows == 8
+    assert store.is_current(derived, "v", pending) is (change == "none")

@@ -351,85 +351,125 @@ def test_table_stats_store_invalidate_whole_source_names_its_disk_entries(tmp_pa
     assert not list((tmp_path / "stats_cache").glob("*.json"))
 
 
+class _Drawer:
+    """
+    A drawer whose background work is queued and run step by step, with
+    statistics the store computes only once `release` is set and the
+    drawer does not wait for.
+    """
+
+    def __init__(self, project, monkeypatch):
+        import threading
+
+        self.store = store = get_stats_store()
+        self.release = threading.Event()
+        self.profiles = []
+        original, within = store.profiler.profile, store.compute_within
+
+        def profile(*args, **kwargs):
+            self.profiles.append(args[1])
+            assert self.release.wait(10)
+            return original(*args, **kwargs)
+
+        monkeypatch.setattr(store.profiler, "profile", profile)
+        monkeypatch.setattr(store, "compute_within", lambda src, table, timeout: within(src, table, 0))
+        self.view = CatalogSettings(project, editable=True, app=Session(project, admin=True))
+        self.queued = []
+        monkeypatch.setattr(self.view, "_schedule", lambda work, done: self.queued.append((work, done)))
+
+    def run(self, index=0):
+        work, done = self.queued.pop(index)
+        work()
+        done()
+
+    def finish(self):
+        """Let the statistics the opening waits for arrive, and draw them."""
+        pending = self.view._detail.stats_pending
+        self.release.set()
+        pending.result(10)
+        self.run(0)
+
+
+def _bind_orders(source, high):
+    source.tables = {**source.tables, "orders": TABLES["orders"] + " WHERE order_id <= ?"}
+    source.table_params = {"orders": [high]}
+
+
 def test_drawer_shows_stats_that_take_longer_than_it_waits(project, source, monkeypatch):
-    from concurrent.futures import Future
-
-    store = get_stats_store()
-    pending: Future = Future()
-    monkeypatch.setattr(store, "compute_within", lambda src, table, timeout: (None, pending))
-    session = Session(project, admin=True)
-    view = CatalogSettings(project, editable=True, app=session)
-    computed = store.compute(source, "orders")
-    store.invalidate(source, "orders")
-
-    pending.set_result(computed)
-    # Outside a served session the background work runs at once, so the drawer is drawn again with the stats.
-    monkeypatch.setattr(store, "get", lambda src, table: computed if pending.done() and view._detail is not None else None)
-    view.open_table("shop", "orders")
-    assert view._detail.stats is computed
-    assert "<th>Nulls</th>" in view._columns.object
+    drawer = _Drawer(project, monkeypatch)
+    drawer.view.open_table("shop", "orders")
+    drawer.run(0)
+    assert drawer.view._detail.stats is None and drawer.view._detail.stats_pending is not None
+    drawer.finish()
+    assert drawer.view._detail.stats.rows == 4
+    assert "<th>Nulls</th>" in drawer.view._columns.object
 
 
 def test_drawer_shows_the_awaited_stats_without_computing_them_again(project, source, monkeypatch):
-    from concurrent.futures import Future
+    # A bound query's statistics are not cached, so only the awaited result has them.
+    _bind_orders(source, 3)
+    drawer = _Drawer(project, monkeypatch)
+    drawer.view.open_table("shop", "orders")
+    drawer.run(0)
+    drawer.finish()
+    assert drawer.view._detail.stats.rows == 3
+    assert drawer.profiles == ["orders"]
 
-    store = get_stats_store()
-    computed = store.compute(source, "orders")
-    # Uncached, like a bound query's statistics, so only the awaited result has them.
-    store.invalidate(source, "orders")
-    pending: Future = Future()
-    pending.set_result(computed)
-    calls = []
 
-    def compute_within(src, table, timeout):
-        calls.append(table)
-        return None, pending
+@pytest.mark.parametrize("change", ["rebind", "refresh"])
+def test_drawer_drops_stats_of_a_query_that_changed_meanwhile(project, source, monkeypatch, change):
+    if change == "rebind":
+        _bind_orders(source, 4)
+    drawer = _Drawer(project, monkeypatch)
+    drawer.view.open_table("shop", "orders")
+    drawer.run(0)
+    if change == "rebind":
+        source.table_params = {"orders": [2]}
+    # Refreshed outside the drawer, after the statistics were started.
+    invalidate_table(source, "orders")
+    drawer.finish()
+    assert drawer.view._detail.stats is None
 
-    monkeypatch.setattr(store, "compute_within", compute_within)
-    view = CatalogSettings(project, editable=True, app=Session(project, admin=True))
-    view.open_table("shop", "orders")
-    assert view._detail.stats is computed
-    assert calls == ["orders"]
+
+def test_drawer_refresh_supersedes_an_unfinished_opening(project, source, monkeypatch):
+    drawer = _Drawer(project, monkeypatch)
+    drawer.view.open_table("shop", "orders")
+    opening = drawer.queued.pop(0)
+    opening[0]()
+    drawer.release.set()
+    drawer.view.refresh_table("shop", "orders")
+    drawer.run(-1)
+    refreshed = drawer.view._detail
+    assert refreshed.stats.rows == 4
+    # The opening read the table before the refresh and finishes after it.
+    opening[1]()
+    assert drawer.view._detail is refreshed and not drawer.queued
 
 
 @pytest.mark.parametrize("then", ["refresh", "reopen"])
 def test_drawer_ignores_stats_awaited_by_an_earlier_opening(project, source, monkeypatch, then):
-    from concurrent.futures import Future
-
-    store = get_stats_store()
-    stale = store.compute(source, "orders")
-    store.invalidate(source, "orders")
-    pendings = [Future(), Future()]
-    monkeypatch.setattr(store, "compute_within", lambda src, table, timeout: (None, pendings[0]))
-    view = CatalogSettings(project, editable=True, app=Session(project, admin=True))
-    queued = []
-    monkeypatch.setattr(view, "_schedule", lambda work, done: queued.append((work, done)))
-
-    def run(index):
-        work, done = queued.pop(index)
-        work()
-        done()
-
-    view.open_table("shop", "orders")
-    run(0)
-    assert view._detail.stats_pending is pendings[0] and len(queued) == 1
-    if then == "reopen":
-        monkeypatch.setattr(store, "compute_within", lambda src, table, timeout: (None, pendings[1]))
+    drawer = _Drawer(project, monkeypatch)
+    drawer.view.open_table("shop", "orders")
+    drawer.run(0)
+    first = drawer.view._detail.stats_pending
+    assert first is not None and len(drawer.queued) == 1
     source.tables = {**source.tables, "orders": TABLES["orders"].replace(
         ", (3, 'open', NULL, '2026-01-03'), (4, 'open', 40, '2026-01-04')", ""
     )}
     if then == "refresh":
-        view.refresh_table("shop", "orders")
+        drawer.release.set()
+        drawer.view.refresh_table("shop", "orders")
     else:
-        view.open_table("shop", "orders")
+        drawer.view.open_table("shop", "orders")
     # The refresh or the second opening, queued after the first opening's wait.
-    run(-1)
-    current = view._detail
+    drawer.run(-1)
+    current = drawer.view._detail
     assert current is not None and current.rows == 2
     # The first opening's statistics, of 4 rows, arrive last and are dropped.
-    pendings[0].set_result(stale)
-    run(0)
-    assert view._detail is current and view._detail.stats is not stale
+    drawer.release.set()
+    assert first.result(10).rows == 4
+    drawer.run(0)
+    assert drawer.view._detail is current and (current.stats is None or current.stats.rows == 2)
 
 
 def test_table_detail_and_drawer_show_table_stats_store_metrics(project, source):

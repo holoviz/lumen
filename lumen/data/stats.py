@@ -44,7 +44,7 @@ import weakref
 from collections import OrderedDict
 from collections.abc import Callable, Sequence
 from concurrent.futures import (
-    Future, ThreadPoolExecutor, TimeoutError as FutureTimeout,
+    CancelledError, Future, ThreadPoolExecutor, TimeoutError as FutureTimeout,
 )
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -2167,6 +2167,33 @@ class _Snapshot:
     adapter: StatsAdapter
     #: Whether the statistics may not be cached or shared under `key`.
     bound: bool
+    #: Whether the definition and bindings were read the same twice, so
+    #: the snapshot identifies what was profiled.
+    consistent: bool = True
+
+
+class _Pending(Future):
+    """
+    A caller's view of a computation, which it cannot cancel for others,
+    with the request it computes for TableStatsStore.is_current().
+    """
+
+    def __init__(self, request: tuple | None):
+        super().__init__()
+        self.request = request
+        self.set_running_or_notify_cancel()
+
+    def follow(self, future: Future) -> _Pending:
+        def copy(done: Future):
+            if done.cancelled():
+                self.set_exception(CancelledError())
+            elif (error := done.exception()) is not None:
+                self.set_exception(error)
+            else:
+                self.set_result(done.result())
+
+        future.add_done_callback(copy)
+        return self
 
 
 class _Flight:
@@ -2381,7 +2408,30 @@ class TableStatsStore(param.Parameterized):
         key = (self._identity(source, adapter), table, adapter.definition(table))
         # The key holds no bound values, so statistics of a bound query, or
         # of a table that changed while it was read, are neither cached nor shared.
-        return _Snapshot(key, adapter, not consistent or adapter.params(table) is not None)
+        return _Snapshot(key, adapter, not consistent or adapter.params(table) is not None, consistent)
+
+    def _request(self, snapshot: _Snapshot, generation: tuple) -> tuple | None:
+        """
+        What a computation from `snapshot` profiles: its key, bindings and
+        generation, or None when the snapshot cannot tell.
+        """
+        if not snapshot.consistent:
+            return None
+        return snapshot.key, snapshot.adapter.params(snapshot.key[1]), generation
+
+    def is_current(self, source: Source, table: str, pending: Future) -> bool:
+        """
+        Whether `pending`, a future from compute_within(), computes `table`
+        as `source` defines and binds it now, with no invalidation since.
+        """
+        request = getattr(pending, "request", None)
+        if request is None:
+            return False
+        try:
+            snapshot = self._snapshot(source, table)
+            return bool(self._request(snapshot, self._generation(snapshot.key)) == request)
+        except Exception:
+            return False
 
     def _path(self, key: tuple) -> Path | None:
         if self.cache_dir is None or str(key[0]).startswith("memory:"):
@@ -2705,11 +2755,34 @@ class TableStatsStore(param.Parameterized):
         snapshot = self._snapshot(source, table)
         if snapshot.adapter.thread_bound:
             return self._compute(source, table, snapshot), None
-        future = _PROFILE_EXECUTOR.submit(self._compute, source, table, snapshot)
+        key = snapshot.key
+        if snapshot.bound:
+            pending = _Pending(self._request(snapshot, self._generation(key)))
+            pending.follow(_PROFILE_EXECUTOR.submit(self._compute, source, table, snapshot))
+        else:
+            # Joined or claimed here, before anything is queued: a pool
+            # worker never waits for a flight run by a job queued behind it.
+            flight = self._flight(key)
+            pending = _Pending(self._request(snapshot, flight.generation))
+            if self._claim(flight):
+                self._launch(source, table, snapshot, flight)
+            pending.follow(flight.future)
         try:
-            return future.result(timeout=timeout), None
+            return pending.result(timeout=timeout), None
         except FutureTimeout:
-            return None, future
+            return None, pending
+
+    def _launch(self, source: Source, table: str, snapshot: _Snapshot, flight: _Flight) -> None:
+        """
+        Run the claimed `flight` on the profiling pool. Callers wait on the
+        flight's future, which they cannot cancel, so the queued job always
+        runs and resolves it.
+        """
+        try:
+            _PROFILE_EXECUTOR.submit(self._fly, source, table, snapshot, flight, True)
+        except BaseException as e:
+            flight.future.set_exception(e)
+            self._release(snapshot.key, flight)
 
     def _async_slot(self, identity: str) -> asyncio.Semaphore:
         loop = asyncio.get_running_loop()
@@ -2770,23 +2843,27 @@ class TableStatsStore(param.Parameterized):
         Compute `table`, running `flight` if no other caller claimed it
         first, or else waiting for its result without taking a slot.
         """
-        if flight is None:
-            run = functools.partial(self._compute, source, table, snapshot)
-        else:
-            run = functools.partial(self._fly, source, table, snapshot, flight, True)
         try:
             if flight is None or not flight.claimed:
                 # Tables wait for a slot here rather than in a worker thread,
                 # so a large catalog holds no threads while queued.
                 async with self._async_slot(snapshot.key[0]):
-                    if flight is None or self._claim(flight):
-                        if snapshot.adapter.thread_bound:
+                    thread_bound = snapshot.adapter.thread_bound
+                    if flight is None:
+                        if thread_bound:
                             # Only the thread that created the data sees it,
                             # which is normally the loop's; the statement
                             # timeout still bounds how long the loop is blocked.
-                            return run()
+                            return self._compute(source, table, snapshot)
                         loop = asyncio.get_running_loop()
-                        return await loop.run_in_executor(_PROFILE_EXECUTOR, run)
+                        return await loop.run_in_executor(_PROFILE_EXECUTOR, self._compute, source, table, snapshot)
+                    if self._claim(flight):
+                        if thread_bound:
+                            return self._fly(source, table, snapshot, flight, True)
+                        # Submitted on its own, so cancelling this task
+                        # cannot drop the job other callers wait for.
+                        self._launch(source, table, snapshot, flight)
+                        return await asyncio.shield(asyncio.wrap_future(flight.future))
             # Shielded, so a cancelled waiter leaves the shared work running.
             return await asyncio.shield(asyncio.wrap_future(flight.future))
         except Exception as e:
