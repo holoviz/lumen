@@ -68,7 +68,7 @@ from pathlib import Path
 import panel as pn
 import param
 
-from ..sources.base import Source
+from ..sources.base import Source, source_root
 from ..sources.ingest import read_file_to_dataframes
 from .access import is_admin
 from .project import (
@@ -615,9 +615,10 @@ class Uploads:
     def __init__(
         self, directory: str | os.PathLike, sources: dict[str, Source],
         formats: Mapping[str, UploadFormat] | None = None, project: Project | None = None,
-        trash_days: float = TRASH_DAYS,
+        trash_days: float = TRASH_DAYS, *, project_dir: str | os.PathLike | None = None,
     ):
-        self.directory = Path(directory)
+        self.project_dir = Path(project_dir).resolve() if project_dir is not None else None
+        self.directory = self.project_dir / directory if self.project_dir is not None else Path(directory)
         self.sources = sources
         self.formats = dict(upload_formats() if formats is None else formats)
         self.project = project
@@ -763,7 +764,10 @@ class Uploads:
         if content is None:
             content = path.read_bytes()
         context = {"path": path, "directory": directory, "sheet": upload.sheet, "user": upload.uploaded_by}
-        source = upload_format.handler(context, io.BytesIO(content), upload.ref, upload.filename)
+        if self.project_dir is not None:
+            context["project_dir"] = self.project_dir
+        with source_root(self.project_dir):
+            source = upload_format.handler(context, io.BytesIO(content), upload.ref, upload.filename)
         if source is None:
             raise UploadError(f"{upload.filename} could not be read as {upload_format.label}.")
         if isinstance(source, DuckDBSource):
@@ -1013,7 +1017,7 @@ class Uploads:
                 location = expand_references(location)
             except ConnectorError as exc:
                 raise UploadError(str(exc)) from None
-        sources = resolve_sources([location])
+        sources = resolve_sources([location], project_dir=self.project_dir)
         if len(sources) != 1:
             raise UploadError(f"That gives {len(sources)} sources; connect one at a time.")
         (source,) = sources
@@ -1046,7 +1050,8 @@ class Uploads:
         if problems := connector.problems(values):
             raise UploadError(" ".join(problems))
         try:
-            source = connector.build(values)
+            with source_root(self.project_dir):
+                source = connector.build(values)
         except (ConnectorError, UploadError) as exc:
             raise UploadError(str(exc)) from None
         with param.edit_constant(source):
@@ -1156,8 +1161,8 @@ class Uploads:
                 _, source = self.read_connector(connector, values, name, app=app)
         else:
             location = location.strip()
-            if "://" not in location and Path(location).exists():
-                # A path the app was given is kept whole, so a restart elsewhere still finds it.
+            if self.project_dir is None and "://" not in location and Path(location).exists():
+                # Without a project root, keep the full path so a restart elsewhere still finds it.
                 location = str(Path(location).resolve())
             from .connectors import ConnectorError, check_references
 
