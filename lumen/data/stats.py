@@ -396,7 +396,8 @@ class StatsAdapter:
         derived from that read. A source whose SQL cannot be derived from
         its definition alone has the relation read separately, which a
         concurrent change could make differ from the definition, so its
-        `key_definition` names the relation too.
+        `key_definition` names the relation too. The bare name is kept only
+        when the SQL the source reads scans that table whole.
         """
         self._pinned = {k: v for k, v in self._pinned.items() if k != table}
         tables = getattr(self.source, "tables", None)
@@ -414,27 +415,38 @@ class StatsAdapter:
                 definition, expression = table, e
         bare = _bare_name(named)
         params = snapshot(self.params(table))
-        relation: str | Exception
+        # Read once, so what is rendered and what decides the key agree.
+        template = getattr(self.source, "sql_expr", None)
         key_definition = definition
-        if bare:
-            relation = _quote_qualified(bare, self.dialect)
-        elif not isinstance(entry, str):
-            relation = expression if isinstance(expression, Exception) else f"({expression}) {self.alias('lumen_t')}"
+        # The SQL the source reads for `table`, or why it cannot be known.
+        read: str | Exception
+        if not isinstance(entry, str):
+            read = expression
         elif not hasattr(self.source, "get_sql_expr"):
             # Schema-only sources, e.g. a FileSource reading a CSV path.
-            relation = NotImplementedError(f"{type(self.source).__name__} has no SQL expressions")
-        elif (rendered := self._render(table, entry)) is not None:
-            relation = rendered if isinstance(rendered, Exception) else f"({rendered}) {self.alias('lumen_t')}"
-            if isinstance(rendered, str) and rendered != entry and self._templated():
+            read = NotImplementedError(f"{type(self.source).__name__} has no SQL expressions")
+        elif (rendered := self._render(table, entry, template)) is not None:
+            read = rendered
+            if isinstance(read, str) and read != entry and self._templated(template):
                 # A custom template changes what is read for the same definition.
-                key_definition = json.dumps([definition, rendered])
+                key_definition = json.dumps([definition, read])
         else:
             try:
-                relation = self.relation(table)
+                read = self.source.get_sql_expr(table)
             except Exception as e:
-                relation = e
-            captured = relation if isinstance(relation, str) else None
-            key_definition = json.dumps([definition, captured])
+                read = e
+            key_definition = json.dumps([definition, read if isinstance(read, str) else None])
+        # A bare name is only read directly, and used for metadata shortcuts,
+        # when the source reads the whole table under that name.
+        if bare and isinstance(read, str) and not self._scans(read, bare):
+            bare = None
+        relation: str | Exception
+        if bare:
+            relation = _quote_qualified(bare, self.dialect)
+        elif isinstance(read, Exception):
+            relation = read
+        else:
+            relation = f"({read}) {self.alias('lumen_t')}"
         self._pinned = {**self._pinned, table: (definition, bare, relation, params, key_definition)}
         return params
 
@@ -444,16 +456,22 @@ class StatsAdapter:
             return pinned[4]
         return self.definition(table)
 
-    def _templated(self) -> bool:
-        """Whether the source renders definitions through a non-default `sql_expr`."""
+    def _templated(self, template: str | None) -> bool:
+        """Whether `template` is not the source's default `sql_expr`."""
         if "sql_expr" not in self.source.param:
             return True
-        return self.source.sql_expr != self.source.param["sql_expr"].default
+        return template != self.source.param["sql_expr"].default
 
-    def _render(self, table: str, definition: str) -> str | Exception | None:
+    def _scans(self, sql: str, bare: str) -> bool:
+        """Whether `sql` reads every row and column of the table named `bare`."""
+        name = _bare_name(sql)
+        return name is not None and _quote_qualified(name, self.dialect) == _quote_qualified(bare, self.dialect)
+
+    def _render(self, table: str, definition: str, template: str | None) -> str | Exception | None:
         """
-        What `get_sql_expr(table)` returns (or raises) for `definition`,
-        computed without reading the source again, or None when it cannot be.
+        What `get_sql_expr(table)` returns (or raises) for `definition` under
+        `template`, computed without reading the source again, or None when
+        it cannot be.
         """
         from ..sources.base import BaseSQLSource
         from ..transforms.sql import SQLSelectFrom
@@ -461,7 +479,7 @@ class StatsAdapter:
         try:
             if getter is not BaseSQLSource.get_sql_expr or self.source.normalize_table(table) != table:
                 return None
-            return SQLSelectFrom(sql_expr=self.source.sql_expr, read=self.dialect).apply(definition)
+            return SQLSelectFrom(sql_expr=template, read=self.dialect).apply(definition)
         except Exception as e:
             return e
 
@@ -1131,7 +1149,7 @@ class BigQueryStatsAdapter(StatsAdapter):
         principal = getattr(getattr(self.source, "_credentials", None), "service_account_email", None)
         return f"bigquery:{project}" + (f"/{principal}" if principal else "")
 
-    def _render(self, table: str, definition: str) -> str | Exception | None:
+    def _render(self, table: str, definition: str, template: str | None) -> str | Exception | None:
         from ..sources.bigquery import BigQuerySource
         getter = getattr(self.source.get_sql_expr, "__func__", None)
         return definition if getter is BigQuerySource.get_sql_expr else None
@@ -2375,7 +2393,7 @@ def _forget(store_ref: weakref.ref, identity: str) -> None:
 
 def _forget_isolated(store_ref: weakref.ref, tokens: dict) -> None:
     if (store := store_ref()) is not None:
-        store._forget_isolated({token for _, token in tokens.values()})
+        store._forget_isolated({token for _, token, _ in tokens.values()})
 
 
 class TableStatsStore(param.Parameterized):
@@ -2433,8 +2451,8 @@ class TableStatsStore(param.Parameterized):
         self._epoch = 0
         self._source_generations: dict[str, int] = {}
         self._table_generations: dict[tuple[str, str], int] = {}
-        # Per source, the unkeyable parameters of each table and the token
-        # that keys their statistics in memory only.
+        # Per source, the unkeyable parameters of each table, the token that
+        # keys their statistics in memory only and the database identity.
         self._isolated: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
         # Files invalidation could not remove; never loaded until replaced.
         self._retired: set[Path] = set()
@@ -2501,7 +2519,7 @@ class TableStatsStore(param.Parameterized):
             removed = [k for k in self._memory if matches(k)]
             for key in removed:
                 del self._memory[key]
-            self._drop_isolated(source, table, {k[3] for k in removed})
+            self._drop_isolated(identity, table, {k[3] for k in removed})
             for key in [k for k in self._tasks if matches(k)]:
                 del self._tasks[key]
             for key in [k for k in self._inflight if matches(k)]:
@@ -2604,21 +2622,19 @@ class TableStatsStore(param.Parameterized):
             for key in [k for k in self._memory if k[3] in tokens]:
                 del self._memory[key]
 
-    def _drop_isolated(self, source: Source, table: str | None, keys: set) -> None:
+    def _drop_isolated(self, identity: str, table: str | None, keys: set) -> None:
         """
-        Release the parameter snapshots of `source`'s `table` (every table
-        when None), and those of any source whose token is among `keys`.
+        Release the parameter snapshots of `table` (every table when None)
+        of every source on the database `identity`, whether their statistics
+        are in memory, in flight or evicted, and those whose token is among
+        `keys`.
         """
-        try:
-            own = self._isolated.get(source)
-        except TypeError:
-            own = None
         for tokens in list(self._isolated.values()):
-            for tbl, (_, token) in list(tokens.items()):
-                if token in keys or (tokens is own and (table is None or tbl == table)):
+            for tbl, (_, token, ident) in list(tokens.items()):
+                if token in keys or (ident == identity and (table is None or tbl == table)):
                     del tokens[tbl]
 
-    def _isolated_binding(self, source: Source, table: str, snapshot: Any) -> str:
+    def _isolated_binding(self, source: Source, identity: str, table: str, snapshot: Any) -> str:
         """
         A memory-only key for parameters with no canonical form, minted per
         source and reused while the parameters bind like the last snapshot.
@@ -2632,12 +2648,12 @@ class TableStatsStore(param.Parameterized):
             except TypeError:
                 # Not weakly referenceable, so nothing could share the entry.
                 return f"isolated:{uuid.uuid4().hex}"
-            held, token = tokens.get(table, (None, None))
+            held, token, _ = tokens.get(table, (None, None, None))
             if token is None or not _same(held, snapshot):
                 token = f"isolated:{uuid.uuid4().hex}"
                 # A copy of its own, so nothing the driver does to the
                 # snapshot it receives can make it match.
-                tokens[table] = (_snapshot(snapshot), token)
+                tokens[table] = (_snapshot(snapshot), token, identity)
             return token
 
     def _key(self, source: Source, table: str, isolate: bool = True) -> tuple[tuple, StatsAdapter]:
@@ -2652,13 +2668,14 @@ class TableStatsStore(param.Parameterized):
         """
         adapter = self._adapter(source)
         snapshot = adapter.pin(table, _snapshot)
+        identity = self._identity(source, adapter)
         try:
             binding = _binding(snapshot)
         except _Unkeyable:
             if not isolate:
                 raise
-            binding = self._isolated_binding(source, table, snapshot)
-        return (self._identity(source, adapter), table, adapter.key_definition(table), binding), adapter
+            binding = self._isolated_binding(source, identity, table, snapshot)
+        return (identity, table, adapter.key_definition(table), binding), adapter
 
     def _generation(self, key: tuple) -> tuple[int, int, int]:
         return (

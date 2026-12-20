@@ -39,6 +39,7 @@ from lumen.data.stats import (
 )
 from lumen.sources.duckdb import DuckDBSource
 from lumen.tests.threads import collect
+from lumen.transforms.sql import SQLSelectFrom
 
 try:
     from lumen.sources.sqlalchemy import SQLAlchemySource
@@ -1616,6 +1617,67 @@ class TestBoundStatistics:
                 assert (store.compute(high, "q").rows, store.compute(low, "q").rows) == (8, 2)
         assert store.get(low, "q").rows == 2
 
+    @pytest.mark.parametrize("reopen", [False, True], ids=["memory", "disk"])
+    def test_template_is_read_once_per_key(self, file_base_source, tmp_path, reopen):
+        cache = tmp_path / "cache"
+        source = file_base_source.create_sql_expr_source(
+            {"q": "range($1)"}, materialize=False, params={"q": [10]},
+            sql_expr="SELECT * FROM {table} LIMIT 2",
+        )
+        default = source.param["sql_expr"].default
+        store = TableStatsStore(cache_dir=cache)
+        # Restores the default template right after the custom one rendered.
+        hold = _Hold(SQLSelectFrom.apply, first=1, when=lambda transform, sql: transform.sql_expr != default)
+        with patch.object(SQLSelectFrom, "apply", autospec=True, side_effect=hold), ThreadPoolExecutor(1) as pool:
+            limited = pool.submit(store.compute, source, "q")
+            assert hold.entered.wait(10)
+            source.sql_expr = default
+            hold.release.set()
+            assert limited.result(10).rows == 2
+        assert len(source.get("q")) == 10
+        if reopen:
+            store = TableStatsStore(cache_dir=cache)
+        assert store.compute(source, "q").rows == 10
+
+    @pytest.mark.parametrize("bound", [True, False], ids=["bound", "literal"])
+    @pytest.mark.parametrize("definition, column", [("base", "i"), ("range(10)", "range")], ids=["table", "function"])
+    @pytest.mark.parametrize("reopen", [False, True], ids=["memory", "disk"])
+    def test_templates_apply_to_bare_tables(self, file_base_source, tmp_path, definition, column, bound, reopen):
+        cache = tmp_path / "cache"
+
+        def templated(cutoff):
+            limit, params = (f"$1 + {cutoff - 2}", {"params": {"q": [1]}}) if bound else (cutoff - 1, {})
+            return file_base_source.create_sql_expr_source(
+                {"q": definition}, materialize=False,
+                sql_expr=f"SELECT * FROM {{table}} WHERE {column} <= {limit}", **params,
+            )
+
+        low, high = templated(2), templated(8)
+        assert (len(low.get("q")), len(high.get("q"))) == (2, 8)
+        store = TableStatsStore(cache_dir=cache)
+        assert (store.compute(low, "q").rows, store.compute(high, "q").rows) == (2, 8)
+        adapter = store._adapter(low)
+        adapter.pin("q", lambda params: params)
+        assert adapter.bare_name("q") is None
+        if reopen:
+            store = TableStatsStore(cache_dir=cache)
+            with patch.object(TableProfiler, "profile", side_effect=AssertionError("recomputed")):
+                assert (store.compute(high, "q").rows, store.compute(low, "q").rows) == (8, 2)
+
+    def test_templates_apply_to_listed_tables(self, base_source):
+        base_source.param.update(tables=["base"], sql_expr="SELECT * FROM {table} LIMIT 2")
+        assert len(base_source.get("base")) == 2
+        store = TableStatsStore(cache_dir=None)
+        assert store.compute(base_source, "base").rows == 2
+
+    def test_default_template_keeps_bare_table_shortcut(self, file_base_source):
+        source = file_base_source.create_sql_expr_source({"q": "base"}, materialize=False)
+        store = TableStatsStore(cache_dir=None)
+        assert store.compute(source, "q").rows == 10
+        adapter = store._adapter(source)
+        adapter.pin("q", lambda params: params)
+        assert adapter.bare_name("q") == "base"
+
     def test_numpy_scalar_types_sharing_a_dtype_are_keyed_apart(self, tmp_path):
         pytest.importorskip("sqlalchemy")
         if np.longlong is np.int64:
@@ -1676,6 +1738,30 @@ class TestBoundStatistics:
         tokens = store._isolated[first]
         store.clear()
         assert tokens == {} and store._isolated[untouched] == {}
+        assert store.compute(first, "q").rows == 2
+
+
+    @pytest.mark.parametrize("evicted", [False, True], ids=["in-flight", "evicted"])
+    def test_invalidation_releases_isolated_snapshots_of_sibling_sources(self, base_source, evicted):
+        store = TableStatsStore(cache_dir=None, max_entries=1)
+        sql = "SELECT i FROM base WHERE i < ? AND ? IS NOT NULL"
+        first = _bound(base_source, sql, [2, uuid.uuid4()])
+        sibling = _bound(base_source, sql, [3, 1])
+        if evicted:
+            assert store.compute(first, "q").rows == 2
+            assert store.compute(base_source, "base").rows == 10
+            assert "q" in store._isolated[first]
+            store.invalidate(sibling, "q")
+        else:
+            hold = _Hold(store.profiler.profile)
+            with patch.object(store.profiler, "profile", side_effect=hold), ThreadPoolExecutor(1) as pool:
+                profiling = pool.submit(store.compute, first, "q")
+                assert hold.entered.wait(10)
+                store.invalidate(sibling, "q")
+                hold.release.set()
+                assert profiling.result(10).rows == 2
+            assert not [key for key in store._memory if key[1] == "q"]
+        assert store._isolated[first] == {}
         assert store.compute(first, "q").rows == 2
 
 
