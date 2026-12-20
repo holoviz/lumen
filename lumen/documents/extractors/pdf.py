@@ -19,6 +19,7 @@ MAX_CHARS = 50_000
 MAX_LAYOUT = 256
 MAX_BATCH = 5
 _MAX_DRAWING_OBJECTS = 8192
+_MAX_CAPTION_LINES = 3
 _PAGE_NUMBER = re.compile(r'(?:page\s*)?\d{1,4}(?:\s*(?:of|/)\s*\d{1,4})?', re.I)
 CAPTION = re.compile(
     r'^(?i:(?:fig(?:ure)?\.?|chart|diagram)\s+[A-Z]?\d+(?:[.-]\d+)*[a-z]?)'
@@ -241,7 +242,13 @@ def _order(lines, crop, tables):
 
 
 def _band_key(value):
-    return re.sub(r'(?:\bpage\s*|\b)\d{1,4}\b', '#', value.strip(), flags=re.I)
+    # Keep numbered headings distinct unless the number looks like pagination.
+    return re.sub(
+        r'(\bpage\s*|[|-]\s*)\d{1,4}\b'
+        r'|^\d{1,4}(?=\s*[|-])'
+        r'|\b\d{1,4}(?=\s*(?:of|/)\s*\d{1,4}\b)',
+        r'\1#', value.strip(), flags=re.I,
+    )
 
 
 def _margins(document, number, crop, lines, text):
@@ -312,12 +319,15 @@ def _regions(page, raw, tables, rotation):
 
 
 def _figures(page, raw, lines, text, tables, rotation):
-    captions = [line for line in lines if line.kind == 'body' and CAPTION.match(text[line.start:line.end].strip())]
+    captions = [
+        i for i, line in enumerate(lines) if line.kind == 'body' and CAPTION.match(text[line.start:line.end].strip())
+    ]
     if not captions:
         return
     regions = _regions(page, raw, tables, rotation)
     assignments = Counter()
-    for line in captions:
+    for i in captions:
+        line = lines[i]
         line.kind = 'caption'
         x, y, x1, y1 = line.bounds
         nearby = [
@@ -327,16 +337,20 @@ def _figures(page, raw, lines, text, tables, rotation):
         assignments.update(nearby)
         if len(nearby) == 1:
             line.region = nearby[0]
-    for line in captions:
-        if assignments[line.region] > 1:
-            line.region = None
-    for previous, line in pairwise(lines):
-        if previous.kind != 'caption' or line.kind != 'body':
-            continue
-        height = previous.font_height
-        if (abs(previous.bounds[0] - line.bounds[0]) <= height and 0 < previous.font_y - line.font_y <= 1.5 * height and
-                .85 * height <= line.font_height <= 1.15 * height and not text[line.start:line.end].isupper()):
-            line.kind, line.region = 'caption', previous.region
+    for i in captions:
+        caption = lines[i]
+        if assignments[caption.region] > 1:
+            caption.region = None
+        # Body paragraphs can share the caption's font and line spacing.
+        for previous, line in pairwise(lines[i:i + _MAX_CAPTION_LINES]):
+            if line.kind != 'body' or text[previous.start:previous.end].rstrip().endswith(('.', '!', '?')):
+                break
+            height = previous.font_height
+            if (abs(previous.bounds[0] - line.bounds[0]) > height or
+                    not 0 < previous.font_y - line.font_y <= 1.5 * height or
+                    not .85 * height <= line.font_height <= 1.15 * height or text[line.start:line.end].isupper()):
+                break
+            line.kind, line.region = 'caption', caption.region
 
 
 def _layout(document, page, number, visible, raw, tables):

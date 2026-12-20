@@ -177,6 +177,15 @@ async def test_split_alternating_headers_and_numbered_footers_after_blank_cover(
         assert [span.kind for span in page.layout] == ['header', 'header', 'footer']
 
 
+@pytest.mark.parametrize('footer', ['Internal - {}', '{} | Internal', 'Internal {}/3', 'Internal Page {}'])
+async def test_numbered_headings_remain_searchable_above_running_footers(footer):
+    data = make_pdf(*[
+        at(40, 740, f'Chapter {n}') + at(40, 20, footer.format(n)) for n in range(1, 4)
+    ])
+    for page in await worker.read_pages(data, 'doc', 'v', 'e', [1, 2, 3]):
+        assert [page.text[a:b] for a, b in page.search_ranges()] == [f'Chapter {page.page}']
+
+
 async def test_running_bands_before_a_blank_last_page():
     content = at(40, 765, 'Quarterly Report') + at(40, 500, 'Sales') + at(40, 30, 'Internal')
     data = make_pdf(content, content, b'')
@@ -272,6 +281,27 @@ async def test_wrapped_caption_uses_font_size_not_ink_height(lines, leading, siz
     assert page.resolve(lines[-1]).figure == caption
     assert page.resolve(body).figure is None
     assert [page.text[a:b] for a, b in page.search_ranges()] == ['\r\n'.join(lines), body]
+
+
+@pytest.mark.parametrize(('caption', 'max_lines'), [
+    (['Figure 1. Revenue by region in 2024.'], 1),
+    (['Figure 1. How did revenue', 'vary by region?'], 2),
+    (['Figure 1. Revenue doubled!'], 1),
+    (['Figure 1. Revenue by region'], 3),
+], ids=['period', 'wrapped-question', 'exclamation', 'unpunctuated'])
+async def test_caption_does_not_absorb_a_column_of_same_style_prose(caption, max_lines):
+    body = [f'Reported revenue was {100 + i}' for i in range(10)]
+    content = b'45 510 200 130 re S\n' + b''.join(
+        at(45, 490 - 14.5 * i, line, 11) for i, line in enumerate(caption + body)
+    )
+    page = await worker.read_page(make_pdf(content), 'doc', 'v', 'e', 1)
+    figure = page.resolve(caption[0]).figure
+    assert figure.region is not None and page.resolve(caption[-1]).figure == figure
+    for line in body[max_lines - len(caption):]:
+        assert page.resolve(line).figure is None
+    title, prose = [page.text[a:b].splitlines() for a, b in page.search_ranges()]
+    assert len(title) <= max_lines
+    assert title + prose == caption + body
 
 
 @pytest.mark.parametrize('drawing', [b'', b'55 680 180 80 re S\n', b'55 510 180 90 re S 55 370 180 100 re S\n'])
