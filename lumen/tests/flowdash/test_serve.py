@@ -2,35 +2,41 @@ import argparse
 import json
 import os
 import re
+import sqlite3
 import sys
 import traceback
 
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import PropertyMock, patch
 
 import bokeh.command.subcommands.serve as bokeh_serve
 import panel as pn
 import pytest
 
-pytest.importorskip("duckdb")
+duckdb = pytest.importorskip("duckdb")
 
 from bokeh.document import Document
 from panel.command import Serve
 from panel.io.resources import DEFAULT_TITLE
+from panel.io.state import set_curdoc
 from panel_agents import events as ev
 from panel_flowdash import FlowDash
 from panel_flowdash.agent import DashboardOps
+from panel_flowdash.routing import trailing_slash_redirect
+from panel_flowdash.ui.text import escape_markdown
 
 from lumen.command.serve import LumenServe
+from lumen.config import config
 from lumen.flowdash import (
     DATA_ID, SOURCE_ALIASES_KEY, SOURCE_ID, TABLE_ID, bound_sources, documents,
     listed_tables,
 )
 from lumen.flowdash.app import (
-    Project, build_project_routes, build_routes, resolve_sources,
+    Project, build_project_routes, build_routes, data_path, resolve_sources,
     source_aliases, source_refs,
 )
+from lumen.flowdash.uploads import UPLOADS_KEY, Uploads
 from lumen.sources.duckdb import DuckDBSource
 from lumen.tests.flowdash.util import read_output
 
@@ -81,7 +87,221 @@ def test_serve_gives_flowdash_routes_without_an_llm(csv):
     assert args.files == []
     assert bokeh_serve.build_single_handler_applications is original
     assert "/" in command._flowdash_apps
-    assert command.customize_applications(args, {}) is command._flowdash_apps
+
+
+def test_serve_serves_the_app_on_every_path_below_the_root(csv):
+    # FlowDash reads the page from the URL: /asset/<id>, /data, /no-access, /invite/<id>.
+    args = parse(str(csv), "--db-path", str(csv.parent / "dash.db"))
+    command = LumenServe(argparse.ArgumentParser())
+    with patch.object(Serve, "invoke", return_value=True):
+        command.invoke(args)
+
+    (route, app), = command.customize_applications(args, {}).items()
+    assert app is command._flowdash_apps["/"]
+    assert all(re.fullmatch(route, path) for path in ("", "/asset/abc", "/data/metrics", "/no-access"))
+    patterns = [pattern[0] for pattern in command.customize_kwargs(args, {})["extra_patterns"]]
+    assert trailing_slash_redirect()[0] in patterns
+    tornado_app = object()
+    with patch("panel_flowdash.routing.claim_components_endpoints") as claim:
+        command.customize_server(SimpleNamespace(_tornado=tornado_app, address=None, port=None, show=None))
+    claim.assert_called_once_with(tornado_app)
+
+
+def test_project_directories_keep_data_and_state_separate(tmp_path, monkeypatch):
+    """Two apps can serve the same relative file name without sharing files or session roots."""
+    cwd = tmp_path / "host"
+    cwd.mkdir()
+    monkeypatch.chdir(cwd)
+    original_root = config.root
+    sessions = {}
+    for name in ("east", "west"):
+        directory = tmp_path / name
+        directory.mkdir()
+        (directory / "sales.csv").write_text(f"region\n{name}\n")
+        routes, project = build_project_routes(["sales.csv"], project_dir=directory)
+        project.set("uploads", {"enabled": True})
+        assert (directory / "flowdash.yaml").is_file()
+        sessions[directory] = Document()
+        with set_curdoc(sessions[directory]):
+            app = routes["/"]()
+            assert Path(app.project_dir) == directory
+            assert (directory / "dashboards.db").is_file()
+            source = bound_sources(app.editor)["sales"]
+            assert set(source.get_tables()) == {"sales", "sales_csv"}
+            source.cache_dir = "cache"
+            assert source.get("sales")["region"].tolist() == [name]
+            assert any((directory / "cache").iterdir())
+            uploads = project.context[UPLOADS_KEY]
+            upload = uploads.add(b"x\n1\n", "extra.csv", app=app)
+            assert (directory / "uploads" / upload.id / "extra.csv").is_file()
+
+    for directory, doc in sessions.items():
+        with set_curdoc(doc):
+            assert config.root == str(directory)
+    assert config.root == original_root
+    assert not list(cwd.iterdir())
+
+
+def test_relative_project_paths_survive_a_restart(csv):
+    """Connected files and restored uploads use the app root even without a current document."""
+    directory = csv.parent / "project"
+    directory.mkdir()
+    (directory / "sales.csv").write_text("amount\n42\n")
+    (directory / "settings.yaml").write_text("uploads: {enabled: true}\n")
+    options = dict(project_dir=str(directory), project="settings.yaml", db_path="custom.db", upload_dir="files")
+    _, project = build_project_routes(**options)
+    uploads = project.context[UPLOADS_KEY]
+    admin = SimpleNamespace(still_admin=lambda: True)
+    uploads.connect("sales.csv", app=admin, tables=["sales"])
+    uploads.add(b"x\n1\n", "extra.csv", app=admin)
+    assert (directory / "custom.db").is_file()
+    assert (directory / "files" / "manifest.json").is_file()
+
+    _, restored = build_project_routes(**options)
+    sources = restored.context[UPLOADS_KEY].sources
+    assert sources["sales"].get("sales")["amount"].tolist() == [42]
+    assert sources["sales"].root == sources["extra"].root == directory
+
+
+@pytest.mark.parametrize("db_path", [":memory:", Path(":memory:")])
+def test_memory_dashboard_store_creates_no_file(tmp_path, db_path):
+    build_project_routes(project_dir=tmp_path, db_path=db_path)
+    assert not (tmp_path / ":memory:").exists()
+    assert not (tmp_path / "dashboards.db").exists()
+
+
+def test_relative_project_file_keeps_its_save_location(csv, monkeypatch):
+    directory = csv.parent / "project"
+    directory.mkdir()
+    settings = directory / "flowdash.yaml"
+    settings.write_text("uploads: {enabled: false}\n")
+    _, project = build_project_routes(project="project/flowdash.yaml")
+    monkeypatch.chdir(directory)
+    project.set("uploads", {"enabled": True})
+    assert "true" in settings.read_text()
+
+
+@pytest.mark.parametrize("root", ["project", Path("project")])
+def test_relative_source_and_upload_roots_survive_chdir(csv, monkeypatch, root):
+    directory = csv.parent / "project"
+    directory.mkdir()
+    csv.rename(directory / csv.name)
+    (source,) = resolve_sources([csv.name], project_dir=root)
+    uploads = Uploads("uploads", {}, project_dir=root)
+    monkeypatch.chdir(directory)
+    assert uploads.directory == directory / "uploads"
+    assert uploads.project_dir == source.root == directory
+    assert source.get("sales")["amount"].sum() == 35
+
+
+@pytest.mark.parametrize("custom_root", [False, True])
+def test_restored_handlers_default_to_the_project_root(csv, custom_root):
+    """A handler can choose its own root even when uploads are restored outside a session."""
+    directory = csv.parent / "project"
+    directory.mkdir()
+    (directory / "flowdash.yaml").write_text("uploads: {enabled: true}\n")
+
+    def read_notes(context, file, alias, filename):
+        params = {"root": csv.parent / "custom"} if custom_root else {}
+        return DuckDBSource(uri=":memory:", tables={alias: "SELECT 1 AS x"}, **params)
+
+    options = dict(project_dir=directory, upload_handlers={"notes": read_notes})
+    _, project = build_project_routes(**options)
+    uploads = project.context[UPLOADS_KEY]
+    uploads.add(b"x", "data.notes", app=SimpleNamespace(still_admin=lambda: True))
+    _, restored = build_project_routes(**options)
+    source = restored.context[UPLOADS_KEY].sources["data"]
+    assert source.root == (csv.parent / "custom" if custom_root else directory)
+    # The handler's default must not leak into unrelated sources.
+    assert DuckDBSource(uri=":memory:", root=None).root == Path(config.root)
+
+
+def test_resolving_data_preserves_host_sources_and_skips_the_default_root(csv):
+    host = DuckDBSource(uri=":memory:", root=csv.parent / "host")
+    with patch.object(type(config), "root", new_callable=PropertyMock, side_effect=AssertionError):
+        existing, built = resolve_sources([host, Path(csv.name)], project_dir=csv.parent)
+    assert existing is host and existing.root == csv.parent / "host"
+    assert built.root == csv.parent
+
+
+@pytest.mark.parametrize("scheme", ["duckdb", "sqlite"])
+def test_relative_database_paths_are_project_local(tmp_path, monkeypatch, scheme):
+    if scheme == "sqlite":
+        pytest.importorskip("sqlalchemy")
+    monkeypatch.chdir(tmp_path)
+    directory = tmp_path / "project"
+    directory.mkdir()
+    connect = sqlite3.connect if scheme == "sqlite" else duckdb.connect
+    connection = connect(str(directory / "sales.db"))
+    connection.execute("CREATE TABLE orders (amount INTEGER)")
+    connection.close()
+    db, memory = resolve_sources([f"{scheme}:///sales.db", f"{scheme}:///:memory:"], project_dir=directory)
+    assert db.get_tables() == ["orders"]
+    assert memory.get_tables() == []
+    assert not (tmp_path / "sales.db").exists()
+
+
+@pytest.mark.filterwarnings("ignore:Selection of the SingletonThreadPool pool class based on.*:DeprecationWarning")
+@pytest.mark.parametrize("url", [
+    "sqlite:///file:memdb?mode=memory&cache=shared&uri=true",
+    "sqlite:///file::memory:?cache=shared&uri=true",
+])
+def test_sqlite_memory_uris_never_create_files(tmp_path, url):
+    pytest.importorskip("sqlalchemy")
+    (source,) = resolve_sources([url], project_dir=tmp_path)
+    assert source.get_tables() == []
+    assert not list(tmp_path.iterdir())
+    assert source.url == url
+
+
+def test_sqlite_file_uri_opens_the_project_database_read_only(tmp_path):
+    pytest.importorskip("sqlalchemy")
+    path = tmp_path / "sales.db"
+    connection = sqlite3.connect(path)
+    connection.execute("CREATE TABLE orders (amount INTEGER)")
+    connection.close()
+    url = "sqlite:///file:sales.db?mode=ro&uri=true"
+    (source,) = resolve_sources([url], project_dir=tmp_path)
+    assert source.get_tables() == ["orders"]
+    assert source.url == f"sqlite:///file:{path.as_posix()}?mode=ro&uri=true"
+    assert data_path(source.url, tmp_path) == source.url
+
+
+def test_empty_duckdb_url_does_not_open_the_project_directory(tmp_path):
+    (source,) = resolve_sources(["duckdb:///"], project_dir=tmp_path)
+    assert source.get_tables() == []
+
+
+@pytest.mark.parametrize(("filename", "aliases"), [
+    ("sales.csv", {"sales_csv"}),
+    ("data/2026/sales.csv", {"sales_csv", "2026_sales_csv", "data_2026_sales_csv"}),
+])
+def test_serve_keeps_data_and_dashboard_paths_relative_to_the_caller(csv, filename, aliases):
+    """An explicit project elsewhere does not move the CLI's data or dashboards.db."""
+    directory = csv.parent / "project"
+    directory.mkdir()
+    (directory / "flowdash.yaml").write_text(METRICS)
+    data = Path(filename)
+    if data.parent != Path("."):
+        data.parent.mkdir(parents=True)
+        csv.rename(data)
+    routes, calls = recording_routes()
+    with (
+        config.param.update(_root=str(directory)),
+        patch.object(Serve, "invoke", return_value=True),
+        patch("lumen.flowdash.app.build_project_routes", side_effect=routes),
+    ):
+        LumenServe(argparse.ArgumentParser()).invoke(parse(str(data), "--project", "project/flowdash.yaml"))
+    ((args, _, served),) = calls
+    assert args[0] == [str(csv.parent / data)]
+    with set_curdoc(Document()):
+        app = served["/"]()
+        assert config.root == str(directory)
+        source = bound_sources(app.editor)["sales"]
+        assert source.get("sales")["amount"].sum() == 35
+        assert set(source.get_tables()) == {"sales", *aliases}
+    assert (csv.parent / "dashboards.db").is_file()
+    assert not (directory / "dashboards.db").exists()
 
 
 def test_the_flowdash_flag_is_still_accepted(csv):
@@ -180,6 +400,14 @@ def test_the_working_directorys_project_file_is_read_strictly(csv, admin_link_sh
         assert access._TOKEN is None
 
 
+def test_build_project_routes_refuses_a_project_file_it_cannot_read_by_default(csv):
+    from lumen.flowdash.app import build_project_routes
+
+    (csv.parent / "flowdash.yaml").write_text("general:\n  admins: [alice\n")
+    with pytest.raises(ValueError):
+        build_project_routes([str(csv)])
+
+
 def _no_token_or_server(csv, admin_link_shown, *argv):
     from panel_flowdash.admin import access
 
@@ -248,17 +476,17 @@ def test_a_project_file_written_by_an_analysis_import_stops_the_server(csv, admi
 def test_a_project_file_written_while_sources_resolve_stops_the_server(csv, admin_link_shown):
     from lumen.flowdash import app
 
-    def resolve(data):
+    def resolve(data, **kwargs):
         (csv.parent / "flowdash.yaml").write_text("general:\n  admins: [alice\n")
-        return resolve_sources(data)
+        return resolve_sources(data, **kwargs)
 
     with patch.object(app, "resolve_sources", side_effect=resolve):
         _late_project_stops_the_server(str(csv))
 
 
-def test_a_broken_working_project_file_is_served_empty_for_python_callers(csv, caplog):
+def test_a_broken_working_project_file_is_served_empty_when_not_strict(csv, caplog):
     (csv.parent / "flowdash.yaml").write_text("general:\n  admins: [alice\n")
-    _, project = build_project_routes([str(csv)])
+    _, project = build_project_routes([str(csv)], strict_project=False)
     assert project.get("general") is None
     assert "Not reading the project file" in caplog.text
 
@@ -340,6 +568,7 @@ def test_serve_help_describes_data_and_project_files(capsys):
     assert "DATA-OR-PROJECT" in out
     assert "DIRECTORY-OR-SCRIPT" not in out
     assert "--flowdash" not in out
+    assert "--subpaths" not in out
     assert "--documents DIR" in out
 
 
@@ -429,6 +658,24 @@ def test_documents_does_not_open_a_project_or_print_a_link(document_dir, capsys,
     assert missing not in "".join(traceback.format_exception(error.value))
 
 
+@pytest.mark.skipif(os.name != "posix", reason="Local PDF folders require POSIX")
+def test_documents_serves_only_the_root(document_dir):
+    pytest.importorskip("pypdfium2")
+    pytest.importorskip("pypdf")
+    command = LumenServe(argparse.ArgumentParser())
+    args = parse("--documents", ".", "--agent-model", "test")
+    with patch.object(Serve, "invoke", return_value=True):
+        command.invoke(args)
+
+    assert list(command.customize_applications(args, {})) == ["/"]
+    assert args.subpaths is None
+    with patch.object(Serve, "customize_kwargs", lambda self, args, kwargs: {**kwargs, "extra_patterns": []}):
+        assert command.customize_kwargs(args, {})["extra_patterns"] == []
+    with patch("panel_flowdash.routing.claim_components_endpoints") as claim:
+        command.customize_server(SimpleNamespace(_tornado=object(), address=args.address, port=args.port, show=None))
+    claim.assert_not_called()
+
+
 @pytest.mark.parametrize("headers", [
     {}, {"Host": "example.org"}, {"Host": "localhost:evil"}, {"Host": "127.0.0.1:65536"},
     {"Host": "localhost:5006", "Via": "1.1 proxy"},
@@ -446,7 +693,7 @@ def test_document_setup_failure_closes_folder(monkeypatch):
     with (
         patch.object(documents, "lumen_explore_agent"),
         patch.object(documents.DocumentLibrary, "from_folder") as open_folder,
-        patch.object(documents, "DocumentAccess", side_effect=RuntimeError("setup failed")),
+        patch("lumen.agent.documents.DocumentAccess", side_effect=RuntimeError("setup failed")),
     ):
         page = documents._document_page(".", "test")
         enable, = page.main[0].select(pn.ui.Button)
@@ -616,7 +863,7 @@ def configure_models(path, *models, default=None):
         for m in models
     )
     path.write_text(
-        "ai:\n  providers:\n    openai:\n      api_key: ${LUMEN_TEST_OPENAI_KEY}\n"
+        "ai:\n  providers:\n    openai:\n      api_key: ${FLOWDASH_AI_TEST_OPENAI_KEY}\n"
         f"  models:\n{entries}" + (f"  default: {default}\n" if default else "")
     )
     return path
@@ -629,7 +876,7 @@ def project_models(csv, monkeypatch):
     monkeypatch.delenv("OPENAI_API_KEY", raising=False)
     for name in ("FLOWDASH_AGENT_MODEL", "FLOWDASH_AGENT_MODELS"):
         monkeypatch.delenv(name, raising=False)
-    monkeypatch.setenv("LUMEN_TEST_OPENAI_KEY", "sk-from-the-project")
+    monkeypatch.setenv("FLOWDASH_AI_TEST_OPENAI_KEY", "sk-from-the-project")
     return configure_models(
         csv.parent / "flowdash.yaml",
         {"id": "openai:gpt-6-luna", "label": "Luna"},
@@ -727,7 +974,7 @@ def test_models_changed_in_the_project_file_apply_from_the_next_session(csv, pro
 
     # As Admin > AI saves it.
     first.project.set("ai", {
-        "providers": {"openai": {"api_key": "${LUMEN_TEST_OPENAI_KEY}"}},
+        "providers": {"openai": {"api_key": "${FLOWDASH_AI_TEST_OPENAI_KEY}"}},
         "models": [{"id": "openai:gpt-6-terra", "label": "Terra"}],
     })
     app = routes["/"]()
@@ -771,8 +1018,6 @@ def test_a_model_in_the_environment_gives_lumens_agents_as_in_flowdash(csv, monk
 @pytest.fixture
 def served(tmp_path, monkeypatch):
     """A DuckDB file with an orders table and two CSV files, as ``lumen serve`` gets them."""
-    import duckdb
-
     monkeypatch.chdir(tmp_path)
     with duckdb.connect(str(tmp_path / "shop.db")) as conn:
         conn.execute("CREATE TABLE orders AS SELECT * FROM (VALUES ('A', 10), ('B', 20)) t(category, amount)")
@@ -1002,7 +1247,7 @@ def test_a_source_the_host_passes_keeps_its_name(served):
     ops = DashboardOps(first)
     ops.add_node(SOURCE_ID, {"ref": "warehouse_db"}, name="w")
     node = first.node_component(ops.instance_id("w"))
-    assert node._body().object == "warehouse_db: t"
+    assert node._body().object == escape_markdown("warehouse_db: t")
 
 
 METRICS = """\
@@ -1073,6 +1318,48 @@ def test_a_sensitive_lumen_component_holds_back_the_tool_placing_it(csv, sensiti
     for policy in (session.approval_policy(), *(runner.approval_policy for runner in session.runners)):
         needs = {tool for tool in ("add_analysis", "add_metric") if policy.requires_approval(tool, {})}
         assert needs == held
+
+
+@pytest.mark.parametrize("sensitive, tool, args", [
+    (["Lumen/sql"], "add_sql", {}),
+    (["Lumen/source"], "add_sql", {}),
+    (["Views/VegaLite"], "add_chart", {}),
+    (["Views/Table"], "add_table", {}),
+    (["Views/DeckGL"], "add_map", {}),
+    (["Text/Markdown"], "add_text", {"kind": "markdown"}),
+    (["Text/Markdown"], "add_text", {}),
+    (["Widgets/KPI"], "add_kpi", {}),
+    (["Lumen/filter"], "add_filter_control", {}),
+    (["Widgets/*"], "add_filter_control", {}),
+])
+def test_every_lumen_tool_placing_a_sensitive_component_is_held_back(csv, sensitive, tool, args):
+    pytest.importorskip("pydantic_ai")
+    app = build_routes(
+        [str(csv)], db_path=csv.parent / "dash.db", agent_model="test", agent_sensitive_components=sensitive,
+    )["/"]()
+    assert app.agent_session.approval_policy().requires_approval(tool, args)
+
+
+def test_a_text_tool_is_held_back_only_for_the_kind_it_places(csv):
+    pytest.importorskip("pydantic_ai")
+    app = build_routes(
+        [str(csv)], db_path=csv.parent / "dash.db", agent_model="test", agent_sensitive_components=["Text/Markdown"],
+    )["/"]()
+    policy = app.agent_session.approval_policy()
+    assert not policy.requires_approval("add_text", {"kind": "heading"})
+    assert not policy.requires_approval("add_chart", {})
+
+
+def test_the_component_ids_held_back_are_those_the_agent_places():
+    pytest.importorskip("pydantic_ai")
+    from lumen.agent import _graph, controls
+    from lumen.flowdash.app import (
+        CONTROL_IDS, DATA_ID, KPI_ID, TEXT_IDS,
+    )
+
+    assert (KPI_ID, DATA_ID) == (controls.KPI_ID, controls.DATA_ID)
+    assert set(CONTROL_IDS) == set(controls.CONTROLS.values())
+    assert set(TEXT_IDS.values()) == {_graph.HEADING_ID, _graph.MARKDOWN_ID, _graph.DIVIDER_ID}
 
 
 def test_a_component_made_sensitive_later_holds_back_its_tool_from_the_next_call(csv):

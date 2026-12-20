@@ -11,9 +11,11 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 
 from asyncio.subprocess import DEVNULL, PIPE
-from contextlib import suppress
+from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -100,6 +102,31 @@ async def _reap(process):
     await process.wait()
 
 
+class ParserSlots:
+    """Bound concurrent helper processes across every event loop and session in this process."""
+
+    def __init__(self, slots: int):
+        if type(slots) is not int or slots < 1:
+            raise ValueError('Specify a positive number of parser slots.')
+        self._free = threading.BoundedSemaphore(slots)
+
+    @asynccontextmanager
+    async def acquire(self, seconds: float):
+        # Poll rather than block a thread, so a cancelled wait never takes a slot later.
+        deadline = time.monotonic() + seconds
+        while not self._free.acquire(blocking=False):
+            if time.monotonic() >= deadline:
+                raise DocumentError('transient', 'Too many PDFs are being read. Try again shortly.')
+            await asyncio.sleep(0.05)
+        try:
+            yield
+        finally:
+            self._free.release()
+
+
+PARSER_SLOTS = ParserSlots(min(4, os.cpu_count() or 1))
+
+
 async def _collect(process, limit):
     try:
         await process.stdout.readexactly(limit + 1)
@@ -144,18 +171,20 @@ async def _execute(data, helper, args, limits, scratch):
 
 async def _parse(data, helper, args, limits):
     # The repository snapshot or queue read enforces its own byte limit before parsing.
-    scratch = tempfile.TemporaryDirectory(prefix='lumen-parser-')
-    try:
-        async with asyncio.timeout(limits.seconds):
-            return await _execute(data, helper, args, limits, scratch.name)
-    except TimeoutError:
-        raise DocumentError('timeout', 'PDF extraction timed out.') from None
-    finally:
-        await asyncio.to_thread(scratch.cleanup)
+    async with PARSER_SLOTS.acquire(limits.seconds):
+        scratch = tempfile.TemporaryDirectory(prefix='lumen-parser-')
+        try:
+            async with asyncio.timeout(limits.seconds):
+                return await _execute(data, helper, (*args, math.ceil(limits.seconds)), limits, scratch.name)
+        except TimeoutError:
+            raise DocumentError('timeout', 'PDF extraction timed out.') from None
+        finally:
+            await asyncio.to_thread(scratch.cleanup)
 
 
 async def _run(data: bytes, number: int | str, *regions: str) -> bytes:
-    return await _parse(data, _HELPER, ('page', number, *regions), Limits(output=_MAX_OUTPUT, seconds=_TIMEOUT))
+    limits = Limits(output=_MAX_OUTPUT, seconds=_TIMEOUT)
+    return await _parse(data, _HELPER, ('page', number, *regions, limits.pixels, limits.rss), limits)
 
 
 def _result(payload, fields, optional=frozenset()):
@@ -244,7 +273,7 @@ async def read_page(
         if len(table_regions) > MAX_LAYOUT:
             raise ValueError('Too many table regions.')
         tables = json.dumps([_bounds(list(region)) for region in table_regions], allow_nan=False)
-        payload = await _run(data, number, tables)
+        payload = await _run(data, number, '--tables', tables)
     else:
         payload = await _run(data, number)
     return await asyncio.to_thread(_decode, payload, document_id, version, extraction_id, number)

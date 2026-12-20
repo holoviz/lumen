@@ -17,13 +17,16 @@ from collections.abc import (
 )
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
+from urllib.parse import urlsplit
 
 from pydantic import TypeAdapter
 
 from ..ai.decisions import (
     Answer, Choice, ChoiceAnswer, DecisionModel, DecisionResult, Jev, Noul,
     NoulAnswer, OpenRouterDecisionModel, Question, Score, ScoreAnswer,
+    _PreparedQuestions,
 )
+from ..data.sharing import mask_frame, sharing
 
 if TYPE_CHECKING:
     import pandas as pd
@@ -51,6 +54,27 @@ def _model_id(model: Any) -> tuple[str, Mapping[str, Any]]:
             raise ValueError(f"A model entry needs an 'id', e.g. 'openrouter:~typesafe/jev-latest'; got {dict(model)!r}.")
         return model["id"], model.get("settings") or {}
     return model.id, getattr(model, "settings", None) or {}
+
+
+def _model_settings(
+    model_id: str, ai: Mapping[str, Any] | None,
+) -> tuple[type[DecisionModel], dict[str, Any], dict[str, Any]]:
+    from panel_flowdash.ai import provider_config
+
+    provider, sep, name = model_id.partition(":")
+    if not sep or provider not in DECISION_PROVIDERS:
+        known = ", ".join(f"'{p}:'" for p in DECISION_PROVIDERS)
+        raise ValueError(f"{model_id!r} names no decision model provider; use one of {known}.")
+    cls = DECISION_PROVIDERS[provider]
+    default = dict(cls.param.model_kwargs.default["default"])
+    if name:
+        default["model"] = name
+    config = provider_config(ai, provider)
+    if base_url := config.get("base_url"):
+        base_url = base_url.rstrip("/")
+        # FlowDash configures OpenRouter's chat API root; decisions live one level up.
+        config["base_url"] = base_url.removesuffix("/v1") if cls is OpenRouterDecisionModel else base_url
+    return cls, default, config
 
 
 def decision_model(
@@ -86,30 +110,18 @@ def decision_model(
     if isinstance(model, DecisionModel):
         return model
     model_id, settings = _model_id(model)
-    provider, sep, name = model_id.partition(":")
-    if not sep or provider not in DECISION_PROVIDERS:
-        known = ", ".join(f"'{p}:'" for p in DECISION_PROVIDERS)
-        raise ValueError(f"{model_id!r} names no decision model provider; use one of {known}.")
-    cls = DECISION_PROVIDERS[provider]
-    default = dict(cls.param.model_kwargs.default["default"])
-    if name:
-        default["model"] = name
+    cls, default, config = _model_settings(model_id, ai)
     params: dict[str, Any] = {"model_kwargs": {"default": default}}
     if timeout is None:
         timeout = settings.get("timeout")
     if timeout is not None:
         params["timeout"] = timeout
-    from panel_flowdash.ai import provider_config
-
-    config = provider_config(ai, provider)
     if "api_key" in config:
         from panel_flowdash.secret_store import resolve_secret
 
         params["api_key"] = resolve_secret(config["api_key"])
     if base_url := config.get("base_url"):
-        base_url = base_url.rstrip("/")
-        # FlowDash configures OpenRouter's chat API root; decisions live one level up.
-        params["base_url"] = base_url.removesuffix("/v1") if cls is OpenRouterDecisionModel else base_url
+        params["base_url"] = base_url
     return cls(**params)
 
 
@@ -120,8 +132,46 @@ def _json_rows(data: pd.DataFrame, columns: Sequence[str] | None) -> list[dict[s
     ))
 
 
-def _model_config(model: DecisionModel, model_spec: str | None) -> dict[str, Any]:
-    return {"provider": type(model).__name__, **model.model_kwargs[model._resolve_spec(model_spec)]}
+def _provider_identity(
+    model: DecisionModel | str, ai: Mapping[str, Any] | None = None, model_spec: str | None = None,
+) -> tuple[str, str | None, str]:
+    """Identify the same endpoint for FlowDash and row keys without resolving credentials."""
+    if isinstance(model, str):
+        cls, default, config = _model_settings(model, ai)
+        name = default["model"]
+        base_url = config.get("base_url") or getattr(cls, "base_url", None)
+    else:
+        cls = type(model)
+        name = model._get_model(model_spec)
+        base_url = getattr(model, "base_url", None)
+    endpoint = None
+    if base_url:
+        raw = str(base_url).strip()
+        url = urlsplit(raw)
+        if not url.netloc:
+            # Without //, urlsplit treats user:password@host as a scheme and path.
+            url = urlsplit(f"//{raw}")
+        host = url.netloc.rsplit("@", 1)[-1].lower()
+        endpoint = url._replace(netloc=host, path=url.path.rstrip("/"), query="", fragment="").geturl()
+    return f"{cls.__module__}.{cls.__qualname__}", endpoint, name
+
+
+def _row_key_function(
+    questions: _PreparedQuestions, model: DecisionModel, model_spec: str | None,
+) -> Callable[[Any], str]:
+    batch = {
+        "provider": _provider_identity(model, model_spec=model_spec),
+        "settings": model.model_kwargs[model._resolve_spec(model_spec)],
+        "questions": questions.payload,
+    }
+    prefix = hashlib.sha256(json.dumps(batch, sort_keys=True, default=str).encode())
+
+    def key(state: Any) -> str:
+        digest = prefix.copy()
+        digest.update(json.dumps(state, sort_keys=True, default=str).encode())
+        return digest.hexdigest()
+
+    return key
 
 
 def row_key(
@@ -133,12 +183,7 @@ def row_key(
     configuration, so a change to any of them asks again.
     """
     parsed = DecisionModel._parse_questions(state, dict(questions))
-    payload = {
-        "state": state,
-        "questions": {name: q.model_dump(exclude_none=True) for name, q in sorted(parsed.items())},
-        "model": _model_config(model, model_spec),
-    }
-    return hashlib.sha256(json.dumps(payload, sort_keys=True, default=str).encode()).hexdigest()
+    return _row_key_function(parsed, model, model_spec)(state)
 
 
 def _plan(
@@ -147,10 +192,12 @@ def _plan(
     questions: Mapping[str, Question | dict],
     columns: Sequence[str] | None,
     model_spec: str | None,
-) -> tuple[list[dict[str, Any]], list[str]]:
-    states = _json_rows(data, columns)
-    keys = [row_key(state, questions, model, model_spec) for state in states]
-    return states, keys
+) -> tuple[_PreparedQuestions, list[dict[str, Any]], list[str]]:
+    parsed = DecisionModel._parse_questions(data, dict(questions))
+    key = _row_key_function(parsed, model, model_spec)
+    # The rows as the model reads them, so the keys of the rows asked about match pending_rows'
+    states = _json_rows(mask_frame(data), columns)
+    return parsed, states, [key(state) for state in states]
 
 
 def pending_rows(
@@ -166,7 +213,7 @@ def pending_rows(
     Return how many provider calls :func:`decide_rows` would make: one per
     distinct row not in *cache*. Use it for an estimate before a run.
     """
-    _, keys = _plan(model, data, questions, columns, model_spec)
+    _, _, keys = _plan(model, data, questions, columns, model_spec)
     return len({key for key in keys if cache is None or key not in cache})
 
 
@@ -203,7 +250,9 @@ class RowDecisions:
                     values.update({f"{name}_p_{option}": p for option, p in answer.probabilities.items()})
                     values[f"{name}_confidence"] = answer.confidence
                 for column, value in values.items():
-                    columns.setdefault(column, [None] * len(self.answers))[i] = value
+                    if column not in columns:
+                        columns[column] = [None] * len(self.answers)
+                    columns[column][i] = value
         if clashes := [column for column in columns if column in self.data.columns]:
             raise ValueError(
                 f"The answers would replace the data's column(s) {clashes}; rename the question(s) or the column(s)."
@@ -240,7 +289,8 @@ async def decide_rows(
         The provider, e.g. from :func:`decision_model`.
     data: pandas.DataFrame
         The rows. Each row, as a JSON record of its *columns*, is the state
-        the questions are asked about.
+        the questions are asked about, with its personal data masked when
+        data sharing masks it.
     questions: Mapping[str, Question | dict]
         The questions by name, answered together for each row.
     cache: MutableMapping | None
@@ -263,12 +313,26 @@ async def decide_rows(
     RowDecisions
         The answers per row, the summed usage of the calls made, and how
         many calls were made and rows came from the cache.
+
+    Raises
+    ------
+    PermissionError
+        When data sharing keeps row values from models.
     """
-    parsed = DecisionModel._parse_questions(data, dict(questions))
-    if cache is None:
-        cache = {}
-    states, keys = _plan(model, data, parsed, columns, model_spec)
-    todo = {key: state for key, state in zip(keys, states, strict=True) if key not in cache}
+    if sharing.share != "sample":
+        raise PermissionError(
+            f"Lumen's data sharing level is {sharing.share!r}, which keeps row values from models; "
+            "deciding about data needs the 'sample' level."
+        )
+    parsed, states, keys = _plan(model, data, questions, columns, model_spec)
+    # A bounded cache can evict both hits and earlier completions during this run.
+    batch: dict[str, Any] = {}
+    todo = {}
+    for key, state in zip(keys, states, strict=True):
+        if cache is not None and key in cache:
+            batch[key] = cache[key]
+        else:
+            todo[key] = state
     usage: dict[str, float] = {}
     semaphore = asyncio.Semaphore(max(1, concurrency))
 
@@ -288,7 +352,9 @@ async def decide_rows(
                 errors.append(e)
                 return
         _add_usage(usage, result.usage)
-        cache[key] = {name: answer.model_dump() for name, answer in result.answers.items()}
+        batch[key] = {name: answer.model_dump() for name, answer in result.answers.items()}
+        if cache is not None:
+            cache[key] = batch[key]
         if on_call is not None:
             try:
                 on_call(result.usage)
@@ -299,5 +365,5 @@ async def decide_rows(
     await asyncio.gather(*(ask(key, state) for key, state in todo.items()))
     if errors:
         raise errors[0]
-    answers = [_answers.validate_python(cache[key]) for key in keys]
+    answers = [_answers.validate_python(batch[key]) for key in keys]
     return RowDecisions(data, answers, usage, calls=calls, cached=len(keys) - len(todo))

@@ -21,15 +21,17 @@ from panel_flowdash.ui.node_preview import hook_preview, summarize_value
 
 from lumen.flowdash import (
     COMPONENTS, DATA_ID, FILTER_ID, NODE_TIMEOUT, PREVIEW_ROWS, RESULT_LIMIT,
-    SOURCE_ID, SQL_ID, TABLE_ID, VIEW_ID, SQLNode, bind_source, check_chart,
-    check_query, compile_sql, nodes as flowdash_nodes, primed_result,
-    result_sql, set_row_ceiling, unbind_source,
+    SOURCE_ID, SOURCES_KEY, SQL_ID, TABLE_ID, VIEW_ID, SQLNode, bind_source,
+    check_chart, check_query, compile_sql, nodes as flowdash_nodes,
+    primed_result, result_sql, set_row_ceiling, unbind_source,
 )
-from lumen.flowdash.nodes import default_table
+from lumen.flowdash.nodes import ParameterNode, SourceNode, default_table
 from lumen.pipeline import Pipeline
 from lumen.sources.base import InMemorySource
 from lumen.sources.duckdb import DuckDBSource
-from lumen.tests.flowdash.util import read_output
+from lumen.tests.flowdash.util import (
+    MARKUP, assert_math_off, assert_shown_as_text, markdown_html, read_output,
+)
 
 QUERY = "SELECT category, SUM(amount) AS total FROM sales GROUP BY category"
 SPEC = {"mark": "bar", "encoding": {"x": {"field": "category", "type": "nominal"}, "y": {"field": "total", "type": "quantitative"}}}
@@ -103,6 +105,59 @@ def test_primed_result_is_not_executed_again(source, executed):
         pipeline = compile_sql(source, QUERY, "by_category")
     assert pipeline.data is frame
     assert executed == []
+
+
+def test_a_primed_result_is_not_read_by_another_session(source, executed):
+    import threading
+
+    statement = result_sql(source, QUERY)
+    stand_in = source.execute(statement).head(0)
+    executed.clear()
+    seen = []
+    with primed_result(source, statement, stand_in):
+        # Another session's thread running the same query runs it on the source
+        other = threading.Thread(target=lambda: seen.append(compile_sql(source, QUERY, "by_category").data))
+        other.start()
+        other.join()
+        assert compile_sql(source, QUERY, "by_category").data is stand_in
+    assert seen[0] is not stand_in and len(seen[0])
+
+
+async def test_a_primed_result_is_not_read_by_another_task_on_the_loop(source, executed):
+    import asyncio
+
+    statement = result_sql(source, QUERY)
+    stand_in = source.execute(statement).head(0)
+    executed.clear()
+    primed, release = asyncio.Event(), asyncio.Event()
+
+    async def session():
+        with primed_result(source, statement, stand_in):
+            primed.set()
+            await release.wait()
+            return compile_sql(source, QUERY, "by_category").data
+
+    async def other():
+        await primed.wait()
+        try:
+            return compile_sql(source, QUERY, "by_category").data
+        finally:
+            release.set()
+
+    mine, theirs = await asyncio.gather(session(), other())
+    assert mine is stand_in
+    assert theirs is not stand_in and len(theirs)
+
+
+def test_a_result_taken_in_a_nested_block_is_gone_after_it(source, executed):
+    statement = result_sql(source, QUERY)
+    stand_in = source.execute(statement).head(0)
+    executed.clear()
+    with primed_result(source, statement, stand_in):
+        with primed_result(source, "SELECT 1", stand_in):
+            assert compile_sql(source, QUERY, "by_category").data is stand_in
+        assert executed == []
+        assert compile_sql(source, QUERY, "by_category").data is not stand_in
 
 
 def test_sql_node_limit_caps_rows(source):
@@ -870,3 +925,33 @@ def test_a_copied_chain_reads_the_rows_its_original_reads():
     }
     assert rows == {"dist": [1], "mid": [1], "endq": [2], "dist_2": [1], "mid_2": [1], "endq_2": [2]}
     ops.editor.dispose()
+
+
+def test_a_parameter_node_shows_its_name_and_value_as_text():
+    assert_shown_as_text(markdown_html(ParameterNode(parameter="since", value=MARKUP)._body()))
+    # The parameter's name stays a code span, whatever backticks it holds, and the
+    # pane keeps MathJax off so the math inside the span stays as typed.
+    pane = ParameterNode(parameter=MARKUP, value=2)._body()
+    assert_math_off(pane)
+    body = markdown_html(pane)
+    assert "<code>&lt;img src=x onerror=alert(1)&gt; $$\\style{color:red}{x}$$ `tick`</code> = 2" in body
+    assert "<code>since</code> = 2" in markdown_html(ParameterNode(parameter="since", value=2)._body())
+
+
+def test_a_source_node_shows_its_ref_and_tables_as_text():
+    source = DuckDBSource(uri=":memory:", tables={"orders": "SELECT 1 AS x"}, name="shop")
+    node = SourceNode()
+    node._context = {SOURCES_KEY: {MARKUP: source}}
+    node.ref = MARKUP
+    assert node._error is None
+    pane = node._body()
+    assert_math_off(pane)
+    assert_shown_as_text(markdown_html(pane))
+    data = InMemorySource(tables={MARKUP: pd.DataFrame({"x": [1]})}, name="mem")
+    node = SourceNode()
+    node._context = {SOURCES_KEY: {"mem": data}}
+    node.ref = "mem"
+    assert node._error is None
+    pane = node._body()
+    assert_math_off(pane)
+    assert_shown_as_text(markdown_html(pane))

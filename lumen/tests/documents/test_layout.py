@@ -66,9 +66,10 @@ def test_leading_generated_text_prevents_partial_reordering():
     raw.FPDFText_HasUnicodeMapError.return_value = False
     raw.FPDFText_IsGenerated.side_effect = [True, False]
     raw.FPDFText_GetTextObject.return_value = 1
+    textpage.get_charbox.return_value = (1, 1, 2, 2)
     textpage.count_rects.return_value = 1
     textpage.get_rect.return_value = (1, 1, 2, 2)
-    result = pdf._glyphs(textpage, raw)
+    result = pdf._glyphs(textpage, raw, (0, 0, 600, 800))
     assert result['text'] == 'AB'
     assert not pdf._lines(textpage, result['runs'], result['text'], {}, 0)
 

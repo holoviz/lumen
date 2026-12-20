@@ -1,4 +1,4 @@
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import MagicMock, patch
 
 import pandas as pd
 import pytest
@@ -8,8 +8,11 @@ try:
 except ModuleNotFoundError:
     pytest.skip("lumen.ai could not be imported, skipping tests.", allow_module_level=True)
 
-from lumen.ai.agents import ChatAgent, SQLAgent
-from lumen.ai.agents.sql import execute_distinct_values, make_sql_model
+from pydantic_ai.messages import ModelResponse, TextPart, ToolCallPart
+from pydantic_ai.models.function import FunctionModel
+
+from lumen.ai.agents import SQLAgent
+from lumen.ai.agents.sql import execute_distinct_values
 from lumen.ai.agents.vega_lite import VegaLiteAgent
 from lumen.ai.answer import aask, configure
 from lumen.ai.editors import VegaLiteEditor
@@ -19,7 +22,7 @@ from lumen.ai.table_stats import (
 )
 from lumen.ai.utils import describe_data_sync, get_schema
 from lumen.sources.data import read
-from lumen.tests.ai.test_answer import FollowUpLLM
+from lumen.tests.ai.conftest import MockLLM
 
 # Values no prompt may contain unless sharing allows it
 SECRET_CITY, SECRET_AMOUNT = "Zanzibar", 98765.4321
@@ -114,7 +117,7 @@ async def test_distinct_values_of_personal_data_are_withheld(frame):
 
 def test_chart_image_is_not_sent_without_values():
     agent = VegaLiteAgent()
-    agent.llm = FollowUpLLM([])
+    agent.llm = MockLLM()
     agent.llm._supports_vision = True
     configure(share="schema")
     with patch.object(VegaLiteAgent, "_export_plot_image", side_effect=AssertionError("rendered")):
@@ -122,29 +125,25 @@ def test_chart_image_is_not_sent_without_values():
     assert messages == [{"role": "user", "content": "Polish it"}]
 
 
-class RecordingLLM(FollowUpLLM):
-    """Replies like FollowUpLLM and keeps every prompt it was sent."""
-
-    def __init__(self, *args, **params):
-        super().__init__(*args, **params)
-        self.prompts = []
-
-    async def invoke(self, messages, system="", response_model=None, **kwargs):
-        self.prompts.append(f"{system}\n{messages}")
-        return await super().invoke(messages, system=system, response_model=response_model, **kwargs)
-
-
 async def _prompts_for_a_question(
     frame, query="SELECT city, SUM(amount) AS total FROM sales GROUP BY city"
 ) -> str:
     source = read({"sales": frame})
-    SQLModel = make_sql_model([(source.name, "sales")])
-    llm = RecordingLLM([SQLModel(query=query, table_slug="totals", tables=["sales"])])
-    with patch.object(SQLAgent, "_profile_source_rows", new=AsyncMock(return_value=[])):
-        answer = await aask(source, "Total per city?", llm=llm, agents=[ChatAgent(), SQLAgent()])
+    prompts = []
+    responses = iter([
+        ToolCallPart("describe_table", {"table": "sales"}),
+        ToolCallPart("add_sql", {"source": "data", "name": "totals", "sql": query}),
+        TextPart("Done."),
+    ])
+
+    def reply(messages, info):
+        prompts.extend(str(p.content) for p in messages[-1].parts if hasattr(p, "content"))
+        return ModelResponse(parts=[next(responses)])
+
+    answer = await aask(source, "Total per city?", llm=FunctionModel(reply))
     assert answer.status == "success"
     assert SECRET_CITY in answer.pipeline.data["city"].tolist()
-    return "\n".join(llm.prompts)
+    return "\n".join(prompts)
 
 
 async def test_prompts_carry_values_at_sample(frame):
@@ -206,7 +205,7 @@ def test_mask_frame_masks_string_dtype_columns():
 
 def test_chart_image_is_not_sent_when_masking_personal_data():
     agent = VegaLiteAgent()
-    agent.llm = FollowUpLLM([])
+    agent.llm = MockLLM()
     agent.llm._supports_vision = True
     configure(mask_pii=True)
     out = MagicMock(spec=VegaLiteEditor)
@@ -239,9 +238,6 @@ def test_mask_pii_env_accepts_usual_spellings(monkeypatch, env, expected):
     assert _env_mask_pii() is expected
 
 
-def test_configure_can_reset_llm_and_agents():
-    from lumen.ai.answer import _settings
-
-    configure(agents=[ChatAgent()])
-    configure(agents=None)
-    assert _settings["agents"] is None
+def test_configure_refuses_classic_agents():
+    with pytest.raises(TypeError, match="FlowDash agent"):
+        configure(agents=[SQLAgent()])

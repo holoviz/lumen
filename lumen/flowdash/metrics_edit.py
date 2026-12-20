@@ -392,7 +392,7 @@ def preview_queries(metric: Metric, dimension: str | None = None) -> list[tuple[
 
 def preview_metric(
     project: Project, name: str, spec: t.Any, dimension: str | None = None, *,
-    limit: int = PREVIEW_ROWS, timeout: float = PREVIEW_TIMEOUT,
+    limit: int = PREVIEW_ROWS, timeout: float = PREVIEW_TIMEOUT, app: t.Any = None,
 ) -> tuple[list[Problem], list[PreviewResult]]:
     """
     Run metric ``name`` defined as ``spec`` on its source as the app would,
@@ -400,8 +400,10 @@ def preview_metric(
     structured metric's measures alone and by one dimension, a SQL metric's
     query with its defaults. Returns the problems with the definition, or
     the results; an error a query hits is kept in its result, with any
-    credentials masked.
+    credentials masked. With ``app``, its session must be allowed to read
+    the metric's source and table: an explicit deny holds for admins too.
     """
+    from .access import can_access_source, can_access_table, sql_access_denied
     from .nodes import lookup_source
 
     if not isinstance(name, str) or not _NAME.fullmatch(name):
@@ -421,11 +423,16 @@ def preview_metric(
         return [_problem(name, ("source",), f"The app serves no source {metric.source!r}; its sources are: {refs}.")], []
     if not isinstance(source, BaseSQLSource):
         return [_problem(name, ("source",), f"{type(source).__name__} does not run SQL.")], []
+    if app is not None and not can_access_source(source, project.context, app=app):
+        return [_problem(name, ("source",), f"You may not read the source {metric.source!r}.")], []
     results = []
     if metric.form == "sql":
         result = PreviewResult("The query, with its defaults")
         try:
-            _run(source, result, bind_sql(metric, metric.values({}), source.dialect), limit, timeout, metric.source)
+            sql = bind_sql(metric, metric.values({}), source.dialect)
+            if app is not None and (denied := sql_access_denied(sql, source, project.context, app=app)):
+                return [_problem(name, ("sql",), denied)], []
+            _run(source, result, sql, limit, timeout, metric.source)
         except Exception as exc:
             result.error = _safe(exc)
         return [], [result]
@@ -435,6 +442,8 @@ def preview_metric(
         return [_problem(name, ("source",), f"Could not list the source's tables: {_safe(exc)}")], []
     if metric.table not in tables:
         return [_problem(name, ("table",), f"The source {metric.source!r} has no table {metric.table!r}.")], []
+    if app is not None and not can_access_table(source, metric.table, project.context, app=app):
+        return [_problem(name, ("table",), f"You may not read the table {metric.table!r}.")], []
     columns = {str(c): s for c, s in source.get_schema(metric.table).items() if c != "__len__"}
     for label, query in preview_queries(metric, dimension):
         results.append(_run_query(metric, source, query, label, limit, timeout, columns))

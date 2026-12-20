@@ -6,6 +6,7 @@ import pytest
 pytest.importorskip("duckdb")
 pytest.importorskip("panel_flowdash.agent.step_text")
 
+from panel_agents.context import _scope
 from panel_agents.state import ToolCallState
 from panel_flowdash import AssetModel
 from panel_flowdash.agent.step_text import (
@@ -36,15 +37,33 @@ TABLES = {
 
 _ids = iter(range(10**6))
 
+# The id of the tool call ``ran`` last ran a tool in, which the next ``call`` takes
+_last = SimpleNamespace(call=None)
 
-def call(tool, args, result=None, status="success"):
-    return ToolCallState(tool_call_id=f"c{next(_ids)}", tool_name=tool, args=args, result=result, status=status)
+
+@pytest.fixture(autouse=True)
+def _fresh_call():
+    _last.call = None
+
+
+async def ran(coro, call_id=None, run_id=None):
+    """A tool's result, run inside a tool call of its own as the agent runs it; the next ``call`` takes its id."""
+    _last.call = call_id or f"c{next(_ids)}"
+    with _scope(run_id=run_id, tool_call_id=_last.call):
+        return await coro
+
+
+def call(tool, args, result=None, status="success", tool_call_id=None):
+    return ToolCallState(
+        tool_call_id=tool_call_id or _last.call or f"c{next(_ids)}", tool_name=tool, args=args, result=result,
+        status=status,
+    )
 
 
 async def retried(coro):
     """What a tool's call holds when the tool raised ``ModelRetry``: its message, failed."""
     with pytest.raises(ModelRetry) as info:
-        await coro
+        await ran(coro)
     return str(info.value.message)
 
 
@@ -165,7 +184,7 @@ async def test_a_check_query_says_its_rows_and_links_to_no_card(ctx):
 
 async def test_a_table_outside_the_chats_data_raises_a_scope_notice(ctx, session):
     scope(session, chip_id("data", "orders"))
-    notice = notice_for(call("describe_table", {"table": "salaries"}, await describe_table(ctx, "salaries")))
+    notice = notice_for(call("describe_table", {"table": "salaries"}, await ran(describe_table(ctx, "salaries"))))
     assert notice.severity == "info"
     assert notice.title == "Needs data › salaries, outside this chat"
     assert notice.highlight_scope
@@ -173,7 +192,7 @@ async def test_a_table_outside_the_chats_data_raises_a_scope_notice(ctx, session
     assert (add.label, add.action, add.primary) == ("Add salaries to this chat", "add_to_scope", True)
     assert add.arguments["chip"] == {"id": chip_id("data", "salaries"), "label": "salaries", "group": "data"}
     assert (new.label, new.action, new.arguments) == ("Ask in a new chat", "new_chat", {"chips": [add.arguments["chip"]]})
-    assert notice_for(call("distinct_values", {}, await distinct_values(ctx, "customers", "region"))).title == (
+    assert notice_for(call("distinct_values", {}, await ran(distinct_values(ctx, "customers", "region")))).title == (
         "Needs data › customers, outside this chat"
     )
 
@@ -181,7 +200,7 @@ async def test_a_table_outside_the_chats_data_raises_a_scope_notice(ctx, session
 async def test_a_query_reading_outside_the_chats_data_raises_a_scope_notice(ctx, session):
     scope(session, chip_id("data", "orders"))
     joined = "SELECT o.amount, s.salary FROM orders o JOIN salaries s USING (customer_id)"
-    assert notice_for(call("run_sql", {"sql": joined}, await run_sql(ctx, joined))).title == (
+    assert notice_for(call("run_sql", {"sql": joined}, await ran(run_sql(ctx, joined)))).title == (
         "Needs data › salaries, outside this chat"
     )
     message = await retried(add_sql(ctx, "data", "pay", joined))
@@ -192,7 +211,7 @@ async def test_a_query_reading_outside_the_chats_data_raises_a_scope_notice(ctx,
 async def test_a_query_reading_several_tables_outside_the_chat_offers_each_table(ctx, session):
     scope(session, chip_id("data", "orders"))
     joined = "SELECT c.region, s.salary FROM customers c JOIN salaries s USING (customer_id)"
-    notice = notice_for(call("run_sql", {"sql": joined}, await run_sql(ctx, joined)))
+    notice = notice_for(call("run_sql", {"sql": joined}, await ran(run_sql(ctx, joined))))
     *adds, new = notice.actions
     assert sorted(add.label for add in adds) == ["Add customers to this chat", "Add salaries to this chat"]
     assert [add.primary for add in adds] == [True, False]
@@ -213,12 +232,12 @@ async def test_a_source_outside_the_chats_data_offers_the_whole_source(ctx, sess
 
 async def test_a_table_turned_off_raises_a_warning_with_open_in_data(ctx, session):
     session.editor.context[CATALOG_KEY] = Catalog({"data": frozenset({"salaries"})})
-    for result in (
-        await describe_table(ctx, "salaries"),
-        await run_sql(ctx, "SELECT AVG(salary) FROM salaries"),
-        await retried(add_sql(ctx, "data", "pay", "SELECT * FROM salaries")),
+    for tool in (
+        lambda: ran(describe_table(ctx, "salaries")),
+        lambda: ran(run_sql(ctx, "SELECT AVG(salary) FROM salaries")),
+        lambda: retried(add_sql(ctx, "data", "pay", "SELECT * FROM salaries")),
     ):
-        notice = notice_for(call("describe_table", {"table": "salaries"}, result))
+        notice = notice_for(call("describe_table", {"table": "salaries"}, await tool()))
         assert notice.severity == "warning"
         assert notice.title == "salaries is switched off for the assistant"
         assert not notice.highlight_scope
@@ -230,7 +249,7 @@ async def test_a_table_turned_off_raises_a_warning_with_open_in_data(ctx, sessio
 
 async def test_a_table_the_person_may_not_access_raises_a_warning(ctx, monkeypatch):
     monkeypatch.setattr(agent_data, "can_access_table", lambda *args: False)
-    notice = notice_for(call("describe_table", {"table": "orders"}, await describe_table(ctx, "orders")))
+    notice = notice_for(call("describe_table", {"table": "orders"}, await ran(describe_table(ctx, "orders"))))
     assert (notice.severity, notice.title, notice.actions) == ("warning", "You don't have access to data › orders", ())
 
 
@@ -243,18 +262,58 @@ def salaries_denied(monkeypatch):
 
 async def test_a_query_reading_a_table_the_person_may_not_access_raises_a_warning(ctx, salaries_denied):
     joined = "SELECT o.amount, s.salary FROM orders o JOIN salaries s USING (customer_id)"
-    for tool, result in (
-        ("run_sql", await run_sql(ctx, joined)),
-        ("add_sql", await retried(add_sql(ctx, "data", "pay", joined))),
+    for tool, run in (
+        ("run_sql", lambda: ran(run_sql(ctx, joined))),
+        ("add_sql", lambda: retried(add_sql(ctx, "data", "pay", joined))),
     ):
+        result = await run()
         notice = notice_for(call(tool, {"sql": joined}, result, status="failed" if tool == "add_sql" else "success"))
         assert (notice.severity, notice.title) == ("warning", "You don't have access to data › salaries")
 
 
 async def test_answers_and_other_results_raise_no_notice(ctx):
-    assert notice_for(call("describe_table", {"table": "orders"}, await describe_table(ctx, "orders"))) is None
+    assert notice_for(call("describe_table", {"table": "orders"}, await ran(describe_table(ctx, "orders")))) is None
     assert notice_for(call("run_sql", {}, None, status="running")) is None
     assert notice_for(call("run_sql", {}, {"not": "text"})) is None
+
+
+async def test_a_refusal_raises_a_notice_only_for_the_call_that_made_it(ctx, monkeypatch):
+    monkeypatch.setattr(agent_data, "can_access_table", lambda *args: False)
+    message = await ran(describe_table(ctx, "orders"), call_id="theirs")
+    assert notice_for(call("describe_table", {}, message, tool_call_id="theirs")).title == (
+        "You don't have access to data › orders"
+    )
+    # Another call, e.g. in another person's session, returning the same text raises none
+    assert notice_for(call("describe_table", {}, message, tool_call_id="mine")) is None
+
+
+async def test_a_call_id_another_run_reused_raises_no_notice(ctx, monkeypatch):
+    monkeypatch.setattr(agent_data, "can_access_table", lambda *args: False)
+    # Providers that number their calls give every run a "call_1"
+    message = await ran(describe_table(ctx, "orders"), call_id="call_1", run_id="run-a")
+    theirs = call("describe_table", {}, message, tool_call_id="call_1")
+    assert notice_for(theirs, run_id="run-a").title == "You don't have access to data › orders"
+    assert notice_for(theirs, run_id="run-b") is None
+
+
+async def test_data_quoting_a_refusal_raises_no_notice(ctx, session):
+    scope(session, chip_id("data", "orders"))
+    message = await ran(describe_table(ctx, "salaries"))
+    assert notice_for(call("describe_table", {}, message)) is not None
+    # A successful call's result holding a refusal's text, e.g. from a table cell, is no refusal
+    quoted = await ran(run_sql(ctx, "SELECT status FROM orders"))
+    assert notice_for(call("run_sql", {}, f"{quoted}\n{message}")) is None
+
+
+async def test_a_refusal_outside_a_tool_call_is_not_recorded(ctx, monkeypatch):
+    from collections import OrderedDict
+
+    from lumen.agent import notices
+
+    monkeypatch.setattr(agent_data, "can_access_table", lambda *args: False)
+    monkeypatch.setattr(notices, "_REFUSALS", OrderedDict())
+    await describe_table(ctx, "orders")
+    assert not notices._REFUSALS
 
 
 def test_open_in_data_and_why_is_it_off_use_the_session_of_the_feed():

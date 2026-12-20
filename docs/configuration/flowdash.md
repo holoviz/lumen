@@ -175,6 +175,101 @@ Each invocation gets a read-only runtime and one read-only file at `/input`, a p
 
 Cancellation removes the container, including descendants, and deletes the staged file. After a host crash, check for leftover `lumen-parser-*` containers and staging directories under `/tmp` as the service account while workers are stopped. The container runtime enforces its own deadline even if the worker exits.
 
+### Enable documents in a signed-in project
+
+By default a project has no document library. To enable one, use a dedicated Linux process with the contained worker above. Configure Panel sign-in with individual accounts and stable, unique user IDs. A shared password, a local system account or an admin link alone cannot identify a document owner. For single-user access without sign-in, keep using the separate `lumen serve --documents` command with trusted PDFs.
+
+Add this section to `flowdash.yaml`, replacing the paths, accounts and image ID. Keep the file and roots under operator control. Use a unique `project_id` for each library and put `storage` on private local disk outside every input folder and static mount, including those served by a reverse proxy.
+
+```yaml
+general:
+  admins: ["auth:alice"]
+documents:
+  project_id: reports
+  storage: /var/lib/lumen/private
+  image: "<64 lowercase hex characters from podman image inspect>"
+  roots:
+    annual: /mnt/approved/reports
+  limits: {max_bytes: 10485760, pages: 500}
+  access:
+    allow_users: [alice]
+    allow_groups: [finance]
+    deny_users: [former-account]
+  uploads: false
+  assistant_models: []
+```
+
+Run `lumen serve flowdash.yaml` with your Panel sign-in options and a single Tornado process. The server checks Podman at startup and refuses session reuse, warmup, reload, extra threads, Panel's admin dashboard, session history, REST endpoints and plugins. Only `general`, `permissions`, `theme` and `users` can accompany `documents`, so serve data sources, table uploads, SQL components and agents separately. The upload flag and model list set policy for integrations without adding an upload form or sending anything to a model.
+
+When `app.editor.context["lumen.document_session"]` is present, server-side integrations can call `list()` on it to get the file metadata visible to that session. An admin can call `create_collection()` to get a private collection ID, but cannot read another person's private files. Only the owner, while still an admin, can change sharing with `set_policy(collection_id, Policy(readers=frozenset({"bob"})))` using `lumen.documents.policy.Policy`. A document policy can narrow that grant. `for_assistant(model, consent=True)` also requires a listed model, assistant permission and `assistant=True` on every applicable stored policy.
+
+Open **Data > Documents** (`/data/documents`) to browse the files you can read. Filter by name, collection, type or status. **Direct** means the file has no saved index. Open a **Ready** PDF to read the indexed text by page, with its version and character offsets. The browser never opens a file path or a PDF URL. While a replacement is indexing or if it fails, you can still read the last good version unless access was withdrawn.
+
+As a named admin, choose **Connect folder**, an approved root alias and optionally a relative subfolder. Enter comma-separated filename patterns such as `Report*.pdf, Summary*.PDF` to narrow the recursive scan. **Estimate** counts matching PDFs and bytes without downloading files. Choose a manual, hourly, daily or weekly schedule and select **Start sync**. Each connection creates a private collection. Discovery pauses for confirmation above 10,000 files or 25 GiB. You can cancel instead and connect a smaller folder.
+
+Only the collection's admin owner sees the queue and can pause, resume, cancel or retry it. Opening a queued file prioritizes it. **Retry failed** retries only the failed files from that scan. Use **Sync now** instead if files have changed. Pausing keeps the checkpoint across restarts. Closing the page stops progress updates, not the sync.
+
+For an existing collection, add entries like these under `documents` using the actual IDs:
+
+```yaml
+  collections:
+    "0123456789abcdef0123456789abcdef": {allow_groups: [finance]}
+  documents:
+    "fedcba9876543210fedcba9876543210": {deny_users: [bob]}
+  schedule:
+    "0123456789abcdef0123456789abcdef": {root: annual, seconds: 3600}
+```
+
+The project, collection and document rules all apply. Explicit denials take precedence over admin access. Reopen the session after a policy or group change. Changing storage, input paths, parser settings or the project ID requires a restart.
+
+The server checks schedules every 30 seconds and continues folder sync after the tab closes. The owner must be named as `auth:` in `general.admins`. A detached job cannot verify that its owner is outside a denied group, so both scheduled and manual syncs require rules without group denials. Call `sync(collection_id)` on the server event loop and use `progress(collection_id)` or `cancel(collection_id)` on the owner's handle. Cancellation stops the current scan without disabling future scheduled scans.
+
+If you embed the app, pass all static directories as `static_roots` to `build_project_routes`. After forking, call `await service.start()` on the server loop and `await service.close()` on shutdown, where `service = project.context["lumen.document_service"]`. Don't share sessions or mount an unrestricted query engine alongside this app.
+
+#### Serve PDF ranges to a viewer
+
+`lumen serve` registers a same-origin PDF endpoint for hosted document projects. It requires a version of panel-flowdash with `RequestIdentityResolver`, Panel OAuth with a cookie secret unique to the deployment, and a live app session for that browser login. Use signed Bokeh sessions. Basic auth, admin links and custom authorization callbacks cannot grant access to this endpoint.
+
+If you embed the app, register the handler separately from the page routes, before opening any sessions:
+
+```python
+from lumen.flowdash.app import build_project_routes
+from lumen.flowdash.documents_routes import document_patterns
+
+prefix = "/team"
+routes, project = build_project_routes(project="flowdash.yaml", url_prefix=prefix)
+service = project.context["lumen.document_service"]
+patterns = document_patterns(service)
+```
+
+Pass `routes`, `subpaths=True`, `prefix=prefix` and `extra_patterns=patterns` to your Panel server, keeping the startup and shutdown hooks above. Bokeh adds the prefix once. Have the reverse proxy forward the prefix, original host and scheme, cookies and `Range` header. Disable proxy caching and buffering for this endpoint.
+
+Call `content_url(document_id, version)` on the document session and give the viewer the returned URL, which looks like `/team/lumen/documents/<id>/versions/<version>/content`. If you omit `version`, Lumen selects the current publication. Keep the text preview if the method returns `None` or the viewer cannot load the PDF. Never mount the blob directory as static files.
+
+`HEAD` returns the full length. `GET` accepts one byte range (`206`), including suffix and open-ended ranges. Invalid, multiple or unsatisfiable ranges return `416`. The URL grants no access: missing, replaced, deleted and unauthorized versions all return `404`. The server rechecks access between 256 KiB chunks and closes an interrupted stream. Revocation cannot recall bytes already delivered.
+
+### Connect a remote document worker
+
+Remote providers are a server-side extension point. The project file and Data dialog don't register providers. Give each provider a dedicated collection and use the owner's scoped `SQLiteStore`, so a connection ID alone never grants access.
+
+For example, to allow a download host and its redirect target, share one policy across the worker's jobs:
+
+```python
+from lumen.documents.connectors.transport import OutboundPolicy
+
+policy = OutboundPolicy(https=["https://files.example.org", "https://cdn.example.org"])
+```
+
+The default policy allows no destinations. Origins match the scheme, host and port exactly. Each request starts on the connection's origin. The worker checks every DNS answer on every hop, connects directly to a checked public address and verifies TLS against the hostname. It ignores proxy environment variables and drops caller headers on an origin change. Only list an origin under `public_http` for public files without credentials, query strings or custom headers. HTTPS cannot redirect to HTTP.
+
+The defaults are 120 requests per minute per policy (including redirects), three redirects, 30 seconds from DNS through the last byte and 64 MiB per response. The transport accepts uncompressed GET and HEAD responses. For an SDK that opens its own sockets, pass explicit, nonblank credentials to `transport.sdk(credentials)`. The operator must install an `sdk_egress` factory for that exact HTTPS origin and enforce the destination with a network policy. The factory must disable redirects, proxies and default credential discovery, honor `timeout` and `max_bytes`, and call `before_request()` for each request. Leave the mapping empty if you cannot enforce these constraints.
+
+For a server integration, construct `lumen.flowdash.document_connections.DocumentConnections(store, project, connector, policy)` with a `lumen.flowdash.connectors.Connector` whose fields include `endpoint` and whose `build` accepts a `RemoteConnection`. Resolve credentials with `connection.credentials()` at request time and stream the body with `async for chunk in response.chunks()` inside `async with connection.transport().open("GET", url) as response`. Use only the plain display label in titles and keep provider metadata and responses out of logs.
+
+Set `FLOWDASH_SECRET_KEY` on the signed-in server. Call `save(collection, values)` on a worker thread and keep only the returned reference in configuration. `describe(collection, ref)` returns the public card; pass `bind(collection, ref)` to `SyncJob`. Locations and checkpoints are encrypted in private project storage. `${VARIABLE}` credentials follow `FLOWDASH_CONNECTOR_SECRET_ENV_VARS` and are checked again at use. There is no ambient cloud login. To switch to operator identity, supply a location-specific `identity` callback, leave credential fields blank and pass `use_identity=True` on save. This discards the saved credentials.
+
+When editing with `replaces=ref`, blank secrets retain their values only if every location field is unchanged. Once you have bound a sync job, use a new collection for a different destination. Raise `PermissionError` from `stat` or `stream` to hide just that item. A `ConnectionDenied` error, including an HTTP 401 or 403 from the transport, hides the whole collection until a successful resync. A timeout or rate limit keeps the previous authorized versions available for retry.
+
 ## Metrics
 
 A metric is a named, described query over one of the app's sources, defined once in the `metrics:` section of the project file, `flowdash.yaml`, and shared by every dashboard and the agent. The file is panel-flowdash's project file: Lumen registers its `metrics:` section, and sections nothing registered are ignored with a warning, so the app's other settings live in the same file.

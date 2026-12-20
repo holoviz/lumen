@@ -6,6 +6,7 @@ import math
 import os
 import re
 import sys
+import unicodedata
 
 from collections import Counter
 from dataclasses import dataclass
@@ -22,14 +23,41 @@ CAPTION = re.compile(
     r'^(?i:(?:fig(?:ure)?\.?|chart|diagram)\s+[A-Z]?\d+(?:[.-]\d+)*[a-z]?)'
     r'(?:[.,:)-]|\s+(?:[A-Z-]|\([^)]+\):)|$)'
 )
+MAX_PIXELS = 40_000_000
+MAX_MEMORY = 512 * 1024**2
+MAX_SECONDS = 60
+# Characters a reader never sees: bidirectional embeddings, overrides and isolates, and Unicode tags.
+# Keep in sync with lumen.documents.models.HIDDEN; this helper runs without the package.
+HIDDEN = frozenset([*range(0x202A, 0x202F), *range(0x2066, 0x206A), *range(0xE0000, 0xE0080)])
+# A font box shorter or narrower than this, in PDF units, is too small to read at any normal zoom.
+MIN_HEIGHT = 1.0
+MIN_WIDTH = 0.5
 
 
-def _limit_memory(resource, limit=512 * 1024**2):
-    # Limit allocations without charging all of PDFium's mapped address space.
-    for bound in resource.getrlimit(resource.RLIMIT_DATA):
-        if bound != resource.RLIM_INFINITY:
-            limit = min(limit, bound)
-    resource.setrlimit(resource.RLIMIT_DATA, (limit, limit))
+def _lower(resource, kind, value):
+    bounds = [b for b in resource.getrlimit(kind) if b != resource.RLIM_INFINITY]
+    limit = min([value, *bounds])
+    resource.setrlimit(kind, (limit, limit))
+
+
+def limit_resources(resource, memory=MAX_MEMORY, seconds=MAX_SECONDS):
+    """Bound CPU time and file writes everywhere, and memory and new processes on Linux."""
+    import signal
+
+    _lower(resource, resource.RLIMIT_CPU, math.ceil(seconds))
+    # Fail writes with EFBIG rather than killing the helper, e.g. when caching bytecode.
+    signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
+    _lower(resource, resource.RLIMIT_FSIZE, 1024**2)
+    if sys.platform == 'linux':
+        # Limit allocations without charging all of PDFium's mapped address space.
+        _lower(resource, resource.RLIMIT_DATA, memory)
+        _lower(resource, resource.RLIMIT_NPROC, 0)
+
+
+def peak_memory(resource):
+    """Peak resident memory in bytes. macOS reports bytes and Linux KiB."""
+    peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    return peak * (1 if sys.platform == 'darwin' else 1024)
 
 
 def _rectangle(rect):
@@ -63,7 +91,23 @@ class _Line:
         return (self.bounds[1] + self.bounds[3]) / 2
 
 
-def _glyphs(textpage, raw):
+def _visible(media, crop):
+    """The area a viewer renders: the crop box clipped to the media box."""
+    return [max(media[0], crop[0]), max(media[1], crop[1]), min(media[2], crop[2]), min(media[3], crop[3])]
+
+
+def _hidden(textpage, index, char, bounds, visible):
+    """Whether a placed glyph lies outside the visible area or is too small to read."""
+    left, bottom, right, top = bounds
+    if right <= visible[0] or left >= visible[2] or top <= visible[1] or bottom >= visible[3]:
+        return True
+    l_left, low, l_right, high = textpage.get_charbox(index, loose=True)
+    # Combining marks can legitimately have no advance width of their own.
+    return high - low < MIN_HEIGHT or (l_right - l_left < MIN_WIDTH and not unicodedata.combining(char))
+
+
+def _glyphs(textpage, raw, visible):
+    """Text and boxes of the glyphs a reader can see, dropping hidden characters and placements."""
     count = textpage.count_chars()
     if count < 0:
         return {'error': 'corrupt'}
@@ -73,6 +117,7 @@ def _glyphs(textpage, raw):
     i = 0
     previous = object()
     while i < count:
+        index = i
         code = raw.FPDFText_GetUnicode(textpage, i)
         if not code or raw.FPDFText_HasUnicodeMapError(textpage, i):
             return {'error': 'unmappable'}
@@ -92,7 +137,10 @@ def _glyphs(textpage, raw):
                 i += 1
         if 0xD800 <= code <= 0xDFFF or code > 0x10FFFF:
             return {'error': 'unmappable'}
-        chars.append(chr(code))
+        char = chr(code)
+        if code in HIDDEN or (bounds is not None and not char.isspace() and _hidden(textpage, index, char, bounds, visible)):
+            continue
+        chars.append(char)
         boxes.append(bounds)
     runs.append((count, len(chars), None))
     return {'text': ''.join(chars), 'boxes': boxes, 'runs': runs}
@@ -276,14 +324,14 @@ def _figures(page, raw, lines, text, tables, rotation):
             line.kind, line.region = 'caption', previous.region
 
 
-def _layout(document, page, number, crop, raw, tables):
+def _layout(document, page, number, visible, raw, tables):
     textpage = page.get_textpage()
-    result = _glyphs(textpage, raw)
+    result = _glyphs(textpage, raw, visible)
     if 'error' in result:
         return result
     text, boxes = result['text'], result['boxes']
     rotation = page.get_rotation()
-    crop = _rotate(crop, rotation)
+    crop = _rotate(visible, rotation)
     tables = {tuple(region): _rotate(region, rotation) for region in tables}
     lines = _lines(textpage, result.pop('runs'), text, tables, rotation)
     if not lines:
@@ -308,10 +356,10 @@ def _layout(document, page, number, crop, raw, tables):
 
 def _page(document, reader, number, raw, tables):
     metadata = reader.pages[number - 1]
-    crop = _rectangle(metadata.cropbox)
+    media, crop = _rectangle(metadata.mediabox), _rectangle(metadata.cropbox)
     page = document[number - 1]
     try:
-        result = _layout(document, page, number, crop, raw, tables)
+        result = _layout(document, page, number, _visible(media, crop), raw, tables)
         if 'error' in result:
             return result
         status = 'ok'
@@ -321,14 +369,14 @@ def _page(document, reader, number, raw, tables):
             status = 'needs_ocr' if next(images, None) is not None else 'empty'
         result.update(
             status=status, page_count=len(document), rotation=page.get_rotation(),
-            media_box=_rectangle(metadata.mediabox), crop_box=crop, user_unit=float(metadata.user_unit),
+            media_box=media, crop_box=crop, user_unit=float(metadata.user_unit),
         )
         return result
     finally:
         page.close()
 
 
-def _extract(data, number, *, max_pages=500, max_pixels=40_000_000, tables=()):
+def _extract(data, number, pixels=MAX_PIXELS, *, max_pages=500, tables=()):
     try:
         import pypdfium2 as pdfium
 
@@ -372,7 +420,7 @@ def _extract(data, number, *, max_pages=500, max_pixels=40_000_000, tables=()):
                 width, height = document.get_page_size(n - 1)
                 if not all(math.isfinite(v) and v > 0 for v in (unit, width, height)):
                     return {'error': 'corrupt'}
-                if math.ceil(width * unit) * math.ceil(height * unit) > max_pixels:
+                if math.ceil(width * unit) * math.ceil(height * unit) > pixels:
                     return {'error': 'pixel_limit'}
             if number is None:
                 return {'pages': count}
@@ -391,29 +439,42 @@ def _extract(data, number, *, max_pages=500, max_pixels=40_000_000, tables=()):
         return {'error': 'corrupt'}
 
 
+def _arguments(argv):
+    """Page number, then optional pixel, memory and CPU-second limits, each defaulting on its own."""
+    number = json.loads(argv[0])
+    rest = list(map(int, argv[1:]))
+    defaults = (MAX_PIXELS, MAX_MEMORY, MAX_SECONDS)
+    if len(rest) > len(defaults):
+        raise SystemExit('usage: pdf.py page PAGE [PIXELS [MEMORY [SECONDS]]]')
+    return (number, *rest, *defaults[len(rest):])
+
+
 if __name__ == '__main__':
     if os.name == 'posix':
         import resource
 
+    tables = ()
     match sys.argv[1:]:
-        case ['validate', pages, pixels, memory]:
-            pages, pixels, memory = int(pages), int(pixels), int(memory)
-            number, tables = None, ()
-        case ['page', value, *regions] if len(regions) <= 1:
-            pages, pixels, memory = 500, 40_000_000, 512 * 1024**2
-            number = json.loads(value)
-            tables = json.loads(regions[0]) if regions else ()
+        case ['validate', value, *limits]:
+            pages, pixels, memory, seconds = _arguments([value, *limits])
+            number = None
+        case ['page', value, *limits]:
+            if limits[:1] == ['--tables']:
+                tables = json.loads(limits[1])
+                limits = limits[2:]
+            number, pixels, memory, seconds = _arguments([value, *limits])
+            pages = 500
         case _:
             sys.exit(2)
     try:
-        if sys.platform == 'linux':
-            _limit_memory(resource, memory)
-        result = _extract(sys.stdin.buffer.read(), number, max_pages=pages, max_pixels=pixels, tables=tables)
         if os.name == 'posix':
-            peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
-            if peak * (1 if sys.platform == 'darwin' else 1024) > memory:
-                result = {'error': 'memory_limit'}
+            limit_resources(resource, memory, seconds)
+        result = _extract(sys.stdin.buffer.read(), number, pixels, max_pages=pages, tables=tables)
+        if os.name == 'posix' and peak_memory(resource) > memory:
+            result = {'error': 'memory_limit'}
         for item in result if isinstance(result, list) else [result]:
-            sys.stdout.write(json.dumps(item, allow_nan=False, separators=(',', ':')) + '\n')
+            sys.stdout.write(json.dumps(item, allow_nan=False, separators=(',', ':')))
+            if isinstance(result, list):
+                sys.stdout.write('\n')
     except MemoryError:
         sys.stdout.write('{"error":"memory_limit"}')

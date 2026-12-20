@@ -9,7 +9,9 @@ import pytest
 from lumen.documents import (
     DocumentError, DocumentLibrary, library, worker,
 )
-from lumen.documents.connectors.base import Listing, RemoteItem
+from lumen.documents.connectors.base import (
+    ConnectionDenied, Listing, RemoteItem,
+)
 from lumen.documents.connectors.local import LocalConnector
 from lumen.documents.index import PassageIndex
 from lumen.documents.jobs import HOSTED_PROFILE, JobQueue, TransientError
@@ -95,6 +97,18 @@ async def test_incomplete_scans_never_infer_removal(job, folder, fault):
     assert job.index.search('keep').hits
 
 
+async def test_connection_denial_during_download_suspends_whole_collection(job, folder):
+    folder.put('a', b'first')
+    folder.put('b', b'second')
+    assert (await job.run()).ready == 2
+    folder.put('b', b'revised', 'v2')
+    folder.failures['b'] = ConnectionDenied()
+    assert (await job.run()).state == 'failed'
+    assert not job.store.list()
+    assert not job.index.search('first').hits
+    assert (await job.run()).ready == 2
+
+
 @pytest.mark.parametrize('where', ['listing', 'stat', 'stream'])
 async def test_denial_blocks_cached_and_indexed_reads_until_reauthorized(job, folder, where):
     folder.put('a', b'private')
@@ -149,6 +163,37 @@ async def test_transient_retry_respects_provider_delay_across_restart(job, folde
     now += 1
     assert (await restarted.run()).ready == 1
     assert folder.cursors == [None]
+
+
+@pytest.mark.parametrize('stage', ['discovering', 'indexing'])
+async def test_resume_overrides_a_pending_retry(job, folder, queue, stage):
+    queue.clock = lambda: 100
+    folder.put('a', b'water')
+    if stage == 'discovering':
+        folder.list_page = AsyncMock(side_effect=TransientError(300))
+    else:
+        folder.failures['a'] = TransientError(300)
+    assert (await job.run()).state == 'retrying'
+    if stage == 'discovering':
+        del folder.list_page
+    job.pause()
+    assert job.progress().state == f'held_{stage}'
+    assert job.progress().retry_at is None and await job.run() is None
+    job.resume()
+    assert (await job.run()).ready == 1
+
+
+@pytest.mark.parametrize('reason', ['partial', 'revision'])
+async def test_retry_requires_a_complete_listing_and_current_policy(job, folder, reason):
+    folder.put('a', b'broken')
+    if reason == 'partial':
+        folder.list_page = AsyncMock(side_effect=[Listing(tuple(folder.items.values()), 'next'), OSError()])
+    assert (await job.run()).state == 'failed'
+    if reason == 'revision':
+        job.store.set_policy(job.collection, Policy())
+    with pytest.raises(DocumentError):
+        job.retry_failed()
+    assert job.progress().state == 'failed'
 
 
 async def test_cancel_during_discovery_resumes_only_after_durable_page(job, folder, queue):

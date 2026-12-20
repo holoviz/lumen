@@ -15,9 +15,14 @@ async PDF reads. A host without FTS5 can still use DocumentLibrary directly.
 import json
 import math
 import sqlite3
+import sys
 import time
+import zlib
 
-from collections.abc import Callable, Iterable, Iterator
+from array import array
+from collections.abc import (
+    Callable, Iterable, Iterator, Sequence,
+)
 from contextlib import contextmanager
 from itertools import batched
 from typing import TYPE_CHECKING, BinaryIO
@@ -26,7 +31,7 @@ from uuid import uuid4
 from .chunking import (
     WORD, Section, Source, fold, source_windows,
 )
-from .coords import PageGeometry
+from .coords import PageGeometry, Quad
 from .models import (
     DocumentError, LayoutSpan, Page, Version,
 )
@@ -37,6 +42,11 @@ if TYPE_CHECKING:
     from .store import SQLiteStore, Target
 
 type Check = Callable[[sqlite3.Connection], None]
+
+# About 400 dense pages. Each indexed character is stored several times over, with its glyph.
+MAX_INDEXED_CHARS = 2_000_000
+_GLYPHS = b'G1'
+_MISSING = float('nan')
 
 _SCHEMA = (
     # Only the activation transaction sets extraction_id. Staged chunks cannot join scope.
@@ -113,6 +123,76 @@ def cleanup_index(db: sqlite3.Connection, now: float) -> None:
         ''', (now - 3600,))
 
 
+class Glyphs(Sequence):
+    """Page quads decoded on access from compressed little-endian doubles, eight per glyph.
+
+    A search reads several candidate pages but keeps at most eight spans, so it
+    must not build a tuple of tuples for every character on each page.
+    """
+
+    __slots__ = ('_data', '_length', '_values')
+
+    def __init__(self, data: bytes):
+        if data[:2] != _GLYPHS or len(data) < 6:
+            raise DocumentError('corrupt', 'Unsupported glyph encoding.')
+        self._data = data
+        self._values = None
+        self._length = int.from_bytes(data[2:6], 'little')
+
+    @staticmethod
+    def pack(quads: Sequence[Quad | None]) -> bytes:
+        values = array('d')
+        for q in quads:
+            values.extend((_MISSING,) * 8 if q is None else (c for point in q for c in point))
+        if sys.byteorder != 'little':
+            values.byteswap()
+        return _GLYPHS + len(quads).to_bytes(4, 'little') + zlib.compress(values.tobytes(), 1)
+
+    def _decoded(self):
+        if self._values is None:
+            try:
+                values = array('d', zlib.decompress(self._data[6:]))
+            except (zlib.error, ValueError) as exc:
+                raise DocumentError('corrupt', 'Glyph data cannot be decoded.') from exc
+            if sys.byteorder != 'little':
+                values.byteswap()
+            if len(values) != 8 * self._length:
+                raise DocumentError('corrupt', 'Glyph data does not match the page text.')
+            self._values = values
+        return self._values
+
+    def _quad(self, i):
+        v = self._values[8 * i:8 * i + 8]
+        if math.isnan(v[0]):
+            return None
+        return (v[0], v[1]), (v[2], v[3]), (v[4], v[5]), (v[6], v[7])
+
+    def __len__(self):
+        return self._length
+
+    def __getitem__(self, key):
+        self._decoded()
+        if isinstance(key, slice):
+            return tuple(self._quad(i) for i in range(*key.indices(self._length)))
+        if key < 0:
+            key += self._length
+        if not 0 <= key < self._length:
+            raise IndexError('Glyph index out of range.')
+        return self._quad(key)
+
+    def __eq__(self, other):
+        # Like a tuple, so equal values hash alike.
+        if isinstance(other, (Glyphs, tuple)):
+            return len(self) == len(other) and tuple(self) == tuple(other)
+        return NotImplemented
+
+    def __hash__(self):
+        return hash(tuple(self))
+
+    def __repr__(self):
+        return f'Glyphs({self._length})'
+
+
 def _encode(build, source):
     geometry = glyphs = None
     headings = ()
@@ -121,7 +201,7 @@ def _encode(build, source):
         g = source.geometry
         layout = [(s.start, s.end, s.kind, s.region) for s in source.layout]
         geometry = json.dumps((g.media_box, g.crop_box, g.rotation, g.user_unit, source.page_count, source.status, layout))
-        glyphs = json.dumps(source.quads, separators=(',', ':'), allow_nan=False)
+        glyphs = Glyphs.pack(source.quads)
     else:
         locator = source.locator
         headings = source.headings
@@ -142,7 +222,13 @@ def _read(db, row, locator) -> Source:
     layout = tuple(LayoutSpan(a, b, kind, tuple(region) if region else None)
                    for spans in annotations for a, b, kind, region in spans)
     geometry = PageGeometry(tuple(media), tuple(crop), rotation, unit)
-    glyphs = tuple(tuple(map(tuple, q)) if q else None for q in json.loads(data['glyphs']))
+    if isinstance(data['glyphs'], bytes):
+        glyphs = Glyphs(data['glyphs'])
+    else:
+        # Indexes built before the compact encoding stored JSON.
+        glyphs = tuple(tuple(map(tuple, q)) if q else None for q in json.loads(data['glyphs']))
+    if len(glyphs) != len(text):
+        raise DocumentError('corrupt', 'Glyph data does not match the page text.')
     return Page(row['document_id'], row['version'], row['extraction_id'], locator, count, geometry, status, text, glyphs, layout)
 
 
@@ -151,11 +237,14 @@ def _terms(words):
     return ' ' + '  '.join(words) + ' '
 
 
-def _rows(build, version, sources):
-    pages = number = 0
+def _rows(build, version, sources, max_chars=MAX_INDEXED_CHARS):
+    pages = number = chars = 0
     expected = None
     locators = set()
     for number, source in enumerate(sources, 1):
+        chars += len(source.text)
+        if chars > max_chars:
+            raise DocumentError('output_limit', 'Document exceeds the indexed text limit.')
         if isinstance(source, Page):
             pages += 1
             expected = source.page_count if expected is None else expected
@@ -204,8 +293,11 @@ def _rank(db, phrase, terms):
 class PassageIndex:
     """Session-bound project index. No query or authorization survives a search."""
 
-    def __init__(self, store: 'SQLiteStore'):
+    def __init__(self, store: 'SQLiteStore', *, max_chars: int = MAX_INDEXED_CHARS):
+        if type(max_chars) is not int or max_chars < 1:
+            raise ValueError('Specify a positive indexed text limit.')
         self.store = store
+        self.max_chars = max_chars
         with store.transaction() as db:
             self.available = _fts5(db)
             if not self.available or _installed(db):
@@ -288,7 +380,7 @@ class PassageIndex:
         count = tokens = 0
         partial = False
         # Pull parser output and serialize glyphs before taking the writer lock.
-        for batch in batched(_rows(build, version, sources), 32):
+        for batch in batched(_rows(build, version, sources, self.max_chars), 32):
             records = [row for row, _, _ in batch if row]
             chunks = [chunk for _, chunk, _ in batch if chunk]
             partial |= any(missing for _, _, missing in batch)
@@ -340,6 +432,9 @@ class PassageIndex:
             if not _installed(db):
                 return SearchResult('index_unavailable')
             self.store._search_scope(db, documents)
+            if not db.execute('SELECT 1 FROM scope LIMIT 1').fetchone():
+                # Never touch the shared postings without a readable document: their cost reveals other text.
+                return SearchResult('not_found')
             partial = len(words) > len(terms) or bool(db.execute('''
                 SELECT 1 FROM scope LEFT JOIN passage_builds USING (extraction_id)
                 WHERE build IS NULL OR partial LIMIT 1

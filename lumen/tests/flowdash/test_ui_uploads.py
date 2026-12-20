@@ -42,7 +42,7 @@ def test_an_admin_turns_uploads_on_and_a_file_becomes_a_table(page, tmp_path, mo
     dashboard = store.create_asset(getpass.getuser(), "Sales")
     routes = build_routes(["turbines.csv"], db_path=tmp_path / "dash.db", project=tmp_path / PROJECT_FILE)
     page.set_viewport_size({"width": 1400, "height": 900})
-    serve_component(page, routes, suffix="/admin/uploads")
+    serve_component(page, routes, suffix="/admin/uploads", subpaths=True)
     base = "{0.scheme}://{0.netloc}".format(urlsplit(page.url))
 
     expect(page.locator(".flowdash-admin-content")).to_contain_text("Let people upload data")

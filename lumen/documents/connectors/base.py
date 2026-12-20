@@ -1,8 +1,36 @@
 """Provider metadata is private. Only the label is suitable for display as plain text."""
 
-from collections.abc import AsyncGenerator, AsyncIterator
+from __future__ import annotations
+
+from collections.abc import (
+    AsyncGenerator, AsyncIterator, Callable, Mapping,
+)
 from dataclasses import dataclass, field
-from typing import Protocol
+from typing import TYPE_CHECKING, Protocol
+
+if TYPE_CHECKING:
+    from .transport import Transport
+
+
+class ConnectionDenied(PermissionError):
+    """Suspend all publications from this connection, even during an item read."""
+
+    def __init__(self):
+        super().__init__('Document connection unavailable. Check access and destination policy.')
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class RemoteConnection:
+    """Worker-only inputs to a remote StorageConnector factory.
+
+    Resolve credentials at use time. Never fall back to a default provider
+    chain. Only source_id belongs in a job or a public configuration.
+    """
+
+    source_id: str
+    location: Mapping[str, str]
+    credentials: Callable[[], Mapping[str, str]]
+    transport: Callable[[], Transport]
 
 
 @dataclass(frozen=True, slots=True)
@@ -21,6 +49,8 @@ class RemoteItem:
         if not self.external_id.strip() or not self.validator.strip() or type(self.size) is not int or self.size < 0:
             raise ValueError('Provide a stable ID, validator and nonnegative byte count.')
         name = self.label.replace('\\', '/').rsplit('/', 1)[-1]
+        if any(marker in self.label for marker in ('://', '?', '#')):
+            name = 'Document'
         label = ''.join(c for c in name if c.isprintable()).strip()[:255]
         object.__setattr__(self, 'label', label or 'Document')
 
@@ -37,7 +67,8 @@ class Listing:
 class StorageConnector(Protocol):
     """Bind one approved location to a stable, non-secret source_id.
 
-    Raise PermissionError on explicit denial, TransientError for retryable
+    Raise ConnectionDenied for revoked credentials, PermissionError for
+    a single inaccessible item, TransientError for retryable
     failures and DocumentError('changed', ...) on conditional read failure.
     Never put credentials or signed links in locators, IDs or cursors.
     """

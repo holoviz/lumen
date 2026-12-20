@@ -26,7 +26,7 @@ from lumen.sources.duckdb import DuckDBSource
 
 MODEL = "Models/Model"
 JEV = "openrouter:~typesafe/jev-latest"
-AI = {"providers": {"openrouter": {"api_key": "${PROJECT_OPENROUTER_KEY}"}}}
+AI = {"providers": {"openrouter": {"api_key": "${FLOWDASH_AI_OPENROUTER_KEY}"}}}
 GENES = "SELECT * FROM (VALUES ('EGFR', 0.95, 'a'), ('KRAS', 0.55, 'b'), ('MET', 0.91, 'a')) AS t(gene, hr, kind)"
 
 
@@ -36,7 +36,7 @@ def clean(monkeypatch):
     fd_decisions._ROW_CACHE.clear()
     monkeypatch.setattr(model_node, "estimate_cost", lambda *_a: None)
     monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
-    monkeypatch.setenv("PROJECT_OPENROUTER_KEY", "project-key")
+    monkeypatch.setenv("FLOWDASH_AI_OPENROUTER_KEY", "project-key")
     yield
     model_node._CACHE.clear()
     fd_decisions._ROW_CACHE.clear()
@@ -152,7 +152,7 @@ async def test_a_decide_node_in_a_lumen_app_asks_the_configured_decision_model(t
     csv = tmp_path / "genes.csv"
     csv.write_text("gene,hr\nEGFR,0.95\nKRAS,0.55\n")
     project = tmp_path / "flowdash.yaml"
-    project.write_text(f"decisions:\n  model: {JEV}\n  timeout: 30\nai:\n  providers:\n    openrouter:\n      api_key: ${{PROJECT_OPENROUTER_KEY}}\n")
+    project.write_text(f"decisions:\n  model: {JEV}\n  timeout: 30\nai:\n  providers:\n    openrouter:\n      api_key: ${{FLOWDASH_AI_OPENROUTER_KEY}}\n")
     routes = build_routes([str(csv)], db_path=tmp_path / "dash.db", project=project)
     app = routes["/"]()
     try:
@@ -206,19 +206,24 @@ async def test_the_provider_answers_about_the_whole_input_and_counts_its_cost(du
 
 async def test_the_nodes_cost_cap_stops_the_decision_model_after_the_call_that_passes_it(duck, jev):
     ledger = UsageLedger()
-    provider = LumenDecisionProvider(JEV, AI, concurrency=1)
+    provider = LumenDecisionProvider(JEV, AI, cache_size=2, concurrency=1)
     editor, ops = _editor(duck, _service(provider, ledger), per_row=True, cost_cap=0.0015)
     try:
         node = _node(ops)
         assert await node.regenerate() is None
+        assert len(jev.requests) == len(provider.cache) == 2
+        assert "cap" in node.message and node.table is None
+        assert ledger.month(JEV) == (pytest.approx(0.002), 2)
+
+        # The third answer evicts one of the first two, but the retry needs all three.
+        node.cost_cap = 0.01
+        await node.regenerate()
+        assert node.message == ""
+        assert list(node.table["p_yes"]) == pytest.approx([0.95, 0.55, 0.91])
+        assert len(jev.requests) == 3
+        assert ledger.month(JEV) == (pytest.approx(0.003), 3)
     finally:
         editor.dispose()
-    # The second call takes the run to $0.002, over the cap: no third call starts.
-    assert len(jev.requests) == 2
-    assert "cap" in node.message and node.table is None
-    assert ledger.month(JEV) == (pytest.approx(0.002), 2)
-    # What the calls answered is kept, so a run under a higher cap doesn't pay for them again.
-    assert len(provider.cache) == 2
 
 
 async def test_rows_decided_before_are_not_asked_about_again(duck, jev):
@@ -255,6 +260,48 @@ async def test_a_failing_decision_model_stops_early_and_keeps_no_answer(duck, je
     assert len(jev.requests) == 1
     assert node.message.startswith("The model could not answer") and "401" in node.message
     assert node.table is None and not provider.cache
+
+
+@pytest.mark.parametrize("size", [0, 1, 2])
+async def test_a_batch_larger_than_the_cache_keeps_duplicate_row_order(jev, size):
+    provider = LumenDecisionProvider(JEV, AI, cache_size=size)
+    values = [0.2, 0.8, 0.3, 0.2, 0.8]
+    rows = [{"hr": value} for value in values]
+    request = fd_decisions.DecisionRequest(Question("noul", "Q?"), [str(v) for v in values], rows)
+
+    answers = await provider(request)
+
+    assert [answer["probabilities"]["yes"] for answer in answers] == pytest.approx(values)
+    assert len(jev.requests) == 3
+    assert len(provider.cache) == size
+
+
+async def test_changing_the_project_endpoint_reasks_the_same_question(jev):
+    config = {**AI["providers"]["openrouter"], "base_url": "https://first.example/api/v1"}
+    provider = LumenDecisionProvider(JEV, lambda: {"providers": {"openrouter": config}})
+    request = fd_decisions.DecisionRequest(Question("noul", "Q?"), ["x"])
+    await provider(request)
+    config["base_url"] = "https://second.example/api/v1"
+    await provider(request)
+    config["base_url"] = "https://first.example/api/v1"
+    await provider(request)
+
+    assert [r.url.host for r in jev.requests] == ["first.example", "second.example"]
+
+
+def test_provider_identity_tracks_the_effective_endpoint_without_resolving_secrets():
+    config = {"api_key": "${UNSET_KEY}", "base_url": "https://first.example/api/v1/"}
+    provider = LumenDecisionProvider(JEV, lambda: {"providers": {"openrouter": config}})
+    direct = LumenDecisionProvider(ai_decisions.OpenRouterDecisionModel(
+        api_key="private", base_url="https://user:pass@first.example/api?key=value#fragment",
+    ))
+
+    first = provider.cache_identity
+    assert first == direct.cache_identity
+    assert first[1:] == ("https://first.example/api", "~typesafe/jev-latest")
+    config["base_url"] = "https://second.example/api/v1/"
+    assert provider.cache_identity != first
+    assert provider.label == JEV
 
 
 async def test_a_new_key_in_the_project_makes_the_decision_model_again(jev, monkeypatch):
@@ -312,3 +359,80 @@ def test_the_decisions_section_reports_what_is_wrong(tmp_path, text, message):
     project.write_text(text)
     with pytest.raises(ProjectError, match=message):
         load_project(project, {})
+
+
+async def test_one_persons_answers_are_not_given_to_another(jev):
+    provider = LumenDecisionProvider(JEV, AI)
+    request = fd_decisions.DecisionRequest(Question("noul", "Q?"), ["x"], [{"gene": "EGFR", "hr": 0.9}])
+    await provider(request, fd_decisions.DecisionContext(person="ada"))
+    await provider(request, fd_decisions.DecisionContext(person="ada"))
+    assert len(jev.requests) == 1
+    await provider(request, fd_decisions.DecisionContext(person="bo"))
+    assert len(jev.requests) == 2
+
+
+@pytest.mark.parametrize("share", ["schema", "none"])
+async def test_a_sharing_level_without_values_sends_nothing_to_the_decision_model(jev, monkeypatch, share):
+    from lumen.data.sharing import sharing
+
+    monkeypatch.setattr(sharing, "share", share)
+    provider = LumenDecisionProvider(JEV, AI)
+    for request in (
+        fd_decisions.DecisionRequest(Question("noul", "Q?"), ["x"], [{"gene": "EGFR", "hr": 0.9}]),
+        fd_decisions.DecisionRequest(Question("noul", "Q?"), ["EGFR 0.9"]),
+    ):
+        with pytest.raises(PermissionError, match="sharing level"):
+            await provider(request)
+    assert jev.requests == []
+
+
+async def test_masking_personal_data_masks_it_in_the_rows_sent(jev, monkeypatch):
+    from lumen.data.sharing import MASK, sharing
+
+    monkeypatch.setattr(sharing, "mask_pii", True)
+    provider = LumenDecisionProvider(JEV, AI)
+    rows = [{"email": "ada@example.com", "hr": 0.9}]
+    assert len(await provider(fd_decisions.DecisionRequest(Question("noul", "Q?"), ["x"], rows))) == 1
+    assert json.loads(jev.requests[0].content)["state"] == {"email": MASK, "hr": 0.9}
+    with pytest.raises(PermissionError, match="masks personal data"):
+        await provider(fd_decisions.DecisionRequest(Question("noul", "Q?"), ["ada@example.com"]))
+    assert len(jev.requests) == 1
+
+
+async def test_a_model_replaced_during_a_run_is_closed_once_the_run_ends(monkeypatch):
+    import asyncio
+
+    import param
+
+    from lumen.agent import decisions as agent_decisions
+
+    started, release = asyncio.Event(), asyncio.Event()
+
+    class Held(ai_decisions.DecisionModel):
+        model_kwargs = param.Dict(default={"default": {"model": "held-1"}})
+
+        closed = False
+
+        async def invoke(self, state, questions, *, model_spec=None):
+            started.set()
+            await release.wait()
+            assert not self.closed
+            answers = {name: {"type": "noul", "noul": 0.5} for name in self._parse_questions(state, questions)}
+            return ai_decisions.DecisionResult(model=self._get_model(model_spec), answers=answers, usage={})
+
+        async def aclose(self):
+            self.closed = True
+
+    built = []
+    monkeypatch.setattr(agent_decisions, "decision_model", lambda model, ai: built.append(Held()) or built[-1])
+    ai = {"providers": {"openrouter": {"api_key": "one"}}}
+    provider = LumenDecisionProvider(JEV, lambda: ai)
+    request = fd_decisions.DecisionRequest(Question("noul", "Q?"), ["x"], [{"gene": "EGFR"}])
+    run = asyncio.create_task(provider(request))
+    await started.wait()
+    ai = {"providers": {"openrouter": {"api_key": "two"}}}
+    assert await provider.decision_model() is built[1]
+    assert not built[0].closed
+    release.set()
+    assert len(await run) == 1
+    assert built[0].closed and not built[1].closed

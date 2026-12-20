@@ -3893,6 +3893,9 @@ class AINavigator(OpenAI):
     A LLM implementation that calls the [Anaconda AI Navigator](https://www.anaconda.com/products/ai-navigator) API.
     """
 
+    # A local server takes no key; OPENAI_API_KEY belongs to OpenAI's own API
+    api_key_env_var: str = ""
+
     display_name = param.String(default="AI Navigator", constant=True)
 
     endpoint = param.String(default=None, doc="""
@@ -3918,6 +3921,8 @@ class AICatalyst(OpenAI):
     """
 
     api_key = param.String(default=None, doc="The AI Catalyst API key.")
+
+    api_key_env_var: str = PROVIDER_ENV_VARS["ai-catalyst"]
 
     display_name = param.String(default="AI Catalyst", constant=True)
 
@@ -3946,6 +3951,9 @@ class Ollama(OpenAI):
     """
 
     api_key = param.String(default="ollama", doc="The Ollama API key; required but unused.")
+
+    # The server takes any key; OPENAI_API_KEY belongs to OpenAI's own API
+    api_key_env_var: str = ""
 
     display_name = param.String(default="Ollama", constant=True)
 

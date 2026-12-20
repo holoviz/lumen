@@ -37,10 +37,10 @@ class Scripted:
 def scripted(monkeypatch):
     for name in ("FLOWDASH_AGENT_MODEL", "FLOWDASH_AGENT_MODELS", "OPENAI_API_KEY"):
         monkeypatch.delenv(name, raising=False)
-    monkeypatch.setenv("LUMEN_TEST_OPENAI_KEY", "sk-from-the-project")
+    monkeypatch.setenv("FLOWDASH_AI_TEST_OPENAI_KEY", "sk-from-the-project")
     monkeypatch.setattr("panel_flowdash.app.resolve_identity", lambda _config: Identity(user=ME))
     # FunctionModel reports no price, so every request costs COST.
-    monkeypatch.setattr("panel_agents.adapters.pydantic_ai._response_cost", lambda _response: COST)
+    monkeypatch.setattr("panel_flowdash.model_node.response_cost", lambda _response: COST)
     model = Scripted()
     create, explore = lumen_agent.create_agent, lumen_agent.create_explore_agent
     monkeypatch.setattr(lumen_agent, "create_agent", lambda _model=None, **kw: create(model.model, **kw))
@@ -56,7 +56,7 @@ def _app(tmp_path, monkeypatch, limit):
     project = tmp_path / PROJECT_FILE
     project.write_text(
         f"general:\n  admins: [{ME}]\n"
-        "ai:\n  providers:\n    openai:\n      api_key: ${LUMEN_TEST_OPENAI_KEY}\n"
+        "ai:\n  providers:\n    openai:\n      api_key: ${FLOWDASH_AI_TEST_OPENAI_KEY}\n"
         f"  models:\n    - id: {MODEL}\n      {limit}\n"
     )
     app = build_routes(["sales.csv"], db_path=tmp_path / "dash.db", project=project)["/"]()

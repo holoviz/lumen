@@ -388,6 +388,24 @@ async def test_follow_up_changes_node_in_same_graph():
     assert "c.region = 'west'" in second.graph
 
 
+async def test_a_failed_turn_never_reports_the_credentials_its_error_quotes():
+    def fail(messages, info):
+        raise RuntimeError(
+            "POST https://bot:pa55-in-url@api.example.com/v1/chat?api_key=sk-query-secret failed, "
+            "Authorization: Bearer sk-bearer-secret"
+        )
+
+    session = AgentSession(DuckDBSource(uri=":memory:", tables=TABLES), FunctionModel(fail))
+    try:
+        turn = await session.ask("Anything")
+    finally:
+        session.close()
+
+    assert turn.error is not None and turn.error.startswith("RuntimeError: POST https://")
+    for secret in ("pa55-in-url", "sk-query-secret", "sk-bearer-secret"):
+        assert secret not in turn.error
+
+
 async def test_failed_run_keeps_usage_of_its_responses():
     calls = []
 

@@ -672,8 +672,11 @@ class _Admin:
     """The admin check ``metrics_edit.save_metric`` asks before writing, answered by the node action's context."""
 
     def __init__(self, ctx: Any):
+        from .access import session_identity
+
         self._ctx = ctx
-        self.identity = None
+        # The person saving, so the save is attributed to them and an access: rule cannot lock them out.
+        self.identity = session_identity(dict(ctx.context))
 
     def still_admin(self) -> bool:
         return self._ctx.is_admin()
@@ -880,6 +883,10 @@ class SaveMetricDialog(Viewer):
         self.run_preview()
 
     def _definition(self) -> dict[str, Any]:
+        from .metrics_admin import _yaml_refusal
+
+        if (refusal := _yaml_refusal(self.definition)) is not None:
+            raise ValueError(refusal)
         try:
             value = yaml.safe_load(self.definition) or {}
         except yaml.YAMLError as exc:
@@ -977,7 +984,7 @@ class SaveMetricDialog(Viewer):
 
 def _stat(label: str, value: str, css: str):
     return pn.ui.Column(
-        pn.ui.Typography(label, variant="caption", margin=0, sx={"color": "text.secondary"}),
+        pn.ui.Typography(_literal(label), variant="caption", margin=0, sx={"color": "text.secondary"}),
         pn.ui.Typography(_literal(value), variant="h5", margin=0),
         margin=(8, 24, 0, 0), css_classes=[css],
     )

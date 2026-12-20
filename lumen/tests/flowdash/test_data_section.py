@@ -2,6 +2,8 @@
 import getpass
 import sys
 
+from types import SimpleNamespace
+
 import panel as pn
 import pytest
 
@@ -16,6 +18,7 @@ from panel_flowdash.auth import Identity
 from panel_flowdash.ui import column_label, page_column
 
 from lumen.flowdash import METRICS_KEY, SOURCES_KEY
+from lumen.flowdash.add_data import AddDataDialog
 from lumen.flowdash.app import build_routes
 from lumen.flowdash.catalog import TableInfo, raw_section
 from lumen.flowdash.contracts import METRIC_ID
@@ -23,9 +26,12 @@ from lumen.flowdash.data_section import (
     SECTION_ID, DataPage, data_section, data_view,
 )
 from lumen.flowdash.metrics import ProjectMetrics
-from lumen.flowdash.project import PROJECT_FILE, load_project
+from lumen.flowdash.project import DOCUMENT_SESSION, PROJECT_FILE, load_project
 from lumen.flowdash.uploads import UPLOADS_KEY, Uploads
 from lumen.sources.duckdb import DuckDBSource
+from lumen.tests.flowdash.util import (
+    MARKUP, assert_shown_as_text, markdown_html,
+)
 
 TABLES = {"orders": "SELECT * FROM (VALUES (1, 'paid', 30), (2, 'open', 20), (3, 'paid', 5)) AS t(order_id, status, amount)"}
 
@@ -128,11 +134,12 @@ def _serve(tmp_path, monkeypatch, **params):
 @needs_sidebar
 def test_the_data_section_takes_the_catalog_and_metrics_out_of_the_admin_view(tmp_path, monkeypatch):
     routes = _serve(tmp_path, monkeypatch)
-    assert "/data" in routes and any(path.startswith("/data/") for path in routes)
     with set_curdoc(Document()):
         app = routes["/"]()
         # Lumen opens on Ask, which lists chats beside the dashboards and reports.
         assert [s.id for s in app.sections] == ["dashboards", "chats", "reports", SECTION_ID]
+        # Served below the app's root, which reads /data and /data/<page> from the URL.
+        assert app.sections[-1].route == "data"
         names = _admin_names()
         assert "catalog" not in names and "metrics" not in names
         assert "uploads" in names
@@ -206,6 +213,30 @@ def test_a_visit_within_the_section_updates_the_sessions_page_in_place(project):
     assert data_view(Context(context.app), "").admin is False
 
 
+async def test_documents_only_navigation_releases_the_session(tmp_path):
+    path = tmp_path / PROJECT_FILE
+    path.write_text(f'''documents:
+  project_id: reports
+  storage: /private
+  image: "{'a' * 64}"
+  access: {{allow_users: [bo]}}
+''')
+    project = load_project(path)
+    app = Session(project)
+    session = SimpleNamespace()
+    app.editor = SimpleNamespace(context={DOCUMENT_SESSION: session})
+    view = DataPage(app, project)
+    assert view.documents.session is session and session.on_change
+    view.show('metrics')
+    assert view.documents is None and session.on_change is session.on_close is None
+    assert 'This page is unavailable' in _text(view)
+    assert [item['label'] for item in view._pages_menu.items] == ['Documents']
+    app.editor.context.clear()
+    view.show('documents')
+    assert 'This page is unavailable' in _text(view)
+    assert not view._pages_menu.items and not view._narrow_nav().objects
+
+
 def test_the_nav_column_carries_the_section_nav_class(project):
     nav = page(project, admin=True).__panel__()[0]
     assert "flowdash-section-nav" in nav.css_classes
@@ -268,7 +299,7 @@ def test_the_nav_counts_the_data_and_filters_by_source(project):
     view = page(project, admin=True)
     text = _text(view)
     assert "1 source · 1 table · 2 metrics" in text and "Admin, Uploads" in text
-    nav = [o for o in view.__panel__().select() if "lumen-data-nav-sources" in getattr(o, "css_classes", [])][0]
+    nav = next(o for o in view.__panel__().select() if "lumen-data-nav-sources" in getattr(o, "css_classes", []))
     nav._process_click({}, (0,), nav.items[0])
     assert view.opened == ["/data?source=shop"]
     assert page(project, search="?source=shop", admin=True).catalog.filter == "source:shop"
@@ -294,6 +325,9 @@ def test_a_viewer_sees_status_and_no_add_data_where_uploads_are_off(project):
     assert not catalog.set_assistant("shop", "orders", False) and raw_section(project) == {}
     assert not catalog.may_add()
     assert "Adding files is off in this app." in _text(view)
+    catalog.add_data()
+    assert catalog.upload_dialog() is None and not catalog.upload_slot.objects
+    assert not [o for o in view.__panel__().select(AddDataDialog)]
 
 
 def test_a_viewer_allowed_to_upload_adds_a_file_without_the_connect_tab(project):
@@ -301,8 +335,9 @@ def test_a_viewer_allowed_to_upload_adds_a_file_without_the_connect_tab(project)
     view = page(project)
     catalog = view.catalog
     assert catalog.may_add() and "You can add files" in _text(view)
-    dialog = catalog._upload_dialog
+    assert not catalog.upload_slot.objects
     catalog.add_data("connect")
+    dialog = catalog._upload_dialog
     assert not dialog._mode.visible and not dialog.connecting
     dialog.choose(b"region,revenue\nNorth,1\n", "sales.csv")
     assert dialog._preview.tables == ["sales"] and "Added as the source sales" in dialog._note.object
@@ -636,10 +671,10 @@ def test_an_error_shown_with_a_table_never_shows_a_server_folder():
 
 
 def test_the_ask_homes_add_data_link_opens_the_dialog_only_for_someone_who_may_add(project):
-    assert not page(project, search="?add=1").catalog._upload_dialog._dialog.open
+    assert page(project, search="?add=1").catalog._upload_dialog is None
     project.set("uploads", {"enabled": True})
     assert page(project, search="?add=1").catalog._upload_dialog._dialog.open
-    assert not page(project, search="?add=0").catalog._upload_dialog._dialog.open
+    assert page(project, search="?add=0").catalog._upload_dialog is None
 
 
 # ---------------------------------------------------------------------------
@@ -816,3 +851,21 @@ def test_sessions_reading_the_same_table_at_once_read_it_once(monkeypatch):
     first.join(5)
     second.join(5)
     assert results == ["rows", "rows"] and calls == [1]
+
+
+def test_the_page_of_an_unknown_metric_shows_the_name_from_the_url_as_text(project):
+    view = page(project, f"metrics/{MARKUP}")
+    html = markdown_html(view.__panel__())
+    assert_shown_as_text(html)
+    assert "<p>The project defines no metric of this name, or no longer does.</p>" in html
+
+
+def test_a_failing_metric_page_shows_the_table_and_dashboard_names_as_text(project):
+    project.set("metrics", {"hourly": {"source": "shop", "table": MARKUP, "measures": {"output": "SUM(kw)"}}})
+    store = MemoryAssetStore()
+    model = store.create_asset("bo", MARKUP)
+    model.items = [AssetItem("m", METRIC_ID, config={"metric": "hourly"})]
+    store.save_asset(model)
+    view = page(project, "metrics/hourly", admin=True, store=store)
+    assert view.metric.status.check == "table"
+    assert_shown_as_text(markdown_html(view.__panel__()))

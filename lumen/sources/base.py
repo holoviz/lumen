@@ -14,6 +14,7 @@ import warnings
 import weakref
 
 from concurrent import futures
+from contextvars import ContextVar
 from functools import wraps
 from itertools import product
 from os.path import basename
@@ -56,6 +57,7 @@ from ..validation import ValidationError, match_suggestion_message
 if TYPE_CHECKING:
     from dask.dataframe import DataFrame as dDataFrame, Series as dSeries
     from panel.viewable import Viewable
+    from pydantic_ai.models import Model
 
     from ..ai.answer import Answer, Answers, Chat
     from ..ai.checks import CheckResult
@@ -72,6 +74,19 @@ if TYPE_CHECKING:
     except ImportError:
         dd = None  # type: ignore
         DataFrameTypes = (pd.DataFrame,)
+
+
+_SOURCE_ROOT: ContextVar[Path | None] = ContextVar('lumen_source_root', default=None)
+
+
+@contextlib.contextmanager
+def source_root(root: Path | None):
+    """Default cache root for sources a factory builds, including outside a Panel session."""
+    token = _SOURCE_ROOT.set(root)
+    try:
+        yield
+    finally:
+        _SOURCE_ROOT.reset(token)
 
 
 def _to_enum_list(values: Any, has_nulls: bool) -> list:
@@ -457,7 +472,8 @@ class Source(MultiTypeComponent):
         return source_type(refs=refs, **resolved_spec)
 
     def __init__(self, **params):
-        params['root'] = Path(params.get('root', config.root))
+        root = params.get('root')
+        params['root'] = Path(root if root is not None else _SOURCE_ROOT.get() or config.root)
         super().__init__(**params)
         self.param.watch(self.clear_cache, self._reload_params)
         self._cache = {}
@@ -690,36 +706,34 @@ class Source(MultiTypeComponent):
         return None
 
     def ask(
-        self, question: str, *, llm: Llm | None = None, agents: list | None = None, confirm: bool = False,
-        returns: Any = None,
+        self, question: str, *, llm: Llm | Model | str | None = None,
+        returns: Any = None, **options,
     ) -> Answer:
         """
         Ask this source a question with Lumen AI and return the Answer.
 
-        ``llm`` defaults to the first provider with an API key set, and
-        ``agents`` to the ones :func:`lumen.ai.answer.ask` picks for the data.
+        ``llm`` defaults to the first provider with an API key set.
         """
         # Deferred: lumen.ai pulls in the Panel UI stack, which import lumen avoids
         from ..ai.answer import ask
-        return ask(self, question, llm=llm, agents=agents, confirm=confirm, returns=returns)
+        return ask(self, question, llm=llm, returns=returns, **options)
 
     async def aask(
-        self, question: str, *, llm: Llm | None = None, agents: list | None = None, confirm: bool = False,
-        returns: Any = None,
+        self, question: str, *, llm: Llm | Model | str | None = None,
+        returns: Any = None, **options,
     ) -> Answer:
         """
         Ask this source a question with Lumen AI and await the Answer.
 
-        ``llm`` defaults to the first provider with an API key set, and
-        ``agents`` to the ones :func:`lumen.ai.answer.aask` picks for the data.
+        ``llm`` defaults to the first provider with an API key set.
         """
         # Deferred: lumen.ai pulls in the Panel UI stack, which import lumen avoids
         from ..ai.answer import aask
-        return await aask(self, question, llm=llm, agents=agents, confirm=confirm, returns=returns)
+        return await aask(self, question, llm=llm, returns=returns, **options)
 
     def ask_many(
-        self, questions: list[str], *, llm: Llm | None = None, agents: list | None = None,
-        returns: Any = None, concurrency: int = 4,
+        self, questions: list[str], *, llm: Llm | Model | str | None = None,
+        returns: Any = None, concurrency: int = 4, **options,
     ) -> Answers:
         """
         Ask this source several independent questions at once and return their
@@ -727,11 +741,11 @@ class Source(MultiTypeComponent):
         """
         # Deferred: lumen.ai pulls in the Panel UI stack, which import lumen avoids
         from ..ai.answer import ask_many
-        return ask_many(self, questions, llm=llm, agents=agents, returns=returns, concurrency=concurrency)
+        return ask_many(self, questions, llm=llm, returns=returns, concurrency=concurrency, **options)
 
     async def aask_many(
-        self, questions: list[str], *, llm: Llm | None = None, agents: list | None = None,
-        returns: Any = None, concurrency: int = 4,
+        self, questions: list[str], *, llm: Llm | Model | str | None = None,
+        returns: Any = None, concurrency: int = 4, **options,
     ) -> Answers:
         """
         Ask this source several independent questions at once and await their
@@ -739,7 +753,7 @@ class Source(MultiTypeComponent):
         """
         # Deferred: lumen.ai pulls in the Panel UI stack, which import lumen avoids
         from ..ai.answer import aask_many
-        return await aask_many(self, questions, llm=llm, agents=agents, returns=returns, concurrency=concurrency)
+        return await aask_many(self, questions, llm=llm, returns=returns, concurrency=concurrency, **options)
 
     def describe(self, table: str, description: str | None = None, columns: dict | None = None) -> Source:
         """
@@ -795,16 +809,16 @@ class Source(MultiTypeComponent):
         self._metadata_cache = {}
         self._metadata_revision += 1
 
-    def chat(self, *, llm: Llm | None = None, agents: list | None = None) -> Chat:
+    def chat(self, *, llm: Llm | Model | str | None = None, **options) -> Chat:
         """
         Start a conversation with this source, where each question can follow
         up on the answers before it. See :func:`lumen.ai.answer.chat`.
         """
         # Deferred: lumen.ai pulls in the Panel UI stack, which import lumen avoids
         from ..ai.answer import chat
-        return chat(self, llm=llm, agents=agents)
+        return chat(self, llm=llm, **options)
 
-    def overview(self, *, questions: bool = True, llm: Llm | None = None) -> Overview:
+    def overview(self, *, questions: bool = True, llm: Llm | Model | str | None = None, **options) -> Overview:
         """
         A first look at this source: each table's columns with their
         types, nulls and ranges, what looks wrong in the data, and five
@@ -813,9 +827,9 @@ class Source(MultiTypeComponent):
         """
         # Deferred: lumen.ai pulls in the Panel UI stack, which import lumen avoids
         from ..ai.overview import overview
-        return overview(self, questions=questions, llm=llm)
+        return overview(self, questions=questions, llm=llm, **options)
 
-    def check(self, rule: str, table: str | None = None, *, llm: Llm | None = None) -> CheckResult:
+    def check(self, rule: str, table: str | None = None, *, llm: Llm | Model | str | None = None, **options) -> CheckResult:
         """
         Check a rule the data should keep and return the rows that break
         it. rule is a SELECT returning those rows, or a rule in plain
@@ -825,7 +839,7 @@ class Source(MultiTypeComponent):
         """
         # Deferred: lumen.ai pulls in the Panel UI stack, which import lumen avoids
         from ..ai.checks import check
-        return check(self, rule, table, llm=llm)
+        return check(self, rule, table, llm=llm, **options)
 
     def get_tables(self) -> list[str]:
         """

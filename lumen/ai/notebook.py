@@ -9,8 +9,7 @@ The %%lumen and %lumen magics: ask a source a question from a cell.
 The cell is the question, with `{name}` filled in from the notebook's
 variables (`{{` and `}}` for literal braces). The answer is shown and kept
 as `heaviest`, or `_lumen` without --as. `%lumen penguins How many rows?`
-asks in one line, where IPython fills in `{name}` itself, and --confirm
-previews the plan as ask(confirm=True) does.
+asks in one line, where IPython fills in `{name}` itself.
 """
 from __future__ import annotations
 
@@ -21,29 +20,29 @@ from IPython.core.magic import Magics, line_cell_magic, magics_class
 
 from .answer import ask
 
-_USAGE = "%lumen source [--as name] [--confirm] question"
+_USAGE = "%lumen source [--as name] question"
 _FLAG = re.compile(r"\s*--(?:(confirm)|as[ =]\s*(\S+))(?=\s|$)")
 
 
-def _parse(line: str) -> tuple[str, str, bool, str]:
+def _parse(line: str) -> tuple[str, str, str]:
     """
-    The source, the name to keep the answer as, whether to confirm, and the
+    The source, the name to keep the answer as and the
     rest of the line verbatim. Only the source and the flags before the
     question are parsed, so quotes and braces in the question are left alone.
     """
     source, _, rest = line.strip().partition(" ")
     if not source or source.startswith("--"):
         raise UsageError(f"Start with the variable to ask: {_USAGE}")
-    name, confirm = "_lumen", False
+    name = "_lumen"
     while match := _FLAG.match(rest):
         if match.group(1):
-            confirm = True
+            raise UsageError("--confirm is no longer supported: the agent chooses and runs tools in one turn.")
         elif match.group(2).isidentifier():
             name = match.group(2)
         else:
             raise UsageError(f"--as needs a variable name, not {match.group(2)!r}: {_USAGE}")
         rest = rest[match.end():]
-    return source, name, confirm, rest.strip()
+    return source, name, rest.strip()
 
 
 @magics_class
@@ -51,7 +50,7 @@ class LumenMagics(Magics):
 
     @line_cell_magic
     def lumen(self, line: str, cell: str | None = None):
-        source, name, confirm, words = _parse(line)
+        source, name, words = _parse(line)
         namespace = self.shell.user_ns
         if source not in namespace:
             raise UsageError(f"No variable named {source!r} to ask; read your data with lumen.read first.")
@@ -74,7 +73,7 @@ class LumenMagics(Magics):
                 ) from e
         if not question:
             raise UsageError("Write the question after the source, or in the cell below %%lumen.")
-        answer = ask(namespace[source], question, confirm=confirm)
+        answer = ask(namespace[source], question)
         namespace[name] = answer
         return answer
 

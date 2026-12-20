@@ -11,6 +11,7 @@ import asyncio
 import copy
 import os
 import re
+import time
 
 from collections.abc import (
     Callable, Iterable, Iterator, Mapping, Sequence,
@@ -34,6 +35,7 @@ from pydantic_ai.models.wrapper import WrapperModel
 
 from ..ai.tool_trace import ToolCall
 from ..ai.usage import Usage, UsageCollector
+from ..data.sql import Disclosure
 from ..documents import DocumentError, DocumentLibrary
 from ..flowdash import (
     ANALYSES_ACCESS_KEY, ANALYSES_KEY, COMPONENTS, METRIC_ID, METRICS_KEY,
@@ -46,6 +48,7 @@ from . import _graph
 from ._graph import node_sql
 from .assistant import create_agent, create_document_agent
 from .citations import Citation
+from .data import node_shown, prepare_node
 from .documents import (
     DOCUMENT_TOOLS, DOCUMENTS_KEY, STALE, WITHHELD, DocumentAccess,
     DocumentTurn,
@@ -116,6 +119,15 @@ class Meter(WrapperModel):
                 self.responses.append(stream.get())
 
 
+def _error_text(error: BaseException) -> str:
+    """``error`` as ``Type: message``, with credentials it quotes (URL passwords, keys, tokens) masked."""
+    from panel_flowdash.value_text import redact_secrets
+
+    from ..data.utils import format_tool_error
+
+    return redact_secrets(format_tool_error(error))
+
+
 @dataclass
 class TurnResult:
     """What one turn did: its final text, the dashboard after it and the nodes it added or changed."""
@@ -136,6 +148,7 @@ class TurnResult:
     error: str | None = None
     citations: list[Citation] = field(default_factory=list)
     """Verified passages in order of their numbered references in the text."""
+    tool_seconds: dict[str, float] = field(default_factory=dict)
 
 
 class AgentSession:
@@ -225,11 +238,18 @@ class AgentSession:
         self.approve = approve
         self._results: dict[str, str] = {}
         self._errors: list[str] = []
+        self._started: dict[str, float] = {}
+        self._seconds: dict[str, float] = {}
         self._unsubscribe = self.runner.state.subscribe(self._on_event)
         self.recorder = ModelTraceRecorder(self.runner, trace) if trace is not None else None
 
     def _on_event(self, event: ev.Event):
+        if isinstance(event, ev.ToolCallEnd):
+            # ToolCallEnd marks the end of argument streaming, before execution.
+            self._started[event.tool_call_id] = time.monotonic()
         if isinstance(event, ev.ToolCallResult):
+            if (start := self._started.pop(event.tool_call_id, None)) is not None:
+                self._seconds[event.tool_call_id] = time.monotonic() - start
             if self._documents is not None:
                 self._results[event.tool_call_id] = "[withheld]"
             else:
@@ -275,6 +295,7 @@ class AgentSession:
             raise ValueError("Only document sessions accept prior citations.")
         before = self._configs()
         self._results, self._errors = {}, []
+        self._started, self._seconds = {}, {}
         history = len(self.runner.messages)
         metered = len(self.model.responses)
         self.deps.start_request()
@@ -296,7 +317,8 @@ class AgentSession:
             responses=self.model.responses[metered:],
             tool_results=dict(self._results),
             tool_errors=list(self._errors),
-            error=f"{type(error).__name__}: {error}" if error is not None else None,
+            tool_seconds=self._seconds,
+            error=_error_text(error) if error is not None else None,
         )
 
     def _document_steps(self, turn: DocumentTurn, result: TurnResult):
@@ -312,6 +334,8 @@ class AgentSession:
                 status = turn.outcomes.get(part.tool_call_id, "[withheld]")
                 if part.tool_call_id in self._results:
                     result.tool_results[call.tool_call_id] = status
+                    if part.tool_call_id in self._seconds:
+                        result.tool_seconds[call.tool_call_id] = self._seconds[part.tool_call_id]
                 if status == "error" or part.tool_call_id in self._errors:
                     result.tool_errors.append(call.tool_call_id)
             result.responses.append(ModelResponse(calls, usage=response.usage, model_name=response.model_name))
@@ -357,6 +381,8 @@ class AgentSession:
             self.model.responses.clear()
             self._results.clear()
             self._errors.clear()
+            self._started.clear()
+            self._seconds.clear()
 
     def close(self):
         self._previous = ("", [])
@@ -443,6 +469,7 @@ class TurnStep:
     ``"success"``; ``"error"`` when the tool refused or the model was asked to
     retry it; or ``"interrupted"`` when the run failed before the call returned.
     """
+    seconds: float | None = None
 
 
 def _turn_steps(turn: TurnResult) -> list[TurnStep]:
@@ -470,7 +497,10 @@ def _turn_steps(turn: TurnResult) -> list[TurnStep]:
                 steps.append(TurnStep(part.tool_name, part.args_as_dict(), "", "interrupted"))
                 continue
             failed = part.tool_call_id in errors or isinstance(result, RetryPromptPart)
-            steps.append(TurnStep(part.tool_name, part.args_as_dict(), content, "error" if failed else "success"))
+            steps.append(TurnStep(
+                part.tool_name, part.args_as_dict(), content, "error" if failed else "success",
+                turn.tool_seconds.get(part.tool_call_id),
+            ))
     return steps
 
 
@@ -563,6 +593,8 @@ class AnswerParts:
     """The turn's tool calls."""
     citations: list[Citation] = field(default_factory=list)
     """The exact, versioned passages behind the answer's numbered references."""
+    node: str | None = None
+    """The name of the node that answers the turn, see ``answer_shown``."""
 
 
 def _copy_step(step: Any) -> Any:
@@ -596,4 +628,23 @@ def answer_parts(session: AgentSession, turn: TurnResult) -> AnswerParts:
         usage=_turn_usage(turn.responses),
         steps=_turn_steps(turn),
         citations=list(turn.citations),
+        node=reading.data,
     )
+
+
+async def answer_shown(session: AgentSession, parts: AnswerParts) -> Disclosure | None:
+    """
+    What data sharing lets a model read of the rows of the node answering
+    ``parts``' turn, traced through the session's dashboard to the tables
+    they come from, so a column an earlier node renamed from personal data
+    stays masked. None without an answering node. Call it before
+    ``session.close()``.
+    """
+    if parts.node is None:
+        return None
+    ops = session.ops
+    try:
+        samples = await prepare_node(ops, parts.node)
+        return node_shown(ops, parts.node, _graph.output(ops, parts.node, "data"), samples=samples)
+    except Exception:
+        return Disclosure(labels=False, values=False)

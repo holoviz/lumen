@@ -7,7 +7,7 @@ import panel as pn
 
 ROOT = Path(__file__).parents[2]
 # Only the notebook API in lumen.ai is part of the 2.0 UI.
-NOTEBOOK = ('_agent_backend', 'answer', 'backends', 'checks', 'notebook', 'overview', 'selection')
+NOTEBOOK = ('_agent_backend', 'answer', 'checks', 'notebook', 'overview', 'selection')
 CLASSIC = {'chat', 'indicators', 'layout', 'pane', 'param', 'widgets'} | {
     name for name in dir(pn.ui) if name[0].isupper()
 }

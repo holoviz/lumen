@@ -49,7 +49,7 @@ def _serve(page, tmp_path, monkeypatch):
         ["turbines.csv", "readings.csv"], db_path=tmp_path / "dash.db", project=tmp_path / PROJECT_FILE
     )
     page.set_viewport_size({"width": 1400, "height": 900})
-    serve_component(page, routes, suffix="/admin/catalog")
+    serve_component(page, routes, suffix="/admin/catalog", subpaths=True)
 
 
 def test_an_admin_browses_the_catalog_and_turns_a_table_off(page, tmp_path, monkeypatch):

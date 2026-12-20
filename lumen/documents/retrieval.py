@@ -15,6 +15,8 @@ if TYPE_CHECKING:
     from .index import PassageIndex
 
 _MAX_HITS = 24
+# Distinct pages or sections one indexed search may load. Each can hold 50,000 characters.
+_MAX_SOURCES = 16
 _SIGNS = '+\u2212-'
 NUMBER = re.compile(rf'(?:(?<![\w.,])[{_SIGNS}])?(?:\d+(?:[.,]\d+)*|[.,]\d+)(?:[eE][+-]?\d+)?%?')
 
@@ -137,9 +139,13 @@ def _original_ranges(text, start, matches, cuts):
 
 
 def _candidates(rows, read, sources, phrase, terms):
+    """Yield match ranges in rank order, then None if the source limit cut the ranking short."""
     for row in rows:
         key = row['build'], row['locator']
         if key not in sources:
+            if len(sources) == _MAX_SOURCES:
+                yield None
+                return
             source = read(row)
             sources[key] = source, _number_cuts(source.text), {}
         source, cuts, ranges = sources[key]
@@ -170,7 +176,11 @@ def _merge(spans, key, start, end, left, right):
 def ranked_passages(rows, phrase, terms, budget, partial, read) -> SearchResult:
     """Expand matches into neighboring source text, within a single page or section."""
     sources, spans = {}, []
-    for row, key, left, right in _candidates(rows, read, sources, phrase, terms):
+    for candidate in _candidates(rows, read, sources, phrase, terms):
+        if candidate is None:
+            partial = True
+            break
+        row, key, left, right = candidate
         if any(other == key and lo <= left and right <= hi for other, lo, hi, _ in spans):
             continue
         source, cuts, _ = sources[key]

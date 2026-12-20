@@ -34,6 +34,7 @@ from panel_flowdash.sources import (
 
 from .connectors import (
     LOCATION, Connector, ConnectorError, connectors, get_connector, masked,
+    reuse_secrets,
 )
 from .uploads import (
     Connection, UploadError, Uploads, resolved_location,
@@ -122,21 +123,12 @@ class SourceRegistry(_SourceRegistry):
                 values["location"] = resolved_location(connection)
             return values
         connector = self._connector(connection.connector)
-        empty = [f for f in connector.fields if f.secret and not values.get(f.name)]
-        if not empty:
+        if not any(f.secret and not values.get(f.name) for f in connector.fields):
             return values
         try:
-            stored = Uploads._resolved(connection)
-        except UploadError as exc:
+            reuse_secrets(connector, values, Uploads._resolved(connection), connection.options or {})
+        except (UploadError, ConnectorError) as exc:
             raise SourceError(str(exc)) from None
-        empty = [f for f in empty if stored.get(f.name)]
-        options = connection.options or {}
-        if empty and any(values.get(name, "") != options.get(name, "") for name in connector.location_fields):
-            raise SourceError(
-                f"Enter the {' and '.join(f.label.lower() for f in empty)} again when you change where it connects."
-            )
-        for f in empty:
-            values[f.name] = stored[f.name]
         return values
 
     def _read(self, request: SourceRequest) -> tuple[dict[str, str], list[str], Source]:
@@ -286,6 +278,13 @@ class SourceRegistry(_SourceRegistry):
 
     def check(self, name: str) -> SourceCheck:
         """List the tables of source ``name`` again, connected here or served by the app."""
+        from .access import can_access_source, is_admin
+
+        # An explicit deny holds for admins too
+        context = getattr(self.uploads, "project", None)
+        context = getattr(context, "context", None)
+        if not is_admin(self.app) or not can_access_source(name, context, app=self.app):
+            return SourceCheck(False, f"You may not check {name!r}.")
         if self.uploads.connection(name) is None and (source := self._served().get(name)) is not None:
             return self._check_served(source)
         if problem := self.uploads.connection_problem(name):
@@ -309,7 +308,11 @@ class SourceRegistry(_SourceRegistry):
         return SourceCheck(True, "Connected.", tuple(tables))
 
     def used_by(self, name: str) -> Sequence[str]:
-        """The titles of the dashboards and reports whose spec reads source ``name``."""
+        """The titles of the dashboards and reports whose spec reads source ``name``, for an admin only."""
+        from .access import is_admin
+
+        if not is_admin(self.app):
+            return []
         return dashboards_using(getattr(self.app, "store", None), name)
 
 

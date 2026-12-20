@@ -1,5 +1,10 @@
 """Helpers shared by the FlowDash node tests."""
 
+import re
+
+# Raw HTML, a MathJax block with a styling command, and a code span.
+MARKUP = "<img src=x onerror=alert(1)> $$\\style{color:red}{x}$$ `tick`"
+
 
 def read_output(ops, name, port):
     """
@@ -12,3 +17,31 @@ def read_output(ops, name, port):
     spec = editor.component_specs[item["component_id"]]
     value = getattr(editor.graph.get_state(instance_id), spec.resolve_name(port))
     return spec.read_output(port, value, editor.node_component(instance_id))
+
+
+def markdown_html(viewable) -> str:
+    """
+    The HTML the Markdown panes in ``viewable`` (Markdown, Typography and Alert)
+    make of their text, rendered with Panel's own Markdown parser, raw HTML on.
+    """
+    import panel as pn
+
+    md = pn.ui.Markdown._get_parser("markdown-it", ())
+    panes = (pn.ui.Markdown, pn.ui.Typography, pn.ui.Alert)
+    return "\n".join(
+        md.render(o.object) for o in viewable.select() if isinstance(o, panes) and isinstance(o.object, str)
+    )
+
+
+def assert_shown_as_text(html: str):
+    """``MARKUP`` in ``html`` is shown as typed: no tag, no math and no code span of its own."""
+    assert "&lt;img src=x onerror=alert(1)&gt;" in html
+    assert "<img" not in html and "<code>tick</code>" not in html
+    outside_code = re.sub(r"<code>.*?</code>", "", html, flags=re.S)
+    assert "$$" not in outside_code and "\\style" not in outside_code
+
+
+def assert_math_off(pane):
+    """``pane`` keeps MathJax off in the browser, not only in Panel's own parser."""
+    assert pane.disable_math is True
+    assert pane._rename.get("disable_math") == "disable_math"

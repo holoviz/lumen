@@ -17,7 +17,6 @@ from ..config import config
 from ..pipeline import Pipeline
 from ..util import as_pandas
 from ..views import View
-from .editors import LumenEditor
 
 
 def make_md_cell(text: str):
@@ -121,6 +120,8 @@ def format_output(output: Any, spec: dict | None = None, load_spec: str = "yaml.
     return nbformat.v4.new_code_cell(source='\n'.join(code)), ext
 
 def render_cells(outputs: list[Viewable]) -> tuple[Any, list[str]]:
+    from .editors import LumenEditor
+
     cells, extensions = [], []
     for out in outputs:
         if isinstance(out, Markdown):

@@ -1,4 +1,5 @@
 import json
+import logging
 
 import param
 import pytest
@@ -205,9 +206,10 @@ def test_connecting_keeps_the_fields_but_not_the_secret_and_a_restart_connects_a
     assert PASSWORD not in manifest and json.loads(manifest)["sources"][0]["connector"] == "warehouse"
     assert project.context[SOURCES_KEY]["sales"] is source
 
-    restored = Uploads(tmp_path / "uploads", {}, project=project)
+    restored = Uploads(tmp_path / "uploads", {}, project=project, project_dir=tmp_path)
     restored.restore()
     assert "sales" in restored.sources and restored.connection_problem("sales") is None
+    assert restored.sources["sales"].root == tmp_path
     assert warehouse.built[-1] == VALUES and restored.sources["sales"].name == "sales"
 
 
@@ -319,6 +321,37 @@ def test_the_dialog_reads_again_when_a_field_changed_after_the_preview(project, 
     added = dialog.submit()
     assert added.options["account"] == "acme-other"
     assert warehouse.built[-1]["account"] == "acme-other" and len(warehouse.built) == 2
+
+
+_SECRET_FIELDS = [("location", "location")] + [
+    (name, f.name) for name, connector in connectors().items() for f in connector.fields if f.secret
+]
+
+
+def _logged(widget, caplog, value):
+    """What Panel's debug log records when the browser sends ``value`` to ``widget``."""
+    # Panel's logger does not propagate, so listen to it directly.
+    caplog.set_level(logging.DEBUG, logger=widget._logger.name)
+    widget._logger.addHandler(caplog.handler)
+    try:
+        widget._process_events({"value_input": value})
+        widget._process_events({"value": value})
+    finally:
+        widget._logger.removeHandler(caplog.handler)
+    return caplog.text
+
+
+@pytest.mark.parametrize(("connector", "field"), _SECRET_FIELDS, ids=lambda v: v)
+def test_the_dialog_keeps_secret_fields_out_of_the_debug_log(project, caplog, connector, field):
+    dialog = _dialog(project, connector)
+    logged = _logged(dialog._fields[connector][field], caplog, "postgresql://ana:hunter2-typed@db/fleet")
+    assert "received events" in logged and "hunter2-typed" not in logged
+    assert dialog._fields[connector][field].value == "postgresql://ana:hunter2-typed@db/fleet"
+
+
+def test_the_dialog_still_logs_fields_that_are_not_secret(project, caplog):
+    dialog = _dialog(project, "snowflake")
+    assert "acme-prod" in _logged(dialog._fields["snowflake"]["account"], caplog, "acme-prod")
 
 
 def test_the_dialog_says_which_fields_are_missing_before_reading(project, warehouse):
@@ -725,7 +758,8 @@ def test_s3_wants_the_access_key_id_and_its_secret_together():
 def test_postgres_and_s3_name_their_secret_and_location_fields():
     assert [f.name for f in POSTGRES.fields if f.secret] == ["password"]
     assert [f.name for f in S3.fields if f.secret] == ["secret_access_key"]
-    assert POSTGRES.location_fields == ("host", "port", "database")
+    assert POSTGRES.location_fields == ("host", "port", "database", "sslmode")
+    assert (POSTGRES.hosts, S3.hosts) == (("host",), ("endpoint",))
     assert (S3.location_fields, SNOWFLAKE.location_fields, BIGQUERY.location_fields) == (
         ("endpoint",), ("account",), ("project_id",)
     )
@@ -746,6 +780,18 @@ def test_a_source_put_in_the_place_of_another_keeps_its_record_and_gets_the_new_
     assert [c.ref for c in uploads.connections()] == ["sales"]
     with pytest.raises(UploadError, match="no connected source 'gone'"):
         uploads.connect(name="x", app=Admin(), connector="warehouse", values=VALUES, replaces="gone")
+
+
+def test_a_source_put_in_the_place_of_another_without_a_name_keeps_its_name(project, secret_key, warehouse):
+    uploads = project.context[UPLOADS_KEY]
+    before = uploads.connect(app=Admin(), connector="warehouse", values=VALUES)
+    assert before.ref == "analytics"
+    after = uploads.connect(app=Admin(), connector="warehouse", values={**VALUES, "user": "LUMEN2"}, replaces="analytics")
+    assert (after.ref, after.id) == ("analytics", before.id)
+    assert uploads.sources["analytics"].name == "analytics"
+    assert [c.ref for c in uploads.connections()] == ["analytics"] and "analytics_2" not in uploads.sources
+    # A new connection under the same name still gets a name of its own.
+    assert uploads.connect(app=Admin(), connector="warehouse", values=VALUES).ref == "analytics_2"
 
 
 def test_a_renamed_source_keeps_its_catalog_settings_and_descriptions(project, secret_key, warehouse):

@@ -6,6 +6,8 @@ from __future__ import annotations
 
 import html
 
+from typing import TYPE_CHECKING
+
 import pandas as pd
 import param
 
@@ -14,17 +16,22 @@ from panel.ui import (
 )
 from pydantic import Field, create_model
 
+from ..data.utils import format_error
 from ..sources import Source
 from ..sources.base import BaseSQLSource
 from .answer import (
-    _default_llm, _in_kernel, _load_extensions, _run,
+    _answer_model, _in_kernel, _load_extensions, _run,
 )
 from .data_quality import lint_data
-from .llm import Llm
+from .models import _check_options
 from .sharing import shares_values, sharing
 from .table_stats import get_stats_store
 from .usage import UsageCollector
-from .utils import format_error
+
+if TYPE_CHECKING:
+    from pydantic_ai.models import Model
+
+    from .llm import Llm
 
 #: Rows the quality checks read per table
 SAMPLE_ROWS = 5_000
@@ -66,6 +73,7 @@ class Overview(param.Parameterized):
     def __init__(self, **params):
         super().__init__(**params)
         self._panel = None
+        self._llm = None
 
     def __repr__(self) -> str:
         tables = ", ".join(f"{table} ({rows:,} rows)" if rows is not None else table for table, rows in self.rows.items())
@@ -102,7 +110,7 @@ class Overview(param.Parameterized):
         async def ask(event):
             button.loading = True
             try:
-                answer = await self.source.aask(question)
+                answer = await self.source.aask(question, llm=self._llm)
             except Exception as e:
                 # A click has no caller to raise to, e.g. on a rate limit
                 answers.append(Alert(object=format_error(e), title="Lumen could not answer", severity="error"))
@@ -159,12 +167,13 @@ def _describe(table: str, rows: int | None, columns: pd.DataFrame) -> str:
     return f"Table {table} ({rows if rows is not None else 'unknown'} rows):\n" + columns[keep].to_csv(index=False, lineterminator="\n")
 
 
-async def aoverview(source: Source, *, questions: bool = True, llm: Llm | None = None) -> Overview:
+async def aoverview(source: Source, *, questions: bool = True, llm: Llm | Model | str | None = None, **options) -> Overview:
     """
     Look over a Source: its tables' columns, quality flags from their first
     rows, and, with questions, five questions an LLM suggests from the
     names, types and statistics. See Source.overview.
     """
+    _check_options(options)
     tables = source.get_tables()
     stats = await get_stats_store().ensure(source, tables, timeout=30)
     columns, flags, rows, sampled = {}, {}, {}, {}
@@ -188,21 +197,26 @@ async def aoverview(source: Source, *, questions: bool = True, llm: Llm | None =
     overview = Overview(columns=columns, flags=flags, rows=rows, sampled=sampled, source=source)
     if not questions:
         return overview
-    llm = llm or _default_llm()
+    from pydantic_ai import Agent
+    from pydantic_ai.messages import ModelResponse
+
+    from ..agent.headless import _turn_usage
+
+    overview._llm = _answer_model(llm)
     model = create_model("Questions", questions=(list[str], Field(min_length=1, max_length=5)))
     prompt = "\n\n".join(_describe(table, rows[table], columns[table].reindex(columns=["column", "type", "min", "max"])) for table in tables)
-    with llm.capture_usage() as usage:
-        out = await llm.invoke(
-            [{"role": "user", "content": prompt}], response_model=model,
-            system=(
-                "Suggest five short questions a person exploring these tables would ask, each "
-                "answerable from their columns with one query, and some answered best by a chart."
-            ),
-        )
-    overview.param.update(questions=out.questions, usage=usage)
+    agent = Agent(
+        overview._llm, output_type=model, instructions=(
+            "Suggest five short questions a person exploring these tables would ask, each "
+            "answerable from their columns with one query, and some answered best by a chart."
+        ),
+    )
+    result = await agent.run(prompt)
+    usage = _turn_usage(m for m in result.all_messages() if isinstance(m, ModelResponse))
+    overview.param.update(questions=result.output.questions, usage=usage)
     return overview
 
 
-def overview(source: Source, *, questions: bool = True, llm: Llm | None = None) -> Overview:
+def overview(source: Source, *, questions: bool = True, llm: Llm | Model | str | None = None, **options) -> Overview:
     """Look over a Source and return the Overview. See aoverview."""
-    return _run(aoverview(source, questions=questions, llm=llm), "Looking over the data")
+    return _run(aoverview(source, questions=questions, llm=llm, **options), "Looking over the data")
