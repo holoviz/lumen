@@ -571,6 +571,8 @@ def build_project_routes(
     # Only FlowDash versions with the sign-in gate consume this routing option.
     routing = {"url_prefix": url_prefix} if url_prefix and hasattr(FlowDashApp, "_access_gate") else {}
     if candidate is not None and "documents" in candidate:
+        # Register the drop zone model before Bokeh sends the initial document.
+        from . import add_documents  # noqa: F401
         from .documents import ProjectDocuments, document_app
 
         if (
