@@ -15,7 +15,7 @@ from panel_flowdash.project import ProjectError
 from pydantic_ai.messages import ModelResponse, ToolCallPart
 from pydantic_ai.models.function import FunctionModel
 
-from lumen.ai import decisions as ai_decisions
+from lumen import decision_models
 from lumen.flowdash import COMPONENTS, SQL_ID, bind_source
 from lumen.flowdash.app import build_routes
 from lumen.flowdash.decisions import (
@@ -68,7 +68,7 @@ def jev(monkeypatch):
         })
 
     client_class = httpx.AsyncClient
-    monkeypatch.setattr(ai_decisions.httpx, "AsyncClient", lambda **kwargs: client_class(
+    monkeypatch.setattr(decision_models.httpx, "AsyncClient", lambda **kwargs: client_class(
         transport=httpx.MockTransport(handler), **kwargs
     ))
     Endpoint.requests = []
@@ -292,7 +292,7 @@ async def test_changing_the_project_endpoint_reasks_the_same_question(jev):
 def test_provider_identity_tracks_the_effective_endpoint_without_resolving_secrets():
     config = {"api_key": "${UNSET_KEY}", "base_url": "https://first.example/api/v1/"}
     provider = LumenDecisionProvider(JEV, lambda: {"providers": {"openrouter": config}})
-    direct = LumenDecisionProvider(ai_decisions.OpenRouterDecisionModel(
+    direct = LumenDecisionProvider(decision_models.OpenRouterDecisionModel(
         api_key="private", base_url="https://user:pass@first.example/api?key=value#fragment",
     ))
 
@@ -408,7 +408,7 @@ async def test_a_model_replaced_during_a_run_is_closed_once_the_run_ends(monkeyp
 
     started, release = asyncio.Event(), asyncio.Event()
 
-    class Held(ai_decisions.DecisionModel):
+    class Held(decision_models.DecisionModel):
         model_kwargs = param.Dict(default={"default": {"model": "held-1"}})
 
         closed = False
@@ -418,7 +418,7 @@ async def test_a_model_replaced_during_a_run_is_closed_once_the_run_ends(monkeyp
             await release.wait()
             assert not self.closed
             answers = {name: {"type": "noul", "noul": 0.5} for name in self._parse_questions(state, questions)}
-            return ai_decisions.DecisionResult(model=self._get_model(model_spec), answers=answers, usage={})
+            return decision_models.DecisionResult(model=self._get_model(model_spec), answers=answers, usage={})
 
         async def aclose(self):
             self.closed = True

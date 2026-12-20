@@ -26,7 +26,6 @@ from panel_flowdash.project import parse_project_data
 
 from ..config import config
 from ..sources.base import Source, source_root
-from ..sources.data import PROVIDED_SOURCE_NAME
 from .access import parse_analysis_access
 from .analysis import (
     ANALYSES_ACCESS_KEY, ANALYSES_KEY, ANALYSIS_ID,
@@ -244,7 +243,7 @@ def resolve_sources(
     dashboard reads. The names earlier releases gave the tables still
     work in queries where only one file had them, but are not listed.
     """
-    from ..sources.data import resolve_data
+    from ..sources.data import PROVIDED_SOURCE_NAME, resolve_data
     from .nodes import add_legacy_tables, set_served_files
 
     if project_dir is not None:
@@ -572,6 +571,8 @@ def build_project_routes(
     # Only FlowDash versions with the sign-in gate consume this routing option.
     routing = {"url_prefix": url_prefix} if url_prefix and hasattr(FlowDashApp, "_access_gate") else {}
     if candidate is not None and "documents" in candidate:
+        # Register the drop zone model before Bokeh sends the initial document.
+        from . import add_documents  # noqa: F401
         from .documents import ProjectDocuments, document_app
 
         if (

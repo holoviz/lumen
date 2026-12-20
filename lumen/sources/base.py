@@ -399,6 +399,13 @@ class Source(MultiTypeComponent):
     # Valid keys incude all parameters (except _internal_params)
     _valid_keys: ClassVar[list[str] | Literal['params'] | None] = 'params'
 
+    # Bumped on each instance when its data may have changed, so caches of query results refresh
+    _cache_generation: int = 0
+
+    # Whether every change made through Lumen to this source's data shows in
+    # _revision(); answers from other sources are never reused
+    _tracks_changes: ClassVar[bool] = False
+
     @property
     def _reload_params(self) -> list[str]:
         "List of parameters that trigger a data reload."
@@ -525,6 +532,17 @@ class Source(MultiTypeComponent):
     def _get_source_hash(self, **overrides) -> str:
         annotations = tuple(overrides.get(k, getattr(self, k)) for k in self._annotation_params)
         return hashlib.sha256(_generate_hash((self._get_data_hash(), annotations))).hexdigest()
+
+    def _revision(self) -> tuple | None:
+        """
+        What changes whenever this source's data or metadata may have changed
+        through Lumen: a refresh, a parameter change, a mirror update, a write
+        or describe(). None when that cannot be told, e.g. for a source that
+        does not cache its data or whose writes Lumen does not track.
+        """
+        if not (self._tracks_changes and self.cache_data):
+            return None
+        return (self._cache_generation, self._metadata_revision)
 
     def _schema_cache_path(self, kind: Literal['schema', 'metadata'], **annotations) -> Path:
         key = self._get_source_hash(**annotations) if kind == 'metadata' else self._get_data_hash()
@@ -653,6 +671,7 @@ class Source(MultiTypeComponent):
         query.pop('__dask', None)
         key = self._get_key(table, **query)
         self._cache[key] = data
+        self._cached(key, table)
         if self._disk_cache_enabled and write_to_file:
             filepath = self.root / self.cache_dir / f'{key}.parq'
             filepath.parent.mkdir(parents=True, exist_ok=True)
@@ -685,6 +704,9 @@ class Source(MultiTypeComponent):
                     f"Could not cache '{table}' to parquet file. "
                     f"Error during saving process: {e}"
                 )
+
+    def _cached(self, key: str, table: str) -> None:
+        """Called with the key of each result _set_cache keeps for table."""
 
     def _get_table_metadata(self, tables: list[str]) -> dict:
         return {}
@@ -1086,6 +1108,8 @@ class InMemorySource(Source):
 
     tables = param.Dict(default={})
 
+    _tracks_changes = True
+
     def get_tables(self) -> list[str]:
         return list(self.tables)
 
@@ -1107,6 +1131,7 @@ class InMemorySource(Source):
 
     def add_table(self, name, table):
         self.tables[name] = table
+        self._cache_generation += 1
 
 
 class FileSource(Source):
@@ -1165,6 +1190,7 @@ class FileSource(Source):
 
     source_type: ClassVar[str] = 'file'
 
+    _tracks_changes: ClassVar[bool] = True
     _cache_by_params = True
 
     def __init__(self, **params):
@@ -1780,6 +1806,9 @@ class JSONSource(FileSource):
 
     source_type: ClassVar[str] = 'json'
 
+    # Often a remote API, whose data changes without Lumen knowing
+    _tracks_changes: ClassVar[bool] = False
+
     def _resolve_template_vars(self, template: str) -> list[str]:
         template_vars = self._template_re.findall(template)
         template_values = []
@@ -1962,6 +1991,14 @@ class PanelSessionSource(Source):
         return pd.DataFrame(data, columns=list(self.get_schema(table)))
 
 
+def _combined_revision(own: tuple | None, sources) -> tuple | None:
+    """The revision of a source built from sources, None unless it and every one of them is tracked."""
+    if own is None:
+        return None
+    revisions = [source._revision() for source in sources]
+    return None if None in revisions else (*own, *revisions)
+
+
 class JoinedSource(Source):
     """
     `JoinedSource` performs a join on tables from one or more sources.
@@ -2015,6 +2052,8 @@ class JoinedSource(Source):
         """)
 
     source_type: ClassVar[str] = 'join'
+
+    _tracks_changes: ClassVar[bool] = True
 
     def get_tables(self) -> list[str]:
         return list(self.tables)
@@ -2074,6 +2113,9 @@ class JoinedSource(Source):
         super().clear_cache()
         for source in self.sources.values():
             source.clear_cache()
+
+    def _revision(self) -> tuple | None:
+        return _combined_revision(super()._revision(), self.sources.values())
 
 
 
@@ -2145,6 +2187,8 @@ class DerivedSource(Source):
 
     source_type: ClassVar[str] = 'derived'
 
+    _tracks_changes: ClassVar[bool] = True
+
     @classmethod
     def _validate_filters(cls, *args, **kwargs) -> list[dict[str, Any] | str]:  # type: ignore
         return cls._validate_list_subtypes('filters', Filter, *args, **kwargs)
@@ -2189,5 +2233,9 @@ class DerivedSource(Source):
                 spec['source'].clear_cache()
         else:
             self.source.clear_cache()
+
+    def _revision(self) -> tuple | None:
+        sources = [spec['source'] for spec in self.tables.values()] if self.tables else [self.source]
+        return _combined_revision(super()._revision(), sources)
 
 __all__ = [name for name, obj in locals().items() if isinstance(obj, type) and issubclass(obj, Source)]

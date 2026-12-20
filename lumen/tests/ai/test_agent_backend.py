@@ -1,11 +1,16 @@
+import asyncio
+import copy
 import json
 import os
 import subprocess
 import sys
+import threading
 
+from contextlib import suppress
 from dataclasses import replace
 from io import BytesIO
 
+import pandas as pd
 import pytest
 
 pytest.importorskip("duckdb")
@@ -25,6 +30,7 @@ from lumen.ai._agent_backend import AgentBackend, AgentState, Conversation
 from lumen.ai.answer import (
     Answer, aask, ask, chat, configure,
 )
+from lumen.ai.models import _shapes
 from lumen.ai.testing import record
 from lumen.config import SOURCE_TABLE_SEPARATOR
 from lumen.data.sharing import sharing
@@ -207,6 +213,41 @@ async def test_returns_reads_a_one_cell_result_without_a_model_call(source):
     assert answer.result == 35 and len(answer.usage.records) == 3
 
 
+@pytest.mark.parametrize(("values", "expected"), [
+    (pd.Series([1, None], dtype="Int64"), [1, None]),
+    (pd.Series([1.5, float("nan")]), [1.5, None]),
+    (pd.Series([pd.Timestamp("2026-01-02"), pd.NaT]), [pd.Timestamp("2026-01-02"), None]),
+    (pd.Series([[1, 2], {"a": 3}, pd.NA], dtype=object), [[1, 2], {"a": 3}, None]),
+])
+def test_typed_column_precedes_records_and_preserves_cells(values, expected, monkeypatch):
+    frame = pd.DataFrame({"value": values})
+    with monkeypatch.context() as patch:
+        patch.setattr(pd.DataFrame, "to_dict", lambda *a, **kw: pytest.fail("Built records for a column"))
+        shapes = _shapes(frame)
+        assert next(shapes) == expected
+    assert list(shapes) == [[{"value": value} for value in expected]]
+
+
+def test_typed_shapes_try_the_cell_then_column_then_row_then_records():
+    frame = pd.DataFrame({"x": [float("nan")]})
+    assert list(_shapes(frame)) == [None, [None], {"x": None}, [{"x": None}]]
+    frame["y"] = 1
+    assert list(_shapes(frame)) == [{"x": None, "y": 1}, [{"x": None, "y": 1}]]
+    assert list(_shapes(frame.iloc[:0])) == []
+    assert list(_shapes(None)) == []
+
+
+async def test_returns_can_fall_back_from_a_column_to_records_without_another_call(source):
+    model = Scripted(
+        DESCRIBE,
+        [ToolCallPart("add_sql", {"source": "data", "name": "total", "sql": TOTAL}, tool_call_id="t")],
+        [TextPart("35.")],
+    )
+    answer = await aask(source, "What is the total?", returns=list[dict[str, int]], llm=model.model)
+    assert answer.result == [{"total": 35}]
+    assert len(model.requests) == len(answer.usage.records) == 3
+
+
 class Leader(pydantic.BaseModel):
     region: str
     total: int
@@ -300,15 +341,38 @@ async def test_explore_opens_the_sessions_dashboard_on_explore(source):
     assert "totals" in session.graph()
 
 
-def test_the_fingerprint_follows_the_model_and_the_tables(source):
+def test_the_cache_key_follows_the_model_its_settings_and_the_tables(source):
     from lumen.config import SOURCE_TABLE_SEPARATOR
 
     a, b = Scripted().model, FunctionModel(lambda m, i: None, model_name="other")
-    assert AgentBackend(a, source).fingerprint() == AgentBackend(a, source).fingerprint()
-    assert AgentBackend(a, source).fingerprint() != AgentBackend(b, source).fingerprint()
-    scoped = AgentBackend(a, source, {f"{source.name}{SOURCE_TABLE_SEPARATOR}orders"})
-    assert scoped.fingerprint() != AgentBackend(a, source).fingerprint()
-    assert scoped._instructions() == "Answer from the table orders only."
+    capped = FunctionModel(lambda m, i: None, model_name="other", settings={"max_tokens": 5})
+
+    def key(model, slugs=None):
+        return answer_module._cache_key(source, "Q", AgentBackend(model, source, slugs), slugs)
+
+    assert key(a) == key(a)
+    assert len({key(a), key(b), key(capped)}) == 3
+    slugs = {f"{source.name}{SOURCE_TABLE_SEPARATOR}orders"}
+    assert key(a, slugs) != key(a)
+    assert AgentBackend(a, source, slugs)._instructions() == "Answer from the table orders only."
+
+
+@pytest.mark.parametrize("name, value, kept", [
+    ("max_tokens", 5, True), ("max_output_tokens", 5, True), ("max_completion_tokens", None, True),
+    ("max_tokens", "dummy", False), ("access_token", "dummy", False), ("access_tokens", ["dummy"], False),
+    ("tokens", "dummy", False), ("refresh_tokens", "dummy", False), ("api_key", "dummy", False),
+    ("client_secret", "dummy", False), ("max_tokens_secret", 5, False),
+])
+def test_a_model_fingerprint_keeps_token_limits_and_leaves_out_credentials(name, value, kept):
+    import param
+
+    from lumen.ai.models import _fingerprint, model_fingerprint
+
+    model = FunctionModel(lambda m, i: None, settings={name: value, "extra_headers": {"Authorization": "x"}})
+    component = type("Custom", (param.Parameterized,), {name: param.Parameter(default=value)})()
+    for fingerprint in (model_fingerprint(model), _fingerprint(component)):
+        assert (f'"{name}"' in fingerprint) is kept
+        assert "dummy" not in fingerprint and "Authorization" not in fingerprint
 
 
 def total_turn(text, call_id):
@@ -418,7 +482,6 @@ def test_an_answer_state_is_live_only_at_the_tip_of_its_conversation():
     assert state.live() is conversation
     conversation.seen = [*conversation.seen, {"role": "assistant", "content": "A1"}]
     assert state.live() is None
-    assert state.detached().conversation is None and state.detached().seen == state.seen
 
 
 async def test_a_chat_starts_a_new_session_when_the_sharing_level_changes(source):
@@ -1026,20 +1089,20 @@ async def test_a_hinted_retry_or_refine_after_tighter_sharing_sends_no_earlier_r
     assert not [request for request in later if "Thirty-five-A" in request or "SUM(amount)" in request]
 
 
-async def test_a_cache_hit_answers_follow_ups_with_the_callers_model(source):
+async def test_a_cache_hit_answers_follow_ups_with_the_callers_backend(source):
     answer_module._answer_cache.clear()
     answer_module._settings["cache"] = True
-    first, second = Scripted(*CHART_TURN), Scripted(*total_turn("Retried.", "r"), *total_turn("Refined.", "f"))
+    model = Scripted(*CHART_TURN, *total_turn("Retried.", "r"), *total_turn("Refined.", "f"))
     try:
-        await aask(source, "Totals by region?", llm=first.model)
-        hit = await aask(source, "Totals by region?", llm=second.model)
-        assert hit.cached and hit._backend.model is second.model and hit._llm is second.model
-        calls = len(first.requests)
+        answer = await aask(source, "Totals by region?", llm=model.model)
+        hit = await aask(source, "Totals by region?", llm=model.model)
+        assert hit.cached and hit._backend is not answer._backend and hit._llm is model.model
         await hit.aretry()
         await hit.arefine("Make it red")
         editor = hit.explore()
-        assert len(first.requests) == calls and len(second.requests) == 4
-        assert editor._lumen_conversation.binding[0] == id(second.model)
+        assert len(model.responses) == 0
+        assert editor._lumen_conversation.binding[0] == id(model.model)
+        assert editor._lumen_conversation is not answer._context.conversation
     finally:
         answer_module._answer_cache.clear()
 
@@ -1069,3 +1132,930 @@ async def test_updating_a_chart_depends_on_the_call_that_made_it(source):
     assert [step.tool for step in answer.trace] == ["describe_table", "add_sql", "add_chart", "update_chart"]
     assert answer.plan.graph() == [("add_sql", "add_chart", "by_region"), ("add_chart", "update_chart", "totals")]
     assert 's2 -->|"totals"| s3' in answer.plan.to_mermaid()
+
+
+@pytest.fixture
+def cached():
+    answer_module._answer_cache.clear()
+    answer_module._settings["cache"] = True
+    yield
+    answer_module._answer_cache.clear()
+
+
+def count_turn(text, call_id):
+    return [[ToolCallPart("add_sql", {"source": "data", "name": f"count_{call_id}", "sql": TOTAL}, tool_call_id=call_id)],
+            [TextPart(text)]]
+
+
+@pytest.mark.parametrize("first, second", [
+    ('Count code = "ABC"', 'Count code = "abc"'),
+    ("Count region = 'north  east'", "Count region = 'north east'"),
+])
+async def test_the_cache_keys_on_the_exact_question(source, cached, first, second):
+    model = Scripted(DESCRIBE, *count_turn("One.", "a"), *count_turn("Two.", "b"))
+    await aask(source, first, llm=model.model)
+    answer = await aask(source, second, llm=model.model)
+    assert not answer.cached and answer.value == "Two." and model.prompts == [first, second]
+
+
+async def test_the_cache_keeps_two_models_with_one_name_apart(source, cached):
+    first, second = Scripted(*CHART_TURN), Scripted(*CHART_TURN)
+    assert first.model.model_name == second.model.model_name
+    await aask(source, "Totals by region?", llm=first.model)
+    answer = await aask(source, "Totals by region?", llm=second.model)
+    assert not answer.cached and second.prompts == ["Totals by region?"]
+    assert answer._backend.model is second.model
+
+
+async def test_a_cache_entry_holds_no_backend_and_a_hit_binds_the_caller(source, cached):
+    model = Scripted(*CHART_TURN, *total_turn("Retried.", "r"))
+    answer = await aask(source, "Totals by region?", llm=model.model)
+    hit = await aask(source, "Totals by region?", llm=model.model)
+    (entry,) = answer_module._answer_cache.values()
+    assert entry._backend is None and entry._llm is None and entry._data is None
+    assert hit.cached and hit._backend is not answer._backend and hit._backend.model is model.model
+    assert hit._data is source and hit.source is source
+    retried = await hit.aretry()
+    assert retried.value == "Retried." and retried._backend.model is model.model
+
+
+async def test_changing_a_hits_spec_and_result_changes_no_other_answer(source, cached):
+    model = Scripted(*CHART_TURN).model
+    answer = await aask(source, "Totals by region?", llm=model, returns=list[dict])
+    hit = await aask(source, "Totals by region?", llm=model, returns=list[dict])
+    assert hit.cached and hit.result == answer.result
+    hit.spec["mark"] = "line"
+    hit.view.spec["mark"] = "line"
+    hit.result[0]["total"] = -1
+    hit.pipeline.data.iloc[0, 1] = -99
+    hit._context.seen[-1]["content"] = "Changed."
+    schema = answer.pipeline.schema["region"]
+    hit.pipeline.schema["region"].setdefault("enum", []).append("west")
+    again = await aask(source, "Totals by region?", llm=model, returns=list[dict])
+    for other in (answer, again):
+        assert other.spec["mark"] == "bar" and other.view.spec["mark"] == "bar"
+        assert other.result[0]["total"] == 15 and other.pipeline.data.iloc[0, 1] == 15
+        assert other._context.seen[-1]["content"] == "North 15, south 20."
+        assert other.pipeline.schema["region"] == schema and "west" not in other.pipeline.schema["region"].get("enum", [])
+
+
+async def test_refreshing_the_source_misses_the_cache(source, cached):
+    model = Scripted(*count_turn("Before.", "a"), *count_turn("After.", "b"))
+    await aask(source, "Total?", llm=model.model)
+    source.clear_cache()
+    answer = await aask(source, "Total?", llm=model.model)
+    assert not answer.cached and answer.value == "After."
+
+
+async def test_a_mirror_update_with_as_many_rows_misses_the_cache(cached):
+    import pandas as pd
+
+    upstream = Pipeline(source=DuckDBSource(uri=":memory:", tables=TABLES), table="orders")
+    source = DuckDBSource(uri=":memory:", mirrors={"orders": upstream})
+    model = Scripted(*count_turn("Before.", "a"), *count_turn("After.", "b"))
+    await aask(source, "Total?", llm=model.model)
+    upstream.data = pd.DataFrame({"region": ["east", "west", "east"], "amount": [1, 2, 3]})
+    answer = await aask(source, "Total?", llm=model.model)
+    assert not answer.cached and answer.value == "After."
+
+
+@pytest.mark.parametrize("change", ["wrapped", "settings"])
+async def test_changing_the_model_behind_a_wrapper_misses_the_cache(source, cached, change):
+    from lumen.agent.headless import streamable
+
+    one = Scripted(*count_turn("One.", "a"), *count_turn("Two.", "b"))
+    two = Scripted(*count_turn("Two.", "b"))
+    assert one.model.model_name == two.model.model_name
+    wrapper = WrapperModel(streamable(one.model))
+    await aask(source, "Total?", llm=wrapper)
+    if change == "wrapped":
+        wrapper.wrapped = streamable(two.model)
+    else:
+        wrapper.wrapped._settings = {"temperature": 0.0}
+    answer = await aask(source, "Total?", llm=wrapper)
+    assert not answer.cached and answer.value == "Two."
+    assert (one if change == "settings" else two).prompts[-1] == "Total?"
+
+
+class SlottedWrapper(WrapperModel):
+    __slots__ = ("wrapped",)
+
+
+class RoutingWrapper(WrapperModel):
+    """Sends each request to the model routes[active] names, keeping wrapped as it is."""
+
+    def __init__(self, routes, active):
+        super().__init__(next(iter(routes.values())))
+        self.routes, self.active = routes, active
+
+    def request_stream(self, *args, **kwargs):
+        return self.routes[self.active].request_stream(*args, **kwargs)
+
+
+class Answering(FunctionModel):
+    """A FunctionModel subclass whose reply is an attribute, not its function."""
+
+    def __init__(self, reply):
+        async def stream(messages, info):
+            yield self.reply
+
+        super().__init__(stream_function=stream, model_name="answering")
+        self.reply = reply
+
+
+@pytest.mark.parametrize("kind", ["slotted", "routing", "stateful"])
+async def test_a_model_class_outside_pydantic_ai_is_asked_every_time(source, cached, kind):
+    from lumen.agent.headless import streamable
+
+    one, two = Scripted([TextPart("One.")], [TextPart("One.")]), Scripted([TextPart("Two.")])
+    if kind == "slotted":
+        model = SlottedWrapper(streamable(one.model))
+    elif kind == "routing":
+        model = RoutingWrapper({"a": streamable(one.model), "b": streamable(two.model)}, "a")
+    else:
+        model = Answering("One.")
+    assert answer_module._model_identity(model) is None
+    first = await aask(source, "Hi?", llm=model)
+    if kind == "slotted":
+        model.wrapped = streamable(two.model)
+    elif kind == "routing":
+        model.active = "b"
+    else:
+        model.reply = "Two."
+    answer = await aask(source, "Hi?", llm=model)
+    assert first.value == "One." and not answer.cached and answer.value == "Two."
+    assert not answer_module._answer_cache
+
+
+def _orders_file(path):
+    import duckdb
+
+    with duckdb.connect(str(path)) as connection:
+        connection.execute(f"CREATE TABLE orders AS {TABLES['orders']}")
+    return DuckDBSource(uri=str(path), read_only=False, tables=["orders"])
+
+
+@pytest.mark.parametrize("via", ["replaced view", "another source on the file", "an initializer on the file"])
+async def test_a_change_through_another_lumen_source_misses_the_cache(tmp_path, cached, via):
+    if via == "replaced view":
+        source = DuckDBSource(uri=":memory:", tables=TABLES)
+    else:
+        source = _orders_file(tmp_path / "orders.duckdb")
+    model = Scripted(DESCRIBE, *total_turn("35.", "a"), DESCRIBE, *total_turn("6.", "b"))
+    first = await aask(source, "Total?", llm=model.model)
+    if via == "replaced view":
+        twos = "SELECT region, 2 AS amount FROM (VALUES ('north'), ('south'), ('north')) AS t(region)"
+        source.create_sql_expr_source({"orders": twos}, materialize=False)
+    elif via == "another source on the file":
+        DuckDBSource(uri=source.uri, read_only=False, tables=["orders"]).execute("UPDATE orders SET amount = 2")
+    else:
+        DuckDBSource(uri=source.uri, read_only=False, initializers=["UPDATE orders SET amount = 2"])
+    answer = await aask(source, "Total?", llm=model.model)
+    assert first.pipeline.data["total"][0] == 35
+    assert not answer.cached and answer.pipeline.data["total"][0] == 6
+
+
+async def test_making_a_new_view_on_the_connection_keeps_the_cache(source, cached):
+    model = Scripted(DESCRIBE, *total_turn("35.", "a"))
+    await aask(source, "Total?", llm=model.model)
+    source.create_sql_expr_source({"big": "SELECT * FROM orders WHERE amount > 5"}, materialize=False)
+    assert (await aask(source, "Total?", llm=model.model)).cached
+
+
+@pytest.mark.parametrize("kind", ["joined", "derived"])
+@pytest.mark.parametrize("opt_out", [None, "parent", "child"])
+async def test_a_composite_source_is_reused_only_while_it_and_its_sources_cache(cached, kind, opt_out):
+    from lumen.sources.base import DerivedSource, JoinedSource
+
+    child = DuckDBSource(uri=":memory:", tables=TABLES, cache_data=opt_out != "child")
+    if kind == "joined":
+        composite = JoinedSource(
+            sources={"data": child}, tables={"orders": [{"source": "data", "table": "orders"}]},
+            cache_data=opt_out != "parent",
+        )
+    else:
+        composite = DerivedSource(source=child, cache_data=opt_out != "parent")
+    assert (composite._revision() is None) is (opt_out is not None)
+    model = Scripted([TextPart("Hi.")], [TextPart("Hi again.")])
+    await aask(composite, "Hi?", llm=model.model)
+    answer = await aask(composite, "Hi?", llm=model.model)
+    assert answer.cached is (opt_out is None)
+    assert answer.value == ("Hi." if opt_out is None else "Hi again.")
+
+
+@pytest.fixture
+def writable():
+    return DuckDBSource(uri=":memory:", tables=["orders"], initializers=[
+        "CREATE TABLE orders AS SELECT * FROM (VALUES ('north', 10), ('south', 20), ('north', 5)) AS t(region, amount)",
+    ])
+
+
+@pytest.mark.parametrize("via", ["source", "shared connection"])
+async def test_a_write_through_lumen_misses_the_cache(writable, cached, via):
+    model = Scripted(DESCRIBE, *total_turn("35.", "a"), DESCRIBE, *total_turn("6.", "b"))
+    first = await aask(writable, "Total?", llm=model.model)
+    writer = writable if via == "source" else writable.create_sql_expr_source({"big": "SELECT * FROM orders"})
+    writer.execute("UPDATE orders SET amount = 2")
+    answer = await aask(writable, "Total?", llm=model.model)
+    assert first.pipeline.data["total"][0] == 35
+    assert not answer.cached and answer.pipeline.data["total"][0] == 6
+
+
+@pytest.mark.parametrize("kind", ["table", "view", "mirror"])
+async def test_replacing_a_table_with_a_mirror_misses_the_cache(writable, cached, kind):
+    import pandas as pd
+
+    if kind == "table":
+        source = writable
+    elif kind == "view":
+        source = DuckDBSource(uri=":memory:", tables=TABLES)
+    else:
+        upstream = Pipeline(source=DuckDBSource(uri=":memory:", tables=TABLES), table="orders")
+        source = DuckDBSource(uri=":memory:", mirrors={"orders": upstream})
+    model = Scripted(DESCRIBE, *total_turn("35.", "a"), DESCRIBE, *total_turn("6.", "b"))
+    first = await aask(source, "Total?", llm=model.model)
+    twos = pd.DataFrame({"region": ["north", "south", "north"], "amount": [2, 2, 2]})
+    source.create_sql_expr_source({}, materialize=False, mirrors={"orders": twos})
+    answer = await aask(source, "Total?", llm=model.model)
+    assert first.pipeline.data["total"][0] == 35
+    assert not answer.cached and answer.pipeline.data["total"][0] == 6
+
+
+async def test_a_read_made_while_a_write_runs_is_not_reused_after_it(writable, cached):
+    import threading
+
+    started, release = threading.Event(), threading.Event()
+
+    def pause_for_read(amount):
+        started.set()
+        release.wait(10)
+        return 2
+
+    writable._connection.create_function("pause_for_read", pause_for_read, ["BIGINT"], "BIGINT")
+    writer = threading.Thread(target=writable.execute, args=("UPDATE orders SET amount = pause_for_read(amount)",))
+    model = Scripted(DESCRIBE, *total_turn("35.", "a"), DESCRIBE, *total_turn("6.", "b"))
+    writer.start()
+    try:
+        assert started.wait(10)
+        during = await aask(writable, "Total?", llm=model.model)
+    finally:
+        release.set()
+        writer.join(10)
+    answer = await aask(writable, "Total?", llm=model.model)
+    assert during.pipeline.data["total"][0] == 35
+    assert not answer.cached and answer.pipeline.data["total"][0] == 6
+
+
+class Locked(pydantic.BaseModel):
+    total: int
+    _lock: object = pydantic.PrivateAttr(default_factory=threading.Lock)
+
+
+async def test_a_result_the_cache_cannot_copy_is_returned_and_not_kept(source, cached):
+    model = Scripted(DESCRIBE, *total_turn("35.", "a"), DESCRIBE, *total_turn("35.", "b"))
+    first = await aask(source, "Total?", llm=model.model, returns=Locked)
+    assert first.status == "success" and first.result.total == 35
+    assert not answer_module._answer_cache
+    second = await aask(source, "Total?", llm=model.model, returns=Locked)
+    assert not second.cached and second.result.total == 35
+
+
+@pytest.mark.parametrize("backend", ["pandas", "polars"])
+def test_cached_and_snapshot_rows_are_copies_in_every_dataframe_library(backend):
+    from lumen.agent.headless import snapshot_pipeline
+
+    if backend == "polars":
+        pytest.importorskip("polars")
+    source = DuckDBSource(uri=":memory:", tables=TABLES, dataframe_backend=backend)
+    pipeline = Pipeline(source=source, table="orders")
+    assert type(pipeline.data).__module__.split(".")[0] == backend
+    detached = answer_module._DetachedPipeline.detach(pipeline, source)
+    for clone in (detached.attach(source), snapshot_pipeline(pipeline)):
+        if backend == "pandas":
+            clone.data.iloc[0, 1] = -99
+        else:
+            clone.data[0, "amount"] = -99
+    for other in (pipeline, detached.attach(source)):
+        assert other.data["amount"][0] == 10
+
+
+def test_a_cache_entry_refuses_rows_it_cannot_copy():
+    from lumen.agent.headless import copy_frame
+
+    class Rows:
+        pass
+    with pytest.raises(TypeError):
+        copy_frame(Rows(), strict=True)
+    rows = Rows()
+    assert copy_frame(rows) is rows
+
+
+async def test_cache_hits_on_a_mirror_add_no_watchers_and_follow_its_updates(cached):
+    import gc
+    import weakref
+
+    import pandas as pd
+
+    upstream = Pipeline(source=DuckDBSource(uri=":memory:", tables=TABLES), table="orders")
+    source = DuckDBSource(uri=":memory:", mirrors={"orders": upstream})
+
+    def watchers():
+        return len(upstream.param.watchers.get("data", {}).get("value", []))
+    before = watchers()
+    model = Scripted(*CHART_TURN).model
+    await aask(source, "Totals by region?", llm=model)
+    hits = [await aask(source, "Totals by region?", llm=model) for _ in range(5)]
+    assert all(hit.cached for hit in hits) and watchers() == before
+    hit_sources = [weakref.ref(hit.pipeline.source) for hit in hits]
+    hits[0].pipeline.source.close()
+    del hits
+    # The future of the last ask holds its answer until the next await
+    await asyncio.sleep(0)
+    gc.collect()
+    assert all(ref() is None for ref in hit_sources)
+    upstream.data = pd.DataFrame({"region": ["north", "south", "north"], "amount": [2, 2, 2]})
+    assert source.execute("SELECT SUM(amount) AS total FROM orders")["total"][0] == 6
+
+
+async def test_a_source_that_does_not_cache_its_data_is_asked_again(cached):
+    source = DuckDBSource(uri=":memory:", tables=TABLES, cache_data=False)
+    model = Scripted(*total_turn("35.", "a"), *total_turn("Still 35.", "b"))
+    await aask(source, "Total?", llm=model.model)
+    answer = await aask(source, "Total?", llm=model.model)
+    assert not answer.cached and answer.value == "Still 35." and not answer_module._answer_cache
+
+
+@pytest.mark.parametrize("sql, reads", [
+    ("SELECT 1", True), ("WITH a AS (SELECT 1) SELECT * FROM a", True), ("SELECT 1 UNION SELECT 2", True),
+    ("DESCRIBE orders", True), ("SHOW TABLES", True), ("SUMMARIZE orders", True),
+    ("UPDATE orders SET amount = 1", False), ("INSERT INTO orders VALUES ('x', 1)", False),
+    ("WITH a AS (SELECT 1) INSERT INTO orders SELECT 'x', 1 FROM a", False), ("DELETE FROM orders", False),
+    ("SELECT 1; DELETE FROM orders", False), ("CREATE TABLE t AS SELECT 1", False),
+    ("PRAGMA enable_profiling", False), ("ATTACH ':memory:' AS other", False), ("not sql at all (", False),
+])
+def test_only_statements_that_read_leave_the_source_revision(writable, sql, reads):
+    from lumen.sources.duckdb import _only_reads
+
+    assert _only_reads(writable._connection, sql) is reads
+    before = writable._revision()
+    with suppress(Exception):
+        writable.execute(sql)
+    assert (writable._revision() == before) is reads
+
+
+async def test_a_redefined_return_type_is_validated_again(source, cached):
+    from typing import Annotated
+
+    from pydantic import AfterValidator
+
+    model = Scripted(DESCRIBE, *total_turn("35.", "a"), DESCRIBE, *total_turn("35.", "b"))
+    type Amount = Annotated[int, AfterValidator(lambda x: x + 1)]
+    first = await aask(source, "Total?", llm=model.model, returns=Amount)
+    type Amount = Annotated[int, AfterValidator(lambda x: x + 5)]
+    second = await aask(source, "Total?", llm=model.model, returns=Amount)
+    assert (first.result, second.result) == (36, 40) and not second.cached
+
+
+async def test_a_redefined_enum_in_a_literal_is_validated_again(source, cached):
+    from enum import IntEnum
+    from typing import Literal
+
+    model = Scripted(DESCRIBE, *total_turn("35.", "a"), DESCRIBE, *total_turn("35.", "b"))
+
+    class Amount(IntEnum):
+        total = 35
+    old = Amount
+    first = await aask(source, "Total?", llm=model.model, returns=Literal[Amount.total])
+
+    class Amount(IntEnum):
+        total = 35
+    second = await aask(source, "Total?", llm=model.model, returns=Literal[Amount.total])
+    assert type(first.result) is old and type(second.result) is Amount and not second.cached
+
+
+def test_return_types_match_by_structure_and_by_the_identity_of_what_validates_them():
+    from typing import Annotated, Literal, Optional
+
+    from pydantic import AfterValidator
+
+    key = answer_module._type_identity
+    assert key(list[int]) == key(list[int]) and key(int | None) == key(Optional[int])  # noqa: UP045
+    assert key(dict[str, Literal["a", 1]]) == key(dict[str, Literal["a", 1]])
+    assert key(Literal[1]) != key(Literal[True]) and key(int | str) != key(str | int)
+
+    class Total(pydantic.BaseModel):
+        value: int
+    first = Total
+
+    class Total(pydantic.BaseModel):
+        value: int
+    type Amount = int
+    alias = Amount
+    type Amount = list[Total]
+    assert key(list[first]) != key(list[Total]) and key(alias) == key(int) and key(Amount) == key(list[Total])
+    type Tree = list[Tree]
+    # Neither a validator no weak reference can follow nor a recursive alias is told apart,
+    # so the answer is not reused
+    assert key(Annotated[int, AfterValidator(lambda x: x)]) is None and key(Tree) is None
+
+
+def _reaches(root, target) -> bool:
+    """Whether target can be reached from root through instances, skipping classes, modules and functions."""
+    import gc
+    import types
+
+    seen, stack = set(), [root]
+    while stack:
+        obj = stack.pop()
+        if obj is target:
+            return True
+        if id(obj) in seen or isinstance(obj, type | types.ModuleType | types.FunctionType):
+            continue
+        seen.add(id(obj))
+        stack.extend(gc.get_referents(obj))
+    return False
+
+
+async def test_a_chart_cache_entry_holds_no_mirrored_pipeline_or_connection(cached):
+    upstream = Pipeline(source=DuckDBSource(uri=":memory:", tables=TABLES), table="orders")
+    source = DuckDBSource(uri=":memory:", mirrors={"orders": upstream})
+    model = Scripted(*CHART_TURN).model
+    answer = await aask(source, "Totals by region?", llm=model)
+    hit = await aask(source, "Totals by region?", llm=model)
+    (entry,) = answer_module._answer_cache.values()
+    assert entry.pipeline is None and entry.view is None
+    for live in (source, upstream, upstream.source, answer.pipeline.source, source._connection):
+        assert not _reaches(answer_module._answer_cache, live)
+    assert hit.cached and hit.pipeline.source is not answer.pipeline.source
+    assert hit.pipeline.source._connection is source._connection and hit.view.pipeline is hit.pipeline
+    assert hit.pipeline.data.to_dict("records") == answer.pipeline.data.to_dict("records")
+    assert hit.view.spec["mark"] == "bar"
+
+
+@pytest.mark.parametrize("sql, key", [
+    ("SELECT list(amount ORDER BY amount) AS cell FROM orders", 0),
+    ("SELECT {'total': SUM(amount)::INTEGER, 'regions': list(region)} AS cell FROM orders", "total"),
+    ("SELECT {'total': SUM(amount)::INTEGER, 'regions': list(region)} AS cell FROM orders", "regions"),
+], ids=["list", "struct", "list in struct"])
+async def test_changing_a_value_in_a_hits_row_changes_no_other_answer(source, cached, sql, key):
+    turn = [[ToolCallPart("add_sql", {"source": "data", "name": "cells", "sql": sql}, tool_call_id="c")],
+            [TextPart("Done.")]]
+    model = Scripted(DESCRIBE, *turn).model
+    answer = await aask(source, "Cells?", llm=model)
+    original = repr(answer.pipeline.data["cell"][0])
+    hit = await aask(source, "Cells?", llm=model)
+    if key == "regions":
+        hit.pipeline.data["cell"][0][key][0] = "changed"
+    else:
+        hit.pipeline.data["cell"][0][key] = -99
+    again = await aask(source, "Cells?", llm=model)
+    assert hit.cached and again.cached
+    assert repr(answer.pipeline.data["cell"][0]) == repr(again.pipeline.data["cell"][0]) == original
+
+
+async def test_a_text_only_cache_entry_holds_no_source(source, cached):
+    model = Scripted([TextPart("Hello.")]).model
+    await aask(source, "Hi?", llm=model)
+    (entry,) = answer_module._answer_cache.values()
+    assert entry.source is None and entry.pipeline is None and entry._data is None
+    assert not _reaches(answer_module._answer_cache, source)
+    hit = await aask(source, "Hi?", llm=model)
+    assert hit.cached and hit.source is source and _reaches(hit, source)
+
+
+def test_the_cache_key_runs_no_query(monkeypatch):
+    source = DuckDBSource(uri=":memory:", tables={f"t{i}": "SELECT 1 AS x" for i in range(10)})
+    executed = []
+    monkeypatch.setattr(type(source), "execute", lambda self, sql, *a, **k: executed.append(sql))
+    answer_module._cache_key(source, "Total?", AgentBackend(Scripted().model, source), None)
+    assert executed == []
+
+
+async def test_a_chat_switched_to_another_model_runs_every_call_on_it(source):
+    def output(info):
+        return [ToolCallPart(info.output_tools[0].name, {"result": 35}, tool_call_id="out")]
+
+    first = Scripted(DESCRIBE, *total_turn("35.", "a"))
+    # A text-only answer, so the typed pass asks the model for the number
+    second = Scripted([TextPart("Thirty-five.")], output)
+    configure(llm=first.model)
+    conversation = chat(source)
+    await conversation.aask("Q1")
+    sent = len(first.requests)
+    configure(llm=second.model)
+    answer = await conversation.aask("Q2", returns=int)
+    assert len(first.requests) == sent
+    assert second.prompts[0].endswith("Q2") and second.prompts[1].startswith("Question: Q2\n\nAnswer: Thirty-five.")
+    assert answer._llm is second.model and answer._backend.model is second.model and answer.result == 35
+    assert answer._context.conversation.binding[0] == id(second.model)
+
+
+SECRET = "dummy-secret-0123456789"
+
+
+@pytest.mark.parametrize("path", ["initializer", "execute", "polars", "resolving tables"])
+def test_sql_creating_a_secret_is_never_logged(caplog, path):
+    import logging
+
+    name = f"probe_{path.replace(' ', '_')}"
+    statement = f"CREATE SECRET {name} (TYPE s3, KEY_ID 'id', SECRET '{SECRET}')"
+    caplog.set_level(logging.DEBUG)
+    if path == "initializer":
+        source = DuckDBSource(uri=":memory:", tables=TABLES, initializers=[statement])
+    else:
+        source = DuckDBSource(uri=":memory:", tables=TABLES, dataframe_backend="polars" if path == "polars" else "pandas")
+        before = source._revision()
+        if path == "resolving tables":
+            with source._connection.cursor() as cursor:
+                source._execute_resolving_tables(cursor, statement)
+        else:
+            source.execute(statement)
+        assert source._revision() != before
+    assert source._connection.execute("SELECT count(*) FROM duckdb_secrets() WHERE name = ?", [name]).fetchone()[0] == 1
+    assert SECRET not in caplog.text
+
+
+@pytest.mark.parametrize("first, second", [("ORDERS", "orders"), ("orders", "ORDERS"), ("Orders", "oRDERS")])
+@pytest.mark.parametrize("made", ["initializer", "lumen"])
+async def test_replacing_a_view_in_any_spelling_misses_the_cache(cached, made, first, second):
+    if made == "initializer":
+        source = DuckDBSource(uri=":memory:", tables=["orders"], initializers=[f"CREATE VIEW {first} AS {TABLES['orders']}"])
+    else:
+        source = DuckDBSource(uri=":memory:", tables=["orders"])
+        source.create_sql_expr_source({first: TABLES["orders"]}, materialize=False)
+    model = Scripted(DESCRIBE, *total_turn("35.", "a"), DESCRIBE, *total_turn("6.", "b"))
+    before = await aask(source, "Total?", llm=model.model)
+    twos = "SELECT region, 2 AS amount FROM (VALUES ('north'), ('south'), ('north')) AS t(region)"
+    source.create_sql_expr_source({second: twos}, materialize=False)
+    answer = await aask(source, "Total?", llm=model.model)
+    assert before.pipeline.data["total"][0] == 35
+    assert not answer.cached and answer.pipeline.data["total"][0] == 6
+
+
+@pytest.mark.parametrize("stops", ["parent", "child"])
+def test_stopping_one_reader_of_a_mirror_keeps_the_others_current(stops):
+    import pandas as pd
+
+    def frame(amount):
+        return pd.DataFrame({"region": ["north", "south", "north"], "amount": [amount] * 3})
+
+    def total(source):
+        return source.execute("SELECT SUM(amount) AS total FROM orders")["total"][0]
+
+    upstream = Pipeline(source=DuckDBSource(uri=":memory:", tables=TABLES), table="orders")
+
+    def watchers():
+        return len(upstream.param.watchers.get("data", {}).get("value", []))
+    before = watchers()
+    parent = DuckDBSource(uri=":memory:", mirrors={"orders": upstream})
+    child = parent.create_sql_expr_source({"big": "SELECT * FROM orders WHERE amount > 1"}, materialize=False)
+    assert watchers() == before + 1
+    stopped, kept = (parent, child) if stops == "parent" else (child, parent)
+    stopped.stop_mirroring()
+    generation = kept._cache_generation
+    upstream.data = frame(2)
+    assert total(kept) == 6 and kept._cache_generation > generation
+    # A reader made now follows the mirror too, through the same watcher
+    again = kept.create_sql_expr_source({"small": "SELECT * FROM orders WHERE amount < 5"}, materialize=False)
+    assert watchers() == before + 1
+    kept.stop_mirroring()
+    upstream.data = frame(3)
+    assert total(again) == 9
+    again.stop_mirroring()
+    assert watchers() == before
+    # With every reader gone, a new one registers the mirror afresh
+    fresh = DuckDBSource(uri=":memory:", mirrors={"orders": upstream})
+    upstream.data = frame(4)
+    assert total(fresh) == 12 and watchers() == before + 1
+
+
+@pytest.mark.parametrize("first", ["owner", "child"])
+def test_closing_a_mirrors_sources_in_any_order_ends_its_watcher(first):
+    import pandas as pd
+
+    upstream = Pipeline(source=DuckDBSource(uri=":memory:", tables=TABLES), table="orders")
+
+    def watchers():
+        return len(upstream.param.watchers.get("data", {}).get("value", []))
+    before = watchers()
+    owner = DuckDBSource(uri=":memory:", mirrors={"orders": upstream})
+    child = owner.create_sql_expr_source({"big": "SELECT * FROM orders WHERE amount > 1"}, materialize=False)
+    assert watchers() == before + 1
+    if first == "child":
+        child.close()
+        assert watchers() == before + 1
+        upstream.data = pd.DataFrame({"region": ["north"], "amount": [8]})
+        assert owner.execute("SELECT SUM(amount) AS total FROM orders")["total"][0] == 8
+    owner.close()
+    assert watchers() == before
+    upstream.data = pd.DataFrame({"region": ["north"], "amount": [9]})
+    child.close()
+    assert watchers() == before and owner._connection is child._connection is None
+
+
+@pytest.mark.parametrize("first", ["owner", "child"])
+def test_replacing_a_mirror_under_its_name_ends_the_old_watcher(first):
+    import pandas as pd
+
+    upstream = Pipeline(source=DuckDBSource(uri=":memory:", tables=TABLES), table="orders")
+
+    def watchers():
+        return len(upstream.param.watchers.get("data", {}).get("value", []))
+    before = watchers()
+    for _ in range(3):
+        owner = DuckDBSource(uri=":memory:", mirrors={"orders": upstream})
+        assert watchers() == before + 1
+        frame = pd.DataFrame({"region": ["north"], "amount": [7]})
+        child = owner.create_sql_expr_source({}, materialize=False, mirrors={"orders": frame})
+        assert watchers() == before
+        assert child.execute("SELECT SUM(amount) AS total FROM orders")["total"][0] == 7
+        for closed in ((owner, child) if first == "owner" else (child, owner)):
+            closed.close()
+        assert watchers() == before
+
+
+@pytest.mark.parametrize("mirrored", [False, True])
+def test_the_mirror_cache_index_keeps_only_results_still_cached(mirrored):
+    import pandas as pd
+
+    upstream = Pipeline(source=DuckDBSource(uri=":memory:", tables=TABLES), table="orders")
+    if mirrored:
+        source = DuckDBSource(uri=":memory:", mirrors={"orders": upstream})
+    else:
+        source = DuckDBSource(uri=":memory:", tables=TABLES)
+    for amount in range(10):
+        source.get("orders", amount=amount)
+        source.clear_cache()
+    assert not source._cache and not source._table_cache_keys
+    source.get("orders", amount=10)
+    assert sum(map(len, source._table_cache_keys.values())) == (1 if mirrored else 0)
+    if mirrored:
+        upstream.data = pd.DataFrame({"region": ["north"], "amount": [10]})
+        assert list(source.get("orders", amount=10)["amount"]) == [10] and len(source.get("orders")) == 1
+    source.close()
+
+
+@pytest.mark.parametrize("cells", ["duplicate labels", "lock"])
+def test_live_snapshots_keep_rows_the_cache_cannot_copy(cells):
+    import pandas as pd
+
+    from lumen.agent.headless import snapshot_pipeline
+    from lumen.sources.base import InMemorySource
+
+    lock = threading.Lock()
+    # The lock also lands in the schema's enum, which the cache refuses as well
+    frame = pd.DataFrame({"x": [1, 2], "held": [lock, lock]} if cells == "lock" else {"x": [1, 2]})
+    source = InMemorySource(tables={"rows": frame})
+    pipeline = Pipeline(source=source, table="rows")
+    if cells == "duplicate labels":
+        pipeline.param.update(data=pd.DataFrame([[1, ["a"]], [2, ["b"]]], columns=["x", "x"]))
+    snapshot = snapshot_pipeline(pipeline)
+    snapshot.data.iloc[0, 0] = -1
+    assert pipeline.data.iloc[0, 0] == 1
+    if cells == "lock":
+        assert snapshot.data["held"].iloc[0] is lock
+        with pytest.raises(TypeError):
+            answer_module._DetachedPipeline.detach(pipeline, source)
+    else:
+        snapshot.data.iloc[0, 1].append("changed")
+        assert pipeline.data.iloc[0, 1] == ["a"] and list(snapshot.data.columns) == ["x", "x"]
+        detached = answer_module._DetachedPipeline.detach(pipeline, source)
+        assert detached.params["data"].iloc[0, 1] == ["a"]
+
+
+async def test_model_settings_the_cache_cannot_key_are_asked_again(source, cached):
+    model = Scripted(DESCRIBE, *total_turn("35.", "a"), DESCRIBE, *total_turn("Again 35.", "b")).model
+
+    def key():
+        return answer_module._cache_key(source, "Total?", AgentBackend(model, source, None), None)
+
+    model._settings = {"temperature": 0.0}
+    cold = key()
+    model._settings = {"temperature": 1.0}
+    assert cold is not None and key() not in (None, cold)
+    model._settings = {"extra_body": {"labels": {0: "foo", "a": "bar"}}}
+    assert key() is None
+    first = await aask(source, "Total?", llm=model)
+    second = await aask(source, "Total?", llm=model)
+    assert first.value == "35." and not second.cached and second.value == "Again 35."
+    assert not answer_module._answer_cache
+
+
+async def test_the_row_budget_counts_the_pipelines_an_answer_is_chained_to(source, cached, monkeypatch):
+    from lumen.filters.base import ConstantFilter
+
+    upstream = Pipeline(source=source, table="orders")
+    south = upstream.chain(filters=[ConstantFilter(field="region", value="south")])
+    assert len(south.data) == 1 and len(upstream.data) == 3
+    assert answer_module._DetachedPipeline.detach(south, source).rows == 4
+    monkeypatch.setattr(answer_module, "_ANSWER_CACHE_ROWS", 1)
+    model = Scripted(*CHART_TURN).model
+    answer = await aask(source, "Totals by region?", llm=model)
+    assert answer.status == "success" and not answer_module._answer_cache
+
+
+@pytest.mark.parametrize("value", [
+    pytest.param(lambda: __import__("collections").OrderedDict(mode="alpha"), id="OrderedDict"),
+    pytest.param(lambda: __import__("collections").defaultdict(str, mode="alpha"), id="defaultdict"),
+    pytest.param(lambda: {"alpha"}, id="set"),
+    pytest.param(lambda: bytearray(b"alpha"), id="bytearray"),
+    pytest.param(lambda: __import__("types").SimpleNamespace(mode="alpha"), id="object"),
+])
+def test_model_settings_are_keyed_only_by_plain_values(source, value):
+    model = Scripted().model
+    settings = {"extra_body": {"mode": "alpha"}}
+    model._settings = settings
+
+    def key():
+        return answer_module._cache_key(source, "Total?", AgentBackend(model, source, None), None)
+
+    cold = key()
+    settings["extra_body"]["mode"] = "beta"
+    assert cold is not None and key() not in (None, cold)
+    model._settings = {"extra_body": value()}
+    assert key() is None
+
+
+async def test_changing_an_unkeyable_setting_in_place_asks_again(source, cached):
+    from collections import OrderedDict
+
+    async def mode(messages, info):
+        yield info.model_settings["extra_body"]["mode"]
+
+    model = FunctionModel(stream_function=mode, model_name="modes")
+    model._settings = {"extra_body": OrderedDict(mode="alpha")}
+    first = await aask(source, "Mode?", llm=model)
+    model._settings["extra_body"]["mode"] = "beta"
+    second = await aask(source, "Mode?", llm=model)
+    assert (first.value, second.value) == ("alpha", "beta") and not second.cached
+
+
+@pytest.mark.parametrize("spellings", [("ORDERS", "orders"), ("orders", "ORDERS"), ("orders", "orders")])
+@pytest.mark.parametrize("stops", ["parent", "child", None])
+def test_every_reader_of_a_mirror_gets_its_new_rows_under_its_own_name(spellings, stops):
+    import pandas as pd
+
+    upstream = Pipeline(source=DuckDBSource(uri=":memory:", tables=TABLES), table="orders")
+    parent = DuckDBSource(uri=":memory:", mirrors={spellings[0]: upstream})
+    child = DuckDBSource(_connection=parent._connection, _views=parent._views, mirrors={spellings[1]: upstream})
+    readers = [(parent, spellings[0]), (child, spellings[1])]
+    for reader, table in readers:
+        assert reader.get(table)["amount"].sum() == 35
+        assert list(reader.get(table, amount=10)["amount"]) == [10]
+    stopped = {"parent": parent, "child": child}.get(stops)
+    if stopped is not None:
+        stopped.stop_mirroring()
+    upstream.data = pd.DataFrame({"region": ["north"], "amount": [8]})
+    for reader, table in readers:
+        if reader is stopped:
+            continue
+        assert list(reader.get(table)["amount"]) == [8]
+        assert reader.get(table, amount=10).empty and list(reader.get(table, amount=8)["amount"]) == [8]
+        assert reader.execute(f'SELECT SUM(amount) AS total FROM "{table}"')["total"][0] == 8
+
+
+@pytest.mark.parametrize("other", ["frame", "same pipeline"])
+def test_mirrors_differing_beyond_ascii_case_are_two_tables(other):
+    import pandas as pd
+
+    summer = Pipeline(source=DuckDBSource(uri=":memory:", tables=TABLES), table="orders")
+    first = pd.DataFrame({"region": ["south"], "amount": [1]}) if other == "frame" else summer
+    source = DuckDBSource(uri=":memory:", mirrors={"ÉTÉ": first, "été": summer})
+
+    def total(table):
+        return source.execute(f'SELECT SUM(amount) AS total FROM "{table}"')["total"][0]
+
+    assert (total("ÉTÉ"), total("été")) == (1 if other == "frame" else 35, 35)
+    summer.data = pd.DataFrame({"region": ["north"], "amount": [8]})
+    assert (total("ÉTÉ"), total("été")) == (1 if other == "frame" else 8, 8)
+    source.close()
+
+
+@pytest.mark.parametrize("param", [
+    pytest.param(lambda: bytearray(b"abc"), id="BLOB"),
+    pytest.param(lambda: [["a", "b"]], id="nested list"),
+    pytest.param(lambda: {"k": ["v"]}, id="dict"),
+])
+def test_cached_sql_parameters_are_copied_on_detach_and_attach(source, param):
+    import copy
+
+    value = param()
+    derived = source.create_sql_expr_source({"one": "SELECT ? AS x"}, params={"one": [value]}, materialize=False)
+    pipeline = Pipeline(source=derived, table="one")
+    detached = answer_module._DetachedPipeline.detach(pipeline, source)
+    original = copy.deepcopy(value)
+    first, second = detached.attach(source), detached.attach(source)
+    for changed in (derived.table_params["one"][0], first.source.table_params["one"][0]):
+        if isinstance(changed, bytearray):
+            changed[0] = ord("*")
+        elif isinstance(changed, list):
+            changed[0].append("z")
+        else:
+            changed["k"].append("z")
+    assert detached.tables[1]["one"][0] == original
+    assert second.source.table_params["one"][0] == original
+
+
+@pytest.mark.parametrize("dtype", [object, [("v", object)]], ids=["object", "record"])
+def test_cached_sql_parameters_with_objects_in_arrays_are_copied_on_detach_and_attach(source, dtype):
+    import numpy as np
+
+    value = np.empty(1, dtype=dtype)
+    (value["v"] if value.dtype.names else value)[0] = [1, 2]
+    derived = source.create_sql_expr_source({"one": "SELECT ? AS x"}, params={"one": [value]}, materialize=False)
+    detached = answer_module._DetachedPipeline.detach(Pipeline(source=derived, table="one"), source)
+    first, second = detached.attach(source), detached.attach(source)
+
+    def item(params):
+        array = params["one"][0]
+        return (array["v"] if array.dtype.names else array)[0]
+
+    item(derived.table_params).append(3)
+    item(first.source.table_params).append(4)
+    assert item(detached.tables[1]) == item(second.source.table_params) == [1, 2]
+    assert item(first.source.table_params) == [1, 2, 4] and item(derived.table_params) == [1, 2, 3]
+
+
+@pytest.mark.parametrize("value", [threading.Lock(), object(), lambda: None, [threading.Lock()], (object(),)])
+def test_sql_parameters_the_cache_cannot_copy_keep_the_answer_out(value):
+    from lumen.agent.headless import plain_copy
+
+    with pytest.raises(TypeError):
+        plain_copy({"one": [value]}, strict=True)
+
+
+@pytest.mark.parametrize("value", [threading.Lock(), [threading.Lock()], {"k": (threading.Lock(),)}])
+def test_cached_pipeline_values_deepcopy_cannot_copy_keep_the_answer_out(value):
+    from lumen.agent.headless import deep_copy, own_pipeline_params
+
+    with pytest.raises(TypeError):
+        deep_copy(({"one": "SELECT ? AS x"}, {"one": [value]}), strict=True)
+    with pytest.raises(TypeError):
+        own_pipeline_params({"schema": {"one": value}}, strict=True)
+
+
+def _filtered_answer(source):
+    from lumen.filters.base import ConstantFilter
+    from lumen.transforms.sql import SQLFilter
+
+    pipeline = Pipeline(
+        source=source, table="orders", filters=[ConstantFilter(field="region", value=["north"])],
+        sql_transforms=[SQLFilter(conditions=[("amount", [10])])],
+    )
+    return answer_module.Answer(
+        _backend=AgentBackend(Scripted().model, source, None), pipeline=pipeline, question="Orders?",
+        spec=dict(SPEC), result=[{"amount": [10]}], status="success",
+    )
+
+
+def _answer_state(answer):
+    pipeline = answer.pipeline
+    return (
+        [step.conditions for step in pipeline.sql_transforms], [step.value for step in pipeline.filters],
+        len(pipeline.transforms), pipeline.schema, answer.spec, answer.result, pipeline.data.to_dict("records"),
+    )
+
+
+@pytest.mark.parametrize("change", [
+    pytest.param(lambda a: a.pipeline.sql_transforms[0].conditions[0][1].append(5), id="SQLFilter condition"),
+    pytest.param(lambda a: a.pipeline.sql_transforms[0].conditions.append(("region", ["south"])), id="SQLFilter conditions"),
+    pytest.param(lambda a: a.pipeline.filters[0].value.append("south"), id="Filter value"),
+    pytest.param(lambda a: a.pipeline.filters.append(a.pipeline.filters[0]), id="pipeline filters"),
+    pytest.param(lambda a: a.pipeline.sql_transforms.clear(), id="pipeline sql_transforms"),
+    pytest.param(lambda a: a.pipeline.transforms.append(None), id="pipeline transforms"),
+    pytest.param(lambda a: a.pipeline.schema["amount"].update(type="string"), id="schema"),
+    pytest.param(lambda a: a.spec["encoding"]["x"].update(field="amount"), id="spec"),
+    pytest.param(lambda a: a.result[0]["amount"].append(5), id="result"),
+])
+@pytest.mark.parametrize("changed", ["original", "hit"])
+def test_changing_any_part_of_a_hit_or_its_original_changes_no_other_answer(source, change, changed):
+    answer = _filtered_answer(source)
+    expected = copy.deepcopy(_answer_state(answer))
+    assert expected[-1] == [{"region": "north", "amount": 10}]
+    entry = answer._cache_entry()
+    hit = entry._cached_copy(answer._backend, source)
+    assert _answer_state(hit) == expected
+    change(answer if changed == "original" else hit)
+    others = [entry._cached_copy(answer._backend, source)]
+    if changed == "hit":
+        others.append(answer)
+    for other in others:
+        assert _answer_state(other) == expected
+
+
+@pytest.mark.parametrize("strict", [False, True])
+def test_a_frame_whose_attrs_cannot_be_copied_is_kept_live_and_refused_by_the_cache(strict):
+    import pandas as pd
+
+    from lumen.agent.headless import copy_frame, snapshot_pipeline
+
+    frame = pd.DataFrame({"x": [1, 2]})
+    frame.attrs["lock"] = threading.Lock()
+    if strict:
+        with pytest.raises(TypeError):
+            copy_frame(frame, strict=True)
+    else:
+        assert copy_frame(frame) is frame
+        pipeline = Pipeline(source=DuckDBSource(uri=":memory:", tables=TABLES), table="orders")
+        pipeline.param.update(data=frame)
+        assert snapshot_pipeline(pipeline).data is frame

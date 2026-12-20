@@ -9,9 +9,14 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import dataclasses
+import datetime
+import decimal
+import enum
 import os
 import re
 import time
+import uuid
 
 from collections.abc import (
     Callable, Iterable, Iterator, Mapping, Sequence,
@@ -19,6 +24,9 @@ from collections.abc import (
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from typing import Any
+
+import numpy as np
+import pandas as pd
 
 from panel_agents import events as ev
 from panel_agents.adapters.pydantic_ai import AgentRunner, ModelTraceRecorder
@@ -33,8 +41,6 @@ from pydantic_ai.messages import (
 from pydantic_ai.models.function import DeltaToolCall, FunctionModel
 from pydantic_ai.models.wrapper import WrapperModel
 
-from ..ai.tool_trace import ToolCall
-from ..ai.usage import Usage, UsageCollector
 from ..data.sql import Disclosure
 from ..documents import DocumentError, DocumentLibrary
 from ..documents.text import TextLibrary
@@ -45,6 +51,7 @@ from ..flowdash import (
 from ..flowdash.access import parse_analysis_access
 from ..pipeline import Pipeline
 from ..sources.base import Source
+from ..usage import ToolCall, Usage, UsageCollector
 from . import _graph
 from ._graph import node_sql
 from .assistant import create_agent, create_document_agent
@@ -602,11 +609,167 @@ class AnswerParts:
     """The name of the node that answers the turn, see ``answer_shown``."""
 
 
-def _copy_step(step: Any) -> Any:
-    """A new filter or transform like ``step``, so a pipeline clone doesn't follow changes to ``step``."""
-    values = {name: copy.copy(value) if isinstance(value, (list, dict)) else value
-              for name, value in step.param.values().items() if name != "name"}
-    return type(step)(**values)
+# Values that cannot be changed in place, so every copy may share them
+_IMMUTABLE_VALUES = (
+    str, bytes, int, float, complex, bool, type(None), type, decimal.Decimal, datetime.date,
+    datetime.time, datetime.timedelta, datetime.tzinfo, uuid.UUID, enum.Enum, range,
+    np.number, np.bool_, np.datetime64, np.timedelta64,
+)
+
+
+def plain_copy(value: Any, strict: bool = False) -> Any:
+    """
+    ``value`` with its lists, tuples, dicts, sets, bytearrays, arrays and
+    frozen dataclasses rebuilt at every depth, so it shares nothing that
+    can be changed in place. Anything else, e.g. a Source, is shared, or
+    with ``strict`` raises TypeError.
+    """
+    kind = type(value)
+    if isinstance(value, _IMMUTABLE_VALUES):
+        return value
+    if kind is dict:
+        return {plain_copy(key, strict): plain_copy(item, strict) for key, item in value.items()}
+    if kind in (list, tuple, set, frozenset):
+        return kind(plain_copy(item, strict) for item in value)
+    if issubclass(kind, tuple) and hasattr(kind, "_make"):
+        return kind._make(plain_copy(item, strict) for item in value)
+    if kind is bytearray:
+        return bytearray(value)
+    if kind is np.ndarray:
+        if not value.dtype.hasobject:
+            return value.copy()
+        if value.dtype != object:
+            # e.g. a structured array with an object field
+            return deep_copy(value, strict)
+        # e.g. the values of a LIST column in a schema's enum
+        copied = np.empty(value.shape, dtype=object)
+        for index, item in np.ndenumerate(value):
+            copied[index] = plain_copy(item, strict)
+        return copied
+    if dataclasses.is_dataclass(value) and kind.__dataclass_params__.frozen:
+        fields = dataclasses.fields(value)
+        if all(f.init for f in fields):
+            return dataclasses.replace(value, **{f.name: plain_copy(getattr(value, f.name), strict) for f in fields})
+    if strict:
+        raise TypeError(f"Cannot copy a {kind.__qualname__}.")
+    return value
+
+
+def deep_copy(value: Any, strict: bool = False) -> Any:
+    """
+    ``copy.deepcopy`` of ``value``; one it cannot copy, e.g. a lock, is
+    shared, or with ``strict`` raises TypeError.
+    """
+    try:
+        return copy.deepcopy(value)
+    except Exception as e:
+        if strict:
+            raise TypeError(f"Cannot copy a {type(value).__qualname__}: {e}") from e
+        return value
+
+
+def copy_component(component: Any, strict: bool = False, **overrides) -> Any:
+    """
+    A new Lumen filter, transform or view with the settings of ``component``,
+    copied by ``plain_copy``, so it follows no later change to ``component``.
+    A None the parameter cannot take is left out, so it gets its default.
+    """
+    values = {
+        name: plain_copy(value, strict) for name, value in component.param.values().items()
+        if name != "name" and (value is not None or component.param[name].allow_None)
+    }
+    return type(component)(**{**values, **overrides})
+
+
+_IMMUTABLE_CELLS = (str, bytes, int, float, bool, type(None))
+
+
+def _immutable_frame(data: Any) -> bool:
+    module = type(data).__module__.split(".")[0]
+    return data is None or (module == "pyarrow" and type(data).__name__ in ("Table", "RecordBatch", "ChunkedArray"))
+
+
+def copy_frame(data: Any, strict: bool = False) -> Any:
+    """
+    ``data`` with its own rows: a pandas frame copied down to the lists,
+    dicts and arrays in its cells, e.g. a DuckDB LIST or STRUCT column,
+    which ``DataFrame.copy`` shares, a polars frame cloned, and an arrow
+    table, which cannot be changed in place, as is. Any other kind of
+    data, and a frame whose attrs cannot be copied, is returned as is, and
+    a cell that cannot be copied, e.g. one holding a lock, is shared; with
+    ``strict`` each of these raises TypeError.
+    """
+    if not isinstance(data, pd.DataFrame | pd.Series):
+        if type(data).__module__.split(".")[0] == "polars" and type(data).__name__ in ("DataFrame", "Series"):
+            return data.clone()
+        if strict and not _immutable_frame(data):
+            raise TypeError(f"Cannot copy the rows of a {type(data).__qualname__}.")
+        return data
+    try:
+        copied = data.copy()
+    except Exception as e:
+        # pandas copies attrs deeply, so one holding e.g. a lock cannot be copied
+        if strict:
+            raise TypeError(f"Cannot copy the {type(data).__qualname__}: {e}") from e
+        return data
+    is_series = isinstance(copied, pd.Series)
+    # By position: a frame may have two columns with one label
+    for position in range(1 if is_series else copied.shape[1]):
+        column = copied if is_series else copied.iloc[:, position]
+        if column.dtype != object:
+            continue
+        cells = pd.Series(
+            [_copy_cell(cell, strict) for cell in column], index=column.index, dtype=object,
+        )
+        if is_series:
+            copied = cells.rename(copied.name)
+        else:
+            copied.isetitem(position, cells)
+    return copied
+
+
+def _copy_cell(cell: Any, strict: bool) -> Any:
+    if isinstance(cell, _IMMUTABLE_CELLS):
+        return cell
+    try:
+        return copy.deepcopy(cell)
+    except Exception as e:
+        if strict:
+            raise TypeError(f"Cannot copy a {type(cell).__qualname__} in the rows: {e}") from e
+        return cell
+
+
+_PIPELINE_STEPS = ("filters", "transforms", "sql_transforms")
+
+
+def own_pipeline_params(params: dict[str, Any], strict: bool = False) -> dict[str, Any]:
+    """
+    A pipeline's parameters, but its name, source and upstream pipeline,
+    with their own copy of its rows and steps and a deep copy of every other
+    value, e.g. its schema. With ``strict``, rows or settings that cannot be
+    copied raise TypeError, see ``copy_frame``, ``plain_copy`` and ``deep_copy``.
+    """
+    return {
+        name: copy_frame(value, strict=strict) if name == "data"
+        else [copy_component(step, strict) for step in value] if name in _PIPELINE_STEPS
+        # The pipeline wraps a plain dict in its own schema type again
+        else deep_copy(dict(value), strict) if name == "schema" and isinstance(value, dict)
+        else deep_copy(value, strict)
+        for name, value in params.items() if name not in ("name", "source", "pipeline")
+    }
+
+
+def snapshot_pipeline(pipeline: Pipeline) -> Pipeline:
+    """
+    A clone of ``pipeline`` with its own copies of its rows, down to the
+    values in them where they can be copied, its schema, filters and
+    transforms and any pipeline it is chained to, so a change to either
+    reaches no other.
+    """
+    return pipeline.clone(
+        pipeline=None if pipeline.pipeline is None else snapshot_pipeline(pipeline.pipeline),
+        **own_pipeline_params(pipeline.param.values()),
+    )
 
 
 def answer_parts(session: AgentSession, turn: TurnResult) -> AnswerParts:
@@ -618,10 +781,7 @@ def answer_parts(session: AgentSession, turn: TurnResult) -> AnswerParts:
     reading = read_turn(session, turn)
     pipeline = _node_pipeline(session.ops, reading.data) if reading.data is not None else None
     if pipeline is not None:
-        pipeline = pipeline.clone(**{
-            steps: [_copy_step(step) for step in getattr(pipeline, steps)]
-            for steps in ("filters", "transforms", "sql_transforms")
-        })
+        pipeline = snapshot_pipeline(pipeline)
     spec = copy.deepcopy(reading.specs[-1]) if reading.specs and reading.specs[-1] else None
     return AnswerParts(
         status="error" if reading.errors else "success",
