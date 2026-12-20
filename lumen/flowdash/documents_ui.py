@@ -96,7 +96,7 @@ class _ScanCard:
         held = state.startswith("held_")
         stage = "Paused" if held else "Awaiting confirmation" if state == "paused" else state.capitalize()
         done = scan.files - scan.queued
-        self.summary.object = f"{done:,} of {scan.files:,} processed · {scan.queued:,} queued · {_bytes(scan.size)}"
+        self.summary.object = f"{done:,d} of {scan.files:,d} processed · {scan.queued:,d} queued · {escape_markdown(_bytes(scan.size))}"
         if scan.ocr_language:
             self.summary.object += f" · Local OCR ({scan.ocr_language})"
         self.progress.visible = bool(scan.files)
@@ -106,7 +106,7 @@ class _ScanCard:
             problems.append("This folder exceeds the discovery limit. Confirm to continue, or cancel and narrow the folder.")
         elif state == "failed" and not problems:
             problems.append("Discovery stopped. Check the mount and folder access, then sync again.")
-        self.problems.object = "\n\n".join(problems)
+        self.problems.object = "\n\n".join(map(escape_markdown, problems))
         self.problems.visible = bool(problems)
         if state == "paused":
             actions = {"confirm", "cancel"}
@@ -119,7 +119,7 @@ class _ScanCard:
             actions = {"cancel"}
         else:
             actions = {"sync", "retry"} if scan.errors and state == "failed" else {"sync"}
-        self.heading.object = f"**{escape_markdown(scan.alias)}** · {scan.collection[:8]} · {stage}"
+        self.heading.object = f"**{escape_markdown(scan.alias)}** · {escape_markdown(scan.collection[:8])} · {escape_markdown(stage)}"
         for key, button in self.buttons.items():
             button.visible = key in actions
             button.disabled = scan.running and key not in ("pause", "cancel")
@@ -352,7 +352,7 @@ class DocumentsView(pn.viewable.Viewer):
             suffix = " or more. Sync will pause for confirmation." if over else ""
             message = f"{count:,} PDFs · {_bytes(size)}{suffix}"
         if choice == self._folder():
-            self.estimate.object = message
+            self.estimate.object = escape_markdown(message)
 
     async def _start(self, event):
         if self.start.disabled:
@@ -635,7 +635,7 @@ class DocumentsView(pn.viewable.Viewer):
         total = snapshot.matches
         self.previous.disabled = self._offset == 0
         self.next.disabled = self._offset + len(rows) >= total
-        self.range.object = f"{self._offset + 1} to {self._offset + len(rows)} of {total}" if rows else "No matching documents"
+        self.range.object = f"{self._offset + 1:,d} to {self._offset + len(rows):,d} of {total:,d}" if rows else "No matching documents"
 
     def __panel__(self):
         return self._layout
