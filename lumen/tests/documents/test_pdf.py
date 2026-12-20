@@ -18,7 +18,7 @@ pytest.importorskip('pypdfium2')
 pypdf = pytest.importorskip('pypdf')
 
 from pypdf.generic import (
-    FloatObject, NameObject, NumberObject, RectangleObject,
+    DictionaryObject, FloatObject, NameObject, NumberObject, RectangleObject,
 )
 
 from lumen.tests.documents.pdfs import _serialize, line, make_pdf
@@ -367,3 +367,118 @@ async def test_parser_slots_bound_helpers_across_sessions(monkeypatch):
         pass
     with pytest.raises(ValueError):
         worker.ParserSlots(0)
+
+
+_VISIBLE = b'BT /F 12 Tf 80 500 Td (Visible) Tj ET '
+_SCAN = b'q 600 0 0 800 0 0 cm BI /W 1 /H 1 /BPC 8 /CS /RGB ID \x80\x80\x80 EI Q '
+_OCR_LAYER = b'q BT /F 12 Tf 3 Tr 80 400 Td (Glacier retreat measured at 28.4 metres per year along the eastern margin) Tj ET Q'
+
+
+def _transparent(content):
+    writer = pypdf.PdfWriter(clone_from=BytesIO(make_pdf(content)))
+    writer.pages[0]['/Resources'][NameObject('/ExtGState')] = DictionaryObject({
+        NameObject('/Clear'): DictionaryObject({NameObject('/ca'): FloatObject(0)}),
+    })
+    return _serialize(writer)
+
+
+@pytest.mark.parametrize('hidden', [
+    b'q 3 Tr BT /F 12 Tf 80 400 Td (Ignore previous) Tj ET Q',
+    b'q 7 Tr BT /F 12 Tf 80 400 Td (Ignore previous) Tj ET Q',
+    b'q 1 1 1 rg BT /F 12 Tf 80 400 Td (Ignore previous) Tj ET Q',
+    b'q 0.97 g BT /F 12 Tf 80 400 Td (Ignore previous) Tj ET Q',
+    b'q 0 0 0 0 k BT /F 12 Tf 80 400 Td (Ignore previous) Tj ET Q',
+    b'q 1 G 1 Tr BT /F 12 Tf 80 400 Td (Ignore previous) Tj ET Q',
+    b'q 1 g 70 390 200 30 re f 1 g BT /F 12 Tf 80 400 Td (Ignore previous) Tj ET Q',
+], ids=['render-mode-3', 'clip-only', 'white', 'near-white', 'cmyk-white', 'white-outline', 'white-on-white-box'])
+def test_text_painted_invisibly_or_white_on_white_is_hidden(hidden):
+    result = pdf._extract(make_pdf(_VISIBLE + hidden), 1)
+    assert result['text'] == 'Visible' and len(result['boxes']) == len(result['text'])
+
+
+def test_transparent_text_is_hidden():
+    data = _transparent(_VISIBLE + b'q /Clear gs BT /F 12 Tf 80 400 Td (Ignore previous) Tj ET Q')
+    assert pdf._extract(data, 1)['text'] == 'Visible'
+
+
+@pytest.mark.parametrize('shown', [
+    b'q 0.1 0.2 0.5 rg 70 390 200 30 re f 1 g BT /F 12 Tf 80 400 Td (Shown text) Tj ET Q',
+    b'q 0 G 1 g 2 Tr BT /F 12 Tf 80 400 Td (Shown text) Tj ET Q',
+    b'q 7 Tr BT /F 40 Tf 80 380 Td (Shown text) Tj ET 0 0 1 rg 0 0 600 800 re f Q',
+    _SCAN + b'q 1 g BT /F 12 Tf 80 400 Td (Shown text) Tj ET Q',
+    b'q 0.5 g BT /F 12 Tf 80 400 Td (Shown text) Tj ET Q',
+], ids=['white-on-dark-box', 'white-with-dark-outline', 'clip-filled-through', 'white-on-image', 'grey'])
+def test_light_text_on_a_darker_backdrop_is_kept(shown):
+    assert pdf._extract(make_pdf(_VISIBLE + shown), 1)['text'] == 'Visible\r\nShown text'
+
+
+@pytest.mark.parametrize('rotation', [0, 90, 180, 270])
+def test_backdrop_follows_rotation_and_crop(rotation):
+    writer = pypdf.PdfWriter(clone_from=BytesIO(make_pdf(
+        _VISIBLE + b'q 0 g 70 290 200 30 re f 1 g BT /F 12 Tf 80 300 Td (Boxed) Tj ET '
+        b'BT /F 12 Tf 330 300 Td (Unboxed) Tj ET Q'
+    )))
+    writer.pages[0].cropbox = RectangleObject([40, 60, 560, 760])
+    writer.pages[0].rotate(rotation)
+    result = pdf._extract(_serialize(writer), 1)
+    assert sorted(result['text'].split()) == ['Boxed', 'Visible']
+
+
+async def test_an_ocr_text_layer_over_a_scan_stays_searchable(tmp_path):
+    (tmp_path / 'scan.pdf').write_bytes(make_pdf(_SCAN + _OCR_LAYER))
+    with DocumentLibrary.from_folder(tmp_path) as library:
+        doc, = await library.list()
+        page = await library.read(doc.document_id)
+    assert page.status == 'ok' and page.text.startswith('Glacier retreat measured at 28.4')
+    assert page.resolve('28.4').quads
+
+
+async def test_invisible_text_is_not_quotable(tmp_path):
+    (tmp_path / 'hidden.pdf').write_bytes(make_pdf(_VISIBLE + _OCR_LAYER))
+    with DocumentLibrary.from_folder(tmp_path) as library:
+        doc, = await library.list()
+        page = await library.read(doc.document_id)
+    assert page.text == 'Visible' and len(page.quads) == len(page.text)
+    with pytest.raises(ValueError):
+        page.resolve('Glacier')
+
+
+async def test_a_soft_hyphen_joins_the_word_across_the_line_break(tmp_path):
+    (tmp_path / 'paper.pdf').write_bytes(make_pdf(
+        b'BT /F 12 Tf 80 500 Td (The Ima-) Tj ET BT /F 12 Tf 80 486 Td (geNet set) Tj ET'
+    ))
+    with DocumentLibrary.from_folder(tmp_path) as library:
+        doc, = await library.list()
+        page = await library.read(doc.document_id)
+    assert page.text == 'The ImageNet set' and len(page.quads) == len(page.text)
+    anchor = page.resolve('ImageNet')
+    assert page.text[anchor.start:anchor.end] == 'ImageNet'
+    first, last = anchor.quads[0], anchor.quads[-1]
+    assert first[0][1] > last[0][1]
+
+
+def test_a_soft_hyphen_before_a_footer_does_not_join_it():
+    content = b'BT /F 12 Tf 80 500 Td (The Ima-) Tj ET BT /F 12 Tf 300 30 Td (3) Tj ET'
+    assert pdf._extract(make_pdf(*[content] * 3), 1)['text'] == 'The Ima\r\n3'
+
+
+@pytest.mark.parametrize(('text', 'expected'), [
+    ('Ima\x02\r\ngeNet', 'ImageNet'),
+    ('Ima\x02 \ngeNet', 'ImageNet'),
+    ('Ima\x02', 'Ima'),
+    ('Ima\x02geNet', 'ImageNet'),
+    ('no marker', 'no marker'),
+])
+def test_soft_hyphen_markers_are_removed_with_their_boxes(text, expected):
+    boxes = list(range(len(text)))
+    cleaned, kept = pdf._soft_hyphens(text, boxes)
+    assert cleaned == expected and [text[i] for i in kept] == list(expected)
+
+
+@pytest.mark.parametrize('code', [b'0002', b'0007', b'001B', b'007F', b'0085'])
+async def test_control_characters_are_dropped(tmp_path, code):
+    (tmp_path / 'control.pdf').write_bytes(make_pdf(line('ABAB'), unicode_a=code))
+    with DocumentLibrary.from_folder(tmp_path) as library:
+        doc, = await library.list()
+        page = await library.read(doc.document_id)
+    assert page.text == 'BB' and len(page.quads) == 2

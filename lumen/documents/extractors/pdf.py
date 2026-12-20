@@ -34,6 +34,22 @@ HIDDEN = frozenset([*range(0x202A, 0x202F), *range(0x2066, 0x206A), *range(0xE00
 # A font box shorter or narrower than this, in PDF units, is too small to read at any normal zoom.
 MIN_HEIGHT = 1.0
 MIN_WIDTH = 0.5
+# PDFium's marker for a hyphen it found at the end of a line, e.g. one pdfTeX added to break a word.
+SOFT_HYPHEN = '\x02'
+_SOFT_HYPHEN = re.compile(SOFT_HYPHEN + r'(?:[ \t]*(?:\r?\n|\Z))?')
+_HYPHENATED = re.compile(SOFT_HYPHEN + r'\s*\Z')
+# Control characters that can be part of page text; others are dropped.
+CONTROLS = frozenset('\t\n\r' + SOFT_HYPHEN)
+# Text render modes that fill or stroke glyphs. Mode 3 paints nothing and mode 7 only clips what follows.
+_FILL_MODES = frozenset({0, 2, 4, 6})
+_STROKE_MODES = frozenset({1, 2, 5, 6})
+_CLIP_MODE = 7
+# A colour whose RGB channels are all at least this light cannot be read on a white page.
+_WHITE = 240
+# Light glyphs count as readable when the page under them is at least this dark somewhere.
+_BACKDROP = 200
+# Bound the bitmap used to look under light text.
+_BACKDROP_PIXELS = 4_000_000
 
 
 def _lower(resource, kind, value):
@@ -84,6 +100,7 @@ class _Run:
     start: int
     obj: int | None
     font_box: tuple | None = None
+    ink: str = 'dark'
 
 
 @dataclass
@@ -118,8 +135,78 @@ def _visible_font_box(textpage, index, char, bounds, visible):
     return font_box
 
 
-def _glyphs(textpage, raw, visible):
-    """Text and boxes of the glyphs a reader can see, dropping hidden characters and placements."""
+def _color(getter, obj):
+    r, g, b, a = (ctypes.c_uint() for _ in range(4))
+    if not getter(obj, r, g, b, a):
+        return None
+    return r.value, g.value, b.value, a.value
+
+
+def _ink(raw, obj):
+    """'none' when a text object paints nothing, 'light' when it may not stand out from the page, else 'dark'."""
+    obj = ctypes.cast(obj, raw.FPDF_PAGEOBJECT)
+    mode = raw.FPDFTextObj_GetTextRenderMode(obj)
+    if mode < 0:
+        return 'dark'
+    if mode == _CLIP_MODE:
+        # Glyphs show only where something is painted through them, like an image.
+        return 'light'
+    colors = []
+    if mode in _FILL_MODES:
+        colors.append(_color(raw.FPDFPageObj_GetFillColor, obj))
+    if mode in _STROKE_MODES:
+        colors.append(_color(raw.FPDFPageObj_GetStrokeColor, obj))
+    # Colours PDFium cannot report as RGB, like patterns, are treated as readable.
+    colors = [c for c in colors if c is None or c[3]]
+    if not colors:
+        return 'none'
+    if all(c is not None and min(c[:3]) >= _WHITE for c in colors):
+        return 'light'
+    return 'dark'
+
+
+class _Backdrop:
+    """Decide whether glyphs that paint nothing, or may not stand out, can be seen on their page."""
+
+    def __init__(self, page, raw, visible):
+        self.page, self.raw, self.visible = page, raw, visible
+        self._scan = self._bitmap = None
+
+    def shows(self, ink, bounds):
+        if ink == 'none':
+            # OCR tools put the recognised text over the scan in render mode 3.
+            if self._scan is None:
+                self._scan = _covered(self.page, self.raw, self.visible, .5)
+            return self._scan
+        return self._dark_under(bounds)
+
+    def _dark_under(self, bounds):
+        if self._bitmap is None:
+            width, height = self.page.get_width(), self.page.get_height()
+            scale = min(1, math.sqrt(_BACKDROP_PIXELS / max(1, width * height)))
+            self._bitmap = self.page.render(scale=scale, grayscale=True)
+        bitmap, raw = self._bitmap, self.raw
+        x, y = ctypes.c_int(), ctypes.c_int()
+        left, bottom, right, top = bounds
+        # Sample inside the glyph box so neighbouring glyphs' antialiasing does not count.
+        for fx in (.25, .5, .75):
+            for fy in (.25, .5, .75):
+                raw.FPDF_PageToDevice(
+                    self.page, 0, 0, bitmap.width, bitmap.height, 0,
+                    left + (right - left) * fx, bottom + (top - bottom) * fy, x, y,
+                )
+                if 0 <= x.value < bitmap.width and 0 <= y.value < bitmap.height:
+                    if bitmap.buffer[y.value * bitmap.stride + x.value] < _BACKDROP:
+                        return True
+        return False
+
+    def close(self):
+        if self._bitmap is not None:
+            self._bitmap.close()
+
+
+def _glyphs(textpage, raw, visible, backdrop=None):
+    """Text and boxes of the glyphs a reader can see, dropping hidden characters, placements and ink."""
     count = textpage.count_chars()
     if count < 0:
         return {'error': 'corrupt'}
@@ -138,7 +225,8 @@ def _glyphs(textpage, raw, visible):
         # offsets: a surrogate pair advances only the former by two.
         obj = None if generated else ctypes.cast(raw.FPDFText_GetTextObject(textpage, i), ctypes.c_void_p).value
         if not runs or obj != runs[-1].obj:
-            runs.append(_Run(i, len(chars), obj))
+            ink = _ink(raw, obj) if obj and backdrop else 'dark'
+            runs.append(_Run(i, len(chars), obj, ink=ink))
         i += 1
         if 0xD800 <= code <= 0xDBFF and i < count:
             low = raw.FPDFText_GetUnicode(textpage, i)
@@ -148,11 +236,14 @@ def _glyphs(textpage, raw, visible):
         if 0xD800 <= code <= 0xDFFF or code > 0x10FFFF:
             return {'error': 'unmappable'}
         char = chr(code)
-        if code in HIDDEN:
+        if code in HIDDEN or (char not in CONTROLS and unicodedata.category(char) == 'Cc'):
+            continue
+        ink = runs[-1].ink
+        if ink == 'none' and not backdrop.shows(ink, bounds):
             continue
         if bounds is not None and not char.isspace():
             font_box = _visible_font_box(textpage, index, char, bounds, visible)
-            if font_box is None:
+            if font_box is None or (ink == 'light' and not backdrop.shows(ink, bounds)):
                 continue
             if runs[-1].font_box is None:
                 runs[-1].font_box = font_box
@@ -355,7 +446,11 @@ def _figures(page, raw, lines, text, tables, rotation):
 
 def _layout(document, page, number, visible, raw, tables):
     textpage = page.get_textpage()
-    result = _glyphs(textpage, raw, visible)
+    backdrop = _Backdrop(page, raw, visible)
+    try:
+        result = _glyphs(textpage, raw, visible, backdrop)
+    finally:
+        backdrop.close()
     if 'error' in result:
         return result
     text, boxes = result['text'], result['boxes']
@@ -364,23 +459,42 @@ def _layout(document, page, number, visible, raw, tables):
     tables = {tuple(region): _rotate(region, rotation) for region in tables}
     lines = _lines(textpage, result.pop('runs'), text, tables, rotation)
     if not lines:
+        result['text'], result['boxes'] = _soft_hyphens(text, boxes)
         return result
     _margins(document, number, crop, lines, text)
     lines = _order(lines, crop, tables)
     _figures(page, raw, lines, text, tables, rotation)
     output, glyphs, layout = [], [], []
+    previous = None
     for line in lines:
-        if output:
+        # A word hyphenated at the end of a line continues on the next line of the same kind.
+        joined = previous is not None and _HYPHENATED.search(text, previous.start, previous.end) and (
+            (previous.kind, previous.region) == (line.kind, line.region)
+        )
+        if output and not joined:
             output.append('\r\n')
             glyphs.extend((None, None))
         start = len(glyphs)
-        output.append(text[line.start:line.end])
-        glyphs.extend(boxes[line.start:line.end])
+        segment, segment_boxes = _soft_hyphens(text[line.start:line.end], boxes[line.start:line.end])
+        output.append(segment)
+        glyphs.extend(segment_boxes)
+        previous = line
         if line.kind != 'body':
             layout.append((start, len(glyphs), line.kind, line.region))
     if len(glyphs) > MAX_CHARS or len(layout) > MAX_LAYOUT:
         return {'error': 'output_limit'}
     return {'text': ''.join(output), 'boxes': glyphs, 'layout': layout}
+
+
+def _soft_hyphens(text, boxes):
+    """Drop soft hyphen markers, and the line break or trailing space after one, keeping boxes aligned."""
+    if SOFT_HYPHEN not in text:
+        return text, boxes
+    drop = set()
+    for match in _SOFT_HYPHEN.finditer(text):
+        drop.update(range(*match.span()))
+    kept = [i for i in range(len(text)) if i not in drop]
+    return ''.join(text[i] for i in kept), [boxes[i] for i in kept]
 
 
 def _scan_reason(page, raw, visible, text):
@@ -390,20 +504,25 @@ def _scan_reason(page, raw, visible, text):
         return 'encoding'
     if len(text.strip()) > 64:
         return None
+    # A small logo beside a short native title isn't a scan.
+    return 'image' if _covered(page, raw, visible, .5 if text.strip() else .05) else None
+
+
+def _covered(page, raw, visible, fraction):
+    """Whether images, including tiled scans, cover this fraction of the visible area."""
     l, b, r, t = visible
     area = (r - l) * (t - b)
     if area <= 0:
-        return None
-    # Include tiled scans. A small logo beside a short native title isn't a scan.
+        return False
     coverage = 0
     for i, image in enumerate(page.get_objects(filter=[raw.FPDF_PAGEOBJ_IMAGE])):
         if i >= _MAX_DRAWING_OBJECTS:
             break
         x, y, x1, y1 = _visible(visible, image.get_bounds())
         coverage += max(0, x1 - x) * max(0, y1 - y)
-        if coverage >= area * (.5 if text.strip() else .05):
-            return 'image'
-    return None
+        if coverage >= area * fraction:
+            return True
+    return False
 
 
 def _page(document, reader, number, raw, tables):
