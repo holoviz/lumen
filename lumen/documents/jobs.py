@@ -195,16 +195,21 @@ class JobQueue:
                     db.execute('UPDATE jobs SET priority=max(priority, ?) WHERE id=?', (priority, old['id']))
                     return old['id']
                 _finish(db, old['id'], 'cancelled', Failure.CHANGED)
-            job_id = uuid4().hex
-            db.execute(
-                'INSERT INTO jobs(collection_id,external_id,stage,profile,id,expected,generation,policy_revision,'
-                'title,trusted,blob_key,digest,size,priority,state,ready) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
-                (*key, job_id, target.expected.version if target.expected else None, target.generation,
-                 target.policy_revision, title, trusted, staged.install(), staged.digest, staged.size,
-                 priority, 'queued', self.clock()),
-            )
+            job_id = self._insert(db, target, staged, title, stage, profile, trusted, priority)
         if old:
             self._discard(old)
+        return job_id
+
+    def _insert(self, db, target, staged, title, stage, profile, trusted, priority):
+        job_id = uuid4().hex
+        db.execute(
+            'INSERT INTO jobs(collection_id,external_id,stage,profile,id,expected,generation,policy_revision,'
+            'title,trusted,blob_key,digest,size,priority,state,ready) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+            (target.collection_id, target.external_id, stage, profile, job_id,
+             target.expected.version if target.expected else None, target.generation,
+             target.policy_revision, title, trusted, staged.install(), staged.digest, staged.size,
+             priority, 'queued', self.clock()),
+        )
         return job_id
 
     def _discard(self, row):
@@ -346,17 +351,34 @@ class JobQueue:
         """Publish a validated trusted input and release its lease atomically."""
         return self._complete(lease, contained_profile=None)
 
-    def _complete(self, lease: Lease, *, contained_profile: str | None) -> Version:
-        with self.store.transaction(write=True) as db:
-            row = self._leased(db, lease)
-            target = self._target(db, row)
-            if not row['trusted'] and (
-                row['profile'] != contained_profile or not row['profile'].startswith(HOSTED_PROFILE)
-            ):
-                raise DocumentError('containment_required', 'Untrusted input requires a supported sandbox launcher.')
+    def _publication(self, db, lease, contained_profile):
+        row = self._leased(db, lease)
+        target = self._target(db, row)
+        if row['trusted']:
+            valid = contained_profile is None
+        else:
+            valid = row['profile'] == contained_profile and row['profile'].startswith(HOSTED_PROFILE)
+        if not valid:
+            raise DocumentError(Failure.CONTAINMENT, 'Job requires the matching parser and trust profile.')
+        staged = blobs.StagedBlob(self.store._directory / row['blob_key'], row['digest'], row['size'])
+        return row, target, staged
+
+    def _complete(self, lease: Lease, *, contained_profile: str | None, stage_index=None) -> Version:
+        candidate = None
+        if stage_index is None:
+            transaction = self.store.transaction(write=True)
+        else:
+            # Extract outside the writer lock. The index hands back its final transaction
+            # so the evidence, current version and job status become visible together.
+            with self.store.transaction() as db:
+                row, target, staged = self._publication(db, lease, contained_profile)
+            candidate = self.store._candidate(target, staged, row['profile'])
+            transaction = stage_index(candidate)
+        with transaction as db:
+            row, target, staged = self._publication(db, lease, contained_profile)
             key = row['blob_key']
-            staged = blobs.StagedBlob(self.store._directory / key, row['digest'], row['size'])
-            version = self.store._publish(db, target, staged, row['title'], row['profile'], installed_key=key)
+            version = self.store._publish(db, target, staged, row['title'], row['profile'],
+                                          installed_key=key, candidate=candidate)
             self._leased(db, lease)
             _finish(db, lease.id, 'succeeded')
             reused = db.execute('SELECT blob_key FROM versions WHERE version=?', (version.version,)).fetchone()[0] != key
