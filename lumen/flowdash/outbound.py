@@ -43,10 +43,10 @@ _HOST_SCHEMES = ("http", "https", "postgresql", "mysql", "mssql", "oracle")
 _DATABASE_SCHEMES = ("postgresql", "mysql", "mssql", "oracle")
 
 # A host name of DNS labels, with no room for a port, path, user or another URL part.
-_HOSTNAME = re.compile(r"^[\w-]+(\.[\w-]+)*$")
+_HOSTNAME = re.compile(r"[\w-]+(\.[\w-]+)*")
 
 # A bucket name as S3 and Google Cloud Storage give them; read as a host by an HTTPS address.
-_BUCKET = re.compile(r"^[a-z0-9][a-z0-9._-]{1,220}[a-z0-9]$")
+_BUCKET = re.compile(r"[a-z0-9][a-z0-9._-]{1,220}[a-z0-9]")
 
 # Query parameters of a database URL naming another host to connect to.
 _HOST_QUERY = ("host", "hostaddr")
@@ -84,9 +84,15 @@ def _resolve(host: str) -> list[str]:
     return list(dict.fromkeys(info[4][0] for info in socket.getaddrinfo(host, None)))
 
 
-def _address(text: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
+def _address(text: str, *, scoped: bool = False) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
+    # Only an address a resolver returned may carry an IPv6 zone (``fe80::1%eth0``); in a host
+    # someone typed, a ``%`` could hide the rest of a URL behind an address that looks bare.
+    if "%" in text:
+        if not scoped or ":" not in text:
+            return None
+        text = text.split("%", 1)[0]
     try:
-        address = ipaddress.ip_address(text.split("%", 1)[0])
+        address = ipaddress.ip_address(text)
     except ValueError:
         return None
     if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped is not None:
@@ -102,7 +108,7 @@ def _listed(host: str, addresses: Sequence[str], patterns: Sequence[str]) -> boo
             if fnmatch.fnmatchcase(host, pattern):
                 return True
             continue
-        found = [_address(a) for a in addresses]
+        found = [_address(a, scoped=True) for a in addresses]
         if found and all(a is not None and a in network for a in found):
             return True
     return False
@@ -113,12 +119,45 @@ def host_name(host: str) -> str:
     ``host`` as a bare, lower-case host name or address; raises
     ``OutboundError`` if it is none or carries another part of a URL.
     """
-    name = (host or "").strip().strip("[]").lower().rstrip(".")
+    name = (host or "").strip().lower()
+    if name.startswith("[") and name.endswith("]"):
+        if not isinstance(_address(name[1:-1]), ipaddress.IPv6Address):
+            raise OutboundError(f"{host!r} is not a host name.")
+        return name[1:-1]
+    name = name.rstrip(".")
     if not name:
         raise OutboundError("The connection names no host.")
-    if _address(name) is None and not _HOSTNAME.match(name):
+    if _address(name) is None and not _HOSTNAME.fullmatch(name):
         raise OutboundError(f"{host!r} is not a host name.")
     return name
+
+
+def endpoint_host(value: str) -> str:
+    """
+    The host of ``value``, a host name, ``host:port`` or an http(s) URL with
+    nothing past its host and port; raises ``OutboundError`` otherwise.
+    """
+    text = value.strip()
+    if "://" in text:
+        scheme, text = text.split("://", 1)
+        if scheme.lower() not in ("http", "https"):
+            raise OutboundError(f"{value!r} is not a host or an http(s) URL.")
+        text = text.rstrip("/")
+    if not text or any(char in text for char in "/?#@\\%"):
+        raise OutboundError(f"{value!r} is not a host or an http(s) URL.")
+    if text.startswith("["):
+        host, _, port = text.partition("]")
+        host += "]"
+        if port and not port.startswith(":"):
+            raise OutboundError(f"{value!r} is not a host or an http(s) URL.")
+        port = port[1:]
+    elif text.count(":") == 1:
+        host, port = text.split(":")
+    else:
+        host, port = text, ""
+    if port and not re.fullmatch(r"[0-9]{1,5}", port):
+        raise OutboundError(f"{value!r} is not a host and port number.")
+    return host_name(host)
 
 
 def operator_allows(host: str, environ: Mapping[str, str] | None = None, resolve: Resolver | None = None) -> bool:
@@ -167,7 +206,7 @@ def check_host(host: str, environ: Mapping[str, str] | None = None, resolve: Res
     if _listed(host, addresses, patterns):
         return
     for text in addresses:
-        address = _address(text)
+        address = _address(text, scoped=True)
         if address is None or not address.is_global or address.is_multicast:
             raise OutboundError(
                 f"{host} is an address on this server or its private network, which connections may not reach. "
@@ -197,9 +236,13 @@ def check_path(path: str | os.PathLike, environ: Mapping[str, str] | None = None
 def check_url(url: str, environ: Mapping[str, str] | None = None, resolve: Resolver | None = None) -> None:
     """Raise ``OutboundError`` unless the host of ``url`` is public or allowed."""
     try:
-        host = urlsplit(url).hostname
+        parsed = urlsplit(url)
+        host = parsed.hostname
     except ValueError:
         raise OutboundError("That is not a URL.") from None
+    # Browsers and urllib3 read a backslash as the end of the host, ``urlsplit`` does not.
+    if "\\" in parsed.netloc:
+        raise OutboundError("A URL's host may not contain a backslash.")
     check_host(host or "", environ, resolve)
 
 
@@ -215,7 +258,7 @@ def check_location(location: str, environ: Mapping[str, str] | None = None, reso
     scheme, rest = location.split("://", 1)
     scheme = scheme.lower()
     if scheme in _CLOUD_SCHEMES:
-        if not _BUCKET.match(rest.split("/", 1)[0]):
+        if not _BUCKET.fullmatch(rest.split("/", 1)[0]):
             raise OutboundError(f"{scheme}:// locations name a bucket, e.g. {scheme}://bucket/data.parquet.")
         return
     if scheme == "duckdb":
@@ -274,5 +317,5 @@ def _check_database_query(location: str, environ: Mapping[str, str] | None, reso
 
 __all__ = [
     "ALLOWED_HOSTS_ENV", "ALLOWED_PATHS_ENV", "OutboundError", "allowed_hosts", "allowed_paths", "check_host",
-    "check_location", "check_path", "check_url", "host_name", "operator_allows",
+    "check_location", "check_path", "check_url", "endpoint_host", "host_name", "operator_allows",
 ]

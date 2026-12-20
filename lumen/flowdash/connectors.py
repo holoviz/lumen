@@ -126,23 +126,11 @@ class Connector:
 
     def check_hosts(self, values: Mapping[str, str], environ: Mapping[str, str] | None = None) -> None:
         """Raise ``outbound.OutboundError`` if a host ``values`` connect to is one connections may not reach."""
-        from urllib.parse import urlsplit
-
-        from .outbound import OutboundError, _address, check_host
+        from .outbound import check_host, endpoint_host
 
         for name in self.hosts:
-            if not (value := (values.get(name) or "").strip()):
-                continue
-            if _address(value.strip("[]")) is not None:
-                check_host(value, environ)
-                continue
-            try:
-                host = urlsplit(value if "://" in value else f"//{value}").hostname
-            except ValueError:
-                host = None
-            if not host:
-                raise OutboundError(f"{value!r} is not a host or URL.")
-            check_host(host, environ)
+            if value := (values.get(name) or "").strip():
+                check_host(endpoint_host(value), environ)
 
 
 def _importable(*modules: str) -> bool:
@@ -444,6 +432,11 @@ def _postgres(values: dict[str, str]) -> Source:
         port = int(values.get("port") or 5432)
     except ValueError:
         raise ConnectorError("The port is not a number.") from None
+    # SQLAlchemy renders the host and database unquoted, so these characters would start URL options.
+    if any(char in values["host"] for char in "/?#@\\%&"):
+        raise ConnectorError("The host is a host name or address, without a path or options.")
+    if any(char in values["database"] for char in "/?#&"):
+        raise ConnectorError("The database is a name, without a path or options.")
     driver = "postgresql+psycopg2" if _importable("psycopg2") else "postgresql+psycopg"
     query = {"sslmode": values["sslmode"]} if values.get("sslmode") else {}
     url = URL.create(

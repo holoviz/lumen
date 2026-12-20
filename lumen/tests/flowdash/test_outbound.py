@@ -124,6 +124,8 @@ def test_the_operator_allows_hosts_by_name_pattern_or_network():
 @pytest.mark.parametrize("host", [
     "169.254.169.254/x.example.com", "attacker.example.com#.example.com", "attacker.example.com?.example.com",
     "127.0.0.1:8080/a.example.com", "user@169.254.169.254", "db example.com", "a\\b.example.com", "h1,h2",
+    "127.0.0.1%x@attacker.example.com/.example.com", "127.0.0.1%x@169.254.169.254/.example.com",
+    "fe80::1%eth0@169.254.169.254/.example.com", "a.example.com\n.", "[::1", "[db.example.com]",
 ])
 def test_a_host_carrying_another_part_of_a_url_is_refused_before_any_pattern(host):
     environ = {ALLOWED_HOSTS_ENV: "*.example.com, *"}
@@ -131,6 +133,12 @@ def test_a_host_carrying_another_part_of_a_url_is_refused_before_any_pattern(hos
         check_host(host, environ, resolve=public)
     with pytest.raises(OutboundError):
         operator_allows(host, environ, resolve=public)
+
+
+def test_a_resolved_ipv6_address_with_a_zone_is_checked_by_its_address():
+    with pytest.raises(OutboundError, match=ALLOWED_HOSTS_ENV):
+        check_host("db.example.com", resolve=lambda name: ["fe80::1%eth0"])
+    check_host("db.lan", {ALLOWED_HOSTS_ENV: "fe80::/10"}, resolve=lambda name: ["fe80::1%eth0"])
 
 
 def test_an_allowed_host_written_with_a_trailing_dot_matches():
@@ -170,11 +178,19 @@ def test_a_database_url_keeps_its_ordinary_options():
 
 @pytest.mark.parametrize("location", [
     "s3://169.254.169.254?/.zarr", "s3://127.0.0.1:8080#/.zarr", "s3://user@169.254.169.254/x.zarr",
-    "gs:///data.parquet", "gcs://a/b.parquet",
+    "gs:///data.parquet", "gcs://a/b.parquet", "s3://mybucket\n/data.parquet",
 ])
 def test_a_cloud_location_names_a_bucket(location):
     with pytest.raises(OutboundError, match="bucket"):
         check_location(location, {})
+
+
+@pytest.mark.parametrize("location", [
+    "http://127.0.0.1:8080\\@db.example.com/x.csv", "https://169.254.169.254\\@db.example.com/x.parquet",
+])
+def test_a_url_whose_host_another_parser_reads_differently_is_refused(location):
+    with pytest.raises(OutboundError, match="backslash"):
+        check_location(location, {}, resolve=public)
 
 
 def test_a_duckdb_location_opens_only_the_file_that_was_checked(tmp_path):
@@ -317,12 +333,39 @@ def test_a_sqlite_file_uri_cannot_read_a_database_outside_the_allowed_folder(pro
         project.context[UPLOADS_KEY].read_location(f"sqlite:///file:{secret}?uri=true", app=SignedIn())
 
 
-@pytest.mark.parametrize("value", ["http://[x.corp/a", "http:///x.corp", "a b.corp"])
+@pytest.mark.parametrize("value", [
+    "http://[x.corp/a", "http:///x.corp", "a b.corp", "127.0.0.1%x@169.254.169.254/.corp",
+    "https://169.254.169.254\\@minio.corp", "https://u@minio.corp", "minio.corp/path?x", "ftp://minio.corp",
+    "minio.corp:http",
+])
 def test_a_connector_host_that_is_not_one_is_refused(project, postgres, monkeypatch, value):
     monkeypatch.setenv(ALLOWED_HOSTS_ENV, "*.corp")
     values = {"paths": "s3://bucket/a.parquet", "endpoint": value}
     with pytest.raises(UploadError, match="not a host"):
         project.context[UPLOADS_KEY].read_connector(S3.name, values, app=SignedIn())
+
+
+@pytest.mark.parametrize("endpoint", [
+    "https://minio.corp", "https://minio.corp:9000/", "minio.corp:9000", "http://[fd00::1]:9000", "10.0.0.5",
+])
+def test_an_allowed_connector_endpoint_is_read_with_or_without_scheme_and_port(endpoint):
+    environ = {ALLOWED_HOSTS_ENV: "*.corp, fd00::/8, 10.0.0.0/8"}
+    S3.check_hosts({"endpoint": endpoint}, environ)
+
+
+@pytest.mark.parametrize("values", [
+    {"host": "db.example.com", "database": "db?hostaddr=127.0.0.1"},
+    {"host": "db.example.com", "database": "db?passfile=/etc/passwd"},
+    {"host": "db.example.com/db?host=/var/run/postgresql&application_name=", "database": "x"},
+    {"host": "db.example.com?host=127.0.0.1", "database": "x"},
+])
+def test_postgres_fields_cannot_add_options_to_the_url(project, postgres, values):
+    values = {**values, "user": "u", "password": SECRET}
+    uploads = project.context[UPLOADS_KEY]
+    for app in (SignedIn(), Local()):
+        with pytest.raises(UploadError):
+            uploads.read_connector(POSTGRES.name, values, app=app)
+    assert postgres == []
 
 
 def test_a_path_that_is_not_one_is_refused_with_a_reason(project):
@@ -527,6 +570,9 @@ def _read_dbt(lines):
     ("host: 127.0.0.1:8080/a.dbt.com", "not a host name"),
     ("host: http://169.254.169.254/a.getdbt.com", "not a host name"),
     ("host: user@169.254.169.254/a.getdbt.com", "not a host name"),
+    ("host: '127.0.0.1%x@attacker.example.com/.getdbt.com'", "not a host name"),
+    ("host: '127.0.0.1%x@169.254.169.254/.getdbt.com'", "not a host name"),
+    ('host: "a.getdbt.com\\n."', "not a host name"),
     ("auth_token: ${FLOWDASH_SECRET_KEY}", "FLOWDASH_SECRET_KEY"),
     ("auth_token: ${AWS_SECRET_ACCESS_KEY}", "AWS_SECRET_ACCESS_KEY"),
 ])
