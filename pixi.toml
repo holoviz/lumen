@@ -177,6 +177,8 @@ playwright = "*"
 pytest-playwright = "*"
 
 [feature.test-ui.tasks]
+# Supply a local panel-pdf wheel until a release is available on PyPI.
+docs-viewer = 'python -m pip install --no-deps --no-index'
 _install-ui = 'playwright install chromium'
 test-ui = { cmd = 'pytest lumen/tests/flowdash/test_ui_*.py --browser chromium -n logical --dist loadgroup --reruns 2 --reruns-delay 2 -rR --durations=20', depends-on = ['_install-ui'] }
 

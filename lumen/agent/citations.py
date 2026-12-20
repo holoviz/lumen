@@ -4,6 +4,8 @@ import re
 
 from dataclasses import dataclass
 
+from markdown_it import MarkdownIt
+
 from ..documents import Anchor, DocumentError, DocumentLibrary
 from ..documents.retrieval import NUMBER, cuts_number
 
@@ -35,8 +37,12 @@ class Citation(Anchor):
 
 def cited_answer(output: str, evidence: dict[str, Citation]) -> tuple[str, list[Citation]] | None:
     """One marked statement per line keeps each number and quotation tied to its source."""
+    # Stripping indentation first would turn a code sample into a claim. Links
+    # and images cannot be claims either: _CLAIM permits only the marker brackets.
+    if any(token.type in ('fence', 'code_block') for token in MarkdownIt().parse(output)):
+        return None
     lines, citations = [], []
-    for line in output.strip().splitlines():
+    for line in output.splitlines():
         if not line.strip():
             continue
         match = _CLAIM.fullmatch(line.strip())
@@ -44,7 +50,7 @@ def cited_answer(output: str, evidence: dict[str, Citation]) -> tuple[str, list[
             return None
         claim = match[1].strip()
         numbers = set(NUMBER.findall(source.quote))
-        if not claim or not numbers.issuperset(NUMBER.findall(claim)):
+        if not claim or match[1].endswith(('\\', '!')) or not numbers.issuperset(NUMBER.findall(claim)):
             return None
         for quote in _QUOTE.finditer(claim):
             phrase = next(filter(None, quote.groups()))
