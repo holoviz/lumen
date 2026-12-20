@@ -26,6 +26,9 @@ CAPTION = re.compile(
     r'(?:[.,:)-]|\s+(?:[A-Z-]|\([^)]+\):)|$)'
 )
 MAX_PIXELS = 40_000_000
+# Bump when page text changes for the same PDF, so syncs reprocess and readers refuse older extractions.
+LAYOUT = 3
+_LAYOUT_PROFILE = re.compile(r'layout-v(\d+):')
 MAX_MEMORY = 512 * 1024**2
 MAX_SECONDS = 60
 # Characters a reader never sees: bidirectional embeddings, overrides and isolates, and Unicode tags.
@@ -48,13 +51,24 @@ _INVISIBLE_MODE = 3
 _CLIP_MODE = 7
 # A colour whose RGB channels are all at least this light cannot be read on a white page.
 _WHITE = 240
-# Faint glyphs are visible where drawing them changes the rendered page by at least this many grey levels.
+# Faint glyphs are visible where their paint differs from what is under it by at least this many grey levels.
 _CONTRAST = 40
-# Bound the bitmaps used to compare the page with and without faint text.
+# Pixels at least this many grey levels (of 255) inside a glyph's outline count towards its contrast.
+_COVERED = 64
+# Bound the region rendered to compare a page with and without faint text, rendering the smallest
+# such glyph at least _GLYPH_PIXELS tall so its strokes are several pixels wide.
 _BACKDROP_PIXELS = 4_000_000
 _BACKDROP_SCALE = 2
+_MAX_SCALE = 16
+_GLYPH_PIXELS = 48
 # A page with more images than this is not examined for scans under an invisible text layer.
 _MAX_IMAGES = 512
+
+
+def outdated_profile(profile: str) -> bool:
+    """An extraction, or an OCR or table derivative of one, made by an earlier page reader."""
+    match = _LAYOUT_PROFILE.match(profile)
+    return bool(match) and int(match[1]) < LAYOUT
 
 
 def _lower(resource, kind, value):
@@ -180,7 +194,7 @@ class _Backdrop:
 
     def __init__(self, page, raw, textpage, visible):
         self.page, self.raw, self.textpage, self.visible = page, raw, textpage, visible
-        self._inks, self._renders, self._scans = {}, {}, None
+        self._inks, self._renders, self._scans, self._region = {}, {}, None, None
 
     def ink(self, obj):
         if obj not in self._inks:
@@ -192,100 +206,190 @@ class _Backdrop:
             return False
         if ink == 'ocr':
             return self._over_scan(bounds)
-        if ink in ('faint', 'clip'):
-            return self._contrasts(bounds, ink)
+        if ink == 'faint':
+            return self._stands_out(bounds)
+        if ink == 'clip':
+            return self._filled(bounds)
         return True
 
     def _over_scan(self, bounds):
         """OCR tools put the recognised text in render mode 3 over a scan that covers most of the page."""
         if self._scans is None:
-            images = _images(self.page, self.raw, self.visible)
+            images = _images(self.page, self.raw, self.visible, exact=True)
             self._scans = images if images and _union_area(images) >= .5 * _area(self.visible) else []
         left, bottom, right, top = bounds
         x, y = (left + right) / 2, (bottom + top) / 2
         return any(l <= x <= r and b <= y <= t for l, b, r, t in self._scans)
 
-    def _objects(self, ink):
-        raw, textpage, objects = self.raw, self.textpage, {}
+    def _prepare(self):
+        """Find the faint and clip-only text objects and one region and scale that cover their glyphs."""
+        raw, textpage = self.raw, self.textpage
+        self._objects = {'faint': {}, 'clip': {}}
+        union, em = None, math.inf
         for i in range(textpage.count_chars()):
             if raw.FPDFText_IsGenerated(textpage, i):
                 continue
             obj = ctypes.cast(raw.FPDFText_GetTextObject(textpage, i), ctypes.c_void_p).value
-            if obj and obj not in objects and self.ink(obj) == ink:
+            objects = self._objects.get(self.ink(obj) if obj else 'dark')
+            if objects is None:
+                continue
+            if obj not in objects:
                 handle = ctypes.cast(obj, raw.FPDF_PAGEOBJECT)
                 objects[obj] = handle, raw.FPDFTextObj_GetTextRenderMode(handle)
-        return objects.values()
+            l, b, r, t = textpage.get_charbox(i)
+            if r > l and t > b:
+                union = (l, b, r, t) if union is None else (
+                    min(union[0], l), min(union[1], b), max(union[2], r), max(union[3], t)
+                )
+                _, low, _, high = textpage.get_charbox(i, loose=True)
+                em = min(em, high - low if high > low else t - b)
+        if union is None:
+            return
+        page_width, page_height = self.page.get_width(), self.page.get_height()
+        scale = min(_MAX_SCALE, max(_BACKDROP_SCALE, _GLYPH_PIXELS / em))
+        for _ in range(4):
+            width, height = math.ceil(page_width * scale), math.ceil(page_height * scale)
+            x0, x1, y0, y1 = _device(self.raw, self.page, union, width, height, margin=2)
+            pixels = (x1 - x0 + 1) * (y1 - y0 + 1)
+            if pixels <= _BACKDROP_PIXELS:
+                self._region = scale, width, height, x0, x1, y0, y1
+                return
+            scale *= .95 * math.sqrt(_BACKDROP_PIXELS / pixels)
 
     def _render(self, name, change=None):
-        """Render the page, temporarily changing how some text objects paint."""
+        """Render the region, temporarily changing how some text objects paint."""
         if name not in self._renders:
-            width, height = self.page.get_width(), self.page.get_height()
-            scale = min(_BACKDROP_SCALE, math.sqrt(_BACKDROP_PIXELS / max(1, width * height)))
+            scale, width, height, x0, x1, y0, y1 = self._region
+            # Crops are rounded up to whole pixels.
+            crop = [(c - .5) / scale for c in (x0, height - 1 - y1, width - 1 - x1, y0)]
             restore = change() if change else ()
             try:
-                bitmap = self.page.render(scale=scale, grayscale=True)
+                bitmap = self.page.render(scale=scale, crop=crop, grayscale=True)
                 try:
-                    self._renders[name] = bitmap.width, bitmap.height, bitmap.stride, bytes(bitmap.buffer)
+                    self._renders[name] = bitmap.stride, bytes(bitmap.buffer)
                 finally:
                     bitmap.close()
             finally:
-                for obj, mode, color in restore:
+                for obj, mode, fill, stroke in restore:
                     self.raw.FPDFTextObj_SetTextRenderMode(obj, mode)
-                    if color is not None:
-                        self.raw.FPDFPageObj_SetFillColor(obj, *color)
+                    if fill is not None:
+                        self.raw.FPDFPageObj_SetFillColor(obj, *fill)
+                    if stroke is not None:
+                        self.raw.FPDFPageObj_SetStrokeColor(obj, *stroke)
         return self._renders[name]
 
     def _without_faint_text(self):
         changed = []
-        for obj, mode in self._objects('faint'):
+        for obj, mode in self._objects['faint'].values():
             # Keep the clip of glyphs that also clip so later painting stays where it was.
             self.raw.FPDFTextObj_SetTextRenderMode(obj, _INVISIBLE_MODE if mode < 4 else _CLIP_MODE)
-            changed.append((obj, mode, None))
+            changed.append((obj, mode, None, None))
+        return changed
+
+    def _opaque_faint_text(self, gray):
+        changed = []
+        for obj, mode in self._objects['faint'].values():
+            fill = _color(self.raw.FPDFPageObj_GetFillColor, obj)
+            stroke = _color(self.raw.FPDFPageObj_GetStrokeColor, obj)
+            self.raw.FPDFPageObj_SetFillColor(obj, gray, gray, gray, 255)
+            self.raw.FPDFPageObj_SetStrokeColor(obj, gray, gray, gray, 255)
+            changed.append((obj, mode, fill, stroke))
         return changed
 
     def _filled_clips(self, gray):
         changed = []
-        for obj, mode in self._objects('clip'):
-            color = _color(self.raw.FPDFPageObj_GetFillColor, obj)
+        for obj, mode in self._objects['clip'].values():
+            fill = _color(self.raw.FPDFPageObj_GetFillColor, obj)
             self.raw.FPDFTextObj_SetTextRenderMode(obj, 4)
             self.raw.FPDFPageObj_SetFillColor(obj, gray, gray, gray, 255)
-            changed.append((obj, mode, color))
+            changed.append((obj, mode, fill, None))
         return changed
 
-    def _box(self, bounds, width, height):
-        left, bottom, right, top = bounds
-        xs, ys = [], []
-        x, y = ctypes.c_int(), ctypes.c_int()
-        for px, py in ((left, bottom), (right, top)):
-            self.raw.FPDF_PageToDevice(self.page, 0, 0, width, height, 0, px, py, x, y)
-            xs.append(x.value)
-            ys.append(y.value)
-        return max(0, min(xs)), min(width - 1, max(xs)), max(0, min(ys)), min(height - 1, max(ys))
+    def _rows(self, bounds):
+        """Byte ranges of the glyph box in the rendered region, or None outside it."""
+        if self._region is False:
+            return None
+        if self._region is None:
+            self._region = False
+            self._prepare()
+            if not self._region:
+                return None
+        _, width, height, x0, x1, y0, y1 = self._region
+        left, right, top, bottom = _device(self.raw, self.page, bounds, width, height)
+        left, right, top, bottom = max(left, x0) - x0, min(right, x1) - x0, max(top, y0) - y0, min(bottom, y1) - y0
+        if left > right or top > bottom:
+            return None
+        return left, right, top, bottom
 
-    def _contrasts(self, bounds, ink):
-        """Whether the glyph changes the rendered page.
+    def _stands_out(self, bounds):
+        """Whether the glyph's paint differs from what is under it, where it covers a pixel well.
 
-        A faint glyph must change it where it is drawn. A clip-only glyph changes it only where
-        later painting fills it: filling the glyph black and then white must make no difference,
-        and the page must not be uniform there.
+        Rendering the glyph black and then white gives how much of each pixel it covers once later
+        painting is drawn, and the change it makes to the page divided by that coverage is the
+        contrast of its paint with the backdrop, the same for thin strokes and antialiased edges.
         """
-        width, height, stride, shown = self._render('page')
-        x0, x1, y0, y1 = self._box(bounds, width, height)
-        rows = [slice(row * stride + x0, row * stride + x1 + 1) for row in range(y0, y1 + 1)]
-        if ink == 'faint':
-            hidden = self._render('faint', self._without_faint_text)[3]
-            return any(_differ(shown[row], hidden[row]) for row in rows)
-        black = self._render('black', lambda: self._filled_clips(0))[3]
-        white = self._render('white', lambda: self._filled_clips(255))[3]
-        # Antialiased edges differ by at most a quarter of the range between black and white.
-        if not rows or any(_differ(black[row], white[row], 128) for row in rows):
+        box = self._rows(bounds)
+        if box is None:
             return False
-        pixels = b''.join(shown[row] for row in rows)
+        left, right, top, bottom = box
+        stride, shown = self._render('page')
+        hidden = self._render('faint', self._without_faint_text)[1]
+        black = self._render('black faint', lambda: self._opaque_faint_text(0))[1]
+        white = self._render('white faint', lambda: self._opaque_faint_text(255))[1]
+        for row in range(top, bottom + 1):
+            cells = slice(row * stride + left, row * stride + right + 1)
+            for s, h, k, w in zip(shown[cells], hidden[cells], black[cells], white[cells], strict=True):
+                covered = w - k
+                if covered >= _COVERED and abs(s - h) * 255 >= _CONTRAST * covered:
+                    return True
+        return False
+
+    def _filled(self, bounds):
+        """Whether later painting fills a clip-only glyph and stands out from the page there.
+
+        A pixel inside the glyph is unfilled when filling the glyph black and then white makes most
+        of the difference there and at its four neighbours. Antialiased edges, where the clip and
+        the fill are rasterised differently, are never that wide at the rendered size.
+        """
+        box = self._rows(bounds)
+        if box is None:
+            return False
+        left, right, top, bottom = box
+        stride, shown = self._render('page')
+        black = self._render('black clip', lambda: self._filled_clips(0))[1]
+        white = self._render('white clip', lambda: self._filled_clips(255))[1]
+        _, _, _, x0, x1, y0, y1 = self._region
+
+        def unfilled(row):
+            if not 0 <= row <= y1 - y0:
+                return [False] * (right - left + 3)
+            start = row * stride + left - 1
+            return [
+                0 <= left - 1 + i <= x1 - x0 and white[start + i] - black[start + i] >= 128
+                for i in range(right - left + 3)
+            ]
+
+        above, here = unfilled(top - 1), unfilled(top)
+        for row in range(top, bottom + 1):
+            below = unfilled(row + 1)
+            if any(here[i] and here[i - 1] and here[i + 1] and above[i] and below[i] for i in range(1, len(here) - 1)):
+                return False
+            above, here = here, below
+        pixels = b''.join(shown[row * stride + left:row * stride + right + 1] for row in range(top, bottom + 1))
         return max(pixels) - min(pixels) >= _CONTRAST
 
 
-def _differ(a, b, contrast=_CONTRAST):
-    return a != b and any(abs(p - q) >= contrast for p, q in zip(a, b, strict=True))
+def _device(raw, page, bounds, width, height, margin=0):
+    """Pixel box of page-space bounds on a page rendered at width by height."""
+    left, bottom, right, top = bounds
+    xs, ys = [], []
+    x, y = ctypes.c_int(), ctypes.c_int()
+    for px, py in ((left, bottom), (right, top)):
+        raw.FPDF_PageToDevice(page, 0, 0, width, height, 0, px, py, x, y)
+        xs.append(x.value)
+        ys.append(y.value)
+    return (max(0, min(xs) - margin), min(width - 1, max(xs) + margin),
+            max(0, min(ys) - margin), min(height - 1, max(ys) + margin))
 
 
 def _glyphs(textpage, raw, visible, backdrop=None):
@@ -603,23 +707,73 @@ def _area(bounds):
     return max(0, r - l) * max(0, t - b)
 
 
-def _images(page, raw, visible):
-    """Visible page-space boxes of the images on a page, or None when there are too many to examine."""
+def _images(page, raw, visible, exact=False):
+    """Visible page-space boxes of the images on a page, or None when there are too many to examine.
+
+    With ``exact`` only images whose painted area is the box are included: images drawn rotated or
+    skewed, or clipped by anything but rectangles, at any level of nesting are left out.
+    """
     rects = []
-    for image in page.get_objects(filter=[raw.FPDF_PAGEOBJ_IMAGE]):
-        if len(rects) == _MAX_IMAGES:
+    for i, image in enumerate(page.get_objects(filter=[raw.FPDF_PAGEOBJ_IMAGE])):
+        if i == _MAX_IMAGES:
             return None
-        bounds, form = image.get_bounds(), image.container
-        while form is not None:
+        bounds, form = (_painted(raw, image) if exact else image.get_bounds()), image.container
+        while form is not None and bounds is not None:
             # Bounds inside a form XObject are in the form's space.
             bounds = form.get_matrix().on_rect(*bounds)
             outer, form = form, form.container
-            if form is None:
+            if exact:
+                painted = _painted(raw, outer)
+                bounds = None if painted is None else _visible(painted, bounds)
+            elif form is None:
                 bounds = _visible(outer.get_bounds(), bounds)
+        if bounds is None:
+            continue
         bounds = _visible(visible, bounds)
         if _area(bounds):
             rects.append(bounds)
     return rects
+
+
+def _painted(raw, obj):
+    """The box an image or form paints in its container's space, or None if it isn't a box."""
+    a, b, c, d, _, _ = obj.get_matrix().get()
+    if max(abs(b), abs(c)) > 1e-6 and max(abs(a), abs(d)) > 1e-6:
+        return None
+    bounds = list(obj.get_bounds())
+    clip = raw.FPDFPageObj_GetClipPath(obj.raw)
+    # -1 means no clip, and a clip without paths clips to text.
+    paths = raw.FPDFClipPath_CountPaths(clip) if clip else -1
+    if paths == 0:
+        return None
+    for path in range(paths):
+        rect = _clip_rect(raw, clip, path)
+        if rect is None:
+            return None
+        bounds = _visible(rect, bounds)
+    return bounds
+
+
+def _clip_rect(raw, clip, path):
+    """A clip path that is one axis-aligned rectangle, or None."""
+    count = raw.FPDFClipPath_CountPathSegments(clip, path)
+    if not 4 <= count <= 6:
+        return None
+    x, y, points = ctypes.c_float(), ctypes.c_float(), []
+    for index in range(count):
+        segment = raw.FPDFClipPath_GetPathSegment(clip, path, index)
+        kind = raw.FPDFPathSegment_GetType(segment)
+        if kind != (raw.FPDF_SEGMENT_MOVETO if index == 0 else raw.FPDF_SEGMENT_LINETO):
+            return None
+        if not raw.FPDFPathSegment_GetPoint(segment, x, y):
+            return None
+        points.append((x.value, y.value))
+    if points[-1] != points[0]:
+        points.append(points[0])
+    if len(points) != 5 or any(p[0] != q[0] and p[1] != q[1] for p, q in pairwise(points)):
+        return None
+    xs, ys = [p[0] for p in points], [p[1] for p in points]
+    return [min(xs), min(ys), max(xs), max(ys)]
 
 
 def _union_area(rects):

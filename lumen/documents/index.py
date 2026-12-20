@@ -33,6 +33,7 @@ from .chunking import (
     WORD, Section, Source, fold, source_windows,
 )
 from .coords import PageGeometry, Quad
+from .extractors.pdf import outdated_profile
 from .models import (
     DocumentError, LayoutSpan, OCRWord, Page, TableCandidate, TableCell,
     Version,
@@ -437,6 +438,8 @@ class PassageIndex:
             ).fetchone()
             if not row:
                 raise unavailable()
+            if outdated_profile(row['parser_profile']):
+                raise DocumentError('changed', 'Reprocess this document with the installed parser before reading it.')
             result = _read(db, row, page)
         self.store.resolve(document_id, extraction_id=row['extraction_id'], assistant=True)
         return result
@@ -460,10 +463,17 @@ class PassageIndex:
             if not _installed(db):
                 return SearchResult('index_unavailable')
             self.store._search_scope(db, documents)
+            outdated = [
+                (row['extraction_id'],) for row in db.execute(
+                    'SELECT extraction_id, parser_profile FROM scope JOIN versions USING (extraction_id)'
+                ) if outdated_profile(row['parser_profile'])
+            ]
+            # Extractions by an earlier page reader wait for the next sync, so their absence is not a miss.
+            db.executemany('DELETE FROM scope WHERE extraction_id = ?', outdated)
             if not db.execute('SELECT 1 FROM scope LIMIT 1').fetchone():
                 # Never touch the shared postings without a readable document: their cost reveals other text.
-                return SearchResult('not_found')
-            partial = len(words) > len(terms) or bool(db.execute('''
+                return SearchResult('partial' if outdated else 'not_found')
+            partial = bool(outdated) or len(words) > len(terms) or bool(db.execute('''
                 SELECT 1 FROM scope LEFT JOIN passage_builds USING (extraction_id)
                 WHERE build IS NULL OR partial LIMIT 1
             ''').fetchone())

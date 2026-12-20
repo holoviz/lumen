@@ -25,6 +25,7 @@ from pypdf.generic import (
 from lumen.documents.connectors.local import LocalConnector
 from lumen.documents.models import Version
 from lumen.documents.policy import Policy
+from lumen.documents.retrieval import IndexedLibrary, Search, SearchResult
 from lumen.documents.sync import SyncJob
 from lumen.tests.documents.pdfs import _serialize, line, make_pdf
 from lumen.tests.documents.test_index import page
@@ -379,8 +380,13 @@ _VISIBLE = b'BT /F 12 Tf 80 500 Td (Visible) Tj ET '
 _OCR_TEXT = 'Glacier retreat measured at 28.4 metres per year along the eastern margin'
 
 
-def _image(x, y, width, height):
-    return f'q {width} 0 0 {height} {x} {y} cm BI /W 1 /H 1 /BPC 8 /CS /RGB ID '.encode() + b'\x80\x80\x80 EI Q '
+def _image(x, y, width, height, clip='', matrix=None):
+    matrix = matrix or f'{width} 0 0 {height} {x} {y}'
+    return f'q {clip} {matrix} cm BI /W 1 /H 1 /BPC 8 /CS /RGB ID '.encode() + b'\x80\x80\x80 EI Q '
+
+
+# A 424 by 424 square turned by 45 degrees, covering 38% of the page.
+_ROTATED = _image(0, 0, 0, 0, matrix='300 300 -300 300 300 100')
 
 
 def _ocr(x, y, text=_OCR_TEXT):
@@ -426,17 +432,40 @@ def test_transparent_text_is_hidden(state, backdrop):
     assert pdf._extract(data, 1)['text'] == 'Visible'
 
 
-@pytest.mark.parametrize(('backdrop', 'size'), [(b'0 g', 36), (b'0 g', 12), (b'0.3 g', 12), (b'0.7 g', 12)])
-async def test_light_amounts_on_a_box_keep_every_character(tmp_path, backdrop, size):
-    box = backdrop + f' 70 390 400 {size * 2} re f 1 g BT /F {size} Tf 80 400 Td (Bill paid: 11.11) Tj ET'.encode()
-    (tmp_path / 'bill.pdf').write_bytes(make_pdf(_VISIBLE + b'q ' + box + b' Q'))
+_AMOUNT = 'Bill paid: 11.11'
+
+
+@pytest.mark.parametrize('size', [8, 12, 24, 36])
+@pytest.mark.parametrize('paint', [
+    '0 g 70 390 400 {1} re f 1 g BT /F {0} Tf 80 400 Td ({2}) Tj ET',
+    '0.3 g 70 390 400 {1} re f 1 g BT /F {0} Tf 80 400 Td ({2}) Tj ET',
+    '0.7 g 70 390 400 {1} re f 1 g BT /F {0} Tf 80 400 Td ({2}) Tj ET',
+    '7 Tr BT /F {0} Tf 80 400 Td ({2}) Tj ET 0 0 1 rg 0 0 600 800 re f',
+    '7 Tr BT /F {0} Tf 80 400 Td ({2}) Tj ET 0 0 1 rg 70 390 400 {1} re f',
+], ids=['white-on-black', 'white-on-dark-grey', 'white-on-light-grey', 'clip-filled-page', 'clip-filled-box'])
+async def test_light_or_clipped_amounts_keep_every_character(tmp_path, paint, size):
+    box = paint.format(size, size * 2, _AMOUNT)
+    (tmp_path / 'bill.pdf').write_bytes(make_pdf(_VISIBLE + f'q {box} Q'.encode()))
     with DocumentLibrary.from_folder(tmp_path) as library:
         doc, = await library.list()
         page = await library.read(doc.document_id)
-    assert page.text == 'Visible\r\nBill paid: 11.11' and len(page.quads) == len(page.text)
+    assert page.text == f'Visible\r\n{_AMOUNT}' and len(page.quads) == len(page.text)
     anchor = page.resolve('11.11')
     xs, ys = zip(*(point for quad in anchor.quads for point in quad), strict=True)
-    assert 80 < min(xs) < max(xs) < 470 and 390 <= min(ys) < max(ys) <= 390 + 2 * size
+    assert 80 < min(xs) < max(xs) < 80 + size * 10 and 390 <= min(ys) < max(ys) <= 390 + 2 * size
+
+
+@pytest.mark.parametrize('size', [6, 12, 36])
+@pytest.mark.parametrize('hidden', [
+    '7 Tr BT /F {0} Tf 80 400 Td ({1}) Tj ET',
+    '0 g 70 390 400 {2} re f 7 Tr BT /F {0} Tf 80 400 Td ({1}) Tj ET',
+    '7 Tr BT /F {0} Tf 80 400 Td ({1}) Tj ET 1 g 0 0 600 800 re f',
+    '1 g BT /F {0} Tf 80 400 Td ({1}) Tj ET',
+    '0.97 g 70 390 400 {2} re f 1 g BT /F {0} Tf 80 400 Td ({1}) Tj ET',
+], ids=['clip-unfilled', 'clip-unfilled-on-black', 'clip-filled-white', 'white-on-white', 'white-on-near-white'])
+def test_hidden_amounts_drop_every_character(hidden, size):
+    content = _VISIBLE + f'q {hidden.format(size, _AMOUNT, size * 2)} Q'.encode()
+    assert pdf._extract(make_pdf(content), 1)['text'] == 'Visible'
 
 
 @pytest.mark.parametrize('shown', [
@@ -462,7 +491,10 @@ def test_backdrop_follows_rotation_and_crop(rotation):
     assert sorted(result['text'].split()) == ['Boxed', 'Visible']
 
 
-@pytest.mark.parametrize('scan', [_SCAN, _image(0, 0, 600, 400) + _image(0, 400, 600, 400)], ids=['whole', 'tiled'])
+@pytest.mark.parametrize('scan', [
+    _SCAN, _image(0, 0, 600, 400) + _image(0, 400, 600, 400), _image(0, 0, 0, 0, matrix='-600 0 0 -800 600 800'),
+    _image(0, 0, 0, 0, matrix='0 800 -600 0 600 0'), _image(0, 0, 600, 800, '0 0 600 800 re W n'),
+], ids=['whole', 'tiled', 'flipped', 'quarter-turn', 'clipped-to-page'])
 async def test_an_ocr_text_layer_over_a_scan_stays_searchable(tmp_path, queue, scan):
     content = scan + _OCR_LAYER + _ocr(80, 395, 'Second line across the seam of both tiles')
     (tmp_path / 'scan.pdf').write_bytes(make_pdf(content))
@@ -481,10 +513,32 @@ async def test_an_ocr_text_layer_over_a_scan_stays_searchable(tmp_path, queue, s
     (_image(0, 600, 200, 200) * 7, _OCR_LAYER, 'ok'),
     (_image(0, 400, 600, 400), _ocr(80, 100), 'needs_ocr'),
     (_image(0, 0, 600, 400) + _image(0, 400, 300, 400), _ocr(350, 600, 'Hidden note'), 'needs_ocr'),
-], ids=['overlapping', 'half-page', 'outside-tiles'])
+    (_image(0, 0, 600, 800, '0 0 160 160 re W n'), _OCR_LAYER, 'needs_ocr'),
+    (_image(0, 0, 600, 800, '0 0 160 160 re W n'), _ocr(10, 100, 'Hidden'), 'needs_ocr'),
+    (_image(0, 0, 600, 800, 'BT 7 Tr /F 200 Tf 0 300 Td (W) Tj ET'), _OCR_LAYER, 'needs_ocr'),
+    (_ROTATED, _ocr(10, 690, 'Hidden'), 'needs_ocr'),
+    (_ROTATED, _ocr(250, 400, 'Hidden'), 'needs_ocr'),
+], ids=[
+    'overlapping', 'half-page', 'outside-tiles', 'clipped', 'inside-clip', 'text-clip', 'rotated-corner',
+    'rotated-centre',
+])
 def test_an_invisible_layer_beside_images_is_hidden(images, hidden, status):
     result = pdf._extract(make_pdf(images + _VISIBLE + hidden), 1)
-    assert result['text'] == 'Visible' and result['status'] == status
+    # The text clip's W shows the image through it.
+    assert result['text'].removesuffix('\r\nW') == 'Visible' and result['status'] == status
+
+
+@pytest.mark.parametrize('scan', [
+    _image(0, 0, 600, 800, '0 0 160 160 re W n'), _ROTATED,
+], ids=['clipped', 'rotated'])
+async def test_an_invisible_layer_over_part_of_a_scan_is_not_searchable(tmp_path, queue, scan):
+    (tmp_path / 'scan.pdf').write_bytes(make_pdf(scan + _VISIBLE + _OCR_LAYER))
+    with DocumentLibrary.from_folder(tmp_path) as library:
+        doc, = await library.list()
+        assert (await library.read(doc.document_id)).text == 'Visible'
+    job = SyncJob(queue, queue.store.create_collection(Policy(assistant=True)), LocalConnector(tmp_path), trusted=True)
+    assert (await job.run()).ready == 1
+    assert not job.index.search('glacier').hits
 
 
 def test_images_in_forms_count_in_page_space():
@@ -513,18 +567,39 @@ async def test_sync_reprocesses_pages_read_by_the_previous_parser(tmp_path, queu
 
     with monkeypatch.context() as patched:
         patched.setattr(library_module, '_profile', lambda: current.replace('layout-v3:', 'layout-v2:'))
+        patched.setattr(pdf, 'LAYOUT', 2)
         patched.setattr(worker, 'read_page', previous_parser)
         job = SyncJob(queue, collection, LocalConnector(tmp_path), trusted=True)
         assert (await job.run()).ready == 1
         assert job.index.search('glacier').hits
     doc, = queue.store.list()
-    with DocumentLibrary(queue.store) as reader, pytest.raises(DocumentError, match='Reprocess'):
-        await reader.read(doc.document_id)
+    for reader in (DocumentLibrary(queue.store), IndexedLibrary(job.index)):
+        with reader, pytest.raises(DocumentError, match='Reprocess'):
+            await reader.read(doc.document_id)
+    assert job.index.search('glacier') == SearchResult('partial')
+    assert job.index.search('visible', (doc.document_id,)) == SearchResult('partial')
+    search = Search('glacier', (doc.document_id,))
+    assert await search.scan(IndexedLibrary(job.index)) == [] and search.errors == {'partial'}
+
     job = SyncJob(queue, collection, LocalConnector(tmp_path), trusted=True)
     assert (await job.run()).ready == 1
     assert job.index.search('glacier').status == 'not_found' and job.index.search('visible').hits
-    with DocumentLibrary(queue.store) as reader:
-        assert (await reader.read(doc.document_id)).text == 'Visible'
+    for reader in (DocumentLibrary(queue.store), IndexedLibrary(job.index)):
+        with reader:
+            assert (await reader.read(doc.document_id)).text == 'Visible'
+
+
+@pytest.mark.parametrize(('profile', 'outdated'), [
+    ('layout-v2:pypdfium2-5:pypdf-6:scan-v1', True),
+    ('layout-v2:pypdfium2-5:pypdf-6:scan-v1:tesseract-tsv-v1-216:eng', True),
+    ('layout-v2:pypdfium2-5:pypdf-6:scan-v1:tables-v1:pdfplumber-1', True),
+    ('layout-v3:pypdfium2-5:pypdf-6:scan-v1', False),
+    ('layout-v3:pypdfium2-5:pypdf-6:scan-v1:tesseract-tsv-v1-216:eng', False),
+    ('podman-v1:lumen-pdf', False),
+    ('pdf-1', False),
+])
+def test_only_extractions_by_an_earlier_page_reader_are_outdated(profile, outdated):
+    assert pdf.outdated_profile(profile) is outdated
 
 
 async def test_invisible_text_is_not_quotable(tmp_path):
