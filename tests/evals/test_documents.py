@@ -163,3 +163,24 @@ async def test_document_fixtures_never_use_the_live_model_or_seed_sql():
     inputs.query = 'SELECT 1'
     with pytest.raises(ValueError, match='SQL'):
         await FlowDashSubject().run(inputs, FunctionModel(lambda *_: None), None, documents(inputs))
+
+
+async def test_document_requests_are_normalized_once(monkeypatch):
+    from lumen.agent import evals as agent_evals, headless
+
+    calls = []
+    original = agent_evals.response_tokens
+    monkeypatch.setattr(agent_evals, 'response_tokens', lambda response, cost=None: calls.append(response) or original(response, cost))
+    monkeypatch.setattr(headless, '_response_usage', lambda *args: pytest.fail('Evals price requests by their own policy'))
+
+    def reply(messages, info):
+        if isinstance(messages[-1].parts[-1], ToolReturnPart):
+            return ModelResponse(parts=[TextPart('NO_ANSWER')])
+        return ModelResponse(parts=[ToolCallPart('list_documents', {})])
+
+    subject = FlowDashSubject()
+    inputs = Inputs(['First', 'Second'], fixture='documents')
+    output = await subject.run(inputs, FunctionModel(reply), None, documents(inputs))
+    assert [turn.usage.requests for turn in output.turns] == [2, 2]
+    assert output.usage.requests == len(calls) == 4
+    assert subject.partial_usage() == output.usage and len(calls) == 4

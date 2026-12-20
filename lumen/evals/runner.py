@@ -144,8 +144,14 @@ async def evaluate(llm: Any, dataset: Dataset, source_factory: Any, output: Path
     async def task(inputs: Inputs) -> Output:
         prompt = inputs.prompts[0] if inputs.prompts else ""
         try:
+            source = source_factory(inputs)
+            documents = documents_factory(inputs) if documents_factory else None
+        except Exception as exc:
+            # The subject never started: no usage, rather than what it kept from the previous case.
+            return Output([Turn.failed(prompt, "error", _error_message(exc))], None)
+        try:
             return await asyncio.wait_for(
-                subject.run(inputs, llm, source_factory(inputs), documents_factory(inputs) if documents_factory else None),
+                subject.run(inputs, llm, source, documents),
                 timeout=prompt_timeout * max(1, len(inputs.prompts)),
             )
         except TimeoutError:

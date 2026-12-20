@@ -399,3 +399,88 @@ def test_usage_counts_requests_and_prices_the_first_uncached_when_cold():
     assert warm.cost_usd == pytest.approx(((200 + 500) * 0.10 + 2300 * 0.01 + 20 * 0.50) / 1_000_000)
     assert warm.cold_cost_usd == pytest.approx(warm.cost_usd)
     assert cold.cold_cost_usd == pytest.approx(warm.cost_usd + 800 * (0.10 - 0.01) / 1_000_000)
+
+
+@pytest.fixture
+def normalized(monkeypatch):
+    """The responses the subject turns into request records; pricing them as the app does fails."""
+    from lumen.agent import evals as agent_evals, headless
+
+    calls = []
+    original = agent_evals.response_tokens
+
+    def counting(response, cost=None):
+        calls.append(response)
+        return original(response, cost)
+
+    def priced(response):
+        raise AssertionError("Evals price requests by their own policy")
+
+    monkeypatch.setattr(agent_evals, "response_tokens", counting)
+    monkeypatch.setattr(headless, "_response_usage", priced)
+    return calls
+
+
+async def test_each_request_is_normalized_once(normalized):
+    subject = FlowDashSubject(model=scripted([ToolCallPart("list_tables", {})], [TextPart("ok")]))
+    inputs = Inputs(["What tables are there?", "And again?"], fixture="sales")
+    output = await subject.run(inputs, subject.build_model("x"), source(inputs))
+
+    assert [turn.usage.requests for turn in output.turns] == [2, 2]
+    assert output.usage.requests == len(normalized) == 4
+    assert subject.partial_usage() == output.usage
+    assert len(normalized) == 4
+
+
+async def test_timed_out_request_is_normalized_once(normalized, tmp_path):
+    answering = asyncio.Event()
+
+    async def respond(messages, info):
+        if sum(isinstance(m, ModelResponse) for m in messages) == 0:
+            return ModelResponse(parts=[ToolCallPart("list_tables", {})])
+        answering.set()
+        await asyncio.Event().wait()
+
+    subject = FlowDashSubject(model=FunctionModel(respond, model_name="gpt-6-luna"))
+    case = by_name("sales_total")[0]
+    task = asyncio.create_task(subject.run(case.inputs, subject.build_model("x"), source(case.inputs)))
+    await asyncio.wait_for(answering.wait(), timeout=30)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert subject.partial_usage().requests == len(normalized) == 1
+    assert len(normalized) == 1
+
+
+async def test_setup_failures_do_not_report_the_previous_cases_usage(tmp_path):
+    from .cases import documents
+
+    def broken_source(inputs):
+        if inputs.fixture == "broken":
+            raise ValueError("source unavailable")
+        return source(Inputs(inputs.prompts, fixture="sales" if inputs.fixture == "broken_documents" else inputs.fixture))
+
+    def broken_documents(inputs):
+        if inputs.fixture == "broken_documents":
+            raise ValueError("documents unavailable")
+        return documents(inputs)
+
+    cases = [
+        *by_name("sales_total"),
+        Case(name="broken_source", inputs=Inputs(["Total?"], fixture="broken"), metadata=Expected(rows=[[35]])),
+        Case(name="broken_documents", inputs=Inputs(["Returns?"], fixture="broken_documents"),
+             metadata=Expected(document_contains=["30 days"])),
+    ]
+    subject = FlowDashSubject(model=scripted([TextPart("ok")]))
+    dataset = Dataset[Inputs, Output, Expected](name="setup", cases=cases, evaluators=[CheckResult()])
+    output = tmp_path / "setup.json"
+    await evaluate(subject.build_model("x"), dataset, broken_source, output, documents_factory=broken_documents,
+                   subject=subject)
+
+    ok, no_source, no_documents = json.loads(output.read_text())["cases"]
+    assert ok["usage"]["requests"] == 1
+    for failed, message in ((no_source, "source unavailable"), (no_documents, "documents unavailable")):
+        assert failed["usage"] is None
+        assert failed["turns"][0]["usage"] is None
+        assert failed["turns"][0]["task_errors"] == [f"ValueError: {message}"]

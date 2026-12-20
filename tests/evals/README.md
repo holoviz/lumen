@@ -5,8 +5,9 @@ for development: the unit tests in this directory run offline as part of `pixi r
 while the suites themselves call a model and need an API key.
 
 The harness lives in `lumen.evals`. Its cases, results, pricing and subject registry need only
-Lumen; scoring, the runner and BIRD need the `evals` extra (`pip install "lumen[evals]"`), which
-the `evals` and `test-*` pixi environments include.
+Lumen; scoring and the runner need the `evals` extra (`pip install "lumen[evals]"`), and BIRD
+also needs SQLAlchemy (`pip install "lumen[evals,sql]"`). The `evals` and `test-*` pixi
+environments include both.
 
 ## Offline FlowDash document checks
 
@@ -57,6 +58,10 @@ pixi run -e evals python -m tests.evals --api chat_completions
 To go through OpenRouter, set `OPENROUTER_API_KEY` and pass `--provider openrouter` with an
 OpenRouter model id, e.g. `--model openai/gpt-4.1-mini`. OpenRouter defaults to the Chat
 Completions API; pass `--api responses` to use its Responses API instead.
+
+A live run leaves out the document cases (`document_list`, `document_summary`), since FlowDash
+answers document questions only on an offline `FunctionModel` or cassette; `--case` with one of
+them is refused. Run them offline with `pixi run -e test-314 pytest tests/evals/test_documents.py`.
 
 The command exits with status 1 when any case fails or errors. `python -m tests.evals --help`
 lists every option.

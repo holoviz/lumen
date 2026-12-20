@@ -13,6 +13,8 @@ from datetime import UTC, datetime
 from multiprocessing.connection import wait
 from pathlib import Path
 
+from pydantic_evals import Dataset
+
 from lumen.evals.bird import bird_source, database_path, download_questions
 from lumen.evals.cases import DEFAULT_SCORING
 from lumen.evals.runner import (
@@ -32,6 +34,21 @@ from .cases import (
 
 RESULTS = Path(__file__).parent / "results"
 LOG = logging.getLogger(__name__)
+OFFLINE_DOCUMENTS = "pixi run -e test-314 pytest tests/evals/test_documents.py"
+
+
+def runnable_cases(dataset, subject, documents_factory):
+    """
+    The cases of ``dataset`` that ``subject`` can run on the model it built,
+    and the names of the document cases it cannot: a subject whose
+    ``supports_documents`` is False, e.g. FlowDash on a live model, runs
+    those only offline.
+    """
+    if documents_factory is None or getattr(subject, "supports_documents", True):
+        return dataset, []
+    offline = [case.name for case in dataset.cases if documents_factory(case.inputs)]
+    cases = [case for case in dataset.cases if case.name not in offline]
+    return Dataset(name=dataset.name, cases=cases, evaluators=dataset.evaluators), offline
 
 
 def main():
@@ -102,8 +119,6 @@ def main():
         dataset = bird_dataset(args.bird_questions, args.bird_databases, ids)
         source_factory = lambda inputs: bird_source(database_path(args.bird_databases, inputs.fixture.removeprefix("bird:")))
         documents_factory = None
-    else:
-        fixtures = {case.inputs.fixture: source(case.inputs).tables for case in dataset.cases}
 
     key = None if args.provider == "ollama" else os.environ.get(
         "OPENROUTER_API_KEY" if args.provider == "openrouter" else "OPENAI_API_KEY")
@@ -113,6 +128,15 @@ def main():
         parser.error(f"A {args.provider} API key is required for live evaluations")
 
     llm = subject.build_model(args.model, provider=args.provider, api_key=key, api=args.api, instructions=instructions)
+    if args.suite == "local":
+        dataset, offline = runnable_cases(dataset, subject, documents_factory)
+        if args.case in offline:
+            parser.error(f"{args.case} is a document case, which --subject {subject.name} only runs offline "
+                         f"on a FunctionModel or cassette; run the document cases with `{OFFLINE_DOCUMENTS}`")
+        if offline and not args.case:
+            LOG.warning("Skipping the document cases %s: --subject %s runs them only offline, see `%s`",
+                        ", ".join(offline), subject.name, OFFLINE_DOCUMENTS)
+        fixtures = {case.inputs.fixture: source(case.inputs).tables for case in dataset.cases}
     # After build_model, so a subject can record the settings its model gets.
     settings = run_settings(subject=subject.name, scoring=scoring, subject_settings=getattr(subject, "settings", None))
     output = args.output or RESULTS / f"{args.model.replace('/', '-')}-{datetime.now(UTC):%Y%m%d-%H%M%S}.json"

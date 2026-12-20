@@ -41,7 +41,7 @@ from .assistant import (
     MODEL_SETTINGS, OTHER_MODEL_SETTINGS, create_agent, model_settings_for,
 )
 from .headless import (
-    AgentSession, TurnResult, answer_nodes, read_turn, response_usage,
+    AgentSession, TurnResult, answer_nodes, read_turn, response_tokens,
     tool_calls as _tool_calls,
 )
 from .local import ollama_model
@@ -108,11 +108,7 @@ def usage(responses: list[ModelResponse], first: bool = False) -> Usage | None:
     records them, priced by the eval pricing policy; ``first`` if they start
     the case, whose first request ``cold_cost_usd`` prices uncached.
     """
-    return aggregate([response_usage(response) for response in responses], first)
-
-
-def _total(turns: list[Turn]) -> Usage | None:
-    return total_usage([turn.usage for turn in turns])
+    return aggregate([response_tokens(response) for response in responses], first)
 
 
 def tool_calls(messages: list[Any], returned: dict[str, str] | None = None) -> list[ToolCall]:
@@ -291,13 +287,30 @@ class FlowDashSubject:
         self.traces = Path(traces) if traces else None
         self.instructions = ""
         self._built = None
+        self._start_case()
+
+    def _start_case(self) -> None:
+        """Forget the previous case's session and usage, before anything of the next case can fail."""
+        self._session = None
+        self._usage = None
+        self._accounted = 0
+
+    def _account(self, session: AgentSession, turn: Turn) -> None:
+        """Add a snapshot's usage to the case's and mark the session's responses so far as counted."""
+        self._usage = total_usage([self._usage, turn.usage])
+        self._accounted = len(session.model.responses)
 
     def partial_usage(self) -> Usage | None:
-        """The usage of the case running now, or of the one that just ended, e.g. by a timeout or an error."""
-        session = getattr(self, "_session", None)
-        if session is not None:
-            return total_usage([self._last_usage, usage(session.model.responses, first=self._last_usage is None)])
-        return getattr(self, "_last_usage", None)
+        """
+        The usage of the case running now, or of the one that just ended, e.g.
+        by a timeout or an error: the completed turns' usage plus the requests
+        of the turn the case stopped in, which no snapshot counted.
+        """
+        session = self._session
+        if session is None:
+            return self._usage
+        pending = session.model.responses[self._accounted:]
+        return total_usage([self._usage, usage(pending, first=self._usage is None)])
 
     @property
     def settings(self) -> dict[str, Any]:
@@ -333,9 +346,15 @@ class FlowDashSubject:
     def fingerprint(self) -> str | None:
         return agent_fingerprint()
 
+    @property
+    def supports_documents(self) -> bool:
+        """Whether ``run`` takes document fixtures, which it only runs on an offline ``FunctionModel`` or cassette."""
+        model = self._built if self._built is not None else self.model
+        return isinstance(model, FunctionModel) or (model is None and self.cassette is not None)
+
     async def run_documents(self, inputs: Inputs, model: FunctionModel, library: DocumentLibrary | TextLibrary) -> Output:
         """Run independent cases against a caller-owned fixture library."""
-        self._session = self._last_usage = None
+        self._start_case()
         if not isinstance(model, FunctionModel):
             raise ValueError('Document evals require an offline FunctionModel or cassette.')
         if inputs.query:
@@ -347,21 +366,25 @@ class FlowDashSubject:
         try:
             graph = session.graph()
             for prompt in inputs.prompts:
-                self._last_usage = _total(turns)
+                # A document turn starts by clearing the session's responses.
+                self._accounted = 0
                 result = await session.ask(prompt)
                 if session.graph() != graph or result.nodes or result.changed:
                     raise ValueError('Document agent changed the dashboard.')
                 refs = await references(library, docs, result.citations)
-                turns.append(snapshot(session, result, first=not turns, refs=refs, document_count=len(docs)))
+                turn = snapshot(session, result, first=self._usage is None, refs=refs, document_count=len(docs))
+                self._account(session, turn)
+                turns.append(turn)
                 if result.error:
                     break
         finally:
-            self._last_usage = self.partial_usage()
+            self._usage = self.partial_usage()
             self._session = None
             session.close()
-        return Output(turns, self._last_usage)
+        return Output(turns, self._usage)
 
     async def run(self, inputs: Inputs, model: Any, source: Any, documents: list[Any] | None = None) -> Output:
+        self._start_case()
         if documents:
             if all(isinstance(d, DocumentChunk) for d in documents):
                 with closing(TextLibrary((d.filename, d.text) for d in documents)) as library:
@@ -375,7 +398,6 @@ class FlowDashSubject:
             first = re.sub(r"\W+", "-", inputs.prompts[0].lower()).strip("-")[:40] if inputs.prompts else "case"
             digest = hashlib.sha1(json.dumps([inputs.fixture, inputs.prompts, inputs.query]).encode()).hexdigest()[:8]
             trace = self.traces / f"{first}-{digest}.jsonl"
-        self._session = self._last_usage = None
         metrics = self.metrics(inputs) if self.metrics is not None else None
         session = self._session = AgentSession(source, model, instructions=self.instructions, trace=trace,
                                                model_settings=self.model_settings, metrics=metrics)
@@ -386,7 +408,8 @@ class FlowDashSubject:
                 session.add_sql(SEEDED_QUERY, inputs.query)
             for prompt in inputs.prompts:
                 result = await session.ask(prompt)
-                turn = snapshot(session, result, first=not turns)
+                turn = snapshot(session, result, first=self._usage is None)
+                self._account(session, turn)
                 answer, _ = answer_nodes(session.ops, [*result.nodes, *result.changed])
                 turn.reads = reads(session.ops, answer, answers)
                 answers.append(answer)
@@ -399,7 +422,7 @@ class FlowDashSubject:
                     break
             final = final_rows(session.ops, answers)
         finally:
-            session.close()
+            self._usage = self.partial_usage()
             self._session = None
-            self._last_usage = usage(session.model.responses, first=True)
-        return Output(turns, _total(turns), artifacts, final_rows=final)
+            session.close()
+        return Output(turns, self._usage, artifacts, final_rows=final)

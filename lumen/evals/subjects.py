@@ -40,8 +40,11 @@ class Subject(Protocol):
     ``instructions``, the suite instructions ``build_model`` received;
     ``settings``, a JSON-serializable dict of options that change how the
     subject behaves (e.g. model settings), which is recorded with the run
-    settings and is part of the case fingerprint; and ``partial_usage()``,
-    the ``Usage`` of the case run so far, recorded when it times out or raises.
+    settings and is part of the case fingerprint; ``supports_documents``,
+    False when ``run`` cannot take document fixtures on the model
+    ``build_model`` gave, so the CLI leaves those cases out; and
+    ``partial_usage()``, the ``Usage`` of the case run so far, recorded when
+    it times out or raises.
     """
 
     name: str

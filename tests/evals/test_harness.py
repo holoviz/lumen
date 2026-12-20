@@ -862,6 +862,75 @@ def test_cli_runs_the_ollama_provider_only_for_the_flowdash_subject(monkeypatch,
     assert built[0][0] == "gpt-oss:20b"
     assert (built[0][1]["provider"], built[0][1]["api_key"]) == ("ollama", None)
 
+DOCUMENT_CASES = [case.name for case in DATASET.cases if case.inputs.fixture == "documents"]
+
+
+@pytest.fixture
+def live_ollama(monkeypatch):
+    """The real FlowDash subject on a live Ollama model that may not send a request."""
+    import pydantic_ai.models
+
+    for name in ("OPENAI_API_KEY", "OPENROUTER_API_KEY", "LUMEN_AGENT_TRACES"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(pydantic_ai.models, "ALLOW_MODEL_REQUESTS", False)
+
+
+def test_cli_rejects_a_document_case_on_a_live_flowdash_model(live_ollama, monkeypatch, capsys, tmp_path):
+    assert DOCUMENT_CASES == ["document_list", "document_summary"]
+    for name in DOCUMENT_CASES:
+        output = tmp_path / f"{name}.json"
+        assert _run_cli(monkeypatch, "--provider", "ollama", "--case", name, "--output", str(output)) == 2
+        error = capsys.readouterr().err
+        assert f"{name} is a document case" in error and "pytest tests/evals/test_documents.py" in error
+        assert not output.exists()
+
+
+def test_cli_leaves_document_cases_out_of_a_live_flowdash_run(live_ollama, monkeypatch, caplog, tmp_path):
+    from lumen.agent.evals import agent_fingerprint
+
+    output = tmp_path / "live.json"
+    assert _run_cli(monkeypatch, "--provider", "ollama", "--model", "gpt-oss:20b", "--output", str(output)) == 1
+    saved = json.loads(output.read_text())
+    cases = [case for case in DATASET.cases if case.name not in DOCUMENT_CASES]
+    assert [case["name"] for case in saved["cases"]] == [case.name for case in cases]
+    # Every case failed only because the model may not be called.
+    assert all("ALLOW_MODEL_REQUESTS" in str(case["turns"]) for case in saved["cases"])
+    fixtures = {case.inputs.fixture: source(case.inputs).tables for case in cases}
+    assert "documents" not in fixtures
+    assert saved["run"]["case_fingerprint"] == case_fingerprint(cases, fixtures, settings=saved["run"]["settings"],
+                                                                subject_fingerprint=agent_fingerprint())
+    assert "Skipping the document cases document_list, document_summary" in caplog.text
+
+
+def test_bird_runner_resolves_the_subject_in_a_spawned_worker(tmp_path):
+    from tests.evals.__main__ import run_all_bird
+
+    questions, dataset = _student_club(tmp_path)
+    output = tmp_path / "spawned.json"
+    summary = run_all_bird(dataset, output, questions, tmp_path, "canned", "openai", None, False, 1,
+                           case_timeout=240, settings=run_settings(subject="fake-bird", scoring="outcome"),
+                           subject="fake-bird")
+    assert summary == {"completed": 1, "total": 1, "correct": 1, "unscorable": 0, "failed": 0}
+    saved = json.loads(output.read_text())
+    assert saved["run"]["subject"] == "fake-bird"
+    assert saved["cases"][0]["assertions"]["execution_accuracy"] is True
+    (line,) = artifacts_path(output).read_text().splitlines()
+    assert json.loads(line)["name"] == saved["cases"][0]["name"]
+
+
+@pytest.mark.parametrize(("hidden", "code", "expected"), [
+    (["sqlalchemy"], "import tests.evals.__main__, lumen.evals.bird", ""),
+    (["sqlalchemy"], "from lumen.evals.bird import bird_source; bird_source(__import__('pathlib').Path('x'))", "pip install lumen[sql]"),
+    (["sqlalchemy", "pydantic_evals"], "import lumen.evals.bird", 'pip install "lumen[evals]"'),
+])
+def test_bird_imports_sqlalchemy_only_to_build_a_source(hidden, code, expected):
+    blocked = "; ".join(f"sys.modules[{name!r}] = None" for name in hidden)
+    result = subprocess.run([sys.executable, "-c", f"import sys; {blocked}; {code}"], capture_output=True, text=True,
+                            check=False, cwd=Path(__file__).parents[2])
+    assert (result.returncode == 0) == (not expected), result.stderr
+    assert expected in result.stderr
+
+
 @pytest.mark.parametrize(("error", "message"), [
     (TimeoutError(), "Case exceeded the 240s evaluation limit"),
     (OSError("disk full"), "Harness failed: OSError: disk full"),
