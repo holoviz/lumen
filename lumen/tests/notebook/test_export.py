@@ -1,6 +1,8 @@
+import datetime as dt
 import os
 import subprocess
 import sys
+import warnings
 
 import numpy as np
 import pandas as pd
@@ -116,7 +118,35 @@ def test_exported_code_keeps_date_limits(limits, imports):
     assert run.stdout.strip() == " ".join(str(pd.Timestamp(limit)) for limit in limits)
 
 
-@pytest.mark.parametrize("value", [np.timedelta64(1, "D"), np.complex128(1j), np.bytes_(b"a"), pd.Timestamp("2026-01-01")])
+with warnings.catch_warnings():
+    warnings.simplefilter("ignore", PendingDeprecationWarning)
+    _MATRIX = np.matrix([[1, 2], [3, 4]])
+
+
+@pytest.mark.parametrize(("value", "expected"), [
+    (np.ma.array([1., 2., 3.], mask=[False, True, False]), [1.0, None, 3.0]),
+    (_MATRIX, [[1, 2], [3, 4]]),
+    (np.arange(8.0).reshape(2, 2, 2), [[[0.0, 1.0], [2.0, 3.0]], [[4.0, 5.0], [6.0, 7.0]]]),
+    (np.array([True, False]), [True, False]),
+    (np.array(["a", "b\nc"]), ["a", "b\nc"]),
+    (np.array(["a", 1], dtype=object), ["a", 1]),
+    (np.array(["2026-01-01", "2026-01-02"], dtype="datetime64[D]"), [dt.date(2026, 1, 1), dt.date(2026, 1, 2)]),
+    (np.array(["2026-01-01T06:30:00.000000001", "NaT"], dtype="datetime64[ns]"), [dt.datetime(2026, 1, 1, 6, 30), None]),
+    (np.ma.array(np.array(["2026-01-01T06:30", "2026-01-02"], dtype="datetime64[s]"), mask=[False, True]), [dt.datetime(2026, 1, 1, 6, 30), None]),
+    (np.datetime64("2026-01-01T06:30:00", "ns"), dt.datetime(2026, 1, 1, 6, 30)),
+    (np.array(7), 7),
+    (np.float32(0.5), 0.5),
+], ids=["masked", "matrix", "3d", "bool", "str", "object", "dates", "datetime-ns", "masked-datetime", "datetime-scalar", "0d", "float32"])
+def test_spec_dump_round_trips_numpy_values(value, expected):
+    assert yaml.safe_load(dump_spec({"value": value}))["value"] == expected
+
+
+@pytest.mark.parametrize("value", [
+    np.timedelta64(1, "D"), np.timedelta64(1, "ns"), np.array([1, 2], dtype="timedelta64[ns]"),
+    np.complex128(1j), np.array([1j]), np.bytes_(b"a"), np.array([b"a"]),
+    np.array([(1, 2.0)], dtype=[("a", "i4"), ("b", "f8")]), np.array([object()], dtype=object),
+    pd.Timestamp("2026-01-01"),
+], ids=["timedelta-day", "timedelta-ns", "timedelta-array", "complex", "complex-array", "bytes", "bytes-array", "structured", "object-array", "timestamp"])
 def test_spec_dump_refuses_values_safe_load_cannot_rebuild(value):
     with pytest.raises(yaml.YAMLError):
         dump_spec({"value": value})

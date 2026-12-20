@@ -43,7 +43,7 @@ from lumen.notebook.answer import (
     Answer, _env_model, _resolve, _row_cap_hit, _type_identity, aask, ask,
     chat, clear_cache, configure,
 )
-from lumen.notebook.export import _records, _write_tables
+from lumen.notebook.export import _records, _table_files, _write_table_files
 from lumen.notebook.testing import MissingRecording, ReplayModel, record
 from lumen.pipeline import Pipeline
 from lumen.sources.data import read
@@ -367,6 +367,26 @@ def test_answer_export_refuses_a_spec_it_cannot_write(tmp_path):
     answer = Answer(question="q", status="success", pipeline=pipeline, view=view)
     with pytest.raises(ValueError, match="cannot be exported"):
         answer.export(tmp_path)
+
+
+def test_answer_export_refused_leaves_a_previous_export_intact(tmp_path):
+    from lumen.pipeline import Pipeline
+    from lumen.views.base import hvPlotView
+
+    def answer(values, **limits):
+        pipeline = Pipeline(source=read({"tiny": pd.DataFrame({"x": [1, 2], "y": values})}), table="tiny")
+        view = hvPlotView(pipeline=pipeline, kind="line", x="x", y="y", **limits)
+        return Answer(question="q", status="success", pipeline=pipeline, view=view)
+
+    script = answer([1, 2]).export(tmp_path)
+    before = {path: path.read_bytes() for path in tmp_path.rglob("*") if path.is_file()}
+    with pytest.raises(ValueError, match="cannot be exported"):
+        answer([300, 400], xlim=(pd.Timestamp("2026-01-01"), pd.Timestamp("2026-01-05"))).export(tmp_path)
+
+    assert {path: path.read_bytes() for path in tmp_path.rglob("*") if path.is_file()} == before
+    code = "import runpy, sys; g = runpy.run_path(sys.argv[1]); print(g['view'].pipeline.data['y'].tolist())"
+    run = subprocess.run([sys.executable, "-c", code, str(script)], cwd=tmp_path, capture_output=True, text=True, check=True)
+    assert run.stdout.strip() == "[1, 2]"
 
 
 def test_answer_code_is_empty_without_data():
@@ -2119,8 +2139,7 @@ def test_answer_export_keeps_table_files_in_the_data_folder(tmp_path):
         {"type": "duckdb", "tables": {"sales": CSVSerializer().serialize(frame)}},
     ]
     data_dir = tmp_path / "out" / "data"
-    data_dir.mkdir(parents=True)
-    _write_tables(spec, data_dir)
+    _write_table_files(_table_files(spec), data_dir)
 
     assert {p.parent for p in tmp_path.rglob("*.parquet")} == {data_dir}
     expressions = [sql for source in spec for sql in source["tables"].values()]

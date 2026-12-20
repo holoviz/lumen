@@ -6,7 +6,6 @@ dumper; nothing here registers representers process-wide.
 """
 from __future__ import annotations
 
-import datetime as dt
 import re
 
 from pathlib import Path, PurePath
@@ -56,16 +55,19 @@ def inert_markdown(text: str) -> str:
     return inert_html(_MARKDOWN.render(text)) if text else ""
 
 
-_SPEC_SCALARS = (bool, int, float, str, dt.date, type(None))
+# NumPy dtype kinds a spec may hold: booleans, numbers, text, datetimes and
+# objects, whose elements the dumper then represents one by one
+_SPEC_KINDS = frozenset("biufUMO")
 
 
 class _SpecDumper(yaml.SafeDumper):
     """
     A safe dumper for component specs, so exported cells load them with
     ``yaml.safe_load``. Tuples become lists, paths absolute strings, NumPy
-    values plain Python ones (datetimes as YAML timestamps), and text with
-    line breaks a literal block. Anything else fails to dump instead of
-    writing a Python tag.
+    values plain Python ones (datetimes as YAML timestamps, masked values
+    as null), and text with line breaks a literal block. Anything else,
+    including timedeltas, complex numbers and bytes, fails to dump instead
+    of writing a Python tag.
     """
 
     def represent_str(self, data):
@@ -80,15 +82,13 @@ class _SpecDumper(yaml.SafeDumper):
         return self.represent_str(str(Path(data).resolve()))
 
     def represent_numpy(self, data):
-        if isinstance(data, np.ndarray) and data.ndim:
-            return self.represent_list(list(data))
-        if isinstance(data, np.datetime64) and np.datetime_data(data.dtype)[0] in ("h", "m", "s", "ms", "ns", "ps", "fs", "as"):
-            # Units finer than microseconds have no Python datetime, so .item() gives an int
-            data = data.astype("datetime64[us]")
-        value = data.item()
-        if not isinstance(value, _SPEC_SCALARS):
+        if data.dtype.kind not in _SPEC_KINDS:
             raise yaml.representer.RepresenterError(f"cannot represent {data!r} in a spec")
-        return self.represent_data(value)
+        if data.dtype.kind == "M" and np.datetime_data(data.dtype)[0] in ("h", "m", "s", "ms", "ns", "ps", "fs", "as"):
+            # Units finer than microseconds have no Python datetime, so tolist() gives ints
+            data = data.astype("datetime64[us]")
+        # tolist() keeps the shape of matrices and n-d arrays and turns masked values into None
+        return self.represent_data(data.tolist())
 
 
 _SpecDumper.add_representer(str, _SpecDumper.represent_str)
@@ -187,35 +187,45 @@ def _records(data: Any) -> Any:
     ]
 
 
-def _write_tables(spec: Any, data_dir: Path, taken: set[str] | None = None) -> None:
+def _table_files(spec: Any, files: dict[str, Any] | None = None) -> dict[str, Any]:
     """
-    Swap each DataFrame serialized into a DuckDB source spec for a Parquet
-    file in ``data_dir``, named by its table with anything but letters,
-    digits, ``_`` and ``-`` replaced, and numbered when another table,
-    in ``taken``, already has that name.
+    Swap each DataFrame serialized into a DuckDB source spec for a read of
+    a Parquet file in the data folder, and return the serialized frames
+    by file name, for the caller to write once the spec is known to export.
+    Files are named by their table with anything but letters, digits, ``_``
+    and ``-`` replaced, and numbered when another table has that name.
     """
-    taken = set() if taken is None else taken
+    files = {} if files is None else files
     if isinstance(spec, list):
         for item in spec:
-            _write_tables(item, data_dir, taken)
-        return
+            _table_files(item, files)
+        return files
     if not isinstance(spec, dict):
-        return
+        return files
     if spec.get("type") == "duckdb":
         tables = spec.setdefault("tables", {})
         mirrors = spec.get("mirrors", {})
         frames = {**{t: v for t, v in mirrors.items() if isinstance(v, dict) and "serializer" in v},
                   **{t: v for t, v in tables.items() if isinstance(v, dict)}}
+        taken = {name.lower() for name in files}
         for table, serialized in frames.items():
             base = re.sub(r"[^A-Za-z0-9_-]+", "_", str(table)).strip("_") or "table"
             stem, n = base, 1
-            while stem.lower() in taken:
+            while f"{stem.lower()}.parquet" in taken:
                 n += 1
                 stem = f"{base}_{n}"
-            taken.add(stem.lower())
-            Serializer.deserialize(serialized).to_parquet(data_dir / f"{stem}.parquet")
+            taken.add(f"{stem.lower()}.parquet")
+            files[f"{stem}.parquet"] = serialized
             # The script resolves $LUMEN_DATA to the data folder next to it
             tables[table] = f"SELECT * FROM read_parquet('$LUMEN_DATA/{stem}.parquet')"
             mirrors.pop(table, None)
     for value in spec.values():
-        _write_tables(value, data_dir, taken)
+        _table_files(value, files)
+    return files
+
+
+def _write_table_files(files: dict[str, Any], data_dir: Path) -> None:
+    """Write the frames ``_table_files`` collected as Parquet files in ``data_dir``."""
+    data_dir.mkdir(parents=True, exist_ok=True)
+    for name, serialized in files.items():
+        Serializer.deserialize(serialized).to_parquet(data_dir / name)

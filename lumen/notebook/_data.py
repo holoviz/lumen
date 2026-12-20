@@ -24,7 +24,9 @@ from ..sources.xarray_sql import XArraySQLSource
 from ..transforms.sql import SQLLimit
 from ..util import as_pandas, in_kernel as _in_kernel, is_geodataframe
 from ..views import View
-from .export import _write_tables, format_output, make_preamble
+from .export import (
+    _table_files, _write_table_files, format_output, make_preamble,
+)
 
 
 def _literal(node: exp.Expression | None) -> exp.Expression | None:
@@ -298,12 +300,9 @@ class DataMixin:
         component = self._rebuilt()
         if component is None:
             raise ValueError("This answer has no chart or data to export.")
-        directory = Path(directory)
-        data_dir = directory / "data"
-        data_dir.mkdir(parents=True, exist_ok=True)
         with config.param.update(serializer="csv"):
             spec = component.to_spec()
-        _write_tables(spec, data_dir)
+        files = _table_files(spec)
         cell, extension = format_output(
             component, spec=spec,
             load_spec='yaml.safe_load(yaml_spec.replace("$LUMEN_DATA", str(Path(__file__).parent / "data")))',
@@ -313,6 +312,9 @@ class DataMixin:
                 "This answer's spec holds values that cannot be written as plain YAML, "
                 "so it cannot be exported as a script."
             )
+        # Nothing is written until the script is known, so a refused export leaves a previous one intact
+        directory = Path(directory)
+        _write_table_files(files, directory / "data")
         (preamble,) = make_preamble("from pathlib import Path\n", extensions=[extension] if extension else [])
         script = directory / "answer.py"
         script.write_text(f"{preamble.source}\n\n{cell.source}\n")
