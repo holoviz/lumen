@@ -566,6 +566,13 @@ class DuckDBSource(BaseSQLSource):
 
     @classmethod
     def from_spec(cls, spec: dict[str, Any] | str) -> Source:
+        if isinstance(spec, str):
+            return super().from_spec(spec)
+        # Mirrors are loaded below before the base loader runs, so the
+        # spec is checked against the resolved type first.
+        spec = dict(spec)
+        source_type = Source._get_type(spec['type']) if 'type' in spec else cls
+        source_type._refuse_unserializable_({k: v for k, v in spec.items() if k != 'type'})
         if spec.get('ephemeral') and 'tables' in spec:
             ephemeral_tables, tables = {}, {}
             for table, table_spec in spec['tables'].items():

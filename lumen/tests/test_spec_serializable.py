@@ -3,7 +3,9 @@ Parameters declared with ``serializable=False`` stay out of a component's
 specification: ``to_spec`` leaves them out, and ``validate`` and
 ``from_spec`` refuse them.
 """
+import holoviews as hv
 import pandas as pd
+import panel.ui as pui
 import param
 import pytest
 
@@ -12,9 +14,12 @@ from lumen.downloads import Download
 from lumen.filters.base import Filter, WidgetFilter
 from lumen.pipeline import Pipeline
 from lumen.sources.base import InMemorySource, Source
+from lumen.sources.duckdb import DuckDBSource
 from lumen.transforms.base import Transform
 from lumen.validation import ValidationError
-from lumen.views.base import View
+from lumen.views.base import (
+    DownloadView, HoloViews, View, hvPlotView,
+)
 
 
 class Settings(Component):
@@ -24,6 +29,33 @@ class Settings(Component):
     cache = param.Dict(default={}, serializable=False)
 
     _valid_keys = 'params'
+
+
+class CachedMarkdown(pui.Markdown):
+
+    cache = param.Integer(default=0, serializable=False)
+
+
+class CachedOperation(param.ParameterizedFunction):
+
+    cache = param.Integer(default=0, serializable=False)
+
+    def __call__(self, obj, **params):
+        return obj
+
+
+class SchemaView(hvPlotView):
+
+    schema = param.Dict(default={})
+
+    view_type = 'test_schema_hvplot'
+
+
+class DataView(hvPlotView):
+
+    data = param.Dict(default={})
+
+    view_type = 'test_data_hvplot'
 
 
 class CachedTransform(Transform):
@@ -169,7 +201,7 @@ def test_to_spec_leaves_out_references_of_unserializable_parameters():
 
 
 def test_panel_view_to_spec_honours_disabled_object(source):
-    spec = {'type': 'panel', 'table': 't', 'spec': {'type': 'panel.pane.Markdown', 'object': 'hi'}}
+    spec = {'type': 'panel', 'table': 't', 'spec': {'type': 'panel.ui.Markdown', 'object': 'hi'}}
     view = View.from_spec(spec, source)
     assert view.to_spec()['object']['object'] == 'hi'
     view.object.param.object.serializable = False
@@ -183,3 +215,85 @@ def test_widget_filter_to_spec_honours_disabled_widget(source):
     assert isinstance(filt, WidgetFilter)
     filt.param.widget.serializable = False
     assert filt.to_spec() == {'type': 'widget', 'field': 'a'}
+
+
+@pytest.mark.parametrize('view_type, key', [
+    ('test_schema_hvplot', 'schema'),
+    ('test_data_hvplot', 'data'),
+])
+def test_view_keys_routed_to_pipeline_are_checked_on_pipeline(source, view_type, key):
+    # The view declares the key, but a spec without a pipeline hands it
+    # to the pipeline the view builds, where it is runtime state.
+    spec = {'type': view_type, 'table': 't', key: {'other': {'type': 'integer'}}}
+    with pytest.raises(ValidationError, match=f"unknown key '{key}'"):
+        View.validate(spec)
+    with pytest.raises(ValidationError, match=f"unknown key '{key}'"):
+        View.from_spec(spec, source)
+
+
+_MARKDOWN = f'{__name__}.CachedMarkdown'
+_OPERATION = f'{__name__}.CachedOperation'
+
+
+@pytest.mark.parametrize('spec', [
+    {'type': 'panel', 'table': 't', 'spec': {'type': _MARKDOWN, 'object': 'hi', 'cache': 42}},
+    {'type': 'panel', 'table': 't', 'spec': {
+        'type': 'panel.ui.Column', 'objects': [{'type': _MARKDOWN, 'object': 'hi', 'cache': 42}]
+    }},
+    {'type': 'hvplot', 'table': 't', 'operations': [{'type': _OPERATION, 'cache': 42}]},
+], ids=['panel', 'panel-child', 'hvplot-operation'])
+def test_view_from_spec_refuses_nested_runtime_keys(source, spec):
+    with pytest.raises(ValidationError, match="unknown key 'cache'"):
+        View.from_spec(spec, source)
+
+
+@pytest.mark.parametrize('spec', [
+    {'type': 'panel', 'table': 't', 'spec': {'type': _MARKDOWN, 'object': 'hi'}},
+    {'type': 'hvplot', 'table': 't', 'operations': [{'type': _OPERATION}]},
+], ids=['panel', 'hvplot-operation'])
+def test_view_from_spec_loads_nested_objects_without_runtime_keys(source, spec):
+    View.from_spec(spec, source)
+
+
+@pytest.mark.parametrize('load', [
+    lambda spec: Source.from_spec(spec),
+    lambda spec: DuckDBSource.from_spec(spec),
+], ids=['Source', 'DuckDBSource'])
+def test_duckdb_refuses_root_before_loading_mirrors(monkeypatch, load):
+    def fail(*args, **kwargs):
+        raise AssertionError('mirror loaded')
+    monkeypatch.setattr(Pipeline, 'from_spec', fail)
+    spec = {'type': 'duckdb', 'root': '.', 'mirrors': {'t': {'source': 'missing'}}}
+    with pytest.raises(ValidationError, match="unknown key 'root'"):
+        load(spec)
+    assert 'mirrors' in spec
+
+
+def test_holoviews_view_to_spec_honours_disabled_parameters():
+    curve = hv.Curve([1, 2], kdims=[hv.Dimension('x', unit='m')])
+    view = HoloViews(object=HoloViews._panel_type(curve))
+    obj_spec = view.to_spec()['object']
+    assert 'vdims' in obj_spec
+    assert obj_spec['kdims'][0]['unit'] == 'm'
+
+    curve.param.vdims.serializable = False
+    curve.kdims[0].param.unit.serializable = False
+    obj_spec = view.to_spec()['object']
+    assert 'vdims' not in obj_spec
+    assert 'unit' not in obj_spec['kdims'][0]
+
+    view.object.param.object.serializable = False
+    assert 'object' not in view.to_spec()
+
+
+def test_download_view_kwargs_parameter_is_not_flattened(source):
+    pipeline = Pipeline(source=source, table='t')
+    view = DownloadView(pipeline=pipeline, format='csv', kwargs={'sep': ';'})
+    spec = view.to_spec()
+    assert spec['kwargs'] == {'sep': ';'}
+    assert 'sep' not in spec
+
+    view.param.kwargs.serializable = False
+    spec = view.to_spec()
+    assert 'kwargs' not in spec
+    assert 'sep' not in spec

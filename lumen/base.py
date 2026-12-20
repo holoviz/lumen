@@ -33,6 +33,22 @@ from .validation import (
 )
 
 
+def refuse_unserializable_keys(ptype: Any, spec: dict[str, Any]) -> None:
+    """
+    Raises a ValidationError if ``spec`` sets a parameter of the
+    Parameterized class ``ptype`` declared with ``serializable=False``,
+    i.e. runtime state a specification may not set. Loaders call it on
+    the resolved class before processing the spec's values.
+    """
+    if not (isinstance(ptype, type) and issubclass(ptype, Parameterized)):
+        return
+    for key in spec:
+        if key in ptype.param and not ptype.param[key].serializable:
+            raise ValidationError(
+                f'{ptype.__name__} specification contained unknown key {key!r}.', spec, key
+            )
+
+
 class Component(Parameterized):
     """
     Baseclass for all Lumen component types including Source, Filter,
@@ -291,6 +307,7 @@ class Component(Parameterized):
         # a Parameterized class of the kind its position takes.
         ptype = resolve_spec_class(spec_type, obj_type)
         refuse_file_reading_type(f"{spec_type!r} spec", ptype)
+        refuse_unserializable_keys(ptype, spec)
         params, refs = {}, {}
         for p, v in spec.items():
             if isinstance(v, dict) and 'type' in v:
@@ -397,11 +414,14 @@ class Component(Parameterized):
         even where the class accepts arbitrary keys.
         """
         for key in spec:
-            if cls._unserializable_param(key) is None:
-                continue
-            msg = f'{cls.__name__} component specification contained unknown key {key!r}.'
-            msg = match_suggestion_message(key, cls._valid_keys_ or [], msg)
-            raise ValidationError(msg, spec, key)
+            if cls._unserializable_param(key) is not None:
+                cls._raise_unknown_key_(spec, key)
+
+    @classmethod
+    def _raise_unknown_key_(cls, spec: dict[str, Any], key: str):
+        msg = f'{cls.__name__} component specification contained unknown key {key!r}.'
+        msg = match_suggestion_message(key, cls._valid_keys_ or [], msg)
+        raise ValidationError(msg, spec, key)
 
     def _excluded_from_spec(self, p: str) -> bool:
         """
@@ -664,9 +684,12 @@ class Component(Parameterized):
             Declarative specification of this component.
         """
         spec = {}
-        for p, value in self.param.values().items():
+        for p in self.param:
+            # Excluded values are not read, so a lazily computed one (a
+            # Pipeline's schema) is not computed just to be dropped.
             if self._excluded_from_spec(p):
                 continue
+            value = getattr(self, p)
             pobj = self.param[p]
             try:
                 is_equal = value is pobj.default or value == pobj.default
