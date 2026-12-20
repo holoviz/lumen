@@ -1792,14 +1792,18 @@ class _DocumentChat:
             files = self.selection(run)
             if (prior.run.chat_id == asset.asset_id and prior.run.surface == 'explore' and
                     _fingerprint(prior.documents) <= _fingerprint(files or ())):
+                # Access checks only need run, documents, generation and current(), not a live view or caption.
                 access.selection = replace(prior, run=run, documents=files)
                 self.previous = previous
 
     def begin(self, run):
         if self.session is None:
             return None
+        attachments = self.attachments if run.surface == 'explore' else None
+        if attachments and attachments.wait_for_upload(run):
+            return None
         files = self.selection(run)
-        mention = self.attachments.take(run, files) if self.attachments and run.surface == 'explore' else None
+        mention = attachments.take(run, files) if attachments else None
         previous, self.previous = self.previous, None
         if prior := self._views.pop(run.surface, None):
             prior.dispose(clear_draft=False)

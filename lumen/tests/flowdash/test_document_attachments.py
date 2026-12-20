@@ -1,13 +1,14 @@
 """Private chat attachments and server-side checks on PDF selection hints."""
 
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock
 
 import panel as pn
 import pytest
 
 pytest.importorskip('panel_flowdash')
 
+from panel.util import edit_readonly
 from panel_flowdash.home import DataChip
 
 from lumen.documents import DocumentError
@@ -77,8 +78,7 @@ def test_cannot_pin_a_collection_changed_since_the_last_poll(attachments):
     chat.set_scope.assert_not_called()
 
 
-@pytest.mark.parametrize('pending', [False, True])
-def test_refused_submission_does_not_consume_history(attachments, pending):
+def test_model_change_rejects_the_mention_without_consuming_history(attachments):
     chat = attachments.chat
     chat.attachments = attachments
     previous = chat.previous
@@ -91,12 +91,80 @@ def test_refused_submission_does_not_consume_history(attachments, pending):
     chat._views = {'explore': selection}
     mention = SimpleNamespace(chat_id='chat', model_id='old', citation=citation, revision=1, chip=pn.ui.Chip())
     assert attachments.confirm(selection, mention)
-    if pending:
-        attachments._pending = 'job'
     with pytest.raises(DocumentError):
         _DocumentChat.begin(chat, run)
     assert chat.previous is previous
-    assert bool(attachments.mention) is pending
+    assert attachments.mention is None
+
+
+@pytest.fixture
+async def uploading(attachments):
+    chat = attachments.chat
+    chat.attachments = attachments
+    feed = attachments.feed
+    feed.state.running = True
+    feed.chat.feed = pn.ui.ChatInterface(on_submit=lambda event, instance: feed.submit(event.new))
+    attachments._composer = feed.chat.feed.active_widget
+    attachments._composer.on_action('stop', feed.stop)
+    attachments._asset.asset_id = 'chat'
+    source = attachments._input = SimpleNamespace(request='request')
+    attachments.dialog.open = True
+    attachments.body[:] = [pn.ui.Checkbox(value=True)]
+    receipt = SimpleNamespace(title='Report.pdf', job='job', error=None)
+    chat.session.upload = AsyncMock(return_value=[receipt])
+    await attachments._submit(source, [('Report.pdf', b'%PDF')])
+    return attachments
+
+
+def test_answer_finishing_during_upload_keeps_the_follow_up(uploading):
+    chat = uploading.chat
+    previous = chat.previous
+    mention = uploading.mention = Mock()
+    uploading.feed.state.running = False
+    uploading._composer.param.update(disabled_enter=False, loading=False)
+    run = SimpleNamespace(surface='explore', chat_id='chat', question='Compare them.')
+    assert _DocumentChat.begin(chat, run) is None
+    chat.app._notify.assert_called_once_with('info', 'Wait for the upload or remove it from this chat.')
+    assert uploading._composer.value_input == run.question
+    assert chat.previous is previous
+    assert uploading.mention is mention
+
+
+@pytest.mark.parametrize('next_input', ['', 'New text'])
+def test_refusal_only_restores_an_empty_composer(uploading, next_input):
+    composer = uploading._composer
+    composer._handle_msg({'type': 'input', 'value': 'Compare them.'})
+    uploading.feed.submit.assert_not_called()
+    with edit_readonly(composer):
+        composer.value_input = next_input
+        assert composer.value_input == (next_input or 'Compare them.')
+        composer.value_input = ''
+        assert composer.value_input == ''
+
+
+def test_stopping_an_answer_keeps_the_upload(uploading):
+    uploading._composer._handle_msg({'type': 'action', 'action': 'stop'})
+    uploading.feed.stop.assert_called_once()
+    assert uploading._pending == 'job'
+    assert uploading.items[-1].label == 'Report.pdf · Queued'
+
+
+def test_upload_finishing_during_an_answer_leaves_enter_enabled(uploading):
+    assert not uploading._composer.disabled_enter
+    uploading.chat.session.library.return_value = SimpleNamespace(upload_progress={'job': 'corrupt'}, uploaded={})
+    uploading.refresh()
+    assert not uploading._composer.disabled_enter
+    uploading._composer._handle_msg({'type': 'input', 'value': 'Continue.'})
+    uploading.feed.submit.assert_called_once_with('Continue.')
+
+
+def test_transient_chips_are_hidden_in_another_chat_with_the_same_scope(uploading):
+    uploading.mention = SimpleNamespace(chip=pn.ui.Chip(label='Selected passage'))
+    uploading._render()
+    assert len(uploading.items) == 3
+    uploading.chat.app.editor.dashboard = SimpleNamespace(asset_id='another')
+    uploading._render()
+    assert list(uploading.items) == [uploading.attach]
 
 
 def test_selection_on_a_different_page_is_rejected_before_reading(monkeypatch):

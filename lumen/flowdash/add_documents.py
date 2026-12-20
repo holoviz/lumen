@@ -2,6 +2,7 @@
 
 import sqlite3
 
+from contextlib import ExitStack
 from dataclasses import replace
 from uuid import uuid4
 
@@ -243,7 +244,8 @@ class ChatAttachments(AddDocuments):
         super().__init__(chat)
         self.chat = chat
         self.feed = chat.app.editor.explore_feed
-        self._asset = self._composer = self._waiting = None
+        self._asset = self._composer = None
+        self._upload_hooks = ExitStack()
         self._pending = self._progress_chip = None
         self.updating = False
         self.mention = None
@@ -265,12 +267,12 @@ class ChatAttachments(AddDocuments):
         return self.feed.shown and self._current_chat()
 
     def clear(self, *_):
-        self._resume_sending()
+        self._upload_hooks.close()
         # The answer can already be gone after an attachment changed scope.
-        if self._composer is not None and self.chat.session is not None:
-            with edit_readonly(self._composer):
-                self._composer.value_input = ''
-        self._composer = None
+        composer, self._composer = self._composer, None
+        if composer is not None and self.chat.session is not None:
+            with edit_readonly(composer):
+                composer.value_input = ''
         self._asset = self.chat.app.editor.dashboard
         self._pending = self._progress_chip = self.mention = None
         self.attach.label = 'Attach PDF'
@@ -337,10 +339,11 @@ class ChatAttachments(AddDocuments):
         self.dialog.open = False
         receipt, = receipts
         self._pending = receipt.job or None
-        if self._pending and hasattr(self._composer, 'remove_on_action'):
-            self._waiting = self._composer
-            self._waiting.disabled_enter = True
-            self._waiting.on_action('stop', self._stop_waiting)
+        if self._pending:
+            # ChatPolicy reports even a refused run as an error and clears the last answer.
+            interface = self.feed.chat.feed
+            if hasattr(interface, 'on_submit'):
+                self._upload_hooks.enter_context(interface.param.update(on_submit=self._refuse_submission))
         self._status(receipt.title, receipt.error or 'queued')
 
     def _toggle(self, event):
@@ -358,18 +361,34 @@ class ChatAttachments(AddDocuments):
         self.attach.label = 'Attach PDF' if self._pending else 'Try again'
         self._render()
 
-    def _resume_sending(self):
-        if self._waiting is not None:
-            widget, self._waiting = self._waiting, None
-            widget.remove_on_action('stop', self._stop_waiting)
-            widget.disabled_enter = self.feed.state.running
+    def _refuse_submission(self, event, instance):
+        if not event.new or not self._active() or not self.wait_for_upload():
+            return
+        # The browser clears the submitted text after the server acknowledges it.
+        composer = event.obj
+
+        def restore(change):
+            composer.param.unwatch(watcher)
+            if not change.new and composer is self._composer and self._current_chat():
+                with edit_readonly(composer):
+                    composer.value_input = event.new
+
+        watcher = composer.param.watch(restore, 'value_input')
+
+    def wait_for_upload(self, run=None):
+        if not self._pending:
+            return False
+        self.chat.app._notify('info', 'Wait for the upload or remove it from this chat.')
+        if (run is not None and self._active() and self._asset.asset_id == run.chat_id and
+                self._composer is not None and not self._composer.value_input):
+            with edit_readonly(self._composer):
+                self._composer.value_input = run.question
+        return True
 
     def _remove_pending(self, event):
-        if event.obj is self._progress_chip:
-            self._stop_waiting()
-
-    def _stop_waiting(self, *_):
-        self._resume_sending()
+        if event.obj is not self._progress_chip:
+            return
+        self._upload_hooks.close()
         self._pending = self._progress_chip = None
         self.attach.label = 'Attach PDF'
         self._render()
@@ -396,7 +415,7 @@ class ChatAttachments(AddDocuments):
             item = snapshot.uploaded.get(self._pending)
         except (DocumentError, sqlite3.Error):
             item, code = None, 'unavailable'
-        self._resume_sending()
+        self._upload_hooks.close()
         self._pending = None
         if not item or not self._add(item):
             self._status('Upload', code if code in _ERRORS else 'unavailable')
@@ -469,9 +488,6 @@ class ChatAttachments(AddDocuments):
             self._render()
 
     def take(self, run, files):
-        if self._pending:
-            self.chat.app._notify('info', 'Wait for the upload or remove it from this chat.')
-            raise unavailable()
         if mention := self.mention:
             self._discard(mention)
             citation = mention.citation
@@ -484,7 +500,8 @@ class ChatAttachments(AddDocuments):
 
     def _render(self):
         chips = []
-        scope = self.chat.turns.scopes.get(self._asset.asset_id, ()) if self._current_chat() else ()
+        current = self._current_chat()
+        scope = self.chat.turns.scopes.get(self._asset.asset_id, ()) if current else ()
         for item in scope:
             if item.kind != 'attachment':
                 continue
@@ -492,9 +509,9 @@ class ChatAttachments(AddDocuments):
                               description='Remove from chat', margin=0)
             chip.on_click(lambda _, item=item: self._remove(item))
             chips.append(chip)
-        if self._progress_chip:
+        if current and self._progress_chip:
             chips.append(self._progress_chip)
-        if self.mention:
+        if current and self.mention:
             chips.append(self.mention.chip)
         self.attach.disabled = bool(self._pending)
         self.items[:] = [self.attach, *chips]

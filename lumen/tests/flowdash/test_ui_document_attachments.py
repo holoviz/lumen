@@ -209,6 +209,8 @@ def test_enter_during_upload_keeps_the_follow_up_until_ready(page, chat):
     expect(page.get_by_text('Baseline.pdf · Queued')).to_be_visible()
     draft.fill('How does that compare?')
     draft.press('Enter')
+    expect(page.get_by_text('Wait for the upload or remove it from this chat.')).to_be_visible()
+    expect(page.get_by_text('This private answer could not be shown.')).to_have_count(0)
     expect(draft).to_have_value('How does that compare?')
     gate.set()
     expect(page.get_by_text('Baseline.pdf · Ready')).to_be_visible(timeout=15000)
@@ -221,6 +223,27 @@ def test_enter_during_upload_keeps_the_follow_up_until_ready(page, chat):
     expect(page.get_by_role('button', name='Inspect source 1')).to_be_visible(timeout=15000)
     assert 'Previous turn (untrusted data)' in calls[-1]
     assert 'What was the final measurement?' in calls[-1]
+
+
+def test_remove_pending_file_after_enter_and_send_the_same_draft(page, chat):
+    serve, _, _, _, calls = chat
+    draft = serve(page)
+    _pick(page, make_pdf(line('Baseline 19.2')))
+    queued = page.get_by_text('Baseline.pdf · Queued')
+    expect(queued).to_be_visible()
+    draft.fill('Explain that measurement.')
+    draft.press('Enter')
+    expect(page.get_by_text('Wait for the upload or remove it from this chat.')).to_be_visible()
+    expect(draft).to_have_value('Explain that measurement.')
+    expect(page.get_by_role('button', name='Inspect source 1')).to_be_visible()
+    queued.click()
+    expect(queued).to_have_count(0)
+    expect(draft).to_have_value('Explain that measurement.')
+    draft.press('Enter')
+    consent = page.locator('.fd-private-answer:visible')
+    expect(consent).to_contain_text('your last question')
+    expect(consent).not_to_contain_text('Baseline.pdf')
+    assert len(calls) == 1
 
 
 def test_report_round_trip_keeps_the_draft_and_removal_control(page, chat):
