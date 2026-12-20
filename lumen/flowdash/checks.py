@@ -17,8 +17,9 @@ from typing import Any
 
 import sqlglot
 
-from panel_flowdash import CheckWarning as _unverified
-from panel_flowdash.config_check import CheckDiagnostic, stored_config
+from panel_flowdash.config_check import (
+    CheckDiagnostic, CheckWarning, stored_config,
+)
 from sqlglot import exp
 from sqlglot.errors import OptimizeError
 from sqlglot.optimizer.qualify import qualify
@@ -36,6 +37,9 @@ from ..transforms.sql import SQLLimit
 from ..util import normalize_table_name
 from .defaults import field_column
 from .results import expand, merge
+
+# The metric node in nodes.py still imports this name.
+_unverified = CheckWarning
 
 # Seconds the engine may take to plan a query in ``check_sql_config``, waiting
 # for the source's previous probe included.
@@ -604,7 +608,7 @@ def check_table_config(config: dict[str, Any], inputs: dict[str, Any]) -> str | 
         if not can_access_source(source):
             return access_denied_source(ref)
     elif ref:
-        ignored = _unverified(
+        ignored = CheckWarning(
             f"The ref {ref!r} is ignored while a source is connected; clear it or disconnect the source."
         )
     if source is not None and not can_access_source(source):
@@ -805,7 +809,7 @@ async def check_sql_config(config: dict[str, Any], inputs: dict[str, Any]) -> An
         )
         if (stored := stored_config()) is None or stored.get("table") != table:
             return CheckDiagnostic(message, field="table")
-        warning = _unverified(message)
+        warning = CheckWarning(message)
         if not (config.get("sql") or "").strip():
             return warning
     else:
@@ -851,7 +855,7 @@ async def check_sql_config(config: dict[str, Any], inputs: dict[str, Any]) -> An
     except ValueError as exc:
         return CheckDiagnostic(ANSI_ESCAPE.sub("", str(exc)), field="sql")
     except QueryTimeoutError:
-        return _unverified(
+        return CheckWarning(
             f"Could not verify the query: the engine did not answer within {PROBE_TIMEOUT} seconds. "
             "The node reports any error when it runs the query."
         )

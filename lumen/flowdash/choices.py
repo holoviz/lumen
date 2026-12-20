@@ -265,6 +265,7 @@ def metric_presets(context: Mapping[str, Any]) -> list[dict[str, Any]]:
 
 
 def palette_presets(hook: Callable[[Mapping[str, Any]], list[dict[str, Any]]]) -> dict[str, Any]:
+    """Keep the keyword wrapper until the registrations in nodes.py pass the hook directly."""
     return {"palette_presets": hook}
 
 

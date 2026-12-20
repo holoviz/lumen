@@ -661,10 +661,12 @@ def create_explore_agent(model: Any = None, **kwargs: Any) -> Agent[FlowDashDeps
     toolsets, for ``FlowDashApp(explore_agent=...)``. Unlike the drawer's
     agent, which edits an answer in place when asked to narrow it, it
     builds every follow-up on the earlier answer with
-    ``add_sql(source=<its SQL node>)``, so the dashboard and earlier
-    answers stay as they are. Of FlowDash's dashboard tools it only gets
-    ``set_config``. FlowDash runs it on ``ExplorationOps``. ``kwargs``
-    are passed on to ``create_agent``.
+    ``add_sql(source=<its SQL node>)``. Of FlowDash's dashboard tools it
+    only gets ``set_config``. ``kwargs`` are passed on to ``create_agent``.
+
+    FlowDash's ``ExplorationOps`` refuses edits to dashboard nodes and
+    by default copies earlier answers on edit. The agent itself does not
+    enforce these limits. With ``DashboardOps`` it can edit any node.
     """
     kwargs.setdefault("name", "Explore")
     kwargs.setdefault("dashboard_tools", EXPLORE_DASHBOARD_TOOLS)

@@ -24,22 +24,9 @@ from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
 
-from panel_flowdash.ui import BREAKPOINTS, WIDTH
-
-try:
-    from panel_flowdash.ui import (
-        MUI_SPACING_UNIT, RADIUS, SPACE, TYPE,
-    )
-except ImportError:
-    # panel-flowdash 0.1.0rc35 and older keep the scales private; these are
-    # rc35's values. Drop the fallback once Lumen requires a release that
-    # exports them (panel-extensions/panel-flowdash#469).
-    SPACE = (0, 2, 4, 8, 12, 16, 24, 32, 48)
-    MUI_SPACING_UNIT = 8
-    RADIUS = {"sm": 4, "md": 8, "lg": 12, "full": 999}
-    TYPE_REM = (0.6875, 0.75, 0.8125, 0.875, 1, 1.25, 1.75)
-else:
-    TYPE_REM = tuple(float(step.size.removesuffix("rem")) for step in TYPE.values())
+from panel_flowdash.ui import (
+    BREAKPOINTS, MUI_SPACING_UNIT, RADIUS, SPACE, TYPE, WIDTH,
+)
 
 SRC = Path(__file__).parents[2] / "flowdash"
 
@@ -52,7 +39,7 @@ SPACE_NUMBERS = SPACE_PX | {px / MUI_SPACING_UNIT for px in SPACE}
 RADIUS_PX = set(RADIUS.values()) | {0}
 # Numeric ``sx`` radii multiply the theme's shape: sm, md and lg.
 RADIUS_NUMBERS = RADIUS_PX | {1, 2, 3}
-FONT_REM = set(TYPE_REM)
+FONT_REM = {float(step.size.removesuffix("rem")) for step in TYPE.values()}
 BREAKPOINT_PX = set(BREAKPOINTS.values()) | {round(v - 0.05, 2) for v in BREAKPOINTS.values()}
 PAGE_WIDTH_PX = set(WIDTH.values())
 # A max-width wider than this sizes a page or a page column, not a component:

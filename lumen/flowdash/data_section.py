@@ -197,6 +197,7 @@ class DataPage(Viewer):
         if self.documents is not None and (self.page != "documents" or self.documents.session is not self._session):
             self.documents.stop()
             self.documents = None
+        self._access_dialog = None
         self._query = query = _query(search)
         if not self._documents_only:
             self._read_catalog()
@@ -630,7 +631,7 @@ class DataPage(Viewer):
         from .access_editor import open_access_dialog
         from .catalog import raw_section, set_source_access
 
-        if not self.admin:
+        if not self.admin or self._access_dialog is None:
             return False
         try:
             section: dict[str, t.Any] | None = raw_section(self.project)

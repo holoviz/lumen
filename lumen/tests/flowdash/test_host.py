@@ -238,8 +238,7 @@ def test_add_node_then_connect_runs_the_check_on_the_node(source):
 
     result = ops.connect("data.source", "q.source")
 
-    if hasattr(ops, "last_check"):
-        assert any("price" in problem for problem in result)
+    assert any("price" in problem for problem in result)
     assert "price" in failure(ops, "q", "data")
     assert any("price" in issue.message for issue in ops.validate())
 

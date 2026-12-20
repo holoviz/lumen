@@ -412,6 +412,19 @@ def test_access_rule_editor_live_preview_and_lockout(tmp_path):
     assert saved == [Permission.from_spec(allow_groups=["hr"])]
 
 
+def test_source_access_dialog_is_only_available_on_tables(tmp_path):
+    """An admin can visit Metrics before opening Tables or after leaving it."""
+    project, _ = _make_project(tmp_path)
+    admin = FakeSession(project, user="ana", groups=("admins",), admin=True)
+    page = DataPage(admin, project, "metrics", admin=True)
+    assert not page.edit_source_access("hr")
+
+    page.show("tables")
+    assert page.edit_source_access("hr")
+    page.show("metrics")
+    assert not page.edit_source_access("hr")
+
+
 def test_source_card_and_table_drawer_access_editors_admin_vs_viewer(tmp_path):
     project, _ = _make_project(tmp_path)
 
