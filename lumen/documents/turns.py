@@ -12,6 +12,8 @@ from .models import Page
 from .policy import unavailable
 from .retrieval import cuts_number
 
+NAMESPACE = 'lumen.documents'
+
 
 def initialize(db):
     db.execute('''CREATE TABLE IF NOT EXISTS document_turns (
@@ -28,6 +30,11 @@ def initialize(db):
     # Invalidate the whole answer in the same commit, including for background sync.
     db.execute('''CREATE TRIGGER IF NOT EXISTS invalidate_document_turns
         AFTER UPDATE OF collection_id, current_version, deleted_at, title, restriction, generation ON documents BEGIN
+            DELETE FROM document_turns WHERE key IN
+                (SELECT key FROM turn_inputs WHERE document_id = OLD.document_id);
+        END''')
+    db.execute('''CREATE TRIGGER IF NOT EXISTS purge_document_turns
+        BEFORE DELETE ON documents BEGIN
             DELETE FROM document_turns WHERE key IN
                 (SELECT key FROM turn_inputs WHERE document_id = OLD.document_id);
         END''')
@@ -113,13 +120,24 @@ def delete(store, ref, principal):
                    (store.project, principal, ref.chat_id, ref.run_id, ref.key))
 
 
-def expire_missing_chats(store, assets):
-    """Sweep deletions outside this app and interrupted saves, allowing time for the asset commit."""
+def expire_orphans(store, assets):
+    """Remove deleted chats' turns and allow five minutes for pending writes to existing chats."""
     cutoff = time.time() - 300
+    chats = {}
     with store.transaction() as db:
-        chats = db.execute('SELECT DISTINCT chat FROM document_turns WHERE project=? AND created<?',
-                           (store.project, cutoff)).fetchall()
-    missing = [(store.project, chat, cutoff) for chat, in chats if assets.get_owner(chat) is None]
+        rows = db.execute('SELECT chat, run, key, created FROM document_turns WHERE project=?', (store.project,))
+        for chat, run, key, created in rows:
+            chats.setdefault(chat, {})[run, key] = created
+    missing = []
+    for chat, records in chats.items():
+        # Cleanup spans all owners. A reader's access denial doesn't mean the chat was deleted.
+        asset = assets._load_any(chat)
+        if asset is not None:
+            for turn in asset.protected_turns():
+                if turn.valid_reference(NAMESPACE):
+                    records.pop((turn.id, turn.protected), None)
+        missing.extend((store.project, key) for (_, key), created in records.items()
+                       if asset is None or created < cutoff)
     if missing:
         with store.transaction(write=True) as db:
-            db.executemany('DELETE FROM document_turns WHERE project=? AND chat=? AND created<?', missing)
+            db.executemany('DELETE FROM document_turns WHERE project=? AND key=?', missing)

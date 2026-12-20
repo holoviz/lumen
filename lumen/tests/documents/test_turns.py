@@ -15,7 +15,7 @@ policy = pytest.importorskip('panel_flowdash.agent.chat_policy')
 from panel_flowdash.editor import export_model
 
 from lumen.data.sharing import sharing
-from lumen.documents import turns as history
+from lumen.documents import turns as saved_turns
 from lumen.documents.policy import Policy
 from lumen.flowdash.home import COLLECTION_PREFIX, DOCUMENT_PREFIX
 from lumen.tests.agent import test_documents
@@ -70,7 +70,7 @@ async def test_only_final_text_and_locators_are_private_and_exports_are_inert(ho
 
 @pytest.mark.parametrize('change', [
     'reader', 'chat', 'run', 'key', 'assistant', 'model', 'sharing', 'scope', 'policy', 'quote', 'new_version',
-    'uncited_deleted', 'uncited_denied', 'chat_deleted',
+    'uncited_deleted', 'uncited_denied', 'uncited_purged', 'chat_deleted',
 ])
 async def test_whole_turn_unavailable(hosted, change):
     host, ref = await _saved(hosted)
@@ -104,13 +104,16 @@ async def test_whole_turn_unavailable(hosted, change):
         publish(hosted.index, hosted.key, 'CANARY revenue 45. Revised.')
     elif change == 'uncited_deleted':
         hosted.owner.delete(hosted.second)
+    elif change == 'uncited_purged':
+        with hosted.owner._store.transaction(write=True) as db:
+            db.execute('DELETE FROM documents WHERE document_id=?', (hosted.second,))
     elif change == 'uncited_denied':
         hosted.owner.set_policy(hosted.key, Policy(), document_id=hosted.second)
     elif change == 'chat_deleted':
         assert host._delete_dashboard(ref.chat_id, kind='chat')
     with sharing.param.update(mask_pii=change == 'sharing'):
         assert await hooks.resolve(ref, None) is None
-    if change in ('new_version', 'uncited_deleted', 'uncited_denied', 'policy', 'chat_deleted'):
+    if change in ('new_version', 'uncited_deleted', 'uncited_denied', 'uncited_purged', 'policy', 'chat_deleted'):
         with hosted.owner._store.transaction() as db:
             assert not db.execute('SELECT * FROM document_turns').fetchall()
             assert not db.execute('SELECT * FROM turn_inputs').fetchall()
@@ -170,27 +173,55 @@ async def test_revocation_while_confirming_a_saved_follow_up_prevents_the_model_
 async def test_out_of_band_chat_deletion_hides_and_expires_the_private_record(hosted):
     host, ref = await _saved(hosted)
     chat = host.document_chat
-    assert history.load(hosted.owner._store, ref, 'bob') is None
+    assert saved_turns.load(hosted.owner._store, ref, 'bob') is None
     assert host.store.delete_asset('alice', ref.chat_id)
     chat.refresh()
     assert not chat.turns.slots['explore'].visible and not chat.previous
     assert await chat.turns.policy.protected.resolve(ref, None) is None
-    with hosted.owner._store.transaction(write=True) as db:
+    saved_turns.expire_orphans(hosted.owner._store, host.store)
+    assert saved_turns.load(hosted.owner._store, ref, 'alice') is None
+
+
+async def test_interrupted_save_expires_without_removing_other_answers(hosted):
+    host, ref = await _saved(hosted)
+    store = hosted.owner._store
+    hosted.steps.append(lambda prompt: 'Revenue 45 ' + re.search(r'\[\[[a-f0-9]{24}\]\]', prompt)[0])
+    await _ask(host, 'Again?')
+    first, orphan = host.document_chat.turns.references(host, ref.chat_id)
+    asset = host.store.load_asset('alice', ref.chat_id)
+    asset.turns.pop()
+    host.store.save_asset(asset)
+    saved_turns.expire_orphans(store, host.store)
+    assert saved_turns.load(store, orphan, 'alice') is not None
+    with store.transaction(write=True) as db:
         db.execute('UPDATE document_turns SET created=0')
-    history.expire_missing_chats(hosted.owner._store, host.store)
-    assert history.load(hosted.owner._store, ref, 'alice') is None
+    saved_turns.expire_orphans(store, host.store)
+    assert saved_turns.load(store, orphan, 'alice') is None
+    assert saved_turns.load(store, first, 'alice') is not None
 
 
-@pytest.mark.parametrize('reason', ['no_hooks', 'url', 'credential'])
+@pytest.mark.parametrize('reason', ['no_hooks', 'url', 'credential', 'chat_write'])
 async def test_session_only(hosted, monkeypatch, reason):
     if reason == 'no_hooks':
         monkeypatch.delattr(policy, 'ProtectedTurns')
     host = hosted.open()
     _scope(host, COLLECTION_PREFIX + hosted.key)
     hosted.steps.extend([('search_documents', {'query': 'CANARY'}), lambda d: 'Revenue 45 ' + d['passages'][0]['marker']])
+    attempted = []
+    if reason == 'chat_write':
+        def fail_save(asset):
+            attempted.extend(asset.protected_turns())
+            raise OSError('Chat write failed')
+
+        monkeypatch.setattr(host.store, 'save_asset', fail_save)
     question = {'url': 'Read https://example.org/doc', 'credential': 'token=sample-text'}.get(reason, 'Revenue?')
     slot = await _ask(host, question)
-    assert slot.visible and 'Not saved' in slot[1].object
+    if reason == 'chat_write':
+        assert len(attempted) == 1
+    chat = host.document_chat
+    chat.refresh()
+    assert slot.visible and slot[1].object == 'Private · Not saved'
+    assert 'Revenue 45' in slot[2].object and chat.previous[0].selection.current()
     assert not host.store._load_any(host.editor.dashboard.asset_id).protected_turns()
     with hosted.owner._store.transaction() as db:
         assert not db.execute('SELECT * FROM document_turns').fetchall()

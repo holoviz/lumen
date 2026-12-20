@@ -44,7 +44,7 @@ from panel_flowdash.ui.text import escape_markdown, text_typography
 from pydantic_ai.exceptions import RunCancelled, UserError
 
 from ..documents import (
-    Document, DocumentError, DocumentLibrary, turns as history,
+    Document, DocumentError, DocumentLibrary, turns as saved_turns,
 )
 from ..documents._pdf_viewer import pdf_components
 from ..documents.chunking import Source
@@ -615,7 +615,7 @@ class ProjectDocuments:
             self._store._service = self
             with self._store.transaction(write=True) as db:
                 UploadQueue.initialize(db)
-                history.initialize(db)
+                saved_turns.initialize(db)
                 db.execute("""CREATE TABLE IF NOT EXISTS folder_syncs (
                     collection_id TEXT PRIMARY KEY REFERENCES collections, alias TEXT, subfolder TEXT,
                     patterns TEXT, seconds INTEGER)""")
@@ -923,7 +923,7 @@ class ProjectDocuments:
                     expired = await asyncio.to_thread(self._store.cleanup)
                     for session in list(self._sessions):
                         if session.chat and session.chat.history:
-                            await asyncio.to_thread(history.expire_missing_chats, self._store, session._app.store)
+                            await asyncio.to_thread(saved_turns.expire_orphans, self._store, session._app.store)
                             break
                     sweep = time.monotonic() + 300
                     if expired:
@@ -1536,7 +1536,7 @@ class _Selection:
             files = saved[1]
         else:
             files = chat.selection(run) or ()
-        return files if history.inputs(self.documents) == history.inputs(files) else ()
+        return files if saved_turns.inputs(self.documents) == saved_turns.inputs(files) else ()
 
     def current(self):
         return bool(self.current_files())
@@ -1595,7 +1595,7 @@ class _DocumentChat:
         hooks = ('ProtectedTurns', 'ProtectedRef', 'ResolvedTurn', 'ChatRun')
         if (all(callable(getattr(chat_policy, name, None)) for name in hooks) and
                 hasattr(chat_policy.ChatPolicy, 'protected') and hasattr(chat_policy.PrivateAnswer, 'save')):
-            self.history = chat_policy.ProtectedTurns('lumen.documents', self.save, self.resolve, self.delete)
+            self.history = chat_policy.ProtectedTurns(saved_turns.NAMESPACE, self.save, self.resolve, self.delete)
             return chat_policy.ChatPolicy(self.begin, self.final, self.cleanup, protected=self.history)
         return chat_policy.ChatPolicy(self.begin, self.final, self.cleanup)
 
@@ -1610,14 +1610,18 @@ class _DocumentChat:
         for text in (run.question, turn.verified, run.model_id):
             if '://' in text or redact_secrets(text) != text:
                 return False
-        history.save(self.session._store, ref, run.identity.user, run.model_id, request.model,
-                     _scope_ids(run.scope), selection.documents, run.question, turn)
+        saved_turns.save(self.session._store, ref, run.identity.user, run.model_id, request.model,
+                         _scope_ids(run.scope), selection.documents, run.question, turn)
         selection.reference = ref
         return True
 
     def delete(self, ref):
+        # Only a failed write rolls back to a live, session-only answer.
+        request = self.pending.get(ref.run_id)
+        if request and request.selection.reference == ref:
+            request.selection.reference = None
         if self.session:
-            history.delete(self.session._store, ref, self.app.identity.user)
+            saved_turns.delete(self.session._store, ref, self.app.identity.user)
 
     def saved(self, ref):
         """Check both halves of a reference. A private row alone cannot revive a deleted chat."""
@@ -1625,19 +1629,19 @@ class _DocumentChat:
         if (not self.history or not session or session.chat is not self or app._open_chat_id() != ref.chat_id or
                 not app._assistant_still_allowed() or ref not in self.turns.references(app, ref.chat_id)):
             return None
-        saved = history.load(session._store, ref, app.identity.user)
+        saved = saved_turns.load(session._store, ref, app.identity.user)
         if not saved or not saved.spans or not saved.dependencies:
             return None
         agent = app.agent_session
         model = self.models.get(saved.model)
         if (model is None or saved.model not in session._rights.settings.models or
-                agent._running_id(agent.explore_runner) != saved.model or history.target(model) != saved.target):
+                agent._running_id(agent.explore_runner) != saved.model or saved_turns.target(model) != saved.target):
             return None
         scope = self.turns.scope(app.editor.dashboard)
         if scope and _scope_ids(scope) != saved.scope:
             return None
         files = self.select(saved.scope)
-        if history.inputs(files) != saved.dependencies:
+        if saved_turns.inputs(files) != saved.dependencies:
             return None
         return saved, files
 
@@ -1710,7 +1714,7 @@ class _DocumentChat:
         feed = self.app.editor.explore_feed
         if self.history and not all(callable(getattr(obj, name, None)) for obj, name in (
             (self.turns, 'references'), (self.turns, 'hide_restored'), (agent, '_running_id'),
-            (self.app.store, 'get_owner'), (self.turns, 'restore'),
+            (self.app.store, '_load_any'), (self.turns, 'restore'),
         )):
             self.history = None
         if not (
@@ -1838,7 +1842,7 @@ class _DocumentChat:
             if selection.reference not in refs or selection.run.model_id != model_id:
                 return False
             selected = _selected(files, _scope_ids(selection.run.scope))
-            return history.inputs(selected) == history.inputs(selection.documents)
+            return saved_turns.inputs(selected) == saved_turns.inputs(selection.documents)
 
         if live and live.reference and not current(live):
             live.dispose()
@@ -1860,8 +1864,8 @@ class _DocumentChat:
             selected = _selected(files, requested)
             views = [s for s in self._views.values() if s.run.scope is chips]
             before = [s.documents for s in views] or [_selected(previous, requested)]
-            fingerprint = history.inputs(selected)
-            if selected and all(history.inputs(old) == fingerprint for old in before):
+            fingerprint = saved_turns.inputs(selected)
+            if selected and all(saved_turns.inputs(old) == fingerprint for old in before):
                 for selection in views:
                     selection.refresh(selected, files)
                 continue
@@ -2032,7 +2036,7 @@ class _PrivateRequest:
             if not result:
                 return None
             saved, _ = result
-            if saved.model != run.model_id or saved.dependencies != history.inputs(selection.documents):
+            if saved.model != run.model_id or saved.dependencies != saved_turns.inputs(selection.documents):
                 return None
             return saved.question, await selection.citations(saved, library), self.followup
         if not self.previous:
@@ -2041,7 +2045,7 @@ class _PrivateRequest:
         prior = previous_access.selection
         if (prior.run.surface != run.surface or prior.run.model_id != run.model_id or
                 prior.run.chat_id != run.chat_id or prior.run.scope is not run.scope or
-                history.inputs(prior.documents) != history.inputs(selection.documents) or
+                saved_turns.inputs(prior.documents) != saved_turns.inputs(selection.documents) or
                 not previous_access.permits(self.model)):
             return None
         return prior.run.question, citations, prior.reference

@@ -12,7 +12,7 @@ import pytest
 import yaml
 
 pytest.importorskip('pytest_playwright')
-pytest.importorskip('panel_flowdash.agent.chat_policy')
+chat_policy = pytest.importorskip('panel_flowdash.agent.chat_policy')
 
 from panel.tests.util import serve_component
 from panel_flowdash.auth import Identity
@@ -92,8 +92,6 @@ def test_ask_confirms_model_and_clears_the_answer_when_access_ends(page, reports
     composer = page.locator('.flowdash-home-ask textarea').first
     composer.fill('How did revenue change?')
     expect(page.get_by_text('Pick a PDF or collection above.', exact=False)).to_be_visible()
-    from panel_flowdash.agent import chat_policy
-
     notice = ('Cited answers are saved privately' if hasattr(chat_policy, 'ProtectedTurns')
               else 'Private answers are not saved.')
     expect(page.get_by_text(notice, exact=False)).to_be_visible()
