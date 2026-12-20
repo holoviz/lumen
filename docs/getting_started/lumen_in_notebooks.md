@@ -76,7 +76,6 @@ To keep a conversation:
 |--------|--------------|
 | `chat.to_html("chat.html")` | One page: each question over its answer, the chart as an image, the SQL and the spec |
 | `chat.to_notebook("chat.ipynb")` | Each question and answer, then Lumen code that rebuilds its chart or data with no LLM |
-| `chat.to_report("Penguins")` | A Lumen Report of the answers and their charts, with its own `to_html`, `to_notebook` and `to_docx` |
 
 ## Ask several questions
 
@@ -110,10 +109,10 @@ The result is falsy when rows break the rule, so `assert source.check(...)` work
 
 ## Test code that asks
 
-`lumen.ai.testing` records a real LLM's answers once and replays them, so tests of code built on `ask` run offline, fast and the same every time:
+`lumen.notebook.testing` records a real LLM's answers once and replays them, so tests of code built on `ask` run offline, fast and the same every time:
 
 ``` py
-from lumen.ai.testing import cassette
+from lumen.notebook.testing import cassette
 
 def test_penguins_in_2008():
     with cassette("tests/cassettes/penguins_2008.json") as llm:
@@ -257,12 +256,12 @@ print(answer.plan.graph())       # dependencies between calls
 print(answer.plan.to_mermaid())  # the same graph as Mermaid text
 ```
 
-**Cache answers.** With `configure(cache=True)`, asking the same question of the same Source or Pipeline and model again returns the earlier answer straight away, marked "From the answer cache". The key covers the question, the data's columns, types, row counts and descriptions as Lumen last read them, the model settings, the row cap, the sharing settings and the requested result type. Lumen caches a source's metadata, so a file or database whose values change, or whose row count changes after the first question, is not noticed: call `lumen.ai.clear_cache()` after such a change. Data you pass as a DataFrame or dict is read afresh for each question, so those answers are never cached. A cache hit gets its own pipeline and chart, so a filter added to one does not show in another. Retries are never cached. Up to 128 answers and 2,000,000 rows of their data are kept, oldest dropped first.
+**Cache answers.** With `configure(cache=True)`, asking the same question of the same Source or Pipeline and model again returns the earlier answer straight away, marked "From the answer cache". The key covers the question, the data's columns, types, row counts and descriptions as Lumen last read them, the model settings, the row cap, the sharing settings and the requested result type. Lumen caches a source's metadata, so a file or database whose values change, or whose row count changes after the first question, is not noticed: call `lumen.notebook.clear_cache()` after such a change. Data you pass as a DataFrame or dict is read afresh for each question, so those answers are never cached. A cache hit gets its own pipeline and chart, so a filter added to one does not show in another. Retries are never cached. Up to 128 answers and 2,000,000 rows of their data are kept, oldest dropped first.
 
 **Ask from a cell.** The `%%lumen` magic takes the source and the question; `{name}` fills in a variable:
 
 ``` py
-%load_ext lumen.ai.notebook
+%load_ext lumen.notebook
 ```
 
 ``` py
@@ -322,7 +321,7 @@ The notebook API uses pydantic-ai models. Pass a model object, a `"provider:mode
 `backend=` and `LUMEN_AI_BACKEND` now warn and always use the FlowDash agent. Remove `agents=` before asking a question. Coding CLIs, LiteLLM, Azure Mistral and in-process local models are not supported here. For a local model, use an OpenAI-compatible server such as Ollama, LM Studio, llama.cpp or MLX.
 
 ``` py
-from lumen.ai import configure
+from lumen.notebook import configure
 from lumen.ai.llm import Kilo
 
 configure(llm=Kilo(), max_rows=100_000, share="schema", mask_pii=True)
@@ -334,7 +333,7 @@ configure(llm=Kilo(), max_rows=100_000, share="schema", mask_pii=True)
 | `max_rows` | | Rows an answer's data holds, as a LIMIT on its query (1,000,000 by default, `None` for all). The card notes when a result hits it |
 | `share` | `LUMEN_AI_SHARE` | What of the data prompts contain, see below |
 | `mask_pii` | `LUMEN_AI_MASK_PII` | Withhold the values of columns that look like personal data |
-| `cache` | `LUMEN_AI_CACHE` | Keep answers in memory, so the same question of the same data and model returns without LLM calls; `lumen.ai.clear_cache()` empties it |
+| `cache` | `LUMEN_AI_CACHE` | Keep answers in memory, so the same question of the same data and model returns without LLM calls; `lumen.notebook.clear_cache()` empties it |
 
 Files, globs and URLs stay on disk and are queried in place, so `lumen.read({"sales": "data/*.parquet"})` does not load the data into memory. Name tables with a dict, as there; a bare path names the table after the whole path.
 

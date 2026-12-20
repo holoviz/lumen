@@ -18,7 +18,6 @@ import math
 import os
 import re
 import sys
-import threading
 import time
 import types
 import typing
@@ -27,9 +26,7 @@ import weakref
 
 from collections import OrderedDict
 from collections.abc import Callable
-from concurrent.futures import wait as wait_for_futures
 from contextlib import suppress
-from contextvars import ContextVar
 from copy import deepcopy
 from dataclasses import dataclass
 from functools import cache
@@ -57,7 +54,16 @@ from pydantic import TypeAdapter
 from sqlglot import exp
 
 from .. import __version__
+from ..ai._text import (
+    code_block, escape_markdown, markdown_pane, text_alert,
+)
+from ..ai.export import (
+    _MARKDOWN, format_output, inert_html, inert_markdown, make_md_cell,
+    make_preamble,
+)
+from ..ai.selection import about, ask_box, watch_clicks
 from ..config import SOURCE_TABLE_SEPARATOR, config
+from ..data.sharing import sharing
 from ..data.utils import format_error
 from ..pipeline import Pipeline
 from ..serializers import Serializer
@@ -66,34 +72,27 @@ from ..sources.data import input_kinds, joins_grids, read
 from ..sources.duckdb import DuckDBSource
 from ..sources.xarray_sql import XArraySQLSource
 from ..transforms.sql import SQLLimit
+from ..usage import UsageCollector
 from ..util import (
     as_pandas, geometry_to_geojson, in_kernel as _in_kernel, is_geodataframe,
     log,
 )
 from ..views import VegaLiteView, View, hvPlotView
 from ..views.base import GRIDDED_KINDS, hvPlotBaseView, hvPlotUIView
-from ._agent_backend import AgentBackend, AgentState, questions_only
-from ._text import (
-    code_block, escape_markdown, markdown_pane, text_alert,
-)
-from .export import (
-    _MARKDOWN, format_output, inert_html, inert_markdown, make_md_cell,
-    make_preamble,
+from ._agent import AgentBackend, AgentState, questions_only
+from ._bridge import (
+    _on_loop, _run, reset_after_fork, step_title_callback,
 )
 from .models import _check_options, as_model
-from .selection import about, ask_box, watch_clicks
-from .sharing import sharing
-from .usage import UsageCollector
 
 if TYPE_CHECKING:
     from pydantic_ai.models import Model
 
     from ..agent.citations import Citation
     from ..agent.headless import TurnStep
+    from ..ai.llm import Llm
     from ..documents import DocumentLibrary
     from ..sources.data import DataT
-    from .llm import Llm
-    from .report import Report
 
 
 # HTML off: the answer is LLM output and goes into the notebook's text/html
@@ -122,9 +121,6 @@ def _load_extensions() -> None:
     missing = [ext for ext in ("vega", "codeeditor") if ext not in panel_extension._loaded_extensions]
     if missing:
         pn.extension(*missing)
-
-
-step_title_callback: ContextVar[Callable[[str], None] | None] = ContextVar("step_title_callback", default=None)
 
 
 # Set through configure, and used by every question that does not pass its own
@@ -559,7 +555,7 @@ def _model_from_spec(spec: str, env: str) -> Model:
 
 @cache
 def _env_model(provider: str | None, model: str | None, env: str) -> Model:
-    from .llm import get_available_llm
+    from ..ai.llm import get_available_llm
     from .models import _llm_from_string
 
     if provider is not None:
@@ -574,44 +570,12 @@ def _env_model(provider: str | None, model: str | None, env: str) -> Model:
     return as_model(llm)
 
 
-_LOOP_LOCK = threading.Lock()
-_LOOP_THREAD = "lumen-ask"
-
-
-@cache
-def _new_loop() -> asyncio.AbstractEventLoop:
-    loop = asyncio.new_event_loop()
-    threading.Thread(target=loop.run_forever, name=_LOOP_THREAD, daemon=True).start()
-    return loop
-
-
-def _loop() -> asyncio.AbstractEventLoop:
-    """
-    The event loop every question runs on, ask's and aask's alike. The
-    cached model clients hold connections and asyncio objects
-    bound to the loop they first ran on, so one loop has to serve them all.
-    """
-    # Locked so two threads asking at once do not each start a loop
-    with _LOOP_LOCK:
-        return _new_loop()
-
-
-def _after_fork() -> None:
-    # The loop's thread does not survive a fork, and everything cached
-    # holds objects bound to that loop, so the child starts over
-    _new_loop.cache_clear()
+@reset_after_fork
+def _reset_caches() -> None:
     _env_model.cache_clear()
     clear_cache()
     _model_from_spec.cache_clear()
     _converted.clear()
-    _LOOP_LOCK.release()
-
-
-if os.name == "posix":  # Windows cannot fork
-    # Held across the fork, so the child never inherits it locked
-    os.register_at_fork(
-        before=_LOOP_LOCK.acquire, after_in_parent=_LOOP_LOCK.release, after_in_child=_after_fork,
-    )
 
 
 def _resolve(data: DataT | Pipeline) -> tuple[Source, set[str] | None]:
@@ -809,76 +773,6 @@ def _records(data: Any) -> Any:
         {key: None if pd.api.types.is_scalar(value) and pd.isna(value) else value for key, value in row.items()}
         for row in records
     ]
-
-
-class _StatusLine:
-    """One output line, updated in place with the step a question is on."""
-
-    def __init__(self, first: str):
-        self._first = first
-        self._handle = None
-        self._shown = None
-        self._start = time.monotonic()
-
-    def __enter__(self) -> _StatusLine:
-        if _in_kernel():
-            # IPython is present, since this runs in a kernel
-            from IPython.display import display
-            self._handle = display({"text/plain": self._first}, raw=True, display_id=True)
-        return self
-
-    def show(self, title: str) -> None:
-        text = f"{title.rstrip('.')} ({time.monotonic() - self._start:.0f}s)"
-        if self._handle is not None and text != self._shown:
-            self._handle.update({"text/plain": text}, raw=True)
-            self._shown = text
-
-    def __exit__(self, *exc) -> None:
-        if self._handle is not None:
-            self._handle.update({"text/plain": ""}, raw=True)
-
-
-def _run(coro, first_step: str = "Asking"):
-    """
-    Run a coroutine to completion from sync code, inside Jupyter or not. It
-    runs on Lumen's own background loop, an interrupt cancels it, and in
-    Jupyter a status line shows first_step until a step reports itself.
-    """
-    if threading.current_thread().name == _LOOP_THREAD:
-        coro.close()
-        raise RuntimeError(
-            "ask would wait on the loop it runs on and never return; use await aask instead."
-        )
-    titles: list[str] = []
-
-    async def tracked():
-        # Set inside the task, so the steps it runs inherit it
-        step_title_callback.set(titles.append)
-        return await coro
-
-    future = asyncio.run_coroutine_threadsafe(tracked(), _loop())
-    with _StatusLine(first_step) as status:
-        try:
-            # Waits for the question to end, never reading its result: a question
-            # that raised TimeoutError would read like one still running
-            while not wait_for_futures([future], timeout=0.25).done:
-                status.show(titles[-1] if titles else first_step)
-        except KeyboardInterrupt:
-            # Cancels the task on the loop, as the report stop button does
-            future.cancel()
-            raise
-    return future.result()
-
-
-async def _on_loop(coro):
-    """
-    Await a coroutine on Lumen's loop, which the cached model clients
-    are bound to. Cancelling this await cancels it there too.
-    """
-    loop = _loop()
-    if asyncio.get_running_loop() is loop:
-        return await coro
-    return await asyncio.wrap_future(asyncio.run_coroutine_threadsafe(coro, loop))
 
 
 def _write_tables(spec: Any, data_dir: Path, taken: set[str] | None = None) -> None:
@@ -1359,28 +1253,6 @@ class Chat(param.Parameterized):
             Path(path).write_text(text, encoding="utf-8")
         return text
 
-    def to_report(self, title: str | None = None) -> Report:
-        """
-        The conversation as a Lumen Report, with its own to_html, to_notebook
-        and to_docx: each question and answer, and the chart where there is
-        one. An answer with a table but no chart is in it as text only.
-        """
-        from .editors import LumenEditor
-        from .report import Report
-
-        views: list = []
-        for answer in self.answers:
-            # The question is shown literally, the answer keeps its formatting
-            heading = markdown_pane(f"## {escape_markdown(answer.question)}", sizing_mode="stretch_width")
-            # Word takes the heading as plain text, not as the escaped Markdown source
-            heading._docx_heading = (2, answer.question)
-            views.append(heading)
-            if prose := answer._prose(answer.value):
-                views.append(_text_markdown(prose, sizing_mode="stretch_width"))
-            if answer.view is not None:
-                views.append(LumenEditor(component=answer.view))
-        return Report.from_views(views, title=title)
-
     def _html(self) -> str:
         """Each question as a heading over its answer's static card."""
         return inert_html("\n".join(
@@ -1558,7 +1430,7 @@ class Answer(param.Parameterized):
 
     truncated_at = param.Integer(default=None, allow_None=True, doc="""
         The row cap the data stopped at, when the result had more rows.
-        lumen.ai.configure(max_rows=...) sets the cap.""")
+        lumen.notebook.configure(max_rows=...) sets the cap.""")
 
     cached = param.Boolean(default=False, doc="""
         Whether the answer came from configure(cache=True), with no LLM calls.""")
@@ -1620,7 +1492,7 @@ class Answer(param.Parameterized):
         """Recheck access and open a zero-based citation as a PDF viewer or exact text."""
         if type(index) is not int or not 0 <= index < len(self.citations):
             raise IndexError("Citation index out of range.")
-        from ._citation_viewer import citation_view
+        from ..ai._citation_viewer import citation_view
 
         return _run(citation_view(self, index), "Opening citation")
 
@@ -2051,7 +1923,7 @@ class Answer(param.Parameterized):
         if self.truncated_at is not None:
             warnings.warn(
                 f"The answer's data stops at the first {self.truncated_at:,} rows, so the file holds only those. "
-                "Raise it with lumen.ai.configure(max_rows=...).",
+                "Raise it with lumen.notebook.configure(max_rows=...).",
                 stacklevel=2,
             )
         if suffix in (".zarr", ".nc"):
@@ -2238,7 +2110,7 @@ class Answer(param.Parameterized):
                 ))
         else:
             if self._document_access is not None:
-                from ._citation_viewer import document_parts
+                from ..ai._citation_viewer import document_parts
 
                 parts = document_parts(self)
             else:
@@ -2442,7 +2314,7 @@ class Answer(param.Parameterized):
         if self.truncated_at is not None:
             notes.append(
                 f"The data stops at the first {self.truncated_at:,} rows. "
-                "Use lumen.ai.configure(max_rows=...) for more, or None for every row."
+                "Use lumen.notebook.configure(max_rows=...) for more, or None for every row."
             )
         rows = 0 if self.pipeline is None or self.view is None else len(self.pipeline.data)
         dense = isinstance(self.view, hvPlotView) and (self.view.datashade or self.view.kwargs.get("rasterize"))

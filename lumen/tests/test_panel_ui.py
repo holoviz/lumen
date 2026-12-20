@@ -6,20 +6,20 @@ from pathlib import Path
 import panel as pn
 
 ROOT = Path(__file__).parents[2]
-# Only the notebook API in lumen.ai is part of the 2.0 UI.
-NOTEBOOK = ('_agent_backend', 'answer', 'checks', 'notebook', 'overview', 'selection')
+# The notebook's display helpers that still live in lumen.ai are part of the 2.0 UI.
+NOTEBOOK = ('_citation_viewer', 'selection')
 CLASSIC = {'chat', 'indicators', 'layout', 'pane', 'param', 'widgets'} | {
     name for name in dir(pn.ui) if name[0].isupper()
 }
 ALLOWED = {
-    ('lumen/ai/answer.py', 'panel.pane.vega.ds_to_records'),
+    ('lumen/notebook/answer.py', 'panel.pane.vega.ds_to_records'),
     ('lumen/ai/selection.py', 'panel.pane.HoloViews'),
     ('lumen/analysis.py', 'panel.chat.ChatFeed'),
 }
 
 
 def _ui_files():
-    for package in ('agent', 'command', 'data', 'documents', 'flowdash'):
+    for package in ('agent', 'command', 'data', 'documents', 'flowdash', 'notebook'):
         yield from (ROOT / 'lumen' / package).rglob('*.py')
         yield from (ROOT / 'lumen/tests' / package).rglob('*.py')
     for name in NOTEBOOK:

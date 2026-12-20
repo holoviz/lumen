@@ -16,22 +16,22 @@ from panel.ui import (
 )
 from pydantic import Field, create_model
 
+from ..data.quality import lint_data
+from ..data.sharing import shares_values, sharing
+from ..data.stats import get_stats_store
 from ..data.utils import format_error
 from ..sources import Source
 from ..sources.base import BaseSQLSource
-from .answer import (
-    _answer_model, _in_kernel, _load_extensions, _run,
-)
-from .data_quality import lint_data
+from ..usage import UsageCollector
+from ..util import in_kernel as _in_kernel
+from ._bridge import _run
+from .answer import _answer_model, _load_extensions
 from .models import _check_options
-from .sharing import shares_values, sharing
-from .table_stats import get_stats_store
-from .usage import UsageCollector
 
 if TYPE_CHECKING:
     from pydantic_ai.models import Model
 
-    from .llm import Llm
+    from ..ai.llm import Llm
 
 #: Rows the quality checks read per table
 SAMPLE_ROWS = 5_000

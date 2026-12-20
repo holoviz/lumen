@@ -68,7 +68,7 @@ def about(question: str, rows: pd.DataFrame) -> str:
     if sharing.share != "sample":
         raise ValueError(
             f"Asking about rows sends them to the LLM, which share={sharing.share!r} does not allow. "
-            "Use lumen.ai.configure(share='sample') to ask about them."
+            "Use lumen.notebook.configure(share='sample') to ask about them."
         )
     # A shape's coordinates say little to the LLM and can run to megabytes
     geometry = set(geometry_columns(rows))

@@ -16,9 +16,9 @@ import panel as pn
 import pytest
 
 try:
-    import lumen.ai  # noqa
+    import lumen.notebook  # noqa
 except ModuleNotFoundError:
-    pytest.skip("lumen.ai could not be imported, skipping tests.", allow_module_level=True)
+    pytest.skip("lumen.notebook could not be imported, skipping tests.", allow_module_level=True)
 
 from panel.config import panel_extension
 from panel.tests.util import async_wait_until
@@ -30,20 +30,22 @@ from pydantic_ai.messages import (
 from pydantic_ai.models.function import FunctionModel
 from pydantic_ai.models.test import TestModel as OfflineModel
 
-import lumen.ai.answer as answer_module
+import lumen.notebook.answer as answer_module
 
-from lumen.ai.answer import (
-    _LOOP_LOCK, Answer, _after_fork, _env_model, _loop, _records, _resolve,
-    _row_cap_hit, _run, _StatusLine, _type_identity, _write_tables, aask, ask,
-    chat, clear_cache, configure,
-)
-from lumen.ai.sharing import sharing
-from lumen.ai.testing import MissingRecording, ReplayModel, record
 from lumen.config import SOURCE_TABLE_SEPARATOR
+from lumen.data.sharing import sharing
 from lumen.filters.base import ConstantFilter
+from lumen.notebook._bridge import (
+    _LOOP_LOCK, _after_fork, _loop, _run, _StatusLine,
+)
+from lumen.notebook.answer import (
+    Answer, _env_model, _records, _resolve, _row_cap_hit, _type_identity,
+    _write_tables, aask, ask, chat, clear_cache, configure,
+)
+from lumen.notebook.testing import MissingRecording, ReplayModel, record
 from lumen.pipeline import Pipeline
 from lumen.sources.data import read
-from lumen.tests.ai.test_agent_backend import Scripted
+from lumen.tests.notebook.test_agent import Scripted
 from lumen.tests.utils import Polygon, gpd
 from lumen.transforms.sql import SQLLimit
 from lumen.views.base import VegaLiteView, hvPlotView
@@ -158,7 +160,7 @@ def test_a_failing_cap_check_does_not_break_the_answer(ten_rows):
 
 
 def test_chart_spec_leaves_out_inline_data_at_any_depth():
-    from lumen.ai.answer import _without_values
+    from lumen.notebook.answer import _without_values
 
     spec = {"data": {"values": [1]}, "layer": [{"data": {"values": [2], "name": "x"}, "mark": "bar"}], "datasets": {"d": [3]}}
     assert _without_values(spec) == {"data": {}, "layer": [{"data": {"name": "x"}, "mark": "bar"}]}
@@ -217,7 +219,7 @@ def test_ask_without_a_running_loop(model, frame_source):
 
 
 def test_ask_errors_do_not_chain_the_loop_check(frame_source):
-    with patch("lumen.ai.answer._aask_messages", side_effect=ValueError("boom")):
+    with patch("lumen.notebook.answer._aask_messages", side_effect=ValueError("boom")):
         with pytest.raises(ValueError) as info:
             ask(frame_source, "q")
     assert info.value.__context__ is None
@@ -256,9 +258,9 @@ def test_fork_resets_the_loop_and_caches(frame_source):
 
 def test_interrupting_sync_ask_cancels_the_question(frame_source):
     future = MagicMock()
-    with patch("lumen.ai.answer._aask_messages", new=MagicMock()), \
-            patch("lumen.ai.answer.asyncio.run_coroutine_threadsafe", return_value=future), \
-            patch("lumen.ai.answer.wait_for_futures", side_effect=KeyboardInterrupt):
+    with patch("lumen.notebook.answer._aask_messages", new=MagicMock()), \
+            patch("lumen.notebook._bridge.asyncio.run_coroutine_threadsafe", return_value=future), \
+            patch("lumen.notebook._bridge.wait_for_futures", side_effect=KeyboardInterrupt):
         with pytest.raises(KeyboardInterrupt):
             ask(frame_source, "q")
     future.cancel.assert_called_once()
@@ -276,7 +278,7 @@ async def test_ask_inside_a_running_loop(model, frame_source):
 
 async def test_source_and_pipeline_methods_delegate(frame_source):
     pipeline = Pipeline(source=frame_source, table="tiny")
-    with patch("lumen.ai.answer.ask") as sync_ask, patch("lumen.ai.answer.aask", new_callable=AsyncMock) as async_ask:
+    with patch("lumen.notebook.answer.ask") as sync_ask, patch("lumen.notebook.answer.aask", new_callable=AsyncMock) as async_ask:
         frame_source.ask("q", llm="x", returns=int)
         pipeline.ask("q")
         await frame_source.aask("q")
@@ -287,7 +289,10 @@ async def test_source_and_pipeline_methods_delegate(frame_source):
 
 
 def test_core_imports_do_not_load_lumen_ai():
-    code = "import sys, lumen, lumen.sources, lumen.pipeline; assert 'lumen.ai' not in sys.modules"
+    code = (
+        "import sys, lumen, lumen.sources, lumen.pipeline; "
+        "assert not {'lumen.ai', 'lumen.notebook'} & set(sys.modules)"
+    )
     subprocess.run([sys.executable, "-c", code], check=True)
 
 
@@ -415,10 +420,10 @@ def test_answer_in_a_kernel_loads_the_extension_once(chart_answer):
         panel_extension._loaded_extensions.extend(args)
 
     with (
-        patch("lumen.ai.answer._in_kernel", return_value=True),
+        patch("lumen.notebook.answer._in_kernel", return_value=True),
         patch.object(panel_extension, "_loaded", True),
         patch.object(panel_extension, "_loaded_extensions", []),
-        patch("lumen.ai.answer.pn.extension", side_effect=load) as extension,
+        patch("lumen.notebook.answer.pn.extension", side_effect=load) as extension,
         patch.object(type(chart_answer.__panel__()), "_repr_mimebundle_", return_value=({"text/html": "card"}, {})),
     ):
         assert chart_answer._repr_mimebundle_() == ({"text/html": "card"}, {})
@@ -429,7 +434,7 @@ def test_answer_in_a_kernel_loads_the_extension_once(chart_answer):
 def test_answer_falls_back_to_separate_outputs_when_panel_cannot_render(chart_answer):
     pytest.importorskip("IPython")
     with (
-        patch("lumen.ai.answer._in_kernel", return_value=True),
+        patch("lumen.notebook.answer._in_kernel", return_value=True),
         patch.object(panel_extension, "_loaded_extensions", ["vega", "codeeditor"]),
         patch.object(type(chart_answer.__panel__()), "_repr_mimebundle_", side_effect=ImportError("jupyter_bokeh")),
         patch("IPython.display.display") as display,
@@ -667,7 +672,7 @@ def test_answer_card_skips_empty_text(chart_answer):
 
 def test_importing_answer_does_not_load_the_panel_extension():
     code = (
-        "import lumen.ai.answer; from panel.config import panel_extension; "
+        "import lumen.notebook.answer; from panel.config import panel_extension; "
         "assert not panel_extension._loaded"
     )
     subprocess.run([sys.executable, "-c", code], check=True)
@@ -713,7 +718,7 @@ class FakeShell:
 
 def test_to_cell_puts_the_code_in_the_next_cell(chart_answer):
     shell = FakeShell()
-    with patch("lumen.ai.answer._in_kernel", return_value=True), patch("IPython.get_ipython", return_value=shell):
+    with patch("lumen.notebook.answer._in_kernel", return_value=True), patch("IPython.get_ipython", return_value=shell):
         chart_answer.to_cell()
     assert shell.next_inputs == [(chart_answer.code, False)]
 
@@ -744,7 +749,7 @@ async def test_run_shows_the_current_step_in_place():
         await asyncio.sleep(0.6)
         return "done"
 
-    with patch("lumen.ai.answer._in_kernel", return_value=True), \
+    with patch("lumen.notebook._bridge._in_kernel", return_value=True), \
             patch("IPython.display.display", return_value=handle) as display:
         assert _run(question()) == "done"
 
@@ -781,7 +786,7 @@ async def test_run_names_the_first_step_until_one_reports():
     async def revise():
         await asyncio.sleep(0.4)
 
-    with patch("lumen.ai.answer._in_kernel", return_value=True), \
+    with patch("lumen.notebook._bridge._in_kernel", return_value=True), \
             patch("IPython.display.display", return_value=handle) as display:
         _run(revise(), "Revising the chart")
 
@@ -1007,7 +1012,7 @@ def test_answer_data_follows_the_tables_the_query_read():
 
 def test_answer_data_imports_no_library_the_input_did_not_use():
     code = (
-        "import sys, pandas as pd, lumen; from lumen.ai.answer import Answer; from lumen.pipeline import Pipeline\n"
+        "import sys, pandas as pd, lumen; from lumen.notebook.answer import Answer; from lumen.pipeline import Pipeline\n"
         "src = lumen.read({'t': pd.DataFrame({'a': [1]})})\n"
         "p = Pipeline(source=src.create_sql_expr_source({'r': 'SELECT a FROM t'}), table='r')\n"
         "Answer(question='?', status='success', source=src, sql='SELECT a FROM t', pipeline=p).data\n"
@@ -1430,16 +1435,6 @@ def test_chat_to_notebook_runs_without_an_llm(two_answer_chat, tmp_path):
     subprocess.run([sys.executable, str(tmp_path / "chat.py")], check=True, cwd=tmp_path, timeout=300)
 
 
-def test_chat_to_report_has_each_answer_and_its_chart(two_answer_chat, chart_answer):
-    report = two_answer_chat.to_report("Penguins")
-    assert report.title == "Penguins"
-    titles = [view.object for view in report.views if isinstance(view, pn.ui.Markdown) and view.object.startswith("#")]
-    assert titles == ["## Value by category?", "## Total value?", "## Wingspan?"]
-    assert any(getattr(view, "component", None) is chart_answer.view for view in report.views)
-    assert "## Total value?" in report.to_notebook()
-    assert "lm.View.from_spec" in report.to_notebook()
-
-
 def test_a_vega_lite_chart_reports_clicks_on_its_dimension_fields():
     from lumen.ai.selection import CLICK, with_click as _with_click
     spec = {"mark": "bar", "encoding": {
@@ -1736,7 +1731,7 @@ def _point_spec(mark="point", color=True, **x):
 @pytest.mark.parametrize("mark, color, kind", [("point", True, "scatter"), ({"type": "circle"}, False, "scatter"), ("line", True, "line")])
 def test_a_large_scatter_or_line_chart_is_drawn_as_a_density_image(many_points, mark, color, kind):
     pytest.importorskip("datashader")
-    from lumen.ai.answer import _density_view
+    from lumen.notebook.answer import _density_view
     view = _density_view(VegaLiteView(pipeline=many_points, spec=_point_spec(mark, color)), many_points)
     assert isinstance(view, hvPlotView) and view.kind == kind and (view.x, view.y) == ("x", "y")
     if color:
@@ -1754,13 +1749,13 @@ def test_a_large_scatter_or_line_chart_is_drawn_as_a_density_image(many_points, 
     {**_point_spec(), "transform": [{"filter": "datum.y > 0.5"}]},
 ])
 def test_other_large_charts_stay_vega_lite(many_points, spec):
-    from lumen.ai.answer import _density_view
+    from lumen.notebook.answer import _density_view
     view = VegaLiteView(pipeline=many_points, spec=spec)
     assert _density_view(view, many_points) is view
 
 
 def test_a_small_scatter_chart_stays_vega_lite(frame_source):
-    from lumen.ai.answer import _density_view
+    from lumen.notebook.answer import _density_view
     pipeline = Pipeline(source=frame_source, table="tiny")
     view = VegaLiteView(pipeline=pipeline, spec={"mark": "point", "encoding": {
         "x": {"field": "category", "type": "nominal"}, "y": {"field": "value", "type": "quantitative"}}})
@@ -1768,7 +1763,7 @@ def test_a_small_scatter_chart_stays_vega_lite(frame_source):
 
 
 def test_without_datashader_a_large_chart_stays_and_says_how_to_draw_it(many_points, monkeypatch):
-    from lumen.ai.answer import _density_view
+    from lumen.notebook.answer import _density_view
     real = answer_module.importlib.util.find_spec
     monkeypatch.setattr(answer_module.importlib.util, "find_spec", lambda name: None if name == "datashader" else real(name))
     view = VegaLiteView(pipeline=many_points, spec=_point_spec())
@@ -1792,7 +1787,7 @@ def test_an_answer_with_a_large_scatter_chart_gets_the_density_chart_and_a_note(
 
 def test_a_tap_on_a_density_image_selects_the_nearest_point(many_points):
     pytest.importorskip("datashader")
-    from lumen.ai.answer import _density_view
+    from lumen.notebook.answer import _density_view
     view = _density_view(VegaLiteView(pipeline=many_points, spec=_point_spec(color=False)), many_points)
     answer = Answer(question="?", status="success", pipeline=many_points, view=view)
     answer.__panel__()
@@ -1827,7 +1822,7 @@ def test_the_drawn_hvplot_chart_reports_clicks(frame_source, many_points, kind, 
     """The view draws its plot again on render; the stream has to follow the plot that is shown."""
     if kind == "density":
         pytest.importorskip("datashader")
-        from lumen.ai.answer import _density_view
+        from lumen.notebook.answer import _density_view
         pipeline = many_points
         view = _density_view(VegaLiteView(pipeline=pipeline, spec=_point_spec()), pipeline)
     else:
@@ -1894,7 +1889,7 @@ async def test_retry_without_a_hint_is_not_served_from_the_cache(frame_source):
 
 
 async def test_a_cache_hit_has_its_own_pipeline_and_chart(model):
-    from lumen.ai._agent_backend import AgentBackend
+    from lumen.notebook._agent import AgentBackend
 
     configure(cache=True)
     source = read({"tiny": pd.DataFrame({"category": ["A", "B", "A"], "value": [10.5, 20.0, 7.5]})})
@@ -1997,7 +1992,7 @@ def test_ask_many_refuses_a_single_string(frame_source):
 
 
 async def test_ask_many_with_no_questions_needs_no_llm(frame_source):
-    with patch("lumen.ai.answer._answer_model", side_effect=AssertionError("no LLM needed")):
+    with patch("lumen.notebook.answer._answer_model", side_effect=AssertionError("no LLM needed")):
         answers = await answer_module.aask_many(frame_source, [])
     assert answers == [] and repr(answers) == "Answers()" and answers.to_frame().empty
 
@@ -2085,7 +2080,7 @@ async def test_answers_show_each_question_over_its_card(frame_source):
 
 async def test_source_and_pipeline_ask_many_delegate(frame_source):
     pipeline = Pipeline(source=frame_source, table="tiny")
-    with patch("lumen.ai.answer.ask_many") as sync_many, patch("lumen.ai.answer.aask_many", new_callable=AsyncMock) as async_many:
+    with patch("lumen.notebook.answer.ask_many") as sync_many, patch("lumen.notebook.answer.aask_many", new_callable=AsyncMock) as async_many:
         frame_source.ask_many(["q"], llm="x", concurrency=2)
         await pipeline.aask_many(["q"])
     assert sync_many.call_args.args == (frame_source, ["q"])

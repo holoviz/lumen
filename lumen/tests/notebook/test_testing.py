@@ -7,12 +7,12 @@ from pydantic_ai import Agent
 from pydantic_ai.messages import TextPart
 from pydantic_ai.models.test import TestModel as OfflineModel
 
-from lumen.ai.testing import (
+from lumen.notebook.testing import (
     MissingRecording, ReplayModel, _normalize, cassette, record,
 )
 from lumen.sources.data import read
 from lumen.sources.duckdb import DuckDBSource
-from lumen.tests.ai.test_agent_backend import CHART_TURN, TABLES, Scripted
+from lumen.tests.notebook.test_agent import CHART_TURN, TABLES, Scripted
 
 
 @pytest.fixture
@@ -129,7 +129,7 @@ def test_a_cassette_is_found_through_any_wrapper_or_fallback(tmp_path):
     from pydantic_ai.models.fallback import FallbackModel
     from pydantic_ai.models.wrapper import WrapperModel
 
-    from lumen.ai.testing import record, uses_cassette
+    from lumen.notebook.testing import record, uses_cassette
 
     model = OfflineModel()
     assert not uses_cassette(WrapperModel(model)) and not uses_cassette(FallbackModel(model, OfflineModel()))
@@ -141,9 +141,9 @@ def test_a_cassette_is_found_through_any_wrapper_or_fallback(tmp_path):
 async def test_a_wrapped_cassette_still_bypasses_the_answer_cache(tmp_path, monkeypatch):
     from pydantic_ai.models.wrapper import WrapperModel
 
-    import lumen.ai.answer as answer_module
+    import lumen.notebook.answer as answer_module
 
-    from lumen.ai.answer import aask
+    from lumen.notebook.answer import aask
 
     monkeypatch.setattr(answer_module, "_settings", {"max_rows": 1_000_000, "llm": None, "cache": True})
     answer_module._answer_cache.clear()

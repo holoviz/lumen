@@ -2,7 +2,7 @@
 Record a real LLM's answers once and replay them in CI, so tests of code
 built on lumen.ai run fast, offline and the same every time.
 
-    from lumen.ai.testing import cassette
+    from lumen.notebook.testing import cassette
 
     def test_heaviest_species():
         with cassette("tests/cassettes/heaviest.json") as llm:
@@ -37,7 +37,7 @@ from pydantic_ai.models.test import TestModel
 from pydantic_ai.models.wrapper import WrapperModel
 
 if TYPE_CHECKING:
-    from .llm import Llm
+    from ..ai.llm import Llm
 
 CASSETTE_VERSION = 3
 

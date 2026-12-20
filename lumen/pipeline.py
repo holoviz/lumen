@@ -47,9 +47,9 @@ if TYPE_CHECKING:
     from panel_flowdash.queryable import ColumnMeta, Predicate, UnappliedFilter
     from pydantic_ai.models import Model
 
-    from .ai.answer import Answer, Answers
     from .ai.llm import Llm
     from .data.predicates import ColumnType, SQLPredicate
+    from .notebook.answer import Answer, Answers
 
 
 
@@ -375,8 +375,8 @@ class Pipeline(Viewer, Component):
 
         ``llm`` defaults to the first provider with an API key set.
         """
-        # Deferred: lumen.ai pulls in the Panel UI stack, which import lumen avoids
-        from .ai.answer import ask
+        # Deferred: lumen.notebook pulls in the Panel UI stack, which import lumen avoids
+        from .notebook.answer import ask
         return ask(self, question, llm=llm, returns=returns, **options)
 
     async def aask(
@@ -388,8 +388,8 @@ class Pipeline(Viewer, Component):
 
         ``llm`` defaults to the first provider with an API key set.
         """
-        # Deferred: lumen.ai pulls in the Panel UI stack, which import lumen avoids
-        from .ai.answer import aask
+        # Deferred: lumen.notebook pulls in the Panel UI stack, which import lumen avoids
+        from .notebook.answer import aask
         return await aask(self, question, llm=llm, returns=returns, **options)
 
     def ask_many(
@@ -400,8 +400,8 @@ class Pipeline(Viewer, Component):
         Ask this pipeline's table several independent questions at once and return their
         Answers in order, at most ``concurrency`` in flight at a time.
         """
-        # Deferred: lumen.ai pulls in the Panel UI stack, which import lumen avoids
-        from .ai.answer import ask_many
+        # Deferred: lumen.notebook pulls in the Panel UI stack, which import lumen avoids
+        from .notebook.answer import ask_many
         return ask_many(self, questions, llm=llm, returns=returns, concurrency=concurrency, **options)
 
     async def aask_many(
@@ -412,8 +412,8 @@ class Pipeline(Viewer, Component):
         Ask this pipeline's table several independent questions at once and await their
         Answers in order, at most ``concurrency`` in flight at a time.
         """
-        # Deferred: lumen.ai pulls in the Panel UI stack, which import lumen avoids
-        from .ai.answer import aask_many
+        # Deferred: lumen.notebook pulls in the Panel UI stack, which import lumen avoids
+        from .notebook.answer import aask_many
         return await aask_many(self, questions, llm=llm, returns=returns, concurrency=concurrency, **options)
 
     def __panel__(self) -> Viewer:

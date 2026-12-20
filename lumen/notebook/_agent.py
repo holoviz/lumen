@@ -20,9 +20,10 @@ from ..config import SOURCE_TABLE_SEPARATOR
 from ..data.utils import format_error
 from ..sources.data import joins_grids
 from ..sources.xarray_sql import XArraySQLSource
+from ..usage import UsageCollector
 from ..util import as_pandas, log
+from ._bridge import _loop, step_title_callback
 from .models import _shapes, shared_rows
-from .usage import UsageCollector
 
 if TYPE_CHECKING:
     from pydantic_ai.models import Model
@@ -110,7 +111,7 @@ class AgentState:
 
 
 def sharing_level() -> tuple[str, bool]:
-    from .sharing import sharing
+    from ..data.sharing import sharing
 
     return (sharing.share, sharing.mask_pii)
 
@@ -125,8 +126,6 @@ def questions_only(messages: list[dict[str, str]]) -> list[dict[str, str]]:
 
 def _close_later(session: AgentSession) -> None:
     """Close session on the loop it was made on, from whichever thread collects it."""
-    from .answer import _loop
-
     def close():
         try:
             session.close()
@@ -283,7 +282,7 @@ class AgentBackend:
         from ..agent import answer_parts
         from ..agent.headless import answer_shown
         from .answer import (
-            Answer, Plan, _density_view, _row_cap_hit, step_title_callback,
+            Answer, Plan, _density_view, _row_cap_hit,
         )
         from .testing import MissingRecording
 

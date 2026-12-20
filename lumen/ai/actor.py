@@ -81,7 +81,7 @@ def _merge_prompt_tools(
 _progress = getLogger("lumen")
 
 # Receives each step title of a run without an interface, e.g. so
-# lumen.ai.ask can show which step a question is on
+# lumen.notebook.ask can show which step a question is on
 step_title_callback: ContextVar[Callable[[str], None] | None] = ContextVar("step_title_callback", default=None)
 
 

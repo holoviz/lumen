@@ -4,9 +4,9 @@ import pandas as pd
 import pytest
 
 try:
-    import lumen.ai  # noqa
+    import lumen.notebook  # noqa
 except ModuleNotFoundError:
-    pytest.skip("lumen.ai could not be imported, skipping tests.", allow_module_level=True)
+    pytest.skip("lumen.notebook could not be imported, skipping tests.", allow_module_level=True)
 
 from lumen.ai.export import format_output, make_preamble
 from lumen.pipeline import Pipeline
