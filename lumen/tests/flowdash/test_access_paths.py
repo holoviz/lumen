@@ -1,0 +1,53 @@
+"""Access rules on the Data pages' less obvious read paths."""
+
+from __future__ import annotations
+
+import pytest
+
+pytest.importorskip("duckdb")
+pytest.importorskip("panel_flowdash")
+
+from lumen.flowdash.metrics_admin import MetricsSettings
+
+from .test_access import FakeApp, _make_context
+
+
+def _shown(editor) -> str:
+    return " ".join(map(str, [
+        editor._source.options, editor._source.value, editor._table.options, editor._table.value,
+        editor._yaml.value,
+    ]))
+
+
+def test_read_only_metric_editor_lists_no_source_table_or_column(tmp_path):
+    project, *_ = _make_context(tmp_path=tmp_path)
+    sales_app = FakeApp(user="sam", groups=("sales",))
+    editor = MetricsSettings(project, editable=False, app=sales_app)._editor
+    assert "hr" not in _shown(editor) and "employees" not in _shown(editor)
+
+    # What the browser can send, whatever the disabled widgets allow
+    editor._source.value = "hr"
+    editor._table.value = "salaries"
+    shown = _shown(editor)
+    assert "employees" not in shown and "salary" not in shown
+
+
+def test_metric_editor_lists_only_what_its_admin_may_read(tmp_path):
+    project, *_ = _make_context(tmp_path=tmp_path)
+    # An admin the catalog denies the salaries table
+    admin = FakeApp(user="blocked_admin", admin=True)
+    editor = MetricsSettings(project, editable=True, app=admin)._editor
+    assert editor._source.options == ["hr", "sales"]
+    editor._source.value = "hr"
+    assert "employees" in editor._table.options and "salaries" not in editor._table.options
+    editor._table.value = "salaries"
+    assert "salary" not in editor._yaml.value
+
+
+def test_demoted_admin_metric_editor_lists_nothing(tmp_path):
+    project, *_ = _make_context(tmp_path=tmp_path)
+    app = FakeApp(user="root", admin=True)
+    editor = MetricsSettings(project, editable=True, app=app)._editor
+    app.admin = False
+    editor._source.value = "sales"
+    assert "orders" not in editor._table.options

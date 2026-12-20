@@ -49,7 +49,10 @@ from ruamel.yaml import YAML
 from ruamel.yaml.error import YAMLError
 from ruamel.yaml.nodes import MappingNode, SequenceNode
 
-from .access import is_admin
+from ..sources.base import Source
+from .access import (
+    authorized_sources, authorized_tables, can_access_table, is_admin,
+)
 from .catalog_admin import used_icons
 from .data import (
     CHECKS, DashboardRef, MetricStatus, metric_statuses, metric_usage,
@@ -362,28 +365,37 @@ class MetricEditor(Viewer):
     def _context(self) -> Mapping[str, t.Any]:
         return self.project.context or {}
 
-    def _sources(self) -> list[str]:
-        from .nodes import host_sources
+    def _lists(self) -> bool:
+        """
+        Whether the form may offer the sources, tables and columns to define
+        a metric over: only while it edits, for a session that is still an
+        admin, as the browser can pick any source or table it sends.
+        """
+        return self.editable and is_admin(self._app)
 
-        return sorted(host_sources(self._context()))
+    def _sources(self) -> list[str]:
+        if not self._lists():
+            return []
+        return sorted(authorized_sources(self._context(), app=self._app))
+
+    def _listed_source(self, ref: str | None) -> Source | None:
+        """The source ``ref`` names, if the form may list it and the session may access it."""
+        if not ref or ref not in self._sources():
+            return None
+        return authorized_sources(self._context(), app=self._app).get(ref)
 
     def _tables(self, ref: str | None) -> list[str]:
-        from .nodes import lookup_source
-
-        source = lookup_source(ref, self._context()) if ref else None
-        if source is None:
+        if (source := self._listed_source(ref)) is None:
             return []
         try:
-            return sorted(source.get_tables())
+            return sorted(authorized_tables(source, self._context(), app=self._app))
         except Exception as exc:
             logger.warning("Could not list the tables of source %r: %s", ref, error_text(exc))
             return []
 
     def _columns(self, ref: str | None, table: str | None) -> list[str]:
-        from .nodes import lookup_source
-
-        source = lookup_source(ref, self._context()) if ref and table else None
-        if source is None:
+        source = self._listed_source(ref) if table else None
+        if source is None or not can_access_table(source, table, self._context(), app=self._app):
             return []
         try:
             schema = {str(c): spec for c, spec in source.get_schema(table).items() if c != "__len__"}
