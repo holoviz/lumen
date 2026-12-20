@@ -196,7 +196,7 @@ def read_file(context: dict[str, t.Any], file: t.BinaryIO, alias: str, filename:
     """CSV, TSV, Parquet and JSON Lines: a DuckDB source reading the stored file, as ``lumen serve`` reads a served one."""
     from ..sources.data import resolve_data
 
-    (source,) = resolve_data([(alias, str(context["path"]))])
+    (source,) = resolve_data([(alias, str(context["path"]))], root=context.get("project_dir"))
     return source
 
 
@@ -230,7 +230,7 @@ def read_frames(context: dict[str, t.Any], file: t.BinaryIO, alias: str, filenam
         path = directory / f"{table}.parquet"
         _write_parquet(frame, path)
         items.append((table, str(path)))
-    (source,) = resolve_data(items)
+    (source,) = resolve_data(items, root=context.get("project_dir"))
     return source
 
 
@@ -604,9 +604,10 @@ class Uploads:
     def __init__(
         self, directory: str | os.PathLike, sources: dict[str, Source],
         formats: Mapping[str, UploadFormat] | None = None, project: Project | None = None,
-        trash_days: float = TRASH_DAYS,
+        trash_days: float = TRASH_DAYS, *, project_dir: Path | None = None,
     ):
         self.directory = Path(directory)
+        self.project_dir = project_dir
         self.sources = sources
         self.formats = dict(upload_formats() if formats is None else formats)
         self.project = project
@@ -748,6 +749,8 @@ class Uploads:
         if content is None:
             content = path.read_bytes()
         context = {"path": path, "directory": directory, "sheet": upload.sheet, "user": upload.uploaded_by}
+        if self.project_dir is not None:
+            context["project_dir"] = self.project_dir
         source = upload_format.handler(context, io.BytesIO(content), upload.ref, upload.filename)
         if source is None:
             raise UploadError(f"{upload.filename} could not be read as {upload_format.label}.")
@@ -982,7 +985,7 @@ class Uploads:
                 location = expand_references(location)
             except ConnectorError as exc:
                 raise UploadError(str(exc)) from None
-        sources = resolve_sources([location])
+        sources = resolve_sources([location], project_dir=self.project_dir)
         if len(sources) != 1:
             raise UploadError(f"That gives {len(sources)} sources; connect one at a time.")
         (source,) = sources
@@ -1125,8 +1128,8 @@ class Uploads:
                 _, source = self.read_connector(connector, values, name, app=app)
         else:
             location = location.strip()
-            if "://" not in location and Path(location).exists():
-                # A path the app was given is kept whole, so a restart elsewhere still finds it.
+            if self.project_dir is None and "://" not in location and Path(location).exists():
+                # Without a project root, keep the full path so a restart elsewhere still finds it.
                 location = str(Path(location).resolve())
             from .connectors import ConnectorError, check_references
 

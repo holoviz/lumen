@@ -91,7 +91,7 @@ def _https(url: str) -> str:
 _ZARR_MODULES = ("xarray", "xarray_sql", "zarr", "fsspec", "aiohttp", "dask")
 
 
-def _remote_grid(url: str, variables: list[str] | None, sel: dict | None) -> XArraySQLSource:
+def _remote_grid(url: str, variables: list[str] | None, sel: dict | None, **params) -> XArraySQLSource:
     """A public Zarr store as a gridded source, cut to the variables and coordinates asked for before SQL sees it."""
     if missing := [name for name in _ZARR_MODULES if importlib.util.find_spec(name) is None]:
         raise ImportError(
@@ -111,7 +111,7 @@ def _remote_grid(url: str, variables: list[str] | None, sel: dict | None) -> XAr
         ds = ds[variables]
     if sel:
         ds = ds.sel(sel)
-    return XArraySQLSource.from_dataset(ds)
+    return XArraySQLSource.from_dataset(ds, **params)
 
 
 def _remote_box(name: str, url: str, bbox: tuple[float, float, float, float]) -> DuckDBSource:
@@ -239,7 +239,7 @@ def read(
     return sources[0]
 
 
-def resolve_data(data: DataT | list[DataT] | dict[str, DataT] | None) -> list[Source]:
+def resolve_data(data: DataT | list[DataT] | dict[str, DataT] | None, *, root: Path | None = None) -> list[Source]:
     """
     Resolve the data into a list of sources.
 
@@ -247,6 +247,8 @@ def resolve_data(data: DataT | list[DataT] | dict[str, DataT] | None) -> list[So
     ----------
     data: DataT | list[DataT] | dict[str, DataT] | None
         The data to resolve.
+    root: Path | None
+        Cache root for new sources. Existing sources keep their own root.
 
     Returns
     -------
@@ -260,6 +262,7 @@ def resolve_data(data: DataT | list[DataT] | dict[str, DataT] | None) -> list[So
     elif not isinstance(data, list):
         data = [data]
 
+    params = {} if root is None else {"root": root}
     sources = []
     remote = False
     mirrors, tables, frames, unnamed, grids, connections = {}, {}, {}, [], {}, []
@@ -295,8 +298,9 @@ def resolve_data(data: DataT | list[DataT] | dict[str, DataT] | None) -> list[So
             # Handle explicit database connection strings first (before checking file extensions)
             if src.startswith('duckdb://'):
                 db_path = src.replace('duckdb:///', '')
-                db_path = str(Path(db_path).absolute())
-                source = DuckDBSource(uri=db_path)
+                if db_path != ':memory:':
+                    db_path = str(Path(db_path).absolute())
+                source = DuckDBSource(uri=db_path, **params)
                 sources.append(source)
                 continue
             elif src.startswith(('sqlite://', 'postgresql://', 'mysql://', 'mssql://', 'oracle://')):
@@ -307,7 +311,7 @@ def resolve_data(data: DataT | list[DataT] | dict[str, DataT] | None) -> list[So
                         "SQLAlchemy is required for database connection strings. "
                         "Install it with: pip install sqlalchemy"
                     ) from e
-                source = SQLAlchemySource(url=src)
+                source = SQLAlchemySource(url=src, **params)
                 sources.append(source)
                 continue
 
@@ -323,7 +327,7 @@ def resolve_data(data: DataT | list[DataT] | dict[str, DataT] | None) -> list[So
                 # DuckDB files start with specific magic bytes
                 # The header contains "DUCK" in the first 16 bytes
                 if b'DUCK' in header:
-                    source = DuckDBSource(uri=str(db_path))
+                    source = DuckDBSource(uri=str(db_path), **params)
                     sources.append(source)
                 else:
                     try:
@@ -333,17 +337,17 @@ def resolve_data(data: DataT | list[DataT] | dict[str, DataT] | None) -> list[So
                             "SQLAlchemy is required to read .db files. "
                             "Install it with: pip install sqlalchemy"
                         ) from e
-                    source = SQLAlchemySource(url=f'sqlite:///{db_path}')
+                    source = SQLAlchemySource(url=f'sqlite:///{db_path}', **params)
                     sources.append(source)
                 continue
 
             if src.startswith(_REMOTE) and _ZARR.search(src):
-                sources.append(_remote_grid(src, None, None))
+                sources.append(_remote_grid(src, None, None, **params))
                 continue
 
             # Handle xarray files (NetCDF, Zarr, HDF5, GRIB)
             if Path(src).suffix.lstrip('.').lower() in XARRAY_EXTENSIONS:
-                source = XArraySQLSource(uri=str(Path(src).absolute()))
+                source = XArraySQLSource(uri=str(Path(src).absolute()), **params)
                 sources.append(source)
                 continue
 
@@ -351,7 +355,7 @@ def resolve_data(data: DataT | list[DataT] | dict[str, DataT] | None) -> list[So
             # via the same read_geo_file -> DuckDB spatial path as file upload
             geo_ext = Path(src).suffix.lstrip('.').lower()
             if geo_ext in ('geojson', 'wkt', 'zip') and '://' not in src:
-                sources.append(_resolve_geo_source(src, geo_ext))
+                sources.append(_resolve_geo_source(src, geo_ext, **params))
                 continue
 
             if src.startswith(_REMOTE):
@@ -391,8 +395,10 @@ def resolve_data(data: DataT | list[DataT] | dict[str, DataT] | None) -> list[So
     else:
         # On its own a connection is used as is, and a grid keeps the
         # xarray source that the gridded charts rely on
-        sources.extend(DuckDBSource(_connection=conn, **({"name": name} if name else {})) for name, conn in connections)
-        sources.extend(XArraySQLSource.from_dataset(ds) for ds in grids.values())
+        sources.extend(
+            DuckDBSource(_connection=conn, **params, **({"name": name} if name else {})) for name, conn in connections
+        )
+        sources.extend(XArraySQLSource.from_dataset(ds, **params) for ds in grids.values())
         grids = {}
 
     if frames and (tables or mirrors):
@@ -400,7 +406,7 @@ def resolve_data(data: DataT | list[DataT] | dict[str, DataT] | None) -> list[So
         # mirrors, which DuckDBSource ingests and serializes as pandas
         mirrors.update({name: as_pandas(df) for name, df in frames.items()})
     elif frames or grids:
-        sources.append(DuckDBSource.from_df(frames))
+        sources.append(DuckDBSource.from_df(frames, **params))
     if tables or mirrors:
         initializers = ["INSTALL httpfs;", "LOAD httpfs;"] if remote else []
         if remote and any(re.search(r"\.parq(uet)?$", t) for t in tables.values()):
@@ -420,7 +426,8 @@ def resolve_data(data: DataT | list[DataT] | dict[str, DataT] | None) -> list[So
             name=PROVIDED_SOURCE_NAME,
             # A mirror is ingested as a table of its own name, which get_tables lists only from tables
             tables={**tables, **{name: f'SELECT * FROM "{name}"' for name in mirrors}},
-            uri=':memory:'
+            uri=':memory:',
+            **params,
         )
         sources.append(source)
     if grids:
@@ -454,7 +461,7 @@ def joins_grids(source: Source | None) -> bool:
         source._connection is joined._connection for joined in JOINED_GRIDS
     )
 
-def _resolve_geo_source(src: str, extension: str) -> Source:
+def _resolve_geo_source(src: str, extension: str, **params) -> Source:
     """Load a geospatial file into an in-memory DuckDBSource.
 
     Routes GeoJSON/WKT/zipped-shapefile through the same read_geo_file ->
@@ -476,6 +483,7 @@ def _resolve_geo_source(src: str, extension: str) -> Source:
         geometry_crs=result.source_params.get('geometry_crs'),
         tables={},
         uri=':memory:',
+        **params,
     )
     conn = source._connection
     for tbl_name, df in result.tables.items():

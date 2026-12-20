@@ -457,7 +457,7 @@ class Source(MultiTypeComponent):
         return source_type(refs=refs, **resolved_spec)
 
     def __init__(self, **params):
-        params['root'] = Path(params.get('root', config.root))
+        params['root'] = Path(params['root'] if 'root' in params else config.root)
         super().__init__(**params)
         self.param.watch(self.clear_cache, self._reload_params)
         self._cache = {}

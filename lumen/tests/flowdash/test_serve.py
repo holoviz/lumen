@@ -2,27 +2,30 @@ import argparse
 import json
 import os
 import re
+import sqlite3
 import sys
 import traceback
 
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import PropertyMock, patch
 
 import bokeh.command.subcommands.serve as bokeh_serve
 import panel as pn
 import pytest
 
-pytest.importorskip("duckdb")
+duckdb = pytest.importorskip("duckdb")
 
 from bokeh.document import Document
 from panel.command import Serve
 from panel.io.resources import DEFAULT_TITLE
+from panel.io.state import set_curdoc
 from panel_agents import events as ev
 from panel_flowdash import FlowDash
 from panel_flowdash.agent import DashboardOps
 
 from lumen.command.serve import LumenServe
+from lumen.config import config
 from lumen.flowdash import (
     DATA_ID, SOURCE_ALIASES_KEY, SOURCE_ID, TABLE_ID, bound_sources, documents,
     listed_tables,
@@ -31,6 +34,7 @@ from lumen.flowdash.app import (
     Project, build_project_routes, build_routes, resolve_sources,
     source_aliases, source_refs,
 )
+from lumen.flowdash.uploads import UPLOADS_KEY
 from lumen.sources.duckdb import DuckDBSource
 from lumen.tests.flowdash.util import read_output
 
@@ -82,6 +86,110 @@ def test_serve_gives_flowdash_routes_without_an_llm(csv):
     assert bokeh_serve.build_single_handler_applications is original
     assert "/" in command._flowdash_apps
     assert command.customize_applications(args, {}) is command._flowdash_apps
+
+
+def test_project_directories_keep_data_and_state_separate(tmp_path, monkeypatch):
+    """Two apps can serve the same relative file name without sharing files or session roots."""
+    cwd = tmp_path / "host"
+    cwd.mkdir()
+    monkeypatch.chdir(cwd)
+    original_root = config.root
+    sessions = {}
+    for name in ("east", "west"):
+        directory = tmp_path / name
+        directory.mkdir()
+        (directory / "sales.csv").write_text(f"region\n{name}\n")
+        routes, project = build_project_routes(["sales.csv"], project_dir=directory)
+        project.set("uploads", {"enabled": True})
+        assert (directory / "flowdash.yaml").is_file()
+        sessions[directory] = Document()
+        with set_curdoc(sessions[directory]):
+            app = routes["/"]()
+            assert Path(app.project_dir) == directory
+            assert (directory / "dashboards.db").is_file()
+            source = bound_sources(app.editor)["sales"]
+            source.cache_dir = "cache"
+            assert source.get("sales")["region"].tolist() == [name]
+            assert any((directory / "cache").iterdir())
+            uploads = project.context[UPLOADS_KEY]
+            upload = uploads.add(b"x\n1\n", "extra.csv", app=app)
+            assert (directory / "uploads" / upload.id / "extra.csv").is_file()
+
+    for directory, doc in sessions.items():
+        with set_curdoc(doc):
+            assert config.root == str(directory)
+    assert config.root == original_root
+    assert not list(cwd.iterdir())
+
+
+def test_relative_project_paths_survive_a_restart(csv):
+    """Connected files and restored uploads use the app root even without a current document."""
+    directory = csv.parent / "project"
+    directory.mkdir()
+    (directory / "sales.csv").write_text("amount\n42\n")
+    (directory / "settings.yaml").write_text("uploads: {enabled: true}\n")
+    options = dict(project_dir=str(directory), project="settings.yaml", db_path="custom.db", upload_dir="files")
+    _, project = build_project_routes(**options)
+    uploads = project.context[UPLOADS_KEY]
+    admin = SimpleNamespace(still_admin=lambda: True)
+    uploads.connect("sales.csv", app=admin, tables=["sales"])
+    uploads.add(b"x\n1\n", "extra.csv", app=admin)
+    assert (directory / "custom.db").is_file()
+    assert (directory / "files" / "manifest.json").is_file()
+
+    _, restored = build_project_routes(**options)
+    sources = restored.context[UPLOADS_KEY].sources
+    assert sources["sales"].get("sales")["amount"].tolist() == [42]
+    assert sources["sales"].root == sources["extra"].root == directory
+
+
+def test_resolving_data_preserves_host_sources_and_skips_the_default_root(csv):
+    host = DuckDBSource(uri=":memory:", root=csv.parent / "host")
+    with patch.object(type(config), "root", new_callable=PropertyMock, side_effect=AssertionError):
+        existing, built = resolve_sources([host, Path(csv.name)], project_dir=csv.parent)
+    assert existing is host and existing.root == csv.parent / "host"
+    assert built.root == csv.parent
+
+
+@pytest.mark.parametrize("scheme", ["duckdb", "sqlite"])
+def test_relative_database_paths_are_project_local(tmp_path, monkeypatch, scheme):
+    if scheme == "sqlite":
+        pytest.importorskip("sqlalchemy")
+    monkeypatch.chdir(tmp_path)
+    directory = tmp_path / "project"
+    directory.mkdir()
+    connect = sqlite3.connect if scheme == "sqlite" else duckdb.connect
+    connection = connect(str(directory / "sales.db"))
+    connection.execute("CREATE TABLE orders (amount INTEGER)")
+    connection.close()
+    db, memory = resolve_sources([f"{scheme}:///sales.db", f"{scheme}:///:memory:"], project_dir=directory)
+    assert db.get_tables() == ["orders"]
+    assert memory.get_tables() == []
+    assert not (tmp_path / "sales.db").exists()
+
+
+def test_serve_keeps_data_and_dashboard_paths_relative_to_the_caller(csv):
+    """An explicit project elsewhere does not move the CLI's data or dashboards.db."""
+    directory = csv.parent / "project"
+    directory.mkdir()
+    (directory / "flowdash.yaml").write_text(METRICS)
+    data = Path("data/2026/sales.csv")
+    data.parent.mkdir(parents=True)
+    csv.rename(data)
+    routes, calls = recording_routes()
+    with patch.object(Serve, "invoke", return_value=True), \
+         patch("lumen.flowdash.app.build_project_routes", side_effect=routes):
+        LumenServe(argparse.ArgumentParser()).invoke(parse(str(data), "--project", "project/flowdash.yaml"))
+    ((args, _, served),) = calls
+    assert args[0] == [str(csv.parent / data)]
+    with set_curdoc(Document()):
+        app = served["/"]()
+        assert config.root == str(directory)
+        source = bound_sources(app.editor)["sales"]
+        assert source.get("sales")["amount"].sum() == 35
+        assert "data_2026_sales_csv" in source.get_tables()
+    assert (csv.parent / "dashboards.db").is_file()
+    assert not (directory / "dashboards.db").exists()
 
 
 def test_the_flowdash_flag_is_still_accepted(csv):
@@ -248,9 +356,9 @@ def test_a_project_file_written_by_an_analysis_import_stops_the_server(csv, admi
 def test_a_project_file_written_while_sources_resolve_stops_the_server(csv, admin_link_shown):
     from lumen.flowdash import app
 
-    def resolve(data):
+    def resolve(data, **kwargs):
         (csv.parent / "flowdash.yaml").write_text("general:\n  admins: [alice\n")
-        return resolve_sources(data)
+        return resolve_sources(data, **kwargs)
 
     with patch.object(app, "resolve_sources", side_effect=resolve):
         _late_project_stops_the_server(str(csv))
@@ -771,8 +879,6 @@ def test_a_model_in_the_environment_gives_lumens_agents_as_in_flowdash(csv, monk
 @pytest.fixture
 def served(tmp_path, monkeypatch):
     """A DuckDB file with an orders table and two CSV files, as ``lumen serve`` gets them."""
-    import duckdb
-
     monkeypatch.chdir(tmp_path)
     with duckdb.connect(str(tmp_path / "shop.db")) as conn:
         conn.execute("CREATE TABLE orders AS SELECT * FROM (VALUES ('A', 10), ('B', 20)) t(category, amount)")

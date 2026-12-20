@@ -145,14 +145,15 @@ class LumenServe(Serve):
         from panel_flowdash.admin import project_admins
 
         from ..flowdash.analysis import import_analyses
-        from ..flowdash.app import build_project_routes
+        from ..flowdash.app import build_project_routes, data_path
         from ..flowdash.project import (
             PROJECT_FILE, existing_project_file, project_beside,
         )
 
         paths = [str(path) for path in args.files or []]
         yaml_paths = [path for path in paths if Path(path).suffix.lower() in YAML_SUFFIXES]
-        data = [path for path in paths if path not in yaml_paths]
+        cwd = Path.cwd()
+        data = [data_path(path, cwd) for path in paths if path not in yaml_paths]
         projects = [*(args.project or []), *yaml_paths]
         if len(projects) > 1:
             raise ValueError("Serve one project file: give it as --project or as the one YAML path.")
@@ -163,7 +164,7 @@ class LumenServe(Serve):
         logging.basicConfig(format=args.log_format, filename=args.log_file)
         logging.getLogger("lumen").setLevel(settings.py_log_level(args.log_level) or logging.INFO)
         if project is None:
-            working = Path.cwd() / PROJECT_FILE
+            working = cwd / PROJECT_FILE
             # Read like a given project file, so that one it can't read stops the server
             # rather than serving the app without the access rules it sets.
             project = project_beside(data) or existing_project_file(working)
