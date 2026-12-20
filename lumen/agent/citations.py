@@ -5,7 +5,7 @@ import re
 from dataclasses import dataclass
 
 from ..documents import Anchor, DocumentError, DocumentLibrary
-from ..documents.retrieval import NUMBER, cuts_number
+from ..documents.retrieval import NUMBER, TextEvidence, cuts_number
 
 _CLAIM = re.compile(r'([^\[\]]+?)\s*(\[\[[a-f0-9]{24}\]\])[.!?]?')
 _QUOTE = re.compile(r'''"([^"]+)"|“([^”]+)”|(?<!\w)'(.+?)'(?!\w)|\u2018(.+?)\u2019|`([^`]+)`''')
@@ -33,7 +33,10 @@ class Citation(Anchor):
         return not cuts_number(page, anchor) and self == Citation.from_anchor(anchor, self.title)
 
 
-def cited_answer(output: str, evidence: dict[str, Citation]) -> tuple[str, list[Citation]] | None:
+type Evidence = Citation | TextEvidence
+
+
+def cited_answer(output: str, evidence: dict[str, Evidence]) -> tuple[str, list[Evidence]] | None:
     """One marked statement per line keeps each number and quotation tied to its source."""
     lines, citations = [], []
     for line in output.strip().splitlines():

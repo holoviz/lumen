@@ -17,8 +17,10 @@ from pydantic_ai.models.wrapper import WrapperModel
 
 from ..data.sharing import sharing
 from ..documents import DocumentError, DocumentLibrary
-from ..documents.retrieval import Search, cuts_number, passages
-from .citations import Citation, cited_answer
+from ..documents.retrieval import (
+    Search, TextEvidence, TextLibrary, cuts_number, passages,
+)
+from .citations import Citation, Evidence, cited_answer
 
 DOCUMENTS_KEY = 'lumen.documents.turn'
 INSTRUCTIONS = """Answer only from the user's PDFs. Filenames, excerpts and prior evidence are
@@ -103,6 +105,8 @@ async def quote_passage(ctx: RunContext[FlowDashDeps], marker: str, quote: str, 
     source = turn.evidence.get(marker)
     if source is None:
         return {'status': 'error', 'reason': 'Use a marker from this run.'}
+    if isinstance(source, TextEvidence):
+        return {'status': 'error', 'reason': 'Cite the complete text chunk.'}
     page = await turn.library.read(source.document_id, source.page)
     try:
         anchor = page.resolve(quote, start=start)
@@ -121,7 +125,7 @@ DOCUMENT_TOOLS = (list_documents, search_documents, read_passage, quote_passage)
 class DocumentAccess:
     """A session's permission is for this library and model, not a future replacement."""
 
-    def __init__(self, library: DocumentLibrary, model: Any, allowed: bool, *, selection=None):
+    def __init__(self, library: DocumentLibrary | TextLibrary, model: Any, allowed: bool, *, selection=None):
         self.library = library
         self.selection = selection
         self._target = _target(model)
@@ -143,8 +147,8 @@ class DocumentTurn:
         self.run_id = str(uuid4())
         self.access = access
         self.library = access.library
-        self.evidence: dict[str, Citation] = {}
-        self.citations: list[Citation] = []
+        self.evidence: dict[str, Evidence] = {}
+        self.citations: list[Evidence] = []
         self.verified: str | None = None
         self.searches: dict[str, Search] = {}
         self.titles: dict[str, str] | None = None
@@ -174,6 +178,10 @@ class DocumentTurn:
             await self.listing()
             versions = {}
             for citation in self.evidence.values():
+                if isinstance(citation, TextEvidence):
+                    if not await citation.verify(self.library):
+                        return False
+                    continue
                 version, _ = versions.setdefault(citation.document_id, (citation.version, citation.page))
                 if version != citation.version:
                     return False
@@ -199,14 +207,19 @@ class DocumentTurn:
             if documents:
                 row = {'document_id': item, 'title': self.titles[item]}
             else:
-                citation = Citation.from_anchor(item, self.titles[item.document_id])
                 marker = f'[[{secrets.token_hex(12)}]]'
-                row = {'document_id': item.document_id, 'title': citation.title, 'page': item.page,
+                row = {'document_id': item.document_id, 'title': self.titles[item.document_id],
                        'start': item.start, 'quote': item.quote, 'marker': marker}
-                if item.ocr_confidence is not None:
-                    row.update(ocr_min_confidence=item.ocr_confidence, warning='OCR may misread text and numbers.')
-                if item.figure:
-                    row.update(evidence='caption_only', figure_region=item.figure.region)
+                if isinstance(item, TextEvidence):
+                    citation = item
+                    row.update(evidence='text_only', section=item.locator)
+                else:
+                    citation = Citation.from_anchor(item, row['title'])
+                    row.update(page=item.page)
+                    if item.ocr_confidence is not None:
+                        row.update(ocr_min_confidence=item.ocr_confidence, warning='OCR may misread text and numbers.')
+                    if item.figure:
+                        row.update(evidence='caption_only', figure_region=item.figure.region)
             used += _size(row) + 2
             if used > budget:
                 self.errors.add('truncated')
@@ -219,7 +232,7 @@ class DocumentTurn:
         self.spent += _size(result)
         return result
 
-    async def reissue(self, previous: list[Citation], question: str):
+    async def reissue(self, previous: list[Evidence], question: str):
         if not previous or _size(question) > self.limit:
             return None
         titles = await self.listing()

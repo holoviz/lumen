@@ -10,6 +10,8 @@ import re
 
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, ClassVar
 
@@ -24,6 +26,12 @@ from ..ai.evals.harness import (
     register_subject, request_cost, total_usage,
 )
 from ..ai.tool_trace import ToolCall
+from ..data.catalog import DocumentChunk
+from ..documents import DocumentLibrary
+from ..documents.evals import (
+    PDF, Reference, fixture_library, references,
+)
+from ..documents.retrieval import TextLibrary
 from ..sources.duckdb import DuckDBSource
 from ..util import as_pandas
 from . import _graph
@@ -178,8 +186,24 @@ def final_rows(ops: Any, answers: list[str | None]) -> list[list[list[Any]] | No
     return rows
 
 
-def snapshot(session: AgentSession, turn: TurnResult, first: bool = False) -> Turn:
-    """Read a ``Turn`` off the dashboard, from the nodes the turn added or changed; ``first`` if it is the case's first."""
+@dataclass
+class DocumentSnapshot(Turn):
+    references: list[Reference] = field(default_factory=list)
+
+
+def snapshot(session: AgentSession, turn: TurnResult, first: bool = False, *,
+             refs: list[Reference] | None = None, document_count: int = 0) -> Turn:
+    """Read dashboard outcomes or the verified references and redacted steps of a document turn."""
+    answer = turn.output[:MAX_ANSWER_LENGTH] if turn.output is not None else None
+    if refs is not None:
+        calls = tool_calls(turn.responses, turn.tool_results)
+        listed = any(call.name == 'list_documents' and call.result == 'ok' for call in calls)
+        return DocumentSnapshot(
+            prompt=turn.prompt, status='error' if turn.error else 'success', answer=answer,
+            actors=[], task_statuses=[], sql=None, columns=None, rows=None, row_count=None, view_types=[],
+            usage=usage(turn.responses, first), tool_calls=calls, references=refs,
+            listing=f'{document_count} documents' if listed else None, document_summary=answer if refs else None,
+        )
     reading = read_turn(session, turn)
     columns = rows = row_count = None
     if reading.frame is not None:
@@ -187,7 +211,6 @@ def snapshot(session: AgentSession, turn: TurnResult, first: bool = False) -> Tu
     marks, encodings = chart_summary(reading.specs)
     calls = tool_calls(turn.messages, turn.tool_results)
     listing = next((call.result for call in reversed(calls) if call.name == "list_tables"), None)
-    answer = turn.output[:MAX_ANSWER_LENGTH] if turn.output is not None else None
     return Turn(
         prompt=turn.prompt, status="error" if turn.error else "success", answer=answer,
         actors=[], task_statuses=[], sql=reading.sql, columns=columns, rows=rows, row_count=row_count,
@@ -255,7 +278,9 @@ class FlowDashSubject:
     the stamp of runs without them, since it may not depend on
     ``build_model``; the harness combines it with the suite instructions.
     ``metrics`` gives the metrics of a case's fixture, e.g. from its
-    project file, or None for none.
+    project file, or None for none. Nonempty document fixtures use a private
+    read-only session with an offline FunctionModel (including replay). They
+    never bind the SQL source, record traces or return raw artifacts.
     """
 
     name: ClassVar[str]
@@ -314,7 +339,42 @@ class FlowDashSubject:
     def fingerprint(self) -> str | None:
         return agent_fingerprint()
 
+    async def run_documents(self, inputs: Inputs, model: FunctionModel, library: DocumentLibrary | TextLibrary) -> Output:
+        """Run independent cases against a caller-owned fixture library."""
+        self._session = self._last_usage = None
+        if not isinstance(model, FunctionModel):
+            raise ValueError('Document evals require an offline FunctionModel or cassette.')
+        if inputs.query:
+            raise ValueError('Document cases cannot seed SQL nodes.')
+        docs = await library.list()
+        instructions = self.instructions
+        if isinstance(library, TextLibrary):
+            instructions += ('\nThese fixtures contain text sections instead of PDFs. Use list_documents and '
+                             'search_documents. Cite whole text_only passages. There are no pages to read.')
+        turns = []
+        with closing(AgentSession(None, model, documents=library, allow_document_text=True,
+                                  instructions=instructions, model_settings=self.model_settings)) as session:
+            graph = session.graph()
+            for prompt in inputs.prompts:
+                result = await session.ask(prompt)
+                if session.graph() != graph or result.nodes or result.changed:
+                    raise ValueError('Document agent changed the dashboard.')
+                refs = await references(library, docs, result.citations)
+                turns.append(snapshot(session, result, first=not turns, refs=refs, document_count=len(docs)))
+                self._last_usage = _total(turns)
+                if result.error:
+                    break
+        return Output(turns, self._last_usage)
+
     async def run(self, inputs: Inputs, model: Any, source: Any, documents: list[Any] | None = None) -> Output:
+        if documents:
+            if all(isinstance(d, DocumentChunk) for d in documents):
+                with closing(TextLibrary((d.filename, d.text) for d in documents)) as library:
+                    return await self.run_documents(inputs, model, library)
+            if not all(isinstance(d, PDF) for d in documents):
+                raise TypeError('Supply either text chunks or PDF fixtures.')
+            async with fixture_library(documents) as library:
+                return await self.run_documents(inputs, model, library)
         trace = None
         if self.traces is not None:
             first = re.sub(r"\W+", "-", inputs.prompts[0].lower()).strip("-")[:40] if inputs.prompts else "case"

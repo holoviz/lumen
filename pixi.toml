@@ -158,6 +158,10 @@ pytest-timeout = "*"
 [feature.test-core.tasks]
 test-unit = 'pytest lumen/tests tests/evals -n logical --dist loadgroup'
 
+[feature.test.tasks]
+eval-documents = 'pytest -q -s --timeout=90 tests/evals/test_document*.py lumen/tests/documents/test_evals.py'
+benchmark-documents = 'python -m tests.evals.benchmark_documents 10000 && python -m tests.evals.benchmark_documents 100000'
+
 [feature.test.dependencies]
 datashader = "*"
 fastparquet = "*"
