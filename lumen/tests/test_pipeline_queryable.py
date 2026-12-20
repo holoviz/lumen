@@ -1088,13 +1088,29 @@ class TestFiltersAreNeverDropped:
             assert unapplied == []
             assert _rows(p_new) == expected
 
+    @pytest.mark.parametrize("sql", [
+        "SELECT main.sales.id AS n, (SELECT count(*) FROM west.sales WHERE west.sales.id = main.sales.id) AS total "
+        "FROM main.sales",
+        "SELECT west.sales.id AS n, (SELECT count(*) FROM main.sales WHERE main.sales.id = west.sales.id) AS total "
+        "FROM west.sales",
+        "SELECT main.sales.id AS n, (SELECT count(*) FROM main.sales JOIN west.sales ON main.sales.id = west.sales.id) "
+        "AS total FROM main.sales",
+    ], ids=["main_under_west", "west_under_main", "join_of_both"])
+    def test_prefilter_refuses_a_correlated_column_a_nearer_table_would_capture(self, sql):
+        """Stripped to ``sales.id``, the outer column would bind to the inner table of the same bare name."""
+        p = _prefiltered_pipeline(sql)
+        assert _rows(p) == [(22 if sql.startswith("SELECT main") else 11, 0)]
+        p_new, unapplied = p.apply_filters([Predicate("kind", "eq", "a")])
+        assert [u.column for u in unapplied] == ["kind"]
+        assert "SELECT * FROM" not in p_new.compiled_sql()
+
     @pytest.mark.parametrize("sql, expected", [
-        ("SELECT main.sales.id AS n, (SELECT count(*) FROM west.sales WHERE west.sales.kind = main.sales.kind) AS total "
-         "FROM main.sales", [(22, 1)]),
-        ("SELECT west.sales.id AS n, (SELECT count(*) FROM main.sales WHERE main.sales.kind = west.sales.kind) AS total "
-         "FROM west.sales", [(11, 1)]),
-    ], ids=["main_under_west", "west_under_main"])
-    def test_prefilter_binds_a_correlated_column_past_another_schemas_table(self, sql, expected):
+        ("SELECT main.sales.id AS n, (SELECT count(*) FROM west.sales AS w WHERE w.id = main.sales.id) AS total "
+         "FROM main.sales", [(22, 0)]),
+        ("SELECT west.sales.id AS n, (SELECT count(*) FROM main.sales AS m WHERE m.id = west.sales.id) AS total "
+         "FROM west.sales", [(11, 0)]),
+    ], ids=["main_over_aliased_west", "west_over_aliased_main"])
+    def test_prefilter_binds_a_correlated_column_past_an_aliased_table(self, sql, expected):
         p_new, unapplied = _prefiltered_pipeline(sql).apply_filters([Predicate("kind", "eq", "a")])
         assert unapplied == []
         assert _rows(p_new) == expected

@@ -181,7 +181,43 @@ def test_queries_that_skip_or_qualify_rows_do_not_map(sql):
 @pytest.mark.parametrize("dialect", DIALECTS)
 def test_a_structured_form_keeps_the_schema_of_its_table(dialect):
     shape, why = structured_form("SELECT t_state, SUM(t_cap) AS mw FROM analytics.turbines GROUP BY t_state", dialect)
-    assert why is None and shape["table"] == "analytics.turbines"
+    # Snowflake reads an unquoted name in upper case.
+    assert why is None and shape["table"] == ("ANALYTICS.TURBINES" if dialect == "snowflake" else "analytics.turbines")
+
+
+@pytest.mark.parametrize("tables", [["Sales", "sales"], ["sales", "Sales"]])
+@pytest.mark.parametrize(("sql", "table", "read"), [
+    ('SELECT SUM(id) AS total FROM "Sales"', "Sales", 'SELECT * FROM "Sales"'),
+    ("SELECT SUM(id) AS total FROM Sales", "sales", 'SELECT * FROM "sales"'),
+    ("SELECT SUM(id) AS total FROM sales", "sales", 'SELECT * FROM "sales"'),
+])
+def test_a_structured_form_reads_the_listed_table_of_the_same_case(tables, sql, table, read):
+    from lumen.flowdash.metrics import table_sql
+
+    shape, why = structured_form(sql, "postgres", tables)
+    assert why is None and shape["table"] == table
+    assert table_sql(shape["table"], "postgres") == read
+
+
+@pytest.mark.parametrize(("sql", "tables", "table"), [
+    ("SELECT SUM(id) AS total FROM analytics.orders", ["ANALYTICS.ORDERS"], "ANALYTICS.ORDERS"),
+    ('SELECT SUM(id) AS total FROM "analytics"."orders"', ["ANALYTICS.ORDERS", "analytics.orders"], "analytics.orders"),
+    ("SELECT SUM(id) AS total FROM ANALYTICS..ORDERS", ["ANALYTICS.ORDERS"], None),
+    ("SELECT SUM(id) AS total FROM ANALYTICS..ORDERS", None, None),
+    ("SELECT SUM(id) AS total FROM ANALYTICS.PUBLIC.ORDERS", ["PUBLIC.ORDERS"], "ANALYTICS.PUBLIC.ORDERS"),
+])
+def test_a_structured_form_keeps_each_qualifier_in_its_place(sql, tables, table):
+    """A catalog never becomes a schema; a name that cannot be kept leaves the query a SQL metric."""
+    shape, why = structured_form(sql, "snowflake", tables)
+    if table is None:
+        assert shape is None and "same table" in why
+    else:
+        assert why is None and shape["table"] == table
+
+
+def test_a_structured_form_with_two_matching_listed_tables_does_not_map():
+    shape, why = structured_form("SELECT SUM(id) AS total FROM sales", "duckdb", ["Sales", "sales"])
+    assert shape is None and "same table" in why
 
 
 def test_a_structured_form_reads_the_physical_table_its_query_reads():

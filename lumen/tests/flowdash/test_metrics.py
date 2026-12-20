@@ -545,6 +545,28 @@ def test_the_metric_prefilter_keeps_a_schema_table_apart_from_a_listed_table_of_
     assert run(filtered) == [(id_,) for id_ in expected]
 
 
+@pytest.mark.parametrize("outer, inner, expected", [
+    ("main", "west", 22), ("west", "main", 11),
+])
+def test_the_metric_prefilter_refuses_a_correlated_column_a_nearer_table_would_capture(outer, inner, expected):
+    """Stripped to ``sales.id``, the outer column would compare the inner table's ids with themselves."""
+    from lumen.flowdash.metrics import MetricPreFilter
+    from lumen.pipeline import Pipeline
+
+    source = DuckDBSource(uri=":memory:", tables={"sales": "SELECT * FROM sales", "west.sales": "SELECT * FROM west.sales"})
+    source._connection.execute("CREATE SCHEMA west")
+    source._connection.execute("CREATE TABLE west.sales AS SELECT 11 AS id, 'a' AS kind")
+    source._connection.execute("CREATE TABLE sales AS SELECT 22 AS id, 'a' AS kind")
+    sql = (f"SELECT {outer}.sales.id AS n, (SELECT count(*) FROM {inner}.sales "
+           f"WHERE {inner}.sales.id = {outer}.sales.id) AS total FROM {outer}.sales")
+    tables = {"sales": ["id", "kind"], "west.sales": ["id", "kind"]}
+    query = source.create_sql_expr_source({"q": sql}, materialize=False)
+    pipeline = Pipeline(source=query, table="q", sql_transforms=[MetricPreFilter(tables=tables, write="duckdb")])
+    assert run(pipeline) == [(expected, 0)]
+    with pytest.raises(ValueError, match="kind"):
+        run(filtered_pipeline(pipeline, "kind", "a"))
+
+
 DIALECTS = ["duckdb", "postgres", "mysql", "bigquery", "snowflake"]
 
 

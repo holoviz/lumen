@@ -31,6 +31,7 @@ import re
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
+from itertools import dropwhile
 from typing import Any
 
 import pandas as pd
@@ -41,8 +42,9 @@ import yaml
 
 from panel.viewable import Viewer
 from sqlglot import exp
+from sqlglot.optimizer.normalize_identifiers import normalize_identifiers
 
-from ..data.relations import listed_name, written_name
+from ..data.relations import listed_table, written_name
 from ..sources.base import BaseSQLSource
 from .contracts import DATA_ID, METRIC_ID, SQL_ID
 from .metrics import (
@@ -479,9 +481,41 @@ def structured_form(
         return None, "it computes no aggregate"
     if set(keys) - {d if isinstance(d, str) else d["column"] for d in dimensions.values()}:
         return None, "it groups by a column it does not select"
-    table = listed_name(source.this, {t.lower(): t for t in tables or ()}) or ".".join(
-        part.name for part in source.this.parts)
+    table = _metric_table(source.this, dialect, tables or ())
+    if table is None:
+        return None, f"a metric's table cannot name {source.this.sql(dialect=dialect)} so that it reads the same table"
     return {"table": table, "measures": measures, **({"dimensions": dimensions} if dimensions else {})}, None
+
+
+def _read_as(table: exp.Table, dialect: str | None) -> tuple[str, str, str]:
+    """The catalog, schema and name ``table`` reads in ``dialect``, each slot in its place and empty where left out."""
+    table = normalize_identifiers(exp.Table(**{k: table.args[k].copy() for k in ("this", "db", "catalog") if table.args.get(k)}),
+                                  dialect=dialect)
+    return table.catalog, table.db, table.name
+
+
+def _metric_table(table: exp.Table, dialect: str | None, tables: Sequence[str]) -> str | None:
+    """
+    The name a structured metric gives the table ``table`` reads, which
+    ``table_sql`` reads it by: the one of ``tables`` that reads the same
+    catalog, schema and name in ``dialect``, or the bare listed name for
+    ``main.<name>`` as ``listed_name`` reads it; else the name as written
+    when it reads the same table. None when that cannot be told, e.g. two
+    listed tables match or the schema is left out between a catalog and a
+    name, as in Snowflake's ``ANALYTICS..ORDERS``.
+    """
+    key = _read_as(table, dialect)
+    listed = [t for t in tables if _read_as(listed_table(t), dialect) == key]
+    if not listed and table.db.lower() in ("", "main") and table.catalog.lower() in ("", "memory"):
+        listed = [t for t in tables if _read_as(listed_table(t), dialect) == ("", "", key[2])]
+    if listed:
+        return listed[0] if len(listed) == 1 else None
+    written = [table.catalog, table.db, table.name]
+    for parts in (written, list(key)):
+        name = ".".join(dropwhile(lambda part: not part, parts))
+        if _read_as(listed_table(name), dialect) == key:
+            return name
+    return None
 
 
 def _slug(text: str) -> str:

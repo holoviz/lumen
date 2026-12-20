@@ -191,9 +191,12 @@ class OuterRelations:
     columns naming it with its schema, e.g. ``main.orders.id``, lose their
     schema and catalog. A reference is only filtered when every such column
     in the query provably names it or another table (see ``_binding``):
-    one that may name it or may be a field of a struct column, or that sits
-    where no SELECT reads the table, e.g. the ORDER BY of a UNION, leaves
-    it unfiltered rather than rewritten into a different column.
+    one that may name it or may be a field of a struct column, that sits
+    where no SELECT reads the table, e.g. the ORDER BY of a UNION, or that
+    a table of the same bare name in a nearer scope would capture once its
+    schema is stripped, e.g. ``main.sales.id`` in a subquery reading
+    ``west.sales``, leaves it unfiltered rather than rewritten into a
+    different column.
     """
 
     def __init__(self, parsed: exp.Expression, tables: Mapping[str, Collection[str]]):
@@ -241,14 +244,16 @@ class OuterRelations:
         that cannot be told.
         """
         name, schema, catalog = column.table.lower(), column.db.lower(), column.catalog.lower()
+        # A table of the same bare name passed on the way, in the column's SELECT or one around
+        # it, would capture the column once its schema is stripped, so it cannot be rebound.
+        passed = False
         node = column.parent
         while node is not None:
             if isinstance(node, exp.CTE) or (isinstance(node, exp.Subquery) and isinstance(node.parent, (exp.From, exp.Join))):
                 return _UNKNOWN
             if isinstance(node, exp.Select):
-                for source in _sources(node):
-                    if source.alias_or_name.lower() != name:
-                        continue
+                named = [source for source in _sources(node) if source.alias_or_name.lower() == name]
+                for source in named:
                     if not isinstance(source, exp.Table) or not isinstance(source.this, exp.Identifier) or source.args.get("alias") is not None:
                         return _UNKNOWN
                     listed = listed_name(source, self._by_name)
@@ -256,18 +261,20 @@ class OuterRelations:
                     if not source.db:
                         default = schema == "main" and catalog in ("", "memory")
                         if default != field:
-                            return source if default else None
+                            return None if field else _UNKNOWN if passed or len(named) > 1 else source
                         return _UNKNOWN
                     if schema != source.db.lower():
                         if field:
                             return None
+                        passed = True
                         continue
                     if catalog and catalog != source.catalog.lower():
                         if source.catalog:
+                            passed = True
                             continue
                         if catalog != "memory":
                             return _UNKNOWN
-                    return source
+                    return _UNKNOWN if passed or len(named) > 1 else source
             node = node.parent
         return _UNKNOWN
 
