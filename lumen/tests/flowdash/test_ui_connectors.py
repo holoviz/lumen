@@ -11,7 +11,6 @@ import pytest
 
 pytest.importorskip("duckdb")
 pytest.importorskip("pytest_playwright")
-pytest.importorskip("panel_flowdash.admin.wizard")
 
 from panel.tests.util import serve_component
 from playwright.sync_api import expect

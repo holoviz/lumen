@@ -5,7 +5,6 @@ from concurrent.futures import ThreadPoolExecutor
 import pytest
 
 pytest.importorskip("duckdb")
-pytest.importorskip("panel_flowdash.sources")
 
 from panel_flowdash import AssetItem, FlowDash, MemoryAssetStore
 from panel_flowdash.auth import Identity
@@ -18,7 +17,7 @@ from lumen.flowdash.connectors import SNOWFLAKE
 from lumen.flowdash.contracts import SOURCE_ID
 from lumen.flowdash.project import PROJECT_FILE, load_project
 from lumen.flowdash.source_registry import (
-    _FD_LISTS_LOCKED, SourceRegistry, attach_source_registry, schema,
+    SourceRegistry, attach_source_registry, lineage_reads, schema,
 )
 from lumen.flowdash.uploads import UPLOADS_KEY, Uploads
 from lumen.sources.duckdb import DuckDBSource
@@ -262,10 +261,6 @@ def test_listing_sources_never_queries_them_and_keeps_what_a_check_found(uploads
 # ---------------------------------------------------------------------------
 # Sources served without an admin connecting them
 
-needs_locks = pytest.mark.skipif(not _FD_LISTS_LOCKED, reason="needs a panel-flowdash that lists locked sources")
-
-
-@needs_locks
 def test_a_source_given_in_code_is_listed_locked_and_checked(uploads, csv_file, monkeypatch):
     uploads.sources["warehouse"] = DuckDBSource(uri=":memory:", tables={"orders": "SELECT 1 AS id"})
     registry = SourceRegistry(uploads, App())
@@ -287,7 +282,6 @@ def test_a_source_given_in_code_is_listed_locked_and_checked(uploads, csv_file, 
     assert len(calls) == 1
 
 
-@needs_locks
 def test_a_failed_check_of_a_source_given_in_code_shows_no_credential(uploads, monkeypatch):
     uploads.sources["warehouse"] = DuckDBSource(uri=":memory:", tables={"orders": "SELECT 1 AS id"})
     registry = SourceRegistry(uploads, App())
@@ -303,7 +297,6 @@ def test_a_failed_check_of_a_source_given_in_code_shows_no_credential(uploads, m
     assert "hunter2" not in served.message and served.message in check.message
 
 
-@needs_locks
 def test_the_location_of_a_source_given_in_code_shows_no_credential(uploads):
     source = DuckDBSource(uri=":memory:", tables={"orders": "SELECT 1 AS id"})
     uploads.sources["warehouse"] = source
@@ -312,15 +305,6 @@ def test_the_location_of_a_source_given_in_code_shows_no_credential(uploads):
     assert served.location.startswith("md:analytics") and "SECRET123" not in served.location
 
 
-def test_an_older_panel_flowdash_lists_only_the_connected_sources(uploads, csv_file, monkeypatch):
-    monkeypatch.setattr("lumen.flowdash.source_registry._FD_LISTS_LOCKED", False)
-    uploads.sources["warehouse"] = DuckDBSource(uri=":memory:", tables={"orders": "SELECT 1 AS id"})
-    registry = SourceRegistry(uploads, App())
-    registry.connect(_request("location", "turbines", {"location": str(csv_file)}))
-    assert [source.name for source in registry.sources()] == ["turbines"]
-
-
-@needs_locks
 def test_an_upload_is_listed_locked_as_defined_in_data(uploads):
     uploads.add(b"region,revenue\nNorth,1\n", "sales.csv", app=App())
     (source,) = SourceRegistry(uploads, App()).sources()
@@ -328,7 +312,6 @@ def test_an_upload_is_listed_locked_as_defined_in_data(uploads):
     assert (source.defined_in, source.added_by, source.tables) == ("Data", "ana", ("sales",))
 
 
-@needs_locks
 def test_a_served_lumen_app_lists_the_sources_it_was_given(tmp_path, monkeypatch, csv_file):
     from lumen.flowdash.app import build_routes
 
@@ -360,8 +343,6 @@ def test_used_by_names_the_dashboards_reading_the_source(uploads):
 
 def test_lineage_reads_the_ref_of_each_lumen_node(uploads):
     from panel_flowdash.lineage import DataRead
-
-    from lumen.flowdash.source_registry import lineage_reads
 
     store = MemoryAssetStore()
     dashboard = store.create_asset("ana", "Sales overview")
@@ -402,7 +383,4 @@ def test_a_served_lumen_app_offers_its_sources_in_admin(tmp_path, monkeypatch, c
     app = routes["/"]()
     assert isinstance(app.source_registry, SourceRegistry)
     assert app.source_registry.uploads is app.editor.context[UPLOADS_KEY]
-    if "lineage_reads" in type(app).param:
-        from lumen.flowdash.source_registry import lineage_reads
-
-        assert app.lineage_reads is lineage_reads
+    assert app.lineage_reads is lineage_reads

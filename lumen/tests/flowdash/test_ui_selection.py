@@ -10,7 +10,6 @@ import pytest
 
 pytest.importorskip("duckdb")
 pytest.importorskip("pytest_playwright")
-pytest.importorskip("panel_flowdash.selection")
 
 from panel.tests.util import serve_component, wait_until
 from panel_flowdash import FlowDash
@@ -190,7 +189,6 @@ def test_brushing_a_chart_filters_the_dashboard_in_the_source_query(page, execut
 
 
 def test_linked_selection_changes_the_kpi_and_table_without_replacing_the_chart(page):
-    pytest.importorskip("panel_flowdash.selection_queries")
     ops, box = open_dashboard(page, SCATTER, linked=True)
     chart, table = node(ops, "chart"), node(ops, "rows")
     pane = chart._pane

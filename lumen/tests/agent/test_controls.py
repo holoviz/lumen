@@ -7,7 +7,6 @@ import yaml
 
 pytest.importorskip("duckdb")
 
-from panel_flowdash import FlowDash
 from panel_flowdash.agent import TOOLS as FLOWDASH_TOOLS, OperationError
 from pydantic_ai import ModelRetry
 from pydantic_ai.messages import (
@@ -28,11 +27,6 @@ from lumen.flowdash import FILTER_ID, TABLE_ID, VIEW_ID
 from lumen.flowdash.metrics import read_metrics
 from lumen.flowdash.project import parse_project
 from lumen.sources.duckdb import DuckDBSource
-
-# Ad hoc captions read the provenance panel-flowdash gives a node, which 0.1.0rc8 does not have yet.
-needs_provenance = pytest.mark.skipif(
-    not hasattr(FlowDash, "node_provenance"), reason="panel-flowdash without node provenance"
-)
 
 # Turbines as in the wind data: p_cap is the project's capacity, repeated on each of its turbines' rows.
 TURBINES = (
@@ -125,7 +119,6 @@ def edges(session):
 
 # add_kpi
 
-@needs_provenance
 def test_add_kpi_reuses_the_value_of_a_one_cell_sql_node(ctx, session):
     session.add_sql("capacity", "SELECT SUM(t_cap) / 1000.0 AS capacity_mw FROM turbines")
     result = add_kpi(ctx, "capacity", "capacity_kpi", label="Installed capacity", unit="MW")
@@ -490,7 +483,6 @@ async def test_add_kpi_reads_its_number_at_once_in_a_served_session(monkeypatch)
     assert "Total fare = 1,500,000." in result
 
 
-@needs_provenance
 def test_a_kpi_caption_of_a_sql_value_says_how_its_query_computes_it(ctx, session):
     session.add_sql("capacity_total", "SELECT SUM(t_cap) AS capacity_kw FROM turbines")
     add_kpi(ctx, "capacity_total", "kpi")
@@ -500,7 +492,6 @@ def test_a_kpi_caption_of_a_sql_value_says_how_its_query_computes_it(ctx, sessio
     assert caption == f"{provenance.label}: {provenance.detail}"
 
 
-@needs_provenance
 def test_each_kpi_of_a_sql_row_is_captioned_by_its_own_column(ctx, session):
     session.add_sql("totals", "SELECT COUNT(*) AS turbines, SUM(t_cap) AS capacity_kw FROM turbines")
     add_kpi(ctx, "totals", "kpi")
@@ -800,8 +791,6 @@ def test_add_filter_control_refuses_a_second_filter_on_the_same_column(ctx, sess
 
 
 def test_add_filter_control_refuses_a_column_the_global_filter_bar_filters(ctx, session):
-    if not callable(getattr(session.ops, "add_filter", None)):
-        pytest.skip("panel-flowdash without global filters in DashboardOps")
     session.add_sql("rows", "SELECT * FROM turbines")
     add_table(ctx, "rows", "table_a")
     session.ops.add_filter("t_state")
@@ -958,13 +947,11 @@ def test_layout_agent_gets_kpi_and_filter_tools_and_a_shorter_prompt(monkeypatch
     _, explore = _surface(monkeypatch, explore=True)
     assert "add_kpi" in explore and "add_filter_control" not in explore
     assert "add_kpi" in layout and "add_filter_control" in layout
-    assert ("add_filter" in offered) == assistant.HAS_ADD_FILTER
-    assert (assistant.GLOBAL_FILTER in layout) == assistant.HAS_ADD_FILTER
-    assert (assistant.LOCAL_FILTER in layout) != assistant.HAS_ADD_FILTER
+    assert "add_filter" in offered
+    assert assistant.GLOBAL_FILTER in layout
+    assert assistant.LOCAL_FILTER not in layout
     # FlowDash's own instructions send filters to add_filter; Lumen's only add the local case.
     assert layout.count("filter bar") <= 1
-    if not assistant.HAS_ADD_FILTER:
-        assert "filter bar" not in layout and "global" not in layout.lower()
     assert assistant.SELECTION_INSTRUCTIONS not in layout
     assert len(layout[layout.index("## Laying out the dashboard"):]) <= 450
 
@@ -1095,8 +1082,6 @@ async def test_playtest_number_formatter_retry_is_meaningful():
 def test_layout_role_takes_flowdash_layout_tools_with_report_tools():
     from panel_flowdash.agent import tools as fd_tools
 
-    if not hasattr(fd_tools, "LAYOUT_TOOLS"):
-        pytest.skip("panel-flowdash without LAYOUT_TOOLS")
     layout = assistant.DASHBOARD_TOOLS["layout"]
     assert set(fd_tools.REPORT_TOOLS) <= set(layout)
     assert {"add_filter", "set_title", "place_tile", "arrange_tiles"} <= set(layout)
@@ -1109,8 +1094,6 @@ def test_only_an_agent_with_add_filter_control_has_local_filters_pointed_to_it(m
         routes.append(local_filter)
         return create_flowdash_agent(*args, **kwargs)
 
-    # Also on a panel-flowdash whose create_agent takes no local_filter, which create_agent then leaves out.
-    monkeypatch.setattr(assistant, "ROUTES_LOCAL_FILTER", True)
     monkeypatch.setattr(assistant, "create_flowdash_agent", recorded)
     create_agent("test", dashboard_tools="layout")
     create_agent("test")
@@ -1118,8 +1101,6 @@ def test_only_an_agent_with_add_filter_control_has_local_filters_pointed_to_it(m
 
 
 async def test_playtest_local_add_filter_in_a_run_points_to_add_filter_control():
-    if not assistant.HAS_ADD_FILTER:
-        pytest.skip("panel-flowdash without add_filter")
     session, _ = _layout_session(
         ("add_filter", {"column": "t_state", "scope": "local"}),
         "Use add_filter_control.",

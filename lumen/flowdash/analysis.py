@@ -59,11 +59,13 @@ from ..pipeline import Pipeline
 from ..sources.base import InMemorySource
 from ..util import as_pandas, get_dataframe_schema, is_narwhals
 from .access import (
-    access_denied_analysis, authorized_analyses, can_access_analysis,
-    parse_access, parse_access_spec,
+    authorized_analyses, can_access_analysis, parse_access, parse_access_spec,
 )
 from .checks import CheckDiagnostic, pipeline_columns
-from .choices import palette_presets
+from .documents_tables import (
+    DENIED, _DocumentSource, checked_read, document_read, make_pipeline,
+    require_access,
+)
 from .nodes import (
     NODE_TIMEOUT, PIPELINE_TYPE, PREVIEW_ROWS, RESULT_LIMIT,
     GlobalFilterTarget, LumenNode, _clone, _pipeline_preview, _preview_frame,
@@ -629,6 +631,21 @@ def run_analysis(
     if is_failure(pipeline):
         raise ValueError(f"The input failed: {failure_text(pipeline)}")
     label = name or _entry_name(entry)
+    with checked_read(pipeline):
+        return _run_analysis(entry, pipeline, params, label, limit, timeout)
+
+
+def _run_analysis(entry: Any, pipeline: Any, params: Mapping[str, Any] | None, label: str,
+                  limit: int, timeout: float) -> AnalysisResult:
+    read = document_read(pipeline)
+    if read:
+        session = read.context
+
+        def permitted():
+            return can_access_analysis(label, session) and host_analyses(session).get(label) is entry
+
+        read = read.narrow(permitted)
+        read.require()
     data, context, columns = _analysis_input(entry, pipeline, label, limit, timeout)
     if columns is not None and (missing := missing_columns(entry, columns)):
         raise ValueError(f"Analysis {label!r} requires column(s) {', '.join(missing)}, not in the input columns ({', '.join(columns) or 'none'}).")
@@ -640,10 +657,32 @@ def run_analysis(
     if inspect.isawaitable(raw):
         raw = _run_coroutine_sync(raw, timeout=max(timeout, ANALYSIS_TIMEOUT))
     result = classify_result(raw, label)
-    cut = result.kind == "pipeline" and _rows_past(result.pipeline, limit, timeout) > limit
+    if read and result.kind in ("view", "object"):
+        # The graph would retain an unguarded object after its parent is revoked.
+        raise PermissionError("Document analyses must return tabular results.")
+    if read and result.pipeline is not None:
+        # A returned frame is already materialized. Don't query the unconfined
+        # InMemorySource that classify_result creates for ordinary projects.
+        if result.data is not None:
+            frame = result.data
+        else:
+            parent = document_read(result.pipeline)
+            if not parent or parent.revoked is not read.revoked:
+                raise PermissionError(DENIED)
+            read = read.narrow(*parent.checks)
+            frame = as_pandas(nw.from_native(fetch(result.pipeline, limit + 1, timeout)))
+        table = _slug_table(label)
+        source = _DocumentSource.from_frame(read, table, frame.head(limit))
+        guarded = make_pipeline(source=source, table=table, name=table, data=frame.head(limit))
+        result = AnalysisResult("pipeline", pipeline=guarded)
+        cut = len(frame) > limit
+    else:
+        cut = result.kind == "pipeline" and _rows_past(result.pipeline, limit, timeout) > limit
     if not isinstance(pipeline, Pipeline):
         return replace(result, output_capped_at=limit if cut else None)
     rows = _rows_past(pipeline, limit, timeout)
+    if read:
+        read.require()
     return replace(result, capped_at=limit if rows >= limit else None, input_has_more=rows > limit,
                    output_capped_at=limit if cut else None)
 
@@ -661,9 +700,8 @@ def check_analysis_config(config: dict[str, Any], inputs: dict[str, Any]) -> Any
     context = dashboard_context()
     analyses = host_analyses(context)
     entry = analyses.get(name)
-    if entry is not None and not can_access_analysis(name, context):
-        return CheckDiagnostic(access_denied_analysis(name), field="analysis")
-    if entry is None:
+    # An analysis the session may not use is reported like one that does not exist
+    if entry is None or not can_access_analysis(name, context):
         return CheckDiagnostic(
             missing_analysis(name, authorized_analyses(context), restricted=bool(analyses)),
             field="analysis",
@@ -671,6 +709,10 @@ def check_analysis_config(config: dict[str, Any], inputs: dict[str, Any]) -> Any
     pipeline = inputs.get("pipeline")
     columns: list[str] | None = None
     if pipeline is not None and not is_failure(pipeline):
+        try:
+            require_access(pipeline, context)
+        except PermissionError:
+            return CheckDiagnostic(DENIED, field="pipeline")
         if refusal := _refusal(*input_kind(entry), pipeline, name):
             return CheckDiagnostic(refusal, field="analysis")
         if isinstance(pipeline, Pipeline):
@@ -744,7 +786,7 @@ def _track_analysis(node: LumenNode) -> None:
         {"key": "view"},
     ],
     port_aliases={"data": ("result", "DataFrame")},
-    **palette_presets(analysis_presets),
+    palette_presets=analysis_presets,
 )
 class AnalysisNode(GlobalFilterTarget, LumenNode):
     pipeline = param.Parameter(doc="The upstream pipeline.")
@@ -763,6 +805,16 @@ class AnalysisNode(GlobalFilterTarget, LumenNode):
     def _filter_pipeline(self) -> Any:
         return self.pipeline
 
+    def _denied(self) -> bool:
+        if super()._denied():
+            return True
+        if self._object is not None and document_read(self.pipeline):
+            try:
+                require_access(self._object.pipeline, self._context)
+            except PermissionError:
+                return True
+        return False
+
     @param.depends("pipeline", "analysis", "params", watch=True, on_init=True)
     def _refresh(self, *events):
         super()._refresh()
@@ -772,9 +824,8 @@ class AnalysisNode(GlobalFilterTarget, LumenNode):
             return None
         analyses = host_analyses(self._context)
         entry = analyses.get(self.analysis)
-        if entry is not None and not can_access_analysis(self.analysis, self._context):
-            raise PermissionError(access_denied_analysis(self.analysis))
-        if entry is None:
+        # An analysis the session may not use is reported like one that does not exist
+        if entry is None or not can_access_analysis(self.analysis, self._context):
             raise ValueError(
                 missing_analysis(self.analysis, authorized_analyses(self._context), restricted=bool(analyses))
             )
@@ -882,14 +933,16 @@ class AnalysisNode(GlobalFilterTarget, LumenNode):
         query the filters can be pushed into, so they apply to its input and
         it runs again; the result is kept until the node or the filters change.
         """
+        if self._denied():
+            self._filtered = None
+            raise PermissionError(DENIED)
         cached = self._filtered
         if cached is not None and cached[0] is self._object and cached[1] is self._global_filters:
             return cached[2]
         analyses = host_analyses(self._context)
         entry = analyses.get(self.analysis)
-        if entry is not None and not can_access_analysis(self.analysis, self._context):
-            raise PermissionError(access_denied_analysis(self.analysis))
-        if entry is None:
+        # An analysis the session may not use is reported like one that does not exist
+        if entry is None or not can_access_analysis(self.analysis, self._context):
             raise ValueError(
                 missing_analysis(self.analysis, authorized_analyses(self._context), restricted=bool(analyses))
             )
@@ -900,7 +953,7 @@ class AnalysisNode(GlobalFilterTarget, LumenNode):
         return result
 
     def __flowdash_preview__(self, output: str | None = None) -> Any:
-        if self._error is not None or self._object is None:
+        if self._error is not None or self._object is None or self._denied():
             return None
         result: AnalysisResult = self._object
         if result.kind == "object" and output in (None, "object"):

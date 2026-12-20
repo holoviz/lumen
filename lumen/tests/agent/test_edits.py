@@ -1,4 +1,3 @@
-import inspect
 import itertools
 import re
 
@@ -10,7 +9,6 @@ pytest.importorskip("duckdb")
 
 import yaml
 
-from panel_flowdash.agent import DashboardOps
 from pydantic_ai import ModelRetry
 from pydantic_ai.messages import (
     ModelRequest, ModelResponse, TextPart, ToolCallPart, ToolReturnPart,
@@ -18,7 +16,7 @@ from pydantic_ai.messages import (
 )
 from pydantic_ai.models.function import FunctionModel
 
-from lumen.agent import AgentSession, _graph, authoring
+from lumen.agent import AgentSession, _graph
 from lumen.agent.authoring import (
     add_chart, add_sql, add_table, add_text, update_chart,
 )
@@ -73,10 +71,6 @@ def ctx(session):
     return SimpleNamespace(deps=session.deps)
 
 
-# FlowDash releases with place_tile(before=, after=) also put a Title heading first in the grid.
-TITLE_FIRST = "before" in inspect.signature(DashboardOps.place_tile).parameters
-
-
 def tiles(session):
     return {tile["node"]: tile for tile in yaml.safe_load(session.graph())["layout"]["tiles"]}
 
@@ -96,12 +90,10 @@ async def test_state_lists_each_node_with_its_contents_and_tile(ctx, session):
     state = dashboard_state(session.ops)
 
     chart = "chart: bar x=month, y=quakes; title 'Quakes per month'; reads monthly_quakes"
-    grid_lines = [f"- monthly_quakes_chart ({chart}); grid row 1, 100%, 380px", "- quakes_title (heading: 'Earthquakes'); grid row 2, 100%, 96px"]
-    if TITLE_FIRST:
-        grid_lines = ["- quakes_title (heading: 'Earthquakes'); grid row 1, 100%, 96px", f"- monthly_quakes_chart ({chart}); grid row 2, 100%, 380px"]
     assert state.splitlines() == [
         "Title 'Untitled'; 6 nodes in reading order (top bar, grid rows, sidebar, then nodes without a visible tile):",
-        *grid_lines,
+        "- quakes_title (heading: 'Earthquakes'); grid row 1, 100%, 96px",
+        f"- monthly_quakes_chart ({chart}); grid row 2, 100%, 380px",
         "- monthly_quakes_table (table: default options; reads monthly_quakes); HIDDEN tile",
         "- data (source); no tile, read by monthly_quakes, strongest_quake",
         "- monthly_quakes (SQL: SELECT month, quakes FROM quakes ORDER BY month; reads data); no tile, read by "
@@ -329,7 +321,7 @@ async def test_add_table_and_add_text_with_a_taken_name_change_the_node(ctx, ses
         "Changed table 'quakes_table' of 'monthly_quakes' (page_size).")
     changed = add_text(ctx, "heading", "quakes_title", "Earthquakes per month")
     assert changed.split("\n")[0] == "Changed heading 'quakes_title'."
-    assert ("\nLayout now:\n" in changed) == hasattr(session.ops, "describe_layout")
+    assert "\nLayout now:\n" in changed
     assert _graph.config_of(session.ops, "quakes_title")["text"] == "Earthquakes per month"
     assert len(_graph.nodes(session.ops)) == 4
 
@@ -455,7 +447,6 @@ async def test_a_node_removed_and_placed_again_keeps_its_tile():
 
 
 
-@pytest.mark.skipif(not authoring.PLACES_BESIDE, reason="needs place_tile(before=, after=)")
 async def test_add_text_with_a_taken_name_moves_it_where_asked(ctx, session):
     await add_sql(ctx, "data", "monthly_quakes", MONTHLY)
     add_chart(ctx, "monthly_quakes", "quakes_chart", BAR)
@@ -488,11 +479,9 @@ async def test_a_text_placed_at_the_top_does_not_take_a_removed_nodes_tile():
 
     placed = next(p for p in requests[2][-1].parts if isinstance(p, ToolReturnPart))
     assert turn.error is None and "took the tile" not in placed.content
-    # FlowDash releases before place_tile(before=, after=) do not move a tile to index 0 reliably.
-    assert order[0] == "quakes_notes" or not authoring.PLACES_BESIDE
-    if hasattr(session.ops, "describe_layout"):
-        layout = placed.content.split("Layout now:\n", 1)[1]
-        assert layout.index("quakes_notes") < layout.index("quakes_chart")
+    assert order[0] == "quakes_notes"
+    layout = placed.content.split("Layout now:\n", 1)[1]
+    assert layout.index("quakes_notes") < layout.index("quakes_chart")
 
 
 async def _rolling_dashboard(model):
@@ -600,13 +589,6 @@ async def test_add_sql_upsert_reports_the_views_it_breaks(ctx, session):
 
     assert "View 'quakes_chart' now fails: The spec references fields the data does not have: quakes." in text
     assert "View 'quakes_table' now fails" in text
-
-
-async def test_explore_cannot_change_a_dashboard_node_through_an_add_tool():
-    from lumen.agent.explore import CHANGING_TOOLS, PLACING_TOOLS
-
-    assert {"add_sql", "add_chart", "add_table", "add_map", "add_text", "add_metric", "update_chart"} <= set(CHANGING_TOOLS)
-    assert "update_chart" not in PLACING_TOOLS
 
 
 async def test_a_recorded_session_plays_back_with_its_state_blocks(tmp_path):

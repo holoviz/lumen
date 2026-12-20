@@ -17,12 +17,7 @@ from playwright.sync_api import expect
 from lumen.flowdash import (
     COMPONENTS, SOURCES_KEY, TABLE_ID, TABLE_VIEW_ID,
 )
-from lumen.flowdash.choices import palette_presets, table_presets
 from lumen.sources.duckdb import DuckDBSource
-
-pytestmark = pytest.mark.skipif(
-    not palette_presets(table_presets), reason="panel-flowdash without palette_presets"
-)
 
 
 @pytest.fixture(autouse=True)

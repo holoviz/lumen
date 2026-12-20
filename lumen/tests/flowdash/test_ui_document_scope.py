@@ -12,7 +12,6 @@ import pytest
 import yaml
 
 pytest.importorskip('pytest_playwright')
-chat_policy = pytest.importorskip('panel_flowdash.agent.chat_policy')
 
 from panel.tests.util import serve_component
 from panel_flowdash.auth import Identity
@@ -39,7 +38,7 @@ def _shot(page, name):
 
 
 @pytest.fixture
-def reports_chat(tmp_path, monkeypatch):
+def reports_chat(tmp_path, monkeypatch, require_document_chat):
     calls = []
 
     async def stream(messages, info):
@@ -82,6 +81,8 @@ def reports_chat(tmp_path, monkeypatch):
 
 
 def test_ask_confirms_model_and_clears_the_answer_when_access_ends(page, reports_chat):
+    from panel_flowdash.agent import chat_policy
+
     routes, calls, owner, key = reports_chat
     page.set_viewport_size({'width': 1360, 'height': 850})
     serve_component(page, routes, subpaths=True)
