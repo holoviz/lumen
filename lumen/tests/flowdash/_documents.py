@@ -12,8 +12,6 @@ from panel_flowdash.auth import Identity
 from tornado.web import create_signed_value
 
 from lumen.documents.policy import Access
-from lumen.flowdash.documents import ProjectDocuments
-from lumen.flowdash.project import load_project
 
 CANARY = "privatecanary"
 
@@ -42,6 +40,8 @@ def document_spec(tmp_path):
 
 @pytest.fixture(name="project")
 def document_project(tmp_path, spec):
+    from lumen.flowdash.project import load_project
+
     path = tmp_path / "flowdash.yaml"
     path.write_text(yaml.safe_dump(spec))
     return load_project(path)
@@ -49,6 +49,8 @@ def document_project(tmp_path, spec):
 
 @pytest.fixture(name="service")
 def document_service(project):
+    from lumen.flowdash.documents import ProjectDocuments
+
     return ProjectDocuments(project)
 
 

@@ -160,6 +160,7 @@ SOURCES_SCRIPT = textwrap.dedent("""
     print("sources ok")
 """)
 
+# Run after SOURCES_SCRIPT so the lumen.ai import blocker stays installed.
 FLOWDASH_SCRIPT = textwrap.dedent("""
     import os
     import types

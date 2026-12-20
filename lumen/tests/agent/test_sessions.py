@@ -40,7 +40,7 @@ def test_saved_turns_include_edits_but_not_model_messages(tmp_path):
 def test_load_rejects_non_session_and_unknown_version(tmp_path, data):
     path = tmp_path / "bad.yaml"
     path.write_text(yaml.safe_dump(data))
-    with pytest.raises(ValueError, match="bad.yaml is not a version 1 Lumen session"):
+    with pytest.raises(ValueError, match=r"bad\.yaml is not a version 1 Lumen session"):
         load_session(path)
 
 

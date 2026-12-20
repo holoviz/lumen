@@ -31,16 +31,12 @@ from lumen.flowdash.transforms import (
 from lumen.pipeline import Pipeline
 from lumen.sources.base import InMemorySource
 from lumen.sources.duckdb import DuckDBSource
+from lumen.tests.data._fixtures import SALES_TABLES
 from lumen.tests.flowdash.util import read_output
 from lumen.tests.threads import collect
 
+TABLES = SALES_TABLES
 SPEC = {"mark": "bar", "encoding": {"x": {"field": "category", "type": "nominal"}, "y": {"field": "amount", "type": "quantitative"}}}
-
-
-@pytest.fixture
-def source(sales):
-    sales.clear_cache()
-    return sales
 
 
 def output(ops, name, port):

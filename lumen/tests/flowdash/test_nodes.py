@@ -273,7 +273,7 @@ def test_node_path_stops_slow_query_after_node_timeout(source, monkeypatch):
     started = time.monotonic()
     ops.set_config("by_category", {"sql": endless})
     assert "did not finish" in failure(ops, "by_category")
-    assert time.monotonic() - started < timeout + 5
+    assert time.monotonic() - started < flowdash_nodes.NODE_TIMEOUT
 
 
 @pytest.mark.parametrize("multiple", [False, True])

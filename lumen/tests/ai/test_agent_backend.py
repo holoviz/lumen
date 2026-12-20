@@ -39,23 +39,13 @@ from lumen.documents.policy import Access, Policy
 from lumen.documents.store import SQLiteStore
 from lumen.pipeline import Pipeline
 from lumen.sources.duckdb import DuckDBSource
-from lumen.tests.ai._scripted import DESCRIBE, TABLES, Scripted
+from lumen.tests.ai._scripted import (
+    BY_REGION, CHART_TURN, DESCRIBE, SPEC, TABLES, Scripted,
+)
 from lumen.tests.threads import collect
 from lumen.views.base import VegaLiteView
 
-BY_REGION = "SELECT region, SUM(amount) AS total FROM orders GROUP BY region ORDER BY region"
-
 TOTAL = "SELECT SUM(amount) AS total FROM orders"
-
-SPEC = {"mark": "bar", "encoding": {"x": {"field": "region", "type": "nominal"},
-                                    "y": {"field": "total", "type": "quantitative"}}}
-
-CHART_TURN = [
-    DESCRIBE,
-    [ToolCallPart("add_sql", {"source": "data", "name": "by_region", "sql": BY_REGION}, tool_call_id="sql")],
-    [ToolCallPart("add_chart", {"data": "by_region", "name": "totals", "spec": SPEC}, tool_call_id="chart")],
-    [TextPart("North 15, south 20.")],
-]
 
 
 @pytest.fixture(autouse=True)

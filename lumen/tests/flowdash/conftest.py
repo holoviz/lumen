@@ -7,7 +7,10 @@ import panel as pn
 import pytest
 import yaml
 
-TABLES = {"sales": "SELECT * FROM (VALUES ('A', 10), ('B', 20), ('A', 5)) AS t(category, amount)"}
+# Define TABLES to share a connection within the module. Never write to that connection.
+from lumen.tests.data._fixtures import (  # noqa: F401
+    duckdb_source, read_only_source,
+)
 
 
 def pytest_ignore_collect(collection_path, config):
@@ -58,25 +61,6 @@ def executed(monkeypatch):
 
     monkeypatch.setattr(duckdb_source.DuckDBSource, "_fetch_df", logged)
     return queries
-
-
-def _sales():
-    duckdb_source = pytest.importorskip("lumen.sources.duckdb")
-    return duckdb_source.DuckDBSource(uri=":memory:", tables=TABLES.copy())
-
-
-@pytest.fixture(scope="module")
-def sales():
-    source = _sales()
-    yield source
-    source.close()
-
-
-@pytest.fixture
-def source():
-    source = _sales()
-    yield source
-    source.close()
 
 
 @pytest.fixture

@@ -1,5 +1,7 @@
 import pytest
 
+pytest.importorskip("duckdb")
+
 from lumen.flowdash.data import MetricStatus
 from lumen.flowdash.metric_page import MetricPage, formatted, what_it_does
 from lumen.flowdash.metrics import (

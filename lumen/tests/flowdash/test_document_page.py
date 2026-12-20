@@ -3,6 +3,8 @@ from unittest.mock import MagicMock, Mock
 import panel as pn
 import pytest
 
+pytest.importorskip("duckdb")
+
 from lumen.flowdash import documents
 
 
@@ -14,6 +16,16 @@ def test_missing_pdf_dependency_stops_before_opening_the_folder(monkeypatch, mis
     with pytest.raises(ValueError, match=r"Install lumen\[docs\]"):
         documents.document_routes("reports", "test")
     open_folder.assert_not_called()
+
+
+@pytest.mark.parametrize("error", [OSError, ValueError])
+def test_unreadable_folder_does_not_expose_its_path(monkeypatch, error):
+    monkeypatch.setattr(documents, "find_spec", lambda name: object())
+    open_folder = Mock(side_effect=error("/private/path"))
+    monkeypatch.setattr(documents.DocumentLibrary, "from_folder", open_folder)
+    with pytest.raises(ValueError, match="readable local directory") as exc:
+        documents.document_routes("/private/path", "test")
+    assert "/private/path" not in str(exc.value)
 
 
 def test_startup_releases_the_folder_and_each_page_waits_for_consent(monkeypatch):

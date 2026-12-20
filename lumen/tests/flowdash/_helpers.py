@@ -79,7 +79,7 @@ class AccessSession(FakeSession):
         return ["admins", "finance", "hr"]
 
 
-class AgentSession:
+class FakeAgentSession:
     """The parts of panel-flowdash's AgentSession that model resolution reads, without a model policy."""
 
     def __init__(self, model):
@@ -93,4 +93,4 @@ class AgentSession:
 class MetadataSession(FakeSession):
     def __init__(self, project, *, admin=True, user="ana", agent_model=None):
         super().__init__(project, admin, user)
-        self.agent_session = AgentSession(agent_model) if agent_model is not None else None
+        self.agent_session = FakeAgentSession(agent_model) if agent_model is not None else None

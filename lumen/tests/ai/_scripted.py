@@ -1,8 +1,21 @@
-from pydantic_ai.messages import ModelResponse, ToolCallPart, UserPromptPart
+from pydantic_ai.messages import (
+    ModelResponse, TextPart, ToolCallPart, UserPromptPart,
+)
 from pydantic_ai.models.function import FunctionModel
 
 TABLES = {"orders": "SELECT * FROM (VALUES ('north', 10), ('south', 20), ('north', 5)) AS t(region, amount)"}
 DESCRIBE = [ToolCallPart("describe_table", {"table": "orders"}, tool_call_id="describe")]
+BY_REGION = "SELECT region, SUM(amount) AS total FROM orders GROUP BY region ORDER BY region"
+
+SPEC = {"mark": "bar", "encoding": {"x": {"field": "region", "type": "nominal"},
+                                    "y": {"field": "total", "type": "quantitative"}}}
+
+CHART_TURN = [
+    DESCRIBE,
+    [ToolCallPart("add_sql", {"source": "data", "name": "by_region", "sql": BY_REGION}, tool_call_id="sql")],
+    [ToolCallPart("add_chart", {"data": "by_region", "name": "totals", "spec": SPEC}, tool_call_id="chart")],
+    [TextPart("North 15, south 20.")],
+]
 
 
 class Scripted:

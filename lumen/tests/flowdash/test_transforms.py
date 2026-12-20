@@ -26,23 +26,11 @@ from lumen.sources.duckdb import DuckDBSource
 ROWS = [("A", "north", 10), ("B", "south", 20), ("A", "south", 5), ("C", "north", 1)]
 SALES = pd.DataFrame(ROWS, columns=["category", "region", "amount"])
 VALUES = ", ".join(f"('{c}', '{r}', {a})" for c, r, a in ROWS)
+TABLES = {"sales": f"SELECT * FROM (VALUES {VALUES}) AS t(category, region, amount)"}
 
 
 def duckdb_source(tmp_path=None):
-    return DuckDBSource(uri=":memory:", tables={"sales": f"SELECT * FROM (VALUES {VALUES}) AS t(category, region, amount)"})
-
-
-@pytest.fixture(scope="module")
-def sales():
-    source = duckdb_source()
-    yield source
-    source.close()
-
-
-@pytest.fixture
-def source(sales):
-    sales.clear_cache()
-    return sales
+    return DuckDBSource(uri=":memory:", tables=TABLES.copy())
 
 
 def sqlite_source(tmp_path):
@@ -386,7 +374,7 @@ def test_aggregate_puts_null_groups_last_on_every_engine(make, tmp_path, monkeyp
     with_null = SALES.astype({"region": object})
     with_null.loc[0, "region"] = None
     monkeypatch.setitem(globals(), "SALES", with_null)
-    monkeypatch.setitem(globals(), "VALUES", VALUES.replace("'north', 10", "NULL, 10"))
+    monkeypatch.setitem(TABLES, "sales", TABLES["sales"].replace("'north', 10", "NULL, 10"))
     ops = chain(make(tmp_path), (AGGREGATE_ID, {"by": ["region"], "columns": ["amount"], "method": "count"}))
     assert [r[0] for r in rows(ops)][:2] == ["north", "south"]
     assert pd.isna(rows(ops)[-1][0])
