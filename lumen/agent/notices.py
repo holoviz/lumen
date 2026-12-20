@@ -4,8 +4,10 @@ outside the chat's data, one an admin turned off for the assistant, or one
 the person may not access.
 
 The tools refuse with a message to the model. Each refusal is recorded with
-what it refused (``refused``) as it is made, and a notice is looked up by the
-message the tool returned, so nothing is read back out of the text.
+what it refused (``refused``) as it is made, under the id of the tool call
+making it, and a notice is looked up by that call's id, so neither another
+session's refusal with the same text nor data that quotes a refusal raises
+one.
 """
 from __future__ import annotations
 
@@ -16,6 +18,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Literal
 
+from panel_agents import current_tool_call_id
 from panel_flowdash.agent import (
     ChatNotice, NoticeAction, register_chat_notice, register_notice_action,
 )
@@ -27,7 +30,7 @@ Kind = Literal["scope", "turned_off", "access"]
 # Joins a source and its table, as in "windfarm > manufacturers" with a single right-pointing angle quote.
 IN = "\u203a"
 
-# Refusals kept for their notices, the latest last; a chat shows the notices of its latest runs.
+# Refusals kept for their notices, by tool call, the latest last; a chat shows the notices of its latest runs.
 MAX_REFUSALS = 512
 
 
@@ -40,7 +43,7 @@ class Refusal:
     tables: tuple[str, ...] = ()
 
 
-_REFUSALS: OrderedDict[str, Refusal] = OrderedDict()
+_REFUSALS: OrderedDict[str, tuple[str, Refusal]] = OrderedDict()
 _LOCK = threading.Lock()
 
 
@@ -61,32 +64,38 @@ def refused(
     source: Any = None, context: Mapping[str, Any] | None = None,
 ) -> str:
     """
-    Record ``message``, a tool's refusal, as refusing ``tables`` of the
-    source ``ref``, or of ``source`` by the ref ``context`` knows it by, and
-    return it.
+    Record ``message``, a tool's refusal, as the current tool call's,
+    refusing ``tables`` of the source ``ref``, or of ``source`` by the ref
+    ``context`` knows it by, and return it. Outside a tool call nothing is
+    recorded, as no notice could be raised for it.
     """
+    if (call := current_tool_call_id()) is None:
+        return message
     if source is not None:
         ref = source_ref(source, context) or ref
     with _LOCK:
-        _REFUSALS[message] = Refusal(kind, ref, tuple(str(table) for table in tables))
-        _REFUSALS.move_to_end(message)
+        _REFUSALS[call] = (message, Refusal(kind, ref, tuple(str(table) for table in tables)))
+        _REFUSALS.move_to_end(call)
         while len(_REFUSALS) > MAX_REFUSALS:
             _REFUSALS.popitem(last=False)
     return message
 
 
-def refusal_of(result: Any) -> Refusal | None:
+def refusal_of(result: Any, tool_call_id: str | None) -> Refusal | None:
     """
-    The refusal a tool's ``result`` is, or None. A refusal raised for the
-    model to retry comes back wrapped in pydantic-ai's retry text, so a
-    recorded message the result holds counts too.
+    The refusal the tool call ``tool_call_id`` recorded, when its
+    ``result`` is that refusal, or None. A refusal raised for the model to
+    retry comes back wrapped in pydantic-ai's retry text, so a result
+    holding the recorded message counts too.
     """
-    if not isinstance(result, str) or not result:
+    if not tool_call_id or not isinstance(result, str) or not result:
         return None
     with _LOCK:
-        if (found := _REFUSALS.get(result)) is not None:
-            return found
-        return next((refusal for message, refusal in reversed(_REFUSALS.items()) if message in result), None)
+        found = _REFUSALS.get(tool_call_id)
+    if found is None:
+        return None
+    message, refusal = found
+    return refusal if message in result else None
 
 
 def _chips(ref: str, tables: tuple[str, ...]) -> list[dict[str, str]]:
@@ -147,9 +156,9 @@ def notice(refusal: Refusal) -> ChatNotice:
     )
 
 
-def refusal_notice(_args: Mapping[str, Any], result: Any) -> ChatNotice | None:
-    """The notice for a tool call whose ``result`` is a recorded refusal."""
-    refusal = refusal_of(result)
+def refusal_notice(_args: Mapping[str, Any], result: Any, tool_call_id: str | None = None) -> ChatNotice | None:
+    """The notice for the tool call ``tool_call_id`` when its ``result`` is the refusal it recorded."""
+    refusal = refusal_of(result, tool_call_id)
     return notice(refusal) if refusal is not None else None
 
 

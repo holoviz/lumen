@@ -603,3 +603,44 @@ def test_pdf_viewer_uses_verified_quads_and_never_opens_replaced_bytes(library, 
     report.write_bytes(report.read_bytes().replace(b"Tuesday", b"Someday"))
     with pytest.raises(PermissionError):
         answer.open_citation(0)
+
+
+async def test_tables_outside_the_question_are_kept_from_every_tool(source):
+    from lumen.config import SOURCE_TABLE_SEPARATOR
+
+    scoped = DuckDBSource(uri=":memory:", tables={**TABLES, "secrets": "SELECT 'hunter2' AS token"})
+    returns = []
+
+    def respond(messages, info):
+        returns.extend(
+            str(part.content) for part in messages[-1].parts if isinstance(part, ToolReturnPart)
+        )
+        if len(messages) > 1:
+            return ModelResponse([TextPart("Done.")])
+        return ModelResponse([
+            ToolCallPart("list_tables", {}, tool_call_id="l"),
+            ToolCallPart("describe_table", {"table": "secrets"}, tool_call_id="d"),
+            ToolCallPart("distinct_values", {"table": "secrets", "column": "token"}, tool_call_id="v"),
+            ToolCallPart("run_sql", {"sql": "SELECT TOKEN FROM SECRETS"}, tool_call_id="r"),
+            ToolCallPart("run_sql", {"sql": 'SELECT token FROM "secrets"'}, tool_call_id="q"),
+        ])
+
+    backend = AgentBackend(
+        FunctionModel(respond, model_name="scripted"), scoped, {f"{scoped.name}{SOURCE_TABLE_SEPARATOR}orders"},
+    )
+    answer, state = await backend.respond("Totals?", [{"role": "user", "content": "Totals?"}])
+    state.conversation.close()
+    assert len(returns) == 5
+    assert not [result for result in returns if "hunter2" in result or "token" in result.lower()]
+    assert "orders" in returns[0]
+
+
+async def test_a_question_about_one_table_still_reads_it(source):
+    from lumen.config import SOURCE_TABLE_SEPARATOR
+
+    scoped = DuckDBSource(uri=":memory:", tables={**TABLES, "secrets": "SELECT 1 AS x"})
+    model = Scripted(*total_turn("35.", "t"))
+    backend = AgentBackend(model.model, scoped, {f"{scoped.name}{SOURCE_TABLE_SEPARATOR}orders"})
+    answer, state = await backend.respond("Total?", [{"role": "user", "content": "Total?"}])
+    state.conversation.close()
+    assert answer.status == "success" and answer.value == "35."

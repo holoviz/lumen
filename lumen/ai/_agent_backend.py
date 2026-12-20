@@ -174,7 +174,23 @@ class AgentBackend:
             return Conversation(AgentSession(
                 None, self.model, documents=access.library, allow_document_text=access.permits(self.model),
             ))
-        return Conversation(AgentSession(self.source, self.model, instructions=self._instructions()))
+        session = AgentSession(self.source, self.model, instructions=self._instructions())
+        if self.visible_slugs:
+            self._keep_to_visible(session)
+        return Conversation(session)
+
+    def _keep_to_visible(self, session: AgentSession) -> None:
+        """
+        Turn the source's tables outside the visible ones off for the
+        session's agent, so every tool refuses to list, describe or query
+        them, as the catalog does for tables an admin turns off.
+        """
+        from ..flowdash.catalog import CATALOG_KEY, Catalog
+
+        visible = {slug.split(SOURCE_TABLE_SEPARATOR, 1)[-1] for slug in self.visible_slugs}
+        hidden = frozenset(table for table in self.source.get_tables() if table not in visible)
+        if hidden:
+            session.editor.context[CATALOG_KEY] = Catalog(hidden={session.source_node: hidden})
 
     def _count(self, usage: UsageCollector) -> None:
         for scope in self._scopes:
@@ -188,13 +204,13 @@ class AgentBackend:
         queries = [parts.sql, *(step.arguments.get("sql") for step in parts.steps)]
         if not any(queries):
             return []
-        visible = {slug.split(SOURCE_TABLE_SEPARATOR, 1)[-1] for slug in self.visible_slugs}
-        hidden = {table for table in self.source.get_tables() if table not in visible}
+        visible = {slug.split(SOURCE_TABLE_SEPARATOR, 1)[-1].lower() for slug in self.visible_slugs}
+        hidden = {table.lower(): table for table in self.source.get_tables() if table.lower() not in visible}
         read = set()
         for sql in filter(None, queries):
             with suppress(Exception):
-                read |= {table.name for table in sqlglot.parse_one(sql, read="duckdb").find_all(exp.Table)}
-        return sorted(read & hidden)
+                read |= {table.name.lower() for table in sqlglot.parse_one(sql, read="duckdb").find_all(exp.Table)}
+        return sorted(hidden[name] for name in read & hidden.keys())
 
     async def _turn(
         self, state: AgentState | None, question: str, messages: list[dict[str, str]],
