@@ -24,7 +24,6 @@ from typing import (
     TYPE_CHECKING, Any, ClassVar, Literal,
 )
 from urllib.parse import quote, urlparse
-from uuid import uuid4
 
 import narwhals.stable.v2 as nw
 import numpy as np
@@ -324,9 +323,8 @@ class Source(MultiTypeComponent):
     table in the form of a JSON schema accessible via the `.get_schema`
     method and lastly a `.get` method that allows filtering the data.
 
-    The Source base class also implements both in-memory and disk
-    caching which can be enabled if a `cache_dir` is provided. Data
-    cached to disk is stored as parquet files.
+    Sources cache results in memory. Sources with a stable data identity
+    can also reuse results across sessions through `cache_dir`.
     """
 
     cache_with_dask = param.Boolean(default=True, doc="""
@@ -336,7 +334,8 @@ class Source(MultiTypeComponent):
         Whether to query the whole dataset or individual queries.""")
 
     cache_dir = param.String(default=None, doc="""
-        Whether to enable local cache and write file to disk.""")
+        Directory for cached Parquet data and JSON schemas and metadata.
+        Sources tied to a single connection or instance only cache in memory.""")
 
     cache_data = param.Boolean(default=True, doc="""
         Whether to cache actual data.""")
@@ -388,8 +387,11 @@ class Source(MultiTypeComponent):
     _internal_params: ClassVar[list[str]] = ['name', 'root']
 
     # Only reuse a cache across instances when the parameters identify the data.
-    _cache_by_params: ClassVar[bool] = False
-    _annotation_params = ('descriptions', 'metadata', 'metadata_func')
+    _cache_by_params: bool = False
+    _annotation_params: ClassVar[tuple[str, ...]] = ('descriptions', 'metadata', 'metadata_func')
+    _cache_neutral_params: ClassVar[tuple[str, ...]] = (
+        'name', 'cache_dir', 'cache_data', 'cache_schema', 'cache_metadata', 'shared',
+    )
 
     # Declare whether source supports SQL transforms
     _supports_sql: ClassVar[bool] = False
@@ -489,7 +491,7 @@ class Source(MultiTypeComponent):
         root = params.get('root')
         params['root'] = Path(root if root is not None else _SOURCE_ROOT.get() or config.root)
         super().__init__(**params)
-        self._cache_scope = None if self._cache_by_params else uuid4().hex
+        self._cache_scope = None
         self.param.watch(self.clear_cache, self._reload_params)
         self._cache = {}
         self._schema_cache = {}
@@ -500,12 +502,14 @@ class Source(MultiTypeComponent):
         # Bumped when describe() changes the metadata, so caches of it refresh
         self._metadata_revision = 0
 
+    @property
+    def _disk_cache_enabled(self) -> bool:
+        return bool(self.cache_dir) and (self._cache_by_params or self._cache_scope is not None)
+
     def _get_data_hash(self) -> str:
         params = {
             k: v for k, v in self.param.values().items()
-            if k not in self._annotation_params and k not in (
-                'name', 'cache_dir', 'cache_data', 'cache_schema', 'cache_metadata', 'shared',
-            )
+            if k not in self._annotation_params and k not in self._cache_neutral_params
         }
         params['root'] = self.root.absolute()
         cls = type(self)
@@ -518,16 +522,19 @@ class Source(MultiTypeComponent):
         digest = hashlib.sha256(_generate_hash((table, query))).hexdigest()
         return f'{self._get_data_hash()}_{digest}'
 
-    def _get_source_hash(self) -> str:
-        annotations = tuple(getattr(self, k) for k in self._annotation_params)
+    def _get_source_hash(self, **overrides) -> str:
+        annotations = tuple(overrides.get(k, getattr(self, k)) for k in self._annotation_params)
         return hashlib.sha256(_generate_hash((self._get_data_hash(), annotations))).hexdigest()
 
-    def _schema_cache_path(self, kind: Literal['schema', 'metadata']) -> Path:
-        key = self._get_source_hash() if kind == 'metadata' else self._get_data_hash()
+    def _schema_cache_path(self, kind: Literal['schema', 'metadata'], **annotations) -> Path:
+        key = self._get_source_hash(**annotations) if kind == 'metadata' else self._get_data_hash()
         return self.root / self.cache_dir / f'{key}_{kind}.json'
 
     def _get_metadata_cache(self) -> dict[str, dict[str, Any]]:
-        if self._metadata_cache or not self.cache_metadata or not self.cache_dir or 'metadata' in self._failed_evictions:
+        if (
+            self._metadata_cache or not self.cache_metadata or
+            not self._disk_cache_enabled or 'metadata' in self._failed_evictions
+        ):
             return self._metadata_cache
         path = self._schema_cache_path('metadata')
         if path.is_file():
@@ -536,7 +543,10 @@ class Source(MultiTypeComponent):
         return self._metadata_cache
 
     def _get_schema_cache(self) -> dict[str, dict[str, Any]]:
-        if self._schema_cache or not self.cache_schema or not self.cache_dir or 'schema' in self._failed_evictions:
+        if (
+            self._schema_cache or not self.cache_schema or
+            not self._disk_cache_enabled or 'schema' in self._failed_evictions
+        ):
             return self._schema_cache
         path = self._schema_cache_path('schema')
         if path.is_file():
@@ -552,7 +562,7 @@ class Source(MultiTypeComponent):
         return self._schema_cache
 
     def _write_schema_cache(self, kind: Literal['schema', 'metadata'], entries: dict):
-        if not self.cache_dir:
+        if not self._disk_cache_enabled:
             return
         try:
             path = self._schema_cache_path(kind)
@@ -573,11 +583,11 @@ class Source(MultiTypeComponent):
             self._schema_cache.update(schema)
             self._write_schema_cache('schema', self._schema_cache)
 
-    def _unlink_schema_cache(self, kind: Literal['schema', 'metadata']):
-        if not self.cache_dir:
+    def _unlink_schema_cache(self, kind: Literal['schema', 'metadata'], **annotations):
+        if not self._disk_cache_enabled:
             return
         try:
-            self._schema_cache_path(kind).unlink(missing_ok=True)
+            self._schema_cache_path(kind, **annotations).unlink(missing_ok=True)
         except (OSError, TypeError, ValueError) as e:
             # Don't read the stale file back on the next miss.
             self._failed_evictions.add(kind)
@@ -606,7 +616,7 @@ class Source(MultiTypeComponent):
         key = self._get_key(table, **query)
         if key in self._cache:
             return self._cache[key], not bool(query)
-        elif self.cache_dir:
+        elif self._disk_cache_enabled:
             path = self.root / self.cache_dir / f'{key}.parq'
             if path.is_file():
                 # A sidecar records which dataframe library wrote the file, so
@@ -643,7 +653,7 @@ class Source(MultiTypeComponent):
         query.pop('__dask', None)
         key = self._get_key(table, **query)
         self._cache[key] = data
-        if self.cache_dir and write_to_file:
+        if self._disk_cache_enabled and write_to_file:
             filepath = self.root / self.cache_dir / f'{key}.parq'
             filepath.parent.mkdir(parents=True, exist_ok=True)
             try:
@@ -689,6 +699,8 @@ class Source(MultiTypeComponent):
         lock, _ = _schema_locks(self)
         with lock:
             if events and all(event.name in self._annotation_params for event in events):
+                # Param has already installed the new annotations. Evict both keys.
+                self._unlink_schema_cache('metadata', **{e.name: e.old for e in events})
                 self._clear_schema_cache(metadata_only=True)
                 self._metadata_revision += 1
                 return
@@ -700,7 +712,7 @@ class Source(MultiTypeComponent):
             self._failed_evictions.clear()
             # A parameter change can select an existing cache. Only an
             # explicit refresh should discard it.
-            if not self.cache_dir or (events and not any(e.type == 'triggered' for e in events)):
+            if not self._disk_cache_enabled or (events and not any(e.type == 'triggered' for e in events)):
                 return
             self._unlink_schema_cache('schema')
             self._unlink_schema_cache('metadata')

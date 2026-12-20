@@ -4,13 +4,16 @@ import os
 import threading
 import weakref
 
+from contextlib import ExitStack
 from pathlib import Path
 from unittest.mock import patch
 
 import pandas as pd
 import pytest
 
-from lumen.sources.base import FileSource, Source, cached
+from lumen.sources.base import (
+    FileSource, InMemorySource, Source, cached,
+)
 from lumen.tests.utils import makeMixedDataFrame
 from lumen.transforms.sql import SQLLimit
 
@@ -198,18 +201,46 @@ def test_selecting_a_warm_cache_reuses_the_query(tmp_path, dask):
     (tmp_path / 'data.csv').write_text('id\n1\n2\n')
     params = dict(root=tmp_path, tables={'t': 'data.csv'}, use_dask=dask, dask=dask)
     first = FileSource(**params, cache_dir='cache')
-    first.get('t', id=1)
+    cold = first.get('t', id=1)
     first.get('t', id=2)
     reopened = FileSource(**params)
     reopened.cache_dir = 'cache'
     with patch.object(reopened, '_load_table', side_effect=AssertionError('unexpected load')):
         for value in (1, 2):
             rows = reopened.get('t', id=value)
+            assert type(rows) is type(cold)
             if dask:
                 rows = rows.compute()
             assert rows['id'].tolist() == [value]
     reopened.clear_cache()
     assert not list((tmp_path / 'cache').iterdir())
+
+
+@pytest.mark.parametrize('backend', ['duckdb', 'sqlite', 'memory'])
+def test_instance_caches_never_write_to_disk(tmp_path, backend):
+    """Closing a session or changing its tables must not strand cache files."""
+    for value in (1, 2):
+        with ExitStack() as stack:
+            if backend == 'duckdb':
+                duckdb = pytest.importorskip('lumen.sources.duckdb')
+                source = duckdb.DuckDBSource(uri=':memory:')
+                stack.callback(source.close)
+            elif backend == 'sqlite':
+                sqlalchemy = pytest.importorskip('lumen.sources.sqlalchemy')
+                source = sqlalchemy.SQLAlchemySource(url='sqlite:///:memory:')
+                stack.callback(source.close)
+            else:
+                source = InMemorySource()
+            source.cache_dir = str(tmp_path)
+            rows = pd.DataFrame({'id': [value]})
+            source._set_cache(rows, 't')
+            source._set_schema_cache({'t': {}})
+            source._set_metadata_cache({'t': {}})
+            assert source._get_cache('t')[0] is rows
+            assert not list(tmp_path.iterdir())
+            source.tables = {'other': 'SELECT 1'}
+            source.clear_cache()
+    assert not list(tmp_path.iterdir())
 
 
 def test_row_cache_ignores_unscoped_files(tmp_path):

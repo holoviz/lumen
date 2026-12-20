@@ -255,7 +255,7 @@ def test_warm_schema_and_metadata_skip_source_hash(duckdb_file_source, tmp_path,
 ])
 def test_concurrent_cold_tables_preserve_both_entries(tmp_path, getter, loader):
     tables = {'a': 'SELECT 1 AS x', 'b': 'SELECT 2 AS y'}
-    source = DuckDBSource(tables=tables, cache_dir=str(tmp_path))
+    source = DuckDBSource(uri=str(tmp_path / 'data.db'), read_only=False, tables=tables, cache_dir=str(tmp_path))
     load = getattr(source, loader)
     get = getattr(source, getter)
     barrier = Barrier(2, timeout=10)
@@ -391,6 +391,18 @@ def test_in_memory_databases_never_share_rows(tmp_path, query):
             assert source.get('t', **query)['id'].tolist() == [value]
         finally:
             source.close()
+
+
+@pytest.mark.parametrize('uri', ['md:warehouse', 's3://bucket/data.db'])
+def test_remote_database_cache_is_independent_of_cwd(uri, tmp_path, monkeypatch):
+    with patch('lumen.sources.duckdb.duckdb.connect'):
+        params = dict(uri=uri, tables=['t'], root=tmp_path, cache_dir='cache')
+        first = DuckDBSource(**params)
+        first._set_cache(pd.DataFrame({'id': [1]}), 't')
+        monkeypatch.chdir(tmp_path)
+        second = DuckDBSource(**params)
+        with patch.object(second, 'fetch', side_effect=AssertionError('unexpected fetch')):
+            assert second.get('t')['id'].tolist() == [1]
 
 
 def test_persistent_row_cache_includes_bindings(duckdb_file_source, tmp_path):
@@ -2183,22 +2195,35 @@ def test_describe_wins_over_a_description_the_database_has(described_source):
 
 
 @pytest.mark.parametrize('disk', [False, True])
-def test_describe_keeps_the_data_cache(described_source, tmp_path, disk):
-    source = described_source
+def test_describe_keeps_the_data_cache(duckdb_file_source, tmp_path, disk):
+    source = duckdb_file_source
     if disk:
         source.cache_dir = str(tmp_path)
     with patch.object(source, 'fetch', wraps=source.fetch) as fetch:
-        orders = source.get('orders', status='paid')
-        schema = source.get_schema('orders')
-        source.describe('orders', 'One row per order')
+        rows = source.get('test', name='Alice')
+        schema = source.get_schema('test')
+        source.describe('test', 'Customers')
         if disk:
             source._cache.clear()
             source._schema_cache.clear()
-        pd.testing.assert_frame_equal(source.get('orders', status='paid'), orders)
+        pd.testing.assert_frame_equal(source.get('test', name='Alice'), rows)
         fetch.assert_called_once()
         with patch.object(source, '_get_schema_stats', side_effect=AssertionError('unexpected schema load')):
-            assert source.get_schema('orders') == schema
-    assert source.get_metadata('orders')['description'] == 'One row per order'
+            assert source.get_schema('test') == schema
+    assert source.get_metadata('test')['description'] == 'Customers'
+
+
+def test_annotation_assignment_replaces_disk_metadata(duckdb_file_source, tmp_path):
+    source = duckdb_file_source
+    source.cache_dir = str(tmp_path)
+    source.get_metadata('test')
+    source.descriptions = {'test': {'description': 'Customers'}}
+    assert source.get_metadata('test')['description'] == 'Customers'
+    assert len(list(tmp_path.glob('*_metadata.json'))) == 1
+
+    source.param.update(descriptions={}, metadata={'test': {'description': 'Contacts'}})
+    assert source.get_metadata('test')['description'] == 'Contacts'
+    assert len(list(tmp_path.glob('*_metadata.json'))) == 1
 
 
 def test_describe_survives_a_round_trip_through_the_spec(described_source):

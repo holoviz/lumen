@@ -162,7 +162,7 @@ class SQLAlchemySource(BaseSQLSource):
         if engine is None:
             database = self._url.database
             if self._url.get_backend_name() not in ('sqlite', 'duckdb'):
-                self._cache_scope = None
+                self._cache_by_params = True
             elif database and not database.startswith((':memory:', 'file:')):
                 self._cache_scope = os.path.abspath(database)
 
