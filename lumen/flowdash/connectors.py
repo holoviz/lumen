@@ -76,7 +76,7 @@ class Field:
 
 
 @dataclass(frozen=True)
-class Connector:
+class Connector[Input, Output]:
     """
     A kind of source: its fields, ``build``, which makes the source from
     their values, and ``describe``, the location a source card shows for
@@ -86,7 +86,7 @@ class Connector:
     name: str
     label: str
     fields: tuple[Field, ...]
-    build: Callable[[dict[str, str]], Source]
+    build: Callable[[Input], Output]
     describe: Callable[[dict[str, str]], str]
     hint: str = ""
     requires: tuple[str, ...] = ()
@@ -202,6 +202,21 @@ def value_of(connector: Connector, values: Mapping[str, str], name: str) -> str:
     if (value := values.get(name)):
         return value
     return next((f.default for f in connector.fields if f.name == name), "")
+
+
+def reuse_secrets(
+    connector: Connector, values: dict[str, str], stored: Mapping[str, str], options: Mapping[str, str],
+) -> None:
+    """Restore empty secret fields only for the same destination."""
+    empty = [f for f in connector.fields if f.secret and not values.get(f.name) and stored.get(f.name)]
+    if empty and any(
+        value_of(connector, values, name) != value_of(connector, options, name) for name in connector.location_fields
+    ):
+        raise ConnectorError(
+            f"Enter the {' and '.join(f.label.lower() for f in empty)} again when you change where it connects."
+        )
+    for f in empty:
+        values[f.name] = stored[f.name]
 
 
 def stored_values(

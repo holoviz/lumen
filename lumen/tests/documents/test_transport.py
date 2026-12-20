@@ -1,0 +1,225 @@
+import asyncio
+import logging
+import ssl
+import traceback
+
+from unittest.mock import AsyncMock, Mock
+
+import pytest
+
+from lumen.documents.connectors.base import ConnectionDenied
+from lumen.documents.connectors.transport import OutboundPolicy
+from lumen.documents.jobs import TransientError
+from lumen.documents.models import DocumentError
+
+ORIGIN = 'https://files.example.org'
+CDN = 'https://cdn.example.org:8443'
+PUBLIC = 'http://public.example.org'
+ADDRESS = '93.184.216.34'
+CANARY = 'private-canary'
+
+
+@pytest.fixture
+def wire():
+    return Wire()
+
+
+async def fetch(client, url=ORIGIN, **kwargs):
+    async with client.open('GET', url, **kwargs) as response:
+        return b''.join([chunk async for chunk in response.chunks()])
+
+
+@pytest.mark.parametrize('address', [
+    '127.0.0.1', '10.0.0.1', '100.64.0.1', '169.254.169.254', '0.0.0.0', '224.0.0.1',
+    '168.63.129.16', '192.0.2.1', '::1', '::ffff:127.0.0.1', 'fe80::1', 'fc00::1', 'ff02::1', '2002:7f00:1::',
+    '64:ff9b::7f00:1', 'fec0::1', '2001:db8::1', 'not-an-address',
+])
+async def test_every_answer_must_be_public(wire, address):
+    wire.resolve.return_value = [ADDRESS, address]
+    with pytest.raises(ConnectionDenied):
+        await fetch(wire.policy().transport(ORIGIN))
+    wire.connect.assert_not_called()
+
+
+@pytest.mark.parametrize('url', [
+    'file:///etc/passwd', 'zip::' + ORIGIN, 'https://user:pass@files.example.org',
+    'https://@files.example.org', ORIGIN + '/x::https://other.example.org',
+    ORIGIN + '\\@other.example.org', ORIGIN + ':8443', ORIGIN + '/x#name', 'https://localhost',
+    'https://files.example.org\n', PUBLIC, CDN,
+])
+async def test_initial_request_bound_to_one_origin(wire, url):
+    with pytest.raises(ConnectionDenied):
+        await fetch(wire.policy().transport(ORIGIN), url)
+    wire.resolve.assert_not_called()
+    wire.connect.assert_not_called()
+
+
+async def test_pin_address_verify_hostname_and_ignore_proxy_environment(wire, monkeypatch):
+    monkeypatch.setenv('HTTPS_PROXY', 'http://localhost:9000')
+    wire.reply(body=b'abc')
+    assert await fetch(wire.policy().transport(CDN), CDN + '/file?a=1') == b'abc'
+    args, kwargs = wire.connect.call_args
+    assert args == (ADDRESS, 8443)
+    assert kwargs['server_hostname'] == 'cdn.example.org'
+    assert kwargs['ssl'].check_hostname and kwargs['ssl'].verify_mode == ssl.CERT_REQUIRED
+    assert b'GET /file?a=1 HTTP/1.1' in wire.request()
+    assert b'host: cdn.example.org:8443' in wire.request().lower()
+    wire.writers[0].close.assert_called_once()
+
+
+async def test_cross_origin_redirect_never_forwards_or_restores_credentials(wire, caplog):
+    caplog.set_level(logging.DEBUG)
+    for url in (ORIGIN, CDN, ORIGIN):
+        wire.reply('302 Found', f'Location: {url}/new?token={CANARY}\r\n')
+    wire.reply(body=b'data')
+    assert await fetch(wire.policy().transport(ORIGIN), headers={'X-Api-Key': CANARY}) == b'data'
+    assert wire.resolve.await_count == 4
+    assert all((CANARY.encode() in wire.request(i).split(b'\r\n', 1)[1]) == (i < 2) for i in range(4))
+    assert CANARY not in caplog.text
+    assert all(writer.close.called for writer in wire.writers)
+
+
+async def test_same_host_redirect_rechecks_dns(wire):
+    wire.resolve.side_effect = [[ADDRESS], ['127.0.0.1']]
+    wire.reply('302 Found', 'Location: /file\r\n')
+    with pytest.raises(ConnectionDenied):
+        await fetch(wire.policy().transport(ORIGIN))
+    assert wire.connect.await_count == 1
+
+
+@pytest.mark.parametrize('location', [PUBLIC, 'https://other.example.org', 'ftp://example.org', '//user@files.example.org'])
+async def test_unapproved_or_downgrade_redirect(wire, location):
+    wire.reply('302 Found', f'Location: {location}\r\n')
+    with pytest.raises(ConnectionDenied):
+        await fetch(wire.policy(public_http=[PUBLIC]).transport(ORIGIN))
+    assert wire.connect.await_count == 1
+
+
+async def test_http_requires_explicit_public_origin_no_query_or_credentials(wire):
+    with pytest.raises(ConnectionDenied):
+        wire.policy().transport(PUBLIC)
+    client = wire.policy(public_http=[PUBLIC]).transport(PUBLIC)
+    with pytest.raises(ConnectionDenied):
+        await fetch(client, PUBLIC + '?token=private')
+    with pytest.raises(ConnectionDenied):
+        await fetch(client, PUBLIC, headers={'Authorization': 'private'})
+    wire.connect.assert_not_called()
+    wire.reply(body=b'file')
+    assert await fetch(client, PUBLIC) == b'file'
+    assert wire.connect.call_args.kwargs['ssl'] is None
+
+
+@pytest.mark.parametrize('name', ['Host', 'Proxy-Authorization', 'Transfer-Encoding', 'Connection'])
+async def test_provider_cannot_override_routing(wire, name):
+    with pytest.raises(ConnectionDenied):
+        await fetch(wire.policy().transport(ORIGIN), headers={name: 'other'})
+    wire.connect.assert_not_called()
+
+
+@pytest.mark.parametrize('status', ['401 Unauthorized', '403 Forbidden'])
+async def test_connection_denial_hides_provider_response(wire, status, caplog):
+    wire.reply(status, f'Set-Cookie: {CANARY}\r\n', CANARY.encode())
+    with pytest.raises(ConnectionDenied) as err:
+        await fetch(wire.policy().transport(ORIGIN), ORIGIN + '/' + CANARY)
+    assert CANARY not in caplog.text + ''.join(traceback.format_exception(err.value))
+
+
+async def test_connection_exception_does_not_escape(wire, caplog):
+    wire.connect.side_effect = OSError(CANARY)
+    with pytest.raises(TransientError) as err:
+        await fetch(wire.policy().transport(ORIGIN))
+    assert err.value.__context__ is None
+    assert CANARY not in caplog.text + ''.join(traceback.format_exception(err.value))
+
+
+@pytest.mark.parametrize('headers', ['Content-Length: 4\r\n', '', 'Content-Encoding: gzip\r\n'])
+async def test_body_limit_and_compression(wire, headers):
+    wire.reply(headers=headers, body=b'abcd')
+    with pytest.raises(DocumentError):
+        await fetch(wire.policy(max_bytes=3).transport(ORIGIN), max_bytes=100)
+    wire.writers[0].close.assert_called_once()
+
+
+async def test_abandoned_body_and_interrupted_download_close_the_connection(wire):
+    client = wire.policy().transport(ORIGIN)
+    wire.reply(body=b'abc')
+    async with client.open('GET', ORIGIN) as response:
+        assert response.status == 200
+    wire.writers[0].close.assert_called_once()
+    wire.reply(headers='Content-Length: 4\r\n', body=b'abc')
+    with pytest.raises(TransientError):
+        await fetch(client)
+    wire.writers[1].close.assert_called_once()
+
+
+async def test_redirect_limit(wire):
+    for _ in range(2):
+        wire.reply('301 Moved', 'Location: /more\r\n')
+    with pytest.raises(DocumentError):
+        await fetch(wire.policy(redirects=1).transport(ORIGIN))
+    assert wire.connect.await_count == 2
+
+
+async def test_throttle_shared_across_clients_and_hops(wire):
+    policy = wire.policy(per_minute=2)
+    wire.reply('302 Found', 'Location: /more\r\n')
+    wire.reply('429 Slow', 'Retry-After: 30\r\n')
+    with pytest.raises(TransientError) as err:
+        await fetch(policy.transport(ORIGIN))
+    assert err.value.retry_after == 30
+    with pytest.raises(TransientError) as err:
+        await fetch(policy.transport(ORIGIN))
+    assert 0 < err.value.retry_after <= 60
+    assert wire.connect.await_count == 2
+
+
+def test_sdk_needs_a_trusted_egress_factory_and_explicit_credentials(wire):
+    with pytest.raises(ConnectionDenied):
+        wire.policy().transport(ORIGIN).sdk({'key': CANARY})
+    factory = Mock()
+    policy = wire.policy(sdk_egress={ORIGIN: factory}, per_minute=1)
+    with pytest.raises(ConnectionDenied):
+        policy.transport(ORIGIN).sdk({})
+    with pytest.raises(ConnectionDenied):
+        policy.transport(CDN).sdk({'key': CANARY})
+    factory.assert_not_called()
+    assert policy.transport(ORIGIN).sdk({'key': CANARY}) is factory.return_value
+    before_request = factory.call_args.kwargs['before_request']
+    before_request()
+    with pytest.raises(TransientError):
+        before_request()
+
+
+async def test_timeout_includes_resolution(wire):
+    async def slow(_):
+        await asyncio.Event().wait()
+
+    wire.resolve.side_effect = slow
+    with pytest.raises(TransientError):
+        await fetch(wire.policy(timeout=0.01).transport(ORIGIN))
+    wire.connect.assert_not_called()
+
+
+class Wire:
+    def __init__(self):
+        self.replies = []
+        self.writers = []
+        self.resolve = AsyncMock(return_value=[ADDRESS])
+        self.connect = AsyncMock(side_effect=self.open)
+
+    def reply(self, status='200 OK', headers='', body=b''):
+        self.replies.append(f'HTTP/1.1 {status}\r\n{headers}\r\n'.encode() + body)
+
+    async def open(self, *args, **kwargs):
+        reader = asyncio.StreamReader()
+        reader.feed_data(self.replies.pop(0))
+        reader.feed_eof()
+        writer = Mock(drain=AsyncMock())
+        self.writers.append(writer)
+        return reader, writer
+
+    def request(self, index=0):
+        return b''.join(call.args[0] for call in self.writers[index].write.call_args_list)
+
+    def policy(self, **kwargs):
+        return OutboundPolicy(https=[ORIGIN, CDN], resolve=self.resolve, connect=self.connect, **kwargs)

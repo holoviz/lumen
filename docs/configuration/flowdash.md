@@ -214,6 +214,28 @@ The server checks schedules every 30 seconds and continues folder sync after the
 
 If you embed the app, pass all static directories as `static_roots` to `build_project_routes`. After forking, call `await service.start()` on the server loop and `await service.close()` on shutdown, where `service = project.context["lumen.document_service"]`. Don't share sessions or mount an unrestricted query engine alongside this app.
 
+### Connect a remote document worker
+
+Remote providers are a server-side extension point. The project file and Data dialog don't register providers. Give each provider a dedicated collection and use the owner's scoped `SQLiteStore`, so a connection ID alone never grants access.
+
+For example, to allow a download host and its redirect target, share one policy across the worker's jobs:
+
+```python
+from lumen.documents.connectors.transport import OutboundPolicy
+
+policy = OutboundPolicy(https=["https://files.example.org", "https://cdn.example.org"])
+```
+
+The default policy allows no destinations. Origins match the scheme, host and port exactly. Each request starts on the connection's origin. The worker checks every DNS answer on every hop, connects directly to a checked public address and verifies TLS against the hostname. It ignores proxy environment variables and drops caller headers on an origin change. Only list an origin under `public_http` for public files without credentials, query strings or custom headers. HTTPS cannot redirect to HTTP.
+
+The defaults are 120 requests per minute per policy (including redirects), three redirects, 30 seconds from DNS through the last byte and 64 MiB per response. The transport accepts uncompressed GET and HEAD responses. An SDK that opens its own sockets needs an operator-installed `sdk_egress` factory for that exact HTTPS origin. Run it behind a network policy enforcing that destination. The factory must disable redirects, proxies and default credential discovery, honor `timeout` and `max_bytes`, and call `before_request()` for each request. Leave the mapping empty if you cannot enforce these constraints.
+
+For a server integration, construct `lumen.flowdash.document_connections.DocumentConnections(store, project, connector, policy)` with a `lumen.flowdash.connectors.Connector` whose fields include `endpoint` and whose `build` accepts a `RemoteConnection`. Resolve credentials with `connection.credentials()` at request time. Inside `async with connection.transport().open("GET", url) as response`, read the body with `async for chunk in response.chunks()`. Only the plain display label belongs in a title. Keep provider metadata and responses out of logs.
+
+Set `FLOWDASH_SECRET_KEY` on the signed-in server. Call `save(collection, values)` on a worker thread and keep only the returned reference in configuration. `describe(collection, ref)` returns the public card; pass `bind(collection, ref)` to `SyncJob`. Locations and checkpoints are encrypted in private project storage. `${VARIABLE}` credentials follow `FLOWDASH_CONNECTOR_SECRET_ENV_VARS` and are checked again at use. There is no ambient cloud login. Operator identity requires both a location-specific `identity` callback and `use_identity=True` on save.
+
+When editing with `replaces=ref`, blank secrets retain their values only if every location field is unchanged. Once you have bound a sync job, use a new collection for a different destination. A connection-wide denial, including HTTP 401 or 403, hides prior publications until a successful resync. A timeout or rate limit keeps the previous authorized versions available for retry.
+
 ## Metrics
 
 A metric is a named, described query over one of the app's sources, defined once in the `metrics:` section of the project file, `flowdash.yaml`, and shared by every dashboard and the agent. The file is panel-flowdash's project file: Lumen registers its `metrics:` section, and sections nothing registered are ignored with a warning, so the app's other settings live in the same file.

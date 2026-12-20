@@ -28,6 +28,7 @@ homepage = ["homepage"]
 # panel-flowdash comes from PyPI and needs these too. pixi only knows the PyPI names of
 # conda-forge packages, so from another channel each would be installed again from PyPI.
 bokeh = { version = ">=3.9.0", channel = "conda-forge" }
+h11 = ">=0.16"
 holoviews = ">=1.17.0"
 httpx = "*"
 hvplot = "*"

@@ -34,7 +34,7 @@ from panel_flowdash.sources import (
 
 from .connectors import (
     LOCATION, Connector, ConnectorError, connectors, get_connector, masked,
-    value_of,
+    reuse_secrets,
 )
 from .uploads import (
     Connection, UploadError, Uploads, resolved_location,
@@ -123,25 +123,12 @@ class SourceRegistry(_SourceRegistry):
                 values["location"] = resolved_location(connection)
             return values
         connector = self._connector(connection.connector)
-        empty = [f for f in connector.fields if f.secret and not values.get(f.name)]
-        if not empty:
+        if not any(f.secret and not values.get(f.name) for f in connector.fields):
             return values
         try:
-            stored = Uploads._resolved(connection)
-        except UploadError as exc:
+            reuse_secrets(connector, values, Uploads._resolved(connection), connection.options or {})
+        except (UploadError, ConnectorError) as exc:
             raise SourceError(str(exc)) from None
-        empty = [f for f in empty if stored.get(f.name)]
-        options = connection.options or {}
-        moved = [
-            name for name in connector.location_fields
-            if value_of(connector, values, name) != value_of(connector, options, name)
-        ]
-        if empty and moved:
-            raise SourceError(
-                f"Enter the {' and '.join(f.label.lower() for f in empty)} again when you change where it connects."
-            )
-        for f in empty:
-            values[f.name] = stored[f.name]
         return values
 
     def _read(self, request: SourceRequest) -> tuple[dict[str, str], list[str], Source]:

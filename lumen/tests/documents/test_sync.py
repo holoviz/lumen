@@ -9,7 +9,9 @@ import pytest
 from lumen.documents import (
     DocumentError, DocumentLibrary, library, worker,
 )
-from lumen.documents.connectors.base import Listing, RemoteItem
+from lumen.documents.connectors.base import (
+    ConnectionDenied, Listing, RemoteItem,
+)
 from lumen.documents.connectors.local import LocalConnector
 from lumen.documents.index import PassageIndex
 from lumen.documents.jobs import HOSTED_PROFILE, JobQueue, TransientError
@@ -93,6 +95,18 @@ async def test_incomplete_scans_never_infer_removal(job, folder, fault):
     result = await job.run()
     assert result.state == 'failed' and result.partial
     assert job.index.search('keep').hits
+
+
+async def test_connection_denial_during_download_suspends_whole_collection(job, folder):
+    folder.put('a', b'first')
+    folder.put('b', b'second')
+    assert (await job.run()).ready == 2
+    folder.put('b', b'revised', 'v2')
+    folder.failures['b'] = ConnectionDenied()
+    assert (await job.run()).state == 'failed'
+    assert not job.store.list()
+    assert not job.index.search('first').hits
+    assert (await job.run()).ready == 2
 
 
 @pytest.mark.parametrize('where', ['listing', 'stat', 'stream'])
