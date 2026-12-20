@@ -84,9 +84,9 @@ from ..transforms.sql import (
 )
 from ..util import geometry_columns, get_dataframe_schema
 from .access import (
-    access_denied_metric, access_denied_source, access_denied_tables,
-    authorized_metrics, authorized_tables, can_access_metric,
-    can_access_source, can_access_table, restricted_tables, sql_access_denied,
+    access_denied_source, authorized_metrics, authorized_tables,
+    can_access_metric, can_access_source, can_access_table, restricted_tables,
+    sql_access_denied,
 )
 from .audit import (
     in_session, query_source_of, reads_from, record_query, session_document,
@@ -2745,7 +2745,11 @@ class TableNode(PipelineNode):
         if source is None or not self.table:
             return None
         if not can_access_table(source, self.table, self._context):
-            raise PermissionError(access_denied_tables([self.table], self.ref or None))
+            # Reported like a table the source does not have
+            raise PermissionError(
+                f"The source has no table {self.table!r}. "
+                f"Its tables are: {', '.join(sorted(authorized_tables(source, self._context)))}."
+            )
         return table_pipeline(source, self.table, effective_limit(self.editor, self.limit))
 
     @param.output(param.Parameter)
@@ -2966,7 +2970,8 @@ def check_metric_config(config: dict[str, Any], inputs: dict[str, Any]) -> Any:
     metrics = host_metrics()
     metric = metrics.get(name)
     if metric is not None and not can_access_metric(metric):
-        return CheckDiagnostic(access_denied_metric(name), field="metric")
+        # Reported like a metric that does not exist
+        return CheckDiagnostic(missing_metric(name, authorized_metrics()), field="metric")
     if metric is None:
         failure = getattr(metrics, "failures", {}).get(name)
         if failure is not None:
@@ -3061,7 +3066,7 @@ class MetricNode(PipelineNode):
         metrics = host_metrics(self._context)
         metric = metrics.get(self.metric)
         if metric is not None and not can_access_metric(metric, self._context):
-            raise PermissionError(access_denied_metric(self.metric))
+            raise PermissionError(missing_metric(self.metric, authorized_metrics(self._context)))
         if metric is None:
             failure = getattr(metrics, "failures", {}).get(self.metric)
             if failure is not None:

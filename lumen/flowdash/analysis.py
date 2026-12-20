@@ -59,8 +59,7 @@ from ..pipeline import Pipeline
 from ..sources.base import InMemorySource
 from ..util import as_pandas, get_dataframe_schema, is_narwhals
 from .access import (
-    access_denied_analysis, authorized_analyses, can_access_analysis,
-    parse_access, parse_access_spec,
+    authorized_analyses, can_access_analysis, parse_access, parse_access_spec,
 )
 from .checks import CheckDiagnostic, pipeline_columns
 from .choices import palette_presets
@@ -661,9 +660,8 @@ def check_analysis_config(config: dict[str, Any], inputs: dict[str, Any]) -> Any
     context = dashboard_context()
     analyses = host_analyses(context)
     entry = analyses.get(name)
-    if entry is not None and not can_access_analysis(name, context):
-        return CheckDiagnostic(access_denied_analysis(name), field="analysis")
-    if entry is None:
+    # An analysis the session may not use is reported like one that does not exist
+    if entry is None or not can_access_analysis(name, context):
         return CheckDiagnostic(
             missing_analysis(name, authorized_analyses(context), restricted=bool(analyses)),
             field="analysis",
@@ -773,7 +771,9 @@ class AnalysisNode(GlobalFilterTarget, LumenNode):
         analyses = host_analyses(self._context)
         entry = analyses.get(self.analysis)
         if entry is not None and not can_access_analysis(self.analysis, self._context):
-            raise PermissionError(access_denied_analysis(self.analysis))
+            raise PermissionError(
+                missing_analysis(self.analysis, authorized_analyses(self._context), restricted=bool(analyses))
+            )
         if entry is None:
             raise ValueError(
                 missing_analysis(self.analysis, authorized_analyses(self._context), restricted=bool(analyses))
@@ -888,7 +888,9 @@ class AnalysisNode(GlobalFilterTarget, LumenNode):
         analyses = host_analyses(self._context)
         entry = analyses.get(self.analysis)
         if entry is not None and not can_access_analysis(self.analysis, self._context):
-            raise PermissionError(access_denied_analysis(self.analysis))
+            raise PermissionError(
+                missing_analysis(self.analysis, authorized_analyses(self._context), restricted=bool(analyses))
+            )
         if entry is None:
             raise ValueError(
                 missing_analysis(self.analysis, authorized_analyses(self._context), restricted=bool(analyses))
