@@ -45,8 +45,9 @@ from .metrics import (
 )
 from .nodes import SOURCE_ALIASES_KEY, SOURCES_KEY
 from .project import (
-    PROJECT_FILE, Project, ProjectError, existing_project_file, load_project,
-    reject_classic_data, reject_classic_spec,
+    DOCUMENT_SECTIONS, DOCUMENT_SERVICE, PROJECT_FILE, Problem, Project,
+    ProjectError, existing_project_file, load_project, reject_classic_data,
+    reject_classic_spec,
 )
 from .uploads import (
     UPLOAD_DIR, UPLOADS_KEY, Uploads, upload_formats,
@@ -402,6 +403,8 @@ def build_project_routes(
     upload_dir: str | os.PathLike | None = None,
     decision_model: Any = None,
     strict_project: bool = False,
+    static_roots: Sequence[str | os.PathLike] = (),
+    url_prefix: str = "",
     **params: Any,
 ) -> tuple[dict[str, Any], Project]:
     """
@@ -475,6 +478,10 @@ def build_project_routes(
         raises rather than the app serving without the access rules it
         sets. By default its sections are loaded when first asked for and
         a file that can't be read is logged and served as empty.
+    static_roots
+        All directories served as static files by an embedding server.
+    url_prefix
+        The server prefix for FlowDash's sign-in routes.
     **params
         Further ``FlowDashApp`` parameters. A Lumen component matching
         ``agent_sensitive_components`` also needs approval for the agent
@@ -484,6 +491,57 @@ def build_project_routes(
         ``component_libraries`` declares in ``__flowdash_agent_tools__``,
         so a library such as lumen-anndata needs no agent factory of its own.
     """
+    # Inspect the section names before restoring uploads, importing libraries
+    # or opening data engines. Load ordinary sections with their sources below.
+    candidate = project
+    if project is None:
+        candidate = existing_project_file(Path.cwd() / PROJECT_FILE)
+    if candidate is not None and not isinstance(candidate, Project):
+        try:
+            candidate = load_project(candidate, lazy=True)
+        except ProjectError as exc:
+            # Invalid YAML never reaches the section loader. Don't log the
+            # parser's text or fall back to an ordinary app with SQL enabled.
+            try:
+                documents = any(p.section == "documents" for p in exc.problems) or b"documents" in Path(candidate).read_bytes()
+            except OSError:
+                raise exc from None
+            if documents:
+                raise ProjectError([
+                    Problem("Invalid documents project.", p.path, p.line, p.column, "documents") for p in exc.problems
+                ]) from None
+            if project is not None or strict_project:
+                raise
+            candidate = None
+    # Only FlowDash versions with the sign-in gate consume this routing option.
+    routing = {"url_prefix": url_prefix} if url_prefix and hasattr(FlowDashApp, "_access_gate") else {}
+    if candidate is not None and "documents" in candidate:
+        from .documents import ProjectDocuments
+
+        if (
+            data or analyses or analysis_access or upload_handlers or upload_dir or agent_model or decision_model
+            or params or set(candidate.data) - DOCUMENT_SECTIONS
+            or candidate.context.get(SOURCES_KEY) or candidate.context.get(UPLOADS_KEY)
+        ):
+            raise ProjectError([candidate.problem(("documents",), "Hosted documents require a documents-only project.")])
+        candidate.load_all()
+        service = candidate.context.get(DOCUMENT_SERVICE)
+        if service is None:
+            service = ProjectDocuments(candidate, static_roots)
+            candidate.context[DOCUMENT_SERVICE] = service
+        else:
+            service.check_static(static_roots)
+        routes = FlowDashApp.build_routes(
+            project_dir=str(candidate.directory or Path.cwd()), project=candidate, registry={},
+            store=AssetStore(str(db_path or Path.cwd() / "dashboards.db")),
+            include_builtin_components=False, agent=False, explore_agent=False,
+            **routing, **({"title": title} if title else {}),
+        )
+        return {
+            path: _lumen_session(factory, documents=service, default_title=None if title else "Lumen")
+            for path, factory in routes.items()
+        }, candidate
+    params.update(routing)
     sources = source_refs(resolve_sources(data))
     aliases = source_aliases(sources)
     name_sources(sources)
@@ -521,12 +579,18 @@ def build_project_routes(
         context[ANALYSES_ACCESS_KEY] = parse_analysis_access(
             analysis_access, known=host_analyses(context),
         )
-    if project is None:
+    if candidate is None:
         project = _working_project(context, strict=strict_project)
-    elif not isinstance(project, Project):
-        reject_classic_spec(project)
-        project = load_project(project, {**context, "project_dir": Path(project).resolve().parent})
-    reject_classic_data(project.data, project.path)
+        reject_classic_data(project.data, project.path)
+    else:
+        reject_classic_data(candidate.data, candidate.path)
+        if not isinstance(project, Project):
+            candidate.context.update(context, project_dir=Path(candidate.path).resolve().parent)
+            if project is not None or strict_project:
+                candidate.load_all()
+        project = candidate
+    if "documents" in project:
+        raise ProjectError([project.problem(("documents",), "Document settings changed during startup. Restart the server.")])
     _resolve_ollama_models(models, project)
     if analysis_access is None and (rules := project.get(ANALYSES_SECTION)):
         context[ANALYSES_ACCESS_KEY] = rules
@@ -656,6 +720,7 @@ def _has_source_registry() -> bool:
 
 def _lumen_session(
     factory: Any, uploads: Uploads | None = None, data: bool = False, default_title: str | None = None,
+    *, documents: Any = None,
 ) -> Any:
     """
     ``factory`` marking each session it serves as a Lumen app's, which shows
@@ -674,7 +739,8 @@ def _lumen_session(
         import panel as pn
 
         doc = pn.state.curdoc
-        serve_lumen(doc)
+        if documents is None:
+            serve_lumen(doc)
         if data:
             serve_data(doc)
         app = factory(*args, **kwargs)
@@ -686,6 +752,9 @@ def _lumen_session(
         from .access import attach_access
 
         attach_access(app)
+        if documents is not None:
+            documents.attach(app, doc)
+            return app
         require_tool_approval(app)
         if uploads is not None:
             uploads.attach(app)

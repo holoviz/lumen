@@ -26,6 +26,8 @@ class LumenServe(Serve):
 
     _admin_link_prefix: str | None = None
     _ssl = False
+    _documents = None
+    _document_loop = None
 
     def __init__(self, parser: argparse.ArgumentParser) -> None:
         super().__init__(parser=parser)
@@ -142,12 +144,14 @@ class LumenServe(Serve):
             self._admin_link_prefix = None
             return self._serve(args)
 
+        from panel.command.serve import parse_vars
         from panel_flowdash.admin import project_admins
 
         from ..flowdash.analysis import import_analyses
         from ..flowdash.app import build_project_routes
         from ..flowdash.project import (
-            PROJECT_FILE, existing_project_file, project_beside,
+            DOCUMENT_SERVICE, PROJECT_FILE, existing_project_file,
+            project_beside,
         )
 
         paths = [str(path) for path in args.files or []]
@@ -173,7 +177,15 @@ class LumenServe(Serve):
         routes, loaded = build_project_routes(
             data, db_path=args.db_path, agent_model=args.agent_model, project=project,
             upload_dir=args.upload_dir, analyses=analyses, strict_project=True,
+            static_roots=tuple(parse_vars(args.static_dirs or []).values()),
+            url_prefix="/" + args.prefix.strip("/") if args.prefix else "",
         )
+        self._documents = loaded.context.get(DOCUMENT_SERVICE)
+        if self._documents and (
+            args.reuse_sessions or args.num_procs != 1 or args.dev or args.autoreload or
+            getattr(args, "server", "tornado") != "tornado" or getattr(args, "plugins", None)
+        ):
+            raise ValueError("Hosted documents require a dedicated Tornado process without session reuse or reload.")
         self._flowdash_apps = build_applications(routes, location=True)
         self._admin_link_prefix = None
         if not project_admins(loaded):
@@ -191,7 +203,11 @@ class LumenServe(Serve):
         bokeh.command.subcommands.serve.build_single_handler_applications = _BUILD_SINGLE_HANDLER_APPLICATIONS
         args.files = []
         args.args = None
-        return super().invoke(args)
+        try:
+            return super().invoke(args)
+        finally:
+            if self._document_loop is not None:
+                self._document_loop.run_sync(self._documents.close)
 
     def customize_applications(self, args, applications):
         return self._flowdash_apps
@@ -214,6 +230,9 @@ class LumenServe(Serve):
 
     def customize_server(self, server):
         server = super().customize_server(server)
+        if self._documents is not None:
+            self._document_loop = server.io_loop
+            self._document_loop.run_sync(self._documents.start)
         # With --num-procs every forked worker gets here; the first one prints the link.
         if self._admin_link_prefix is not None and not task_id():
             from panel_flowdash.admin import show_admin_link

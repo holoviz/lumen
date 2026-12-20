@@ -10,16 +10,135 @@ re-exports that loader.
 from __future__ import annotations
 
 import os
+import re
 import stat
 
 from collections.abc import Iterable
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
+from panel_flowdash.auth import Permission
 from panel_flowdash.project import (
     KEY, PROJECT_FILE, Problem, Project, ProjectError, ProjectSection, Section,
     SectionError, load_project, parse_project, register_section, sections,
 )
+
+if TYPE_CHECKING:
+    from ..documents.isolation import PodmanLauncher
+
+DOCUMENT_SECTIONS = frozenset({"documents", "general", "permissions", "theme", "users"})
+DOCUMENT_SERVICE = "lumen.document_service"
+DOCUMENT_SESSION = "lumen.document_session"
+
+
+@dataclass(frozen=True, repr=False)
+class DocumentSettings:
+    project_id: str
+    storage: Path
+    launcher: PodmanLauncher
+    roots: dict[str, Path]
+    schedule: dict[str, tuple[str, int]]
+    access: Permission
+    collections: dict[str, Permission]
+    documents: dict[str, Permission]
+    uploads: bool
+    models: frozenset[str]
+
+
+def load_documents(section: Section) -> DocumentSettings:
+    """Validate operator settings without opening storage or starting workers."""
+    from ..documents import DocumentError
+    from ..documents.isolation import PodmanLauncher
+    from ..documents.worker import Limits
+    # access imports the project loader to register resource sections.
+    from .access import parse_access_spec
+
+    def invalid(path=()):
+        raise SectionError("Invalid documents setting.", path)
+
+    def mapping(value, path, keys=None):
+        if not isinstance(value, dict):
+            invalid(path)
+        if keys is not None:
+            for key in value:
+                if key not in keys:
+                    raise SectionError("Unknown documents setting.", (*path, key), key=True)
+        return value
+
+    def name(value):
+        return isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", value)
+
+    def directory(value, path):
+        if not isinstance(value, str) or not value.startswith("/") or value.startswith("//") or "\0" in value:
+            invalid(path)
+        folder = Path(value)
+        if ".." in folder.parts or folder == Path("/"):
+            invalid(path)
+        return folder
+
+    def permission(value, path):
+        rule = mapping(value, path)
+        if any(v is None for v in rule.values()):
+            invalid(path)
+        try:
+            return parse_access_spec(rule)
+        except (ValueError, TypeError):
+            raise SectionError("Invalid documents access rule.", path) from None
+
+    def by_id(key):
+        rules = mapping(data.get(key, {}), (key,))
+        if not all(isinstance(k, str) and re.fullmatch("[0-9a-f]{32}", k) for k in rules):
+            invalid((key,))
+        return rules
+
+    data = mapping(section.value, (), {
+        "project_id", "storage", "image", "limits", "roots", "schedule", "access",
+        "collections", "documents", "uploads", "assistant_models",
+    })
+    if not name(data.get("project_id")):
+        invalid(("project_id",))
+    storage = directory(data.get("storage"), ("storage",))
+    limits = mapping(data.get("limits", {}), ("limits",), Limits.__dataclass_fields__)
+    try:
+        limits = Limits(**limits)
+    except (TypeError, ValueError, OverflowError):
+        raise SectionError("Invalid documents parser limits.", ("limits",)) from None
+    try:
+        launcher = PodmanLauncher(data.get("image"), limits=limits)
+    except DocumentError:
+        raise SectionError("Documents require a pinned Podman image ID.", ("image",)) from None
+    roots = {}
+    for alias, value in mapping(data.get("roots", {}), ("roots",)).items():
+        if not name(alias):
+            invalid(("roots",))
+        roots[alias] = directory(value, ("roots", alias))
+    schedule = {}
+    for collection, spec in by_id("schedule").items():
+        path = ("schedule", collection)
+        mapping(spec, path, {"root", "seconds"})
+        root, seconds = spec.get("root"), spec.get("seconds")
+        if not isinstance(root, str) or root not in roots or type(seconds) is not int or not 1 <= seconds <= 31536000:
+            invalid(path)
+        schedule[collection] = (root, seconds)
+    access = permission(data.get("access"), ("access",))
+    if not (access.allow_users or access.allow_groups):
+        raise SectionError("Documents require an explicit allowlist.", ("access",))
+    uploads = data.get("uploads", False)
+    if type(uploads) is not bool:
+        invalid(("uploads",))
+    models = data.get("assistant_models", [])
+    if not isinstance(models, list) or not all(isinstance(m, str) and m.strip() and m.strip() == m for m in models):
+        invalid(("assistant_models",))
+    return DocumentSettings(
+        data["project_id"], storage, launcher, roots, schedule, access,
+        {k: permission(v, ("collections", k)) for k, v in by_id("collections").items()},
+        {k: permission(v, ("documents", k)) for k, v in by_id("documents").items()},
+        uploads, frozenset(models),
+    )
+
+
+register_section(ProjectSection("documents", load_documents))
 
 
 def existing_project_file(path: Path) -> Path | None:

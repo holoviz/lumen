@@ -1,20 +1,36 @@
-"""A single local PDF folder, served without the project's routes or shared state."""
+"""Project document access and the separate single-user local PDF app."""
 
 from __future__ import annotations
 
 import asyncio
+import logging
 import re
+import sqlite3
+import time
+import weakref
 
+from collections.abc import AsyncIterator, Callable, Sequence
+from contextlib import contextmanager
+from contextvars import Context
+from dataclasses import dataclass
 from importlib.util import find_spec
+from pathlib import Path
+from typing import Any
 
 import panel as pn
 
+from bokeh.embed.bundle import extension_dirs
+from bokeh.settings import settings
 from panel_agents import RunState, events as ev
 from panel_agents.adapters.pydantic_ai import AgentRunner
 from panel_flowdash import FlowDash, MemoryAssetStore
+from panel_flowdash.admin import project_admins
+from panel_flowdash.admin.access import admin_names, shared_password_sign_in
 from panel_flowdash.agent import DashboardOps, FlowDashDeps
 from panel_flowdash.asset_store import CHAT_KIND
+from panel_flowdash.auth import Identity
 from panel_flowdash.home import DataChip, chat_scope, set_chat_scope
+from panel_flowdash.permissions import assistant_allowed
 from panel_flowdash.ui.text import escape_markdown
 from pydantic_ai.exceptions import RunCancelled, UserError
 
@@ -23,8 +39,23 @@ from ..agent.documents import (
 )
 from ..agent.history import document_prompt
 from ..agent.step_text import DOCUMENT_STEPS
-from ..documents import DocumentError, DocumentLibrary
+from ..documents import Document, DocumentError, DocumentLibrary
+from ..documents.connectors.local import LocalConnector
+from ..documents.jobs import JobQueue
+from ..documents.policy import Access, Policy, unavailable
+from ..documents.progress import SyncProgress
+from ..documents.store import SQLiteStore
+from ..documents.sync import SyncJob
+from .access import can_access
 from .app import lumen_explore_agent
+from .audit import record_document
+from .project import (
+    DOCUMENT_SECTIONS, DOCUMENT_SESSION, DocumentSettings, Project,
+    ProjectError, parse_project,
+)
+
+logger = logging.getLogger(__name__)
+
 
 _FOLDER = DataChip(id="documents", label="Local PDFs")
 
@@ -243,3 +274,373 @@ class _DocumentRunner(AgentRunner):
         editor = self.deps.ops.editor
         editor.context.pop(DOCUMENTS_KEY, None)
         editor.dispose()
+
+
+@dataclass(frozen=True, repr=False)
+class _Rights:
+    settings: DocumentSettings
+    identity: Identity
+    admin: bool
+    assistant: bool
+
+    def access(self, project, collection, document):
+        config = self.settings
+        if project != config.project_id:
+            return None
+        rules = (config.access, config.collections.get(collection), config.documents.get(document))
+        if all(can_access(rule, self.identity, admin=self.admin) for rule in rules):
+            return Access(self.identity.user, write=self.admin)
+        return None
+
+
+class _ProjectStore(SQLiteStore):
+    """Use one decision for a snapshot, but check it again before commit."""
+
+    _check: Callable[[], None] | None = None
+
+    @contextmanager
+    def transaction(self, **kwargs):
+        with super().transaction(**kwargs) as db:
+            if self._check:
+                self._check()
+            yield db
+            if self._check:
+                self._check()
+
+    def scoped(self, rights, check):
+        store = self.with_access(rights.access)
+        store._check = check
+        return store
+
+
+class ProjectDocuments:
+    """One private store per project. Only the server starts and stops its jobs."""
+
+    def __init__(self, project: Project, static_roots: Sequence[Path] = ()):
+        self._project = project
+        self._path = Path(project.path).absolute() if project.path else None
+        config = self._config = project.get("documents")
+        self._closed = False
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self._tasks: dict[str, asyncio.Task] = {}
+        self._scheduler: asyncio.Task | None = None
+        self._parsed = None
+        try:
+            self.check_static(static_roots)
+            self._sources = {alias: LocalConnector(path).source_id for alias, path in config.roots.items()}
+            self._store = _ProjectStore(
+                config.storage, config.project_id, lambda *_: None, max_bytes=config.launcher.limits.max_bytes,
+            )
+        except (ValueError, RuntimeError, DocumentError, OSError, sqlite3.Error):
+            raise ProjectError([project.problem(("documents",), "Check private document storage and input roots.")]) from None
+
+    def check_static(self, static_roots):
+        public = [settings.bokehjs_path(), *extension_dirs.values(), *static_roots]
+        storage = self._config.storage.resolve()
+        inputs = [root.resolve() for root in self._config.roots.values()]
+        for path in public:
+            root = Path(path).resolve()
+            if any(private.is_relative_to(root) or root.is_relative_to(private) for private in [storage, *inputs]):
+                raise ValueError("Document storage and input folders must be outside static directories.")
+        if any(storage.is_relative_to(root) or root.is_relative_to(storage) for root in inputs):
+            raise ValueError("Document storage must be separate from input folders.")
+
+    def _current(self):
+        if self._closed:
+            raise unavailable()
+        project = self._project
+        try:
+            if self._path:
+                text = self._path.read_text(encoding="utf-8")
+                # Sync checks each lease and publication. Re-read the file but
+                # only parse it again when the contents differ.
+                parsed = self._parsed
+                if parsed is None or parsed[0] != text:
+                    project = parse_project(text, project.path, lazy=True)
+                    project.get("documents")
+                    project.get("general")
+                    project.get("permissions")
+                    self._parsed = (text, project)
+                else:
+                    project = parsed[1]
+            config = project.get("documents")
+            # Never redirect a running service to new inputs, storage or a new parser.
+            if not config or set(project.data) - DOCUMENT_SECTIONS or (
+                config.storage != self._config.storage or config.project_id != self._config.project_id or
+                config.roots != self._config.roots or config.launcher != self._config.launcher
+            ):
+                raise unavailable()
+            return project, config
+        except (ValueError, OSError):
+            raise unavailable() from None
+
+    def session(self, app) -> DocumentSession:
+        return DocumentSession(self, app)
+
+    def attach(self, app, doc):
+        if app.editor is None:
+            return
+        context = app.editor.context
+        context.pop(DOCUMENT_SESSION, None)
+        try:
+            session = self.session(app)
+        except DocumentError:  # cleanup: ignore[silent-except] No handle for an unauthorized session.
+            return
+        context[DOCUMENT_SESSION] = session
+        if doc is not None:
+            doc.on_session_destroyed(lambda session_context: session.close())
+
+    async def start(self):
+        """Call on the server loop after fork, before accepting hosted inputs."""
+        if self._closed or self._loop is not None:
+            raise RuntimeError("Document service already started or closed.")
+        self.check_static(())
+        await self._config.launcher.check()
+        self._slots = asyncio.Semaphore(2)
+        self._loop = asyncio.get_running_loop()
+        self._scheduler = self._loop.create_task(self._tick(), context=Context())
+
+    async def close(self):
+        self._closed = True
+        tasks = [*self._tasks.values()]
+        if self._scheduler:
+            tasks.append(self._scheduler)
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+    def _owner(self, collection):
+        with self._store.transaction() as db:
+            row = db.execute(
+                "SELECT owner, policy_revision FROM collections WHERE project=? AND collection_id=?",
+                (self._config.project_id, collection),
+            ).fetchone()
+        if not row:
+            raise unavailable()
+        return tuple(row)
+
+    def _job(self, store, config, collection, *, detached=False):
+        if collection not in config.schedule:
+            raise unavailable()
+        # Progress and bulk operations cover the whole collection. A detached
+        # worker also cannot prove absence from a group with old sign-in claims.
+        with store.transaction() as db:
+            store._collection(db, collection)
+            ids = {row[0] for row in db.execute(
+                "SELECT document_id FROM documents WHERE collection_id=?", (collection,),
+            )} if config.documents else set()
+        restricted = ids.intersection(config.documents)
+        if any(not store._access(config.project_id, collection, key) for key in restricted):
+            raise unavailable()
+        if detached:
+            rules = [config.access, config.collections.get(collection), *(config.documents[key] for key in restricted)]
+            if any(rule and rule.deny_groups for rule in rules):
+                raise unavailable()
+        alias, _ = config.schedule[collection]
+        try:
+            source = LocalConnector(config.roots[alias])
+        except (OSError, ValueError):
+            raise unavailable() from None
+        if source.source_id != self._sources[alias]:
+            raise unavailable()
+        return SyncJob(JobQueue(store), collection, source, launcher=config.launcher)
+
+    def _background_job(self, collection, config, origin, expected):
+        owner, revision = expected or self._owner(collection)
+        rights = _Rights(config, Identity(user=owner, oauth_user=owner), True, False)
+
+        def check():
+            project, current = self._current()
+            if current != config or self._owner(collection) != (owner, revision):
+                raise unavailable()
+            if owner not in admin_names(project_admins(project), signed_in=True):
+                raise unavailable()
+            session = origin() if origin else None
+            if session and (session._revoked or not session._closed):
+                session._check()
+                if session._rights.identity.user != owner or not session._rights.admin:
+                    raise unavailable()
+
+        return self._job(self._store.scoped(rights, check), config, collection, detached=True)
+
+    async def _run(self, collection, config, origin, confirm, expected):
+        try:
+            async with self._slots:
+                job = await asyncio.to_thread(self._background_job, collection, config, origin, expected)
+                interval = None if origin else config.schedule[collection][1]
+                result = await job.run(interval=interval, confirm=confirm)
+                if result is not None:
+                    record_document(self._project, "sync_finished", collection)
+        except Exception:  # cleanup: ignore[blind-except] Never log provider errors from a detached task.
+            logger.warning("Document sync stopped for collection %s", collection)
+        finally:
+            self._tasks.pop(collection, None)
+
+    def _start_sync(self, collection, config, origin=None, confirm=False, expected=None):
+        if self._closed or self._loop is None or self._loop is not asyncio.get_running_loop() or type(confirm) is not bool:
+            raise unavailable()
+        if collection not in self._tasks:
+            self._tasks[collection] = self._loop.create_task(
+                self._run(collection, config, origin, confirm, expected), context=Context(),
+            )
+
+    def _due(self):
+        # Skip the Podman probe when it isn't time to run. SyncJob still
+        # checks the interval and lease atomically before claiming work.
+        _, config = self._current()
+        due = set(config.schedule)
+        if due:
+            with self._store.transaction() as db:
+                if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='sync_jobs'").fetchone():
+                    for row in db.execute("SELECT collection_id, state, finished, retry_at FROM sync_jobs"):
+                        key, state, finished, retry_at = row
+                        if key in due and (
+                            state == "paused" or (retry_at and retry_at > time.time()) or
+                            (finished and finished + config.schedule[key][1] > time.time())
+                        ):
+                            due.remove(key)
+        return config, due
+
+    async def _tick(self):
+        while not self._closed:
+            try:
+                config, due = await asyncio.to_thread(self._due)
+                for collection in due:
+                    self._start_sync(collection, config)
+            except (DocumentError, sqlite3.Error):
+                logger.warning("Document schedule unavailable.")
+            await asyncio.sleep(30)
+
+
+class DocumentSession:
+    """A session may hold this handle, never the project store or a raw job."""
+
+    def __init__(self, service: ProjectDocuments, app: Any):
+        self._service = service
+        self._app = app
+        self._closed = False
+        self._revoked = False
+        self._rights = self._current()
+        self._store = service._store.scoped(self._rights, self._check)
+
+    def _current(self):
+        project, config = self._service._current()
+        app = self._app
+        try:
+            identity = app.identity
+            if (
+                not isinstance(identity, Identity) or not isinstance(identity.user, str) or
+                not identity.user.strip() or identity.user != identity.user.strip() or identity.user != identity.oauth_user or
+                identity.user.casefold() in ("guest", "anonymous") or shared_password_sign_in() or
+                getattr(app, "_access_ended", False)
+            ):
+                raise unavailable()
+            permissions = project.get("permissions") or {}
+            if getattr(app, "_permissions_error", None):
+                raise unavailable()
+            if getattr(app, "_access_watched", False):
+                from panel_flowdash.users import installed_gate
+
+                gate = installed_gate()
+                if gate is None or not gate.check(identity.user_info, identity.oauth_user).allowed:
+                    raise unavailable()
+            if hasattr(app, "_fresh_identity"):
+                fresh = app._fresh_identity(app._fresh_auth_config())
+                if fresh.user != identity.user or fresh.oauth_user != identity.oauth_user:
+                    raise unavailable()
+                identity = fresh
+            elif getattr(app, "_permissions", permissions) != permissions:
+                # Older hosts cannot reconstruct provider groups. Require a new sign-in.
+                raise unavailable()
+            admin = app.still_admin() is True
+            assistant = assistant_allowed(permissions, identity)
+        except Exception:
+            # Auth providers may include claim values in errors. Never fall back
+            # to the editor's identity or admin status from session creation.
+            raise unavailable() from None
+        rights = _Rights(config, identity, admin, assistant)
+        if not rights.access(config.project_id, None, None):
+            raise unavailable()
+        return rights
+
+    def _check(self):
+        if self._closed or self._revoked:
+            raise unavailable()
+        try:
+            if self._current() != self._rights:
+                raise unavailable()
+        except DocumentError:
+            self._revoked = True
+            raise
+
+    def close(self):
+        self._closed = True
+        self._app = None
+
+    @property
+    def uploads_enabled(self) -> bool:
+        self._check()
+        return self._rights.settings.uploads and self._rights.admin
+
+    def list(self) -> tuple[Document, ...]:
+        documents = self._store.list()
+        record_document(self._service._project, "list")
+        return documents
+
+    def for_assistant(self, model: str, *, consent: bool = False) -> tuple[Document, ...]:
+        """Only metadata, and only for an explicitly selected and approved model."""
+        self._check()
+        if consent is not True or not self._rights.assistant or model not in self._rights.settings.models:
+            raise unavailable()
+        documents = self._store.list(assistant=True)
+        record_document(self._service._project, "assistant_list")
+        return documents
+
+    def create_collection(self) -> str:
+        collection = self._store.create_collection()
+        record_document(self._service._project, "create", collection)
+        return collection
+
+    def set_policy(self, collection: str, policy: Policy, *, document_id: str | None = None):
+        self._store.set_policy(collection, policy, document_id=document_id)
+        record_document(self._service._project, "policy", document_id or collection)
+
+    def _job(self, collection):
+        self._check()
+        expected = self._service._owner(collection)
+
+        def check():
+            self._check()
+            if self._service._owner(collection) != expected:
+                raise unavailable()
+
+        store = self._service._store.scoped(self._rights, check)
+        return self._service._job(store, self._rights.settings, collection), expected
+
+    def progress(self, collection: str) -> SyncProgress:
+        job, _ = self._job(collection)
+        progress = job.progress()
+        record_document(self._service._project, "progress", collection)
+        return progress
+
+    def sync(self, collection: str, *, confirm: bool = False):
+        _, expected = self._job(collection)
+        self._service._start_sync(collection, self._rights.settings, weakref.ref(self), confirm, expected)
+        record_document(self._service._project, "sync", collection)
+
+    def cancel(self, collection: str):
+        job, _ = self._job(collection)
+        job.cancel()
+        record_document(self._service._project, "cancel", collection)
+
+    async def subscribe(self, collection: str) -> AsyncIterator[SyncProgress]:
+        """Pull updates under the original policy, with no cross-session event queue."""
+        job, initial = self._job(collection)
+        record_document(self._service._project, "subscribe", collection)
+        while True:
+            progress = await asyncio.to_thread(job.progress)
+            self._check()
+            if self._service._owner(collection) != initial:
+                raise unavailable()
+            yield progress
+            await asyncio.sleep(1)

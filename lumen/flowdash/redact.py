@@ -318,6 +318,8 @@ class _Redactor:
         return self.value(key, value)
 
     def value(self, key: str, value: Any) -> Any:
+        if key == "documents":
+            return REDACTED
         if isinstance(value, Mapping):
             return {
                 self._name(name, index, _SAFE_KEY): (

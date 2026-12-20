@@ -169,6 +169,51 @@ Each invocation gets a read-only runtime and one read-only file at `/input`, a p
 
 Cancellation removes the container, including descendants, and deletes the staged file. After a host crash, check for leftover `lumen-parser-*` containers and staging directories under `/tmp` as the service account while workers are stopped. The container runtime enforces its own deadline even if the worker exits.
 
+### Enable documents in a signed-in project
+
+By default a project has no document library. To enable one, use a dedicated Linux process with the contained worker above. Configure Panel sign-in with individual accounts and stable, unique user IDs. A shared password, a local system account or an admin link alone cannot identify a document owner. For single-user access without sign-in, keep using the separate `lumen serve --documents` command with trusted PDFs.
+
+Add this section to `flowdash.yaml`, replacing the paths, accounts and image ID. Keep the file and roots under operator control. Use a unique `project_id` for each library and put `storage` on private local disk outside every input folder and static mount, including those served by a reverse proxy.
+
+```yaml
+general:
+  admins: ["auth:alice"]
+documents:
+  project_id: reports
+  storage: /var/lib/lumen/private
+  image: "<64 lowercase hex characters from podman image inspect>"
+  roots:
+    annual: /mnt/approved/reports
+  limits: {max_bytes: 10485760, pages: 500}
+  access:
+    allow_users: [alice]
+    allow_groups: [finance]
+    deny_users: [former-account]
+  uploads: false
+  assistant_models: []
+```
+
+Run `lumen serve flowdash.yaml` with your Panel sign-in options. The server checks Podman at startup. This mode excludes data sources, table uploads, SQL components and agents. Only `general`, `permissions`, `theme` and `users` can accompany `documents`. The upload flag and model list set policy for integrations. They don't add an upload form or send anything to a model.
+
+Server-side integrations use `app.editor.context["lumen.document_session"]` if present. `list()` returns only visible file metadata. An admin can call `create_collection()` to get a private collection ID. Only its owner, while still an admin, can change sharing with `set_policy(collection_id, Policy(readers=frozenset({"bob"})))` using `lumen.documents.policy.Policy`. A document policy can narrow that grant. Admins cannot read another person's private files. `for_assistant(model, consent=True)` also requires a listed model, assistant permission and `assistant=True` on every applicable stored policy.
+
+For an existing collection, add entries like these under `documents` using the actual IDs:
+
+```yaml
+  collections:
+    "0123456789abcdef0123456789abcdef": {allow_groups: [finance]}
+  documents:
+    "fedcba9876543210fedcba9876543210": {deny_users: [bob]}
+  schedule:
+    "0123456789abcdef0123456789abcdef": {root: annual, seconds: 3600}
+```
+
+The project, collection and document rules all apply. Explicit denials take precedence over admin access. Reopen the session after a policy or group change. Changing storage, input paths, parser settings or the project ID requires a restart.
+
+The server checks schedules every 30 seconds. Folder sync continues after a tab closes. It requires an owner named as `auth:` in `general.admins`. A detached job cannot verify that its owner is outside a denied group, so it refuses to run with group denials. Use `progress(collection_id)`, `sync(collection_id)` or `cancel(collection_id)` on the owner's handle. A cancellation stops the current scan, not future scheduled scans.
+
+If you embed the app, pass all static directories as `static_roots` to `build_project_routes`. After forking, call `await service.start()` on the server loop and `await service.close()` on shutdown, where `service = project.context["lumen.document_service"]`. Don't share sessions or mount an unrestricted query engine alongside this app.
+
 ## Metrics
 
 A metric is a named, described query over one of the app's sources, defined once in the `metrics:` section of the project file, `flowdash.yaml`, and shared by every dashboard and the agent. The file is panel-flowdash's project file: Lumen registers its `metrics:` section, and sections nothing registered are ignored with a warning, so the app's other settings live in the same file.
