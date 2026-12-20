@@ -1321,6 +1321,86 @@ def test_reader_during_invalidate_cannot_reload_the_removed_file(tmp_path):
         source.close()
 
 
+@pytest.mark.parametrize("failures", [1, 2], ids=["at-invalidate", "also-at-load"])
+def test_failed_removal_never_reloads_the_old_file(tmp_path, failures):
+    import duckdb
+
+    csvs = tmp_path / "csv"
+    csvs.mkdir()
+    (csvs / "a.csv").write_text("i\n1\n2\n")
+    db = tmp_path / "files.duckdb"
+    duckdb.connect(str(db)).close()
+    source = DuckDBSource(uri=str(db), tables={"t": f"SELECT * FROM read_csv('{csvs}/*.csv')"})
+    cache = tmp_path / "cache"
+    store = TableStatsStore(cache_dir=cache)
+    unlink, failed = Path.unlink, []
+
+    def failing(self, *args, **kwargs):
+        if self.parent == cache and self.suffix == ".json" and len(failed) < failures:
+            failed.append(self)
+            raise PermissionError("in use")
+        return unlink(self, *args, **kwargs)
+
+    try:
+        assert store.compute(source, "t").rows == 2
+        (csvs / "b.csv").write_text("i\n3\n")
+        with patch.object(Path, "unlink", failing):
+            with pytest.raises(OSError):
+                store.invalidate(source, "t")
+            assert store.compute(source, "t").rows == 3
+        assert len(failed) == failures
+        # The fresh profile replaced the old file.
+        assert TableStatsStore(cache_dir=cache).compute(source, "t").rows == 3
+    finally:
+        source.close()
+
+
+@pytest.mark.parametrize("params", [[memoryview(b"abc")], {"b": memoryview(b"abc")}], ids=["positional", "named"])
+def test_uncopyable_bindings_reach_the_driver_unchanged(params):
+    sql = "SELECT octet_length(?) AS n" if isinstance(params, list) else "SELECT octet_length($b) AS n"
+    source = DuckDBSource(uri=":memory:")
+    derived = source.create_sql_expr_source({"v": sql}, params={"v": params})
+    store = TableStatsStore(cache_dir=None)
+    try:
+        stats = store.compute(derived, "v")
+        assert stats.rows == 1 and [col.name for col in stats.columns] == ["n"]
+        assert store.get(derived, "v") is None
+    finally:
+        source.close()
+
+
+async def test_queued_async_miss_joins_the_running_profile():
+    source = DuckDBSource(uri=":memory:", tables={"t": "SELECT 42 AS i", "other": "SELECT 1 AS j"})
+    # max_age=0 expires every entry at once, so only the running profile can be shared.
+    store = TableStatsStore(cache_dir=None, max_age=0, concurrency=1)
+    original = store.profiler.profile
+    entered, release = threading.Event(), threading.Event()
+    calls = []
+
+    def profile(src, table, *args, **kwargs):
+        calls.append(table)
+        if table == "t" and len(calls) == 1:
+            entered.set()
+            assert release.wait(10)
+        return original(src, table, *args, **kwargs)
+
+    try:
+        with patch.object(store.profiler, "profile", side_effect=profile), ThreadPoolExecutor(1) as pool:
+            owner = pool.submit(store.compute, source, "t")
+            assert await asyncio.to_thread(entered.wait, 10)
+            # `other` holds the async slot, so `t` queues behind it.
+            background = store.schedule(source, ["other"])
+            waiting = asyncio.ensure_future(store.ensure(source, ["t"], timeout=10))
+            await asyncio.sleep(0)
+            release.set()
+            stats = await asyncio.wrap_future(owner)
+            assert (await waiting)["t"] is stats
+            await asyncio.gather(*background)
+        assert sorted(calls) == ["other", "t"]
+    finally:
+        source.close()
+
+
 class _Joins(dict):
     """Flights that count the callers joining a running computation."""
 

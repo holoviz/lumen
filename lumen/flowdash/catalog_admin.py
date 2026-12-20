@@ -1399,17 +1399,31 @@ class CatalogSettings(Viewer):
         visible = self._visible_tables(source)
         result: list[TableDetail] = []
 
+        def current() -> bool:
+            # Only the opening that started `pending`, not a refresh or a
+            # later opening of the same table, and only while the table is
+            # still listed, from the same source and readable.
+            row = self._row(ref, table)
+            return (
+                self.selected == (ref, table) and self._detail is not None
+                and self._detail.stats_pending is pending
+                and row is not None and row["source"] is source
+                and can_access_table(source, table, self.project.context or {}, app=self._app)
+            )
+
         def work():
             try:
                 stats = pending.result()
             except Exception:
+                return
+            if not current():
                 return
             # The awaited result is shown as is: a bound query's statistics
             # are not cached, so looking them up again would profile again.
             result.append(table_detail(source, table, visible=visible, ref=ref, stats=stats))
 
         def done():
-            if result and self.selected == (ref, table) and self._detail is not None and not self._enrich_panel.visible:
+            if result and current() and not self._enrich_panel.visible:
                 self._detail = result[0]
                 self._render_detail()
 

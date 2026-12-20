@@ -866,7 +866,11 @@ def table_detail(
         schema = {}
         detail.error = detail.error or safe_error(exc)
     # Document reads never share statistics, not even ones passed in.
-    store = None if document_read(source) else get_stats_store()
+    store = None
+    if document_read(source):
+        stats = None
+    else:
+        store = get_stats_store()
     if stats is None and store is not None:
         try:
             if compute_stats:

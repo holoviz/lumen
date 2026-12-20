@@ -397,24 +397,25 @@ class StatsAdapter:
                 relation = self.relation(table)
             except Exception as e:
                 relation = e
-            params = self.params(table)
+            params, uncopyable = self.params(table), None
             try:
                 params = copy.deepcopy(params)
             except Exception:
-                # Uncopyable bindings may change in place: an object never
-                # equals itself here, so the pin reads as inconsistent.
-                params = (params, object())
-            return self.definition(table), self.bare_name(table), relation, params
+                # Uncopyable bindings may change in place: an object that
+                # differs between the two reads makes the pin inconsistent,
+                # while the driver still receives the bindings themselves.
+                uncopyable = object()
+            return self.definition(table), self.bare_name(table), relation, params, uncopyable
 
         def comparable(pin):
-            definition, bare, relation, params = pin
+            definition, bare, relation, params, uncopyable = pin
             relation = repr(relation) if isinstance(relation, Exception) else relation
-            return definition, bare, relation, params
+            return definition, bare, relation, params, uncopyable
 
         self._pins = getattr(self, "_pins", {})
         self._pins.pop(table, None)
         first, second = read(), read()
-        self._pins[table] = first
+        self._pins[table] = first[:4]
         try:
             return bool(comparable(first) == comparable(second))
         except Exception:
@@ -2168,6 +2169,21 @@ class _Snapshot:
     bound: bool
 
 
+class _Flight:
+    """
+    The computation of one key and generation, which concurrent misses
+    join. Reserved when an async miss is queued and claimed by the first
+    caller that runs it, so callers queued behind a slot never profile again.
+    """
+
+    __slots__ = ("claimed", "future", "generation")
+
+    def __init__(self, generation: tuple):
+        self.generation = generation
+        self.future: Future = Future()
+        self.claimed = False
+
+
 #: Profiling runs here rather than in the event loop's default executor,
 #: which also serves LLM tool calls and query execution.
 _PROFILE_EXECUTOR = ThreadPoolExecutor(max_workers=8, thread_name_prefix="lumen-table-stats")
@@ -2237,7 +2253,10 @@ class TableStatsStore(param.Parameterized):
         self._join_locks: dict[str, threading.Lock] = {}
         # The result of the computation running for a key and generation,
         # which concurrent misses wait for instead of profiling again.
-        self._flights: dict[tuple, Future] = {}
+        self._flights: dict[tuple, _Flight] = {}
+        # Keys whose file invalidate() could not remove, which are never
+        # loaded until the file is removed or replaced by a fresh profile.
+        self._unremoved: set[tuple] = set()
         # Advanced by clear() and invalidate(), per database and per table,
         # so a computation that started before either never publishes.
         self._epoch = 0
@@ -2292,13 +2311,27 @@ class TableStatsStore(param.Parameterized):
                 if k[0] == identity and (table is None or k[1] == table)
             ]:
                 del self._tasks[key]
+            error = None
             for key in removed:
-                path = self._path(key)
-                if path is not None:
-                    try:
-                        path.unlink(missing_ok=True)
-                    except OSError as e:
-                        log_debug(f"[table_stats] could not remove cached stats for {key[1]!r}: {e}")
+                if not self._unlink(key):
+                    error = error or OSError(f"Could not remove cached statistics for {key[1]!r}.")
+        if error is not None:
+            raise error
+
+    def _unlink(self, key: tuple) -> bool:
+        """Remove the file of `key`, fencing it from _load when that fails."""
+        path = self._path(key)
+        if path is None:
+            return True
+        with self._lock:
+            try:
+                path.unlink(missing_ok=True)
+            except OSError as e:
+                log_debug(f"[table_stats] could not remove cached stats for {key[1]!r}: {e}")
+                self._unremoved.add(key)
+                return False
+            self._unremoved.discard(key)
+            return True
 
     # Keys ----------------------------------------------------------------------
 
@@ -2439,7 +2472,7 @@ class TableStatsStore(param.Parameterized):
 
     def _load(self, key: tuple, adapter: StatsAdapter, table: str, generation: tuple) -> TableStats | None:
         path = self._path(key)
-        if path is None or not path.exists():
+        if path is None or (key in self._unremoved and not self._unlink(key)) or not path.exists():
             return None
         try:
             stats = TableStats.from_dict(json.loads(path.read_text(encoding="utf-8")))
@@ -2471,6 +2504,7 @@ class TableStatsStore(param.Parameterized):
             with self._lock:
                 if self._generation(key) == generation:
                     os.replace(tmp, path)
+                    self._unremoved.discard(key)
                     return
             tmp.unlink(missing_ok=True)
         except OSError as e:
@@ -2536,25 +2570,50 @@ class TableStatsStore(param.Parameterized):
             return cached
         # Callers that miss while a computation for the same key and
         # generation runs wait for its result, cached or not.
+        flight = self._flight(key)
+        if not self._claim(flight):
+            return flight.future.result()
+        return self._fly(source, table, snapshot, flight)
+
+    def _flight(self, key: tuple) -> _Flight:
+        """The flight of `key` in its current generation, reserved if none is."""
         with self._lock:
             generation = self._generation(key)
-            flight = (key, generation)
-            future = self._flights.get(flight)
-            if owner := future is None:
-                future = self._flights[flight] = Future()
-        if not owner:
-            return future.result()
+            if (flight := self._flights.get((key, generation))) is None:
+                flight = self._flights[(key, generation)] = _Flight(generation)
+            return flight
+
+    def _claim(self, flight: _Flight) -> bool:
+        """Whether the caller runs `flight`, rather than waiting for its result."""
+        with self._lock:
+            if flight.claimed:
+                return False
+            flight.claimed = True
+            # A running future cannot be cancelled by a waiter.
+            flight.future.set_running_or_notify_cancel()
+            return True
+
+    def _release(self, key: tuple, flight: _Flight) -> None:
+        with self._lock:
+            if self._flights.get((key, flight.generation)) is flight:
+                del self._flights[(key, flight.generation)]
+
+    def _fly(
+        self, source: Source, table: str, snapshot: _Snapshot, flight: _Flight, validate: bool = False
+    ) -> TableStats:
+        """Run a claimed flight and resolve it for the callers waiting on it."""
+        key, adapter = snapshot.key, snapshot.adapter
         try:
-            stats = self._miss(source, table, snapshot, generation)
+            stats = self._lookup(key, adapter, table, validate="all") if validate else None
+            if stats is None:
+                stats = self._miss(source, table, snapshot, flight.generation)
         except BaseException as e:
-            future.set_exception(e)
+            flight.future.set_exception(e)
             raise
         else:
-            future.set_result(stats)
+            flight.future.set_result(stats)
         finally:
-            with self._lock:
-                if self._flights.get(flight) is future:
-                    del self._flights[flight]
+            self._release(key, flight)
         return stats
 
     def _miss(self, source: Source, table: str, snapshot: _Snapshot, generation: tuple) -> TableStats:
@@ -2698,23 +2757,38 @@ class TableStatsStore(param.Parameterized):
             with self._lock:
                 task = self._tasks.get(key)
                 if task is None or task.done() or task.get_loop() is not loop:
-                    task = loop.create_task(self._run(source, table, snapshot, key))
+                    # Reserved before the task queues for a slot, so a caller
+                    # that misses meanwhile runs it or waits for its result.
+                    flight = self._flight(key)
+                    task = loop.create_task(self._run(source, table, snapshot, key, flight))
                     self._tasks[key] = task
             futures[table] = task
         return ready, futures
 
-    async def _run(self, source, table, snapshot, key):
+    async def _run(self, source, table, snapshot, key, flight=None):
+        """
+        Compute `table`, running `flight` if no other caller claimed it
+        first, or else waiting for its result without taking a slot.
+        """
+        if flight is None:
+            run = functools.partial(self._compute, source, table, snapshot)
+        else:
+            run = functools.partial(self._fly, source, table, snapshot, flight, True)
         try:
-            # Tables wait for a slot here rather than in a worker thread, so
-            # a large catalog holds no threads while queued.
-            async with self._async_slot(snapshot.key[0]):
-                if snapshot.adapter.thread_bound:
-                    # Only the thread that created the data sees it, which
-                    # is normally the loop's; the statement timeout still
-                    # bounds how long the loop is blocked.
-                    return self._compute(source, table, snapshot)
-                loop = asyncio.get_running_loop()
-                return await loop.run_in_executor(_PROFILE_EXECUTOR, self._compute, source, table, snapshot)
+            if flight is None or not flight.claimed:
+                # Tables wait for a slot here rather than in a worker thread,
+                # so a large catalog holds no threads while queued.
+                async with self._async_slot(snapshot.key[0]):
+                    if flight is None or self._claim(flight):
+                        if snapshot.adapter.thread_bound:
+                            # Only the thread that created the data sees it,
+                            # which is normally the loop's; the statement
+                            # timeout still bounds how long the loop is blocked.
+                            return run()
+                        loop = asyncio.get_running_loop()
+                        return await loop.run_in_executor(_PROFILE_EXECUTOR, run)
+            # Shielded, so a cancelled waiter leaves the shared work running.
+            return await asyncio.shield(asyncio.wrap_future(flight.future))
         except Exception as e:
             log_debug(f"[table_stats] failed for {table!r}: {e}")
             return None
@@ -2728,6 +2802,9 @@ class TableStatsStore(param.Parameterized):
             with self._lock:
                 if current is not None and self._tasks.get(key) is current:
                     self._tasks.pop(key, None)
+                if flight is not None and not flight.claimed:
+                    # Cancelled while queued: nobody waits on an unclaimed flight.
+                    self._release(key, flight)
 
     async def ensure(
         self, source: Source, tables: list[str], timeout: float | None = None

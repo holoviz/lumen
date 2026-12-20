@@ -392,6 +392,46 @@ def test_drawer_shows_the_awaited_stats_without_computing_them_again(project, so
     assert calls == ["orders"]
 
 
+@pytest.mark.parametrize("then", ["refresh", "reopen"])
+def test_drawer_ignores_stats_awaited_by_an_earlier_opening(project, source, monkeypatch, then):
+    from concurrent.futures import Future
+
+    store = get_stats_store()
+    stale = store.compute(source, "orders")
+    store.invalidate(source, "orders")
+    pendings = [Future(), Future()]
+    monkeypatch.setattr(store, "compute_within", lambda src, table, timeout: (None, pendings[0]))
+    view = CatalogSettings(project, editable=True, app=Session(project, admin=True))
+    queued = []
+    monkeypatch.setattr(view, "_schedule", lambda work, done: queued.append((work, done)))
+
+    def run(index):
+        work, done = queued.pop(index)
+        work()
+        done()
+
+    view.open_table("shop", "orders")
+    run(0)
+    assert view._detail.stats_pending is pendings[0] and len(queued) == 1
+    if then == "reopen":
+        monkeypatch.setattr(store, "compute_within", lambda src, table, timeout: (None, pendings[1]))
+    source.tables = {**source.tables, "orders": TABLES["orders"].replace(
+        ", (3, 'open', NULL, '2026-01-03'), (4, 'open', 40, '2026-01-04')", ""
+    )}
+    if then == "refresh":
+        view.refresh_table("shop", "orders")
+    else:
+        view.open_table("shop", "orders")
+    # The refresh or the second opening, queued after the first opening's wait.
+    run(-1)
+    current = view._detail
+    assert current is not None and current.rows == 2
+    # The first opening's statistics, of 4 rows, arrive last and are dropped.
+    pendings[0].set_result(stale)
+    run(0)
+    assert view._detail is current and view._detail.stats is not stale
+
+
 def test_table_detail_and_drawer_show_table_stats_store_metrics(project, source):
     detail = table_detail(source, "orders")
     assert detail.stats is not None
