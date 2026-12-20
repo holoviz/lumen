@@ -204,10 +204,14 @@ def test_a_structured_form_reads_the_listed_table_of_the_same_case(tables, sql, 
     ('SELECT SUM(id) AS total FROM "analytics"."orders"', ["ANALYTICS.ORDERS", "analytics.orders"], "analytics.orders"),
     ("SELECT SUM(id) AS total FROM ANALYTICS..ORDERS", ["ANALYTICS.ORDERS"], None),
     ("SELECT SUM(id) AS total FROM ANALYTICS..ORDERS", None, None),
-    ("SELECT SUM(id) AS total FROM ANALYTICS.PUBLIC.ORDERS", ["PUBLIC.ORDERS"], "ANALYTICS.PUBLIC.ORDERS"),
+    ("SELECT SUM(id) AS total FROM ANALYTICS.PUBLIC.ORDERS", None, "ANALYTICS.PUBLIC.ORDERS"),
+    ("SELECT SUM(id) AS total FROM ANALYTICS.PUBLIC.ORDERS", ["PUBLIC.ORDERS"], None),
 ])
 def test_a_structured_form_keeps_each_qualifier_in_its_place(sql, tables, table):
-    """A catalog never becomes a schema; a name that cannot be kept leaves the query a SQL metric."""
+    """
+    A catalog never becomes a schema; a name that cannot be kept, or that
+    the source does not list slot for slot, leaves the query a SQL metric.
+    """
     shape, why = structured_form(sql, "snowflake", tables)
     if table is None:
         assert shape is None and "same table" in why
@@ -215,18 +219,13 @@ def test_a_structured_form_keeps_each_qualifier_in_its_place(sql, tables, table)
         assert why is None and shape["table"] == table
 
 
-def test_a_structured_form_keeps_the_qualifiers_a_temporary_table_shadows():
-    """A temporary ``sales`` shadows ``main.sales`` for the bare name, so the listed ``sales`` reads other rows."""
-    from lumen.flowdash.metrics import table_sql
-
-    duck = DuckDBSource(uri=":memory:")
-    duck._connection.execute("CREATE TABLE sales AS SELECT 11 AS id")
-    duck._connection.execute("CREATE TEMPORARY TABLE sales AS SELECT 22 AS id")
-    sql = "SELECT SUM(id) AS total FROM memory.main.sales"
+@pytest.mark.parametrize("sql", [
+    "SELECT SUM(id) AS total FROM main.sales", "SELECT SUM(id) AS total FROM memory.main.sales",
+])
+def test_a_structured_form_of_a_qualified_name_the_source_does_not_list_does_not_map(sql):
+    """A temporary ``sales`` may shadow ``main.sales`` for the bare name, so the listed ``sales`` never stands in."""
     shape, why = structured_form(sql, "duckdb", ["sales"])
-    assert why is None and shape["table"] == "memory.main.sales"
-    saved = duck._connection.execute(f"SELECT SUM(id) FROM ({table_sql(shape['table'], 'duckdb')})").fetchall()
-    assert saved == duck._connection.execute(sql).fetchall() == [(11,)]
+    assert shape is None and "lists no table" in why
 
 
 def test_a_structured_form_keeps_a_snowflake_catalog_without_a_schema_as_sql():
@@ -236,11 +235,14 @@ def test_a_structured_form_keeps_a_snowflake_catalog_without_a_schema_as_sql():
 
 @pytest.mark.parametrize("sql, table", [
     ("SELECT SUM(id) AS total FROM Sales", "Sales"), ("SELECT SUM(id) AS total FROM sales", "sales"),
-    ("SELECT SUM(id) AS total FROM ds.Sales", "ds.Sales"),
+    ("SELECT SUM(id) AS total FROM ds.Sales", None),
 ])
 def test_a_structured_form_keeps_the_case_of_a_bigquery_table(sql, table):
-    shape, why = structured_form(sql, "bigquery", ["sales"])
-    assert why is None and shape["table"] == table
+    shape, why = structured_form(sql, "bigquery", ["Sales", "sales"])
+    if table is None:
+        assert shape is None and "lists no table" in why
+    else:
+        assert why is None and shape["table"] == table
 
 
 def test_a_structured_form_with_two_matching_listed_tables_does_not_map():
@@ -265,6 +267,65 @@ def test_a_structured_form_reads_the_physical_table_its_query_reads():
             continue
         assert duck._connection.execute(f"SELECT SUM(id) FROM ({table_sql(shape['table'], 'duckdb')})").fetchall() == [
             (expected,)]
+
+
+@pytest.mark.parametrize("sql", [
+    "SELECT payload.sales.id AS bucket, COUNT(*) AS n FROM sales GROUP BY payload.sales.id",
+    "SELECT payload.id AS bucket, COUNT(*) AS n FROM sales GROUP BY payload.id",
+    "SELECT payload.id AS bucket, COUNT(*) AS n FROM sales GROUP BY id",
+    "SELECT main.sales.id AS bucket, COUNT(*) AS n FROM main.sales GROUP BY main.sales.id",
+])
+def test_a_query_grouping_by_a_path_into_a_column_does_not_map(sql):
+    shape, why = structured_form(sql, "duckdb", ["sales"])
+    assert shape is None and why
+
+
+@pytest.mark.parametrize("sql", [
+    "SELECT s.kind, COUNT(*) AS n FROM sales AS s GROUP BY s.kind",
+    "SELECT sales.kind, COUNT(*) AS n FROM sales GROUP BY kind",
+])
+def test_a_query_grouping_by_a_column_of_its_table_maps(sql):
+    shape, why = structured_form(sql, "duckdb", ["sales"])
+    assert why is None and shape["dimensions"] == {"kind": "kind"}
+
+
+class TestSalesDrafts:
+    """Drafts over ``sales`` (ids 11 and 22), each row with ``payload.sales.id`` 42."""
+
+    @pytest.fixture
+    def duck(self):
+        source = DuckDBSource(uri=":memory:", tables={"sales": "SELECT * FROM sales"})
+        source._connection.execute(
+            "CREATE TABLE sales AS SELECT id, {'sales': {'id': 42}} AS payload FROM (VALUES (11), (22)) t(id)"
+        )
+        return source
+
+    def draft(self, ops, sql):
+        ops.add_node("Lumen/source", {"ref": ops.ref}, name="src")
+        ops.add_node(SQL_ID, {"sql": sql}, name="query")
+        ops.connect("src.source", "query.source")
+        return derive_draft(ctx_of(ops, ops.instance_id("query")))
+
+    def preview_rows(self, ops, draft):
+        preview = preview_metric(draft.name, draft.definition, ops.editor.context)
+        assert preview.ok, preview.problems
+        return sorted(tuple(row) for row in preview.data.itertuples(index=False, name=None))
+
+    def test_a_grouped_path_is_kept_as_sql_and_previews_the_original_rows(self, ops):
+        sql = "SELECT payload.sales.id AS bucket, COUNT(*) AS n FROM sales GROUP BY payload.sales.id"
+        draft = self.draft(ops, sql)
+        assert not draft.structured and draft.definition["sql"] == sql
+        assert self.preview_rows(ops, draft) == [(42, 2)]
+
+    @pytest.mark.parametrize("shadowed", [False, True])
+    def test_an_unlisted_qualified_table_is_kept_as_sql(self, ops, duck, shadowed):
+        if shadowed:
+            duck._connection.execute("CREATE TEMPORARY TABLE sales AS SELECT 5 AS id")
+        sql = "SELECT SUM(id) AS total FROM main.sales"
+        draft = self.draft(ops, sql)
+        assert not draft.structured and draft.definition["sql"] == sql
+        assert "lists no table" in draft.notes[0]
+        assert self.preview_rows(ops, draft) == [(33,)]
 
 
 def test_a_query_renaming_its_table_columns_does_not_map():

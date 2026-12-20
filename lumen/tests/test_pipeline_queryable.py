@@ -1103,6 +1103,33 @@ class TestFiltersAreNeverDropped:
         assert p_new is p
         assert [u.column for u in unapplied] == ["region"]
 
+    @pytest.mark.parametrize("struct", [True, False], ids=["colliding_struct", "no_struct"])
+    def test_prefilter_refuses_a_query_reading_a_path_of_the_table_name(self, struct):
+        """
+        ``main.sales.payload.id`` reads table ``main.sales``, but a struct
+        ``main`` once the table is wrapped under its bare name.
+        """
+        pytest.importorskip("duckdb")
+        from lumen.sources.duckdb import DuckDBSource
+
+        src = DuckDBSource(uri=":memory:", tables={"sales": "SELECT * FROM sales"})
+        extra = ", {'sales': {'payload': {'id': 11}}} AS main" if struct else ""
+        src._connection.execute(
+            f"CREATE TABLE sales AS SELECT id, kind, {{'id': id}} AS payload{extra} "
+            "FROM (VALUES (22, 'a'), (11, 'b')) t(id, kind)"
+        )
+        from lumen.flowdash.metrics import MetricPreFilter
+
+        sql = ("WITH sales AS (SELECT count(*) AS total FROM main.sales) "
+               "SELECT main.sales.payload.id AS n, (SELECT total FROM sales) AS total FROM main.sales")
+        query = src.create_sql_expr_source({"q": sql}, materialize=False)
+        tables = {"sales": ["id", "kind", "payload", *(["main"] if struct else [])]}
+        p = Pipeline(source=query, table="q", sql_transforms=[MetricPreFilter(tables=tables, write="duckdb")])
+        assert _rows(p) == [(11, 2), (22, 2)]
+        p_new, unapplied = p.apply_filters([Predicate("kind", "eq", "a")])
+        assert p_new is p
+        assert [u.column for u in unapplied] == ["kind"]
+
     def test_prefilter_keeps_a_correlated_total_over_a_struct_of_the_table_name(self):
         """The reference ``sales.id`` is left as written, so it binds as in the original query."""
         sql = ("SELECT sales.id AS n, (SELECT count(*) FROM (SELECT 11 AS id, {'id': 11} AS sales) AS d "

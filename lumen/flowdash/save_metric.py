@@ -429,9 +429,10 @@ def structured_form(
     """
     ``sql`` as the table, measures and dimensions of a structured metric,
     or None and why it does not map: only ``SELECT <columns>, <aggregates>
-    FROM <table> GROUP BY <columns>`` does, each aggregate named. The
-    table is the one of ``tables``, the source's, it reads (see
-    ``listed_name``), else as written, with its schema.
+    FROM <table> GROUP BY <columns>`` does, each aggregate named and each
+    column one of the table's. The table is the one of ``tables``, the
+    source's, with the same catalog, schema and name; without ``tables``
+    it is the name as written, with its schema.
     """
     try:
         parsed = sqlglot.parse_one(sql, read=dialect)
@@ -456,15 +457,16 @@ def structured_form(
     group = parsed.args.get("group")
     if group is not None and any(value for key, value in group.args.items() if key != "expressions"):
         return None, "it groups by ROLLUP, CUBE or GROUPING SETS"
-    keys = {k.name for k in (group.expressions if group is not None else []) if isinstance(k, exp.Column)}
+    owner = source.this.alias_or_name.lower()
+    keys = {k.name for k in (group.expressions if group is not None else []) if _table_column(k, owner)}
     if group is not None and len(keys) != len(group.expressions):
-        return None, "it groups by an expression"
+        return None, "it groups by an expression or a path into a column"
     measures: dict[str, Any] = {}
     dimensions: dict[str, Any] = {}
     for item in parsed.expressions:
         inner = item.this if isinstance(item, exp.Alias) else item
         name = item.alias_or_name
-        if isinstance(inner, exp.Column) and inner.name in keys:
+        if _table_column(inner, owner) and inner.name in keys:
             if not _NAME.fullmatch(name):
                 return None, f"column {name!r} is not a plain name"
             dimensions[name] = inner.name if name == inner.name else {"column": inner.name}
@@ -483,10 +485,25 @@ def structured_form(
         return None, "it computes no aggregate"
     if set(keys) - {d if isinstance(d, str) else d["column"] for d in dimensions.values()}:
         return None, "it groups by a column it does not select"
-    table = _metric_table(source.this, dialect, tables or ())
+    table = _metric_table(source.this, dialect, tables)
     if table is None:
-        return None, f"a metric's table cannot name {source.this.sql(dialect=dialect)} so that it reads the same table"
+        written = source.this.sql(dialect=dialect)
+        if tables is not None:
+            return None, f"the source lists no table that is exactly {written}, so a metric's table cannot read the same table"
+        return None, f"a metric's table cannot name {written} so that it reads the same table"
     return {"table": table, "measures": measures, **({"dimensions": dimensions} if dimensions else {})}, None
+
+
+def _table_column(node: exp.Expression, owner: str) -> bool:
+    """
+    Whether ``node`` names a column of the table read as ``owner``: bare,
+    or qualified by ``owner`` alone. ``payload.id`` or ``main.sales.id``
+    may be a path into a struct column, which a dimension cannot keep.
+    """
+    return (
+        isinstance(node, exp.Column) and isinstance(node.this, exp.Identifier)
+        and not node.args.get("db") and not node.args.get("catalog") and node.table.lower() in ("", owner)
+    )
 
 
 def _read_as(table: exp.Table, dialect: str | None) -> tuple[str, str, str]:
@@ -502,20 +519,20 @@ def _read_as(table: exp.Table, dialect: str | None) -> tuple[str, str, str]:
     return table.catalog, table.db, table.name
 
 
-def _metric_table(table: exp.Table, dialect: str | None, tables: Sequence[str]) -> str | None:
+def _metric_table(table: exp.Table, dialect: str | None, tables: Sequence[str] | None) -> str | None:
     """
     The name a structured metric gives the table ``table`` reads, which
-    ``table_sql`` reads it by: the one of ``tables`` with the same catalog,
-    schema and name in ``dialect``, slot for slot, else the name as written
-    when ``table_sql`` reads it back the same. None when that cannot be
-    told, e.g. two listed tables match or the schema is left out between a
-    catalog and a name, as in Snowflake's ``ANALYTICS..ORDERS``. A listed
-    ``sales`` never stands in for ``main.sales``, which a temporary table of
-    that name may shadow.
+    ``table_sql`` reads it by: the one of ``tables``, when given, with the
+    same catalog, schema and name in ``dialect``, slot for slot, else the
+    name as written when ``table_sql`` reads it back the same. None when
+    that cannot be told, e.g. no listed table or two match, or the schema
+    is left out between a catalog and a name, as in Snowflake's
+    ``ANALYTICS..ORDERS``. A listed ``sales`` never stands in for
+    ``main.sales``, which a temporary table of that name may shadow.
     """
     key = _read_as(table, dialect)
-    listed = [t for t in tables if _read_as(listed_table(t), dialect) == key]
-    if listed:
+    if tables is not None:
+        listed = [t for t in tables if _read_as(listed_table(t), dialect) == key]
         return listed[0] if len(listed) == 1 else None
     written = [table.catalog, table.db, table.name]
     for parts in (written, list(key)):

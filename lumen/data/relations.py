@@ -203,23 +203,23 @@ class OuterRelations:
                 ):
                     arm.append((name, node))
             self.arms.append(arm)
-        # The names a column written with a schema or catalog qualifies, e.g. ``orders`` for
-        # ``main.orders.id`` or for the struct path ``payload.orders.id``.
-        self._qualified = {
-            column.table.lower() for column in parsed.find_all(exp.Column)
-            if column.args.get("db") or column.args.get("catalog")
-        }
+        # A column of three parts or more, e.g. ``main.orders.id`` or ``payload.orders.id``, may
+        # name a table by its schema or be a path into a struct column; which one the engine reads
+        # depends on the names in scope, and so may change once a table is wrapped.
+        self._paths = any(
+            column.args.get("db") or column.args.get("catalog") for column in parsed.find_all(exp.Column)
+        )
 
     def supported(self, table: exp.Table) -> bool:
         """
         Whether a filtered subquery of ``table`` can stand in for it: it is
-        a plain name, with an alias at most, and no column in the query is
-        written with a schema or catalog before its name or alias, as
-        ``main.orders.id`` is, since the subquery is named by its bare name
-        and such a column would no longer bind to it, or bind elsewhere
-        once its qualifiers were stripped.
+        a plain name, with an alias at most, and every column in the query
+        is bare or qualified once, as ``id`` and ``o.id`` are. The subquery
+        is named by the table's bare name or alias, so ``main.orders.id``
+        would no longer bind to it, and could bind to a struct column
+        ``main`` instead; no query with such a column is rewritten.
         """
-        return _plain_table(table) and not {table.name.lower(), table.alias_or_name.lower()} & self._qualified
+        return _plain_table(table) and not self._paths
 
     def references(self, tables: Collection[str] | None = None) -> list[tuple[str, exp.Table]]:
         """The references to ``tables``, else to any table, which a filter can narrow (see ``supported``)."""

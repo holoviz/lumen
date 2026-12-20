@@ -497,6 +497,22 @@ def test_a_sql_metric_filter_on_a_table_a_struct_path_names_is_refused(struct):
         run(filtered_pipeline(pipeline, "region", "west"))
 
 
+@pytest.mark.parametrize("struct", [True, False], ids=["colliding_struct", "no_struct"])
+def test_a_sql_metric_filter_on_a_query_reading_a_path_of_the_table_name_is_refused(struct):
+    """``main.sales.payload.id`` reads table ``main.sales``, but a struct ``main`` once the table is wrapped."""
+    source = DuckDBSource(uri=":memory:", tables={"sales": "SELECT * FROM sales"})
+    extra = ", {'sales': {'payload': {'id': 11}}} AS main" if struct else ""
+    source._connection.execute(
+        f"CREATE TABLE sales AS SELECT id, kind, {{'id': id}} AS payload{extra} "
+        "FROM (VALUES (22, 'a'), (11, 'b')) t(id, kind)"
+    )
+    pipeline = sql_metric(source, "WITH sales AS (SELECT count(*) AS total FROM main.sales) "
+                                  "SELECT main.sales.payload.id AS n, (SELECT total FROM sales) AS total FROM main.sales")
+    assert sorted(run(pipeline)) == [(11, 2), (22, 2)]
+    with pytest.raises(ValueError, match="kind"):
+        run(filtered_pipeline(pipeline, "kind", "a"))
+
+
 def test_a_sql_metric_filter_refuses_a_column_it_cannot_bind(orders):
     sql = "SELECT main.orders.id FROM main.orders UNION ALL SELECT main.orders.id FROM main.orders ORDER BY main.orders.id"
     with pytest.raises(ValueError, match="region"):
