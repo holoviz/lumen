@@ -45,7 +45,6 @@ from panel.ui import (
     Alert, Button, Card, ChatInterface, CodeEditor, Column, Markdown, Row,
     Vega,
 )
-from panel_flowdash.ui.text import escape_markdown, markdown_pane, text_alert
 from pydantic import TypeAdapter
 from sqlglot import exp
 
@@ -66,6 +65,7 @@ from ..util import (
 from ..views import VegaLiteView, View, hvPlotView
 from ..views.base import GRIDDED_KINDS, hvPlotBaseView, hvPlotUIView
 from ._agent_backend import AgentBackend, AgentState, questions_only
+from ._text import escape_markdown, markdown_pane, text_alert
 from .export import format_output, make_md_cell, make_preamble
 from .models import _check_options, as_model
 from .selection import about, ask_box, watch_clicks

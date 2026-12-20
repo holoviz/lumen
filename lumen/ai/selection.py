@@ -17,10 +17,10 @@ from panel.pane import HoloViews  # Base of classic and panel.ui panes.
 from panel.ui import (
     Button, Column, Row, Vega,
 )
-from panel_flowdash.ui.text import escape_markdown, markdown_pane, text_alert
 
 from ..util import as_pandas, geometry_columns
 from ..views import View
+from ._text import escape_markdown, markdown_pane, text_alert
 from .sharing import shares_values, sharing
 from .utils import format_error
 
