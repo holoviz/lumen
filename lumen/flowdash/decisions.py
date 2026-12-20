@@ -224,6 +224,18 @@ class LumenDecisionProvider:
         self._runs: dict[int, int] = {}
         self._retired: dict[int, DecisionModel] = {}
 
+    def _project_ai(self) -> Mapping[str, Any] | None:
+        return self._ai() if callable(self._ai) else self._ai
+
+    @property
+    def cache_identity(self) -> tuple[str, str | None, str]:
+        """FlowDash looks up answers before it calls the provider or builds a client."""
+        from ..agent.decisions import _provider_identity
+
+        if self._model_id is None:
+            return _provider_identity(self.model)
+        return _provider_identity(self._model_id, self._project_ai())
+
     async def decision_model(self) -> DecisionModel:
         """Return the decision model, made from the ``ai:`` section as it is now."""
         async with self._lock:
@@ -236,7 +248,7 @@ class LumenDecisionProvider:
 
         if self._model_id is None:
             return self._built
-        ai = self._ai() if callable(self._ai) else self._ai
+        ai = self._project_ai()
         config = json.dumps(provider_config(ai, self._model_id.partition(":")[0]), sort_keys=True, default=str)
         if self._built is None or config != self._built_with:
             previous, self._built = self._built, decision_model(self.model, ai)
