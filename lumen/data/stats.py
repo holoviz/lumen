@@ -27,6 +27,7 @@ real data values (ranges, frequent values, examples); set
 from __future__ import annotations
 
 import asyncio
+import copy
 import datetime as dt
 import decimal
 import functools
@@ -41,12 +42,13 @@ import uuid
 import weakref
 
 from collections import OrderedDict
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import (
     Future, ThreadPoolExecutor, TimeoutError as FutureTimeout,
 )
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Any
 from urllib.parse import unquote
 
@@ -374,9 +376,26 @@ class StatsAdapter:
     #: Whether min/max from `metadata_stats` are exact rather than estimates.
     exact_metadata_ranges = False
 
+    #: Per table, the definition, bare name, relation and parameters fixed by `pin`.
+    _pinned: Mapping[str, tuple[str, str | None, str | None, Any]] = MappingProxyType({})
+
     def __init__(self, source: Source):
         self.source = source
         self.dialect = getattr(source, "dialect", None)
+
+    def pin(self, table: str, params: Any) -> None:
+        """
+        Fix `table`'s definition and relation as they are now, and its
+        bound parameters to `params`, so rebinding the source cannot change
+        what this adapter reads.
+        """
+        definition, bare = self.definition(table), self.bare_name(table)
+        try:
+            relation = self.relation(table)
+        except Exception:
+            # Sources without SQL have no relation; reading it raises again.
+            relation = None
+        self._pinned = {**self._pinned, table: (definition, bare, relation, params)}
 
     # Identity ---------------------------------------------------------------
 
@@ -385,6 +404,8 @@ class StatsAdapter:
         return None
 
     def definition(self, table: str) -> str:
+        if (pinned := self._pinned.get(table)) is not None:
+            return pinned[0]
         tables = getattr(self.source, "tables", None)
         # Non-SQL sources may map names to DataFrames, whose repr is no definition.
         if isinstance(tables, dict) and isinstance(tables.get(table), str):
@@ -416,6 +437,8 @@ class StatsAdapter:
 
     def bare_name(self, table: str) -> str | None:
         """The physical table name if `table` is not defined by an expression."""
+        if (pinned := self._pinned.get(table)) is not None:
+            return pinned[1]
         tables = getattr(self.source, "tables", None)
         definition = tables[table] if isinstance(tables, dict) and table in tables else table
         if not isinstance(definition, str):
@@ -428,11 +451,15 @@ class StatsAdapter:
 
     def relation(self, table: str) -> str:
         """A FROM-clause item for `table`."""
+        if (pinned := self._pinned.get(table)) is not None and pinned[2] is not None:
+            return pinned[2]
         if name := self.bare_name(table):
             return _quote_qualified(name, self.dialect)
         return f"({self.source.get_sql_expr(table)}) {self.alias('lumen_t')}"
 
     def params(self, table: str):
+        if (pinned := self._pinned.get(table)) is not None:
+            return pinned[3]
         return (getattr(self.source, "table_params", None) or {}).get(table) or None
 
     # Dialect -------------------------------------------------------------------
@@ -1280,13 +1307,19 @@ class TableProfiler(param.Parameterized):
     max_bytes_billed = param.Integer(default=10 * 1024**3, allow_None=True, doc="""
         Per-query cap on bytes billed for BigQuery statistics queries.""")
 
-    def profile(self, source: Source, table: str, budget: _Budget | None = None) -> TableStats:
+    def profile(
+        self, source: Source, table: str, budget: _Budget | None = None, adapter: StatsAdapter | None = None
+    ) -> TableStats:
+        """
+        Profile `table` of `source`, through `adapter` when given, e.g. one
+        pinned to the definition and parameters the result is cached under.
+        """
         budget = budget or _Budget(None)
         with budget:
-            return self._profile(source, table, budget)
+            return self._profile(source, table, budget, adapter)
 
-    def _profile(self, source: Source, table: str, budget: _Budget) -> TableStats:
-        adapter = get_adapter(source, self.max_bytes_billed)
+    def _profile(self, source: Source, table: str, budget: _Budget, adapter: StatsAdapter | None = None) -> TableStats:
+        adapter = adapter or get_adapter(source, self.max_bytes_billed)
         stats = TableStats(table=table, computed_at=time.time())
         relation = adapter.relation(table)
         params = adapter.params(table)
@@ -2097,28 +2130,47 @@ class _Unkeyable(Exception):
 
 
 def _canonical(value: Any) -> Any:
-    # Tagged with the type, since 1, 1.0, True and "1" bind differently.
+    # Tagged with the exact type, since 1, 1.0, True, "1" and np.int64(1)
+    # may bind differently; subclasses may bind differently again.
+    kind = type(value)
     if isinstance(value, np.generic):
-        value = value.item()
+        # Drivers receive the NumPy scalar itself, so dtype and raw bytes.
+        if value.dtype.kind not in "biufcmMSU":
+            raise _Unkeyable(kind.__name__)
+        return ["numpy", value.dtype.str, value.tobytes().hex()]
     if value is None:
         return ["null"]
-    if isinstance(value, bool):
+    if kind is bool:
         return ["bool", value]
-    if isinstance(value, int):
+    if kind is int:
         return ["int", str(value)]
-    if isinstance(value, float):
+    if kind is float:
         return ["float", repr(value)]
-    if isinstance(value, str):
+    if kind is str:
         return ["str", value]
-    if isinstance(value, bytes):
+    if kind is bytes:
         return ["bytes", value.hex()]
-    if isinstance(value, decimal.Decimal):
+    if kind is decimal.Decimal:
         return ["decimal", str(value)]
-    if isinstance(value, (dt.datetime, dt.date, dt.time)):
-        return [type(value).__name__, value.isoformat()]
-    if isinstance(value, (list, tuple)):
-        return ["list", [_canonical(v) for v in value]]
-    raise _Unkeyable(type(value).__name__)
+    if kind in (dt.datetime, dt.date, dt.time, pd.Timestamp):
+        return [kind.__name__, value.isoformat()]
+    if kind in (list, tuple):
+        return [kind.__name__, [_canonical(v) for v in value]]
+    raise _Unkeyable(kind.__name__)
+
+
+def _same(a: Any, b: Any) -> bool:
+    """Whether `a` and `b` are equal value for value with identical types."""
+    if type(a) is not type(b):
+        return False
+    if isinstance(a, (list, tuple)):
+        return len(a) == len(b) and all(_same(x, y) for x, y in zip(a, b, strict=True))
+    if isinstance(a, dict):
+        return a.keys() == b.keys() and all(_same(a[k], b[k]) for k in a)
+    try:
+        return (a == b) is True
+    except Exception:
+        return False
 
 
 def _binding(params: Any) -> str | None:
@@ -2128,8 +2180,11 @@ def _binding(params: Any) -> str | None:
     """
     if not params:
         return None
-    if isinstance(params, dict):
-        items = sorted((str(k), _canonical(v)) for k, v in params.items())
+    # The container's own type does not change how its values bind.
+    if isinstance(params, Mapping):
+        if any(type(k) is not str for k in params):
+            raise _Unkeyable("named parameters")
+        items = sorted((k, _canonical(v)) for k, v in params.items())
         return json.dumps(["named", items], separators=(",", ":"))
     if isinstance(params, (list, tuple)):
         return json.dumps(["positional", [_canonical(v) for v in params]], separators=(",", ":"))
@@ -2260,35 +2315,44 @@ class TableStatsStore(param.Parameterized):
             identity = self._identity(source, adapter)
         except Exception:
             return
-        removed: list[tuple] = []
+        # Prepared first, since reading definitions may call the source.
+        exact = []
+        for tbl in [table] if table is not None else tables:
+            try:
+                exact.append(self._key(source, tbl)[0])
+            except Exception:
+                continue
 
         def matches(key):
             return key[0] == identity and (table is None or key[1] == table)
 
+        # One step for new readers: a computation that starts after the
+        # generation advances finds neither the old entry nor its file.
         with self._lock:
             if table is None:
                 self._source_generations[identity] = self._source_generations.get(identity, 0) + 1
             else:
                 gen_key = (identity, table)
                 self._table_generations[gen_key] = self._table_generations.get(gen_key, 0) + 1
-            for key in [k for k in self._memory if matches(k)]:
+            removed = [k for k in self._memory if matches(k)]
+            for key in removed:
                 del self._memory[key]
-                removed.append(key)
             for key in [k for k in self._tasks if matches(k)]:
                 del self._tasks[key]
             for key in [k for k in self._inflight if matches(k)]:
                 del self._inflight[key]
-        for tbl in [table] if table is not None else tables:
-            try:
-                exact_key, _ = self._key(source, tbl)
-            except Exception:
-                continue
-            if exact_key not in removed:
-                removed.append(exact_key)
-        for key in removed:
-            path = self._path(key)
-            if path is not None:
-                path.unlink(missing_ok=True)
+            paths = {path for key in removed + exact if (path := self._path(key)) is not None}
+            if self.cache_dir is not None and not identity.startswith("memory:"):
+                prefix = self._bound_prefix(identity, table)
+                try:
+                    paths.update(Path(self.cache_dir).glob(f"{prefix}*.json"))
+                except OSError:
+                    pass
+            for path in paths:
+                try:
+                    path.unlink(missing_ok=True)
+                except OSError as e:
+                    log_debug(f"[table_stats] could not remove {path}: {e}")
 
     # Keys ----------------------------------------------------------------------
 
@@ -2336,8 +2400,14 @@ class TableStatsStore(param.Parameterized):
             for key in [k for k in self._memory if k[3] in tokens]:
                 del self._memory[key]
 
-    def _isolated_binding(self, source: Source, table: str, params: Any) -> str:
-        """A memory-only key for parameters with no canonical form, minted per source and value."""
+    def _isolated_binding(self, source: Source, table: str, snapshot: Any, detached: bool) -> str:
+        """
+        A memory-only key for parameters with no canonical form, minted per
+        source and reused while the parameters equal the last snapshot.
+        """
+        if not detached:
+            # Could not be copied, so a change would go unnoticed.
+            return f"isolated:{uuid.uuid4().hex}"
         with self._lock:
             try:
                 tokens = self._isolated.get(source)
@@ -2348,22 +2418,32 @@ class TableStatsStore(param.Parameterized):
                 # Not weakly referenceable, so nothing could share the entry.
                 return f"isolated:{uuid.uuid4().hex}"
             held, token = tokens.get(table, (None, None))
-            if token is None or held is not params:
+            if token is None or not _same(held, snapshot):
                 token = f"isolated:{uuid.uuid4().hex}"
-                tokens[table] = (params, token)
+                # A copy of its own, so nothing the driver does to the
+                # snapshot it receives can make it match.
+                tokens[table] = (copy.deepcopy(snapshot), token)
             return token
 
     def _key(self, source: Source, table: str) -> tuple[tuple, StatsAdapter]:
         """
         The key of `table`'s statistics in memory, in flight and on disk:
-        database identity, table, definition and bound parameters.
+        database identity, table, definition and bound parameters. The
+        adapter is pinned to that definition and a copy of the parameters,
+        so whatever is computed through it matches the key even if the
+        source is rebound meanwhile.
         """
         adapter = self._adapter(source)
         params = adapter.params(table)
         try:
-            binding = _binding(params)
+            snapshot, detached = copy.deepcopy(params), True
+        except Exception:
+            snapshot, detached = params, False
+        adapter.pin(table, snapshot)
+        try:
+            binding = _binding(snapshot)
         except _Unkeyable:
-            binding = self._isolated_binding(source, table, params)
+            binding = self._isolated_binding(source, table, snapshot, detached)
         return (self._identity(source, adapter), table, adapter.definition(table), binding), adapter
 
     def _generation(self, key: tuple) -> tuple[int, int, int]:
@@ -2383,10 +2463,23 @@ class TableStatsStore(param.Parameterized):
         # store configured differently never loads another store's entries.
         p = self.profiler
         settings = [p.exact_row_limit, p.sample_rows, p.group_by_row_limit, p.enum_limit, p.top_values, p.seed]
-        # Unbound tables keep the digest they had before bindings were keyed.
-        parts = [identity, table, definition] + ([] if binding is None else [binding])
-        digest = hashlib.sha1(json.dumps([*parts, settings], default=str).encode()).hexdigest()
-        return Path(self.cache_dir) / f"{digest}.json"
+        # Unbound tables keep the name they had before bindings were keyed.
+        if binding is None:
+            digest = hashlib.sha1(json.dumps([identity, table, definition, settings], default=str).encode()).hexdigest()
+            return Path(self.cache_dir) / f"{digest}.json"
+        digest = hashlib.sha1(json.dumps([identity, table, definition, binding, settings], default=str).encode()).hexdigest()
+        return Path(self.cache_dir) / f"{self._bound_prefix(identity, table)}{digest}.json"
+
+    @staticmethod
+    def _bound_prefix(identity: str, table: str | None = None) -> str:
+        """
+        The file name prefix of every bound entry of a database, or of one
+        of its tables, so invalidation finds variants no longer in memory.
+        """
+        def short(value):
+            return hashlib.sha1(json.dumps(value).encode()).hexdigest()[:16]
+        prefix = f"b-{short(identity)}-"
+        return prefix if table is None else f"{prefix}{short([identity, table])}-"
 
     @staticmethod
     def _fingerprint(signature: str | None, token: str | None) -> str:
@@ -2477,21 +2570,32 @@ class TableStatsStore(param.Parameterized):
         return stats
 
     def _persist(self, path: Path, key: tuple, stats: TableStats, generation: tuple) -> None:
-        tmp = path.with_suffix(f".{uuid.uuid4().hex}.tmp")
+        tmp = None
         try:
-            path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-            with os.fdopen(fd, "w", encoding="utf-8") as f:
-                f.write(json.dumps(stats.to_dict(), default=str))
-            # Invalidation advances the generation under this lock before
-            # it unlinks, so either the check fails or the file is unlinked.
+            tmp = self._write_temporary(path, stats)
+            # Invalidation advances the generation and unlinks in one step
+            # under this lock, so a stale file is never put back.
             with self._lock:
                 if self._generation(key) == generation:
                     os.replace(tmp, path)
             tmp.unlink(missing_ok=True)
         except OSError as e:
-            tmp.unlink(missing_ok=True)
+            if tmp is not None:
+                tmp.unlink(missing_ok=True)
             log_debug(f"[table_stats] could not persist stats for {stats.table!r}: {e}")
+
+    @staticmethod
+    def _write_temporary(path: Path, stats: TableStats) -> Path:
+        tmp = path.with_suffix(f".{uuid.uuid4().hex}.tmp")
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        try:
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                f.write(json.dumps(stats.to_dict(), default=str))
+        except OSError:
+            tmp.unlink(missing_ok=True)
+            raise
+        return tmp
 
     # Computation ---------------------------------------------------------------
 
@@ -2534,6 +2638,10 @@ class TableStatsStore(param.Parameterized):
         the same key wait for one computation.
         """
         key, adapter = self._key(source, table)
+        return self._compute_shared(source, table, key, adapter)
+
+    def _compute_shared(self, source: Source, table: str, key: tuple, adapter: StatsAdapter) -> TableStats:
+        """Compute `key` through `adapter`, pinned to it, or wait for whoever already is."""
         if (cached := self._lookup(key, adapter, table, validate="all")) is not None:
             return cached
         with self._lock:
@@ -2576,7 +2684,7 @@ class TableStatsStore(param.Parameterized):
             # the entry with a stale token, so the next lookup recomputes.
             token = self._token(adapter, table)
             if hasattr(source, "execute"):
-                stats = self.profiler.profile(source, table, self._budget(key[0]))
+                stats = self.profiler.profile(source, table, self._budget(key[0]), adapter)
             else:
                 stats = self._from_schema(source, table)
         if not stats.columns:
@@ -2694,12 +2802,12 @@ class TableStatsStore(param.Parameterized):
             with self._lock:
                 task = self._tasks.get(key)
                 if task is None or task.done() or task.get_loop() is not loop:
-                    task = loop.create_task(self._run(source, table, key))
+                    task = loop.create_task(self._run(source, table, key, adapter))
                     self._tasks[key] = task
             futures[table] = task
         return ready, futures
 
-    async def _run(self, source, table, key):
+    async def _run(self, source, table, key, adapter):
         try:
             with self._lock:
                 shared = self._inflight.get(key)
@@ -2708,13 +2816,15 @@ class TableStatsStore(param.Parameterized):
             # Tables wait for a slot here rather than in a worker thread, so
             # a large catalog holds no threads while queued.
             async with self._async_slot(key[0]):
-                if self._adapter(source).thread_bound:
+                if adapter.thread_bound:
                     # Only the thread that created the data sees it, which
                     # is normally the loop's; the statement timeout still
                     # bounds how long the loop is blocked.
-                    return self.compute(source, table)
+                    return self._compute_shared(source, table, key, adapter)
                 loop = asyncio.get_running_loop()
-                return await loop.run_in_executor(_PROFILE_EXECUTOR, self.compute, source, table)
+                return await loop.run_in_executor(
+                    _PROFILE_EXECUTOR, self._compute_shared, source, table, key, adapter
+                )
         except Exception as e:
             log_debug(f"[table_stats] failed for {table!r}: {e}")
             return None
