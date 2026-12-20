@@ -194,7 +194,7 @@ class View(MultiTypeComponent, Viewer):
     pipeline = param.ClassSelector(class_=Pipeline, doc="""
         The data pipeline that drives the View.""")
 
-    rerender = param.Event(default=False, doc="""
+    rerender = param.Event(default=False, serializable=False, doc="""
         An event that is triggered whenever the View requests a re-render.""")
 
     selection_group = param.String(default=None, doc="""
@@ -227,7 +227,6 @@ class View(MultiTypeComponent, Viewer):
     _supports_selections: ClassVar[bool] = False
 
     # Validation attributes
-    _internal_params: ClassVar[list[str]] = ['name', 'rerender']
     _legacy_params: ClassVar[list[str]] = ['sql_transforms', 'source', 'table', 'transforms']
     _valid_keys: ClassVar[list[str] | Literal['params'] | None] = 'params'
 

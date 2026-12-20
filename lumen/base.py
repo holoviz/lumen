@@ -47,10 +47,6 @@ class Component(Parameterized):
     # Whether the component allows references
     _allows_refs: ClassVar[bool] = True
 
-    # Parameters that are computed internally and are not part of the
-    # component specification
-    _internal_params: ClassVar[list[str]] = ['name']
-
     # Deprecated parameters that are still allowed as spec keys
     _legacy_params: ClassVar[list[str]] = []
 
@@ -361,9 +357,21 @@ class Component(Parameterized):
     ##################################################################
 
     @classproperty
+    def _internal_params(cls) -> list[str]:
+        """
+        Parameters left out of the component specification: ``name``
+        and every parameter declared with ``serializable=False``.
+        """
+        return [
+            p for p, pobj in cls.param.objects('existing').items()
+            if p == 'name' or not pobj.serializable
+        ]
+
+    @classproperty
     def _valid_keys_(cls) -> list[str] | None:
         if cls._valid_keys == 'params':
-            valid = [p for p in cls.param if p not in cls._internal_params]
+            internal = cls._internal_params
+            valid = [p for p in cls.param if p not in internal and cls.param[p].serializable]
         else:
             valid = cls._valid_keys
         return valid if valid is None else valid + cls._legacy_params
@@ -618,13 +626,14 @@ class Component(Parameterized):
             Declarative specification of this component.
         """
         spec = {}
+        internal = self._internal_params
         for p, value in self.param.values().items():
             pobj = self.param[p]
             try:
                 is_equal = value is pobj.default or value == pobj.default
             except Exception:
                 is_equal = False
-            if p in self._internal_params or is_equal:
+            if p in internal or not pobj.serializable or is_equal:
                 continue
             elif self._is_component_key(p):
                 if value is None:
@@ -711,13 +720,14 @@ class MultiTypeComponent(Component):
 
     @classproperty
     def _valid_keys_(cls) -> list[str | tuple[str, ...]] | None:
+        params = [p for p, pobj in cls.param.objects('existing').items() if pobj.serializable]
         if cls._valid_keys is None:
             valid = None
         elif cls._valid_keys == 'params':
-            valid = list(cls.param)
+            valid = params
         elif 'params' in cls._valid_keys:
             valid = cls._valid_keys.copy()
-            valid.extend(list(cls.param))
+            valid.extend(params)
         else:
             valid = cls._valid_keys.copy()
 

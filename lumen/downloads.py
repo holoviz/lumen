@@ -46,10 +46,9 @@ class Download(MultiTypeComponent, Viewer):
     size = param.Integer(default=18, doc="""
       The size of the download button.""")
 
-    view = param.Parameter(doc="Holds the current view.")
+    view = param.Parameter(serializable=False, doc="Holds the current view.")
 
     # Specification configuration
-    _internal_params: ClassVar[list[str]] = ['view', 'name']
     _required_keys: ClassVar[list[str | tuple[str, ...]]] = ['format']
     _validate_params: ClassVar[bool] = True
 

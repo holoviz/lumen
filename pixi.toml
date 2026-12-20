@@ -5,6 +5,8 @@ platforms = ["linux-64", "osx-arm64", "win-64"]
 # Name the PyPI packages the dev label's conda packages provide, so PyPI packages depending
 # on them (panel-flowdash, panel-agents, ...) do not install a second copy from PyPI.
 conda-pypi-map = { "pyviz/label/dev" = "pixi-dev-label-map.json" }
+# Builds Param from git, see [dependencies].
+preview = ["pixi-build"]
 
 [tasks]
 install = 'python -m pip install --no-deps --disable-pip-version-check -e .'
@@ -42,7 +44,9 @@ packaging = "*"
 pandas = "*"
 # TODO: Move Panel to conda-forge once 1.11.3 is out.
 panel = { version = ">=1.11.3a0", channel = "pyviz/label/dev" }
-param = { version = ">=2.5.0", channel = "conda-forge" }
+# Param 2.6 (holoviz/param#1282) is not released yet: remove both git overrides and go back
+# to conda-forge `>=2.6` when it ships.
+param = { git = "https://github.com/holoviz/param.git", rev = "7c2a7ee80381ad312ed4b6454e5b74f9d626883e" }
 pillow = ">=13.0.0"
 pip = "*"
 platformdirs = "*"
@@ -52,6 +56,11 @@ requests = "*"
 sqlglot = ">=26.26.0"
 tornado = "*"
 tqdm = "*"
+
+[pypi-dependencies]
+# pixi does not tell the PyPI solve that the git build above provides `param`, so PyPI packages
+# that need it would install Param 2.5.0 from PyPI over it. The same commit from git instead.
+param = { git = "https://github.com/holoviz/param.git", rev = "7c2a7ee80381ad312ed4b6454e5b74f9d626883e" }
 
 # fastmcp is the MCP client of both pydantic-ai's MCPToolset (FlowDash's MCP servers) and Lumen's
 # MCPTool, bounded to the range pydantic-ai-slim[mcp] supports; pydantic-ai-slim comes from conda-forge,

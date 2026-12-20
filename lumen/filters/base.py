@@ -35,7 +35,7 @@ class Filter(MultiTypeComponent):
 
     label = param.String(doc="A label for the Filter.")
 
-    schema = param.Dict(doc="""
+    schema = param.Dict(serializable=False, doc="""
         The JSON schema provided by the Source declaring information
         about the data to be filtered.""")
 
@@ -55,7 +55,6 @@ class Filter(MultiTypeComponent):
     __abstract = True
 
     # Specification configuration
-    _internal_params: ClassVar[list[str]] = ['name', 'schema']
     _requires_field: ClassVar[bool] = True
     _valid_keys: ClassVar[list[str] | Literal['params'] | None] = 'params'
 
@@ -269,8 +268,6 @@ class WidgetFilter(BaseWidgetFilter):
         the default inferred widget.""")
 
     filter_type: ClassVar[str] = 'widget'
-
-    _internal_params: ClassVar[list[str]] = ['name', 'schema']
 
     def __init__(self, **params):
         wtype = params.pop('widget', None)

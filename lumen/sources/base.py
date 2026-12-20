@@ -348,7 +348,7 @@ class Source(MultiTypeComponent):
         May be used to override the default _get_table_metadata
         implementation of the Source.""")
 
-    root = param.ClassSelector(class_=Path, precedence=-1, doc="""
+    root = param.ClassSelector(class_=Path, precedence=-1, serializable=False, doc="""
         Root folder of the cache_dir, default is config.root""")
 
     shared = param.Boolean(default=False, doc="""
@@ -374,13 +374,10 @@ class Source(MultiTypeComponent):
 
     __abstract = True
 
-    # Specification configuration
-    _internal_params: ClassVar[list[str]] = ['name', 'root']
-
     # Declare whether source supports SQL transforms
     _supports_sql: ClassVar[bool] = False
 
-    # Valid keys incude all parameters (except _internal_params)
+    # Specification configuration
     _valid_keys: ClassVar[list[str] | Literal['params'] | None] = 'params'
 
     @property
