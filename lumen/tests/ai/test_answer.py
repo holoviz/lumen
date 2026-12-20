@@ -2,6 +2,7 @@ import asyncio
 import base64
 import json
 import logging
+import re
 import subprocess
 import sys
 import threading
@@ -36,8 +37,8 @@ from lumen.ai.agents.sql import make_sql_model
 from lumen.ai.answer import (
     _LOOP_LOCK, Answer, _after_fork, _busy, _default_agents, _default_llm,
     _drop_exceptions, _env_llm, _fingerprint, _loop, _planner, _planners,
-    _records, _resolve, _row_cap_hit, _run, _StatusLine, _type_key, aask, ask,
-    chat, clear_cache, configure,
+    _records, _resolve, _row_cap_hit, _run, _StatusLine, _type_key,
+    _write_tables, aask, ask, chat, clear_cache, configure,
 )
 from lumen.ai.config import QueryError, RetriesExceededError
 from lumen.ai.coordinator import Plan
@@ -2973,3 +2974,25 @@ async def test_aask_leaves_the_callers_agent_lists_alone(frame_source):
     for _ in range(2):
         await aask(frame_source, "How many rows?", llm=Named("A"), agents=[ChatAgent(), analysis])
     assert analysis.conditions == conditions
+
+
+def test_answer_export_keeps_table_files_in_the_data_folder(tmp_path):
+    from lumen.serializers import CSVSerializer
+
+    frame = pd.DataFrame({"x": [1, 2]})
+    names = ["../../outside", "it's", "sales", "Sales!"]
+    spec = [
+        {"type": "duckdb", "tables": {name: CSVSerializer().serialize(frame) for name in names}},
+        {"type": "duckdb", "tables": {"sales": CSVSerializer().serialize(frame)}},
+    ]
+    data_dir = tmp_path / "out" / "data"
+    data_dir.mkdir(parents=True)
+    _write_tables(spec, data_dir)
+
+    assert {p.parent for p in tmp_path.rglob("*.parquet")} == {data_dir}
+    expressions = [sql for source in spec for sql in source["tables"].values()]
+    assert len(set(expressions)) == len(expressions) == 5
+    for source in spec:
+        for sql in source["tables"].values():
+            (file,) = re.findall(r"read_parquet\('\$LUMEN_DATA/([A-Za-z0-9_-]+\.parquet)'\)", sql)
+            assert pd.read_parquet(data_dir / file)["x"].tolist() == [1, 2]

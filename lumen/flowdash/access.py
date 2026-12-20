@@ -26,7 +26,9 @@ access so a metric cannot silently bypass restrictions on its underlying data.
 from __future__ import annotations
 
 import logging
+import time
 import typing as t
+import weakref
 
 from collections.abc import (
     Callable, Collection, Mapping, Sequence,
@@ -44,9 +46,43 @@ logger = logging.getLogger(__name__)
 IDENTITY_KEY = "lumen.identity"
 ADMIN_KEY = "lumen.is_admin"
 
+# Seconds a session's admin status is trusted before the project file is read again.
+ADMIN_RECHECK = 30.0
+# When each session's admin status was last checked, and what it was.
+_ADMIN_CHECKED: weakref.WeakKeyDictionary[t.Any, tuple[float, bool]] = weakref.WeakKeyDictionary()
+
 ACCESS_KEYS = frozenset({"allow_users", "allow_groups", "deny_users", "deny_groups"})
 
 _UNSET: t.Any = object()
+
+def table_key(name: str) -> str:
+    """``name`` as table rules compare it: without surrounding space or quotes of any kind, ignoring case."""
+    return name.strip().strip("\"'`").strip().lower()
+
+
+class TableNames(frozenset):
+    """
+    Table names as the catalog configures them, matching a table however
+    its source lists it: ``"SALARIES" in TableNames({"salaries"})`` is true,
+    as for ``can_access_table``, so a list filtered by them never keeps a
+    table the rules name in another case (Snowflake lists its tables in
+    uppercase while YAML usually names them in lowercase). Only membership
+    and union ignore case; other set operations compare names as written.
+    """
+
+    def __new__(cls, names: t.Iterable[str] = ()):
+        self = super().__new__(cls, names)
+        self._keys = frozenset(table_key(name) for name in self if isinstance(name, str))
+        return self
+
+    def __contains__(self, name: object) -> bool:
+        return isinstance(name, str) and table_key(name) in self._keys
+
+    def __or__(self, other: t.Iterable[str]) -> TableNames:
+        return TableNames([*self, *other])
+
+    __ror__ = __or__
+
 
 # What a malformed raw ``access:`` mapping (one read outside the section loader,
 # which reports it) evaluates to: an allowlist naming no real user, so it is
@@ -92,12 +128,18 @@ def is_admin(app: t.Any) -> bool:
     if not callable(check):
         return False
     try:
-        return bool(check())
+        value = bool(check())
     except Exception as exc:
         from panel_flowdash.value_text import error_text
 
         logger.warning("Could not check whether this session is still an admin: %s", error_text(exc))
-        return False
+        value = False
+    # What session_is_admin trusts for a while, so a demotion found here holds there at once
+    try:
+        _ADMIN_CHECKED[app] = (time.monotonic(), value)
+    except TypeError:
+        pass
+    return value
 
 
 def session_identity(context: Mapping[str, t.Any] | None = None, *, app: t.Any = None) -> Identity | None:
@@ -118,9 +160,10 @@ def session_is_admin(context: Mapping[str, t.Any] | None = None, *, app: t.Any =
     """
     Whether the current session has admin privileges, from ``app`` or
     ``context`` (or ``dashboard_context()``), as found when the session
-    started: reading access is checked on every edit, so it does not read the
-    project file again. Saves and admin actions use ``is_admin``, which does.
-    Fails closed on errors.
+    started and checked again at most every ``ADMIN_RECHECK`` seconds:
+    reading access is checked on every edit, so it does not read the
+    project file each time. Saves and admin actions use ``is_admin``, which
+    does. Fails closed on errors.
     """
     if app is not None:
         return _session_admin(app)
@@ -141,14 +184,29 @@ def session_is_admin(context: Mapping[str, t.Any] | None = None, *, app: t.Any =
 
 
 def _session_admin(app: t.Any) -> bool:
-    """``app``'s admin status as found when its session started, False when it has none or the check fails."""
+    """
+    ``app``'s admin status as found when its session started, checked again
+    with the project file read at most every ``ADMIN_RECHECK`` seconds, so
+    an admin removed from the project stops reading what only admins may
+    within that time. False when it has none or a check fails.
+    """
     try:
-        return bool(getattr(app, "is_admin", False))
+        started = bool(getattr(app, "is_admin", False))
     except Exception as exc:
         from panel_flowdash.value_text import error_text
 
         logger.warning("Could not check session admin status: %s", error_text(exc))
         return False
+    if not started or not callable(getattr(app, "still_admin", None)):
+        return started
+    now = time.monotonic()
+    try:
+        checked = _ADMIN_CHECKED.get(app)
+    except TypeError:
+        checked = None
+    if checked is not None and now - checked[0] < ADMIN_RECHECK:
+        return checked[1]
+    return is_admin(app)
 
 
 class _LazyAdmin:
@@ -632,6 +690,19 @@ def can_access(
     return _admin_value(admin)
 
 
+def _app_context(app: t.Any) -> Mapping[str, t.Any]:
+    """
+    The context ``app`` serves its sessions from, for checks that run outside
+    a component (admin pages, background work), where ``dashboard_context()``
+    is empty and would otherwise drop the catalog's access rules.
+    """
+    for holder in ("editor", "project"):
+        context = getattr(getattr(app, holder, None), "context", None)
+        if context:
+            return context
+    return {}
+
+
 def _resolve_session(
     context: Mapping[str, t.Any] | None,
     *,
@@ -642,7 +713,7 @@ def _resolve_session(
     if context is None:
         from panel_flowdash import dashboard_context
 
-        context = dashboard_context()
+        context = dashboard_context() or _app_context(app)
     resolved_identity = session_identity(context, app=app) if identity is _UNSET else identity
     if admin is None:
         session = context
@@ -738,27 +809,55 @@ def _labelled_table_permissions(
     if not table_access:
         return []
     resolved = source if source is not None else (lookup_source(ref, context) if ref is not None else None)
-    target_norm = table.strip().strip('"').lower()
+    target_norm = table_key(table)
     if resolved is None:
         if ref is None:
             return []
         return [
             (ref, configured, perm)
             for configured, perm in (table_access.get(ref) or {}).items()
-            if not perm.is_empty and configured.lower() == target_norm
+            if not perm.is_empty and table_key(configured) == target_norm
         ]
     root = _root(resolved)
-    names = {target_norm}
-    if (target := _legacy_target(root, table)) is not None:
-        names.add(target.lower())
+    names = _table_spellings(root, table)
+    # A name the source does not declare may be a stored table a configured table's definition reads
+    declared = getattr(root, "tables", None)
+    stored = isinstance(declared, Mapping) and table not in TableNames(declared)
     perms: list[tuple[str, str, Permission]] = []
     for other, tables_map in table_access.items():
         if not ((ref is not None and other == ref) or lookup_source(other, context) is root):
             continue
         for configured, perm in tables_map.items():
-            if not perm.is_empty and configured.lower() in names:
+            if perm.is_empty:
+                continue
+            if table_key(configured) in names or (stored and _reads_through(root, configured, names)):
                 perms.append((other, configured, perm))
     return perms
+
+
+def _table_spellings(source: Source, table: str) -> set[str]:
+    """
+    The keys ``table`` may stand for on ``source``: as written, as the
+    source normalizes it before reading it (DuckDB strips quotes and
+    punctuation, e.g.) and the table an unlisted legacy view keeps.
+    """
+    names = {table_key(table)}
+    normalize = getattr(source, "normalize_table", None)
+    if callable(normalize):
+        try:
+            names.add(table_key(str(normalize(table))))
+        except Exception:
+            pass
+    if (target := _legacy_target(source, table)) is not None:
+        names.add(table_key(target))
+    return names
+
+
+def _reads_through(source: Source, configured: str, names: set[str]) -> bool:
+    """Whether one of ``names`` is a stored table the definition of ``configured`` on ``source`` reads."""
+    from .catalog import _with_legacy_names
+
+    return any(name in _with_legacy_names(source, {configured}) for name in names)
 
 
 def source_permissions(
@@ -824,10 +923,10 @@ def restricted_tables(
     app: t.Any = None,
     identity: t.Any = _UNSET,
     admin: bool | Callable[[], bool] | None = None,
-) -> frozenset[str]:
+) -> TableNames:
     """
     The tables of ``source`` (including legacy aliases) that the session is
-    not permitted to read.
+    not permitted to read, matching listed names in any case.
     """
     from .catalog import _with_legacy_names
     from .nodes import lookup_source
@@ -840,14 +939,12 @@ def restricted_tables(
     )
     root = _root(source)
     if not can_access_source(root, context, identity=resolved_identity, admin=resolved_admin):
-        try:
-            return frozenset(root.get_tables())
-        except Exception:
-            return frozenset()
+        # Every table, so a source that cannot list them raises rather than restricting none
+        return TableNames(root.get_tables())
     catalog = _catalog_of(context)
     table_access = getattr(catalog, "table_access", None)
     if not table_access:
-        return frozenset()
+        return TableNames()
     denied: set[str] = set()
     for ref, tables_map in table_access.items():
         if lookup_source(ref, context) is not root:
@@ -855,7 +952,7 @@ def restricted_tables(
         for table, perm in tables_map.items():
             if not can_access(perm, resolved_identity, admin=resolved_admin):
                 denied.add(table)
-    return _with_legacy_names(root, denied) if denied else frozenset()
+    return _with_legacy_names(root, denied) if denied else TableNames()
 
 
 def unauthorized_reads(
@@ -999,6 +1096,8 @@ def sql_access_denial(
         context = dashboard_context()
     if not has_access_rules(source, context):
         return None
+    if not can_access_source(source, context, app=app, identity=identity, admin=admin):
+        return access_denied_source(getattr(source, "name", None) or "this source"), []
     if reads := file_reads(sql, source):
         return access_denied_file_reads(reads), []
     if denied := unauthorized_reads(sql, source, context, app=app, identity=identity, admin=admin):
@@ -1305,6 +1404,7 @@ __all__ = [
     "session_is_admin",
     "source_permissions",
     "sql_access_denied",
+    "table_key",
     "table_permissions",
     "unauthorized_reads",
 ]

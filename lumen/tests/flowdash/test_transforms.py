@@ -241,6 +241,17 @@ def test_derived_expression_window_functions_are_allowed():
     assert check_derive_config({"column": "x", "expression": "Amount + 1"}, {}) is None
 
 
+@pytest.mark.parametrize("expression", [
+    "query_to_xml('SELECT * FROM salaries', true, true, '')",
+    "pg_read_file('/etc/passwd')",
+    "dblink('host=internal', 'SELECT 1')",
+    "which_secret('s3://bucket/x', 's3')",
+])
+def test_derived_expressions_cannot_call_functions_that_read_files_or_other_tables(expression):
+    with pytest.raises(ValueError, match=r"calls \w+\(\), which reads"):
+        parse_expression(f"amount + length({expression})", "postgres")
+
+
 def test_expression_type_falls_back_to_unknown():
     schema = {"amount": {"type": "integer"}, "sold": {"type": "string", "format": "datetime"},
               "Cap kw": {"type": "integer"}, "Price": {"type": "number"}}

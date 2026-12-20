@@ -392,16 +392,17 @@ class Metaset:
 
     def _without_unlisted_join(self, table_slug: str, col: ColumnStats) -> ColumnStats:
         """
-        `col` without an inferred reference to a table outside this catalog,
-        which may be one the reader is not allowed to see; the inference
-        runs over every profiled table of the database.
+        `col` without a reference to a table outside this catalog, which
+        may be one the reader is not allowed to see: the inference runs over
+        every profiled table of the database, and a declared foreign key
+        names whichever table the database says.
         """
-        if not (col.references and col.references_inferred):
+        if not col.references:
             return col
         source, sep, _ = table_slug.rpartition(SOURCE_TABLE_SEPARATOR)
         prefix = source + sep
         if any(
-            slug.startswith(prefix) and col.references.startswith(slug_to_table_name(slug) + ".")
+            slug.startswith(prefix) and col.references.lower().startswith(slug_to_table_name(slug).lower() + ".")
             for slug in self.catalog
         ):
             return col

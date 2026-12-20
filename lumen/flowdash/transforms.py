@@ -40,7 +40,7 @@ from ..transforms.sql import SQLLimit, SQLTransform
 from ..util import as_pandas
 from .audit import query_source_of, reads_from
 from .checks import (
-    DENIED_FUNCTIONS, _function_name, _read, pipeline_columns,
+    _function_name, _read, denied_function, pipeline_columns,
 )
 from .choices import pipeline_column_types
 from .nodes import (
@@ -335,8 +335,8 @@ def parse_expression(expression: str, dialect: str) -> exp.Expression:
     """
     The one scalar SQL expression ``expression`` parsed, or ``ValueError``
     saying why it is not one: it must not be a query or read a table, use
-    an aggregate outside a window, name itself, or call a function in
-    ``DENIED_FUNCTIONS``.
+    an aggregate outside a window, name itself, or call a function
+    ``denied_function`` names.
     """
     read = _read(dialect)
     try:
@@ -358,8 +358,11 @@ def parse_expression(expression: str, dialect: str) -> exp.Expression:
     if parsed.find(exp.Query, exp.Table):
         raise ValueError("The expression may only read the input's columns, not a query or a table.")
     for func in parsed.find_all(exp.Func):
-        if _function_name(func) in DENIED_FUNCTIONS:
-            raise ValueError(f"The expression calls {_function_name(func)}(), which reads the engine's settings or environment.")
+        if denied_function(_function_name(func)):
+            raise ValueError(
+                f"The expression calls {_function_name(func)}(), which reads the engine's settings, "
+                "environment, files or other tables."
+            )
         if isinstance(func, exp.AggFunc) and not func.find_ancestor(exp.Window):
             raise ValueError("Aggregate in an aggregate node; an expression computes one value per row.")
     return parsed
