@@ -16,10 +16,13 @@ from lumen.flowdash.access import can_access_table, session_is_admin
 from lumen.flowdash.catalog_admin import CatalogSettings
 from lumen.flowdash.data import visible_dashboards
 from lumen.flowdash.data_section import DataPage
-from lumen.flowdash.home import _picked_tables, chip_id
+from lumen.flowdash.home import _picked_tables, chip_id, heuristic_questions
+from lumen.flowdash.metadata import enrich_table
 from lumen.flowdash.metrics_admin import MetricsSettings
+from lumen.flowdash.project import PROJECT_FILE
+from lumen.flowdash.source_registry import SourceRegistry
 
-from .test_access import FakeApp, _make_context
+from .test_access import HR_TABLES, FakeApp, _make_context
 
 
 class StaleAdmin(FakeApp):
@@ -118,3 +121,109 @@ def test_ask_home_chips_naming_a_restricted_table_are_ignored():
     picked = asyncio.run(_picked_tables(chips, context, finance))
     assert [(ref, table) for ref, _, table in picked] == [("hr", "employees")]
     assert asyncio.run(_picked_tables(chips, context, sales)) == []
+
+
+QUOTED = ["'salaries'", "`salaries`", " 'SALARIES' "]
+
+
+@pytest.mark.parametrize("table", QUOTED)
+def test_a_restricted_table_is_restricted_under_any_quoting(table):
+    _, context, hr, _ = _make_context()
+    finance = Identity("bob", groups=frozenset({"finance"}))
+    assert not can_access_table(hr, table, context, identity=finance)
+    questions = asyncio.run(heuristic_questions([{"id": chip_id("hr", table)}], context, finance))
+    assert not any("salar" in str(question).lower() for question in questions)
+
+
+@pytest.mark.parametrize("table", QUOTED)
+def test_an_admin_denied_a_table_cannot_reach_it_under_another_quoting(tmp_path, table):
+    project, *_ = _make_context(tmp_path=tmp_path)
+    admin = FakeApp(user="blocked_admin", admin=True)
+    editor = MetricsSettings(project, editable=True, app=admin)._editor
+    assert editor._columns("hr", table) == []
+    catalog = CatalogSettings(project, editable=True, app=admin)
+    catalog._schedule = lambda work, done: pytest.fail("the refresh ran")
+    catalog.refresh_table("hr", table)
+
+
+def test_the_metric_editor_lists_columns_only_of_listed_tables(tmp_path):
+    project, *_ = _make_context(tmp_path=tmp_path)
+    editor = MetricsSettings(project, editable=True, app=FakeApp(user="root", admin=True))._editor
+    assert editor._columns("hr", "salaries") == ["id", "salary"]
+    assert editor._columns("hr", "'salaries'") == []
+
+
+def test_a_stored_table_a_restricted_table_reads_is_restricted():
+    tables = {**HR_TABLES, "salaries": "SELECT * FROM raw_salaries"}
+    _, context, hr, _ = _make_context(hr_tables=tables)
+    finance = Identity("bob", groups=frozenset({"finance"}))
+    assert not can_access_table(hr, "raw_salaries", context, identity=finance)
+    assert can_access_table(hr, "raw_salaries", context, identity=Identity("alice", groups=frozenset({"hr"})))
+    assert can_access_table(hr, "employees", context, identity=finance)
+
+
+def test_metric_page_stops_running_a_metric_restricted_in_the_project_file(tmp_path):
+    project, *_ = _make_context(tmp_path=tmp_path)
+    app = FakeApp(user="alice", groups=("hr",))
+    page = DataPage(app, project, path="metrics/payroll", search="", admin=False).metric
+    first = page.run()
+    assert first is not None and first.rows and not first.error
+
+    path = tmp_path / PROJECT_FILE
+    text = path.read_text(encoding="utf-8")
+    restricted = text.replace(
+        "    description: Total payroll.\n", "    description: Total payroll.\n    access:\n      deny_users: [alice]\n",
+    )
+    assert restricted != text
+    path.write_text(restricted, encoding="utf-8")
+    result = page.run()
+    assert result is not None and result.error and not result.rows
+
+
+def test_metric_page_stops_running_a_metric_removed_from_the_project_file(tmp_path):
+    project, *_ = _make_context(tmp_path=tmp_path)
+    page = DataPage(FakeApp(user="alice", groups=("hr",)), project, path="metrics/payroll", search="", admin=False).metric
+    path = tmp_path / PROJECT_FILE
+    path.write_text(path.read_text(encoding="utf-8").replace("  payroll:\n", "  payroll_old:\n"), encoding="utf-8")
+    result = page.run()
+    assert result is not None and result.error and not result.rows
+
+
+def test_an_admin_denied_a_table_cannot_preview_a_sql_metric_over_it(tmp_path):
+    project, *_ = _make_context(tmp_path=tmp_path)
+    editor = MetricsSettings(project, editable=True, app=FakeApp(user="blocked_admin", admin=True))._editor
+    editor.load("pay", {"source": "hr", "sql": "SELECT SUM(salary) AS total FROM salaries"})
+    results = editor.preview()
+    assert not any(result.rows for result in results)
+    assert "215000" not in str(editor._preview.object)
+
+
+def test_an_admin_denied_a_table_cannot_enrich_it(tmp_path):
+    project, context, hr, _ = _make_context(tmp_path=tmp_path)
+    admin = FakeApp(user="blocked_admin", admin=True)
+    with pytest.raises(PermissionError):
+        asyncio.run(enrich_table(hr, "salaries", ref="hr", app=admin, context=context))
+
+    catalog = CatalogSettings(project, editable=True, app=admin)
+    # The drawer was opened before the deny
+    catalog.selected = ("hr", "salaries")
+    catalog._detail = object()
+    catalog._row = lambda ref, table: {"ref": ref, "table": table, "source": hr}
+    catalog._schedule = lambda work, done: pytest.fail("the enrichment ran")
+    assert catalog.start_enrich(model=object()) is False
+
+
+def test_a_demotion_found_by_a_live_check_ends_the_remembered_admin_status(monkeypatch):
+    app = FakeApp(user="root", admin=True)
+    app.store = Store()
+    monkeypatch.setattr(access_module, "ADMIN_RECHECK", 3600)
+    assert session_is_admin(app=app)
+    app.still_admin = lambda: False
+    assert visible_dashboards(app) == ["mine"]
+    assert not session_is_admin(app=app)
+
+
+def test_source_registry_checks_and_usage_are_for_admins_only():
+    registry = SourceRegistry(uploads=None, app=FakeApp(user="bob", groups=("finance",)))
+    assert not registry.check("hr").ok
+    assert registry.used_by("hr") == []

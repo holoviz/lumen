@@ -19,10 +19,14 @@ from pydantic_ai.messages import ModelResponse, TextPart
 from pydantic_ai.models.function import FunctionModel
 
 from lumen.agent import AgentSession, _graph
-from lumen.agent.authoring import CheckedConfig, add_sql, add_table
+from lumen.agent.authoring import (
+    CheckedConfig, add_chart, add_sql, add_table, update_chart,
+)
 from lumen.agent.controls import add_filter_control, add_kpi
 from lumen.agent.data import check_data, distinct_values, run_sql
-from lumen.flowdash import CATALOG_KEY, SQL_ID, Catalog
+from lumen.flowdash import (
+    CATALOG_KEY, METRIC_ID, SQL_ID, TABLE_ID, Catalog,
+)
 from lumen.flowdash.home import chip_id
 from lumen.sources.duckdb import DuckDBSource
 
@@ -179,7 +183,6 @@ async def test_file_reads_are_refused_when_tables_are_kept_from_the_assistant(ag
     limit(session)
     sql = f"SELECT * FROM read_csv('{csv}')"
     text = await run_sql(ctx, sql)
-    print(text)
     assert not leaks(text)
     with pytest.raises(ModelRetry):
         await add_sql(ctx, "data", "file_pay", sql)
@@ -214,7 +217,7 @@ def file_agent(tmp_path):
 
 
 async def test_a_turned_off_table_cannot_be_read_through_its_definition(file_agent):
-    session, ctx, csv = file_agent
+    _session, ctx, csv = file_agent
     for sql in (f"SELECT * FROM read_csv('{csv}')", "SELECT * FROM raw_bonuses"):
         text = await run_sql(ctx, sql)
         assert not leaks(text), sql
@@ -230,3 +233,55 @@ async def test_a_table_outside_the_scope_cannot_be_read_through_its_definition(f
     for sql in (f"SELECT * FROM read_csv('{csv}')", "SELECT * FROM raw_bonuses"):
         assert not leaks(await run_sql(ctx, sql)), sql
     assert "2 rows" in await run_sql(ctx, "SELECT * FROM orders")
+
+
+BAR = {"mark": "bar", "encoding": {"x": {"field": "customer_id", "type": "nominal"}, "y": {"field": "salary", "type": "quantitative"}}}
+
+
+async def _checked(ctx, tool, args):
+    calls = []
+
+    async def handler(args):
+        calls.append(args)
+        return "Done"
+
+    try:
+        result = await CheckedConfig().wrap_tool_execute(
+            ctx, call=None, tool_def=SimpleNamespace(name=tool), args=args, handler=handler,
+        )
+    except ModelRetry as exc:
+        return str(exc), calls
+    return result, calls
+
+
+@pytest.mark.parametrize("limit", LIMITS)
+async def test_changing_a_chart_over_a_forbidden_table_is_refused(agent, limit):
+    session, ctx = agent
+    add_chart(ctx, "pay", "pay_chart", BAR)
+    limit(session)
+    with pytest.raises(ModelRetry) as info:
+        update_chart(ctx, "pay_chart", changes={"encoding": {"y": {"field": "nope"}}})
+    assert not leaks(info.value) and "customer_id" not in str(info.value)
+    text, calls = await _checked(ctx, "set_config", {"name": "pay_chart", "config": {"spec": {**BAR, "mark": "line"}}})
+    assert not calls and "customer_id" not in text
+
+
+@pytest.mark.parametrize("limit", LIMITS)
+async def test_pointing_a_table_node_at_a_forbidden_table_is_refused(agent, limit):
+    session, ctx = agent
+    session.ops.add_node(TABLE_ID, {"ref": "data", "table": "orders"}, name="rows")
+    loose = session.ops.add_node(TABLE_ID, {"table": "salaries"}, name="loose_rows")
+    limit(session)
+    _, calls = await _checked(ctx, "set_config", {"name": "rows", "config": {"table": "salaries"}})
+    assert not calls
+    _, calls = await _checked(ctx, "connect", {"source": "data.source", "target": f"{loose or 'loose_rows'}.source"})
+    assert not calls
+    _, calls = await _checked(ctx, "set_config", {"name": "rows", "config": {"table": "orders"}})
+    assert calls
+
+
+async def test_a_metric_node_only_takes_a_metric_the_assistant_has(agent):
+    session, ctx = agent
+    session.ops.add_node(METRIC_ID, {}, name="kpi")
+    text, calls = await _checked(ctx, "set_config", {"name": "kpi", "config": {"metric": "payroll"}})
+    assert not calls and "No metric 'payroll'" in text

@@ -44,14 +44,14 @@ def visible_dashboards(app: t.Any) -> list[t.Any]:
     """
     from panel_flowdash.value_text import error_text
 
-    from .access import session_is_admin
+    from .access import is_admin
 
     store = getattr(app, "store", None)
     if store is None:
         return []
     try:
-        # Checked again with the project file at most every ADMIN_RECHECK seconds
-        if session_is_admin(app=app):
+        # Read again from the project file: this runs as a page opens, not on every edit
+        if is_admin(app):
             return list(store.all_assets())
         identity = getattr(app, "identity", None)
         if identity is None:

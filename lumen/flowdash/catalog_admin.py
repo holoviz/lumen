@@ -37,7 +37,7 @@ from panel_flowdash.ui import (
 from panel_flowdash.value_text import error_text
 
 from ..sources.base import Source
-from .access import describe_access, effective_table_access
+from .access import can_access_table, describe_access, effective_table_access
 from .access_editor import (
     ACCESS_CSS, build_access_editor, effective_access_html, load_access_editor,
 )
@@ -397,7 +397,7 @@ class CatalogSettings(Viewer):
 
     def rows(self) -> list[dict[str, t.Any]]:
         """What the table shows for each table of each source, in the order the sources are served."""
-        from .access import can_access_source, can_access_table
+        from .access import can_access_source
 
         context = self.project.context or {}
         tables, self._listing_errors = catalog_tables(context, self.section(), known=True)
@@ -559,12 +559,11 @@ class CatalogSettings(Viewer):
 
     def refresh_table(self, ref: str, table: str) -> None:
         """Invalidate cached schema, metadata and stats for one table and read them fresh."""
-        from .access import can_access_table
-
         source = self.sources().get(ref)
         if source is None or not self._may_refresh():
             return
-        if not can_access_table(source, table, self.project.context or {}, app=self._app):
+        # Only a table the catalog lists, as it lists it: the browser can send any name
+        if self._row(ref, table) is None or not can_access_table(source, table, self.project.context or {}, app=self._app):
             return
         self._infos[(ref, table)] = TableInfo(loading=True)
         is_open = self.selected == (ref, table)
@@ -1125,6 +1124,10 @@ class CatalogSettings(Viewer):
         if row is None or self._detail is None or self._enrich_running:
             return False
         source = row["source"]
+        context = self.project.context or {}
+        # The rows are cached, and an explicit deny holds for admins too
+        if not can_access_table(source, table, context, app=self._app):
+            return False
         detail = self._detail
         self._enrich_running = True
         with pn.io.hold():
@@ -1140,7 +1143,9 @@ class CatalogSettings(Viewer):
 
         def work():
             try:
-                draft = enrich_table_sync(source, table, ref=ref, app=self._app, model=model, detail=detail)
+                draft = enrich_table_sync(
+                    source, table, ref=ref, app=self._app, model=model, detail=detail, context=context,
+                )
             except Exception as exc:
                 errors.append(safe_error(exc))
             else:

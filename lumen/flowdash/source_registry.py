@@ -286,6 +286,11 @@ class SourceRegistry(_SourceRegistry):
 
     def check(self, name: str) -> SourceCheck:
         """List the tables of source ``name`` again, connected here or served by the app."""
+        from .access import can_access_source, is_admin
+
+        # An explicit deny holds for admins too
+        if not is_admin(self.app) or not can_access_source(name, app=self.app):
+            return SourceCheck(False, f"You may not check {name!r}.")
         if self.uploads.connection(name) is None and (source := self._served().get(name)) is not None:
             return self._check_served(source)
         if problem := self.uploads.connection_problem(name):
@@ -309,7 +314,11 @@ class SourceRegistry(_SourceRegistry):
         return SourceCheck(True, "Connected.", tuple(tables))
 
     def used_by(self, name: str) -> Sequence[str]:
-        """The titles of the dashboards and reports whose spec reads source ``name``."""
+        """The titles of the dashboards and reports whose spec reads source ``name``, for an admin only."""
+        from .access import is_admin
+
+        if not is_admin(self.app):
+            return []
         return dashboards_using(getattr(self.app, "store", None), name)
 
 

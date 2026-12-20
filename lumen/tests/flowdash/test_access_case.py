@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import weakref
 
 import pytest
@@ -22,6 +23,8 @@ from lumen.flowdash import (
 from lumen.flowdash.access import bind_identity, restricted_tables
 from lumen.flowdash.catalog import assistant_tables, hidden_tables
 from lumen.flowdash.choices import source_presets, table_choices, table_presets
+from lumen.flowdash.home import _picked_tables, chip_id
+from lumen.flowdash.nodes import sql_completions
 from lumen.flowdash.project import PROJECT_FILE, parse_project
 from lumen.sources.duckdb import DuckDBSource
 
@@ -86,3 +89,21 @@ def test_source_definition_leaves_out_restricted_tables_in_any_case(editor):
     bind_identity(editor, HR)
     _, text = editor.node_component(ops.instance_id("hr")).__flowdash_definition__()
     assert list(yaml.safe_load(text)["tables"]) == UPPER_TABLES
+
+
+def test_sql_completions_read_no_schema_of_a_restricted_table_in_any_case(editor, monkeypatch):
+    editor, hr = editor
+    read = []
+    schema = hr.get_schema
+    monkeypatch.setattr(hr, "get_schema", lambda table, *a, **k: read.append(table) or schema(table, *a, **k))
+    with _current(weakref.ref(editor)):
+        completions = sql_completions({}, {"source": hr})
+    assert "SALARIES" not in read and "EMPLOYEES" in read
+    assert "SALARIES" not in completions["sql"].types
+
+
+def test_ask_home_chips_keep_only_listed_tables_the_session_may_read_in_any_case(editor):
+    editor, _ = editor
+    chips = [{"id": chip_id("hr", table)} for table in ("SALARIES", "salaries", "EMPLOYEES", "NOTES")]
+    picked = asyncio.run(_picked_tables(chips, editor.context, FINANCE))
+    assert [table for _, _, table in picked] == ["EMPLOYEES"]

@@ -23,10 +23,10 @@ from pydantic_ai.messages import ToolReturn
 from ..data.sql import Disclosure
 from ..data.utils import clean_sql, format_error, model_error
 from ..flowdash import (
-    ANALYSIS_ID, DECKGL_ID, METRIC_ID, QUERY_TIMEOUT, SQL_ID, TABLE_VIEW_ID,
-    VIEW_ID, CheckDiagnostic, check_query, check_sql_config, effective_limit,
-    fetch, pipeline_columns, primed_result, result_sql, row_ceiling,
-    selection_warnings,
+    ANALYSIS_ID, DECKGL_ID, METRIC_ID, QUERY_TIMEOUT, SQL_ID, TABLE_ID,
+    TABLE_VIEW_ID, VIEW_ID, CheckDiagnostic, check_query, check_sql_config,
+    effective_limit, fetch, pipeline_columns, primed_result, result_sql,
+    row_ceiling, selection_warnings,
 )
 from ..flowdash.access import access_denied_source, can_access_source
 from ..flowdash.analysis import (
@@ -38,6 +38,7 @@ from ..flowdash.metrics import MetricError, default_limit, prepare
 from ..flowdash.nodes import default_table, metric_query, result_table
 from ..flowdash.results import expand, merge
 from ..pipeline import Pipeline
+from ..sources.base import Source
 from ..util import as_pandas
 from . import _graph
 from ._graph import (
@@ -47,7 +48,7 @@ from .data import (
     _sources_by_name, lineage_refusal, looked_at, metric_shown, name_problems,
     node_disclosure, node_shown, prepare_metric, prepare_node, prepare_shown,
     preview, read_refusal, resolve_source, result_notes, review_once, shown_of,
-    source_output,
+    source_output, table_node_source, table_refusal,
 )
 from .edits import (
     PATCH_DEPTH, changed_layers, depth, kind, merge_chart_layers, merge_patch,
@@ -1034,6 +1035,8 @@ def update_chart(ctx: RunContext[FlowDashDeps], name: str, changes: dict[str, An
     except RecursionError:
         return "Refused: the changes nest too deeply to merge. Nothing was changed."
     data = _graph.upstream(ops, name)
+    if data and (refusal := lineage_refusal(ops, data)):
+        raise ModelRetry(refusal)
     port = _graph.pipeline_port(ops, data) if data else None
     try:
         pipeline = _graph.output(ops, data, port) if port else None
@@ -1116,10 +1119,20 @@ def _check_wiring(ops, output: Any, target: Any) -> None:
     if not isinstance(output, str) or not isinstance(target, str) or "." not in target:
         return
     name, _, port = target.rpartition(".")
-    if name not in _graph.nodes(ops) or _graph.component_of(ops, name) != SQL_ID:
+    if name not in _graph.nodes(ops) or (component := _graph.component_of(ops, name)) not in (SQL_ID, TABLE_ID):
         return
-    spec = ops.editor.component_specs.get(SQL_ID)
+    spec = ops.editor.component_specs.get(component)
     if (spec.resolve_name(port) if spec is not None else port) != "source":
+        return
+    if component == TABLE_ID:
+        if not (table := _graph.config_of(ops, name).get("table")):
+            return
+        try:
+            src = _graph.source_of(ops, output)
+        except (OperationError, ValueError) as exc:
+            raise ModelRetry(f"{name!r} cannot read {output}: {format_error(exc)}") from exc
+        if isinstance(src, Source) and (refusal := table_refusal(ops, name, src, str(table))):
+            raise ModelRetry(refusal)
         return
     sql = _graph.config_of(ops, name).get("sql")
     if not sql:
@@ -1143,7 +1156,9 @@ class CheckedConfig(AbstractCapability[FlowDashDeps]):
     add_chart check it, before the node changes: SQL is cleaned, checked and
     run, a view's spec is checked by its ``check_spec`` against its data's
     columns, and the text of a heading, Markdown or divider as add_text
-    checks it. A problem comes back for the model to fix, and a changed
+    checks it. A table or metric node only takes a table or metric the
+    assistant may read, and no node's config is checked against data it
+    may not. A problem comes back for the model to fix, and a changed
     query reports its result and which SQL nodes reading its result
     directly its change breaks.
     """
@@ -1164,6 +1179,8 @@ class CheckedConfig(AbstractCapability[FlowDashDeps]):
             return await handler(args)
         if (view := _graph.view_kind(component)) is not None and "spec" in config:
             data = _graph.upstream(ops, name)
+            if data and (refusal := lineage_refusal(ops, data)):
+                raise ModelRetry(refusal)
             port = _graph.pipeline_port(ops, data) if data else None
             try:
                 pipeline = _graph.output(ops, data, port) if port else None
@@ -1185,6 +1202,8 @@ class CheckedConfig(AbstractCapability[FlowDashDeps]):
                         f"No analysis {analysis_name!r}. The analyses are: {', '.join(sorted(available)) or 'none'}."
                     )
                 upstream = _graph.upstream(ops, name)
+                if upstream and (refusal := lineage_refusal(ops, upstream)):
+                    raise ModelRetry(refusal)
                 port = _graph.pipeline_port(ops, upstream) if upstream else None
                 try:
                     pipeline = _graph.output(ops, upstream, port) if port else None
@@ -1192,6 +1211,21 @@ class CheckedConfig(AbstractCapability[FlowDashDeps]):
                     pipeline = None
                 columns = pipeline_columns(pipeline) if isinstance(pipeline, Pipeline) else None
                 _check_analysis(ops, analysis_name, available[analysis_name], merged.get("params"), upstream, columns)
+            return await handler(args)
+        if component == TABLE_ID:
+            merged = {**_graph.config_of(ops, name), **config}
+            if table := merged.get("table"):
+                try:
+                    src = table_node_source(ops, name, merged.get("ref"))
+                except OperationError as exc:
+                    raise ModelRetry(str(exc)) from exc
+                if isinstance(src, Source) and (refusal := table_refusal(ops, name, src, str(table))):
+                    raise ModelRetry(refusal)
+            return await handler(args)
+        if component == METRIC_ID:
+            metric = {**_graph.config_of(ops, name), **config}.get("metric")
+            if metric and metric not in (available := _graph.metrics(ops)):
+                raise ModelRetry(f"No metric {metric!r}. The metrics are: {', '.join(sorted(available)) or 'none'}.")
             return await handler(args)
         if component != SQL_ID:
             return await handler(args)

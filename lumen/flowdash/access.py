@@ -56,8 +56,8 @@ ACCESS_KEYS = frozenset({"allow_users", "allow_groups", "deny_users", "deny_grou
 _UNSET: t.Any = object()
 
 def table_key(name: str) -> str:
-    """``name`` as table rules compare it: without surrounding space or double quotes, ignoring case."""
-    return name.strip().strip('"').lower()
+    """``name`` as table rules compare it: without surrounding space or quotes of any kind, ignoring case."""
+    return name.strip().strip("\"'`").strip().lower()
 
 
 class TableNames(frozenset):
@@ -66,7 +66,8 @@ class TableNames(frozenset):
     its source lists it: ``"SALARIES" in TableNames({"salaries"})`` is true,
     as for ``can_access_table``, so a list filtered by them never keeps a
     table the rules name in another case (Snowflake lists its tables in
-    uppercase while YAML usually names them in lowercase).
+    uppercase while YAML usually names them in lowercase). Only membership
+    and union ignore case; other set operations compare names as written.
     """
 
     def __new__(cls, names: t.Iterable[str] = ()):
@@ -127,12 +128,18 @@ def is_admin(app: t.Any) -> bool:
     if not callable(check):
         return False
     try:
-        return bool(check())
+        value = bool(check())
     except Exception as exc:
         from panel_flowdash.value_text import error_text
 
         logger.warning("Could not check whether this session is still an admin: %s", error_text(exc))
-        return False
+        value = False
+    # What session_is_admin trusts for a while, so a demotion found here holds there at once
+    try:
+        _ADMIN_CHECKED[app] = (time.monotonic(), value)
+    except TypeError:
+        pass
+    return value
 
 
 def session_identity(context: Mapping[str, t.Any] | None = None, *, app: t.Any = None) -> Identity | None:
@@ -199,12 +206,7 @@ def _session_admin(app: t.Any) -> bool:
         checked = None
     if checked is not None and now - checked[0] < ADMIN_RECHECK:
         return checked[1]
-    value = is_admin(app)
-    try:
-        _ADMIN_CHECKED[app] = (now, value)
-    except TypeError:
-        pass
-    return value
+    return is_admin(app)
 
 
 class _LazyAdmin:
@@ -794,27 +796,55 @@ def _labelled_table_permissions(
     if not table_access:
         return []
     resolved = source if source is not None else (lookup_source(ref, context) if ref is not None else None)
-    target_norm = table.strip().strip('"').lower()
+    target_norm = table_key(table)
     if resolved is None:
         if ref is None:
             return []
         return [
             (ref, configured, perm)
             for configured, perm in (table_access.get(ref) or {}).items()
-            if not perm.is_empty and configured.lower() == target_norm
+            if not perm.is_empty and table_key(configured) == target_norm
         ]
     root = _root(resolved)
-    names = {target_norm}
-    if (target := _legacy_target(root, table)) is not None:
-        names.add(target.lower())
+    names = _table_spellings(root, table)
+    # A name the source does not declare may be a stored table a configured table's definition reads
+    declared = getattr(root, "tables", None)
+    stored = isinstance(declared, Mapping) and table not in TableNames(declared)
     perms: list[tuple[str, str, Permission]] = []
     for other, tables_map in table_access.items():
         if not ((ref is not None and other == ref) or lookup_source(other, context) is root):
             continue
         for configured, perm in tables_map.items():
-            if not perm.is_empty and configured.lower() in names:
+            if perm.is_empty:
+                continue
+            if table_key(configured) in names or (stored and _reads_through(root, configured, names)):
                 perms.append((other, configured, perm))
     return perms
+
+
+def _table_spellings(source: Source, table: str) -> set[str]:
+    """
+    The keys ``table`` may stand for on ``source``: as written, as the
+    source normalizes it before reading it (DuckDB strips quotes and
+    punctuation, e.g.) and the table an unlisted legacy view keeps.
+    """
+    names = {table_key(table)}
+    normalize = getattr(source, "normalize_table", None)
+    if callable(normalize):
+        try:
+            names.add(table_key(str(normalize(table))))
+        except Exception:
+            pass
+    if (target := _legacy_target(source, table)) is not None:
+        names.add(table_key(target))
+    return names
+
+
+def _reads_through(source: Source, configured: str, names: set[str]) -> bool:
+    """Whether one of ``names`` is a stored table the definition of ``configured`` on ``source`` reads."""
+    from .catalog import _with_legacy_names
+
+    return any(name in _with_legacy_names(source, {configured}) for name in names)
 
 
 def source_permissions(

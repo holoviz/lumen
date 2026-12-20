@@ -12,6 +12,7 @@ gets Edit, Duplicate and Delete, through the metrics' editor.
 from __future__ import annotations
 
 import copy
+import logging
 import typing as t
 
 from pathlib import PureWindowsPath
@@ -25,6 +26,7 @@ from panel_flowdash.project import Problem, ProjectError
 from panel_flowdash.ui import (
     BREAKPOINTS, COLUMN_ICON_CSS, column_icon_html, column_label,
 )
+from panel_flowdash.value_text import error_text
 
 from .access import effective_metric_access
 from .access_editor import (
@@ -35,6 +37,8 @@ from .metrics import DBT_ORIGIN, MEASURE_TYPE, dimension_types
 from .metrics_edit import (
     NOT_ADMIN_ACCESS, PREVIEW_ROWS, PREVIEW_TIMEOUT, UNSET, set_metric_access,
 )
+
+logger = logging.getLogger(__name__)
 
 _MONO_SX = {"fontFamily": '"Roboto Mono", ui-monospace, monospace', "fontSize": "0.8125rem"}
 
@@ -589,6 +593,23 @@ class MetricPage(Viewer):
             parameters={k: v for k, v in values.items() if v is not None},
         )
 
+    def _current_definition(self) -> t.Any:
+        """
+        The metric as the project file defines it now, or as the host
+        provides it (e.g. from dbt); None once it is gone or unreadable.
+        """
+        from .metrics_edit import raw_section
+        from .nodes import host_metrics
+
+        try:
+            if getattr(self.status, "origin", None) is not None:
+                return host_metrics(self.context).get(self.status.name)
+            spec = raw_section(self.project).get(self.status.name)
+            return spec if isinstance(spec, dict) else None
+        except Exception as exc:
+            logger.warning("Could not read metric %r again: %s", self.status.name, error_text(exc))
+            return None
+
     def run(self) -> t.Any:
         """Run the metric with the inputs, off the event loop, and show the result."""
         from .access import can_access_metric
@@ -600,8 +621,12 @@ class MetricPage(Viewer):
         self._run_button.loading = True
 
         def work():
-            # Access may have been revoked since the page opened
-            if not can_access_metric(self.status, self.context, app=self.app):
+            # Access may have been revoked since the page opened, in the project file too
+            current = self._current_definition()
+            if (
+                current is None or not can_access_metric(current, self.context, app=self.app)
+                or not can_access_metric(self.status, self.context, app=self.app)
+            ):
                 result.append(PreviewResult("Try it", error="You no longer have access to this metric."))
                 return
             result.append(try_metric(self.metric, self.context, query))

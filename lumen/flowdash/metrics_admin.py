@@ -373,16 +373,17 @@ class MetricEditor(Viewer):
         """
         return self.editable and is_admin(self._app)
 
-    def _sources(self) -> list[str]:
+    def _authorized(self) -> dict[str, Source]:
         if not self._lists():
-            return []
-        return sorted(authorized_sources(self._context(), app=self._app))
+            return {}
+        return authorized_sources(self._context(), app=self._app)
+
+    def _sources(self) -> list[str]:
+        return sorted(self._authorized())
 
     def _listed_source(self, ref: str | None) -> Source | None:
         """The source ``ref`` names, if the form may list it and the session may access it."""
-        if not ref or ref not in self._sources():
-            return None
-        return authorized_sources(self._context(), app=self._app).get(ref)
+        return self._authorized().get(ref) if ref else None
 
     def _tables(self, ref: str | None) -> list[str]:
         if (source := self._listed_source(ref)) is None:
@@ -394,7 +395,8 @@ class MetricEditor(Viewer):
             return []
 
     def _columns(self, ref: str | None, table: str | None) -> list[str]:
-        source = self._listed_source(ref) if table else None
+        # Only a table the form lists, as it lists it: the browser can send any name
+        source = self._listed_source(ref) if table and table in self._tables(ref) else None
         if source is None or not can_access_table(source, table, self._context(), app=self._app):
             return []
         try:

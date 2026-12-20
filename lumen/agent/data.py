@@ -46,7 +46,7 @@ from ..flowdash import (
 from ..flowdash.access import (
     access_denied_source, access_denied_tables, authorized_sources,
     authorized_tables, can_access_source, can_access_table, file_reads,
-    sql_access_denial,
+    sql_access_denial, table_key,
 )
 from ..flowdash.analysis import analysis_doc, analysis_param_summary
 from ..flowdash.audit import record_query
@@ -273,8 +273,8 @@ async def metaset(source: Source, tables: list[str] | None = None) -> Metaset:
 def _turned_off(deps: FlowDashDeps, source: Source, table: str, name: str) -> str | None:
     """Why the assistant may not use ``table`` of ``source``, as the app's catalog turns it off, or None if it may."""
     context = deps.ops.editor.context
-    off = {t.lower(): t for t in hidden_tables(source, context)}
-    match = off.get(table.strip().strip('"').lower())
+    off = {table_key(t): t for t in hidden_tables(source, context)}
+    match = off.get(table_key(table))
     if match is None:
         return None
     return refused(turned_off([match], name), "turned_off", name, [match], source=source, context=context)
@@ -1364,6 +1364,28 @@ def read_refusal(src: Source, sql: str, name: str | None, context=None, scope=No
     return None
 
 
+def table_node_source(ops, name: str, ref: str | None) -> Any:
+    """The source the table node ``name`` reads: the one connected to it, else the one ``ref`` names."""
+    fed = [_graph.source_of(ops, port) for port in _graph.feeding_all(ops, f"{name}.source")]
+    if fed:
+        return fed[0]
+    return lookup_source(ref, ops.editor.context) if ref else None
+
+
+def table_refusal(ops, name: str, src: Source, table: str) -> str | None:
+    """
+    Why the assistant may not read ``table`` of ``src`` through node
+    ``name``, or None: the session may not access it, the catalog turns
+    it off or the chat's scope leaves it out.
+    """
+    context, scope = ops.editor.context, scope_of(ops)
+    if not can_access_table(src, table, context):
+        return refused(access_denied_tables([table], name), "access", name, [table], source=src, context=context)
+    if table in hidden_tables(src, context):
+        return refused(turned_off([table]), "turned_off", name, [table], source=src, context=context)
+    return _out_of_scope(scope, src, table, name, context)
+
+
 def lineage_refusal(ops, node: str) -> str | None:
     """
     Why the assistant may not read what node ``node`` outputs, or None: a
@@ -1396,19 +1418,11 @@ def lineage_refusal(ops, node: str) -> str | None:
             if refusal:
                 return refusal
         elif component == TABLE_ID and (table := config.get("table")):
-            # A connected source is read instead of the ref
             try:
-                fed = [_graph.source_of(ops, port) for port in _graph.feeding_all(ops, f"{name}.source")]
+                src = table_node_source(ops, name, config.get("ref"))
             except OperationError:
                 continue
-            src = fed[0] if fed else lookup_source(config.get("ref"), context) if config.get("ref") else None
-            if not isinstance(src, Source):
-                continue
-            if not can_access_table(src, table, context):
-                return refused(access_denied_tables([table], name), "access", name, [table], source=src, context=context)
-            if table in hidden_tables(src, context):
-                return refused(turned_off([table]), "turned_off", name, [table], source=src, context=context)
-            if (refusal := _out_of_scope(scope, src, table, name, context)) is not None:
+            if isinstance(src, Source) and (refusal := table_refusal(ops, name, src, table)):
                 return refusal
         elif component == METRIC_ID and (metric := config.get("metric")) and metric not in _graph.metrics(ops):
             return f"Metric {metric!r}, which {name!r} computes, is not available to you, so its rows are kept from you."

@@ -386,23 +386,25 @@ def _source_tables(
 ) -> list[str]:
     """
     The tables named by a source's chips, a None standing for all the
-    session may give the assistant, which alone a chip may name: the chip
-    ids come from the browser. A whole-source chip whose tables cannot be
-    listed is left out, keeping the tables picked by name.
+    session may give the assistant, which alone a chip may name, as the
+    source lists them: the chip ids come from the browser. A source whose
+    tables cannot be listed keeps the tables picked by name that the
+    session may give the assistant.
     """
+    try:
+        allowed: list[str] | None = chip_tables(source, context, identity)
+    except Exception as exc:
+        logger.warning("Could not list the tables of %r for suggested questions: %s", source.name, exc)
+        allowed = None
     kwargs = {} if identity is None else {"identity": identity}
-    hidden = hidden_tables(source, context)
     found: list[str] = []
     for table in tables:
-        if table:
-            may = can_access_table(source, table, context, **kwargs) and table not in hidden
-            names = [table] if may else []
+        if allowed is not None:
+            names = allowed if not table else [table] if table in allowed else []
+        elif table and can_access_table(source, table, context, **kwargs) and table not in hidden_tables(source, context):
+            names = [table]
         else:
-            try:
-                names = chip_tables(source, context, identity)
-            except Exception as exc:
-                logger.warning("Could not list the tables of %r for suggested questions: %s", source.name, exc)
-                continue
+            names = []
         found.extend(name for name in names if name not in found)
     return found
 
@@ -580,7 +582,7 @@ def overview_html(
     """
     from panel_flowdash.admin import chip
 
-    from .access import can_access_source, can_access_table
+    from .access import can_access_source
     from .catalog import catalog_tables, known_info
     from .data import source_summaries
     from .markup import esc

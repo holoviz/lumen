@@ -12,7 +12,7 @@ from . import blobs
 from .models import DocumentError, Version
 from .policy import unavailable
 from .progress import Failure, Progress
-from .store import _CURRENT, SQLiteStore, Target
+from .store import SQLiteStore, Target
 
 HOSTED_PROFILE = 'podman-v1:'
 _MAX_ATTEMPTS = 4
@@ -128,14 +128,22 @@ class JobQueue:
         if not row:
             raise unavailable()
         self.store._collection(db, row['collection_id'])
-        # The document's own access too, which a host may withdraw for one document of a collection
-        current = db.execute(
-            _CURRENT + ' AND d.collection_id = ? AND d.external_id = ?',
+        # The document's own access too, which a host may withdraw for one document of a collection,
+        # even once it is deleted, when its jobs still read as cancelled
+        document = db.execute(
+            'SELECT c.*, d.document_id, d.restriction FROM collections c JOIN documents d USING (collection_id) '
+            'WHERE c.project = ? AND d.collection_id = ? AND d.external_id = ?',
             (self.store.project, row['collection_id'], row['external_id']),
         ).fetchone()
-        if current is not None and not self.store._allowed(current, write=True):
+        if document is not None and not self.store._allowed(document, write=True):
             raise unavailable()
         return row
+
+    def _check_owner(self):
+        """Raise unless the queue's owner may still write, as when the queue was made."""
+        access = self.store._access(self.store.project, None, None)
+        if not access or not access.identified or access.write is not True or access.principal != self.owner:
+            raise unavailable()
 
     def progress(self, job_id: str) -> Progress:
         with self.store.transaction() as db:
@@ -192,6 +200,7 @@ class JobQueue:
     def claim(self, stage='validate') -> Lease | None:
         """Serialize selection with reaping and assignment, never with parsing or I/O."""
         while True:
+            self._check_owner()
             with self.store.transaction(write=True) as db:
                 now = self.clock()
                 failed = self._reap(db, now)

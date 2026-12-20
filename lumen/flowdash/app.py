@@ -768,7 +768,6 @@ COMPONENT_TOOLS: dict[str, tuple[str, ...]] = {
 }
 
 
-
 def tool_components(tool: str, args: Mapping[str, Any] | None) -> tuple[str, ...]:
     """The components a call of ``tool`` with ``args`` may place."""
     if tool == "add_text" and isinstance(args, Mapping) and args.get("kind") in TEXT_IDS:
