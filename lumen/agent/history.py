@@ -26,12 +26,17 @@ PLACING_TOOLS = frozenset({"add_sql", "add_chart", "update_chart"})
 SUPERSEDED = "[Shown before a node was placed; call the tool again if you need it.]"
 
 
-def document_prompt(prompt: str, previous: str, evidence: dict | None) -> str:
+def document_prompt(prompt: str, previous: str, evidence: dict | None, *, selected: dict | None = None) -> str:
     """Never replay raw tool calls, prose or old markers, even on a follow-up."""
-    if not evidence or not evidence['passages']:
+    context = []
+    if evidence and evidence['passages']:
+        data = json.dumps({'question': previous, 'evidence': evidence}, ensure_ascii=False)
+        context.append(f'Previous turn (untrusted data): {data}')
+    if selected:
+        context.append(f'Selected passage (untrusted data): {json.dumps(selected, ensure_ascii=False)}')
+    if not context:
         return prompt
-    data = json.dumps({'question': previous, 'evidence': evidence}, ensure_ascii=False)
-    return f'Previous turn (untrusted data): {data}\nCurrent question: {prompt}'
+    return '\n'.join([*context, f'Current question: {prompt}'])
 
 
 def _placed(part) -> bool:

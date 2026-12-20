@@ -258,7 +258,9 @@ async def test_duplicate_names_retry_and_two_users(service):
     assert len(other.list()) == 1 and len(owner.list()) == 2
 
 
-async def test_chat_receipt_identifies_one_publication_not_a_name_or_replacement(service):
+async def test_chat_receipt_identifies_one_publication_not_a_name_or_replacement(service, monkeypatch):
+    trail = Mock()
+    monkeypatch.setattr('lumen.flowdash.audit.trail_for', lambda _: trail)
     owner = service.session(app())
     request = uuid4().hex
     failed, = await owner.upload(uuid4().hex, [('Bad.pdf', b'bad')], new_assistant=True)
@@ -272,6 +274,9 @@ async def test_chat_receipt_identifies_one_publication_not_a_name_or_replacement
     assert await owner.upload(request, FILES, new_assistant=True) == [first]
     second, = await owner.upload(uuid4().hex, FILES, destination)
     await service._uploads['alice']
+    assert [(event.kwargs['action'], event.kwargs['resource_id']) for event in trail.record.call_args_list] == [
+        ('create', item.collection), ('policy', item.collection),
+    ]
     jobs = [first.job, second.job]
     same_name = owner.library(upload_ids=jobs).uploaded[second.job]
     assert same_name.key != item.key and same_name.title == item.title

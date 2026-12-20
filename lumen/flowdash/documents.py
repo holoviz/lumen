@@ -1028,11 +1028,16 @@ class DocumentSession:
         """Use a new random request ID per drop; repeat it only to retry that batch."""
         service = self._active_service()
 
+        def created(collection):
+            record_document(service._project, 'create', collection)
+            if new_assistant:
+                record_document(service._project, 'policy', collection)
+
         def submit():
             if not self.uploads_enabled:
                 raise unavailable()
             queue = self._store.upload_queue(new_assistant=new_assistant)
-            return queue, queue.submit(request, files, destination, replace)
+            return queue, queue.submit(request, files, destination, replace, on_create=created)
 
         queue, receipts = await asyncio.to_thread(submit)
         if any(item.job for item in receipts):
@@ -1583,7 +1588,6 @@ class _DocumentChat:
 
             self.attachments = ChatAttachments(self)
             feed.configure_chat(inspector=True, on_close=self._inspector_closed, composer_action=self.attachments.layout)
-            watch(feed, self.attachments.clear, 'shown')
         # data_version is comparable only on the same connection. Never use it to authorize a request.
         self._monitor = sqlite3.connect(session._store._database, check_same_thread=False)
         self._cleanup.callback(self._monitor.close)
@@ -1770,21 +1774,33 @@ class _DocumentChat:
         offered = {c["id"]: DataChip.coerce(c) for c in self.chips(self.app.identity)}
         self.set_scope([offered[key] for key in event.new] if offered.keys() >= set(event.new) else [])
 
-    def set_scope(self, chips):
+    def set_scope(self, chips, *, extending=False):
         asset = self.app.editor.dashboard
         if asset is None:
             return
+        previous = self.previous if extending else None
         self.forget()
         self.turns.set_scope(asset.asset_id, chips)
         self.app.editor.explore_feed._sync_scope()
         self._sync_picker()
+        if previous:
+            access, _ = previous
+            prior = access.selection
+            # Only an explicit attachment can carry context into a larger scope.
+            # Keep the original question, model and generation for the consent checks.
+            run = replace(prior.run, scope=self.turns.scope(asset))
+            files = self.selection(run)
+            if (prior.run.chat_id == asset.asset_id and prior.run.surface == 'explore' and
+                    _fingerprint(prior.documents) <= _fingerprint(files or ())):
+                access.selection = replace(prior, run=run, documents=files)
+                self.previous = previous
 
     def begin(self, run):
-        previous, self.previous = self.previous, None
         if self.session is None:
             return None
         files = self.selection(run)
         mention = self.attachments.take(run, files) if self.attachments and run.surface == 'explore' else None
+        previous, self.previous = self.previous, None
         if prior := self._views.pop(run.surface, None):
             prior.dispose(clear_draft=False)
         if not files:
@@ -1897,21 +1913,22 @@ class _PrivateRequest:
             raise unavailable()
         if selection.partial:
             turn.errors.add("partial")
-        evidence = None
+        previous = ''
+        evidence = selected = None
         if selection.mention:
             selected = await turn.reissue([selection.mention.citation], '')
             if not selected:
                 chat.app._notify('info', 'Select the passage again in the current documents.')
                 raise unavailable()
-            prompt = f'Selected passage (untrusted data): {json.dumps(selected, ensure_ascii=False)}\nQuestion: {prompt}'
         if self.previous:
             previous_access, citations = self.previous
             prior = previous_access.selection
             if (prior.run.surface == run.surface and prior.run.model_id == run.model_id and
                     prior.run.chat_id == run.chat_id and prior.run.scope is run.scope and
                     _fingerprint(prior.documents) == _fingerprint(selection.documents) and previous_access.permits(model)):
-                evidence = await turn.reissue(citations, prior.run.question)
-                prompt = document_prompt(prompt, prior.run.question, evidence)
+                previous = prior.run.question
+                evidence = await turn.reissue(citations, previous)
+        prompt = document_prompt(prompt, previous, evidence, selected=selected)
         if not access.permits(model):
             raise unavailable()
         await self.consent(bool(evidence))

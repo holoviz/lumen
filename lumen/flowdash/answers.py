@@ -30,7 +30,9 @@ from panel_agents.security import untrusted_markdown
 from ..documents import DocumentError
 from ..documents.index import PassageIndex
 from ..documents.models import Page
-from .doc_viewer_pane import SourcePreview, plain_text, selected_anchor
+from .doc_viewer_pane import (
+    SourcePreview, _chip_text, plain_text, selected_anchor,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -258,6 +260,9 @@ class CitationAnswer:
                 untrusted_markdown(escape(match[1].rstrip() + match[3]), margin=0, align="center"), badge,
                 sx={"alignItems": "center", "gap": 0.5}, sizing_mode="stretch_width",
             ))
+        mention = self.selection.mention
+        if mention and mention.citation not in self.citations:
+            self.citations += (mention.citation,)
         sources = pn.ui.Column(sizing_mode="stretch_width")
         for number, citation in enumerate(self.citations, 1):
             button = pn.ui.Button(
@@ -266,9 +271,7 @@ class CitationAnswer:
             )
             button.on_click(partial(self.open, number))
             sources.append(button)
-        if mention := self.selection.mention:
-            if mention.citation not in self.citations:
-                self.citations += (mention.citation,)
+        if mention:
             number = self.citations.index(mention.citation) + 1
             back = pn.ui.Button(label='Return to selected passage', icon='format_quote', size='small', variant='text')
             back.on_click(partial(self.open, number))
@@ -325,9 +328,7 @@ class CitationAnswer:
             if (ask not in self.choice.objects or self.preview._reader is not reader or
                     reader.page != selected.page or not self._authorize(number)):
                 return
-            short = selected.quote if len(selected.quote) <= 32 else selected.quote[:31] + '…'
-            # Chip interprets colon-delimited icon names. Show literal text only.
-            short = short.replace(':', '\uff1a')
+            short = _chip_text(selected.quote, 32)
             chip = pn.ui.Chip(label=f'p. {selected.page} · {short}', description='Remove selected passage',
                               icon='close', size='small', margin=0, color='primary')
             viewport = dict(zoom=reader.zoom, rotation=reader.rotation)

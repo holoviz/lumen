@@ -2,6 +2,7 @@
 
 import sqlite3
 
+from dataclasses import replace
 from uuid import uuid4
 
 import panel as pn
@@ -18,7 +19,7 @@ from ..documents.connectors.upload import (
     FORMATS, MAX_BATCH, MAX_FILE, MAX_FILES,
 )
 from ..documents.policy import unavailable
-from .doc_viewer_pane import plain_text
+from .doc_viewer_pane import _chip_text, plain_text
 from .home import COLLECTION_PREFIX, DOCUMENT_PREFIX
 
 _ERRORS = {
@@ -31,7 +32,7 @@ _ERRORS = {
     'corrupt': 'Repair the PDF and try again.',
     'unavailable': 'Check your access and try again.',
 }
-_STATES = {'queued': 'Queued', 'running': 'Indexing', 'cancelled': 'Cancelled',
+_STATES = {'queued': 'Queued', 'running': 'Indexing', 'paused': 'Paused', 'cancelled': 'Cancelled',
            'Ready': 'Ready', 'Needs OCR': 'Needs OCR', 'Direct': 'Direct'}
 
 
@@ -242,10 +243,9 @@ class ChatAttachments(AddDocuments):
         super().__init__(chat)
         self.chat = chat
         self.feed = chat.app.editor.explore_feed
-        self._asset = self._composer = None
+        self._asset = self._composer = self._waiting = None
         self._pending = self._progress_chip = None
         self.updating = False
-        self._ready = {}
         self.mention = None
         self.attach = pn.ui.Button(label='Attach PDF', icon='attach_file', size='small', variant='text',
                                    visible=chat.session.uploads_enabled, margin=0)
@@ -254,22 +254,26 @@ class ChatAttachments(AddDocuments):
         self.layout = pn.ui.Column(self.items, self.dialog, margin=0)
         self._render()
 
-    def _active(self):
+    def _current_chat(self):
         app = self.chat.app
         session = self.chat.session
         return (session is not None and session.chat is self.chat and not app._access_ended and
-                self.feed.shown and self._asset is not None and self._asset is app.editor.dashboard and
+                self._asset is not None and self._asset is app.editor.dashboard and
                 not app.editor.read_only and app.identity == self.chat.turns.identity)
 
+    def _active(self):
+        return self.feed.shown and self._current_chat()
+
     def clear(self, *_):
+        self._resume_sending()
         # The answer can already be gone after an attachment changed scope.
         if self._composer is not None and self.chat.session is not None:
             with edit_readonly(self._composer):
                 self._composer.value_input = ''
         self._composer = None
-        self._asset = self._pending = self._progress_chip = self.mention = None
+        self._asset = self.chat.app.editor.dashboard
+        self._pending = self._progress_chip = self.mention = None
         self.attach.label = 'Attach PDF'
-        self._ready.clear()
         self.dialog.open = False
         self._render()
 
@@ -328,11 +332,15 @@ class ChatAttachments(AddDocuments):
                 self._pending = None
                 self.body[:] = [plain_text('Upload unavailable. Close and try again.')]
             return
-        if self._pending != source.request or not self._active() or not self.dialog.open:
+        if self._pending != source.request or not self._current_chat() or not self.dialog.open:
             return
         self.dialog.open = False
         receipt, = receipts
         self._pending = receipt.job or None
+        if self._pending and hasattr(self._composer, 'remove_on_action'):
+            self._waiting = self._composer
+            self._waiting.disabled_enter = True
+            self._waiting.on_action('stop', self._stop_waiting)
         self._status(receipt.title, receipt.error or 'queued')
 
     def _toggle(self, event):
@@ -343,18 +351,28 @@ class ChatAttachments(AddDocuments):
     def _status(self, title, code):
         status = _STATES.get(code, 'Failed')
         self._progress_chip = pn.ui.Chip(
-            label=f'{title[:24]} · {status}', icon='close', size='small', margin=0,
+            label=f'{_chip_text(title, 24)} · {status}', icon='close', size='small', margin=0,
             description=_ERRORS.get(code, 'Remove from chat'), color='primary' if self._pending else 'error',
         )
         self._progress_chip.on_click(self._remove_pending)
         self.attach.label = 'Attach PDF' if self._pending else 'Try again'
         self._render()
 
+    def _resume_sending(self):
+        if self._waiting is not None:
+            widget, self._waiting = self._waiting, None
+            widget.remove_on_action('stop', self._stop_waiting)
+            widget.disabled_enter = self.feed.state.running
+
     def _remove_pending(self, event):
         if event.obj is self._progress_chip:
-            self._pending = self._progress_chip = None
-            self.attach.label = 'Attach PDF'
-            self._render()
+            self._stop_waiting()
+
+    def _stop_waiting(self, *_):
+        self._resume_sending()
+        self._pending = self._progress_chip = None
+        self.attach.label = 'Attach PDF'
+        self._render()
 
     def refresh(self):
         if self.dialog.open:
@@ -365,17 +383,20 @@ class ChatAttachments(AddDocuments):
             return
         if not self._pending:
             return
-        if not self._active():
+        if not self._current_chat():
             self.clear()
+            return
+        if not self.feed.shown:
             return
         try:
             snapshot = self.chat.session.library(upload_ids=[self._pending])
             code = snapshot.upload_progress.get(self._pending, 'unavailable')
-            if code in ('running', 'queued'):
+            if code in ('running', 'queued', 'paused'):
                 return
             item = snapshot.uploaded.get(self._pending)
         except (DocumentError, sqlite3.Error):
             item, code = None, 'unavailable'
+        self._resume_sending()
         self._pending = None
         if not item or not self._add(item):
             self._status('Upload', code if code in _ERRORS else 'unavailable')
@@ -394,8 +415,8 @@ class ChatAttachments(AddDocuments):
             raise unavailable()
         for chip in self.chat._chips(files):
             if chip['kind'] == 'document':
-                keep[chip['id']] = DataChip.coerce(chip)
-        self._set_scope(list(keep.values()))
+                keep.setdefault(chip['id'], DataChip.coerce(chip))
+        self._set_scope(list(keep.values()), extending=True)
 
     def _add(self, item):
         files = self.chat.files()
@@ -404,29 +425,32 @@ class ChatAttachments(AddDocuments):
         if key not in offered or not any(d.document_id == item.key and d.version == item.version and
                                          d.revision == item.revision for d in files):
             return False
-        scope = self.chat.turns.scope(self._asset)
-        ids = {key, *(c.id for c in scope)}
-        if not ids <= offered.keys():
+        scope = {c.id: c for c in self.chat.turns.scope(self._asset)}
+        if not scope.keys() <= offered.keys():
             return False
         self._progress_chip = None
-        self._ready[key] = offered[key]
-        self._set_scope([c for k, c in offered.items() if k in ids])
+        # Keep the removal control with the session's scope, not the visible feed.
+        scope[key] = replace(offered[key], kind='attachment')
+        self._set_scope(list(scope.values()), extending=True)
         return True
 
-    def _set_scope(self, chips):
+    def _set_scope(self, chips, *, extending=False):
         self.updating = True
         try:
-            self.chat.set_scope(chips)
+            self.chat.set_scope(chips, extending=extending)
         finally:
             self.updating = False
         self._render()
 
-    def _remove(self, key):
-        if self._active() and key in self._ready:
-            del self._ready[key]
-            if self.mention and DOCUMENT_PREFIX + self.mention.citation.document_id == key:
-                self.mention = None
-            self._set_scope([c for c in self.chat.turns.scope(self._asset) if c.id != key])
+    def _remove(self, item):
+        if not self._active():
+            return
+        scope = self.chat.turns.scope(self._asset)
+        if not any(c is item for c in scope):
+            return
+        if self.mention and DOCUMENT_PREFIX + self.mention.citation.document_id == item.id:
+            self.mention = None
+        self._set_scope([c for c in scope if c is not item])
 
     def confirm(self, selection, mention):
         self._asset = self.chat.app.editor.dashboard
@@ -460,10 +484,13 @@ class ChatAttachments(AddDocuments):
 
     def _render(self):
         chips = []
-        for key, item in self._ready.items():
-            chip = pn.ui.Chip(label=f'{item.label[:24]} · Ready', icon='close', color='success', size='small',
+        scope = self.chat.turns.scopes.get(self._asset.asset_id, ()) if self._current_chat() else ()
+        for item in scope:
+            if item.kind != 'attachment':
+                continue
+            chip = pn.ui.Chip(label=f'{_chip_text(item.label, 24)} · Ready', icon='close', color='success', size='small',
                               description='Remove from chat', margin=0)
-            chip.on_click(lambda _, key=key: self._remove(key))
+            chip.on_click(lambda _, item=item: self._remove(item))
             chips.append(chip)
         if self._progress_chip:
             chips.append(self._progress_chip)

@@ -58,9 +58,15 @@ def chat(tmp_path, monkeypatch):
     gate = Event()
     attach = ProjectDocuments.attach
     calls = []
+    surfaces = False
 
     def start(self, host, doc):
         attach(self, host, doc)
+        if surfaces:
+            # Standalone chats hide the dashboard's surface switcher.
+            switch = pn.ui.RadioButtonGroup(options={'Explore': 'explore', 'Report': 'report'})
+            switch.link(host.editor, value='surface')
+            host.editor._view.insert(0, switch)
         if self._loop is None:
             doc.add_next_tick_callback(self.start)
 
@@ -77,12 +83,14 @@ def chat(tmp_path, monkeypatch):
             calls.append(part.content)
             if 'Selected passage (untrusted data): ' in part.content:
                 selected = json.loads(part.content.split('Selected passage (untrusted data): ')[1].split('\n')[0])
-                if 'both files' in part.content:
+                if 'only the baseline' in part.content or 'both files' in part.content:
                     yield {0: DeltaToolCall(name='search_documents', json_args='{"query":"Baseline"}')}
                 else:
                     yield 'The final measurement was 28.4 ' + selected['passages'][0]['marker']
             else:
                 yield {0: DeltaToolCall(name='search_documents', json_args='{"query":"measurement"}')}
+        elif 'only the baseline' in calls[-1]:
+            yield 'The baseline was 19.2 ' + part.content['passages'][0]['marker']
         elif 'both files' in calls[-1]:
             selected = json.loads(calls[-1].split('Selected passage (untrusted data): ')[1].split('\n')[0])
             yield 'The final measurement was 28.4 ' + selected['passages'][0]['marker'] + '\n'
@@ -117,7 +125,9 @@ def chat(tmp_path, monkeypatch):
         parser_profile=service._config.launcher.profile, extract=_pages,
     )
 
-    def serve(page, user='alice', *, collection=False):
+    def serve(page, user='alice', *, collection=False, switcher=False):
+        nonlocal surfaces
+        surfaces = switcher
         page.set_viewport_size({'width': 1440, 'height': 940})
         page.context.add_cookies([
             {'name': name, 'value': value, 'domain': '127.0.0.1', 'path': '/'}
@@ -190,6 +200,43 @@ def test_drop_waits_for_publication_and_removal_keeps_the_file(page, chat):
     draft.press('Enter')
     expect(consent).to_contain_text('Field notes.pdf')
     expect(consent).not_to_contain_text('Baseline.pdf')
+
+
+def test_enter_during_upload_keeps_the_follow_up_until_ready(page, chat):
+    serve, _, _, gate, calls = chat
+    draft = serve(page)
+    _pick(page, make_pdf(line('Baseline 19.2')))
+    expect(page.get_by_text('Baseline.pdf · Queued')).to_be_visible()
+    draft.fill('How does that compare?')
+    draft.press('Enter')
+    expect(draft).to_have_value('How does that compare?')
+    gate.set()
+    expect(page.get_by_text('Baseline.pdf · Ready')).to_be_visible(timeout=15000)
+    expect(page.get_by_text('This private answer could not be shown.')).to_have_count(0)
+    expect(draft).to_have_value('How does that compare?')
+    assert len(calls) == 1
+    draft.press('Enter')
+    expect(page.locator('.fd-private-answer:visible')).to_contain_text('your last question')
+    page.get_by_role('button', name='Allow this question').click()
+    expect(page.get_by_role('button', name='Inspect source 1')).to_be_visible(timeout=15000)
+    assert 'Previous turn (untrusted data)' in calls[-1]
+    assert 'What was the final measurement?' in calls[-1]
+
+
+def test_report_round_trip_keeps_the_draft_and_removal_control(page, chat):
+    serve, _, _, gate, _ = chat
+    draft = serve(page, switcher=True)
+    gate.set()
+    _pick(page, make_pdf(line('Baseline 19.2')))
+    ready = page.get_by_text('Baseline.pdf · Ready')
+    expect(ready).to_be_visible(timeout=15000)
+    draft.fill('Compare the two reports.')
+    page.get_by_role('button', name='Report', exact=True).click()
+    expect(draft).to_be_hidden()
+    page.get_by_role('button', name='Explore', exact=True).click()
+    expect(draft).to_have_value('Compare the two reports.')
+    ready.click(timeout=5000)
+    expect(ready).to_have_count(0)
 
 
 @pytest.mark.parametrize('collection', [False, True])
@@ -294,6 +341,8 @@ def test_selection_uses_the_second_quote_without_pasting_or_submitting(page, cha
     back = page.get_by_role('button', name='Return to selected passage')
     expect(back).to_be_visible(timeout=15000)
     selected = json.loads(calls[-1].split('Selected passage (untrusted data): ')[1].split('\n')[0])
+    assert 'Previous turn (untrusted data)' in calls[-1]
+    assert calls[-1].endswith('\nCurrent question: Compare this to the estimate.')
     passage, = selected['passages']
     assert passage['quote'] == '28.4'
     assert passage['start'] == len('Estimate 28.4\r\nFinal measurement ')
@@ -338,6 +387,23 @@ def test_compare_the_selection_with_a_new_attachment(page, chat):
     draft.fill('Which files are selected?')
     draft.press('Enter')
     expect(page.locator('.fd-private-answer:visible')).to_contain_text('2 of 2 PDFs indexed')
+
+
+def test_uncited_selection_is_listed_in_sources(page, chat):
+    pytest.importorskip('panel_pdf')
+    serve, _, _, gate, _ = chat
+    draft = serve(page)
+    _select_second(page)
+    page.get_by_role('button', name='Close inspector').click()
+    gate.set()
+    _pick(page, make_pdf(line('Baseline 19.2')))
+    expect(page.get_by_text('Baseline.pdf · Ready')).to_be_visible(timeout=15000)
+    draft.fill('Describe only the baseline.')
+    draft.press('Enter')
+    page.get_by_role('button', name='Allow this question').click()
+    page.get_by_text('Sources', exact=True).click(timeout=15000)
+    page.get_by_role('button', name='[2] Field notes.pdf, page 1').click(timeout=5000)
+    expect(page.get_by_text('Source 2 of 2', exact=True)).to_be_visible()
 
 
 def test_revocation_before_send_discards_the_mention_and_draft(page, chat):

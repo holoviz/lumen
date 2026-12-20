@@ -67,6 +67,12 @@ def selected_anchor(page, detail):
     return None if cuts_number(page, anchor) else anchor
 
 
+def _chip_text(text, limit):
+    # Chip interprets colon-delimited icon names, including in file titles.
+    short = text if len(text) <= limit else text[:limit - 1] + '…'
+    return short.replace(':', '\uff1a')
+
+
 def plain_text(text=""):
     return pn.ui.Str(
         text, margin=0, sizing_mode="stretch_width", min_width=0,
