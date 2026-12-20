@@ -625,6 +625,12 @@ def _text(value: Any) -> str:
     return value.strip() if isinstance(value, str) else ""
 
 
+def table_description(source: Source, table: str) -> str:
+    """The table's own description, without querying the source."""
+    described = (source.descriptions or {}).get(table) or (source.metadata or {}).get(table)
+    return _text(described.get("description")) if isinstance(described, Mapping) else ""
+
+
 def known_info(source: Source, table: str) -> TableInfo | None:
     """
     What is known of ``table`` without a query: what a session read of it
@@ -641,8 +647,7 @@ def known_info(source: Source, table: str) -> TableInfo | None:
         return None
     if columns is None:
         return None
-    described = (source.descriptions or {}).get(table) or (source.metadata or {}).get(table) or {}
-    return TableInfo(rows=rows, columns=columns, description=_text(described.get("description")))
+    return TableInfo(rows=rows, columns=columns, description=table_description(source, table))
 
 
 def table_info(source: Source, table: str) -> TableInfo:
