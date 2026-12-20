@@ -626,11 +626,6 @@ class SQLSchemaStats(SQLTransform):
     enum_columns = param.List(default=[], doc="""
         Columns to collect the distinct values of.""")
 
-    enum_limit = param.Integer(default=None, allow_None=True, bounds=(0, None), doc="""
-        Collect the distinct values of a column only if it has at most this
-        many, so a high-cardinality column does not come back as one huge
-        array. The distinct count is returned as well, see `distinct_alias`.""")
-
     minmax_columns = param.List(default=[], doc="""
         Columns to compute the minimum and maximum of.""")
 
@@ -645,14 +640,11 @@ class SQLSchemaStats(SQLTransform):
         ]
         for i, col in enumerate(self.enum_columns):
             column = Column(this=Identifier(this=col, quoted=True))
-            values: Expression = ArrayAgg(this=Distinct(expressions=[column]))
-            if self.enum_limit is not None:
-                distinct = Count(this=Distinct(expressions=[column.copy()]))
-                values = sqlglot.exp.case().when(
-                    distinct.copy() <= sqlglot.exp.Literal.number(self.enum_limit), values
+            aggregates.append(
+                ArrayAgg(this=Distinct(expressions=[column])).as_(
+                    Identifier(this=self.enum_alias(i), quoted=True)
                 )
-                aggregates.append(distinct.as_(Identifier(this=self.distinct_alias(i), quoted=True)))
-            aggregates.append(values.as_(Identifier(this=self.enum_alias(i), quoted=True)))
+            )
             # Dialects disagree on whether an array aggregate retains NULLs
             # (and BigQuery rejects them outright), so count the non-null
             # values instead and reinstate NULL from the row count.
@@ -673,10 +665,6 @@ class SQLSchemaStats(SQLTransform):
     @classmethod
     def enum_alias(cls, index: int) -> str:
         return f'__enum_{index}'
-
-    @classmethod
-    def distinct_alias(cls, index: int) -> str:
-        return f'__distinct_{index}'
 
     @classmethod
     def nonnull_alias(cls, index: int) -> str:

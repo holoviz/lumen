@@ -69,10 +69,22 @@ def test_query_cache_drops_the_least_recently_used_result():
     assert list(source.get('t', a=1)['a']) == [1]
 
 
-def test_schema_stats_query_collects_values_only_up_to_the_limit():
-    from lumen.transforms.sql import SQLSchemaStats
-    unlimited = SQLSchemaStats.apply_to('SELECT * FROM t', enum_columns=['A'])
-    assert 'ARRAY_AGG(DISTINCT "A") AS "__enum_0"' in unlimited and '__distinct_0' not in unlimited
-    limited = SQLSchemaStats.apply_to('SELECT * FROM t', enum_columns=['A'], enum_limit=5)
-    assert 'COUNT(DISTINCT "A") AS "__distinct_0"' in limited
-    assert 'CASE WHEN COUNT(DISTINCT "A") <= 5 THEN ARRAY_AGG(DISTINCT "A") END AS "__enum_0"' in limited
+@pytest.mark.parametrize('batch', [True, False])
+def test_schema_stats_fetch_at_most_one_value_past_the_cap(wide_source, batch):
+    executed = []
+    execute = wide_source.execute
+    wide_source.execute = lambda sql, *args, **kwargs: executed.append(sql) or execute(sql, *args, **kwargs)
+    wide_source._get_schema_stats(wide_source.get_sql_expr('wide'), [], ['many'], ['n'], batch=batch)
+    distinct = [sql for sql in executed if 'DISTINCT' in sql]
+    assert len(distinct) == 1 and 'LIMIT 11' in distinct[0]
+    assert not any('ARRAY_AGG' in sql.upper() for sql in executed)
+
+
+@pytest.mark.parametrize('batch', [True, False])
+@pytest.mark.parametrize('cap, enum', [(2, None), (3, {'one', 'two', None})])
+def test_null_counts_as_one_of_the_values_under_the_cap(batch, cap, enum):
+    source = DuckDBSource(uri=':memory:', ephemeral=True)
+    source._connection.from_df(pd.DataFrame({'s': ['one', 'two', None, 'one']})).to_view('t')
+    source.max_enum_values = cap
+    _, enums, _ = source._get_schema_stats(source.get_sql_expr('t'), [], ['s'], [], batch=batch)
+    assert (enums['s'] if enum is None else values(enums['s'])) == enum
