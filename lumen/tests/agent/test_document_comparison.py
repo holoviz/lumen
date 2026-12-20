@@ -202,6 +202,30 @@ async def test_follow_up_keeps_exact_topics_unless_explicitly_requoted(question,
     assert second.output.splitlines()[row].endswith(f'{exact}: {value} [1]')
 
 
+@pytest.mark.parametrize('tool', ['search_documents', 'read_passage'])
+async def test_unreadable_report_allows_citations_from_other_reports(tool):
+    async def listing():
+        return [SimpleNamespace(document_id='a', title='A.pdf'), SimpleNamespace(document_id='b', title='B.pdf')]
+
+    async def read(key, number):
+        if key == 'b':
+            raise DocumentError('changed', 'Reprocess this document with the installed parser before reading it.')
+        return replace(text_page('Guidance 4%'), document_id=key)
+
+    library = SimpleNamespace(list=listing, read=read)
+    if tool == 'search_documents':
+        steps = [ToolCallPart(tool, {'query': 'Guidance'})]
+    else:
+        steps = [ToolCallPart(tool, {'document_id': key, 'page': 1}) for key in ('b', 'a')]
+    model, _ = scripted(*steps, lambda data: f'Guidance 4% {data["passages"][0]["marker"]}')
+    with closing(AgentSession(None, model, documents=library, allow_document_text=True)) as session:
+        result = await session.ask('What guidance do they give?')
+    assert not result.error
+    assert result.output.startswith('Guidance 4% [1]')
+    assert 'I could not finish reading the PDFs' in result.output
+    assert [citation.document_id for citation in result.citations] == ['a']
+
+
 async def test_pdf_version_change_mid_comparison_invalidates_the_turn():
     async def listing():
         return [SimpleNamespace(document_id='doc', title='Report.pdf')]

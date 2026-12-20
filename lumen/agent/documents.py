@@ -263,7 +263,7 @@ class DocumentTurn:
 
     async def current(self):
         """Recheck exposed files before sending the model another copy of a tool result."""
-        if 'changed' in self.errors:
+        if 'comparison_changed' in self.errors:
             return False
         if self.titles is None:
             return True

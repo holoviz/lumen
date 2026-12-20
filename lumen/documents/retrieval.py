@@ -337,7 +337,7 @@ async def comparison_hits(library, documents, topics, *, exact=(), timeout=30):
                 results[key] = [CellSearch('failed') for _ in topics]
                 return
             if page.document_id != key or versions.setdefault(key, page.version) != page.version:
-                raise DocumentError('changed', 'PDF changed during comparison.')
+                raise DocumentError('comparison_changed', 'PDF changed during comparison.')
             incomplete |= page.status == 'needs_ocr'
             for topic, cell in zip(topics, cells, strict=True):
                 if len(cell.hits) == 3:
