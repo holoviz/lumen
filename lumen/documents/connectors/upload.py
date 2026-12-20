@@ -70,12 +70,13 @@ def sniff(name, data):
 class UploadQueue(JobQueue):
     """One receipt per request slot, even across a lost acknowledgement or restart."""
 
-    def __init__(self, store, launcher, policy, scheduled):
+    def __init__(self, store, launcher, policy, scheduled, *, new_assistant=False):
         super().__init__(store, lease_seconds=max(30, launcher.limits.seconds * 2))
         self.launcher = launcher
         self.limit = min(MAX_FILE, policy.max_bytes, launcher.limits.max_bytes)
         self.quota = policy.quota_bytes
         self.scheduled = scheduled
+        self.new_assistant = new_assistant
 
     @staticmethod
     def initialize(db):
@@ -114,14 +115,14 @@ class UploadQueue(JobQueue):
         if previous and previous['destination'] != (destination.collection if destination else ''):
             raise unavailable()
         if destination or previous:
-            expected = destination or Destination(previous['collection_id'], 1, False, False)
+            expected = destination or Destination(previous['collection_id'], 1, False, self.new_assistant)
             key = expected.collection
             if self.destinations(db, key).get(key) != expected:
                 raise unavailable()
             return key
         key = uuid4().hex
         db.execute('INSERT INTO collections(collection_id, project, owner, policy) VALUES (?,?,?,?)',
-                   (key, self.store.project, self.owner, _encode(Policy())))
+                   (key, self.store.project, self.owner, _encode(Policy(assistant=self.new_assistant))))
         return key
 
     def _stage(self, db, staged, title, request, slot, destination, replace):

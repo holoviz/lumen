@@ -289,6 +289,12 @@ Check the model and coverage, then choose **Allow this question** to send your q
 
 Small unindexed selections use direct page reads. For an indexed selection, search covers the published index and marks partial coverage if some files or pages are missing. As indexing finishes, the coverage count updates without rerunning your question. Check the numbered passages under **Sources**. A change to the selected files or their permissions clears the answer and selection. Changes to other collections leave the chat open. Private answers aren't saved. Revocation can't recall text already sent to a model or browser.
 
+#### Attach a PDF in Explore
+
+Choose **Attach PDF** in a signed-in chat. Check who can read the destination, confirm the choice, then drop one PDF or use the file picker. The same upload groups, byte limits and quota apply as in **Data > Documents**. Choose a collection you own with assistant access already on. An admin can instead opt in to assistant access for a new private collection. You still approve each question separately.
+
+Wait for **Ready** before asking about the file. Only that upload joins the chat, even if other files have the same name. If the destination was already in scope as a collection, the chat keeps its current files as individual choices. Choose **Try again** after a failure. Click a file chip to remove it from this chat without deleting the library copy. Leaving during processing keeps the upload in the library but doesn't attach it to the next chat.
+
 #### Share and remove files
 
 Only current admins with read access can change sharing or manage assistant access. An owner who loses the admin role keeps their stored read grant but can no longer change these settings. Select a collection or open a file, then choose **Collection access**. Enter one exact sign-in ID per line. An admin can't remove their own grant while editing. To restrict one file, open **Document access**, clear **Use collection settings** and choose a subset of the collection readers. Leaving the list empty makes the file private. The project rules below still apply.
@@ -325,6 +331,8 @@ If you embed the app, pass all static directories as `static_roots` to `build_pr
 In a signed-in chat, hover over a source number or focus it with Tab to read the exact passage and see how Lumen extracted it. Click, tap or press Enter to inspect it. Use **Previous source** and **Next source** to compare passages across files, or expand **Sources** under the answer to pick one. Closing the inspector takes you back to the answer. **Open in Data** opens that version in the document library. If the file changes or you lose access, ask again rather than following an old citation to a new version.
 
 To highlight the cited occurrence on its original page, install a wheel from [panel-pdf](https://github.com/panel-extensions/panel-pdf) alongside Lumen, for example `python -m pip install 'lumen[docs]' /path/to/panel_pdf-*.whl`, and enable the range endpoint below. If the viewer is missing or the PDF fails to load, you can still read the passage as plain text while you have access.
+
+In Explore, select a short line in the PDF, check the quoted text and choose **Ask about selection**. Lumen matches up to 512 characters against the indexed page and the position of the text. If it can't identify one occurrence, select a more distinctive phrase. The chip previews the passage without pasting it into your draft or submitting a question. Click the chip to drop it. You can attach another PDF to compare before sending the question. After a cited answer, **Return to selected passage** reopens the highlight at the same zoom and rotation.
 
 #### Serve PDF ranges to a viewer
 

@@ -1,5 +1,7 @@
 """Show a published page or an exact passage with an optional, versioned PDF."""
 
+from math import isfinite
+
 import panel as pn
 import param
 
@@ -10,6 +12,59 @@ from ..documents._pdf_viewer import citation_highlight
 from ..documents.chunking import Section
 from ..documents.extractors import ocr
 from ..documents.models import Page
+from ..documents.retrieval import cuts_number
+
+
+def selected_anchor(page, detail):
+    """Match one short visible PDF line by text and PDF-space glyph positions."""
+    if (not isinstance(detail, dict) or type(detail.get('page')) is not int or
+            detail['page'] != page.page or not isinstance(detail.get('text'), str)):
+        return None
+    text = detail['text'].strip()
+    quads = detail.get('quads')
+    if not (1 <= len(text) <= 512 and text.isprintable() and isinstance(quads, list) and 1 <= len(quads) <= 16):
+        return None
+    boxes = []
+    for quad in quads:
+        if (not isinstance(quad, list) or len(quad) != 8 or
+                not all(type(n) in (float, int) and abs(n) <= 1e7 and isfinite(n) for n in quad)):
+            return None
+        xs, ys = quad[::2], quad[1::2]
+        if len(set(xs)) != 2 or len(set(ys)) != 2 or len(set(zip(xs, ys, strict=True))) != 4:
+            return None
+        boxes.append((min(xs), min(ys), max(xs), max(ys)))
+
+    def matches(start):
+        used = set()
+        for i, char in enumerate(text, start):
+            if char.isspace():
+                continue
+            glyph = page.quads[i]
+            if not glyph:
+                return False
+            xs, ys = zip(*glyph, strict=True)
+            x, y = sum(xs) / 4, sum(ys) / 4
+            for box in boxes:
+                left, bottom, right, top = box
+                if left <= x <= right and bottom <= y <= top:
+                    used.add(box)
+                    break
+            else:
+                return False
+        return len(used) == len(boxes)
+
+    offset = None
+    start = page.text.find(text)
+    while start >= 0:
+        if matches(start):
+            if offset is not None:
+                return None
+            offset = start
+        start = page.text.find(text, start + 1)
+    if offset is None:
+        return None
+    anchor = page.resolve(page.text[offset:offset + len(text)], start=offset)
+    return None if cuts_number(page, anchor) else anchor
 
 
 def plain_text(text=""):
@@ -63,7 +118,8 @@ class PDFGuard(JSComponent):
 class SourcePreview:
     """Keep the literal passage readable even without a range endpoint or viewer."""
 
-    def __init__(self, failed, page_changed=None):
+    def __init__(self, failed, page_changed=None, text_selected=None):
+        self._text_selected = text_selected
         self._failed = failed
         self._page_changed = page_changed
         self._reader = None
@@ -89,7 +145,7 @@ class SourcePreview:
         self._drop_reader()
         self.layout[:] = [self.text, plain_text("Couldn't display the PDF.")]
 
-    def show(self, text, pdf, page, citation=None, number=None):
+    def show(self, text, pdf, page, citation=None, number=None, viewport=None):
         key = (pdf[0], number) if pdf else None
         if key == self._key:
             self.text.object = text
@@ -102,7 +158,7 @@ class SourcePreview:
         if not pdf:
             return
         url, PDFViewer, Highlight = pdf
-        params = {}
+        params = dict(viewport or {})
         if citation:
             region = citation_highlight(Highlight, citation, number)
             if region is None:
@@ -120,8 +176,15 @@ class SourcePreview:
             if self._reader is reader:
                 self._page_changed(event.new)
 
+        def selected(event):
+            if self._reader is reader:
+                self._text_selected(number, reader, event.data.get('detail'))
+
         if self._page_changed:
             reader.param.watch(changed, "page")
+        if (self._text_selected and callable(getattr(reader, 'on_event', None)) and
+                {'document_generation', 'rotation', 'zoom'} <= set(reader.param)):
+            reader.on_event('text_select', selected)
         if callable(on_error := getattr(reader, "on_load_error", None)):
             on_error(failed)
             self.layout.append(reader)
