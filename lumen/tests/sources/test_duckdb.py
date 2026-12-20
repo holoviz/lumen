@@ -2049,3 +2049,51 @@ def test_sources_sharing_a_connection_create_its_views_once(caplog):
     own = DuckDBSource(uri=":memory:", tables={"orders": "SELECT 1 AS amount"})
     assert source.create_sql_expr_source({})._views is source._views
     assert own._views is not source._views
+
+
+def test_duckdb_source_lock_down_confines_queries_to_its_directories(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "own").mkdir()
+    (tmp_path / "own" / "sales.csv").write_text("region,revenue\nNorth,1\n")
+    (tmp_path / "private.csv").write_text("secret\nyes\n")
+    source = DuckDBSource(uri=":memory:", tables={"sales": "own/sales.csv"})
+    source.lock_down(["own"])
+    derived = source.create_sql_expr_source({"north": "SELECT * FROM sales WHERE region = 'North'"})
+
+    assert source.get("sales")["revenue"].tolist() == [1]
+    assert derived.get("north")["region"].tolist() == ["North"]
+    for sql in (
+        "SELECT * FROM read_csv('private.csv')",
+        f"SELECT * FROM read_csv('{tmp_path / 'private.csv'}')",
+        "SELECT * FROM read_csv('own/../private.csv')",
+        f"ATTACH '{tmp_path / 'other.db'}'",
+        "LOAD httpfs",
+        "SET allowed_directories = ['/']",
+    ):
+        with pytest.raises((duckdb.PermissionException, duckdb.InvalidInputException)):
+            derived.execute(sql)
+
+
+def test_duckdb_source_lock_down_keeps_the_temp_directory_closed(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "own").mkdir()
+    (tmp_path / ".tmp").mkdir()
+    (tmp_path / ".tmp" / "secret.csv").write_text("secret\nyes\n")
+    source = DuckDBSource(uri=":memory:", tables={"x": "SELECT 1 AS a"})
+    source.lock_down(["own"])
+    for sql in ("SELECT * FROM read_csv('.tmp/secret.csv')", "COPY (SELECT 1 AS x) TO '.tmp/out.csv'"):
+        with pytest.raises(duckdb.PermissionException):
+            source.execute(sql)
+    assert not (tmp_path / ".tmp" / "out.csv").exists()
+
+
+@pytest.mark.parametrize("directories", ["own", b"own", Path("own")])
+def test_duckdb_source_lock_down_refuses_a_single_path(directories):
+    with pytest.raises(TypeError, match="list of directories"):
+        DuckDBSource(uri=":memory:").lock_down(directories)
+
+
+@pytest.mark.parametrize("directory", ["", "  "])
+def test_duckdb_source_lock_down_refuses_an_empty_path(directory):
+    with pytest.raises(ValueError, match="empty directory"):
+        DuckDBSource(uri=":memory:").lock_down([directory])
