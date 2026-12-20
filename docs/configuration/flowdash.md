@@ -39,6 +39,136 @@ Names that clash get `_2`, `_3` and so on in the order you list the data, for ta
 
 Dashboards saved with earlier names keep working where the name is unambiguous. Refs: `data` names the first source and `data_2`, `data_3` and so on the next ones, in the order earlier releases read them (database files and connections first, then the data files), and `files`, `local`, the name of a served folder, each file's stem and the tagged names `shop_db` and `turbines_files` also resolve, so a dashboard saved on a folder keeps its source when files are served beside it. Tables: the earlier `turbines_csv` and the path as given (`x_sales_csv` for `x/sales.csv`) still work in queries, though only the new names are listed. A name two files or two sources had resolves to neither, so the query or source node reports it rather than reading the wrong data, and a source's own ref always wins over an earlier name.
 
+## Ask about a PDF folder in Python
+
+Install `lumen[docs]` alongside the FlowDash agent dependencies. On a POSIX machine, put up to ten trusted PDFs (10 MiB total) in `reports/`. This example uses a [local Ollama model](local_models.md) and needs no SQL source.
+
+``` python
+import asyncio
+
+from contextlib import closing
+
+from lumen.agent import AgentSession
+from lumen.documents import DocumentLibrary
+
+
+async def ask():
+    with DocumentLibrary.from_folder("reports") as library, closing(
+        AgentSession(None, "ollama:gpt-oss:20b", documents=library, allow_document_text=True)
+    ) as session:
+        turn = await session.ask("What final value does the report give on page 8?")
+        print(turn.error or turn.output)
+        for number, source in enumerate(turn.citations, 1):
+            print(number, source.title, source.page, source.quote)
+
+
+asyncio.run(ask())
+```
+
+The library stays on your machine, but `allow_document_text=True` lets this model receive filenames and excerpts. Leave it off unless you trust the model provider. Lumen also requires `sharing.share == "sample"` and `sharing.mask_pii == False` because it cannot yet mask personal information in prose. Document sessions are read-only and do not record raw model traces.
+
+Search scans five pages at a time for literal text. A partial search, a scan that needs OCR or an unreadable PDF can leave evidence missing. Lumen verifies the quoted text and numbers against the cited passages, not the model's interpretation. Each citation includes the file version and PDF quads for the exact text. A follow-up gets the previous question and cited passages only after Lumen checks access and reopens the current versions.
+
+### Run a local PDF queue without a browser
+
+Use `lumen[docs]` on a POSIX host with a private local state directory outside every static root. Keep the SQLite WAL database and blobs on the same host. This example validates a trusted local PDF and publishes it for on-demand page reads. It doesn't grant the assistant access or build a search index.
+
+```python
+import asyncio
+from pathlib import Path
+
+from lumen.documents import DocumentLibrary
+from lumen.documents.jobs import JobQueue
+from lumen.documents.policy import Access
+from lumen.documents.store import SQLiteStore
+from lumen.documents.worker import DocumentWorker
+
+store = SQLiteStore(Path.home() / ".lumen-documents", "reports", lambda *_: Access("local", write=True))
+collection = store.create_collection()  # Save this ID for subsequent updates.
+queue = JobQueue(store)
+target = store.prepare(collection, "annual-report")
+with open("reports/annual.pdf", "rb") as source:
+    job = queue.enqueue(target, source, title="Annual report", profile=DocumentLibrary.parser_profile(), trusted=True)
+asyncio.run(DocumentWorker(queue).drain())
+print(queue.progress(job))
+```
+
+For a service, construct the worker **after fork**, once per project owner, with a thread-safe callback that checks live permissions. Never use the example's fixed grant for a shared service. Call `worker.start()` in the running event loop, supervise its task and `await worker.stop()` at shutdown. Use `await worker.enqueue(...)` to bound staging I/O. Run synchronous store and queue calls with `asyncio.to_thread` and schedule `store.cleanup()` periodically. Don't start workers in browser sessions.
+
+`drain()` stops when no eligible jobs remain. Run it again for delayed retries and leases left by a stopped or crashed worker. Leases default to 30 seconds. Transient errors get up to four attempts. Use `queue.pause(job)`, `queue.resume(job)` or `queue.cancel(job)` to control a job across restarts. A higher `priority` goes first. A failed replacement leaves the previous version readable while access still permits it.
+
+Only set `trusted=True` for operator-trusted files. The process group limits the lifetime of a parser, **not its access to the host**. Uploads and remote files require a no-network sandbox with OS resource limits. Without a supported launcher, untrusted jobs fail with `containment_required`.
+
+By default a worker runs up to two parsers, one per collection, and four concurrent input transfers. `Limits` defaults to 10 MiB per file, 500 pages, 40 million pixels per page at 72 dpi, 60 seconds, 512 MiB RSS and 8 MiB of output. The parent samples process-group RSS and the validator checks its peak before returning. These are local safeguards, not hard isolation.
+
+### Sync a local or mounted PDF folder
+
+For a folder that changes, use a dedicated collection and keep its ID for the next run. The folder can be a POSIX network mount with stable device and inode numbers. Keep the database and blobs on local disk. This example uses the trusted local `store` and `queue` above and explicitly grants the assistant access.
+
+```python
+from lumen.documents.connectors.local import LocalConnector
+from lumen.documents.policy import Policy
+from lumen.documents.retrieval import IndexedLibrary
+from lumen.documents.sync import SyncJob
+
+collection = store.create_collection(Policy(assistant=True))
+with LocalConnector("reports") as folder:
+    job = SyncJob(queue, collection, folder, trusted=True)
+    print(asyncio.run(job.run()))
+    with IndexedLibrary(job.index) as library:
+        print(asyncio.run(library.list()))
+```
+
+Pass `library` to `AgentSession` as in the first example. In a service, bind `PassageIndex` to the reader's session store instead of sharing the owner's index. For untrusted inputs pass `launcher=launcher` instead of `trusted=True`.
+
+If discovery pauses because the folder exceeds 10,000 files or 25 GiB, review `job.progress()` and call `await job.run(confirm=True)` to continue. Each file becomes searchable as soon as its pages commit. The `ready` count includes new or restored publications, while `unchanged` includes renames with the same content. Check `partial` before concluding that a search found nothing. A failed replacement leaves the previous version readable, but a permission denial hides it immediately. Only a successful scan removes missing files. If the mount identity changes, verify the location and use a new collection.
+
+Call `await job.run(interval=3600)` from a scheduler tick to sync at most hourly. Early and overlapping ticks return `None`. When a provider asks for a retry, `job.progress().retry_at` gives the earliest retry time in Unix seconds. Cancel the task to resume from its checkpoint later. Use `job.cancel()` to abandon a scan, `job.boost(external_id)` to move a queued file ahead of others and `await job.run()` to rescan after failures.
+
+For PDFs already published to a project store, `await reader.prepare_search(index, pages=pages, tokens=tokens, remaining=remaining)` returns a tier and a library. Use a `DocumentLibrary` and `PassageIndex` bound to the same owner store. Pass upper bounds for the whole selection and repeat after additions. `ReadPolicy` defaults to direct reads for local files and uploads through ten files, 10 MiB and the smaller of 32,000 tokens or a quarter of remaining context. Larger selections through 200 files, 500 MiB and 5,000 pages reuse cached pages to index on add. If neither bound is known to fit, or for synced remote collections, run the sync job in the background. The returned indexed reader searches committed files while it runs.
+
+### Run a hosted PDF queue on Linux
+
+Keep uploads and remote downloads out of trusted folders. Run a separate queue for hosted documents with `PodmanLauncher` and the default `trusted=False`. Only the operator can choose the trust setting, launcher path and image ID. `SQLiteStore.publish()` is for trusted inputs only. The hosted profile supports PDF validation and page reads. It doesn't install Office or OCR parsers.
+
+Install rootless Podman 5.6 or later on the Linux host and use a dedicated unprivileged service account. Give it subordinate UID/GID ranges, a systemd user session with `/run/user/<uid>`, and cgroup v2 with CPU, memory, swap and PID controls delegated. Keep Podman local, with its default seccomp profile, no automatic host mounts, secrets, hooks or remote connections. The service doesn't need a privileged container socket. Trust the launcher, its configuration and the image as part of your deployment.
+
+Build the image as that account from the matching Lumen checkout. Pin the base image digest and parser wheel versions in production. Don't put credentials or application state in the build context.
+
+```bash
+podman build -t localhost/lumen-pdf -f - lumen/documents <<'EOF'
+FROM docker.io/library/python:3.14-slim
+RUN python -m pip install --no-cache-dir 'pypdf>=6.8' 'pypdfium2>=5'
+COPY --chmod=0444 worker.py isolation.py extractors/pdf.py /opt/parser/
+EOF
+export LUMEN_TEST_PARSER_IMAGE=$(podman image inspect --format '{{.Id}}' localhost/lumen-pdf)
+pytest --timeout=90 lumen/tests/documents/test_isolation.py -k linux
+```
+
+Run the integration tests under the service account before enabling uploads. Configure the full 64-character image ID in your service. Lumen never pulls an image. Reprocess the documents when you change images: a stored version names the image required to read its pages.
+
+```python
+import asyncio
+
+from lumen.documents.isolation import PodmanLauncher
+from lumen.documents.worker import DocumentWorker
+
+
+async def ingest(queue, target, source, image_id):
+    launcher = PodmanLauncher(image_id)
+    worker = DocumentWorker(queue, launcher=launcher)
+    await launcher.check()  # Check at service startup before accepting uploads.
+    job = await worker.enqueue(target, source, title="Report", profile=launcher.profile)
+    await worker.drain()
+    return await asyncio.to_thread(queue.progress, job)
+```
+
+For a running service, reuse the launcher and pass it to `DocumentLibrary(session_store, launcher=launcher)` for each authorized session. `start()` and `drain()` probe the profile before claiming jobs. If the check fails, keep ingestion disabled and check Podman, the image, the mount configuration and cgroup delegation. A missing launcher never selects a local parser for a hosted version.
+
+Each invocation gets a read-only runtime and one read-only file at `/input`, a private 64 MiB `/tmp`, and no external network. The parser runs as a non-root user without host credentials or extra descriptors. The default limits per container are one CPU, 60 seconds, 16 tasks, 512 MiB of memory with no swap and 64 open descriptors per process. The host accepts at most 1 KiB of validation output or 8 MiB per page and checks the JSON before publication or caching. Use `PodmanLauncher(image_id, limits=Limits(...))` to change the document, time, memory and output limits. `Limits.rss` sets the container memory limit. The page reader also caps its data segment (`RLIMIT_DATA`) at 512 MiB, even if you raise the container limit.
+
+Cancellation removes the container, including descendants, and deletes the staged file. After a host crash, check for leftover `lumen-parser-*` containers and staging directories under `/tmp` as the service account while workers are stopped. The container runtime enforces its own deadline even if the worker exits.
+
 ## Metrics
 
 A metric is a named, described query over one of the app's sources, defined once in the `metrics:` section of the project file, `flowdash.yaml`, and shared by every dashboard and the agent. The file is panel-flowdash's project file: Lumen registers its `metrics:` section, and sections nothing registered are ignored with a warning, so the app's other settings live in the same file.

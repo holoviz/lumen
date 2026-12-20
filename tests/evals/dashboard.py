@@ -291,44 +291,44 @@ class Comparison(pn.viewable.Viewer):
         colors = model_colors(self.summary)
         options = dict(show_index=False, theme="materialize", pagination="local", page_size=10,
                        selectable=1, disabled=True, sizing_mode="stretch_width")
-        self.run_table = pn.widgets.Tabulator(self.summary, height=min(345, 100 + 36 * len(self.summary)), min_width=1100, **options)
-        self.case_table = pn.widgets.Tabulator(self.data, height=345, min_width=1000, **options)
-        self.search = pn.widgets.TextInput(name="Find case", placeholder="Filter by case name")
+        self.run_table = pn.ui.Tabulator(self.summary, height=min(345, 100 + 36 * len(self.summary)), min_width=1100, **options)
+        self.case_table = pn.ui.Tabulator(self.data, height=345, min_width=1000, **options)
+        self.search = pn.ui.TextInput(label="Find case", placeholder="Filter by case name")
         self.search.param.watch(self._filter_cases, "value")
-        self.detail_title = pn.pane.Markdown("Select a case result", sizing_mode="stretch_width")
-        self.details = pn.pane.Markdown(_details(None), sizing_mode="stretch_width")
+        self.detail_title = pn.ui.Markdown("Select a case result", sizing_mode="stretch_width")
+        self.details = pn.ui.Markdown(_details(None), sizing_mode="stretch_width")
         self.case_table.param.watch(self._update, "selection")
         self.menu = MenuList(items=[{"label": "Runs", "icon": "analytics"}, {"label": "Cases", "icon": "view_list"}], active=0)
         self.menu.param.watch(self._navigate, "active")
         self.suite.param.watch(self._select_suite, "value")
-        self.cost_plot = pn.pane.Bokeh(comparison_chart(self.summary, colors), sizing_mode="stretch_width")
-        self.cost_performance_plot = pn.pane.Bokeh(performance_chart(self.summary, colors, "Cost ($)"), sizing_mode="stretch_width")
-        self.time_performance_plot = pn.pane.Bokeh(performance_chart(self.summary, colors), sizing_mode="stretch_width")
-        self.usage_plot = pn.pane.Bokeh(usage_chart(self.summary, colors), sizing_mode="stretch_width")
-        self.case_cost_plot = pn.pane.Bokeh(case_chart(self.data, colors), sizing_mode="stretch_width")
-        self.case_usage_plot = pn.pane.Bokeh(case_usage_chart(self.data, colors), sizing_mode="stretch_width")
-        self.runs_view = pn.Column(
-            pn.pane.Markdown("Runs with the same model, commit and case set are averaged. Costs use estimated standard text-token rates; cache share is cached input / input tokens."),
+        self.cost_plot = pn.ui.Bokeh(comparison_chart(self.summary, colors), sizing_mode="stretch_width")
+        self.cost_performance_plot = pn.ui.Bokeh(performance_chart(self.summary, colors, "Cost ($)"), sizing_mode="stretch_width")
+        self.time_performance_plot = pn.ui.Bokeh(performance_chart(self.summary, colors), sizing_mode="stretch_width")
+        self.usage_plot = pn.ui.Bokeh(usage_chart(self.summary, colors), sizing_mode="stretch_width")
+        self.case_cost_plot = pn.ui.Bokeh(case_chart(self.data, colors), sizing_mode="stretch_width")
+        self.case_usage_plot = pn.ui.Bokeh(case_usage_chart(self.data, colors), sizing_mode="stretch_width")
+        self.runs_view = pn.ui.Column(
+            pn.ui.Markdown("Runs with the same model, commit and case set are averaged. Costs use estimated standard text-token rates; cache share is cached input / input tokens."),
             Typography("Runs", variant="h5"),
-            pn.Column(self.run_table, styles={"overflowX": "auto"}),
+            pn.ui.Column(self.run_table, styles={"overflowX": "auto"}),
             self.cost_plot,
             self.cost_performance_plot,
             self.time_performance_plot,
             self.usage_plot,
             sizing_mode="stretch_width", margin=16,
         )
-        self.cases_view = pn.Column(
-            pn.pane.Markdown("Search cases, select a result, and inspect the captured answer, SQL and rows."),
+        self.cases_view = pn.ui.Column(
+            pn.ui.Markdown("Search cases, select a result, and inspect the captured answer, SQL and rows."),
             Typography("Cases", variant="h5"),
             self.search,
-            pn.Column(self.case_table, styles={"overflowX": "auto"}),
+            pn.ui.Column(self.case_table, styles={"overflowX": "auto"}),
             self.case_cost_plot,
             self.case_usage_plot,
             self.detail_title,
             self.details,
             sizing_mode="stretch_width", margin=16,
         )
-        self.content = pn.Column(self.runs_view, sizing_mode="stretch_width")
+        self.content = pn.ui.Column(self.runs_view, sizing_mode="stretch_width")
         self._page = Page(title="Lumen eval runs", sidebar=[self.suite, self.menu], main=[self.content])
 
     def _select_suite(self, event):

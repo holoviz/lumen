@@ -136,7 +136,7 @@ def _check_views(ops):
         node = _view(ops, name)
         assert isinstance(node, VegaLite)
         assert not node._error
-        assert isinstance(node._rendered, pn.pane.Vega)
+        assert isinstance(node._rendered, pn.ui.Vega)
     assert _view(ops, "chart").debounce == 250
     assert _view(ops, "points")._export_spec["width"] == 300
     assert not [issue for issue in ops.validate() if issue.severity == "error"]

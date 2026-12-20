@@ -1,0 +1,298 @@
+"""Durable staged jobs for one project owner. Call from worker threads, not Tornado."""
+
+import math
+import random
+import time
+
+from dataclasses import dataclass
+from typing import BinaryIO
+from uuid import uuid4
+
+from . import blobs
+from .models import DocumentError, Version
+from .policy import unavailable
+from .progress import Failure, Progress
+from .store import SQLiteStore, Target
+
+HOSTED_PROFILE = 'podman-v1:'
+_MAX_ATTEMPTS = 4
+_NEXT = """
+    SELECT j.* FROM jobs j JOIN collections c USING (collection_id)
+    WHERE c.owner=? AND j.stage=? AND j.state='queued' AND j.ready<=?
+      AND (SELECT count(*) FROM jobs r WHERE r.collection_id=j.collection_id AND r.state='running') < ?
+    ORDER BY j.priority DESC,
+        (SELECT max(turn) FROM jobs t WHERE t.collection_id=j.collection_id), j.rowid
+    LIMIT 1
+"""
+
+
+def _finish(db, job_id, state, error=None):
+    db.execute(
+        'UPDATE jobs SET state=?, error=?, blob_key=NULL, token=NULL, expires=NULL WHERE id=?',
+        (state, error, job_id),
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class Lease:
+    id: str
+    token: str
+    attempt: int
+    trusted: bool
+    profile: str
+
+
+class TransientError(Exception):
+    """A provider may supply Retry-After as a delay in seconds."""
+
+    def __init__(self, retry_after: float = 0):
+        if isinstance(retry_after, bool) or not math.isfinite(retry_after) or retry_after < 0:
+            raise ValueError('Specify a nonnegative delay.')
+        self.retry_after = retry_after
+
+
+class JobQueue:
+    """Internal API. Bind a live, thread-safe owner callback independent of any session."""
+
+    def __init__(self, store: SQLiteStore, *, lease_seconds=30, per_collection=1, clock=time.time):
+        if (
+            isinstance(lease_seconds, bool) or not math.isfinite(lease_seconds) or lease_seconds <= 0 or
+            type(per_collection) is not int or per_collection < 1
+        ):
+            raise ValueError('Specify positive lease and concurrency limits.')
+        access = store._access(store.project, None, None)
+        if not access or not access.identified or access.write is not True:
+            raise unavailable()
+        self.store = store
+        self.owner = access.principal
+        self.lease_seconds = lease_seconds
+        self.per_collection = per_collection
+        self.clock = clock
+
+    def enqueue(
+        self, target: Target, source: BinaryIO, *, title: str, profile: str, stage='validate',
+        priority: int = 0, trusted: bool = False, max_bytes: int | None = None,
+    ) -> str:
+        """A newer input supersedes the active attempt for the same item, stage and profile."""
+        if not all(isinstance(s, str) and s.strip() for s in (title, stage, profile, target.external_id)):
+            raise ValueError('Specify the item, title, stage and profile.')
+        if type(trusted) is not bool or type(priority) is not int:
+            raise ValueError('Specify a boolean trust decision and integer priority.')
+        store = self.store
+        if store.prepare(target.collection_id, target.external_id) != target:
+            raise unavailable()
+        if max_bytes is not None and (type(max_bytes) is not int or max_bytes <= 0):
+            raise ValueError('Specify a positive byte limit.')
+        limit = store._max_bytes if max_bytes is None else min(store._max_bytes, max_bytes)
+        with blobs.stage(store._directory, source, limit) as staged, store.transaction(write=True) as db:
+            if store._prepare(db, target.collection_id, target.external_id) != target:
+                raise unavailable()
+            key = (target.collection_id, target.external_id, stage, profile)
+            old = db.execute(
+                'SELECT * FROM jobs WHERE collection_id=? AND external_id=? AND stage=? AND profile=? '
+                'AND blob_key IS NOT NULL', key,
+            ).fetchone()
+            if old:
+                if (old['digest'], old['generation'], old['title'], old['trusted']) == (
+                    staged.digest, target.generation, title, trusted,
+                ):
+                    db.execute('UPDATE jobs SET priority=max(priority, ?) WHERE id=?', (priority, old['id']))
+                    return old['id']
+                _finish(db, old['id'], 'cancelled', Failure.CHANGED)
+            job_id = uuid4().hex
+            db.execute(
+                'INSERT INTO jobs(collection_id,external_id,stage,profile,id,expected,generation,policy_revision,'
+                'title,trusted,blob_key,digest,size,priority,state,ready) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+                (*key, job_id, target.expected.version if target.expected else None, target.generation,
+                 target.policy_revision, title, trusted, staged.install(), staged.digest, staged.size,
+                 priority, 'queued', self.clock()),
+            )
+        if old:
+            self._discard(old)
+        return job_id
+
+    def _discard(self, row):
+        (self.store._directory / row['blob_key']).unlink(missing_ok=True)
+
+    def _target(self, db, row):
+        target = self.store._prepare(db, row['collection_id'], row['external_id'])
+        expected = target.expected.version if target.expected else None
+        if (target.policy_revision, target.generation, expected) != (
+            row['policy_revision'], row['generation'], row['expected'],
+        ):
+            raise DocumentError('changed', 'The document changed during processing.')
+        return target
+
+    def _job(self, db, job_id):
+        row = db.execute('SELECT * FROM jobs WHERE id=?', (job_id,)).fetchone()
+        if not row:
+            raise unavailable()
+        self.store._collection(db, row['collection_id'])
+        # The document's own access too, which a host may withdraw for one document of a collection,
+        # even once it is deleted, when its jobs still read as cancelled
+        document = db.execute(
+            'SELECT c.*, d.document_id, d.restriction FROM collections c JOIN documents d USING (collection_id) '
+            'WHERE c.project = ? AND d.collection_id = ? AND d.external_id = ?',
+            (self.store.project, row['collection_id'], row['external_id']),
+        ).fetchone()
+        if document is not None and not self.store._allowed(document, write=True):
+            raise unavailable()
+        return row
+
+    def _check_owner(self):
+        """Raise unless the queue's owner may still write, as when the queue was made."""
+        access = self.store._access(self.store.project, None, None)
+        if not access or not access.identified or access.write is not True or access.principal != self.owner:
+            raise unavailable()
+
+    def progress(self, job_id: str) -> Progress:
+        with self.store.transaction() as db:
+            return Progress.from_row(self._job(db, job_id))
+
+    def pause(self, job_id: str) -> None:
+        with self.store.transaction(write=True) as db:
+            self._job(db, job_id)
+            db.execute(
+                "UPDATE jobs SET attempt=attempt-(state='running'), state='paused', token=NULL, expires=NULL "
+                "WHERE id=? AND state IN ('running','queued')", (job_id,),
+            )
+
+    def resume(self, job_id: str) -> None:
+        with self.store.transaction(write=True) as db:
+            self._job(db, job_id)
+            db.execute("UPDATE jobs SET state='queued' WHERE id=? AND state='paused'", (job_id,))
+
+    def cancel(self, job_id: str) -> None:
+        with self.store.transaction(write=True) as db:
+            row = self._job(db, job_id)
+            if not row['blob_key']:
+                return
+            _finish(db, job_id, 'cancelled')
+        self._discard(row)
+
+    def _reap(self, db, now):
+        expired = db.execute(
+            'SELECT id, attempt, blob_key FROM jobs JOIN collections USING (collection_id) '
+            "WHERE owner=? AND state='running' AND expires<=?", (self.owner, now),
+        ).fetchall()
+        failed = []
+        for row in expired:
+            if row['attempt'] >= _MAX_ATTEMPTS:
+                _finish(db, row['id'], 'failed', Failure.EXPIRED)
+                failed.append(row)
+            else:
+                db.execute(
+                    "UPDATE jobs SET state='queued', error=?, token=NULL, expires=NULL WHERE id=?",
+                    (Failure.EXPIRED, row['id']),
+                )
+        return failed
+
+    def _claim(self, db, row, now):
+        self._target(db, row)
+        token = uuid4().hex
+        db.execute(
+            "UPDATE jobs SET state='running', attempt=attempt+1, token=?, expires=?, error=NULL, "
+            'completed=0, total=0, turn=(SELECT max(turn)+1 FROM jobs) WHERE id=?',
+            (token, now + self.lease_seconds, row['id']),
+        )
+        return Lease(row['id'], token, row['attempt'] + 1, bool(row['trusted']), row['profile'])
+
+    def claim(self, stage='validate') -> Lease | None:
+        """Serialize selection with reaping and assignment, never with parsing or I/O."""
+        while True:
+            self._check_owner()
+            with self.store.transaction(write=True) as db:
+                now = self.clock()
+                failed = self._reap(db, now)
+                row = db.execute(_NEXT, (self.owner, stage, now, self.per_collection)).fetchone()
+                try:
+                    lease = self._claim(db, row, now) if row else None
+                except DocumentError as exc:
+                    code = Failure(exc.code) if exc.code in Failure else Failure.UNAVAILABLE
+                    _finish(db, row['id'], 'cancelled', code)
+                    lease = None
+            for stale in failed:
+                self._discard(stale)
+            if not row or lease:
+                return lease
+            self._discard(row)
+
+    def _leased(self, db, lease):
+        row = db.execute(
+            "SELECT * FROM jobs WHERE id=? AND state='running' AND token=? AND expires>?",
+            (lease.id, lease.token, self.clock()),
+        ).fetchone()
+        if not row:
+            raise DocumentError('lease_expired', 'Job is no longer leased.')
+        return row
+
+    def heartbeat(self, lease: Lease, *, counts: tuple[int, int] | None = None) -> None:
+        with self.store.transaction(write=True) as db:
+            row = self._leased(db, lease)
+            self._target(db, row)
+            done, total = counts if counts is not None else (row['completed'], row['total'])
+            if type(done) is not int or type(total) is not int or not row['completed'] <= done <= total:
+                raise ValueError('Invalid progress counts.')
+            db.execute(
+                'UPDATE jobs SET completed=?, total=?, expires=? WHERE id=?',
+                (done, total, self.clock() + self.lease_seconds, lease.id),
+            )
+
+    def read(self, lease: Lease, max_bytes: int) -> bytes:
+        with self.store.transaction() as db:
+            row = self._leased(db, lease)
+            self._target(db, row)
+        if row['size'] > min(self.store._max_bytes, max_bytes):
+            raise DocumentError('limit', 'Input exceeds the worker byte limit.')
+        return self.store._read_blob(row)
+
+    def complete(self, lease: Lease) -> Version:
+        """Publish a validated trusted input and release its lease atomically."""
+        return self._complete(lease, contained_profile=None)
+
+    def _complete(self, lease: Lease, *, contained_profile: str | None) -> Version:
+        with self.store.transaction(write=True) as db:
+            row = self._leased(db, lease)
+            target = self._target(db, row)
+            if not row['trusted'] and (
+                row['profile'] != contained_profile or not row['profile'].startswith(HOSTED_PROFILE)
+            ):
+                raise DocumentError('containment_required', 'Untrusted input requires a supported sandbox launcher.')
+            key = row['blob_key']
+            staged = blobs.StagedBlob(self.store._directory / key, row['digest'], row['size'])
+            version = self.store._publish(db, target, staged, row['title'], row['profile'], installed_key=key)
+            self._leased(db, lease)
+            _finish(db, lease.id, 'succeeded')
+            reused = db.execute('SELECT blob_key FROM versions WHERE version=?', (version.version,)).fetchone()[0] != key
+        if reused:
+            self._discard(row)
+        if not self.store._retention:
+            self.store.cleanup()
+        return version
+
+    def retry_at(self, attempt: int, error: Exception) -> float | None:
+        """Share bounded backoff and provider Retry-After with folder scans."""
+        if attempt >= _MAX_ATTEMPTS:
+            return None
+        delay = random.uniform(0.5, 1) * 2 ** (attempt - 1)
+        if isinstance(error, TransientError):
+            delay = max(delay, error.retry_after)
+        return self.clock() + delay
+
+    def fail(self, lease: Lease, error: Exception) -> None:
+        code = Failure.FAILED
+        if isinstance(error, TransientError):
+            code = Failure.TRANSIENT
+        elif isinstance(error, DocumentError) and isinstance(error.code, str) and error.code in Failure:
+            code = Failure(error.code)
+        with self.store.transaction(write=True) as db:
+            row = self._leased(db, lease)
+            retry = self.retry_at(row['attempt'], error) if code in (Failure.TRANSIENT, Failure.PARSER) else None
+            if retry is not None:
+                db.execute(
+                    "UPDATE jobs SET state='queued', ready=?, error=?, token=NULL, expires=NULL WHERE id=?",
+                    (retry, code, lease.id),
+                )
+                return
+            _finish(db, lease.id, 'failed', code)
+        self._discard(row)

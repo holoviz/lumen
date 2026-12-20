@@ -556,8 +556,8 @@ class PipelineViewer(Viewer):
         # Panel keeps the layout, not the viewer, so the layout owns the
         # viewer: the viewer then lives exactly as long as its display.
         self._layout._lumen_pipeline_viewer = self
-        self._controls = pn.Column(visible=False, margin=0)
-        self._root = pn.Row(self._controls, self._layout, sizing_mode="stretch_width")
+        self._controls = pn.ui.Column(visible=False, margin=0)
+        self._root = pn.ui.Row(self._controls, self._layout, sizing_mode="stretch_width")
         self._watch_data()
         self._refresh()
 
@@ -658,7 +658,7 @@ class PipelineViewer(Viewer):
     def _alerts(self, summary: PipelineSummary) -> list[Any]:
         from panel_flowdash.ui.text import text_alert
 
-        return [text_alert(error, alert_type="warning", sizing_mode="stretch_width") for error in summary.errors]
+        return [text_alert(error, severity="warning", sizing_mode="stretch_width") for error in summary.errors]
 
     def _tabs(self, summary: PipelineSummary) -> list[tuple[str, Any]]:
         from panel_flowdash.ui.text import markdown_pane
@@ -672,7 +672,7 @@ class PipelineViewer(Viewer):
                 styles={"overflow": "auto"}, css_classes=["lumen-pipeline-sql"],
             )))
         if summary.dataset is not None:
-            tabs.append(("Dataset", pn.pane.HTML(summary.dataset._repr_html_(), sizing_mode="stretch_width")))
+            tabs.append(("Dataset", pn.ui.HTML(summary.dataset._repr_html_(), sizing_mode="stretch_width")))
         return tabs
 
     def _preview(self, summary: PipelineSummary) -> Any:
@@ -686,17 +686,17 @@ class PipelineViewer(Viewer):
         self._table = Table(data=summary.frame.head(self.preview_rows), row_limit=self.preview_rows)
         return pn.ui.Column(self._table, height=360, sizing_mode="stretch_width", margin=0, css_classes=["lumen-pipeline-preview"])
 
-    def _schema(self, summary: PipelineSummary) -> pn.widgets.Tabulator:
+    def _schema(self, summary: PipelineSummary) -> pn.ui.Tabulator:
         import pandas as pd
 
         fields, records = _schema_records(summary.columns)
         df = pd.DataFrame.from_records(records, columns=fields)
-        return pn.widgets.Tabulator(
+        return pn.ui.Tabulator(
             df, disabled=True, show_index=False, layout="fit_data_stretch", sizing_mode="stretch_width",
             titles={f: f.title() for f in fields}, max_height=360, css_classes=["lumen-pipeline-schema"],
         )
 
-    def __panel__(self) -> pn.ui.Column | pn.Row:
+    def __panel__(self) -> pn.ui.Column | pn.ui.Row:
         return self._root if self.controls else self._layout
 
 

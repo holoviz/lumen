@@ -37,12 +37,11 @@ import yaml
 
 from markdown_it import MarkdownIt
 from panel.config import panel_extension
-from panel.pane import Markdown, Vega
-from panel.pane.vega import ds_to_records
+from panel.pane.vega import ds_to_records  # Not exported by panel.ui.
 from panel.ui import (
-    Alert, Button, Card, ChatInterface, Column, Row,
+    Alert, Button, Card, ChatInterface, CodeEditor, Column, Markdown, Row,
+    Vega,
 )
-from panel.widgets import CodeEditor
 from pydantic import TypeAdapter
 from sqlglot import exp
 
@@ -72,7 +71,9 @@ from .usage import UsageCollector
 if TYPE_CHECKING:
     from pydantic_ai.models import Model
 
+    from ..agent.citations import Citation
     from ..agent.headless import TurnStep
+    from ..documents import DocumentLibrary
     from ..sources.data import DataT
     from .llm import Llm
     from .report import Report
@@ -600,8 +601,9 @@ def _write_tables(spec: Any, data_dir: Path) -> None:
 
 
 async def aask(
-    data: DataT | Pipeline, question: str, *, llm: Llm | Model | str | None = None,
-    returns: Any = None, **options,
+    data: DataT | Pipeline | None = None, question: str | None = None, *,
+    llm: Llm | Model | str | None = None, returns: Any = None,
+    documents: DocumentLibrary | None = None, allow_document_text: bool = False, **options,
 ) -> Answer:
     """
     Ask a question of some data and wait for the Answer.
@@ -610,7 +612,7 @@ async def aask(
     ----------
     data: DataT | Pipeline
         A Source, a Pipeline (limits the question to its table and filters)
-        or anything lumen.read accepts.
+        or anything lumen.read accepts. Optional with documents.
     question: str
         The question, in plain language.
     llm: Llm | Model | str | None
@@ -619,6 +621,13 @@ async def aask(
         The type to give the answer in as answer.result, e.g. int,
         list[str] or a pydantic model. A result already in that shape is
         used as it is; otherwise one more LLM call reads it from the answer.
+    documents: DocumentLibrary | None
+        A caller-owned private library. Document questions use the read-only
+        agent, even when data is supplied. They do not query tables or use
+        the answer cache. Keep the library open to follow up or view a source.
+    allow_document_text: bool
+        Allow this model to see PDF titles and passages. Requires sample
+        sharing with PII masking off. Defaults to False.
 
     Returns
     -------
@@ -628,14 +637,55 @@ async def aask(
         retried with ``answer.retry()``.
     """
     _check_options(options)
-    return await _on_loop(_aask_messages(data, question, [{"role": "user", "content": question}], llm, returns=returns))
+    return await _on_loop(_aask_messages(
+        data, question, None, llm, returns=returns, documents=documents, allow_document_text=allow_document_text,
+    ))
+
+
+def _notebook_inputs(
+    data: DataT | Pipeline | None, llm: Llm | Model | str | None,
+    documents: DocumentLibrary | None, allow_document_text: bool,
+) -> tuple[Source | None, set[str] | None, AgentBackend | None]:
+    if documents is None:
+        if allow_document_text:
+            raise ValueError("allow_document_text requires documents.")
+        if data is None:
+            raise ValueError("Supply data or a document library.")
+        return (*_resolve(data), None)
+
+    from ..documents import DocumentLibrary
+    from .testing import _CassetteModel
+
+    if not isinstance(documents, DocumentLibrary):
+        raise TypeError("Pass an open DocumentLibrary as documents, e.g. DocumentLibrary.from_folder(root).")
+    model = _answer_model(llm)
+    if isinstance(model, _CassetteModel):
+        raise ValueError("Document questions cannot use cassettes: prompts and responses can contain private text.")
+    source, slugs = (None, None) if data is None else _resolve(data)
+    backend = AgentBackend(
+        model, source, slugs, documents=documents, allow_document_text=allow_document_text,
+    )
+    return source, slugs, backend
 
 
 async def _aask_messages(
-    data: DataT | Pipeline, question: str, messages: list[dict[str, str]],
+    data: DataT | Pipeline | None, question: str | None, messages: list[dict[str, str]] | None,
     llm: Llm | Model | str | None, *, use_cache: bool = True, returns: Any = None,
+    documents: DocumentLibrary | None = None, allow_document_text: bool = False,
 ) -> Answer:
-    source, visible_slugs = _resolve(data)
+    if question is None and documents is not None and isinstance(data, str):
+        data, question = None, data
+    if question is None:
+        raise TypeError("Supply a question.")
+    if messages is None:
+        messages = [{"role": "user", "content": question}]
+    source, visible_slugs, backend = _notebook_inputs(data, llm, documents, allow_document_text)
+    if backend is not None:
+        if returns is not None:
+            raise NotImplementedError("Document answers do not support returns=.")
+        # Never look up or store document answers in the process-wide data cache.
+        answer, _ = await backend.respond(question, messages, data=data)
+        return answer
     backend = AgentBackend(_answer_model(llm), source, visible_slugs, max_rows=_settings["max_rows"])
     # Each question reads its own copy of a frame or dict, so no later
     # question could hit it. A cassette must see every request, even repeats.
@@ -660,8 +710,9 @@ async def _aask_messages(
 
 
 def ask(
-    data: DataT | Pipeline, question: str, *, llm: Llm | Model | str | None = None,
-    returns: Any = None, **options,
+    data: DataT | Pipeline | None = None, question: str | None = None, *,
+    llm: Llm | Model | str | None = None, returns: Any = None,
+    documents: DocumentLibrary | None = None, allow_document_text: bool = False, **options,
 ) -> Answer:
     """
     Ask a question of some data and return the Answer.
@@ -672,16 +723,21 @@ def ask(
     on Lumen's own background loop. An interrupt cancels it.
     """
     _check_options(options)
-    return _run(_aask_messages(data, question, [{"role": "user", "content": question}], llm, returns=returns))
+    return _run(_aask_messages(
+        data, question, None, llm, returns=returns, documents=documents, allow_document_text=allow_document_text,
+    ))
 
 
-def chat(data: DataT | Pipeline, *, llm: Llm | Model | str | None = None, **options) -> Chat:
+def chat(
+    data: DataT | Pipeline | None = None, *, llm: Llm | Model | str | None = None,
+    documents: DocumentLibrary | None = None, allow_document_text: bool = False, **options,
+) -> Chat:
     """
     Start a conversation with some data, where each question can follow up
     on the answers before it. Takes the same arguments as aask.
     """
     _check_options(options)
-    return Chat(data, llm=llm)
+    return Chat(data, llm=llm, documents=documents, allow_document_text=allow_document_text)
 
 
 async def _gather(data: Source | Pipeline, questions: list[str], llm: Model, returns: Any, concurrency: int) -> Answers:
@@ -861,20 +917,25 @@ class Plan:
 
 class Chat(param.Parameterized):
     """
-    A conversation with a Source or Pipeline. Each question sees the earlier
-    questions and answers, and runs against the data the last answer left,
-    the way a follow-up in the chat UI does.
+    A conversation with a Source, Pipeline or document library. Data questions
+    follow up on the last answer's data. Document questions can use the prior
+    turn's verified passages, but do not replay assistant text.
     """
 
     answers = param.List(doc="""
         The answers so far, oldest first.""")
 
-    def __init__(self, data: DataT | Pipeline, *, llm: Llm | Model | str | None = None, **params):
+    def __init__(
+        self, data: DataT | Pipeline | None = None, *, llm: Llm | Model | str | None = None,
+        documents: DocumentLibrary | None = None, allow_document_text: bool = False, **params,
+    ):
         if "backend" in params:
             _check_options({"backend": params.pop("backend")})
         super().__init__(**params)
         self._data = data
-        self._source, self._visible_slugs = _resolve(data)
+        self._source, self._visible_slugs, self._document_backend = _notebook_inputs(
+            data, llm, documents, allow_document_text,
+        )
         self._llm = llm
         self._messages: list[dict[str, str]] = []
         self._context: AgentState | None = None
@@ -890,7 +951,8 @@ class Chat(param.Parameterized):
         The conversation as a chat widget. A question typed into it is asked
         with chat.aask, so the widget and chat.ask share one history.
         """
-        if self._interface is None:
+        # A previous display may contain a PDF opened under an earlier grant.
+        if self._interface is None or self._document_backend is not None:
             self._interface = ChatInterface(
                 callback=self._reply, callback_user="Lumen", show_rerun=False, show_undo=False,
                 sizing_mode="stretch_width", height=600,
@@ -944,7 +1006,7 @@ class Chat(param.Parameterized):
         cells, extensions = [], []
         for answer in self.answers:
             text = answer.value if not answer.error else f"{answer.value}\n\n{answer.error}"
-            cells.append(make_md_cell(f"## {answer.question}\n\n{text}"))
+            cells.append(make_md_cell(f"## {answer.question}\n\n{answer._prose(text)}"))
             component = answer.view if answer.view is not None else answer.pipeline
             if answer.status != "success" or component is None:
                 continue
@@ -970,7 +1032,7 @@ class Chat(param.Parameterized):
 
         views: list = []
         for answer in self.answers:
-            views.append(Markdown(f"## {answer.question}\n\n{answer.value}", sizing_mode="stretch_width"))
+            views.append(Markdown(f"## {answer.question}\n\n{answer._prose(answer.value)}", sizing_mode="stretch_width"))
             if answer.view is not None:
                 views.append(LumenEditor(component=answer.view))
         return Report.from_views(views, title=title)
@@ -1006,7 +1068,13 @@ class Chat(param.Parameterized):
         returns: Any = None, in_widget: bool = False,
     ) -> Answer:
         """Answer messages from the conversation as it stood (history and its context), and record the turn."""
-        backend = AgentBackend(_answer_model(self._llm), self._source, self._visible_slugs, max_rows=_settings["max_rows"])
+        backend = self._document_backend
+        if backend is None:
+            backend = AgentBackend(
+                _answer_model(self._llm), self._source, self._visible_slugs, max_rows=_settings["max_rows"],
+            )
+        elif returns is not None:
+            raise NotImplementedError("Document answers do not support returns=.")
         answer, out_context = await backend.respond(question, messages, prior, data=self._data)
         # So answer.retry() asks again within this conversation
         answer._conversation, answer._history = self, (history, prior)
@@ -1026,8 +1094,9 @@ class Chat(param.Parameterized):
         if answer.status == "error":
             # The next question starts from the last answer that worked
             return
-        reply = answer.value or (answer.plan.title if answer.plan is not None else "")
-        self._messages = [*messages, {"role": "assistant", "content": reply}]
+        if self._document_backend is None:
+            reply = answer.value or (answer.plan.title if answer.plan is not None else "")
+            self._messages = [*messages, {"role": "assistant", "content": reply}]
         self._context = out_context
         self._level = (sharing.share, sharing.mask_pii)
 
@@ -1095,7 +1164,7 @@ class Answers(list):
 
 class Answer(param.Parameterized):
     """
-    The result of asking a Source or Pipeline a question.
+    The result of asking a Source, Pipeline or document library a question.
     """
 
     pipeline = param.ClassSelector(class_=Pipeline, allow_None=True, doc="""
@@ -1151,7 +1220,7 @@ class Answer(param.Parameterized):
     def __init__(
         self, llm: Llm | Model | str | None = None, data: DataT | Pipeline | None = None,
         context: AgentState | None = None, sql_failed: bool = False,
-        _backend: AgentBackend | None = None, **params,
+        _backend: AgentBackend | None = None, citations: tuple[Citation, ...] = (), **params,
     ):
         if "backend" in params:
             _check_options({"backend": params.pop("backend")})
@@ -1159,7 +1228,9 @@ class Answer(param.Parameterized):
         self._card = None
         self._llm = llm
         self._backend = _backend
-        # Set by a Chat, so retry stays in the conversation
+        self._citations = citations
+        self._document_access = _backend.document_access if _backend is not None else None
+        # Retry starts from the same chat history or verified document evidence.
         self._conversation: Chat | None = None
         self._history: tuple[list[dict[str, str]], AgentState | None] = ([], None)
         self._data = data
@@ -1172,10 +1243,23 @@ class Answer(param.Parameterized):
         # What reports clicks on the chart, kept alive with the answer
         self._streams: list = []
 
+    @property
+    def citations(self) -> tuple[Citation, ...]:
+        """Verified passages in reference order. Reference [1] is citations[0]."""
+        return self._citations
+
+    def open_citation(self, index: int):
+        """Recheck access and open a zero-based citation as a PDF viewer or exact text."""
+        if type(index) is not int or not 0 <= index < len(self.citations):
+            raise IndexError("Citation index out of range.")
+        from ._citation_viewer import citation_view
+
+        return _run(citation_view(self, index), "Opening citation")
+
     async def arefine(self, instruction: str) -> Answer:
         """
-        Ask for a chart change in the same conversation. The agent may
-        query the data again. Returns a new Answer.
+        Ask a follow-up about a document or change a chart's colors, title
+        or encodings. The agent may read the sources again. Returns a new Answer.
         """
         return await _on_loop(self._arefine(instruction))
 
@@ -1185,8 +1269,9 @@ class Answer(param.Parameterized):
         return await self._backend.refine(self, instruction)
 
     def refine(self, instruction: str) -> Answer:
-        """Change the chart and return the new Answer. See arefine."""
-        return _run(self._arefine(instruction), "Revising the chart")
+        """Follow up and return the new Answer. See arefine."""
+        first = "Reading documents" if self._document_access is not None else "Revising the chart"
+        return _run(self._arefine(instruction), first)
 
     def _cached_copy(self) -> Answer:
         """
@@ -1270,8 +1355,16 @@ class Answer(param.Parameterized):
         return await _on_loop(self._aretry(hint))
 
     async def _aretry(self, hint: str | None = None) -> Answer:
+        history, prior = self._history
         messages = [{"role": "user", "content": self.question}]
-        if hint:
+        if self._document_access is not None:
+            if hint:
+                messages[0]["content"] += f"\n\n{hint}"
+            if self._conversation is None:
+                retried, _ = await self._backend.respond(self.question, messages, state=prior, data=self._data)
+                retried._history = self._history
+                return retried
+        elif hint:
             outcome = {
                 "error": f"That failed: {self.error}", "unanswerable": f"{self.value} {self.error}",
             }.get(self.status, self.value)
@@ -1279,7 +1372,6 @@ class Answer(param.Parameterized):
                 outcome += f"\n\nThe SQL was:\n{self.sql}"
             messages += [{"role": "assistant", "content": outcome}, {"role": "user", "content": hint}]
         if self._conversation is not None:
-            history, prior = self._history
             return await self._conversation._turn(self.question, [*history, *messages], history, prior, self._returns)
         data = self.source if self._data is None else self._data
         return await _aask_messages(
@@ -1388,6 +1480,8 @@ class Answer(param.Parameterized):
         return await _on_loop(self._aask_about(question, rows))
 
     async def _aask_about(self, question: str, rows: Any) -> Answer:
+        if self._document_access is not None:
+            raise ValueError("Use refine() to follow up on a document answer, not ask_about(rows=...).")
         content = about(question, self._selected(rows))
         if self._conversation is not None:
             return await self._conversation._aask(question, content=content)
@@ -1688,6 +1782,9 @@ class Answer(param.Parameterized):
         return f"Answer(status={self.status!r}, value={first_line!r})"
 
     def __panel__(self):
+        if self._document_access is not None:
+            # A prior display may contain an opened PDF. Never reuse that viewer.
+            return Column(*self._card_parts(), sizing_mode="stretch_width")
         if self._card is None:
             self._card = Column(*self._card_parts())
         return self._card
@@ -1703,7 +1800,12 @@ class Answer(param.Parameterized):
                     collapsed=not self._sql_failed, sizing_mode="stretch_width",
                 ))
         else:
-            parts = [Markdown(self.value, sizing_mode="stretch_width")] if self.value else []
+            if self._document_access is not None:
+                from ._citation_viewer import document_parts
+
+                parts = document_parts(self)
+            else:
+                parts = [Markdown(self.value, sizing_mode="stretch_width")] if self.value else []
             if self.view is not None:
                 parts.append(self._chart_part(self.view))
                 parts.append(ask_box(self, self._ask_from_box))
@@ -1928,6 +2030,13 @@ class Answer(param.Parameterized):
             return f"<details open><summary>Failed SQL</summary><pre><code>{html.escape(self.sql)}</code></pre></details>"
         return f"<details><summary>SQL</summary><pre><code>{html.escape(self.sql)}</code></pre></details>"
 
+    def _prose(self, text: str) -> str:
+        # Document text is untrusted. Keep even model-quoted markup inert in Markdown exports.
+        if self._document_access is not None and text:
+            text = text.replace("\r\n", "\n").replace("\r", "\n")
+            return "    " + text.replace("\n", "\n    ")
+        return text
+
     def _static_bundle(self, chart: dict | None) -> dict:
         # A viewer shows one mime type per output, so the HTML carries the
         # whole card (answer, chart, SQL) and is what notebook viewers prefer
@@ -1935,8 +2044,8 @@ class Answer(param.Parameterized):
         chart_spec = self._chart_spec()
         if chart_spec is not None:
             sql += f"\n\n```{chart_spec[0]}\n{chart_spec[1]}\n```"
-        bundle = {"text/plain": repr(self), "text/markdown": f"{self._text}{sql}"}
-        prose = self.value
+        bundle = {"text/plain": repr(self), "text/markdown": f"{self._prose(self._text)}{sql}"}
+        prose = self._prose(self.value)
         card = [_MARKDOWN.render(prose)] if prose else []
         if self.error:
             card.append(f"<pre>{html.escape(self.error)}</pre>")
@@ -1972,6 +2081,8 @@ class Answer(param.Parameterized):
             bundle = None
         if bundle is not None:
             return bundle
+        if self._document_access is not None:
+            return self._static_bundle(None)
         # Panel cannot render here, but notebook front-ends draw Vega-Lite
         # themselves, so the chart goes out as its own output and keeps its
         # tooltips. IPython is present, since this runs in a kernel.

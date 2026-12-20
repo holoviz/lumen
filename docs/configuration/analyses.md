@@ -21,7 +21,7 @@ class SummaryStats(lmai.Analysis):
     def __call__(self, pipeline, *args, **kwargs):
         df = pipeline.data
         stats = df.describe()
-        return pn.widgets.Tabulator(stats)
+        return pn.ui.Tabulator(stats)
 
 # Pass analyses directly to ExplorerUI
 ui = lmai.ExplorerUI(
@@ -122,7 +122,7 @@ class WindAnalysis(lmai.Analysis):
         )
         
         # Return combined view
-        return pn.Column(speed_plot, direction_plot)
+        return pn.ui.Column(speed_plot, direction_plot)
 
 # Pass analyses directly to ExplorerUI
 ui = lmai.ExplorerUI(
@@ -291,7 +291,7 @@ Lumen automatically picks the right analysis based on available columns and the 
                 "duplicates": df.duplicated().sum(),
             }])
             
-            return pn.widgets.Tabulator(report)
+            return pn.ui.Tabulator(report)
     ```
 
 ## Return types
@@ -306,15 +306,15 @@ def __call__(self, pipeline, *args, **kwargs):
     return df.hvplot(x="time", y="value")
     
     # Panel widgets
-    return pn.widgets.Tabulator(df)
+    return pn.ui.Tabulator(df)
     
     # Matplotlib figures
     fig, ax = plt.subplots()
     ax.plot(df["x"], df["y"])
-    return pn.pane.Matplotlib(fig)
+    return pn.ui.Matplotlib(fig)
     
     # Multiple components
-    return pn.Column(chart, table, summary)
+    return pn.ui.Column(chart, table, summary)
 ```
 
 ## Troubleshooting
@@ -340,7 +340,7 @@ def __call__(self, pipeline, *args, **kwargs):
         # Your logic
         return result
     except Exception as e:
-        return pn.pane.Alert(f"Analysis failed: {e}", alert_type="danger")
+        return pn.ui.Alert(object=f"Analysis failed: {e}", severity="error")
 ```
 
 ### Wrong columns
@@ -361,7 +361,7 @@ columns = param.List(default=["Value"])  # ✅ Matches
 
 **Use param for configurability.** Add `param.Number`, `param.Integer`, etc. for values users might want to adjust.
 
-**Return Panel viewables.** Use `pn.widgets.Tabulator`, `hvplot`, `pn.pane.Matplotlib`, or `pn.Column` to combine multiple outputs.
+**Return Panel viewables.** Use `pn.ui.Tabulator`, `hvplot`, `pn.ui.Matplotlib`, or `pn.ui.Column` to combine multiple outputs.
 
 **Handle missing data.** Check for NaN values and handle them appropriately in your calculations.
 

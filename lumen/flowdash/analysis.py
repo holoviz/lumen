@@ -52,6 +52,7 @@ import param
 
 from panel_flowdash import dashboard_context, register
 from panel_flowdash.dataflow_engine import failure_text
+from panel_flowdash.ui.text import text_alert
 from panel_flowdash.util import is_failure
 
 from ..pipeline import Pipeline
@@ -528,7 +529,7 @@ def classify_result(raw: Any, analysis_name: str) -> AnalysisResult:
         return AnalysisResult("view", view=raw)
     pane = pn.panel(raw)
     plain = isinstance(raw, (str, bytes, numbers.Number, Mapping, Sequence)) or hasattr(raw, "__panel__")
-    if _is_xarray(raw) or (isinstance(pane, pn.pane.Str) and not plain):
+    if _is_xarray(raw) or (isinstance(pane, pn.ui.Str) and not plain):
         return AnalysisResult("object", view=pane, value=raw)
     return AnalysisResult("view", view=pane)
 
@@ -813,13 +814,13 @@ class AnalysisNode(GlobalFilterTarget, LumenNode):
         result = self._object
         if result is None:
             if self.pipeline is None:
-                return pn.pane.Markdown("Waiting for an input")
-            return pn.pane.Markdown("Pick an analysis")
+                return pn.ui.Markdown("Waiting for an input")
+            return pn.ui.Markdown("Pick an analysis")
         if self._global_filters and isinstance(self.pipeline, Pipeline):
             try:
                 result = self._filtered_result()
             except Exception as exc:
-                return pn.pane.Alert(str(exc), alert_type="danger")
+                return text_alert(str(exc), severity="error")
         if result.kind in ("view", "object"):
             body = result.view
         elif result.kind == "data":
@@ -828,7 +829,7 @@ class AnalysisNode(GlobalFilterTarget, LumenNode):
             preview = fetch(result.pipeline, PREVIEW_ROWS)
             body = data_table(preview)
         else:
-            return pn.pane.Markdown(f"{self.analysis}: no output")
+            return pn.ui.Markdown(f"{self.analysis}: no output")
         return body
 
     def __flowdash_provenance__(self, via: Sequence[Mapping[str, Any]] = ()) -> dict[str, str] | None:

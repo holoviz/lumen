@@ -234,7 +234,7 @@ def test_a_source_listing_its_tables_counts_them_in_the_same_nav(project):
 
 @pytest.mark.parametrize("path", ["", "metrics"])
 def test_the_tables_and_metrics_sit_in_a_wide_page_column(project, path):
-    columns = [obj for obj in page(project, path, admin=True).__panel__().select(pn.Column)
+    columns = [obj for obj in page(project, path, admin=True).__panel__().select(pn.ui.Column)
                if "lumen-data-column" in obj.css_classes]
     assert len(columns) == 1 and page_column("wide").items() <= columns[0].styles.items()
 
@@ -473,7 +473,7 @@ def test_the_metric_page_says_where_a_metric_is_defined_as_caption_text(project)
     text = _text(view)
     assert f'<span class="origin muted small">{PROJECT_FILE}</span>' in text and "chip outlined" not in text
     # Try it goes under the definition below MUI's lg breakpoint.
-    assert "max-width: 1199.95px" in view.metric._layout.stylesheets[0]
+    assert view.metric._layout.sx["@media (max-width: 1199.95px)"]["flexDirection"] == "column"
 
 
 def test_a_failing_metric_page_says_why_and_try_it_waits(project):

@@ -7,9 +7,10 @@ import re
 import weakref
 
 from collections.abc import Callable, Mapping, Sequence
+from dataclasses import replace
 from functools import partial
 from typing import (
-    TYPE_CHECKING, Any, ClassVar, Literal,
+    TYPE_CHECKING, Any, ClassVar, Literal, get_args,
 )
 
 import narwhals as nw
@@ -22,9 +23,8 @@ import sqlglot
 from panel.io.cache import _generate_hash
 from panel.io.document import unlocked
 from panel.io.state import state as pn_state
-from panel.layout import Column
+from panel.ui.widgets import Widget
 from panel.viewable import Viewer
-from panel.widgets import Widget
 from sqlglot import exp
 
 from .base import Component
@@ -787,6 +787,11 @@ class Pipeline(Viewer, Component):
         if until is not None:
             return None, unapplied
 
+        # The two coordinates have to be available on the same side of an aggregation.
+        blocked = [p for p in pending if isinstance(p, P.Within) and not p.columns <= output_names]
+        if blocked:
+            unapplied.extend((p, "cannot push both coordinates past aggregation") for p in blocked)
+            pending = [p for p in pending if p not in blocked]
         if pending:
             sql, dropped = P.push_predicates_into_sql(
                 sql, pending, dialect=dialect, column_types=col_types,
@@ -856,6 +861,24 @@ class Pipeline(Viewer, Component):
             return P.Not(self._coerce_compound(pred.predicate, col_types))
         return P.coerce_predicate(pred, col_types.get(pred.column))
 
+    def predicate_ops(self) -> set[str]:
+        """Only SQL pipelines can evaluate a lasso without loading the input rows."""
+        from panel_flowdash.queryable import PredicateOp
+
+        ops = {"eq", "ne", "lt", "le", "gt", "ge", "in", "not_in", "range", "contains", "is_null", "is_not_null"}
+        if "within" in get_args(PredicateOp) and self._is_lean_sql():
+            ops.add("within")
+        return ops
+
+    def _spatial_loaded(self) -> bool:
+        if self.source.source_type != "duckdb":
+            return False
+        # Loading the extension is up to the host, never a side effect of a brush.
+        with self.source.connection.cursor() as cursor:
+            return bool(cursor.execute(
+                "SELECT 1 FROM duckdb_extensions() WHERE extension_name = 'spatial' AND loaded"
+            ).fetchone())
+
     def apply_filters(
         self,
         predicates: Sequence[Predicate | SQLPredicate],
@@ -873,7 +896,7 @@ class Pipeline(Viewer, Component):
         if not predicates:
             return self, []
 
-        sql_pred_types = (P.Eq, P.In, P.Between, P.Compare, P.IsNull, P.Contains, P.And, P.Or, P.Not)
+        sql_pred_types = (P.Eq, P.In, P.Between, P.Compare, P.IsNull, P.Contains, P.Within, P.And, P.Or, P.Not)
         meta_map = self._queryable_schema()
         output_names = set(meta_map)
         dialect = P.normalize_dialect(getattr(self.source, "dialect", None))
@@ -895,6 +918,19 @@ class Pipeline(Viewer, Component):
 
         for raw_pred in predicates:
             is_sql_pred = isinstance(raw_pred, sql_pred_types)
+            if not is_sql_pred and raw_pred.op == "within":
+                raw_pred = P.from_flowdash_predicate(raw_pred)
+            if isinstance(raw_pred, P.Within):
+                missing_coords = raw_pred.columns - output_names - pushable_base.keys()
+                if "within" not in self.predicate_ops():
+                    unapplied.append(UnappliedFilter(raw_pred.column, "this pipeline cannot test points in a shape"))
+                elif missing_coords:
+                    unapplied.append(UnappliedFilter(raw_pred.column, missing_reason(min(missing_coords))))
+                elif any(col_type(c) not in ("integer", "number") for c in raw_pred.columns):
+                    unapplied.append(UnappliedFilter(raw_pred.column, "both coordinates must be numeric"))
+                else:
+                    applied.append(replace(raw_pred, spatial=self._spatial_loaded()))
+                continue
             if isinstance(raw_pred, (P.And, P.Or, P.Not)):
                 missing = [
                     c for c in sorted(raw_pred.columns)
@@ -959,7 +995,9 @@ class Pipeline(Viewer, Component):
             return self, unapplied
 
         filtered = self._with_predicates((*self.predicates, *applied))
-        _, dropped = filtered._compile_sql()
+        sql, dropped = filtered._compile_sql()
+        if sql is None:
+            dropped.extend((p, "cannot push this shape into SQL") for p in applied if isinstance(p, P.Within))
         if dropped:
             dropped_ids = {id(pred) for pred, _ in dropped}
             for pred, reason in dropped:
@@ -1759,8 +1797,8 @@ class Pipeline(Viewer, Component):
         return objects
 
     @property
-    def control_panel(self) -> Column:
-        col = Column()
+    def control_panel(self) -> pn.ui.Column:
+        col = pn.ui.Column()
         filters = [filt.panel for filt in self.traverse('filters')]
         if any(filters):
             col.append('<div style="font-size: 1.5em; font-weight: bold;">Filters</div>')

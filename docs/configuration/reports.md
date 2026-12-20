@@ -119,7 +119,7 @@ Subclass `Action` for custom Python logic:
 
 ```python
 from lumen.ai.report import Action
-from panel.pane import Markdown
+from panel.ui import Markdown
 
 class MyAction(Action):
     async def _execute(self, context, **kwargs):

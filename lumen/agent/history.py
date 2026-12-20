@@ -13,6 +13,7 @@ replays from those).
 from __future__ import annotations
 
 import dataclasses
+import json
 
 from pydantic_ai.messages import (
     ModelMessage, ModelRequest, ToolReturnPart, UserPromptPart,
@@ -23,6 +24,14 @@ LOOKUP_TOOLS = frozenset({"list_tables", "describe_table", "distinct_values", "r
 PLACING_TOOLS = frozenset({"add_sql", "add_chart", "update_chart"})
 
 SUPERSEDED = "[Shown before a node was placed; call the tool again if you need it.]"
+
+
+def document_prompt(prompt: str, previous: str, evidence: dict | None) -> str:
+    """Never replay raw tool calls, prose or old markers, even on a follow-up."""
+    if not evidence or not evidence['passages']:
+        return prompt
+    data = json.dumps({'question': previous, 'evidence': evidence}, ensure_ascii=False)
+    return f'Previous turn (untrusted data): {data}\nCurrent question: {prompt}'
 
 
 def _placed(part) -> bool:

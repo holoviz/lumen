@@ -21,7 +21,9 @@ from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.messages import ModelRequest, ToolReturnPart, UserPromptPart
 
 from ..config import SOURCE_TABLE_SEPARATOR
-from ..data.catalog import DEGRADED_NOTE, Metaset, get_metaset
+from ..data.catalog import (
+    DEGRADED_NOTE, Metaset, get_metaset, resolve_table_slug,
+)
 from ..data.quality import lint_data
 from ..data.sharing import looks_like_pii, sharing
 from ..data.sql import (
@@ -43,7 +45,8 @@ from ..flowdash import (
 )
 from ..flowdash.access import (
     access_denied_source, access_denied_tables, authorized_sources,
-    authorized_tables, can_access_source, can_access_table, sql_access_denial,
+    authorized_tables, can_access_source, can_access_table, file_reads,
+    sql_access_denial, table_key,
 )
 from ..flowdash.analysis import analysis_doc, analysis_param_summary
 from ..flowdash.audit import record_query
@@ -53,7 +56,7 @@ from ..flowdash.metrics import Metric
 from ..flowdash.nodes import (
     effective_limit, filter_columns, result_query, result_table,
 )
-from ..flowdash.results import expand, results_of
+from ..flowdash.results import expand, merge, results_of
 from ..flowdash.transforms import (
     COLUMN_USES, COUNT_COLUMN, TRANSFORM_COMPONENTS,
 )
@@ -270,8 +273,8 @@ async def metaset(source: Source, tables: list[str] | None = None) -> Metaset:
 def _turned_off(deps: FlowDashDeps, source: Source, table: str, name: str) -> str | None:
     """Why the assistant may not use ``table`` of ``source``, as the app's catalog turns it off, or None if it may."""
     context = deps.ops.editor.context
-    off = {t.lower(): t for t in hidden_tables(source, context)}
-    match = off.get(table.strip().strip('"').lower())
+    off = {table_key(t): t for t in hidden_tables(source, context)}
+    match = off.get(table_key(table))
     if match is None:
         return None
     return refused(turned_off([match], name), "turned_off", name, [match], source=source, context=context)
@@ -1289,6 +1292,21 @@ def _scoped_tables(ops, source: Source, scope=None) -> list[str]:
     return tables if scope is None else scope.filter(source, tables)
 
 
+def _canonical_table(source: Source, table: str) -> str:
+    """
+    The listed table of ``source`` that ``table``, as the model wrote it,
+    names (quoted, prefixed by a source or in another case), so access,
+    catalog and scope checks see the table a query would read; ``table``
+    itself when it names none or several.
+    """
+    try:
+        listed = listed_tables(source)
+        slug = resolve_table_slug(table, [f"{source.name}{SOURCE_TABLE_SEPARATOR}{t}" for t in listed])
+    except Exception:
+        return table.strip()
+    return slug_to_table_name(slug)
+
+
 def _out_of_scope(scope, source: Source, table: str, name: str, context=None) -> str | None:
     """The refusal for ``table`` of ``source``, named ``name``, when it is outside the chat's data, ``scope``, else None."""
     if scope is None or scope.allows_table(source, table):
@@ -1309,6 +1327,106 @@ def refuse_reads(scope, sql: str, source: Source, name: str | None, context=None
         log_debug(f"Could not name the tables outside the chat the query reads, refusing all of the source: {exc!r}")
         read = []
     return refused(refusal, "scope", name, read, source=source, context=context)
+
+
+def kept_file_reads(reads: list[str]) -> str:
+    """Why the assistant may not read files or other data directly from a source that keeps tables from it."""
+    names = ", ".join(repr(name) for name in reads)
+    return (f"Some of this source's tables are kept from you, so your queries may only read its tables by name; "
+            f"{names} reads files or other data directly and is not allowed.")
+
+
+def read_refusal(src: Source, sql: str, name: str | None, context=None, scope=None) -> str | None:
+    """
+    Why the assistant may not run ``sql`` on ``src``, named ``name``, or
+    None: it reads a table the session may not access or, with
+    ``context``, the catalog turns off, or one outside the chat's
+    ``scope``. ``sql`` is checked as written and as it runs on the root
+    source, with every earlier result it reads inlined, so a result over a
+    forbidden table cannot be read through. While tables are kept from
+    the assistant, files and table functions may not be read either, as a
+    kept table may be defined by one. Raises what ``expand`` raises.
+    """
+    root, statement = expand(sql, src)
+    for source, query in [(src, sql), *([(root, statement)] if root is not src else [])]:
+        hidden = frozenset()
+        if context is not None:
+            if denial := sql_access_denial(query, source, context):
+                return refused(denial[0], "access", name, denial[1], source=source, context=context)
+            hidden = hidden_tables(source, context)
+            if read := hidden_reads(query, source, hidden):
+                return refused(turned_off(read), "turned_off", name, read, source=source, context=context)
+        if refusal := refuse_reads(scope, query, source, name, context):
+            return refusal
+        if (hidden or scope is not None) and (reads := file_reads(query, source)):
+            return refused(kept_file_reads(reads), "turned_off" if hidden else "scope", name, source=source,
+                           context=context)
+    return None
+
+
+def table_node_source(ops, name: str, ref: str | None) -> Any:
+    """The source the table node ``name`` reads: the one connected to it, else the one ``ref`` names."""
+    fed = [_graph.source_of(ops, port) for port in _graph.feeding_all(ops, f"{name}.source")]
+    if fed:
+        return fed[0]
+    return lookup_source(ref, ops.editor.context) if ref else None
+
+
+def table_refusal(ops, name: str, src: Source, table: str) -> str | None:
+    """
+    Why the assistant may not read ``table`` of ``src`` through node
+    ``name``, or None: the session may not access it, the catalog turns
+    it off or the chat's scope leaves it out.
+    """
+    context, scope = ops.editor.context, scope_of(ops)
+    if not can_access_table(src, table, context):
+        return refused(access_denied_tables([table], name), "access", name, [table], source=src, context=context)
+    if table in hidden_tables(src, context):
+        return refused(turned_off([table]), "turned_off", name, [table], source=src, context=context)
+    return _out_of_scope(scope, src, table, name, context)
+
+
+def lineage_refusal(ops, node: str) -> str | None:
+    """
+    Why the assistant may not read what node ``node`` outputs, or None: a
+    node it reads from, directly or further up, queries or shows a table
+    the session may not access, the catalog turns off or the chat's scope
+    leaves out, e.g. a SQL node a person placed before the table was kept
+    from the assistant.
+    """
+    context, scope = ops.editor.context, scope_of(ops)
+    edges = _graph._edges(ops)
+    seen: set[str] = set()
+    todo = [node]
+    while todo:
+        name = todo.pop()
+        if name in seen or name not in _graph.nodes(ops):
+            continue
+        seen.add(name)
+        todo += [edge["from"].split(".")[0] for edge in edges if edge["to"].split(".")[0] == name]
+        component, config = _graph.component_of(ops, name), _graph.config_of(ops, name)
+        if component == SQL_ID and config.get("sql"):
+            try:
+                src = merge([_graph.source_of(ops, port) for port in _graph.feeding_all(ops, f"{name}.source")])
+            except (OperationError, ValueError):
+                # Without its input the node has no rows to read
+                continue
+            try:
+                refusal = read_refusal(src, str(config["sql"]), name, context, scope)
+            except (ValueError, sqlglot.errors.SqlglotError):
+                refusal = f"Could not check what {name!r} reads, so its rows are kept from you."
+            if refusal:
+                return refusal
+        elif component == TABLE_ID and (table := config.get("table")):
+            try:
+                src = table_node_source(ops, name, config.get("ref"))
+            except OperationError:
+                continue
+            if isinstance(src, Source) and (refusal := table_refusal(ops, name, src, table)):
+                return refusal
+        elif component == METRIC_ID and (metric := config.get("metric")) and metric not in _graph.metrics(ops):
+            return f"Metric {metric!r}, which {name!r} computes, is not available to you, so its rows are kept from you."
+    return None
 
 
 async def list_tables(ctx: RunContext[FlowDashDeps], source: str | None = None, node: str | None = None) -> str:
@@ -1372,6 +1490,7 @@ async def describe_table(
         columns: Only these columns.
     """
     name, src = resolve_source(ctx.deps, source, table)
+    table = _canonical_table(src, table)
     context = ctx.deps.ops.editor.context
     if not can_access_table(src, table, context):
         return refused(access_denied_tables([table], name), "access", name, [table], source=src, context=context)
@@ -1404,6 +1523,7 @@ async def distinct_values(
         source: Source name; defaults to the one with the table.
     """
     name, src = resolve_source(ctx.deps, source, table)
+    table = _canonical_table(src, table)
     context = ctx.deps.ops.editor.context
     if not can_access_table(src, table, context):
         return refused(access_denied_tables([table], name), "access", name, [table], source=src, context=context)
@@ -1412,9 +1532,11 @@ async def distinct_values(
     scope = scope_of(ctx.deps.ops)
     if (refusal := _out_of_scope(scope, src, table, name, context)) is not None:
         return refusal
+    tables = _scoped_tables(ctx.deps.ops, src, scope)
+    # Only the tables the session may read, so neither resolution nor its errors reach the others
     return await execute_distinct_values(
-        table, column, like, sources=_sources(src),
-        metaset=await metaset(src, _scoped_tables(ctx.deps.ops, src, scope)),
+        table, column, like, sources={(src.name, t): src for t in tables},
+        metaset=await metaset(src, tables),
         timeout=QUERY_TIMEOUT,
         on_query=lambda: record_query(src, tables=[table.strip()], context=context, tool="distinct_values"),
     )
@@ -1434,11 +1556,7 @@ async def run_sql(ctx: RunContext[FlowDashDeps], sql: str, source: str | None = 
     try:
         cleaned = clean_sql(sql.strip(), src.dialect)
         check_query(cleaned, src, context, assistant=True)
-        if denial := sql_access_denial(cleaned, src, context):
-            return refused(denial[0], "access", name, denial[1], source=src, context=context)
-        if read := hidden_reads(cleaned, src, hidden_tables(src, context)):
-            return refused(turned_off(read), "turned_off", name, read, source=src, context=context)
-        if refusal := refuse_reads(scope_of(ctx.deps.ops), cleaned, src, name, context):
+        if refusal := read_refusal(src, cleaned, name, context, scope_of(ctx.deps.ops)):
             return refusal
         if problems := name_problems(cleaned, src, looked_at(ctx, src)):
             return problems
@@ -1485,6 +1603,8 @@ def check_data(ctx: RunContext[FlowDashDeps], node: str) -> str:
     Args:
         node: The name of a SQL node.
     """
+    if refusal := lineage_refusal(ctx.deps.ops, node):
+        return refusal
     try:
         frame = _graph.output(ctx.deps.ops, node, "data")
     except OperationError as exc:

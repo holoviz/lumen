@@ -64,6 +64,7 @@ from panel_flowdash import (
 )
 from panel_flowdash.dataflow_engine import failure_text
 from panel_flowdash.selection import SELECTION_TYPE, Selection
+from panel_flowdash.ui.text import text_alert
 from panel_flowdash.util import is_failure
 
 from ..data import predicates as P
@@ -697,17 +698,19 @@ def filter_condition(value: Any) -> Any:
 def selection_conditions(selection: Selection) -> list[tuple[str, Any]]:
     """
     ``selection``'s predicates as filter conditions: a range closed on both
-    ends is a ``(start, end)`` tuple, one closed on the left a
+    ends is a ``(start, end)`` tuple, other ranges a
     ``lumen.data.predicates.Range``, and ``in`` a list. Raises
-    ``ValueError`` for a selection of rows by position.
+    ``ValueError`` for positional or multi-column predicates.
     """
     selection.check_filterable()
     conditions = []
     for predicate in selection.predicates:
         if predicate.op == "in":
             conditions.append((predicate.field, list(predicate.values)))
-        elif predicate.closed == "left":
-            conditions.append((predicate.field, Range(*predicate.values, closed="left")))
+        elif predicate.op != "range":
+            raise ValueError(f"{predicate.op!r} cannot be expressed as a single-column range or list.")
+        elif predicate.closed != "both":
+            conditions.append((predicate.field, Range(*predicate.values, closed=predicate.closed)))
         else:
             conditions.append((predicate.field, tuple(predicate.values)))
     return conditions
@@ -1764,7 +1767,7 @@ class _PreviewFrame(pd.DataFrame):
         return (self._row_count, len(self.columns))
 
 
-def data_table(data: Any) -> pn.widgets.Tabulator:
+def data_table(data: Any) -> pn.ui.Tabulator:
     """
     A read-only table of ``data`` for a node's tile, which leaves out an
     unnamed integer index: row numbers pandas made up (and a sort or filter
@@ -1775,7 +1778,7 @@ def data_table(data: Any) -> pn.widgets.Tabulator:
         isinstance(index, pd.Index) and index.nlevels == 1 and index.name is None
         and pd.api.types.is_integer_dtype(index.dtype)
     )
-    return pn.widgets.Tabulator(data, disabled=True, show_index=not numbered, sizing_mode="stretch_both")
+    return pn.ui.Tabulator(data, disabled=True, show_index=not numbered, sizing_mode="stretch_both")
 
 
 def _preview_frame(frame: pd.DataFrame, count: int) -> pd.DataFrame:
@@ -2056,11 +2059,11 @@ class LumenNode(Viewer):
     @param.depends("_object", "_error", "_global_filters")
     def _render(self):
         if self._error:
-            return pn.pane.Alert(self._error, alert_type="danger")
+            return text_alert(self._error, severity="error")
         return self._body()
 
     def _body(self):
-        return pn.pane.Str(str(self._object))
+        return pn.ui.Str(str(self._object))
 
     def __flowdash_preview__(self, output: str | None = None) -> Any:
         if self._error is not None or self._object is None:
@@ -2193,8 +2196,8 @@ class SourceNode(LumenNode):
     def _body(self):
         source = self._object
         if source is None:
-            return pn.pane.Markdown("No source")
-        return pn.pane.Markdown(f"{self.ref}: {', '.join(authorized_tables(source, self._context))}")
+            return pn.ui.Markdown("No source")
+        return pn.ui.Markdown(f"{self.ref}: {', '.join(authorized_tables(source, self._context))}")
 
     def __flowdash_preview__(self, output: str | None = None) -> pd.DataFrame | str | None:
         if self._error is not None or self._object is None:
@@ -2299,17 +2302,31 @@ class QueryablePipeline:
     def apply_filters(self, predicates: Any) -> tuple[QueryablePipeline, list[Any]]:
         from panel_flowdash.queryable import UnappliedFilter
 
-        predicates = list(predicates)
         dimensions = metric_dimensions(self._pipeline)
-        pipeline, unapplied, conditions = self._pipeline, [], []
+        pipeline, unapplied, conditions, remaining = self._pipeline, [], [], []
+        shapes = []
         for predicate in predicates:
-            if predicate.field in dimensions:
+            if predicate.op == "within" and any(field in dimensions for field in predicate.fields):
+                # Only dimensions absent from the result need resolving here. The SQL
+                # compiler maps grouped dimensions, which the metric projects itself.
+                x, y = predicate.fields
+                shape = dataclasses.replace(
+                    predicate, field=dimensions[x][0] if x in dimensions else x,
+                    y=dimensions[y][0] if y in dimensions else y,
+                )
+                shapes.append((x, shape))
+            elif predicate.field in dimensions:
                 found, mismatched = global_conditions(self._pipeline, {predicate.field: predicate})
                 conditions += found
                 unapplied += [UnappliedFilter(column, reason) for column, reason in mismatched.items()]
+            else:
+                remaining.append(predicate)
         if conditions:
             pipeline = conditioned_pipeline(pipeline, conditions, self._ceiling)
-        filtered, rest = pipeline.apply_filters([p for p in predicates if p.field not in dimensions])
+        for field, shape in shapes:
+            pipeline, missed = pipeline.apply_filters([shape])
+            unapplied.extend(UnappliedFilter(field, error.reason) for error in missed)
+        filtered, rest = pipeline.apply_filters(remaining)
         return QueryablePipeline(filtered, self._ceiling, self._editor), [*unapplied, *rest]
 
     def to_frame(self, *, limit: int | None = None) -> Any:
@@ -2538,7 +2555,7 @@ class SQLNode(GlobalFilterTarget, LumenNode):
     def _body(self):
         pipeline = self._object
         if pipeline is None:
-            return pn.pane.Markdown("Waiting for a source and a query")
+            return pn.ui.Markdown("Waiting for a source and a query")
         data = fetch(self._shown(pipeline), row_ceiling(self.editor)) if self._global_filters else pipeline.data
         return data_table(data)
 
@@ -2602,12 +2619,12 @@ class PipelineNode(GlobalFilterTarget, LumenNode):
     def _body(self):
         pipeline = self._object
         if pipeline is None:
-            return pn.pane.Markdown(self._waiting)
+            return pn.ui.Markdown(self._waiting)
         preview = fetch(self._shown(pipeline), PREVIEW_ROWS)
         return data_table(preview)
 
     def __panel__(self):
-        return pn.param.ParamMethod(self._render, lazy=True, sizing_mode="stretch_both")
+        return pn.ui.ParamMethod(self._render, lazy=True, sizing_mode="stretch_both")
 
 
 @register(
@@ -2718,7 +2735,17 @@ class FilterNode(PipelineNode):
         if self.field:
             pipeline = filtered_pipeline(pipeline, self.field, self.value, limit)
         if self.selection is not None and not self.selection.empty:
-            pipeline = conditioned_pipeline(pipeline, selection_conditions(self.selection), limit, buckets=True)
+            selection = self.selection
+            shapes = [p for p in selection.predicates if p.op == "within"]
+            if shapes:
+                single = tuple(p for p in selection.predicates if p.op != "within")
+                selection = dataclasses.replace(selection, predicates=single)
+            pipeline = conditioned_pipeline(pipeline, selection_conditions(selection), limit, buckets=True)
+            if shapes:
+                selected, missed = pipeline_queryable(pipeline, self).apply_filters(shapes)
+                if missed:
+                    raise ValueError(" ".join(f"Cannot filter on {u.column!r}: {u.reason}." for u in missed))
+                pipeline = selected._pipeline
         return pipeline
 
     @param.output(param.Parameter)
@@ -3128,8 +3155,8 @@ class ParameterNode(LumenNode):
 
     def _body(self):
         if self._object is None:
-            return pn.pane.Markdown("Pick a parameter")
-        return pn.pane.Markdown(", ".join(f"`{k}` = {v!r}" for k, v in self._object.items()))
+            return pn.ui.Markdown("Pick a parameter")
+        return pn.ui.Markdown(", ".join(f"`{k}` = {v!r}" for k, v in self._object.items()))
 
 
 @register(
@@ -3167,7 +3194,7 @@ class DataNode(GlobalFilterTarget, LumenNode):
 
     def _body(self):
         if self._object is None:
-            return pn.pane.Markdown("Waiting for a pipeline")
+            return pn.ui.Markdown("Waiting for a pipeline")
         data = fetch(self._shown(self.pipeline), row_ceiling(self.editor)) if self._global_filters else self._object
         return data_table(data)
 

@@ -616,15 +616,23 @@ async def enrich_table(
     model: EnrichmentModel | None = None,
     detail: TableDetail | None = None,
     check_admin: bool = True,
+    context: Mapping[str, t.Any] | None = None,
 ) -> TableEnrichment:
     """
     Generate table and column descriptions for ``table`` with the model the
     app's assistant runs on (see ``configured_model``), counting the spend
     against it. Does not save them; callers let an admin review and edit
-    the draft before saving.
+    the draft before saving. ``context`` holds the access rules to check
+    (``dashboard_context()`` by default).
     """
     if check_admin and not _is_admin(app):
         raise PermissionError(NOT_ADMIN_ENRICH)
+    if check_admin:
+        from .access import can_access_table
+
+        # An explicit deny holds for admins too
+        if not can_access_table(source, table, context, app=app):
+            raise PermissionError(f"You may not read {table!r}, so it cannot be described.")
     if model is None:
         if app is not None and hasattr(app, "assistant_allowed") and not app.assistant_allowed():
             raise PermissionError(NO_ASSISTANT)

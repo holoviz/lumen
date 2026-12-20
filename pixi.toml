@@ -17,6 +17,7 @@ test-312 = ["py312", "flowdash", "dbt", "test-core", "test", "ai", "sql", "xarra
 test-313 = ["py313", "flowdash", "dbt", "test-core", "test", "ai", "sql", "xarray", "geo", "docx", "evals"]
 test-314 = ["py314", "flowdash", "test-core", "test", "ai", "sql", "xarray", "geo", "docx", "evals"]
 test-ui = ["py314", "flowdash", "test-core", "test", "ai", "sql", "test-ui"]
+test-selections = ["py314", "selections", "test-core", "test", "ai", "sql", "test-ui"]
 evals = ["py314", "flowdash", "test-core", "ai", "sql", "evals"]
 test-core = ["py313", "flowdash", "test-core"]
 docs = ["py312", "flowdash", "doc", "ai", "sql"]
@@ -72,6 +73,19 @@ esbuild = "==0.28.1"
 # tests/evals/scenarios replay against this exact revision. Bump the rev on purpose and re-record
 # the cassettes in the same PR (`python -m lumen.agent.scenarios --live`, see tests/evals/README.md).
 panel-flowdash = { git = "https://github.com/panel-extensions/panel-flowdash", rev = "5431af7e6b52ec6a895c66c97839a2200ee565b5", extras = ["agent", "mcp"] }
+
+# Keep the new routing and agent tools out of the replay and app suites. Switch back to
+# the main pin before merge, after panel-extensions/panel-flowdash#579 and #582 land.
+[feature.selections.dependencies]
+fastmcp = ">=3.3.0,<4.2.6"
+esbuild = "==0.28.1"
+pytest-timeout = "*"
+
+[feature.selections.pypi-dependencies]
+panel-flowdash = { git = "https://github.com/panel-extensions/panel-flowdash", branch = "selection-within", extras = ["agent", "mcp"] }
+
+[feature.selections.tasks]
+test-selections = 'python -m pytest --timeout=90 --browser chromium lumen/tests/test_pipeline_queryable.py lumen/tests/flowdash/test_selection.py lumen/tests/flowdash/test_ui_selection.py'
 
 # dbt-sl-sdk requires Python <3.14, so test-314 runs without it.
 [feature.dbt.pypi-dependencies]
@@ -153,6 +167,7 @@ pytest-github-actions-annotate-failures = "*"
 pytest-rerunfailures = "*"
 pytest-xdist = "*"
 pytest-asyncio = "*"
+pytest-timeout = "*"
 
 [feature.test-core.tasks]
 test-unit = 'pytest lumen/tests tests/evals -n logical --dist loadgroup'
@@ -165,6 +180,10 @@ polars = "*"
 matplotlib-base = ">=3.4" # Ubuntu + Python 3.9 installs old version matplotlib (3.3.2)
 msgpack-python = "*"
 toolz = "*"
+
+[feature.test.pypi-dependencies]
+pypdfium2 = ">=5"
+pypdf = ">=6.8"
 
 [feature.test-ui.dependencies]
 playwright = "*"

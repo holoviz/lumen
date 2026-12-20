@@ -8,7 +8,7 @@ import asyncio
 import copy
 import weakref
 
-from contextlib import contextmanager, suppress
+from contextlib import closing, contextmanager, suppress
 from typing import TYPE_CHECKING, Any
 
 import sqlglot
@@ -28,7 +28,9 @@ from .usage import UsageCollector
 if TYPE_CHECKING:
     from pydantic_ai.models import Model
 
+    from ..agent.citations import Citation
     from ..agent.headless import AgentSession, AnswerParts
+    from ..documents import DocumentLibrary
     from ..pipeline import Pipeline
     from ..sources import Source
     from ..sources.data import DataT
@@ -76,6 +78,7 @@ class AgentState:
     def __init__(self, conversation: Conversation | None, seen: list[dict[str, str]]):
         self.conversation = conversation
         self.seen = list(seen)
+        self.previous: tuple[str, list[Citation]] | None = None
 
     def live(self) -> Conversation | None:
         """The conversation, if its session has seen exactly these messages since."""
@@ -138,13 +141,19 @@ class AgentBackend:
     """
 
     def __init__(
-        self, model: Model, source: Source, visible_slugs: set[str] | None = None, *, max_rows: int | None = 1_000_000,
+        self, model: Model, source: Source | None, visible_slugs: set[str] | None = None, *,
+        max_rows: int | None = 1_000_000, documents: DocumentLibrary | None = None, allow_document_text: bool = False,
     ):
         self.max_rows = max_rows
         self.model = model
         self.source = source
         self.visible_slugs = visible_slugs
         self._scopes: list[UsageCollector] = []
+        self.document_access = None
+        if documents is not None:
+            from ..agent.documents import DocumentAccess
+
+            self.document_access = DocumentAccess(documents, model, allow_document_text)
 
     def _instructions(self) -> str:
         if not self.visible_slugs:
@@ -156,6 +165,12 @@ class AgentBackend:
         from ..agent import AgentSession
         from ..flowdash.nodes import set_row_ceiling
 
+        if (access := self.document_access) is not None:
+            # Even alongside a Pipeline, document tools must not see the underlying
+            # source's other tables or acquire dashboard editing tools.
+            return Conversation(AgentSession(
+                None, self.model, documents=access.library, allow_document_text=access.permits(self.model),
+            ))
         session = AgentSession(self.source, self.model, instructions=self._instructions())
         set_row_ceiling(session.editor, self.max_rows if self.max_rows is not None else 2**63 - 1)
         return Conversation(session)
@@ -169,9 +184,11 @@ class AgentBackend:
         """The source's tables outside the visible ones that the turn's SQL reads."""
         if not self.visible_slugs:
             return []
+        queries = [parts.sql, *(step.arguments.get("sql") for step in parts.steps)]
+        if not any(queries):
+            return []
         visible = {slug.split(SOURCE_TABLE_SEPARATOR, 1)[-1] for slug in self.visible_slugs}
         hidden = {table for table in self.source.get_tables() if table not in visible}
-        queries = [parts.sql, *(step.arguments.get("sql") for step in parts.steps)]
         read = set()
         for sql in filter(None, queries):
             with suppress(Exception):
@@ -193,36 +210,47 @@ class AgentBackend:
         )
         from .testing import MissingRecording
 
-        conversation = None if state is None else state.live()
-        if conversation is None:
-            conversation = self._session()
-        session = conversation.session
-        progress = step_title_callback.get()
-        if progress is not None:
-            from panel_agents.events import ToolCallStart
-
-            def on_event(event):
-                if isinstance(event, ToolCallStart):
-                    progress(event.tool_name)
-
-            unsubscribe = session.runner.state.subscribe(on_event)
-        try:
-            turn = await session.ask(_render(_unseen(conversation.seen, messages)))
-        finally:
+        if self.document_access is not None:
+            # The document runner clears its history after every turn. Keep only
+            # what it can reissue, so branches never replay assistant text.
+            prompt = messages[-1]["content"]
+            with closing(self._session()) as conversation:
+                turn = await conversation.session.ask(prompt, previous=state.previous if state else None)
+                parts = answer_parts(conversation.session, turn)
+            context = AgentState(None, [])
+            context.previous = (prompt, parts.citations)
+        else:
+            conversation = None if state is None else state.live()
+            if conversation is None:
+                conversation = self._session()
+            session = conversation.session
+            progress = step_title_callback.get()
             if progress is not None:
-                unsubscribe()
-        if isinstance(session.runner.error, MissingRecording):
-            raise session.runner.error
-        parts = answer_parts(session, turn)
+                from panel_agents.events import ToolCallStart
+
+                def on_event(event):
+                    if isinstance(event, ToolCallStart):
+                        progress(event.tool_name)
+
+                unsubscribe = session.runner.state.subscribe(on_event)
+            try:
+                turn = await session.ask(_render(_unseen(conversation.seen, messages)))
+            finally:
+                if progress is not None:
+                    unsubscribe()
+            if isinstance(session.runner.error, MissingRecording):
+                raise session.runner.error
+            parts = answer_parts(session, turn)
+            conversation.seen = [*messages, {"role": "assistant", "content": parts.value}]
+            context = AgentState(conversation, conversation.seen)
         self._count(parts.usage)
-        conversation.seen = [*messages, {"role": "assistant", "content": parts.value}]
         failed = parts.status != "success"
         if not failed and not parts.value.strip() and parts.pipeline is None:
             failed, parts.error = True, "The agent finished without querying the data or writing an answer."
         if not failed and (outside := self._outside(parts)):
             # The agent's source holds every table; it is only told which to use
             failed, parts.error = True, f"The agent read {', '.join(outside)}, which this question is not about."
-        if isinstance(self.source, XArraySQLSource) or joins_grids(self.source):
+        if self.document_access is None and (isinstance(self.source, XArraySQLSource) or joins_grids(self.source)):
             note = "Grid charts are not available yet. Ask for a table or plot the data with xarray."
             if failed:
                 parts.error = f"{parts.error} {note}"
@@ -233,7 +261,7 @@ class AgentBackend:
             view, parts.spec = dense, None
         answer = Answer(
             plan=Plan.from_calls(question, parts.steps),
-            _backend=self, context=AgentState(conversation, conversation.seen), data=data, llm=self.model,
+            _backend=self, citations=tuple(parts.citations), context=context, data=data, llm=self.model,
             error=parts.error, pipeline=parts.pipeline, question=question, source=self.source,
             spec=parts.spec, sql=parts.sql, status="error" if failed else "success",
             truncated_at=_row_cap_hit(parts.pipeline), usage=parts.usage, view=view,
@@ -255,13 +283,15 @@ class AgentBackend:
         stood when answer was made. The agent may query the data again.
         """
         if answer.status == "error":
-            raise ValueError("This answer failed, so it has no chart to refine. Use answer.retry() to ask again.")
+            raise ValueError("This answer failed. Use answer.retry() to ask again.")
         state = answer._context
         if not isinstance(state, AgentState):
             raise ValueError("refine needs the conversation this answer was made in.")
         messages = [*state.seen, {"role": "user", "content": instruction}]
-        refined = await self._turn(state, answer.question, messages, answer._data)
-        refined._conversation, refined._history = answer._conversation, answer._history
+        question = instruction if self.document_access is not None else answer.question
+        refined = await self._turn(state, question, messages, answer._data)
+        refined._conversation = answer._conversation
+        refined._history = ([], state) if self.document_access is not None else answer._history
         return refined
 
     async def typed(self, answer: Answer, returns: Any) -> None:
@@ -316,6 +346,8 @@ class AgentBackend:
         An answer no session holds, e.g. from the cache, gets a new session
         with its query as a SQL node.
         """
+        if self.document_access is not None:
+            raise NotImplementedError("Document answers are read-only. Use answer.open_citation(index) instead.")
         state = answer._context
         if not isinstance(state, AgentState):
             raise ValueError("explore needs the conversation this answer was made in.")
