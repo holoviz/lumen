@@ -36,7 +36,8 @@ from lumen.flowdash.app import (
     Project, build_project_routes, build_routes, data_path, resolve_sources,
     source_aliases, source_refs,
 )
-from lumen.flowdash.uploads import UPLOADS_KEY, Uploads
+from lumen.flowdash.uploads import UPLOADS_KEY, Uploads, stored_name
+from lumen.sources.base import FileSource
 from lumen.sources.duckdb import DuckDBSource
 from lumen.tests.flowdash.util import read_output
 
@@ -130,10 +131,14 @@ def test_project_directories_keep_data_and_state_separate(tmp_path, monkeypatch)
             assert set(source.get_tables()) == {"sales", "sales_csv"}
             source.cache_dir = "cache"
             assert source.get("sales")["region"].tolist() == [name]
+            assert source.root == directory
+            assert not (directory / "cache").exists()
+            files = FileSource(tables={"sales": "sales.csv"}, cache_dir="cache", use_dask=False)
+            assert files.get("sales")["region"].tolist() == [name]
             assert any((directory / "cache").iterdir())
             uploads = project.context[UPLOADS_KEY]
             upload = uploads.add(b"x\n1\n", "extra.csv", app=app)
-            assert (directory / "uploads" / upload.id / "extra.csv").is_file()
+            assert (directory / "uploads" / upload.id / stored_name(upload)).is_file()
 
     for directory, doc in sessions.items():
         with set_curdoc(doc):

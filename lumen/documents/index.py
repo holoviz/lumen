@@ -29,10 +29,12 @@ from typing import TYPE_CHECKING, BinaryIO
 from uuid import uuid4
 
 from .chunking import (
-    WORD, Section, Source, fold, windows,
+    WORD, Section, Source, fold, source_windows,
 )
 from .coords import PageGeometry, Quad
-from .models import DocumentError, Page, Version
+from .models import (
+    DocumentError, LayoutSpan, OCRWord, Page, Version,
+)
 from .policy import unavailable
 from .retrieval import SearchResult, ranked_passages
 
@@ -197,13 +199,21 @@ def _encode(build, source):
     if isinstance(source, Page):
         locator = source.page
         g = source.geometry
-        geometry = json.dumps((g.media_box, g.crop_box, g.rotation, g.user_unit, source.page_count, source.status))
+        layout = [(s.start, s.end, s.kind, s.region) for s in source.layout]
+        words = [(w.start, w.end, w.confidence) for w in source.ocr_words]
+        geometry = json.dumps((g.media_box, g.crop_box, g.rotation, g.user_unit, source.page_count, source.status,
+                               layout, words, source.ocr_reason))
         glyphs = Glyphs.pack(source.quads)
     else:
         locator = source.locator
         headings = source.headings
     blocks = json.dumps([(b.start, b.text) for b in source.blocks], ensure_ascii=False)
     return build, locator, blocks, json.dumps(headings), geometry, glyphs
+
+
+def ocr_count(db, build):
+    return db.execute("""SELECT count(*) FROM passage_sources WHERE build=?
+                         AND json_extract(geometry, '$[5]')='needs_ocr'""", (build,)).fetchone()[0]
 
 
 def _read(db, row, locator) -> Source:
@@ -215,7 +225,11 @@ def _read(db, row, locator) -> Source:
     text = ''.join(line for _, line in json.loads(data['blocks']))
     if data['geometry'] is None:
         return Section(locator, text, tuple(json.loads(data['headings'])))
-    media, crop, rotation, unit, count, status = json.loads(data['geometry'])
+    media, crop, rotation, unit, count, status, *annotations = json.loads(data['geometry'])
+    # Older builds may lack OCR metadata and, before layout extraction, spans.
+    spans = annotations[0] if annotations else ()
+    words, reason = annotations[1:] or ((), None)
+    layout = tuple(LayoutSpan(a, b, kind, tuple(region) if region else None) for a, b, kind, region in spans)
     geometry = PageGeometry(tuple(media), tuple(crop), rotation, unit)
     if isinstance(data['glyphs'], bytes):
         glyphs = Glyphs(data['glyphs'])
@@ -224,7 +238,8 @@ def _read(db, row, locator) -> Source:
         glyphs = tuple(tuple(map(tuple, q)) if q else None for q in json.loads(data['glyphs']))
     if len(glyphs) != len(text):
         raise DocumentError('corrupt', 'Glyph data does not match the page text.')
-    return Page(row['document_id'], row['version'], row['extraction_id'], locator, count, geometry, status, text, glyphs)
+    return Page(row['document_id'], row['version'], row['extraction_id'], locator, count, geometry, status, text,
+                glyphs, layout, tuple(OCRWord(*w) for w in words), reason)
 
 
 def _terms(words):
@@ -260,13 +275,15 @@ def _rows(build, version, sources, max_chars=MAX_INDEXED_CHARS):
             heading = _terms(WORD.findall(fold(' '.join(source.headings))))
         data = _encode(build, source)
         partial = isinstance(source, Page) and source.status == 'needs_ocr'
-        if not source.text:
-            yield data, None, partial
-        for start, end in windows(source.text):
-            literal = fold(source.text[start:end])
+        locator = data[1]
+        for start, end in source_windows(source):
+            literal = fold(source.text[start:end]).replace('\r\n', ' ')
             words = WORD.findall(literal)
-            chunk = build, data[1], start, end, literal, _terms(words), heading, max(1, len(words))
-            yield data if start == 0 else None, chunk, partial
+            chunk = build, locator, start, end, literal, _terms(words), heading, max(1, len(words))
+            yield data, chunk, partial
+            data = None
+        if data:
+            yield data, None, partial
     if not number or (pages and pages != expected):
         raise DocumentError('incomplete', 'Expected a complete extraction.')
 
@@ -418,7 +435,7 @@ class PassageIndex:
             raise ValueError('Use a nonblank query of at most 512 characters.')
         if type(budget) is not int or budget < 1:
             raise ValueError('Use a positive integer budget.')
-        phrase = fold(query.strip())
+        phrase = fold(query.strip()).replace('\r\n', ' ')
         words = list(dict.fromkeys(WORD.findall(phrase)))
         terms = words[:32]
         with self.store.transaction() as db:

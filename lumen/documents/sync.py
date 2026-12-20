@@ -13,7 +13,7 @@ import sqlite3
 import time
 
 from contextlib import aclosing, contextmanager
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from functools import partial
 from io import BytesIO
 from threading import Lock
@@ -24,7 +24,8 @@ from .connectors.base import (
     ConnectionDenied, Listing, RemoteItem, StorageConnector,
 )
 from .connectors.local import LocalConnector
-from .index import PassageIndex
+from .extractors import ocr
+from .index import PassageIndex, _read, ocr_count
 from .isolation import PodmanLauncher
 from .jobs import HOSTED_PROFILE, JobQueue, TransientError
 from .library import DocumentLibrary, pdf_pages
@@ -61,6 +62,81 @@ def prioritize(db, collection, external_id):
                (collection, external_id))
 
 
+def _recognize(parser, pages, data, language, launcher, progress=None):
+    done = 0
+    with asyncio.Runner() as runner:
+        for page in pages:
+            if page.status == 'needs_ocr' and done < ocr.MAX_PAGES:
+                page = runner.run(parser.call(ocr.recognize, data, page, language, launcher))
+                done += 1
+                if progress:
+                    progress(done)
+            yield page
+
+
+def _reindex(parser, index, document_id, version, base, language, launcher, progress):
+    store = index.store
+    with store.transaction() as db:
+        row = store._current(db, document_id, version=version, write=True)
+        if row['parser_profile'] != base:
+            raise DocumentError('changed', 'Sync with the current parser before running OCR.')
+        source = db.execute('''SELECT d.external_id, v.*, b.build FROM documents d JOIN versions v
+                               ON d.current_version=v.version JOIN passage_builds b USING (extraction_id)
+                               WHERE v.version=?''', (version,)).fetchone()
+        count = ocr_count(db, source['build']) if source else 0
+        if not count:
+            raise unavailable()
+        if count > ocr.MAX_PAGES:
+            raise DocumentError('page_limit', 'Split the PDF into smaller OCR jobs.')
+        target = store._prepare(db, row['collection_id'], source['external_id'])
+    profile = ocr.profile(base, language)
+    data = store.snapshot(document_id, version=version).data
+    candidate = Version(document_id, uuid4().hex, uuid4().hex, profile)
+
+    def check(db):
+        parser.check()
+        if store._prepare(db, target.collection_id, target.external_id) != target:
+            raise unavailable()
+
+    def pages():
+        number = 1
+        while True:
+            with store.transaction() as db:
+                check(db)
+                page = _read(db, source, number)
+            yield replace(page, version=candidate.version, extraction_id=candidate.extraction_id)
+            if number == page.page_count:
+                return
+            number += 1
+
+    def extract():
+        found = False
+        for page in _recognize(parser, pages(), data, language, launcher, progress):
+            found |= bool(page.ocr_words)
+            yield page
+        if not found:
+            raise DocumentError('ocr_empty', 'No new text recognized. Check the language or use a clearer scan.')
+
+    with store._staging(target, BytesIO(data), row['title'], profile) as staged, index._stage(candidate, extract, check) as db:
+        store._publish(db, target, staged, row['title'], profile, candidate=candidate)
+        # The connector still owns these bytes. Preserve its validator and deletion fence.
+        if db.execute("SELECT 1 FROM sqlite_master WHERE name='sync_manifest'").fetchone():
+            db.execute('UPDATE sync_manifest SET publication=? WHERE document_id=? AND publication=?',
+                       (candidate.version, document_id, version))
+            db.execute('UPDATE sync_work SET extraction_id=? WHERE extraction_id=?',
+                       (candidate.extraction_id, source['extraction_id']))
+        parser.check()
+    return candidate
+
+
+async def run_ocr(index, document_id, version, language, *, launcher=None, trusted=False, progress=None):
+    """Reindex one current PDF. Progress is called on the index writer thread."""
+    if (launcher is None and trusted is not True) or (launcher is not None and trusted is not False):
+        raise DocumentError('containment_required', 'Use a contained launcher or explicitly trust local inputs.')
+    base = launcher.profile if launcher is not None else DocumentLibrary.parser_profile()
+    return await _Parser().publish(_reindex, index, document_id, version, base, language, launcher, progress)
+
+
 class _Parser:
     """Forward cancellation to the parser running in the synchronous index writer's thread."""
 
@@ -80,6 +156,20 @@ class _Parser:
             with self._lock:
                 self._task = None
 
+    async def publish(self, func, *args):
+        task = asyncio.create_task(asyncio.to_thread(func, self, *args))
+        try:
+            return await asyncio.shield(task)
+        except asyncio.CancelledError:
+            self.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            raise
+
+    def check(self):
+        with self._lock:
+            if self._cancelled:
+                raise asyncio.CancelledError
+
     def cancel(self):
         with self._lock:
             self._cancelled = True
@@ -98,6 +188,7 @@ class SyncJob:
     def __init__(
         self, queue: JobQueue, collection: str, connector: StorageConnector, *,
         trusted=False, launcher: PodmanLauncher | None = None, policy: ReadPolicy | None = None, page_size=256,
+        ocr_language: str | None = None,
     ):
         if not isinstance(connector.source_id, str) or not connector.source_id.strip():
             raise ValueError('Specify a nonblank source ID.')
@@ -113,7 +204,9 @@ class SyncJob:
         self.launcher = launcher
         self.policy = policy or ReadPolicy()
         self.page_size = page_size
-        self.profile = launcher.profile if launcher is not None else DocumentLibrary.parser_profile()
+        base = launcher.profile if launcher is not None else DocumentLibrary.parser_profile()
+        self.ocr_language = ocr_language
+        self.profile = ocr.profile(base, ocr_language) if ocr_language is not None else base
         limits = launcher.limits if launcher is not None else worker.Limits()
         self.limit = min(self.store._max_bytes, limits.max_bytes)
         self.index = PassageIndex(self.store)
@@ -321,7 +414,7 @@ class SyncJob:
                 db.execute('RELEASE probe')
                 return target, row['digest']
             target = self.store._prepare(db, self.collection, item.external_id)
-            if row and row['build'] and target.expected.parser_profile == self.profile and (
+            if row and row['build'] and ocr.matches(target.expected.parser_profile, self.profile) and (
                 row['validator'], row['provider_version'], row['size'], row['content_digest']
             ) == (item.validator, item.version, item.size, item.fingerprint):
                 if row['title'] != item.label:
@@ -333,6 +426,7 @@ class SyncJob:
 
     def _publish(self, parser, token, item, data, target, digest):
         def check(db):
+            parser.check()
             self._job(db, token)
 
         def active():
@@ -341,7 +435,7 @@ class SyncJob:
 
         with blobs.stage(self.store._directory, BytesIO(data), self.limit) as staged:
             old = target.expected
-            if old and digest == staged.digest and old.parser_profile == self.profile:
+            if old and digest == staged.digest and ocr.matches(old.parser_profile, self.profile):
                 candidate = old
             else:
                 candidate = Version(old.document_id if old else uuid4().hex, uuid4().hex, uuid4().hex, self.profile)
@@ -352,15 +446,20 @@ class SyncJob:
                 nonlocal rebuilt
                 rebuilt = True
                 if self.launcher is not None:
-                    asyncio.run(parser.call(self.launcher.validate, data))
+                    count = asyncio.run(parser.call(self.launcher.validate, data))
                     reader = self.launcher.read_page
                 else:
                     limits = worker.Limits()
-                    args = (limits.pages, limits.pixels, limits.rss)
+                    args = ('validate', limits.pages, limits.pixels, limits.rss)
                     payload = asyncio.run(parser.call(worker._parse, data, worker._VALIDATOR, args, limits))
-                    worker._page_count(payload, limits)
+                    count = worker._page_count(payload, limits)
                     reader = worker.read_page
-                return pdf_pages(candidate, lambda: data, partial(parser.call, reader), {}, active)
+                batch_reader = None if self.launcher is not None else partial(parser.call, worker.read_pages)
+                pages = pdf_pages(candidate, lambda: data, partial(parser.call, reader), {}, active, batch_reader,
+                                  count=count)
+                if self.ocr_language:
+                    return _recognize(parser, pages, data, self.ocr_language, self.launcher)
+                return pages
 
             with self.index._stage(candidate, extract, check) as db:
                 if old is None and digest and db.execute(
@@ -375,7 +474,7 @@ class SyncJob:
                 restored = self._restore(db, item)
                 if self.store._prepare(db, self.collection, item.external_id) != target:
                     raise DocumentError('changed', 'The sync target changed.')
-                result = self.store._publish(db, target, staged, item.label, self.profile, candidate=candidate)
+                result = self.store._publish(db, target, staged, item.label, candidate.parser_profile, candidate=candidate)
                 self._mark(db, item, 'ready' if restored or rebuilt or result != old else 'unchanged', result)
                 check(db)
         if not self.store._retention:
@@ -459,14 +558,8 @@ class SyncJob:
             return
         if data is None:
             data = await self._download(item)
-        parser = _Parser()
-        publication = asyncio.create_task(asyncio.to_thread(self._publish, parser, token, item, data, *prepared))
         try:
-            await asyncio.shield(publication)
-        except asyncio.CancelledError:
-            parser.cancel()
-            await asyncio.gather(publication, return_exceptions=True)
-            raise
+            await _Parser().publish(self._publish, token, item, data, *prepared)
         except PermissionError as exc:
             # A local staging or parser failure is not a provider revocation.
             raise DocumentError('unavailable', 'Cannot stage or process the file.') from exc

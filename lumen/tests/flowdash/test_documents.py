@@ -429,6 +429,30 @@ async def test_refused_sync_does_not_create_or_audit_a_job(service, scheduled, p
 
 
 @posix
+async def test_manual_ocr_requires_active_service_and_audits_only_publication(service, project, monkeypatch):
+    owner = service.session(app())
+    item = SimpleNamespace(key="report", version="v1")
+    monkeypatch.setattr(PodmanLauncher, "check", AsyncMock())
+    await service.start()
+    try:
+        with patch("lumen.flowdash.documents.run_ocr") as run, patch("lumen.flowdash.documents.record_document") as audit:
+            with pytest.raises(DocumentError):
+                await asyncio.to_thread(asyncio.run, owner.recognize(item, "eng", None))
+            with patch.object(service, "_closing", True), pytest.raises(DocumentError):
+                await owner.recognize(item, "eng", None)
+            run.assert_not_awaited()
+            run.side_effect = DocumentError("timeout", "Timed out")
+            with pytest.raises(DocumentError, match="Timed out"):
+                await owner.recognize(item, "eng", None)
+            audit.assert_not_called()
+            run.side_effect = None
+            await owner.recognize(item, "eng", None)
+            audit.assert_called_once_with(project, "ocr", item.key)
+    finally:
+        await service.close()
+
+
+@posix
 def test_recent_completion_does_not_delay_interrupted_sync(service, scheduled):
     service.session(app()).progress(scheduled)
     for state in ("complete", "discovering", "indexing", "paused"):

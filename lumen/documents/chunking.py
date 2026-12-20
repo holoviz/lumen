@@ -6,7 +6,7 @@ import unicodedata
 from collections.abc import Iterator
 from dataclasses import dataclass, field
 
-from .models import Block, Page
+from .models import Block, Page, line_blocks
 
 # Offline estimate: up to three ASCII letters or two digits per token. Count
 # punctuation, whitespace and non-ASCII characters individually, keeping CRLF together.
@@ -51,15 +51,19 @@ class Section:
 
     @property
     def blocks(self) -> tuple[Block, ...]:
-        blocks = []
-        start = 0
-        for line in self.text.splitlines(keepends=True):
-            blocks.append(Block(start, start + len(line), line))
-            start += len(line)
-        return tuple(blocks)
+        return line_blocks(self.text)
 
 
 type Source = Page | Section
+
+
+def source_windows(source: Source):
+    ranges = source.search_ranges() if isinstance(source, Page) else [(0, len(source.text))]
+    for first, last in ranges:
+        text = source.text[first:last]
+        if text.strip():
+            for start, end in windows(text):
+                yield first + start, first + end
 
 
 @dataclass(frozen=True, slots=True)

@@ -23,7 +23,7 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from .access import (
     authorized_sources, authorized_tables, can_access_table, session_identity,
 )
-from .catalog import hidden_tables
+from .catalog import hidden_tables, table_description
 
 if t.TYPE_CHECKING:
     from panel_flowdash.auth import Identity
@@ -133,10 +133,9 @@ def chip_description(source: Source, table: str) -> str:
     What the chip of ``table`` says on hover: the table's description from
     the catalog, else the source's own, without reading the table.
     """
-    described = (source.descriptions or {}).get(table) or (source.metadata or {}).get(table)
-    text = described.get("description") if isinstance(described, Mapping) else None
-    if not (isinstance(text, str) and text.strip()):
-        text = getattr(source, "description", None)
+    if description := table_description(source, table):
+        return description
+    text = getattr(source, "description", None)
     return text.strip() if isinstance(text, str) else ""
 
 
@@ -344,6 +343,7 @@ def table_columns(source: Source, table: str) -> dict[str, t.Any]:
             key=lambda name: (bool(_LABEL_NAME.search(name)), len(schema[name]["enum"])),
         ),
         "rows": rows if isinstance(rows, int) else None,
+        "columns": list(schema),
     }
     cache[table] = found
     return found
@@ -583,7 +583,7 @@ def overview_html(
     from panel_flowdash.admin import chip
 
     from .access import can_access_source
-    from .catalog import catalog_tables, known_info
+    from .catalog import TableInfo, catalog_tables, known_info
     from .data import source_summaries
     from .markup import esc
 
@@ -612,6 +612,11 @@ def overview_html(
         rows = []
         for entry in entries[:OVERVIEW_TABLES]:
             info = known_info(entry.source, entry.table)
+            if info is None and (sample := vars(entry.source).get(_COLUMNS, {}).get(entry.table)):
+                info = TableInfo(
+                    rows=sample["rows"], columns=sample["columns"],
+                    description=table_description(entry.source, entry.table),
+                )
             about = info.description if info is not None and info.description else ""
             line = _table_line(info)
             status = chip("Off for the assistant", "outlined") if entry.table in hidden else ""

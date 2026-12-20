@@ -14,7 +14,6 @@ from lumen.documents.index import PassageIndex
 from lumen.documents.policy import Policy
 from lumen.tests.documents.test_index import publish
 from lumen.tests.flowdash.test_documents import app
-from lumen.tests.flowdash.test_ui_documents import reports
 
 pytestmark = [
     pytest.mark.skipif(os.name != "posix", reason="Document storage requires POSIX"),

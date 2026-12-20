@@ -600,6 +600,14 @@ def test_default_limit_reads_fetch_first_and_top(duck, sql, dialect, expected):
     assert default_limit(metric, Query(), dialect) == expected
 
 
+def test_metric_provenance_counts_the_largest_fetch_after_a_preview(dashboard):
+    dashboard.add_node(METRIC_ID, {"metric": "top_projects"}, name="top")
+    top = instance(dashboard, "top")
+    assert len(fetch(top.result(), 1)) == 1
+    assert len(fetch(top.result())) == 2
+    assert top.__flowdash_provenance__()["label"] == "Metric: top_projects, first 2 rows"
+
+
 def test_a_view_of_a_metric_cut_at_its_own_limit_says_so(dashboard):
     ops = dashboard
     ops.add_node(METRIC_ID, {"metric": "top_projects"}, name="top")
@@ -715,10 +723,11 @@ def test_a_sql_node_joins_two_nodes_of_one_metric(dashboard):
     assert sorted(instance(ops, "joined")._input.get_tables()) == ["a", "b", "turbines"]
 
 
-def test_a_metric_result_named_like_a_table_of_its_source_is_renamed(duck):
-    metric = dataclasses.replace(metrics_for(duck)["top_projects"], name="turbines")
+@pytest.mark.parametrize("name", ["turbines", "Turbines"])
+def test_a_metric_result_named_like_a_table_of_its_source_is_renamed(duck, name):
+    metric = dataclasses.replace(metrics_for(duck)["top_projects"], name=name)
     pipeline = metric_pipeline(metric, duck, Query())
-    assert result_table(pipeline) == "turbines_result"
+    assert pipeline.table == result_table(pipeline) == f"{name}_result"
     assert result_source(pipeline).execute("SELECT COUNT(*) AS n FROM turbines_result")["n"].tolist() == [2]
 
 

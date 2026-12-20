@@ -63,6 +63,14 @@ class DecisionResult(BaseModel):
 _questions = TypeAdapter(dict[str, Question])
 
 
+class _PreparedQuestions(dict[str, Question]):
+    """Keep the typed questions and their wire form together for a batch of rows."""
+
+    def __init__(self, questions: dict[str, Question | dict]):
+        super().__init__(_questions.validate_python(questions))
+        self.payload = {name: q.model_dump(exclude_none=True) for name, q in self.items()}
+
+
 class DecisionModel(param.Parameterized):
     """Provider-independent interface for typed decisions over shared state."""
 
@@ -89,12 +97,14 @@ class DecisionModel(param.Parameterized):
         return self.model_kwargs[self._resolve_spec(model_spec)]["model"]
 
     @staticmethod
-    def _parse_questions(state: str | dict | list, questions: dict[str, Question | dict]) -> dict[str, Question]:
+    def _parse_questions(state: Any, questions: dict[str, Question | dict]) -> _PreparedQuestions:
         if not questions:
             raise ValueError("At least one decision question is required.")
         if state is None:
             raise ValueError("Decision state cannot be None.")
-        return _questions.validate_python(questions)
+        if isinstance(questions, _PreparedQuestions):
+            return questions
+        return _PreparedQuestions(questions)
 
     async def aclose(self):
         """Release any provider resources held by this model."""
@@ -135,10 +145,7 @@ class Jev(DecisionModel):
         model = self._get_model(model_spec)
         if self._base_client is None:
             self._base_client = self._create_base_client()
-        response = await self._base_client.system_one(
-            state, {name: question.model_dump(exclude_none=True) for name, question in parsed.items()},
-            model=model,
-        )
+        response = await self._base_client.system_one(state, parsed.payload, model=model)
         result = response.model_dump()
         if raw_response := getattr(response, "raw_http_response", None):
             result["usage"].update(raw_response.json().get("usage", {}))
@@ -182,8 +189,7 @@ class OpenRouterDecisionModel(DecisionModel):
         if self._base_client is None:
             self._base_client = self._create_base_client()
         response = await self._base_client.post("/alpha/decisions", json={
-            **config, "state": state,
-            "questions": {name: question.model_dump(exclude_none=True) for name, question in parsed.items()},
+            **config, "state": state, "questions": parsed.payload,
         })
         response.raise_for_status()
         return DecisionResult.model_validate(response.json())

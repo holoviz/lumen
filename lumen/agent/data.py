@@ -60,6 +60,7 @@ from ..flowdash.results import expand, merge, results_of
 from ..flowdash.transforms import (
     COLUMN_USES, COUNT_COLUMN, TRANSFORM_COMPONENTS,
 )
+from ..pipeline import Pipeline
 from ..sources.base import BaseSQLSource, Source
 from ..util import as_pandas
 from . import _graph
@@ -95,6 +96,7 @@ REQUIRE_LOOKING = True
 # attribute. The metaset's catalog entries hold the source, so a WeakKeyDictionary keyed
 # by the source would never drop the entry and keep every source and its connection alive.
 _METASET = "_agent_metaset"
+_RESULT_SAMPLES: weakref.WeakKeyDictionary[Pipeline, Samples] = weakref.WeakKeyDictionary()
 
 
 def invalidate_metaset(source: Source) -> None:
@@ -379,42 +381,24 @@ def _expanded(source: BaseSQLSource, sql: str) -> tuple[BaseSQLSource, str]:
         return source, sql
 
 
-_RESULT_SAMPLES: dict[int, tuple[weakref.ref, Samples]] = {}
-
-
-def _remember_samples(frame, samples: Samples | None) -> None:
-    """Keep ``samples`` with ``frame``, the result they classified, while it lives; a new result is classified anew."""
-    if frame is None or not samples:
-        return
-    key = id(frame)
-    try:
-        ref = weakref.ref(frame, lambda _, key=key: _RESULT_SAMPLES.pop(key, None))
-    except TypeError:
-        return
-    _RESULT_SAMPLES[key] = (ref, samples)
-
-
-def _samples_for(frame) -> Samples | None:
-    """The samples :func:`shown_of` classified ``frame`` with, None when it was not classified by sampling."""
-    held = _RESULT_SAMPLES.get(id(frame))
-    return held[1] if held is not None and held[0]() is frame else None
-
-
-def shown_of(source: BaseSQLSource, sql: str, frame, samples: Samples | None = None) -> Disclosure:
+def shown_of(
+    source: BaseSQLSource, sql: str, frame, samples: Samples | None = None, *, pipeline: Pipeline | None = None,
+) -> Disclosure:
     """
     What the model may read of ``frame``, the result of ``sql`` on
     ``source``, the source or earlier result it runs on: the query is
     expanded onto the root source, so a column renamed in an earlier
     result is traced to the column it reads. ``samples`` are what
-    :func:`prepare_shown` found of the tables it reads; they are kept with
-    ``frame`` for later reads of the same result, and without them a
-    result is classified by what was kept with it.
+    :func:`prepare_shown` found of the tables it reads. Each read gets a
+    fresh frame, so keep the samples with the pipeline until the node
+    replaces it.
     """
     root, statement = _expanded(source, sql)
-    if samples is None:
-        samples = _samples_for(frame)
-    else:
-        _remember_samples(frame, samples)
+    if pipeline is not None:
+        if samples is None:
+            samples = _RESULT_SAMPLES.get(pipeline)
+        elif samples:
+            _RESULT_SAMPLES[pipeline] = samples
     return disclosure(frame, statement, root, samples)
 
 
@@ -491,7 +475,7 @@ def metric_shown(metric: Metric, frame, pipeline=None, samples: Samples | None =
     if not shown.labels:
         return shown
     if (query := result_query(pipeline)) is not None:
-        return shown_of(*query, frame, samples)
+        return shown_of(*query, frame, samples, pipeline=pipeline)
     if metric.sql:
         shown = disclosure(frame, metric.sql)
         if shown.labels and shown.values and sharing.mask_pii:
@@ -548,8 +532,9 @@ def node_shown(ops, name: str, frame, depth: int = 0, samples: Samples | None = 
         component = _graph.component_of(ops, name)
         if component in (SQL_ID, METRIC_ID):
             # The query the node registered its result with; deriving its source again would read on the loop
-            if (query := result_query(_graph.output(ops, name, "pipeline"))) is not None:
-                return shown_of(*query, frame, samples)
+            pipeline = _graph.output(ops, name, "pipeline")
+            if (query := result_query(pipeline)) is not None:
+                return shown_of(*query, frame, samples, pipeline=pipeline)
             metric = _graph.metrics(ops).get(_graph.config_of(ops, name).get("metric"))
             if component == SQL_ID or metric is None:
                 # Without its query or definition nothing tells where the columns and values come from

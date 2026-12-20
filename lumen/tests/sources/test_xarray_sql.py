@@ -424,6 +424,7 @@ class TestSchemaMetadata:
         source = XArraySQLSource(_dataset=synthetic_dataset)
         schema = source.get_schema("temperature", shuffle=True)
         assert "temperature" in schema
+        assert not source._schema_cache
 
     def test_get_metadata(self, synthetic_dataset):
         source = XArraySQLSource(_dataset=synthetic_dataset)
