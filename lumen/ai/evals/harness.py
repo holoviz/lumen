@@ -328,8 +328,10 @@ def _answer_contains(answer: str, expected: str | int | float) -> bool:
     if isinstance(expected, bool):
         return False
 
-    # A hyphen between digits separates range endpoints, unlike a leading minus.
     answer = answer.replace("\N{MINUS SIGN}", "-")
+    # Dates and clock times are not amounts.
+    answer = re.sub(r"(?<!\d)\d{4}-\d{2}-\d{2}(?!\d)|(?<!\d)\d{1,2}:\d{2}(?::\d{2})?(?!\d)", " ", answer)
+    # A hyphen between digits separates range endpoints, unlike a leading minus.
     answer = re.sub(r"(?<=\d)-(?=\d)", " ", answer)
     # Keep signs, grouping and fractional digits together. Allow a currency code
     # after the amount, but reject suffixes that scale it (35k, 35%).
