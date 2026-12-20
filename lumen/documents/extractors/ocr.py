@@ -137,9 +137,8 @@ def _decode(page: Page, payload: bytes, pixels: int) -> Page:
         words.append(OCRWord(len(quads), end, confidence))
         text.append(word)
         quads.extend([quad] * len(word))
-    if not words:
-        raise DocumentError('ocr_empty', 'No new text recognized. Check the language or use a clearer scan.')
-    return replace(page, text=''.join(text), quads=tuple(quads), status='ok', ocr_reason=None, ocr_words=tuple(words))
+    status = 'ok' if words or page.text.strip() else 'empty'
+    return replace(page, text=''.join(text), quads=tuple(quads), status=status, ocr_reason=None, ocr_words=tuple(words))
 
 
 async def recognize(data: bytes, page: Page, language: str, launcher) -> Page:

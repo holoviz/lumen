@@ -13,7 +13,6 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from lumen.agent.documents import DocumentTurn
 from lumen.documents import (
     DocumentError, DocumentLibrary, PageGeometry, worker,
 )
@@ -26,7 +25,7 @@ from lumen.tests.documents.test_layout import bounds, iou
 from lumen.tests.documents.test_pdf import (
     RectangleObject, _serialize, line, make_pdf, pypdf,
 )
-from lumen.tests.documents.test_sync import Folder, queue
+from lumen.tests.documents.test_sync import Folder
 
 pytestmark = pytest.mark.skipif(os.name != 'posix', reason='Requires POSIX parser helpers')
 
@@ -72,6 +71,8 @@ def sync(queue):
 
 
 async def test_mixed_scan_is_searchable_and_citable_after_opt_in(sync, fake):
+    from lumen.agent.documents import DocumentTurn
+
     assert (await sync.run()).partial
     doc, = sync.store.list()
     key = doc.document_id
@@ -111,6 +112,69 @@ async def test_mixed_scan_is_searchable_and_citable_after_opt_in(sync, fake):
     sync.connector.items.clear()
     await sync.run()
     assert not sync.store.list()
+
+
+@pytest.mark.parametrize('manual', [True, False], ids=['run_ocr', 'folder'])
+@pytest.mark.parametrize('kind', ['blank', 'photo', 'native_title'])
+async def test_no_new_words_on_one_page_preserves_the_rest(sync, fake, monkeypatch, manual, kind):
+    scan = _IMAGE
+    rows = _TSV.splitlines(keepends=True)
+    empty = ''.join(rows[:2])
+    if kind == 'blank':
+        scan = scan.replace(b'\xff\x00\x00', b'\xff\xff\xff')
+    elif kind == 'native_title':
+        scan += b' ' + line('Cover')
+        empty += rows[-1]
+    sync.connector.put('report', mixed_pdf(_IMAGE, scan))
+
+    recognize = ocr.recognize
+
+    async def recognize_scan(data, page, language, launcher):
+        if page.page == 4:
+            return ocr._decode(page, empty.encode(), ocr.MAX_PIXELS)
+        return await recognize(data, page, language, launcher)
+
+    monkeypatch.setattr(ocr, 'recognize', recognize_scan)
+    if manual:
+        assert (await sync.run()).partial
+        doc, = sync.store.list()
+        old = sync.store.resolve(doc.document_id)
+        await run_ocr(sync.index, doc.document_id, old.version, 'eng', trusted=True)
+    else:
+        sync = SyncJob(sync.queue, sync.collection, sync.connector, trusted=True, ocr_language='eng')
+        assert (await sync.run()).ready == 1
+    assert not sync.progress().partial
+    hit, = sync.index.search('Glacier').hits
+    assert hit.page == 3
+    page = sync.index.read(hit.document_id, 4)
+    assert page.ocr_reason is None and not page.ocr_words
+    assert (page.status, page.text) == (('ok', 'Cover') if kind == 'native_title' else ('empty', ''))
+
+
+async def test_manual_ocr_with_no_words_allows_retry(sync, monkeypatch):
+    await sync.run()
+    doc, = sync.store.list()
+    old = sync.store.resolve(doc.document_id)
+
+    async def empty(data, page, language, launcher):
+        return ocr._decode(page, ''.join(_TSV.splitlines(keepends=True)[:2]).encode(), ocr.MAX_PIXELS)
+
+    monkeypatch.setattr(ocr, 'recognize', empty)
+    with pytest.raises(DocumentError, match='No new text'):
+        await run_ocr(sync.index, doc.document_id, old.version, 'eng', trusted=True)
+    assert sync.store.resolve(doc.document_id) == old
+
+
+async def test_folder_stops_ocr_at_page_limit_but_publishes_all_pages(sync, fake, monkeypatch):
+    monkeypatch.setattr(ocr, 'MAX_PAGES', 1)
+    job = SyncJob(sync.queue, sync.collection, sync.connector, trusted=True, ocr_language='eng')
+    progress = await job.run()
+    assert progress.ready == 1 and progress.partial
+    hit, = job.index.search('Glacier').hits
+    assert hit.page == 3
+    assert job.index.read(hit.document_id, 4).status == 'needs_ocr'
+    assert job.index.search('Native').hits
+    assert (await job.run()).unchanged == 1
 
 
 async def test_collection_language_and_replacement_failure(sync, fake, monkeypatch):
@@ -200,9 +264,14 @@ def test_language_is_a_single_local_pack(sync, language):
         SyncJob(sync.queue, sync.collection, sync.connector, trusted=True, ocr_language=language)
 
 
-async def test_broken_encoding_is_distinct_from_blank(sync):
-    sync.connector.put('report', make_pdf(line('AB'), b'', unicode_a=b'0000'))
-    assert (await sync.run()).partial
+@pytest.mark.parametrize('replacement', [False, True])
+async def test_broken_encoding_is_distinct_from_blank(sync, replacement):
+    if replacement:
+        assert (await sync.run()).ready == 1
+    sync.connector.put('report', make_pdf(line('AB'), b'', line('B'), unicode_a=b'0000'), validator='changed')
+    progress = await sync.run()
+    assert progress.ready == 1 and progress.partial
+    assert sync.index.search('B').hits
     doc, = sync.store.list()
     assert sync.index.read(doc.document_id).ocr_reason == 'encoding'
     assert sync.index.read(doc.document_id, 2).status == 'empty'
@@ -228,12 +297,11 @@ async def test_hosted_worker_checks_untrusted_confidence_and_never_falls_back(ba
 
 
 @pytest.mark.parametrize('rotation', [0, 90, 180, 270])
-def test_inverse_deskew_and_crop(rotation):
+def test_inverse_rotation_and_crop(rotation):
     geometry = PageGeometry((-25, -10, 800, 900), (10, 30, 510, 730), rotation, 1)
-    # The centre stays fixed under both rotations. The edge vectors retain their lengths.
     w, h = (1500, 2100) if rotation % 180 == 0 else (2100, 1500)
-    quad = geometry.raster_quad(w, h, (w/2-150, h/2-60, w/2+150, h/2+60), deskew=math.radians(7))
-    angle = math.radians(7 + rotation)
+    quad = geometry.raster_quad(w, h, (w/2-150, h/2-60, w/2+150, h/2+60))
+    angle = math.radians(rotation)
     assert quad[0] == pytest.approx((260 - 50 * math.cos(angle) - 20 * math.sin(angle),
                                      380 - 50 * math.sin(angle) + 20 * math.cos(angle)))
     assert math.dist(quad[0], quad[1]) == pytest.approx(100)
@@ -242,15 +310,9 @@ def test_inverse_deskew_and_crop(rotation):
 
 
 @pytest.mark.skipif(not os.getenv('LUMEN_TEST_TESSERACT'), reason='Opt in with a local English Tesseract installation')
-async def test_real_local_tesseract(sync):
-    from PIL import Image, ImageDraw, ImageFont
-
+async def test_real_local_tesseract(sync, english_scan):
     assert shutil.which('tesseract')
-    image = Image.new('RGB', (1100, 360), 'white')
-    ImageDraw.Draw(image).text((100, 120), 'Glacier report', fill='black', font=ImageFont.load_default(size=86))
-    pdf = BytesIO()
-    image.save(pdf, 'PDF', resolution=144)
-    sync.connector.put('report', pdf.getvalue())
+    sync.connector.put('report', english_scan)
     job = SyncJob(sync.queue, sync.collection, sync.connector, trusted=True, ocr_language='eng')
     assert (await job.run()).ready == 1
     hit, = job.index.search('Glacier').hits

@@ -17,7 +17,6 @@ class Failure(StrEnum):
     MISSING_EXTRA = 'missing_extra'
     OCR_MISSING = 'ocr_missing'
     OCR_FAILED = 'ocr_failed'
-    OCR_EMPTY = 'ocr_empty'
     ENCRYPTED = 'encrypted'
     CORRUPT = 'corrupt'
     EMPTY = 'empty'

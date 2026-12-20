@@ -135,13 +135,15 @@ For PDFs already published to a project store, `await reader.prepare_search(inde
 
 ### Recognize scanned PDF pages
 
-OCR is off by default. In **Data > Documents**, open a PDF marked **Needs OCR**. As its owner, check the page estimate, select the language and choose **Run OCR**. To recognize new and changed PDFs in a folder, select **Run local OCR on scans during sync** when connecting it. In Python, pass `ocr_language="eng"` to `SyncJob` for each sync, or call `await run_ocr(job.index, document_id, version, "eng", trusted=True)` from `lumen.documents.sync` for one trusted local publication. Use `launcher=launcher` instead of `trusted=True` for hosted files.
+OCR is off by default. In **Data > Documents**, open a PDF marked **Needs OCR**. If you have write access, check the page estimate, select the language and choose **Run OCR**. To recognize new and changed PDFs in a folder, select **Run local OCR on scans during sync** when connecting it. In Python, pass `ocr_language="eng"` to `SyncJob` for each sync, or call `await run_ocr(job.index, document_id, version, "eng", trusted=True)` from `lumen.documents.sync` for one trusted local publication. Use `launcher=launcher` instead of `trusted=True` for hosted files.
 
-Install Tesseract 5 and the language packs yourself. For trusted local use, put `tesseract` on PATH. For hosted use, install them in the parser image below. Lumen never downloads language data or sends images to a model. The same sharing rules apply to recognized text as to other passages.
+Install Tesseract 5 and the language packs yourself. For trusted local use, put `tesseract` on PATH. For hosted use, install them in the parser image below. Install language packs in Tesseract's default data directory because the worker does not inherit `TESSDATA_PREFIX`. Lumen never downloads language data or sends images to a model. The same sharing rules apply to recognized text as to other passages.
 
-PDFium renders only pages with little text and substantial image coverage or unreadable encoding. OCR skips blank pages and keeps native text where it overlaps recognized words. The index stores word boxes in original PDF coordinates. Check numbers and names against the original: `citation.ocr_confidence` gives the lowest Tesseract word score in the quote (0 to 100, not a probability), or `None` for native text.
+PDFium renders only pages with little text and substantial image coverage or unreadable encoding. Pages with no content skip OCR. If a scanned blank or photo yields no new words, Lumen keeps any native text and continues with the other pages. The index stores word boxes in original PDF coordinates. Check numbers and names against the original: `citation.ocr_confidence` gives the lowest Tesseract word score in the quote (0 to 100, not a probability), or `None` for native text.
 
-Allow up to 25 scanned pages per PDF, 216 dpi and 12 million pixels per page, subject to the worker's lower limits and per-page timeout (60 seconds by default). Split larger files. If processing fails or you cancel before publication, the previous text stays searchable. Check the language pack or replace a poor scan and retry.
+Folder sync recognizes the first 25 pages that need OCR per PDF and leaves the rest marked **Needs OCR**. For **Run OCR**, split larger files into PDFs with at most 25 such pages each. Lumen renders at 216 dpi with a limit of 12 million pixels per page, subject to the worker's lower limits and per-page timeout (60 seconds by default). If processing fails or you cancel before publication, the previous text stays searchable. Check the language pack or replace a poor scan and retry.
+
+**Upgrading:** The parser profile changed to detect scans and unreadable text, so the next sync reprocesses all previously published PDFs, even with OCR off. Rebuild the hosted parser image and update its ID before syncing.
 
 ### Run a hosted PDF queue on Linux
 
@@ -157,10 +159,11 @@ FROM docker.io/library/python:3.14-slim
 RUN python -m pip install --no-cache-dir 'pypdf>=6.8' 'pypdfium2>=5'
 # Optional for English OCR. Install other language packs here as needed.
 RUN apt-get update && apt-get install -y --no-install-recommends tesseract-ocr tesseract-ocr-eng && rm -rf /var/lib/apt/lists/*
-COPY --chmod=0444 isolation.py extractors/pdf.py extractors/ocr.py /opt/parser/
+COPY --chmod=0555 isolation.py extractors/pdf.py extractors/ocr.py /opt/parser/
 EOF
 export LUMEN_TEST_PARSER_IMAGE=$(podman image inspect --format '{{.Id}}' localhost/lumen-pdf)
-pytest --timeout=90 lumen/tests/documents/test_isolation.py -k linux
+# Omit LUMEN_TEST_TESSERACT if the image lacks English OCR.
+LUMEN_TEST_TESSERACT=1 pytest --timeout=90 lumen/tests/documents/test_isolation.py -k linux
 ```
 
 Run the integration tests under the service account before enabling uploads. Configure the full 64-character image ID in your service. Lumen never pulls an image. Reprocess the documents when you change images: a stored version names the image required to read its pages.

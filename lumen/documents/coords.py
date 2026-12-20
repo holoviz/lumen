@@ -1,7 +1,7 @@
 """Unrotated PDF user space, original origin, x right and y up."""
 
 from dataclasses import dataclass
-from math import cos, isfinite, sin
+from math import isfinite
 
 type Box = tuple[float, float, float, float]
 type Point = tuple[float, float]
@@ -46,17 +46,14 @@ class PageGeometry:
         # PDFium rounds the page size to float before rounding up to device pixels.
         return abs(width - (r - l) * scale) <= 1 and abs(height - (t - b) * scale) <= 1
 
-    def raster_quad(self, width: int, height: int, bounds: Box, *, deskew: float = 0) -> Quad:
-        """Undo a clockwise centre deskew (radians), device scaling, /Rotate and crop."""
+    def raster_quad(self, width: int, height: int, bounds: Box) -> Quad:
+        """Map Tesseract's input pixels back through device scaling, /Rotate and crop."""
         l, b, r, t = self.visible
         if r <= l or t <= b or width <= 0 or height <= 0:
             raise ValueError('Invalid raster geometry.')
-        c, s = cos(deskew), sin(deskew)
 
         def point(px, py):
-            dx, dy = px - width / 2, py - height / 2
-            u = .5 + (dx * c + dy * s) / width
-            v = .5 + (dy * c - dx * s) / height
+            u, v = px / width, py / height
             for _ in range(self.rotation // 90):
                 u, v = v, 1 - u
             return l + u * (r - l), t - v * (t - b)

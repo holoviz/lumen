@@ -24,7 +24,7 @@ from .connectors.base import (
 )
 from .connectors.local import LocalConnector
 from .extractors import ocr
-from .index import PassageIndex, _read
+from .index import PassageIndex, _read, ocr_count
 from .isolation import PodmanLauncher
 from .jobs import HOSTED_PROFILE, JobQueue, TransientError
 from .library import DocumentLibrary, pdf_pages
@@ -64,19 +64,12 @@ def _recognize(parser, pages, data, language, launcher, progress=None):
     done = 0
     with asyncio.Runner() as runner:
         for page in pages:
-            if page.status == 'needs_ocr':
-                if done >= ocr.MAX_PAGES:
-                    raise DocumentError('page_limit', 'Split the PDF into smaller OCR jobs.')
+            if page.status == 'needs_ocr' and done < ocr.MAX_PAGES:
                 page = runner.run(parser.call(ocr.recognize, data, page, language, launcher))
                 done += 1
                 if progress:
                     progress(done)
             yield page
-
-
-def ocr_count(db, build):
-    return db.execute("""SELECT count(*) FROM passage_sources WHERE build=?
-                         AND json_extract(geometry, '$[5]')='needs_ocr'""", (build,)).fetchone()[0]
 
 
 def _reindex(parser, index, document_id, version, base, language, launcher, progress):
@@ -115,7 +108,12 @@ def _reindex(parser, index, document_id, version, base, language, launcher, prog
             number += 1
 
     def extract():
-        return _recognize(parser, pages(), data, language, launcher, progress)
+        found = False
+        for page in _recognize(parser, pages(), data, language, launcher, progress):
+            found |= bool(page.ocr_words)
+            yield page
+        if not found:
+            raise DocumentError('ocr_empty', 'No new text recognized. Check the language or use a clearer scan.')
 
     with store._staging(target, BytesIO(data), row['title'], profile) as staged, index._stage(candidate, extract, check) as db:
         store._publish(db, target, staged, row['title'], profile, candidate=candidate)
@@ -433,7 +431,7 @@ class SyncJob:
                     reader = worker.read_page
                 batch_reader = None if self.launcher is not None else partial(parser.call, worker.read_pages)
                 pages = pdf_pages(candidate, lambda: data, partial(parser.call, reader), {}, active, batch_reader,
-                                  count=count, allow_broken=not old or bool(self.ocr_language))
+                                  count=count)
                 if self.ocr_language:
                     return _recognize(parser, pages, data, self.ocr_language, self.launcher)
                 return pages

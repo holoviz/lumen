@@ -211,6 +211,11 @@ def _encode(build, source):
     return build, locator, blocks, json.dumps(headings), geometry, glyphs
 
 
+def ocr_count(db, build):
+    return db.execute("""SELECT count(*) FROM passage_sources WHERE build=?
+                         AND json_extract(geometry, '$[5]')='needs_ocr'""", (build,)).fetchone()[0]
+
+
 def _read(db, row, locator) -> Source:
     data = db.execute(
         'SELECT * FROM passage_sources WHERE build = ? AND locator = ?', (row['build'], locator),

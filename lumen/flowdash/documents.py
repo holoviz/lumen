@@ -43,16 +43,14 @@ from pydantic_ai.exceptions import RunCancelled, UserError
 from ..documents import Document, DocumentError, DocumentLibrary
 from ..documents.connectors.local import LocalConnector
 from ..documents.extractors import ocr
-from ..documents.index import PassageIndex, _read
+from ..documents.index import PassageIndex, _read, ocr_count
 from ..documents.jobs import JobQueue
 from ..documents.models import Page
 from ..documents.policy import Access, Policy, unavailable
 from ..documents.progress import SyncProgress
 from ..documents.store import SQLiteStore
 from ..documents.strategy import ReadPolicy
-from ..documents.sync import (
-    SyncJob, ocr_count, prioritize, run_ocr,
-)
+from ..documents.sync import SyncJob, prioritize, run_ocr
 from .access import can_access
 from .app import lumen_explore_agent
 from .audit import record_document
@@ -389,6 +387,7 @@ class LibraryFile:
     status: str
     version: str | None
     ocr_pages: int = 0
+    ocr_limited: bool = False
 
 
 @dataclass(frozen=True)
@@ -895,10 +894,14 @@ class DocumentSession:
                 if selected or (len(files) < PAGE_SIZE and matches >= offset):
                     pending = blake2s((key + row["external_id"]).encode(), digest_size=16).hexdigest()
                     estimate = 0
-                    if (selected == doc and row["partial"] and self._store._allowed(row, write=True) and
-                            row["parser_profile"] == self._rights.settings.launcher.profile):
-                        estimate = ocr_count(db, row["build"])
-                    item = LibraryFile(doc or pending, title, key, row["size"], stage, row["version"], estimate)
+                    limited = False
+                    if selected == doc and row["partial"] and self._store._allowed(row, write=True):
+                        base = self._rights.settings.launcher.profile
+                        if ocr.matches(row["parser_profile"], base):
+                            estimate = ocr_count(db, row["build"])
+                            # A partial OCR build already used its allowance during folder sync.
+                            limited = estimate > ocr.MAX_PAGES or row["parser_profile"] != base
+                    item = LibraryFile(doc or pending, title, key, row["size"], stage, row["version"], estimate, limited)
                     if selected and (selected == doc or (key in managed and selected == pending)):
                         selection = item
                         if boost and state == "queued":
@@ -954,17 +957,26 @@ class DocumentSession:
                        (key, folder.alias, folder.subfolder, folder.patterns, folder.seconds, folder.ocr_language))
         return key
 
-    async def recognize(self, item, language, progress):
-        index = await asyncio.to_thread(PassageIndex, self._store)
-        await run_ocr(index, item.key, item.version, language, launcher=self._rights.settings.launcher,
-                      progress=progress)
-        self._service._notify()
-
-    async def control(self, collection, action):
-        """Keep store, mount and policy checks off the document loop."""
+    def _active_service(self):
         service = self._service
         if service._closing or service._closed or service._loop is not asyncio.get_running_loop():
             raise unavailable()
+        return service
+
+    async def recognize(self, item, language, progress):
+        service = self._active_service()
+        await asyncio.to_thread(self._check)
+        index = await asyncio.to_thread(PassageIndex, self._store)
+        if service._closing:
+            raise unavailable()
+        await run_ocr(index, item.key, item.version, language, launcher=self._rights.settings.launcher,
+                      progress=progress)
+        record_document(service._project, "ocr", item.key)
+        service._notify()
+
+    async def control(self, collection, action):
+        """Keep store, mount and policy checks off the document loop."""
+        service = self._active_service()
         async with service._controls.setdefault(collection, asyncio.Lock()):
             await asyncio.to_thread(self._check)
             if service._closing:

@@ -7,6 +7,7 @@ import threading
 from dataclasses import replace
 from io import BytesIO
 from pathlib import Path
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -16,12 +17,12 @@ from panel.tests.util import serve_component
 from playwright.sync_api import expect
 
 from lumen.documents import DocumentError, PageGeometry
+from lumen.documents.extractors import ocr
 from lumen.documents.index import PassageIndex
 from lumen.documents.isolation import PodmanLauncher
 from lumen.documents.models import Version
 from lumen.tests.documents.test_index import page as pdf_page
 from lumen.tests.flowdash.test_documents import app
-from lumen.tests.flowdash.test_ui_documents import reports
 
 pytestmark = [
     pytest.mark.skipif(os.name != 'posix', reason='Document storage requires POSIX'),
@@ -99,6 +100,35 @@ def test_ocr_progress_and_provenance(page, reports, monkeypatch):
         page.screenshot(path=Path(screenshots) / 'DX28-preview.png')
     page.get_by_role('button', name='Back to documents').click()
     expect(page.get_by_text('1 ready', exact=False)).to_be_visible()
+
+
+@pytest.mark.parametrize('automatic', [False, True])
+def test_oversized_scan_shows_split_instead_of_running_ocr(page, reports, monkeypatch, automatic):
+    routes, _, _ = reports
+    monkeypatch.setattr(ocr, 'MAX_PAGES', 1)
+
+    async def scan(self, data, doc, version, extraction, number):
+        return _scan(Version(doc, version, extraction, self.profile), number, 2)
+
+    async def recognize(self, data, operation, number, language, *args):
+        assert number == 1
+        return _TSV
+
+    monkeypatch.setattr(PodmanLauncher, 'validate', AsyncMock(return_value=2))
+    monkeypatch.setattr(PodmanLauncher, 'read_page', scan)
+    monkeypatch.setattr(PodmanLauncher, '_run', recognize)
+    serve_component(page, routes, suffix='/data/documents', subpaths=True)
+    page.get_by_role('button', name='Connect folder').click(timeout=15000)
+    page.get_by_role('textbox', name='Filename globs').fill('Annual*.pdf')
+    if automatic:
+        page.get_by_role('checkbox', name='Run local OCR on scans during sync').check()
+    page.get_by_role('button', name='Start sync').click()
+    expect(page.get_by_text('1 need OCR', exact=False)).to_be_visible(timeout=10000)
+    page.get_by_role('button', name='Annual report.pdf').click()
+    expect(page.get_by_role('button', name='Run OCR')).to_be_disabled()
+    expect(page.get_by_text('Split the PDF', exact=False)).to_be_visible()
+    if automatic:
+        expect(page.get_by_text('Revenue 28.4%', exact=True)).to_be_visible()
 
 
 def test_opt_in_is_per_folder(page, reports, monkeypatch):

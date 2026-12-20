@@ -218,7 +218,7 @@ class DocumentsView(pn.viewable.Viewer):
     async def _recognize(self, event):
         detail = self.detail
         item = detail.item
-        if self._ocr_task or not self._active or not item or not item.ocr_pages:
+        if self._ocr_task or not self._active or not item or not item.ocr_pages or item.ocr_limited:
             return
         self._ocr_task = task = asyncio.current_task()
 

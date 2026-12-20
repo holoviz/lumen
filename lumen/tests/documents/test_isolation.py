@@ -17,6 +17,7 @@ from lumen.documents import (
     DocumentError, DocumentLibrary, isolation, worker,
 )
 from lumen.documents.connectors.local import LocalFolder
+from lumen.documents.extractors import ocr
 from lumen.documents.isolation import PodmanLauncher
 from lumen.documents.jobs import JobQueue
 from lumen.documents.policy import Access, Policy
@@ -62,16 +63,19 @@ def test_layout_span_must_cover_one_complete_line(text, start, end):
     assert error.value.code == 'corrupt'
 
 
-@pytest.mark.parametrize('args', [['validate', '500', '40000000', '536870912'], ['page', '1']])
-def test_inside_dispatches_to_pdf_helper(monkeypatch, args):
+@pytest.mark.parametrize(('helper', 'args'), [
+    ('pdf.py', ['validate', '500', '40000000', '536870912']), ('pdf.py', ['page', '1']),
+    ('ocr.py', ['ocr', '1', 'eng', '/usr/bin/tesseract', '1', '12000000', '536870912', '60']),
+])
+def test_inside_dispatches_to_parser_helper(monkeypatch, helper, args):
     monkeypatch.setattr(isolation, '_check_profile', Mock())
     monkeypatch.setattr(isolation, 'os', Mock())
     monkeypatch.setattr(isolation, 'open', mock_open(), raising=False)
     monkeypatch.setattr(isolation, 'sys', SimpleNamespace(argv=['parser', '1024', '60', '42', *args]))
     monkeypatch.setattr(isolation, 'runpy', Mock())
     isolation._inside()
-    assert isolation.sys.argv == ['/opt/parser/pdf.py', *args]
-    isolation.runpy.run_path.assert_called_once_with('/opt/parser/pdf.py', run_name='__main__')
+    assert isolation.sys.argv == [f'/opt/parser/{helper}', *args]
+    isolation.runpy.run_path.assert_called_once_with(f'/opt/parser/{helper}', run_name='__main__')
 
 
 def test_refuse_excess_page_elements_before_decoding(monkeypatch):
@@ -417,6 +421,14 @@ def podman():
     if sys.platform != 'linux' or not shutil.which('podman') or not os.getenv('LUMEN_TEST_PARSER_IMAGE'):
         pytest.skip('Requires the installed rootless Linux parser profile (see FlowDash configuration)')
     return PodmanLauncher(os.environ['LUMEN_TEST_PARSER_IMAGE'], Path(shutil.which('podman')))
+
+
+@pytest.mark.skipif(not os.getenv('LUMEN_TEST_TESSERACT'), reason='Requires English Tesseract in the parser image')
+async def test_linux_ocr(podman, english_scan):
+    page = await podman.read_page(english_scan, 'doc', 'version', 'extraction', 1)
+    assert page.status == 'needs_ocr'
+    result = await ocr.recognize(english_scan, page, 'eng', podman)
+    assert result.resolve('Glacier').ocr_confidence > 0
 
 
 async def test_linux_profile(podman, tmp_path):

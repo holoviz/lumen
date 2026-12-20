@@ -2,6 +2,7 @@
 
 import panel as pn
 
+from ..documents.extractors import ocr
 from ..documents.models import Page
 
 
@@ -52,9 +53,12 @@ class DocumentDetail(pn.viewable.Viewer):
     def update(self, item, page):
         self.item = item
         self.ocr.visible = bool(item and item.ocr_pages)
-        if self.ocr.visible and not self.run.disabled:
+        if self.ocr.visible and not self.cancel.visible:
+            self.run.disabled = self.language.disabled = item.ocr_limited
             count = item.ocr_pages
             self.progress.object = f"{count} page{'s' if count != 1 else ''} · Local Tesseract"
+            if item.ocr_limited:
+                self.progress.object += f" · Split the PDF into files with at most {ocr.MAX_PAGES} scanned pages each."
         self.title.object = item.title if item else "Document unavailable"
         self.note.object = ""
         if item and item.status in ("Indexing", "Failed"):

@@ -31,7 +31,7 @@ def _check_encoding(page):
         raise DocumentError('unmappable', 'Page needs OCR. Sync with local OCR enabled.')
 
 
-def pdf_pages(version, load, reader, cached, check, batch_reader=None, *, count=None, allow_broken=False):
+def pdf_pages(version, load, reader, cached, check, batch_reader=None, *, count=None):
     """Feed the synchronous index one page at a time on a worker thread."""
     data = None
     batch = {}
@@ -51,8 +51,6 @@ def pdf_pages(version, load, reader, cached, check, batch_reader=None, *, count=
                     page = batch.pop(number)
                 else:
                     page = runner.run(reader(*args, number))
-            if not allow_broken:
-                _check_encoding(page)
             count = page.page_count
             yield page
             if number >= page.page_count:
