@@ -8,6 +8,7 @@ from pathlib import Path
 from threading import Barrier
 from unittest.mock import patch
 
+import numpy as np
 import pandas as pd
 import pytest
 import yaml
@@ -207,6 +208,26 @@ def test_only_full_schema_round_trips_on_disk(duckdb_file_source, tmp_path):
     assert source._schema_cache['test'] == full
 
 
+def test_disk_schema_preserves_scalar_types_and_datetime_bounds(duckdb_file_source, tmp_path):
+    source = duckdb_file_source
+    source.cache_dir = str(tmp_path / 'cache')
+    schema = {
+        '__len__': np.int64(2),
+        'value': {'inclusiveMinimum': np.float32(0.5)},
+        'active': {'enum': [np.bool_(True), np.bool_(False)]},
+        'date': {
+            'format': 'datetime',
+            'inclusiveMinimum': pd.Timestamp('2026-01-01'),
+            'inclusiveMaximum': pd.Timestamp('2026-01-02'),
+        },
+    }
+    source._set_schema_cache({'test': schema})
+    source._schema_cache.clear()
+    restored = source.get_schema('test')
+    assert restored == schema
+    assert restored['active']['enum'][0] is True
+
+
 def test_ignore_disk_schema_that_may_have_been_sampled(duckdb_file_source, tmp_path):
     source = duckdb_file_source
     source.cache_dir = str(tmp_path / 'cache')
@@ -253,6 +274,24 @@ def test_concurrent_cold_tables_preserve_both_entries(tmp_path, getter, loader):
             assert get() == entries
     finally:
         source.close()
+
+
+@pytest.mark.parametrize(('getter', 'loader'), [
+    ('get_schema', '_load_schema'), ('get_metadata', '_get_table_metadata'),
+])
+def test_clear_cache_during_load_discards_in_flight_result(duckdb_file_source, getter, loader):
+    source = duckdb_file_source
+    load = getattr(source, loader)
+
+    def clear_before_return(*args, **kwargs):
+        result = load(*args, **kwargs)
+        source.clear_cache()
+        return result
+
+    with patch.object(source, loader, clear_before_return):
+        assert getattr(source, getter)('test')
+    assert not source._schema_cache
+    assert not source._metadata_cache
 
 
 def test_duckdb_get_schema_with_none(duckdb_source):
@@ -467,6 +506,13 @@ def test_joined_source_get_schema_merges_sql_tables():
             {'source': 'rhs', 'table': 'rhs', 'index': 'id'},
         ]},
     )
+    with (
+        patch.object(lhs, 'get_schema', wraps=lhs.get_schema) as left,
+        patch.object(rhs, 'get_schema', wraps=rhs.get_schema) as right,
+    ):
+        source.get_schema('joined', limit=2, shuffle=True)
+        left.assert_called_once_with('lhs', limit=2, shuffle=True)
+        right.assert_called_once_with('rhs', limit=2, shuffle=True)
     schema = source.get_schema('joined')
     assert schema == {
         'id': {'type': 'integer', 'inclusiveMinimum': 1, 'inclusiveMaximum': 4},

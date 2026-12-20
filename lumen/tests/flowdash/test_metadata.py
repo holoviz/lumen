@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -150,6 +151,55 @@ def test_invalidation_removes_schema_and_metadata_from_disk(source, tmp_path, wh
     assert not list((tmp_path / "cache").glob("*.json"))
     assert not source._schema_cache
     assert not source._metadata_cache
+
+
+def test_disk_eviction_failure_does_not_stop_invalidation(source, tmp_path, monkeypatch):
+    source.cache_dir = str(tmp_path / "cache")
+    _read_schemas(source, ["orders"])
+    source.get_metadata("orders")
+    metadata_path = source._schema_cache_path("metadata")
+    assert metadata_path.is_file()
+    unlink = Path.unlink
+
+    def fail_metadata_unlink(path, **kwargs):
+        if path == metadata_path:
+            raise PermissionError("cannot remove metadata")
+        return unlink(path, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "unlink", fail_metadata_unlink)
+        invalidate_table(source, "orders")
+
+    assert "orders" not in _SCHEMAS_READ.get(source, {})
+    assert not source._get_schema_cache()
+    assert not source._get_metadata_cache()
+
+
+@pytest.mark.parametrize("error", [TypeError, ValueError])
+def test_description_change_survives_cache_key_failure(source, tmp_path, monkeypatch, error):
+    source.cache_dir = str(tmp_path / "cache")
+    source.get_metadata("orders")
+    revision = source._metadata_revision
+
+    def fail_hash():
+        raise error("cannot hash source")
+
+    monkeypatch.setattr(source, "_get_source_hash", fail_hash)
+    apply_descriptions(source, "orders", "Orders by customer")
+    assert source._metadata_revision == revision + 1
+    assert source.get_metadata("orders")["description"] == "Orders by customer"
+
+
+def test_apply_descriptions_removes_previous_metadata_file(source, tmp_path):
+    source.cache_dir = str(tmp_path / "cache")
+    source.get_metadata("orders")
+    old_path = source._schema_cache_path("metadata")
+    assert old_path.is_file()
+
+    apply_descriptions(source, "orders", "Orders by customer")
+
+    assert not old_path.exists()
+    assert source.get_metadata("orders")["description"] == "Orders by customer"
 
 
 def test_refresh_table_invalidates_all_caches_and_reads_fresh_data(source):

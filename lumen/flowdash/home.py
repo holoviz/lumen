@@ -23,7 +23,7 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from .access import (
     authorized_sources, authorized_tables, can_access_table, session_identity,
 )
-from .catalog import hidden_tables
+from .catalog import hidden_tables, table_description
 
 if t.TYPE_CHECKING:
     from panel_flowdash.auth import Identity
@@ -133,10 +133,9 @@ def chip_description(source: Source, table: str) -> str:
     What the chip of ``table`` says on hover: the table's description from
     the catalog, else the source's own, without reading the table.
     """
-    described = (source.descriptions or {}).get(table) or (source.metadata or {}).get(table)
-    text = described.get("description") if isinstance(described, Mapping) else None
-    if not (isinstance(text, str) and text.strip()):
-        text = getattr(source, "description", None)
+    if description := table_description(source, table):
+        return description
+    text = getattr(source, "description", None)
     return text.strip() if isinstance(text, str) else ""
 
 
@@ -616,7 +615,7 @@ def overview_html(
             if info is None and (sample := vars(entry.source).get(_COLUMNS, {}).get(entry.table)):
                 info = TableInfo(
                     rows=sample["rows"], columns=sample["columns"],
-                    description=chip_description(entry.source, entry.table),
+                    description=table_description(entry.source, entry.table),
                 )
             about = info.description if info is not None and info.description else ""
             line = _table_line(info)

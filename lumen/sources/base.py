@@ -190,6 +190,14 @@ def _schema_locks(source):
     return locks
 
 
+def _schema_json_value(value):
+    if isinstance(value, np.floating):
+        return float(value)
+    if isinstance(value, (np.integer, np.bool_)):
+        return value.item()
+    return str(value)
+
+
 def cached_schema(method):
     @wraps(method)
     def wrapped(self, table: str | None = None, limit: int | None = None, shuffle: bool = False):
@@ -210,9 +218,11 @@ def cached_schema(method):
             with lock:
                 if table in self._schema_cache:
                     return self._schema_cache[table]
+                generation = self._schema_generation
             entry = method(self, table, limit, shuffle)
             with lock:
-                self._set_schema_cache({table: entry})
+                if generation == self._schema_generation:
+                    self._set_schema_cache({table: entry})
             return entry
     return wrapped
 
@@ -287,13 +297,15 @@ def cached_metadata(method):
             metadata = self._get_metadata_cache()
             if isinstance(table, str) and table in metadata:
                 return metadata[table]
+            generation = self._schema_generation
             missing = [t for t in tables if t not in metadata]
             result = {t: metadata[t] for t in tables if t in metadata}
         if not missing:
             return result
         entries = method(self, missing)
         with lock:
-            self._set_metadata_cache(entries)
+            if generation == self._schema_generation:
+                self._set_metadata_cache(entries)
         if isinstance(table, str):
             return entries[table]
         result.update(entries)
@@ -475,6 +487,9 @@ class Source(MultiTypeComponent):
         self._cache = {}
         self._schema_cache = {}
         self._metadata_cache = {}
+        # A load started before invalidation must not repopulate either cache.
+        self._schema_generation = 0
+        self._failed_evictions: set[str] = set()
         # Bumped when describe() changes the metadata, so caches of it refresh
         self._metadata_revision = 0
 
@@ -501,15 +516,16 @@ class Source(MultiTypeComponent):
         return self.root / self.cache_dir / f'{self.name}_{self._get_source_hash()}_{kind}.json'
 
     def _get_metadata_cache(self) -> dict[str, dict[str, Any]]:
-        if not self._metadata_cache and self.cache_metadata and self.cache_dir:
-            path = self._schema_cache_path('metadata')
-            if path.is_file():
-                with path.open() as f:
-                    self._metadata_cache.update(json.load(f))
+        if self._metadata_cache or not self.cache_metadata or not self.cache_dir or 'metadata' in self._failed_evictions:
+            return self._metadata_cache
+        path = self._schema_cache_path('metadata')
+        if path.is_file():
+            with path.open() as f:
+                self._metadata_cache.update(json.load(f))
         return self._metadata_cache
 
     def _get_schema_cache(self) -> dict[str, dict[str, Any]]:
-        if self._schema_cache or not self.cache_schema or not self.cache_dir:
+        if self._schema_cache or not self.cache_schema or not self.cache_dir or 'schema' in self._failed_evictions:
             return self._schema_cache
         path = self._schema_cache_path('schema')
         if path.is_file():
@@ -527,11 +543,12 @@ class Source(MultiTypeComponent):
     def _write_schema_cache(self, kind: Literal['schema', 'metadata'], entries: dict):
         if not self.cache_dir:
             return
-        path = self._schema_cache_path(kind)
-        path.parent.mkdir(parents=True, exist_ok=True)
         try:
+            path = self._schema_cache_path(kind)
+            path.parent.mkdir(parents=True, exist_ok=True)
             with path.open('w') as f:
-                json.dump(entries, f, default=lambda v: int(v) if isinstance(v, np.integer) else str(v))
+                json.dump(entries, f, default=_schema_json_value)
+            self._failed_evictions.discard(kind)
         except (OSError, TypeError, ValueError) as e:
             self.param.warning(f"Could not cache {kind} to disk: {e}")
 
@@ -545,20 +562,31 @@ class Source(MultiTypeComponent):
             self._schema_cache.update(schema)
             self._write_schema_cache('schema', self._schema_cache)
 
+    def _unlink_schema_cache(self, kind: Literal['schema', 'metadata']):
+        if not self.cache_dir:
+            return
+        try:
+            self._schema_cache_path(kind).unlink(missing_ok=True)
+        except (OSError, TypeError, ValueError) as e:
+            # Don't read the stale file back on the next miss.
+            self._failed_evictions.add(kind)
+            self.param.warning(f"Could not remove {kind} cache from disk: {e}")
+
     def _clear_schema_cache(self, table: str | None = None, *, metadata_only: bool = False):
         """Evict schema and metadata without discarding cached query results."""
         lock, _ = _schema_locks(self)
         with lock:
+            self._schema_generation += 1
             caches = {'metadata': self._metadata_cache}
             if not metadata_only:
                 caches['schema'] = self._schema_cache
-            for kind, cache in caches.items():
+            for cache in caches.values():
                 if table is None:
                     cache.clear()
                 else:
                     cache.pop(table, None)
-                if self.cache_dir:
-                    self._schema_cache_path(kind).unlink(missing_ok=True)
+            for kind in caches:
+                self._unlink_schema_cache(kind)
 
     def _get_cache(self, table: str, **query) -> tuple[DataFrame | None, bool]:
         query.pop('__dask', None)
@@ -669,14 +697,18 @@ class Source(MultiTypeComponent):
         """
         Clears any cached data.
         """
-        self._cache = {}
-        self._schema_cache = {}
-        self._metadata_cache = {}
-        self._cache_generation = getattr(self, "_cache_generation", 0) + 1
-        if self.cache_dir:
-            path = self.root / self.cache_dir
-            if path.is_dir():
-                shutil.rmtree(path)
+        lock, _ = _schema_locks(self)
+        with lock:
+            self._cache = {}
+            self._schema_cache.clear()
+            self._metadata_cache.clear()
+            self._schema_generation += 1
+            self._cache_generation = getattr(self, "_cache_generation", 0) + 1
+            if self.cache_dir:
+                path = self.root / self.cache_dir
+                if path.is_dir():
+                    shutil.rmtree(path)
+            self._failed_evictions.clear()
 
     @property
     def panel(self) -> Viewable | None:
@@ -779,18 +811,20 @@ class Source(MultiTypeComponent):
         them when it is empty) without querying the source or validating
         against its schema, and bump ``_metadata_revision``.
         """
-        descriptions = dict(self.descriptions)
-        if described:
-            descriptions[table] = described
-        else:
-            descriptions.pop(table, None)
-        # A parameter, so specs and answer.code carry it. Without events: a
-        # parameter change otherwise clears the data cache, on disk too, for
-        # what is only a change of words.
-        with param.parameterized.discard_events(self):
-            self.descriptions = descriptions
-        self._clear_schema_cache(metadata_only=True)
-        self._metadata_revision += 1
+        lock, _ = _schema_locks(self)
+        with lock:
+            descriptions = dict(self.descriptions)
+            if described:
+                descriptions[table] = described
+            else:
+                descriptions.pop(table, None)
+            # Descriptions enter the disk key. Evict both the old file and
+            # any file left from a previous use of the new descriptions.
+            self._clear_schema_cache(metadata_only=True)
+            with param.parameterized.discard_events(self):  # Keep cached queries.
+                self.descriptions = descriptions
+            self._unlink_schema_cache('metadata')
+            self._metadata_revision += 1
 
     def chat(self, *, llm: Llm | None = None, agents: list | None = None) -> Chat:
         """
