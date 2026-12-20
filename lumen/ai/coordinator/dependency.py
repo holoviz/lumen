@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import asyncio
 
-from typing import TYPE_CHECKING, Any, Literal
+from typing import Any, Literal, Protocol, cast
 
 import param
 
@@ -15,11 +15,15 @@ from ..tools import Tool
 from ..utils import log_debug, normalized_name
 from .base import Coordinator, Plan
 
-if TYPE_CHECKING:
-    pass
-
 from pydantic import create_model
 from pydantic.fields import FieldInfo
+
+
+class _AgentSelection(Protocol):
+    """Fields returned by the dynamically generated agent-selection model."""
+
+    agent_or_tool: str
+    chain_of_thought: str
 
 
 def make_agent_model(agent_names: list[str], primary: bool = False):
@@ -61,7 +65,7 @@ class DependencyResolver(Coordinator):
 
     async def _choose_agent(
         self, messages: list[Message], context: TContext, agents: list[Agent] | None = None, primary: bool = False, unmet_dependencies: tuple[str, ...] | None = None
-    ):
+    ) -> _AgentSelection:
         if agents is None:
             agents = self.agents
         applies = await asyncio.gather(*[agent.applies(context) for agent in agents])
@@ -74,15 +78,19 @@ class DependencyResolver(Coordinator):
         if len(agent_names) == 0:
             raise ValueError("No agents available to choose from.")
         if len(agent_names) == 1:
-            return agent_model(agent=agent_names[0], chain_of_thought="")
+            return cast(
+                _AgentSelection,
+                agent_model(agent_or_tool=agent_names[0], chain_of_thought=""),
+            )
         system = await self._render_prompt("main", messages, context, agents=agents, tools=tools, primary=primary, unmet_dependencies=unmet_dependencies)
-        return await self._fill_model(messages, system, agent_model)
+        return cast(_AgentSelection, await self._fill_model(messages, system, agent_model))
 
     async def _compute_plan(
         self, messages: list[Message], context: TContext, agents: dict[str, Agent], tools: dict[str, Tool], pre_plan_output: dict[str, Any]
     ) -> Plan | None:
         if len(agents) == 1:
             agent = next(iter(agents.values()))
+            cot = ""
         else:
             agent = None
             with self._add_step(title="Selecting primary agent...", user="Lumen") as step:
@@ -94,17 +102,18 @@ class DependencyResolver(Coordinator):
                         step.stream(str(e), replace=True)
                     else:
                         raise e
+                    return None
                 step.stream(output.chain_of_thought, replace=True)
                 step.success_title = f"Selected {output.agent_or_tool}"
                 if output.agent_or_tool in tools:
                     agent = tools[output.agent_or_tool]
                 else:
                     agent = agents[output.agent_or_tool]
+                cot = output.chain_of_thought
 
         if agent is None:
             return None
 
-        cot = output.chain_of_thought
         subagent = agent
         tasks = []
         while unmet_dependencies := tuple(r for r in await subagent.requirements(messages) if r not in context):

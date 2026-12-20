@@ -184,6 +184,48 @@ async def test_dependency_resolver_headless_raises_agent_errors(llm):
         await resolver.respond([{'role': 'user', 'content': 'Hello?'}], {})
 
 
+async def test_dependency_resolver_with_one_agent_needs_no_selection_output(llm):
+    agent = ChatAgent()
+    resolver = DependencyResolver(llm=llm, agents=[agent], headless=True)
+
+    plan = await resolver._compute_plan(
+        [{'role': 'user', 'content': 'Hello?'}], {}, {"ChatAgent": agent}, {}, {}
+    )
+
+    assert plan is not None
+    assert len(plan) == 1 and plan[0].instruction == ""
+
+
+async def test_dependency_resolver_single_agent_selection_uses_model_field(llm):
+    agent = ChatAgent()
+    resolver = DependencyResolver(llm=llm, agents=[agent], headless=True)
+    resolver._tools["main"] = []
+
+    selection = await resolver._choose_agent(
+        [{'role': 'user', 'content': 'Hello?'}], {}, resolver.agents
+    )
+
+    assert selection.agent_or_tool == "ChatAgent"
+    assert selection.chain_of_thought == ""
+
+
+async def test_dependency_resolver_returns_no_plan_when_selection_error_is_ignored(llm):
+    resolver = DependencyResolver(llm=llm, agents=[ChatAgent(), SQLAgent()])
+    assert resolver.interface is not None
+    resolver.interface.callback_exception = "ignore"
+    resolver._choose_agent = AsyncMock(side_effect=RuntimeError("LLM unavailable"))
+
+    plan = await resolver._compute_plan(
+        [{'role': 'user', 'content': 'Hello?'}],
+        {},
+        {"ChatAgent": resolver.agents[0], "SQLAgent": resolver.agents[1]},
+        {},
+        {},
+    )
+
+    assert plan is None
+
+
 async def test_dependency_resolver_offers_actors_by_the_names_it_keys_them_by(llm, monkeypatch):
     monkeypatch.setattr(param.parameterized, "object_count", 100_000)
     resolver = DependencyResolver(llm=llm, agents=[ChatAgent()], tools=[_add_one], headless=True)

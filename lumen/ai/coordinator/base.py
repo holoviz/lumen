@@ -743,8 +743,9 @@ class Coordinator(Viewer, VectorLookupToolUser):
         ``messages`` and the earlier plan as ``context["prev_plan"]``.
         """
         context = {"agent_tool_contexts": [], **context}
-        headless = self.interface is None
-        with nullcontext() if headless else self.interface.param.update(loading=True):
+        interface = self.interface
+        headless = interface is None
+        with nullcontext() if headless else interface.param.update(loading=True):
             if isinstance(self.llm, LlamaCpp):
                 with self._add_step(success_title="Using the cached LlamaCpp model", title="Loading LlamaCpp model...", user="Lumen") as step:
                     default_kwargs = self.llm.model_kwargs["default"]
@@ -756,7 +757,7 @@ class Coordinator(Viewer, VectorLookupToolUser):
             # Validation verdicts are about a previous plan, not part of the
             # conversation, and read as instructions if left in the history.
             exclude_users = ["help"] + [a.user for a in self.agents if isinstance(a, ValidationAgent)]
-            serialized = None if headless else self.interface.serialize(
+            serialized = None if headless else interface.serialize(
                 exclude_users=exclude_users, custom_serializer=self._serialize, limit=10
             )
             messages = fuse_messages(serialized or messages, max_user_messages=self.history)
@@ -775,11 +776,11 @@ class Coordinator(Viewer, VectorLookupToolUser):
                     header=todos_layout, collapsed=not self.verbose, variant="outlined",
                     sx={"bgcolor": "transparent"},
                 )
-                self.interface.stream(self.steps_layout, user="Planner")
+                interface.stream(self.steps_layout, user="Planner")
             agents, tools, pre_plan_output = await self._pre_plan(messages, context, agents, tools)
             plan = await self._compute_plan(messages, context, agents, tools, pre_plan_output)
         if plan is not None and plan.unanswerable and not headless:
-            self.interface.stream(plan.unanswerable, user="Planner")
+            interface.stream(plan.unanswerable, user="Planner")
         if plan is not None and self.steps_layout is not None:
             # \u2139 is the information emoji, escaped since it looks like an i
             self.steps_layout.header[0].object = (
