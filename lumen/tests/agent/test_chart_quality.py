@@ -1,15 +1,11 @@
 import json
 
-from types import SimpleNamespace
-
 import pytest
 
 pytest.importorskip("duckdb")
 
-from pydantic_ai.messages import ModelResponse, TextPart
-from pydantic_ai.models.function import FunctionModel
 
-from lumen.agent import AgentSession, _graph
+from lumen.agent import _graph
 from lumen.agent.assistant import INSTRUCTIONS
 from lumen.agent.authoring import add_chart, add_sql, update_chart
 from lumen.flowdash.chart_design import OTHER
@@ -18,18 +14,6 @@ STATES = ", ".join(f"('S{i:02d}', {i}.5, DATE '2024-01-{i + 1:02d}', {2000 + i})
 TABLES = {"capacity": f"SELECT * FROM (VALUES {STATES}) AS t(state, capacity_mw, day, p_year)"}
 BY_STATE = {"mark": "bar", "encoding": {"x": {"field": "state", "type": "nominal", "sort": "-y"},
                                         "y": {"field": "capacity_mw", "type": "quantitative"}}}
-
-
-@pytest.fixture
-def session(source):
-    session = AgentSession(source, FunctionModel(lambda m, i: ModelResponse([TextPart("")])))
-    yield session
-    session.close()
-
-
-@pytest.fixture
-def ctx(session):
-    return SimpleNamespace(deps=session.deps)
 
 
 def spec_of(session, name):

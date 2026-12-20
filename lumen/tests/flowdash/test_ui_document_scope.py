@@ -23,8 +23,8 @@ from lumen.documents.index import PassageIndex
 from lumen.documents.policy import Policy
 from lumen.flowdash.app import build_project_routes
 from lumen.flowdash.project import DOCUMENT_SERVICE, load_project
-from lumen.tests.documents.test_index import pages
-from lumen.tests.flowdash.test_documents import app, publish
+from lumen.tests.documents._helpers import pages
+from lumen.tests.flowdash._documents import app, publish
 
 pytestmark = [
     pytest.mark.skipif(os.name != 'posix', reason='Local folders require descriptor-relative opens'),
@@ -112,7 +112,7 @@ def test_ask_confirms_model_and_clears_the_answer_when_access_ends(page, reports
 
 
 def test_index_completion_updates_coverage_without_removing_the_answer(page, reports_chat):
-    from lumen.tests.documents.test_index import page as indexed_page
+    from lumen.tests.documents._helpers import page as indexed_page
 
     routes, _, owner, _ = reports_chat
     serve_component(page, routes, subpaths=True)

@@ -1,4 +1,3 @@
-from types import SimpleNamespace
 
 import pytest
 
@@ -50,11 +49,6 @@ def session(source):
     )
     yield sess
     sess.close()
-
-
-@pytest.fixture
-def ctx(session):
-    return SimpleNamespace(deps=session.deps)
 
 
 async def test_add_metric_waits_for_the_metric_node_to_settle_before_reading_it(ctx, session, monkeypatch):

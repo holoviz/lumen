@@ -39,6 +39,7 @@ from lumen.flowdash.app import (
 from lumen.flowdash.uploads import UPLOADS_KEY, Uploads, stored_name
 from lumen.sources.base import FileSource
 from lumen.sources.duckdb import DuckDBSource
+from lumen.tests.flowdash._serve import parse
 from lumen.tests.flowdash.util import read_output
 
 FIXTURES = Path(__file__).parent / "fixtures"
@@ -54,13 +55,6 @@ def csv(tmp_path, monkeypatch):
     path = tmp_path / "sales.csv"
     path.write_text("category,amount\nA,10\nB,20\nA,5\n")
     return path
-
-
-def parse(*argv):
-    parser = argparse.ArgumentParser()
-    sub = parser.add_subparsers()
-    LumenServe(sub.add_parser("serve"))
-    return parser.parse_args(["serve", *argv])
 
 
 def assistant(app):

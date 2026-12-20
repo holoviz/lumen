@@ -24,14 +24,6 @@ from lumen.flowdash.project import PROJECT_FILE, load_project
 pytestmark = pytest.mark.filterwarnings("ignore:reference already known")
 
 
-@pytest.fixture(autouse=True)
-def stop_servers():
-    yield
-    from panel.io.state import state
-
-    state.kill_all_servers()
-
-
 def test_an_admin_turns_uploads_on_and_a_file_becomes_a_table(page, tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     (tmp_path / "turbines.csv").write_text("p_name,p_cap\nAlta,6.0\n")

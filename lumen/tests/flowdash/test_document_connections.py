@@ -25,8 +25,7 @@ from lumen.flowdash import audit
 from lumen.flowdash.connectors import SECRET_ENV_VARS_ENV, Connector, Field
 from lumen.flowdash.document_connections import DocumentConnections
 from lumen.flowdash.redact import redact_spec
-from lumen.tests.documents.test_index import page
-from lumen.tests.documents.test_sync import Folder
+from lumen.tests.documents._helpers import Folder, page
 
 pytestmark = pytest.mark.skipif(os.name != 'posix', reason='Local storage requires POSIX')
 ORIGIN = 'https://files.example.org'

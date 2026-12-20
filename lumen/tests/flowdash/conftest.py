@@ -25,6 +25,26 @@ def pytest_collection_modifyitems(config, items):
                 item.add_marker(pytest.mark.skip(reason="Pass --ui to run browser tests"))
 
 
+@pytest.fixture(autouse=True)
+def stop_servers(request):
+    yield
+    if request.node.get_closest_marker("ui"):
+        pn.state.kill_all_servers()
+
+
+@pytest.fixture
+def secret_key(monkeypatch):
+    from panel_flowdash.secret_store import (
+        KEY_ENV, encryption_available, fernet_key,
+    )
+
+    if not encryption_available():
+        pytest.skip("needs cryptography")
+    key = fernet_key()
+    monkeypatch.setenv(KEY_ENV, key)
+    return key
+
+
 @pytest.fixture
 def executed(monkeypatch):
     """The statements DuckDB sources fetch results for, whitespace collapsed."""
@@ -70,7 +90,7 @@ def reports(tmp_path, monkeypatch):
     from lumen.flowdash.app import build_project_routes
     from lumen.flowdash.documents import ProjectDocuments
     from lumen.flowdash.project import DOCUMENT_SERVICE, load_project
-    from lumen.tests.documents.test_index import page as pdf_page
+    from lumen.tests.documents._helpers import page as pdf_page
 
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(pn.config, "authorize_callback", None)

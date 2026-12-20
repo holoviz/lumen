@@ -42,14 +42,6 @@ metrics:
 """
 
 
-@pytest.fixture(autouse=True)
-def stop_servers():
-    yield
-    from panel.io.state import state
-
-    state.kill_all_servers()
-
-
 def _serve(page, tmp_path, monkeypatch, suffix="/data/metrics", metrics=FLEET, dashboards=()):
     monkeypatch.chdir(tmp_path)
     (tmp_path / "turbines.csv").write_text(

@@ -26,6 +26,7 @@ from lumen.flowdash.nodes import set_row_ceiling
 from lumen.pipeline import Pipeline
 from lumen.sources.base import InMemorySource
 from lumen.sources.duckdb import DuckDBSource
+from lumen.tests.flowdash._analyses import Cells, LoadCells, RankByName
 from lumen.tests.flowdash.util import read_output
 from lumen.transforms.base import Filter as FilterTransform
 from lumen.views import Panel as LumenPanelView
@@ -338,17 +339,6 @@ def test_build_routes_accepts_analyses_without_marking_sensitive(tmp_path):
         assert "ScaleAmount" in bound_analyses(app.editor)
     finally:
         app.editor.dispose()
-
-
-class RankByName(Analysis):
-    """Rank rows by a column named in a String field parameter."""
-
-    column = param.String(default="amount")
-
-    _field_params = ["column"]
-
-    def __call__(self, pipeline, context):
-        return pipeline.data.sort_values(self.column).reset_index(drop=True)
 
 
 class Broken(Analysis):
@@ -774,20 +764,6 @@ def test_build_routes_analysis_access_and_unknown_key_warning(tmp_path, caplog):
         assert can_access_analysis("SummaryView", app.editor.context, identity=sales_user)
     finally:
         app.editor.dispose()
-
-
-class Cells:
-    """Stands in for a domain object such as an AnnData."""
-
-    def __init__(self, n_obs):
-        self.n_obs = n_obs
-
-
-class LoadCells(Analysis):
-    """Return a domain object built from the pipeline."""
-
-    def __call__(self, pipeline, context):
-        return Cells(len(pipeline.data))
 
 
 class CountCells(Analysis):

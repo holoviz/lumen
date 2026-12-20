@@ -25,7 +25,7 @@ from lumen.sources.base import InMemorySource
 from lumen.sources.duckdb import DuckDBSource
 from lumen.transforms.sql import SQLGroupBy, SQLLimit
 
-from .test_host import settle
+from .util import settle
 
 TABLES = {
     "sales": (

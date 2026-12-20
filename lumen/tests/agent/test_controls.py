@@ -78,18 +78,6 @@ def _model():
     return FunctionModel(lambda m, i: ModelResponse([TextPart("")]))
 
 
-@pytest.fixture
-def session(source):
-    session = AgentSession(source, _model())
-    yield session
-    session.close()
-
-
-@pytest.fixture
-def ctx(session):
-    return SimpleNamespace(deps=session.deps)
-
-
 def instance(ops, name):
     return ops.editor.node_component(ops.instance_id(name))
 

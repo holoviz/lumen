@@ -14,12 +14,12 @@ import pytest
 
 from lumen.documents import DocumentError, DocumentLibrary, index
 from lumen.documents.chunking import Section
-from lumen.documents.coords import PageGeometry, quad
+from lumen.documents.coords import quad
 from lumen.documents.index import PassageIndex
-from lumen.documents.models import Page
 from lumen.documents.policy import Access, Policy
 from lumen.documents.retrieval import IndexedLibrary, Search, cuts_number
 from lumen.documents.store import SQLiteStore
+from lumen.tests.documents._helpers import page, pages, publish
 
 pytestmark = pytest.mark.skipif(os.name != 'posix', reason='Local storage requires POSIX')
 
@@ -40,26 +40,6 @@ def passages(store):
     if not result.available:
         pytest.skip('SQLite lacks FTS5')
     return result
-
-
-def page(version, text, number=1, count=1):
-    geometry = PageGeometry((-5, 0, 800, 900), (0, 0, 790, 820), 90, 2.5)
-    glyphs = tuple(None if c.isspace() else quad((i, 1, i + 1, 2)) for i, c in enumerate(text))
-    return Page(version.document_id, version.version, version.extraction_id, number, count, geometry,
-                'ok' if text else 'empty', text, glyphs)
-
-
-def pages(stream, version):
-    texts = stream.read().decode().split('|')
-    for number, text in enumerate(texts, 1):
-        yield page(version, text, number, len(texts))
-
-
-def publish(passages, collection, text, key='file', *, extract=pages, **kwargs):
-    return passages.publish(
-        passages.store.prepare(collection, key), BytesIO(text.encode()), title='Report',
-        parser_profile='pdf-1', extract=extract, **kwargs,
-    )
 
 
 def test_replace_and_delete_exclude_stale_postings_before_cleanup(passages, store, collection):
@@ -439,7 +419,9 @@ async def test_missing_fts5_does_not_break_direct_reads(store, collection, monke
     assert passages.search('alpha').status == 'index_unavailable'
     with pytest.raises(DocumentError, match='FTS5'):
         publish(passages, collection, 'alpha')
-    from lumen.tests.documents.test_pdf import line, make_pdf
+    pytest.importorskip('pypdfium2')
+    pytest.importorskip('pypdf')
+    from lumen.tests.documents.pdfs import line, make_pdf
 
     version = store.publish(store.prepare(collection, 'file'), BytesIO(make_pdf(line('alpha'))),
                             title='Report', parser_profile=DocumentLibrary.parser_profile())

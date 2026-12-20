@@ -29,7 +29,7 @@ from lumen.flowdash import (
 from lumen.flowdash.home import chip_id
 from lumen.sources.duckdb import DuckDBSource
 
-from .test_access_agent import _session
+from ._access import _session
 
 FINANCE = Identity("bob", groups=frozenset({"finance"}))
 

@@ -58,11 +58,6 @@ def session(source):
     session.close()
 
 
-@pytest.fixture
-def ctx(session):
-    return SimpleNamespace(deps=session.deps)
-
-
 async def test_list_tables_lists_the_metrics(ctx):
     text = await list_tables(ctx)
     assert text.startswith("Metrics, the app's agreed definitions; place one with add_metric.")

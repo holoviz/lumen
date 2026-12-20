@@ -39,15 +39,9 @@ class App:
 
 
 @pytest.fixture
-def secret_key(monkeypatch):
-    from panel_flowdash.secret_store import (
-        KEY_ENV, encryption_available, fernet_key,
-    )
-
-    if not encryption_available():
-        pytest.skip("needs cryptography")
-    monkeypatch.setenv(KEY_ENV, fernet_key())
+def secret_key(secret_key, monkeypatch):
     monkeypatch.setattr("panel_flowdash.secret_store._keyring", lambda: (None, ()))
+    return secret_key
 
 
 @pytest.fixture

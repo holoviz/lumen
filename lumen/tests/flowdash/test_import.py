@@ -146,9 +146,3 @@ def test_component_discovery_registers_sections_and_former_views():
             getattr(fd, name)
     """)
     subprocess.run([sys.executable, "-c", code], check=True, timeout=60)
-
-
-def test_lumen_flowdash_imports_nothing_from_lumen_ai():
-    from lumen.tests.data.test_boundary import legacy_ai_imports
-
-    assert legacy_ai_imports("lumen.flowdash") == {}

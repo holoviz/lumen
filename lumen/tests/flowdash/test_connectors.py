@@ -6,7 +6,6 @@ import pytest
 
 pytest.importorskip("duckdb")
 
-from panel_flowdash.auth import Identity
 
 from lumen.data.sql_names import check_names
 from lumen.data.stats import (
@@ -29,29 +28,9 @@ from lumen.flowdash.uploads import (
 )
 from lumen.sources.base import BaseSQLSource
 from lumen.sources.duckdb import DuckDBSource
+from lumen.tests.flowdash._helpers import Admin
 
 PASSWORD = "hunter2-very-secret"
-
-
-class Admin:
-    identity = Identity("ana")
-
-    def __init__(self, admin=True):
-        self.admin = admin
-
-    def still_admin(self):
-        return self.admin
-
-
-@pytest.fixture
-def secret_key(monkeypatch):
-    from panel_flowdash.secret_store import (
-        KEY_ENV, encryption_available, fernet_key,
-    )
-
-    if not encryption_available():
-        pytest.skip("needs cryptography")
-    monkeypatch.setenv(KEY_ENV, fernet_key())
 
 
 @pytest.fixture

@@ -1,9 +1,17 @@
 """Helpers shared by the FlowDash node tests."""
 
+import asyncio
 import re
+import time
 
 # Raw HTML, a MathJax block with a styling command, and a code span.
 MARKUP = "<img src=x onerror=alert(1)> $$\\style{color:red}{x}$$ `tick`"
+
+
+async def settle(seconds=0.5):
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        await asyncio.sleep(0.01)
 
 
 def read_output(ops, name, port):

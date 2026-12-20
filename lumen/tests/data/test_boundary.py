@@ -122,6 +122,10 @@ def legacy_ai_imports(package: str, allowed: dict[str, tuple[str, ...]] | None =
 NOTEBOOK_API = {"lumen.sources.base": ("lumen.ai.answer", "lumen.ai.checks", "lumen.ai.overview")}
 
 
+def test_lumen_flowdash_imports_nothing_from_lumen_ai():
+    assert legacy_ai_imports("lumen.flowdash") == {}
+
+
 def test_lumen_sources_imports_nothing_from_lumen_ai_but_the_notebook_api():
     assert legacy_ai_imports("lumen.sources", NOTEBOOK_API) == {}
 

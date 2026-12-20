@@ -1,13 +1,9 @@
-from types import SimpleNamespace
 
 import pytest
 
 pytest.importorskip("duckdb")
 
-from pydantic_ai.messages import ModelResponse, TextPart
-from pydantic_ai.models.function import FunctionModel
 
-from lumen.agent import AgentSession
 from lumen.agent.authoring import add_chart
 from lumen.agent.data import list_tables
 from lumen.flowdash import (
@@ -21,8 +17,7 @@ BAR = {"mark": "bar", "title": "Amount by region", "encoding": {"x": {"field": "
 
 
 @pytest.fixture
-def session(source):
-    session = AgentSession(source, FunctionModel(lambda m, i: ModelResponse([TextPart("")])))
+def session(session):
     ops = session.ops
     ops.add_node(TABLE_ID, {"table": "orders"}, name="orders")
     ops.connect("data.source", "orders.source")
@@ -32,13 +27,7 @@ def session(source):
     ops.connect("with_net.result", "by_region.pipeline")
     ops.add_node(SORT_ID, {"by": ["amount"], "descending": True, "limit": 1}, name="top_region")
     ops.connect("by_region.result", "top_region.pipeline")
-    yield session
-    session.close()
-
-
-@pytest.fixture
-def ctx(session):
-    return SimpleNamespace(deps=session.deps)
+    return session
 
 
 async def test_list_tables_shows_each_transform_step(ctx):
