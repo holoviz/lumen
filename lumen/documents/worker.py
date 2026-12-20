@@ -11,9 +11,11 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 
 from asyncio.subprocess import DEVNULL, PIPE
-from contextlib import suppress
+from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass
 from io import BytesIO
 from pathlib import Path
@@ -91,17 +93,21 @@ def _validate_pdf(max_pages, max_pixels):
 
 
 if __name__ == '__main__':
+    import importlib.util
     import resource
 
-    pages, pixels, memory = map(int, sys.argv[1:])
+    # The validator runs isolated from the package, so load the page reader's limits by path.
+    # A parser image may install both helpers side by side.
+    here = Path(__file__).parent
+    path = next(p for p in (here / 'extractors' / 'pdf.py', here / 'pdf.py') if p.exists())
+    spec = importlib.util.spec_from_file_location('_lumen_pdf', path)
+    helper = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(helper)
+    pages, pixels, memory, *seconds = map(int, sys.argv[1:])
     try:
-        if sys.platform == 'linux':
-            bounds = resource.getrlimit(resource.RLIMIT_DATA)
-            cap = min([memory, *(b for b in bounds if b != resource.RLIM_INFINITY)])
-            resource.setrlimit(resource.RLIMIT_DATA, (cap, cap))
+        helper.limit_resources(resource, memory, *seconds)
         result = _validate_pdf(pages, pixels)
-        peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
-        if peak * (1 if sys.platform == 'darwin' else 1024) > memory:
+        if helper.peak_memory(resource) > memory:
             result = {'error': 'memory_limit'}
         sys.stdout.write(json.dumps(result))
     except MemoryError:
@@ -164,6 +170,31 @@ async def _reap(process):
     await process.wait()
 
 
+class ParserSlots:
+    """Bound concurrent helper processes across every event loop and session in this process."""
+
+    def __init__(self, slots: int):
+        if type(slots) is not int or slots < 1:
+            raise ValueError('Specify a positive number of parser slots.')
+        self._free = threading.BoundedSemaphore(slots)
+
+    @asynccontextmanager
+    async def acquire(self, seconds: float):
+        # Poll rather than block a thread, so a cancelled wait never takes a slot later.
+        deadline = time.monotonic() + seconds
+        while not self._free.acquire(blocking=False):
+            if time.monotonic() >= deadline:
+                raise DocumentError('transient', 'Too many PDFs are being read. Try again shortly.')
+            await asyncio.sleep(0.05)
+        try:
+            yield
+        finally:
+            self._free.release()
+
+
+PARSER_SLOTS = ParserSlots(min(4, os.cpu_count() or 1))
+
+
 async def _collect(process, limit):
     try:
         await process.stdout.readexactly(limit + 1)
@@ -218,18 +249,20 @@ async def _execute(data, helper, args, limits, scratch):
 
 async def _parse(data, helper, args, limits):
     # The repository snapshot or queue read enforces its own byte limit before parsing.
-    scratch = tempfile.TemporaryDirectory(prefix='lumen-parser-')
-    try:
-        async with asyncio.timeout(limits.seconds):
-            return await _execute(data, helper, args, limits, scratch.name)
-    except TimeoutError:
-        raise DocumentError('timeout', 'PDF extraction timed out.') from None
-    finally:
-        await asyncio.to_thread(scratch.cleanup)
+    async with PARSER_SLOTS.acquire(limits.seconds):
+        scratch = tempfile.TemporaryDirectory(prefix='lumen-parser-')
+        try:
+            async with asyncio.timeout(limits.seconds):
+                return await _execute(data, helper, (*args, math.ceil(limits.seconds)), limits, scratch.name)
+        except TimeoutError:
+            raise DocumentError('timeout', 'PDF extraction timed out.') from None
+        finally:
+            await asyncio.to_thread(scratch.cleanup)
 
 
 async def _run(data: bytes, number: int) -> bytes:
-    return await _parse(data, _HELPER, (number,), Limits(output=_MAX_OUTPUT, seconds=_TIMEOUT))
+    limits = Limits(output=_MAX_OUTPUT, seconds=_TIMEOUT)
+    return await _parse(data, _HELPER, (number, limits.pixels, limits.rss), limits)
 
 
 def _decode(payload, document_id, version, extraction_id, number):

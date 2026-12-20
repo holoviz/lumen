@@ -1,20 +1,46 @@
 """Standalone helper. Read one snapshot on stdin and return one page as JSON."""
 
 import json
+import math
 import sys
 
 from io import BytesIO
 
 MAX_CHARS = 50_000
+MAX_PIXELS = 40_000_000
+MAX_MEMORY = 512 * 1024**2
+MAX_SECONDS = 60
+# Characters a reader never sees: bidirectional embeddings, overrides and isolates, and Unicode tags.
+# Keep in sync with lumen.documents.models.HIDDEN; this helper runs without the package.
+HIDDEN = frozenset([*range(0x202A, 0x202F), *range(0x2066, 0x206A), *range(0xE0000, 0xE0080)])
+# A font box shorter than this, in PDF units, is too small to read at any normal zoom.
+MIN_HEIGHT = 1.0
 
 
-def _limit_memory(resource):
-    # Limit allocations without charging all of PDFium's mapped address space.
-    limit = 512 * 1024**2
-    for bound in resource.getrlimit(resource.RLIMIT_DATA):
-        if bound != resource.RLIM_INFINITY:
-            limit = min(limit, bound)
-    resource.setrlimit(resource.RLIMIT_DATA, (limit, limit))
+def _lower(resource, kind, value):
+    bounds = [b for b in resource.getrlimit(kind) if b != resource.RLIM_INFINITY]
+    limit = min([value, *bounds])
+    resource.setrlimit(kind, (limit, limit))
+
+
+def limit_resources(resource, memory=MAX_MEMORY, seconds=MAX_SECONDS):
+    """Bound CPU time and file writes everywhere, and memory and new processes on Linux."""
+    import signal
+
+    _lower(resource, resource.RLIMIT_CPU, math.ceil(seconds))
+    # Fail writes with EFBIG rather than killing the helper, e.g. when caching bytecode.
+    signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
+    _lower(resource, resource.RLIMIT_FSIZE, 1024**2)
+    if sys.platform == 'linux':
+        # Limit allocations without charging all of PDFium's mapped address space.
+        _lower(resource, resource.RLIMIT_DATA, memory)
+        _lower(resource, resource.RLIMIT_NPROC, 0)
+
+
+def peak_memory(resource):
+    """Peak resident memory in bytes. macOS reports bytes and Linux KiB."""
+    peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    return peak * (1 if sys.platform == 'darwin' else 1024)
 
 
 def _rectangle(rect):
@@ -23,7 +49,17 @@ def _rectangle(rect):
     return [min(x0, x1), min(y0, y1), max(x0, x1), max(y0, y1)]
 
 
-def _glyphs(textpage, raw):
+def _hidden(textpage, index, bounds, crop):
+    """Whether a placed glyph lies entirely outside the crop box or is too small to read."""
+    left, bottom, right, top = bounds
+    if right < crop[0] or left > crop[2] or top < crop[1] or bottom > crop[3]:
+        return True
+    _, low, _, high = textpage.get_charbox(index, loose=True)
+    return high - low < MIN_HEIGHT
+
+
+def _glyphs(textpage, raw, crop):
+    """Text and boxes of the glyphs a reader can see, dropping hidden characters and placements."""
     count = textpage.count_chars()
     if count < 0:
         return {'error': 'corrupt'}
@@ -32,6 +68,7 @@ def _glyphs(textpage, raw):
     chars, boxes = [], []
     i = 0
     while i < count:
+        index = i
         code = raw.FPDFText_GetUnicode(textpage, i)
         if not code or raw.FPDFText_HasUnicodeMapError(textpage, i):
             return {'error': 'unmappable'}
@@ -46,12 +83,15 @@ def _glyphs(textpage, raw):
                 i += 1
         if 0xD800 <= code <= 0xDFFF:
             return {'error': 'unmappable'}
-        chars.append(chr(code))
+        char = chr(code)
+        if code in HIDDEN or (bounds is not None and not char.isspace() and _hidden(textpage, index, bounds, crop)):
+            continue
+        chars.append(char)
         boxes.append(bounds)
     return {'text': ''.join(chars), 'boxes': boxes}
 
 
-def _extract(data, number):
+def _extract(data, number, pixels=MAX_PIXELS):
     try:
         import pypdfium2 as pdfium
 
@@ -84,7 +124,14 @@ def _extract(data, number):
                 return {'error': 'corrupt'}
             metadata = reader.pages[number - 1]
             page = document[number - 1]
-            result = _glyphs(page.get_textpage(), raw)
+            unit = float(metadata.user_unit)
+            width, height = page.get_size()
+            if not all(math.isfinite(v) and v > 0 for v in (unit, width, height)):
+                return {'error': 'corrupt'}
+            if math.ceil(width * unit) * math.ceil(height * unit) > pixels:
+                return {'error': 'pixel_limit'}
+            crop = _rectangle(metadata.cropbox)
+            result = _glyphs(page.get_textpage(), raw, crop)
             if 'error' in result:
                 return result
             status = 'ok'
@@ -94,8 +141,7 @@ def _extract(data, number):
                 status = 'needs_ocr' if next(images, None) is not None else 'empty'
             result.update(
                 status=status, page_count=count, rotation=page.get_rotation(),
-                media_box=_rectangle(metadata.mediabox), crop_box=_rectangle(metadata.cropbox),
-                user_unit=float(metadata.user_unit),
+                media_box=_rectangle(metadata.mediabox), crop_box=crop, user_unit=unit,
             )
             return result
     except MemoryError:
@@ -107,17 +153,19 @@ def _extract(data, number):
         if exc.err_code in (raw.FPDF_ERR_PASSWORD, raw.FPDF_ERR_SECURITY):
             return {'error': 'encrypted'}
         return {'error': 'corrupt'}
-    except (PyPdfError, ValueError, IndexError, KeyError, TypeError, RecursionError):
+    except (PyPdfError, ValueError, OverflowError, IndexError, KeyError, TypeError, RecursionError):
         return {'error': 'corrupt'}
 
 
 if __name__ == '__main__':
-    if sys.platform == 'linux':
-        import resource
+    import resource
 
-        _limit_memory(resource)
+    number, pixels, memory, seconds = map(int, [*sys.argv[1:], MAX_PIXELS, MAX_MEMORY, MAX_SECONDS][:4])
     try:
-        result = _extract(sys.stdin.buffer.read(), int(sys.argv[1]))
+        limit_resources(resource, memory, seconds)
+        result = _extract(sys.stdin.buffer.read(), number, pixels)
+        if peak_memory(resource) > memory:
+            result = {'error': 'memory_limit'}
         sys.stdout.write(json.dumps(result, allow_nan=False, separators=(',', ':')))
     except MemoryError:
         sys.stdout.write('{"error":"memory_limit"}')
