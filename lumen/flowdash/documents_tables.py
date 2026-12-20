@@ -3,10 +3,9 @@
 A host binds one immutable table per session and private DuckDB connection.
 The host's policy must return the current, non-repeating revision only while
 both the publication and its exact parent version are ready and readable by
-this session. Returning None, changing revision or removing the binding
-invalidates even previously compiled results. Bind a fresh source after a
-revision change or any None from the session policy, even if the table was
-only temporarily unavailable.
+this session. A None result, a revision change, a catalog denial in the
+binding's own session or removal of the binding invalidates even previously
+compiled results. Bind a fresh source even if the denial was temporary.
 
 Document projects only accept confined engines, including for unrelated
 queries. Human permission does not grant model access: these sources are

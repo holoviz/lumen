@@ -39,30 +39,30 @@ class Publication:
     revision: int
 
 
-def _identifier(label, reserved):
+def _identifier(label, keywords):
     if not isinstance(label, str) or not label.isprintable():
         raise ValueError('Specify a printable SQL name.')
     name = re.sub('[^a-z0-9]+', '_', label.lower()).strip('_')
     if not name or len(name) > 60:
         raise ValueError('Use a name with 1 to 60 ASCII letters, digits or separators.')
-    if name[0].isdigit() or name in reserved:
+    if name[0].isdigit() or name in keywords:
         name = f't_{name}'
     return name
 
 
 @cache
-def _reserved_words():
+def _restricted_keywords():
     with duckdb.connect(config={'enable_external_access': False}) as connection:
         return frozenset(row[0] for row in connection.execute(
-            "SELECT keyword_name FROM duckdb_keywords() WHERE keyword_category='reserved'"
+            "SELECT keyword_name FROM duckdb_keywords() WHERE keyword_category != 'unreserved'"
         ).fetchall())
 
 
 def reviewed_schema(name, columns):
     """Use the same SQL spellings for review, Parquet, DuckDB and table permissions."""
-    reserved = _reserved_words()
-    table = _identifier(name, reserved)
-    schema = tuple((_identifier(label, reserved), kind) for label, kind in columns)
+    keywords = _restricted_keywords()
+    table = _identifier(name, keywords)
+    schema = tuple((_identifier(label, keywords), kind) for label, kind in columns)
     if len({key for key, _ in schema}) != len(schema):
         raise ValueError('Column names collide after conversion to SQL names.')
     return table, schema
@@ -119,6 +119,7 @@ class Publications:
             if not (build := self._build(db, parent)):
                 return ()
             reviews = tuple(TableReview(t, build, parent['policy_revision']) for t in self._candidates(db, build))
+        # The read snapshot cannot see a deletion or policy change during stitching.
         if reviews:
             with self.store.transaction() as db:
                 self._reviewer(db, reviews[0])

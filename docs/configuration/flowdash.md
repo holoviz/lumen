@@ -194,7 +194,7 @@ print(publication.ref, publication.table, publication.columns)
 
 Use the returned ref for `Lumen/source` and the SQL name `sales_2026` in `SELECT SUM(amount) FROM sales_2026`. Each ref identifies one approval, even when two documents use the same table name. The private document database stores the Parquet bytes, reviewed schema and cell evidence together. The dashboard saves the ref, not the data or a file path. After binding, `session.tables.lineage(publication.ref).data_rows` gives the original cells in publication order, before SQL sorting or aggregation.
 
-Give every column a label and a type: `text`, signed 64-bit `integer`, exact `decimal` (up to 38 digits) or `date` (`YYYY-MM-DD`). Blank non-text cells become null. Publication rejects incomplete or merged data rows, ambiguous conversions such as `1,234`, and names that collide after normalization. SQL names use lowercase ASCII letters, digits and underscores. Reserved words and names starting with a digit get a `t_` prefix.
+Give every column a label and a type: `text`, signed 64-bit `integer`, exact `decimal` (up to 38 digits) or `date` (`YYYY-MM-DD`). Blank non-text cells become null. Publication rejects incomplete or merged data rows, ambiguous conversions such as `1,234`, and names that collide after normalization. SQL names use lowercase ASCII letters, digits and underscores. Names starting with a digit and DuckDB keywords other than those marked `unreserved` get a `t_` prefix. For example, `Left` becomes `t_left` so you can query it without quotes.
 
 Only people who can read the parent and pass the source and table rules get a binding. Each analysis can impose additional access rules. To withdraw a table, call `session.tables.unpublish(publication.ref)`. Changing the stored collection or document sharing policy, replacing the document, deleting it or losing it during sync also withdraws the affected approvals. Restoring a document does not revive old dashboard refs. Review and publish again to get a new ref.
 
@@ -304,6 +304,8 @@ Set `documents.uploads: true` for admins only. To set byte limits or allow speci
 ```
 
 In **Data > Documents**, choose **Upload PDFs**. Check the destination before dropping files or opening the file picker. A drop starts the upload immediately. The default creates one private collection with assistant access off. You can also choose a collection you own, except for delegated collections and connected sources. New files inherit that collection's readers and assistant settings. Uploading never sends text to a model or grants model consent.
+
+After each upload processing step, every open session rechecks access to each published table on the server event loop. When sizing a deployment, allow for the number of open sessions times the number of published tables.
 
 Each drop accepts up to 10 files and buffers at most 8 MiB in the browser. `uploads.max_bytes` defaults to 4 MiB and cannot exceed it. A lower `limits.max_bytes` still applies. The default 100 MiB per-user quota counts pending uploads and retained versions in upload collections, including trash. Synced folders and connected sources do not count. The dialog reports failures per file so you can retry just those files.
 

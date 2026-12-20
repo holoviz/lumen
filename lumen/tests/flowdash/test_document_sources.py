@@ -7,6 +7,7 @@ from dataclasses import replace
 from decimal import Decimal
 from io import BytesIO
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import duckdb
 import pytest
@@ -20,12 +21,13 @@ from panel_flowdash.auth import Permission
 from panel_flowdash.util import is_failure
 
 from lumen.analysis import Analysis
-from lumen.documents import DocumentError
+from lumen.documents import DocumentError, publications
 from lumen.documents.coords import quad
 from lumen.documents.index import PassageIndex
-from lumen.documents.jobs import PDFTables
+from lumen.documents.jobs import JobQueue, PDFTables
 from lumen.documents.models import Page, PageGeometry
 from lumen.documents.policy import Policy
+from lumen.documents.sync import SyncJob
 from lumen.documents.tables import annotate
 from lumen.flowdash import (
     ANALYSES_KEY, CATALOG_KEY, COMPONENTS, SOURCE_ALIASES_KEY, SOURCES_KEY,
@@ -39,6 +41,7 @@ from lumen.flowdash.documents_tables import confined, document_read
 from lumen.flowdash.nodes import compile_sql, fetch, table_pipeline
 from lumen.flowdash.project import DOCUMENT_SESSION, load_project
 from lumen.sources.duckdb import DuckDBSource
+from lumen.tests.documents.test_sync import Folder
 from lumen.tests.flowdash.test_documents import app
 
 pytestmark = pytest.mark.skipif(os.name != 'posix', reason='Document storage requires POSIX')
@@ -123,6 +126,8 @@ def test_approval_is_explicit_atomic_and_session_local(reports_db):
     bob = db.connect('bob')
     assert not bound_sources(bob.editor) and not bound_sources(db.owner.editor)
     assert db.review.candidate.pages == (1, 2)
+    with pytest.raises(DocumentError):
+        bob.tables.candidates(db.version.document_id)
     with pytest.raises(DocumentError):
         bob.tables.publish(db.review, 'Sales', COLUMNS)
     forged = replace(db.review, candidate=replace(db.review.candidate, rows=db.review.candidate.rows[:2]))
@@ -252,6 +257,28 @@ def test_withdrawal_or_version_change_ends_the_approval(reports_db, action):
             _publish(db)
 
 
+async def test_provider_suspension_withdraws_approval_even_after_restore(reports_db, monkeypatch):
+    db = reports_db
+    session = db.owner.session
+    launcher = session._rights.settings.launcher
+    monkeypatch.setattr(type(launcher), 'check', AsyncMock())
+    folder = Folder()
+    folder.put('orders', b'14.10')
+    job = SyncJob(JobQueue(session._store), db.collection, folder, launcher=launcher)
+    assert (await job.run()).unchanged == 1
+    ref = _publish(db).ref
+    source = bound_sources(db.owner.editor)[ref]
+    folder.denied.add('orders')
+    assert (await job.run()).failed == 1
+    folder.denied.clear()
+    assert (await job.run()).ready == 1
+    assert session.tables.candidates(db.version.document_id) == (db.review,)
+    with pytest.raises(PermissionError):
+        source.execute(SQL)
+    assert not bound_sources(db.connect(restart=True).editor)
+    assert _publish(db).ref != ref
+
+
 def test_catalog_and_analysis_denials_apply_to_published_tables(reports_db):
     db = reports_db
     ref = _publish(db).ref
@@ -314,9 +341,20 @@ def test_decimal_conversion_never_guesses_or_rounds(reports_db, value):
     assert not bound_sources(owner.editor)
 
 
-def test_approval_is_rechecked_after_conversion(reports_db, monkeypatch):
-    from lumen.documents import publications
+def test_candidates_do_not_return_cells_deleted_during_stitching(reports_db, monkeypatch):
+    db = reports_db
+    stitch = publications.stitch
 
+    def delete_after_read(tables):
+        yield from stitch(tables)
+        db.owner.session.delete(db.version.document_id)
+
+    monkeypatch.setattr(publications, 'stitch', delete_after_read)
+    with pytest.raises(DocumentError):
+        db.owner.tables.candidates(db.version.document_id)
+
+
+def test_approval_is_rechecked_after_conversion(reports_db, monkeypatch):
     db = reports_db
     convert = publications.reviewed_table
 
@@ -329,6 +367,19 @@ def test_approval_is_rechecked_after_conversion(reports_db, monkeypatch):
     with pytest.raises(DocumentError):
         _publish(db)
     assert not db.owner.tables.published()
+
+
+@pytest.mark.parametrize(('keyword',), duckdb.sql(
+    "SELECT keyword_name FROM duckdb_keywords() WHERE keyword_category != 'unreserved' ORDER BY keyword_name"
+).fetchall())
+def test_published_keywords_work_unquoted_as_table_and_column(reports_db, keyword):
+    owner = reports_db.owner
+    columns = ((keyword, 'text'), *COLUMNS[1:])
+    publication = owner.tables.publish(reports_db.review, keyword, columns)
+    source = bound_sources(owner.editor)[publication.ref]
+    column, _ = publication.columns[0]
+    rows = source.execute(f'SELECT {column} FROM {publication.table} ORDER BY 1')
+    assert rows.iloc[:, 0].tolist() == ['A1', 'A2']
 
 
 def test_safe_names_and_occupied_ref_never_replace_a_host_binding(reports_db):

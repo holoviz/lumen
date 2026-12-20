@@ -418,6 +418,7 @@ def _refresh_ref(editor, ref):
 def unbind_source(editor: Any, ref: str) -> None:
     """Forget a source bound with ``bind_source``."""
     source = editor.context.get(SOURCES_KEY, {}).pop(ref, None)
+    # Only document withdrawal must clear results from nodes already on the canvas.
     if document_read(source):
         _refresh_ref(editor, ref)
     _context_changed(editor)
