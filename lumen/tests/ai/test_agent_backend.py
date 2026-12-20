@@ -1,4 +1,5 @@
 import asyncio
+import copy
 import json
 import os
 import subprocess
@@ -1691,6 +1692,51 @@ def test_stopping_one_reader_of_a_mirror_keeps_the_others_current(stops):
     assert total(fresh) == 12 and watchers() == before + 1
 
 
+@pytest.mark.parametrize("first", ["owner", "child"])
+def test_closing_a_mirrors_sources_in_any_order_ends_its_watcher(first):
+    import pandas as pd
+
+    upstream = Pipeline(source=DuckDBSource(uri=":memory:", tables=TABLES), table="orders")
+
+    def watchers():
+        return len(upstream.param.watchers.get("data", {}).get("value", []))
+    before = watchers()
+    owner = DuckDBSource(uri=":memory:", mirrors={"orders": upstream})
+    child = owner.create_sql_expr_source({"big": "SELECT * FROM orders WHERE amount > 1"}, materialize=False)
+    assert watchers() == before + 1
+    if first == "child":
+        child.close()
+        assert watchers() == before + 1
+        upstream.data = pd.DataFrame({"region": ["north"], "amount": [8]})
+        assert owner.execute("SELECT SUM(amount) AS total FROM orders")["total"][0] == 8
+    owner.close()
+    assert watchers() == before
+    upstream.data = pd.DataFrame({"region": ["north"], "amount": [9]})
+    child.close()
+    assert watchers() == before and owner._connection is child._connection is None
+
+
+@pytest.mark.parametrize("mirrored", [False, True])
+def test_the_mirror_cache_index_keeps_only_results_still_cached(mirrored):
+    import pandas as pd
+
+    upstream = Pipeline(source=DuckDBSource(uri=":memory:", tables=TABLES), table="orders")
+    if mirrored:
+        source = DuckDBSource(uri=":memory:", mirrors={"orders": upstream})
+    else:
+        source = DuckDBSource(uri=":memory:", tables=TABLES)
+    for amount in range(10):
+        source.get("orders", amount=amount)
+        source.clear_cache()
+    assert not source._cache and not source._table_cache_keys
+    source.get("orders", amount=10)
+    assert sum(map(len, source._table_cache_keys.values())) == (1 if mirrored else 0)
+    if mirrored:
+        upstream.data = pd.DataFrame({"region": ["north"], "amount": [10]})
+        assert list(source.get("orders", amount=10)["amount"]) == [10] and len(source.get("orders")) == 1
+    source.close()
+
+
 @pytest.mark.parametrize("cells", ["duplicate labels", "lock"])
 def test_live_snapshots_keep_rows_the_cache_cannot_copy(cells):
     import pandas as pd
@@ -1699,7 +1745,8 @@ def test_live_snapshots_keep_rows_the_cache_cannot_copy(cells):
     from lumen.sources.base import InMemorySource
 
     lock = threading.Lock()
-    frame = pd.DataFrame({"x": [1, 2], "held": [lock, lock]})
+    # The lock also lands in the schema's enum, which the cache refuses as well
+    frame = pd.DataFrame({"x": [1, 2], "held": [lock, lock]} if cells == "lock" else {"x": [1, 2]})
     source = InMemorySource(tables={"rows": frame})
     pipeline = Pipeline(source=source, table="rows")
     if cells == "duplicate labels":
@@ -1851,10 +1898,61 @@ def test_cached_sql_parameters_are_copied_on_detach_and_attach(source, param):
     assert second.source.table_params["one"][0] == original
 
 
-@pytest.mark.parametrize("value", [threading.Lock(), object(), {1, 2}])
+@pytest.mark.parametrize("value", [threading.Lock(), object(), lambda: None, [threading.Lock()], (object(),)])
 def test_sql_parameters_the_cache_cannot_copy_keep_the_answer_out(value):
+    from lumen.agent.headless import plain_copy
+
     with pytest.raises(TypeError):
-        answer_module._copy_sql_value({"one": [value]})
+        plain_copy({"one": [value]}, strict=True)
+
+
+def _filtered_answer(source):
+    from lumen.filters.base import ConstantFilter
+    from lumen.transforms.sql import SQLFilter
+
+    pipeline = Pipeline(
+        source=source, table="orders", filters=[ConstantFilter(field="region", value=["north"])],
+        sql_transforms=[SQLFilter(conditions=[("amount", [10])])],
+    )
+    return answer_module.Answer(
+        _backend=AgentBackend(Scripted().model, source, None), pipeline=pipeline, question="Orders?",
+        spec=dict(SPEC), result=[{"amount": [10]}], status="success",
+    )
+
+
+def _answer_state(answer):
+    pipeline = answer.pipeline
+    return (
+        [step.conditions for step in pipeline.sql_transforms], [step.value for step in pipeline.filters],
+        len(pipeline.transforms), pipeline.schema, answer.spec, answer.result, pipeline.data.to_dict("records"),
+    )
+
+
+@pytest.mark.parametrize("change", [
+    pytest.param(lambda a: a.pipeline.sql_transforms[0].conditions[0][1].append(5), id="SQLFilter condition"),
+    pytest.param(lambda a: a.pipeline.sql_transforms[0].conditions.append(("region", ["south"])), id="SQLFilter conditions"),
+    pytest.param(lambda a: a.pipeline.filters[0].value.append("south"), id="Filter value"),
+    pytest.param(lambda a: a.pipeline.filters.append(a.pipeline.filters[0]), id="pipeline filters"),
+    pytest.param(lambda a: a.pipeline.sql_transforms.clear(), id="pipeline sql_transforms"),
+    pytest.param(lambda a: a.pipeline.transforms.append(None), id="pipeline transforms"),
+    pytest.param(lambda a: a.pipeline.schema["amount"].update(type="string"), id="schema"),
+    pytest.param(lambda a: a.spec["encoding"]["x"].update(field="amount"), id="spec"),
+    pytest.param(lambda a: a.result[0]["amount"].append(5), id="result"),
+])
+@pytest.mark.parametrize("changed", ["original", "hit"])
+def test_changing_any_part_of_a_hit_or_its_original_changes_no_other_answer(source, change, changed):
+    answer = _filtered_answer(source)
+    expected = copy.deepcopy(_answer_state(answer))
+    assert expected[-1] == [{"region": "north", "amount": 10}]
+    entry = answer._cache_entry()
+    hit = entry._cached_copy(answer._backend, source)
+    assert _answer_state(hit) == expected
+    change(answer if changed == "original" else hit)
+    others = [entry._cached_copy(answer._backend, source)]
+    if changed == "hit":
+        others.append(answer)
+    for other in others:
+        assert _answer_state(other) == expected
 
 
 @pytest.mark.parametrize("strict", [False, True])

@@ -671,6 +671,7 @@ class Source(MultiTypeComponent):
         query.pop('__dask', None)
         key = self._get_key(table, **query)
         self._cache[key] = data
+        self._cached(key, table)
         if self._disk_cache_enabled and write_to_file:
             filepath = self.root / self.cache_dir / f'{key}.parq'
             filepath.parent.mkdir(parents=True, exist_ok=True)
@@ -703,6 +704,9 @@ class Source(MultiTypeComponent):
                     f"Could not cache '{table}' to parquet file. "
                     f"Error during saving process: {e}"
                 )
+
+    def _cached(self, key: str, table: str) -> None:
+        """Called with the key of each result _set_cache keeps for table."""
 
     def _get_table_metadata(self, tables: list[str]) -> dict:
         return {}

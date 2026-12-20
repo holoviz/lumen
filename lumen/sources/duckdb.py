@@ -121,9 +121,9 @@ class _MirrorRegistration:
         self._unwatch()
 
     def _unwatch(self) -> None:
-        if self._watcher is not None:
-            self.mirror.param.unwatch(self._watcher)
-            self._watcher = None
+        watcher, self._watcher = self._watcher, None
+        if watcher is not None:
+            self.mirror.param.unwatch(watcher)
 
     def _update(self, event) -> None:
         with self._lock:
@@ -229,7 +229,7 @@ class DuckDBSource(BaseSQLSource):
         self._owns_connection = not connection
         # The registrations of the mirrors this source reads, shared with the other sources on its connection
         self._mirrors: list[_MirrorRegistration] = []
-        # The keys of the results cached for each table, by its folded name
+        # The keys of the results cached for each mirrored table, by its folded name
         self._table_cache_keys: dict[str, set[str]] = {}
         # The body of each view created on the connection and, under ('mirror', table), each
         # mirror exposed on it, and the lock creating them, shared by the sources reusing it,
@@ -369,10 +369,18 @@ class DuckDBSource(BaseSQLSource):
         writes, key = counts
         return (*revision, writes.get(key, 0))
 
-    def _set_cache(self, data, table: str, write_to_file: bool = True, **query):
-        if self.cache_data:
-            self._table_cache_keys.setdefault(_fold_ident(table), set()).add(self._get_key(table, **query))
-        super()._set_cache(data, table, write_to_file, **query)
+    def _cached(self, key: str, table: str) -> None:
+        folded = _fold_ident(table)
+        if any(_fold_ident(name) == folded for name in self.mirrors):
+            self._table_cache_keys.setdefault(folded, set()).add(key)
+
+    def clear_cache(self, *events: param.parameterized.Event):
+        super().clear_cache(*events)
+        if not self._disk_cache_enabled:
+            # Only results still held need dropping when a mirror updates
+            self._table_cache_keys = {
+                table: kept for table, keys in self._table_cache_keys.items() if (kept := keys & self._cache.keys())
+            }
 
     def _refresh_mirror(self, table: str, df: pd.DataFrame) -> None:
         """
@@ -1112,8 +1120,17 @@ class DuckDBSource(BaseSQLSource):
         This method should be called when the source is no longer needed to prevent
         connection leaks and properly clean up server-side resources.
         """
+        if self._connection is not None and self._owns_connection:
+            # Every mirror on the connection ends with it, whichever source still reads it
+            lock, exposed = self._views
+            with lock:
+                ended = [
+                    exposed.pop(key) for key, value in list(exposed.items())
+                    if isinstance(value, _MirrorRegistration)
+                ]
+            for registration in ended:
+                registration._unwatch()
+            self._mirrors = []
+            self._connection.close()
         self.stop_mirroring()
-        if self._connection is not None:
-            if self._owns_connection:
-                self._connection.close()
-            self._connection = None
+        self._connection = None

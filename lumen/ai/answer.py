@@ -7,8 +7,6 @@ import asyncio
 import base64
 import collections.abc
 import dataclasses
-import datetime
-import decimal
 import enum
 import hashlib
 import html
@@ -23,7 +21,6 @@ import threading
 import time
 import types
 import typing
-import uuid
 import warnings
 import weakref
 
@@ -43,7 +40,6 @@ from typing import (
 
 import hvplot.pandas  # noqa: F401  registers .hvplot, used by answer.map
 import nbformat
-import numpy as np
 import pandas as pd
 import panel as pn
 import param
@@ -386,7 +382,7 @@ class _DetachedComponent:
                 continue
             if value is None and not component.param[name].allow_None:
                 continue
-            settings[name] = cls.detach(value) if isinstance(value, param.Parameterized) else plain_copy(value)
+            settings[name] = cls.detach(value) if isinstance(value, param.Parameterized) else plain_copy(value, strict=True)
         return cls(type(component), settings)
 
     def attach(self, **overrides) -> param.Parameterized:
@@ -397,31 +393,6 @@ class _DetachedComponent:
             for name, value in self.settings.items()
         }
         return self.kind(**settings, **overrides)
-
-
-# SQL parameter values that cannot be changed in place, kept as they are
-_IMMUTABLE_SQL_VALUES = (
-    str, bytes, int, float, bool, type(None), decimal.Decimal, datetime.date, datetime.time,
-    datetime.timedelta, uuid.UUID, enum.Enum, np.number, np.bool_, np.datetime64, np.timedelta64,
-)
-
-
-def _copy_sql_value(value: Any) -> Any:
-    """
-    A table's SQL or query parameters, with their own copy of every list,
-    tuple, dict and bytearray at any depth. Raises TypeError for any other
-    value, whose changes no copy can be sure to keep out.
-    """
-    kind = type(value)
-    if kind is dict:
-        return {_copy_sql_value(key): _copy_sql_value(item) for key, item in value.items()}
-    if kind in (list, tuple):
-        return kind(_copy_sql_value(item) for item in value)
-    if kind is bytearray:
-        return bytearray(value)
-    if isinstance(value, _IMMUTABLE_SQL_VALUES):
-        return value
-    raise TypeError(f"Cannot copy a {kind.__qualname__} SQL parameter.")
 
 
 @dataclass(frozen=True)
@@ -448,7 +419,7 @@ class _DetachedPipeline:
     @classmethod
     def detach(cls, pipeline: Pipeline, source: Source) -> _DetachedPipeline | None:
         """pipeline without its source, or None for one not made from source, which the cache cannot rebuild."""
-        from ..agent.headless import own_pipeline_params
+        from ..agent.headless import own_pipeline_params, plain_copy
 
         if pipeline.source is source:
             tables = None
@@ -456,7 +427,7 @@ class _DetachedPipeline:
             type(pipeline.source) is type(source) is DuckDBSource and pipeline.source._connection is source._connection
             and isinstance(pipeline.source.tables, dict)
         ):
-            tables = (_copy_sql_value(pipeline.source.tables), _copy_sql_value(pipeline.source.table_params))
+            tables = plain_copy((pipeline.source.tables, pipeline.source.table_params), strict=True)
         else:
             return None
         upstream = None
@@ -466,10 +437,10 @@ class _DetachedPipeline:
 
     def attach(self, source: Source) -> Pipeline:
         """A new pipeline with its own copy of these rows, steps and schema, querying source or one made from it."""
-        from ..agent.headless import own_pipeline_params
+        from ..agent.headless import own_pipeline_params, plain_copy
 
         if self.tables is not None:
-            tables, params = (_copy_sql_value(value) for value in self.tables)
+            tables, params = plain_copy(self.tables)
             source = source.create_sql_expr_source(tables, materialize=False, params=params or None)
         upstream = None if self.upstream is None else self.upstream.attach(source)
         return Pipeline(source=source, pipeline=upstream, **own_pipeline_params(self.params))
@@ -1716,7 +1687,7 @@ class Answer(param.Parameterized):
                 chart = _DetachedComponent.detach(self.view)
                 if "kwargs" not in self.view.param:
                     # Keywords that are not params, e.g. hvPlot's responsive or grid
-                    chart.settings.update(plain_copy(self.view.kwargs))
+                    chart.settings.update(plain_copy(self.view.kwargs, strict=True))
             detached = (pipeline, chart)
         elif self.view is not None:
             return None

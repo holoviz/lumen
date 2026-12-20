@@ -9,9 +9,14 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import dataclasses
+import datetime
+import decimal
+import enum
 import os
 import re
 import time
+import uuid
 
 from collections.abc import (
     Callable, Iterable, Iterator, Mapping, Sequence,
@@ -20,6 +25,7 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from typing import Any
 
+import numpy as np
 import pandas as pd
 
 from panel_agents import events as ev
@@ -599,30 +605,57 @@ class AnswerParts:
     """The name of the node that answers the turn, see ``answer_shown``."""
 
 
-def plain_copy(value: Any) -> Any:
+# Values that cannot be changed in place, so every copy may share them
+_IMMUTABLE_VALUES = (
+    str, bytes, int, float, complex, bool, type(None), type, decimal.Decimal, datetime.date,
+    datetime.time, datetime.timedelta, datetime.tzinfo, uuid.UUID, enum.Enum, range,
+    np.number, np.bool_, np.datetime64, np.timedelta64,
+)
+
+
+def plain_copy(value: Any, strict: bool = False) -> Any:
     """
-    ``value`` with its lists, dicts, sets and bytearrays copied at every
-    depth, and anything else, e.g. a Source, shared.
+    ``value`` with its lists, tuples, dicts, sets, bytearrays, arrays and
+    frozen dataclasses rebuilt at every depth, so it shares nothing that
+    can be changed in place. Anything else, e.g. a Source, is shared, or
+    with ``strict`` raises TypeError.
     """
-    if isinstance(value, dict):
-        return {key: plain_copy(item) for key, item in value.items()}
-    if isinstance(value, list):
-        return [plain_copy(item) for item in value]
-    if isinstance(value, set):
-        return {plain_copy(item) for item in value}
-    if isinstance(value, bytearray):
+    kind = type(value)
+    if isinstance(value, _IMMUTABLE_VALUES):
+        return value
+    if kind is dict:
+        return {plain_copy(key, strict): plain_copy(item, strict) for key, item in value.items()}
+    if kind in (list, tuple, set, frozenset):
+        return kind(plain_copy(item, strict) for item in value)
+    if issubclass(kind, tuple) and hasattr(kind, "_make"):
+        return kind._make(plain_copy(item, strict) for item in value)
+    if kind is bytearray:
         return bytearray(value)
+    if kind is np.ndarray:
+        if value.dtype != object:
+            return value.copy()
+        # e.g. the values of a LIST column in a schema's enum
+        copied = np.empty(value.shape, dtype=object)
+        for index, item in np.ndenumerate(value):
+            copied[index] = plain_copy(item, strict)
+        return copied
+    if dataclasses.is_dataclass(value) and kind.__dataclass_params__.frozen:
+        fields = dataclasses.fields(value)
+        if all(f.init for f in fields):
+            return dataclasses.replace(value, **{f.name: plain_copy(getattr(value, f.name), strict) for f in fields})
+    if strict:
+        raise TypeError(f"Cannot copy a {kind.__qualname__}.")
     return value
 
 
-def copy_component(component: Any, **overrides) -> Any:
+def copy_component(component: Any, strict: bool = False, **overrides) -> Any:
     """
     A new Lumen filter, transform or view with the settings of ``component``,
-    its lists and dicts copied, so it follows no later change to ``component``.
+    copied by ``plain_copy``, so it follows no later change to ``component``.
     A None the parameter cannot take is left out, so it gets its default.
     """
     values = {
-        name: plain_copy(value) for name, value in component.param.values().items()
+        name: plain_copy(value, strict) for name, value in component.param.values().items()
         if name != "name" and (value is not None or component.param[name].allow_None)
     }
     return type(component)(**{**values, **overrides})
@@ -693,13 +726,15 @@ def own_pipeline_params(params: dict[str, Any], strict: bool = False) -> dict[st
     """
     A pipeline's parameters, but its name, source and upstream pipeline,
     with their own copy of its rows, steps and of every list and dict, e.g.
-    its schema, at every depth. With ``strict``, rows that cannot be
-    copied raise TypeError, see ``copy_frame``.
+    its schema, at every depth. With ``strict``, rows or settings that
+    cannot be copied raise TypeError, see ``copy_frame`` and ``plain_copy``.
     """
     return {
         name: copy_frame(value, strict=strict) if name == "data"
-        else [copy_component(step) for step in value] if name in _PIPELINE_STEPS
-        else plain_copy(value)
+        else [copy_component(step, strict) for step in value] if name in _PIPELINE_STEPS
+        # The pipeline wraps a plain dict in its own schema type again
+        else plain_copy(dict(value), strict) if name == "schema" and isinstance(value, dict)
+        else plain_copy(value, strict)
         for name, value in params.items() if name not in ("name", "source", "pipeline")
     }
 
