@@ -298,7 +298,8 @@ class SyncJob:
                     payload = asyncio.run(parser.call(worker._parse, data, worker._VALIDATOR, args, limits))
                     worker._page_count(payload, limits)
                     reader = worker.read_page
-                return pdf_pages(candidate, lambda: data, partial(parser.call, reader), {}, active)
+                batch_reader = None if self.launcher is not None else partial(parser.call, worker.read_pages)
+                return pdf_pages(candidate, lambda: data, partial(parser.call, reader), {}, active, batch_reader)
 
             with self.index._stage(candidate, extract, check) as db:
                 restored = self._restore(db, item)

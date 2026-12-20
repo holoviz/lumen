@@ -3,7 +3,18 @@
 from dataclasses import dataclass, field
 from typing import Literal
 
-from .coords import PageGeometry, Quad
+from .coords import Box, PageGeometry, Quad
+
+
+def line_blocks(text, layout=()) -> tuple['Block', ...]:
+    annotations = {span.start: span for span in layout}
+    blocks = []
+    start = 0
+    for line in text.splitlines(keepends=True):
+        end = start + len(line)
+        blocks.append(Block(start, end, line, annotations.get(start)))
+        start = end
+    return tuple(blocks)
 
 
 class DocumentError(Exception):
@@ -38,12 +49,23 @@ class Snapshot:
 
 
 @dataclass(frozen=True, slots=True)
+class LayoutSpan:
+    """Exceptional page range. Region coordinates stay in unrotated PDF space."""
+
+    start: int
+    end: int
+    kind: Literal['header', 'footer', 'caption', 'table']
+    region: Box | None = None
+
+
+@dataclass(frozen=True, slots=True)
 class Block:
     """A verbatim line, including its terminator, at page offsets [start, end)."""
 
     start: int
     end: int
     text: str = field(repr=False)
+    layout: LayoutSpan | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -56,6 +78,8 @@ class Anchor:
     end: int
     quote: str = field(repr=False)
     quads: tuple[Quad, ...] = field(repr=False)
+    # A region locates the illustration, never evidence of its unseen values.
+    figure: LayoutSpan | None = field(default=None, kw_only=True)
 
 
 @dataclass(frozen=True, slots=True)
@@ -71,16 +95,28 @@ class Page:
     status: Literal['ok', 'empty', 'needs_ocr']
     text: str = field(repr=False)
     quads: tuple[Quad | None, ...] = field(repr=False)
+    layout: tuple[LayoutSpan, ...] = ()
 
     @property
     def blocks(self) -> tuple[Block, ...]:
-        blocks = []
+        return line_blocks(self.text, self.layout)
+
+    def search_ranges(self):
+        """Keep running bands readable but out of search, and captions separate."""
         start = 0
-        for line in self.text.splitlines(keepends=True):
-            end = start + len(line)
-            blocks.append(Block(start, end, line))
-            start = end
-        return tuple(blocks)
+        for span in self.layout:
+            end = span.start
+            if self.text.endswith('\r\n', start, end):
+                end -= 2
+            if start < end:
+                yield start, end
+            if span.kind in ('caption', 'table'):
+                yield span.start, span.end
+            start = span.end
+            if self.text.startswith('\r\n', start):
+                start += 2
+        if start < len(self.text):
+            yield start, len(self.text)
 
     def resolve(self, quote: str, *, start: int | None = None) -> Anchor:
         """Anchor an exact quote. Repeated matches require an explicit page offset."""
@@ -98,4 +134,5 @@ class Page:
         quads = tuple(q for q in self.quads[start:end] if q is not None)
         if not quads:
             raise ValueError('Quote has no glyphs.')
-        return Anchor(self.document_id, self.version, self.extraction_id, self.page, start, end, quote, quads)
+        figure = next((span for span in self.layout if span.kind == 'caption' and span.start <= start and end <= span.end), None)
+        return Anchor(self.document_id, self.version, self.extraction_id, self.page, start, end, quote, quads, figure=figure)

@@ -20,23 +20,32 @@ from .strategy import ReadPolicy, Tier
 
 def _profile():
     try:
-        return f"glyphs-v1:pypdfium2-{version('pypdfium2')}:pypdf-{version('pypdf')}"
+        return f"layout-v2:pypdfium2-{version('pypdfium2')}:pypdf-{version('pypdf')}"
     except PackageNotFoundError as exc:
         raise DocumentError('missing_extra', 'Install lumen[docs] to read PDF pages.') from exc
 
 
-def pdf_pages(version, load, reader, cached, check):
+def pdf_pages(version, load, reader, cached, check, batch_reader=None):
     """Feed the synchronous index one page at a time on a worker thread."""
-    data = None
+    data = count = None
+    batch = {}
     with asyncio.Runner() as runner:
         number = 1
         while True:
             check()
-            page = cached.get((version.extraction_id, number))
+            page = cached.get((version.extraction_id, number)) or batch.pop(number, None)
             if page is None:
                 if data is None:
                     data = load()
-                page = runner.run(reader(data, version.document_id, version.version, version.extraction_id, number))
+                args = data, version.document_id, version.version, version.extraction_id
+                if batch_reader and count and number < count:
+                    numbers = [n for n in range(number, min(number + worker.MAX_BATCH, count + 1))
+                               if (version.extraction_id, n) not in cached]
+                    batch.update(zip(numbers, runner.run(batch_reader(*args, numbers)), strict=True))
+                    page = batch.pop(number)
+                else:
+                    page = runner.run(reader(*args, number))
+            count = page.page_count
             yield page
             if number >= page.page_count:
                 return
@@ -162,7 +171,8 @@ class DocumentLibrary:
             return index.store.snapshot(current.document_id, version=current.version, assistant=True).data
 
         reader = self._launcher.read_page if self._launcher is not None else worker.read_page
-        sources = pdf_pages(current, load, reader, cached, self._check_open)
+        batch_reader = None if self._launcher is not None else worker.read_pages
+        sources = pdf_pages(current, load, reader, cached, self._check_open, batch_reader)
         index.add(current, sources)
 
     async def read(self, document_id: str, page: int = 1) -> Page:

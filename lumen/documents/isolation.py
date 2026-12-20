@@ -71,7 +71,7 @@ def _check_profile(memory, seconds, host_net):
 
 
 def _inside():
-    """Check effective restrictions in the image before handing stdin to either helper."""
+    """Check effective restrictions in the image before handing stdin to the parser."""
     try:
         memory, seconds, host_net = map(int, sys.argv[1:4])
         operation = sys.argv[4]
@@ -89,7 +89,9 @@ def _inside():
             sys.exit(_SANDBOX_ERROR)
         sys.stdout.buffer.write(_PROBE)
         return
-    helper = {'validate': '/opt/parser/worker.py', 'page': '/opt/parser/pdf.py'}[operation]
+    if operation not in ('validate', 'page'):
+        sys.exit(_SANDBOX_ERROR)
+    helper = '/opt/parser/pdf.py'
     sys.argv = [helper, *sys.argv[5:]]
     runpy.run_path(helper, run_name='__main__')
 

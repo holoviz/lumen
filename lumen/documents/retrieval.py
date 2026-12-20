@@ -67,21 +67,25 @@ def passages(page: Page, start: int = 0):
 
 def _matches(page: Page, query: str):
     cuts = _number_cuts(page.text)
-    end = 0
-    for match in re.finditer(re.escape(query), page.text, re.IGNORECASE):
-        if match.end() <= end:
-            continue
-        left, right = match.span()
-        start, end = _trim(cuts, max(0, left - 256), min(len(page.text), right + 256))
-        if start > left or end < right:
-            # Keep the entire matched number, even when it extends beyond the context window.
-            start = cuts[left][0] if left in cuts else left
-            end = cuts[right][1] if right in cuts else right
-            if start > 0 and start in cuts:
-                # Include the number preceding a matched range separator.
-                start = cuts[start - 1][0] if start - 1 in cuts else start - 1
-        if end - start <= 1024:
-            yield from _visible(page, start, end)
+    phrase = fold(query)
+    if not phrase:
+        return
+    for a, b in page.search_ranges():
+        end = a
+        text = page.text[a:b]
+        literal = fold(text)
+        matches = (m.span() for m in re.finditer(re.escape(phrase), literal))
+        for left, right in _original_ranges(text, a, matches, cuts):
+            if right <= end:
+                continue
+            start, end = _trim(cuts, max(a, left - 256), min(b, right + 256))
+            if start > left or end < right:
+                start, end = left, right
+                if start > a and start in cuts:
+                    # Include the number preceding a matched range separator.
+                    start = cuts[start - 1][0] if start - 1 in cuts else start - 1
+            if end - start <= 1024:
+                yield from _visible(page, start, end)
 
 
 @dataclass(frozen=True, slots=True)
@@ -104,6 +108,10 @@ def _ranges(text, start, phrase, terms, cuts):
     matches = [m.span() for m in re.finditer(prefix + re.escape(phrase) + suffix, literal)]
     if not matches:
         matches = [m.span() for m in WORD.finditer(literal) if m[0] in terms]
+    return _original_ranges(text, start, matches, cuts)
+
+
+def _original_ranges(text, start, matches, cuts):
     # One glyph can produce several searchable characters (e.g. the ffi ligature).
     original = range(start, start + len(text)) if text.isascii() else [
         start + i for i, char in enumerate(text) for _ in fold(char)
@@ -127,10 +135,10 @@ def _candidates(rows, read, sources, phrase, terms):
         key = row['build'], row['locator']
         if key not in sources:
             source = read(row)
-            sources[key] = source, _number_cuts(source.text)
-        source, cuts = sources[key]
+            sources[key] = source, _number_cuts(source.text), {}
+        source, cuts, ranges = sources[key]
         a, b = row['start'], row['end']
-        matches = _ranges(source.text[a:b], a, phrase, terms, cuts)
+        matches = ranges[a, b] = _ranges(source.text[a:b], a, phrase, terms, cuts)
         for left, right in matches or ((a, a + 1),):
             yield row, key, left, right
 
@@ -159,11 +167,14 @@ def ranked_passages(rows, phrase, terms, budget, partial, read) -> SearchResult:
     for row, key, left, right in _candidates(rows, read, sources, phrase, terms):
         if any(other == key and lo <= left and right <= hi for other, lo, hi, _ in spans):
             continue
-        source, cuts = sources[key]
+        source, cuts, _ = sources[key]
         text = source.text
         size = min(budget, 1024, right - left + 512)
-        start = max(0, left - (size - (right - left)) // 2)
-        end = min(len(text), start + size)
+        lo, hi = 0, len(text)
+        if isinstance(source, Page) and source.layout:
+            lo, hi = next((a, b) for a, b in source.search_ranges() if a <= left < b)
+        start = max(lo, left - (size - (right - left)) // 2)
+        end = min(hi, start + size)
         start, end = _trim(cuts, start, end)
         if start > left or end < right:
             partial = True
@@ -190,14 +201,15 @@ def ranked_passages(rows, phrase, terms, budget, partial, read) -> SearchResult:
 
     hits, offsets = [], []
     for key, start, end, row in spans:
-        source, cuts = sources[key]
+        source, cuts, ranges = sources[key]
         quote = source.text[start:end]
         if isinstance(source, Page):
             hit = source.resolve(quote, start=start)
         else:
             hit = SectionAnchor(row['document_id'], row['version'], row['extraction_id'], source.locator, start, end, quote)
         hits.append(hit)
-        offsets.append(_ranges(quote, start, phrase, terms, cuts))
+        matches = ranges.get((start, end))
+        offsets.append(matches if matches is not None else _ranges(quote, start, phrase, terms, cuts))
     status = 'partial' if partial else 'ok' if hits else 'not_found'
     return SearchResult(status, tuple(hits), tuple(offsets))
 

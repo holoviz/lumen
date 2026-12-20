@@ -24,10 +24,12 @@ from typing import TYPE_CHECKING, BinaryIO
 from uuid import uuid4
 
 from .chunking import (
-    WORD, Section, Source, fold, windows,
+    WORD, Section, Source, fold, source_windows,
 )
 from .coords import PageGeometry
-from .models import DocumentError, Page, Version
+from .models import (
+    DocumentError, LayoutSpan, Page, Version,
+)
 from .policy import unavailable
 from .retrieval import SearchResult, ranked_passages
 
@@ -117,7 +119,8 @@ def _encode(build, source):
     if isinstance(source, Page):
         locator = source.page
         g = source.geometry
-        geometry = json.dumps((g.media_box, g.crop_box, g.rotation, g.user_unit, source.page_count, source.status))
+        layout = [(s.start, s.end, s.kind, s.region) for s in source.layout]
+        geometry = json.dumps((g.media_box, g.crop_box, g.rotation, g.user_unit, source.page_count, source.status, layout))
         glyphs = json.dumps(source.quads, separators=(',', ':'), allow_nan=False)
     else:
         locator = source.locator
@@ -135,10 +138,12 @@ def _read(db, row, locator) -> Source:
     text = ''.join(line for _, line in json.loads(data['blocks']))
     if data['geometry'] is None:
         return Section(locator, text, tuple(json.loads(data['headings'])))
-    media, crop, rotation, unit, count, status = json.loads(data['geometry'])
+    media, crop, rotation, unit, count, status, *annotations = json.loads(data['geometry'])
+    layout = tuple(LayoutSpan(a, b, kind, tuple(region) if region else None)
+                   for spans in annotations for a, b, kind, region in spans)
     geometry = PageGeometry(tuple(media), tuple(crop), rotation, unit)
     glyphs = tuple(tuple(map(tuple, q)) if q else None for q in json.loads(data['glyphs']))
-    return Page(row['document_id'], row['version'], row['extraction_id'], locator, count, geometry, status, text, glyphs)
+    return Page(row['document_id'], row['version'], row['extraction_id'], locator, count, geometry, status, text, glyphs, layout)
 
 
 def _terms(words):
@@ -171,13 +176,15 @@ def _rows(build, version, sources):
             heading = _terms(WORD.findall(fold(' '.join(source.headings))))
         data = _encode(build, source)
         partial = isinstance(source, Page) and source.status == 'needs_ocr'
-        if not source.text:
-            yield data, None, partial
-        for start, end in windows(source.text):
+        locator = data[1]
+        for start, end in source_windows(source):
             literal = fold(source.text[start:end])
             words = WORD.findall(literal)
-            chunk = build, data[1], start, end, literal, _terms(words), heading, max(1, len(words))
-            yield data if start == 0 else None, chunk, partial
+            chunk = build, locator, start, end, literal, _terms(words), heading, max(1, len(words))
+            yield data, chunk, partial
+            data = None
+        if data:
+            yield data, None, partial
     if not number or (pages and pages != expected):
         raise DocumentError('incomplete', 'Expected a complete extraction.')
 
