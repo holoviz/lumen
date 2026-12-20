@@ -21,15 +21,17 @@ from panel_flowdash.ui.node_preview import hook_preview, summarize_value
 
 from lumen.flowdash import (
     COMPONENTS, DATA_ID, FILTER_ID, NODE_TIMEOUT, PREVIEW_ROWS, RESULT_LIMIT,
-    SOURCE_ID, SQL_ID, TABLE_ID, VIEW_ID, SQLNode, bind_source, check_chart,
-    check_query, compile_sql, nodes as flowdash_nodes, primed_result,
-    result_sql, set_row_ceiling, unbind_source,
+    SOURCE_ID, SOURCES_KEY, SQL_ID, TABLE_ID, VIEW_ID, SQLNode, bind_source,
+    check_chart, check_query, compile_sql, nodes as flowdash_nodes,
+    primed_result, result_sql, set_row_ceiling, unbind_source,
 )
-from lumen.flowdash.nodes import default_table
+from lumen.flowdash.nodes import ParameterNode, SourceNode, default_table
 from lumen.pipeline import Pipeline
 from lumen.sources.base import InMemorySource
 from lumen.sources.duckdb import DuckDBSource
-from lumen.tests.flowdash.util import read_output
+from lumen.tests.flowdash.util import (
+    MARKUP, assert_shown_as_text, markdown_html, read_output,
+)
 
 QUERY = "SELECT category, SUM(amount) AS total FROM sales GROUP BY category"
 SPEC = {"mark": "bar", "encoding": {"x": {"field": "category", "type": "nominal"}, "y": {"field": "total", "type": "quantitative"}}}
@@ -923,3 +925,20 @@ def test_a_copied_chain_reads_the_rows_its_original_reads():
     }
     assert rows == {"dist": [1], "mid": [1], "endq": [2], "dist_2": [1], "mid_2": [1], "endq_2": [2]}
     ops.editor.dispose()
+
+
+def test_a_parameter_node_shows_its_name_and_value_as_text():
+    assert_shown_as_text(markdown_html(ParameterNode(parameter="since", value=MARKUP)._body()))
+    # The parameter's name stays a code span, whatever backticks it holds.
+    body = markdown_html(ParameterNode(parameter=MARKUP, value=2)._body())
+    assert "<code>&lt;img src=x onerror=alert(1)&gt; $$\\style{color:red}{x}$$ `tick`</code> = 2" in body
+    assert "<code>since</code> = 2" in markdown_html(ParameterNode(parameter="since", value=2)._body())
+
+
+def test_a_source_node_shows_its_ref_as_text():
+    source = DuckDBSource(uri=":memory:", tables={"orders": "SELECT 1 AS x"}, name="shop")
+    node = SourceNode()
+    node._context = {SOURCES_KEY: {MARKUP: source}}
+    node.ref = MARKUP
+    assert node._error is None
+    assert_shown_as_text(markdown_html(node._body()))

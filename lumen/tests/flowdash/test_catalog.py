@@ -5,6 +5,7 @@ pytest.importorskip("duckdb")
 pytest.importorskip("panel_flowdash.admin.wizard")
 
 from panel_flowdash.admin import using_app
+from panel_flowdash.project import Problem
 
 from lumen.flowdash import (
     CATALOG_KEY, SOURCE_ALIASES_KEY, SOURCES_KEY, Catalog, ProjectCatalog,
@@ -18,6 +19,9 @@ from lumen.flowdash.catalog_admin import (
 from lumen.flowdash.project import PROJECT_FILE, ProjectError, load_project
 from lumen.flowdash.results import derive
 from lumen.sources.duckdb import DuckDBSource
+from lumen.tests.flowdash.util import (
+    MARKUP, assert_shown_as_text, markdown_html,
+)
 
 TABLES = {
     "orders": "SELECT * FROM (VALUES (1, 'paid', 30), (2, 'paid', 20), (3, 'open', 40)) AS t(order_id, status, amount)",
@@ -394,3 +398,16 @@ def test_only_the_actions_a_rows_menu_offers_run(project, monkeypatch):
     assert ran == []
     view._table._handle_msg({"type": "action", "row": "shop--orders", "action": "refresh"})
     assert ran == [("refresh", "shop", "orders")]
+
+
+def test_the_drawer_and_alerts_show_table_names_and_errors_as_text(tmp_path):
+    # DuckDB makes table names identifiers, but a source's ref is any text.
+    source = DuckDBSource(uri=":memory:", tables={"orders": "SELECT 1 AS x"}, name=MARKUP)
+    path = tmp_path / PROJECT_FILE
+    path.write_text("")
+    view = _settings(load_project(path, {SOURCES_KEY: {MARKUP: source}}))
+    view.open_table(MARKUP, "orders")
+    assert view._drawer.open and view._drawer_title.object == "orders"
+    assert_shown_as_text(markdown_html(view._drawer_subtitle))
+    view._show_problems([Problem(f"Could not refresh {MARKUP}")])
+    assert_shown_as_text(markdown_html(view._alert))

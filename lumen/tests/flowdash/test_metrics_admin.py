@@ -6,6 +6,7 @@ pytest.importorskip("panel_flowdash.admin.wizard")
 
 from panel_flowdash import AssetItem, MemoryAssetStore
 from panel_flowdash.admin import using_app
+from panel_flowdash.project import Problem
 from panel_flowdash.ui import WIDTH
 
 from lumen.flowdash import METRICS_KEY, SOURCES_KEY
@@ -19,6 +20,9 @@ from lumen.flowdash.metrics_admin import (
 )
 from lumen.flowdash.project import PROJECT_FILE, load_project
 from lumen.sources.duckdb import DuckDBSource
+from lumen.tests.flowdash.util import (
+    MARKUP, assert_shown_as_text, markdown_html,
+)
 
 # Two projects of two and three turbines: p_cap, the project's capacity in MW, repeats on each turbine row.
 ROWS = [
@@ -608,3 +612,15 @@ def test_the_previews_by_select_labels_each_dimension_with_its_type(project):
         column_label("year", "datetime"): "year", column_label("state", "categorical"): "state",
     }
     assert editor._dimension.value in ("year", "state")
+
+
+def test_the_section_shows_problems_as_text(project):
+    app = Admin(store=MemoryAssetStore())
+    with using_app(app):
+        view = MetricsSettings(project)
+    view._show_problems([Problem(f"The data has no table {MARKUP!r}.")])
+    assert_shown_as_text(markdown_html(view._alert))
+    view.open_metric(None)
+    view._editor.load("capacity", {**CAPACITY, "table": MARKUP})
+    assert not view.save()
+    assert_shown_as_text(markdown_html(view.__panel__()))

@@ -37,6 +37,9 @@ from lumen.flowdash.uploads import (
 )
 from lumen.flowdash.uploads_admin import uploads_settings
 from lumen.sources.duckdb import DuckDBSource
+from lumen.tests.flowdash.util import (
+    MARKUP, assert_shown_as_text, markdown_html,
+)
 
 CSV = b"region,revenue\nNorth,120.5\nSouth,98\n"
 
@@ -717,3 +720,13 @@ def test_the_catalog_switch_applies_to_uploaded_tables(project, uploads):
     context = {SOURCES_KEY: uploads.sources, CATALOG_KEY: ProjectCatalog(project)}
     set_assistant(project, "sales", "sales", False, app=App(admin=True))
     assert hidden_tables(uploads.sources["sales"], context) == {"sales"}
+
+
+def test_the_dialog_shows_a_chosen_files_name_as_text(uploads):
+    dialog = UploadDialog(uploads, App())
+    dialog.open()
+    dialog.choose(CSV, f"{MARKUP}.csv")
+    assert_shown_as_text(markdown_html(dialog._chosen))
+    dialog.choose(CSV, f"{MARKUP}.txt")
+    assert dialog._alert.visible
+    assert_shown_as_text(markdown_html(dialog._alert))

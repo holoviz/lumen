@@ -24,6 +24,7 @@ from panel_agents import events as ev
 from panel_flowdash import FlowDash
 from panel_flowdash.agent import DashboardOps
 from panel_flowdash.routing import trailing_slash_redirect
+from panel_flowdash.ui.text import escape_markdown
 
 from lumen.command.serve import LumenServe
 from lumen.config import config
@@ -1246,7 +1247,7 @@ def test_a_source_the_host_passes_keeps_its_name(served):
     ops = DashboardOps(first)
     ops.add_node(SOURCE_ID, {"ref": "warehouse_db"}, name="w")
     node = first.node_component(ops.instance_id("w"))
-    assert node._body().object == "warehouse_db: t"
+    assert node._body().object == escape_markdown("warehouse_db: t")
 
 
 METRICS = """\

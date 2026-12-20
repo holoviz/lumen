@@ -65,7 +65,9 @@ from panel_flowdash import (
 )
 from panel_flowdash.dataflow_engine import failure_text
 from panel_flowdash.selection import SELECTION_TYPE, Selection
-from panel_flowdash.ui.text import text_alert
+from panel_flowdash.ui.text import (
+    code_span, escape_markdown, markdown_pane, text_alert,
+)
 from panel_flowdash.util import is_failure
 
 from ..data import predicates as P
@@ -2211,7 +2213,8 @@ class SourceNode(LumenNode):
         source = self._object
         if source is None:
             return pn.ui.Markdown("No source")
-        return pn.ui.Markdown(f"{self.ref}: {', '.join(authorized_tables(source, self._context))}")
+        tables = ", ".join(authorized_tables(source, self._context))
+        return markdown_pane(escape_markdown(f"{self.ref}: {tables}"))
 
     def __flowdash_preview__(self, output: str | None = None) -> pd.DataFrame | str | None:
         if self._error is not None or self._object is None:
@@ -2633,7 +2636,7 @@ class PipelineNode(GlobalFilterTarget, LumenNode):
     def _body(self):
         pipeline = self._object
         if pipeline is None:
-            return pn.ui.Markdown(self._waiting)
+            return markdown_pane(escape_markdown(self._waiting))
         preview = fetch(self._shown(pipeline), PREVIEW_ROWS)
         return data_table(preview)
 
@@ -3170,7 +3173,7 @@ class ParameterNode(LumenNode):
     def _body(self):
         if self._object is None:
             return pn.ui.Markdown("Pick a parameter")
-        return pn.ui.Markdown(", ".join(f"`{k}` = {v!r}" for k, v in self._object.items()))
+        return markdown_pane(", ".join(f"{code_span(k)} = {escape_markdown(repr(v))}" for k, v in self._object.items()))
 
 
 @register(

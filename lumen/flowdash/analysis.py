@@ -52,7 +52,7 @@ import param
 
 from panel_flowdash import dashboard_context, register
 from panel_flowdash.dataflow_engine import failure_text
-from panel_flowdash.ui.text import text_alert
+from panel_flowdash.ui.text import escape_markdown, markdown_pane, text_alert
 from panel_flowdash.util import is_failure
 
 from ..pipeline import Pipeline
@@ -829,7 +829,7 @@ class AnalysisNode(GlobalFilterTarget, LumenNode):
             preview = fetch(result.pipeline, PREVIEW_ROWS)
             body = data_table(preview)
         else:
-            return pn.ui.Markdown(f"{self.analysis}: no output")
+            return markdown_pane(f"{escape_markdown(self.analysis)}: no output")
         return body
 
     def __flowdash_provenance__(self, via: Sequence[Mapping[str, Any]] = ()) -> dict[str, str] | None:

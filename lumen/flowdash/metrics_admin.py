@@ -44,6 +44,7 @@ from panel_flowdash.ui import (
     BREAKPOINTS, COLUMN_ICON_CSS, WIDTH, DataTable, chip as ui_chip,
     column_label, style_chip,
 )
+from panel_flowdash.ui.text import escape_markdown
 from panel_flowdash.value_text import error_text
 from ruamel.yaml import YAML
 from ruamel.yaml.error import YAMLError
@@ -786,7 +787,9 @@ class MetricsSettings(Viewer):
         return metric_usage(visible_dashboards(self._app))
 
     def _show_problems(self, problems: Sequence[Problem]):
-        self._alert.param.update(object="\n\n".join(p.message for p in masked(problems)), visible=bool(problems))
+        self._alert.param.update(
+            object="\n\n".join(escape_markdown(p.message) for p in masked(problems)), visible=bool(problems),
+        )
 
     def _notify(self, message: str):
         if self._app is not None:
@@ -843,7 +846,7 @@ class MetricsSettings(Viewer):
         n = len(statuses)
         n_dbt = sum(s.origin == DBT_ORIGIN for s in statuses)
         dbt_note = f" ({n_dbt} from dbt)" if n_dbt else ""
-        self._count.object = f"{n} metric{'' if n == 1 else 's'}{dbt_note} in {where}"
+        self._count.object = escape_markdown(f"{n} metric{'' if n == 1 else 's'}{dbt_note} in {where}")
         refs = list(dict.fromkeys(str(s.spec.get("source")) for s in statuses if s.spec.get("source")))
         failing = [s for s in statuses if s.check != "valid"]
         counts = {"all": n, f"origin:{DBT_ORIGIN}": n_dbt, "problems": len(failing)}
@@ -877,7 +880,8 @@ class MetricsSettings(Viewer):
             self._render_banner(failing, usage)
             if self._general:
                 self._alert.param.update(
-                    object="The project file's metrics have problems: " + " ".join(self._general), visible=True,
+                    object=escape_markdown("The project file's metrics have problems: " + " ".join(self._general)),
+                    visible=True,
                 )
 
     def _render_banner(self, failing: Sequence[MetricStatus], usage: Mapping[str, Sequence[DashboardRef]]):
@@ -1079,14 +1083,14 @@ class MetricsSettings(Viewer):
         with pn.io.hold():
             self._drawer_alert.visible = False
             if readonly_status is not None:
-                self._drawer_title.object = title or f"{name} (from {readonly_status.origin})"
-                self._drawer_subtitle.object = f"Inherited from {readonly_status.origin} (read-only)."
+                self._drawer_title.object = escape_markdown(title or f"{name} (from {readonly_status.origin})")
+                self._drawer_subtitle.object = escape_markdown(f"Inherited from {readonly_status.origin} (read-only).")
                 self._set_editor_readonly(True)
                 self._editor.load(name or "", readonly_status.spec)
             else:
-                self._drawer_title.object = title or (
+                self._drawer_title.object = escape_markdown(title or (
                     "New metric" if name is None else f"Edit {name}" if self.editable else name
-                )
+                ))
                 self._drawer_subtitle.object = HELP
                 self._set_editor_readonly(False)
                 self._editor.load(name or "", section[name] if name is not None else spec)
@@ -1122,7 +1126,10 @@ class MetricsSettings(Viewer):
         if problems:
             general = self._editor.show_problems(problems)
             self._drawer_alert.param.update(
-                object="\n\n".join(general) if general else "Fix the fields marked below, then save again.",
+                object=(
+                    "\n\n".join(map(escape_markdown, general)) if general
+                    else "Fix the fields marked below, then save again."
+                ),
                 visible=True,
             )
             return False
@@ -1244,7 +1251,9 @@ class MetricsSettings(Viewer):
         _, name, base = self._pending
         problems = delete_metric(self.project, name, app=self._app if self.editable else None, base=base)
         if problems:
-            self._dialog_alert.param.update(object="\n\n".join(p.message for p in problems), visible=True)
+            self._dialog_alert.param.update(
+                object="\n\n".join(escape_markdown(p.message) for p in problems), visible=True,
+            )
             return False
         if self.selected == name:
             self.close_metric()

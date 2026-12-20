@@ -31,6 +31,7 @@ from panel.viewable import Viewer
 from panel_flowdash.admin import cell
 from panel_flowdash.sidebar import SECTION_NAV_CLASS
 from panel_flowdash.ui import BREAKPOINTS, page_column
+from panel_flowdash.ui.text import escape_markdown, text_typography
 
 from .markup import esc
 
@@ -155,13 +156,13 @@ def _update_menu(menu: pn.ui.MenuList, items: list[dict[str, t.Any]], active: tu
 def _heading(title: str, description: str, *actions: t.Any) -> pn.ui.Column:
     return pn.ui.Column(
         pn.ui.Row(
-            pn.ui.Typography(title, variant="h4", margin=0, sx=_TITLE_SX, css_classes=["lumen-data-title"]),
+            text_typography(title, variant="h4", margin=0, sx=_TITLE_SX, css_classes=["lumen-data-title"]),
             pn.ui.HSpacer(),
             *actions,
             margin=0, sizing_mode="stretch_width", sx={"alignItems": "center", "gap": "8px"},
         ),
-        pn.ui.Typography(description, variant="body2", margin=(4, 0, 0, 0),
-                        sx={"color": "text.secondary", "letterSpacing": "0.25px"}),
+        text_typography(description, variant="body2", margin=(4, 0, 0, 0),
+                       sx={"color": "text.secondary", "letterSpacing": "0.25px"}),
         margin=(0, 0, 16, 0), sizing_mode="stretch_width",
     )
 
@@ -394,8 +395,8 @@ class DataPage(Viewer):
             for s in self.sources
         ]
         with pn.io.hold():
-            self._summary_text.object = self._summary()
-            self._footer_text.object = self._footer()
+            self._summary_text.object = escape_markdown(self._summary())
+            self._footer_text.object = escape_markdown(self._footer())
             _update_menu(self._pages_menu, nav_items, active)
             _update_menu(
                 self._sources_menu, source_items,
