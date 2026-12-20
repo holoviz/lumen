@@ -61,7 +61,25 @@ DENIED_FUNCTIONS = frozenset({
     "current_database", "current_catalog", "current_schema", "current_schemas", "version",
     "pragma_version", "pragma_platform", "duckdb_settings", "set_config", "getvariable",
     "fts3_tokenizer", "current_query", "txid_current", "current_role",
+    # PostgreSQL: files on the database server, other databases, and the
+    # contents or definitions of tables the query does not name
+    "pg_read_file", "pg_read_binary_file", "pg_stat_file", "pg_file_write", "pg_logdir_ls",
+    "lo_import", "lo_export", "lo_get", "lo_open", "loread", "lo_from_bytea",
+    "pg_get_viewdef", "pg_get_functiondef", "pg_get_ruledef", "pg_get_triggerdef",
+    "pg_reload_conf", "pg_terminate_backend", "pg_cancel_backend",
+    # DuckDB: the secrets the engine holds
+    "which_secret",
 })
+
+# Families of the denied functions above, by name prefix or suffix, e.g.
+# query_to_xml and table_to_xmlschema, pg_ls_dir and pg_ls_logdir, or dblink_exec.
+DENIED_PREFIXES = ("pg_ls_", "dblink", "lo_", "system$")
+DENIED_SUFFIXES = ("_to_xml", "_to_xmlschema", "_to_xml_and_xmlschema")
+
+
+def denied_function(name: str) -> bool:
+    """Whether a query may not call the scalar function ``name`` (lowercase)."""
+    return name in DENIED_FUNCTIONS or name.startswith(DENIED_PREFIXES) or name.endswith(DENIED_SUFFIXES)
 
 _CANDIDATE_BINDINGS_RE = re.compile(r'Candidate bindings:\s*(?::\s*)?"([^"]+)"')
 _LINE_BLOCK_RE = re.compile(
@@ -448,7 +466,7 @@ def check_query(
     tables (bare, or qualified with DuckDB's default ``main`` schema and
     ``memory`` catalog), CTEs of its own, or the table functions and files the
     declared tables are defined by, and that calls none of the scalar
-    functions in ``DENIED_FUNCTIONS``. Other scalar functions are not
+    functions ``denied_function`` names. Other scalar functions are not
     restricted.
 
     The tables an error lists or suggests are only those the session in
@@ -465,10 +483,11 @@ def check_query(
         raise ValueError("The query reads no table. Select from the source's tables instead of returning literal values.")
     for func in parsed.find_all(exp.Func):
         func_name = _function_name(func)
-        if func_name in DENIED_FUNCTIONS:
+        if denied_function(func_name):
             line, column, end_column = _locate_token(sql, func_name, dialect=dialect, is_call=True)
             raise _DiagnosticError(CheckDiagnostic(
-                f"The query calls {func_name}(), which reads the engine's settings or environment.",
+                f"The query calls {func_name}(), which reads the engine's settings, environment, "
+                "files or tables the query does not name.",
                 line=line,
                 column=column,
                 end_column=end_column,

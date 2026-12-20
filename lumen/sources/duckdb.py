@@ -31,6 +31,8 @@ from .base import (
 )
 
 if TYPE_CHECKING:
+    from collections.abc import Sequence
+
     import pandas as pd
     import polars as pl
     import pyarrow as pa
@@ -222,6 +224,36 @@ class DuckDBSource(BaseSQLSource):
     @property
     def connection(self):
         return self._connection
+
+    def lock_down(self, directories: Sequence[str | os.PathLike]) -> None:
+        """
+        Confine SQL run on this source's connection to reading the files
+        under ``directories``: no other file, no network, no extension
+        installed or loaded and no secret stored, with the configuration
+        locked so no query can lift it. Views created before keep working.
+        Raises if the connection cannot be confined (DuckDB before 1.3 has
+        no ``allowed_directories``), so a caller never uses one left half-open.
+
+        Every source sharing the connection is confined with it.
+        """
+        allowed = []
+        for directory in directories:
+            # DuckDB compares the paths as written, so a view reading a relative path needs the relative form too
+            for path in {os.path.normpath(directory), os.path.abspath(directory), os.path.realpath(directory)}:
+                allowed.append(path.rstrip(os.sep) + os.sep)
+        listed = ", ".join("'{}'".format(path.replace("'", "''")) for path in allowed)
+        with self._connection.cursor() as cursor:
+            for statement in (
+                "SET autoinstall_known_extensions = false",
+                "SET autoload_known_extensions = false",
+                "SET allow_community_extensions = false",
+                "SET allow_unsigned_extensions = false",
+                "SET allow_persistent_secrets = false",
+                f"SET allowed_directories = [{listed}]",
+                "SET enable_external_access = false",
+                "SET lock_configuration = true",
+            ):
+                cursor.execute(statement)
 
     def _create_view(self, name: str, body: str) -> str | None:
         """Create a view `name` defined by `body`, returning its quoted name or None on failure."""

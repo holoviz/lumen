@@ -487,10 +487,10 @@ def parse_expression(text: str, dialect: str | None = None) -> exp.Expression:
     return _parse(text, dialect).copy()
 
 
-def _denied() -> frozenset[str]:
-    from .checks import DENIED_FUNCTIONS
+def _denied(name: str) -> bool:
+    from .checks import denied_function
 
-    return DENIED_FUNCTIONS
+    return denied_function(name)
 
 
 def _function_name(func: exp.Func) -> str:
@@ -518,8 +518,8 @@ def check_expression(text: str, aggregate: bool, dialect: str | None = None) -> 
         if not isinstance(star.parent, exp.Count):
             raise ValueError("may only use * inside COUNT(*)")
     for func in parsed.find_all(exp.Func):
-        if _function_name(func) in _denied():
-            raise ValueError(f"calls {_function_name(func)}(), which reads the engine's settings or environment")
+        if _denied(_function_name(func)):
+            raise ValueError(f"calls {_function_name(func)}(), which reads the engine's settings, environment, files or other tables")
     for column in parsed.find_all(exp.Column):
         if column.table:
             raise ValueError(f"names {column.sql()}; name the table's columns without a table")

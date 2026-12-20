@@ -206,3 +206,37 @@ def test_extract_sql_error_location_widens_a_single_caret_to_its_token():
 
     assert (probed.line, probed.column, probed.end_column) == (5, 7, 13)
     assert (direct.line, direct.column, direct.end_column) == (5, 7, 13)
+
+
+class PostgresSource(DuckDBSource):
+    """Checked as PostgreSQL SQL; the checks only parse the query, so it is never run on PostgreSQL."""
+
+    dialect = "postgres"
+
+
+@pytest.mark.parametrize("call", [
+    "query_to_xml('SELECT * FROM salaries', true, true, '')",
+    "table_to_xml('salaries', true, true, '')",
+    "schema_to_xml('public', true, true, '')",
+    "database_to_xml(true, true, '')",
+    "cursor_to_xml('c', 10, true, true, '')",
+    "pg_read_file('/etc/passwd')",
+    "pg_read_binary_file('/etc/passwd')",
+    "pg_ls_dir('.')",
+    "pg_stat_file('postgresql.conf')",
+    "lo_import('/etc/passwd')",
+    "lo_get(16384)",
+    "dblink('host=internal', 'SELECT 1')",
+    "pg_get_viewdef('salaries_view')",
+])
+def test_check_query_refuses_postgres_functions_that_read_other_tables_or_files(call):
+    source = PostgresSource(uri=":memory:", tables={"sales": "SELECT 1 AS revenue"})
+    with pytest.raises(ValueError, match=r"calls \w+\(\)"):
+        check_query(f"SELECT revenue, {call} AS leaked FROM sales", source)
+    check_query("SELECT revenue, upper('x') AS label FROM sales", source)
+
+
+def test_check_query_refuses_duckdb_secret_lookups():
+    source = DuckDBSource(uri=":memory:", tables={"sales": "SELECT 1 AS revenue"})
+    with pytest.raises(ValueError, match=r"calls which_secret\(\)"):
+        check_query("SELECT revenue, which_secret('s3://bucket/x', 's3') AS s FROM sales", source)

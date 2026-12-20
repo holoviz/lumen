@@ -33,7 +33,8 @@ handler has the signature of Lumen AI's ``upload_handlers``:
 
 ``alias`` is the source's ref and the table name the uploader picked,
 ``filename`` the uploaded file's name with its extension, and ``context``
-holds the stored file's ``path``, the upload's own ``directory`` for any
+holds the stored file's ``path`` (named ``data.<extension>``, never by
+the uploaded name), the upload's own ``directory`` for any
 files the handler derives from it, and the Excel ``sheet`` picked, if
 any. CSV, TSV, Parquet, JSON, JSON Lines and Excel are registered here;
 a package adds a type with ``register_upload_handler``, an entry point in
@@ -88,6 +89,7 @@ ENTRY_POINT_GROUP = "lumen.upload_handlers"
 
 UPLOAD_DIR = "uploads"
 MANIFEST = "manifest.json"
+STORED_STEM = "data"
 # Where deleted uploads wait, inside the uploads folder, and for how many days, so a backup
 # taken shortly before a delete stays consistent and a delete by mistake can be undone.
 TRASH = ".trash"
@@ -190,6 +192,15 @@ def upload_formats(handlers: Mapping[str, t.Any] | None = None) -> dict[str, Upl
 
 def _slug(text: str) -> str:
     return re.sub(r"\W+", "_", str(text)).strip("_").lower()
+
+
+def stored_name(upload: Upload) -> str:
+    """
+    The name ``upload``'s file is kept under in its folder. The name it was
+    uploaded as is only shown: a handler that reads the file by its path,
+    e.g. into SQL, then never sees what the person uploading chose.
+    """
+    return f"{STORED_STEM}.{re.sub(r'[^a-z0-9]+', '', upload.format.lower()) or 'bin'}"
 
 
 def read_file(context: dict[str, t.Any], file: t.BinaryIO, alias: str, filename: str) -> Source:
@@ -740,20 +751,35 @@ class Uploads:
 
     def _read(self, upload: Upload, content: bytes | None = None, directory: Path | None = None) -> Source:
         """The source ``upload``'s handler reads from its stored file, named by its ref."""
+        from ..sources.duckdb import DuckDBSource
+
         upload_format = self.formats.get(upload.format)
         if upload_format is None:
             raise UploadError(f"No upload handler reads .{upload.format} files.")
-        directory = self.folder(upload) if directory is None else directory
-        path = directory / upload.filename
+        if directory is None:
+            directory = self.folder(upload)
+            self._rename_legacy_file(upload, directory)
+        path = directory / stored_name(upload)
         if content is None:
             content = path.read_bytes()
         context = {"path": path, "directory": directory, "sheet": upload.sheet, "user": upload.uploaded_by}
         source = upload_format.handler(context, io.BytesIO(content), upload.ref, upload.filename)
         if source is None:
             raise UploadError(f"{upload.filename} could not be read as {upload_format.label}.")
+        if isinstance(source, DuckDBSource):
+            # Queries on an upload, the assistant's included, may read its own files and nothing else.
+            source.lock_down([directory])
         with param.edit_constant(source):
             source.name = upload.ref
         return source
+
+    @staticmethod
+    def _rename_legacy_file(upload: Upload, directory: Path) -> None:
+        """Move a file kept under the name it was uploaded as to its stored name, so it is read by that name."""
+        stored = directory / stored_name(upload)
+        legacy = directory / Path(upload.filename).name
+        if not stored.exists() and legacy != stored and legacy.is_file():
+            legacy.rename(stored)
 
     def _check(self, source: Source) -> list[str]:
         """The tables of ``source``, each read once, so a file that cannot be read is refused now."""
@@ -881,7 +907,7 @@ class Uploads:
         )
         with tempfile.TemporaryDirectory(prefix="lumen-preview-") as scratch:
             directory = Path(scratch)
-            (directory / filename).write_bytes(content)
+            (directory / stored_name(upload)).write_bytes(content)
             try:
                 source = self._read(upload, content, directory)
                 tables = listed_tables(source)
@@ -925,7 +951,7 @@ class Uploads:
             directory = self.folder(upload)
             directory.mkdir(parents=True)
         try:
-            (directory / filename).write_bytes(content)
+            (directory / stored_name(upload)).write_bytes(content)
             source = self._read(upload, content)
             upload.tables = self._check(source)
         except Exception as exc:
