@@ -328,7 +328,6 @@ def test_page_read_checks_the_pixel_limit():
 
 def test_helper_reports_memory_over_its_cap():
     import subprocess
-    import sys
 
     result = subprocess.run(
         [sys.executable, '-I', pdf.__file__, 'page', '1', str(pdf.MAX_PIXELS), str(1024**2), '10'],
