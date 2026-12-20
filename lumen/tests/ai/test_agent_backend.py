@@ -1206,6 +1206,40 @@ async def test_a_change_to_what_a_session_is_for_starts_a_new_one_with_only_the_
         assert before.requests[sent:] == []
 
 
+async def test_a_derived_alias_changes_nothing_the_parents_chat_answers():
+    parent = DuckDBSource(
+        uri=":memory:", tables=TABLES, initializers=["CREATE TABLE new_data AS SELECT 'east' AS region, 900 AS amount"],
+    )
+    # Each chat's session describes the table before its first query
+    model = Scripted(
+        DESCRIBE, *total_turn("Reply-a", "a"), DESCRIBE, *total_turn("Reply-b", "b"),
+        *total_turn("Reply-c", "c"), *total_turn("Reply-d", "d"),
+    )
+    parent_chat = chat(parent, llm=model.model)
+    totals = [(await parent_chat.aask("Total?")).pipeline.data["total"].tolist()]
+    derived = parent.create_sql_expr_source({"orders": "new_data"}, materialize=False)
+    derived_chat = chat(derived, llm=model.model)
+    for conversation in (derived_chat, parent_chat, derived_chat):
+        totals.append((await conversation.aask("Total now?")).pipeline.data["total"].tolist())
+    assert totals == [[35], [900], [35], [900]]
+
+
+def test_the_catalog_state_keeps_no_source_alive():
+    import gc
+    import weakref
+
+    from lumen.ai.answer import _refresh_catalog
+
+    refs = []
+    for _ in range(3):
+        source = DuckDBSource(uri=":memory:", tables=TABLES)
+        _refresh_catalog(source)
+        refs.append(weakref.ref(source))
+    del source
+    gc.collect()
+    assert [ref() for ref in refs] == [None, None, None]
+
+
 async def test_changing_a_filter_value_changes_what_the_next_turn_reads():
     from lumen.filters.base import ConstantFilter
 
@@ -1841,7 +1875,8 @@ def _orders_file(path):
 @pytest.mark.parametrize("via", ["replaced view", "another source on the file", "an initializer on the file"])
 async def test_a_change_through_another_lumen_source_misses_the_cache(tmp_path, cached, via):
     if via == "replaced view":
-        source = DuckDBSource(uri=":memory:", tables=TABLES)
+        # Reads the connection's view; a source that defines the table itself keeps reading its own definition
+        source = DuckDBSource(uri=":memory:", tables=["orders"], initializers=[f"CREATE VIEW orders AS {TABLES['orders']}"])
     else:
         source = _orders_file(tmp_path / "orders.duckdb")
     model = Scripted(DESCRIBE, *total_turn("35.", "a"), DESCRIBE, *total_turn("6.", "b"))

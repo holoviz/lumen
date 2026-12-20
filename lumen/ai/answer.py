@@ -642,7 +642,7 @@ def _reads_whole_table(pipeline: Pipeline) -> bool:
     )
 
 
-class _Unknown:
+class _UnknownPart:
     """A part of a data state that could not be read: equal to nothing, so the state counts as changed."""
 
     __slots__ = ()
@@ -654,15 +654,15 @@ class _Unknown:
         return id(self)
 
     def __repr__(self) -> str:
-        return "_Unknown()"
+        return "_UnknownPart()"
 
 
-def _digest(value: Any) -> bytes | _Unknown:
-    """A digest of value's contents, else _Unknown."""
+def _digest(value: Any) -> bytes | _UnknownPart:
+    """A digest of value's contents, else _UnknownPart."""
     try:
         return _generate_hash(value)
     except Exception:
-        return _Unknown()
+        return _UnknownPart()
 
 
 def _component_state(component: param.Parameterized) -> tuple:
@@ -692,14 +692,14 @@ def _data_state(data: Source | Pipeline) -> tuple:
     What decides the rows a question of data reads, as it is now: the
     settings and cache generation of each source involved and, for a
     Pipeline, its own state (see _pipeline_state) and that of the pipelines
-    it chains from. It holds an _Unknown, and equals no other state, when a
+    it chains from. It holds an _UnknownPart, and equals no other state, when a
     part could not be read.
     """
     if not isinstance(data, Pipeline):
         try:
             settings = data._get_source_hash()
         except Exception:
-            settings = _Unknown()
+            settings = _UnknownPart()
         return (Same(data), settings, getattr(data, "_cache_generation", 0))
     states, pipeline = [], data
     while pipeline is not None:
@@ -711,7 +711,7 @@ def _data_state(data: Source | Pipeline) -> tuple:
 def _state_key(state: tuple) -> str | None:
     """state as a cache key part; None when a part of it is unknown, so nothing is cached under it."""
     text = repr(state)
-    return None if "_Unknown()" in text else hashlib.sha256(text.encode()).hexdigest()
+    return None if "_UnknownPart()" in text else hashlib.sha256(text.encode()).hexdigest()
 
 
 def _resolve(data: DataT | Pipeline) -> tuple[Source, set[str] | None]:
@@ -1087,7 +1087,8 @@ def _data_backend(
     )
 
 
-# The state of each source's data when its catalog and statistics were last read for a question
+# The state of each source's data (settings hash, cache generation and mirror revision)
+# when its catalog and statistics were last read for a question
 _catalog_states: weakref.WeakKeyDictionary[Source, tuple] = weakref.WeakKeyDictionary()
 
 
@@ -1101,7 +1102,8 @@ def _refresh_catalog(source: Source) -> None:
     """
     from ..flowdash.metadata import invalidate_source
 
-    state = (_data_state(source), data_revision(source))
+    # Without the Same(source) _data_state starts with: the value must not hold its weak key alive
+    state = (*_data_state(source)[1:], data_revision(source))
     previous = _catalog_states.get(source)
     if previous is not None and previous != state:
         invalidate_source(source, tables=source.get_tables())

@@ -251,6 +251,8 @@ class DuckDBSource(BaseSQLSource):
                 self._run_initializer(init)
 
         self._processing_tables = False
+        # The view each of this source's tables reads, by folded name: its quoted name and body
+        self._own_views: dict[str, tuple[str, str]] = {}
         self._process_tables()
         # Queries name the views, so a change to a table's definition has to reach them
         self.param.watch(self._tables_changed, 'tables')
@@ -336,6 +338,12 @@ class DuckDBSource(BaseSQLSource):
                 processed_tables[table_alias] = sql_expr
 
             self.tables = processed_tables
+            # A table no longer defined here has no view of its own
+            defined = {
+                _fold_ident(t[1:-1].replace('""', '"') if len(t) > 1 and t[0] == t[-1] == '"' else t)
+                for t in processed_tables
+            }
+            self._own_views = {key: view for key, view in self._own_views.items() if key in defined}
         self._processed_tables = dict(self.tables) if isinstance(self.tables, dict) else None
 
         if (
@@ -377,11 +385,38 @@ class DuckDBSource(BaseSQLSource):
             return
         quoted = name if name.startswith('"') and name.endswith('"') else f'"{name}"'
         unquoted = quoted[1:-1].replace('""', '"')
+        key = _fold_ident(unquoted)
+        own = self._own_views.pop(key, None)
         lock, created = self._views
         with lock:
-            if created.pop(_fold_ident(unquoted), None) is not None:
+            # Another source's later definition of the name stays on the connection
+            if own is not None and created.get(key) == own[1]:
+                del created[key]
                 with self._writing():
                     self._drop_relation('VIEW', unquoted)
+
+    def _query_cursor(self):
+        """
+        A cursor for a query on this source: its tables as defined now and, for each one whose
+        view on the connection another source has since redefined, e.g. one made by
+        create_sql_expr_source, a temporary view of its own definition on this cursor only.
+        A name a frame or mirror has since replaced reads what replaced it, as before.
+        """
+        self._sync_tables()
+        cursor = self._connection.cursor()
+        lock, created = self._views
+        with lock:
+            shadowed = [
+                (quoted, body) for key, (quoted, body) in self._own_views.items()
+                if created.get(key) not in (None, body)
+            ]
+        try:
+            for quoted, body in shadowed:
+                cursor.execute(f"CREATE OR REPLACE TEMP VIEW {quoted} AS {body}")
+        except Exception:
+            cursor.close()
+            raise
+        return cursor
 
     def _sync_tables(self) -> None:
         """Bring the views in line with a tables mapping edited in place since it was processed."""
@@ -543,6 +578,7 @@ class DuckDBSource(BaseSQLSource):
         try:
             with lock:
                 if (previous := created.get(key)) == body:
+                    self._own_views[key] = (quoted, body)
                     return quoted
                 with self._connection.cursor() as cursor:
                     # Counted as a write unless the view is provably new: another source,
@@ -558,6 +594,7 @@ class DuckDBSource(BaseSQLSource):
                     with nullcontext() if new else self._writing():
                         cursor.execute(f"CREATE OR REPLACE VIEW {quoted} AS {body}")
                 created[key] = body
+                self._own_views[key] = (quoted, body)
         except Exception as e:
             # Queries naming the table then fail with a catalog error that
             # hides this cause, so surface it here.
@@ -573,8 +610,7 @@ class DuckDBSource(BaseSQLSource):
         return next((table for table in self.get_tables() if _fold_ident(table) == _fold_ident(name)), name)
 
     async def execute_with_timeout(self, sql_query: str, timeout: float | None, fetch: bool = False):
-        self._sync_tables()
-        cursor = self._connection.cursor()
+        cursor = self._query_cursor()
         timed_out = threading.Event()
 
         def run():
@@ -1105,8 +1141,7 @@ class DuckDBSource(BaseSQLSource):
         return crs.pop() if len(crs) == 1 else None
 
     def execute(self, sql_query: str, params: list | dict | None = None, *args, **kwargs):
-        self._sync_tables()
-        with self._connection.cursor() as cursor:
+        with self._query_cursor() as cursor:
             return self._fetch_df(cursor, sql_query, params)
 
     def fetch(self, sql_query: str, params: list | dict | None = None, backend: str | None = None):
@@ -1120,8 +1155,7 @@ class DuckDBSource(BaseSQLSource):
         5M row table fetching arrow rather than pandas is an order of
         magnitude quicker and allocates less than half the memory.
         """
-        self._sync_tables()
-        with self._connection.cursor() as cursor:
+        with self._query_cursor() as cursor:
             return self._fetch_df(
                 cursor, sql_query, params, date_as_object=True,
                 backend=backend or self.dataframe_backend,

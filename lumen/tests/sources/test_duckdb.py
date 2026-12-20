@@ -2344,6 +2344,39 @@ def test_a_redefined_table_reads_the_new_definition(tmp_path, definition, assign
     assert source.execute('SELECT SUM(amount) AS s FROM orders')['s'].tolist() == [900]
 
 
+PARENT_ORDERS = "SELECT * FROM (VALUES ('north', 15), ('south', 20)) AS t(region, amount)"
+
+
+@pytest.mark.parametrize("definition", ["new_data", "SELECT * FROM new_data", "WITH n AS (SELECT * FROM new_data) SELECT * FROM n"])
+async def test_a_derived_source_redefining_a_table_leaves_the_parents_reads_alone(definition):
+    parent = DuckDBSource(
+        uri=':memory:', tables={'orders': PARENT_ORDERS},
+        initializers=["CREATE TABLE new_data AS SELECT 'east' AS region, 900 AS amount"],
+    )
+    query = 'SELECT SUM(amount) AS s FROM orders'
+    assert parent.execute(query)['s'].tolist() == [35]
+    derived = parent.create_sql_expr_source({'orders': definition}, materialize=False)
+    for _ in range(2):
+        # Alternating, through every way a query reaches the connection
+        for source, total in ((parent, 35), (derived, 900), (parent, 35)):
+            assert source.execute(query)['s'].tolist() == [total]
+            assert source.fetch(query)['s'].tolist() == [total]
+            assert (await source.execute_with_timeout(query, None, fetch=True))['s'].tolist() == [total]
+            assert source.get('orders')['amount'].sum() == total
+
+
+def test_a_derived_source_keeps_its_definition_when_the_parent_redefines_the_table():
+    parent = DuckDBSource(
+        uri=':memory:', tables={'orders': PARENT_ORDERS},
+        initializers=["CREATE TABLE new_data AS SELECT 'east' AS region, 900 AS amount"],
+    )
+    derived = parent.create_sql_expr_source({'other': 'SELECT 1 AS x'}, materialize=False)
+    parent.tables = {'orders': 'SELECT * FROM new_data'}
+    query = 'SELECT SUM(amount) AS s FROM orders'
+    assert parent.execute(query)['s'].tolist() == [900]
+    assert derived.execute(query)['s'].tolist() == [35]
+
+
 def test_a_table_redefined_as_itself_drops_the_old_view():
     source = DuckDBSource(uri=':memory:', tables={'orders': 'SELECT * FROM (VALUES (35)) AS v(amount)'})
     source.tables['orders'] = 'orders'
