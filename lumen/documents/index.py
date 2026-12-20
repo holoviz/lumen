@@ -24,7 +24,7 @@ from collections.abc import (
     Callable, Iterable, Iterator, Sequence,
 )
 from contextlib import contextmanager
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from itertools import batched
 from typing import TYPE_CHECKING, BinaryIO
 from uuid import uuid4
@@ -41,6 +41,7 @@ from .policy import unavailable
 from .retrieval import SearchResult, ranked_passages
 
 if TYPE_CHECKING:
+    from .embeddings import SemanticIndex
     from .store import SQLiteStore, Target
 
 type Check = Callable[[sqlite3.Connection], None]
@@ -84,7 +85,9 @@ _RANK = '''
         FROM scope JOIN passage_builds USING (extraction_id)
     ), hits AS MATERIALIZED (
         SELECT c.id, term.value, c.tokens,
-               occurrences(c.body, term.value) + 0.5 * occurrences(c.heading, term.value) AS tf
+               (length(c.body) - length(replace(c.body, ' ' || term.value || ' ', '')) +
+                0.5 * (length(c.heading) - length(replace(c.heading, ' ' || term.value || ' ', ''))))
+                / (length(term.value) + 2) AS tf
         FROM json_each(:terms) term CROSS JOIN passage_fts f
         JOIN passage_chunks c ON c.id = f.rowid
         JOIN passage_builds b USING (build) JOIN scope USING (extraction_id)
@@ -96,10 +99,10 @@ _RANK = '''
                tf * 2.2 / (tf + 1.2 * (0.25 + 0.75 * tokens / avg_len))) AS score
         FROM frequencies CROSS JOIN corpus GROUP BY id
     )
-    SELECT s.*, c.build, c.locator, c.start, c.end
+    SELECT s.*, c.id, c.build, c.locator, c.start, c.end
     FROM scores JOIN passage_chunks c USING (id)
     JOIN passage_builds b USING (build) JOIN scope s USING (extraction_id)
-    ORDER BY instr(c.literal, :phrase) > 0 DESC, identifier_hits(c.literal) DESC,
+    ORDER BY instr(c.literal, :phrase) > 0 DESC, CASE WHEN :boost THEN identifier_hits(c.literal) END DESC,
              score DESC, s.document_id, c.locator, c.start LIMIT 64
 '''
 
@@ -261,7 +264,7 @@ def _read(db, row, locator) -> Source:
 
 
 def _terms(words):
-    # Double spaces let str.count count adjacent occurrences with both word boundaries.
+    # Replacing a whole word must leave both boundaries of its neighbors intact.
     return ' ' + '  '.join(words) + ' '
 
 
@@ -312,20 +315,23 @@ def _rank(db, phrase, terms):
     identifiers = {
         word for word in phrase.split() if WORD.search(word) and any(c.isdigit() or c in '-_/' for c in word)
     }
-    db.create_function('ln', 1, math.log)
-    db.create_function('occurrences', 2, lambda text, term: text.count(f' {term} '))
+    if not db.execute("SELECT sqlite_compileoption_used('ENABLE_MATH_FUNCTIONS')").fetchone()[0]:
+        db.create_function('ln', 1, math.log)
     db.create_function('identifier_hits', 1, lambda text: sum(w in text for w in identifiers))
-    return db.execute(_RANK, {'terms': json.dumps(terms), 'phrase': phrase})
+    return db.execute(_RANK, {'terms': json.dumps(terms), 'phrase': phrase, 'boost': bool(identifiers)})
 
 
 class PassageIndex:
     """Session-bound project index. No query or authorization survives a search."""
 
-    def __init__(self, store: 'SQLiteStore', *, max_chars: int = MAX_INDEXED_CHARS):
+    def __init__(
+        self, store: 'SQLiteStore', *, max_chars: int = MAX_INDEXED_CHARS, semantic: 'SemanticIndex | None' = None,
+    ):
         if type(max_chars) is not int or max_chars < 1:
             raise ValueError('Specify a positive indexed text limit.')
         self.store = store
         self.max_chars = max_chars
+        self.semantic = semantic
         with store.transaction() as db:
             self.available = _fts5(db)
             if not self.available or _installed(db):
@@ -482,8 +488,12 @@ class PassageIndex:
                         SELECT 1 FROM scope JOIN documents USING (document_id) JOIN sync_jobs USING (collection_id)
                         WHERE sync_jobs.state NOT IN ('idle', 'complete') LIMIT 1
                     ''').fetchone())
-            result = ranked_passages(
-                _rank(db, phrase, terms), phrase, set(terms), budget, partial, lambda r: _read(db, r, r['locator']),
-            )
+            rows = _rank(db, phrase, terms)
+            strategy = 'lexical'
+            if self.semantic is not None and terms:
+                rows, strategy = self.semantic.rank(db, query, list(rows))
+            result = ranked_passages(rows, phrase, set(terms), budget, partial, lambda r: _read(db, r, r['locator']))
+            if strategy != 'lexical':
+                result = replace(result, strategy=strategy)
         self.store.check_delivery(result.hits)
         return result

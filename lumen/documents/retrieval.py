@@ -103,13 +103,15 @@ def _matches(page: Page, query: str):
 class SearchResult:
     """Verbatim context and the exact source ranges of the matches in each span.
 
-    Heading-only hits have no match ranges. A partial result can contain useful
-    evidence but cannot establish absence.
+    Heading-only and semantic-only hits have no match ranges. The strategy
+    records hybrid retrieval or the reason for lexical fallback.
+    Partial results can contain useful evidence but cannot establish absence.
     """
 
     status: Literal['ok', 'not_found', 'partial', 'index_unavailable']
     hits: tuple[Anchor | SectionAnchor, ...] = ()
     offsets: tuple[tuple[tuple[int, int], ...], ...] = ()
+    strategy: str = 'lexical'
 
 
 def _ranges(text, start, phrase, terms, cuts):
@@ -166,11 +168,11 @@ def _candidates(rows, read, sources, phrase, terms):
             yield row, key, left, right
 
 
-def _merge(spans, key, start, end, left, right):
+def _merge(spans, key, start, end, left, right, lower, upper):
     """Coalesce adjacent context without dropping a higher-ranked match."""
     merged = []
     for i, (other, lo, hi, _) in enumerate(spans):
-        if key != other or start >= hi or end <= lo:
+        if key != other or start > hi or end < lo or hi <= lower or lo >= upper:
             continue
         if max(end, hi) - min(start, lo) <= 1024:
             start, end = min(start, lo), max(end, hi)
@@ -210,7 +212,7 @@ def ranked_passages(rows, phrase, terms, budget, partial, read) -> SearchResult:
         if start > left or end < right:
             partial = True
             continue
-        combined = _merge(spans, key, start, end, left, right)
+        combined = _merge(spans, key, start, end, left, right, lo, hi)
         if not combined:
             continue
         start, end, merged = combined
@@ -278,6 +280,7 @@ class Search:
     errors: set[str] = field(default_factory=set)
     versions: dict[str, str] = field(default_factory=dict)
     matched: bool = False
+    strategy: str = 'lexical'
 
     @property
     def more(self):
@@ -296,6 +299,7 @@ class Search:
                 self.index = len(self.documents)
                 return []
             self.index = len(self.documents)
+            self.strategy = result.strategy
             if result.status in ('partial', 'index_unavailable'):
                 self.errors.add(result.status)
             if any(not isinstance(hit, Anchor) for hit in result.hits):

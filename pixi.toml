@@ -20,6 +20,7 @@ test-ui = ["py314", "flowdash", "test-core", "test", "ai", "sql", "test-ui"]
 evals = ["py314", "flowdash", "test-core", "ai", "sql", "evals"]
 test-core = ["py313", "flowdash", "test-core"]
 docs = ["py312", "flowdash", "doc", "ai", "sql"]
+docs-embed = ["py314", "flowdash", "test-core", "test", "ai", "sql", "evals", "docs-embed"]
 build = ["py312", "build"]
 lint = ["py312", "lint"]
 homepage = ["homepage"]
@@ -120,6 +121,11 @@ instructor = ">=1.17.0"
 [feature.sql.dependencies]
 duckdb = "*"
 sqlalchemy = "*"
+
+[feature.docs-embed.pypi-dependencies]
+model2vec = ">=0.7,<0.8"
+tokenizers = ">=0.20,<1"
+onnxruntime = ">=1.20"
 
 [feature.evals.dependencies]
 pydantic-evals = ">=2.60"

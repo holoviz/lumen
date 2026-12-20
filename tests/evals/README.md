@@ -41,6 +41,52 @@ It times 100 searches for station IDs, then repeats the queries while another th
 p95 search latency, and peak process RSS including imports. It measures the index, not PDF
 parsing or a hosted deployment.
 
+### Optional local semantic search
+
+FlowDash uses FTS5 alone unless you set `LUMEN_DOCUMENT_MODEL` to an absolute directory
+before starting the server. This affects indexed project documents on that server, not direct
+PDF reads. The embedding worker reads local files only. It does not change which chat model
+receives selected evidence.
+
+Provision one of these MIT-licensed models in a trusted, read-only directory outside the
+project inputs and static roots. Install the matching extra in the server's environment.
+
+| `LUMEN_DOCUMENT_ENCODER` | Extra | Model and revision tested | Files in the directory |
+| --- | --- | --- | --- |
+| `static` (default when enabled) | `lumen[docs-embed]` | `minishlab/potion-base-8M` at `bf8b056651a2c21b8d2565580b8569da283cab23` | `tokenizer.json`, `model.safetensors` |
+| `bge` | `lumen[docs-onnx]` | `BAAI/bge-small-en-v1.5` at `5c38ec7c405ec4b44b94cc5a9bb96e735b38267a` | `tokenizer.json`, `onnx/model.onnx` copied as `model.onnx` |
+
+Restart after changing the files. Every 30 seconds the project scheduler checks for new
+chunks or a changed encoder. It builds batches of 32 from stored text and publishes the
+complete vector index in the private SQLite database. A search scores only the selected,
+authorized builds and combines their cosine and lexical ranks. The tool reports `hybrid`
+or a `lexical:` fallback reason while indexing, if the model fails, if the arrays and chunk
+IDs exceed 256 MiB per project, or if semantic search exceeds two seconds. Unset
+`LUMEN_DOCUMENT_MODEL` and restart to return to FTS5 only.
+
+To compare both encoders offline, pass the two provisioned directories in this order:
+
+```bash
+pixi run -e docs-embed python -m tests.evals.benchmark_embeddings /models/potion /models/bge
+```
+
+One run on an Apple M5 Pro with Python 3.14 gave the following results. Each size includes
+the 12 PDF chunks (one denied), padded with single-window station logs. FTS5 throughput
+counts log publication. The other rates measure additional vector backfill including model
+startup and commit. Latency is p95 across the 31 labelled searches, excluding backfill.
+
+| Search | 10k chunks/s | 100k chunks/s | 10k p95 (ms) | 100k p95 (ms) |
+| --- | ---: | ---: | ---: | ---: |
+| FTS5 | 17,483 | 14,806 | 3.1 | 2.3 |
+| FTS5 + Potion | 29,011 | 43,666 | 5.4 | 29.9 |
+| FTS5 + BGE | 785 | 780 | 8.0 | 38.5 |
+
+On the PDFs alone and at both larger sizes, paraphrase recall@5 and MRR@10 rose from
+0.50 to 1.00 with either encoder. All 20 exact and identifier questions stayed at 1.00 on
+both metrics. But both encoders returned candidates for all five unanswerable questions,
+compared with none for FTS5. This measures retrieval, not whether an assistant would abstain.
+Check negatives on your own corpus before enabling semantic search.
+
 ## Running the local suite
 
 The local suite asks questions about small fixtures (in-memory tables, `fixtures/orders.csv` and

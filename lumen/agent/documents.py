@@ -71,7 +71,7 @@ async def list_documents(ctx: RunContext[FlowDashDeps]) -> dict:
 
 
 async def search_documents(ctx: RunContext[FlowDashDeps], query: str) -> dict:
-    """Search all documents for literal text, ignoring case. Repeat the same query while more is true."""
+    """Search document text. Hybrid search also returns related passages. Repeat while more is true."""
     turn = _turn(ctx)
     if not query.strip() or len(query) > 512:
         return {'status': 'error', 'reason': 'Use 1 to 512 characters.'}
@@ -81,8 +81,9 @@ async def search_documents(ctx: RunContext[FlowDashDeps], query: str) -> dict:
     status = 'ok' if search.matched else 'not_found'
     if search.errors or search.more:
         status = 'incomplete'
+    details = {} if search.strategy == 'lexical' else {'retrieval': search.strategy}
     return turn.deliver(hits, status=status, more=search.more, errors=sorted(search.errors),
-                        truncated=search.more or 'truncated' in search.errors)
+                        truncated=search.more or 'truncated' in search.errors, **details)
 
 
 async def read_passage(ctx: RunContext[FlowDashDeps], document_id: str, page: int, start: int = 0) -> dict:
