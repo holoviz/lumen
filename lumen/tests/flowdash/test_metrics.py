@@ -5,6 +5,7 @@ import re
 import sqlite3
 
 import pytest
+import sqlglot
 
 pytest.importorskip("duckdb")
 
@@ -23,7 +24,8 @@ from lumen.flowdash import (
 from lumen.flowdash.app import build_routes
 from lumen.flowdash.choices import metric_presets
 from lumen.flowdash.metrics import (
-    MetricError, Query, aggregate, bind_sql, default_limit, read_metrics,
+    MetricCheckError, MetricError, Query, aggregate, bind_sql, check_metric,
+    default_limit, prepare, read_metrics, table_sql,
 )
 from lumen.flowdash.nodes import (
     column_values, globally_filtered, metric_dimensions, pipeline_queryable,
@@ -443,6 +445,44 @@ def test_a_sql_metric_filter_keeps_a_quoted_alias(orders):
     filtered = filtered_pipeline(pipeline, "region", "west")
     assert run(filtered) == [(0,), (1,), (2,)]
     assert 'AS "O"' in pipeline_sql(filtered)
+
+
+DIALECTS = ["duckdb", "postgres", "mysql", "bigquery", "snowflake"]
+
+
+@pytest.mark.parametrize("dialect", DIALECTS)
+def test_a_column_dimension_groups_by_its_column_in_every_dialect(duck, dialect):
+    capacity = metrics_for(duck)["capacity"]
+    query, values = prepare(capacity, Query(["turbines"], ["state"]))
+    sql = aggregate(capacity, query, values, dialect).apply(table_sql("turbines", dialect))
+    group = sqlglot.parse_one(sql, read=dialect).find(sqlglot.exp.Group)
+    assert [(type(e).__name__, e.name) for e in group.expressions] == [("Column", "t_state")]
+
+
+@pytest.mark.parametrize("dialect", DIALECTS)
+def test_a_column_dimension_naming_no_column_is_refused_in_every_dialect(duck, dialect, monkeypatch):
+    capacity = read_metrics(parse_project(PROJECT.replace("column: t_state", "column: t_stat"), PROJECT_FILE))["capacity"]
+    duck.get_schema("turbines")
+    monkeypatch.setattr(duck, "dialect", dialect)
+    with pytest.raises(MetricCheckError, match="Unknown column 't_stat' in dimension 'state'"):
+        check_metric(capacity, duck)
+
+
+@pytest.mark.parametrize("dialect", DIALECTS)
+def test_table_sql_keeps_the_schema_of_a_qualified_table(dialect):
+    table = sqlglot.parse_one(table_sql("analytics.orders", dialect), read=dialect).find(sqlglot.exp.Table)
+    assert (table.db, table.name) == ("analytics", "orders")
+
+
+@pytest.mark.parametrize("dialect, sql", [
+    ("mysql", "SELECT `p_name`, SUM(`t_cap`) AS capacity_kw FROM `turbines` GROUP BY `p_name`"),
+    ("bigquery", "SELECT `p_name`, SUM(`t_cap`) AS capacity_kw FROM `turbines` GROUP BY `p_name`"),
+])
+def test_a_sql_metric_is_read_in_its_source_dialect(duck, monkeypatch, dialect, sql):
+    monkeypatch.setattr(duck, "dialect", dialect)
+    text = f"metrics:\n  top:\n    description: Projects.\n    source: data\n    sql: {sql}\n"
+    project = parse_project(text, PROJECT_FILE, {SOURCES_KEY: {"data": duck}})
+    assert not [w for w in project.warnings if "does not parse" in str(w)]
 
 
 def test_a_metric_reads_the_rows_holding_a_column_its_result_lacks(duck):
@@ -1281,7 +1321,7 @@ def test_check_metric_probes_every_grain_of_a_time_dimension_in_one_statement(du
         capacity,
         dimensions={
             **capacity.dimensions,
-            "online": dataclasses.replace(capacity.dimensions["online"], expr="CAST(online AS VARCHAR)"),
+            "online": dataclasses.replace(capacity.dimensions["online"], expr="CAST(online AS VARCHAR)", column=None),
         },
     )
     with pytest.raises(ValueError, match="refused its query"):

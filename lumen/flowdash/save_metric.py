@@ -42,11 +42,12 @@ import yaml
 from panel.viewable import Viewer
 from sqlglot import exp
 
+from ..data.relations import listed_name
 from ..sources.base import BaseSQLSource
 from .contracts import DATA_ID, METRIC_ID, SQL_ID
 from .metrics import (
     METRICS_KEY, SECTION, MetricSet, Query, check_expression, metrics_page,
-    read_metrics,
+    read_metrics, table_sql,
 )
 from .project import Project, ProjectError, parse_project
 from .transforms import (
@@ -360,8 +361,7 @@ def _base(ctx: Any, name: str) -> tuple[str, str | None, str, list[str]]:
         ref, table = _ref_of(source, ctx.context), config.get("table")
         if ref is None or not table:
             raise ValueError("its table node reads no source the app serves")
-        sql = exp.select("*").from_(exp.Table(this=exp.Identifier(this=table, quoted=True))).sql(
-            dialect=_dialect(source))
+        sql = table_sql(table, _dialect(source))
         limit = config.get("limit")
         notes = [f"The table node's limit of {limit:,} rows is left out, so the metric reads every row of "
                  f"{table}."] if isinstance(limit, int) and not isinstance(limit, bool) else []
@@ -408,11 +408,26 @@ def _filter_note(columns: list[str]) -> list[str]:
             f"out; add {'them' if many else 'it'} as dimensions to filter by."]
 
 
-def structured_form(sql: str, dialect: str | None = None) -> tuple[dict[str, Any] | None, str | None]:
+# Why a SELECT with each clause does not map to a structured metric; one with any clause
+# but its columns, FROM and GROUP BY does not map either.
+_UNSTRUCTURED = {
+    "with": "it uses a WITH clause", "with_": "it uses a WITH clause", "joins": "it joins tables",
+    "where": "it filters rows with WHERE", "having": "it filters groups with HAVING",
+    "qualify": "it filters rows with QUALIFY", "order": "it sorts its rows", "limit": "it limits its rows",
+    "offset": "it skips rows with OFFSET", "distinct": "it selects DISTINCT rows",
+}
+_STRUCTURED_ARGS = frozenset({"expressions", "from", "from_", "group"})
+
+
+def structured_form(
+    sql: str, dialect: str | None = None, tables: Sequence[str] | None = None,
+) -> tuple[dict[str, Any] | None, str | None]:
     """
     ``sql`` as the table, measures and dimensions of a structured metric,
     or None and why it does not map: only ``SELECT <columns>, <aggregates>
-    FROM <table> GROUP BY <columns>`` does, each aggregate named.
+    FROM <table> GROUP BY <columns>`` does, each aggregate named. The
+    table is the one of ``tables``, the source's, it reads (see
+    ``listed_name``), else as written, with its schema.
     """
     try:
         parsed = sqlglot.parse_one(sql, read=dialect)
@@ -420,16 +435,19 @@ def structured_form(sql: str, dialect: str | None = None) -> tuple[dict[str, Any
         return None, "the query does not parse"
     if not isinstance(parsed, exp.Select):
         return None, "it is not one SELECT"
-    for key, why in (("with", "it uses a WITH clause"), ("joins", "it joins tables"),
-                     ("where", "it filters rows with WHERE"), ("having", "it filters groups with HAVING"),
-                     ("order", "it sorts its rows"), ("limit", "it limits its rows"),
-                     ("distinct", "it selects DISTINCT rows")):
+    for key, why in _UNSTRUCTURED.items():
         if parsed.args.get(key):
             return None, why
+    if other := next((key for key, value in parsed.args.items() if value and key not in _STRUCTURED_ARGS), None):
+        return None, f"it uses {other.rstrip('_').upper()}"
     source = parsed.args.get("from_") or parsed.args.get("from")
     if source is None or not isinstance(source.this, exp.Table) or not isinstance(source.this.this, exp.Identifier):
         return None, "it reads a subquery rather than a table"
+    if any(value for key, value in source.this.args.items() if key not in ("this", "db", "catalog", "alias")):
+        return None, f"it reads {source.this.sql(dialect=dialect)} rather than a plain table"
     group = parsed.args.get("group")
+    if group is not None and any(value for key, value in group.args.items() if key != "expressions"):
+        return None, "it groups by ROLLUP, CUBE or GROUPING SETS"
     keys = {k.name for k in (group.expressions if group is not None else []) if isinstance(k, exp.Column)}
     if group is not None and len(keys) != len(group.expressions):
         return None, "it groups by an expression"
@@ -457,7 +475,9 @@ def structured_form(sql: str, dialect: str | None = None) -> tuple[dict[str, Any
         return None, "it computes no aggregate"
     if set(keys) - {d if isinstance(d, str) else d["column"] for d in dimensions.values()}:
         return None, "it groups by a column it does not select"
-    return {"table": source.this.name, "measures": measures, **({"dimensions": dimensions} if dimensions else {})}, None
+    table = listed_name(source.this, {t.lower(): t for t in tables or ()}) or ".".join(
+        part.name for part in source.this.parts)
+    return {"table": table, "measures": measures, **({"dimensions": dimensions} if dimensions else {})}, None
 
 
 def _slug(text: str) -> str:
@@ -502,6 +522,8 @@ def derive_draft(ctx: Any) -> MetricDraft:
     see the module docstring. Raises ``ValueError`` when there is no query
     to derive one from.
     """
+    from .nodes import lookup_source
+
     found = query_node(ctx)
     if found is None:
         raise ValueError("Its numbers do not come from a Lumen SQL or aggregate node.")
@@ -519,7 +541,7 @@ def derive_draft(ctx: Any) -> MetricDraft:
         ref = _ref_of(root, ctx.context)
         if ref is None:
             raise ValueError("Its SQL node reads no source the app serves.")
-        shape, why = structured_form(statement, _dialect(root))
+        shape, why = structured_form(statement, _dialect(root), root.get_tables())
         if shape is not None:
             definition, structured = {"source": ref, **shape}, True
             dimensions = list(shape.get("dimensions", {}))
@@ -539,8 +561,10 @@ def derive_draft(ctx: Any) -> MetricDraft:
         method, by, columns = config.get("method") or "sum", list(config.get("by") or []), list(config.get("columns") or [])
         dimensions = by
         if table is not None:
+            # Written in the source's dialect, which the metric's measures are read in.
+            dialect = _dialect(lookup_source(ref, ctx.context))
             measures = {
-                c: "COUNT(*)" if not columns else exp.func(METHODS[method], exp.column(c, quoted=True)).sql()
+                c: "COUNT(*)" if not columns else exp.func(METHODS[method], exp.column(c, quoted=True)).sql(dialect)
                 for c in columns or [COUNT_COLUMN]
             }
             definition = {"source": ref, "table": table, "measures": measures}

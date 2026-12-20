@@ -153,6 +153,37 @@ def test_other_queries_do_not_map_and_say_why(sql, why):
     assert shape is None and why in reason
 
 
+DIALECTS = ["duckdb", "postgres", "mysql", "bigquery", "snowflake"]
+
+
+@pytest.mark.parametrize("dialect", DIALECTS)
+@pytest.mark.parametrize(("sql", "why"), [
+    ("SELECT t_state, SUM(t_cap) AS mw FROM turbines GROUP BY t_state LIMIT 5 OFFSET 2", "limits its rows"),
+    ("SELECT t_state, SUM(t_cap) AS mw FROM turbines GROUP BY ROLLUP (t_state)", "groups by"),
+    ("SELECT t_state, SUM(t_cap) AS mw FROM turbines GROUP BY CUBE (t_state)", "groups by"),
+    ("SELECT t_state, SUM(t_cap) AS mw FROM turbines GROUP BY GROUPING SETS ((t_state), ())", "groups by"),
+])
+def test_queries_that_page_or_roll_up_do_not_map(dialect, sql, why):
+    shape, reason = structured_form(sql, dialect)
+    assert shape is None and why in reason
+
+
+@pytest.mark.parametrize("sql", [
+    "SELECT t_state, SUM(t_cap) AS mw FROM turbines GROUP BY t_state OFFSET 2",
+    "SELECT t_state, SUM(t_cap) AS mw FROM turbines GROUP BY t_state "
+    "QUALIFY ROW_NUMBER() OVER (ORDER BY SUM(t_cap)) = 1",
+])
+def test_queries_that_skip_or_qualify_rows_do_not_map(sql):
+    shape, reason = structured_form(sql, "snowflake")
+    assert shape is None and reason
+
+
+@pytest.mark.parametrize("dialect", DIALECTS)
+def test_a_structured_form_keeps_the_schema_of_its_table(dialect):
+    shape, why = structured_form("SELECT t_state, SUM(t_cap) AS mw FROM analytics.turbines GROUP BY t_state", dialect)
+    assert why is None and shape["table"] == "analytics.turbines"
+
+
 def test_a_kpi_over_an_aggregate_derives_a_structured_metric(ops):
     draft = derive_draft(ctx_of(ops, ad_hoc_kpi(ops)))
     assert draft.name == "total_capacity"
@@ -162,6 +193,17 @@ def test_a_kpi_over_an_aggregate_derives_a_structured_metric(ops):
     assert draft.node == ops.instance_id("total_capacity_agg")
     assert draft.current == INFLATED
 
+
+@pytest.mark.parametrize("dialect, measure", [
+    ("duckdb", 'SUM("p_cap")'), ("postgres", 'SUM("p_cap")'), ("mysql", "SUM(`p_cap`)"),
+    ("bigquery", "SUM(`p_cap`)"), ("snowflake", 'SUM("p_cap")'),
+])
+def test_a_derived_measure_is_written_in_the_source_dialect(ops, duck, monkeypatch, dialect, measure):
+    kpi = ad_hoc_kpi(ops)
+    output(ops, "total_capacity_value", "data")
+    monkeypatch.setattr(duck, "dialect", dialect)
+    draft = derive_draft(ctx_of(ops, kpi))
+    assert draft.definition["measures"] == {"p_cap": measure}
 
 def test_a_sql_node_with_a_filter_derives_a_sql_metric_and_says_what_to_adjust(ops):
     ops.add_node("Lumen/source", {"ref": ops.ref}, name="src")

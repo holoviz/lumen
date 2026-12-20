@@ -119,17 +119,30 @@ def outermost_selects(parsed: exp.Expression) -> list[exp.Select]:
 _WRAPPABLE_ARGS = frozenset({"this", "db", "catalog", "alias"})
 
 
+def listed_table(name: str) -> exp.Table:
+    """
+    A reference to the table a source lists as ``name``, its dotted parts
+    as catalog, schema and name, as a SQL source reads it: ``analytics.orders``
+    is table ``orders`` of schema ``analytics``. Each part is quoted.
+    """
+    parts = name.split(".")
+    if len(parts) > 3 or not all(parts):
+        return exp.Table(this=exp.Identifier(this=name, quoted=True))
+    return exp.table_(*reversed(parts), quoted=True)
+
+
 def written_name(table: exp.Table) -> str:
     """The name ``table`` is written with, qualifiers included and lowercased, e.g. ``west.sales``."""
     return ".".join(part.name for part in table.parts).lower()
 
 
-def _listed_table(table: exp.Table, by_name: Mapping[str, str]) -> str | None:
+def listed_name(table: exp.Table, by_name: Mapping[str, str]) -> str | None:
     """
-    The listed table ``table`` reads: the one listed by the whole name it
-    is written with, or by its bare name when it is qualified at most with
-    the default ``main`` schema and ``memory`` catalog, as ``check_query``
-    accepts it. ``west.sales`` never reads a table listed as ``sales``.
+    The listed table ``table`` reads, of ``by_name``, the listed tables by
+    their lowercased names: the one listed by the whole name it is written
+    with, or by its bare name when it is qualified at most with the default
+    ``main`` schema and ``memory`` catalog, as ``check_query`` accepts it.
+    ``west.sales`` never reads a table listed as ``sales``.
     """
     if (name := by_name.get(written_name(table))) is not None:
         return name
@@ -164,7 +177,7 @@ def outer_relations(parsed: exp.Expression, listed: Iterable[str]) -> list[list[
     """
     For each of ``parsed``'s ``outermost_selects``, the references in its
     FROM and JOINs to a table of ``listed``, each with the table as listed
-    (see ``_listed_table`` and ``_stored_table``). A name a CTE binds in
+    (see ``listed_name`` and ``_stored_table``). A name a CTE binds in
     its scope, any other subquery and a reference with more than a name and
     an alias, e.g. a sample, are left out, so a filter never changes a
     total the query reads elsewhere.
@@ -176,7 +189,7 @@ def outer_relations(parsed: exp.Expression, listed: Iterable[str]) -> list[list[
         relations = []
         for source in sources:
             table = _stored_table(source.this if source is not None else None)
-            if table is not None and (name := _listed_table(table, by_name)) is not None:
+            if table is not None and (name := listed_name(table, by_name)) is not None:
                 relations.append((name, table))
         found.append(relations)
     return found

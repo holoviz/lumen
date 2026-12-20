@@ -73,7 +73,7 @@ from sqlglot import exp
 
 from ..data import predicates as P
 from ..data.relations import (
-    filtered_relation, outer_relations, outermost_selects,
+    filtered_relation, listed_table, outer_relations, outermost_selects,
 )
 from ..sources.base import BaseSQLSource, Source
 from ..transforms.sql import NO_BOOLEAN_LITERALS, MetricAggregate, SQLPreFilter
@@ -311,6 +311,16 @@ class Dimension:
     format: str | None = None
     description: str = ""
 
+    def target(self, dialect: str | None) -> exp.Expression:
+        """
+        What the dimension groups by: its column, quoted, or else its
+        ``expr`` read in ``dialect``. A column is never read back from
+        ``expr``, whose ANSI quotes MySQL and BigQuery read as a string.
+        """
+        if self.column is not None:
+            return exp.column(self.column, quoted=True)
+        return parse_expression(self.expr, dialect)
+
 
 MEASURE_TYPE = "number"
 
@@ -544,6 +554,15 @@ class _Reader:
     def fail(self, path: tuple, message: str, key: bool = False) -> None:
         self.problems.append(self.section.problem(path, message, key=key))
 
+    def dialect(self, ref: str | None) -> str | None:
+        """The dialect of the source ``ref`` names, once the section's context serves it, else None."""
+        from .nodes import SOURCES_KEY, lookup_source
+
+        if not ref or SOURCES_KEY not in self.section.context:
+            return None
+        dialect = getattr(lookup_source(ref, self.section.context), "dialect", None)
+        return None if dialect in (None, "any") else dialect
+
     def mapping(self, value: Any, path: tuple, what: str, keys: set[str] | None = None) -> dict | None:
         if not isinstance(value, dict):
             self.fail(path, f"{what} must be a mapping.")
@@ -618,13 +637,14 @@ class _Reader:
             return None
         measures: dict[str, Measure] = {}
         dimensions: dict[str, Dimension] = {}
+        dialect = self.dialect(source)
         if sql is not None:
             for key in ("measures", "dimensions"):
                 if key in spec:
                     self.fail((*path, key), f"A SQL metric has no {key}; its columns are the query's.")
         else:
-            measures = self.measures(spec.get("measures"), (*path, "measures"))
-            dimensions = self.dimensions(spec.get("dimensions"), (*path, "dimensions"))
+            measures = self.measures(spec.get("measures"), (*path, "measures"), dialect)
+            dimensions = self.dimensions(spec.get("dimensions"), (*path, "dimensions"), dialect)
             if not measures and not spec.get("measures"):
                 self.fail(path, f"Metric {name!r} needs at least one measure.")
             for clash in set(measures) & set(dimensions):
@@ -636,12 +656,12 @@ class _Reader:
         access, access_problems = parse_access(spec.get("access"), self.section, (*path, "access"))
         self.problems.extend(access_problems)
         if sql is not None:
-            self.check_sql(sql, parameters, (*path, "sql"), spec.get("parameters") or {})
+            self.check_sql(sql, parameters, (*path, "sql"), spec.get("parameters") or {}, dialect)
         if len(self.problems) > before:
             return None
         return Metric(name, source, description, table, sql, measures, dimensions, parameters, access=access)
 
-    def measures(self, spec: Any, path: tuple) -> dict[str, Measure]:
+    def measures(self, spec: Any, path: tuple, dialect: str | None = None) -> dict[str, Measure]:
         spec = self.mapping(spec or {}, path, "measures")
         measures = {}
         for name, value in (spec or {}).items():
@@ -653,7 +673,7 @@ class _Reader:
                 continue
             expr = item.get("expr")
             try:
-                check_expression(expr, aggregate=True)
+                check_expression(expr, aggregate=True, dialect=dialect)
             except ValueError as exc:
                 self.fail((*path, name, "expr") if "expr" in item else (*path, name), f"Measure {name!r} {exc}.")
                 continue
@@ -663,7 +683,7 @@ class _Reader:
             )
         return measures
 
-    def dimensions(self, spec: Any, path: tuple) -> dict[str, Dimension]:
+    def dimensions(self, spec: Any, path: tuple, dialect: str | None = None) -> dict[str, Dimension]:
         spec = self.mapping(spec or {}, path, "dimensions")
         dimensions = {}
         for name, value in (spec or {}).items():
@@ -684,7 +704,7 @@ class _Reader:
                 expr = exp.column(column, quoted=True).sql()
             else:
                 try:
-                    check_expression(expr, aggregate=False)
+                    check_expression(expr, aggregate=False, dialect=dialect)
                 except ValueError as exc:
                     self.fail((*path, name, "expr"), f"Dimension {name!r} {exc}.")
                     continue
@@ -793,9 +813,11 @@ class _Reader:
                 return None
         return parameter
 
-    def check_sql(self, sql: str, parameters: dict[str, Parameter], path: tuple, declared: Any = ()) -> None:
+    def check_sql(
+        self, sql: str, parameters: dict[str, Parameter], path: tuple, declared: Any = (), dialect: str | None = None,
+    ) -> None:
         try:
-            parsed = parse_expression(sql)
+            parsed = parse_expression(sql, dialect)
         except sqlglot.errors.SqlglotError as exc:
             self.fail(path, f"The query does not parse: {str(exc).splitlines()[0]}")
             return
@@ -803,7 +825,7 @@ class _Reader:
             self.fail(path, "The query must be one SELECT or WITH query.")
             return
         _parenthesize_in(parsed)
-        used = placeholders(sql)
+        used = placeholders(sql, dialect)
         for name in used:
             if name not in parameters and name not in declared:
                 self.fail(path, f"The query uses :{name}, which is not a parameter of the metric.")
@@ -990,7 +1012,7 @@ class MetricPreFilter(SQLPreFilter):
         except sqlglot.errors.ParseError:
             parsed = None
         found = [ref for relations in outer_relations(parsed, [table]) for _, ref in relations] if parsed else []
-        reference = found[0] if found else exp.table_(*reversed(table.split(".")), quoted=True)
+        reference = found[0] if found else listed_table(table)
         return self.to_sql(exp.select("*").from_(filtered_relation(reference, self._where(table))))
 
 
@@ -1132,7 +1154,7 @@ def aggregate(metric: Metric, query: Query, values: Mapping[str, Any], dialect: 
     dimensions, temporal = [], []
     for name in query.dimensions:
         dimension = metric.dimensions[name]
-        target = parse_expression(dimension.expr, read)
+        target = dimension.target(read)
         if dimension.time and query.grain:
             target = truncate(target, query.grain, read)
             temporal.append(name)
@@ -1404,16 +1426,17 @@ def check_metric(metric: Metric, source: Source) -> None:
             raise MetricCheckError(f"The source {metric.source!r} has no table {metric.table!r}.{hint}", ("table",))
         columns = _columns(source, metric.table)
         lowered = {c.lower(): c for c in columns}
-        fields: list[tuple[tuple, str, str]] = [
-            *((("measures", n, "expr"), n, m.expr) for n, m in metric.measures.items()),
-            *((("dimensions", n), n, d.expr) for n, d in metric.dimensions.items()),
+        fields: list[tuple[tuple, str, str, str | None]] = [
+            *((("measures", n, "expr"), n, m.expr, None) for n, m in metric.measures.items()),
+            *((("dimensions", n), n, d.expr, d.column) for n, d in metric.dimensions.items()),
         ]
-        for path, name, expr in fields:
-            try:
-                check_expression(expr, aggregate=path[0] == "measures", dialect=dialect)
-            except ValueError as exc:
-                raise MetricCheckError(f"{path[0][:-1].capitalize()} {name!r} {exc}.", path) from None
-            for column in expression_columns(expr, dialect):
+        for path, name, expr, named in fields:
+            if named is None:
+                try:
+                    check_expression(expr, aggregate=path[0] == "measures", dialect=dialect)
+                except ValueError as exc:
+                    raise MetricCheckError(f"{path[0][:-1].capitalize()} {name!r} {exc}.", path) from None
+            for column in [named] if named is not None else expression_columns(expr, dialect):
                 if column not in columns and column.lower() not in lowered:
                     close = difflib.get_close_matches(column, list(columns), n=1)
                     hint = f" Did you mean {close[0]!r}?" if close else ""
@@ -1458,8 +1481,12 @@ def _union_all(sqls: list[str], dialect: str | None) -> str:
 
 
 def table_sql(table: str, dialect: str | None) -> str:
-    """``SELECT * FROM <table>``, the query a metric's compiled SQL is checked over, as a SQL node's would be."""
-    return exp.select("*").from_(exp.Table(this=exp.Identifier(this=table, quoted=True))).sql(dialect=dialect)
+    """
+    ``SELECT * FROM <table>``, the query a metric's compiled SQL is checked
+    over, as a SQL node's would be; a listed ``analytics.orders`` reads
+    table ``orders`` of schema ``analytics``, see ``listed_table``.
+    """
+    return exp.select("*").from_(listed_table(table)).sql(dialect=dialect)
 
 
 def _probe(source: BaseSQLSource, sql: str, metric: Metric, path: tuple = ()) -> None:
