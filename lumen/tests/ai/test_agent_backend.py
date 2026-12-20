@@ -1605,7 +1605,7 @@ def _bedrock(secret):
 ], ids=["openai key", "openai organization", "openai project", "google key", "bedrock secret"])
 def test_clients_acting_as_another_account_never_share_a_cache_entry(source, make):
     from lumen.ai.answer import _cache_key
-    from lumen.ai.models import model_identity
+    from lumen.model_identity import model_identity
 
     model = make("dummy-a")
     assert _cache_key(source, "Total?", AgentBackend(model, source), None) is not None
@@ -1628,7 +1628,7 @@ def _openai_project_header(project):
 
 def test_request_settings_that_name_another_account_never_share_a_cache_entry(source):
     from lumen.ai.answer import _cache_key
-    from lumen.ai.models import model_identity
+    from lumen.model_identity import model_identity
 
     model = _openai_project_header("dummy-a")
     assert _cache_key(source, "Total?", AgentBackend(model, source), None) is not None
@@ -1637,8 +1637,8 @@ def test_request_settings_that_name_another_account_never_share_a_cache_entry(so
 
 
 def test_a_client_with_a_key_provider_is_never_cached(source):
-    from lumen.ai._agent_backend import model_identity
     from lumen.ai.answer import _cache_key
+    from lumen.model_identity import model_identity
 
     async def provide():
         return "dummy-a"
@@ -1651,8 +1651,8 @@ def test_a_client_with_a_key_provider_is_never_cached(source):
 def test_a_client_whose_account_is_unknown_is_never_cached(source):
     from pydantic_ai.models.fallback import FallbackModel
 
-    from lumen.ai._agent_backend import model_identity
     from lumen.ai.answer import _cache_key
+    from lumen.model_identity import model_identity
 
     model = FallbackModel(_openai(api_key="dummy-a"), _openai(api_key="dummy-b"))
     assert model_identity(model) is None

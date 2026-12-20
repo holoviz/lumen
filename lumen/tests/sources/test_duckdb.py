@@ -10,6 +10,7 @@ from unittest.mock import patch
 
 import numpy as np
 import pandas as pd
+import param
 import pytest
 import yaml
 
@@ -2375,6 +2376,36 @@ def test_a_derived_source_keeps_its_definition_when_the_parent_redefines_the_tab
     query = 'SELECT SUM(amount) AS s FROM orders'
     assert parent.execute(query)['s'].tolist() == [900]
     assert derived.execute(query)['s'].tolist() == [35]
+
+
+class _HiddenTables(param.ClassSelector):
+    # As FlowDash's document sources do: no tables for a reader without access
+    def __get__(self, obj, objtype):
+        tables = super().__get__(obj, objtype)
+        return {} if obj is not None and obj.hidden else tables
+
+
+@pytest.mark.parametrize("assign", ["replace", "in_place"])
+def test_processing_tables_keeps_the_definition_a_subclass_hides(assign):
+    class _GuardedSource(DuckDBSource):
+
+        tables = _HiddenTables(class_=(list, dict))
+
+        hidden = param.Boolean(default=False)
+
+    source = _GuardedSource(uri=':memory:', tables={'orders': 'SELECT 1 AS amount'})
+    try:
+        source.hidden = True
+        if assign == "replace":
+            source.tables = {'orders': 'SELECT 35 AS amount'}
+        else:
+            param.Parameter.__get__(_GuardedSource.param['tables'], source, _GuardedSource)['orders'] = 'SELECT 35 AS amount'
+            source._sync_tables()
+        source.hidden = False
+        assert source.tables == {'orders': 'SELECT 35 AS amount'}
+        assert source.execute('SELECT amount FROM orders').amount.tolist() == [35]
+    finally:
+        source.close()
 
 
 def test_a_table_redefined_as_itself_drops_the_old_view():

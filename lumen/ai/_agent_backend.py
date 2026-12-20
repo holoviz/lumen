@@ -22,10 +22,11 @@ from sqlglot import exp
 
 from ..config import SOURCE_TABLE_SEPARATOR
 from ..data.utils import format_error
+from ..model_identity import model_identity
 from ..sources.data import joins_grids
 from ..sources.xarray_sql import XArraySQLSource
 from ..util import as_pandas, log
-from .models import _shapes, model_identity, shared_rows
+from .models import _shapes, shared_rows
 from .usage import UsageCollector
 
 if TYPE_CHECKING:

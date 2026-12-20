@@ -288,16 +288,24 @@ class DuckDBSource(BaseSQLSource):
             except (duckdb.CatalogException, duckdb.ParserException):
                 continue
 
+    def _defined_tables(self) -> dict | list:
+        """
+        The tables as assigned, also where a subclass's descriptor hides them from a reader
+        without access, so processing never writes the hidden view back as the definition.
+        """
+        return param.Parameter.__get__(type(self).param['tables'], self, type(self))
+
     def _process_tables(self) -> None:
         """Register file-based tables and create a view for each table given as a query or file."""
         # A file-based table processed before comes back as the view reading it
         previous, read_views = getattr(self, "_file_based_tables", {}), getattr(self, "_file_views", {})
         self._file_based_tables, self._file_views = {}, {}
-        if isinstance(self.tables, dict):
+        tables = self._defined_tables()
+        if isinstance(tables, dict):
             processed_tables = {}
             sql_based_tables = {}
             # First pass: separate file paths from SQL expressions
-            for table_name, table_expr in self.tables.items():
+            for table_name, table_expr in tables.items():
                 if table_name in previous and table_expr == read_views.get(table_name):
                     self._file_based_tables[table_name] = previous[table_name]
                 elif isinstance(table_expr, str) and self._is_file_path(table_expr):
@@ -344,7 +352,8 @@ class DuckDBSource(BaseSQLSource):
                 for t in processed_tables
             }
             self._own_views = {key: view for key, view in self._own_views.items() if key in defined}
-        self._processed_tables = dict(self.tables) if isinstance(self.tables, dict) else None
+            tables = processed_tables
+        self._processed_tables = dict(tables) if isinstance(tables, dict) else None
 
         if (
             self._owns_connection and self.uri and not self.uri.startswith(':memory:')
@@ -420,7 +429,8 @@ class DuckDBSource(BaseSQLSource):
 
     def _sync_tables(self) -> None:
         """Bring the views in line with a tables mapping edited in place since it was processed."""
-        if not isinstance(self.tables, dict) or self.tables == self._processed_tables or self._processing_tables:
+        tables = self._defined_tables()
+        if not isinstance(tables, dict) or tables == self._processed_tables or self._processing_tables:
             return
         self._processing_tables = True
         try:

@@ -127,10 +127,10 @@ DOCUMENT_TOOLS = (list_documents, search_documents, read_passage, quote_passage)
 def _account(model: Any) -> Any:
     """
     Who a model's client acts as and where it sends requests, as it is now
-    (see lumen.ai.models.model_identity), else the client object itself
+    (see lumen.model_identity.model_identity), else the client object itself
     when its credentials are decided per request.
     """
-    from ..ai.models import model_identity
+    from ..model_identity import model_identity
 
     identity = model_identity(model)
     if identity is not None:
