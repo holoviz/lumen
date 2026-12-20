@@ -12,6 +12,7 @@ from .chunking import (
 )
 from .library import DocumentLibrary
 from .models import Anchor, DocumentError, Page
+from .text import TextEvidence, TextLibrary
 
 if TYPE_CHECKING:
     from .index import PassageIndex
@@ -282,10 +283,12 @@ class Search:
     def more(self):
         return self.index < len(self.documents)
 
-    async def scan(self, library: DocumentLibrary) -> list[Anchor]:
+    async def scan(self, library: DocumentLibrary | TextLibrary) -> list[Anchor | TextEvidence]:
+        if not self.more:
+            return []
+        if isinstance(library, TextLibrary):
+            return library.scan(self, _MAX_HITS)
         if isinstance(library, IndexedLibrary):
-            if not self.more:
-                return []
             try:
                 result = await library.search(self.query, self.documents)
             except DocumentError as exc:

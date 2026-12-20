@@ -759,7 +759,19 @@ def text_page(text, number=1, count=1):
                 'ok', text, (quad,) * len(text))
 
 
+@pytest.mark.parametrize('claim', [
+    '```example {marker}', '~~~example {marker}', '    example {marker}', '`example {marker}`',
+    '[source {marker}](https://example.org)', '![plot]({marker})', 'claim [1] {marker}', 'claim!{marker}',
+    'claim [[0123456789abcdef01234567]]', 'claim [[0123456', 'claim \\{marker}',
+])
+def test_quoted_or_forged_markers_cannot_become_citation_controls(claim):
+    marker = '[[abcdef0123456789abcdef01]]'
+    source = Citation.from_anchor(text_page('example').resolve('example'), 'report.pdf')
+    assert cited_answer(claim.format(marker=marker), {marker: source}) is None
+
+
 @pytest.mark.parametrize(('quote', 'faithful', 'invented'), [
+    ('Revenue rose 8%', 'Revenue rose 8%!', 'Revenue rose 9%!'),
     ('Range 10-20', 'From 10 to 20', 'It was -20'),
     ('Date 2024-05-01', 'Month 05', 'Loss was -05'),
     ('Change -28.4', 'It was -28.4', 'It was 28.4'),

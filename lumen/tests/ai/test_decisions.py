@@ -12,7 +12,6 @@ import pytest
 
 from pydantic import ValidationError
 
-from lumen.ai import decisions
 from lumen.ai.decisions import (
     Choice, DecisionModel, DecisionResult, Jev, Noul, OpenRouterDecisionModel,
     Score,
@@ -245,7 +244,7 @@ def openrouter(monkeypatch):
         return httpx.Response(response.status, json=response.body)
 
     client_class = httpx.AsyncClient
-    monkeypatch.setattr(decisions.httpx, "AsyncClient", lambda **kwargs: client_class(
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kwargs: client_class(
         transport=httpx.MockTransport(handler), **kwargs
     ))
     monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)

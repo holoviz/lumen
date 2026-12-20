@@ -41,10 +41,9 @@ from pydantic_ai.messages import (
 from pydantic_ai.models.function import DeltaToolCall, FunctionModel
 from pydantic_ai.models.wrapper import WrapperModel
 
-from ..ai.tool_trace import ToolCall
-from ..ai.usage import Usage, UsageCollector
 from ..data.sql import Disclosure
 from ..documents import DocumentError, DocumentLibrary
+from ..documents.text import TextLibrary
 from ..flowdash import (
     ANALYSES_ACCESS_KEY, ANALYSES_KEY, COMPONENTS, METRIC_ID, METRICS_KEY,
     SOURCE_ID, SQL_ID, VIEW_ID, bind_source, host_analyses, unbind_source,
@@ -52,10 +51,11 @@ from ..flowdash import (
 from ..flowdash.access import parse_analysis_access
 from ..pipeline import Pipeline
 from ..sources.base import Source
+from ..usage import ToolCall, Usage, UsageCollector
 from . import _graph
 from ._graph import node_sql
 from .assistant import create_agent, create_document_agent
-from .citations import Citation
+from .citations import Evidence
 from .data import node_shown, prepare_node
 from .documents import (
     DOCUMENT_TOOLS, DOCUMENTS_KEY, STALE, WITHHELD, DocumentAccess,
@@ -154,7 +154,7 @@ class TurnResult:
     tool_errors: list[str] = field(default_factory=list)
     """The ids of the tool calls whose result was an error or a refusal, e.g. a retry the model was asked to fix."""
     error: str | None = None
-    citations: list[Citation] = field(default_factory=list)
+    citations: list[Evidence] = field(default_factory=list)
     """Verified passages in order of their numbered references in the text."""
     tool_seconds: dict[str, float] = field(default_factory=dict)
 
@@ -167,12 +167,12 @@ class AgentSession:
     Parameters
     ----------
     source
-        The Lumen source the source node is bound to, or None for a PDF folder.
+        The Lumen source the source node is bound to, or None for a document library.
     documents
         A caller-owned library for a read-only session without a source or custom agent.
         Raw traces, messages and tool arguments and results are withheld in this mode.
     allow_document_text
-        Permit this model to see PDF titles and passages while data sharing allows it.
+        Permit this model to see titles and passages while data sharing allows it.
     model
         The pydantic-ai model of every run, e.g. a ``Cassette`` to play a recording back.
     agent
@@ -202,7 +202,7 @@ class AgentSession:
     """
 
     def __init__(self, source: Source | None, model: Any, *, agent: Any = None, instructions: str = "",
-                 documents: DocumentLibrary | None = None, allow_document_text: bool = False,
+                 documents: DocumentLibrary | TextLibrary | None = None, allow_document_text: bool = False,
                  model_settings: dict[str, Any] | None = None,
                  trace: str | os.PathLike | None = None, metrics: Mapping[str, Any] | None = None,
                  analyses: Mapping[str, Any] | Sequence[Any] | None = None,
@@ -215,7 +215,7 @@ class AgentSession:
         self.source = source
         self.model = Meter(streamable(resolve_model(model) if documents is not None else model))
         self._documents = None
-        self._previous: tuple[str, list[Citation]] = ("", [])
+        self._previous: tuple[str, list[Evidence]] = ("", [])
         if documents is not None:
             self._documents = DocumentAccess(documents, self.model, allow_document_text)
             agent = create_document_agent(self.model, instructions=instructions, model_settings=model_settings)
@@ -290,7 +290,7 @@ class AgentSession:
         return dashboard_to_yaml(self.editor)
 
     async def ask(
-        self, prompt: str, *, previous: tuple[str, list[Citation]] | None = None,
+        self, prompt: str, *, previous: tuple[str, list[Evidence]] | None = None,
     ) -> TurnResult:
         """Continue the conversation, optionally branching from a prior document turn.
 
@@ -348,9 +348,10 @@ class AgentSession:
                     result.tool_errors.append(call.tool_call_id)
             result.responses.append(ModelResponse(calls, usage=response.usage, model_name=response.model_name))
 
-    async def _ask_documents(self, prompt: str, prior: tuple[str, list[Citation]] | None) -> TurnResult:
+    async def _ask_documents(self, prompt: str, prior: tuple[str, list[Evidence]] | None) -> TurnResult:
         if DOCUMENTS_KEY in self.editor.context:
             raise RuntimeError("Wait for the current document question to finish.")
+        self.model.responses.clear()
         previous, sources = prior or self._previous
         self._previous = ("", [])
         result = TurnResult(prompt, None, self.graph(), [])
@@ -386,7 +387,10 @@ class AgentSession:
             self.editor.context.pop(DOCUMENTS_KEY, None)
             self.runner.clear()
             self.runner.state.reset()
-            self.model.responses.clear()
+            # A cancelled turn has no TurnResult. Keep only its metering data for the caller.
+            self.model.responses[:] = [
+                ModelResponse([], usage=r.usage, model_name=r.model_name) for r in self.model.responses
+            ]
             self._results.clear()
             self._errors.clear()
             self._started.clear()
@@ -599,7 +603,7 @@ class AnswerParts:
     """The tokens and, where priced, cost of every model request of the turn, failed runs included."""
     steps: list[TurnStep]
     """The turn's tool calls."""
-    citations: list[Citation] = field(default_factory=list)
+    citations: list[Evidence] = field(default_factory=list)
     """The exact, versioned passages behind the answer's numbered references."""
     node: str | None = None
     """The name of the node that answers the turn, see ``answer_shown``."""
