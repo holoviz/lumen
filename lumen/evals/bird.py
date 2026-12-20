@@ -11,11 +11,16 @@ from urllib.parse import quote
 
 import httpx
 
-from pydantic_evals.evaluators import Evaluator, EvaluatorContext
+from ..sources.sqlalchemy import SQLAlchemySource
+from . import MISSING_EXTRA
 
-from lumen.sources.sqlalchemy import SQLAlchemySource
+try:
+    from pydantic_evals.evaluators import Evaluator, EvaluatorContext
+except ImportError as exc:
+    raise ImportError(MISSING_EXTRA) from exc
 
-from .harness import Expected, Inputs, Output
+from .cases import Expected, Inputs
+from .results import Output
 
 
 def download_questions(path: Path, url: str) -> None:

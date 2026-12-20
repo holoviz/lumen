@@ -3,38 +3,36 @@ import importlib
 import json
 import multiprocessing
 import sqlite3
+import subprocess
+import sys
 import time
 import traceback
 
 from pathlib import Path
 
-import httpx
 import pytest
 
-from openai import RateLimitError
-from panel.ui import ChatMessage
 from pydantic_evals import Case, Dataset
 
-from lumen.ai.agents.sql import SQLAgent, SQLCleanup, make_sql_model
-from lumen.ai.coordinator import Plan
-from lumen.ai.editors import VegaLiteEditor
-from lumen.ai.evals.bird import (
+from lumen.evals.bird import (
     SCORER_STARTUP_GRACE, bird_source, database_path, execute_read_only,
 )
-from lumen.ai.evals.harness import (
-    APPLICABILITY, ARCHITECTURE_CHECKS, NOT_APPLICABLE, OUTCOME_CHECKS,
-    SUBJECTS, CheckResult, EvalOpenAI, Expected, Inputs, LumenSubject, Output,
-    Subject, Turn, TurnArtifacts, _snapshot, artifacts_path, case_fingerprint,
-    cold_surcharge, evaluate, records_usage, register_subject, request_cost,
-    resolve_subject, run_case, run_settings, subject_spec, total_usage,
+from lumen.evals.cases import (
+    ARCHITECTURE_CHECKS, OUTCOME_CHECKS, Expected, Inputs,
 )
-from lumen.ai.report import ActorTask
-from lumen.ai.tool_trace import ToolCall
-from lumen.ai.usage import Usage as LlmUsage, record_usage
-from lumen.pipeline import Pipeline
-from lumen.sources.duckdb import DuckDBSource
-from lumen.tests.ai.conftest import MockLLM
-from lumen.views import VegaLiteView
+from lumen.evals.pricing import (
+    EVAL_PRICING, PRICING_PER_MILLION, Pricing, aggregate, total_usage,
+)
+from lumen.evals.results import Output, Turn, TurnArtifacts
+from lumen.evals.runner import (
+    artifacts_path, case_fingerprint, evaluate, run_settings,
+)
+from lumen.evals.scoring import APPLICABILITY, NOT_APPLICABLE, CheckResult
+from lumen.evals.subjects import (
+    DEFAULT_SUBJECT, SUBJECTS, Subject, register_subject, resolve_subject,
+    subject_spec,
+)
+from lumen.usage import Usage as Request
 
 from .bird_runner import simulated_bird_case_process
 from .cases import (
@@ -45,20 +43,32 @@ from .cases import (
 FIXTURES = (Path(__file__).parent / "fixtures").resolve()
 
 
-def test_suite_instructions_apply_to_system_prompt_and_fingerprint():
+def test_suite_instructions_and_settings_change_the_fingerprint():
     instructions, version = SUITE_INSTRUCTIONS["bird"]
-    llm = EvalOpenAI(suite_instructions=instructions, model_kwargs={"default": {"model": "gpt-6-luna"}})
-    messages, _ = llm._add_system_message([{"role": "user", "content": "Count sales"}], "SQL agent rules", {})
-    assert instructions in messages[0]["content"]
-    assert messages[0]["content"].startswith("SQL agent rules")
     case = Case(name="test", inputs=Inputs(["Count sales"]))
     baseline = case_fingerprint([case])
     revised = case_fingerprint([case], instructions=instructions, instruction_version=version)
     assert revised != baseline
     assert revised != case_fingerprint([case], instructions=instructions + " More rules", instruction_version=version)
-    assert revised != case_fingerprint([case], instructions=instructions, instruction_version=version + "-no-sql-cleanup-v1")
+    assert revised != case_fingerprint([case], instructions=instructions, instruction_version=version + "-v2")
     assert case_fingerprint([case], settings={}) == baseline
     assert case_fingerprint([case], settings={"option": 1}) not in (baseline, case_fingerprint([case], settings={"option": 2}))
+
+
+@pytest.mark.asyncio
+async def test_file_join_eval_checks_query_table_choice():
+    case = next(case for case in DATASET.cases if case.name == "file_join_refunds")
+    sql = ("SELECT o.order_id, r.refund_amount FROM orders_csv o JOIN refunds_json r ON o.order_id = r.order_id "
+           "WHERE o.status = 'paid'")
+    rows = source(case.inputs).execute(sql).values.tolist()
+    turn = Turn(case.inputs.prompts[0], "success", None, [], [], sql, ["order_id", "refund_amount"], rows, len(rows), [])
+    dataset = Dataset(name="file_join", cases=[case], evaluators=[CheckResult(scoring="outcome")])
+    report = await dataset.evaluate(lambda inputs: Output([turn]))
+    assert all(assertion.value for assertion in report.cases[0].assertions.values())
+
+    turn.sql = "SELECT o.order_id, r.refund_amount FROM orders_csv o JOIN other_refunds r ON o.order_id = r.order_id"
+    report = await dataset.evaluate(lambda inputs: Output([turn]))
+    assert report.cases[0].assertions["sql_contains"].value is False
 
 
 def test_bird_stratified_cases_cover_all_databases():
@@ -115,51 +125,6 @@ def test_local_sql_cases_check_rows_and_tables(name):
     }[name]).values.tolist(), key=str) == sorted(expected.rows, key=str)
 
 
-@pytest.mark.asyncio
-async def test_file_join_eval_checks_query_table_choice():
-    case = next(case for case in DATASET.cases if case.name == "file_join_refunds")
-    llm = MockLLM()
-    query = make_sql_model([("file_commerce", table) for table in ("orders_csv", "refunds_json")])
-    llm.set_responses([query(
-        query="SELECT o.order_id, r.refund_amount FROM orders_csv o JOIN refunds_json r ON o.order_id = r.order_id WHERE o.status = 'paid'",
-        table_slug="paid_refunds", tables=["orders_csv", "refunds_json"],
-    )])
-
-    result = await run_case(case.inputs, llm, source(case.inputs))
-    assert result.turns[0].status == "success"
-    report = await Dataset(name="file_join", cases=[case], evaluators=[CheckResult()]).evaluate(lambda inputs: result)
-    assert all(assertion.value for assertion in report.cases[0].assertions.values())
-
-    result.turns[0].sql = "SELECT o.order_id, r.refund_amount FROM orders_csv o JOIN other_refunds r ON o.order_id = r.order_id"
-    report = await Dataset(name="wrong_join", cases=[case], evaluators=[CheckResult()]).evaluate(lambda inputs: result)
-    assert report.cases[0].assertions["sql_contains"].value is False
-
-
-@pytest.mark.parametrize("name", ["read_csv_function", "join_read_functions"])
-@pytest.mark.asyncio
-async def test_read_function_eval_accepts_valid_sql(name):
-    case = next(case for case in DATASET.cases if case.name == name)
-    fixture = source(case.inputs)
-    orders = f"read_csv('{FIXTURES / 'orders.csv'}')"
-    refunds = f"read_json_auto('{FIXTURES / 'refunds.json'}')"
-    if name == "read_csv_function":
-        sql = f"SELECT COUNT(*) AS paid_count FROM {orders} WHERE status = 'paid'"
-        tables = ["orders_csv"]
-    else:
-        sql = (f"SELECT o.order_id, r.refund_amount FROM {orders} o JOIN {refunds} r "
-               "ON o.order_id = r.order_id WHERE o.status = 'paid'")
-        tables = ["orders_csv", "refunds_json"]
-    llm = MockLLM()
-    model = make_sql_model([(fixture.name, table) for table in fixture.get_tables()])
-    llm.set_responses([model(query=sql, table_slug="read_result", tables=tables)])
-
-    result = await run_case(case.inputs, llm, fixture)
-    report = await Dataset(name="read_functions", cases=[case], evaluators=[CheckResult()]).evaluate(lambda inputs: result)
-
-    assert result.turns[0].status == "success"
-    assert all(assertion.value for assertion in report.cases[0].assertions.values())
-
-
 def test_parallel_bird_runner_checkpoints_in_order_and_times_out(tmp_path):
     from tests.evals.__main__ import run_all_bird
 
@@ -192,11 +157,11 @@ def test_parallel_bird_runner_rejects_resume_with_other_settings(tmp_path):
     questions.write_text("[]")
     output = tmp_path / "result.json"
     run_all_bird(dataset, output, questions, tmp_path, "test", "openai", "test-key", False, 1,
-                 worker=simulated_bird_case_process, case_timeout=60, settings={"option": 1})
-    assert json.loads(output.read_text())["run"]["settings"] == {"option": 1}
+                 worker=simulated_bird_case_process, case_timeout=60, settings={"option": 1}, subject="fake")
+    assert json.loads(output.read_text())["run"]["settings"] == {"option": 1, "subject": "fake", "scoring": "outcome"}
     with pytest.raises(ValueError, match="different case set, settings"):
         run_all_bird(dataset, output, questions, tmp_path, "test", "openai", "test-key", True, 1,
-                     worker=simulated_bird_case_process, case_timeout=60, settings={"option": 2})
+                     worker=simulated_bird_case_process, case_timeout=60, settings={"option": 2}, subject="fake")
 
 
 def test_parallel_bird_runner_reads_result_sent_before_worker_exit(tmp_path, monkeypatch):
@@ -275,100 +240,6 @@ def test_bird_case_worker_sends_unexpected_errors(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_run_case_captures_executed_sql(monkeypatch):
-    """A submitted turn captures its executed SQL, data and status."""
-    llm = MockLLM()
-
-    async def respond(self, messages, context):
-        query = make_sql_model([(context["source"].name, "sales")])
-        llm.set_responses([query(query="SELECT SUM(amount) AS total FROM sales", table_slug="sales_total", tables=["sales"])])
-        return Plan(ActorTask(SQLAgent(llm=llm), title="Total sales"), title="Total sales", context=context, history=[{"role": "user", "content": messages}], llm=llm)
-
-    monkeypatch.setattr("lumen.ai.coordinator.planner.Planner.respond", respond)
-    result = await run_case(Inputs(["What is the total amount overall?"]), llm, source(Inputs([])))
-    turn = result.turns[0]
-    assert turn.status == "success"
-    assert turn.actors == ["SQLAgent"]
-    assert turn.task_statuses == ["success"]
-    assert turn.rows == [[35]]
-    assert turn.row_count == 1
-    assert turn.columns == ["total"]
-    assert "SUM(amount)" in turn.sql
-
-
-@pytest.mark.asyncio
-async def test_run_case_captures_followup_separately(monkeypatch):
-    """Each turn records only its new SQL and resulting data."""
-    llm = MockLLM()
-
-    async def respond(self, messages, context):
-        query = make_sql_model([(context["source"].name, "sales")])
-        if "category" in messages:
-            sql = "SELECT category, SUM(amount) AS total FROM sales GROUP BY category ORDER BY category"
-        else:
-            sql = "SELECT SUM(amount) AS total FROM sales"
-        llm.set_responses([query(query=sql, table_slug="sales_result", tables=["sales"])])
-        return Plan(ActorTask(SQLAgent(llm=llm), title="Sales"), title="Sales", context=context, history=[{"role": "user", "content": messages}], llm=llm)
-
-    monkeypatch.setattr("lumen.ai.coordinator.planner.Planner.respond", respond)
-    result = await run_case(Inputs(["Total by category", "Total overall"]), llm, source(Inputs([])))
-    assert [turn.status for turn in result.turns] == ["success", "success"]
-    assert result.turns[0].rows == [["A", 15], ["B", 20]]
-    assert result.turns[1].rows == [[35]]
-    assert result.turns[1].actors == ["SQLAgent"]
-
-
-def test_snapshot_does_not_reuse_previous_turn_answer():
-    """A follow-up with no reply must not inherit the prior task's answer."""
-    previous = ActorTask(SQLAgent(), status="success", out_context={"chat": "Old reply"})
-    current = ActorTask(SQLAgent(), status="success", out_context={"sql": "SELECT 1"})
-    plan = Plan(previous, current, status="success")
-    turn = _snapshot("follow-up", plan, [ChatMessage("follow-up", user="User")], (previous,))
-    assert turn.answer is None
-    assert turn.actors == ["SQLAgent"]
-    assert turn.sql == "SELECT 1"
-    assert turn.rows is None
-
-
-def test_plan_merge_retains_followup_planner_selection():
-    """Merged follow-ups expose their own route rather than their parent's route."""
-    parent = Plan(ActorTask(SQLAgent(), title="Query"), planner_actors=["SQLAgent"])
-    followup = Plan(ActorTask(SQLAgent(), title="Chart"), planner_actors=["VegaLiteAgent"], follow_up_type="direct")
-    parent.merge(followup)
-    assert parent.planner_actors == ["VegaLiteAgent"]
-    assert parent.follow_up_type == "direct"
-
-
-@pytest.mark.asyncio
-async def test_snapshot_captures_chart_mark():
-    """Direct-plan chart checks use the rendered Vega-Lite mark, not view type alone."""
-    fixture_source = DuckDBSource(uri=":memory:", tables={"sales": "SELECT 1 AS amount"})
-    view = VegaLiteEditor(component=VegaLiteView(pipeline=Pipeline(source=fixture_source, table="sales"), spec={"mark": {"type": "bar"}, "encoding": {}}))
-    task = ActorTask(SQLAgent(), status="success", views=[view], out_context={})
-    turn = _snapshot("Plot bars", Plan(task, status="success"), [])
-    assert turn.chart_marks == ["bar"]
-
-
-@pytest.mark.asyncio
-async def test_evaluate_runs_dataset_and_saves_result(tmp_path, monkeypatch):
-    """The eval runner persists case outputs and deterministic assertions."""
-    async def respond(self, messages, context):
-        query = make_sql_model([(context["source"].name, "sales")])
-        llm.set_responses([query(query="SELECT SUM(amount) AS total FROM sales", table_slug="sales_total", tables=["sales"])])
-        return Plan(ActorTask(SQLAgent(llm=llm), title="Total sales"), title="Total sales", context=context, history=[{"role": "user", "content": messages}], llm=llm)
-
-    llm = MockLLM()
-    monkeypatch.setattr("lumen.ai.coordinator.planner.Planner.respond", respond)
-    path = tmp_path / "result.json"
-    report = await evaluate(llm, DATASET, source, path, "sales_total")
-    assert not report.failures
-    assert all(result.value for result in report.cases[0].assertions.values())
-    result = json.loads(path.read_text())
-    assert result["cases"][0]["turns"][0]["rows"] == [[35]]
-    assert result["cases"][0]["assertions"]["rows"] is True
-
-
-@pytest.mark.asyncio
 async def test_evaluate_persists_setup_failure_as_case(tmp_path):
     """A failed source setup remains a scored case instead of disappearing from the report."""
     dataset = Dataset[Inputs, Output, Expected](
@@ -380,58 +251,12 @@ async def test_evaluate_persists_setup_failure_as_case(tmp_path):
         raise ValueError("fixture unavailable")
 
     output = tmp_path / "failed.json"
-    report = await evaluate(MockLLM(), dataset, missing_source, output)
+    report = await evaluate(None, dataset, missing_source, output, subject=FakeSubject())
     saved = json.loads(output.read_text())
     assert not report.failures
     assert saved["cases"][0]["name"] == "broken"
     assert saved["cases"][0]["turns"][0]["status"] == "error"
     assert saved["cases"][0]["assertions"]["status"] is False
-
-
-@pytest.mark.asyncio
-async def test_direct_sql_plan_runs_without_planner(monkeypatch):
-    """The SQL case constructs and executes an ActorTask directly."""
-    async def fail_planner(*args, **kwargs):
-        raise AssertionError("Planner should not run")
-
-    class SQLMockLLM(MockLLM):
-        async def invoke(self, *args, **kwargs):
-            if kwargs.get("response_model"):
-                query = make_sql_model([("sales", "sales")])
-                return query(query="SELECT SUM(amount) AS total FROM sales", table_slug="sales_total", tables=["sales"])
-            return await super().invoke(*args, **kwargs)
-
-    monkeypatch.setattr("lumen.ai.coordinator.planner.Planner.respond", fail_planner)
-    result = await run_case(Inputs(["Overall sales total"], agents=("SQLAgent",)), SQLMockLLM(), source(Inputs([])))
-    assert result.turns[0].status == "success"
-    assert result.turns[0].rows == [[35]]
-    assert result.turns[0].actors == ["SQLAgent"]
-
-
-@pytest.mark.asyncio
-async def test_direct_commerce_plan_uses_current_followup(monkeypatch):
-    """Direct plans use the current prompt and preserve the previous context."""
-    queries = [
-        "SELECT COUNT(*) AS total_count FROM customers WHERE region = 'east'",
-        "SELECT COUNT(*) AS total_count FROM orders WHERE status = 'paid'",
-    ]
-
-    class SQLMockLLM(MockLLM):
-        async def invoke(self, *args, **kwargs):
-            if kwargs.get("response_model") is SQLCleanup:
-                return SQLCleanup(chain_of_thought="No edit needed.", query=self.last_sql)
-            if kwargs.get("response_model"):
-                query = make_sql_model([("commerce", "customers"), ("commerce", "orders")])
-                sql = self.last_sql = queries.pop(0)
-                return query(query=sql, table_slug="count_result", tables=["orders" if "orders" in sql else "customers"])
-            return await super().invoke(*args, **kwargs)
-
-    inputs = Inputs(["Count east customers", "Now count paid orders"], fixture="commerce", agents=("SQLAgent",))
-    result = await run_case(inputs, SQLMockLLM(), source(inputs))
-    assert [turn.status for turn in result.turns] == ["success", "success"]
-    assert [turn.rows for turn in result.turns] == [[[2]], [[4]]]
-    assert "customers" in result.turns[0].sql.lower()
-    assert "orders" in result.turns[1].sql.lower()
 
 
 def test_commerce_fixture_produces_expected_totals():
@@ -441,126 +266,6 @@ def test_commerce_fixture_produces_expected_totals():
     assert result.loc[result.status == "paid", "amount"].sum() == 105
     assert len(commerce.get("customers")) == 4
     assert set(commerce.get("customers").customer) - set(commerce.get("orders").merge(commerce.get("customers"), on="customer_id").customer) == {"Dee"}
-
-
-@pytest.mark.asyncio
-async def test_eval_client_records_completed_tool_calls():
-    """Only tool calls that produced a tool result count toward an eval."""
-    llm = EvalOpenAI(api="chat_completions", model_kwargs={"default": {"model": "qwen/qwen3.8-flash"}})
-    from lumen.ai.tools.base import FunctionTool
-
-    def lookup() -> str:
-        return "found rows"
-
-    called = FunctionTool(lookup)
-    with llm.trace() as traces:
-        messages = await llm._run_tool_calls(
-            {"lookup": called}, [{"id": "1", "function": {"name": "lookup", "arguments": "{}"}}], {}, [],
-        )
-    assert messages[0]["content"] == "found rows"
-    tool_traces = [trace for trace in traces if isinstance(trace, ToolCall)]
-    assert [trace.name for trace in tool_traces] == ["lookup"]
-    assert tool_traces[0].arguments == {}
-    assert tool_traces[0].result == "found rows"
-    assert not hasattr(llm, "tool_calls")
-
-
-@pytest.mark.asyncio
-async def test_direct_table_list_captures_listing():
-    """A non-LLM agent exposes its listing through plan context."""
-    result = await run_case(Inputs(["List tables"], agents=("TableListAgent",)), MockLLM(), source(Inputs([])))
-    assert result.turns[0].status == "success"
-    assert result.turns[0].listing == "Displayed 1 table(s)"
-    assert result.turns[0].actors == ["TableListAgent"]
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("stream", [False, True])
-async def test_eval_client_retries_rate_limit_before_output(monkeypatch, stream):
-    """A pre-output 429 retries without recording duplicate token usage."""
-    from types import SimpleNamespace
-
-    request = httpx.Request("POST", "https://openrouter.ai/api/v1/chat/completions")
-    error = RateLimitError("rate limited", response=httpx.Response(429, request=request, headers={"retry-after": "0"}), body=None)
-    usage = SimpleNamespace(prompt_tokens=10, completion_tokens=2, prompt_tokens_details=None)
-    calls = []
-
-    async def create(**kwargs):
-        calls.append(kwargs)
-        if len(calls) == 1:
-            raise error
-        if not stream:
-            return SimpleNamespace(usage=usage, model="qwen/qwen3.8-flash")
-
-        async def chunks():
-            yield SimpleNamespace(usage=usage, model="qwen/qwen3.8-flash")
-
-        return chunks()
-
-    client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
-    monkeypatch.setattr("lumen.ai.llm.OpenAI._instantiate_client", lambda self, **kwargs: client)
-    llm = EvalOpenAI(api="chat_completions", model_kwargs={"default": {"model": "qwen/qwen3.8-flash"}})
-    wrapped = llm._create_base_client().chat.completions.create
-    with llm.capture_usage() as scope:
-        response = await wrapped(model="qwen/qwen3.8-flash", stream=stream)
-        if stream:
-            assert len([chunk async for chunk in response]) == 1
-    assert len(calls) == 2
-    assert len(scope.records) == 1
-    assert llm.usage.records[0].input_tokens == 10
-
-
-@pytest.mark.asyncio
-async def test_run_case_scopes_usage_to_each_turn(monkeypatch):
-    llm = MockLLM()
-
-    async def respond(self, messages, context):
-        record_usage(llm, llm.usage, LlmUsage("test", 10, 2, 3, 0.0001))
-
-    monkeypatch.setattr("lumen.ai.coordinator.planner.Planner.respond", respond)
-    result = await run_case(Inputs(["First", "Second"]), llm, source(Inputs([])))
-
-    assert [turn.usage.input_tokens for turn in result.turns] == [10, 10]
-    assert [turn.usage.cached_tokens for turn in result.turns] == [3, 3]
-    assert result.usage.input_tokens == 20
-    assert result.usage.cost_usd == pytest.approx(0.0002)
-
-
-
-
-@pytest.mark.asyncio
-async def test_run_case_passes_constructor_params(monkeypatch):
-    """Configure the UI and directly run agents without changing the harness."""
-    from lumen.ai.evals import harness
-
-    created = []
-
-    def capture(cls):
-        return lambda **params: created.append((cls.__name__, params)) or cls(**params)
-
-    async def respond(self, messages, context):
-        return None
-
-    monkeypatch.setattr("lumen.ai.coordinator.planner.Planner.respond", respond)
-    monkeypatch.setattr(harness, "ExplorerUI", capture(harness.ExplorerUI))
-    monkeypatch.setattr(harness, "TableListAgent", capture(harness.TableListAgent))
-    await run_case(Inputs(["What data is available?"]), MockLLM(), source(Inputs([])), ui_params={"log_level": "INFO"})
-    await run_case(Inputs(["List tables"], agents=("TableListAgent",)), MockLLM(), source(Inputs([])),
-                   agent_params={"debug": True})
-
-    assert created[0][0] == "ExplorerUI" and created[0][1]["log_level"] == "INFO"
-    assert created[1][0] == "TableListAgent" and created[1][1]["debug"] is True
-
-
-@pytest.mark.asyncio
-async def test_run_case_reports_no_plan(monkeypatch):
-    """A planner that returns no plan is an explicit eval outcome."""
-    async def respond(self, messages, context):
-        return None
-
-    monkeypatch.setattr("lumen.ai.coordinator.planner.Planner.respond", respond)
-    result = await run_case(Inputs(["What data is available?"]), MockLLM(), source(Inputs([])))
-    assert result.turns[0].status == "no_plan"
 
 
 @pytest.mark.asyncio
@@ -645,19 +350,6 @@ def test_bird_execution_accuracy_and_read_only_source(tmp_path):
     with pytest.raises(sqlite3.OperationalError):
         execute_read_only(path, "DELETE FROM budget")
 
-    class SQLMockLLM(MockLLM):
-        async def invoke(self, *args, **kwargs):
-            if kwargs.get("response_model"):
-                query = make_sql_model([("student_club", "budget")])
-                return query(query="SELECT SUM(spent) FROM budget WHERE category = 'Food'", table_slug="bird_result", tables=["budget"])
-            return await super().invoke(*args, **kwargs)
-
-    import asyncio
-
-    output = asyncio.run(run_case(dataset.cases[0].inputs, SQLMockLLM(), bird_source(path)))
-    assert output.turns[0].status == "success"
-    assert output.turns[0].rows == [[30]]
-
     async def evaluate_prediction(sql):
         case = dataset.cases[0]
         turn = Turn(case.inputs.prompts[0], "success", None, ["SQLAgent"], ["success"], sql, ["total"], [[30]], 1, [])
@@ -682,19 +374,9 @@ def test_bird_gold_failure_is_unscorable(tmp_path):
     }]))
     dataset = bird_dataset(questions, tmp_path, (1,))
 
-    class SQLMockLLM(MockLLM):
-        async def invoke(self, *args, **kwargs):
-            if kwargs.get("response_model") is SQLCleanup:
-                return SQLCleanup(chain_of_thought="No edit needed.", query="SELECT SUM(spent) FROM budget")
-            if kwargs.get("response_model"):
-                query = make_sql_model([("student_club", "budget")])
-                return query(query="SELECT SUM(spent) FROM budget", table_slug="total", tables=["budget"])
-            return await super().invoke(*args, **kwargs)
-
-    import asyncio
-
     output = tmp_path / "result.json"
-    asyncio.run(evaluate(SQLMockLLM(), dataset, lambda inputs: bird_source(path), output))
+    subject = resolve_subject("fake-bird")
+    asyncio.run(evaluate(subject.build_model("canned"), dataset, lambda inputs: bird_source(path), output, subject=subject))
     case = json.loads(output.read_text())["cases"][0]
 
     assert "execution_accuracy" not in case["assertions"]
@@ -736,7 +418,7 @@ def test_bird_scorer_times_out_inside_the_child(tmp_path):
 
 @register_subject("fake")
 class FakeSubject:
-    """A non-Lumen subject: a pydantic-ai agent whose answer becomes the turn's single row."""
+    """An offline subject: a pydantic-ai agent whose answer becomes the turn's single row."""
 
     supports_architecture = False
     requires_api_key = False
@@ -898,12 +580,16 @@ def test_local_cases_not_applicable_under_outcome_scoring():
 
 
 def test_subjects_resolve_by_name_and_import_path():
-    assert isinstance(resolve_subject(), LumenSubject)
-    assert isinstance(resolve_subject("lumen", ui_params={"log_level": "INFO"}), Subject)
+    from lumen.agent.evals import FlowDashSubject
+
+    assert DEFAULT_SUBJECT == "flowdash"
+    assert isinstance(resolve_subject(), FlowDashSubject)
+    assert isinstance(resolve_subject("flowdash", traces=None), Subject)
     assert isinstance(resolve_subject("fake"), FakeSubject)
-    spec = resolve_subject("lumen.ai.evals.harness:LumenSubject")
-    assert spec.name == "lumen" and subject_spec(spec) == "lumen.ai.evals.harness:LumenSubject"
-    assert run_settings(subject=spec.name) == run_settings(subject=resolve_subject("lumen").name) == {}
+    spec = resolve_subject("lumen.agent.evals:FlowDashSubject")
+    assert spec.name == "flowdash" and subject_spec(spec) == "lumen.agent.evals:FlowDashSubject"
+    # Every subject is named in the settings, as FlowDash always was, so its recorded fingerprints hold.
+    assert run_settings(subject=spec.name) == {"subject": "flowdash"}
     assert resolve_subject("tests.evals.test_harness:FakeSubject", surface="v2").fingerprint() == "fake-v2"
 
 
@@ -953,7 +639,7 @@ def test_subject_fingerprint_is_optional_component():
 
 @pytest.mark.asyncio
 async def test_fake_subject_scored_end_to_end_on_outcomes(tmp_path):
-    """A non-Lumen subject with a pydantic-ai FunctionModel is scored offline on outcome checks only."""
+    """A subject with a pydantic-ai FunctionModel is scored offline on outcome checks only."""
     subject = resolve_subject("fake")
     model = subject.build_model("canned")
     output = tmp_path / "fake.json"
@@ -1020,31 +706,7 @@ async def test_hanging_subject_records_timeout(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_evaluate_rejects_ui_params_for_other_subjects():
-    with pytest.raises(ValueError, match="default subject only"):
-        await evaluate(None, FAKE_DATASET, source, subject=FakeSubject(), ui_params={"log_level": "INFO"})
-
-
-@pytest.mark.asyncio
-async def test_lumen_subject_sql_cleanup_option(monkeypatch):
-    from lumen.ai.evals import harness
-
-    created = []
-
-    def capture(**params):
-        created.append(params)
-        return harness.TableListAgent(**{key: value for key, value in params.items() if key != "clean_data"})
-
-    monkeypatch.setattr(harness, "SQLAgent", capture)
-    subject = resolve_subject("lumen", sql_cleanup=False)
-    await subject.run(Inputs(["Count"], agents=("SQLAgent",)), MockLLM(), source(Inputs([])))
-    await LumenSubject().run(Inputs(["Count"], agents=("SQLAgent",)), MockLLM(), source(Inputs([])))
-    assert created[0]["clean_data"] is False
-    assert "clean_data" not in created[1]
-
-
-@pytest.mark.asyncio
-async def test_lumen_subject_reports_architecture_checks_as_diagnostics():
+async def test_outcome_scoring_reports_architecture_checks_as_diagnostics():
     """Under outcome scoring a subject that supports architecture checks keeps them as labels."""
     dataset = Dataset[Inputs, Output, Expected](
         name="diagnostics", cases=[
@@ -1113,7 +775,9 @@ def test_parallel_bird_runner_records_subject_and_scoring(tmp_path):
         run_all_bird(dataset, output, questions, tmp_path, "test", "openai", "test-key", False, 1,
                      worker=simulated_bird_case_process, case_timeout=60, settings=settings)
     default, fake = json.loads(default.read_text())["run"], json.loads(fake.read_text())["run"]
-    assert (default["subject"], default["scoring"], default["subject_fingerprint"]) == ("lumen", "all", None)
+    from lumen.agent.evals import agent_fingerprint
+
+    assert (default["subject"], default["scoring"], default["subject_fingerprint"]) == ("flowdash", "outcome", agent_fingerprint())
     assert (fake["subject"], fake["scoring"], fake["subject_fingerprint"]) == ("fake", "outcome", "fake-v1")
     assert fake["settings"] == {"subject": "fake", "scoring": "outcome"}
     assert default["case_fingerprint"] != fake["case_fingerprint"]
@@ -1126,7 +790,7 @@ def test_bird_worker_resolves_subject_by_spec(tmp_path):
     subject = resolve_subject("fake-bird")
     settings = run_settings(subject=subject.name, scoring="outcome")
     args = (1, dataset.cases[0], tmp_path, "canned", "openai", None, tmp_path / "bird.json", "Exact rows.", "v1",
-            False, settings, None, subject_spec(subject))
+            settings, None, subject_spec(subject))
     result = run_bird_case(args)
     case = result["cases"][0]
     assert result["run"]["subject"] == "fake-bird"
@@ -1136,9 +800,6 @@ def test_bird_worker_resolves_subject_by_spec(tmp_path):
     assert case["assertions"] == {"all_turns_completed": True, "status": True, "output": True, "execution_accuracy": True}
     assert result["artifacts"][0]["name"] == case["name"]
     assert not list(tmp_path.glob("bird.1.current*"))
-
-    with pytest.raises(TypeError, match="sql_cleanup"):
-        run_bird_case(args[:9] + (True,) + args[10:])
 
 
 def _run_cli(monkeypatch, *argv):
@@ -1154,8 +815,6 @@ def test_cli_rejects_invalid_subject_options(monkeypatch, capsys):
     monkeypatch.delenv("OPENAI_API_KEY", raising=False)
     assert _run_cli(monkeypatch, "--subject", "missing") == 2
     assert "Unknown eval subject 'missing'" in capsys.readouterr().err
-    assert _run_cli(monkeypatch, "--subject", "fake", "--no-sql-cleanup") == 2
-    assert "does not support the option(s) sql_cleanup" in capsys.readouterr().err
     assert _run_cli(monkeypatch, "--case", "sales_total") == 2
     assert "API key is required" in capsys.readouterr().err
 
@@ -1216,37 +875,77 @@ def test_bird_case_labels_harness_errors(tmp_path, monkeypatch, error, message):
     monkeypatch.setattr(bird_runner, "evaluate", fail)
     case = Case(name="q1", inputs=None)
     result = bird_runner.run_bird_case((1, case, tmp_path, "m", "openai", "test-key", tmp_path / "out.json",
-                                        "", "", False, {}, None, "fake"))
+                                        "", "", {}, None, "fake"))
 
     assert result["cases"][0]["error"] == message
     assert result["cases"][0]["assertions"] == {}
 
 
-def test_evals_without_extra_names_it(monkeypatch):
-    import importlib
+@pytest.mark.parametrize("module", ["lumen.evals.scoring", "lumen.evals.runner", "lumen.evals.bird"])
+def test_scoring_and_running_without_the_extra_name_it(monkeypatch, module):
     import sys
 
     monkeypatch.setitem(sys.modules, "pydantic_evals", None)
-    monkeypatch.delitem(sys.modules, "lumen.ai.evals")
+    monkeypatch.setitem(sys.modules, "pydantic_evals.evaluators", None)
+    for name in ("lumen.evals.scoring", "lumen.evals.runner", "lumen.evals.bird"):
+        monkeypatch.delitem(sys.modules, name, raising=False)
     with pytest.raises(ImportError, match=r"pip install \"lumen\[evals\]\""):
-        importlib.import_module("lumen.ai.evals")
+        importlib.import_module(module)
 
 
-def test_records_usage_prices_first_request_uncached_when_cold():
-    records = [LlmUsage("gpt-6-luna", 1000, 10, 800, None), LlmUsage("gpt-6-luna", 2000, 20, 1500, None)]
-    records = [LlmUsage(r.model, r.input_tokens, r.output_tokens, r.cached_tokens,
-                        request_cost(r.model, r.input_tokens, r.output_tokens, r.cached_tokens)) for r in records]
-    warm = records_usage(records)
-    cold = records_usage(records, first=True)
+def test_the_eval_contracts_and_the_flowdash_subject_need_neither_the_extra_nor_lumen_ai():
+    code = (
+        "import sys; sys.modules['pydantic_evals'] = None; "
+        "import lumen.evals.cases, lumen.evals.results, lumen.evals.pricing, lumen.evals.subjects, lumen.agent.evals; "
+        "print(sorted(m for m in sys.modules if m == 'lumen.ai' or m.startswith('lumen.ai.')))"
+    )
+    result = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=False)
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == "[]"
 
-    assert warm.requests == cold.requests == 2
+
+def _request(model="gpt-6-luna", input_tokens=1000, output_tokens=10, cached=0, written=0, cost=None):
+    return Request(model, input_tokens, output_tokens, cached, cost, written)
+
+
+def test_aggregate_counts_requests_and_prices_the_first_uncached_when_cold():
+    requests = [_request(cached=800), _request(input_tokens=2000, output_tokens=20, cached=1500)]
+    warm, cold = aggregate(requests), aggregate(requests, first=True)
+
+    assert (warm.requests, warm.input_tokens, warm.output_tokens, warm.cached_tokens) == (2, 3000, 30, 2300)
+    assert warm.cost_usd == pytest.approx(((200 + 500) * 0.10 + 2300 * 0.01 + 30 * 0.50) / 1_000_000)
     assert warm.cold_cost_usd == pytest.approx(warm.cost_usd)
     assert cold.cold_cost_usd == pytest.approx(cold.cost_usd + 800 * (0.10 - 0.01) / 1_000_000)
     total = total_usage([cold, warm])
     assert total.requests == 4 and total.cold_cost_usd == pytest.approx(cold.cold_cost_usd + warm.cost_usd)
+    assert aggregate([]) is None and total_usage([None]) is None
 
 
-def test_cold_cost_prices_cache_writes_where_the_provider_charges_them():
-    assert cold_surcharge("anthropic/claude-haiku-5.5", 1000) == pytest.approx(1000 * (0.125 - 0.01) / 1_000_000)
-    assert cold_surcharge("unknown-model", 1000) is None
-    assert request_cost("anthropic/claude-haiku-5.5", 1000, 0, 0, 1000) == pytest.approx(1000 * 0.125 / 1_000_000)
+def test_aggregate_prices_cache_writes_where_the_provider_charges_them():
+    written = aggregate([_request("anthropic/claude-haiku-5.5", 1000, 0, 0, 1000)], first=True)
+    assert written.cache_write_tokens == 1000
+    assert written.cost_usd == pytest.approx(1000 * 0.125 / 1_000_000)
+    cached = _request("anthropic/claude-haiku-5.5", 1000, 0, 1000)
+    assert EVAL_PRICING.cold_surcharge(cached) == pytest.approx(1000 * (0.125 - 0.01) / 1_000_000)
+    # Without a cache write rate the write is priced as input and a cold start costs the input rate.
+    assert EVAL_PRICING.cost(_request(cached=0, written=1000)) == pytest.approx(EVAL_PRICING.cost(_request()))
+    assert EVAL_PRICING.cold_surcharge(_request(cached=1000)) == pytest.approx(1000 * (0.10 - 0.01) / 1_000_000)
+
+
+def test_unknown_models_leave_the_cost_unknown_not_zero():
+    unknown = _request("unknown-model", cost=0.5)
+    assert EVAL_PRICING.cost(unknown) is None and EVAL_PRICING.cold_surcharge(unknown) is None
+    usage = aggregate([_request(), unknown], first=True)
+    assert (usage.requests, usage.input_tokens) == (2, 2000)
+    assert usage.cost_usd is None and usage.cold_cost_usd is None
+    assert total_usage([aggregate([_request()]), usage]).cost_usd is None
+    custom = aggregate([unknown], pricing=Pricing({"unknown-model": {"input": 1.0, "output": 2.0}}))
+    assert custom.cost_usd == pytest.approx((1000 * 1.0 + 10 * 2.0) / 1_000_000)
+
+
+def test_the_pricing_policy_ignores_the_providers_cost_and_matches_dated_snapshots():
+    assert EVAL_PRICING.rates is PRICING_PER_MILLION
+    priced = aggregate([_request(cost=99.0)])
+    assert priced.cost_usd == pytest.approx((1000 * 0.10 + 10 * 0.50) / 1_000_000)
+    snapshot = aggregate([_request("gpt-4.1-nano-2025-04-14")])
+    assert snapshot.cost_usd == pytest.approx(aggregate([_request("gpt-4.1-nano")]).cost_usd)

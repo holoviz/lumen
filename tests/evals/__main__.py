@@ -13,11 +13,15 @@ from datetime import UTC, datetime
 from multiprocessing.connection import wait
 from pathlib import Path
 
-from lumen.ai.evals.bird import bird_source, database_path, download_questions
-from lumen.ai.evals.harness import (
-    APPLICABILITY, DEFAULT_SCORING, DEFAULT_SUBJECT, OPTIONAL_SUBJECTS,
-    SUBJECTS, artifacts_path, case_fingerprint, effective_scoring, evaluate,
-    resolve_subject, run_settings, subject_spec,
+from lumen.evals.bird import bird_source, database_path, download_questions
+from lumen.evals.cases import DEFAULT_SCORING
+from lumen.evals.runner import (
+    artifacts_path, case_fingerprint, evaluate, run_settings,
+)
+from lumen.evals.scoring import APPLICABILITY
+from lumen.evals.subjects import (
+    DEFAULT_SUBJECT, OPTIONAL_SUBJECTS, SUBJECTS, effective_scoring,
+    resolve_subject, subject_spec,
 )
 
 from .bird_runner import default_api, failed_bird_case, run_bird_case_process
@@ -47,7 +51,6 @@ def main():
     parser.add_argument("--download-bird-questions", type=Path, help="Download pinned Mini-Dev question JSON and exit")
     parser.add_argument("--case", help="Run one case by name")
     parser.add_argument("--bird-ids", type=int, nargs="+", help="Run specified Mini-Dev question IDs through the parallel BIRD runner")
-    parser.add_argument("--no-sql-cleanup", action="store_true", help="Disable automatic SQL cleanup in evaluation cases")
     parser.add_argument("--output", type=Path, help="Result file (defaults to a timestamped file in tests/evals/results)")
     parser.add_argument("--resume", action="store_true", help="Resume an interrupted parallel BIRD run using --output")
     parser.add_argument("--workers", type=int, default=18, help="Concurrent isolated BIRD workers (default: 18)")
@@ -69,14 +72,12 @@ def main():
     if not 1 <= args.workers <= 64:
         parser.error("--workers must be between 1 and 64")
     try:
-        subject = resolve_subject(args.subject, **subject_options(args.no_sql_cleanup))
+        subject = resolve_subject(args.subject)
     except (ImportError, AttributeError, ValueError, TypeError) as exc:
         parser.error(f"Invalid --subject: {exc}")
     scoring = effective_scoring(subject, args.scoring)
 
     instructions, instruction_version = SUITE_INSTRUCTIONS[args.suite]
-    if args.no_sql_cleanup:
-        instruction_version += "-no-sql-cleanup-v1"
     dataset = DATASET
     source_factory = source
     documents_factory = documents
@@ -106,7 +107,7 @@ def main():
 
     key = None if args.provider == "ollama" else os.environ.get(
         "OPENROUTER_API_KEY" if args.provider == "openrouter" else "OPENAI_API_KEY")
-    if args.provider == "ollama" and args.subject != "flowdash":
+    if args.provider == "ollama" and subject.name != "flowdash":
         parser.error("--provider ollama needs --subject flowdash")
     if not key and args.provider != "ollama" and getattr(subject, "requires_api_key", True):
         parser.error(f"A {args.provider} API key is required for live evaluations")
@@ -119,7 +120,7 @@ def main():
         summary = run_all_bird(dataset, output, args.bird_questions, args.bird_databases,
                                args.model, args.provider, key, args.resume, args.workers,
                                instructions=instructions, instruction_version=instruction_version,
-                               disable_sql_cleanup=args.no_sql_cleanup, settings=settings, api=args.api,
+                               settings=settings, api=args.api,
                                subject=subject_spec(subject))
         LOG.warning("BIRD run summary: %s", summary)
         if summary["failed"] or summary["unscorable"]:
@@ -138,7 +139,7 @@ def main():
 
 def run_all_bird(dataset, output, questions, databases, model, provider, key, resume, workers,
                  worker=run_bird_case_process, case_timeout=240, instructions="", instruction_version="",
-                 disable_sql_cleanup=False, settings=None, api=None, subject=None):
+                 settings=None, api=None, subject=None):
     """
     Checkpoint a contiguous prefix while evaluating cases in separate workers.
 
@@ -149,7 +150,7 @@ def run_all_bird(dataset, output, questions, databases, model, provider, key, re
     """
     api = api or default_api(provider)
     settings = settings or {}
-    resolved = resolve_subject(subject or settings.get("subject"), **subject_options(disable_sql_cleanup))
+    resolved = resolve_subject(subject or settings.get("subject"))
     settings = run_settings(settings, resolved.name, effective_scoring(resolved, settings.get("scoring")),
                             settings.get("subject_settings") or getattr(resolved, "settings", None))
     spec = subject_spec(resolved)
@@ -181,7 +182,7 @@ def run_all_bird(dataset, output, questions, databases, model, provider, key, re
                 receiver, sender = context.Pipe(duplex=False)
                 case = dataset.cases[next_start - 1]
                 args = (next_start, case, databases, model, provider, key, output, instructions, instruction_version,
-                        disable_sql_cleanup, settings, api, spec)
+                        settings, api, spec)
                 process = context.Process(target=worker, args=(args, sender))
                 process.start()
                 sender.close()
@@ -250,10 +251,6 @@ def run_all_bird(dataset, output, questions, databases, model, provider, key, re
             "correct": sum(case["assertions"].get("execution_accuracy", False) for case in cases),
             "unscorable": sum("execution_accuracy" not in case["assertions"] for case in cases),
              "failed": len(previous["failures"]) if previous else 0}
-
-
-def subject_options(disable_sql_cleanup):
-    return {"sql_cleanup": False} if disable_sql_cleanup else {}
 
 
 if __name__ == "__main__":

@@ -23,10 +23,11 @@ from lumen.agent.evals import FlowDashSubject, agent_fingerprint, usage
 from lumen.agent.sessions import (
     dump_session, load_session, save_session, session_case,
 )
-from lumen.ai.evals.harness import (
-    CheckResult, Expected, Inputs, Output, artifacts_path, evaluate,
-    resolve_subject,
-)
+from lumen.evals.cases import Expected, Inputs
+from lumen.evals.results import Output
+from lumen.evals.runner import artifacts_path, evaluate
+from lumen.evals.scoring import CheckResult
+from lumen.evals.subjects import resolve_subject
 from lumen.flowdash import DECKGL_ID, SQL_ID, current_view_id
 
 from .cases import DATASET, metrics, source

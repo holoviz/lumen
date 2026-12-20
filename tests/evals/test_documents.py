@@ -13,10 +13,11 @@ from pydantic_ai.models.function import FunctionModel
 from pydantic_evals import Dataset
 
 from lumen.agent.evals import FlowDashSubject
-from lumen.ai.evals.harness import (
-    CheckResult, Expected, Inputs, Output, artifacts_path, evaluate,
-)
 from lumen.data.catalog import DocumentChunk
+from lumen.evals.cases import Expected, Inputs
+from lumen.evals.results import Output
+from lumen.evals.runner import artifacts_path, evaluate
+from lumen.evals.scoring import CheckResult
 
 from .cases import DATASET, documents, source
 

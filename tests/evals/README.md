@@ -4,8 +4,9 @@ The evaluation suites run Lumen's agents against live models and score the answe
 for development: the unit tests in this directory run offline as part of `pixi run test-unit`,
 while the suites themselves call a model and need an API key.
 
-The harness lives in `lumen.ai.evals` and needs the `evals` extra (`pip install "lumen[evals]"`);
-the `evals` and `test-*` pixi environments include it.
+The harness lives in `lumen.evals`. Its cases, results, pricing and subject registry need only
+Lumen; scoring, the runner and BIRD need the `evals` extra (`pip install "lumen[evals]"`), which
+the `evals` and `test-*` pixi environments include.
 
 ## Offline FlowDash document checks
 
@@ -62,12 +63,14 @@ lists every option.
 
 ## Other subjects and outcome scoring
 
-By default the suites evaluate Lumen's `ExplorerUI`. `--subject` selects another registered
-subject, or any class implementing the subject protocol given as `package.module:Class`.
-`--scoring outcome` scores only the result (status, answer, SQL, rows, charts, errors) and keeps
-Lumen-specific architecture checks such as actors and tool calls as diagnostics, which is how to
-compare a subject that does not share Lumen's agents. The unit tests ship an offline subject with
-canned answers:
+By default the suites evaluate the FlowDash agent (`--subject flowdash`). `--subject` selects
+another registered subject, or any class implementing the subject protocol given as
+`package.module:Class`. `--scoring outcome` scores only the result (status, answer, SQL, rows,
+charts, errors) and keeps architecture checks such as actors and tool calls as diagnostics for
+subjects that report them; a subject that does not, like FlowDash, is always scored on outcomes.
+Every model request is priced from the fixed table in `lumen.evals.pricing`, not from the
+provider's price list, so costs stay comparable between runs; a model missing from it has no cost.
+The unit tests ship an offline subject with canned answers:
 
 ```bash
 pixi run -e evals python -m tests.evals --subject tests.evals.test_harness:FakeSubject --scoring outcome

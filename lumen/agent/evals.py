@@ -20,17 +20,19 @@ from pydantic_ai.messages import (
 )
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 
-from ..ai.evals.harness import (
-    MAX_ANSWER_LENGTH, MAX_ROWS, MAX_TOOL_RESULT_LENGTH, OPENROUTER_ENDPOINT,
-    Inputs, Output, Turn, TurnArtifacts, Usage, cold_surcharge,
-    register_subject, request_cost, total_usage,
-)
 from ..data.catalog import DocumentChunk
 from ..documents import DocumentLibrary
 from ..documents.evals import (
     PDF, Reference, fixture_library, references,
 )
 from ..documents.text import TextLibrary
+from ..evals.cases import Inputs
+from ..evals.pricing import Usage, aggregate, total_usage
+from ..evals.results import (
+    MAX_ANSWER_LENGTH, MAX_ROWS, MAX_TOOL_RESULT_LENGTH, Output, Turn,
+    TurnArtifacts,
+)
+from ..evals.subjects import register_subject
 from ..sources.duckdb import DuckDBSource
 from ..usage import ToolCall
 from ..util import as_pandas
@@ -39,7 +41,7 @@ from .assistant import (
     MODEL_SETTINGS, OTHER_MODEL_SETTINGS, create_agent, model_settings_for,
 )
 from .headless import (
-    AgentSession, TurnResult, answer_nodes, read_turn,
+    AgentSession, TurnResult, answer_nodes, read_turn, response_usage,
     tool_calls as _tool_calls,
 )
 from .local import ollama_model
@@ -50,6 +52,8 @@ SEEDED_QUERY = "result"
 TRACES_ENV = "LUMEN_AGENT_TRACES"
 
 PROVIDERS = ("openai", "openrouter", "ollama")
+
+OPENROUTER_ENDPOINT = "https://openrouter.ai/api/v1"
 
 
 def split_model(model: str, provider: str | None = None) -> tuple[str, str]:
@@ -100,21 +104,11 @@ def build_model(model: str, *, provider: str = "openai", api_key: str | None = N
 
 def usage(responses: list[ModelResponse], first: bool = False) -> Usage | None:
     """
-    Tokens and cost of ``responses``, priced like the Lumen subject's calls;
-    ``first`` if they start the case, whose first request ``cold_cost_usd``
-    prices uncached.
+    Tokens and cost of ``responses``, one request record each as the app
+    records them, priced by the eval pricing policy; ``first`` if they start
+    the case, whose first request ``cold_cost_usd`` prices uncached.
     """
-    if not responses:
-        return None
-    costs = [request_cost(r.model_name or "", r.usage.input_tokens, r.usage.output_tokens,
-                          r.usage.cache_read_tokens, r.usage.cache_write_tokens) for r in responses]
-    cost = sum(costs) if all(c is not None for c in costs) else None
-    head = responses[0]
-    surcharge = cold_surcharge(head.model_name or "", head.usage.cache_read_tokens) if first else 0
-    return Usage(sum(r.usage.input_tokens for r in responses), sum(r.usage.output_tokens for r in responses),
-                 sum(r.usage.cache_read_tokens for r in responses), cost, len(responses),
-                 cost + surcharge if cost is not None and surcharge is not None else None,
-                 sum(r.usage.cache_write_tokens for r in responses))
+    return aggregate([response_usage(response) for response in responses], first)
 
 
 def _total(turns: list[Turn]) -> Usage | None:
@@ -122,12 +116,12 @@ def _total(turns: list[Turn]) -> Usage | None:
 
 
 def tool_calls(messages: list[Any], returned: dict[str, str] | None = None) -> list[ToolCall]:
-    """Each tool call of ``messages`` as the Lumen subject records them, see ``headless.tool_calls``."""
+    """Each tool call of ``messages`` with its result cut to ``MAX_TOOL_RESULT_LENGTH``, see ``headless.tool_calls``."""
     return _tool_calls(messages, returned, limit=MAX_TOOL_RESULT_LENGTH)
 
 
 def chart_summary(specs: list[dict[str, Any]]) -> tuple[list[str], list[dict[str, dict[str, Any]]]]:
-    """Marks and encodings of Vega-Lite specs, in the shape the Lumen subject reports them."""
+    """Marks and encodings of the layers of Vega-Lite specs, as ``Turn.chart_marks`` and ``Turn.chart_encodings``."""
     marks, encodings = [], []
     for spec in specs:
         for layer in spec.get("layer", [spec]) if isinstance(spec, dict) else []:
@@ -145,7 +139,7 @@ def chart_summary(specs: list[dict[str, Any]]) -> tuple[list[str], list[dict[str
 
 
 def result_rows(frame: Any) -> tuple[list[str], list[list[Any]], int]:
-    """Columns, the first rows and the row count of a result, normalized as the Lumen subject does."""
+    """Columns, the first ``MAX_ROWS`` rows as JSON values and the row count of a result."""
     frame = as_pandas(frame)
     return (list(frame.columns.map(str)), json.loads(frame.head(MAX_ROWS).to_json(orient="values", date_format="iso")),
             len(frame))
