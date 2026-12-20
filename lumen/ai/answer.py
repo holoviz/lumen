@@ -39,6 +39,7 @@ import yaml
 
 from markdown_it import MarkdownIt
 from panel.config import panel_extension
+from panel.io.cache import _generate_hash
 from panel.pane.vega import ds_to_records  # Not exported by panel.ui.
 from panel.ui import (
     Alert, Button, Card, ChatInterface, CodeEditor, Column, Markdown, Row,
@@ -64,8 +65,8 @@ from ..util import (
 from ..views import VegaLiteView, View, hvPlotView
 from ..views.base import GRIDDED_KINDS, hvPlotBaseView, hvPlotUIView
 from ._agent_backend import (
-    AgentBackend, AgentState, Same, data_revision, model_identity,
-    policy_changes,
+    AgentBackend, AgentState, Same, data_revision, held_policy, model_identity,
+    policy_changes, sharing_level,
 )
 from .export import format_output, make_md_cell, make_preamble
 from .models import _check_options, as_model
@@ -197,14 +198,16 @@ def _cache_key(
     """
     What decides an answer: the question, the data, the model, the settings
     and the type. None when the model client's credentials are unknown, so
-    nothing tells whether another client acts as the same account.
+    nothing tells whether another client acts as the same account, or a
+    part of the data's state could not be read.
     """
-    if (client := model_identity(backend.model)) is None:
+    if (client := model_identity(backend.model)) is None or (data := _state_key(backend.data_state)) is None:
         return None
     parts = (
         " ".join(question.lower().split()), str(id(source)), source._get_source_hash(),
-        # A mirrored Pipeline's rows, which change with its filters and transforms, and who the client acts as
-        str(data_revision(source)), client,
+        # A mirrored Pipeline's rows, which change with its filters and transforms, the state of the
+        # data asked (settings, cache generation, filters and transforms) and who the client acts as
+        str(data_revision(source)), data, client,
         # Columns, types, row counts and descriptions, so a schema change or describe() misses
         json.dumps(source.get_metadata(None), sort_keys=True, default=str),
         backend.fingerprint(), sharing.share, str(sharing.mask_pii),
@@ -371,20 +374,76 @@ def _reads_whole_table(pipeline: Pipeline) -> bool:
     )
 
 
+class _Unknown:
+    """A part of a data state that could not be read: equal to nothing, so the state counts as changed."""
+
+    __slots__ = ()
+
+    def __eq__(self, other: object) -> bool:
+        return False
+
+    def __hash__(self) -> int:
+        return id(self)
+
+    def __repr__(self) -> str:
+        return "_Unknown()"
+
+
+def _digest(value: Any) -> bytes | _Unknown:
+    """A digest of value's contents, else _Unknown."""
+    try:
+        return _generate_hash(value)
+    except Exception:
+        return _Unknown()
+
+
+def _component_state(component: param.Parameterized) -> tuple:
+    """A filter or transform as it is now: which object it is, its type and every setting it has."""
+    values = {k: v for k, v in component.param.values().items() if k != "name"}
+    return (Same(component), type(component), _digest(values))
+
+
+def _pipeline_state(pipeline: Pipeline) -> tuple:
+    """
+    What decides the rows a Pipeline selects from what its source gives:
+    its table, every setting of each filter (field, table, value, disabled
+    and the rest), the conditions they make for its table, its transforms,
+    SQL transforms and predicates.
+    """
+    return (
+        type(pipeline), pipeline.table,
+        tuple(_component_state(f) for f in pipeline.filters), _digest(pipeline._filter_query()),
+        tuple(_component_state(t) for t in pipeline.transforms),
+        tuple(_component_state(t) for t in pipeline.sql_transforms),
+        pipeline.predicates, pipeline.dataframe_backend, pipeline.sql_pushdown,
+    )
+
+
 def _data_state(data: Source | Pipeline) -> tuple:
     """
     What decides the rows a question of data reads, as it is now: the
     settings and cache generation of each source involved and, for a
-    Pipeline, its table, filters and their values, transforms and
-    predicates, and those of the pipelines it chains from.
+    Pipeline, its own state (see _pipeline_state) and that of the pipelines
+    it chains from. It holds an _Unknown, and equals no other state, when a
+    part could not be read.
     """
     if not isinstance(data, Pipeline):
-        return (Same(data), data._get_source_hash(), getattr(data, "_cache_generation", 0))
-    sources, pipeline = [], data
+        try:
+            settings = data._get_source_hash()
+        except Exception:
+            settings = _Unknown()
+        return (Same(data), settings, getattr(data, "_cache_generation", 0))
+    states, pipeline = [], data
     while pipeline is not None:
-        sources.append(_data_state(pipeline.source))
+        states.append((_pipeline_state(pipeline), _data_state(pipeline.source)))
         pipeline = pipeline.pipeline
-    return (data._lean_state(), *sources)
+    return tuple(states)
+
+
+def _state_key(state: tuple) -> str | None:
+    """state as a cache key part; None when a part of it is unknown, so nothing is cached under it."""
+    text = repr(state)
+    return None if "_Unknown()" in text else hashlib.sha256(text.encode()).hexdigest()
 
 
 def _resolve(data: DataT | Pipeline) -> tuple[Source, set[str] | None]:
@@ -747,26 +806,49 @@ def _data_backend(
     answers keep llm as given, so their follow-ups resolve it again.
     """
     state = _data_state(data if isinstance(data, Source | Pipeline) else source)
+    _refresh_catalog(source)
     return AgentBackend(
         _answer_model(llm), source, visible_slugs, max_rows=_settings["max_rows"], requested=llm, data_state=state,
     )
+
+
+# The state of each source's data when its catalog and statistics were last read for a question
+_catalog_states: weakref.WeakKeyDictionary[Source, tuple] = weakref.WeakKeyDictionary()
+
+
+def _refresh_catalog(source: Source) -> None:
+    """
+    Drop the catalog, statistics and descriptions the agent's tools read
+    for source once its data moved on since the last question (new table
+    definitions, a cleared cache, a mirrored Pipeline's new rows): they are
+    kept until its metadata changes, so a new session would otherwise
+    describe rows the data no longer holds.
+    """
+    from ..flowdash.metadata import invalidate_source
+
+    state = (_data_state(source), data_revision(source))
+    previous = _catalog_states.get(source)
+    if previous is not None and previous != state:
+        invalidate_source(source, tables=source.get_tables())
+    _catalog_states[source] = state
 
 
 def _document_backend(backend: AgentBackend, llm: Llm | Model | str | None) -> AgentBackend:
     """
     The backend a document follow-up runs on: backend while llm still
     resolves to its model, else one on the model llm resolves to now.
-    Permission to read document text was given for the earlier model only,
-    so a follow-up that had it refuses rather than pass it on.
+    Permission to read document text was given for the earlier model, as
+    its client was then, only: a follow-up that had it refuses rather than
+    pass it on to another model, account or endpoint.
     """
     model = _answer_model(llm)
+    if backend.allow_document_text and not backend.document_access.approves(model):
+        raise ValueError(
+            "The model, the account it acts as or its endpoint changed since document text was allowed for this "
+            "question. Ask again, with allow_document_text=True, to let it read the documents."
+        )
     if model is backend.model:
         return backend
-    if backend.allow_document_text:
-        raise ValueError(
-            "The model changed since document text was allowed for this question. Ask again, with "
-            "allow_document_text=True, to let the new model read the documents."
-        )
     from .testing import uses_cassette
 
     if uses_cassette(model):
@@ -1713,33 +1795,35 @@ class Answer(param.Parameterized):
     async def _aask_about(self, question: str, rows: Any) -> Answer:
         if self._document_access is not None:
             raise ValueError("Use refine() to follow up on a document answer, not ask_about(rows=...).")
-        if (supplied := _supplied(rows)) is not None:
-            # The caller's own data, which no change of model or data keeps from going
-            content = about(question, supplied)
-        elif rows is None and (self.selection is None or self.selection.empty):
+        supplied = _supplied(rows)
+        if supplied is None and rows is None and (self.selection is None or self.selection.empty):
             raise ValueError("Nothing is selected. Click a point on the chart, or pass rows=.")
-        # Nothing is awaited from here to the request, so the rows go under the sharing level identity holds
-        backend = self._followup_backend()
-        identity = backend.identity()
-        carries = self._carries_over(identity)
-        if supplied is None:
-            if not carries:
+        # One sharing level from before the backend is resolved and any row is read until the request is
+        # sent: a change in between, even while the rows are formatted, stops the turn before it sends
+        with held_policy(sharing_level()) as policy:
+            backend = self._followup_backend()
+            identity = backend.identity()
+            if identity[-1] != policy.level:
+                policy.changed = True
+            carries = self._carries_over(identity)
+            if supplied is None and not carries:
                 # The selection and the rows by position belong to the model and data this answer was
-                # made for, so they are not even read under another identity
+                # made for, so they are not even read under another identity. The caller's own rows
+                # go under any.
                 raise ValueError(
                     "The model, data or sharing settings changed since this answer was made, so its selection "
                     "and rows are not sent. Select on a new answer, or pass the rows as a DataFrame or dicts."
                 )
-            content = about(question, self._selected(rows))
-        if self._conversation is not None:
-            return await self._conversation._aask(question, content=content, backend=backend, identity=identity)
-        messages = []
-        if carries:
-            outcome = self.value + (f"\n\nThe SQL was:\n{self.sql}" if self.sql else "")
-            messages += [{"role": "user", "content": self.question}, {"role": "assistant", "content": outcome}]
-        messages.append({"role": "user", "content": content})
-        data = self._followup_data()
-        return await _aask_messages(data, question, messages, self._llm, backend=backend, identity=identity)
+            content = about(question, self._selected(rows) if supplied is None else supplied)
+            if self._conversation is not None:
+                return await self._conversation._aask(question, content=content, backend=backend, identity=identity)
+            messages = []
+            if carries:
+                outcome = self.value + (f"\n\nThe SQL was:\n{self.sql}" if self.sql else "")
+                messages += [{"role": "user", "content": self.question}, {"role": "assistant", "content": outcome}]
+            messages.append({"role": "user", "content": content})
+            data = self._followup_data()
+            return await _aask_messages(data, question, messages, self._llm, backend=backend, identity=identity)
 
     def ask_about(self, question: str, rows: Any = None) -> Answer:
         """Ask a follow-up about the selected rows and return the Answer. See aask_about."""

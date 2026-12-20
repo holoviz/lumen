@@ -1175,6 +1175,61 @@ async def test_a_cached_answer_misses_once_a_filter_value_changes():
     assert not again.cached and again.pipeline.data["total"].tolist() == [20]
 
 
+async def test_a_cached_answer_misses_once_the_source_data_changes_under_the_same_schema():
+    source = DuckDBSource(
+        uri=":memory:", initializers=[f"CREATE TABLE orders_data AS {TABLES['orders']}"],
+        tables={"orders": "SELECT * FROM orders_data"},
+    )
+    answer_module._answer_cache.clear()
+    answer_module._settings["cache"] = True
+    model = Scripted(DESCRIBE, *total_turn("Thirty-five.", "a"), DESCRIBE, *total_turn("Nine hundred.", "b"))
+    try:
+        first = await aask(source, "Total?", llm=model.model)
+        sent = len(model.requests)
+        source._connection.execute("UPDATE orders_data SET amount = 300")
+        source.clear_cache()
+        again = await aask(source, "Total?", llm=model.model)
+    finally:
+        answer_module._answer_cache.clear()
+    assert first.pipeline.data["total"].tolist() == [35]
+    assert not again.cached and again.pipeline.data["total"].tolist() == [900]
+    # Nor does the new turn describe the amounts as they were
+    assert not [r for r in model.requests[sent:] if "Thirty-five." in r or "5..20" in r]
+
+
+class _Flips:
+    """A cell value that changes the sharing level while the rows it is in are written out."""
+
+    def __init__(self, flip):
+        self.flip = flip
+
+    def __str__(self):
+        if self.flip == "to none":
+            sharing.param.update(share="none")
+        else:
+            sharing.param.update(mask_pii=True)
+            sharing.param.update(mask_pii=False)
+        return "Row-Marker"
+
+
+@pytest.mark.parametrize("flip", ["to none", "there and back"])
+@pytest.mark.parametrize("in_chat", [True, False])
+async def test_a_sharing_change_while_supplied_rows_are_formatted_sends_none_of_them(source, flip, in_chat):
+    import pandas as pd
+
+    model = Scripted(DESCRIBE, *total_turn("Thirty-five-A", "a"), *LATER)
+    conversation = chat(source, llm=model.model) if in_chat else None
+    first = await (conversation.aask("Q1") if in_chat else aask(source, "Q1", llm=model.model))
+    sent = len(model.requests)
+    try:
+        about = await first.aask_about("Why?", rows=pd.DataFrame({"note": [_Flips(flip)]}))
+    finally:
+        sharing.param.update(share="sample", mask_pii=False)
+    assert model.requests[sent:] == []
+    assert about.status == "error" and "sharing settings changed" in about.error
+    assert about._context.scope is None
+
+
 @pytest.mark.parametrize("flip", ["to none", "there and back"])
 @pytest.mark.parametrize("in_chat", [True, False])
 async def test_a_sharing_change_during_a_turn_keeps_that_turn_from_every_later_request(source, flip, in_chat):
@@ -1315,8 +1370,10 @@ SELECTIONS = {
         15, None, 15),
     "chained": (lambda source, region: Pipeline(source=source, table="orders", filters=[region]).chain(),
                 15, "filter", 20),
-    # DuckDBSource keeps the views it made for the old tables, so only the session is checked here
-    "source tables": (lambda source, region: Pipeline(source=source, table="orders"), 35, "tables", None),
+    # A filter given for another table, then pointed at this one
+    "retargeted filter": (lambda source, region: Pipeline(source=source, table="orders", filters=[region]),
+                          35, "retarget", 20),
+    "source tables": (lambda source, region: Pipeline(source=source, table="orders"), 35, "tables", 900),
     "transformed source tables": (lambda source, region: Pipeline(
         source=source, table="orders", transforms=[__import__("lumen.transforms.base", fromlist=["Iloc"]).Iloc(end=10)],
     ), 35, "tables", 900),
@@ -1330,7 +1387,9 @@ async def test_what_a_pipeline_selects_now_is_what_is_asked(kind, mode):
 
     make, first_total, change, second_total = SELECTIONS[kind]
     source = DuckDBSource(uri=":memory:", tables=dict(TABLES))
-    region = ConstantFilter(field="region", value="north")
+    region = ConstantFilter(field="region", **(
+        {"value": "south", "table": "sales"} if change == "retarget" else {"value": "north"}
+    ))
     data = make(source, region)
     model = Scripted(DESCRIBE, *total_turn("First-A", "a"), DESCRIBE, *total_turn("Second-B", "b"))
     conversation = chat(data, llm=model.model) if mode == "chat" else None
@@ -1340,6 +1399,8 @@ async def test_what_a_pipeline_selects_now_is_what_is_asked(kind, mode):
     sent = len(model.requests)
     if change == "filter":
         region.value = "south"
+    elif change == "retarget":
+        region.table = "orders"
     elif change == "tables":
         source.tables = {"orders": "SELECT * FROM (VALUES ('east', 900)) AS t(region, amount)"}
     second = await (conversation.aask("Q2") if conversation else first.aretry())
@@ -1349,7 +1410,8 @@ async def test_what_a_pipeline_selects_now_is_what_is_asked(kind, mode):
         assert second.pipeline.data["total"].tolist() == [second_total]
     if change is not None:
         assert second._context.conversation is not first._context.conversation
-        assert not [request for request in model.requests[sent:] if "First-A" in request]
+        # Neither the earlier reply nor a row the data no longer selects goes out again
+        assert not [r for r in model.requests[sent:] if "First-A" in r or "north" in r]
         if conversation is not None:
             assert "Q1" not in model.requests[sent]
 
@@ -1397,6 +1459,41 @@ def test_clients_acting_as_another_account_never_share_a_cache_entry(source, mak
     assert key(make("dummy-a")) != key(make("dummy-b"))
 
 
+def _openai_project_header(project):
+    from pydantic_ai.models.openai import OpenAIChatModel
+    from pydantic_ai.providers.openai import OpenAIProvider
+
+    pytest.importorskip("openai")
+    from openai import AsyncOpenAI
+
+    return OpenAIChatModel(
+        "gpt-4o", provider=OpenAIProvider(openai_client=AsyncOpenAI(api_key="dummy")),
+        settings={"extra_headers": {"OpenAI-Project": project}},
+    )
+
+
+def test_request_settings_that_name_another_account_never_share_a_cache_entry(source):
+    from lumen.ai.answer import _cache_key
+
+    def key(model):
+        return _cache_key(source, "Total?", AgentBackend(model, source), None)
+
+    assert key(_openai_project_header("dummy-a")) == key(_openai_project_header("dummy-a"))
+    assert key(_openai_project_header("dummy-a")) != key(_openai_project_header("dummy-b"))
+
+
+def test_a_client_with_a_key_provider_is_never_cached(source):
+    from lumen.ai._agent_backend import model_identity
+    from lumen.ai.answer import _cache_key
+
+    async def provide():
+        return "dummy-a"
+
+    model = _openai(api_key=provide)
+    assert model_identity(model) is None
+    assert _cache_key(source, "Total?", AgentBackend(model, source), None) is None
+
+
 def test_a_client_whose_account_is_unknown_is_never_cached(source):
     from pydantic_ai.models.fallback import FallbackModel
 
@@ -1427,6 +1524,25 @@ def test_a_document_follow_up_never_carries_its_permission_to_another_model(libr
                 follow_up()
         assert len(prompts) == 1
     assert other.requests == []
+
+
+@pytest.mark.parametrize("change", [None, "project", "api_key", "base_url"])
+def test_document_text_permission_follows_the_account_the_client_acts_as(library, change):
+    from lumen.ai.answer import _document_backend
+
+    model = _openai(api_key="dummy-a", project="project-a")
+    backend = AgentBackend(model, None, documents=library, allow_document_text=True)
+    assert backend.document_access.permits(model)
+    if change == "base_url":
+        model.client.base_url = "http://localhost:1/v1"
+    elif change is not None:
+        setattr(model.client, change, "dummy-b")
+    if change is None:
+        assert _document_backend(backend, model) is backend
+        return
+    assert not backend.document_access.permits(model)
+    with pytest.raises(ValueError, match="allow_document_text=True"):
+        _document_backend(backend, model)
 
 
 @pytest.mark.parametrize("in_chat", [False, True])

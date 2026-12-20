@@ -2097,3 +2097,22 @@ def test_duckdb_source_lock_down_refuses_a_single_path(directories):
 def test_duckdb_source_lock_down_refuses_an_empty_path(directory):
     with pytest.raises(ValueError, match="empty directory"):
         DuckDBSource(uri=":memory:").lock_down([directory])
+
+
+def test_a_changed_table_definition_reaches_queries_naming_the_table():
+    source = DuckDBSource(uri=':memory:', tables={'t': "SELECT * FROM (VALUES (1)) AS v(x)"})
+    assert source.execute('SELECT SUM(x) AS s FROM t')['s'].tolist() == [1]
+    assert source.get('t')['x'].tolist() == [1]
+    source.tables = {'t': "SELECT * FROM (VALUES (900)) AS v(x)"}
+    assert source.execute('SELECT SUM(x) AS s FROM t')['s'].tolist() == [900]
+    assert source.get('t')['x'].tolist() == [900]
+
+
+def test_adding_a_table_keeps_file_tables(tmp_path):
+    path = tmp_path / 'data.csv'
+    path.write_text('x\n1\n2\n')
+    source = DuckDBSource(uri=':memory:', tables={'data': str(path)})
+    source.tables = {**source.tables, 'other': "SELECT * FROM (VALUES (3)) AS v(x)"}
+    assert source._file_based_tables == {'data': str(path)}
+    assert source.execute('SELECT SUM(x) AS s FROM data')['s'].tolist() == [3]
+    assert source.execute('SELECT SUM(x) AS s FROM other')['s'].tolist() == [3]

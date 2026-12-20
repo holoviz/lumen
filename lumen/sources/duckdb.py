@@ -143,54 +143,10 @@ class DuckDBSource(BaseSQLSource):
             for init in self.initializers:
                 self._run_initializer(init)
 
-        # Process tables to handle automatic file detection
-        self._file_based_tables = {}
-        if isinstance(self.tables, dict):
-            processed_tables = {}
-            sql_based_tables = {}
-            # First pass: separate file paths from SQL expressions
-            for table_name, table_expr in self.tables.items():
-                if isinstance(table_expr, str) and self._is_file_path(table_expr):
-                    # Must match normalize_table, which every lookup goes
-                    # through. Substituting non-word characters alone left the
-                    # leading underscore an absolute path produces, so the
-                    # registered key did not survive its own normalization and
-                    # the source could not find its own table.
-                    table_name = normalize_table_name(table_name)
-                    self._file_based_tables[table_name] = table_expr
-                else:
-                    sql_based_tables[table_name] = table_expr
-
-            # Second pass: create views for file-based tables
-            for table_name, file_path in self._file_based_tables.items():
-                # Auto-detect file type and create appropriate view
-                read_expr = self._create_file_read_expr(file_path)
-                quoted_table = self._create_view(table_name, read_expr)
-                processed_tables[table_name] = read_expr if quoted_table is None else f"SELECT * FROM {quoted_table}"
-
-            # Third pass: process SQL-based tables (which may reference file-based tables)
-            for table_name, sql_expr in sql_based_tables.items():
-                table_alias = self.normalize_table(table_name)
-                # Skip non-string expressions (e.g., dicts)
-                # Prevent recursive view creation
-                equivalent_sql_exprs = (
-                    self.sql_expr.format(table=f'"{table_name}"'),
-                    self.sql_expr.format(table=table_name),
-                )
-                if not isinstance(sql_expr, str) or sql_expr in equivalent_sql_exprs:
-                    processed_tables[table_alias] = sql_expr
-                    continue
-
-                # Expose complete queries and table functions such as
-                # read_csv(...) as views so SQL can reference the table by name.
-                stripped = sql_expr.strip()
-                if stripped.upper().startswith('SELECT'):
-                    self._create_view(table_alias, sql_expr)
-                elif TABLE_FUNCTION.match(stripped):
-                    self._create_view(table_alias, f"SELECT * FROM {stripped}")
-                processed_tables[table_alias] = sql_expr
-
-            self.tables = processed_tables
+        self._processing_tables = False
+        self._process_tables()
+        # Queries name the views, so a change to a table's definition has to reach them
+        self.param.watch(self._tables_changed, 'tables')
 
         for table, mirror in self.mirrors.items():
             if isinstance(mirror, pd.DataFrame):
@@ -217,6 +173,71 @@ class DuckDBSource(BaseSQLSource):
                 self._ingest_table(table, df)
             except (duckdb.CatalogException, duckdb.ParserException):
                 continue
+
+    def _process_tables(self) -> None:
+        """Register file-based tables and create a view for each table given as a query or file."""
+        # A file-based table processed before comes back as the view reading it
+        previous, read_views = getattr(self, "_file_based_tables", {}), getattr(self, "_file_views", {})
+        self._file_based_tables, self._file_views = {}, {}
+        if isinstance(self.tables, dict):
+            processed_tables = {}
+            sql_based_tables = {}
+            # First pass: separate file paths from SQL expressions
+            for table_name, table_expr in self.tables.items():
+                if table_name in previous and table_expr == read_views.get(table_name):
+                    self._file_based_tables[table_name] = previous[table_name]
+                elif isinstance(table_expr, str) and self._is_file_path(table_expr):
+                    # Must match normalize_table, which every lookup goes
+                    # through. Substituting non-word characters alone left the
+                    # leading underscore an absolute path produces, so the
+                    # registered key did not survive its own normalization and
+                    # the source could not find its own table.
+                    table_name = normalize_table_name(table_name)
+                    self._file_based_tables[table_name] = table_expr
+                else:
+                    sql_based_tables[table_name] = table_expr
+
+            # Second pass: create views for file-based tables
+            for table_name, file_path in self._file_based_tables.items():
+                # Auto-detect file type and create appropriate view
+                read_expr = self._create_file_read_expr(file_path)
+                quoted_table = self._create_view(table_name, read_expr)
+                processed_tables[table_name] = read_expr if quoted_table is None else f"SELECT * FROM {quoted_table}"
+                self._file_views[table_name] = processed_tables[table_name]
+
+            # Third pass: process SQL-based tables (which may reference file-based tables)
+            for table_name, sql_expr in sql_based_tables.items():
+                table_alias = self.normalize_table(table_name)
+                # Skip non-string expressions (e.g., dicts)
+                # Prevent recursive view creation
+                equivalent_sql_exprs = (
+                    self.sql_expr.format(table=f'"{table_name}"'),
+                    self.sql_expr.format(table=table_name),
+                )
+                if not isinstance(sql_expr, str) or sql_expr in equivalent_sql_exprs:
+                    processed_tables[table_alias] = sql_expr
+                    continue
+
+                # Expose complete queries and table functions such as
+                # read_csv(...) as views so SQL can reference the table by name.
+                stripped = sql_expr.strip()
+                if stripped.upper().startswith('SELECT'):
+                    self._create_view(table_alias, sql_expr)
+                elif TABLE_FUNCTION.match(stripped):
+                    self._create_view(table_alias, f"SELECT * FROM {stripped}")
+                processed_tables[table_alias] = sql_expr
+
+            self.tables = processed_tables
+
+    def _tables_changed(self, event: param.parameterized.Event) -> None:
+        # Source clears the cache on a change to tables, as on any reload parameter
+        if self._processing_tables:
+            return
+        self._processing_tables = True
+        try:
+            self._process_tables()
+        finally:
+            self._processing_tables = False
 
     def stop_mirroring(self) -> None:
         """Stop re-ingesting mirrored Pipelines when their data changes; the tables keep what they hold."""
