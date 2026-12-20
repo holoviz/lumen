@@ -322,7 +322,7 @@ async def test_scan_needs_ocr_counts_as_partial(job, folder):
     assert (await job.run()).partial
 
 
-async def test_mounted_folder_with_real_pdf_and_replaced_mount(tmp_path, queue):
+async def test_mounted_folder_with_real_pdf_and_replaced_mount(tmp_path, queue, monkeypatch):
     pytest.importorskip('pypdfium2')
     pytest.importorskip('pypdf')
     from lumen.tests.documents.test_pdf import line, make_pdf
@@ -336,7 +336,10 @@ async def test_mounted_folder_with_real_pdf_and_replaced_mount(tmp_path, queue):
     collection = queue.store.create_collection(Policy(assistant=True))
     connector = LocalConnector(root)
     job = SyncJob(queue, collection, connector, trusted=True, page_size=1)
+    batch = AsyncMock(wraps=worker.read_pages)
+    monkeypatch.setattr(worker, 'read_pages', batch)
     assert (await job.run()).discovered == 1
+    assert batch.await_args.args[-1] == [1, 2]
     before, = job.index.search('ocean').hits
     assert before.page == 2
     path.rename(root / 'second.pdf')
