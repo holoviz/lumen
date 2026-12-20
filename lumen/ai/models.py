@@ -200,6 +200,14 @@ PYDANTIC_AI_PROVIDERS = frozenset({
 })
 
 _SECRET_PARAM = re.compile(r"key|secret|token|password|credential", re.IGNORECASE)
+# Settings named like a secret that are limits on the output, kept when their value is a number
+_TOKEN_LIMITS = frozenset({"max_tokens", "max_output_tokens", "max_completion_tokens", "max_new_tokens"})
+
+
+def _is_secret(name: str, value: Any) -> bool:
+    if name in _TOKEN_LIMITS and (value is None or (isinstance(value, int) and not isinstance(value, bool))):
+        return False
+    return bool(_SECRET_PARAM.search(name))
 
 
 @dataclass(frozen=True)
@@ -223,7 +231,7 @@ def _fingerprint(obj: param.Parameterized) -> str:
     settings = {
         key: value for key, value in values.items()
         # Private params, e.g. _ready, are state, not settings
-        if key != "name" and not key.startswith("_") and not _SECRET_PARAM.search(key)
+        if key != "name" and not key.startswith("_") and not _is_secret(key, value)
         and isinstance(value, (str, int, float, bool, type(None), list, dict))
     }
     # An agent can bring an LLM of its own, which answers in place of the Planner's
@@ -275,7 +283,7 @@ def _public_settings(settings: dict | None) -> dict | None:
     """Model settings without credentials: headers can carry an Authorization token."""
     if not settings:
         return settings
-    return {k: v for k, v in settings.items() if k != "extra_headers" and not _SECRET_PARAM.search(k)}
+    return {k: v for k, v in settings.items() if k != "extra_headers" and not _is_secret(k, v)}
 
 
 def _unsupported_provider(name: str) -> TypeError:
