@@ -13,7 +13,7 @@ import threading
 import warnings
 import weakref
 
-from collections import defaultdict
+from collections import OrderedDict, defaultdict
 from concurrent import futures
 from contextvars import ContextVar
 from functools import wraps
@@ -399,6 +399,9 @@ class Source(MultiTypeComponent):
     # Valid keys incude all parameters (except _internal_params)
     _valid_keys: ClassVar[list[str] | Literal['params'] | None] = 'params'
 
+    # Query results kept in memory; the least recently used is dropped first.
+    max_cached_queries: ClassVar[int] = 128
+
     @property
     def _reload_params(self) -> list[str]:
         "List of parameters that trigger a data reload."
@@ -493,7 +496,7 @@ class Source(MultiTypeComponent):
         super().__init__(**params)
         self._cache_scope = None
         self.param.watch(self.clear_cache, self._reload_params)
-        self._cache = {}
+        self._cache: OrderedDict[str, DataFrame] = OrderedDict()
         self._schema_cache = {}
         self._metadata_cache = {}
         # A load started before invalidation must not repopulate either cache.
@@ -614,8 +617,10 @@ class Source(MultiTypeComponent):
         if not self.cache_data:
             return None, not bool(query)
         key = self._get_key(table, **query)
-        if key in self._cache:
-            return self._cache[key], not bool(query)
+        if (data := self._cache.get(key)) is not None:
+            with contextlib.suppress(KeyError):
+                self._cache.move_to_end(key)
+            return data, not bool(query)
         elif self._disk_cache_enabled:
             path = self.root / self.cache_dir / f'{key}.parq'
             if path.is_file():
@@ -653,6 +658,10 @@ class Source(MultiTypeComponent):
         query.pop('__dask', None)
         key = self._get_key(table, **query)
         self._cache[key] = data
+        with contextlib.suppress(KeyError):
+            self._cache.move_to_end(key)
+            while len(self._cache) > self.max_cached_queries:
+                self._cache.popitem(last=False)
         if self._disk_cache_enabled and write_to_file:
             filepath = self.root / self.cache_dir / f'{key}.parq'
             filepath.parent.mkdir(parents=True, exist_ok=True)
@@ -704,7 +713,7 @@ class Source(MultiTypeComponent):
                 self._clear_schema_cache(metadata_only=True)
                 self._metadata_revision += 1
                 return
-            self._cache = {}
+            self._cache = OrderedDict()
             self._schema_cache.clear()
             self._metadata_cache.clear()
             self._schema_generation += 1
@@ -1297,6 +1306,10 @@ class BaseSQLSource(Source):
     # it times out, rather than leaving it running in a worker thread.
     cancels_queries: ClassVar[bool] = False
 
+    # A column with more distinct values than this gets no `enum` in the
+    # full schema: the values are neither fetched nor listed.
+    max_enum_values: ClassVar[int] = 1000
+
     dataframe_backend = param.Selector(default=None, objects=[None, *DATAFRAME_BACKENDS], doc="""
         The dataframe library table data is returned as. Leave unset to get
         pandas, which is what every source has always produced. Only the data
@@ -1631,7 +1644,10 @@ class BaseSQLSource(Source):
             sql_expr, params, enums, min_maxes
         )
         for col, values in enum_values.items():
-            schema[col]['enum'] = values
+            if values is None:
+                schema[col].pop('enum', None)
+            else:
+                schema[col]['enum'] = values
 
         schema['__len__'] = count
         for col in min_maxes:
@@ -1681,8 +1697,9 @@ class BaseSQLSource(Source):
         -------
         count: int
             The total number of rows.
-        enum_values: dict[str, list]
-            The distinct values of each column in `enums`.
+        enum_values: dict[str, list | None]
+            The distinct values of each column in `enums`, None for a
+            column with more than `max_enum_values` of them.
         minmax_values: dict[str, tuple]
             The (min, max) of each column in `min_maxes`.
         """
@@ -1691,7 +1708,8 @@ class BaseSQLSource(Source):
         if batch:
             try:
                 stats_expr = SQLSchemaStats(
-                    enum_columns=enums, minmax_columns=min_maxes, read=self.dialect
+                    enum_columns=enums, minmax_columns=min_maxes, read=self.dialect,
+                    enum_limit=self.max_enum_values,
                 ).apply(sql_expr)
                 stats_expr = ' '.join(stats_expr.splitlines())
                 stats_data = self.execute(stats_expr, params)
@@ -1707,7 +1725,8 @@ class BaseSQLSource(Source):
                 return (
                     count,
                     {
-                        col: _to_enum_list(
+                        col: None if int(row[SQLSchemaStats.distinct_alias(i)]) > self.max_enum_values
+                        else _to_enum_list(
                             row[SQLSchemaStats.enum_alias(i)],
                             int(row[SQLSchemaStats.nonnull_alias(i)]) < count
                         )
@@ -1731,9 +1750,11 @@ class BaseSQLSource(Source):
         enum_values = {}
         for col in enums:
             distinct_expr = SQLDistinct(columns=[col], read=self.dialect).apply(sql_expr)
+            distinct_expr = SQLLimit(limit=self.max_enum_values + 1, read=self.dialect).apply(distinct_expr)
             distinct_expr = ' '.join(distinct_expr.splitlines())
             distinct = self.execute(distinct_expr, params)
-            enum_values[col] = distinct[col].tolist()
+            values = distinct[col].tolist()
+            enum_values[col] = None if len(values) > self.max_enum_values else values
 
         minmax_values = {}
         if min_maxes:
