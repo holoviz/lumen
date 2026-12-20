@@ -201,6 +201,15 @@ def test_keyboard_inspection_uses_the_cited_occurrence(page, reports_server, bro
     expect(page).to_have_url(re.compile('/data/documents/[a-f0-9]{32}/[a-f0-9]{32}$'))
     expect(page.get_by_role('button', name='Back to documents')).to_be_visible()
     expect(highlight).to_be_in_viewport(timeout=15000)
+    original = reader.element_handle()
+    reader.get_by_role('button', name='Previous page').click()
+    expect(page.get_by_text('Page 7 of 8 · Characters', exact=False)).to_be_visible()
+    expect(page.get_by_text('No text on this page.')).to_be_visible()
+    # Turn back with Data's text pager, not the viewer toolbar.
+    page.get_by_role('button', name='Next page').last.click()
+    expect(page.get_by_text('Page 8 of 8 · Characters', exact=False)).to_be_visible()
+    expect(highlight).to_be_in_viewport(timeout=15000)
+    assert original.evaluate('el => el.isConnected')
     owner.set_policy(key, Policy())
     expect(reader).to_have_count(0, timeout=10000)
 
@@ -235,6 +244,28 @@ def test_text_fallback_and_replacement(page, reports_server, monkeypatch):
     expect(page.get_by_text('Final measurement 28.4', exact=True)).to_have_count(0)
     expect(page.get_by_text('Baseline <b>19.2</b>', exact=True)).to_have_count(0)
     expect(page.get_by_text('Revised value')).to_have_count(0)
+
+
+def test_aborted_range_preserves_the_passage_and_draft(page, reports_server):
+    pytest.importorskip('panel_pdf')
+    serve, _, _, _ = reports_server
+    badge = serve(page)
+    draft = page.get_by_placeholder('Ask a follow-up…')
+    draft.fill('An unfinished follow-up')
+    page.route('**/content', lambda route: route.abort())
+    badge.click()
+    notice = page.get_by_text("Couldn't display the PDF.", exact=True)
+    passage = page.get_by_text('Final measurement 28.4', exact=True)
+    expect(notice).to_be_visible(timeout=15000)
+    expect(passage).to_be_visible()
+    expect(badge).to_be_visible()
+    expect(draft).to_have_value('An unfinished follow-up')
+    page.get_by_role('button', name='Open in Data').click()
+    expect(page.get_by_role('button', name='Back to documents')).to_be_visible()
+    expect(notice).to_be_visible(timeout=15000)
+    expect(passage).to_be_visible()
+    page.get_by_role('button', name='Previous page').click()
+    expect(page.get_by_text('Page 7 of 8', exact=False)).to_be_visible()
 
 
 def test_a_late_failure_cannot_clear_a_different_source(page, reports_server):

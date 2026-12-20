@@ -50,7 +50,8 @@ def cited_answer(output: str, evidence: dict[str, Citation]) -> tuple[str, list[
             return None
         claim = match[1].strip()
         numbers = set(NUMBER.findall(source.quote))
-        if not claim or match[1].endswith(('\\', '!')) or not numbers.issuperset(NUMBER.findall(claim)):
+        image = claim.endswith('!') and match.end(1) == match.start(2)
+        if not claim or image or claim.endswith('\\') or not numbers.issuperset(NUMBER.findall(claim)):
             return None
         for quote in _QUOTE.finditer(claim):
             phrase = next(filter(None, quote.groups()))

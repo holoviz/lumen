@@ -44,6 +44,7 @@ from panel_flowdash.ui.text import escape_markdown, text_typography
 from pydantic_ai.exceptions import RunCancelled, UserError
 
 from ..documents import Document, DocumentError, DocumentLibrary
+from ..documents._pdf_viewer import pdf_components
 from ..documents.chunking import Source
 from ..documents.connectors.local import LocalConnector
 from ..documents.connectors.upload import Destination, UploadQueue
@@ -722,8 +723,6 @@ class ProjectDocuments:
         if doc is not None:
             doc.on_session_destroyed(lambda session_context: session.close())
             if self._resolver and self._resolver.bind_session(doc.session_context, app.identity):
-                from .doc_viewer_pane import pdf_components
-
                 session._content_prefix = self._gate.url_prefix
                 session._viewer = pdf_components()
 
@@ -940,7 +939,8 @@ class DocumentSession:
         self._closed = False
         self._revoked = False
         self._content_prefix: str | None = None
-        self._viewer = self.source_target = None
+        self._viewer = None
+        self._source_target = None
         self._rights, _ = self._current()
         self._store = service._store.scoped(self._rights, self._check)
         self.chat = None
@@ -1008,7 +1008,7 @@ class DocumentSession:
 
     def close(self):
         self._closed = True
-        self.source_target = None
+        self._source_target = None
         if self.chat:
             self.chat.close()
             self.chat = None
@@ -1308,6 +1308,16 @@ class DocumentSession:
             return None
         return f"{self._content_prefix}/lumen/documents/{current.document_id}/versions/{current.version}/content"
 
+    def set_source_target(self, citation, number, revision):
+        self._source_target = citation, number, revision
+
+    def take_source_target(self, document_id, version):
+        """Consume a citation only on the matching Data navigation, never as an access grant."""
+        target, self._source_target = self._source_target, None
+        if target and (target[0].document_id, target[0].version) == (document_id, version):
+            return target
+        return None
+
     def viewer_source(self, document_id, version):
         if self._viewer and (url := self.content_url(document_id, version)):
             return url, *self._viewer
@@ -1526,6 +1536,7 @@ class _DocumentChat:
     def __init__(self, app, models):
         self.app = app
         self.models = models
+        self.interactive = False
         self.session = None
         self.previous = None
         self.pending = {}

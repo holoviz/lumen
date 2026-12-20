@@ -14,6 +14,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
 import panel as pn
+import param
 import pytest
 import yaml
 
@@ -787,6 +788,37 @@ async def test_library_page_follows_the_published_version(service):
         assert view.detail.text.object == "Replacement"
     finally:
         view.stop()
+
+
+@posix
+@pytest.mark.parametrize("change", ["none", "policy", "version", "denied"])
+def test_data_rechecks_the_publication_on_a_viewer_error(service, change):
+    class Reader(pn.ui.Str):
+        page = param.Integer(default=1)
+
+        def on_load_error(self, callback):
+            self.report_error = callback
+
+    owner = service.session(app())
+    key = owner.create_collection()
+    index = PassageIndex(owner._store)
+    doc = publish_pages(index, key, "First|Second").document_id
+    snapshot = owner.library(selected=doc)
+    view = DocumentsView(owner, None)
+    view.detail.update(snapshot.selected, snapshot.page, ("/content", Reader, None))
+    reader = view.detail.preview.layout[-1]
+    if change == "policy":
+        owner.set_policy(key, Policy(assistant=True))
+    elif change == "version":
+        publish_pages(index, key, "Replacement")
+    reader.report_error(403 if change == "denied" else None)
+    assert reader.object is None
+    if change == "none":
+        assert view.detail.text.object == "First"
+        assert not view.message.object
+    else:
+        assert view.detail.item is None
+        assert "Documents unavailable" in view.message.object
 
 
 @posix

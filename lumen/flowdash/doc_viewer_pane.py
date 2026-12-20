@@ -1,10 +1,12 @@
 """Show a published page or an exact passage with an optional, versioned PDF."""
 
 import panel as pn
+import param
 
 # panel.ui has no component for observing a child viewer's load failure.
 from panel.custom import Child, JSComponent
 
+from ..documents._pdf_viewer import citation_highlight
 from ..documents.chunking import Section
 from ..documents.extractors import ocr
 from ..documents.models import Page
@@ -24,36 +26,35 @@ def ocr_language():
     })
 
 
-def pdf_components():
-    """Register optional Bokeh model types before the session's initial document."""
-    try:
-        from panel_pdf import Highlight, PDFViewer
-    except ImportError:
-        return None  # cleanup: ignore[silent-except] Text is always available without panel-pdf.
-    if {"highlights", "active_highlight", "page", "object"}.issubset(getattr(PDFViewer, "param", ())):
-        return PDFViewer, Highlight
-    return None
-
-
 class PDFGuard(JSComponent):
-    """panel-pdf clears failed loads locally but doesn't yet emit a failure event."""
+    """Fallback for viewers without a load-error callback (panel-extensions/panel-pdf#7)."""
 
     reader = Child(doc="""The viewer for this publication only.""")
 
+    url = param.String(doc="""Same-origin URL of this viewer's range requests.""")
+
     _esm = """
     export function render({model, el}) {
+      const controller = new AbortController()
       const reader = model.get_child('reader')
       el.appendChild(reader)
       const root = reader.shadowRoot || reader
       const observer = new MutationObserver(check)
-      function check() {
+      async function check() {
         if (root.querySelector('.pdf-reader nav output')?.textContent === 'Could not open PDF') {
           observer.disconnect()
-          model.send_event('failed', new CustomEvent('failed'))
+          // The browser login can expire independently of the Bokeh session.
+          const response = await fetch(model.url, {
+            method: 'HEAD', mode: 'same-origin', redirect: 'error', cache: 'no-store',
+            signal: AbortSignal.any([controller.signal, AbortSignal.timeout(5000)]),
+          }).catch(() => null)
+          if (!controller.signal.aborted) {
+            model.send_event('failed', new CustomEvent('failed', {detail: response?.status ?? null}))
+          }
         }
       }
       observer.observe(root, {subtree: true, childList: true, characterData: true})
-      model.on('remove', () => observer.disconnect())
+      model.on('remove', () => { observer.disconnect(); controller.abort() })
       check()
     }
     """
@@ -62,8 +63,9 @@ class PDFGuard(JSComponent):
 class SourcePreview:
     """Keep the literal passage readable even without a range endpoint or viewer."""
 
-    def __init__(self, failed):
+    def __init__(self, failed, page_changed=None):
         self._failed = failed
+        self._page_changed = page_changed
         self._reader = None
         self._key = None
         self.text = plain_text()
@@ -71,17 +73,28 @@ class SourcePreview:
             self.text, sizing_mode="stretch_width", min_width=0, sx={"gap": 1},
         )
 
+    def _drop_reader(self):
+        reader, self._reader = self._reader, None
+        if reader is not None:
+            reader.object = None
+
     def clear(self):
         self._key = None
-        if self._reader is not None:
-            self._reader.object = None
-            self._reader = None
-            self.layout[:] = [self.text]
+        self._drop_reader()
+        self.layout[:] = [self.text]
         self.text.object = ""
 
+    def fallback(self):
+        # Keep the key so a library refresh doesn't retry the same broken PDF.
+        self._drop_reader()
+        self.layout[:] = [self.text, plain_text("Couldn't display the PDF.")]
+
     def show(self, text, pdf, page, citation=None, number=None):
-        key = (pdf, page, number, text)
+        key = (pdf[0], number) if pdf else None
         if key == self._key:
+            self.text.object = text
+            if self._reader is not None:
+                self._reader.page = page
             return
         self.clear()
         self._key = key
@@ -91,30 +104,36 @@ class SourcePreview:
         url, PDFViewer, Highlight = pdf
         params = {}
         if citation:
-            quads = [tuple(n for point in quad for n in point) for quad in dict.fromkeys(citation.quads)]
-            try:
-                region = Highlight(f"citation-{number}", page, quads=quads, label=f"Citation {number}")
-            except ValueError:
-                # Never substitute a text search for an unrepresentable glyph.
+            region = citation_highlight(Highlight, citation, number)
+            if region is None:
                 return
             # Outlining every glyph separately obscures small type at fit width.
             params.update(highlights=[region], active_highlight=region.id,
                           stylesheets=[".pdf-highlight-layer g.active { stroke: none; }"])
         reader = self._reader = PDFViewer(object=url, page=page, height=480, **params)
-        guard = PDFGuard(reader=reader, sizing_mode="stretch_width", height=480, margin=0)
 
-        def failed(_):
+        def failed(status):
             if self._reader is reader:
-                self.clear()
-                self._failed()
+                self._failed(number, status in (401, 403, 404))
 
-        guard.on_event("failed", failed)
-        self.layout.append(guard)
+        def changed(event):
+            if self._reader is reader:
+                self._page_changed(event.new)
+
+        if self._page_changed:
+            reader.param.watch(changed, "page")
+        if callable(on_error := getattr(reader, "on_load_error", None)):
+            on_error(failed)
+            self.layout.append(reader)
+        else:
+            guard = PDFGuard(reader=reader, url=url, sizing_mode="stretch_width", height=480, margin=0)
+            guard.on_event("failed", lambda event: failed(event.data.get("detail")))
+            self.layout.append(guard)
 
 
 class DocumentDetail(pn.viewable.Viewer):
 
-    def __init__(self, back, turn, recognize, cancel, failed):
+    def __init__(self, back, turn, recognize, cancel, failed, page_changed):
         super().__init__()
         close = pn.ui.Button(label="Back to documents", icon="arrow_back", variant="text", margin=0)
         close.on_click(lambda _: back())
@@ -125,7 +144,7 @@ class DocumentDetail(pn.viewable.Viewer):
         self.title = plain_text()
         self.version = plain_text()
         self.note = pn.ui.Typography("", variant="body2", color="warning", margin=0)
-        self.preview = SourcePreview(failed)
+        self.preview = SourcePreview(failed, page_changed)
         self.text = self.preview.text
         self.item = None
         self.language = ocr_language()
@@ -178,9 +197,9 @@ class DocumentDetail(pn.viewable.Viewer):
         else:
             text = "No indexed text available."
         citation, number = target if target else (None, None)
-        if citation:
+        location = page.page if page else 1
+        if citation and citation.page == location:
             text = citation.quote
-        location = citation.page if citation else page.page if page else 1
         self.preview.show(text, pdf, location, citation, number)
 
     def __panel__(self):

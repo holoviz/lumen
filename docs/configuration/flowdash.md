@@ -324,7 +324,7 @@ If you embed the app, pass all static directories as `static_roots` to `build_pr
 
 In a signed-in chat, hover over a source number or focus it with Tab to read the exact passage and see how Lumen extracted it. Click, tap or press Enter to inspect it. Use **Previous source** and **Next source** to compare passages across files, or expand **Sources** under the answer to pick one. Closing the inspector takes you back to the answer. **Open in Data** opens that version in the document library. If the file changes or you lose access, ask again rather than following an old citation to a new version.
 
-The optional `lumen[docs-viewer]` extra adds panel-pdf. Until panel-pdf is released, supply its wheel when installing the extra, for example `python -m pip install 'lumen[docs-viewer]' /path/to/panel_pdf-*.whl`. With the range endpoint below, the viewer highlights the cited occurrence on its original page. Without the viewer or a supported login, you can still check the passage as plain text.
+To highlight the cited occurrence on its original page, install a wheel from [panel-pdf](https://github.com/panel-extensions/panel-pdf) alongside Lumen, for example `python -m pip install 'lumen[docs]' /path/to/panel_pdf-*.whl`, and enable the range endpoint below. If the viewer is missing or the PDF fails to load, you can still read the passage as plain text while you have access.
 
 #### Serve PDF ranges to a viewer
 

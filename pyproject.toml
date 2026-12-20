@@ -76,7 +76,6 @@ HoloViz = "https://holoviz.org/"
 [project.optional-dependencies]
 docs = ['pypdfium2>=5', 'pypdf>=6.8']
 docs-tables = ['lumen[docs]', 'pdfplumber>=0.11.7,<0.12']
-docs-viewer = ['lumen[docs]', 'panel-pdf']
 tests = ['pytest', 'pytest-rerunfailures', 'pytest-asyncio', 'pytest-xdist', 'lxml', 'polars']
 dev = [
     'lumen[tests,sql,ai-openai,xarray,geo,evals]',

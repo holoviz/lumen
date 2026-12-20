@@ -245,7 +245,7 @@ class DocumentsView(pn.viewable.Viewer):
             margin=0, sizing_mode="stretch_width", min_width=0, sx={"gap": 2}, visible=False,
         )
         self.detail = DocumentDetail(lambda: self._navigate(_BASE), self._turn, self._recognize, self._cancel_ocr,
-                                     self._unavailable)
+                                     self._pdf_failed, self._go_to_page)
         self._file = pn.ui.Column(self._document_access.layout, self.detail, sizing_mode="stretch_width", sx={"gap": 2})
         self._layout = pn.ui.Column(self.message, margin=0, sizing_mode="stretch_width", min_width=0)
 
@@ -423,8 +423,26 @@ class DocumentsView(pn.viewable.Viewer):
         self._refresh()
 
     def _turn(self, delta):
-        self._number = max(1, self._number + delta)
-        self._refresh()
+        self._go_to_page(max(1, self._number + delta))
+
+    def _go_to_page(self, number):
+        if self._number != number:
+            self._number = number
+            self._refresh()
+
+    def _pdf_failed(self, _number, denied):
+        item = self.detail.item
+        store = self.session._store
+        try:
+            with store.transaction() as db:
+                row = store._current(db, item.key, version=item.version,
+                                     extraction_id=self._target[0].extraction_id if self._target else None)
+        except _ERRORS:
+            return self._unavailable()
+        if denied or row["policy_revision"] != item.revision:
+            self._unavailable()
+        else:
+            self.detail.preview.fallback()
 
     def _clear_detail(self):
         self.detail.update(None, None)
@@ -447,8 +465,7 @@ class DocumentsView(pn.viewable.Viewer):
         self._trash = False
         self._selected, self._version, self._boost = selected, version, bool(selected)
         if version:
-            target, self.session.source_target = self.session.source_target, None
-            if target and (target[0].document_id, target[0].version) == (selected, version):
+            if target := self.session.take_source_target(selected, version):
                 self._target = target
         self._number = self._target[0].page if self._target else 1
         if not self._active:
@@ -553,11 +570,9 @@ class DocumentsView(pn.viewable.Viewer):
                             self._unavailable()
                             return
                         self.session._store.resolve(item.key, version=item.version, extraction_id=citation.extraction_id)
-                        if self._number == citation.page:
-                            target = citation, number
+                        target = citation, number
                 except _ERRORS:
-                    self._unavailable()
-                    return
+                    return self._unavailable()
                 self._document_access.update(snapshot)
                 self._number = snapshot.page.page if isinstance(snapshot.page, Page) else 1
                 self.detail.update(item, snapshot.page, pdf, target)

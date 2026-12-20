@@ -173,12 +173,15 @@ pypdf = ">=6.8"
 pdfplumber = ">=0.11.7,<0.12"
 
 [feature.test-ui.dependencies]
+nodejs = ">=22"
 playwright = "*"
 pytest-playwright = "*"
 
+[feature.test-ui.pypi-dependencies]
+# Exercise PDF ranges and highlights in Chromium before the first panel-pdf release.
+panel-pdf = { git = "https://github.com/panel-extensions/panel-pdf", rev = "3629699d0189a1c0f78dadd0c917bf37de953c1c" }
+
 [feature.test-ui.tasks]
-# Supply a local panel-pdf wheel until a release is available on PyPI.
-docs-viewer = 'python -m pip install --no-deps --no-index'
 _install-ui = 'playwright install chromium'
 test-ui = { cmd = 'pytest lumen/tests/flowdash/test_ui_*.py --browser chromium -n logical --dist loadgroup --reruns 2 --reruns-delay 2 -rR --durations=20', depends-on = ['_install-ui'] }
 

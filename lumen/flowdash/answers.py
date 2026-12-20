@@ -2,6 +2,7 @@
 What Lumen gives the answers of FlowDash's chats: headers in words for the
 columns of an answer's table, from the catalog's column descriptions, and
 the navigation the notices under an answer use to open a table in Data.
+The citation inspector rechecks access before showing a verified passage.
 
 Lumen has no SQL editor of its own in FlowDash, so a card's SQL tab offers
 Copy SQL only (``ExploreFeed.open_sql`` stays unset).
@@ -220,7 +221,7 @@ class CitationAnswer:
         self.feed = selection.chat.app.editor.explore_feed
         chat = self.feed.chat if selection.run.surface == "explore" else selection.chat.app.agent_session.drawer.chat
         self.composer = chat.feed.active_widget
-        self.preview = SourcePreview(self.unavailable)
+        self.preview = SourcePreview(self._pdf_failed)
         self.body = pn.ui.Column(sizing_mode="stretch_width", min_width=0, sx={"gap": 1})
         self.dialog = None
         self.view = pn.ui.Column(sizing_mode="stretch_width", min_width=0)
@@ -270,6 +271,14 @@ class CitationAnswer:
         self.unavailable()
         return None
 
+    def _pdf_failed(self, number, denied):
+        if not self._authorize(number):
+            return
+        if denied:
+            self.unavailable()
+        else:
+            self.preview.fallback()
+
     def _preview(self, number, badge, event):
         request = event.data.get("detail")
         if type(request) is int and (source := self._authorize(number)):
@@ -317,7 +326,7 @@ class CitationAnswer:
         if source := self._authorize(number):
             citation, doc = source
             chat = self.selection.chat
-            chat.session.source_target = citation, number, doc.revision
+            chat.session.set_source_target(citation, number, doc.revision)
             self.close()
             chat.app.navigate(f"/data/documents/{doc.document_id}/{doc.version}")
 
