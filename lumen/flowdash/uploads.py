@@ -439,13 +439,14 @@ class Connection:
 _REFERENCE = re.compile(r"\$\{[A-Za-z_][A-Za-z0-9_]*(?::-[^}]*)?\}")
 
 
-def stored_location(location: str) -> tuple[str, dict[str, str] | None]:
+def stored_location(location: str, *, signed_in: bool = False) -> tuple[str, dict[str, str] | None]:
     """
     What the manifest keeps of ``location``: the location itself when it
     holds no credentials, or only ``${VARIABLE}`` references to them; else
     its masked form and the whole location encrypted. Raises
     ``UploadError`` when it holds credentials and nothing here can encrypt
-    them.
+    them; with ``signed_in`` (people sign in to the app) that includes a
+    server without ``FLOWDASH_SECRET_KEY``, as ``encrypt_secret`` asks.
     """
     from panel_flowdash.secret_store import (
         INSTALL_HINT, SecretError, encrypt_secret, encryption_available,
@@ -465,9 +466,47 @@ def stored_location(location: str) -> tuple[str, dict[str, str] | None]:
             "has, e.g. postgresql://user:${FLOWDASH_CONNECTOR_PG_PASSWORD}@host/db."
         )
     try:
-        return masked, encrypt_secret(location)
+        return masked, encrypt_secret(location, signed_in=signed_in)
     except SecretError as exc:
         raise UploadError(f"Could not store its credentials: {exc}") from None
+
+
+# The one place a location may reference a secret: its password, e.g. scheme://user:${VARIABLE}@host/...
+_PASSWORD_REFERENCE = re.compile(r"^([A-Za-z][\w+.-]*://[^:/@\s]*:)\$\{[A-Za-z_][A-Za-z0-9_]*(?::-[^}]*)?\}@")
+
+
+def check_reference_places(location: str) -> None:
+    """
+    Raise ``UploadError`` if ``location`` references an environment variable
+    anywhere but as its password, where it is only sent to the server the
+    location names when it signs in, never in a host, path or query.
+    """
+    if _REFERENCE.search(_PASSWORD_REFERENCE.sub(r"\1@", location.strip())):
+        raise UploadError(
+            "A ${VARIABLE} reference may only stand for the password of a connection string, "
+            "e.g. postgresql://user:${FLOWDASH_CONNECTOR_PG_PASSWORD}@host/db."
+        )
+
+
+def location_secrets(location: str) -> list[str]:
+    """The secrets written out in the resolved ``location``: its password, to mask in what it shows."""
+    from urllib.parse import unquote, urlsplit
+
+    try:
+        password = urlsplit(location.strip()).password if "://" in location else None
+    except ValueError:
+        return []
+    return [part for part in dict.fromkeys([password, unquote(password)] if password else []) if part]
+
+
+def signed_in(app: t.Any) -> bool:
+    """Whether people sign in to ``app`` (OAuth or a users file), so its admin is not the server's operator."""
+    from panel_flowdash.admin.access import has_sign_in
+
+    identity = getattr(app, "identity", None)
+    if identity is None:
+        identity = getattr(app, "_identity", None)
+    return has_sign_in(identity)
 
 
 def _without(text: str, secrets: Sequence[str]) -> str:
@@ -960,7 +999,17 @@ class Uploads:
         try:
             with FILE_LOCK:
                 section = raw_section(self.project)
-                section[ref] = {"tables": {table: {"assistant": False} for table in tables}}
+                entry = section.get(ref)
+                if not isinstance(entry, dict):
+                    entry = section[ref] = {}
+                if not isinstance(entry.get("tables"), dict):
+                    entry["tables"] = {}
+                for table in tables:
+                    settings = entry["tables"].get(table)
+                    if isinstance(settings, dict):
+                        settings["assistant"] = False
+                    else:
+                        entry["tables"][table] = {"assistant": False}
                 self.project.set(CATALOG, section)
         except (ProjectError, OSError) as exc:
             logger.warning("Could not turn the new source %r off for the assistant: %s", ref, type(exc).__name__)
@@ -978,6 +1027,7 @@ class Uploads:
         if _REFERENCE.search(location):
             from .connectors import ConnectorError, expand_references
 
+            check_reference_places(location)
             try:
                 location = expand_references(location)
             except ConnectorError as exc:
@@ -1052,6 +1102,13 @@ class Uploads:
         except ConnectorError as exc:
             raise UploadError(str(exc)) from None
         secrets = [expanded[f.name] for f in found.fields if f.secret and expanded.get(f.name)]
+        if signed_in(app):
+            from .outbound import OutboundError
+
+            try:
+                found.check_hosts(expanded)
+            except OutboundError as exc:
+                raise UploadError(str(exc)) from None
         try:
             source = self._build(connector, expanded, ref)
             return self._preview(source, ref), source
@@ -1075,15 +1132,46 @@ class Uploads:
         stem = re.split(r"[/\\:?@]", location.strip().rstrip("/"))[-1].rsplit(".", 1)[0] if location else ""
         # A source listed without its credentials is replaced by connecting it again under its name.
         ref = self._ref(name or stem or "source", free=self._broken)
+        self._check_location(location, app)
+        secrets = location_secrets(location)
+        if _REFERENCE.search(location):
+            from .connectors import ConnectorError, expand_references
+
+            try:
+                secrets += location_secrets(expand_references(location.strip()))
+            except (ConnectorError, UploadError):
+                pass
         try:
             source = self._open(location, ref)
             return self._preview(source, ref), source
-        except UploadError:
-            raise
+        except UploadError as exc:
+            raise UploadError(_without(str(exc), secrets)) from None
         except Exception as exc:
             from panel_flowdash.value_text import error_text, redact_secrets
 
-            raise UploadError(f"Could not read it: {redact_secrets(error_text(exc))}") from None
+            raise UploadError(f"Could not read it: {_without(redact_secrets(error_text(exc)), secrets)}") from None
+
+    @staticmethod
+    def _check_location(location: str, app: t.Any) -> None:
+        """
+        Raise ``UploadError`` if ``location`` references a variable it may
+        not, or where it may not, or reaches where it may not.
+        """
+        from .connectors import ConnectorError, check_references
+
+        try:
+            check_references(location)
+        except ConnectorError as exc:
+            raise UploadError(str(exc)) from None
+        check_reference_places(location)
+        if not signed_in(app):
+            return
+        from .outbound import OutboundError, check_location
+
+        try:
+            check_location(location)
+        except OutboundError as exc:
+            raise UploadError(str(exc)) from None
 
     def connect(
         self, location: str = "", name: str | None = None, *, app: t.Any, assistant: bool = True,
@@ -1116,8 +1204,15 @@ class Uploads:
             if found is None:
                 raise UploadError(f"No connector {connector!r} is installed here.")
             values = dict(values or {})
+            if signed_in(app):
+                from .outbound import OutboundError
+
+                try:
+                    found.check_hosts(values)
+                except OutboundError as exc:
+                    raise UploadError(str(exc)) from None
             try:
-                options, secret = stored_values(found, values)
+                options, secret = stored_values(found, values, signed_in=signed_in(app))
             except ConnectorError as exc:
                 raise UploadError(str(exc)) from None
             kept = found.describe(values)
@@ -1134,7 +1229,8 @@ class Uploads:
                 check_references(location)
             except ConnectorError as exc:
                 raise UploadError(str(exc)) from None
-            kept, secret = stored_location(location)
+            self._check_location(location, app)
+            kept, secret = stored_location(location, signed_in=signed_in(app))
             if source is None:
                 _, source = self.read_location(location, name, app=app)
         user = _identity_name(app)
@@ -1324,13 +1420,16 @@ class Uploads:
             return {}
 
     def _forget_catalog(self, ref: str) -> None:
+        from panel_flowdash.project import FILE_LOCK
+
         from .catalog import SECTION as CATALOG, raw_section
 
         try:
-            section = raw_section(self.project)
-            if ref in section:
-                section.pop(ref)
-                self.project.set(CATALOG, section)
+            with FILE_LOCK:
+                section = raw_section(self.project)
+                if ref in section:
+                    section.pop(ref)
+                    self.project.set(CATALOG, section)
         except (ProjectError, OSError) as exc:
             logger.warning("Could not remove the catalog settings of the deleted upload %r: %s", ref, type(exc).__name__)
 
@@ -1342,13 +1441,16 @@ class Uploads:
             logger.warning("Could not move the saved descriptions of %r: %s", old, type(exc).__name__)
         if self.project is None:
             return
+        from panel_flowdash.project import FILE_LOCK
+
         from .catalog import SECTION as CATALOG, raw_section
 
         try:
-            section = raw_section(self.project)
-            if old in section:
-                section[new] = section.pop(old)
-                self.project.set(CATALOG, section)
+            with FILE_LOCK:
+                section = raw_section(self.project)
+                if old in section:
+                    section[new] = section.pop(old)
+                    self.project.set(CATALOG, section)
         except (ProjectError, OSError) as exc:
             logger.warning("Could not move the catalog settings of the renamed source %r: %s", old, type(exc).__name__)
 

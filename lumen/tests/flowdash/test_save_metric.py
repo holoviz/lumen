@@ -741,3 +741,35 @@ def test_an_editor_of_no_known_session_is_refreshed_only_outside_sessions(ops, m
         m.setattr(nodes, "_session_doc", lambda: None)
         nodes.metrics_changed()
     assert ran == [editor]
+
+
+def test_saving_is_attributed_to_the_admin_whose_session_saves(ops, project_file, caplog):
+    import logging
+
+    from panel_flowdash.auth import Identity
+
+    from lumen.flowdash.access import bind_identity
+    from lumen.flowdash.save_metric import _Admin
+
+    identity = Identity("ana", groups=frozenset({"analysts"}))
+    bind_identity(ops.editor, identity, admin=True)
+    assert _Admin(ctx_of(ops)).identity == identity
+    with caplog.at_level(logging.INFO, logger="lumen.flowdash.metrics_edit"):
+        save_metric(ctx_of(ops), "capacity", {"source": ops.ref, "sql": CAPACITY_SQL})
+    assert "Admin: ana saved metric 'capacity'" in caplog.text
+
+
+@pytest.mark.parametrize(("definition", "refusal"), [
+    ("a: &x [1, 2]\nb: *x\n", "Anchors and aliases"),
+    ("sql: " + "[" * 200 + "]" * 200 + "\n", "nest"),
+    ("sql: '" + "x" * 30_000 + "'\n", "longer than"),
+])
+def test_the_dialog_refuses_yaml_that_could_expand_or_nest_without_bound(ops, project_file, definition, refusal):
+    dialog = SaveMetricDialog(ctx_of(ops, ad_hoc_kpi(ops)), derive_draft(ctx_of(ops, "total_capacity")))
+    before = project_file.read_text()
+    dialog.metric_name = "capacity"
+    dialog.definition = definition
+    assert not dialog.run_preview().ok
+    assert refusal in dialog._message.object
+    assert not dialog.save()
+    assert project_file.read_text() == before

@@ -183,7 +183,9 @@ def test_editing_postgres_keeps_the_password_unless_a_new_one_is_given(uploads, 
     assert not registry.test(_request("postgres", "sales", {**edited, "password": "rotated"}, replaces="sales")).ok
 
 
-@pytest.mark.parametrize("moved", [{"host": "evil.example.com"}, {"port": "6543"}, {"database": "other"}])
+@pytest.mark.parametrize("moved", [
+    {"host": "evil.example.com"}, {"port": "6543"}, {"database": "other"}, {"sslmode": "disable"},
+])
 def test_a_stored_password_is_never_sent_to_another_place(uploads, secret_key, postgres, moved):
     registry = SourceRegistry(uploads, App())
     registry.connect(_request("postgres", "sales", PG))
@@ -193,6 +195,16 @@ def test_a_stored_password_is_never_sent_to_another_place(uploads, secret_key, p
     assert not check.ok and check.message == "Enter the password again when you change where it connects."
     assert len(postgres) == built
     assert registry.connect(_request("postgres", "sales", {**PG, **moved}, replaces="sales")).name == "sales"
+
+
+def test_the_stored_password_is_kept_when_the_ssl_mode_stays_the_same(uploads, secret_key, postgres):
+    registry = SourceRegistry(uploads, App())
+    registry.connect(_request("postgres", "sales", {**PG, "sslmode": "verify-full"}))
+    edited = {k: v for k, v in PG.items() if k != "password"}
+    assert not registry.test(_request("postgres", "sales", edited | {"sslmode": "disable"}, replaces="sales")).ok
+    assert registry.test(_request("postgres", "sales", edited | {"sslmode": "verify-full"}, replaces="sales")).ok
+    registry.connect(_request("postgres", "other", PG))
+    assert registry.test(_request("postgres", "other", edited | {"sslmode": "prefer"}, replaces="other")).ok
 
 
 def test_renaming_a_source_frees_its_old_name(uploads, secret_key, postgres):
