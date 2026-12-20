@@ -448,7 +448,9 @@ def to_pydantic_ai(llm: "Llm", model_type: str = "default") -> "Model":
         LiteLLM, Azure Mistral and the coding CLIs.
     """
     from . import llm as lumen_llm
+    from .services import refresh_environment
 
+    refresh_environment(llm)
     unsupported = (
         lumen_llm.LlmCli, lumen_llm.LlamaCpp, lumen_llm.MLX, lumen_llm.WebLLM,
         lumen_llm.LiteLLM, lumen_llm.AzureMistralAI,

@@ -131,6 +131,8 @@ class DuckDBSource(BaseSQLSource):
         self._owns_connection = not connection
         # The Pipelines mirrored in, and the watchers re-ingesting their data
         self._mirror_watchers: list = []
+        # Counts the re-ingests of mirrored Pipelines, so a change to the rows they select is seen
+        self.mirror_revision = 0
         # The body of each view created on the connection, and the lock creating them, shared
         # by the sources reusing it, so their tables' views are not created again concurrently.
         self._views: tuple[threading.Lock, dict[str, str]] = views if connection and views else (threading.Lock(), {})
@@ -204,6 +206,7 @@ class DuckDBSource(BaseSQLSource):
                     df = as_pandas(e.new)
                     for col in df.select_dtypes(include=['string']).columns:
                         df[col] = df[col].astype(object)
+                    self.mirror_revision += 1
                     self._ingest_table(table, df)
                     self._set_cache(df, table)
                 self._mirror_watchers.append((mirror, mirror.param.watch(update, 'data')))

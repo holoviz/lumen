@@ -725,7 +725,7 @@ def _turned_off(backend):
     """The tables of the backend's source its session's catalog turns off for the agent."""
     from lumen.flowdash.catalog import hidden_tables
 
-    conversation = backend._session()
+    conversation = backend._session(backend.identity())
     try:
         return set(hidden_tables(backend.source, conversation.session.editor.context))
     finally:
@@ -1039,7 +1039,7 @@ async def test_a_cache_hit_answers_follow_ups_with_the_callers_model(source):
         await hit.arefine("Make it red")
         editor = hit.explore()
         assert len(first.requests) == calls and len(second.requests) == 4
-        assert editor._lumen_conversation.binding[0] == id(second.model)
+        assert editor._lumen_conversation.binding[1].obj is second.model
     finally:
         answer_module._answer_cache.clear()
 
@@ -1069,3 +1069,210 @@ async def test_updating_a_chart_depends_on_the_call_that_made_it(source):
     assert [step.tool for step in answer.trace] == ["describe_table", "add_sql", "add_chart", "update_chart"]
     assert answer.plan.graph() == [("add_sql", "add_chart", "by_region"), ("add_chart", "update_chart", "totals")]
     assert 's2 -->|"totals"| s3' in answer.plan.to_mermaid()
+
+
+LATER = [[TextPart("Later.")]] * 4
+
+IDENTITY_CHANGES = [None, "filter value", "transform", "table", "model", "sharing", "environment"]
+
+
+def _change(change, pipeline, region, after, monkeypatch):
+    """Change one part of what a session is made for: the data, the model or the sharing level."""
+    from lumen.transforms.base import Iloc
+
+    if change == "filter value":
+        region.value = "south"
+    elif change == "transform":
+        pipeline.add_transform(Iloc(end=1))
+    elif change == "table":
+        pipeline.table = "sales"
+    elif change == "model":
+        answer_module._settings.update(llm=after.model)
+    elif change == "sharing":
+        sharing.param.update(mask_pii=True)
+    elif change == "environment":
+        monkeypatch.setenv("OPENAI_API_KEY", "dummy-b")
+
+
+@pytest.mark.parametrize("in_chat", [True, False])
+@pytest.mark.parametrize("change", IDENTITY_CHANGES)
+async def test_a_change_to_what_a_session_is_for_starts_afresh_and_sends_nothing_from_before(
+    change, in_chat, monkeypatch,
+):
+    from lumen.filters.base import ConstantFilter
+
+    before, after = Scripted(DESCRIBE, *total_turn("Thirty-five-A", "a"), *LATER), Scripted(*LATER)
+    if change == "environment":
+        # A client built from the environment, rebuilt when it changes, as _answer_model does
+        monkeypatch.setenv("OPENAI_API_KEY", "dummy-a")
+        clients = {}
+        monkeypatch.setattr(answer_module, "_env_model", lambda provider, model, env: clients.setdefault(
+            env, (before if not clients else after).model,
+        ))
+    else:
+        answer_module._settings.update(llm=before.model)
+    region = ConstantFilter(field="region", value="north")
+    pipeline = Pipeline(source=DuckDBSource(uri=":memory:", tables=SALES_TABLES), table="orders", filters=[region])
+    conversation = chat(pipeline) if in_chat else None
+    first = await (conversation.aask("Q1") if in_chat else aask(pipeline, "Q1"))
+    sent = len(before.requests)
+    try:
+        _change(change, pipeline, region, after, monkeypatch)
+        if in_chat:
+            later = [await conversation.aask("Q2")]
+        else:
+            later = [await first.arefine("Make it red"), await first.aretry("Count only north.")]
+    finally:
+        sharing.param.update(share="sample", mask_pii=False)
+    requests = before.requests[sent:] + after.requests
+    assert len(requests) == len(later) and all(answer.status == "success" for answer in later)
+    if change is None:
+        # The control: the same session goes on, with its earlier reply
+        assert later[0]._context.conversation is first._context.conversation
+        assert "Thirty-five-A" in repr(before.requests[sent:]) or in_chat
+        return
+    assert not [answer for answer in later if answer._context.conversation is first._context.conversation]
+    assert "Q1" in requests[0]
+    for leak in ("Thirty-five-A", "SUM(amount)"):
+        assert not [request for request in requests if leak in request], leak
+    if change in ("model", "environment"):
+        assert before.requests[sent:] == []
+
+
+async def test_changing_a_filter_value_changes_what_the_next_turn_reads():
+    from lumen.filters.base import ConstantFilter
+
+    region = ConstantFilter(field="region", value="north")
+    pipeline = Pipeline(source=DuckDBSource(uri=":memory:", tables=SALES_TABLES), table="orders", filters=[region])
+    model = Scripted(DESCRIBE, *total_turn("North.", "a"), DESCRIBE, *total_turn("South.", "b"))
+    conversation = chat(pipeline, llm=model.model)
+    first = await conversation.aask("Total?")
+    region.value = "south"
+    second = await conversation.aask("Total now?")
+    assert first.pipeline.data["total"].tolist() == [15]
+    assert second.pipeline.data["total"].tolist() == [20]
+    assert "North." not in model.requests[-1]
+
+
+async def test_a_cached_answer_misses_once_a_filter_value_changes():
+    from lumen.filters.base import ConstantFilter
+
+    region = ConstantFilter(field="region", value="north")
+    pipeline = Pipeline(source=DuckDBSource(uri=":memory:", tables=SALES_TABLES), table="orders", filters=[region])
+    answer_module._answer_cache.clear()
+    answer_module._settings["cache"] = True
+    model = Scripted(DESCRIBE, *total_turn("North.", "a"), DESCRIBE, *total_turn("South.", "b"))
+    try:
+        await aask(pipeline, "Total?", llm=model.model)
+        region.value = "south"
+        again = await aask(pipeline, "Total?", llm=model.model)
+    finally:
+        answer_module._answer_cache.clear()
+    assert not again.cached and again.pipeline.data["total"].tolist() == [20]
+
+
+@pytest.mark.parametrize("flip", ["to none", "there and back"])
+@pytest.mark.parametrize("in_chat", [True, False])
+async def test_a_sharing_change_during_a_turn_keeps_that_turn_from_every_later_request(source, flip, in_chat):
+    def switch(info):
+        if flip == "to none":
+            sharing.param.update(share="none")
+        else:
+            sharing.param.update(mask_pii=True)
+            sharing.param.update(mask_pii=False)
+        return [TextPart("Because-B")]
+
+    model = Scripted(DESCRIBE, *total_turn("Thirty-five-A", "a"), switch, *LATER)
+    conversation = chat(source, llm=model.model) if in_chat else None
+    first = await (conversation.aask("Q1") if in_chat else aask(source, "Q1", llm=model.model))
+    try:
+        about = await first.aask_about("Why that total?", rows=[0])
+        assert "This is about 1 row" in model.requests[-1]
+        sent = len(model.requests)
+        if in_chat:
+            await conversation.aask("Q3")
+        else:
+            await about.arefine("Make it red")
+    finally:
+        sharing.param.update(share="sample", mask_pii=False)
+    later = model.requests[sent:]
+    assert later and "Why that total?" in later[0]
+    for leak in ("Thirty-five-A", "Because-B", "This is about", "SUM(amount)"):
+        assert not [request for request in later if leak in request], leak
+
+
+@pytest.mark.parametrize("in_chat", [True, False])
+@pytest.mark.parametrize("change", ["table", "model"])
+async def test_an_old_cards_selection_and_rows_stay_with_the_model_and_data_they_came_from(change, in_chat):
+    before, after = Scripted(DESCRIBE, *total_turn("Thirty-five-A", "a"), *LATER), Scripted(*LATER)
+    answer_module._settings.update(llm=before.model)
+    pipeline = Pipeline(source=DuckDBSource(uri=":memory:", tables=SALES_TABLES), table="orders")
+    first = await (chat(pipeline).aask("Q1") if in_chat else aask(pipeline, "Q1"))
+    first.selection = first.pipeline.data
+    if change == "table":
+        pipeline.table = "sales"
+    else:
+        answer_module._settings.update(llm=after.model)
+    sent = len(before.requests)
+    for rows in (None, [0]):
+        with pytest.raises(ValueError, match="changed since this answer was made"):
+            await first.aask_about("Explain the selection?", rows=rows)
+    assert before.requests[sent:] == after.requests == []
+    # Rows passed in as data are the caller's to send
+    await first.aask_about("Explain these?", rows={"region": "east", "total": 1})
+    request, = before.requests[sent:] + after.requests
+    assert "east,1" in request and "total\\n35" not in request and "Thirty-five-A" not in request
+
+
+async def test_an_old_cards_selection_goes_on_while_nothing_changed(source):
+    model = Scripted(DESCRIBE, *total_turn("Thirty-five-A", "a"), *LATER)
+    first = await aask(source, "Q1", llm=model.model)
+    first.selection = first.pipeline.data
+    await first.aask_about("Explain the selection?")
+    assert "35" in model.requests[-1] and "Thirty-five-A" in model.requests[-1]
+
+
+@pytest.mark.parametrize("pinned", [False, True])
+async def test_follow_ups_resolve_the_default_model_again_but_keep_an_explicit_one(source, pinned):
+    first, second = Scripted(DESCRIBE, *total_turn("35.", "a"), *LATER), Scripted(*LATER)
+    answer_module._settings.update(llm=first.model)
+    answer = await (aask(source, "Q1", llm=first.model) if pinned else aask(source, "Q1"))
+    assert answer._llm is (first.model if pinned else None)
+    sent = len(first.requests)
+    answer_module._settings.update(llm=second.model)
+    await answer.aretry()
+    await answer.arefine("Make it red")
+    await answer.aretry("Count only north.")
+    if pinned:
+        assert len(first.requests) == sent + 3 and second.requests == []
+    else:
+        assert first.requests[sent:] == [] and len(second.requests) == 3
+
+
+async def test_an_ask_many_answer_follows_the_default_model_too(source):
+    from lumen.ai.answer import aask_many
+
+    first, second = Scripted(*total_turn("35.", "a")), Scripted(*LATER)
+    answer_module._settings.update(llm=first.model)
+    answer, = await aask_many(source, ["Q1"])
+    answer_module._settings.update(llm=second.model)
+    await answer.aretry()
+    assert len(second.requests) == 1
+
+
+@pytest.mark.parametrize("detached", [False, True])
+@pytest.mark.parametrize("change", ["table", "model"])
+async def test_explore_refuses_an_answer_made_for_other_data_or_another_model(change, detached):
+    before, after = Scripted(DESCRIBE, *total_turn("Thirty-five-A", "a")), Scripted()
+    answer_module._settings.update(llm=before.model)
+    pipeline = Pipeline(source=DuckDBSource(uri=":memory:", tables=SALES_TABLES), table="orders")
+    answer = await aask(pipeline, "Q1")
+    if detached:
+        answer._context = answer._context.detached()
+    assert answer.explore()._lumen_conversation.binding == answer._context.scope
+    if change == "table":
+        pipeline.table = "sales"
+    else:
+        answer_module._settings.update(llm=after.model)
+    with pytest.raises(ValueError, match="Ask again to explore"):
+        answer.explore()

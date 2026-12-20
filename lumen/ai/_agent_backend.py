@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import hashlib
 import weakref
 
 from contextlib import closing, contextmanager, suppress
@@ -36,6 +37,10 @@ if TYPE_CHECKING:
     from .answer import Answer
 
 
+#: AgentBackend's requested default: the model given is the one follow-ups use
+_PINNED: Any = object()
+
+
 def _chart_view(parts: Any) -> Any:
     """
     The answer's chart as the Lumen ``VegaLiteView`` that ``lumen.ai``'s
@@ -48,6 +53,64 @@ def _chart_view(parts: Any) -> Any:
     return VegaLiteView(pipeline=parts.pipeline, spec=copy.deepcopy(parts.spec))
 
 
+class Same:
+    """
+    An object in an identity, equal only to itself: holding it keeps its
+    id from being reused while the identity lives.
+    """
+
+    __slots__ = ("obj",)
+
+    def __init__(self, obj: Any):
+        self.obj = obj
+
+    def __eq__(self, other: object) -> bool:
+        return isinstance(other, Same) and other.obj is self.obj
+
+    def __hash__(self) -> int:
+        return id(self.obj)
+
+    def __repr__(self) -> str:
+        return f"Same({type(self.obj).__name__} at {id(self.obj):#x})"
+
+
+def model_identity(model: Model) -> str:
+    """
+    What a model client is: its class, model name, endpoint and settings
+    (see model_fingerprint) and a digest of its key, never the key itself.
+    """
+    try:
+        key = getattr(getattr(model, "client", None), "api_key", None)
+    except Exception:
+        key = None
+    digest = hashlib.sha256(str(key).encode()).hexdigest()[:16] if key else ""
+    return f"{model_fingerprint(model)}\0{digest}"
+
+
+def data_revision(source: Source | None) -> int:
+    """How often a source's mirrored Pipelines have changed the rows it holds; 0 for one that mirrors none."""
+    return getattr(source, "mirror_revision", 0)
+
+
+def sharing_level() -> tuple[str, bool]:
+    from .sharing import sharing
+
+    return (sharing.share, sharing.mask_pii)
+
+
+@contextmanager
+def policy_changes():
+    """Yields a list that gets an entry each time the sharing level changes while the block runs."""
+    from .sharing import sharing
+
+    changes: list[tuple[str, bool]] = []
+    watcher = sharing.param.watch(lambda *events: changes.append(sharing_level()), ["share", "mask_pii"])
+    try:
+        yield changes
+    finally:
+        sharing.param.unwatch(watcher)
+
+
 class Conversation:
     """
     The agent backend's state: the session a conversation runs in and the
@@ -58,7 +121,7 @@ class Conversation:
     def __init__(self, session: AgentSession):
         self.session = session
         self.seen: list[dict[str, str]] = []
-        # What the session was made for (see AgentBackend._binding); a turn for anything else starts a new one
+        # The identity the session was made for (see AgentBackend.identity); a turn for any other starts a new one
         self.binding: tuple | None = None
         self._close = weakref.finalize(self, _close_later, session)
         # Nothing outside the process to release at exit
@@ -77,31 +140,27 @@ class AgentState:
     """
 
     def __init__(
-        self, conversation: Conversation | None, seen: list[dict[str, str]], level: tuple[str, bool] | None = None,
-        scope: tuple | None = None,
+        self, conversation: Conversation | None, seen: list[dict[str, str]], scope: tuple | None = None,
     ):
         self.conversation = conversation
         self.seen = list(seen)
         self.previous: tuple[str, list[Citation]] | None = None
-        # The sharing level the replies and rows in seen were written under
-        self.level = sharing_level() if level is None else level
-        # The model client and data they were written for (see AgentBackend.scope)
+        # The identity the replies, SQL and rows in seen were written under (see AgentBackend.identity).
+        # None when nothing tells, e.g. the sharing level changed during the turn: then nothing carries.
         self.scope = scope
 
-    def carries_to(self, backend: AgentBackend) -> bool:
+    def carries_to(self, identity: tuple) -> bool:
         """
-        Whether the replies, SQL and rows in seen may go on to backend: the
-        same model client, on the same data and tables, under the same sharing level.
+        Whether the replies, SQL and rows in seen, and the rows of the
+        answer they made, may go on to a turn with this identity: the same
+        model client, data, tables, row ceiling and sharing level.
         """
-        if self.scope is None or self.level != sharing_level():
-            return False
-        model, source, slugs = self.scope
-        return model is backend.model and source is backend.source and slugs == backend.scope()[2]
+        return self.scope is not None and self.scope == identity
 
     def live(self, binding: tuple | None = None) -> Conversation | None:
         """
         The conversation, if its session has seen exactly these messages
-        since and was made for the same model, data, row ceiling and sharing level.
+        since and was made for this identity.
         """
         conversation = self.conversation
         if conversation is not None and conversation.seen == self.seen and conversation.binding == binding:
@@ -110,19 +169,13 @@ class AgentState:
 
     def detached(self) -> AgentState:
         """These messages without the session, e.g. for the answer cache, which must not keep sessions open."""
-        return AgentState(None, self.seen, self.level, self.scope)
-
-
-def sharing_level() -> tuple[str, bool]:
-    from .sharing import sharing
-
-    return (sharing.share, sharing.mask_pii)
+        return AgentState(None, self.seen, self.scope)
 
 
 def questions_only(messages: list[dict[str, str]]) -> list[dict[str, str]]:
     """
     The user's own questions in messages, without the replies, SQL or rows
-    sent with them, for a conversation that goes on under another sharing level.
+    sent with them, for a conversation that goes on under another identity.
     """
     return [{"role": "user", "content": m.get("question", m["content"])} for m in messages if m["role"] == "user"]
 
@@ -179,9 +232,12 @@ class AgentBackend:
     def __init__(
         self, model: Model, source: Source | None, visible_slugs: set[str] | None = None, *,
         max_rows: int | None = 1_000_000, documents: DocumentLibrary | None = None, allow_document_text: bool = False,
+        requested: Any = _PINNED,
     ):
         self.max_rows = max_rows
         self.model = model
+        # The model as the caller gave it (None for the configured default), which follow-ups resolve again
+        self.requested = model if requested is _PINNED else requested
         self.source = source
         self.visible_slugs = visible_slugs
         self._scopes: list[UsageCollector] = []
@@ -197,7 +253,7 @@ class AgentBackend:
         tables = sorted(slug.split(SOURCE_TABLE_SEPARATOR, 1)[-1] for slug in self.visible_slugs)
         return f"Answer from the table{'s' if len(tables) > 1 else ''} {', '.join(tables)} only."
 
-    def _session(self) -> Conversation:
+    def _session(self, identity: tuple) -> Conversation:
         from ..agent import AgentSession
         from ..flowdash.nodes import set_row_ceiling
 
@@ -212,21 +268,24 @@ class AgentBackend:
         if self.visible_slugs is not None:
             self._keep_to_visible(session)
         conversation = Conversation(session)
-        conversation.binding = self._binding()
+        conversation.binding = identity
         return conversation
 
-    def _binding(self) -> tuple:
+    def identity(self) -> tuple:
         """
-        What a session is made for: the model client (the session holds it,
-        so its id is not reused while the session lives), the data and the
-        tables it may read, the row ceiling and the sharing level.
+        Everything that decides what the model may see, as it is now: the
+        model client (what it is and which object), the data (which source
+        and the revision of the rows it mirrors, so a changed filter or
+        transform counts), the tables it may read, the row ceiling and the
+        sharing level. A session, its history and its answers' rows belong
+        to the identity they were made under, and a turn under any other
+        starts afresh. Take it once per turn, before anything is sent.
         """
         slugs = None if self.visible_slugs is None else tuple(sorted(self.visible_slugs))
-        return (id(self.model), id(self.source), slugs, self.max_rows, sharing_level())
-
-    def scope(self) -> tuple:
-        """The model client, data and tables a turn's replies are written for, held so their ids stay theirs."""
-        return (self.model, self.source, None if self.visible_slugs is None else frozenset(self.visible_slugs))
+        return (
+            model_identity(self.model), Same(self.model), Same(self.source), data_revision(self.source),
+            slugs, self.max_rows, sharing_level(),
+        )
 
     def _keep_to_visible(self, session: AgentSession) -> None:
         """
@@ -275,61 +334,86 @@ class AgentBackend:
             read |= {table.name.lower() for table in tree.find_all(exp.Table)}
         return sorted(hidden[name] for name in read & hidden.keys())
 
-    async def _turn(
-        self, state: AgentState | None, question: str, messages: list[dict[str, str]],
-        data: DataT | Pipeline | None,
-    ) -> Answer:
+    async def _document_turn(
+        self, state: AgentState | None, messages: list[dict[str, str]], identity: tuple,
+    ) -> tuple[AgentState, AnswerParts, None]:
         """
-        One turn on the session of state if it is at its tip, sending only
-        the messages it has not seen, else on a new session with messages
-        as a transcript.
+        The document runner clears its history after every turn. Keep only
+        what it can reissue, so branches never replay assistant text.
         """
         from ..agent import answer_parts
+
+        prompt = messages[-1]["content"]
+        with closing(self._session(identity)) as conversation:
+            turn = await conversation.session.ask(prompt, previous=state.previous if state else None)
+            parts = answer_parts(conversation.session, turn)
+        context = AgentState(None, [], scope=identity)
+        context.previous = (prompt, parts.citations)
+        return context, parts, None
+
+    async def _data_turn(
+        self, state: AgentState | None, messages: list[dict[str, str]], identity: tuple,
+    ) -> tuple[AgentState, AnswerParts, Any]:
+        from ..agent import answer_parts
         from ..agent.headless import answer_shown
-        from .answer import (
-            Answer, Plan, _density_view, _row_cap_hit, step_title_callback,
-        )
+        from .answer import step_title_callback
         from .testing import MissingRecording
 
-        shown = None
-        if state is not None and not state.carries_to(self):
+        conversation = None if state is None else state.live(identity)
+        if conversation is None:
+            conversation = self._session(identity)
+        session = conversation.session
+        progress = step_title_callback.get()
+        if progress is not None:
+            from panel_agents.events import ToolCallStart
+
+            def on_event(event):
+                if isinstance(event, ToolCallStart):
+                    progress(event.tool_name)
+
+            unsubscribe = session.runner.state.subscribe(on_event)
+        try:
+            turn = await session.ask(_render(_unseen(conversation.seen, messages)))
+        finally:
+            if progress is not None:
+                unsubscribe()
+        if isinstance(session.runner.error, MissingRecording):
+            raise session.runner.error
+        parts = answer_parts(session, turn)
+        shown = await answer_shown(session, parts)
+        conversation.seen = [*messages, {"role": "assistant", "content": parts.value}]
+        context = AgentState(conversation, conversation.seen, scope=identity)
+        return context, parts, shown
+
+    async def _turn(
+        self, state: AgentState | None, question: str, messages: list[dict[str, str]],
+        data: DataT | Pipeline | None, identity: tuple | None = None,
+    ) -> Answer:
+        """
+        One turn on the session of state if it is at its tip and was made
+        for identity, sending only the messages it has not seen, else on a
+        new session with messages as a transcript.
+        """
+        from .answer import (
+            Answer, Plan, _density_view, _row_cap_hit,
+        )
+
+        identity = self.identity() if identity is None else identity
+        if state is not None and not state.carries_to(identity):
             # Replies, SQL and rows were shared with another model, about other data or under
             # another sharing level, so only the questions carry over
             messages, state = questions_only(messages), None
-        if self.document_access is not None:
-            # The document runner clears its history after every turn. Keep only
-            # what it can reissue, so branches never replay assistant text.
-            prompt = messages[-1]["content"]
-            with closing(self._session()) as conversation:
-                turn = await conversation.session.ask(prompt, previous=state.previous if state else None)
-                parts = answer_parts(conversation.session, turn)
-            context = AgentState(None, [], scope=self.scope())
-            context.previous = (prompt, parts.citations)
-        else:
-            conversation = None if state is None else state.live(self._binding())
-            if conversation is None:
-                conversation = self._session()
-            session = conversation.session
-            progress = step_title_callback.get()
-            if progress is not None:
-                from panel_agents.events import ToolCallStart
-
-                def on_event(event):
-                    if isinstance(event, ToolCallStart):
-                        progress(event.tool_name)
-
-                unsubscribe = session.runner.state.subscribe(on_event)
-            try:
-                turn = await session.ask(_render(_unseen(conversation.seen, messages)))
-            finally:
-                if progress is not None:
-                    unsubscribe()
-            if isinstance(session.runner.error, MissingRecording):
-                raise session.runner.error
-            parts = answer_parts(session, turn)
-            shown = await answer_shown(session, parts)
-            conversation.seen = [*messages, {"role": "assistant", "content": parts.value}]
-            context = AgentState(conversation, conversation.seen, scope=self.scope())
+        with policy_changes() as changes:
+            if self.document_access is not None:
+                context, parts, shown = await self._document_turn(state, messages, identity)
+            else:
+                context, parts, shown = await self._data_turn(state, messages, identity)
+        if changes or sharing_level() != identity[-1]:
+            # The sharing level changed during the turn, so no one level covers what was sent and
+            # replied: the session and its history go no further, and later turns start afresh
+            context.scope = None
+            if context.conversation is not None:
+                context.conversation.binding = None
         self._count(parts.usage)
         failed = parts.status != "success"
         if not failed and not parts.value.strip() and parts.pipeline is None:
@@ -348,7 +432,7 @@ class AgentBackend:
             view, parts.spec = dense, None
         answer = Answer(
             plan=Plan.from_calls(question, parts.steps),
-            _backend=self, citations=tuple(parts.citations), context=context, data=data, llm=self.model,
+            _backend=self, citations=tuple(parts.citations), context=context, data=data, llm=self.requested,
             error=parts.error, pipeline=parts.pipeline, question=question, source=self.source,
             spec=parts.spec, sql=parts.sql, status="error" if failed else "success",
             truncated_at=_row_cap_hit(parts.pipeline), usage=parts.usage, view=view,
@@ -359,10 +443,13 @@ class AgentBackend:
 
     async def respond(
         self, question: str, messages: list[dict[str, str]], state: AgentState | None = None, *,
-        data: DataT | Pipeline | None = None,
+        data: DataT | Pipeline | None = None, identity: tuple | None = None,
     ) -> tuple[Answer, AgentState]:
-        """Continue the session at its tip or start a new one from the messages."""
-        answer = await self._turn(state, question, messages, data)
+        """
+        Continue the session at its tip or start a new one from the messages,
+        under identity, the one the caller took for this turn, or else now.
+        """
+        answer = await self._turn(state, question, messages, data, identity)
         return answer, answer._context
 
     async def refine(self, answer: Answer, instruction: str) -> Answer:
@@ -432,16 +519,24 @@ class AgentBackend:
         The FlowDash editor of the answer's session, on its Explore view. The
         dashboard is the conversation's as it is now, later turns included.
         An answer no session holds, e.g. from the cache, gets a new session
-        with its query as a SQL node.
+        with its query as a SQL node. Either only while this backend has the
+        identity the answer was made under: its dashboard belongs to that
+        model and data.
         """
         if self.document_access is not None:
             raise NotImplementedError("Document answers are read-only. Use answer.open_citation(index) instead.")
         state = answer._context
         if not isinstance(state, AgentState):
             raise ValueError("explore needs the conversation this answer was made in.")
+        identity = self.identity()
+        if not state.carries_to(identity):
+            raise ValueError(
+                "The model, data or sharing settings changed since this answer was made. "
+                "Ask again to explore the data as it is now."
+            )
         conversation = state.conversation
-        if conversation is None:
-            conversation = self._session()
+        if conversation is None or conversation.binding != identity:
+            conversation = self._session(identity)
             if answer.sql:
                 conversation.session.add_sql("answer", answer.sql)
             # The new session has not seen the messages, so refine still starts afresh
