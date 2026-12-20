@@ -9,12 +9,20 @@ from pathlib import Path
 import bokeh.command.subcommands.serve
 
 from bokeh.settings import settings
+from panel import config
 from panel.command import Serve
 from tornado.process import task_id
 
 YAML_SUFFIXES = ('.yml', '.yaml')
 
 _BUILD_SINGLE_HANDLER_APPLICATIONS = bokeh.command.subcommands.serve.build_single_handler_applications
+
+
+def _shared_document_server() -> bool:
+    return bool(
+        config.reuse_sessions or config.session_key_func is not None or config.session_history or config.admin
+        or config.nthreads is not None or config.autoreload
+    )
 
 
 class LumenServe(Serve):
@@ -97,7 +105,6 @@ class LumenServe(Serve):
         )
 
     def _document_routes(self, args):
-        from panel import config
         from panel_flowdash.agent import parse_models
 
         from ..flowdash.documents import document_routes
@@ -113,8 +120,7 @@ class LumenServe(Serve):
         if (
             extra or args.files or args.address not in (None, "localhost", "127.0.0.1")
             or config.basic_auth or config.oauth_provider or config.authorize_callback
-            or config.reuse_sessions or config.session_history or config.admin
-            or config.nthreads is not None or config.autoreload or config.session_key_func is not None
+            or _shared_document_server()
             or settings.auth_module() or settings.allowed_ws_origin()
             or settings.ssl_certfile() or settings.ssl_keyfile() or settings.sign_sessions()
         ):
@@ -133,6 +139,7 @@ class LumenServe(Serve):
     def invoke(self, args: argparse.Namespace) -> bool:
         from panel.io.application import build_applications
 
+        self._documents = self._document_loop = None
         if args.flowdash:
             warnings.warn(
                 "--flowdash is no longer needed: lumen serve serves the FlowDash app.",
@@ -175,18 +182,26 @@ class LumenServe(Serve):
         if project is not None:
             logging.getLogger("lumen.flowdash").info("Reading the project file %s", project)
         analyses = import_analyses(args.analysis) if args.analysis else None
+        prefix = (args.prefix or "").strip("/")
+        url_prefix = f"/{prefix}" if prefix else ""
         routes, loaded = build_project_routes(
             data, db_path=args.db_path, agent_model=args.agent_model, project=project,
             upload_dir=args.upload_dir, analyses=analyses, strict_project=True,
             static_roots=tuple(parse_vars(args.static_dirs or []).values()),
-            url_prefix="/" + args.prefix.strip("/") if args.prefix else "",
+            url_prefix=url_prefix,
         )
         self._documents = loaded.context.get(DOCUMENT_SERVICE)
         if self._documents and (
-            args.reuse_sessions or args.num_procs != 1 or args.dev or args.autoreload or
-            getattr(args, "server", "tornado") != "tornado" or getattr(args, "plugins", None)
+            _shared_document_server() or args.reuse_sessions or args.warm or args.num_procs != 1
+            or getattr(args, "num_threads", None) is not None or args.dev or args.autoreload or args.admin
+            or args.session_history or getattr(args, "rest_session_info", False)
+            or getattr(args, "rest_provider", None) or getattr(args, "server", "tornado") != "tornado"
+            or getattr(args, "plugins", None)
         ):
-            raise ValueError("Hosted documents require a dedicated Tornado process without session reuse or reload.")
+            raise ValueError(
+                "Hosted documents require a dedicated single-threaded Tornado process without "
+                "session reuse, warmup, reload, admin, session history, REST or plugins."
+            )
         self._flowdash_apps = build_applications(routes, location=True)
         self._admin_link_prefix = None
         if not project_admins(loaded):
@@ -196,7 +211,7 @@ class LumenServe(Serve):
             # would print only the path on the first visit. The token is made here, before
             # Bokeh forks --num-procs workers, so that every worker accepts the same link.
             admin_token()
-            self._admin_link_prefix = "/" + args.prefix.strip("/") if args.prefix else ""
+            self._admin_link_prefix = url_prefix
         return self._serve(args)
 
     def _serve(self, args):

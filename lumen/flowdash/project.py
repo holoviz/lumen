@@ -46,6 +46,16 @@ class DocumentSettings:
     models: frozenset[str]
 
 
+def load_document_project(project: Project) -> None:
+    # load_all only warns for unknown sections. Older hosts without the
+    # users loader must not silently ignore sign-in restrictions.
+    supported = DOCUMENT_SECTIONS.intersection(sections())
+    if set(project.data) - supported:
+        message = "Hosted documents require a documents-only project with supported sections."
+        raise ProjectError([project.problem(("documents",), message)])
+    project.load_all()
+
+
 def load_documents(section: Section) -> DocumentSettings:
     """Validate operator settings without opening storage or starting workers."""
     from ..documents import DocumentError
@@ -207,6 +217,8 @@ def reject_classic_data(spec: Any, path: str | os.PathLike | None) -> None:
 
 
 __all__ = [
-    "KEY", "PROJECT_FILE", "Problem", "Project", "ProjectError", "ProjectSection", "Section",
-    "SectionError", "existing_project_file", "load_project", "parse_project", "project_beside", "register_section", "reject_classic_data", "reject_classic_spec", "sections",
+    "DOCUMENT_SECTIONS", "DOCUMENT_SERVICE", "DOCUMENT_SESSION", "KEY", "PROJECT_FILE",
+    "DocumentSettings", "Problem", "Project", "ProjectError", "ProjectSection", "Section",
+    "SectionError", "existing_project_file", "load_document_project", "load_project", "parse_project",
+    "project_beside", "register_section", "reject_classic_data", "reject_classic_spec", "sections",
 ]

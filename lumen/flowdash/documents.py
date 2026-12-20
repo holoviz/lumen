@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import re
 import sqlite3
 import time
@@ -51,7 +52,7 @@ from .app import lumen_explore_agent
 from .audit import record_document
 from .project import (
     DOCUMENT_SECTIONS, DOCUMENT_SESSION, DocumentSettings, Project,
-    ProjectError, parse_project,
+    ProjectError, load_document_project, parse_project,
 )
 
 logger = logging.getLogger(__name__)
@@ -316,7 +317,7 @@ class _ProjectStore(SQLiteStore):
 class ProjectDocuments:
     """One private store per project. Only the server starts and stops its jobs."""
 
-    def __init__(self, project: Project, static_roots: Sequence[Path] = ()):
+    def __init__(self, project: Project, static_roots: Sequence[str | os.PathLike] = ()):
         self._project = project
         self._path = Path(project.path).absolute() if project.path else None
         config = self._config = project.get("documents")
@@ -331,10 +332,12 @@ class ProjectDocuments:
             self._store = _ProjectStore(
                 config.storage, config.project_id, lambda *_: None, max_bytes=config.launcher.limits.max_bytes,
             )
-        except (ValueError, RuntimeError, DocumentError, OSError, sqlite3.Error):
+        except (ValueError, TypeError, RuntimeError, DocumentError, OSError, sqlite3.Error):
             raise ProjectError([project.problem(("documents",), "Check private document storage and input roots.")]) from None
 
     def check_static(self, static_roots):
+        if isinstance(static_roots, (str, bytes, os.PathLike)):
+            raise TypeError("Pass a sequence of static directories.")
         public = [settings.bokehjs_path(), *extension_dirs.values(), *static_roots]
         storage = self._config.storage.resolve()
         inputs = [root.resolve() for root in self._config.roots.values()]
@@ -357,9 +360,7 @@ class ProjectDocuments:
                 parsed = self._parsed
                 if parsed is None or parsed[0] != text:
                     project = parse_project(text, project.path, lazy=True)
-                    project.get("documents")
-                    project.get("general")
-                    project.get("permissions")
+                    load_document_project(project)
                     self._parsed = (text, project)
                 else:
                     project = parsed[1]
@@ -445,8 +446,8 @@ class ProjectDocuments:
             raise unavailable()
         return SyncJob(JobQueue(store), collection, source, launcher=config.launcher)
 
-    def _background_job(self, collection, config, origin, expected):
-        owner, revision = expected or self._owner(collection)
+    def _background_job(self, collection, config, origin=None):
+        owner, revision = self._owner(collection)
         rights = _Rights(config, Identity(user=owner, oauth_user=owner), True, False)
 
         def check():
@@ -463,11 +464,13 @@ class ProjectDocuments:
 
         return self._job(self._store.scoped(rights, check), config, collection, detached=True)
 
-    async def _run(self, collection, config, origin, confirm, expected):
+    async def _run(self, collection, config, job, confirm):
         try:
             async with self._slots:
-                job = await asyncio.to_thread(self._background_job, collection, config, origin, expected)
-                interval = None if origin else config.schedule[collection][1]
+                interval = None
+                if job is None:
+                    job = await asyncio.to_thread(self._background_job, collection, config)
+                    interval = config.schedule[collection][1]
                 result = await job.run(interval=interval, confirm=confirm)
                 if result is not None:
                     record_document(self._project, "sync_finished", collection)
@@ -476,27 +479,39 @@ class ProjectDocuments:
         finally:
             self._tasks.pop(collection, None)
 
-    def _start_sync(self, collection, config, origin=None, confirm=False, expected=None):
-        if self._closed or self._loop is None or self._loop is not asyncio.get_running_loop() or type(confirm) is not bool:
+    def _start_sync(self, collection, config, origin=None, confirm=False):
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            raise unavailable() from None
+        if self._closed or self._loop is not loop or type(confirm) is not bool:
             raise unavailable()
-        if collection not in self._tasks:
-            self._tasks[collection] = self._loop.create_task(
-                self._run(collection, config, origin, confirm, expected), context=Context(),
-            )
+        if collection in self._tasks:
+            if origin is not None:
+                raise unavailable()
+            return
+        # A manual request must pass the detached worker's checks before we
+        # create a sync row or tell the caller it started.
+        job = self._background_job(collection, config, weakref.ref(origin)) if origin is not None else None
+        self._tasks[collection] = loop.create_task(self._run(collection, config, job, confirm), context=Context())
 
     def _due(self):
         # Skip the Podman probe when it isn't time to run. SyncJob still
         # checks the interval and lease atomically before claiming work.
         _, config = self._current()
         due = set(config.schedule)
+        now = time.time()
         if due:
             with self._store.transaction() as db:
                 if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='sync_jobs'").fetchone():
                     for row in db.execute("SELECT collection_id, state, finished, retry_at FROM sync_jobs"):
                         key, state, finished, retry_at = row
-                        if key in due and (
-                            state == "paused" or (retry_at and retry_at > time.time()) or
-                            (finished and finished + config.schedule[key][1] > time.time())
+                        if key not in due:
+                            continue
+                        resumable = state in ("discovering", "indexing")
+                        if (
+                            state == "paused" or (retry_at and retry_at > now) or
+                            (not resumable and finished is not None and finished + config.schedule[key][1] > now)
                         ):
                             due.remove(key)
         return config, due
@@ -532,17 +547,24 @@ class DocumentSession:
                 not isinstance(identity, Identity) or not isinstance(identity.user, str) or
                 not identity.user.strip() or identity.user != identity.user.strip() or identity.user != identity.oauth_user or
                 identity.user.casefold() in ("guest", "anonymous") or shared_password_sign_in() or
-                getattr(app, "_access_ended", False)
+                getattr(app, "_access_ended", False) or getattr(app, "_admin_by_token", False)
             ):
                 raise unavailable()
             permissions = project.get("permissions") or {}
             if getattr(app, "_permissions_error", None):
                 raise unavailable()
+            admin = app.still_admin() is True
             if getattr(app, "_access_watched", False):
-                from panel_flowdash.users import installed_gate
+                from panel_flowdash.users import (
+                    email_unverified, installed_gate,
+                )
 
                 gate = installed_gate()
-                if gate is None or not gate.check(identity.user_info, identity.oauth_user).allowed:
+                if gate is None or gate.conflict or email_unverified(identity.user_info or {}):
+                    raise unavailable()
+                # The gate's admin shortcut reads Panel's current document, which
+                # may belong to another session or be absent on a worker.
+                if not admin and not Context().run(gate.check, identity.user_info, identity.oauth_user).allowed:
                     raise unavailable()
             if hasattr(app, "_fresh_identity"):
                 fresh = app._fresh_identity(app._fresh_auth_config())
@@ -552,7 +574,6 @@ class DocumentSession:
             elif getattr(app, "_permissions", permissions) != permissions:
                 # Older hosts cannot reconstruct provider groups. Require a new sign-in.
                 raise unavailable()
-            admin = app.still_admin() is True
             assistant = assistant_allowed(permissions, identity)
         except Exception:
             # Auth providers may include claim values in errors. Never fall back
@@ -624,13 +645,17 @@ class DocumentSession:
         return progress
 
     def sync(self, collection: str, *, confirm: bool = False):
-        _, expected = self._job(collection)
-        self._service._start_sync(collection, self._rights.settings, weakref.ref(self), confirm, expected)
+        self._check()
+        self._service._start_sync(collection, self._rights.settings, self, confirm)
         record_document(self._service._project, "sync", collection)
 
     def cancel(self, collection: str):
         job, _ = self._job(collection)
         job.cancel()
+        task = self._service._tasks.get(collection)
+        loop = self._service._loop
+        if task is not None and loop is not None and loop.is_running():
+            loop.call_soon_threadsafe(task.cancel)
         record_document(self._service._project, "cancel", collection)
 
     async def subscribe(self, collection: str) -> AsyncIterator[SyncProgress]:

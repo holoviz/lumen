@@ -193,9 +193,9 @@ documents:
   assistant_models: []
 ```
 
-Run `lumen serve flowdash.yaml` with your Panel sign-in options. The server checks Podman at startup. This mode excludes data sources, table uploads, SQL components and agents. Only `general`, `permissions`, `theme` and `users` can accompany `documents`. The upload flag and model list set policy for integrations. They don't add an upload form or send anything to a model.
+Run `lumen serve flowdash.yaml` with your Panel sign-in options and a single Tornado process. The server checks Podman at startup and refuses session reuse, warmup, reload, extra threads, Panel's admin dashboard, session history, REST endpoints and plugins. Only `general`, `permissions`, `theme` and `users` can accompany `documents`, so serve data sources, table uploads, SQL components and agents separately. The upload flag and model list set policy for integrations without adding an upload form or sending anything to a model.
 
-Server-side integrations use `app.editor.context["lumen.document_session"]` if present. `list()` returns only visible file metadata. An admin can call `create_collection()` to get a private collection ID. Only its owner, while still an admin, can change sharing with `set_policy(collection_id, Policy(readers=frozenset({"bob"})))` using `lumen.documents.policy.Policy`. A document policy can narrow that grant. Admins cannot read another person's private files. `for_assistant(model, consent=True)` also requires a listed model, assistant permission and `assistant=True` on every applicable stored policy.
+When `app.editor.context["lumen.document_session"]` is present, server-side integrations can call `list()` on it to get the file metadata visible to that session. An admin can call `create_collection()` to get a private collection ID, but cannot read another person's private files. Only the owner, while still an admin, can change sharing with `set_policy(collection_id, Policy(readers=frozenset({"bob"})))` using `lumen.documents.policy.Policy`. A document policy can narrow that grant. `for_assistant(model, consent=True)` also requires a listed model, assistant permission and `assistant=True` on every applicable stored policy.
 
 For an existing collection, add entries like these under `documents` using the actual IDs:
 
@@ -210,7 +210,7 @@ For an existing collection, add entries like these under `documents` using the a
 
 The project, collection and document rules all apply. Explicit denials take precedence over admin access. Reopen the session after a policy or group change. Changing storage, input paths, parser settings or the project ID requires a restart.
 
-The server checks schedules every 30 seconds. Folder sync continues after a tab closes. It requires an owner named as `auth:` in `general.admins`. A detached job cannot verify that its owner is outside a denied group, so it refuses to run with group denials. Use `progress(collection_id)`, `sync(collection_id)` or `cancel(collection_id)` on the owner's handle. A cancellation stops the current scan, not future scheduled scans.
+The server checks schedules every 30 seconds and continues folder sync after the tab closes. The owner must be named as `auth:` in `general.admins`. A detached job cannot verify that its owner is outside a denied group, so both scheduled and manual syncs require rules without group denials. Call `sync(collection_id)` on the server event loop and use `progress(collection_id)` or `cancel(collection_id)` on the owner's handle. Cancellation stops the current scan without disabling future scheduled scans.
 
 If you embed the app, pass all static directories as `static_roots` to `build_project_routes`. After forking, call `await service.start()` on the server loop and `await service.close()` on shutdown, where `service = project.context["lumen.document_service"]`. Don't share sessions or mount an unrestricted query engine alongside this app.
 

@@ -318,6 +318,7 @@ class _Redactor:
         return self.value(key, value)
 
     def value(self, key: str, value: Any) -> Any:
+        # A project spec may be nested inside a larger diagnostic payload.
         if key == "documents":
             return REDACTED
         if isinstance(value, Mapping):

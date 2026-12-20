@@ -48,9 +48,9 @@ from .metrics import (
 )
 from .nodes import SOURCE_ALIASES_KEY, SOURCES_KEY
 from .project import (
-    DOCUMENT_SECTIONS, DOCUMENT_SERVICE, PROJECT_FILE, Problem, Project,
-    ProjectError, existing_project_file, load_project, reject_classic_data,
-    reject_classic_spec,
+    DOCUMENT_SERVICE, PROJECT_FILE, Problem, Project, ProjectError,
+    existing_project_file, load_document_project, load_project,
+    reject_classic_data, reject_classic_spec,
 )
 from .transforms import AGGREGATE_ID
 from .uploads import (
@@ -575,17 +575,20 @@ def build_project_routes(
 
         if (
             data or analyses or analysis_access or upload_handlers or upload_dir or agent_model or decision_model
-            or params or set(candidate.data) - DOCUMENT_SECTIONS
-            or candidate.context.get(SOURCES_KEY) or candidate.context.get(UPLOADS_KEY)
+            or params or candidate.context.get(SOURCES_KEY) or candidate.context.get(UPLOADS_KEY)
         ):
             raise ProjectError([candidate.problem(("documents",), "Hosted documents require a documents-only project.")])
-        candidate.load_all()
+        load_document_project(candidate)
         service = candidate.context.get(DOCUMENT_SERVICE)
         if service is None:
             service = ProjectDocuments(candidate, static_roots)
             candidate.context[DOCUMENT_SERVICE] = service
         else:
-            service.check_static(static_roots)
+            try:
+                service.check_static(static_roots)
+            except (ValueError, TypeError, OSError, RuntimeError):
+                problem = candidate.problem(("documents",), "Check private document storage and input roots.")
+                raise ProjectError([problem]) from None
         routes = FlowDashApp.build_routes(
             project_dir=str(directory), project=candidate, registry={},
             store=AssetStore(str(db_path)),

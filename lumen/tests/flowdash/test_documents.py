@@ -4,6 +4,7 @@ import argparse
 import asyncio
 import os
 import threading
+import time
 
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
@@ -11,6 +12,7 @@ from io import BytesIO
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
+import panel as pn
 import pytest
 import yaml
 
@@ -75,6 +77,36 @@ def service(project):
     return ProjectDocuments(project)
 
 
+@pytest.fixture
+def signed_in(project, service, tmp_path, monkeypatch):
+    monkeypatch.setattr(pn.config, "authorize_callback", None)
+    monkeypatch.setattr(pn.config, "oauth_provider", "google")
+    users = {}
+    monkeypatch.setattr(type(pn.state), "user", property(lambda state: users.get(state.curdoc)))
+    monkeypatch.setattr(type(pn.state), "user_info", property(lambda state: {
+        "email": f"{state.user}@example.com", "email_verified": True,
+    }))
+    project.context[DOCUMENT_SERVICE] = service
+    sessions = []
+
+    def open_session(user):
+        routes, _ = build_project_routes(project=project, project_dir=tmp_path)
+        doc = Document()
+        users[doc] = user
+        with set_curdoc(doc):
+            session = routes["/"]()
+        sessions.append(session)
+        # A bare Bokeh document has no server session to start the periodic access check.
+        if hasattr(session, "_access_gate"):
+            session._access_watched = True
+        return doc, session
+
+    yield open_session
+    for session in sessions:
+        session.editor.dispose()
+        session.store.close()
+
+
 def publish(service, collection, title):
     store = service._store.with_access(lambda *_: Access("alice", write=True))
     return store.publish(
@@ -135,6 +167,18 @@ def test_documents_only_before_source_or_upload_restore(project, tmp_path, monke
 
 
 @posix
+def test_static_roots_are_checked_on_every_route_build(project, tmp_path, monkeypatch):
+    monkeypatch.setattr(pn.config, "authorize_callback", None)
+    for cached in (False, True):
+        if cached:
+            build_project_routes(project=project, project_dir=tmp_path)
+        for roots in ([tmp_path], "public", b"public", tmp_path):
+            with pytest.raises(ProjectError, match="Check private document storage") as error:
+                build_project_routes(project=project, project_dir=tmp_path, static_roots=roots)
+            assert CANARY not in str(error.value)
+
+
+@posix
 def test_two_routes_attach_separate_handles_after_access(project, tmp_path, monkeypatch):
     from panel_flowdash import app as host
 
@@ -176,6 +220,92 @@ def test_missing_or_denied_identity_never_gets_a_handle(service, identity):
     session.identity = identity
     with pytest.raises(DocumentError, match="unavailable"):
         service.session(session)
+
+
+@posix
+def test_invited_access_uses_the_handle_not_the_current_document(signed_in, service, project):
+    users = pytest.importorskip("panel_flowdash.users")
+    project.set("users", {"access": "invited"})
+    project.set("permissions", {"people": {"bob": {"groups": ["staff"]}}})
+    alice_doc, alice = signed_in("alice")
+    _, bob = signed_in("bob")
+    with set_curdoc(alice_doc):
+        assert pn.state.user == "alice" and alice.still_admin()
+        assert "staff" in bob.identity.groups
+        with pytest.raises(DocumentError):
+            service.session(bob)
+        assert service.session(alice).list() == ()
+        users.installed_gate().conflict = True
+        with pytest.raises(DocumentError):
+            service.session(alice)
+
+
+@posix
+@pytest.mark.parametrize("condition", ["_access_ended", "_admin_by_token", "shared_password", "unverified"])
+def test_sign_in_must_remain_valid(signed_in, service, condition, monkeypatch):
+    if condition == "unverified":
+        pytest.importorskip("panel_flowdash.users")
+    _, alice = signed_in("alice")
+    handle = service.session(alice)
+    if condition == "shared_password":
+        monkeypatch.setattr(pn.config, "oauth_provider", None)
+        monkeypatch.setattr(pn.config, "basic_auth", "shared")
+    elif condition == "unverified":
+        alice.identity.user_info["email_verified"] = False
+    else:
+        setattr(alice, condition, True)
+    with pytest.raises(DocumentError):
+        handle.list()
+
+
+@posix
+@pytest.mark.parametrize("permissions", [
+    {"people": {"bob": {"groups": []}}},
+    {"people": {"bob": {"groups": ["staff"], "assistant": False}}},
+    {"people": {"bob": {"groups": ["staff"]}}, "assistant_groups": ["other"]},
+])
+def test_permissions_reload_revokes_open_handle(signed_in, service, project, permissions):
+    project.set("permissions", {"people": {"bob": {"groups": ["staff"]}}})
+    _, bob = signed_in("bob")
+    handle = service.session(bob)
+    assert handle.for_assistant("approved", consent=True) == ()
+    project.set("permissions", permissions)
+    with pytest.raises(DocumentError):
+        handle.for_assistant("approved", consent=True)
+
+
+@posix
+@pytest.mark.parametrize("rule", [{"deny_users": ["alice"]}, {"deny_groups": ["staff"]}])
+def test_explicit_denials_apply_to_the_admin_owner(signed_in, service, project, rule):
+    project.set("permissions", {"people": {"alice": {"groups": ["staff"]}}})
+    _, alice = signed_in("alice")
+    owner = service.session(alice)
+    collection = owner.create_collection()
+    document = publish(service, collection, CANARY)
+    config = project.raw("documents")
+    for section, key in (("collections", collection), ("documents", document)):
+        project.set("documents", {**config, section: {key: rule}})
+        assert service.session(alice).list() == ()
+    project.set("documents", {**config, "access": {**config["access"], **rule}})
+    with pytest.raises(DocumentError):
+        service.session(alice)
+
+
+@posix
+@pytest.mark.parametrize("change", [
+    {"storage": "/other"}, {"project_id": "other"}, {"roots": {}}, {"image": "b" * 64}, {"limits": {"pages": 1}},
+    {"catalog": {}}, {"metrics": {}}, {"users": {"access": "invalid"}}, {"theme": "invalid"},
+])
+def test_reload_rejects_invalid_or_incompatible_projects(service, tmp_path, spec, change):
+    handle = service.session(app())
+    assert handle.list() == ()
+    target = spec if change.keys() & {"catalog", "metrics", "users", "theme"} else spec["documents"]
+    target.update(change)
+    (tmp_path / "flowdash.yaml").write_text(yaml.safe_dump(spec))
+    with pytest.raises(DocumentError, match="unavailable"):
+        handle.list()
+    with pytest.raises(DocumentError):
+        service.session(app())
 
 
 @posix
@@ -266,6 +396,43 @@ def scheduled(service, project, tmp_path, monkeypatch):
 
 
 @posix
+@pytest.mark.parametrize("reason", ["deny_groups", "group_admin", "confirm", "no_loop"])
+async def test_refused_sync_does_not_create_or_audit_a_job(service, scheduled, project, signed_in, monkeypatch, reason):
+    if reason == "group_admin":
+        project.set("general", {"admins": []})
+        project.set("permissions", {"admin_groups": ["staff"], "people": {"alice": {"groups": ["staff"]}}})
+    elif reason == "deny_groups":
+        config = project.raw("documents")
+        project.set("documents", {**config, "access": {**config["access"], "deny_groups": ["other"]}})
+    _, alice = signed_in("alice")
+    assert alice.still_admin()
+    owner = service.session(alice)
+    monkeypatch.setattr(service, "_due", lambda: (None, ()))
+    await service.start()
+    try:
+        with patch("lumen.flowdash.documents.record_document") as audit, pytest.raises(DocumentError):
+            if reason == "no_loop":
+                await asyncio.to_thread(owner.sync, scheduled)
+            else:
+                owner.sync(scheduled, confirm=1 if reason == "confirm" else False)
+        audit.assert_not_called()
+        assert not service._tasks
+        with service._store.transaction() as db:
+            assert not db.execute("SELECT 1 FROM sqlite_master WHERE name='sync_jobs'").fetchone()
+    finally:
+        await service.close()
+
+
+@posix
+def test_recent_completion_does_not_delay_interrupted_sync(service, scheduled):
+    service.session(app()).progress(scheduled)
+    for state in ("complete", "discovering", "indexing", "paused"):
+        with service._store.transaction(write=True) as db:
+            db.execute("UPDATE sync_jobs SET state=?, finished=?", (state, time.time()))
+        assert (scheduled in service._due()[1]) == (state in ("discovering", "indexing"))
+
+
+@posix
 async def test_progress_and_controls_recheck_current_access(service, scheduled, project):
     admin = app()
     owner = service.session(admin)
@@ -282,6 +449,61 @@ async def test_progress_and_controls_recheck_current_access(service, scheduled, 
     for operation in (owner.progress, owner.cancel, owner.sync):
         with pytest.raises(DocumentError):
             operation(scheduled)
+
+
+@posix
+async def test_invited_admin_can_sync_without_a_current_document(service, scheduled, project, signed_in, monkeypatch):
+    pytest.importorskip("panel_flowdash.users")
+    project.set("users", {"access": "invited"})
+    doc, alice = signed_in("alice")
+
+    async def read_page(self, data, doc, version, extraction, number):
+        return page(Version(doc, version, extraction, self.profile), "report")
+
+    monkeypatch.setattr(PodmanLauncher, "validate", AsyncMock(return_value=1))
+    monkeypatch.setattr(PodmanLauncher, "read_page", read_page)
+    monkeypatch.setattr(service, "_due", lambda: (None, ()))
+    await service.start()
+    try:
+        with set_curdoc(doc):
+            owner = service.session(alice)
+            owner.sync(scheduled)
+        await service._tasks[scheduled]
+        assert owner.progress(scheduled).ready == 1
+        assert len(owner.list()) == 1
+    finally:
+        await service.close()
+
+
+@posix
+async def test_cancel_stops_the_running_parser(service, scheduled, monkeypatch):
+    started = asyncio.Event()
+    stopped = threading.Event()
+    loop = asyncio.get_running_loop()
+
+    async def validate(self, data):
+        loop.call_soon_threadsafe(started.set)
+        try:
+            await asyncio.Future()
+        finally:
+            stopped.set()
+
+    monkeypatch.setattr(PodmanLauncher, "validate", validate)
+    monkeypatch.setattr(service, "_due", lambda: (None, ()))
+    owner = service.session(app())
+    await service.start()
+    try:
+        owner.sync(scheduled)
+        await asyncio.wait_for(started.wait(), 10)
+        task = service._tasks[scheduled]
+        owner.cancel(scheduled)
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(asyncio.shield(task), 2)
+        assert stopped.is_set()
+        assert owner.progress(scheduled).state == "cancelled"
+        assert scheduled not in service._tasks
+    finally:
+        await service.close()
 
 
 @posix
@@ -341,13 +563,14 @@ async def test_job_publication_requires_live_grants(service, scheduled, project,
 
 
 @posix
-def test_cli_starts_after_server_setup_and_stops_on_shutdown(tmp_path, project, monkeypatch):
+@pytest.mark.parametrize(("prefix", "expected"), [("reports", "/reports"), ("/", "")])
+def test_cli_starts_after_server_setup_and_stops_on_shutdown(tmp_path, project, monkeypatch, prefix, expected):
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr("panel.config.authorize_callback", None)
     command = LumenServe(argparse.ArgumentParser())
     probe = AsyncMock()
     monkeypatch.setattr(PodmanLauncher, "check", probe)
-    args = parse(project.path, "--prefix", "reports")
+    args = parse(project.path, "--prefix", prefix)
     loop = IOLoop.current()
 
     def serve(_args):
@@ -356,17 +579,30 @@ def test_cli_starts_after_server_setup_and_stops_on_shutdown(tmp_path, project, 
         probe.assert_awaited_once()
         assert not command._documents._scheduler.done()
 
-    with patch.object(Serve, "invoke", side_effect=serve), patch.object(Serve, "customize_server", lambda self, server: server):
+    with (
+        patch.object(Serve, "invoke", side_effect=serve),
+        patch.object(Serve, "customize_server", lambda self, server: server),
+        patch("lumen.flowdash.app.build_project_routes", wraps=build_project_routes) as build,
+    ):
         command.invoke(args)
+    assert build.call_args.kwargs["url_prefix"] == expected
     assert command._documents._scheduler.done()
 
 
 @posix
-@pytest.mark.parametrize("mode", ["static", "reuse"])
-def test_cli_rejects_shared_document_state(tmp_path, project, monkeypatch, mode):
+@pytest.mark.parametrize("options", [
+    ("--static-dirs", "assets=."), ("--reuse-sessions",), ("--warm",), ("--admin",), ("--session-history", "5"),
+    ("--num-procs", "2"), ("--dev",), ("--num-threads", "2"), ("--rest-provider", "param"), ("--rest-session-info",),
+    {"reuse_sessions": True}, {"admin": True}, {"session_history": 5}, {"autoreload": True},
+    {"session_key_func": lambda request: "shared"}, {"nthreads": 2},
+])
+def test_cli_rejects_shared_document_state(tmp_path, project, monkeypatch, options):
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr("panel.config.authorize_callback", None)
-    options = ["--static-dirs", f"assets={tmp_path}"] if mode == "static" else ["--reuse-sessions"]
+    if isinstance(options, dict):
+        for name, value in options.items():
+            monkeypatch.setattr(pn.config, name, value)
+        options = ()
     command = LumenServe(argparse.ArgumentParser())
     with patch.object(Serve, "invoke") as start, pytest.raises(ValueError):
         command.invoke(parse(project.path, *options))
