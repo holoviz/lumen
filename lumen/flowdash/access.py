@@ -106,7 +106,10 @@ FILE_READERS = frozenset({
 # The functions a Snowflake ``TABLE(...)`` may wrap that only make rows of the values they are given,
 # as ``FLATTEN`` (read as ``EXPLODE``) does. Any other, e.g. ``RESULT_SCAN`` or ``QUERY_HISTORY``, reads data
 # the source's tables do not hold.
-VALUE_TABLE_FUNCTIONS = frozenset({"explode", "flatten", "generator", "split_to_table", "strtok_split_to_table"})
+VALUE_TABLE_FUNCTIONS = frozenset({
+    "explode", "explode_outer", "posexplode", "posexplode_outer", "inline", "inline_outer", "unnest",
+    "json_tuple", "flatten", "generator", "split_to_table", "strtok_split_to_table",
+})
 # Schemas and databases of the engine's own views, e.g. Snowflake's SNOWFLAKE.ACCOUNT_USAGE.QUERY_HISTORY, Databricks'
 # system.query.history or SQL Server's sys.dm_exec_requests, which hold other people's queries and the names and
 # statistics of every table, read as other data under access rules.
@@ -1055,6 +1058,19 @@ def rows_function(rows: t.Any) -> str:
     return _function_name(call)
 
 
+def lateral_function(lateral: t.Any) -> str | None:
+    """
+    The name of the table function a ``LATERAL f(...)`` or T-SQL ``CROSS/OUTER APPLY f(...)``
+    calls, e.g. ``read_files``, or None when it joins a subquery, whose own tables are checked.
+    """
+    from sqlglot import exp
+
+    call = lateral.this
+    if isinstance(call, exp.Dot) and isinstance(call.expression, exp.Func):
+        call = call.expression
+    return _function_name(call) if isinstance(call, exp.Func) else None
+
+
 def file_reads(sql: str, source: Source) -> list[str]:
     """
     The file-reading table functions (``read_parquet``, ``glob``, ...), other
@@ -1082,6 +1098,9 @@ def file_reads(sql: str, source: Source) -> list[str]:
             found[".".join(part.name for part in table.parts)] = None
     for rows in parsed.find_all(exp.TableFromRows):
         if (name := rows_function(rows)) not in VALUE_TABLE_FUNCTIONS:
+            found[name] = None
+    for lateral in parsed.find_all(exp.Lateral):
+        if (name := lateral_function(lateral)) is not None and name not in VALUE_TABLE_FUNCTIONS:
             found[name] = None
     for func in parsed.find_all(exp.Func):
         if (name := _function_name(func)) in FILE_READERS:

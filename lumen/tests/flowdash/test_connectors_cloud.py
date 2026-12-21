@@ -217,6 +217,57 @@ def test_databricks_oauth_says_the_credentials_were_refused_without_quoting_them
     assert "sp-secret" not in str(e.value)
 
 
+@pytest.mark.parametrize("response", [
+    _Response(200, {"token_type": "Bearer"}),
+    _Response(200, ["not", "an", "object"]),
+])
+def test_databricks_oauth_refuses_an_answer_without_an_access_token(sqlalchemy_source, monkeypatch, response):
+    pytest.importorskip("sqlalchemy")
+    requests = pytest.importorskip("requests")
+    monkeypatch.setattr(requests, "post", lambda url, **kwargs: response)
+    DATABRICKS.build({
+        "server_hostname": HOST, "http_path": "/sql/1.0/warehouses/abc", "auth": "oauth",
+        "client_id": "sp-id", "client_secret": "sp-secret",
+    })
+    with pytest.raises(ConnectorError, match="without an access token"):
+        sqlalchemy_source[-1]["connect_args"]["credentials_provider"]()()
+
+
+def test_databricks_oauth_answer_that_is_not_json_is_refused(sqlalchemy_source, monkeypatch):
+    pytest.importorskip("sqlalchemy")
+    requests = pytest.importorskip("requests")
+
+    class Html(_Response):
+        def json(self):
+            raise ValueError("not json")
+
+    monkeypatch.setattr(requests, "post", lambda url, **kwargs: Html(200, None))
+    DATABRICKS.build({
+        "server_hostname": HOST, "http_path": "/sql/1.0/warehouses/abc", "auth": "oauth",
+        "client_id": "sp-id", "client_secret": "sp-secret",
+    })
+    with pytest.raises(ConnectorError, match="without an access token"):
+        sqlalchemy_source[-1]["connect_args"]["credentials_provider"]()()
+
+
+def test_two_builds_of_one_databricks_connection_share_a_repr_without_the_secret(sqlalchemy_source):
+    pytest.importorskip("sqlalchemy")
+    values = {
+        "server_hostname": HOST, "http_path": "/sql/1.0/warehouses/abc", "auth": "oauth",
+        "client_id": "sp-id", "client_secret": "sp-secret",
+    }
+    DATABRICKS.build(values)
+    DATABRICKS.build(values)
+    first, second = (repr(p["connect_args"]["credentials_provider"]) for p in sqlalchemy_source[-2:])
+    assert first == second and "sp-id" in first and "sp-secret" not in first
+
+
+def test_an_upper_case_https_scheme_is_accepted_on_a_host(sqlalchemy_source):
+    pytest.importorskip("sqlalchemy")
+    DATABRICKS.build({"server_hostname": f"HTTPS://{HOST}/", "http_path": "/sql/1.0/warehouses/abc", "token": "t"})
+    assert HOST in sqlalchemy_source[-1]["url"]
+
+
 # ---------------------------------------------------------------------------
 # Azure SQL and Synapse
 
@@ -312,6 +363,25 @@ def test_a_sql_login_uses_the_odbc_driver_where_pymssql_is_missing(monkeypatch, 
     url = make_url(sqlalchemy_source[-1]["url"])
     assert (url.drivername, url.username, url.password) == ("mssql+pyodbc", "ana", "pw")
     assert dict(url.query) == {"driver": "ODBC Driver 17 for SQL Server", "Encrypt": "yes"}
+
+
+def test_a_sql_login_without_pymssql_or_the_odbc_driver_is_refused_with_why(monkeypatch, sqlalchemy_source):
+    pytest.importorskip("sqlalchemy")
+    monkeypatch.setattr(connectors_module, "_importable", lambda *m: False)
+    monkeypatch.setattr(connectors_module, "_odbc_driver", lambda: None)
+    with pytest.raises(ConnectorError, match="needs pymssql, or pyodbc with Microsoft's ODBC Driver 18"):
+        AZURE_SQL.build({"server": "s.database.windows.net", "database": "db", "user": "ana", "password": "pw"})
+    assert sqlalchemy_source == []
+
+
+def test_a_sql_login_prefers_the_odbc_driver_which_verifies_the_certificate_over_pymssql(monkeypatch, sqlalchemy_source):
+    pytest.importorskip("sqlalchemy")
+    monkeypatch.setattr(connectors_module, "_importable", lambda *m: True)
+    monkeypatch.setattr(connectors_module, "_odbc_driver", lambda: "ODBC Driver 18 for SQL Server")
+    AZURE_SQL.build({"server": "s.database.windows.net", "database": "db", "user": "ana", "password": "pw"})
+    from sqlalchemy.engine import make_url
+
+    assert make_url(sqlalchemy_source[-1]["url"]).drivername == "mssql+pyodbc"
 
 
 @pytest.mark.parametrize(("field", "value", "error"), [
@@ -508,6 +578,58 @@ def test_other_data_is_refused_and_counts_as_a_file_read_under_access_rules(cls,
     with pytest.raises(ValueError, match=r"queries may only read the source.s tables|not a table of this source"):
         check_query(sql, source)
     assert file_reads(sql, source) == reads
+
+
+class _Snowflake(_Listed):
+    dialect = "snowflake"
+
+
+@pytest.mark.parametrize(("cls", "tables", "sql", "reads"), [
+    (_Listed, DB, "SELECT * FROM main.sales.orders, LATERAL read_files('s3://b/x') r", ["read_files"]),
+    (_AzureSQL, MS, "SELECT * FROM dbo.orders o CROSS APPLY OPENQUERY(other, 'SELECT 1') q", ["openquery"]),
+    (_AzureSQL, MS, "SELECT * FROM dbo.orders o OUTER APPLY OPENROWSET('SQLNCLI', 'Server=x;', 'SELECT 1') q", ["openrowset"]),
+    (_AzureSQL, MS, "SELECT * FROM dbo.orders o CROSS APPLY sys.fn_get_audit_file('https://x', default, default) q",
+     ["fn_get_audit_file"]),
+    (_Snowflake, ["orders"], "SELECT * FROM orders, LATERAL RESULT_SCAN(LAST_QUERY_ID())", ["result_scan"]),
+])
+def test_table_functions_after_lateral_and_apply_are_refused_like_those_in_from(cls, tables, sql, reads):
+    source = cls(tables=tables)
+    with pytest.raises(ValueError, match="queries may only read the source.s tables"):
+        check_query(sql, source)
+    assert file_reads(sql, source) == reads
+
+
+@pytest.mark.parametrize(("cls", "tables", "sql"), [
+    (_Snowflake, ["orders"], "SELECT * FROM orders, LATERAL FLATTEN(input => orders.tags) f"),
+    (_Listed, DB, "SELECT * FROM main.sales.orders, LATERAL explode(tags) t"),
+    (_Listed, DB, "SELECT * FROM main.sales.orders LATERAL VIEW OUTER posexplode(tags) t AS pos, tag"),
+    (_Listed, DB, "SELECT * FROM main.sales.orders o, LATERAL (SELECT * FROM main.sales.customers c WHERE c.id = o.id) x"),
+    (_AzureSQL, MS, "SELECT * FROM dbo.orders o CROSS APPLY (SELECT TOP 1 * FROM dbo.customers c WHERE c.id = o.id) x"),
+])
+def test_lateral_value_functions_and_subqueries_of_the_listed_tables_pass(cls, tables, sql):
+    source = cls(tables=tables)
+    check_query(sql, source)
+    assert file_reads(sql, source) == []
+
+
+@pytest.mark.parametrize(("cls", "tables", "sql"), [
+    (_Listed, DB, "SELECT secret('scope', 'key') FROM main.sales.orders"),
+    (_Listed, DB, "SELECT http_request(conn => 'c', method => 'GET', path => '/') FROM main.sales.orders"),
+    (_Listed, DB, "SELECT ai_query('endpoint', id) FROM main.sales.orders"),
+    (_Listed, DB, "SELECT ai_classify(id, ARRAY('a', 'b')) FROM main.sales.orders"),
+    (_Listed, DB, "SELECT current_metastore() FROM main.sales.orders"),
+    (_AzureSQL, MS, "SELECT OBJECT_DEFINITION(OBJECT_ID('dbo.v')) FROM dbo.orders"),
+    (_AzureSQL, MS, "SELECT DB_NAME() FROM dbo.orders"),
+    (_AzureSQL, MS, "SELECT SERVERPROPERTY('ProductVersion') FROM dbo.orders"),
+    (_AzureSQL, MS, "SELECT DATABASEPROPERTYEX('db', 'Edition') FROM dbo.orders"),
+    (_AzureSQL, MS, "SELECT HOST_NAME(), ORIGINAL_LOGIN() FROM dbo.orders"),
+    (_AzureSQL, MS, "SELECT HAS_PERMS_BY_NAME(NULL, NULL, 'VIEW SERVER STATE') FROM dbo.orders"),
+    (_AzureSQL, MS, "SELECT @@VERSION FROM dbo.orders"),
+    (_AzureSQL, MS, "SELECT id FROM dbo.orders WHERE @@SPID > 1"),
+])
+def test_functions_reading_the_engines_settings_or_secrets_are_refused(cls, tables, sql):
+    with pytest.raises(ValueError, match="which reads|reads the engine's"):
+        check_query(sql, cls(tables=tables))
 
 
 def test_reading_storage_files_directly_counts_as_a_file_read_under_access_rules():

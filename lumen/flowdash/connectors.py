@@ -595,7 +595,7 @@ def _host(value: str, label: str, example: str) -> str:
     """``value``, a host name or ``https://`` and one, as a bare host name; a port goes in its own field."""
     from .outbound import OutboundError, endpoint_host
 
-    bare = value.strip().removeprefix("https://").rstrip("/").lower().rstrip(".")
+    bare = re.sub(r"^https://", "", value.strip(), flags=re.I).rstrip("/").lower().rstrip(".")
     try:
         if endpoint_host(value) == bare:
             return bare
@@ -631,6 +631,10 @@ class _DatabricksOAuth:
         self._token = ""
         self._expires = 0.0
 
+    def __repr__(self) -> str:
+        # Stable across builds of one connection, for the source's cache key; never the secret.
+        return f"_DatabricksOAuth({self._url!r}, client_id={self._auth[0]!r})"
+
     def __call__(self) -> Callable[[], dict[str, str]]:
         return self._headers
 
@@ -649,9 +653,14 @@ class _DatabricksOAuth:
                     raise ConnectorError(
                         f"Databricks refused the service principal's client ID and secret (HTTP {response.status_code})."
                     )
-                token = response.json()
-                self._token = token["access_token"]
-                self._expires = time.monotonic() + float(token.get("expires_in") or 3600)
+                try:
+                    token = response.json()
+                    access_token = token["access_token"]
+                    expires = float(token.get("expires_in") or 3600)
+                except (ValueError, KeyError, TypeError, AttributeError):
+                    raise ConnectorError("Databricks answered the sign-in without an access token.") from None
+                self._token = access_token
+                self._expires = time.monotonic() + expires
             return {"Authorization": f"Bearer {self._token}"}
 
 
@@ -760,7 +769,14 @@ def _azure_sql(values: dict[str, str]) -> Source:
             port=port, database=database,
             query={"driver": driver, "Encrypt": "yes", "Authentication": "ActiveDirectoryServicePrincipal"},
         )
-    elif _importable("pymssql") or driver is None:
+    elif driver is None:
+        if not _importable("pymssql"):
+            raise ConnectorError(
+                "Signing in with a SQL login needs pymssql, or pyodbc with Microsoft's ODBC Driver 18 for SQL "
+                "Server, and this server has neither."
+            )
+        # FreeTDS encrypts the connection but checks no server certificate without a CA file, so this
+        # path is used only where the ODBC driver, which verifies it, is missing.
         url = URL.create(
             "mssql+pymssql", username=values["user"].strip(), password=values["password"], host=host, port=port,
             database=database, query={"encryption": "require"},
@@ -807,8 +823,9 @@ def _azure_sql_connector(name: str, label: str, server: str, group: str) -> Conn
         extra="azure-sql", location_fields=("server", "port", "database"), hosts=("server",),
         group=group,
         hint="The password or client secret is stored encrypted, or write it as ${FLOWDASH_CONNECTOR_...} to read it "
-             "from the server's environment. A service principal signs in through Microsoft's ODBC Driver 18 for "
-             "SQL Server, which the server needs installed.",
+             "from the server's environment. Both logins use Microsoft's ODBC Driver 18 for SQL Server, which verifies "
+             "the server's certificate, and a service principal needs it. A SQL login falls back to pymssql "
+             "without it, which encrypts the connection but does not verify the certificate.",
     )
 
 

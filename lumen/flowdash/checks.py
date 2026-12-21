@@ -70,12 +70,17 @@ DENIED_FUNCTIONS = frozenset({
     "pg_reload_conf", "pg_terminate_backend", "pg_cancel_backend",
     # DuckDB: the secrets the engine holds and the databases it has attached
     "which_secret", "duckdb_secrets", "pragma_database_list",
+    # Databricks: secret scopes, outbound requests and model endpoints, the metastore
+    "secret", "http_request", "ai_query", "current_metastore",
+    # SQL Server: definitions of objects the query does not name, and the server's settings and identity
+    "object_definition", "db_name", "serverproperty", "databasepropertyex", "host_name",
+    "original_login", "has_perms_by_name",
 })
 
 # Families of the denied functions above, by name prefix or suffix, e.g.
 # query_to_xml and table_to_xmlschema, pg_ls_dir and pg_ls_logdir, pg_file_write
-# and pg_file_unlink, lo_import and lo_export, or dblink_exec.
-DENIED_PREFIXES = ("pg_ls_", "pg_file_", "dblink", "lo_", "system$")
+# and pg_file_unlink, lo_import and lo_export, dblink_exec, or Databricks' ai_* model functions.
+DENIED_PREFIXES = ("pg_ls_", "pg_file_", "dblink", "lo_", "system$", "ai_")
 DENIED_SUFFIXES = ("_to_xml", "_to_xmlschema", "_to_xml_and_xmlschema")
 
 
@@ -454,6 +459,19 @@ def check_query(
                 end_column=end_column,
                 field="sql",
             ))
+    # T-SQL's @@VERSION, @@SERVERNAME and the like read the engine's settings, as ``version`` does.
+    for param in parsed.find_all(exp.Parameter):
+        if isinstance(param.this, (exp.Parameter, exp.SessionParameter)):
+            var = param.find(exp.Var)
+            name = var.name if var else ""
+            line, column, end_column = _locate_token(sql, f"@@{name}", dialect=dialect)
+            raise _DiagnosticError(CheckDiagnostic(
+                f"The query reads @@{name}, which reads the engine's settings or session.",
+                line=line,
+                column=column,
+                end_column=end_column,
+                field="sql",
+            ))
     names, functions = _relations(source)
     for table in parsed.find_all(exp.Table):
         if isinstance(table.this, exp.Identifier):
@@ -491,7 +509,25 @@ def check_query(
                 end_column=end_column,
                 field="sql",
             ))
-    from .access import VALUE_TABLE_FUNCTIONS, rows_function
+    from .access import VALUE_TABLE_FUNCTIONS, lateral_function, rows_function
+
+    # ``, LATERAL f(...)`` and T-SQL ``CROSS APPLY f(...)`` call table functions as FROM does.
+    for lateral in parsed.find_all(exp.Lateral):
+        name = lateral_function(lateral)
+        if name is None or name in VALUE_TABLE_FUNCTIONS:
+            continue
+        call = lateral.this.sql(dialect=dialect)
+        if call in functions:
+            continue
+        line, column, end_column = _locate_token(sql, name, dialect=dialect, is_call=True)
+        raise _DiagnosticError(CheckDiagnostic(
+            f"The query calls {call}; queries may only read the "
+            f"source's tables: {_names(_listed(source, context, assistant))}.",
+            line=line,
+            column=column,
+            end_column=end_column,
+            field="sql",
+        ))
 
     # Snowflake's TABLE(...), e.g. TABLE(RESULT_SCAN(LAST_QUERY_ID())), holds no Table to check above.
     for rows in parsed.find_all(exp.TableFromRows):
