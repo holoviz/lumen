@@ -584,6 +584,10 @@ class _Snowflake(_Listed):
     dialect = "snowflake"
 
 
+class _PG(_Listed):
+    dialect = "postgres"
+
+
 @pytest.mark.parametrize(("cls", "tables", "sql", "reads"), [
     (_Listed, DB, "SELECT * FROM main.sales.orders, LATERAL read_files('s3://b/x') r", ["read_files"]),
     (_AzureSQL, MS, "SELECT * FROM dbo.orders o CROSS APPLY OPENQUERY(other, 'SELECT 1') q", ["openquery"]),
@@ -591,10 +595,16 @@ class _Snowflake(_Listed):
     (_AzureSQL, MS, "SELECT * FROM dbo.orders o CROSS APPLY sys.fn_get_audit_file('https://x', default, default) q",
      ["fn_get_audit_file"]),
     (_Snowflake, ["orders"], "SELECT * FROM orders, LATERAL RESULT_SCAN(LAST_QUERY_ID())", ["result_scan"]),
+    (_AzureSQL, MS, "SELECT * FROM dbo.orders o CROSS APPLY dbo.payroll q", ["dbo.payroll"]),
+    (_AzureSQL, MS, "SELECT * FROM dbo.orders o CROSS APPLY payroll q", ["payroll"]),
+    (_AzureSQL, MS, "SELECT * FROM dbo.orders o OUTER APPLY [dbo].[payroll]", ["dbo.payroll"]),
+    (_AzureSQL, MS, "SELECT * FROM dbo.orders o CROSS APPLY OPENDATASOURCE('SQLNCLI', 'Data Source=x').db.dbo.t q",
+     ["opendatasource"]),
+    (_Listed, DB, "SELECT * FROM main.sales.orders, LATERAL other.cat.tbl r", ["other.cat.tbl"]),
 ])
 def test_table_functions_after_lateral_and_apply_are_refused_like_those_in_from(cls, tables, sql, reads):
     source = cls(tables=tables)
-    with pytest.raises(ValueError, match="queries may only read the source.s tables"):
+    with pytest.raises(ValueError, match=r"queries may only read the source.s tables"):
         check_query(sql, source)
     assert file_reads(sql, source) == reads
 
@@ -605,6 +615,11 @@ def test_table_functions_after_lateral_and_apply_are_refused_like_those_in_from(
     (_Listed, DB, "SELECT * FROM main.sales.orders LATERAL VIEW OUTER posexplode(tags) t AS pos, tag"),
     (_Listed, DB, "SELECT * FROM main.sales.orders o, LATERAL (SELECT * FROM main.sales.customers c WHERE c.id = o.id) x"),
     (_AzureSQL, MS, "SELECT * FROM dbo.orders o CROSS APPLY (SELECT TOP 1 * FROM dbo.customers c WHERE c.id = o.id) x"),
+    (_AzureSQL, MS, "SELECT * FROM dbo.orders o CROSS APPLY (VALUES (1), (2)) v(n)"),
+    (_AzureSQL, MS, "SELECT * FROM dbo.orders o CROSS APPLY STRING_SPLIT(o.tags, ',')"),
+    (_AzureSQL, MS, "SELECT * FROM dbo.orders o CROSS APPLY OPENJSON(o.payload)"),
+    (_PG, ["orders"], "SELECT * FROM orders o, LATERAL jsonb_array_elements(o.j) e"),
+    (_PG, ["orders"], "SELECT * FROM orders o, LATERAL generate_series(1, 3) g"),
 ])
 def test_lateral_value_functions_and_subqueries_of_the_listed_tables_pass(cls, tables, sql):
     source = cls(tables=tables)
@@ -628,8 +643,17 @@ def test_lateral_value_functions_and_subqueries_of_the_listed_tables_pass(cls, t
     (_AzureSQL, MS, "SELECT id FROM dbo.orders WHERE @@SPID > 1"),
 ])
 def test_functions_reading_the_engines_settings_or_secrets_are_refused(cls, tables, sql):
-    with pytest.raises(ValueError, match="which reads|reads the engine's"):
+    with pytest.raises(ValueError, match=r"which reads|reads the engine's"):
         check_query(sql, cls(tables=tables))
+
+
+@pytest.mark.parametrize("sql", ["SELECT @@version FROM orders", "SELECT @@session.sql_mode FROM orders"])
+def test_mysql_session_variables_are_refused(sql):
+    class _MySQL(_Listed):
+        dialect = "mysql"
+
+    with pytest.raises(ValueError, match="reads @@"):
+        check_query(sql, _MySQL(tables=["orders"]))
 
 
 def test_reading_storage_files_directly_counts_as_a_file_read_under_access_rules():

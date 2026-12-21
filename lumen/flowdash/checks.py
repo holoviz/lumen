@@ -460,8 +460,9 @@ def check_query(
                 field="sql",
             ))
     # T-SQL's @@VERSION, @@SERVERNAME and the like read the engine's settings, as ``version`` does.
-    for param in parsed.find_all(exp.Parameter):
-        if isinstance(param.this, (exp.Parameter, exp.SessionParameter)):
+    # MySQL's @@version parses as a bare SessionParameter, T-SQL's as a Parameter around one.
+    for param in (*parsed.find_all(exp.Parameter), *parsed.find_all(exp.SessionParameter)):
+        if isinstance(param, exp.SessionParameter) or isinstance(param.this, (exp.Parameter, exp.SessionParameter)):
             var = param.find(exp.Var)
             name = var.name if var else ""
             line, column, end_column = _locate_token(sql, f"@@{name}", dialect=dialect)

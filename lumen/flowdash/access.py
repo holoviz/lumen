@@ -108,7 +108,10 @@ FILE_READERS = frozenset({
 # the source's tables do not hold.
 VALUE_TABLE_FUNCTIONS = frozenset({
     "explode", "explode_outer", "posexplode", "posexplode_outer", "inline", "inline_outer", "unnest",
-    "json_tuple", "flatten", "generator", "split_to_table", "strtok_split_to_table",
+    "json_tuple", "flatten", "generator", "split_to_table", "strtok_split_to_table", "string_split",
+    "open_j_s_o_n", "json_array_elements", "jsonb_array_elements", "json_array_elements_text",
+    "jsonb_array_elements_text", "json_each", "jsonb_each", "json_each_text", "jsonb_each_text",
+    "generate_series", "exploding_generate_series", "range",
 })
 # Schemas and databases of the engine's own views, e.g. Snowflake's SNOWFLAKE.ACCOUNT_USAGE.QUERY_HISTORY, Databricks'
 # system.query.history or SQL Server's sys.dm_exec_requests, which hold other people's queries and the names and
@@ -1060,15 +1063,24 @@ def rows_function(rows: t.Any) -> str:
 
 def lateral_function(lateral: t.Any) -> str | None:
     """
-    The name of the table function a ``LATERAL f(...)`` or T-SQL ``CROSS/OUTER APPLY f(...)``
-    calls, e.g. ``read_files``, or None when it joins a subquery, whose own tables are checked.
+    The name of what a ``LATERAL x`` or T-SQL ``CROSS/OUTER APPLY x`` reads that is not a subquery,
+    e.g. ``read_files`` for a table function, ``dbo.payroll`` for a table. None only when ``x`` is a
+    subquery (``(SELECT ...)``, ``(VALUES ...)``), whose own tables are checked; any other shape
+    gets a name that is not a value function, so the query check refuses it and it counts as a file read.
     """
     from sqlglot import exp
 
     call = lateral.this
+    if isinstance(call, exp.Subquery):
+        return None
     if isinstance(call, exp.Dot) and isinstance(call.expression, exp.Func):
         call = call.expression
-    return _function_name(call) if isinstance(call, exp.Func) else None
+    if isinstance(call, exp.Func):
+        return _function_name(call)
+    if (func := call.find(exp.Func)) is not None:
+        return _function_name(func)
+    parts = [part.name for part in (call.flatten() if isinstance(call, exp.Dot) else [call])]
+    return ".".join(parts).lower() or type(call).__name__.lower()
 
 
 def file_reads(sql: str, source: Source) -> list[str]:
