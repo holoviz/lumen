@@ -558,7 +558,7 @@ def test_retired_explorer_options_are_refused_without_their_values(csv, monkeypa
     assert not base_invoke.called
     out, err = capsys.readouterr()
     assert SECRET not in out and SECRET not in err
-    assert "lumen-ai serve" in err
+    assert "--agent-model" in err
     assert "--api-key" in err or "--provider-endpoint" in err
 
 

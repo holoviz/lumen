@@ -1,8 +1,6 @@
-import argparse
 import asyncio
 import inspect
 import io
-import logging
 import sqlite3
 import subprocess
 import sys
@@ -12,7 +10,6 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
-import bokeh.command.subcommands.serve as bokeh_serve
 import duckdb
 import numpy as np
 import pandas as pd
@@ -32,14 +29,12 @@ try:
 except ImportError:
     HAS_XARRAY = False
 
-from panel.command import Serve
 from panel.layout import Column, Row
 from panel.tests.util import async_wait_until
 from panel.ui import Container
 from panel.util import edit_readonly
 from panel_splitjs import VSplit
 
-from lumen import __version__
 from lumen.ai.agents.chat import ChatAgent
 from lumen.ai.agents.sql import SQLAgent, make_sql_model
 from lumen.ai.agents.vega_lite import (
@@ -49,13 +44,12 @@ from lumen.ai.config import PROVIDED_SOURCE_NAME
 from lumen.ai.coordinator import Plan
 from lumen.ai.editors import MultiChartEditor, SQLEditor
 from lumen.ai.llm import (
-    PROVIDER_ENV_VARS, ClaudeCode, CopilotCli, Groq, Kilo, LlamaCpp, OpenAI,
+    PROVIDER_ENV_VARS, ClaudeCode, Groq, Kilo,
 )
 from lumen.ai.models import ErrorDescription
 from lumen.ai.report import ActorTask
 from lumen.ai.schemas import get_metaset
 from lumen.ai.ui import UI, Exploration, ExplorerUI
-from lumen.command.ai import LumenAIServe, main
 from lumen.config import SOURCE_TABLE_SEPARATOR, dump_yaml, load_yaml
 from lumen.pipeline import Pipeline
 from lumen.sources.data import read, resolve_data
@@ -1708,179 +1702,12 @@ def test_lumen_read_is_exposed():
     assert lumen.read(pd.DataFrame({'a': [1]})).get_tables() == ['data']
 
 
-class TestCLIPathValidation:
-    """Tests for CLI path validation in command/ai.py."""
-
-    def test_zarr_directory_accepted(self):
-        """Test that .zarr directories pass validation."""
-        with tempfile.TemporaryDirectory() as tmpdir:
-            zarr_path = Path(tmpdir) / 'test.zarr'
-            zarr_path.mkdir()
-            # Validation should not raise for .zarr directories
-            path = Path(str(zarr_path))
-            assert path.exists()
-            assert path.is_dir()
-            assert str(zarr_path).endswith('.zarr')
-
-    def test_random_directory_rejected(self):
-        """Test that non-zarr directories are rejected by validation logic."""
-        with tempfile.TemporaryDirectory() as tmpdir:
-            dir_path = Path(tmpdir) / 'not_zarr'
-            dir_path.mkdir()
-            path = Path(str(dir_path))
-            # Should be rejected: is a directory but not .zarr
-            assert path.is_dir()
-            assert not str(dir_path).endswith('.zarr')
-
-
-class TestLumenAIServeRouting:
-    """`lumen-ai serve` serves data files in the Lumen AI explorer; a FlowDash
-    project file is served by `lumen serve`."""
-
-    def _build_args(self, *files):
-        parser = argparse.ArgumentParser()
-        sub = parser.add_subparsers()
-        LumenAIServe(sub.add_parser("serve"))
-        return parser.parse_args(["serve", *files])
-
-    @pytest.mark.parametrize("path", ["flowdash.yaml", "app.YML"])
-    def test_yaml_files_point_to_lumen_serve(self, path):
-        with pytest.raises(ValueError, match=r"lumen serve flowdash\.yaml"):
-            LumenAIServe(argparse.ArgumentParser()).invoke(self._build_args(path))
-
-    def test_data_files_still_use_aihandler_routing(self):
-        args = self._build_args("data.csv")
-        original = bokeh_serve.build_single_handler_applications
-        try:
-            with patch.object(Serve, "invoke", return_value=True):
-                with patch("lumen.command.ai.get_available_llm", return_value=OpenAI):
-                    LumenAIServe(argparse.ArgumentParser()).invoke(args)
-            # A real data file must still go through the AIHandler-backed
-            # build_single_handler_applications override.
-            assert bokeh_serve.build_single_handler_applications is not original
-        finally:
-            bokeh_serve.build_single_handler_applications = original
-
-    def test_llm_model_url_configures_llamacpp(self):
-        url = "https://huggingface.co/org/repo-GGUF/blob/main/model.gguf?chat_format=chatml"
-        parser = argparse.ArgumentParser()
-        sub = parser.add_subparsers()
-        LumenAIServe(sub.add_parser("serve"))
-        args = parser.parse_args(["serve", "data.csv", "--llm-model-url", url])
-        original = bokeh_serve.build_single_handler_applications
-        try:
-            with patch.object(Serve, "invoke", return_value=True):
-                with patch("lumen.ai.llm.LlamaCpp.warmup") as warmup:
-                    LumenAIServe(argparse.ArgumentParser()).invoke(args)
-            warmup.assert_called_once_with({
-                "default": {"repo_id": "org/repo-GGUF", "filename": "model.gguf", "chat_format": "chatml"}
-            })
-        finally:
-            bokeh_serve.build_single_handler_applications = original
-
-
-def _invoke_serve(*argv, data="data.csv", build=False):
-    """Run ``lumen-ai serve`` without starting a server, optionally building the app."""
-    parser = argparse.ArgumentParser()
-    LumenAIServe(parser.add_subparsers().add_parser("serve"))
-    args = parser.parse_args(["serve", data, *argv])
-    original = bokeh_serve.build_single_handler_applications
-    try:
-        with patch.object(Serve, "invoke", return_value=True):
-            LumenAIServe(argparse.ArgumentParser()).invoke(args)
-        if build:
-            bokeh_serve.build_single_handler_applications([data])
-    finally:
-        bokeh_serve.build_single_handler_applications = original
-
-
 def test_ui_detects_llm_when_created_not_when_imported(monkeypatch):
     """A key set after ``import lumen.ai`` is still picked up, as in a notebook."""
     for env_var in PROVIDER_ENV_VARS.values():
         monkeypatch.delenv(env_var, raising=False)
     monkeypatch.setenv("GROQ_API_KEY", "test-key")
     assert isinstance(ExplorerUI().llm, Groq)
-
-
-def test_serve_passes_detected_provider_to_app(capsys, monkeypatch):
-    monkeypatch.setenv("GROQ_API_KEY", "test-key")
-    data = str(Path(__file__).parents[1] / "sources" / "test.csv")
-    with patch("lumen.command.ai.get_available_llm", return_value=Groq):
-        _invoke_serve(data=data, build=True)
-    out = capsys.readouterr().out
-    assert "Using Groq because GROQ_API_KEY is set" in out
-    assert "llm = lmai.llm.Groq()" in out
-
-
-def test_serve_llm_model_url_uses_llama_cpp():
-    with patch.object(LlamaCpp, "warmup") as warmup:
-        _invoke_serve("--llm-model-url", "https://huggingface.co/org/repo/blob/main/model.gguf")
-    assert warmup.call_args.args[0]["default"]["filename"] == "model.gguf"
-
-
-@pytest.mark.parametrize("argv, quiet", [([], True), (["--log-level", "debug"], False)])
-def test_serve_quiets_instructor_retry_log(monkeypatch, argv, quiet):
-    """Lumen sends one attempt and handles the error itself, so instructor's
-    per-attempt error log only duplicates it, except when debugging."""
-    logger = logging.getLogger("instructor.v2.retry")
-    monkeypatch.setattr(logger, "level", logging.NOTSET)
-    _invoke_serve("--provider", "openai", *argv)
-    assert (logger.level == logging.CRITICAL) is quiet
-
-
-def test_serve_cli_provider_missing_from_path_exits(capsys):
-    with patch("lumen.command.ai.shutil.which", return_value=None), pytest.raises(SystemExit):
-        _invoke_serve("--provider", "claude-code")
-    assert "`claude` was not found on your PATH" in capsys.readouterr().err
-
-
-def test_serve_cli_provider_signed_out_exits(capsys):
-    with (
-        patch("lumen.command.ai.shutil.which", return_value="/usr/bin/claude"),
-        patch.object(ClaudeCode, "signed_in", return_value=False),
-        pytest.raises(SystemExit),
-    ):
-        _invoke_serve("--provider", "claude-code")
-    assert "Claude Code CLI reports no signed-in user" in capsys.readouterr().err
-
-
-@pytest.mark.parametrize("pulled, argv, warning", [
-    (None, [], "Could not reach Ollama at http://localhost:11434"),
-    (None, ["--provider-endpoint", "http://gpu:11434/v1"], "Could not reach Ollama at http://gpu:11434/v1"),
-    (["qwen3.5:9b"], ["--model", "gemma4:26b"], "`ollama pull gemma4:26b`, or use --model qwen3.5:9b"),
-    (["qwen3.5:latest"], ["--model", "qwen3.5"], None),
-    (["qwen3.5:9b"], ["--model", "qwen3.5:9b"], None),
-])
-def test_serve_ollama_preflight_warns(capsys, pulled, argv, warning):
-    with patch("lumen.command.ai.ollama_models", return_value=pulled) as models:
-        _invoke_serve("--provider", "ollama", *argv)
-    out = capsys.readouterr().out
-    if warning:
-        assert warning in out
-    else:
-        assert "Warning" not in out
-    assert models.call_args.args[0] == (argv[1] if argv[:1] == ["--provider-endpoint"] else None)
-
-
-@pytest.mark.parametrize("pulled, ollama_hint", [
-    (None, "install Ollama, then `ollama pull"),
-    ([], "Ollama is running with no models: `ollama pull"),
-    (["qwen3.5:9b"], "--provider ollama --model qwen3.5:9b"),
-])
-def test_serve_without_provider_lists_keyless_options(capsys, pulled, ollama_hint):
-    with (
-        patch("lumen.command.ai.get_available_llm", return_value=None),
-        patch("lumen.command.ai.ollama_models", return_value=pulled),
-        patch("lumen.command.ai.local_cli_providers", return_value={ClaudeCode: True, CopilotCli: None}),
-        pytest.raises(SystemExit),
-    ):
-        _invoke_serve()
-    message = capsys.readouterr().err
-    assert "--provider kilo" in message
-    assert "signed in to: --provider claude-code" in message
-    assert "Sign in to one of these coding CLIs first: --provider copilot-cli" in message
-    assert ollama_hint in message
-    assert "OPENAI_API_KEY" in message
 
 
 @pytest.mark.skipif(not HAS_XARRAY, reason="xarray not installed")
@@ -2485,24 +2312,6 @@ def test_ensure_model_label_skips_when_no_model(explorer_ui):
     message = type('Message', (), {'timestamp_format': '%H:%M'})()
     ui._ensure_model_label(message)
     assert message.timestamp_format == '%H:%M'
-
-
-def test_cli_code_execution_choices_match_explorer_ui():
-    """Every --code-execution value the CLI accepts has to be one ExplorerUI accepts."""
-    parser = argparse.ArgumentParser()
-    LumenAIServe(parser)
-    choices = next(a.choices for a in parser._actions if a.dest == "code_execution")
-
-    assert choices == ExplorerUI.param.code_execution.objects
-    assert parser.parse_args(["--code-execution", "allow"]).code_execution == "allow"
-
-
-def test_cli_version_reports_the_installed_version(monkeypatch, capsys):
-    monkeypatch.setattr(sys, "argv", ["lumen-ai", "--version"])
-    with pytest.raises(SystemExit):
-        main()
-
-    assert capsys.readouterr().out.strip() == f"Lumen AI {__version__}"
 
 
 def _bar_editor(source):

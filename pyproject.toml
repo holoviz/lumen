@@ -106,7 +106,6 @@ evals = ['pydantic-evals >=2.60']
 
 [project.scripts]
 lumen = "lumen.command:main"
-lumen-ai = "lumen.command.ai:main"
 
 [tool.hatch.version]
 source = "vcs"
