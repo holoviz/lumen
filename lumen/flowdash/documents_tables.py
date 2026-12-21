@@ -238,9 +238,6 @@ class _DocumentSource(DuckDBSource):
 
     source_type = None
 
-    # A pipeline's result stays its own: it never becomes a view other readers of the document see
-    _shares_views = False
-
     def __init__(self, read: _Read, *, _connection=None):
         self._read = read
         super().__init__(uri=":memory:", _connection=_connection)
@@ -258,8 +255,8 @@ class _DocumentSource(DuckDBSource):
         self._read.require()
         if materialize:
             raise ValueError("Document queries cannot create shared views.")
-        # Assigned after __init__, and bound on the new source's own query cursors only, as
-        # _shares_views is off, so the results never become views the parent reads or lists.
+        # DuckDBSource.__init__ registers SELECTs as views even with materialize=False.
+        # Keep result definitions local to the pipeline and inline them only when read.
         source = type(self)(read or self._read, _connection=self.connection)
         source.tables = {**self.tables, **tables}
         return source

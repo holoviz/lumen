@@ -86,19 +86,6 @@ def _only_reads(connection, sql: str) -> bool:
     )
 
 
-def _is_query(sql: str, dialect: str | None) -> bool:
-    """
-    Whether sql parses as a SELECT or set operation without a WITH clause,
-    rather than a bare identifier or anything else, by the parser the source
-    uses, never by its leading characters.
-    """
-    try:
-        parsed = sqlglot.parse_one(sql, read=dialect)
-    except Exception:
-        return False
-    return isinstance(parsed, sqlglot.exp.Select | sqlglot.exp.SetOperation) and not parsed.args.get('with')
-
-
 class _MirrorRegistration:
     """
     A mirror exposed as a table on one connection, shared by every source
@@ -113,6 +100,7 @@ class _MirrorRegistration:
         self._key = ('mirror', _fold_ident(table))
         self._readers: weakref.WeakSet[DuckDBSource] = weakref.WeakSet([reader])
         self._watcher = None if isinstance(mirror, pd.DataFrame | tuple) else mirror.param.watch(self._update, 'data')
+
     def _live_readers(self) -> list[DuckDBSource]:
         return [reader for reader in list(self._readers) if reader._connection is not None]
 
@@ -226,9 +214,6 @@ class DuckDBSource(BaseSQLSource):
 
     _tracks_changes = True
 
-    # Whether a source made on another's connection may replace the connection's views
-    _shares_views: ClassVar[bool] = True
-
     dialect = 'duckdb'
 
     cancels_queries: ClassVar[bool] = True
@@ -246,8 +231,6 @@ class DuckDBSource(BaseSQLSource):
         self._mirrors: list[_MirrorRegistration] = []
         # The keys of the results cached for each mirrored table, by its folded name
         self._table_cache_keys: dict[str, set[str]] = {}
-        # Counts the re-ingests of mirrored Pipelines, so a change to the rows they select is seen
-        self.mirror_revision = 0
         # The body of each view created on the connection and, under ('mirror', table), each
         # mirror exposed on it, and the lock creating them, shared by the sources reusing it,
         # so their tables are not created again, concurrently or at all.
@@ -259,14 +242,62 @@ class DuckDBSource(BaseSQLSource):
             for init in self.initializers:
                 self._run_initializer(init)
 
-        self._processing_tables = False
-        # The view each of this source's tables reads, by folded name: its quoted name and body
-        self._own_views: dict[str, tuple[str, str]] = {}
-        # The views a source on another's connection makes on each of its own cursors instead
-        self._local_views: dict[str, tuple[str, str]] = {}
-        self._process_tables()
-        # Queries name the views, so a change to a table's definition has to reach them
-        self.param.watch(self._tables_changed, 'tables')
+        # Process tables to handle automatic file detection
+        self._file_based_tables = {}
+        if isinstance(self.tables, dict):
+            processed_tables = {}
+            sql_based_tables = {}
+            # First pass: separate file paths from SQL expressions
+            for table_name, table_expr in self.tables.items():
+                if isinstance(table_expr, str) and self._is_file_path(table_expr):
+                    # Must match normalize_table, which every lookup goes
+                    # through. Substituting non-word characters alone left the
+                    # leading underscore an absolute path produces, so the
+                    # registered key did not survive its own normalization and
+                    # the source could not find its own table.
+                    table_name = normalize_table_name(table_name)
+                    self._file_based_tables[table_name] = table_expr
+                else:
+                    sql_based_tables[table_name] = table_expr
+
+            # Second pass: create views for file-based tables
+            for table_name, file_path in self._file_based_tables.items():
+                # Auto-detect file type and create appropriate view
+                read_expr = self._create_file_read_expr(file_path)
+                quoted_table = self._create_view(table_name, read_expr)
+                processed_tables[table_name] = read_expr if quoted_table is None else f"SELECT * FROM {quoted_table}"
+
+            # Third pass: process SQL-based tables (which may reference file-based tables)
+            for table_name, sql_expr in sql_based_tables.items():
+                table_alias = self.normalize_table(table_name)
+                # Skip non-string expressions (e.g., dicts)
+                # Prevent recursive view creation
+                equivalent_sql_exprs = (
+                    self.sql_expr.format(table=f'"{table_name}"'),
+                    self.sql_expr.format(table=table_name),
+                )
+                if not isinstance(sql_expr, str) or sql_expr in equivalent_sql_exprs:
+                    processed_tables[table_alias] = sql_expr
+                    continue
+
+                # Expose complete queries and table functions such as
+                # read_csv(...) as views so SQL can reference the table by name.
+                stripped = sql_expr.strip()
+                if stripped.upper().startswith('SELECT'):
+                    self._create_view(table_alias, sql_expr)
+                elif TABLE_FUNCTION.match(stripped):
+                    self._create_view(table_alias, f"SELECT * FROM {stripped}")
+                processed_tables[table_alias] = sql_expr
+
+            self.tables = processed_tables
+
+        if (
+            self._owns_connection and self.uri and not self.uri.startswith(':memory:')
+            and not self.ephemeral and not self.mirrors
+        ):
+            # Two files can produce the same SELECT once exposed as views.
+            uri = self.uri if '://' in self.uri or self.uri.startswith('md:') else os.path.abspath(self.uri)
+            self._cache_scope = (uri, self._file_based_tables)
 
         lock, exposed = self._views
         for table, mirror in self.mirrors.items():
@@ -298,199 +329,6 @@ class DuckDBSource(BaseSQLSource):
                 self._ingest_table(table, df)
             except (duckdb.CatalogException, duckdb.ParserException):
                 continue
-
-    def _defined_tables(self) -> dict | list:
-        """
-        The tables as assigned, also where a subclass's descriptor hides them from a reader
-        without access, so processing never writes the hidden view back as the definition.
-        """
-        return param.Parameter.__get__(type(self).param['tables'], self, type(self))
-
-    def _process_tables(self) -> None:
-        """Register file-based tables and create a view for each table given as a query or file."""
-        # A file-based table processed before comes back as the view reading it
-        previous, read_views = getattr(self, "_file_based_tables", {}), getattr(self, "_file_views", {})
-        self._file_based_tables, self._file_views = {}, {}
-        tables = self._defined_tables()
-        if isinstance(tables, dict):
-            processed_tables = {}
-            sql_based_tables = {}
-            # First pass: separate file paths from SQL expressions
-            for table_name, table_expr in tables.items():
-                if table_name in previous and table_expr == read_views.get(table_name):
-                    self._file_based_tables[table_name] = previous[table_name]
-                elif isinstance(table_expr, str) and self._is_file_path(table_expr):
-                    # Must match normalize_table, which every lookup goes
-                    # through. Substituting non-word characters alone left the
-                    # leading underscore an absolute path produces, so the
-                    # registered key did not survive its own normalization and
-                    # the source could not find its own table.
-                    table_name = normalize_table_name(table_name)
-                    self._file_based_tables[table_name] = table_expr
-                else:
-                    sql_based_tables[table_name] = table_expr
-
-            # Second pass: create views for file-based tables
-            for table_name, file_path in self._file_based_tables.items():
-                # Auto-detect file type and create appropriate view
-                read_expr = self._create_file_read_expr(file_path)
-                quoted_table = self._create_view(table_name, read_expr)
-                processed_tables[table_name] = read_expr if quoted_table is None else f"SELECT * FROM {quoted_table}"
-                self._file_views[table_name] = processed_tables[table_name]
-
-            # Third pass: process SQL-based tables (which may reference file-based tables)
-            views = []
-            for table_name, sql_expr in sql_based_tables.items():
-                table_alias = self.normalize_table(table_name)
-                # Skip non-string expressions (e.g., dicts)
-                # Prevent recursive view creation
-                equivalent_sql_exprs = (
-                    self.sql_expr.format(table=f'"{table_name}"'),
-                    self.sql_expr.format(table=table_name),
-                )
-                if not isinstance(sql_expr, str) or sql_expr in equivalent_sql_exprs:
-                    processed_tables[table_alias] = sql_expr
-                    continue
-
-                # Every other definition (a query, CTE, table function or another table's name) becomes
-                # a view, so SQL naming the table reads what the definition selects now.
-                views.append((table_alias, sql_expr))
-                processed_tables[table_alias] = sql_expr
-            # A view can only be made once the tables it reads exist, so one reading a table
-            # defined after it is made again later; whatever still fails is reported then.
-            while views:
-                failed = [(name, expr) for name, expr in views if not self._sync_view(name, expr, warn=False)]
-                if len(failed) == len(views):
-                    for name, expr in failed:
-                        self._sync_view(name, expr)
-                    break
-                views = failed
-
-            self.tables = processed_tables
-            # A table no longer defined here has no view of its own
-            defined = {
-                _fold_ident(t[1:-1].replace('""', '"') if len(t) > 1 and t[0] == t[-1] == '"' else t)
-                for t in processed_tables
-            }
-            self._own_views = {key: view for key, view in self._own_views.items() if key in defined}
-            self._local_views = {key: view for key, view in self._local_views.items() if key in defined}
-            tables = processed_tables
-        self._processed_tables = dict(tables) if isinstance(tables, dict) else None
-
-        if (
-            self._owns_connection and self.uri and not self.uri.startswith(':memory:')
-            and not self.ephemeral and not self.mirrors
-        ):
-            # Two files can produce the same SELECT once exposed as views.
-            uri = self.uri if '://' in self.uri or self.uri.startswith('md:') else os.path.abspath(self.uri)
-            self._cache_scope = (uri, dict(self._file_based_tables))
-
-    def _tables_changed(self, event: param.parameterized.Event) -> None:
-        # Source clears the cache on a change to tables, as on any reload parameter
-        if self._processing_tables:
-            return
-        self._processing_tables = True
-        try:
-            self._process_tables()
-        finally:
-            self._processing_tables = False
-
-    def _sync_view(self, name: str, sql_expr: str, warn: bool = True) -> bool:
-        """
-        Point the view `name` at what `sql_expr` selects, normalized as get_sql_expr does. A
-        definition that names the table itself, or that cannot become a view, drops the view this
-        source created for an earlier definition, so a query inlines the current one instead.
-        Returns False only if making the view failed.
-        """
-        stripped = sql_expr.strip()
-        try:
-            body = (
-                f"SELECT * FROM {stripped}" if TABLE_FUNCTION.match(stripped)
-                else SQLSelectFrom(sql_expr=self.sql_expr, read=self.dialect).apply(stripped)
-            )
-            parsed = sqlglot.parse_one(body, read=self.dialect)
-            ctes = {cte.alias_or_name.lower() for cte in parsed.find_all(sqlglot.exp.CTE)}
-            names = {t.name.lower() for t in parsed.find_all(sqlglot.exp.Table)} - ctes
-        except Exception:
-            body, names = None, set()
-        # A source on another's connection, e.g. from create_sql_expr_source, has always replaced the
-        # connection's view for a query or table function, which sources listing the table then read.
-        # Any other definition it makes is a view on its own query cursors, so deriving one never
-        # changes what the others read or list.
-        local = not self._owns_connection and not (
-            self._shares_views and (TABLE_FUNCTION.match(stripped) or _is_query(stripped, self.dialect))
-        )
-        failed = False
-        if body is not None and name.strip('"').lower() not in names:
-            if self._create_view(name, body, local=local, warn=warn):
-                return True
-            failed = True
-        quoted = name if name.startswith('"') and name.endswith('"') else f'"{name}"'
-        unquoted = quoted[1:-1].replace('""', '"')
-        key = _fold_ident(unquoted)
-        own = self._own_views.pop(key, None)
-        self._local_views.pop(key, None)
-        lock, created = self._views
-        with lock:
-            # Another source's later definition of the name stays on the connection
-            if own is not None and created.get(key) == own[1]:
-                del created[key]
-                with self._writing():
-                    self._drop_relation('VIEW', unquoted)
-        return not failed
-
-    def _query_cursor(self):
-        """
-        A cursor for a query on this source: its tables as defined now. Each table a source on
-        another's connection defines, and each one whose view on the connection another source
-        has since redefined, is a temporary view of this source's definition on this cursor only.
-        A name a frame or mirror has since replaced reads what replaced it, as before.
-        """
-        self._sync_tables()
-        cursor = self._connection.cursor()
-        lock, created = self._views
-        with lock:
-            shadowed = [
-                (quoted, body) for key, (quoted, body) in self._own_views.items()
-                if created.get(key) not in (None, body)
-            ]
-        if failed := self._bind_views(cursor, [*shadowed, *self._local_views.values()]):
-            cursor.close()
-            raise next(iter(failed.values()))
-        return cursor
-
-    @staticmethod
-    def _bind_views(cursor, views: list[tuple[str, str]]) -> dict[str, Exception]:
-        """
-        Create each view as a temporary view on cursor, returning the error of each one that
-        could not be, by quoted name. A view needs what it reads when it is created, so one
-        reading another of them is tried again once that one exists.
-        """
-        pending = list(views)
-        while pending:
-            failed: dict[str, Exception] = {}
-            for quoted, body in pending:
-                try:
-                    cursor.execute(f"CREATE OR REPLACE TEMP VIEW {quoted} AS {body}")
-                except duckdb.Error as e:
-                    failed[quoted] = e
-            if len(failed) == len(pending):
-                return failed
-            pending = [(quoted, body) for quoted, body in pending if quoted in failed]
-        return {}
-
-    def _sync_tables(self) -> None:
-        """Bring the views in line with a tables mapping edited in place since it was processed."""
-        tables = self._defined_tables()
-        if not isinstance(tables, dict) or tables == self._processed_tables or self._processing_tables:
-            return
-        self._processing_tables = True
-        try:
-            self._process_tables()
-        finally:
-            self._processing_tables = False
-        # The mapping object may be the one processed before, so nothing else clears what it cached
-        self.clear_cache()
 
     def _write_counts(self) -> tuple[Any, Any] | None:
         """
@@ -562,7 +400,6 @@ class DuckDBSource(BaseSQLSource):
         cache its new data under the name this source gives it.
         """
         self._cache_generation += 1
-        self.mirror_revision += 1
         for key in self._table_cache_keys.pop(table, ()):
             self._cache.pop(key, None)
             if self._disk_cache_enabled:
@@ -630,11 +467,8 @@ class DuckDBSource(BaseSQLSource):
             ):
                 cursor.execute(statement)
 
-    def _create_view(self, name: str, body: str, local: bool = False, warn: bool = True) -> str | None:
-        """
-        Create a view `name` defined by `body`, returning its quoted name or None on failure.
-        A local view is made on each of this source's query cursors instead of the connection.
-        """
+    def _create_view(self, name: str, body: str) -> str | None:
+        """Create a view `name` defined by `body`, returning its quoted name or None on failure."""
         quoted = name if name.startswith('"') and name.endswith('"') else f'"{name}"'
         lock, created = self._views
         unquoted = quoted[1:-1].replace('""', '"')
@@ -643,16 +477,6 @@ class DuckDBSource(BaseSQLSource):
         try:
             with lock:
                 if (previous := created.get(key)) == body:
-                    self._own_views[key] = (quoted, body)
-                    self._local_views.pop(key, None)
-                    return quoted
-                if local:
-                    local = {**self._local_views, key: (quoted, body)}
-                    with self._connection.cursor() as cursor:
-                        if error := self._bind_views(cursor, list(local.values())).get(quoted):
-                            raise error
-                    self._own_views.pop(key, None)
-                    self._local_views = local
                     return quoted
                 with self._connection.cursor() as cursor:
                     # Counted as a write unless the view is provably new: another source,
@@ -668,13 +492,10 @@ class DuckDBSource(BaseSQLSource):
                     with nullcontext() if new else self._writing():
                         cursor.execute(f"CREATE OR REPLACE VIEW {quoted} AS {body}")
                 created[key] = body
-                self._own_views[key] = (quoted, body)
-                self._local_views.pop(key, None)
         except Exception as e:
             # Queries naming the table then fail with a catalog error that
             # hides this cause, so surface it here.
-            if warn:
-                log.warning(f"DuckDBSource could not create a view for table {name!r}: {e}")
+            log.warning(f"DuckDBSource could not create a view for table {name!r}: {e}")
             return None
         return quoted
 
@@ -686,7 +507,7 @@ class DuckDBSource(BaseSQLSource):
         return next((table for table in self.get_tables() if _fold_ident(table) == _fold_ident(name)), name)
 
     async def execute_with_timeout(self, sql_query: str, timeout: float | None, fetch: bool = False):
-        cursor = self._query_cursor()
+        cursor = self._connection.cursor()
         timed_out = threading.Event()
 
         def run():
@@ -1097,7 +918,7 @@ class DuckDBSource(BaseSQLSource):
             elif sql_expr in equivalent_sql_exprs:
                 continue
             table_expr = f'CREATE OR REPLACE TEMP TABLE "{table}" AS ({sql_expr})'
-            with self._query_cursor() as cursor:
+            with self._connection.cursor() as cursor:
                 self._execute_resolving_tables(cursor, table_expr, params.get(table))
 
         # Preserve file-based metadata from parent source and merge with
@@ -1217,7 +1038,7 @@ class DuckDBSource(BaseSQLSource):
         return crs.pop() if len(crs) == 1 else None
 
     def execute(self, sql_query: str, params: list | dict | None = None, *args, **kwargs):
-        with self._query_cursor() as cursor:
+        with self._connection.cursor() as cursor:
             return self._fetch_df(cursor, sql_query, params)
 
     def fetch(self, sql_query: str, params: list | dict | None = None, backend: str | None = None):
@@ -1231,7 +1052,7 @@ class DuckDBSource(BaseSQLSource):
         5M row table fetching arrow rather than pandas is an order of
         magnitude quicker and allocates less than half the memory.
         """
-        with self._query_cursor() as cursor:
+        with self._connection.cursor() as cursor:
             return self._fetch_df(
                 cursor, sql_query, params, date_as_object=True,
                 backend=backend or self.dataframe_backend,

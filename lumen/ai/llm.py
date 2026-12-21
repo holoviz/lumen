@@ -41,7 +41,6 @@ from .interceptor import Interceptor
 from .services import (
     PROVIDER_ENV_VARS, AnthropicMixin, AzureMistralAIMixin, AzureOpenAIMixin,
     BedrockMixin, GenAIMixin, LlamaCppMixin, MistralAIMixin, OpenAIMixin,
-    from_environment, remember_environment,
 )
 from .tool_trace import (
     ModelCall, ToolCall, capture_trace, is_tracing, record_trace,
@@ -3903,11 +3902,9 @@ class AINavigator(OpenAI):
             The API endpoint; should include the full address, including the port.""")
 
     def __init__(self, **params):
-        taken = from_environment(
-            params, endpoint=lambda: os.environ.get("AINAVIGATOR_BASE_URL", "http://localhost:8080/v1"),
-        )
+        if "endpoint" not in params:
+            params["endpoint"] = os.environ.get("AINAVIGATOR_BASE_URL", "http://localhost:8080/v1")
         super().__init__(**params)
-        remember_environment(self, taken)
 
     mode = param.Selector(default=Mode.JSON_SCHEMA)
 
@@ -3935,26 +3932,17 @@ class AICatalyst(OpenAI):
     mode = param.Selector(default=Mode.JSON_SCHEMA)
 
     def __init__(self, **params):
-        taken = from_environment(
-            params, api_key=lambda: os.environ.get("AI_CATALYST_API_KEY"),
-            endpoint=lambda: os.environ.get("AI_CATALYST_BASE_URL"),
-        )
+        if "api_key" not in params:
+            params["api_key"] = os.environ.get("AI_CATALYST_API_KEY")
+        if "endpoint" not in params:
+            params["endpoint"] = os.environ.get("AI_CATALYST_BASE_URL")
         super().__init__(**params)
-        remember_environment(self, taken)
 
     model_kwargs = param.Dict(default={
         "default": {"model": "ai_catalyst"},
     })
 
     select_models = param.List(default=["ai_catalyst"], constant=True, doc="Available models for selection dropdowns")
-
-
-def _ollama_host() -> str | None:
-    """The endpoint OLLAMA_HOST names, if set. Ollama accepts "host", "host:port" or a full URL there."""
-    if not (host := os.environ.get("OLLAMA_HOST")):
-        return None
-    url = urlsplit(host if "://" in host else f"http://{host}")
-    return f"{url.scheme}://{url.hostname}:{url.port or 11434}/v1"
 
 
 class Ollama(OpenAI):
@@ -3990,9 +3978,11 @@ class Ollama(OpenAI):
     temperature = param.Number(default=0.25, bounds=(0, None), allow_None=True, constant=True)
 
     def __init__(self, **params):
-        taken = from_environment(params, endpoint=_ollama_host)
+        if "endpoint" not in params and (host := os.environ.get("OLLAMA_HOST")):
+            # Ollama accepts "host", "host:port" or a full URL here.
+            url = urlsplit(host if "://" in host else f"http://{host}")
+            params["endpoint"] = f"{url.scheme}://{url.hostname}:{url.port or 11434}/v1"
         super().__init__(**params)
-        remember_environment(self, taken)
 
     def models(self, endpoint: str | None = None) -> set[str]:
         """Return the set of available model identifiers from Ollama."""

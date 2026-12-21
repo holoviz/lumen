@@ -126,36 +126,6 @@ def test_a_client_follows_the_environment_it_was_made_from(make, key, monkeypatc
     assert answer_module._answer_model(llm).base_url == "https://api.openai.com/v1/"
 
 
-ROTATING = [
-    (L.OpenAI, "OPENAI_API_KEY", "OPENAI_BASE_URL"),
-    (L.AICatalyst, "AI_CATALYST_API_KEY", "AI_CATALYST_BASE_URL"),
-    (L.AzureOpenAI, "AZUREAI_ENDPOINT_KEY", "AZUREAI_ENDPOINT_URL"),
-]
-
-
-@pytest.mark.parametrize("cls, key_var, url_var", ROTATING)
-def test_a_client_keyed_from_the_environment_reads_its_key_and_endpoint_together(cls, key_var, url_var, monkeypatch):
-    _require("openai")
-    for var in ("OPENAI_ORG_ID", "OPENAI_PROJECT_ID", "OPENAI_API_KEY", "OPENAI_BASE_URL"):
-        monkeypatch.delenv(var, raising=False)
-    monkeypatch.setenv(key_var, "dummy-a")
-    monkeypatch.setenv(url_var, "https://a.invalid/v1")
-    llm = cls()
-    first = answer_module._answer_model(llm)
-    assert first.client.api_key == "dummy-a" and "a.invalid" in str(first.client.base_url)
-    monkeypatch.setenv(key_var, "dummy-b")
-    monkeypatch.setenv(url_var, "https://b.invalid/v1")
-    moved = answer_module._answer_model(llm)
-    assert moved.client.api_key == "dummy-b" and "b.invalid" in str(moved.client.base_url)
-    monkeypatch.delenv(key_var)
-    with pytest.raises(ValueError, match=key_var):
-        answer_module._answer_model(llm)
-    # A key set by hand is explicit from then on
-    llm.api_key = "explicit"
-    monkeypatch.setenv(key_var, "dummy-c")
-    assert answer_module._answer_model(llm).client.api_key == "explicit"
-
-
 @pytest.mark.parametrize("make, message", [
     (L.Groq, "GROQ_API_KEY"),
     (lambda: L.AICatalyst(endpoint="https://catalyst/v1"), "AI_CATALYST_API_KEY"),
