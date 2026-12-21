@@ -12,6 +12,9 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 
+pytest.importorskip('pypdfium2')
+pytest.importorskip('pypdf')
+
 from lumen.documents import DocumentError, DocumentLibrary, worker
 from lumen.documents.extractors import pdf
 from lumen.documents.index import PassageIndex
@@ -19,25 +22,10 @@ from lumen.documents.library import pdf_pages
 from lumen.documents.policy import Access, Policy
 from lumen.documents.retrieval import IndexedLibrary, Search, ranked_passages
 from lumen.documents.store import SQLiteStore
-from lumen.tests.documents.test_pdf import _serialize, make_pdf, pypdf
+from lumen.tests.documents._helpers import at, bounds, iou
+from lumen.tests.documents.pdfs import _serialize, make_pdf, pypdf
 
 pytestmark = pytest.mark.skipif(os.name != 'posix', reason='Requires POSIX PDF workers')
-
-
-def at(x, y, value, size=12):
-    return f'BT /F {size} Tf {x} {y} Td ({value}) Tj ET\n'.encode('cp1252')
-
-
-def iou(actual, reference):
-    x, y, x1, y1 = actual
-    l, b, r, t = reference
-    intersection = max(0, min(x1, r) - max(x, l)) * max(0, min(y1, t) - max(y, b))
-    return intersection / ((x1 - x) * (y1 - y) + (r - l) * (t - b) - intersection)
-
-
-def bounds(anchor):
-    xs, ys = zip(*(point for quad in anchor.quads for point in quad), strict=True)
-    return min(xs), min(ys), max(xs), max(ys)
 
 
 @pytest.fixture
@@ -242,7 +230,7 @@ async def test_caption_locator_survives_indexing_and_citation(index, drawing):
         assert iou(hit.figure.region, (45, 510, 245, 640)) >= .85
         assert hit.figure.kind == 'caption'
         assert bounds(hit)[3] < 510  # Quote quads still point at the caption.
-        access = SimpleNamespace(library=library, permits=lambda model: True)
+        access = SimpleNamespace(library=library, permits=lambda model: True, selection=None)
         model = SimpleNamespace(context_window=16384)
         turn = DocumentTurn(access, model, 'rainfall')
         await turn.listing()
@@ -253,6 +241,7 @@ async def test_caption_locator_survives_indexing_and_citation(index, drawing):
         followup = DocumentTurn(access, model, 'how much?')
         reissued, = (await followup.reissue([citation], 'rainfall'))['passages']
         ctx = Mock(run_id=followup.run_id, model=model)
+        ctx.deps.document_turn = None
         ctx.deps.ops.editor.context = {DOCUMENTS_KEY: followup}
         narrowed, = (await quote_passage(ctx, reissued['marker'], '81 mm'))['passages']
         for item in (reissued, narrowed):

@@ -73,6 +73,7 @@ from panel_flowdash.util import is_failure
 
 from ..data import predicates as P
 from ..data.predicates import Range
+from ..data.relations import OuterRelations
 from ..data.sql import _legal_order
 from ..data.utils import ANSI_ESCAPE
 from ..pipeline import Pipeline
@@ -143,6 +144,8 @@ SOURCE_ALIASES_KEY = "lumen.source_aliases"
 # Rows a SQL node keeps in memory and a table, filter or data node lets the source
 # return, unless the host sets another ceiling.
 RESULT_LIMIT = 100_000
+# The highest ceiling: queries ask for one row past it to tell a cut result, and a SQL LIMIT is a 64-bit integer.
+MAX_ROW_CEILING = 2**63 - 2
 # Seconds a query placed by add_sql may run; it runs off the event loop.
 QUERY_TIMEOUT = 30
 # Rows a table or filter node shows in its own preview.
@@ -503,8 +506,8 @@ def missing_table(source: Source, table: str, context: Mapping[str, Any] | None 
 
 
 def set_row_ceiling(editor: Any, rows: int) -> None:
-    """Let the SQL nodes of ``editor`` keep up to ``rows`` rows instead of ``RESULT_LIMIT``."""
-    _CEILINGS[editor] = rows
+    """Let the SQL nodes of ``editor`` keep up to ``rows`` rows instead of ``RESULT_LIMIT``, at most ``MAX_ROW_CEILING``."""
+    _CEILINGS[editor] = min(rows, MAX_ROW_CEILING)
 
 
 def row_ceiling(editor: Any) -> int:
@@ -938,13 +941,21 @@ def _metric_prefiltered(
     outputs = pipeline_columns(pipeline)
     tables: dict[str, list] = {}
     after = []
+    relations = None
     for field, value in condition:
-        owners = [table for table, columns in transform.tables.items() if field in columns]
         predicate = P.from_lumen_condition(str(field), value)
-        if field in outputs or not owners or predicate is None:
+        if field in outputs or predicate is None or not any(field in cols for cols in transform.tables.values()):
             after.append((field, value))
             continue
-        for table in owners:
+        if relations is None:
+            relations = OuterRelations(transform.parse_sql(pipeline.source.get_sql_expr(pipeline.table)), transform.tables)
+        owners = relations.owners(str(field))
+        if owners is None:
+            raise ValueError(f"Cannot filter on {field!r}: more than one table the query reads has {field!r}.")
+        if not owners:
+            after.append((field, value))
+            continue
+        for table in dict.fromkeys(table for table, _ in owners):
             tables.setdefault(table, []).append(predicate)
     if not tables:
         return pipeline, after
@@ -2915,21 +2926,16 @@ def _read_tables(sql: str, source: BaseSQLSource) -> dict[str, list[str]]:
     """
     The columns of each of ``source``'s tables in the FROM and JOINs of
     ``sql``'s outermost query, which a filter on a SQL metric may filter
-    inside it; a table a subquery or a CTE reads, or a CTE of the table's
-    name, is left alone, so a filter never changes, say, a total a share
-    is taken of.
+    inside it (see ``OuterRelations``); a table a subquery or a CTE reads,
+    or a CTE of the table's name, is left alone, so a filter never changes,
+    say, a total a share is taken of.
     """
     parsed = sqlglot.parse_one(sql, read=None if source.dialect == "any" else source.dialect)
-    ctes = {cte.alias_or_name.lower() for cte in parsed.find_all(sqlglot.exp.CTE)}
-    tables = {table.lower(): table for table in source.get_tables()}
     read: dict[str, list[str]] = {}
-    for node in MetricPreFilter.top_level_tables(parsed):
-        name = node.name
-        if not isinstance(node.this, sqlglot.exp.Identifier) or name.lower() in ctes or name.lower() not in tables:
-            continue
-        table = tables[name.lower()]
-        if table not in read:
-            read[name] = [str(c) for c in source.get_schema(table) if c != "__len__"]
+    for arm in OuterRelations(parsed, dict.fromkeys(source.get_tables(), ())).arms:
+        for table, _ in arm:
+            if table not in read:
+                read[table] = [str(c) for c in source.get_schema(table) if c != "__len__"]
     return read
 
 

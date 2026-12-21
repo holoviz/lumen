@@ -23,9 +23,11 @@ pa = pytest.importorskip("pyarrow")
 
 @pytest.fixture
 def duck():
-    return DuckDBSource(uri=":memory:", tables={
+    source = DuckDBSource(uri=":memory:", tables={
         "sales": "SELECT * FROM (VALUES ('A', 10), ('A', 5), ('B', 20)) AS t(category, amount)",
     })
+    yield source
+    source.close()
 
 
 GOT: dict[str, object] = {}

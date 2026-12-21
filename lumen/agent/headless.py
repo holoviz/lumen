@@ -61,7 +61,7 @@ from .documents import (
     DOCUMENT_TOOLS, DOCUMENTS_KEY, STALE, WITHHELD, DocumentAccess,
     DocumentTurn,
 )
-from .history import document_prompt
+from .history import ComparisonHistory, document_prompt
 from .local import resolve_model
 
 _GENERATED_NAME = re.compile(r"^[A-Za-z]*Source\d+$")
@@ -215,7 +215,7 @@ class AgentSession:
         self.source = source
         self.model = Meter(streamable(resolve_model(model) if documents is not None else model))
         self._documents = None
-        self._previous: tuple[str, list[Evidence]] = ("", [])
+        self._previous: tuple[str, list[Evidence] | ComparisonHistory] = ("", [])
         if documents is not None:
             self._documents = DocumentAccess(documents, self.model, allow_document_text)
             agent = create_document_agent(self.model, instructions=instructions, model_settings=model_settings)
@@ -379,7 +379,7 @@ class AgentSession:
             else:
                 result.output = output
                 result.citations = turn.citations
-                self._previous = (prompt, turn.citations.copy())
+                self._previous = (prompt, turn.history())
             self._document_steps(turn, result)
             return result
         finally:
@@ -458,8 +458,8 @@ def _result_text(result: Any) -> str:
 
 def tool_calls(messages: list[Any], returned: dict[str, str] | None = None, limit: int | None = None) -> list[ToolCall]:
     """
-    Each tool call of ``messages`` with its arguments and result, as the Lumen
-    subject records them. ``returned`` results by tool call id take precedence over the
+    Each tool call of ``messages`` with its arguments and result.
+    ``returned`` results by tool call id take precedence over the
     history, which may hold shortened results; ``limit`` cuts each result to that many characters.
     """
     calls = []
@@ -516,18 +516,20 @@ def _turn_steps(turn: TurnResult) -> list[TurnStep]:
     return steps
 
 
-def _response_usage(response: ModelResponse) -> Usage:
-    """
-    The tokens of one model response as a Lumen ``Usage``, priced by
-    ``genai-prices`` when it knows the model, else without a cost.
-    """
+def response_tokens(response: ModelResponse, cost: float | None = None) -> Usage:
+    """The tokens of one model response as a Lumen ``Usage`` request record, with ``cost`` if given."""
     tokens = response.usage
+    return Usage(response.model_name or "", tokens.input_tokens, tokens.output_tokens, tokens.cache_read_tokens,
+                 cost, tokens.cache_write_tokens)
+
+
+def _response_usage(response: ModelResponse) -> Usage:
+    """``response_tokens`` priced by ``genai-prices`` when it knows the model, else without a cost."""
     try:
         cost = float(response.cost().total_price)
     except (LookupError, ValueError):
         cost = None
-    return Usage(response.model_name or "", tokens.input_tokens, tokens.output_tokens, tokens.cache_read_tokens,
-                 cost, tokens.cache_write_tokens)
+    return response_tokens(response, cost)
 
 
 def _turn_usage(responses: Iterable[ModelResponse]) -> UsageCollector:

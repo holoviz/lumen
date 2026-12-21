@@ -444,6 +444,23 @@ class PassageIndex:
         self.store.resolve(document_id, extraction_id=row['extraction_id'], assistant=True)
         return result
 
+    def _syncing(self, db, documents: tuple[str, ...] | None) -> bool:
+        """Whether an unfinished sync in this reader's authorized scope can still add matches."""
+        if not db.execute("SELECT 1 FROM sqlite_master WHERE name='sync_jobs'").fetchone():
+            return False
+        if documents is None:
+            # Discovery and the first publication have no document rows yet.
+            collections = db.execute('''
+                SELECT c.*, NULL AS document_id, NULL AS restriction
+                FROM collections c JOIN sync_jobs s USING (collection_id)
+                WHERE c.project=? AND s.state NOT IN ('idle', 'complete')
+            ''', (self.store.project,))
+            return any(self.store._allowed(row, assistant=True) for row in collections)
+        return bool(db.execute('''
+            SELECT 1 FROM scope JOIN documents USING (document_id) JOIN sync_jobs USING (collection_id)
+            WHERE sync_jobs.state NOT IN ('idle', 'complete') LIMIT 1
+        ''').fetchone())
+
     def search(self, query: str, documents: tuple[str, ...] | None = None, *, budget: int = 4096) -> SearchResult:
         """Rank up to 32 distinct literal terms and return up to eight spans.
 
@@ -472,26 +489,14 @@ class PassageIndex:
             db.executemany('DELETE FROM scope WHERE extraction_id = ?', outdated)
             if not db.execute('SELECT 1 FROM scope LIMIT 1').fetchone():
                 # Never touch the shared postings without a readable document: their cost reveals other text.
-                return SearchResult('partial' if outdated else 'not_found')
-            partial = bool(outdated) or len(words) > len(terms) or bool(db.execute('''
-                SELECT 1 FROM scope LEFT JOIN passage_builds USING (extraction_id)
+                return SearchResult('partial' if outdated or self._syncing(db, documents) else 'not_found')
+            missing = db.execute('''
+                SELECT build FROM scope LEFT JOIN passage_builds USING (extraction_id)
                 WHERE build IS NULL OR partial LIMIT 1
-            ''').fetchone())
-            # Only a collection in this reader's authorized scope can affect coverage.
-            if not partial and db.execute("SELECT 1 FROM sqlite_master WHERE name='sync_jobs'").fetchone():
-                if documents is None:
-                    # Discovery and the first publication have no document rows yet.
-                    collections = db.execute('''
-                        SELECT c.*, NULL AS document_id, NULL AS restriction
-                        FROM collections c JOIN sync_jobs s USING (collection_id)
-                        WHERE c.project=? AND s.state NOT IN ('idle', 'complete')
-                    ''', (self.store.project,))
-                    partial = any(self.store._allowed(row, assistant=True) for row in collections)
-                else:
-                    partial = bool(db.execute('''
-                        SELECT 1 FROM scope JOIN documents USING (document_id) JOIN sync_jobs USING (collection_id)
-                        WHERE sync_jobs.state NOT IN ('idle', 'complete') LIMIT 1
-                    ''').fetchone())
+            ''').fetchone()
+            if documents and len(documents) == 1 and missing and missing['build'] is None:
+                return SearchResult('partial', not_indexed=True)
+            partial = bool(outdated) or len(words) > len(terms) or bool(missing) or self._syncing(db, documents)
             result = ranked_passages(
                 _rank(db, phrase, terms), phrase, set(terms), budget, partial, lambda r: _read(db, r, r['locator']),
             )

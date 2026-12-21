@@ -35,6 +35,9 @@ from lumen.flowdash import (
 from lumen.flowdash.catalog import CATALOG_KEY, Catalog
 from lumen.flowdash.home import chip_id
 from lumen.sources.duckdb import DuckDBSource
+from lumen.tests.agent._helpers import (
+    BAR, BY_REGION, TABLES, script,
+)
 
 try:
     from pydantic_ai.models.openai import OpenAIChatModel  # noqa: F401
@@ -43,40 +46,6 @@ except ImportError:
     # conda-forge's instructor pins openai<3.0 (pixi.toml's `ai` feature), but
     # pydantic-ai's openai/openrouter models need openai>=3.26.
     PYDANTIC_AI_OPENAI_AVAILABLE = False
-
-TABLES = {
-    "customers": "SELECT * FROM (VALUES (1, 'Ada', 'east'), (2, 'Bo', 'west'), (3, 'Cy', 'east')) AS t(customer_id, customer, region)",
-    "orders": "SELECT * FROM (VALUES (101, 1, 30, 'paid'), (102, 1, 20, 'paid'), (103, 2, 40, 'cancelled')) AS t(order_id, customer_id, amount, status)",
-}
-BY_REGION = (
-    "SELECT c.region, SUM(o.amount) AS total FROM orders o JOIN customers c "
-    "ON o.customer_id = c.customer_id WHERE o.status = 'paid' GROUP BY c.region"
-)
-BAR = {"mark": "bar", "title": "Total by region", "encoding": {"x": {"field": "region", "type": "nominal"}, "y": {"field": "total", "type": "quantitative"}}}
-
-
-@pytest.fixture
-def session():
-    session = AgentSession(DuckDBSource(uri=":memory:", tables=TABLES), FunctionModel(lambda m, i: ModelResponse([TextPart("")])))
-    yield session
-    session.close()
-
-
-@pytest.fixture
-def ctx(session):
-    return SimpleNamespace(deps=session.deps)
-
-
-def script(*responses):
-    """A model answering each request with the next response, recording the requests it got."""
-    requests = []
-
-    def respond(messages, info):
-        requests.append(messages[-1])
-        return ModelResponse(parts=list(responses[len(requests) - 1]))
-
-    return FunctionModel(respond, model_name="scripted"), requests
-
 
 def test_source_node_name():
     assert source_node_name(DuckDBSource(uri=":memory:", tables=TABLES)) == "data"
@@ -1001,8 +970,10 @@ ROW_COUNTS = "SELECT 'customers' AS \"table\", COUNT(*) AS n FROM customers UNIO
 def empty(session):
     """A dashboard without source nodes whose app provides ``data`` and ``energy``, as ``lumen serve`` does."""
     session.ops.remove_node("data")
-    bind_source(session.editor, DuckDBSource(uri=":memory:", tables=PLANTS), "energy")
-    return session
+    energy = DuckDBSource(uri=":memory:", tables=PLANTS)
+    bind_source(session.editor, energy, "energy")
+    yield session
+    energy.close()
 
 
 async def test_tools_read_the_apps_sources_without_source_nodes(ctx, empty):
@@ -1400,9 +1371,11 @@ POINTS = {
 
 @pytest.fixture
 def turbines():
-    session = AgentSession(DuckDBSource(uri=":memory:", tables=TURBINES), FunctionModel(lambda m, i: ModelResponse([TextPart("")])))
+    source = DuckDBSource(uri=":memory:", tables=TURBINES)
+    session = AgentSession(source, FunctionModel(lambda m, i: ModelResponse([TextPart("")])))
     yield session
     session.close()
+    source.close()
 
 
 async def test_add_map_places_a_checked_map_and_previews_it(turbines):

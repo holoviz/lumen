@@ -12,12 +12,14 @@ from lumen.ai.testing import (
 )
 from lumen.sources.data import read
 from lumen.sources.duckdb import DuckDBSource
-from lumen.tests.ai.test_agent_backend import CHART_TURN, TABLES, Scripted
+from lumen.tests.ai._scripted import CHART_TURN, TABLES, Scripted
 
 
 @pytest.fixture
 def source():
-    return DuckDBSource(uri=":memory:", tables=TABLES)
+    source = DuckDBSource(uri=":memory:", tables=TABLES.copy())
+    yield source
+    source.close()
 
 
 def test_a_recorded_question_replays_the_tools_and_chart_without_the_model(tmp_path, source, monkeypatch):

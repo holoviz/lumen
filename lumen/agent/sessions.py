@@ -25,7 +25,8 @@ from panel_flowdash import FlowDash
 from panel_flowdash.agent import DashboardOps, dashboard_from_yaml
 from pydantic_evals import Case
 
-from ..ai.evals.harness import MAX_ROWS, Expected, Inputs
+from ..evals.cases import Expected, Inputs
+from ..evals.results import MAX_ROWS
 from ..flowdash import (
     COMPONENTS, METRICS_KEY, SOURCE_ID, TABLE_ID, bind_source,
 )

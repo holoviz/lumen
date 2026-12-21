@@ -179,7 +179,7 @@ async def test_the_eval_snapshot_reads_the_turn_as_read_turn_does():
     session = session_of(*CHART_TURN)
     try:
         turn = await session.ask("Totals by region?")
-        reading, snap = read_turn(session, turn), snapshot(session, turn, first=True)
+        reading, snap = read_turn(session, turn), snapshot(session, turn)
     finally:
         session.close()
     assert snap.sql == reading.sql and snap.rows == [["north", 15], ["south", 20]]

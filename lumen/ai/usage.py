@@ -2,13 +2,11 @@
 
 from __future__ import annotations
 
-import re
-
 from contextlib import contextmanager
 from contextvars import ContextVar
 from typing import Any
 
-from ..usage import Usage, UsageCollector
+from ..usage import Usage, UsageCollector, model_rates
 
 _scopes: ContextVar[tuple[tuple[object, UsageCollector], ...]] = ContextVar("lumen_llm_usage_scopes", default=())
 
@@ -38,16 +36,6 @@ def _field(value: Any, name: str, default: Any = None) -> Any:
         camel = parts[0] + ''.join(part.title() for part in parts[1:])
         return value.get(name, value.get(camel, default))
     return getattr(value, name, default)
-
-
-_DATE_SUFFIX = re.compile(r"-\d{4}-\d{2}-\d{2}$")
-
-
-def _rates(pricing: dict, model: str) -> dict | None:
-    # OpenAI reports the dated snapshot (gpt-4.1-nano-2025-04-14) behind an alias.
-    if model in pricing:
-        return pricing[model]
-    return pricing.get(_DATE_SUFFIX.sub("", model))
 
 
 def parse_usage(response: Any, provider: str, requested_model: str, pricing: dict) -> Usage | None:
@@ -82,7 +70,7 @@ def parse_usage(response: Any, provider: str, requested_model: str, pricing: dic
     if provider == "anthropic":
         input_tokens += cached + cache_write
     model = _field(response, "model") or _field(response, "model_version") or requested_model
-    rates = _rates(pricing, model)
+    rates = model_rates(pricing, model)
     cost = None
     if rates is not None:
         cost = ((input_tokens - cached - cache_write) * rates["input"]

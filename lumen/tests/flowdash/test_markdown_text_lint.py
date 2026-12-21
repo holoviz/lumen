@@ -167,7 +167,7 @@ def _findings(source: str, label: str) -> list[str]:
 def test_lumen_flowdash_escapes_text_it_renders_as_markdown():
     findings = [
         f for path in sorted(ROOT.rglob("*.py"))
-        for f in _findings(path.read_text(), str(path.relative_to(ROOT.parent.parent)))
+        for f in _findings(path.read_text(encoding="utf-8"), str(path.relative_to(ROOT.parent.parent)))
     ]
     assert not findings, (
         "Pass dynamic text through panel_flowdash.ui.text.text_typography, text_alert or "
