@@ -10,7 +10,7 @@ import pytest
 pytest.importorskip("duckdb")
 pytest.importorskip("pytest_playwright")
 
-from panel.tests.util import serve_component
+from panel.tests.util import serve_component, wait_until
 from panel_flowdash import FlowDash
 from panel_flowdash.agent import DashboardOps
 
@@ -77,13 +77,24 @@ def _hovered(page, chart, key, value=None):
     row) by ``key``. Each bar is pointed at directly: sweeping the mouse over
     the plot took most of a minute on CI.
     """
-    shown = {}
-    for bar in chart.locator("g.mark-rect.role-mark path").all():
-        # Off the chart first, so the last tooltip cannot cover the next bar.
+    bars = chart.locator("g.mark-rect.role-mark path")
+    bars.first.wait_for()
+
+    def point_at(bar):
+        # Off the chart first, so the last tooltip cannot cover the bar.
         page.mouse.move(0, 0)
         # A bar may be drawn in two layers, one covering the other.
         bar.hover(force=True)
         cells = page.evaluate(TOOLTIP)
+        assert cells
+        return cells
+
+    # The svg shows before vega attaches its tooltips, and only a new mouse
+    # move raises one, so point again until it does.
+    wait_until(lambda: bool(point_at(bars.first)), page, timeout=10000)
+    shown = {}
+    for bar in bars.all():
+        cells = point_at(bar)
         shown[cells[key]] = cells[value] if value else next(v for k, v in cells.items() if k != key)
     return shown
 

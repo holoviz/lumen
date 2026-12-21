@@ -140,6 +140,8 @@ def test_parallel_bird_runner_checkpoints_in_order_and_times_out(tmp_path, monke
     def wait_and_expire(receivers, timeout):
         # Once the two other workers have reported, move past the hung one's
         # limit instead of waiting it out.
+        # A hung worker sends nothing, so only a bounded wait reaches its limit.
+        assert timeout is not None and timeout <= 1
         readable = wait(receivers, timeout=timeout)
         delivered.extend(readable)
         if len(delivered) == 2:

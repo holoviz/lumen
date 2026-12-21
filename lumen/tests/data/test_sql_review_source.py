@@ -153,11 +153,18 @@ async def test_a_slow_probe_keeps_the_facts_of_the_probes_that_finished(monkeypa
             stopped.append(sql)
             raise
 
+    results_by = sql_review.results_by
+
+    async def short_probing(work, deadline):
+        # The review's deadline also covers the reads before probing, which a
+        # loaded runner can stretch, so shorten only what is left for probing.
+        now = asyncio.get_running_loop().time()
+        assert deadline <= now + 30
+        return await results_by(work, deadline if cancel else now + 0.3)
+
     monkeypatch.setattr(sql_review, "_probed_geometry", probed)
-    # A cancelled review must not reach its own deadline first.
-    review = areview_source_sql(
-        "SELECT a.n FROM places a, places b, others c", MixedPlaces(), timeout=30 if cancel else 0.3
-    )
+    monkeypatch.setattr(sql_review, "results_by", short_probing)
+    review = areview_source_sql("SELECT a.n FROM places a, places b, others c", MixedPlaces(), timeout=30)
     if cancel:
         task = asyncio.ensure_future(review)
         await asyncio.wait_for(started.wait(), 10)
