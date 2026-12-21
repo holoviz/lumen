@@ -190,8 +190,7 @@ playwright = "*"
 pytest-playwright = "*"
 
 [feature.test-ui.pypi-dependencies]
-# Exercise PDF ranges and highlights in Chromium before the first panel-pdf release.
-panel-pdf = { git = "https://github.com/panel-extensions/panel-pdf", rev = "3629699d0189a1c0f78dadd0c917bf37de953c1c" }
+panel-pdf = ">=0.1.0"
 
 [feature.test-ui.tasks]
 _install-ui = 'playwright install chromium'
