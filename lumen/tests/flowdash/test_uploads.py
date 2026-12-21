@@ -788,3 +788,52 @@ def test_the_dialog_shows_a_chosen_files_name_as_text(uploads):
     dialog.choose(CSV, f"{FILENAME_MARKUP}.txt")
     assert dialog._alert.visible
     assert_shown_as_text(markdown_html(dialog._alert))
+
+
+class CountingAdmin(App):
+    """A session that started as an admin, counting how often it is asked whether it still is one."""
+
+    def __init__(self, user="ana", admin=True):
+        super().__init__(user=user, admin=admin)
+        self.is_admin = True
+        self.checks = 0
+
+    def still_admin(self):
+        self.checks += 1
+        return self.admin
+
+    _still_admin = still_admin
+
+
+def test_the_catalog_draws_its_upload_rows_without_asking_per_row_whether_the_session_is_admin(project, uploads):
+    for i in range(5):
+        uploads.add(CSV, f"t{i}.csv", app=App(user="cy"))
+    app = CountingAdmin()
+    with using_app(app):
+        view = CatalogSettings(project)
+    app.checks = 0
+    view.refresh()
+    assert app.checks <= 1
+    rows = [row for row in view._table.object if row["id"].startswith("t")]
+    assert len(rows) == 5 and all(any(item["action"] == "delete" for item in row["menu"]) for row in rows)
+
+
+def test_a_session_no_longer_admin_cannot_delete_or_upload_though_its_page_still_offers_it(project, uploads):
+    project.set("uploads", {"enabled": True, "groups": ["analysts"]})
+    upload = uploads.add(CSV, "sales.csv", app=App(user="cy", admin=True))
+    app = CountingAdmin()
+    with using_app(app):
+        view = CatalogSettings(project)
+    # Demoted after its page was drawn: what the page shows follows the session's cached status ...
+    app.admin = False
+    row = next(row for row in view._table.object if row["id"] == "sales--sales")
+    assert any(item["action"] == "delete" for item in row["menu"]) and view.may_add()
+    # ... but each change asks again.
+    app.checks = 0
+    view.ask_delete("sales")
+    assert not view.delete_upload() and "Only admins" in view._alert.object
+    assert app.checks >= 1 and uploads.get(upload.ref) is not None
+    assert uploads.delete(upload.ref, app=app) and uploads.get(upload.ref) is not None
+    with pytest.raises(UploadError):
+        uploads.add(CSV, "more.csv", app=app)
+    assert not uploads.may_delete(upload, app) and not uploads.offered(app)
