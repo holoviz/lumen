@@ -723,6 +723,7 @@ class DataPage(Viewer):
 
     def _metric_page(self, name: str) -> t.Any:
         from .metric_page import MetricPage
+        from .metrics_admin import MetricDrawer
 
         status = next((s for s in self.statuses if s.name == name), None)
         if status is None:
@@ -733,7 +734,7 @@ class DataPage(Viewer):
         def changed(saved: str | None):
             self.navigate(f"/{ROUTE}/metrics/{quote(saved, safe='')}" if saved else f"/{ROUTE}/metrics")
 
-        controller = self._metrics_controller(on_change=changed) if self.admin else None
+        controller = MetricDrawer(self.project, editable=True, app=self.app, on_change=changed) if self.admin else None
         self.metric = MetricPage(
             self.app, self.project, status, admin=self.admin, controller=controller, navigate=self.navigate,
         )

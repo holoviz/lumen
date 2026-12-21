@@ -25,6 +25,7 @@ from panel.ui import (
 )
 from panel.viewable import Viewable, Viewer
 
+from ..notebook.export import format_output, make_md_cell, make_preamble
 from ..util import try_import
 from ..views.base import Panel, View
 from .actor import (
@@ -38,8 +39,8 @@ from .context import (
 )
 from .editors import LumenEditor
 from .export import (
-    docx_add_chart, docx_add_markdown, docx_add_table, format_output,
-    make_md_cell, make_preamble, markdown_source, write_notebook,
+    docx_add_chart, docx_add_markdown, docx_add_table, markdown_source,
+    write_notebook,
 )
 from .llm import Llm, Message
 from .tools import FunctionTool, Tool

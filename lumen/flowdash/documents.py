@@ -49,6 +49,7 @@ from ..documents.chunking import Source
 from ..documents.connectors.local import LocalConnector
 from ..documents.connectors.upload import Destination, UploadQueue
 from ..documents.extractors import ocr
+from ..documents.extractors.base import mime_type, text_reader
 from ..documents.index import PassageIndex, _read, ocr_count
 from ..documents.jobs import JobQueue
 from ..documents.library import compatible_profile
@@ -60,6 +61,7 @@ from ..documents.strategy import ReadPolicy
 from ..documents.sync import (
     VISIBLE_WORK, SyncJob, prioritize, run_ocr,
 )
+from ..documents.text import TextEvidence
 from .access import can_access
 from .app import lumen_explore_agent
 from .audit import record_document
@@ -93,7 +95,9 @@ def _sync_owners(project, config):
     return frozenset(admin_names(project_admins(project), signed_in=True))
 
 
-def _library_page(db, row, number):
+def _library_page(db, row, number, section=None):
+    if section is not None:
+        return _read(db, row, section)
     # A shorter replacement can invalidate the page a reader has open.
     # SQLite accepts only signed 64-bit integers as locators.
     locators = (number, 1) if 1 < number < 2**63 else (1,)
@@ -106,11 +110,14 @@ def _library_page(db, row, number):
         else:
             return source
     # Structural documents have string locators, not numbered PDF pages.
-    first = db.execute(
-        "SELECT locator FROM passage_sources WHERE build=? AND geometry IS NULL ORDER BY rowid LIMIT 1",
-        (row["build"],),
-    ).fetchone()
-    return _read(db, row, first[0]) if first else None
+    for index in locators:
+        source = db.execute(
+            "SELECT locator FROM passage_sources WHERE build=? AND geometry IS NULL ORDER BY rowid LIMIT 1 OFFSET ?",
+            (row["build"], index - 1),
+        ).fetchone()
+        if source:
+            return _read(db, row, source[0])
+    return None
 
 
 def _fingerprint(files):
@@ -141,8 +148,9 @@ def _answer(output: str, turn: DocumentTurn) -> str:
             title = " ".join(citation.title.split())
             quote = " ".join(citation.quote.split())
             suffix = "…" if len(quote) > 240 else ""
-            source = f'[{number}] {title}, page {citation.page}'
-            if citation.ocr_confidence is not None:
+            location = citation.location if isinstance(citation, TextEvidence) else f'page {citation.page}'
+            source = f'[{number}] {title}, {location}'
+            if not isinstance(citation, TextEvidence) and citation.ocr_confidence is not None:
                 source += f' · OCR, lowest word confidence {citation.ocr_confidence:.0f}/100. Check the original.'
             parts.append(_chat_text(
                 f'{source}\n\n“{quote[:240]}”{suffix}'
@@ -272,7 +280,7 @@ def document_app(project, models):
             if self.document_chat.session is None:
                 return False
             if not chips:
-                self._notify("info", "Pick a PDF or collection to ask about.")
+                self._notify("info", "Pick a document or collection to ask about.")
                 return False
             return super()._ask_from_home(question, chips, model_id)
 
@@ -1086,7 +1094,7 @@ class DocumentSession:
         return collections, scans
 
     def library(self, *, name="", collection="", kind="", status="", offset=0, selected="", number=1, boost=False,
-                upload_ids=()):
+                upload_ids=(), section=None):
         """Filter within the live grant before counting, paging or resolving a selection."""
         if type(number) is not int or number < 1:
             raise DocumentError("invalid_page", "Provide a positive page number.")
@@ -1179,9 +1187,9 @@ class DocumentSession:
                         if boost and key in managed and state == "queued":
                             priority = key, row["external_id"]
                         if row["build"]:
-                            page = _library_page(db, row, number)
+                            page = _library_page(db, row, number, section)
                 if (name.casefold() not in title.casefold() or (collection and key != collection) or
-                        (status and stage != status) or (kind and not title.lower().endswith("." + kind.lower()))):
+                        (status and stage != status) or (kind and mime_type(title) != mime_type('.' + kind))):
                     continue
                 if matches >= offset and len(files) < PAGE_SIZE:
                     files.append(item)
@@ -1356,6 +1364,7 @@ class DocumentSession:
                     row["policy_revision"], bool(row["build"]),
                     bool(row["partial"]) or row["state"] not in (None, "complete", "idle"),
                     folder.alias if folder and self._store._allowed(row, write=True) else None,
+                    bool(text_reader(row['parser_profile'])),
                 ))
             return tuple(files)
 
@@ -1465,6 +1474,7 @@ class _ChatFile:
     indexed: bool
     partial: bool
     alias: str | None
+    structural: bool
 
     @property
     def collection_label(self):
@@ -1516,10 +1526,11 @@ class _Selection:
     def coverage(self):
         indexed = sum(d.indexed for d in self.documents)
         count = len(self.documents)
+        unit = 'document' if any(d.structural for d in self.documents) else 'PDF'
         if self.direct:
-            strategy = f"Direct reading · {count_text(count, 'PDF')}"
+            strategy = f"Direct reading · {count_text(count, unit)}"
         else:
-            strategy = f"Index search · {indexed} of {count_text(count, 'PDF')} indexed"
+            strategy = f"Index search · {indexed} of {count_text(count, unit)} indexed"
         if self.partial:
             strategy += " · Partial coverage"
         return strategy
@@ -1601,7 +1612,7 @@ class _DocumentChat:
                 if label.object and label.object == getattr(home, "_SUBHEADING", None):
                     label.object = "Ask about your documents. Private answers are not saved."
         return pn.ui.Typography(
-            "Pick a PDF or collection above. Confirm the model before sending titles and passages.", variant="body2",
+            "Pick a document or collection above. Confirm the model before sending titles and passages.", variant="body2",
         )
 
     def _inspector_closed(self):
@@ -1714,9 +1725,10 @@ class _DocumentChat:
     def _chips(files):
         counts = Counter(d.collection for d in files)
         labels = {d.collection: d.collection_label for d in files}
+        mixed = {d.collection for d in files if d.structural}
         return [
             dict(id=COLLECTION_PREFIX + key, kind="collection", icon="folder",
-                 label=labels[key], detail=count_text(count, "PDF"))
+                 label=labels[key], detail=count_text(count, "document" if key in mixed else "PDF"))
             for key, count in counts.items()
         ] + [
             dict(id=DOCUMENT_PREFIX + d.document_id, kind="document", icon="description",

@@ -1,0 +1,1481 @@
+"""
+Ask a Lumen Source or Pipeline a question from Python and get an Answer.
+"""
+from __future__ import annotations
+
+import asyncio
+import collections.abc
+import dataclasses
+import enum
+import hashlib
+import html
+import itertools
+import json
+import os
+import time
+import types
+import typing
+import weakref
+
+from collections import OrderedDict
+from contextlib import suppress
+from copy import deepcopy
+from dataclasses import dataclass
+from functools import cache
+from pathlib import Path
+from typing import (
+    TYPE_CHECKING, Annotated, Any, Literal, TypeAliasType, get_args,
+    get_origin,
+)
+
+import nbformat
+import pandas as pd
+import param
+import sqlglot
+import yaml
+
+from panel.ui import ChatInterface, Column
+from pydantic import TypeAdapter
+from sqlglot import exp
+
+from .. import __version__
+from ..config import SOURCE_TABLE_SEPARATOR
+from ..data.sharing import sharing
+from ..data.utils import format_error
+from ..pipeline import Pipeline
+from ..sources import Source
+from ..sources.data import read
+from ..sources.duckdb import DuckDBSource
+from ..transforms.sql import SQLLimit
+from ..usage import UsageCollector
+from ..util import as_pandas, in_kernel as _in_kernel, log
+from ..views import VegaLiteView, View
+from ._agent import AgentBackend, AgentState, questions_only
+from ._bridge import (
+    _on_loop, _run, reset_after_fork, step_title_callback,
+)
+from ._card import CardMixin, _load_extensions
+from ._charts import ChartMixin, _density_view
+from ._data import DataMixin
+from ._text import escape_markdown, markdown_pane, text_alert
+from .export import (
+    format_output, inert_html, inert_markdown, make_md_cell, make_preamble,
+)
+from .models import _check_options, as_model
+from .selection import about
+
+if TYPE_CHECKING:
+    from pydantic_ai.models import Model
+
+    from ..agent.citations import Citation
+    from ..agent.headless import TurnStep
+    from ..ai.llm import Llm
+    from ..documents import DocumentLibrary
+    from ..sources.data import DataT
+
+
+# Set through configure, and used by every question that does not pass its own
+_settings: dict[str, Any] = {
+    "llm": None, "max_rows": 1_000_000,
+    "cache": os.environ.get("LUMEN_AI_CACHE", "").lower() in ("1", "true", "yes"),
+}
+
+# Finished answers by question, data, model and settings, kept for
+# configure(cache=True). An entry holds no backend, model, session, source
+# or the caller's data: its pipeline and chart are a detached description,
+# with its own copy of the rows, which a hit rebuilds on the caller's source.
+_answer_cache: OrderedDict[str, Answer] = OrderedDict()
+_ANSWER_CACHE_SIZE = 128
+# Each cached answer holds its result, so the rows across them are bounded too
+_ANSWER_CACHE_ROWS = 2_000_000
+
+_UNSET: Any = object()
+
+
+def configure(
+    *, llm: Llm | Model | str | None = _UNSET, max_rows: int | None = _UNSET,
+    share: Literal["sample", "schema", "none"] | None = None, mask_pii: bool | None = None,
+    cache: bool | None = None, **options,
+) -> dict[str, Any]:
+    """
+    Set the defaults for ask, aask and chat in this session.
+
+    llm accepts a pydantic-ai model, a "provider:model" string, or a Lumen
+    Llm that can be converted to pydantic-ai. A question's own llm= wins.
+    None goes back to LUMEN_AI_PROVIDER and LUMEN_AI_MODEL, or the first
+    provider with an API key set.
+
+    max_rows caps the rows an answer's data holds (1,000,000 by
+    default), as a LIMIT on its query; None lifts the cap.
+
+    share sets what of the data prompts contain: "sample" (values, as
+    before), "schema" (structure, no values) or "none" (names and row counts only).
+    mask_pii withholds the values of columns that look like personal
+    data. Both apply to the chat UI too; see lumen.ai.sharing.
+
+    cache keeps answers in memory, so asking the same question of the same
+    data with the same model again returns the answer without LLM calls.
+    The question must match character for character, and refreshing the
+    source (source.clear_cache()), describe() or a write through a Lumen
+    source in this process asks again. A change made to the data any other
+    way goes unnoticed until then. Answers from sources whose changes Lumen
+    cannot track, e.g. one with cache_data=False, a remote JSON or a database
+    other than DuckDB, from a model class other than pydantic-ai's own, or
+    whose result cannot be copied, are not reused. LUMEN_AI_CACHE=1 turns it
+    on too; clear_cache() empties it.
+
+    Returns the settings now in effect.
+    """
+    _check_options(options)
+    if max_rows is not _UNSET:
+        if max_rows is not None and (not isinstance(max_rows, int) or isinstance(max_rows, bool) or max_rows < 1):
+            raise ValueError("max_rows must be a positive integer or None.")
+        _settings["max_rows"] = max_rows
+    if llm is not _UNSET:
+        _settings["llm"] = llm
+    if cache is not None:
+        _settings["cache"] = cache
+    sharing.param.update({k: v for k, v in dict(share=share, mask_pii=mask_pii).items() if v is not None})
+    return {**_settings, "mask_pii": sharing.mask_pii, "share": sharing.share}
+
+
+def _cached_rows() -> int:
+    return sum(answer._detached[0].rows for answer in _answer_cache.values() if answer._detached is not None)
+
+
+def clear_cache() -> None:
+    """Forget the answers configure(cache=True) kept."""
+    _answer_cache.clear()
+
+
+_identities: dict[int, int] = {}
+_next_identity = itertools.count()
+
+
+def _identity(obj: Any) -> int | None:
+    """
+    A number for obj that no other object gets in this process, not even one
+    made at the same address once obj is gone; None for an object no weak
+    reference can follow, whose address could be reused unnoticed.
+    """
+    key = id(obj)
+    if key not in _identities:
+        try:
+            weakref.finalize(obj, _identities.pop, key, None)
+        except TypeError:
+            return None
+        _identities[key] = next(_next_identity)
+    return _identities[key]
+
+
+# Generics whose meaning is their arguments, so list[int] written twice is one type
+_STRUCTURAL_GENERICS = frozenset({
+    list, dict, tuple, set, frozenset, collections.abc.Sequence, collections.abc.Mapping, collections.abc.Set,
+})
+# int | None and Optional[int] are one type, whose origin differs before Python 3.14
+_UNIONS = frozenset({typing.Union, types.UnionType})
+_PLAIN = (str, int, float, bool, bytes, type(None))
+
+
+def _object_key(obj: Any) -> str | None:
+    """
+    A value of a built-in type by its repr, an enum member by its class's
+    identity and its name, anything else by its identity; None when that
+    cannot be told. A subclass of a built-in type, e.g. an IntEnum, shares
+    its repr with one redefined in a notebook, so it is not keyed by value.
+    """
+    if type(obj) in _PLAIN:
+        return f"{type(obj).__name__}:{obj!r}"
+    if isinstance(obj, enum.Enum):
+        cls = _object_key(type(obj))
+        return None if cls is None else f"{cls}.{obj.name}"
+    return None if (token := _identity(obj)) is None else f"{type(obj).__qualname__}#{token}"
+
+
+def _type_identity(returns: Any, aliases: frozenset[int] = frozenset()) -> str | None:
+    """
+    The type returns= asks for, with everything that decides how it
+    validates. Known structural generics, e.g. list[int] or int | None, and
+    type aliases are compared by what they contain, so one written twice is
+    the same type. Classes and Annotated metadata such as validators are
+    compared by identity: one redefined in a notebook keeps its repr and
+    schema but is another type. None when an identity cannot be told, e.g.
+    for a validator no weak reference can follow, so the answer is not reused.
+    """
+    origin, args = get_origin(returns), get_args(returns)
+    if isinstance(alias := returns if origin is None else origin, TypeAliasType):
+        if id(alias) in aliases:
+            # A recursive alias
+            return None
+        value = _type_identity(alias.__value__, aliases | {id(alias)})
+        if origin is None:
+            return value
+        tag, parts = _object_key(alias), [value, *(_type_identity(arg, aliases) for arg in args)]
+    elif origin is None:
+        return _object_key(returns)
+    elif origin is Annotated:
+        tag, parts = "Annotated", [_type_identity(args[0], aliases), *(_object_key(item) for item in args[1:])]
+    elif origin is Literal:
+        tag, parts = "Literal", [_object_key(arg) for arg in args]
+    elif origin in _UNIONS:
+        tag, parts = "Union", [_type_identity(arg, aliases) for arg in args]
+    elif origin in _STRUCTURAL_GENERICS or isinstance(origin, type):
+        tag, parts = _object_key(origin), [_type_identity(arg, aliases) for arg in args]
+    else:
+        return None
+    return None if None in (tag, *parts) else f"{tag}[{', '.join(parts)}]"
+
+
+class _Unknown(Exception):
+    pass
+
+
+# Containers other than plain lists, tuples and dicts, whose contents can
+# change in place under one identity, so neither identity nor repr keys them
+_MUTABLE_CONTAINERS = (
+    collections.abc.Mapping, collections.abc.MutableSequence, collections.abc.Set, bytearray,
+)
+
+
+def _value_key(value: Any, settings: bool = False) -> str:
+    """
+    A value a model is made with: built-in values, and lists, tuples and
+    dicts with string keys made of them, by their contents, anything else,
+    e.g. a client, by identity. Raises _Unknown for a dict with other keys,
+    whose order no sort can settle, any other container, e.g. an
+    OrderedDict or a set, which can change in place unseen, and an object
+    whose identity cannot be told. With ``settings``, what the model sends
+    with each request, only built-in values and enum members are accepted,
+    since a setting is read on every request, not when the model is made.
+    """
+    kind = type(value)
+    if kind is dict:
+        if not all(type(key) is str for key in value):
+            raise _Unknown
+        return "{" + ", ".join(f"{key!r}: {_value_key(value[key], settings)}" for key in sorted(value)) + "}"
+    if kind in (list, tuple):
+        return f"{kind.__name__}[" + ", ".join(_value_key(item, settings) for item in value) + "]"
+    if isinstance(value, _MUTABLE_CONTAINERS) or (settings and not (kind in _PLAIN or isinstance(value, enum.Enum))):
+        raise _Unknown
+    if (key := _object_key(value)) is None:
+        raise _Unknown
+    return key
+
+
+def _model_identity(model: Model) -> str | None:
+    """
+    The model clients that answer, down any wrapper or fallback chain: each
+    one's identity, name, endpoint and settings, and what it was made with,
+    e.g. its provider, a FunctionModel's function or a wrapper's model, but
+    not what it records while it runs, e.g. TestModel's last request. Only
+    pydantic-ai's own model classes are told apart: what decides which
+    client a subclass calls, e.g. a routing table and its selector, can
+    live in any attribute. None for any other model, and when one cannot be
+    told apart reliably, so the answer is neither looked up nor kept.
+    """
+    from pydantic_ai.models import Model
+
+    if not (type(model).__module__.startswith("pydantic_ai.models.") and dataclasses.is_dataclass(model)):
+        return None
+    try:
+        parts = [
+            _object_key(model), model.system, model.model_name, str(model.base_url),
+            _value_key(model.settings, settings=True),
+        ]
+        for field in dataclasses.fields(model):
+            if not field.init:
+                continue
+            value = getattr(model, field.name, None)
+            if isinstance(value, Model):
+                part = _model_identity(value)
+            elif isinstance(value, list | tuple) and value and all(isinstance(item, Model) for item in value):
+                items = [_model_identity(item) for item in value]
+                part = None if None in items else "\0".join(items)
+            else:
+                part = _value_key(value, settings=field.name == "settings")
+            parts.append(part and f"{field.name}={part}")
+    except (_Unknown, RecursionError):
+        return None
+    return None if None in parts else "\0".join(parts)
+
+
+def _cache_key(
+    source: Source, question: str, backend: AgentBackend, visible_slugs: set[str] | None, returns: Any = None,
+) -> str | None:
+    """
+    What decides an answer: the question as written, this model client and
+    its settings, this source at its revision, the tables, the sharing level
+    and the type. None when one of them cannot be told apart reliably, so
+    the answer is neither looked up nor kept.
+    """
+    try:
+        model, data, revision = _model_identity(backend.model), _identity(source), source._revision()
+        type_key = "" if returns is None else _type_identity(returns)
+        if None in (model, data, revision, type_key):
+            return None
+        parts = (
+            question, model, str(data), repr(revision), source._get_source_hash(), backend._instructions(),
+            str(backend.max_rows), sharing.share, str(sharing.mask_pii), str(sorted(visible_slugs or [])),
+            __version__, type_key, "" if returns is None else json.dumps(TypeAdapter(returns).json_schema(), sort_keys=True),
+        )
+        return hashlib.sha256("\0".join(parts).encode()).hexdigest()
+    except Exception as e:
+        # Whatever cannot be keyed is asked again rather than failing the question
+        log.debug(f"Not caching the answer: it could not be keyed: {e}")
+        return None
+
+
+@dataclass(frozen=True)
+class _DetachedComponent:
+    """
+    A Lumen component by its type and settings, nested ones such as a
+    view's Download described the same way. The pipeline, source or view
+    a setting refers to is left out: the component made again gets its
+    own from whatever builds it, so it keeps none of the caller's alive.
+    """
+
+    kind: type
+    settings: dict[str, Any]
+
+    @classmethod
+    def detach(cls, component: param.Parameterized) -> _DetachedComponent:
+        from ..agent.headless import plain_copy
+
+        settings = {}
+        for name, value in component.param.values().items():
+            if name == "name" or isinstance(value, Pipeline | Source | View):
+                continue
+            if value is None and not component.param[name].allow_None:
+                continue
+            settings[name] = cls.detach(value) if isinstance(value, param.Parameterized) else plain_copy(value, strict=True)
+        return cls(type(component), settings)
+
+    def attach(self, **overrides) -> param.Parameterized:
+        from ..agent.headless import plain_copy
+
+        settings = {
+            name: value.attach() if isinstance(value, _DetachedComponent) else plain_copy(value)
+            for name, value in self.settings.items()
+        }
+        return self.kind(**settings, **overrides)
+
+
+@dataclass(frozen=True)
+class _DetachedPipeline:
+    """
+    A cached answer's pipeline without the source it queries, which keeps
+    the caller's data, connection and mirrored pipelines alive: its own copy
+    of the rows and steps, and how a hit makes the source again from the
+    caller's, which the cache key matched.
+    """
+
+    params: dict[str, Any]
+    # None for the caller's source itself, else the tables and their query
+    # parameters of a source the answer made from it on its connection
+    tables: tuple[dict, dict] | None
+    upstream: _DetachedPipeline | None
+
+    @property
+    def rows(self) -> int:
+        """The rows this holds, with those of the pipelines it is chained to."""
+        data = self.params.get("data")
+        return (0 if data is None else len(data)) + (0 if self.upstream is None else self.upstream.rows)
+
+    @classmethod
+    def detach(cls, pipeline: Pipeline, source: Source) -> _DetachedPipeline | None:
+        """pipeline without its source, or None for one not made from source, which the cache cannot rebuild."""
+        from ..agent.headless import deep_copy, own_pipeline_params
+
+        if pipeline.source is source:
+            tables = None
+        elif (
+            type(pipeline.source) is type(source) is DuckDBSource and pipeline.source._connection is source._connection
+            and isinstance(pipeline.source.tables, dict)
+        ):
+            tables = deep_copy((pipeline.source.tables, pipeline.source.table_params), strict=True)
+        else:
+            return None
+        upstream = None
+        if pipeline.pipeline is not None and (upstream := cls.detach(pipeline.pipeline, source)) is None:
+            return None
+        return cls(own_pipeline_params(pipeline.param.values(), strict=True), tables, upstream)
+
+    def attach(self, source: Source) -> Pipeline:
+        """A new pipeline with its own copy of these rows, steps and schema, querying source or one made from it."""
+        from ..agent.headless import deep_copy, own_pipeline_params
+
+        if self.tables is not None:
+            tables, params = deep_copy(self.tables)
+            source = source.create_sql_expr_source(tables, materialize=False, params=params or None)
+        upstream = None if self.upstream is None else self.upstream.attach(source)
+        return Pipeline(source=source, pipeline=upstream, **own_pipeline_params(self.params))
+
+
+_FRAME_LIBRARIES = frozenset({"pandas", "geopandas", "polars", "pyarrow", "narwhals"})
+
+
+def _plain_result(result: Any) -> bool:
+    """Whether result is a value deepcopy copies, e.g. a dict or a Pydantic model, not rows of a dataframe library."""
+    return type(result).__module__.split(".")[0] not in _FRAME_LIBRARIES
+
+
+def _row_cap_hit(pipeline: Pipeline | None) -> int | None:
+    """The row cap the pipeline's data stopped at, if the cap cut it short."""
+    limits = [] if pipeline is None else [
+        t.limit for t in pipeline.sql_transforms if isinstance(t, SQLLimit) and t.limit is not None
+    ]
+    # The run has already loaded the data, so its length costs no query
+    if not limits or len(pipeline.data) < limits[0]:
+        return None
+    # Exactly at the cap: one row more tells a cut-off result from one that
+    # fits. Only this case queries again; SQLLimit writes the source's dialect.
+    over = SQLLimit(limit=limits[0] + 1, write=pipeline.source.dialect)
+    try:
+        rows = pipeline.source.get(pipeline.table, sql_transforms=[over])
+    except Exception as e:
+        log.debug(f"Could not check whether the answer was cut at {limits[0]} rows: {e}")
+        return None
+    return limits[0] if len(rows) > limits[0] else None
+
+
+def _answer_model(llm: Llm | Model | str | None = None) -> Model:
+    if llm is None:
+        llm = _settings["llm"]
+    # Keys, endpoints and SDK defaults read from the environment when a client is made
+    env = _client_env()
+    if llm is None:
+        return _env_model(os.environ.get("LUMEN_AI_PROVIDER"), os.environ.get("LUMEN_AI_MODEL"), env)
+    if isinstance(llm, str):
+        return _model_from_spec(llm, env)
+    if isinstance(llm, param.Parameterized):
+        # Settings changed in place (endpoint, key, model) need a new client
+        settings = (_llm_settings(llm), env)
+        cached = _converted.get(llm)
+        if cached is None or cached[0] != settings:
+            _converted[llm] = cached = (settings, as_model(llm))
+        return cached[1]
+    return as_model(llm)
+
+
+#: Parts of the names of environment variables that configure a model client: keys,
+#: endpoints, organizations, regions and proxies, e.g. OPENAI_BASE_URL or AWS_PROFILE
+_CLIENT_ENV_PARTS = frozenset({
+    "KEY", "TOKEN", "SECRET", "URL", "ENDPOINT", "HOST", "ORG", "ORGANIZATION", "PROJECT",
+    "REGION", "PROFILE", "CREDENTIALS", "PROXY", "PROVIDER", "MODEL", "VERSION", "DEPLOYMENT",
+})
+
+
+def _client_env() -> str:
+    """
+    A token for the environment variables a client may read when it is made,
+    private to the client caches: it is a hash, so it never shows a credential.
+    """
+    settings = sorted(
+        (name, value) for name, value in os.environ.items()
+        if _CLIENT_ENV_PARTS.intersection(name.upper().split("_"))
+    )
+    return hashlib.sha256(json.dumps(settings).encode()).hexdigest()
+
+
+def _llm_settings(llm: Llm) -> str:
+    """Every setting of llm, credentials included; private to the client cache, never in the answer cache's key."""
+    values = {key: value for key, value in llm.param.values().items() if key != "name"}
+    return hashlib.sha256(json.dumps(values, sort_keys=True, default=repr).encode()).hexdigest()
+
+
+_converted: weakref.WeakKeyDictionary[Llm, tuple[tuple[str, str], Model]] = weakref.WeakKeyDictionary()
+
+
+@cache
+def _model_from_spec(spec: str, env: str) -> Model:
+    return as_model(spec)
+
+
+@cache
+def _env_model(provider: str | None, model: str | None, env: str) -> Model:
+    from ..ai.llm import get_available_llm
+    from .models import _llm_from_string
+
+    if provider is not None:
+        return as_model(_llm_from_string(provider, model))
+    cls = get_available_llm()
+    if cls is None:
+        raise RuntimeError(
+            "No LLM provider found. Pass llm=lumen.ai.llm.Kilo() for free models without an "
+            "account, or set an API key such as OPENAI_API_KEY or GROQ_API_KEY and restart the kernel."
+        )
+    llm = cls(model_kwargs={"default": {"model": model}}) if model else cls()
+    return as_model(llm)
+
+
+@reset_after_fork
+def _reset_caches() -> None:
+    _env_model.cache_clear()
+    clear_cache()
+    _model_from_spec.cache_clear()
+    _converted.clear()
+
+
+def _resolve(data: DataT | Pipeline) -> tuple[Source, set[str] | None]:
+    """Return the Source to ask and the table slugs it is limited to."""
+    if not isinstance(data, Pipeline):
+        return (data if isinstance(data, Source) else read(data)), None
+    if data.filters or data.transforms or data.sql_transforms:
+        # The rows the pipeline selects have to be what gets queried. The
+        # copy follows the pipeline's updates, so one per pipeline and table
+        # is enough, and it is freed with the pipeline.
+        table, source = data.__dict__.get("_ask_source", (None, None))
+        if source is None or table != data.table:
+            if source is not None:
+                # The old table's copy keeps what it holds for earlier answers but stops following
+                source.stop_mirroring()
+            source = read({data.table: data})
+            data._ask_source = (data.table, source)
+        return source, None
+    return data.source, {f"{data.source.name}{SOURCE_TABLE_SEPARATOR}{data.table}"}
+
+
+async def aask(
+    data: DataT | Pipeline | None = None, question: str | None = None, *,
+    llm: Llm | Model | str | None = None, returns: Any = None,
+    documents: DocumentLibrary | None = None, allow_document_text: bool = False, **options,
+) -> Answer:
+    """
+    Ask a question of some data and wait for the Answer.
+
+    Parameters
+    ----------
+    data: DataT | Pipeline
+        A Source, a Pipeline (limits the question to its table and filters)
+        or anything lumen.read accepts. Optional with documents.
+    question: str
+        The question, in plain language.
+    llm: Llm | Model | str | None
+        The LLM to use. Defaults to the first provider with an API key set.
+    returns: type | None
+        The type to give the answer in as answer.result, e.g. int,
+        list[str] or a pydantic model. A result already in that shape is
+        used as it is; otherwise one more LLM call reads it from the answer.
+    documents: DocumentLibrary | None
+        A caller-owned private library. Document questions use the read-only
+        agent, even when data is supplied. They do not query tables or use
+        the answer cache. Keep the library open to follow up or view a source.
+    allow_document_text: bool
+        Allow this model to see PDF titles and passages. Requires sample
+        sharing with PII masking off. Defaults to False.
+
+    Returns
+    -------
+    Answer
+        A question Lumen cannot answer gives an Answer with status "error"
+        and the reason in ``error``, rather than raising, so it can be
+        retried with ``answer.retry()``.
+    """
+    _check_options(options)
+    return await _on_loop(_aask_messages(
+        data, question, None, llm, returns=returns, documents=documents, allow_document_text=allow_document_text,
+    ))
+
+
+def _data_backend(source: Source, visible_slugs: set[str] | None, llm: Llm | Model | str | None) -> AgentBackend:
+    """The backend for a data question now: the model, data and tables given, at the current row ceiling."""
+    return AgentBackend(_answer_model(llm), source, visible_slugs, max_rows=_settings["max_rows"])
+
+
+def _notebook_inputs(
+    data: DataT | Pipeline | None, llm: Llm | Model | str | None,
+    documents: DocumentLibrary | None, allow_document_text: bool,
+) -> tuple[Source | None, set[str] | None, AgentBackend | None]:
+    if documents is None:
+        if allow_document_text:
+            raise ValueError("allow_document_text requires documents.")
+        if data is None:
+            raise ValueError("Supply data or a document library.")
+        return (*_resolve(data), None)
+
+    from ..documents import DocumentLibrary
+    from .testing import uses_cassette
+
+    if not isinstance(documents, DocumentLibrary):
+        raise TypeError("Pass an open DocumentLibrary as documents, e.g. DocumentLibrary.from_folder(root).")
+    model = _answer_model(llm)
+    if uses_cassette(model):
+        raise ValueError("Document questions cannot use cassettes: prompts and responses can contain private text.")
+    source, slugs = (None, None) if data is None else _resolve(data)
+    backend = AgentBackend(
+        model, source, slugs, documents=documents, allow_document_text=allow_document_text,
+    )
+    return source, slugs, backend
+
+
+async def _aask_messages(
+    data: DataT | Pipeline | None, question: str | None, messages: list[dict[str, str]] | None,
+    llm: Llm | Model | str | None, *, use_cache: bool = True, returns: Any = None,
+    documents: DocumentLibrary | None = None, allow_document_text: bool = False,
+) -> Answer:
+    if question is None and documents is not None and isinstance(data, str):
+        data, question = None, data
+    if question is None:
+        raise TypeError("Supply a question.")
+    if messages is None:
+        messages = [{"role": "user", "content": question}]
+    source, visible_slugs, backend = _notebook_inputs(data, llm, documents, allow_document_text)
+    if backend is not None:
+        if returns is not None:
+            raise NotImplementedError("Document answers do not support returns=.")
+        # Never look up or store document answers in the process-wide data cache.
+        answer, _ = await backend.respond(question, messages, data=data)
+        return answer
+    backend = _data_backend(source, visible_slugs, llm)
+    # Each question reads its own copy of a frame or dict, so no later
+    # question could hit it. A cassette must see every request, even repeats.
+    key = None
+    from .testing import uses_cassette
+
+    reusable = isinstance(data, Source | Pipeline) and not uses_cassette(backend.model)
+    if _settings["cache"] and use_cache and reusable and len(messages) == 1:
+        key = _cache_key(source, question, backend, visible_slugs, returns)
+        if key is not None and (hit := _answer_cache.get(key)) is not None:
+            _answer_cache.move_to_end(key)
+            try:
+                # The hit's answer, bound to this caller's backend and data, so retry, refine and Explore use them
+                return hit._cached_copy(backend, data)
+            except Exception as e:
+                log.debug(f"Asking again: the cached answer could not be copied: {e}")
+                _answer_cache.pop(key, None)
+    answer, _ = await backend.respond(question, messages, data=data)
+    if returns is not None:
+        await backend.typed(answer, returns)
+    # Kept only if nothing it depends on, e.g. a write to the data, changed while it ran
+    if key is not None and answer.status == "success" and key == _cache_key(
+        source, question, backend, visible_slugs, returns
+    ):
+        try:
+            # A detached copy, so changes to the answer handed back reach no later hit
+            entry = answer._cache_entry()
+        except Exception as e:
+            # A result or rows that cannot be copied, e.g. a model holding a lock, are not kept
+            log.debug(f"Not caching the answer: it could not be copied: {e}")
+            entry = None
+        if entry is not None:
+            _answer_cache[key] = entry
+            while len(_answer_cache) > _ANSWER_CACHE_SIZE or _cached_rows() > _ANSWER_CACHE_ROWS:
+                _answer_cache.popitem(last=False)
+    return answer
+
+
+def ask(
+    data: DataT | Pipeline | None = None, question: str | None = None, *,
+    llm: Llm | Model | str | None = None, returns: Any = None,
+    documents: DocumentLibrary | None = None, allow_document_text: bool = False, **options,
+) -> Answer:
+    """
+    Ask a question of some data and return the Answer.
+
+    Takes the same arguments as aask and, like it, returns an Answer with
+    status "error" instead of raising when the question fails. Works
+    whether or not an event loop is already running, e.g. in a Jupyter notebook: the question runs
+    on Lumen's own background loop. An interrupt cancels it.
+    """
+    _check_options(options)
+    return _run(_aask_messages(
+        data, question, None, llm, returns=returns, documents=documents, allow_document_text=allow_document_text,
+    ))
+
+
+def chat(
+    data: DataT | Pipeline | None = None, *, llm: Llm | Model | str | None = None,
+    documents: DocumentLibrary | None = None, allow_document_text: bool = False, **options,
+) -> Chat:
+    """
+    Start a conversation with some data, where each question can follow up
+    on the answers before it. Takes the same arguments as aask.
+    """
+    _check_options(options)
+    return Chat(data, llm=llm, documents=documents, allow_document_text=allow_document_text)
+
+
+async def _gather(data: Source | Pipeline, questions: list[str], llm: Model, returns: Any, concurrency: int) -> Answers:
+    """
+    Ask each question, at most concurrency at a time,
+    and return the Answers in job order. Each job is its own task, so it
+    keeps its own usage and the step it reports.
+    """
+    from .testing import MissingRecording
+
+    if concurrency < 1:
+        raise ValueError(f"concurrency must be at least 1, not {concurrency}.")
+    limit = asyncio.Semaphore(concurrency)
+    outer = step_title_callback.get()
+    seconds = [0.0] * len(questions)
+    answered = 0
+
+    async def one(i: int, question: str) -> Answer:
+        nonlocal answered
+        async with limit:
+            if outer is not None:
+                step_title_callback.set(lambda title: outer(f"{answered} of {len(questions)} answered · {title}"))
+            start = time.monotonic()
+            messages = [{"role": "user", "content": question}]
+            try:
+                answer = await _aask_messages(data, question, messages, llm, returns=returns)
+            except MissingRecording:
+                raise
+            except Exception as e:
+                # A failure outside the agent turn must not cancel the other questions.
+                answer = Answer(
+                    data=data, error=format_error(e), llm=llm, question=question,
+                    source=_resolve(data)[0], status="error", value=f"Lumen could not answer {question!r}.",
+                )
+            seconds[i] = time.monotonic() - start
+            answered += 1
+            if outer is not None:
+                # The count moves on as each answer arrives, not with the next step
+                outer(f"{answered} of {len(questions)} answered")
+            return answer
+
+    answers = await asyncio.gather(*(one(i, question) for i, question in enumerate(questions)))
+    return Answers(answers, seconds=seconds)
+
+
+async def aask_many(
+    data: DataT | Pipeline, questions: list[str], *, llm: Llm | Model | str | None = None,
+    returns: Any = None, concurrency: int = 4, **options,
+) -> Answers:
+    """
+    Ask several independent questions of the same data at once.
+
+    Takes the same arguments as aask, plus concurrency, the most questions
+    in flight at a time. Returns Answers in the order of questions; a
+    question asked twice is asked once. Like aask, a question that fails
+    gives an Answer with status "error" rather than raising, so one failure
+    leaves the others as they are.
+    """
+    _check_options(options)
+    return await _on_loop(_ask_many(data, questions, llm, returns, concurrency))
+
+
+async def _ask_many(
+    data: DataT | Pipeline, questions: list[str], llm: Llm | Model | str | None,
+    returns: Any, concurrency: int,
+) -> Answers:
+    if isinstance(questions, str):
+        # A string is iterable, so it would be asked one character at a time
+        raise TypeError("ask_many takes a list of questions; use ask for one question.")
+    if not questions:
+        return Answers()
+    # Read once, so every question shares one Source
+    data = data if isinstance(data, Source | Pipeline) else read(data)
+    # Resolved before any question starts, so a missing provider raises once
+    llm = _answer_model(llm)
+    distinct = list(dict.fromkeys(questions))
+    asked = await _gather(data, distinct, llm, returns, concurrency)
+    by_question = dict(zip(distinct, zip(asked, asked.seconds, strict=True), strict=True))
+    return Answers([by_question[q][0] for q in questions], seconds=[by_question[q][1] for q in questions])
+
+
+def ask_many(
+    data: DataT | Pipeline, questions: list[str], *, llm: Llm | Model | str | None = None,
+    returns: Any = None, concurrency: int = 4, **options,
+) -> Answers:
+    """
+    Ask several independent questions of the same data at once and return
+    their Answers in order. Takes the same arguments as aask_many. A status
+    line counts the questions answered; an interrupt cancels them all.
+    """
+    _check_options(options)
+    return _run(_ask_many(data, questions, llm, returns, concurrency), f"Asking {len(questions)} questions")
+
+
+@dataclass(frozen=True)
+class Step:
+    """One step of an answer's plan, as it ran."""
+
+    tool: str
+    arguments: dict[str, Any]
+    result: str
+    status: str
+    seconds: float | None
+    requires: tuple[str, ...]
+    provides: tuple[str, ...]
+    sql: str | None
+
+    @property
+    def title(self) -> str:
+        return self.tool
+
+    @property
+    def instruction(self) -> str:
+        return json.dumps(self.arguments, default=str)
+
+    actor = "Agent"
+    llm_calls = None
+
+
+@dataclass(frozen=True)
+class Plan:
+    """The tools called in one turn, with the tables and nodes they shared."""
+
+    title: str
+    steps: tuple[Step, ...]
+
+    @classmethod
+    def from_calls(cls, title: str, calls: list[TurnStep]) -> Plan:
+        steps, made = [], set()
+        for call in calls:
+            # A copy, so changing the session's record of the call cannot change the plan
+            args = deepcopy(call.arguments)
+            sql = args.get("sql")
+            inputs = []
+            for key in ("source", "data", "node", "table"):
+                value = args.get(key)
+                if isinstance(value, str):
+                    inputs.append(value)
+                elif isinstance(value, list):
+                    inputs.extend(item for item in value if isinstance(item, str))
+            if isinstance(sql, str) and sql:
+                with suppress(sqlglot.errors.SqlglotError):
+                    query = sqlglot.parse_one(sql, read="duckdb")
+                    inputs.extend(table.name for table in query.find_all(exp.Table))
+            name = args.get("name")
+            if isinstance(name, str) and name in made:
+                # A call naming a node an earlier one made, e.g. update_chart, changes that node
+                inputs.append(name)
+            provides = (name,) if call.status == "success" and isinstance(name, str) and name else ()
+            made.update(provides)
+            steps.append(Step(
+                call.tool, args, call.result, call.status, call.seconds, tuple(dict.fromkeys(inputs)), provides, sql,
+            ))
+        return cls(title, tuple(steps))
+
+    def __iter__(self):
+        return iter(self.steps)
+
+    def _edges(self):
+        providers = {}
+        for i, step in enumerate(self):
+            for key in step.requires:
+                if key in providers:
+                    yield providers[key], i, key
+            providers.update(dict.fromkeys(step.provides, i))
+
+    def graph(self) -> list[tuple[str, str, str]]:
+        """Return (provider tool, consumer tool, table or node) edges."""
+        return [(self.steps[i].tool, self.steps[j].tool, key) for i, j, key in self._edges()]
+
+    def to_mermaid(self) -> str:
+        """Draw dependencies between tool calls, including repeated calls to the same tool."""
+        lines = ["graph TD"]
+        for i, step in enumerate(self):
+            label = " ".join(step.tool.split()).replace('"', '#quot;')
+            lines.append(f'    s{i}["{label}"]')
+        for i, j, key in self._edges():
+            label = " ".join(key.split()).replace('"', '#quot;').replace('|', '#124;')
+            lines.append(f'    s{i} -->|"{label}"| s{j}')
+        return "\n".join(lines)
+
+
+class Chat(param.Parameterized):
+    """
+    A conversation with a Source, Pipeline or document library. Data questions
+    follow up on the last answer's data. Document questions can use the prior
+    turn's verified passages, but do not replay assistant text.
+    """
+
+    answers = param.List(doc="""
+        The answers so far, oldest first.""")
+
+    def __init__(
+        self, data: DataT | Pipeline | None = None, *, llm: Llm | Model | str | None = None,
+        documents: DocumentLibrary | None = None, allow_document_text: bool = False, **params,
+    ):
+        if "backend" in params:
+            _check_options({"backend": params.pop("backend")})
+        super().__init__(**params)
+        self._data = data
+        self._source, self._visible_slugs, self._document_backend = _notebook_inputs(
+            data, llm, documents, allow_document_text,
+        )
+        self._llm = llm
+        self._messages: list[dict[str, str]] = []
+        self._context: AgentState | None = None
+        self._interface: ChatInterface | None = None
+
+    def __repr__(self) -> str:
+        return f"Chat(answers={len(self.answers)})"
+
+    def __panel__(self) -> ChatInterface:
+        """
+        The conversation as a chat widget. A question typed into it is asked
+        with chat.aask, so the widget and chat.ask share one history.
+        """
+        # A previous display may contain a PDF opened under an earlier grant.
+        if self._interface is None or self._document_backend is not None:
+            self._interface = ChatInterface(
+                callback=self._reply, callback_user="Lumen", show_rerun=False, show_undo=False,
+                sizing_mode="stretch_width", height=600,
+            )
+            for answer in self.answers:
+                self._interface.send(answer.question, user="User", respond=False)
+                self._interface.send(answer.__panel__(), user="Lumen", respond=False)
+        return self._interface
+
+    async def _reply(self, contents: str, user: str, instance: ChatInterface):
+        try:
+            # The widget shows its own question and this reply, so _record does not
+            answer = await _on_loop(self._aask(contents, in_widget=True))
+        except Exception as e:
+            # A failed call, e.g. a rate limit, must not leave the widget dead
+            return text_alert(format_error(e), title="Lumen could not answer", severity="error")
+        return answer.__panel__()
+
+    def _repr_mimebundle_(self, include=None, exclude=None):
+        if not _in_kernel():
+            return {"text/plain": repr(self), "text/html": self._html()}
+        _load_extensions()
+        try:
+            bundle = self.__panel__()._repr_mimebundle_(include, exclude)
+        except ImportError:
+            # VS Code renders Panel through jupyter_bokeh, which may be missing
+            bundle = None
+        return bundle or {"text/plain": repr(self), "text/html": self._html()}
+
+    def to_html(self, path: str | Path | None = None) -> str:
+        """
+        The conversation as one HTML page: each question over its answer,
+        chart as an image, SQL and spec. Returns the page, and writes it to
+        path when given.
+        """
+        page = (
+            '<!doctype html>\n<html><head><meta charset="utf-8"><title>Lumen chat</title></head>'
+            f"<body>\n{self._html()}\n</body></html>\n"
+        )
+        if path is not None:
+            Path(path).write_text(page, encoding="utf-8")
+        return page
+
+    def to_notebook(self, path: str | Path | None = None) -> str:
+        """
+        The conversation as a notebook: each question and answer, then Lumen
+        code that rebuilds its chart, or else its data, with no LLM. In-memory
+        data is embedded, as in answer.code. Returns the notebook as JSON
+        text, and writes it to path when given.
+        """
+        cells, extensions = [], []
+        for answer in self.answers:
+            text = answer.value if not answer.error else f"{answer.value}\n\n{answer.error}"
+            cells.append(make_md_cell(f"## {escape_markdown(answer.question)}\n\n{inert_markdown(answer._prose(text))}"))
+            component = answer.view if answer.view is not None else answer.pipeline
+            if answer.status != "success" or component is None:
+                continue
+            cell, extension = format_output(component)
+            if cell is not None:
+                cells.append(cell)
+            if extension and extension not in extensions:
+                extensions.append(extension)
+        notebook = nbformat.v4.new_notebook(cells=[*make_preamble("", extensions=extensions), *cells])
+        text = nbformat.writes(notebook)
+        if path is not None:
+            Path(path).write_text(text, encoding="utf-8")
+        return text
+
+    def _html(self) -> str:
+        """Each question as a heading over its answer's static card."""
+        return inert_html("\n".join(
+            f"<h3>{html.escape(answer.question)}</h3>\n{answer._static_bundle(answer._chart_bundle())['text/html']}"
+            for answer in self.answers
+        ))
+
+    async def aask(self, question: str, *, returns: Any = None, **options) -> Answer:
+        """Ask the next question and wait for the Answer."""
+        _check_options(options)
+        return await _on_loop(self._aask(question, returns))
+
+    async def _aask(
+        self, question: str, returns: Any = None, in_widget: bool = False,
+        content: str | None = None,
+    ) -> Answer:
+        """Ask question, sending content as the message if given, e.g. the question with the rows it is about."""
+        message = {"role": "user", "content": question}
+        if content is not None:
+            # The raw question too, which is all that carries over if the sharing level changes
+            message.update(content=content, question=question)
+        messages = [*self._messages, message]
+        return await self._turn(question, messages, self._messages, self._context, returns, in_widget)
+
+    async def _turn(
+        self, question: str, messages: list[dict[str, str]],
+        history: list[dict[str, str]], prior: AgentState | None,
+        returns: Any = None, in_widget: bool = False,
+    ) -> Answer:
+        """Answer messages from the conversation as it stood (history and its context), and record the turn."""
+        if returns is not None and self._document_backend is not None:
+            raise NotImplementedError("Document answers do not support returns=.")
+        backend = self._backend()
+        if prior is not None and not prior.carries_to(backend):
+            # The replies, SQL and rows so far went to another model, were about other data or were
+            # shared under another sharing level: only the questions carry over, in this turn and the
+            # history it records alike
+            tail = messages[len(history):]
+            history, prior = questions_only(history), None
+            messages = [*history, *tail]
+        answer, out_context = await backend.respond(question, messages, prior, data=self._data)
+        # So answer.retry() asks again within this conversation
+        answer._conversation, answer._history = self, (history, prior)
+        if returns is not None:
+            await backend.typed(answer, returns)
+        self._record(answer, messages, out_context, in_widget)
+        return answer
+
+    def _record(
+        self, answer: Answer, messages: list[dict[str, str]], out_context: AgentState, in_widget: bool = False,
+    ) -> None:
+        self.answers = [*self.answers, answer]
+        if self._interface is not None and not in_widget:
+            # Asked from code: the widget shows it too, as one conversation
+            self._interface.send(answer.question, user="User", respond=False)
+            self._interface.send(answer.__panel__(), user="Lumen", respond=False)
+        if answer.status == "error":
+            # The next question starts from the last answer that worked
+            return
+        if self._document_backend is None:
+            reply = answer.value or (answer.plan.title if answer.plan is not None else "")
+            self._messages = [*messages, {"role": "assistant", "content": reply}]
+        self._context = out_context
+
+    def _backend(self) -> AgentBackend:
+        """
+        The backend for the next turn: the chat's model, its data's table,
+        filters and visible tables as they are now, and the current row ceiling.
+        """
+        if self._document_backend is not None:
+            return self._document_backend
+        if isinstance(self._data, Pipeline):
+            # A frame or dict was read once, into the copy every turn asks
+            self._source, self._visible_slugs = _resolve(self._data)
+        return _data_backend(self._source, self._visible_slugs, self._llm)
+
+    def ask(self, question: str, *, returns: Any = None, **options) -> Answer:
+        """Ask the next question and return the Answer."""
+        _check_options(options)
+        return _run(self._aask(question, returns))
+
+
+class Answers(list):
+    """
+    The Answers to several questions, in order: a list that shows as each
+    question over its answer's card, and turns into a table with to_frame.
+    """
+
+    def __init__(self, answers=(), *, seconds: list[float] | None = None):
+        super().__init__(answers)
+        #: How long each answer took, in the same order
+        self.seconds = list(seconds) if seconds is not None else [0.0] * len(self)
+
+    def __repr__(self) -> str:
+        counts = pd.Series([answer.status for answer in self]).value_counts()
+        return f"Answers({', '.join(f'{status}={n}' for status, n in counts.items())})"
+
+    def _heading(self, i: int) -> str:
+        return self[i].question
+
+    def to_frame(self) -> pd.DataFrame:
+        """One row per answer: the question, how it ended, the answer, its SQL, time and LLM usage."""
+        rows = [
+            {
+                "question": answer.question, "status": answer.status, "value": answer.value,
+                "sql": answer.sql, "seconds": round(seconds, 2),
+                # A question that failed before its answer was made has no usage to report,
+                # and a call without a price has no cost, while a cache hit cost nothing
+                **({"input_tokens": None, "output_tokens": None, "cost_usd": None} if answer.usage is None else {
+                    "input_tokens": answer.usage.input_tokens, "output_tokens": answer.usage.output_tokens,
+                    "cost_usd": 0.0 if answer.cached else answer.usage.cost_usd,
+                }),
+                **({"result": answer.result} if answer._returns is not None else {}),
+            }
+            for answer, seconds in zip(self, self.seconds, strict=True)
+        ]
+        frame = pd.DataFrame(rows)
+        if rows:
+            frame = frame.astype({"input_tokens": "Int64", "output_tokens": "Int64", "cost_usd": "Float64"})
+        return frame
+
+    def __panel__(self) -> Column:
+        return Column(*(
+            part for i, answer in enumerate(self)
+            for part in (markdown_pane(f"### {escape_markdown(self._heading(i))}"), answer.__panel__())
+        ), sizing_mode="stretch_width")
+
+    def _html(self) -> str:
+        return inert_html("\n".join(
+            f"<h3>{html.escape(self._heading(i))}</h3>\n{answer._static_bundle(answer._chart_bundle())['text/html']}"
+            for i, answer in enumerate(self)
+        ))
+
+    def _repr_mimebundle_(self, include=None, exclude=None):
+        if not _in_kernel():
+            return {"text/plain": repr(self), "text/html": self._html()}
+        _load_extensions()
+        try:
+            bundle = self.__panel__()._repr_mimebundle_(include, exclude)
+        except ImportError:
+            # VS Code renders Panel through jupyter_bokeh, which may be missing
+            bundle = None
+        return bundle or {"text/plain": repr(self), "text/html": self._html()}
+
+
+class Answer(CardMixin, ChartMixin, DataMixin, param.Parameterized):
+    """
+    The result of asking a Source, Pipeline or document library a question.
+    """
+
+    pipeline = param.ClassSelector(class_=Pipeline, allow_None=True, doc="""
+        A Pipeline over the data that answers the question, if any.""")
+
+    plan = param.ClassSelector(class_=Plan, allow_None=True, doc="""
+        The tools the agent called, in execution order.""")
+
+    error = param.String(default="", doc="""
+        Why the question could not be answered, when status is "error".""")
+
+    question = param.String(doc="""
+        The question that was asked.""")
+
+    source = param.ClassSelector(class_=Source, allow_None=True, doc="""
+        The Source the question was asked of.""")
+
+    spec = param.Dict(default=None, allow_None=True, doc="""
+        The Vega-Lite specification of the chart, if a Vega-Lite chart was made.""")
+
+    sql = param.String(default=None, allow_None=True, doc="""
+        The SQL query that produced the data, if one was run.""")
+
+    status = param.String(doc="""
+        "success" or "error". On failure, error says why.""")
+
+    truncated_at = param.Integer(default=None, allow_None=True, doc="""
+        The row cap the data stopped at, when the result had more rows.
+        lumen.notebook.configure(max_rows=...) sets the cap.""")
+
+    cached = param.Boolean(default=False, doc="""
+        Whether the answer came from configure(cache=True), with no LLM calls.""")
+
+    usage = param.ClassSelector(class_=UsageCollector, default=None, allow_None=True, doc="""
+        The tokens and, when the provider prices them, the cost of the LLM
+        calls this answer made, e.g. answer.usage.input_tokens.""")
+
+    value = param.String(default="", doc="""
+        The written answer.""")
+
+    selection = param.DataFrame(default=None, allow_None=True, doc="""
+        The rows clicked or box-selected on the chart or map, which
+        ask_about asks about; None when nothing is selected.""")
+
+    result = param.Parameter(default=None, doc="""
+        The answer as the type asked for with returns=, e.g. an int or a
+        pydantic model; None when no type was asked for.""")
+
+    view = param.ClassSelector(class_=View, allow_None=True, doc="""
+        The chart as a Lumen View, if one was made.""")
+
+    def __init__(
+        self, llm: Llm | Model | str | None = None, data: DataT | Pipeline | None = None,
+        context: AgentState | None = None, sql_failed: bool = False,
+        _backend: AgentBackend | None = None, citations: tuple[Citation, ...] = (), **params,
+    ):
+        if "backend" in params:
+            _check_options({"backend": params.pop("backend")})
+        super().__init__(**params)
+        self._card = None
+        self._llm = llm
+        self._backend = _backend
+        self._citations = citations
+        self._document_access = _backend.document_access if _backend is not None else None
+        # Retry starts from the same chat history or verified document evidence.
+        self._conversation: Chat | None = None
+        self._history: tuple[list[dict[str, str]], AgentState | None] = ([], None)
+        self._data = data
+        self._context = context
+        # Whether sql is the query that failed, rather than one that worked
+        self._sql_failed = sql_failed
+        self._crs_warned = False
+        # The type asked for, so retry gives the answer in it too
+        self._returns = None
+        # What reports clicks on the chart, kept alive with the answer
+        self._streams: list = []
+        # What data sharing lets a model read of the agent backend's answer rows, traced in its session
+        self._shown = None
+        # A cache entry's pipeline and chart, without the source they query
+        self._detached: tuple[_DetachedPipeline, _DetachedComponent | None] | None = None
+
+    @property
+    def citations(self) -> tuple[Citation, ...]:
+        """Verified passages in reference order. Reference [1] is citations[0]."""
+        return self._citations
+
+    def open_citation(self, index: int):
+        """Recheck access and open a zero-based citation as a PDF viewer or exact text."""
+        if type(index) is not int or not 0 <= index < len(self.citations):
+            raise IndexError("Citation index out of range.")
+        from ._citations import citation_view
+
+        return _run(citation_view(self, index), "Opening citation")
+
+    async def arefine(self, instruction: str) -> Answer:
+        """
+        Ask a follow-up about a document or change a chart's colors, title
+        or encodings. The agent may read the sources again. Returns a new Answer.
+        """
+        return await _on_loop(self._arefine(instruction))
+
+    async def _arefine(self, instruction: str) -> Answer:
+        if self._backend is None:
+            raise ValueError("refine needs an answer from ask or chat.")
+        return await self._followup_backend().refine(self, instruction)
+
+    def _followup_backend(self) -> AgentBackend:
+        """
+        The backend a follow-up runs on: the chat's as it is now, else this
+        answer's model on its data's current table and filters at the current
+        row ceiling. A document answer keeps its own.
+        """
+        if self._document_access is not None:
+            return self._backend
+        if self._conversation is not None:
+            return self._conversation._backend()
+        llm = self._llm if self._backend is None else self._backend.model
+        return _data_backend(*_resolve(self._followup_data()), llm)
+
+    def _followup_data(self) -> Source | Pipeline:
+        """What a follow-up outside a chat asks: the Source or Pipeline as it is now, else the copy this answer read."""
+        return self._data if isinstance(self._data, Source | Pipeline) else self.source
+
+    def _carries_over(self) -> bool:
+        """
+        Whether this answer's reply and SQL may go on to the backend a
+        follow-up runs on (see AgentState.carries_to); an answer made by
+        hand records no model or data to tell.
+        """
+        context = self._context
+        return not isinstance(context, AgentState) or context.carries_to(self._followup_backend())
+
+    def refine(self, instruction: str) -> Answer:
+        """Follow up and return the new Answer. See arefine."""
+        first = "Reading documents" if self._document_access is not None else "Revising the chart"
+        return _run(self._arefine(instruction), first)
+
+    def _copy(self, backend: AgentBackend | None, data: DataT | Pipeline | None, **values) -> Answer:
+        """This answer with its own spec, result, plan and messages, bound to backend and data, no calls counted."""
+        from ..agent.headless import copy_frame
+
+        result = self.result
+        values = {
+            **{key: value for key, value in self.param.values().items() if key != "name"},
+            "plan": deepcopy(self.plan), "spec": deepcopy(self.spec),
+            "result": deepcopy(result) if _plain_result(result) else copy_frame(result, strict=True),
+            "selection": copy_frame(self.selection, strict=True),
+            "source": None if backend is None else backend.source, **values,
+        }
+        # The cache must not keep a session open or share one; the hit's messages
+        # were written for the caller's model and data, which the cache key matched
+        context = self._context
+        if context is not None:
+            scope = None if backend is None else backend.scope()
+            context = AgentState(None, deepcopy(context.seen), context.level, scope)
+        copy = Answer(
+            **values, _backend=backend, context=context, data=data,
+            llm=None if backend is None else backend.model, sql_failed=self._sql_failed,
+        )
+        copy.param.update(cached=True, usage=UsageCollector())
+        copy._returns, copy._shown = self._returns, self._shown
+        return copy
+
+    def _cache_entry(self) -> Answer | None:
+        """
+        This answer for the cache: no backend, model, session, caller's data
+        or source, and its pipeline and chart only as a description a hit
+        rebuilds on the caller's source. None for one whose pipeline the
+        cache could not rebuild, which is not kept.
+        """
+        from ..agent.headless import plain_copy
+
+        detached = None
+        if self.pipeline is not None:
+            if self._backend is None or (pipeline := _DetachedPipeline.detach(self.pipeline, self._backend.source)) is None:
+                return None
+            chart = None
+            if self.view is not None:
+                chart = _DetachedComponent.detach(self.view)
+                if "kwargs" not in self.view.param:
+                    # Keywords that are not params, e.g. hvPlot's responsive or grid
+                    chart.settings.update(plain_copy(self.view.kwargs, strict=True))
+            detached = (pipeline, chart)
+        elif self.view is not None:
+            return None
+        entry = self._copy(None, None, pipeline=None, view=None)
+        entry._detached = detached
+        return entry
+
+    def _cached_copy(self, backend: AgentBackend, data: DataT | Pipeline) -> Answer:
+        """
+        This cache entry as a hit for the caller: bound to its backend and data,
+        which its follow-ups use, with its own pipeline on the caller's source
+        and chart, so a change to one hit shows up in no other.
+        """
+        pipeline = view = None
+        if self._detached is not None:
+            detached, chart = self._detached
+            pipeline = detached.attach(backend.source)
+            if chart is not None:
+                view = chart.attach(pipeline=pipeline)
+        return self._copy(backend, data, pipeline=pipeline, view=view)
+
+    def with_spec(self, spec: dict | str) -> Answer:
+        """
+        Redraw the chart from an edited spec, without the LLM or a new
+        query. Takes the spec as the card's Spec section shows it, as a
+        dict or as JSON or YAML text. Returns a new Answer.
+        """
+        if self.view is None:
+            raise ValueError("This answer has no chart to redraw.")
+        if isinstance(spec, str):
+            # JSON is YAML too, so one parser reads either form
+            spec = yaml.safe_load(spec)
+        if not isinstance(spec, dict):
+            raise ValueError("The spec must be a mapping of the chart's options, as JSON or YAML.")
+        pipeline = self.view.pipeline
+        if self.spec is not None:
+            view = VegaLiteView(pipeline=pipeline, spec=spec)
+        else:
+            view = type(self.view)(pipeline=pipeline, **{key: value for key, value in spec.items() if key != "type"})
+        # An edit can turn a chart into a scatter of every row, as an answer can
+        dense = _density_view(view, pipeline)
+        vega = dense is view and self.spec is not None
+        view = dense
+        # Drawn now, so a spec the view cannot draw fails here and not later in the card
+        view.get_panel()
+        return Answer(
+            _backend=self._backend, context=self._context, data=self._data,
+            llm=self._llm, pipeline=self.pipeline, plan=self.plan, question=self.question,
+            source=self.source, spec=view.spec if vega else None, sql=self.sql,
+            status=self.status, truncated_at=self.truncated_at, usage=UsageCollector(),
+            value=self.value, view=view,
+        )
+
+    async def aretry(self, hint: str | None = None) -> Answer:
+        """
+        Ask the question again, optionally with a hint on what to change,
+        e.g. after an error or a wrong result. Returns a new Answer.
+
+        In a chat, the retry follows the conversation as it stood when this
+        answer was asked, so retrying an older answer drops the turns after
+        it from what later questions see.
+        """
+        return await _on_loop(self._aretry(hint))
+
+    async def _aretry(self, hint: str | None = None) -> Answer:
+        history, prior = self._history
+        messages = [{"role": "user", "content": self.question}]
+        if self._document_access is not None:
+            if hint:
+                messages[0]["content"] += f"\n\n{hint}"
+            if self._conversation is None:
+                retried, _ = await self._backend.respond(self.question, messages, state=prior, data=self._data)
+                retried._history = self._history
+                return retried
+        elif hint and not self._carries_over():
+            # The earlier reply and its SQL went to another model, were about other data or were shared
+            # under another sharing level
+            messages.append({"role": "user", "content": hint})
+        elif hint:
+            outcome = {
+                "error": f"That failed: {self.error}", "unanswerable": f"{self.value} {self.error}",
+            }.get(self.status, self.value)
+            if self.sql:
+                outcome += f"\n\nThe SQL was:\n{self.sql}"
+            messages += [{"role": "assistant", "content": outcome}, {"role": "user", "content": hint}]
+        if self._conversation is not None:
+            return await self._conversation._turn(self.question, [*history, *messages], history, prior, self._returns)
+        data = self._followup_data()
+        return await _aask_messages(
+            data, self.question, messages, self._llm, use_cache=False, returns=self._returns,
+        )
+
+    def retry(self, hint: str | None = None) -> Answer:
+        """Ask the question again and return the new Answer. See aretry."""
+        return _run(self._aretry(hint))
+
+    @property
+    def why(self) -> str:
+        """Summarize what the tools produced, without requesting model reasoning."""
+        lines = []
+        for step in self.trace:
+            output = ", ".join(step.provides) if step.provides else step.status
+            lines.append(f"{step.tool}: {step.sql or step.instruction} → {output}")
+        if self.error:
+            lines.append(self.error)
+        return "\n".join(lines)
+
+    @property
+    def trace(self) -> list[Step]:
+        """Tool calls in order, including arguments, results, timing and SQL."""
+        return list(self.plan) if self.plan is not None else []
+
+    async def aask_about(self, question: str, rows: Any = None) -> Answer:
+        """
+        Ask a follow-up about some rows of this answer's data: the
+        selection, clicked or box-selected on the chart, unless rows says
+        which (a DataFrame, a dict or list of dicts, or row positions). The
+        LLM answers from the rows when they hold what is asked, and
+        otherwise queries the data filtered on their values. In a chat, the
+        question joins the conversation. Returns the new Answer.
+        """
+        return await _on_loop(self._aask_about(question, rows))
+
+    async def _aask_about(self, question: str, rows: Any) -> Answer:
+        if self._document_access is not None:
+            raise ValueError("Use refine() to follow up on a document answer, not ask_about(rows=...).")
+        content = about(question, self._selected(rows))
+        if self._conversation is not None:
+            return await self._conversation._aask(question, content=content)
+        messages = [{"role": "user", "content": self.question}]
+        if self._carries_over():
+            outcome = self.value + (f"\n\nThe SQL was:\n{self.sql}" if self.sql else "")
+            messages.append({"role": "assistant", "content": outcome})
+        messages.append({"role": "user", "content": content, "question": question})
+        data = self._followup_data()
+        return await _aask_messages(data, question, messages, self._llm)
+
+    def ask_about(self, question: str, rows: Any = None) -> Answer:
+        """Ask a follow-up about the selected rows and return the Answer. See aask_about."""
+        return _run(self._aask_about(question, rows))
+
+    def _selected(self, rows: Any) -> pd.DataFrame:
+        """The rows a question is about, as a DataFrame."""
+        if rows is None:
+            if self.selection is None or self.selection.empty:
+                raise ValueError("Nothing is selected. Click a point on the chart, or pass rows=.")
+            return self.selection
+        if isinstance(rows, pd.DataFrame):
+            return rows
+        if isinstance(rows, dict):
+            return pd.DataFrame([rows])
+        if isinstance(rows, list) and all(isinstance(row, dict) for row in rows):
+            return pd.DataFrame(rows)
+        if self.pipeline is None:
+            raise ValueError("This answer has no data to pick rows from.")
+        return as_pandas(self.pipeline.data).iloc[list(rows)]
+
+    async def _ask_from_box(self, question: str) -> Any:
+        """Ask from the card's box; in the chat widget the answer joins the conversation."""
+        answer = await self.aask_about(question)
+        chat = self._conversation
+        if chat is not None and chat._interface is not None:
+            chat._interface.send(answer.question, user="User", respond=False)
+            chat._interface.send(answer.__panel__(), user="Lumen", respond=False)
+            return None
+        return answer.__panel__()
+
+    def __repr__(self) -> str:
+        first_line = self.value.strip().splitlines()[0] if self.value.strip() else ""
+        return f"Answer(status={self.status!r}, value={first_line!r})"
