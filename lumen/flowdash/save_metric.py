@@ -42,6 +42,7 @@ import yaml
 
 from panel.viewable import Viewer
 from panel_flowdash.node_actions import NodeAction, register_node_action
+from panel_flowdash.value_text import redact_secrets
 from sqlglot import exp
 from sqlglot.dialects.bigquery import BigQuery
 from sqlglot.dialects.dialect import Dialect
@@ -51,10 +52,9 @@ from ..data.relations import listed_table, written_name
 from ..sources.base import BaseSQLSource
 from .contracts import DATA_ID, METRIC_ID, SQL_ID
 from .metrics import (
-    METRICS_KEY, SECTION, MetricSet, Query, check_expression, metrics_page,
-    read_metrics, table_sql,
+    _NAME, METRICS_KEY, Query, check_expression, metrics_page, table_sql,
 )
-from .project import Project, ProjectError, parse_project
+from .project import Project, ProjectError
 from .transforms import (
     AGGREGATE_ID, COUNT_COLUMN, METHODS, SQLAggregate,
 )
@@ -74,8 +74,6 @@ DEPTH = 4
 # Rows of a result the preview shows at most.
 PREVIEW_ROWS = 5
 
-_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
-_USERINFO = re.compile(r"(\w+://)[^/\s@]+@")
 
 GENERIC = "Computed by its own SQL query; no metric was used."
 
@@ -666,35 +664,6 @@ class MetricPreview:
         return not self.problems and self.data is not None
 
 
-def scrub(text: str) -> str:
-    """``text`` without the user and password a connection URI in it may carry."""
-    return _USERINFO.sub(r"\1***@", str(text))
-
-
-def check_definition(name: str, definition: Mapping[str, Any], context: Mapping[str, Any]) -> MetricSet:
-    """
-    The metric ``name`` of ``definition`` read and checked as the
-    ``metrics:`` section reads and checks the project file's, against the
-    sources of ``context``. Raises ``ProjectError`` with every problem.
-    """
-    if not isinstance(name, str) or not _NAME.fullmatch(name):
-        raise ProjectError([_problem(f"The metric's name {name!r} must be letters, digits and underscores.")])
-    text = yaml.safe_dump({SECTION: {name: dict(definition)}}, sort_keys=False)
-    project = parse_project(text, context=context)
-    metrics = read_metrics(project)
-    if name not in metrics:
-        # A metric over a source the app does not serve is left out with a warning.
-        warnings = "; ".join(str(w) for w in project.warnings) or f"The metric {name!r} was left out."
-        raise ProjectError([_problem(warnings)])
-    return metrics
-
-
-def _problem(message: str) -> Any:
-    from .project import Problem
-
-    return Problem(message)
-
-
 def preview_metric(name: str, definition: Mapping[str, Any], context: Mapping[str, Any],
                    measure: str | None = None, dimensions: list[str] | None = None) -> MetricPreview:
     """
@@ -718,7 +687,7 @@ def preview_metric(name: str, definition: Mapping[str, Any], context: Mapping[st
         return MetricPreview(problems=[p.message for p in problems])
     result = results[0]
     if result.error:
-        return MetricPreview(problems=[scrub(result.error)])
+        return MetricPreview(problems=[redact_secrets(result.error)])
     dialect = _dialect(lookup_source(definition.get("source"), context))
     try:
         sql = sqlglot.transpile(result.statement, read=dialect, write=dialect, pretty=True)[0]
@@ -1057,7 +1026,7 @@ class SaveMetricDialog(Viewer):
         try:
             definition = self._definition()
         except ValueError as exc:
-            self._fail(scrub(exc))
+            self._fail(redact_secrets(str(exc)))
             return False
         name = self.metric_name
         outcome: list[str | None] = []
@@ -1069,9 +1038,9 @@ class SaveMetricDialog(Viewer):
             except PermissionError as exc:
                 outcome.append(str(exc))
             except ProjectError as exc:
-                outcome.append(" ".join(scrub(getattr(p, "message", p)) for p in exc.problems))
+                outcome.append(" ".join(redact_secrets(str(getattr(p, "message", p))) for p in exc.problems))
             except ValueError as exc:
-                outcome.append(scrub(exc))
+                outcome.append(redact_secrets(str(exc)))
             else:
                 outcome.append(None)
 
@@ -1104,7 +1073,7 @@ class SaveMetricDialog(Viewer):
         try:
             name = point_at_metric(self.ctx, self.draft, self.saved, column)
         except Exception as exc:
-            self._fail(scrub(exc))
+            self._fail(redact_secrets(str(exc)))
             return None
         self.close()
         self.ctx.notify("success", (

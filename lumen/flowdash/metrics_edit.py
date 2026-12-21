@@ -32,7 +32,7 @@ from .access import (
 from .metrics import (
     _NAME, DBT_KEY, SECTION, Metric, MetricCheckError, MetricSet, Query,
     _Reader, aggregate, bind_sql, check_metrics, coerce_dimension_values,
-    prepare, table_sql,
+    prepare, table_columns, table_sql,
 )
 from .project import (
     Problem, Project, ProjectError, Section,
@@ -488,7 +488,7 @@ def preview_metric(
         measures = [m for m in query.measures if m in metric.measures] or list(metric.measures)
         dimensions = [d for d in query.dimensions if d in metric.dimensions]
         queries = [("Preview", dataclasses.replace(query, measures=measures, dimensions=dimensions))]
-    columns = {str(c): s for c, s in source.get_schema(metric.table).items() if c != "__len__"}
+    columns = table_columns(source, metric.table)
     return [], [_run_query(metric, source, q, label, limit, timeout, columns) for label, q in queries]
 
 
@@ -505,7 +505,7 @@ def _run_query(
             sql = bind_sql(metric, values, source.dialect)
         else:
             if columns is None:
-                columns = {str(c): s for c, s in source.get_schema(metric.table).items() if c != "__len__"}
+                columns = table_columns(source, metric.table)
             values = coerce_dimension_values(metric, values, columns)
             transform = aggregate(metric, query, values, source.dialect)
             transform.columns = list(columns)

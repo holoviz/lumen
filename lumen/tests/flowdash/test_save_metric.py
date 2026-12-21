@@ -17,9 +17,9 @@ from lumen.flowdash import (
 from lumen.flowdash.metrics import MetricSet, ProjectMetrics
 from lumen.flowdash.project import ProjectError, load_project
 from lumen.flowdash.save_metric import (
-    ACTION_KEY, SaveMetricDialog, agree, check_definition, derive_draft,
-    describe_aggregate, describe_query, point_at_metric, preview_metric,
-    save_metric, scrub, structured_form,
+    ACTION_KEY, SaveMetricDialog, agree, derive_draft, describe_aggregate,
+    describe_query, point_at_metric, preview_metric, save_metric,
+    structured_form,
 )
 from lumen.sources.duckdb import DuckDBSource
 from lumen.tests.flowdash._examples import (
@@ -421,9 +421,17 @@ def test_the_preview_reports_problems_without_raising(ops):
     assert not preview.ok
 
 
-def test_previews_hide_the_credentials_of_a_connection():
-    assert scrub("could not connect to postgresql://admin:hunter2@db/prod") == (
-        "could not connect to postgresql://***@db/prod")
+def test_previews_hide_the_credentials_of_a_connection(ops, monkeypatch):
+    from lumen.flowdash import nodes
+
+    def fail(*args, **kwargs):
+        raise RuntimeError("could not connect to postgresql://admin:hunter2@db/prod?token=abc123")
+
+    monkeypatch.setattr(nodes, "execute", fail)
+    preview = preview_metric("capacity", {"source": ops.ref, "sql": CAPACITY_SQL}, ops.editor.context)
+    assert not preview.ok
+    assert "hunter2" not in preview.problems[0] and "abc123" not in preview.problems[0]
+    assert "postgresql://admin:***@db/prod" in preview.problems[0]
 
 
 # Saving
@@ -459,11 +467,12 @@ def test_saving_fails_closed_on_a_bad_definition_or_a_taken_name(ops, project_fi
         save_metric(ctx_of(ops), "capacity", {"source": ops.ref, "sql": "SELECT COUNT(*) AS n FROM turbines"})
 
 
-def test_check_definition_reads_the_metric_as_the_project_file_would(ops):
-    metrics = check_definition("capacity", {"source": ops.ref, "sql": CAPACITY_SQL}, ops.editor.context)
-    assert metrics["capacity"].form == "sql"
-    with pytest.raises(ProjectError, match="serves no source 'elsewhere'"):
-        check_definition("capacity", {"source": "elsewhere", "sql": CAPACITY_SQL}, ops.editor.context)
+def test_the_preview_checks_the_metric_as_the_project_file_would(ops):
+    preview = preview_metric("capacity", {"source": "elsewhere", "sql": CAPACITY_SQL}, ops.editor.context)
+    assert not preview.ok and "serves no source 'elsewhere'" in preview.problems[0]
+    preview = preview_metric("capacity", {"source": ops.ref, "table": "turbines", "measures": {"c": "SUM(p_cap)"},
+                                          "colour": "red"}, ops.editor.context)
+    assert not preview.ok and "Unknown key 'colour'" in preview.problems[0]
 
 
 # The action

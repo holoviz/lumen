@@ -60,7 +60,7 @@ from .data import (
 )
 from .markup import esc
 from .metrics import (
-    DBT_KEY, DBT_ORIGIN, SECTION, dimension_types, metrics_page,
+    DBT_KEY, DBT_ORIGIN, SECTION, dimension_types, metrics_page, table_columns,
 )
 from .metrics_edit import (
     NAME_KEY, NOT_ADMIN_PREVIEW, PREVIEW_ROWS, PREVIEW_TIMEOUT, UNSET,
@@ -402,7 +402,7 @@ class MetricEditor(Viewer):
         if source is None or not can_access_table(source, table, self._context(), app=self._app):
             return []
         try:
-            schema = {str(c): spec for c, spec in source.get_schema(table).items() if c != "__len__"}
+            schema = table_columns(source, table)
         except Exception:
             return []
         # Text columns first: the template suggests the first column as a dimension.
@@ -747,6 +747,7 @@ class MetricDrawer(Viewer):
             self.duplicate(name)
         elif action == "delete":
             self.ask_delete(name)
+
     # ------------------------------------------------------------------
     # The drawer
 

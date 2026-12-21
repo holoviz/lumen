@@ -114,7 +114,7 @@ from .documents_tables import (
 from .metrics import (
     METRICS_KEY, Metric, MetricError, MetricPreFilter, Query, aggregate,
     bind_sql, coerce_dimension_values, column_kind, default_limit,
-    metrics_page, prepare, table_sql,
+    metrics_page, prepare, table_columns, table_sql,
 )
 from .redact import redact_spec
 from .results import (
@@ -2946,7 +2946,7 @@ def _read_tables(sql: str, source: BaseSQLSource) -> dict[str, list[str]]:
     for arm in OuterRelations(parsed, dict.fromkeys(source.get_tables(), ())).arms:
         for table, _ in arm:
             if table not in read:
-                read[table] = [str(c) for c in source.get_schema(table) if c != "__len__"]
+                read[table] = list(table_columns(source, table))
     return read
 
 
@@ -3004,7 +3004,7 @@ def metric_pipeline(metric: Metric, source: Source, query: Query, limit: int = R
     if metric.form == "structured":
         if metric.table not in source.get_tables():
             raise MetricError(f"The source {metric.source!r} has no table {metric.table!r}.")
-        columns = {str(c): spec for c, spec in source.get_schema(metric.table).items() if c != "__len__"}
+        columns = table_columns(source, metric.table)
         values = coerce_dimension_values(metric, values, columns)
         transform = aggregate(metric, query, values, dialect)
         transform.columns = list(columns)

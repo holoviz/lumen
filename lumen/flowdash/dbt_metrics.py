@@ -56,7 +56,7 @@ from sqlglot import exp
 from ..sources.base import BaseSQLSource
 from .metrics import (
     _NAME, DBT_KEY, DBT_ORIGIN, GRAINS, Dimension, Measure, Metric,
-    MetricFailure, check_expression, expression_columns,
+    MetricFailure, check_expression, expression_columns, table_columns,
 )
 from .project import Section
 
@@ -614,8 +614,7 @@ def load_dbt_metrics(
             return None
         if table not in schema_cache:
             try:
-                raw_schema = source.get_schema(table)
-                schema_cache[table] = {k: v for k, v in raw_schema.items() if k != "__len__"}
+                schema_cache[table] = table_columns(source, table)
             except Exception:
                 schema_cache[table] = None
         return schema_cache[table]

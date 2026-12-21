@@ -1444,9 +1444,9 @@ class MetricCheckError(ValueError):
         self.path = path
 
 
-def _columns(source: Source, table: str) -> dict[str, Any]:
-    schema = source.get_schema(table)
-    return {column: spec for column, spec in schema.items() if column != "__len__"}
+def table_columns(source: Source, table: str) -> dict[str, Any]:
+    """The columns of ``table`` on ``source``, each with its schema, without the row count ``get_schema`` adds."""
+    return {str(column): spec for column, spec in source.get_schema(table).items() if column != "__len__"}
 
 
 def check_metric(metric: Metric, source: Source, probe: bool = True) -> None:
@@ -1475,7 +1475,7 @@ def check_metric(metric: Metric, source: Source, probe: bool = True) -> None:
             close = difflib.get_close_matches(metric.table, tables, n=1)
             hint = f" Did you mean {close[0]!r}?" if close else f" Its tables are: {', '.join(sorted(tables))}."
             raise MetricCheckError(f"The source {metric.source!r} has no table {metric.table!r}.{hint}", ("table",))
-        columns = _columns(source, metric.table)
+        columns = table_columns(source, metric.table)
         lowered = {c.lower(): c for c in columns}
         fields: list[tuple[tuple, str, str, str | None]] = [
             *((("measures", n, "expr"), n, m.expr, None) for n, m in metric.measures.items()),
