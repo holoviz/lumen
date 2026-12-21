@@ -49,8 +49,6 @@ _FILL_MODES = frozenset({0, 2, 4, 6})
 _STROKE_MODES = frozenset({1, 2, 5, 6})
 _INVISIBLE_MODE = 3
 _CLIP_MODE = 7
-# A colour whose RGB channels are all at least this light cannot be read on a white page.
-_WHITE = 240
 # Faint glyphs are visible where their paint differs from what is under it by at least this many grey levels.
 _CONTRAST = 40
 # Pixels at least this many grey levels (of 255) inside a glyph's outline count towards its contrast.
@@ -197,9 +195,15 @@ def _ink(raw, obj):
     if not colors:
         return 'clear'
     # Colours PDFium cannot report as RGB, like patterns, are treated as readable.
-    if any(c is None or (c[3] == 255 and min(c[:3]) < _WHITE) for c in colors):
+    if any(c is None or (c[3] == 255 and _gray(c) <= 255 - _CONTRAST) for c in colors):
         return 'dark'
     return 'faint'
+
+
+def _gray(color):
+    """The grey level PDFium renders a colour as in a greyscale bitmap."""
+    r, g, b = color[:3]
+    return (30 * r + 59 * g + 11 * b) // 100
 
 
 class _Backdrop:

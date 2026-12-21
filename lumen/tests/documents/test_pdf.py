@@ -480,6 +480,19 @@ def test_light_text_on_a_darker_backdrop_is_kept(shown):
     assert pdf._extract(make_pdf(_VISIBLE + shown), 1)['text'] == 'Visible\r\nShown text'
 
 
+@pytest.mark.parametrize('color', [b'0.78 1 1 rg', b'1 0.98 0.8 rg', b'0.93 g'], ids=['pale-cyan', 'pale-yellow', 'grey'])
+@pytest.mark.parametrize('box', [b'', b'0 g 70 390 200 30 re f'], ids=['page', 'black-box'])
+def test_pale_colours_are_checked_against_their_backdrop(color, box):
+    shown = b'q ' + box + b' ' + color + b' BT /F 12 Tf 80 400 Td (Shown text) Tj ET Q'
+    expected = 'Visible\r\nShown text' if box else 'Visible'
+    assert pdf._extract(make_pdf(_VISIBLE + shown), 1)['text'] == expected
+
+
+def test_light_grey_text_on_a_white_page_is_kept():
+    shown = b'q 0.8 g BT /F 12 Tf 80 400 Td (Shown text) Tj ET Q'
+    assert pdf._extract(make_pdf(_VISIBLE + shown), 1)['text'] == 'Visible\r\nShown text'
+
+
 @pytest.mark.parametrize('rotation', [0, 90, 180, 270])
 def test_backdrop_follows_rotation_and_crop(rotation):
     writer = pypdf.PdfWriter(clone_from=BytesIO(make_pdf(
