@@ -1179,3 +1179,12 @@ def test_normalized_name_keeps_a_given_name():
 
     assert normalized_name(ChatAgent(name="Helper")) == "Helper"
     assert normalized_name(ChatAgent(name="ChatAgent2")) == "ChatAgent2"
+
+
+@pytest.mark.parametrize("rows", [3, 20])
+async def test_compact_summary_reports_reached_row_limit(rows):
+    df = pd.DataFrame({"value": range(rows)})
+    capped = await describe_data(df, row_limit=rows)
+    assert f"rows_capped_at_limit: {rows}" in capped
+    assert "the full table may contain more rows" in capped
+    assert "rows_capped_at_limit" not in await describe_data(df, row_limit=rows + 1)

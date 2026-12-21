@@ -625,14 +625,20 @@ def describe_data_sync(
         YAML-formatted summary of the DataFrame
     """
     df, shape, is_sampled = _sample_for_summary(df)
+    cap: dict[str, Any] = {}
+    if row_limit is not None and shape[0] >= row_limit:
+        cap = {
+            "rows_capped_at_limit": row_limit,
+            "note": f"Result capped at the {row_limit}-row display limit; the full table may contain more rows.",
+        }
     if not shares_values():
         # The structure without a single value, as the sharing level asks
         columns = list(df.columns) if sharing.share == "none" else {col: str(df[col].dtype) for col in df.columns}
-        summary = {"data_shape": [int(shape[0]), int(shape[1])], "columns": columns}
+        summary = {"data_shape": [int(shape[0]), int(shape[1])], "columns": columns, **cap}
         return yaml.dump(summary, default_flow_style=False, allow_unicode=True, sort_keys=False)
     df = mask_frame(df)
     size = shape[0] * shape[1]
-    shape_header = {"data_shape": [int(shape[0]), int(shape[1])], "is_sampled": False}
+    shape_header = {"data_shape": [int(shape[0]), int(shape[1])], "is_sampled": False, **cap}
     if shape[0] == 1 or size < 10 or (shape[1] > 8 and size < 100):
         records = df.to_dict(orient='records')
         result = {**shape_header, "records": records}
@@ -757,12 +763,9 @@ def describe_data_sync(
         "is_sampled": is_sampled,
     }
     notes = []
-    if row_limit is not None and n_rows >= row_limit:
+    if cap:
         summary["rows_capped_at_limit"] = row_limit
-        notes.append(
-            f"Result capped at the {row_limit}-row display limit; "
-            "the full table may contain more rows."
-        )
+        notes.append(cap["note"])
     if sampled_columns:
         summary["columns_shown"] = len(selected_columns)
         notes.append(
