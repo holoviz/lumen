@@ -177,7 +177,7 @@ This means you can:
 
 ## Next Steps
 
-- **[Navigating the UI](getting_started/navigating_the_ui.md)** - Learn the chat interface
-- **[Using Lumen AI](getting_started/using_lumen_ai.md)** - Master natural language queries
-- **[Examples](examples/tutorials/index.md)** - Step-by-step tutorials
+- **[Navigating the UI](https://lumen.holoviz.org/en/docs/1.4.0/getting_started/navigating_the_ui/)** - Learn the chat interface (Lumen 1.x)
+- **[Using Lumen AI](https://lumen.holoviz.org/en/docs/1.4.0/getting_started/using_lumen_ai/)** - Master natural language queries (Lumen 1.x)
+- **[Examples](examples/index.md)** - Example projects
 - **[Configure LLM Providers](configuration/llm_providers.md)** - Customize your AI model
