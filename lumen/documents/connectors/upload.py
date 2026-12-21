@@ -71,12 +71,13 @@ def sniff(name, data):
 class UploadQueue(JobQueue):
     """One receipt per request slot, even across a lost acknowledgement or restart."""
 
-    def __init__(self, store, launcher, policy, scheduled):
+    def __init__(self, store, launcher, policy, scheduled, *, new_assistant=False):
         super().__init__(store, lease_seconds=max(30, launcher.limits.seconds * 2))
         self.launcher = launcher
         self.limit = min(MAX_FILE, policy.max_bytes, launcher.limits.max_bytes)
         self.quota = policy.quota_bytes
         self.scheduled = scheduled
+        self.new_assistant = new_assistant
 
     @staticmethod
     def initialize(db):
@@ -115,18 +116,18 @@ class UploadQueue(JobQueue):
         if previous and previous['destination'] != (destination.collection if destination else ''):
             raise unavailable()
         if destination or previous:
-            expected = destination or Destination(previous['collection_id'], 1, False, False)
+            expected = destination or Destination(previous['collection_id'], 1, False, self.new_assistant)
             key = expected.collection
             if self.destinations(db, key).get(key) != expected:
                 raise unavailable()
-            return key
+            return key, False
         key = uuid4().hex
         db.execute('INSERT INTO collections(collection_id, project, owner, policy) VALUES (?,?,?,?)',
-                   (key, self.store.project, self.owner, _encode(Policy())))
-        return key
+                   (key, self.store.project, self.owner, _encode(Policy(assistant=self.new_assistant))))
+        return key, True
 
     def _stage(self, db, staged, title, request, slot, destination, replace):
-        key = self._destination(db, request, destination)
+        key, created = self._destination(db, request, destination)
         old = db.execute('SELECT job FROM upload_receipts WHERE owner=? AND request=? AND slot=?',
                          (self.owner, request, slot)).fetchone()
         external, version = uuid4().hex, None
@@ -143,7 +144,7 @@ class UploadQueue(JobQueue):
             if (job['digest'] != staged.digest or job['title'] != title or
                     job['expected'] != version or (replace and job['external_id'] != external)):
                 raise unavailable()
-            return old[0]
+            return old[0], None
         target = self.store._prepare(db, key, external)
         if db.execute('SELECT 1 FROM jobs WHERE collection_id=? AND external_id=? AND blob_key IS NOT NULL',
                       (key, external)).fetchone():
@@ -161,9 +162,9 @@ class UploadQueue(JobQueue):
         job = self._insert(db, target, staged, title, 'upload', profile, False, 0)
         db.execute('INSERT INTO upload_receipts VALUES (?,?,?,?,?)',
                    (self.owner, request, slot, key if destination else '', job))
-        return job
+        return job, key if created else None
 
-    def submit(self, request, files, destination=None, replace=None):
+    def submit(self, request, files, destination=None, replace=None, *, on_create=None):
         if (not isinstance(request, str) or not re.fullmatch('[a-f0-9]{32}', request) or
                 not 1 <= len(files) <= MAX_FILES or (replace is not None and (not destination or len(files) != 1))):
             raise unavailable()
@@ -184,12 +185,15 @@ class UploadQueue(JobQueue):
             try:
                 with blobs.stage(self.store._directory, BytesIO(data), self.limit) as staged:
                     with self.store.transaction(write=True) as db:
-                        job = self._stage(db, staged, title, request, slot, destination, replace)
-                results.append(Receipt(title, job))
+                        job, created = self._stage(db, staged, title, request, slot, destination, replace)
             except DocumentError as exc:
                 results.append(Receipt(title, error=exc.code))
             except (OSError, sqlite3.Error):
                 results.append(Receipt(title, error='failed'))
+            else:
+                if created and on_create:
+                    on_create(created)
+                results.append(Receipt(title, job))
         return results
 
     def _target(self, db, row):

@@ -442,10 +442,12 @@ class _ProjectStore(SQLiteStore):
     _service: ProjectDocuments
     _rights: _Rights
 
-    def upload_queue(self):
+    def upload_queue(self, *, new_assistant=False):
+        if new_assistant and not (self._rights.admin and self._rights.assistant):
+            raise unavailable()
         config = self._rights.settings
         store = self.with_access(self._rights.upload_access)
-        return UploadQueue(store, config.launcher, config.uploads, config.schedule)
+        return UploadQueue(store, config.launcher, config.uploads, config.schedule, new_assistant=new_assistant)
 
     def _check_removal(self, db, row):
         if self._check is None or self._rights.admin or not self._rights.can_upload:
@@ -585,6 +587,7 @@ class LibraryPage:
     upload_limit: int
     upload_progress: dict[str, str]
     uploads_pending: bool
+    uploaded: dict[str, LibraryFile] = field(default_factory=dict)
 
 
 class ProjectDocuments:
@@ -1029,15 +1032,20 @@ class DocumentSession:
         self._check()
         return self._rights.can_upload
 
-    async def upload(self, request, files, destination=None, *, replace=None):
+    async def upload(self, request, files, destination=None, *, replace=None, new_assistant=False):
         """Use a new random request ID per drop; repeat it only to retry that batch."""
         service = self._active_service()
+
+        def created(collection):
+            record_document(service._project, 'create', collection)
+            if new_assistant:
+                record_document(service._project, 'policy', collection)
 
         def submit():
             if not self.uploads_enabled:
                 raise unavailable()
-            queue = self._store.upload_queue()
-            return queue, queue.submit(request, files, destination, replace)
+            queue = self._store.upload_queue(new_assistant=new_assistant)
+            return queue, queue.submit(request, files, destination, replace, on_create=created)
 
         queue, receipts = await asyncio.to_thread(submit)
         if any(item.job for item in receipts):
@@ -1102,7 +1110,7 @@ class DocumentSession:
         matches = 0
         selection = page = priority = None
         queue = self._store.upload_queue() if self._rights.can_upload else None
-        progress, published_jobs = {}, {}
+        progress, published_jobs, uploaded = {}, {}, {}
         uploads_pending = False
         with self._store.transaction() as db:
             tables = self._service._tables(db)
@@ -1135,13 +1143,13 @@ class DocumentSession:
                     if job['stage'] != 'upload' or job['collection_id'] not in destinations:
                         continue
                     if job['state'] == 'succeeded':
-                        published_jobs[job['collection_id'], job['external_id']] = job_id
+                        published_jobs[job['collection_id'], job['external_id']] = job
                     else:
                         progress[job_id] = job['error'] if job['state'] == 'failed' else job['state']
             builds = "passage_builds" if "passage_builds" in tables else "(SELECT NULL extraction_id, NULL build, NULL partial WHERE 0)"
             rows = db.execute(f"""
                 WITH work AS ({work})
-                SELECT c.*, d.document_id, d.restriction, d.external_id, d.title, v.size, v.version,
+                SELECT c.*, d.document_id, d.restriction, d.external_id, d.title, v.size, v.version, d.generation,
                        v.extraction_id, b.build, b.partial, v.parser_profile, w.state
                 FROM collections c JOIN documents d USING (collection_id)
                 JOIN versions v ON v.version=d.current_version
@@ -1149,7 +1157,7 @@ class DocumentSession:
                 LEFT JOIN work w USING (collection_id, external_id)
                 WHERE c.project=? AND d.deleted_at IS NULL
                 UNION ALL
-                SELECT c.*, NULL, NULL, w.external_id, json_extract(w.item, '$.label'), w.size, NULL, NULL, NULL, NULL, NULL, w.state
+                SELECT c.*, NULL, NULL, w.external_id, json_extract(w.item, '$.label'), w.size, NULL, NULL, NULL, NULL, NULL, NULL, w.state
                 FROM collections c JOIN work w USING (collection_id)
                 LEFT JOIN documents d ON d.collection_id=w.collection_id AND d.external_id=w.external_id
                                      AND d.deleted_at IS NULL
@@ -1163,8 +1171,13 @@ class DocumentSession:
                 collections.add(key)
                 state = row["state"]
                 published = "Needs OCR" if row["partial"] else "Ready" if row["build"] else "Direct"
-                if job_id := published_jobs.get((key, row['external_id'])):
-                    progress[job_id] = published
+                if job := published_jobs.get((key, row['external_id'])):
+                    progress[job['id']] = published
+                    # A later replacement or policy edit must not inherit the upload's consent.
+                    if (row['generation'] == job['generation'] + 1 and row['policy_revision'] == job['policy_revision']
+                            and self._store._allowed(row, assistant=True)):
+                        uploaded[job['id']] = LibraryFile(doc, row['title'], key, row['size'], published,
+                                                          row['version'], revision=row['policy_revision'])
                 if state in ('waiting', 'running'):
                     uploads_pending = True
                 stage = {"waiting": "Queued", "queued": "Indexing", "running": "Indexing", "failed": "Failed"}.get(state, published)
@@ -1226,7 +1239,7 @@ class DocumentSession:
         if resume and self._service._loop:
             self._service._loop.call_soon_threadsafe(self._service._resume_uploads, self, queue)
         return LibraryPage(files, matches, counts, collections, scans, roots, selection, page, sharing, rules,
-                           self._rights.admin, destinations, queue.limit if queue else 0, progress, uploads_pending)
+                           self._rights.admin, destinations, queue.limit if queue else 0, progress, uploads_pending, uploaded)
 
     def estimate(self, folder: Folder) -> tuple[int, int, bool]:
         """Stop counting at the discovery cap. Never open a file to estimate."""
@@ -1487,6 +1500,7 @@ class _Selection:
     run: Any
     documents: tuple[_ChatFile, ...]
     generation: int
+    mention: Any = None
     caption: Any = field(init=False)
     buttons: dict = field(default_factory=dict)
     answer: Any = None
@@ -1548,6 +1562,7 @@ class _DocumentChat:
         self.app = app
         self.models = models
         self.interactive = False
+        self.attachments = None
         self.session = None
         self.previous = None
         self.pending = {}
@@ -1580,7 +1595,10 @@ class _DocumentChat:
             callable(getattr(feed, "open_inspector", None)) and callable(getattr(feed, "close_inspector", None))
         )
         if self.interactive and not feed.chat_configured:
-            feed.configure_chat(inspector=True, on_close=self._inspector_closed)
+            from .add_documents import ChatAttachments
+
+            self.attachments = ChatAttachments(self)
+            feed.configure_chat(inspector=True, on_close=self._inspector_closed, composer_action=self.attachments.layout)
         # data_version is comparable only on the same connection. Never use it to authorize a request.
         self._monitor = sqlite3.connect(session._store._database, check_same_thread=False)
         self._cleanup.callback(self._monitor.close)
@@ -1622,8 +1640,11 @@ class _DocumentChat:
 
     def forget(self, *_):
         self.previous = None
+        updating = self.attachments and self.attachments.updating
+        if self.attachments and not updating:
+            self.attachments.clear()
         for selection in self._views.values():
-            selection.dispose()
+            selection.dispose(clear_draft=not updating)
         self._views.clear()
 
     def _scope_changed(self, event):
@@ -1652,6 +1673,8 @@ class _DocumentChat:
             self.session._check()
             version = self._monitor.execute("PRAGMA data_version").fetchone()
             if self._catalog is not None and self._version == version:
+                if self.attachments:
+                    self.attachments.refresh()
                 return
             self._version = version
             files = self.files()
@@ -1674,6 +1697,8 @@ class _DocumentChat:
                 if page and page.ask:
                     page.ask.load_chips()
             self._sync_picker(chips=chips)
+            if self.attachments:
+                self.attachments.refresh()
 
     def _refresh_scopes(self, previous, files):
         turns = self.turns
@@ -1761,25 +1786,43 @@ class _DocumentChat:
         offered = {c["id"]: DataChip.coerce(c) for c in self.chips(self.app.identity)}
         self.set_scope([offered[key] for key in event.new] if offered.keys() >= set(event.new) else [])
 
-    def set_scope(self, chips):
+    def set_scope(self, chips, *, extending=False):
         asset = self.app.editor.dashboard
         if asset is None:
             return
+        previous = self.previous if extending else None
         self.forget()
         self.turns.set_scope(asset.asset_id, chips)
         self.app.editor.explore_feed._sync_scope()
         self._sync_picker()
+        if previous:
+            access, _ = previous
+            prior = access.selection
+            # Only an explicit attachment can carry context into a larger scope.
+            # Keep the original question, model and generation for the consent checks.
+            run = replace(prior.run, scope=self.turns.scope(asset))
+            files = self.selection(run)
+            if (prior.run.chat_id == asset.asset_id and prior.run.surface == 'explore' and
+                    _fingerprint(prior.documents) <= _fingerprint(files or ())):
+                # Access checks only need run, documents, generation and current(), not a live view or caption.
+                access.selection = replace(prior, run=run, documents=files)
+                self.previous = previous
 
     def begin(self, run):
-        previous, self.previous = self.previous, None
         if self.session is None:
             return None
+        attachments = self.attachments if run.surface == 'explore' else None
+        if attachments and attachments.wait_for_upload(run):
+            return None
+        files = self.selection(run)
+        mention = attachments.take(run, files) if attachments else None
+        previous, self.previous = self.previous, None
         if prior := self._views.pop(run.surface, None):
             prior.dispose(clear_draft=False)
-        if not (files := self.selection(run)):
+        if not files:
             self.app._notify("info", "Pick an available document or collection to ask about.")
             return None
-        selection = _Selection(self, run, files, self.generation)
+        selection = _Selection(self, run, files, self.generation, mention)
         if not selection.current():
             return None
         if not selection.direct and not any(d.indexed for d in files):
@@ -1852,6 +1895,8 @@ class _PrivateRequest:
         if len(files) > 3:
             titles += f" and {len(files) - 3} more"
         message = f"Send your question, selected filenames and passages to {run.model_id}? "
+        if self.selection.mention:
+            message += "This includes your selected passage. "
         if reuse:
             message += "This includes your last question and its verified passages. "
         confirmation = pn.ui.Paper(
@@ -1885,15 +1930,22 @@ class _PrivateRequest:
             raise unavailable()
         if selection.partial:
             turn.errors.add("partial")
-        evidence = None
+        previous = ''
+        evidence = selected = None
+        if selection.mention:
+            selected = await turn.reissue([selection.mention.citation], '')
+            if not selected:
+                chat.app._notify('info', 'Select the passage again in the current documents.')
+                raise unavailable()
         if self.previous:
             previous_access, citations = self.previous
             prior = previous_access.selection
             if (prior.run.surface == run.surface and prior.run.model_id == run.model_id and
                     prior.run.chat_id == run.chat_id and prior.run.scope is run.scope and
                     _fingerprint(prior.documents) == _fingerprint(selection.documents) and previous_access.permits(model)):
-                evidence = await turn.reissue(citations, prior.run.question)
-                prompt = document_prompt(prompt, prior.run.question, evidence)
+                previous = prior.run.question
+                evidence = await turn.reissue(citations, previous)
+        prompt = document_prompt(prompt, previous, evidence, selected=selected)
         if not access.permits(model):
             raise unavailable()
         await self.consent(bool(evidence))
