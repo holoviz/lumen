@@ -49,6 +49,23 @@ def output(ops, name, port):
     return read_output(ops, name, port)
 
 
+@pytest.fixture(autouse=True)
+def close_sources(monkeypatch):
+    """Close the DuckDB sources a test makes: each keeps ~90 threads until closed, which starves later tests."""
+    made = []
+    init = DuckDBSource.__init__
+
+    def tracked(self, *args, **kwargs):
+        init(self, *args, **kwargs)
+        made.append(self)
+
+    monkeypatch.setattr(DuckDBSource, "__init__", tracked)
+    yield
+    monkeypatch.undo()
+    for source in made:
+        source.close()
+
+
 @pytest.fixture
 def csv(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
